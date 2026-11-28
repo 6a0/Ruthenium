@@ -9,11 +9,17 @@
 //! The server's updates set the position (projectiles have no interpolation) and the
 //! motion (`lerpMotion`); the client goes on from there.
 //!
-//! Not run: arrows and tridents (`AbstractArrow`, whose flight steps through piercing
-//! hits), fishing hooks, llama spit, shulker bullets and firework rockets keep the
-//! server's position between updates; rotations aren't kept up (nothing drawn reads
-//! them); the world border isn't a hit (`clipIncludingBorder`); bubble columns on
-//! the first tick and the blocks' own effects (`applyEffectsFromBlocks`) do nothing.
+//! Arrows and tridents (`AbstractArrow.tick`) fly the same way: they turn the way they
+//! go, stick in the block they strike and shake there; what they do to an entity they
+//! meet is the server's, but for the little the client shows of it (one that strikes
+//! another player is gone; from anything else it falls back).
+//!
+//! Not run: an arrow's flight through several entities it pierces, the random part of
+//! the turn it takes as it falls back from one, fishing hooks, llama spit, shulker
+//! bullets and firework rockets (which keep the server's position between updates);
+//! thrown things' rotations aren't kept up; the world border isn't a hit
+//! (`clipIncludingBorder`); bubble columns on the first tick and the blocks' own
+//! effects (`applyEffectsFromBlocks`) do nothing.
 
 use ruthenium_javamath::mth;
 use ruthenium_prepare::exporters::EntityTypeData;
@@ -37,6 +43,9 @@ pub(crate) enum Flight {
         acceleration: f64,
         wither_skull: bool,
     },
+    /// `AbstractArrow.tick`: how much of its motion water leaves it (`getWaterInertia`),
+    /// and whether it is a trident, which is not used up by what it strikes.
+    Arrow { water_inertia: f32, trident: bool },
 }
 
 impl Flight {
@@ -44,7 +53,13 @@ impl Flight {
     /// `getLiquidInertia` and the client's `accelerationPower`, which the server
     /// doesn't send: 0.1, 0 for wind charges).
     pub(crate) fn of(d: &EntityTypeData) -> Option<Flight> {
-        if d.is("ThrowableProjectile") {
+        if d.is("AbstractArrow") {
+            let trident = d.is("ThrownTrident");
+            Some(Flight::Arrow {
+                water_inertia: if trident { 0.99 } else { 0.6 },
+                trident,
+            })
+        } else if d.is("ThrowableProjectile") {
             let gravity = if d.is("ThrownExperienceBottle") {
                 0.07
             } else if d.is("AbstractThrownPotion") {
@@ -85,7 +100,41 @@ pub(crate) struct ProjectileState {
     fluids: FluidInteraction,
     /// A wither skull's `DATA_DANGEROUS`.
     pub(crate) dangerous: bool,
+    /// An arrow's `isNoPhysics` (a trident coming back to its thrower): it goes
+    /// through everything.
+    pub(crate) no_physics: bool,
 }
+
+/// `Projectile.lerpRotation`: a fifth of the way to where it should point, the short
+/// way round.
+fn lerp_rotation(mut old: f32, to: f32) -> f32 {
+    while to - old < -180.0 {
+        old -= 360.0;
+    }
+    while to - old >= 180.0 {
+        old += 360.0;
+    }
+    mth::lerp(0.2, old, to)
+}
+
+/// `Math.signum`.
+fn signum(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        v
+    }
+}
+
+/// Radians to degrees as the game's projectiles turn them.
+const DEGREES: f64 = 57.2957763671875;
+/// `AbstractArrow.getDefaultGravity` and its `getAirDrag`.
+const ARROW_GRAVITY: f64 = 0.05;
+const ARROW_DRAG: f32 = 0.99;
+/// The ticks an arrow shakes for once it has struck (`shakeTime`).
+pub(crate) const SHAKE_TICKS: i32 = 7;
 
 /// `Vec3.normalize`.
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -121,6 +170,13 @@ impl Entities {
         };
         let mut delta = e.delta;
         match flight {
+            Flight::Arrow {
+                water_inertia,
+                trident,
+            } => {
+                self.arrow_tick(id, water_inertia, trident, cx, player);
+                return;
+            }
             Flight::Throwable { gravity } => {
                 // `applyGravity`, then `applyInertia`.
                 if !e.no_gravity {
@@ -215,6 +271,186 @@ impl Entities {
         self.moved(id);
     }
 
+    /// One client tick of an arrow or a trident (`AbstractArrow.tick`, after
+    /// `commonTick`).
+    fn arrow_tick(
+        &mut self,
+        id: i32,
+        water_inertia: f32,
+        trident: bool,
+        cx: &TickContext<'_, '_>,
+        player: &LocalPlayer,
+    ) {
+        let Some(e) = self.entities.get(&id) else {
+            return;
+        };
+        let Some(st) = e.projectile.as_deref() else {
+            return;
+        };
+        let physics = !st.no_physics;
+        let in_water = st.in_water;
+        let movement = e.delta;
+        let from = e.position;
+        let mut delta = movement;
+        let mut in_ground = e.in_ground;
+        // One that is inside a block's collision shape sticks there.
+        if physics {
+            let pos = from.map(mth::floor);
+            let state = cx.env.state(pos);
+            if !cx.env.blocks.is_air(state)
+                && let Some(placed) = cx.env.blocks.collision(state, pos)
+            {
+                let offset = placed.offset.unwrap_or([0.0; 3]);
+                let inside = placed.shape.aabbs().iter().any(|b| {
+                    (0..3).all(|a| {
+                        let at = f64::from(pos[a]);
+                        from[a] >= b.min[a] + offset[a] + at && from[a] < b.max[a] + offset[a] + at
+                    })
+                });
+                if inside {
+                    delta = [0.0; 3];
+                    in_ground = true;
+                }
+            }
+        }
+        if in_ground && physics {
+            if let Some(e) = self.entities.get_mut(&id) {
+                e.delta = delta;
+                e.in_ground = true;
+            }
+            return;
+        }
+        if in_water {
+            delta = scale(delta, f64::from(water_inertia));
+        }
+        // It turns towards the way it goes (one that goes through everything, the way
+        // it came).
+        let y_target = if physics {
+            mth::atan2(movement[0], movement[2])
+        } else {
+            mth::atan2(-movement[0], -movement[2])
+        };
+        let horizontal = (movement[0] * movement[0] + movement[2] * movement[2]).sqrt();
+        let x_target = mth::atan2(movement[1], horizontal);
+        let x_rot = lerp_rotation(e.x_rot, (x_target * DEGREES) as f32);
+        let y_rot = lerp_rotation(e.y_rot, (y_target * DEGREES) as f32);
+        let mut new_position = add(from, movement);
+        let mut struck = false;
+        let mut gone = false;
+        let mut turned = 0.0;
+        if physics {
+            let block = crate::pick::clip_collider(cx.env, from, add(from, movement));
+            let to = block.location;
+            let search = e.bounding_box.expand_towards(delta).inflate([1.0; 3]);
+            let margin = f64::from(((e.tick_count - 2) as f32 / 20.0).clamp(0.0, 0.3));
+            // The one that stands nearest of those in its way.
+            let mut nearest = f64::MAX;
+            let mut hit = None;
+            for (target, stands, other_player) in
+                self.projectile_targets_met(id, &search, cx, player)
+            {
+                let b = target.inflate([margin; 3]);
+                if let Some(at) = crate::pick::clip_box(&b, from, to) {
+                    let d = distance_sqr(from, stands);
+                    if d < nearest {
+                        nearest = d;
+                        hit = Some((at, other_player));
+                    }
+                }
+            }
+            match hit {
+                Some((at, other_player)) => {
+                    new_position = at;
+                    if other_player && !trident {
+                        // It hurt (as far as the client can tell), and is used up.
+                        gone = true;
+                    } else {
+                        // `ProjectileDeflection.REVERSE`, then what is left of it.
+                        let back = scale(delta, -0.5);
+                        delta = if trident {
+                            [back[0] * 0.02, back[1] * 0.2, back[2] * 0.02]
+                        } else {
+                            scale(back, 0.2)
+                        };
+                        turned = 180.0;
+                    }
+                }
+                None if !block.miss => {
+                    // `onHitBlock`: a little back out of the block, and stuck.
+                    let back = 0.05000000074505806;
+                    new_position = [
+                        to[0] - signum(delta[0]) * back,
+                        to[1] - signum(delta[1]) * back,
+                        to[2] - signum(delta[2]) * back,
+                    ];
+                    delta = [0.0; 3];
+                    in_ground = true;
+                    struck = true;
+                }
+                None => new_position = to,
+            }
+        }
+        if !in_water {
+            delta = scale(delta, f64::from(ARROW_DRAG));
+        }
+        let no_gravity = e.no_gravity;
+        if physics && !in_ground && !no_gravity {
+            delta[1] -= ARROW_GRAVITY;
+        }
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        e.delta = delta;
+        e.in_ground = in_ground;
+        e.set_x_rot(x_rot);
+        e.set_y_rot(y_rot + turned);
+        if turned != 0.0 {
+            e.old_rot.0 += turned;
+        }
+        e.set_pos(new_position);
+        if gone {
+            e.removed = true;
+        }
+        if struck && let Some(super::look::Look::Arrow { shake, .. }) = &mut e.look {
+            *shake = SHAKE_TICKS;
+        }
+        // `Projectile.tick`: `checkLeftOwner`; then `baseTick`'s fluids, whose current
+        // pushes one that flies (`isPushedByFluid`).
+        let left = self.outside_owner_range(id, player, cx);
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        let eye = (
+            mth::floor(e.position[0]),
+            e.position[1] + f64::from(e.info.eye_height),
+            mth::floor(e.position[2]),
+        );
+        let b = e.bounding_box;
+        let fast_lava = cx.env.level.fast_lava();
+        let Some(st) = e.projectile.as_deref_mut() else {
+            return;
+        };
+        if !st.left_owner {
+            st.left_owner = left;
+        }
+        st.fluids.update(cx.env, &b, eye, in_ground);
+        st.in_water = st.fluids.is_in(true);
+        if !in_ground {
+            if st.in_water {
+                st.fluids.apply_current(true, &mut e.delta, 0.014);
+            }
+            if st.fluids.is_in(false) {
+                let scale = if fast_lava {
+                    0.007
+                } else {
+                    0.0023333333333333335
+                };
+                st.fluids.apply_current(false, &mut e.delta, scale);
+            }
+        }
+        self.moved(id);
+    }
+
     /// The boxes of the entities projectile `id` may hit in `search` (`canHitEntity`): alive and
     /// pickable (`canBeHitByProjectile`), not riding with its owner until it has left
     /// it; a fireball's or wind charge's not going through everything; a wind charge's
@@ -226,6 +462,21 @@ impl Entities {
         cx: &TickContext<'_, '_>,
         player: &LocalPlayer,
     ) -> Vec<Aabb> {
+        self.projectile_targets_met(id, search, cx, player)
+            .into_iter()
+            .map(|t| t.0)
+            .collect()
+    }
+
+    /// The same, each with where its entity stands and whether it is another player
+    /// (whom a hit hurts as far as the client can tell: `RemotePlayer.hurtClient`).
+    fn projectile_targets_met(
+        &self,
+        id: i32,
+        search: &Aabb,
+        cx: &TickContext<'_, '_>,
+        player: &LocalPlayer,
+    ) -> Vec<(Aabb, [f64; 3], bool)> {
         let e = &self.entities[&id];
         let st = e.projectile.as_deref();
         let owner = st.and_then(|s| s.owner);
@@ -248,7 +499,7 @@ impl Entities {
                 && !(hurting && t.no_physics)
                 && !(wind && (t.info.wind_charge || t.info.key == "minecraft:end_crystal"));
             if can {
-                out.push(t.bounding_box);
+                out.push((t.bounding_box, t.position, t.info.key == "minecraft:player"));
             }
         }
         // The local player (`LivingEntity.isAlive`; a spectator is neither pickable nor
@@ -262,7 +513,7 @@ impl Entities {
                 && !player.spectator
                 && allowed(root)
             {
-                out.push(b);
+                out.push((b, player.position, false));
             }
         }
         out
@@ -321,6 +572,7 @@ mod tests {
     const SNOWBALL: i32 = 0;
     const ZOMBIE: i32 = 1;
     const WIND_CHARGE: i32 = 2;
+    const ARROW: i32 = 3;
     const STONE: u32 = 1;
     const WATER: u32 = 2;
 
@@ -361,6 +613,12 @@ mod tests {
                 "minecraft:zombie",
                 &["Zombie", "Mob", "LivingEntity", "Entity"],
                 (0.6, 1.95),
+            ),
+            data(
+                3,
+                "minecraft:arrow",
+                &["Arrow", "AbstractArrow", "Projectile", "Entity"],
+                (0.5, 0.5),
             ),
             data(
                 2,
@@ -683,5 +941,86 @@ mod tests {
             e.get(5).unwrap().position[0],
             0.5 + f64::from(0.3f32) + margin
         );
+    }
+
+    /// `AbstractArrow.tick` in the air: it turns a fifth of the way towards where it
+    /// goes, moves, then the drag and gravity.
+    #[test]
+    fn an_arrow_flies_and_turns_the_way_it_goes() {
+        let (level, blocks, _) = world();
+        let mut e = Entities::new(PLAYER, false);
+        e.chunk_loaded(0, 0);
+        add(&mut e, 5, ARROW, [2.5, -50.0, 8.5], [1.0, 0.5, 0.0], 0);
+        let mut p = player_at([8.5, -60.0, 2.5]);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert_eq!(a.position, [3.5, -49.5, 8.5]);
+        let drag = f64::from(0.99f32);
+        assert_eq!(a.delta, [drag, 0.5 * drag - 0.05, 0.0]);
+        let y = (mth::atan2(1.0, 0.0) * DEGREES) as f32;
+        let x = (mth::atan2(0.5, 1.0) * DEGREES) as f32;
+        assert_eq!((a.y_rot, a.x_rot), (0.2 * y, 0.2 * x));
+        // Where it pointed as the tick began is kept for drawing.
+        assert_eq!(a.old_rot, (0.0, 0.0));
+        assert!(!a.in_ground);
+    }
+
+    /// It sticks in the block it strikes, a little way back out of it, and shakes; it
+    /// stays there until the server says otherwise.
+    #[test]
+    fn an_arrow_sticks_in_the_block_it_strikes_and_shakes() {
+        let (mut level, blocks, _) = world();
+        level.set_block(6, -50, 8, STONE);
+        let mut e = Entities::new(PLAYER, false);
+        e.chunk_loaded(0, 0);
+        add(&mut e, 5, ARROW, [2.5, -49.5, 8.5], [5.0, 0.0, 0.0], 0);
+        let mut p = player_at([8.5, -60.0, 2.5]);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert_eq!(a.position, [6.0 - 0.05000000074505806, -49.5, 8.5]);
+        assert_eq!(a.delta, [0.0; 3]);
+        assert!(a.in_ground);
+        let shake = |e: &Entities| match e.get(5).unwrap().look {
+            Some(super::super::look::Look::Arrow { shake, .. }) => shake,
+            _ => -1,
+        };
+        assert_eq!(shake(&e), SHAKE_TICKS);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert_eq!(a.position, [6.0 - 0.05000000074505806, -49.5, 8.5]);
+        assert_eq!(shake(&e), SHAKE_TICKS - 1);
+        // Shot off again (the server's motion): it flies.
+        e.set_motion(5, [-1.0, 0.0, 0.0]);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert!(!a.in_ground);
+        assert_eq!(a.position[0], 6.0 - 0.05000000074505806 - 1.0);
+    }
+
+    /// From an entity it does not hurt (as far as the client can tell) it falls back:
+    /// half its motion the other way, and a fifth of that.
+    #[test]
+    fn an_arrow_falls_back_from_what_it_meets() {
+        let (level, blocks, _) = world();
+        let mut e = Entities::new(PLAYER, false);
+        e.chunk_loaded(0, 0);
+        add(&mut e, 7, ZOMBIE, [6.0, -50.0, 8.5], [0.0; 3], 0);
+        add(&mut e, 5, ARROW, [2.5, -49.0, 8.5], [5.0, 0.0, 0.0], 0);
+        let mut p = player_at([8.5, -60.0, 2.5]);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        // At the zombie's box (0.6 wide), not past it.
+        assert_eq!(a.position, [6.0 - f64::from(0.6f32) / 2.0, -49.0, 8.5]);
+        assert!(!a.in_ground && !a.removed);
+        let back = 5.0 * -0.5 * 0.2 * f64::from(0.99f32);
+        assert_eq!(a.delta, [back, -0.05, 0.0]);
+    }
+
+    #[test]
+    fn rotations_go_the_short_way_round() {
+        assert_eq!(lerp_rotation(0.0, 90.0), 18.0);
+        assert_eq!(lerp_rotation(170.0, -170.0), -186.0);
+        assert_eq!(signum(0.0), 0.0);
+        assert_eq!((signum(-2.5), signum(0.1)), (-1.0, 1.0));
     }
 }

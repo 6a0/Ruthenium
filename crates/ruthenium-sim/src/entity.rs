@@ -262,8 +262,9 @@ pub struct TypeInfo {
     dangerous_field: Option<u8>,
     /// `ArmorStand.DATA_CLIENT_FLAGS`.
     armor_stand_flags_field: Option<u8>,
-    /// `AbstractArrow.IN_GROUND`.
+    /// `AbstractArrow.IN_GROUND` and `ID_FLAGS`.
     in_ground_field: Option<u8>,
+    arrow_flags_field: Option<u8>,
     /// `FireworkRocketEntity.DATA_ATTACHED_TO_TARGET`.
     attached_to_field: Option<u8>,
     /// `blocksBuilding`: whether it stops blocks being placed where it is.
@@ -493,6 +494,7 @@ impl EntityTypes {
                 dangerous_field: d.field("WitherSkull.DATA_DANGEROUS"),
                 armor_stand_flags_field: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
                 in_ground_field: d.field("AbstractArrow.IN_GROUND"),
+                arrow_flags_field: d.field("AbstractArrow.ID_FLAGS"),
                 attached_to_field: d.field("FireworkRocketEntity.DATA_ATTACHED_TO_TARGET"),
                 blocks_building: if d.is("ArmorStand") {
                     BlocksBuilding::UnlessMarker
@@ -1492,6 +1494,21 @@ impl Entity {
             && let DataValue::Boolean(b) = value
         {
             self.in_ground = *b;
+            // `AbstractArrow.onSyncedDataUpdated`: one that has just struck shakes.
+            if *b
+                && self.tick_count > 0
+                && let Some(look::Look::Arrow { shake, .. }) = &mut self.look
+                && *shake <= 0
+            {
+                *shake = projectile::SHAKE_TICKS;
+            }
+        } else if Some(field) == t.arrow_flags_field
+            && let DataValue::Byte(b) = value
+        {
+            // The no-physics flag.
+            if let Some(p) = &mut self.projectile {
+                p.no_physics = b & 2 != 0;
+            }
         } else if Some(field) == t.attached_to_field
             && let DataValue::OptionalUnsignedInt(id) = value
         {
