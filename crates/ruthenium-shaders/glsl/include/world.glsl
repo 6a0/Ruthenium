@@ -81,7 +81,7 @@ vec4 model_part_row_z(uint at) {
     return vec4(uintBitsToFloat(frame_words[at + 8u]), uintBitsToFloat(frame_words[at + 9u]), uintBitsToFloat(frame_words[at + 10u]), uintBitsToFloat(frame_words[at + 11u]));
 }
 
-// Block light in the low byte and sky light in the next, each 0 to 240.
+// Block light in the low byte and sky light in the next, each 0 to 240. Bit 16: it flashes white (primed TNT). Bit 17: its faces are shaded by the way they face, as a block's.
 uint model_part_light(uint at) {
     return frame_words[at + 12u];
 }

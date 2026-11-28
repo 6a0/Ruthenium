@@ -877,6 +877,11 @@ pub(crate) struct BlockEntityRenderer {
     item_pool: BufferPool,
     item_ranges: HashMap<u32, ItemRange>,
     items_wanted: Vec<u32>,
+    /// Blocks' models made into items' (primed TNT, falling blocks), by the number they
+    /// are kept under among the items' models; and those numbers by the parts they are
+    /// made of.
+    block_meshes: HashMap<u32, Arc<ItemMesh>>,
+    block_mesh_ids: HashMap<u64, u32>,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
     shadows: Vec<ShadowRun>,
@@ -1114,6 +1119,8 @@ impl BlockEntityRenderer {
             item_pool,
             item_ranges: HashMap::new(),
             items_wanted: Vec::new(),
+            block_meshes: HashMap::new(),
+            block_mesh_ids: HashMap::new(),
             shadow_picture,
             show_shadows: true,
             shadows: Vec::new(),
@@ -1182,6 +1189,8 @@ impl BlockEntityRenderer {
             }
         }
         self.items_wanted.clear();
+        self.block_meshes.clear();
+        self.block_mesh_ids.clear();
         let p = make_pictures(
             textures,
             uploads,
@@ -1260,7 +1269,11 @@ impl BlockEntityRenderer {
         // The models of what is newly held, as far as there is room and the ring takes
         // them; one it does not take waits for the next frame.
         for mesh in std::mem::take(&mut self.items_wanted) {
-            let Some(model) = self.items.as_ref().and_then(|i| i.mesh(mesh)) else {
+            let model = match self.block_meshes.get(&mesh) {
+                Some(block) => Some(&**block),
+                None => self.items.as_ref().and_then(|i| i.mesh(mesh)),
+            };
+            let Some(model) = model else {
                 continue;
             };
             let bytes = item_vertices(model);

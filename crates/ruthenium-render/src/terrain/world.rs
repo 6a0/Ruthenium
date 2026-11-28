@@ -1974,7 +1974,7 @@ impl WorldRenderer {
                 &self.table,
                 seen,
                 textures,
-                self.atlas,
+                (self.atlas, self.atlas_size),
                 |block| {
                     let key = block.map(|c| c >> 4);
                     // Above and below the level there are no sections.

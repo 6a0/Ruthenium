@@ -208,7 +208,7 @@ pub const MODEL_PART: Record = Record {
         Field {
             name: "light",
             ty: Ty::Uint,
-            doc: "Block light in the low byte and sky light in the next, each 0 to 240.",
+            doc: "Block light in the low byte and sky light in the next, each 0 to 240. Bit 16: it flashes white (primed TNT). Bit 17: its faces are shaded by the way they face, as a block's.",
         },
         Field {
             name: "colour",

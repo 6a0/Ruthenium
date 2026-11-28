@@ -4,9 +4,15 @@
 //! `EndCrystalRenderer`, `WindChargeRenderer`): from the models and items' models the
 //! block entities and players are drawn from, as more parts of the same draws.
 //!
-//! Not drawn yet: primed TNT and falling blocks (blocks' models), a crystal's beam, and
-//! the wind charge's picture moving over it.
+//! Primed TNT and falling blocks are drawn from their blocks' models (`TntRenderer`,
+//! `FallingBlockRenderer`), which are kept among the items' models once they are made.
+//! A falling block is lit as one whole, where the game lights each of its corners by
+//! the blocks around it, and its tints are those of no biome.
+//!
+//! Not drawn yet: a crystal's beam, and the wind charge's picture moving over it.
 
+use ruthenium_assets::item::{ItemQuad, Run};
+use ruthenium_assets::model::Layer;
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::JavaRandom;
 use ruthenium_sim::entity::look::{Look, Tip, shared};
@@ -14,6 +20,7 @@ use ruthenium_sim::scene::EntityRecord;
 
 use super::*;
 use crate::block_entity::model::{Moved, ORBS};
+use crate::terrain::table::{StateInfo, Tint as BlockTint};
 
 /// The pictures these entities need, by their path below `textures/entity`.
 pub(super) const TEXTURES: [&str; 6] = [
@@ -46,6 +53,29 @@ const FLAT: f32 = 0.0625;
 const APART: f32 = 0.15;
 /// How far a dropped item hovers over the ground at least (`ITEM_MIN_HOVER_HEIGHT`).
 const HOVER: f32 = 0.0625;
+
+/// A part's light says that it flashes white, and that its faces are shaded as a
+/// block's (`model.vert`).
+const FLASH: u32 = 1 << 16;
+const AS_BLOCK: u32 = 1 << 17;
+/// The numbers blocks' models are kept under among the items' models have this bit.
+const BLOCK_MESH: u32 = 1 << 31;
+/// Blocks' models kept at most.
+const KEPT_BLOCK_MESHES: usize = 1024;
+/// The seed primed TNT's model is picked by (`BlockModelResolver.MODEL_SEED`).
+const MODEL_SEED: i64 = 42;
+
+/// How much larger primed TNT is in its last ten ticks (`TntRenderer.getSwellAmount`).
+fn swell(fuse: f32) -> f32 {
+    let g = (1.0 - fuse / 10.0).clamp(0.0, 1.0);
+    let g = g * g;
+    g * g * 0.3
+}
+
+/// Whether primed TNT is white now (`TntRenderer.isLit`): five ticks in ten.
+fn flashes(fuse: f32) -> bool {
+    fuse >= 0.0 && (fuse / 5.0) as i32 % 2 == 0
+}
 
 /// A stack that nobody holds.
 const UNHELD: HeldHow = HeldHow {
@@ -119,6 +149,19 @@ fn scatter(amount: usize, seed: i32, depth: f32, mut each: impl FnMut([f32; 3]))
     }
 }
 
+/// What colours a block's faces of one tint where no biome is asked: as a record's
+/// colour.
+fn block_tint(table: &BlockTable, (first, count): (u32, u8), index: i32) -> u32 {
+    let colour = usize::try_from(index)
+        .ok()
+        .filter(|i| *i < usize::from(count))
+        .map_or(0xFF_FFFF, |i| match table.tints[first as usize + i] {
+            BlockTint::Constant(c) => c,
+            BlockTint::Biome { hand, .. } => hand,
+        });
+    record_colour(colour & 0xFF_FFFF)
+}
+
 /// How high an end crystal floats, in the blocks of its model (`EndCrystalRenderer.getY`).
 fn crystal_y(age: f32) -> f32 {
     let h = mth::sin(f64::from(age * 0.2)) / 2.0 + 0.5;
@@ -181,7 +224,7 @@ impl BlockEntityRenderer {
         table: &BlockTable,
         seen: &PlayerView<'_>,
         textures: &TextureTable,
-        block_atlas: TextureId,
+        (block_atlas, atlas_size): (TextureId, [f32; 2]),
         shown: impl Fn([i32; 3]) -> bool,
     ) {
         let (view, camera) = (seen.view, seen.camera.position);
@@ -403,7 +446,66 @@ impl BlockEntityRenderer {
                         },
                     );
                 }
-                Look::Tnt { .. } | Look::FallingBlock { .. } => continue,
+                Look::Tnt { fuse, state } => {
+                    let Some((id, mesh)) = self.block_mesh(*state, MODEL_SEED, table, atlas_size)
+                    else {
+                        continue;
+                    };
+                    let fuse = *fuse as f32 - partial + 1.0;
+                    // About its middle, it swells before it goes off.
+                    let mut at = base.translate([0.0, 0.5, 0.0]);
+                    if fuse < 10.0 {
+                        at = at.scale([1.0 + swell(fuse); 3]);
+                    }
+                    let light = light | if flashes(fuse) { FLASH } else { 0 };
+                    let tints = table.state(*state).tints;
+                    self.add_item(
+                        id,
+                        &mesh,
+                        at.translate([-0.5; 3]),
+                        |tint| block_tint(table, tints, tint),
+                        light,
+                        false,
+                        atlases,
+                        textures,
+                    );
+                    shadow = Some(BLOCK_SHADOW);
+                }
+                Look::FallingBlock { state, start } => {
+                    // Not where the level has that very block (as it starts to fall,
+                    // and as it has landed).
+                    let stands = e.position.map(|c| c.floor() as i32);
+                    let info = table.state(*state);
+                    if terrain
+                        .probe(stands)
+                        .is_some_and(|p| u32::from(p.block) == *state)
+                        || info.flags & StateInfo::DRAWN == 0
+                    {
+                        continue;
+                    }
+                    let seed = ruthenium_sim::blocks::seed(start[0], start[1], start[2]);
+                    let Some((id, mesh)) = self.block_mesh(*state, seed, table, atlas_size) else {
+                        continue;
+                    };
+                    // Lit where its top is, and by itself.
+                    let top = [e.position[0], e.position[1] + height, e.position[2]];
+                    let (block, sky) = terrain
+                        .probe(top.map(|c| c.floor() as i32))
+                        .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                    let light = record_light(block.max(info.light_emission), sky) | AS_BLOCK;
+                    let tints = info.tints;
+                    self.add_item(
+                        id,
+                        &mesh,
+                        base.translate([-0.5, 0.0, -0.5]),
+                        |tint| block_tint(table, tints, tint),
+                        light,
+                        false,
+                        atlases,
+                        textures,
+                    );
+                    shadow = Some(BLOCK_SHADOW);
+                }
             }
             self.stats.entities += 1;
             if let Some((radius, strength)) = shadow
@@ -414,6 +516,67 @@ impl BlockEntityRenderer {
                 );
             }
         }
+    }
+
+    /// The model of a block state made into an item's, and the number it is kept under:
+    /// the parts the state is drawn from with `seed`, all their faces. Nothing when no
+    /// more are kept.
+    fn block_mesh(
+        &mut self,
+        state: u32,
+        seed: i64,
+        table: &BlockTable,
+        atlas_size: [f32; 2],
+    ) -> Option<(u32, Arc<ItemMesh>)> {
+        let mut parts = Vec::new();
+        table.models.parts(state, seed, &mut parts);
+        // Which parts they are says which model it is (FNV-1a over where they are).
+        let mut key = 0xcbf2_9ce4_8422_2325u64;
+        for part in &parts {
+            for byte in (std::ptr::from_ref(*part) as usize).to_le_bytes() {
+                key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        if let Some(id) = self.block_mesh_ids.get(&key) {
+            return self.block_meshes.get(id).map(|m| (*id, m.clone()));
+        }
+        if self.block_meshes.len() >= KEPT_BLOCK_MESHES {
+            return None;
+        }
+        let mut quads: Vec<(bool, i32, ItemQuad)> = parts
+            .iter()
+            .flat_map(|p| p.all())
+            .map(|q| {
+                let quad = ItemQuad {
+                    positions: q.positions,
+                    uvs: q.uvs.map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
+                    direction: q.direction,
+                };
+                (q.layer == Layer::Translucent, q.tint_index, quad)
+            })
+            .collect();
+        quads.sort_by_key(|(translucent, tint, _)| (*translucent, *tint));
+        let mut mesh = ItemMesh::default();
+        for (translucent, tint_index, quad) in quads {
+            match mesh.runs.last_mut() {
+                Some(run) if (run.translucent, run.tint_index) == (translucent, tint_index) => {
+                    run.count += 1;
+                }
+                _ => mesh.runs.push(Run {
+                    block_atlas: true,
+                    translucent,
+                    tint_index,
+                    first: mesh.quads.len() as u32,
+                    count: 1,
+                }),
+            }
+            mesh.quads.push(quad);
+        }
+        let id = BLOCK_MESH | self.block_meshes.len() as u32;
+        let mesh = Arc::new(mesh);
+        self.block_mesh_ids.insert(key, id);
+        self.block_meshes.insert(id, mesh.clone());
+        Some((id, mesh))
     }
 
     /// Adds a model's parts, posed by `moves`, as `drawn` says: the layer, the picture,
@@ -643,6 +806,18 @@ mod tests {
         let large = record([2.0, 2.0], 5);
         assert!(!in_reach(&large, &crystal(None), 1.0e6, 1.0));
         assert!(in_reach(&large, &crystal(Some([0; 3])), 1.0e6, 1.0));
+    }
+
+    #[test]
+    fn primed_tnt_swells_and_flashes_before_it_goes_off() {
+        assert_eq!(swell(10.0), 0.0);
+        assert_eq!(swell(40.0), 0.0);
+        assert_eq!(swell(5.0), 0.5f32.powi(4) * 0.3);
+        assert_eq!(swell(0.0), 0.3);
+        assert_eq!(swell(-3.0), 0.3);
+        // White for five ticks, itself for five; never once its fuse is out.
+        let lit = [80.0, 79.5, 75.0, 74.9, 70.0, 4.9, 0.0, -0.5].map(flashes);
+        assert_eq!(lit, [true, false, false, true, true, true, true, false]);
     }
 
     #[test]

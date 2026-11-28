@@ -42,10 +42,26 @@ const float AMBIENT = 0.4;
 const float POWER = 0.6;
 // How much of its own colour something hurt keeps; the rest is red.
 const float HURT_KEEPS = 178.0 / 255.0;
+// How much primed TNT keeps while it flashes; the rest is white.
+const float FLASH_KEEPS = 63.0 / 255.0;
+// A part's light says more than its two levels: that it flashes white, and that its faces
+// are shaded by the way they face, as a block's are.
+const uint LIGHT_FLASH = 0x10000u;
+const uint LIGHT_AS_BLOCK = 0x20000u;
 
 float shade(vec2 light) {
     vec2 lit = max(light, vec2(0.0));
     return min(1.0, (lit.x + lit.y) * POWER + AMBIENT);
+}
+
+// A block's face by the direction nearest its normal: the level's usual shades, or the
+// Nether's.
+float block_shade(vec3 n, bool nether) {
+    vec3 a = abs(n);
+    if (a.y >= a.x && a.y >= a.z) {
+        return nether ? 0.9 : (n.y > 0.0 ? 1.0 : 0.5);
+    }
+    return a.z >= a.x ? 0.8 : 0.6;
 }
 
 void main() {
@@ -105,10 +121,14 @@ void main() {
         v_glint_texture = 0u;
         v_glint_strength = 0.0;
     }
-    color.rgb *= hurt ? HURT_KEEPS : 1.0;
-    v_added = hurt ? vec3(1.0 - HURT_KEEPS, 0.0, 0.0) * lit.rgb : vec3(0.0);
-    v_front = vec4(color.rgb * shade(facing), color.a);
-    v_back = vec4(color.rgb * shade(-facing), color.a);
+    bool flash = (packed_light & LIGHT_FLASH) != 0u;
+    color.rgb *= hurt ? HURT_KEEPS : flash ? FLASH_KEEPS : 1.0;
+    v_added = hurt ? vec3(1.0 - HURT_KEEPS, 0.0, 0.0) * lit.rgb
+        : flash ? vec3(1.0 - FLASH_KEEPS) * lit.rgb : vec3(0.0);
+    bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
+    bool nether = pc.lights == 2u;
+    v_front = vec4(color.rgb * (as_block ? block_shade(n, nether) : shade(facing)), color.a);
+    v_back = vec4(color.rgb * (as_block ? block_shade(-n, nether) : shade(-facing)), color.a);
     v_uv = a_uv;
     v_spherical = length(position);
     v_cylindrical = max(length(position.xz), abs(position.y));

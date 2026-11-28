@@ -1,0 +1,505 @@
+//! Things that lie or fall about and that the client moves between the server's updates
+//! as the server does (`MoveSimulationType.SERVER_AND_CLIENT`): dropped items
+//! (`ItemEntity.tick`), primed TNT (`PrimedTnt.tick`) and falling blocks
+//! (`FallingBlockEntity.tick`). The server's updates set their place and motion; the
+//! client goes on from there, so that they fall and slide between two of them.
+//!
+//! None of it reaches the player: these entities neither push nor carry it.
+//!
+//! Not run: the portal they may stand in, and merging and picking up (the server's).
+
+use ruthenium_prepare::exporters::EntityTypeData;
+
+use super::*;
+use crate::entity::look::Look;
+
+/// What kind of loose thing an entity type is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Loose {
+    Item,
+    Tnt,
+    FallingBlock,
+}
+
+impl Loose {
+    pub(crate) fn of(d: &EntityTypeData) -> Option<Loose> {
+        if d.is("ItemEntity") {
+            Some(Loose::Item)
+        } else if d.is("PrimedTnt") {
+            Some(Loose::Tnt)
+        } else if d.is("FallingBlockEntity") {
+            Some(Loose::FallingBlock)
+        } else {
+            None
+        }
+    }
+}
+
+/// `getDefaultGravity` of all three.
+const GRAVITY: f64 = 0.04;
+/// `Entity.getAirDrag`, a float.
+const AIR_DRAG: f32 = 0.98;
+
+impl Entity {
+    /// One client tick of a loose thing, after `commonTick`.
+    pub(crate) fn loose_tick(&mut self, kind: Loose, env: &Env<'_>) {
+        if self.body.is_none() {
+            return;
+        }
+        match kind {
+            Loose::Item => self.item_tick(env),
+            Loose::Tnt => {
+                self.apply_gravity();
+                self.loose_move(env, self.delta);
+                self.apply_effects_from_blocks(env, true);
+                let drag = f64::from(AIR_DRAG);
+                self.delta = self.delta.map(|c| c * drag);
+                if self.on_ground {
+                    self.delta = [
+                        self.delta[0] * 0.7,
+                        self.delta[1] * -0.5,
+                        self.delta[2] * 0.7,
+                    ];
+                }
+                // (Its fuse has been counted down already, with its look.)
+                if matches!(self.look, Some(Look::Tnt { fuse, .. }) if fuse <= 0) {
+                    self.removed = true;
+                } else {
+                    self.update_loose_fluids(env);
+                }
+            }
+            Loose::FallingBlock => {
+                if matches!(self.look, Some(Look::FallingBlock { state, .. }) if env.blocks.is_air(state))
+                {
+                    self.removed = true;
+                    return;
+                }
+                self.apply_gravity();
+                self.loose_move(env, self.delta);
+                self.apply_effects_from_blocks(env, true);
+                let drag = f64::from(AIR_DRAG);
+                self.delta = self.delta.map(|c| c * drag);
+            }
+        }
+    }
+
+    /// `ItemEntity.tick` on the client.
+    fn item_tick(&mut self, env: &Env<'_>) {
+        if matches!(&self.look, Some(Look::Item { stack, .. }) if stack.is_empty()) {
+            self.removed = true;
+            return;
+        }
+        self.base_tick(env);
+        let body = self.body();
+        if body.in_water && body.fluids.height(true) > 0.10000000149011612 {
+            self.fluid_movement(0.9900000095367432);
+        } else if body.fluids.is_in(false) && body.fluids.height(false) > 0.10000000149011612 {
+            self.fluid_movement(0.949999988079071);
+        } else {
+            self.apply_gravity();
+        }
+        let horizontal = self.delta[0] * self.delta[0] + self.delta[2] * self.delta[2];
+        // One that lies still moves only every fourth tick.
+        let rests = self.on_ground
+            && !(horizontal > 9.999999747378752E-6)
+            && (self.tick_count.wrapping_add(self.id)) % 4 != 0;
+        if rests {
+            // `applyEffectsFromBlocksForLastMovements`: where it lies.
+            self.apply_effects_between(env, self.position, self.position);
+        } else {
+            self.loose_move(env, self.delta);
+            self.apply_effects_from_blocks(env, true);
+            let mut ground = AIR_DRAG;
+            if self.on_ground {
+                // `getBlockPosBelowThatAffectsMyMovement`.
+                ground *= env.blocks.friction(env.state(self.on_pos(env, 0.999_999)));
+            }
+            let (ground, air) = (f64::from(ground), f64::from(AIR_DRAG));
+            self.delta = [
+                self.delta[0] * ground,
+                self.delta[1] * air,
+                self.delta[2] * ground,
+            ];
+            if self.on_ground && self.delta[1] < 0.0 {
+                self.delta[1] *= -0.5;
+            }
+        }
+        self.update_loose_fluids(env);
+    }
+
+    /// `ItemEntity.setFluidMovement`: slowed, and lifted while it does not rise fast.
+    fn fluid_movement(&mut self, multiplier: f64) {
+        let lift = if self.delta[1] < 0.05999999865889549 {
+            f64::from(5.0E-4f32)
+        } else {
+            0.0
+        };
+        self.delta = [
+            self.delta[0] * multiplier,
+            self.delta[1] + lift,
+            self.delta[2] * multiplier,
+        ];
+    }
+
+    /// `applyGravity`.
+    fn apply_gravity(&mut self) {
+        if !self.no_gravity {
+            self.delta[1] -= GRAVITY;
+        }
+    }
+
+    /// `updateFluidInteraction`.
+    fn update_loose_fluids(&mut self, env: &Env<'_>) {
+        let b = self.bounding_box;
+        let eye = (
+            mth::floor(self.position[0]),
+            self.eye_y(),
+            mth::floor(self.position[2]),
+        );
+        if let Some(body) = self.body.as_deref_mut() {
+            update_fluids(body, env, &b, eye, &mut self.delta);
+        }
+    }
+
+    /// `Entity.move(SELF, delta)` of an entity both sides move and neither controls:
+    /// what it stands on is found only when it moved up or down, and a fall hurts
+    /// nothing here.
+    fn loose_move(&mut self, env: &Env<'_>, delta: [f64; 3]) {
+        let mut delta = delta;
+        let stuck = self.body().stuck_speed_multiplier;
+        if stuck[0] * stuck[0] + stuck[1] * stuck[1] + stuck[2] * stuck[2] > 1.0E-7 {
+            delta = [
+                delta[0] * stuck[0],
+                delta[1] * stuck[1],
+                delta[2] * stuck[2],
+            ];
+            self.body_mut().stuck_speed_multiplier = [0.0; 3];
+            self.delta = [0.0; 3];
+        }
+        let movement = collide(
+            env,
+            &self.bounding_box,
+            delta,
+            0.0,
+            self.on_ground,
+            self.who(),
+        );
+        let len = movement[0] * movement[0] + movement[1] * movement[1] + movement[2] * movement[2];
+        let dlen = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+        if len > 1.0E-7 || dlen - len < 1.0E-7 {
+            let from = self.position;
+            self.set_pos([
+                self.position[0] + movement[0],
+                self.position[1] + movement[1],
+                self.position[2] + movement[2],
+            ]);
+            let to = self.position;
+            let moves = &mut self.body_mut().movement_this_tick;
+            if moves.len() >= 100 {
+                let second = moves.remove(1);
+                let first = &mut moves[0];
+                *first = Movement {
+                    from: first.from,
+                    to: second.to,
+                    asked: None,
+                };
+            }
+            moves.push(Movement {
+                from,
+                to,
+                asked: Some(delta),
+            });
+        }
+        let equal = |a: f64, b: f64| (b - a).abs() < 9.999999747378752E-6;
+        let x_collision = !equal(delta[0], movement[0]);
+        let z_collision = !equal(delta[2], movement[2]);
+        self.body_mut().horizontal_collision = x_collision || z_collision;
+        let moved_vertically = delta[1].abs() > 0.0;
+        if moved_vertically {
+            let body = self.body_mut();
+            body.vertical_collision = delta[1] != movement[1];
+            body.vertical_collision_below = body.vertical_collision && delta[1] < 0.0;
+            self.on_ground = self.body().vertical_collision_below;
+            self.check_supporting_block(env, movement);
+        }
+        let effect_state = env.state(self.on_pos(env, 0.2));
+        if moved_vertically && self.body().vertical_collision || self.body().horizontal_collision {
+            self.restitute(env, effect_state, x_collision, z_collision, movement);
+        }
+        let f = f64::from(self.block_speed_factor(env));
+        self.delta = [self.delta[0] * f, self.delta[1], self.delta[2] * f];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruthenium_prepare::exporters::{BlockPhysics, ShapeData, StatePhysics};
+    use ruthenium_protocol::packets::play;
+
+    use super::*;
+    use crate::blocks::{BlockTags, Blocks};
+    use crate::entity::{Entities, EntityTypes, Local, PlayerInfos, Teams, TickContext};
+    use crate::item::Stack;
+    use crate::player::LocalPlayer;
+    use crate::world::Level;
+
+    const PLAYER: i32 = 1;
+    const ITEM: i32 = 0;
+    const TNT: i32 = 1;
+    const FALLING: i32 = 2;
+    const STONE: u32 = 1;
+    /// `getAirDrag` as the doubles it multiplies.
+    const DRAG: f64 = 0.9800000190734863;
+
+    fn data(id: u32, key: &str, class: &str, size: (f32, f32)) -> EntityTypeData {
+        EntityTypeData {
+            id,
+            key: key.into(),
+            width: size.0,
+            height: size.1,
+            eye_height: size.1 * 0.85,
+            fixed: false,
+            update_interval: 20,
+            classes: vec![class.to_owned(), "Entity".to_owned()],
+            fields: Vec::new(),
+            baby: None,
+            passenger_points: vec![[0.0, f64::from(size.1), 0.0]],
+            vehicle_points: vec![[0.0; 3]],
+            attributes: Vec::new(),
+        }
+    }
+
+    fn types() -> EntityTypes {
+        EntityTypes::new(&[
+            data(0, "minecraft:item", "ItemEntity", (0.25, 0.25)),
+            data(1, "minecraft:tnt", "PrimedTnt", (0.98, 0.98)),
+            data(
+                2,
+                "minecraft:falling_block",
+                "FallingBlockEntity",
+                (0.98, 0.98),
+            ),
+        ])
+    }
+
+    /// Air and stone (as slippery as stone is), one chunk at the origin.
+    fn world() -> (Level, Blocks) {
+        let state = |shape: u32| StatePhysics {
+            shape,
+            flags: 0,
+            friction: 0.6,
+            speed_factor: 1.0,
+            jump_factor: 1.0,
+            bounce: 0.0,
+            fluid: 0,
+            sturdy: 0,
+            offset: None,
+            outline: shape,
+            interaction_shape: 0,
+            interaction: 0,
+            destroy_time: 0.0,
+            light_dampening: 0,
+            light_emission: 0,
+            light_shape: false,
+            occlusion: [0; 6],
+        };
+        let blocks = Blocks::new(&BlockPhysics {
+            shapes: vec![
+                ShapeData {
+                    coords: [vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
+                    full: vec![false],
+                },
+                ShapeData {
+                    coords: [vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
+                    full: vec![true],
+                },
+            ],
+            states: vec![state(0), state(1)],
+        });
+        let mut level = Level::new(-64, 384);
+        level.add_empty_chunk(0, 0);
+        (level, blocks)
+    }
+
+    fn add(e: &mut Entities, id: i32, entity_type: i32, position: [f64; 3], movement: [f64; 3]) {
+        let p = play::AddEntity {
+            entity_id: id,
+            uuid: 1000 + id as u128,
+            entity_type,
+            position,
+            movement,
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            // (A falling block's state: stone.)
+            data: STONE as i32,
+        };
+        e.add(&p, &types(), &PlayerInfos::default());
+        // An item's stack comes with its data: one of something.
+        if let Some(Look::Item { stack, .. }) = &mut e.get_mut(id).unwrap().look {
+            *stack = Stack {
+                identity: 1,
+                item: 1,
+                count: 1,
+                ..Stack::empty()
+            };
+        }
+    }
+
+    fn tick(e: &mut Entities, level: &Level, blocks: &Blocks) {
+        let tags = BlockTags::new();
+        let env = Env {
+            level,
+            blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        let players = PlayerInfos::default();
+        let cx = TickContext {
+            env: &env,
+            teams: &Teams::default(),
+            players: &players,
+            local: Local {
+                name: "Developer",
+                spectator: false,
+                alive: true,
+            },
+            tick_rate: 20.0,
+            runs_normally: true,
+            game_time: 0,
+        };
+        let mut player = LocalPlayer::new();
+        player.entity_id = PLAYER;
+        player.position = [8.5, -60.0, 8.5];
+        e.tick(&cx, &mut player, |_, _, _| {});
+    }
+
+    fn entities() -> Entities {
+        let mut e = Entities::new(PLAYER, false);
+        e.chunk_loaded(0, 0);
+        e
+    }
+
+    /// `ItemEntity.tick` in the air: gravity, the move, then the drag.
+    #[test]
+    fn a_dropped_item_falls_and_slows() {
+        let (level, blocks) = world();
+        let mut e = entities();
+        add(&mut e, 5, ITEM, [8.5, -50.0, 8.5], [0.1, 0.0, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let i = e.get(5).unwrap();
+        assert_eq!(i.position, [8.5 + 0.1, -50.0 - 0.04, 8.5]);
+        assert_eq!(i.delta, [0.1 * DRAG, -0.04 * DRAG, 0.0]);
+        assert!(!i.on_ground);
+        tick(&mut e, &level, &blocks);
+        let i = e.get(5).unwrap();
+        assert_eq!(i.delta[1], (-0.04 * DRAG - 0.04) * DRAG);
+    }
+
+    /// On the ground it slides by the block's friction, and what is left of its fall
+    /// turns into half a bounce.
+    #[test]
+    fn an_item_lands_slides_and_bounces_a_little() {
+        let (mut level, blocks) = world();
+        for x in 0..16 {
+            for z in 0..16 {
+                level.set_block(x, -52, z, STONE);
+            }
+        }
+        let mut e = entities();
+        add(&mut e, 5, ITEM, [8.5, -50.99, 8.5], [0.2, 0.0, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let i = e.get(5).unwrap();
+        assert!(i.on_ground);
+        assert_eq!(i.position[1], -51.0);
+        // The ground's friction with the drag, as the floats they are.
+        let ground = f64::from(0.98f32 * 0.6f32);
+        assert_eq!(i.delta[0], 0.2 * ground);
+        // It hit the ground, which took its fall: nothing is left to bounce.
+        assert_eq!(i.delta[1], 0.0);
+    }
+
+    /// One that lies still moves only when its ticks and its id come to a fourth.
+    #[test]
+    fn an_item_at_rest_moves_every_fourth_tick() {
+        let (mut level, blocks) = world();
+        for x in 0..16 {
+            for z in 0..16 {
+                level.set_block(x, -52, z, STONE);
+            }
+        }
+        let mut e = entities();
+        add(&mut e, 5, ITEM, [8.5, -51.0, 8.5], [0.0; 3]);
+        // The first tick lands it (its gravity meets the ground).
+        tick(&mut e, &level, &blocks);
+        assert!(e.get(5).unwrap().on_ground);
+        let mut moved = Vec::new();
+        for _ in 0..8 {
+            let before = e.get(5).unwrap().delta[1];
+            tick(&mut e, &level, &blocks);
+            let i = e.get(5).unwrap();
+            // A tick that moves ends with no fall left; one that rests keeps gravity's.
+            moved.push((i.tick_count, i.delta[1] != before - 0.04));
+        }
+        for (ticks, did) in moved {
+            assert_eq!(did, (ticks + 5) % 4 == 0, "tick {ticks}");
+        }
+    }
+
+    /// `PrimedTnt.tick`: gravity, the move, the drag on every axis; on the ground it
+    /// slows and bounces; when its fuse is out the client takes it out itself.
+    #[test]
+    fn primed_tnt_falls_lands_and_goes() {
+        let (mut level, blocks) = world();
+        for x in 0..16 {
+            for z in 0..16 {
+                level.set_block(x, -52, z, STONE);
+            }
+        }
+        let mut e = entities();
+        add(&mut e, 5, TNT, [8.5, -50.0, 8.5], [0.1, 0.2, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let t = e.get(5).unwrap();
+        assert_eq!(t.position, [8.5 + 0.1, -50.0 + (0.2 - 0.04), 8.5]);
+        assert_eq!(t.delta, [0.1 * DRAG, (0.2 - 0.04) * DRAG, 0.0]);
+        assert!(matches!(t.look, Some(Look::Tnt { fuse: 79, .. })));
+        // Down onto the ground: seven tenths of its way along, half its fall back.
+        let mut e = entities();
+        add(&mut e, 6, TNT, [8.5, -50.99, 8.5], [0.1, 0.0, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let t = e.get(6).unwrap();
+        assert!(t.on_ground);
+        assert_eq!(t.delta[0], 0.1 * DRAG * 0.7);
+        assert!(!t.removed);
+        if let Some(Look::Tnt { fuse, .. }) = &mut e.get_mut(6).unwrap().look {
+            *fuse = 1;
+        }
+        tick(&mut e, &level, &blocks);
+        assert!(e.get(6).unwrap().removed);
+    }
+
+    /// `FallingBlockEntity.tick`: gravity, the move, the drag; it lies where it lands
+    /// until the server takes it away.
+    #[test]
+    fn a_falling_block_falls_and_stays_where_it_lands() {
+        let (mut level, blocks) = world();
+        for x in 0..16 {
+            for z in 0..16 {
+                level.set_block(x, -52, z, STONE);
+            }
+        }
+        let mut e = entities();
+        add(&mut e, 5, FALLING, [8.5, -50.0, 8.5], [0.0; 3]);
+        tick(&mut e, &level, &blocks);
+        let f = e.get(5).unwrap();
+        assert_eq!(f.position, [8.5, -50.04, 8.5]);
+        assert_eq!(f.delta, [0.0, -0.04 * DRAG, 0.0]);
+        for _ in 0..30 {
+            tick(&mut e, &level, &blocks);
+        }
+        let f = e.get(5).unwrap();
+        assert_eq!(f.position[1], -51.0);
+        assert!(f.on_ground && !f.removed);
+    }
+}

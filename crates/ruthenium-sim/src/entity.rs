@@ -322,6 +322,8 @@ pub struct TypeInfo {
     description_field: Option<u8>,
     /// How one that is neither an avatar nor a mob is drawn.
     look: Option<look::Kind>,
+    /// A thing that lies or falls about, which the client moves as the server does.
+    loose: Option<crate::vehicle::Loose>,
     /// `Entity.DATA_SHARED_FLAGS_ID`.
     shared_flags_field: Option<u8>,
 }
@@ -590,6 +592,7 @@ impl EntityTypes {
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
                 description_field: d.field("Mannequin.DATA_DESCRIPTION"),
                 look: look::Kind::of(d),
+                loose: crate::vehicle::Loose::of(d),
                 shared_flags_field: d.field("Entity.DATA_SHARED_FLAGS_ID"),
             };
             let i = d.id as usize;
@@ -1017,7 +1020,8 @@ impl Entity {
             scoreboard_name: player.map_or_else(|| uuid_string(p.uuid), |i| i.name.clone()),
             section: 0,
             info: info.clone(),
-            body: (info.ride != RideKind::None).then(|| Box::new(Body::new(info.ride))),
+            body: (info.ride != RideKind::None || info.loose.is_some())
+                .then(|| Box::new(Body::new(info.ride))),
             saddled: false,
             body_armor: false,
             horse_flags: 0,
@@ -1857,6 +1861,11 @@ impl Entities {
 
     pub fn get(&self, id: i32) -> Option<&Entity> {
         self.entities.get(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self, id: i32) -> Option<&mut Entity> {
+        self.entities.get_mut(&id)
     }
 
     pub fn len(&self) -> usize {
@@ -3297,6 +3306,35 @@ impl Entities {
         };
         if e.info.flight.is_some() {
             self.projectile_tick(id, cx, player);
+            return;
+        }
+        if let Some(kind) = e.info.loose {
+            // `getEntityCollisions`: what can be collided with (boats, shulkers) along
+            // its way.
+            let search = e.bounding_box.expand_towards(e.delta).inflate([1.0E-7; 3]);
+            let colliders: Vec<Aabb> = self
+                .in_box(&search)
+                .into_iter()
+                .filter(|t| {
+                    t.id != id
+                        && !t.removed
+                        && match t.info.collider {
+                            Collider::No => false,
+                            Collider::Always => true,
+                            Collider::Alive => t.health > 0.0,
+                            Collider::HappyGhast => !t.baby && t.health > 0.0 && t.stays_still,
+                        }
+                })
+                .map(|t| t.bounding_box)
+                .collect();
+            let env = Env {
+                colliders: &colliders,
+                ..*cx.env
+            };
+            if let Some(e) = self.entities.get_mut(&id) {
+                e.loose_tick(kind, &env);
+            }
+            self.moved(id);
             return;
         }
         if e.info.player {

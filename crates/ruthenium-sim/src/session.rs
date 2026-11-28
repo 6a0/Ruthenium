@@ -1564,6 +1564,11 @@ impl Game {
                 f.entities.clear();
                 f.entities_dropped = 0;
                 for e in w.entities.iter() {
+                    // (One the client took out itself, ahead of the server: TNT that
+                    // has gone off.)
+                    if e.removed {
+                        continue;
+                    }
                     if f.entities.len() == MAX_ENTITIES {
                         f.entities_dropped += 1;
                         continue;

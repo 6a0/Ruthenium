@@ -31,6 +31,9 @@ use crate::player::{
 };
 use crate::shape::Aabb;
 
+mod loose;
+pub(crate) use loose::Loose;
+
 /// What kind of vehicle an entity type is, for the client's simulation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum RideKind {
