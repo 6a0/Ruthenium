@@ -1550,7 +1550,7 @@ mod tests {
                 0,
                 ChunkPacket {
                     heightmaps: &[],
-                    data: &data,
+                    sections: data.into(),
                     block_entities: &[],
                     light: &sent,
                 },

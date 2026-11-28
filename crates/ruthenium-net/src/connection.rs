@@ -251,6 +251,7 @@ pub enum Event {
 enum Command {
     Send(Vec<u8>),
     Switch { to: Protocol, ack: Vec<u8> },
+    ReadSections { biome_bits: u32 },
     Close,
 }
 
@@ -325,6 +326,15 @@ impl Connection {
         let _ = self.commands.send(Command::Switch { to, ack });
     }
 
+    /// From now on, chunk packets come with their sections read, at this biome palette
+    /// width (`ceillog2` of the biome registry's size): see
+    /// [`ruthenium_protocol::chunk`]. Sent before the switch to play that ends a
+    /// configuration, it holds for every chunk of that play phase, as the connection
+    /// reads nothing in between. Without it, sections stay as they came.
+    pub fn read_sections(&self, biome_bits: u32) {
+        let _ = self.commands.send(Command::ReadSections { biome_bits });
+    }
+
     /// Closes the connection; a [`Local::Closed`] event follows.
     pub fn close(&self) {
         let _ = self.commands.send(Command::Close);
@@ -352,7 +362,15 @@ impl std::fmt::Debug for Remote {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sent {
     Packet(Vec<u8>),
-    Switch { to: Protocol, ack: Vec<u8> },
+    Switch {
+        to: Protocol,
+        ack: Vec<u8>,
+    },
+    /// [`Connection::read_sections`] (there is no thread to read them on: the events
+    /// the far end makes are handed on as they are).
+    ReadSections {
+        biome_bits: u32,
+    },
     Close,
 }
 
@@ -369,6 +387,7 @@ impl Remote {
             out.push(match c {
                 Command::Send(p) => Sent::Packet(p),
                 Command::Switch { to, ack } => Sent::Switch { to, ack },
+                Command::ReadSections { biome_bits } => Sent::ReadSections { biome_bits },
                 Command::Close => Sent::Close,
             });
         }
@@ -414,6 +433,9 @@ struct Net<'a> {
     peer: Option<IpAddr>,
     /// The packets of the bundle being read, once its opening delimiter has arrived.
     bundle: Option<Vec<play::Clientbound>>,
+    /// The biome palette width chunk sections are read at, once the game thread has
+    /// said ([`Connection::read_sections`]).
+    biome_bits: Option<u32>,
 }
 
 /// How many chunks a tick the client asks for (`ChunkBatchSizeCalculator`): the time
@@ -507,7 +529,10 @@ impl Net<'_> {
                 }
             }
             State::After(Protocol::Play) => {
-                let p = play::Clientbound::decode(id, body).map_err(protocol)?;
+                let mut p = play::Clientbound::decode(id, body).map_err(protocol)?;
+                if let Some(bits) = self.biome_bits {
+                    p.read_sections(bits);
+                }
                 let bundle_error = |m: &str| Err(Reason::Local(Local::Protocol(m.into())));
                 if let Some(bundle) = &mut self.bundle {
                     if p.is_terminal() {
@@ -724,6 +749,7 @@ async fn run(
         chunk_batches: ChunkBatchSize::default(),
         peer: Some(socket.ip()),
         bundle: None,
+        biome_bits: None,
     };
     let mut host = host;
     if host.encode_utf16().count() > MAX_HOST {
@@ -817,6 +843,7 @@ async fn drive(
                     net.paused = false;
                     deadline = Instant::now() + READ_TIMEOUT;
                 }
+                Some(Command::ReadSections { biome_bits }) => net.biome_bits = Some(biome_bits),
                 Some(Command::Close) | None => return Reason::Local(Local::Closed),
             },
             n = net.read.read(&mut buf), if !paused => match n {

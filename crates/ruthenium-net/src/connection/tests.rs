@@ -167,6 +167,8 @@ where
             .expect("an event in time");
         match &e {
             Event::Configuration(cfg::Clientbound::Finish) => {
+                // As the game thread does: chunks are read at the biome width.
+                c.read_sections(TEST_BIOME_BITS);
                 c.switch(Protocol::Play, cfg::finish_configuration());
             }
             Event::Configuration(cfg::Clientbound::Common(Common::Ping { id })) => {
@@ -186,6 +188,9 @@ where
     rt.block_on(done).unwrap();
     got
 }
+
+/// The biome palette width [`session`] has chunks read at.
+const TEST_BIOME_BITS: u32 = 6;
 
 fn closed(events: &[Event]) -> &Closed {
     match events.last() {
@@ -289,6 +294,121 @@ use ruthenium_data::v26_3::packets::play as pl;
 
 fn play_packet(s: &mut Server, id: pl::Clientbound, body: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     s.transport.encode(&wire::packet(id.id(), body)).unwrap()
+}
+
+/// A chunk's sections, and chunks' biomes, reach the game thread read, in a bundle or
+/// not.
+#[test]
+fn chunk_sections_reach_the_game_thread_read() {
+    use ruthenium_protocol::chunk::{BiomePlane, Biomes, BlockPlane, Sections};
+    // Two sections: stone in biome 3, then air in biome 4.
+    let mut data = Vec::new();
+    for (count, state, biome) in [(4096_i16, 1, 3), (0, 0, 4)] {
+        data.extend(count.to_be_bytes());
+        data.extend(0_i16.to_be_bytes());
+        data.push(0);
+        wire::write_varint(&mut data, state);
+        data.push(0);
+        wire::write_varint(&mut data, biome);
+    }
+    let chunk = move |o: &mut Vec<u8>| {
+        wire::write_i32(o, 2);
+        wire::write_i32(o, -1);
+        wire::write_varint(o, 0);
+        wire::write_byte_array(o, &data);
+        wire::write_varint(o, 0);
+        // The light: four empty masks, no arrays.
+        for _ in 0..6 {
+            wire::write_varint(o, 0);
+        }
+    };
+    let events = session(Auth::Offline, |l, port| async move {
+        let mut s = into_play(&l, port).await;
+        let mut all = play_packet(&mut s, pl::Clientbound::LevelChunkWithLight, chunk.clone());
+        all.extend(play_packet(&mut s, pl::Clientbound::ChunksBiomes, |o| {
+            wire::write_varint(o, 1);
+            wire::write_i64(o, 2 | (-1_i64 << 32));
+            wire::write_byte_array(o, &[0, 7]);
+        }));
+        all.extend(play_packet(
+            &mut s,
+            pl::Clientbound::BundleDelimiter,
+            |_| {},
+        ));
+        all.extend(play_packet(
+            &mut s,
+            pl::Clientbound::LevelChunkWithLight,
+            chunk,
+        ));
+        all.extend(play_packet(
+            &mut s,
+            pl::Clientbound::BundleDelimiter,
+            |_| {},
+        ));
+        s.stream.write_all(&all).await.unwrap();
+        s.send(pl::Clientbound::Disconnect.id(), |o| {
+            ruthenium_protocol::nbt::write_network(o, &Tag::String("Bye".into())).unwrap()
+        })
+        .await;
+    });
+    let read = |p: &play::Clientbound| match p {
+        play::Clientbound::LevelChunk {
+            x: 2,
+            z: -1,
+            sections:
+                Sections::Read {
+                    biome_bits,
+                    sections,
+                    error: None,
+                },
+            ..
+        } => {
+            assert_eq!(*biome_bits, TEST_BIOME_BITS);
+            assert_eq!(sections.len(), 2);
+            assert_eq!(
+                (
+                    &sections[0].blocks,
+                    &sections[0].biomes,
+                    sections[0].non_air
+                ),
+                (&BlockPlane::Uniform(1), &BiomePlane::Uniform(3), 4096)
+            );
+            assert_eq!(
+                (&sections[1].blocks, &sections[1].biomes),
+                (&BlockPlane::Uniform(0), &BiomePlane::Uniform(4))
+            );
+            true
+        }
+        _ => false,
+    };
+    let play: Vec<&Event> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Play(_) | Event::Bundle(_)))
+        .collect();
+    let [
+        Event::Play(first),
+        Event::Play(biomes),
+        Event::Bundle(bundle),
+    ] = &play[..]
+    else {
+        panic!("{play:?}");
+    };
+    assert!(read(first), "{first:?}");
+    assert_eq!(
+        *biomes,
+        play::Clientbound::ChunksBiomes {
+            chunks: vec![(
+                2,
+                -1,
+                Biomes::Read {
+                    biome_bits: TEST_BIOME_BITS,
+                    biomes: vec![BiomePlane::Uniform(7)],
+                    error: None,
+                }
+            )]
+        }
+    );
+    assert!(matches!(&bundle[..], [p] if read(p)), "{bundle:?}");
 }
 
 #[test]

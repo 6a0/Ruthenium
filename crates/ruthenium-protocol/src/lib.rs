@@ -9,10 +9,12 @@
 //! - [`hashed`]: the hashes of item stacks a container click carries.
 //! - [`profile`]: profiles whose skin is shown.
 //! - [`packets`]: the login and configuration packets, and those play shares with them.
+//! - [`chunk`]: a chunk packet's sections, read into one value per block.
 //! - [`commands`]: the server's command graph.
 
 #![forbid(unsafe_code)]
 
+pub mod chunk;
 pub mod commands;
 pub mod hashed;
 pub mod item;

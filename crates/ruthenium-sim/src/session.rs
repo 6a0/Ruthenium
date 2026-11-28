@@ -1876,7 +1876,18 @@ impl Game {
             sea_level: spawn.sea_level,
             empty_chunk_biome: 0,
         };
-        (level, global_bits(biomes.len()))
+        (level, self.biome_bits())
+    }
+
+    /// The biome registry's global palette width, as chunks' biomes are read at.
+    fn biome_bits(&self) -> u32 {
+        let biomes = self
+            .configured
+            .registries
+            .iter()
+            .find(|(r, _)| r == "minecraft:worldgen/biome")
+            .map_or(0, |(_, e)| e.len());
+        global_bits(biomes)
     }
 
     /// What a dimension type's levels look like, from the configuration's registries.
@@ -2413,6 +2424,8 @@ impl Game {
                 self.chat_types = self.configured_chat_types();
                 self.configure_enchantments();
                 log_configured(&self.configured, self.server_brand.as_deref());
+                // The connection thread reads the play phase's chunks as they come.
+                self.connection.read_sections(self.biome_bits());
                 self.connection
                     .switch(Protocol::Play, cfg::finish_configuration());
                 self.phase = Phase::Play;
@@ -2613,14 +2626,14 @@ impl Game {
                 x,
                 z,
                 heightmaps,
-                data,
+                sections,
                 block_entities,
                 light,
             } => {
                 if let Some(w) = &mut self.world {
                     let packet = ChunkPacket {
                         heightmaps: &heightmaps,
-                        data: &data,
+                        sections,
                         block_entities: &block_entities,
                         light: &light,
                     };
@@ -2645,8 +2658,8 @@ impl Game {
             }
             play::Clientbound::ChunksBiomes { chunks } => {
                 if let Some(w) = &mut self.world {
-                    for (x, z, data) in chunks {
-                        if let Err(e) = w.level.load_biomes(x, z, &data, w.biome_bits) {
+                    for (x, z, biomes) in chunks {
+                        if let Err(e) = w.level.load_biomes(x, z, biomes, w.biome_bits) {
                             return Err(format!("biomes of chunk {x} {z}: {e}"));
                         }
                     }
@@ -3686,7 +3699,7 @@ mod tests {
             x,
             z,
             heightmaps: Vec::new(),
-            data: chunk_data(4, |i| if i == 0 { 1 } else { 0 }),
+            sections: chunk_data(4, |i| if i == 0 { 1 } else { 0 }).into(),
             block_entities: vec![ChunkBlockEntity {
                 xz: 0x23,
                 y: 5,
@@ -3786,6 +3799,40 @@ mod tests {
         }
     }
 
+    /// The configuration's end tells the connection thread how to read the play phase's
+    /// chunks, before the switch to play: at the width the biome registry's palette has.
+    #[test]
+    fn chunks_are_read_at_the_configured_biome_width() {
+        use ruthenium_protocol::packets::configuration as cfg;
+        let mut r = rig(None);
+        let biomes = (0..65)
+            .map(|i| entry(&format!("minecraft:biome_{i}"), None))
+            .collect();
+        r.remote
+            .event(Event::Configuration(cfg::Clientbound::RegistryData {
+                registry: "minecraft:worldgen/biome".into(),
+                entries: biomes,
+            }));
+        r.remote
+            .event(Event::Configuration(cfg::Clientbound::Finish));
+        r.game.manual_ms = Some(10);
+        assert!(r.game.frame(FrameInput::default()));
+        let sent = r.remote.sent();
+        let at = sent
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Sent::Switch {
+                        to: Protocol::Play,
+                        ..
+                    }
+                )
+            })
+            .expect("the switch to play");
+        assert_eq!(sent[at - 1], Sent::ReadSections { biome_bits: 7 });
+    }
+
     /// The session's packets go past the packet-order checker, which panics in tests: an
     /// attack outside a tick is one vanilla never sends.
     #[test]
@@ -3861,14 +3908,25 @@ mod tests {
         );
         r.dirty();
 
-        // Chunks arrive: blocks, light, block entity data, all in the same frame.
-        for (x, z) in [(0, 0), (1, 0)] {
-            r.packet(chunk(x, z));
-        }
+        // Chunks arrive: blocks, light, block entity data, all in the same frame. The
+        // second's sections were read on the connection thread (at the rig's biome
+        // width: no biome registry, 0 bits), the first's are read here.
+        r.packet(chunk(0, 0));
+        let mut read = chunk(1, 0);
+        read.read_sections(0);
+        assert!(matches!(
+            &read,
+            play::Clientbound::LevelChunk {
+                sections: crate::world::Sections::Read { .. },
+                ..
+            }
+        ));
+        r.packet(read);
         let f = r.frame(10);
         assert_eq!(f.terrain_stamp, r.scene.with_terrain(|t| t.stamp()));
         let n = r.scene.pin([0, 0, 0]).unwrap();
         assert_eq!((n.block(3, -1, 3), n.block(3, 0, 3)), (1, 0));
+        assert_eq!((n.block(19, -1, 3), n.block(19, 0, 3)), (1, 0));
         assert_eq!((n.sky_light(3, 0, 3), n.sky_light(3, -1, 3)), (15, 0));
         assert_eq!((n.block_light(3, 0, 3), n.block_light(19, 0, 3)), (3, 3));
         let records = n.column(0, 0).unwrap().block_entities();

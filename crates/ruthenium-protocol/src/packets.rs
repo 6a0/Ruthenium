@@ -1410,13 +1410,13 @@ pub mod play {
         },
         /// A chunk (`ClientboundLevelChunkWithLightPacket`): its position, the heightmaps
         /// the server sends clients (each a type id and its packed heights), its
-        /// sections' data (`ClientboundLevelChunkPacketData`'s buffer), the block
-        /// entities in it and its light.
+        /// sections (`ClientboundLevelChunkPacketData`'s buffer, as it came until
+        /// [`Clientbound::read_sections`]), the block entities in it and its light.
         LevelChunk {
             x: i32,
             z: i32,
             heightmaps: Vec<(i32, Vec<i64>)>,
-            data: Vec<u8>,
+            sections: crate::chunk::Sections,
             block_entities: Vec<ChunkBlockEntity>,
             light: LightData,
         },
@@ -1439,9 +1439,10 @@ pub mod play {
             state: u32,
         },
         /// `ClientboundChunksBiomesPacket`: chunks' new biomes, each as its sections'
-        /// biome containers in order (`fillbiome`).
+        /// biome containers in order (`fillbiome`), as they came until
+        /// [`Clientbound::read_sections`].
         ChunksBiomes {
-            chunks: Vec<(i32, i32, Vec<u8>)>,
+            chunks: Vec<(i32, i32, crate::chunk::Biomes)>,
         },
         /// A block's event (`ClientboundBlockEventPacket`): a piston moving, a chest or
         /// shulker box opening, a note block playing. `block` is the block registry id
@@ -1867,6 +1868,21 @@ pub mod play {
     }
 
     impl Clientbound {
+        /// Reads a chunk's sections, or chunks' biomes, out of their buffers, with the
+        /// biome registry's palette width (the connection thread, as the packet comes:
+        /// [`crate::chunk`]). Other packets are left as they are.
+        pub fn read_sections(&mut self, biome_bits: u32) {
+            match self {
+                Clientbound::LevelChunk { sections, .. } => sections.read(biome_bits),
+                Clientbound::ChunksBiomes { chunks } => {
+                    for (_, _, biomes) in chunks {
+                        biomes.read(biome_bits);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         pub fn decode(id: u32, body: &[u8]) -> Result<Clientbound, WireError> {
             use pl::Clientbound as C;
             let mut r = Reader::new(body);
@@ -1950,7 +1966,7 @@ pub mod play {
                         }
                         heightmaps.push((kind, heights));
                     }
-                    let data = r.byte_array(2 << 20)?.to_vec();
+                    let sections = r.byte_array(2 << 20)?.to_vec().into();
                     let n = r.count(1 << 16)?;
                     let mut block_entities = Vec::with_capacity(n.min(1024));
                     for _ in 0..n {
@@ -1966,7 +1982,7 @@ pub mod play {
                         x,
                         z,
                         heightmaps,
-                        data,
+                        sections,
                         block_entities,
                         light,
                     }
@@ -1988,7 +2004,7 @@ pub mod play {
                         // `ChunkPos.pack`: x in the low half, z in the high.
                         let packed = r.i64()?;
                         let data = r.byte_array(2 << 20)?.to_vec();
-                        chunks.push((packed as i32, (packed >> 32) as i32, data));
+                        chunks.push((packed as i32, (packed >> 32) as i32, data.into()));
                     }
                     Clientbound::ChunksBiomes { chunks }
                 }
@@ -3562,7 +3578,7 @@ mod tests {
             x,
             z,
             heightmaps,
-            data,
+            sections,
             block_entities,
             light: l,
         } = play::Clientbound::decode(46, &b).unwrap()
@@ -3571,7 +3587,7 @@ mod tests {
         };
         assert_eq!((x, z), (3, -7));
         assert_eq!(heightmaps, vec![(4, vec![0x0102, -1])]);
-        assert_eq!(data, [9, 8, 7]);
+        assert_eq!(sections, crate::chunk::Sections::Raw(vec![9, 8, 7]));
         assert_eq!(
             block_entities,
             vec![

@@ -14,9 +14,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use ruthenium_protocol::chunk::{BiomePlane, BlockPlane, Section, Sections, global_bits};
 use ruthenium_protocol::nbt;
 use ruthenium_protocol::packets::play::{ChunkBlockEntity, LIGHT_BYTES, LightData};
-use ruthenium_protocol::wire::{Reader, WireError};
+use ruthenium_protocol::wire::WireError;
 
 use crate::biome::Climate;
 use crate::block_entity::{BlockEntities, BlockEntityShape, Kind, kind_of};
@@ -26,90 +27,8 @@ use crate::light::{self, BlockSource, LightEngine, LightTable, SkySources};
 use crate::scene::{Changes, dirty};
 use crate::shape::{Aabb, EPSILON, Placed};
 
-/// Bits per entry of the global block-state palette (`ceillog2` of the state count).
-pub fn global_bits(count: usize) -> u32 {
-    usize::BITS - (count.max(1) - 1).leading_zeros()
-}
-
 /// `Heightmap.Types.MOTION_BLOCKING`'s id in a chunk packet.
 const HEIGHTMAP_MOTION_BLOCKING: i32 = 4;
-
-/// A section's block states: one state for all of it, or one per block (x fastest,
-/// then z, then y).
-#[derive(Debug, Clone)]
-pub enum BlockPlane {
-    Uniform(u16),
-    Dense(Arc<[u16; 4096]>),
-}
-
-impl BlockPlane {
-    pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
-        match self {
-            BlockPlane::Uniform(s) => *s,
-            BlockPlane::Dense(a) => a[((y << 8) | (z << 4) | x) as usize],
-        }
-    }
-
-    fn set(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if let BlockPlane::Uniform(s) = *self {
-            if s == state {
-                return;
-            }
-            *self = BlockPlane::Dense(Arc::new([s; 4096]));
-        }
-        if let BlockPlane::Dense(a) = self {
-            Arc::make_mut(a)[((y << 8) | (z << 4) | x) as usize] = state;
-        }
-    }
-
-    /// Whether two planes are the same storage (or the same single state): nothing was
-    /// copied between them.
-    pub fn shares(&self, other: &BlockPlane) -> bool {
-        match (self, other) {
-            (BlockPlane::Uniform(a), BlockPlane::Uniform(b)) => a == b,
-            (BlockPlane::Dense(a), BlockPlane::Dense(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-}
-
-/// A section's biomes: one per 4×4×4 cell (`PalettedContainer` for biomes, x fastest,
-/// then z, then y).
-#[derive(Debug, Clone)]
-pub enum BiomePlane {
-    Uniform(u16),
-    Dense(Arc<[u16; 64]>),
-}
-
-impl BiomePlane {
-    pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
-        match self {
-            BiomePlane::Uniform(b) => *b,
-            BiomePlane::Dense(a) => a[((y << 4) | (z << 2) | x) as usize],
-        }
-    }
-
-    fn set(&mut self, x: i32, y: i32, z: i32, biome: u16) -> bool {
-        if self.get(x, y, z) == biome {
-            return false;
-        }
-        if let BiomePlane::Uniform(b) = *self {
-            *self = BiomePlane::Dense(Arc::new([b; 64]));
-        }
-        if let BiomePlane::Dense(a) = self {
-            Arc::make_mut(a)[((y << 4) | (z << 2) | x) as usize] = biome;
-        }
-        true
-    }
-
-    pub fn shares(&self, other: &BiomePlane) -> bool {
-        match (self, other) {
-            (BiomePlane::Uniform(a), BiomePlane::Uniform(b)) => a == b,
-            (BiomePlane::Dense(a), BiomePlane::Dense(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-}
 
 /// One light section's sky or block light (`DataLayer`): a nibble per block, or one
 /// level for all of them. A section holds light only while its chunk section or one
@@ -324,11 +243,12 @@ impl Column {
     }
 }
 
-/// A chunk as its packet carries it, for [`Level::load_chunk_packet`].
-#[derive(Debug, Clone, Copy)]
+/// A chunk as its packet carries it, for [`Level::load_chunk_packet`]: its sections
+/// read on the connection thread, or still a buffer.
+#[derive(Debug, Clone)]
 pub struct ChunkPacket<'a> {
     pub heightmaps: &'a [(i32, Vec<i64>)],
-    pub data: &'a [u8],
+    pub sections: Sections,
     pub block_entities: &'a [ChunkBlockEntity],
     pub light: &'a LightData,
 }
@@ -586,21 +506,16 @@ impl Level {
         self.light.forget(x, z);
     }
 
-    fn insert_column(
-        &mut self,
-        x: i32,
-        z: i32,
-        sections: Vec<(BlockPlane, BiomePlane)>,
-        non_air: Vec<u16>,
-    ) {
+    fn insert_column(&mut self, x: i32, z: i32, sections: Vec<Section>) {
         let stamp = self.next_stamp();
         let n = sections.len();
+        let non_air = sections.iter().map(|s| s.non_air).collect();
         let column = Column {
             generation: stamp,
             non_air,
             sections: sections
                 .into_iter()
-                .map(|(blocks, biomes)| SectionPlanes {
+                .map(|Section { blocks, biomes, .. }| SectionPlanes {
                     blocks,
                     biomes,
                     blocks_rev: stamp,
@@ -628,8 +543,14 @@ impl Level {
         self.insert_column(
             x,
             z,
-            vec![(BlockPlane::Uniform(0), BiomePlane::Uniform(biome)); n],
-            vec![0; n],
+            vec![
+                Section {
+                    non_air: 0,
+                    blocks: BlockPlane::Uniform(0),
+                    biomes: BiomePlane::Uniform(biome),
+                };
+                n
+            ],
         );
         self.scan_heights(x, z);
         self.light_chunk(x, z, &LightData::default());
@@ -743,7 +664,7 @@ impl Level {
             z,
             ChunkPacket {
                 heightmaps: &[],
-                data,
+                sections: Sections::Raw(data.to_vec()),
                 block_entities: &[],
                 light: &LightData::default(),
             },
@@ -760,24 +681,15 @@ impl Level {
         packet: ChunkPacket<'_>,
         biome_bits: u32,
     ) -> Result<(), WireError> {
-        let n = (self.height / 16) as usize;
-        let state_bits = global_bits(ruthenium_data::v26_3::blocks::STATE_COUNT);
-        let mut r = Reader::new(packet.data);
-        let mut sections = Vec::with_capacity(n);
-        let mut non_air = Vec::with_capacity(n);
-        for _ in 0..n {
-            // The non-air block count, then the fluid count.
-            let counts = r.bytes(4)?;
-            non_air.push(i16::from_be_bytes([counts[0], counts[1]]).max(0) as u16);
-            let blocks = read_states(&mut r, state_bits)?;
-            sections.push((blocks, read_biomes(&mut r, biome_bits)?));
-        }
+        let sections = packet
+            .sections
+            .take((self.height / 16) as usize, biome_bits)?;
         let heights = packet
             .heightmaps
             .iter()
             .find(|(kind, _)| *kind == HEIGHTMAP_MOTION_BLOCKING)
             .and_then(|(_, longs)| unpack_heights(longs, self.min_y, self.height));
-        self.insert_column(x, z, sections, non_air);
+        self.insert_column(x, z, sections);
         match heights {
             Some(h) => {
                 if let Some(c) = self.chunks.get_mut(&(x, z)) {
@@ -907,19 +819,19 @@ impl Level {
         &mut self,
         x: i32,
         z: i32,
-        data: &[u8],
+        biomes: ruthenium_protocol::chunk::Biomes,
         biome_bits: u32,
     ) -> Result<(), WireError> {
-        if !self.chunks.contains_key(&(x, z)) {
+        let Some(n) = self.chunks.get(&(x, z)).map(|c| c.sections.len()) else {
             return Ok(());
-        }
+        };
+        let biomes = biomes.take(n, biome_bits)?;
         let stamp = self.next_stamp();
         let Some(c) = self.chunks.get_mut(&(x, z)) else {
             return Ok(());
         };
-        let mut r = Reader::new(data);
-        for s in &mut Arc::make_mut(c).sections {
-            s.biomes = read_biomes(&mut r, biome_bits)?;
+        for (s, b) in Arc::make_mut(c).sections.iter_mut().zip(biomes) {
+            s.biomes = b;
             s.biomes_rev = stamp;
         }
         self.note_column(x, z, dirty::BIOMES);
@@ -1467,83 +1379,6 @@ fn unpack_heights(longs: &[i64], min_y: i32, height: i32) -> Option<[i16; 256]> 
     Some(out)
 }
 
-/// A block-state paletted container, expanded.
-fn read_states(r: &mut Reader<'_>, global: u32) -> Result<BlockPlane, WireError> {
-    let bits = u32::from(r.u8()?);
-    // `Strategy.createForBlockStates`: 0 single, 1-4 linear at 4 bits, 5-8 hashmap,
-    // more: the global palette at its own width in memory.
-    let (stored, palette) = match bits {
-        0 => {
-            let v = r.varint()?;
-            return Ok(BlockPlane::Uniform(v as u16));
-        }
-        1..=8 => {
-            let n = r.count(4096)?;
-            let mut p = Vec::with_capacity(n);
-            for _ in 0..n {
-                p.push(r.varint()? as u16);
-            }
-            (bits.max(4), Some(p))
-        }
-        _ => (global, None),
-    };
-    let per_long = 64 / stored;
-    let longs = 4096_u32.div_ceil(per_long) as usize;
-    let raw = r.bytes(longs * 8)?;
-    let mask = (1u64 << stored) - 1;
-    let mut out = [0u16; 4096];
-    for (i, v) in out.iter_mut().enumerate() {
-        let cell = i / per_long as usize;
-        let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-        let shift = (i - cell * per_long as usize) as u32 * stored;
-        let index = (word >> shift & mask) as usize;
-        *v = match &palette {
-            Some(p) => *p.get(index).ok_or(WireError::Invalid("palette index"))?,
-            None => index as u16,
-        };
-    }
-    Ok(BlockPlane::Dense(Arc::new(out)))
-}
-
-/// Reads a biome paletted container (`Strategy.createForBiomes`: 0 single, 1-3
-/// linear, more: global).
-fn read_biomes(r: &mut Reader<'_>, global: u32) -> Result<BiomePlane, WireError> {
-    let bits = u32::from(r.u8()?);
-    let (stored, palette) = match bits {
-        0 => {
-            let id = r.varint()?;
-            return Ok(BiomePlane::Uniform(
-                u16::try_from(id).map_err(|_| WireError::Invalid("biome id"))?,
-            ));
-        }
-        1..=3 => {
-            let n = r.count(64)?;
-            let mut p = Vec::with_capacity(n);
-            for _ in 0..n {
-                p.push(u16::try_from(r.varint()?).map_err(|_| WireError::Invalid("biome id"))?);
-            }
-            (bits, Some(p))
-        }
-        _ => (global.max(1), None),
-    };
-    let per_long = 64 / stored;
-    let raw = r.bytes(64_u32.div_ceil(per_long) as usize * 8)?;
-    let mask = (1u64 << stored) - 1;
-    let mut out = [0u16; 64];
-    for (i, v) in out.iter_mut().enumerate() {
-        let cell = i / per_long as usize;
-        let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-        let index = (word >> ((i - cell * per_long as usize) as u32 * stored) & mask) as usize;
-        *v = match &palette {
-            Some(p) => *p
-                .get(index)
-                .ok_or(WireError::Invalid("biome palette index"))?,
-            None => index as u16,
-        };
-    }
-    Ok(BiomePlane::Dense(Arc::new(out)))
-}
-
 /// Chunk and light data for tests, here and in the modules that publish levels.
 #[cfg(test)]
 pub(crate) mod testing {
@@ -1629,7 +1464,7 @@ mod tests {
         let l = light(&[(2, Some(9)), (1, None)], &[(0, Some(5))]);
         let packet = ChunkPacket {
             heightmaps: &[],
-            data: &data,
+            sections: data.clone().into(),
             block_entities: &[],
             light: &l,
         };
@@ -1714,7 +1549,7 @@ mod tests {
         let l = LightData::default();
         let packet = ChunkPacket {
             heightmaps: &[(1, vec![0; 29]), (4, longs)],
-            data: &data,
+            sections: data.clone().into(),
             block_entities: &[],
             light: &l,
         };
@@ -1796,7 +1631,7 @@ mod tests {
         let l = LightData::default();
         let packet = ChunkPacket {
             heightmaps: &[],
-            data: &data,
+            sections: data.clone().into(),
             block_entities: &listed,
             light: &l,
         };
