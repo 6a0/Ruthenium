@@ -192,6 +192,8 @@ impl Class {
 pub struct Consumable {
     pub consume_seconds: f32,
     pub animation: i32,
+    /// Pieces of it fly off while it is eaten.
+    pub has_consume_particles: bool,
 }
 
 impl Consumable {
@@ -776,11 +778,12 @@ impl Components {
                 Component::Consumable {
                     consume_seconds,
                     animation,
-                    ..
+                    has_consume_particles,
                 } => {
                     self.consumable = Some(Consumable {
                         consume_seconds: *consume_seconds,
                         animation: *animation,
+                        has_consume_particles: *has_consume_particles,
                     })
                 }
                 Component::Food {
@@ -1671,6 +1674,10 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
             animation: animation::from_name(
                 o.get("animation").and_then(|a| a.as_str()).unwrap_or("eat"),
             ),
+            has_consume_particles: o
+                .get("has_consume_particles")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true),
         });
     }
     if let Some(o) = v.get("minecraft:food") {

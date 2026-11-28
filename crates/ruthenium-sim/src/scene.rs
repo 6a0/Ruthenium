@@ -732,6 +732,8 @@ pub struct Frame {
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
     pub entities: Vec<EntityRecord>,
+    /// The particles as the last tick left them (the same snapshot until the next).
+    pub particles: Arc<crate::particle::ParticleSnapshot>,
     /// Entities left out because [`MAX_ENTITIES`] were already in.
     pub entities_dropped: u32,
     /// The level's stamp when the frame was made.
@@ -792,6 +794,7 @@ impl Frame {
             lids: Vec::new(),
             breaking: Vec::new(),
             entities: Vec::new(),
+            particles: crate::particle::ParticleSnapshot::empty(),
             entities_dropped: 0,
             terrain_stamp: 0,
         }

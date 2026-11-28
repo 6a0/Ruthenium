@@ -86,6 +86,7 @@ use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 mod containers;
 mod creative;
 mod packs;
+mod particles;
 mod stations;
 mod tooltips;
 mod transfer;
@@ -280,6 +281,8 @@ struct FrameInput {
     /// were set this frame; and the option as the debug key changed it.
     tooltip_options: Option<(bool, bool)>,
     tooltip_announce: Option<bool>,
+    /// The Particles option and the particles' development switch, when set this frame.
+    particles: Option<(ruthenium_protocol::packets::ParticleStatus, bool)>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -672,6 +675,12 @@ impl Session {
         lock(&self.input).fov_effects = Some(scale.clamp(0.0, 1.0));
     }
 
+    /// The Particles option (All, Decreased, Minimal), and whether particles are made at
+    /// all (a development switch), from the next tick on.
+    pub fn set_particles(&self, status: ruthenium_protocol::packets::ParticleStatus, on: bool) {
+        lock(&self.input).particles = Some((status, on));
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -891,6 +900,8 @@ struct Game {
     /// Where the server packs go if a transfer in play hands them on (shared with the
     /// [`Session`]).
     handover: packs::KeptPacks,
+    /// The level's particles.
+    particles: particles::Particles,
 }
 
 /// The feature flag that switches minecarts to their new movement, which doesn't
@@ -1107,6 +1118,7 @@ impl Game {
             close_reason: None,
             transfer: None,
             handover: packs::KeptPacks::default(),
+            particles: particles::Particles::new(),
         }
     }
 
@@ -1568,6 +1580,9 @@ impl Game {
                     r.use_duration[hand] = c.use_duration;
                     r.charge_duration[hand] = c.crossbow_charge_ticks;
                 }
+                if !Arc::ptr_eq(&f.particles, self.particles.engine.snapshot()) {
+                    f.particles = self.particles.engine.snapshot().clone();
+                }
                 w.destruction.stages(&mut f.breaking);
                 w.level.block_entities.lids(&mut f.lids);
                 f.entities.clear();
@@ -1645,6 +1660,9 @@ impl Game {
             self.fov_effects = scale;
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
+        if let Some((status, on)) = input.particles {
+            self.particle_options(status, on);
+        }
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();
         }
@@ -2246,6 +2264,7 @@ impl Game {
                 ..UseKeys::default()
             };
             w.tick_time();
+            self.particle_tick();
             self.connection.send(play::client_tick_end());
             return;
         };
@@ -2270,6 +2289,8 @@ impl Game {
                 &mut self.use_keys,
                 &mut out,
             );
+            self.particles
+                .note_blocks(&world.sounds, w.game_mode.particle_destroy_face());
             for s in world.sounds.drain(..) {
                 self.sounds.block(s, &physics.blocks);
             }
@@ -2361,6 +2382,8 @@ impl Game {
         }
         // `level.tick`: the world border, then the game time.
         w.tick_time();
+        // Then the particles, as `Minecraft.tick` has them after the level's tick.
+        self.particle_tick();
         self.connection.send(play::client_tick_end());
     }
 
@@ -2527,6 +2550,7 @@ impl Game {
                 let entities = self.new_entities(login.player_id);
                 let environment = self.environment(login.spawn.dimension_type);
                 self.publisher.begin_level(Dims::of(&level));
+                self.particle_level_changed();
                 let mut world =
                     World::new(&login.spawn, now, level, biome_bits, entities, environment);
                 world.player.entity_id = login.player_id;
@@ -2550,6 +2574,7 @@ impl Game {
             } => {
                 // `handleRespawn`: another menu open is closed first.
                 self.drop_screen(true);
+                self.particle_level_changed();
                 let (level, biome_bits) = self.new_level(&spawn);
                 let id = self
                     .world
@@ -2787,21 +2812,19 @@ impl Game {
                 }
             }
             play::Clientbound::Explode {
-                player_knockback: Some(k),
-                ..
+                player_knockback,
+                particle_effects,
             } => {
+                self.particle_explosion(&particle_effects);
                 // `pushFromExplosion`: added to the velocity, if finite.
                 if let Some(w) = &mut self.world
+                    && let Some(k) = player_knockback
                     && k.iter().all(|v| v.is_finite())
                 {
                     let d = &mut w.player.delta;
                     *d = [d[0] + k[0], d[1] + k[1], d[2] + k[2]];
                 }
             }
-            play::Clientbound::Explode {
-                player_knockback: None,
-                ..
-            } => {}
             play::Clientbound::UpdateRecipes {
                 item_sets,
                 stonecutter,
@@ -2839,6 +2862,7 @@ impl Game {
             // tracking every entity for it (ChunkMap.java:1168), so the other players
             // leave the picture behind the death screen, in vanilla's client too.
             play::Clientbound::RemoveEntities { ids } => {
+                self.particle_entities_removed(&ids);
                 if let Some(w) = &mut self.world {
                     for id in ids {
                         w.entities.remove(id);
@@ -2890,6 +2914,7 @@ impl Game {
             play::Clientbound::SetEntityData {
                 entity_id, values, ..
             } => {
+                self.particle_entity_data(entity_id, &values);
                 if let Some(w) = &mut self.world
                     && let Some(physics) = &self.physics
                 {
@@ -3217,7 +3242,12 @@ impl Game {
                     }
                 }
             }
+            play::Clientbound::LevelParticles(packet) => self.particle_packet(&packet),
+            play::Clientbound::Animate { entity_id, action } => {
+                self.particle_animate(entity_id, action);
+            }
             play::Clientbound::EntityEvent { entity_id, event } => {
+                self.particle_entity_event(entity_id, event);
                 // The totem's sound is the packet listener's, for any entity.
                 if let Some(w) = &self.world {
                     if event == crate::sound::ENTITY_EVENT_TOTEM {
@@ -3471,6 +3501,9 @@ impl Game {
                         w.level.block(p[0], p[1], p[2])
                     });
                 }
+                if !global {
+                    self.particle_level_event(event, pos, data);
+                }
                 // A record starts to play: what it is called shows.
                 if event == LEVEL_EVENT_RECORD_STARTS
                     && let Some(song) = self.song_name(data)
@@ -3520,8 +3553,6 @@ impl Game {
                     self.sounds.pickup(at, orb);
                 }
             }
-            // Read, and not shown yet.
-            play::Clientbound::LevelParticles(_) | play::Clientbound::Animate { .. } => {}
             // The connection groups bundles; it never hands a delimiter on.
             play::Clientbound::BundleDelimiter => {}
             play::Clientbound::Other(kind) => {

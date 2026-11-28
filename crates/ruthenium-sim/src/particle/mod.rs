@@ -1,0 +1,29 @@
+//! Particles: the pieces a broken block throws off, the stars of a critical hit, an
+//! explosion's flash, the swirls of potion effects. Vanilla's `ParticleEngine`, the
+//! particle classes of the kinds a fight shows, and the places they come from.
+//!
+//! - [`piece`]: one particle and how each kind is made and ticks.
+//! - [`engine`]: the particles of a level: the queue, the tick, the limits, and the
+//!   Particles option's rule.
+//! - [`sources`]: what makes them: the `level_particles` packet, level events,
+//!   explosions, breaking blocks, entities.
+//! - [`record`]: what is published of them for drawing.
+//!
+//! Particles are only seen. Nothing here writes to the level, the player or the
+//! connection; kinds the engine has no provider for are read off the wire and dropped.
+
+pub mod engine;
+pub mod piece;
+pub mod record;
+pub mod sources;
+
+#[cfg(test)]
+mod golden;
+#[cfg(test)]
+mod tests;
+
+pub use engine::{EntitySpot, MAX_PARTICLES, ParticleEngine};
+pub use piece::{NearPlayer, World as ParticleWorld};
+pub use record::{
+    FULL_BRIGHT, FULL_SKY, ParticleRecord, ParticleSnapshot, Pick, Sprite, pack_colour,
+};

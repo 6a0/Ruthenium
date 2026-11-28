@@ -256,6 +256,12 @@ impl<'a> World<'a> {
 }
 
 impl GameMode {
+    /// The face of the block being broken (`destroyDirection`), for the piece a first
+    /// hit knocks off it.
+    pub(crate) fn particle_destroy_face(&self) -> Option<Direction> {
+        self.destroy_direction
+    }
+
     /// `Minecraft.tick`: the use delay counts down.
     pub fn tick_delay(&mut self) {
         if self.right_click_delay > 0 {

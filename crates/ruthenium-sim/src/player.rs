@@ -4098,7 +4098,7 @@ fn box_shape(b: &Aabb) -> Shape {
     })
 }
 
-fn collide_with_shapes(movement: [f64; 3], b: &Aabb, shapes: &[Placed<'_>]) -> [f64; 3] {
+pub(crate) fn collide_with_shapes(movement: [f64; 3], b: &Aabb, shapes: &[Placed<'_>]) -> [f64; 3] {
     if shapes.is_empty() {
         return movement;
     }
