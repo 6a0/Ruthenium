@@ -43,10 +43,20 @@ pub enum Model {
     /// What is held that the game draws from models of its own.
     Shield,
     Trident,
+    /// Entities that are neither avatars nor mobs.
+    Arrow,
+    EndCrystal,
+    WindCharge,
+    /// An experience orb: one square turned to the camera, with one of the eleven
+    /// pictures of its sheet (0 to 10).
+    Orb(u8),
 }
 
+/// The pictures an experience orb has.
+pub const ORBS: u8 = 11;
+
 impl Model {
-    pub const ALL: [Model; 28] = [
+    pub const ALL: [Model; 42] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -99,6 +109,20 @@ impl Model {
         },
         Model::Shield,
         Model::Trident,
+        Model::Arrow,
+        Model::EndCrystal,
+        Model::WindCharge,
+        Model::Orb(0),
+        Model::Orb(1),
+        Model::Orb(2),
+        Model::Orb(3),
+        Model::Orb(4),
+        Model::Orb(5),
+        Model::Orb(6),
+        Model::Orb(7),
+        Model::Orb(8),
+        Model::Orb(9),
+        Model::Orb(10),
     ];
 
     /// The game's model layer.
@@ -124,6 +148,11 @@ impl Model {
             Model::Cape => "minecraft:player#cape",
             Model::Shield => "minecraft:shield#main",
             Model::Trident => "minecraft:trident#main",
+            Model::Arrow => "minecraft:arrow#main",
+            Model::EndCrystal => "minecraft:end_crystal#main",
+            Model::WindCharge => "minecraft:wind_charge#main",
+            // (Made here: see [`Model::made`].)
+            Model::Orb(_) => "ruthenium:experience_orb#main",
             Model::Armour { slim, piece } => {
                 const WIDE: [&str; 4] = [
                     "minecraft:player#helmet",
@@ -140,6 +169,33 @@ impl Model {
                 (if slim { SLIM } else { WIDE })[usize::from(piece.min(3))]
             }
         }
+    }
+
+    /// A model that is no layer of the game's but geometry its renderer writes out
+    /// (`ExperienceOrbRenderer.submit`: a square of one block, a quarter of it below
+    /// its entity, with the sixteenth of the sheet that is its picture).
+    fn made(self) -> Option<ModelPart> {
+        let Model::Orb(icon) = self else {
+            return None;
+        };
+        let icon = icon.min(ORBS - 1);
+        let (u0, v0) = (f32::from(icon % 4) / 4.0, f32::from(icon / 4) / 4.0);
+        let (u1, v1) = (u0 + 0.25, v0 + 0.25);
+        Some(ModelPart {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            faces: vec![ModelFace {
+                normal: [0.0, 1.0, 0.0],
+                corners: [
+                    [-8.0, -4.0, 0.0, u0, v1],
+                    [8.0, -4.0, 0.0, u1, v1],
+                    [8.0, 12.0, 0.0, u1, v0],
+                    [-8.0, 12.0, 0.0, u0, v0],
+                ],
+            }],
+            children: Vec::new(),
+        })
     }
 
     fn index(self) -> usize {
@@ -220,9 +276,13 @@ impl ModelSet {
             models: Vec::new(),
         };
         for model in Model::ALL {
-            let root = layers
-                .get(model.layer())
-                .ok_or_else(|| format!("no model layer {}", model.layer()))?;
+            let made = model.made();
+            let root = match &made {
+                Some(root) => root,
+                None => layers
+                    .get(model.layer())
+                    .ok_or_else(|| format!("no model layer {}", model.layer()))?,
+            };
             let mut parts = Vec::new();
             set.add("", root, None, &mut parts);
             set.models.push(parts);

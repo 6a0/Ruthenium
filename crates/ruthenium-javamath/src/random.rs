@@ -25,6 +25,11 @@ impl JavaRandom {
         (self.0 >> (48 - bits)) as i32
     }
 
+    /// `nextFloat` as `LegacyRandomSource` has it.
+    pub fn next_float(&mut self) -> f32 {
+        self.next(24) as f32 * 5.960_464_5E-8
+    }
+
     /// `nextInt(bound)`, for a bound above 0.
     pub fn next_int(&mut self, bound: i32) -> i32 {
         debug_assert!(bound > 0);

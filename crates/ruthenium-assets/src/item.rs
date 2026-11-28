@@ -219,6 +219,8 @@ pub struct ItemMesh {
     pub first_person: [Option<ItemTransform>; 2],
     /// On a head.
     pub head: Option<ItemTransform>,
+    /// Lying on the ground, or thrown.
+    pub ground: Option<ItemTransform>,
     /// In a slot of a GUI.
     pub gui: Option<ItemTransform>,
     /// How a GUI lights it (`gui_light`, the first of the model and its parents that
@@ -881,6 +883,7 @@ impl<'a> Baker<'a> {
             place("firstperson_lefthand"),
         ];
         mesh.head = place("head");
+        mesh.ground = place("ground");
         mesh.gui = place("gui");
         mesh.gui_side_lit = chain.iter().find_map(|m| m.gui_side_lit).unwrap_or(true);
         mesh

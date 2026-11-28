@@ -65,6 +65,22 @@ impl Affine {
         ]))
     }
 
+    /// A turn about an axis of length one, by the right hand.
+    pub fn rotate_axis(self, radians: f32, [x, y, z]: [f32; 3]) -> Affine {
+        let (s, c) = radians.sin_cos();
+        let t = 1.0 - c;
+        self.then_inner(Affine([
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0.0],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x, 0.0],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c, 0.0],
+        ]))
+    }
+
+    /// What takes x, y and z to these three directions.
+    pub fn basis(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> Affine {
+        Affine(std::array::from_fn(|i| [x[i], y[i], z[i], 0.0]))
+    }
+
     pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|r| {
             let row = self.0[r];
@@ -88,6 +104,33 @@ mod tests {
             .translate([1.0, 0.0, 0.0])
             .scale([2.0, 2.0, 2.0]);
         assert_eq!(t.point([1.0, 1.0, 0.0]), [3.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn a_turn_about_an_axis_is_the_turn_about_that_axis() {
+        let i = Affine::IDENTITY;
+        for (axis, same) in [
+            ([1.0, 0.0, 0.0], i.rotate_x(0.7)),
+            ([0.0, 1.0, 0.0], i.rotate_y(0.7)),
+            ([0.0, 0.0, 1.0], i.rotate_z(0.7)),
+        ] {
+            let turned = i.rotate_axis(0.7, axis);
+            for p in [[1.0, 2.0, 3.0], [-1.0, 0.5, 0.0]] {
+                assert!(close(turned.point(p), same.point(p)), "{axis:?}");
+            }
+        }
+        // About the diagonal of x and z, a third of a turn takes y into the plane.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let p = i
+            .rotate_axis(std::f32::consts::FRAC_PI_2, [s, 0.0, s])
+            .point([0.0, 1.0, 0.0]);
+        assert!(close(p, [-s, 0.0, s]), "{p:?}");
+    }
+
+    #[test]
+    fn a_basis_takes_the_axes_to_its_directions() {
+        let b = Affine::basis([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        assert_eq!(b.point([1.0, 2.0, 3.0]), [3.0, 1.0, 2.0]);
     }
 
     #[test]

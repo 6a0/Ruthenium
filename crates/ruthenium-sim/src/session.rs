@@ -1576,10 +1576,16 @@ impl Game {
                         old_position: e.old_position,
                         y_rot: e.y_rot,
                         x_rot: e.x_rot,
+                        old_rot: e.old_rot,
                         on_ground: e.on_ground,
                         pose: e.pose,
                         baby: e.baby,
+                        age: e.tick_count,
+                        size: [e.size.width, e.size.height],
+                        eye_height: e.info().eye_height,
+                        flags: e.shared_flags,
                         vehicle: e.vehicle,
+                        look: e.look.clone(),
                         avatar: w
                             .entities
                             .avatar_record(e, &self.teams, p.spectator, &self.name),
@@ -2803,6 +2809,7 @@ impl Game {
                     && let Some(physics) = &self.physics
                 {
                     w.entities.add(&add, &physics.entity_types, &self.players);
+                    w.entities.look_added(add.entity_id, &physics.items);
                 }
             }
             // `handleRemoveEntities` (ClientPacketListener.java:770): gone at once. Twenty
@@ -2877,6 +2884,7 @@ impl Game {
                     } else {
                         w.entities
                             .set_data(entity_id, &values, &physics.entity_types);
+                        w.entities.set_look_data(entity_id, &values, &physics.items);
                     }
                 }
             }

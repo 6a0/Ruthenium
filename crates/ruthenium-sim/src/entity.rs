@@ -47,6 +47,7 @@ use crate::scoreboard::{NameRecord, NameText, Scoreboard, team_name};
 use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
+pub mod look;
 mod projectile;
 use projectile::{Flight, ProjectileState};
 
@@ -319,6 +320,10 @@ pub struct TypeInfo {
     custom_name_field: Option<u8>,
     custom_name_visible_field: Option<u8>,
     description_field: Option<u8>,
+    /// How one that is neither an avatar nor a mob is drawn.
+    look: Option<look::Kind>,
+    /// `Entity.DATA_SHARED_FLAGS_ID`.
+    shared_flags_field: Option<u8>,
 }
 
 /// When a saddle counts (`canUseSlot(SADDLE)`).
@@ -584,6 +589,8 @@ impl EntityTypes {
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
                 description_field: d.field("Mannequin.DATA_DESCRIPTION"),
+                look: look::Kind::of(d),
+                shared_flags_field: d.field("Entity.DATA_SHARED_FLAGS_ID"),
             };
             let i = d.id as usize;
             if types.len() <= i {
@@ -818,10 +825,17 @@ pub struct Entity {
     pub old_position: [f64; 3],
     pub y_rot: f32,
     pub x_rot: f32,
+    /// How it was turned as its last tick began (`yRotO`, `xRotO`): only drawing reads
+    /// them.
+    pub old_rot: (f32, f32),
     pub delta: [f64; 3],
     pub on_ground: bool,
     pub pose: i32,
     pub baby: bool,
+    /// `DATA_SHARED_FLAGS_ID` of one that is not an avatar ([`look::shared`]).
+    pub shared_flags: u8,
+    /// What one that is neither an avatar nor a mob looks like.
+    pub look: Option<look::Look>,
     /// A living entity's health (1 until the server says otherwise).
     pub health: f32,
     /// A slime's or magma cube's size.
@@ -973,10 +987,13 @@ impl Entity {
             old_position: [0.0; 3],
             y_rot: 0.0,
             x_rot: 0.0,
+            old_rot: (0.0, 0.0),
             delta: [0.0; 3],
             on_ground: false,
             pose: pose::STANDING,
             baby: false,
+            shared_flags: 0,
+            look: info.look.as_ref().map(|k| look::Look::new(k, p)),
             health: 1.0,
             cube_size: 1,
             // `Attributes.SCALE`'s default and range.
@@ -1231,6 +1248,7 @@ impl Entity {
         self.old_position = p;
         self.set_pos(p);
         let rot = (self.y_rot, self.x_rot);
+        self.old_rot = rot;
         if let Some(a) = &mut self.avatar {
             a.set_old_rot(rot.0, rot.1);
         }
@@ -2625,6 +2643,41 @@ impl Entities {
         }
     }
 
+    /// What `handleAddEntity` leaves to the items' table: the stack a thrown item has
+    /// before its data says.
+    pub fn look_added(&mut self, id: i32, items: &crate::item::Items) {
+        if let Some(e) = self.entities.get_mut(&id)
+            && let (Some(l), Some(k)) = (&mut e.look, &e.info.look)
+        {
+            l.set_default_stack(k, items);
+        }
+    }
+
+    /// `handleSetEntityData` for what only drawing reads of one that is not an avatar:
+    /// its kind's fields and the flags all entities share.
+    pub fn set_look_data(
+        &mut self,
+        id: i32,
+        values: &[(u8, DataValue)],
+        items: &crate::item::Items,
+    ) {
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        if e.avatar.is_some() {
+            return;
+        }
+        for (field, v) in values {
+            if Some(*field) == e.info.shared_flags_field
+                && let DataValue::Byte(b) = v
+            {
+                e.shared_flags = *b as u8;
+            } else if let (Some(l), Some(k)) = (&mut e.look, &e.info.look) {
+                l.set_data(k, *field, v, items);
+            }
+        }
+    }
+
     /// `handleUpdateAttributes` for another entity: only the scale changes its size.
     pub fn update_attributes(&mut self, id: i32, attributes: &[play::AttributeSnapshot]) {
         let Some(e) = self.entities.get_mut(&id) else {
@@ -3115,11 +3168,15 @@ impl Entities {
         // `commonTick`.
         e.old_position = e.position;
         let rot = (e.y_rot, e.x_rot);
+        e.old_rot = rot;
         if let Some(a) = &mut e.avatar {
             a.set_old_rot(rot.0, rot.1);
         }
         e.interpolate(speed, &free);
         e.tick_count += 1;
+        if let Some(l) = &mut e.look {
+            l.tick();
+        }
         if riding {
             e.delta = [0.0; 3];
             if let Some(a) = &mut e.avatar {

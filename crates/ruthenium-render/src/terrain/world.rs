@@ -1952,6 +1952,43 @@ impl WorldRenderer {
         });
     }
 
+    /// Gathers the entities in view that are neither avatars nor mobs, for this frame.
+    pub fn gather_entities(
+        &self,
+        renderer: &mut BlockEntityRenderer,
+        scene: &Scene,
+        frame: &Frame,
+        seen: &PlayerView<'_>,
+        textures: &TextureTable,
+    ) {
+        profiling::scope!("entities_gather");
+        if frame.entities.iter().all(|e| e.look.is_none()) {
+            return;
+        }
+        let now = Instant::now();
+        scene.with_terrain(|terrain| {
+            let dims = terrain.dims();
+            renderer.gather_entities(
+                frame,
+                terrain,
+                &self.table,
+                seen,
+                textures,
+                self.atlas,
+                |block| {
+                    let key = block.map(|c| c >> 4);
+                    // Above and below the level there are no sections.
+                    if !(0..dims.sections).contains(&(key[1] - dims.min_section)) {
+                        return true;
+                    }
+                    self.tracker
+                        .meshed_since(key)
+                        .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+                },
+            );
+        });
+    }
+
     /// Gathers the player's own hands, for this frame.
     /// The block atlas, which items that are blocks are drawn from.
     pub fn block_atlas(&self) -> TextureId {

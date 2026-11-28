@@ -200,6 +200,9 @@ pub struct Options {
     /// Whether block entities (chests, skulls, banners, the text of signs) are drawn (the default).
     pub block_entities: Option<bool>,
     pub players: Option<bool>,
+    /// Whether dropped and thrown items, arrows, orbs and the like are drawn (the
+    /// default).
+    pub entities: Option<bool>,
     /// Whether entities cast shadows (the default).
     pub entity_shadows: Option<bool>,
     /// Whether the player's own hands are drawn, the block the crosshair is on is
@@ -299,6 +302,7 @@ impl Options {
             face_culling: None,
             block_entities: None,
             players: None,
+            entities: None,
             entity_shadows: None,
             hand: None,
             block_outline: None,
@@ -556,9 +560,10 @@ impl Options {
                         ))?);
                 }
                 "--fog" | "--light-flicker" | "--translucent" | "--animations"
-                | "--fov-effects" | "--block-entities" | "--players" | "--entity-shadows"
-                | "--hand" | "--block-outline" | "--view-bobbing" | "--crosshair" | "--hud"
-                | "--vignette" | "--player-list" | "--weather" | "--face-culling" => {
+                | "--fov-effects" | "--block-entities" | "--players" | "--entities"
+                | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
+                | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
+                | "--face-culling" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -571,6 +576,7 @@ impl Options {
                         "--fov-effects" => o.fov_effects = Some(on),
                         "--block-entities" => o.block_entities = Some(on),
                         "--players" => o.players = Some(on),
+                        "--entities" => o.entities = Some(on),
                         "--entity-shadows" => o.entity_shadows = Some(on),
                         "--hand" => o.hand = Some(on),
                         "--block-outline" => o.block_outline = Some(on),
@@ -1000,6 +1006,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.players {
         renderer.set_players(on);
+    }
+    if let Some(on) = opts.entities {
+        renderer.set_entities(on);
     }
     apply_game_options(&mut renderer, &applied.game);
     if let Some(on) = opts.hand {

@@ -592,12 +592,24 @@ pub struct EntityRecord {
     pub old_position: [f64; 3],
     pub y_rot: f32,
     pub x_rot: f32,
+    /// How it was turned as its last tick began.
+    pub old_rot: (f32, f32),
     pub on_ground: bool,
     /// The `Pose` id the server gave it.
     pub pose: i32,
     pub baby: bool,
+    /// The ticks it has been in the level for (`tickCount`).
+    pub age: i32,
+    /// Its box's width and height, and how high in it its eyes are.
+    pub size: [f32; 2],
+    pub eye_height: f32,
+    /// The flags all entities share ([`crate::entity::look::shared`]), of one that is
+    /// not an avatar.
+    pub flags: u8,
     /// The entity it rides.
     pub vehicle: Option<i32>,
+    /// What one that is neither an avatar nor a mob looks like.
+    pub look: Option<crate::entity::look::Look>,
     /// A player's or mannequin's pose and skin.
     pub avatar: Option<Box<crate::avatar::AvatarRecord>>,
     /// What is written over its head, if the player is shown it.
@@ -1623,10 +1635,16 @@ mod tests {
                         old_position: [0.0; 3],
                         y_rot: 0.0,
                         x_rot: 0.0,
+                        old_rot: (0.0, 0.0),
                         on_ground: false,
                         pose: 0,
                         baby: false,
+                        age: 0,
+                        size: [0.0; 2],
+                        eye_height: 0.0,
+                        flags: 0,
                         vehicle: None,
+                        look: None,
                         avatar: None,
                         name: None,
                     }));

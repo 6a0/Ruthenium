@@ -488,6 +488,8 @@ pub struct Renderer {
     show_block_entities: bool,
     /// Whether players are drawn.
     show_players: bool,
+    /// Whether the entities that are neither avatars nor mobs are drawn.
+    show_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
@@ -627,6 +629,7 @@ impl Renderer {
             block_entities: None,
             show_block_entities: true,
             show_players: true,
+            show_entities: true,
             entity_shadows: true,
             marks: None,
             block_outline: true,
@@ -940,6 +943,16 @@ impl Renderer {
 
     pub fn players(&self) -> bool {
         self.show_players
+    }
+
+    /// Whether dropped and thrown items, arrows, orbs and the like are drawn (they are
+    /// unless said otherwise).
+    pub fn set_entities(&mut self, on: bool) {
+        self.show_entities = on;
+    }
+
+    pub fn entities(&self) -> bool {
+        self.show_entities
     }
 
     /// Whether the player's own hands and what they hold are drawn (they are unless
@@ -1752,6 +1765,9 @@ impl Renderer {
             };
             if self.show_players {
                 renderer.gather_players(models, w.scene, w.frame, &seen, &self.textures);
+            }
+            if self.show_entities {
+                renderer.gather_entities(models, w.scene, w.frame, &seen, &self.textures);
             }
             if self.show_hand {
                 renderer.gather_hand(

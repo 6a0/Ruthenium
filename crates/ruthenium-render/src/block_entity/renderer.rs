@@ -46,6 +46,8 @@ use crate::terrain::table::BlockTable;
 use crate::terrain::world::write_world;
 use crate::terrain::{CameraPose, View};
 
+mod entities;
+
 /// Bytes of a vertex: position (blocks) and texture coordinate as floats, and the normal.
 pub const VERTEX_BYTES: usize = 24;
 
@@ -167,6 +169,58 @@ fn item_vertices(mesh: &ItemMesh) -> Vec<u8> {
     out
 }
 
+/// Whether a stack has a component of this name that is not its item's own.
+fn has_component(stack: &Stack, name: &str) -> bool {
+    stack.patch.added.iter().any(|(kind, _)| {
+        u32::try_from(*kind)
+            .ok()
+            .and_then(DataComponentType::from_id)
+            .is_some_and(|k| k.name() == name)
+    })
+}
+
+/// What an item's definition is asked about a stack: held as `how` says, or, with
+/// `ground`, lying on the ground.
+fn held<'a>(
+    stack: &'a Stack,
+    how: HeldHow,
+    ground: bool,
+    has_component: &'a dyn Fn(&str, bool) -> bool,
+) -> Held<'a> {
+    let c = &stack.c;
+    Held {
+        context: match (how.first_person, how.left) {
+            _ if how.gui => "gui",
+            _ if ground => "ground",
+            (false, true) => "thirdperson_lefthand",
+            (false, false) => "thirdperson_righthand",
+            (true, true) => "firstperson_lefthand",
+            (true, false) => "firstperson_righthand",
+        },
+        left_handed: how.left_handed,
+        using: how.using,
+        use_ticks: how.use_ticks,
+        use_remaining: how.use_remaining,
+        damage: c
+            .damageable()
+            .then(|| (c.damage.unwrap_or(0), c.max_damage.unwrap_or(0))),
+        count: (stack.count, c.max_stack_size()),
+        charge: match (c.charged, c.charged_rocket) {
+            (false, _) => "none",
+            (true, true) => "rocket",
+            (true, false) => "arrow",
+        },
+        charge_ticks: c.crossbow_charge_ticks as f32,
+        trim_material: c
+            .trim
+            .as_deref()
+            .map(|t| &*t.material)
+            .filter(|m| !m.is_empty()),
+        block_state: c.block_state.as_deref().map_or(&[][..], Vec::as_slice),
+        has_component,
+    }
+}
+
 /// Where an item's model is from the hand that holds it (`ItemTransform.apply`): moved,
 /// turned and scaled as the model says for the hand, a left hand's the other way round,
 /// about the model's middle.
@@ -277,6 +331,7 @@ pub fn texture_paths() -> Vec<String> {
     out.extend(DYES.map(|d| format!("shulker/shulker_{d}")));
     out.extend(SKULLS.map(|s| skull_texture(s).to_owned()));
     out.push(TRIDENT.to_owned());
+    out.extend(entities::TEXTURES.map(str::to_owned));
     for i in 0..DEFAULT_SKINS {
         let path = default_path(i);
         if !out.contains(&path) {
@@ -381,6 +436,8 @@ pub struct BlockEntityStats {
     pub draws: u32,
     /// Players and mannequins drawn.
     pub players: u32,
+    /// Other entities drawn.
+    pub entities: u32,
     /// Parts of the player's own hands and of what they hold.
     pub hand_parts: u32,
     /// Parts of the items a GUI shows.
@@ -2281,50 +2338,30 @@ impl BlockEntityRenderer {
         atlases: Atlases,
         textures: &TextureTable,
     ) -> Option<bool> {
+        self.add_stack_at(stack, hand, how, false, light, atlases, textures)
+    }
+
+    /// The same; with `ground`, as the definition says for a stack that lies on the
+    /// ground or was thrown, at `hand`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_stack_at(
+        &mut self,
+        stack: &Stack,
+        hand: Affine,
+        how: HeldHow,
+        ground: bool,
+        light: u32,
+        atlases: Atlases,
+        textures: &TextureTable,
+    ) -> Option<bool> {
         let c = &stack.c;
         let id = c.item_model.as_deref().filter(|_| !stack.is_empty())?;
         // (Taken out for as long as its leaves are read.)
         let items = self.items.take()?;
         let mut side_lit = None;
         let left = how.left;
-        let has_component = |name: &str, _ignore_default: bool| {
-            stack.patch.added.iter().any(|(kind, _)| {
-                u32::try_from(*kind)
-                    .ok()
-                    .and_then(DataComponentType::from_id)
-                    .is_some_and(|k| k.name() == name)
-            })
-        };
-        let held = Held {
-            context: match (how.first_person, left) {
-                _ if how.gui => "gui",
-                (false, true) => "thirdperson_lefthand",
-                (false, false) => "thirdperson_righthand",
-                (true, true) => "firstperson_lefthand",
-                (true, false) => "firstperson_righthand",
-            },
-            left_handed: how.left_handed,
-            using: how.using,
-            use_ticks: how.use_ticks,
-            use_remaining: how.use_remaining,
-            damage: c
-                .damageable()
-                .then(|| (c.damage.unwrap_or(0), c.max_damage.unwrap_or(0))),
-            count: (stack.count, c.max_stack_size()),
-            charge: match (c.charged, c.charged_rocket) {
-                (false, _) => "none",
-                (true, true) => "rocket",
-                (true, false) => "arrow",
-            },
-            charge_ticks: c.crossbow_charge_ticks as f32,
-            trim_material: c
-                .trim
-                .as_deref()
-                .map(|t| &*t.material)
-                .filter(|m| !m.is_empty()),
-            block_state: c.block_state.as_deref().map_or(&[][..], Vec::as_slice),
-            has_component: &has_component,
-        };
+        let has_component = |name: &str, _ignore_default: bool| has_component(stack, name);
+        let held = held(stack, how, ground, &has_component);
         {
             let glints = c.glints();
             items.resolve_each(id, &held, &mut |leaf| {
@@ -2346,6 +2383,8 @@ impl BlockEntityRenderer {
                 side_lit.get_or_insert(model.gui_side_lit);
                 let place = if how.gui {
                     model.gui
+                } else if ground {
+                    model.ground
                 } else if how.first_person {
                     model.first_person[usize::from(left)]
                 } else {
@@ -4047,9 +4086,9 @@ mod tests {
             assert!(paths.iter().any(|q| q == p), "{p}");
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
-        // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has), and
-        // the trident.
-        assert_eq!(paths.len(), 22 + 17 + 7 + 17 + 1);
+        // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
+        // the trident, and the other entities'.
+        assert_eq!(paths.len(), 22 + 17 + 7 + 17 + 1 + entities::TEXTURES.len());
         assert!(paths.iter().any(|p| p == TRIDENT));
     }
 }

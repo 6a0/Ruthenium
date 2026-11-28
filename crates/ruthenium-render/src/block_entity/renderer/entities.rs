@@ -1,0 +1,746 @@
+//! Entities that are neither avatars nor mobs, as the game's renderers of their types
+//! draw them (`ItemEntityRenderer`, `ThrownItemRenderer`, `FireworkEntityRenderer`,
+//! `ArrowRenderer`, `ThrownTridentRenderer`, `ExperienceOrbRenderer`,
+//! `EndCrystalRenderer`, `WindChargeRenderer`): from the models and items' models the
+//! block entities and players are drawn from, as more parts of the same draws.
+//!
+//! Not drawn yet: primed TNT and falling blocks (blocks' models), a crystal's beam, and
+//! the wind charge's picture moving over it.
+
+use ruthenium_javamath::mth;
+use ruthenium_javamath::random::JavaRandom;
+use ruthenium_sim::entity::look::{Look, Tip, shared};
+use ruthenium_sim::scene::EntityRecord;
+
+use super::*;
+use crate::block_entity::model::{Moved, ORBS};
+
+/// The pictures these entities need, by their path below `textures/entity`.
+pub(super) const TEXTURES: [&str; 6] = [
+    ARROW,
+    ARROW_TIPPED,
+    ARROW_SPECTRAL,
+    END_CRYSTAL,
+    ORB,
+    WIND_CHARGE,
+];
+const ARROW: &str = "projectiles/arrow";
+const ARROW_TIPPED: &str = "projectiles/arrow_tipped";
+const ARROW_SPECTRAL: &str = "projectiles/arrow_spectral";
+const END_CRYSTAL: &str = "end_crystal/end_crystal";
+const ORB: &str = "experience/experience_orb";
+const WIND_CHARGE: &str = "projectiles/wind_charge";
+
+const DEGREES: f32 = std::f32::consts::PI / 180.0;
+/// A thrown thing this near (squared, in blocks) is not drawn in its first two ticks
+/// (`MIN_CAMERA_DISTANCE_SQUARED`): it would cover the view of who threw it.
+const TOO_NEAR: f64 = 12.25;
+/// The shadows of items and orbs, and of the block-sized (`shadowRadius`,
+/// `shadowStrength`).
+const SMALL_SHADOW: (f32, f32) = (0.15, 0.75);
+const BLOCK_SHADOW: (f32, f32) = (0.5, 1.0);
+/// The thinnest model that is stacked as a block is, in blocks
+/// (`FLAT_ITEM_DEPTH_THRESHOLD`), and how far the items of a stack lie apart
+/// (`ITEM_BUNDLE_OFFSET_SCALE`).
+const FLAT: f32 = 0.0625;
+const APART: f32 = 0.15;
+/// How far a dropped item hovers over the ground at least (`ITEM_MIN_HOVER_HEIGHT`).
+const HOVER: f32 = 0.0625;
+
+/// A stack that nobody holds.
+const UNHELD: HeldHow = HeldHow {
+    left: false,
+    first_person: false,
+    gui: false,
+    left_handed: false,
+    using: false,
+    use_ticks: 0,
+    use_remaining: 0,
+};
+
+/// Whether an entity this far from the camera (squared) is drawn at all
+/// (`Entity.shouldRenderAtSqrDistance` and its overrides), with the scale the view
+/// distance and the Entity Distance option give (`Entity.getViewScale`).
+fn in_reach(e: &EntityRecord, look: &Look, away: f64, view_scale: f64) -> bool {
+    let [width, height] = e.size.map(f64::from);
+    let size = (width + height + width) / 3.0;
+    let within = |reach: f64| away < reach * reach;
+    let or = |size: f64, otherwise: f64| if size.is_nan() { otherwise } else { size };
+    let fresh = e.age < 2 && away < TOO_NEAR;
+    match look {
+        Look::Arrow { .. } | Look::Trident { .. } => {
+            within(or(size * 10.0, 1.0) * 64.0 * view_scale)
+        }
+        Look::Thrown { .. } | Look::WindCharge => !fresh && within(or(size * 4.0, 4.0) * 64.0),
+        Look::Firework { attached, .. } => !attached && away < 4096.0,
+        Look::EndCrystal { beam: Some(_), .. } => true,
+        _ => within(or(size, 1.0) * 64.0 * view_scale),
+    }
+}
+
+/// What turns a model to the camera (`CameraRenderState.orientation`): its x to the
+/// camera's right, its y up, and its z towards the eye.
+fn towards([forward, right, up]: [[f32; 3]; 3]) -> Affine {
+    Affine::basis(right, up, forward.map(|c| -c))
+}
+
+/// How many items a stack on the ground is drawn as (`getRenderedAmount`).
+fn rendered_amount(count: i32) -> usize {
+    match count {
+        ..=1 => 1,
+        2..=16 => 2,
+        17..=32 => 3,
+        33..=48 => 4,
+        _ => 5,
+    }
+}
+
+/// Where the items of a stack on the ground are, from the first one's place
+/// (`ItemEntityRenderer.submitMultipleFromCount`): thick ones scattered about it,
+/// flat ones lying behind each other. `depth` is how thick the model is.
+fn scatter(amount: usize, seed: i32, depth: f32, mut each: impl FnMut([f32; 3])) {
+    let mut random = JavaRandom::new(i64::from(seed));
+    let mut next = |by: f32| (random.next_float() * 2.0 - 1.0) * APART * by;
+    if depth > FLAT {
+        each([0.0; 3]);
+        for _ in 1..amount {
+            let (x, y, z) = (next(1.0), next(1.0), next(1.0));
+            each([x, y, z]);
+        }
+    } else {
+        let step = depth * 1.5;
+        let mut z = -(step * (amount - 1) as f32 / 2.0);
+        each([0.0, 0.0, z]);
+        for _ in 1..amount {
+            z += step;
+            let (x, y) = (next(0.5), next(0.5));
+            each([x, y, z]);
+        }
+    }
+}
+
+/// How high an end crystal floats, in the blocks of its model (`EndCrystalRenderer.getY`).
+fn crystal_y(age: f32) -> f32 {
+    let h = mth::sin(f64::from(age * 0.2)) / 2.0 + 0.5;
+    (h * h + h) * 0.4 - 1.4
+}
+
+/// Moves a part of an end crystal's model (`EndCrystalModel.setupAnim`); whether it is
+/// shown.
+fn crystal_part(name: &str, m: &mut Moved, age: f32, bottom: bool) -> bool {
+    const TILT: f32 = std::f32::consts::FRAC_PI_3;
+    const AXIS: [f32; 3] = [
+        std::f32::consts::FRAC_1_SQRT_2,
+        0.0,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ];
+    let spin = age * 3.0 * DEGREES;
+    match name {
+        "base" => return bottom,
+        "outer_glass" => {
+            m.position[1] += crystal_y(age) * 16.0 / 2.0;
+            m.then = Affine::IDENTITY.rotate_y(spin).rotate_axis(TILT, AXIS);
+        }
+        "inner_glass" | "cube" => {
+            m.then = Affine::IDENTITY.rotate_axis(TILT, AXIS).rotate_y(spin);
+        }
+        _ => {}
+    }
+    true
+}
+
+/// An experience orb's colour at an age, as a record's (`ExperienceOrbRenderer`): its
+/// red and blue come and go, and it covers half.
+fn orb_colour(age: f32) -> u32 {
+    let phase = age / 2.0;
+    let red = ((mth::sin(f64::from(phase)) + 1.0) * 0.5 * 255.0) as i32 as u32;
+    let blue = ((mth::sin(f64::from(phase + 4.188_790_3)) + 1.0) * 0.1 * 255.0) as i32 as u32;
+    128 << 24 | (blue & 0xFF) << 16 | 255 << 8 | red & 0xFF
+}
+
+/// How an entity is turned between its last two ticks (`getYRot(partialTicks)`,
+/// `getXRot`).
+fn turned(e: &EntityRecord, partial: f32) -> (f32, f32) {
+    if partial == 1.0 {
+        (e.y_rot, e.x_rot)
+    } else {
+        (
+            mth::rot_lerp(partial, e.old_rot.0, e.y_rot),
+            mth::lerp(partial, e.old_rot.1, e.x_rot),
+        )
+    }
+}
+
+impl BlockEntityRenderer {
+    /// Gathers the entities in view that are neither avatars nor mobs, for this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_entities(
+        &mut self,
+        frame: &Frame,
+        terrain: &Terrain,
+        table: &BlockTable,
+        seen: &PlayerView<'_>,
+        textures: &TextureTable,
+        block_atlas: TextureId,
+        shown: impl Fn([i32; 3]) -> bool,
+    ) {
+        let (view, camera) = (seen.view, seen.camera.position);
+        let atlases = Atlases {
+            items: self.item_atlas.filter(|t| textures.is_ready(*t)),
+            blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
+        };
+        let facing = towards(seen.camera.axes());
+        // `Entity.getViewScale`.
+        let view_scale = (f64::from(seen.view_distance) / 8.0).clamp(1.0, 2.5);
+        for e in &frame.entities {
+            let Some(look) = &e.look else {
+                continue;
+            };
+            // What is not a player stands still while the game is frozen.
+            let partial = if frame.frozen { 1.0 } else { seen.partial };
+            let away: f64 = (0..3).map(|i| (e.position[i] - camera[i]).powi(2)).sum();
+            if away.is_nan() || !in_reach(e, look, away, view_scale) {
+                continue;
+            }
+            let here = avatar::position(e, partial);
+            let [width, height] = e.size.map(f64::from);
+            let low = [here[0] - width / 2.0, here[1], here[2] - width / 2.0];
+            let size = [width, height, width];
+            let corner = |by: f64, high: f64| -> [f32; 3] {
+                std::array::from_fn(|i| {
+                    (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
+                })
+            };
+            // (`getBoundingBoxForCulling`: a trident's box is larger.)
+            let grow = if matches!(look, Look::Trident { .. }) {
+                2.0
+            } else {
+                0.5
+            };
+            let beams = matches!(look, Look::EndCrystal { beam: Some(_), .. });
+            if !(beams || view.sees(corner(-grow, 0.0), corner(grow, 1.0)))
+                || !shown(e.position.map(|c| c.floor() as i32))
+            {
+                continue;
+            }
+            let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
+            let (block, sky) = terrain
+                .probe(eyes.map(|c| c.floor() as i32))
+                .map_or((0, 15), |p| (p.block_light, p.sky_light));
+            let block = if e.flags & shared::ON_FIRE != 0 {
+                15
+            } else {
+                block
+            };
+            let block = match look {
+                Look::Orb { .. } => (block + 7).min(15),
+                Look::Thrown { bright: true, .. } => 15,
+                _ => block,
+            };
+            let light = record_light(block, sky);
+            let from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
+            let base = Affine::IDENTITY.translate(from);
+            let age = e.age as f32 + partial;
+            let usable = |r: &Self, path: &str| {
+                r.textures
+                    .get(path)
+                    .copied()
+                    .filter(|t| textures.is_ready(*t))
+            };
+            let mut shadow = None;
+            match look {
+                Look::Item { stack, bob } => {
+                    let Some((lowest, highest)) = self.ground_bounds(stack) else {
+                        continue;
+                    };
+                    let bobbing = mth::sin(f64::from(age / 10.0 + bob)) * 0.1 + 0.1;
+                    let lying = base
+                        .translate([0.0, bobbing + HOVER - lowest[1], 0.0])
+                        .rotate_y(age / 20.0 + bob);
+                    let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
+                    let mut places = [[0.0; 3]; 5];
+                    let mut count = 0;
+                    scatter(
+                        rendered_amount(stack.count),
+                        seed,
+                        highest[2] - lowest[2],
+                        |at| {
+                            places[count] = at;
+                            count += 1;
+                        },
+                    );
+                    for at in &places[..count] {
+                        let _ = self.add_stack_at(
+                            stack,
+                            lying.translate(*at),
+                            UNHELD,
+                            true,
+                            light,
+                            atlases,
+                            textures,
+                        );
+                    }
+                    shadow = Some(SMALL_SHADOW);
+                }
+                Look::Thrown { stack, scale, .. } => {
+                    let at = base.scale([*scale; 3]).then_inner(facing);
+                    let _ = self.add_stack_at(stack, at, UNHELD, true, light, atlases, textures);
+                }
+                Look::Firework { stack, angled, .. } => {
+                    let mut at = base.then_inner(facing);
+                    if *angled {
+                        at = at
+                            .rotate_z(180.0 * DEGREES)
+                            .rotate_y(180.0 * DEGREES)
+                            .rotate_x(90.0 * DEGREES);
+                    }
+                    let _ = self.add_stack_at(stack, at, UNHELD, true, light, atlases, textures);
+                }
+                Look::Arrow { tip, shake } => {
+                    let path = match tip {
+                        Tip::Plain => ARROW,
+                        Tip::Tipped => ARROW_TIPPED,
+                        Tip::Spectral => ARROW_SPECTRAL,
+                    };
+                    let Some(texture) = usable(self, path) else {
+                        continue;
+                    };
+                    let (y, x) = turned(e, partial);
+                    let at = base.rotate_y((y - 90.0) * DEGREES).rotate_z(x * DEGREES);
+                    // `ArrowModel.setupAnim`: one that has just struck shakes.
+                    let shake = *shake as f32 - partial;
+                    let wobble = if shake > 0.0 {
+                        -mth::sin(f64::from(shake * 3.0)) * shake * DEGREES
+                    } else {
+                        0.0
+                    };
+                    self.add_model(
+                        Model::Arrow,
+                        at,
+                        (CUTOUT, texture, WHITE, Glint::None),
+                        light,
+                        |name, m| {
+                            if name.is_empty() {
+                                m.rotation[2] += wobble;
+                            }
+                            true
+                        },
+                    );
+                }
+                Look::Trident { foil } => {
+                    let Some(texture) = usable(self, TRIDENT) else {
+                        continue;
+                    };
+                    let (y, x) = turned(e, partial);
+                    let at = base
+                        .rotate_y((y - 90.0) * DEGREES)
+                        .rotate_z((x + 90.0) * DEGREES);
+                    let glint =
+                        if *foil && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t)) {
+                            Glint::Entity
+                        } else {
+                            Glint::None
+                        };
+                    self.add_model(
+                        Model::Trident,
+                        at,
+                        (SOLID, texture, WHITE, glint),
+                        light,
+                        |_, _| true,
+                    );
+                }
+                Look::Orb { icon } => {
+                    let Some(texture) = usable(self, ORB) else {
+                        continue;
+                    };
+                    let at = base
+                        .translate([0.0, 0.1, 0.0])
+                        .then_inner(facing)
+                        .scale([0.3; 3]);
+                    self.add_model(
+                        Model::Orb((*icon).min(ORBS - 1)),
+                        at,
+                        (SKIN_SORTED, texture, orb_colour(age), Glint::None),
+                        light,
+                        |_, _| true,
+                    );
+                    shadow = Some(SMALL_SHADOW);
+                }
+                Look::EndCrystal { time, bottom, .. } => {
+                    let Some(texture) = usable(self, END_CRYSTAL) else {
+                        continue;
+                    };
+                    let age = *time as f32 + partial;
+                    let at = base.scale([2.0; 3]).translate([0.0, -0.5, 0.0]);
+                    let bottom = *bottom;
+                    self.add_model(
+                        Model::EndCrystal,
+                        at,
+                        (CUTOUT_FACES, texture, WHITE, Glint::None),
+                        light,
+                        |name, m| crystal_part(name, m, age, bottom),
+                    );
+                    shadow = Some(BLOCK_SHADOW);
+                }
+                Look::WindCharge => {
+                    let Some(texture) = usable(self, WIND_CHARGE) else {
+                        continue;
+                    };
+                    // `WindChargeModel.setupAnim`: the two turn against each other.
+                    let turn = age * 16.0 * DEGREES;
+                    self.add_model(
+                        Model::WindCharge,
+                        base,
+                        (SKIN_SORTED, texture, WHITE, Glint::None),
+                        light,
+                        |name, m| {
+                            match name {
+                                "wind" => m.rotation[1] = turn,
+                                "wind_charge" => m.rotation[1] = -turn,
+                                _ => {}
+                            }
+                            true
+                        },
+                    );
+                }
+                Look::Tnt { .. } | Look::FallingBlock { .. } => continue,
+            }
+            self.stats.entities += 1;
+            if let Some((radius, strength)) = shadow
+                && e.flags & shared::INVISIBLE == 0
+            {
+                self.add_shadow(
+                    here, from, radius, strength, away, frame, terrain, table, seen,
+                );
+            }
+        }
+    }
+
+    /// Adds a model's parts, posed by `moves`, as `drawn` says: the layer, the picture,
+    /// the colour and what glints over them.
+    fn add_model(
+        &mut self,
+        model: Model,
+        at: Affine,
+        (layer, texture, colour, glint): (u8, TextureId, u32, Glint),
+        light: u32,
+        moves: impl FnMut(&str, &mut Moved) -> bool,
+    ) {
+        let first = self.instances.len();
+        self.parts.clear();
+        self.models.draw_by(model, &mut self.parts, moves);
+        for p in &self.parts {
+            self.instances.push(Instance {
+                batch: (layer, 0, p.first_quad),
+                quads: p.quads,
+                transform: at.then_inner(p.transform),
+                light,
+                colour,
+                texture,
+                hurt: false,
+                glint,
+                source: 0,
+            });
+        }
+        self.sort(first, layer);
+    }
+
+    /// The box around a stack's models as they lie on the ground, in the item's own
+    /// space (`ItemStackRenderState.getModelBoundingBox`): its lowest and highest
+    /// corners. Nothing for a stack that has no model.
+    fn ground_bounds(&mut self, stack: &Stack) -> Option<([f32; 3], [f32; 3])> {
+        let id = stack
+            .c
+            .item_model
+            .as_deref()
+            .filter(|_| !stack.is_empty())?;
+        let items = self.items.take()?;
+        let has = |name: &str, _ignore_default: bool| has_component(stack, name);
+        let held = held(stack, UNHELD, true, &has);
+        let mut bounds: Option<([f32; 3], [f32; 3])> = None;
+        let mut include = |p: [f32; 3]| {
+            let (low, high) = bounds.get_or_insert((p, p));
+            for i in 0..3 {
+                low[i] = low[i].min(p[i]);
+                high[i] = high[i].max(p[i]);
+            }
+        };
+        let mut any = false;
+        let (models, parts) = (&self.models, &mut self.parts);
+        items.resolve_each(id, &held, &mut |leaf| {
+            any = true;
+            let (mesh, transformation, special) = match leaf {
+                Drawn::Model {
+                    mesh,
+                    transformation,
+                    ..
+                } => (mesh, transformation, None),
+                Drawn::Special {
+                    base,
+                    transformation,
+                    special,
+                    ..
+                } => (base, transformation, Some(special)),
+            };
+            let Some(model) = items.mesh(mesh) else {
+                return;
+            };
+            let placed = place_item(Affine::IDENTITY, model.ground, false)
+                .then_inner(Affine(*transformation));
+            match special {
+                None => {
+                    for quad in &model.quads {
+                        for p in quad.positions {
+                            include(placed.point(p));
+                        }
+                    }
+                }
+                // The game's own model of it, as [`Self::add_special`] places it.
+                Some(special) => {
+                    let model = match special {
+                        Special::Shield => Model::Shield,
+                        Special::Trident => Model::Trident,
+                        Special::Other => return,
+                    };
+                    parts.clear();
+                    models.draw(model, Pose::Rest, parts);
+                    for part in parts.iter() {
+                        let to = placed.then_inner(part.transform);
+                        let quads =
+                            part.first_quad as usize..(part.first_quad + part.quads) as usize;
+                        for face in &models.quads()[quads] {
+                            for [x, y, z, ..] in face.corners {
+                                include(to.point([x / 16.0, y / 16.0, z / 16.0]));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        self.items = Some(items);
+        // (A model without a corner is a box of no size at the origin.)
+        any.then(|| bounds.unwrap_or(([0.0; 3], [0.0; 3])))
+    }
+
+    /// Adds the shadow of an entity at `here` (`from` the camera), as the players' are
+    /// added (`EntityRenderer.extractShadow`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_shadow(
+        &mut self,
+        here: [f64; 3],
+        from: [f32; 3],
+        radius: f32,
+        strength: f32,
+        away: f64,
+        frame: &Frame,
+        terrain: &Terrain,
+        table: &BlockTable,
+        seen: &PlayerView<'_>,
+    ) {
+        if !self.show_shadows || self.shadow_picture.is_none() {
+            return;
+        }
+        let ground = |pos: [i32; 3]| {
+            let below = terrain.probe([pos[0], pos[1] - 1, pos[2]])?;
+            let bounds = table.shadow_ground(u32::from(below.block))?;
+            let over = terrain.probe(pos)?;
+            let sky = i32::from(over.sky_light) - seen.sky_darken;
+            Some(Ground {
+                bounds,
+                light: sky.max(i32::from(over.block_light)),
+            })
+        };
+        self.pieces.clear();
+        shadow::pieces(
+            here,
+            radius,
+            shadow::power(away, strength),
+            frame.environment.ambient_light,
+            ground,
+            &mut self.pieces,
+        );
+        let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
+        self.stats.overflowed += self.pieces.len().saturating_sub(room) as u64;
+        self.shadows
+            .extend(self.pieces.iter().take(room).map(|&piece| ShadowRun {
+                origin: from,
+                radius: radius.min(32.0),
+                piece,
+            }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(size: [f32; 2], age: i32) -> EntityRecord {
+        EntityRecord {
+            id: 1,
+            uuid: 0,
+            entity_type: 0,
+            position: [0.0; 3],
+            old_position: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            old_rot: (0.0, 0.0),
+            on_ground: false,
+            pose: 0,
+            baby: false,
+            age,
+            size,
+            eye_height: 0.0,
+            flags: 0,
+            vehicle: None,
+            look: None,
+            avatar: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn each_kind_is_drawn_from_as_far_as_the_games() {
+        let orb = Look::Orb { icon: 0 };
+        // A box of half a block: 32 blocks, more with a longer view.
+        let e = record([0.5, 0.5], 10);
+        assert!(in_reach(&e, &orb, 31.9 * 31.9, 1.0));
+        assert!(!in_reach(&e, &orb, 32.0 * 32.0, 1.0));
+        assert!(in_reach(&e, &orb, 79.9 * 79.9, 2.5));
+        // Arrows ten times as far.
+        let arrow = Look::Arrow {
+            tip: Tip::Plain,
+            shake: 0,
+        };
+        assert!(in_reach(&e, &arrow, 319.0 * 319.0, 1.0));
+        assert!(!in_reach(&e, &arrow, 320.0 * 320.0, 1.0));
+        // Thrown things four times as far whatever the view, and not in the face of
+        // who threw them.
+        let thrown = Look::Thrown {
+            stack: Stack::empty(),
+            scale: 1.0,
+            bright: false,
+        };
+        let e = record([0.25, 0.25], 10);
+        assert!(in_reach(&e, &thrown, 63.9 * 63.9, 2.5));
+        assert!(!in_reach(&e, &thrown, 64.0 * 64.0, 2.5));
+        assert!(!in_reach(&record([0.25, 0.25], 1), &thrown, 12.0, 1.0));
+        assert!(in_reach(&record([0.25, 0.25], 1), &thrown, 12.25, 1.0));
+        assert!(in_reach(&record([0.25, 0.25], 2), &thrown, 12.0, 1.0));
+        // A rocket on its player's back is not drawn; a crystal with a beam always is.
+        let rocket = |attached| Look::Firework {
+            stack: Stack::empty(),
+            angled: false,
+            attached,
+        };
+        assert!(in_reach(&e, &rocket(false), 4095.0, 1.0));
+        assert!(!in_reach(&e, &rocket(false), 4096.0, 1.0));
+        assert!(!in_reach(&e, &rocket(true), 1.0, 1.0));
+        let crystal = |beam| Look::EndCrystal {
+            time: 0,
+            bottom: true,
+            beam,
+        };
+        let large = record([2.0, 2.0], 5);
+        assert!(!in_reach(&large, &crystal(None), 1.0e6, 1.0));
+        assert!(in_reach(&large, &crystal(Some([0; 3])), 1.0e6, 1.0));
+    }
+
+    #[test]
+    fn stacks_are_drawn_as_a_few_items() {
+        let amounts = [0, 1, 2, 16, 17, 32, 33, 48, 49, 64, 99].map(rendered_amount);
+        assert_eq!(amounts, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 5]);
+    }
+
+    #[test]
+    fn flat_items_lie_behind_each_other_about_their_middle() {
+        let mut places = Vec::new();
+        scatter(3, 7, 0.03125, |p| places.push(p));
+        let step = 0.03125 * 1.5;
+        assert_eq!(places.len(), 3);
+        assert_eq!(places[0], [0.0, 0.0, -step]);
+        for (i, p) in places.iter().enumerate() {
+            assert!((p[2] - (i as f32 - 1.0) * step).abs() < 1e-6, "{p:?}");
+            assert!(
+                p[0].abs() <= APART * 0.5 && p[1].abs() <= APART * 0.5,
+                "{p:?}"
+            );
+        }
+        // The same stack lies the same way every frame.
+        let mut again = Vec::new();
+        scatter(3, 7, 0.03125, |p| again.push(p));
+        assert_eq!(places, again);
+    }
+
+    #[test]
+    fn thick_items_are_scattered_about_the_first() {
+        let mut places = Vec::new();
+        scatter(5, 1, 0.5, |p| places.push(p));
+        assert_eq!(places.len(), 5);
+        assert_eq!(places[0], [0.0; 3]);
+        assert!(
+            places[1..]
+                .iter()
+                .all(|p| p.iter().all(|c| c.abs() <= APART))
+        );
+        assert!(places[1..].iter().any(|p| p[2] != 0.0));
+    }
+
+    #[test]
+    fn a_model_turned_to_the_camera_shows_it_its_front() {
+        // Looking south (along z): the model's right is the camera's (west), and its
+        // z comes towards the eye.
+        let axes = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let t = towards(axes);
+        assert_eq!(t.point([1.0, 0.0, 0.0]), [-1.0, 0.0, 0.0]);
+        assert_eq!(t.point([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]);
+        assert_eq!(t.point([0.0, 0.0, 1.0]), [0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn a_crystal_floats_between_its_bounds() {
+        let ys: Vec<f32> = (0..200).map(|t| crystal_y(t as f32 * 0.37)).collect();
+        let (low, high) = ys
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(l, h), y| (l.min(*y), h.max(*y)));
+        assert!((-1.4..-1.39).contains(&low), "{low}");
+        assert!((-0.61..=-0.6).contains(&high), "{high}");
+    }
+
+    #[test]
+    fn a_crystals_slab_is_shown_as_the_server_says() {
+        let mut m = Moved {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            then: Affine::IDENTITY,
+        };
+        assert!(crystal_part("base", &mut m, 3.0, true));
+        assert!(!crystal_part("base", &mut m, 3.0, false));
+        assert_eq!(m.then, Affine::IDENTITY);
+        assert!(crystal_part("outer_glass", &mut m, 3.0, false));
+        assert_eq!(m.position[1], crystal_y(3.0) * 8.0);
+        assert_ne!(m.then, Affine::IDENTITY);
+    }
+
+    #[test]
+    fn an_orb_is_green_and_covers_half() {
+        for age in [0.0, 1.5, 7.0, 100.25] {
+            let c = orb_colour(age);
+            assert_eq!(c >> 24, 128);
+            assert_eq!(c >> 8 & 0xFF, 255);
+            assert!(c >> 16 & 0xFF <= 51, "blue is a fifth at most");
+        }
+        // At age 0 its red is a half.
+        assert_eq!(orb_colour(0.0) & 0xFF, 127);
+    }
+
+    #[test]
+    fn an_entity_is_turned_between_its_ticks() {
+        let mut e = record([0.5, 0.5], 3);
+        e.old_rot = (350.0, 10.0);
+        e.y_rot = 10.0;
+        e.x_rot = 30.0;
+        assert_eq!(turned(&e, 1.0), (10.0, 30.0));
+        // The short way round.
+        assert_eq!(turned(&e, 0.5), (360.0, 20.0));
+    }
+}
