@@ -574,11 +574,56 @@ pub const LIT_QUAD: Record = Record {
             name: "light_cd",
             ty: Ty::Uint,
             doc: "The same for corners c and d.",
+/// One particle: a square that faces the camera.
+pub const PARTICLE: Record = Record {
+    name: "particle",
+    doc: "One particle: record number gl_InstanceIndex from the offset in push constants.",
+    fields: &[
+        Field {
+            name: "old",
+            ty: Ty::Vec3,
+            doc: "Where its middle was a tick ago, in blocks from the records' origin.",
+        },
+        Field {
+            name: "size",
+            ty: Ty::Float,
+            doc: "Half its side, in blocks.",
+        },
+        Field {
+            name: "position",
+            ty: Ty::Vec3,
+            doc: "Where its middle is now.",
+        },
+        Field {
+            name: "age",
+            ty: Ty::Float,
+            doc: "Its age in ticks, for one that grows into its size.",
+        },
+        Field {
+            name: "uv",
+            ty: Ty::Vec4,
+            doc: "Where its picture is read at its left, top, right and bottom.",
+        },
+        Field {
+            name: "colour",
+            ty: Ty::Uint,
+            doc: "What the picture is multiplied by: red in the low byte, then green, blue and alpha.",
+        },
+        Field {
+            name: "light",
+            ty: Ty::Uint,
+            doc: "Block light in the low half and sky light in the high one, each 0 to 240.",
+        },
+        Field {
+            name: "lifetime",
+            ty: Ty::Float,
+            doc: "Its lifetime in ticks, for one that grows into its size over a thirty-second of it; 0 for one that does not grow.",
         },
         Field {
             name: "texture",
             ty: Ty::Uint,
             doc: "An index into the texture table.",
+            doc: "The sheet its picture is in, an index into the texture table.",
         },
     ],
 };
@@ -598,6 +643,7 @@ pub const RECORDS: [&Record; 13] = [
     &CRACK,
     &WEATHER,
     &LIT_QUAD,
+    &PARTICLE,
 ];
 
 /// The text of `glsl/include/world.glsl`.

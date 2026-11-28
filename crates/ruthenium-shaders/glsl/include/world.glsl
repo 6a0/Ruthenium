@@ -413,4 +413,50 @@ uint lit_quad_light_cd(uint at) {
 // An index into the texture table.
 uint lit_quad_texture(uint at) {
     return frame_words[at + 26u];
+// One particle: record number gl_InstanceIndex from the offset in push constants.
+#define PARTICLE_WORDS 16u
+
+// Where its middle was a tick ago, in blocks from the records' origin.
+vec3 particle_old(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]));
+}
+
+// Half its side, in blocks.
+float particle_size(uint at) {
+    return uintBitsToFloat(frame_words[at + 3u]);
+}
+
+// Where its middle is now.
+vec3 particle_position(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]), uintBitsToFloat(frame_words[at + 6u]));
+}
+
+// Its age in ticks, for one that grows into its size.
+float particle_age(uint at) {
+    return uintBitsToFloat(frame_words[at + 7u]);
+}
+
+// Where its picture is read at its left, top, right and bottom.
+vec4 particle_uv(uint at) {
+    return vec4(uintBitsToFloat(frame_words[at + 8u]), uintBitsToFloat(frame_words[at + 9u]), uintBitsToFloat(frame_words[at + 10u]), uintBitsToFloat(frame_words[at + 11u]));
+}
+
+// What the picture is multiplied by: red in the low byte, then green, blue and alpha.
+uint particle_colour(uint at) {
+    return frame_words[at + 12u];
+}
+
+// Block light in the low half and sky light in the high one, each 0 to 240.
+uint particle_light(uint at) {
+    return frame_words[at + 13u];
+}
+
+// Its lifetime in ticks, for one that grows into its size over a thirty-second of it; 0 for one that does not grow.
+float particle_lifetime(uint at) {
+    return uintBitsToFloat(frame_words[at + 14u]);
+}
+
+// The sheet its picture is in, an index into the texture table.
+uint particle_texture(uint at) {
+    return frame_words[at + 15u];
 }

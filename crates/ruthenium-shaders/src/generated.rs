@@ -58,6 +58,12 @@ pub static OVERLAY_FRAG: Spirv = crate::spirv!("overlay.frag");
 /// `glsl/overlay.vert`
 pub static OVERLAY_VERT: Spirv = crate::spirv!("overlay.vert");
 
+/// `glsl/particle.frag`
+pub static PARTICLE_FRAG: Spirv = crate::spirv!("particle.frag");
+
+/// `glsl/particle.vert`
+pub static PARTICLE_VERT: Spirv = crate::spirv!("particle.vert");
+
 /// `glsl/shadow.vert`
 pub static SHADOW_VERT: Spirv = crate::spirv!("shadow.vert");
 
@@ -156,6 +162,8 @@ pub static ALL: &[&Spirv] = &[
     &OUTLINE_VERT,
     &OVERLAY_FRAG,
     &OVERLAY_VERT,
+    &PARTICLE_FRAG,
+    &PARTICLE_VERT,
     &SHADOW_VERT,
     &SHAPE_FRAG,
     &SHAPE_VERT,
