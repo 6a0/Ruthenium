@@ -46,6 +46,74 @@ impl JavaRandom {
     }
 }
 
+/// `nextDouble` as vanilla's `BitRandomSource` draws it.
+impl JavaRandom {
+    /// `nextDouble`: 26 bits over 27, in [0, 1).
+    pub fn next_double(&mut self) -> f64 {
+        let upper = i64::from(self.next(26));
+        let lower = i64::from(self.next(27));
+        ((upper << 27) + lower) as f64 * 1.110_223_024_625_156_5e-16
+    }
+}
+
+/// Vanilla's `LegacyRandomSource`: `java.util.Random`'s generator with vanilla's own
+/// draws on top (`BitRandomSource`) and its bell curve (`MarsagliaPolarGaussian`, which
+/// keeps the second value of each pair for the next call).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegacyRandom {
+    bits: JavaRandom,
+    next_gaussian: Option<f64>,
+}
+
+impl LegacyRandom {
+    pub fn new(seed: i64) -> LegacyRandom {
+        LegacyRandom {
+            bits: JavaRandom::new(seed),
+            next_gaussian: None,
+        }
+    }
+
+    /// `setSeed`: the kept half of a bell-curve pair goes too.
+    pub fn set_seed(&mut self, seed: i64) {
+        *self = LegacyRandom::new(seed);
+    }
+
+    pub fn next(&mut self, bits: u32) -> i32 {
+        self.bits.next(bits)
+    }
+
+    pub fn next_int(&mut self, bound: i32) -> i32 {
+        self.bits.next_int(bound)
+    }
+
+    pub fn next_float(&mut self) -> f32 {
+        self.bits.next_float()
+    }
+
+    pub fn next_double(&mut self) -> f64 {
+        self.bits.next_double()
+    }
+
+    /// `nextGaussian`: a point in the unit disc, off its centre, turned into two
+    /// independent values of a bell curve; this call's and the next's. (`Math.log` is
+    /// fdlibm's here; HotSpot's intrinsic may differ from it by an ulp.)
+    pub fn next_gaussian(&mut self) -> f64 {
+        if let Some(kept) = self.next_gaussian.take() {
+            return kept;
+        }
+        loop {
+            let x = 2.0 * self.next_double() - 1.0;
+            let y = 2.0 * self.next_double() - 1.0;
+            let radius_squared = x * x + y * y;
+            if radius_squared < 1.0 && radius_squared != 0.0 {
+                let multiplier = (-2.0 * libm::log(radius_squared) / radius_squared).sqrt();
+                self.next_gaussian = Some(y * multiplier);
+                return x * multiplier;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +132,30 @@ mod tests {
         r.set_seed(42);
         assert_eq!(r, JavaRandom::new(42));
     }
+
+    #[test]
+    fn floats_doubles_and_bell_curves_are_the_jvms() {
+        // RandomSource.create(42L): nextFloat x 3, nextDouble x 2, nextGaussian x 3.
+        let mut r = LegacyRandom::new(42);
+        let floats: Vec<u32> = (0..3).map(|_| r.next_float().to_bits()).collect();
+        let doubles: Vec<u64> = (0..2).map(|_| r.next_double().to_bits()).collect();
+        let bells: Vec<u64> = (0..3).map(|_| r.next_gaussian().to_bits()).collect();
+        assert_eq!(floats, LEGACY.0);
+        assert_eq!(doubles, LEGACY.1);
+        assert_eq!(bells, LEGACY.2);
+        // The kept half of a pair goes with a new seed.
+        let mut a = LegacyRandom::new(7);
+        a.next_gaussian();
+        a.set_seed(7);
+        assert_eq!(a, LegacyRandom::new(7));
+    }
+
+    /// Printed by the JVM (`ParticleGolden random`, a private tool), as raw bits.
+    const LEGACY: ([u32; 3], [u64; 2], [u64; 3]) = (
+        [0x3f3a419d, 0x3d5fe8a0, 0x3f2ee7bb],
+        [0x3fa88b8027841e70, 0x3fee25776a3774ec],
+        [0x3fd11618765ec424, 0xbfe0cf112d5e46a3, 0xbfec72c6e2101ffd],
+    );
 
     /// Printed by the JVM.
     const JAVA: ([i32; 4], [i32; 4], [i32; 4]) = ([1, 0, 1, 0], [0, 1, 2, 2], [9, 3, 2, 2]);

@@ -169,6 +169,13 @@ pub fn java_pow(base: f64, exponent: f64) -> f64 {
     libm::pow(base, exponent)
 }
 
+/// Java's `Math.cbrt(double)`: fdlibm's, which HotSpot's intrinsic may differ from by an
+/// ulp.
+#[inline]
+pub fn java_cbrt(v: f64) -> f64 {
+    libm::cbrt(v)
+}
+
 /// Java's `Math.min(float, float)`: NaN when either is, and -0 below +0.
 #[inline]
 pub fn java_min(a: f32, b: f32) -> f32 {
