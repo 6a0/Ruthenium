@@ -395,14 +395,13 @@ pub fn load_world_assets_from(
     // What is held: every item definition's models, with the atlas of the items' own
     // pictures.
     let items_started = std::time::Instant::now();
-    let items = ruthenium_assets::atlas::atlas_def("items")
-        .and_then(|def| {
-            ruthenium_assets::atlas::build(resources, def, &options)
-                .inspect_err(|e| eprintln!("[ruthenium] no item atlas: {e}"))
-                .ok()
-        })
-        .map(|item_atlas| {
-            let models = ItemModels::bake(resources, &atlas, &item_atlas, grass_map.as_ref());
+    let item_atlas = ruthenium_assets::atlas::atlas_def("items").and_then(|def| {
+        ruthenium_assets::atlas::build(resources, def, &options)
+            .inspect_err(|e| eprintln!("[ruthenium] no item atlas: {e}"))
+            .ok()
+    });
+    let items = item_atlas.as_ref().map(|item_atlas| {
+            let models = ItemModels::bake(resources, &atlas, item_atlas, grass_map.as_ref());
             for w in &models.warnings {
                 eprintln!("[ruthenium] item models: {w}");
             }
@@ -467,6 +466,28 @@ pub fn load_world_assets_from(
     if let Some(b) = &mut block_entities {
         b.items = items;
     }
+    // What particles are drawn from: their own atlas, each kind's pictures in it, and
+    // the pictures of the items' pieces (in the two atlases above).
+    let particles = ruthenium_assets::particle::ParticleSprites::load(
+        resources,
+        &atlas,
+        item_atlas.as_ref(),
+        &options,
+    )
+    .inspect_err(|e| eprintln!("[ruthenium] no particles: {e}"))
+    .ok();
+    if let Some(p) = &particles {
+        for w in p.warnings.iter().take(8) {
+            eprintln!("[ruthenium] particles: {w}");
+        }
+        eprintln!(
+            "[ruthenium] particle atlas {}x{}, {} kinds with pictures",
+            p.atlas.width,
+            p.atlas.height,
+            p.sets.iter().filter(|s| !s.is_empty()).count(),
+        );
+    }
+    go_on()?;
     let fluids = ruthenium_render::terrain::FluidModels::from_atlas(&atlas);
     let table = BlockTable::load(&exports, models, fluids, grass_default, &|tag, block| {
         tags.iter()
@@ -530,6 +551,7 @@ pub fn load_world_assets_from(
                 Some(((*n).to_owned(), image))
             })
             .collect(),
+        particles,
     })
 }
 

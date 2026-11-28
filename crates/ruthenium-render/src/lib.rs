@@ -15,6 +15,7 @@ mod colour_check;
 mod gui;
 mod hud;
 mod overlay;
+mod particles;
 mod pipelines;
 #[cfg(test)]
 mod reflect;
@@ -38,6 +39,7 @@ pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hud::{HudParams, HudStats};
 pub use overlay::{LINES as OVERLAY_LINES, Overlay, OverlayStats};
+pub use particles::ParticleStats;
 pub use pipelines::PipelineId;
 pub use sky::{MOON_PHASES, SkyImage, SkyImages, SkyOrder};
 pub use sky_check::SkyCheckReport;
@@ -198,6 +200,8 @@ struct Seen {
     look: Look,
     front: Option<Front>,
     size: [f32; 2],
+    /// The camera as the particles face it.
+    particles: particles::ParticleCamera,
 }
 
 /// What is in front of the world in a frame: the quad of the picture of water, and the
@@ -215,6 +219,11 @@ struct Overhead<'a> {
     cloud_fog_end: f32,
     frame: u64,
     weather: Option<&'a mut WeatherRenderer>,
+    /// The particles, and the camera they face.
+    particles: Option<(
+        &'a mut particles::ParticleRenderer,
+        particles::ParticleCamera,
+    )>,
 }
 
 /// Draws the world and its sky into `pass`, which has a depth attachment, in the order
@@ -277,6 +286,23 @@ unsafe fn draw_world(
             unsafe { m.draw(pass, frame_data, textures, view, &look.fog, size, when) };
         }
     };
+    // The particles that are not blended, with the world's solid things.
+    let mut particles = overhead
+        .particles
+        .zip(world.shared())
+        .and_then(|(p, shared)| {
+            let (world_record, matrix) =
+                terrain::world::write_world(frame_data, view, [1.0, 1.0], shared.0)?;
+            Some((p.0, p.1, (matrix, world_record)))
+        });
+    if let Some((p, camera, records)) = &mut particles {
+        // SAFETY: the caller's; the records were written just above.
+        unsafe {
+            p.draw(
+                pass, frame_data, *records, textures, &look.fog, camera, false,
+            )
+        };
+    }
     draw_marks(pass, frame_data, When::Solid);
     if order == SkyOrder::Late {
         draw_sky(pass, frame_data, true);
@@ -289,6 +315,15 @@ unsafe fn draw_world(
     if let Some(((models, _), _)) = &mut models {
         // SAFETY: the caller's; `draw` has run for this frame just above.
         unsafe { models.draw_over(pass) };
+    }
+    // The particles that are blended, after the translucent terrain as vanilla has them.
+    if let Some((p, camera, records)) = &mut particles {
+        // SAFETY: the caller's; the records were written with the solid ones'.
+        unsafe {
+            p.draw(
+                pass, frame_data, *records, textures, &look.fog, camera, true,
+            )
+        };
     }
     // Then the clouds and the weather, as vanilla draws them after the translucent
     // terrain.
@@ -479,6 +514,8 @@ pub struct Renderer {
     /// Rain and snow, once the world's assets are loaded; whether they are drawn, and
     /// the Weather Radius option.
     weather: Option<WeatherRenderer>,
+    particles: Option<particles::ParticleRenderer>,
+    show_particles: bool,
     show_weather: bool,
     weather_radius: u32,
     /// A game time to scroll rain and snow to instead of the level's (for pictures).
@@ -625,6 +662,8 @@ impl Renderer {
             cloud_options: CloudOptions::default(),
             cloud_time: None,
             weather: None,
+            particles: None,
+            show_particles: true,
             show_weather: true,
             weather_radius: weather::MAX_RADIUS,
             weather_time: None,
@@ -703,6 +742,14 @@ impl Renderer {
             };
             let (rain, snow) = (picture(&assets.rain), picture(&assets.snow));
             self.weather = Some(WeatherRenderer::new(rain, snow));
+            self.particles = assets.particles.take().and_then(|sprites| {
+                particles::ParticleRenderer::new(&mut self.textures, &mut self.uploads, sprites)
+                    .inspect_err(|e| eprintln!("[render] no particles: {e}"))
+                    .ok()
+            });
+            if let Some(p) = &mut self.particles {
+                p.set_on(self.show_particles);
+            }
             self.block_entities = assets.block_entities.take().and_then(|models| {
                 BlockEntityRenderer::new(&gpu, &mut self.textures, &mut self.uploads, models)
                     .inspect_err(|e| eprintln!("[render] no block entities: {e}"))
@@ -805,6 +852,24 @@ impl Renderer {
         let (rain, snow) = (picture(&assets.rain), picture(&assets.snow));
         let underwater = picture(&assets.underwater);
         self.weather = Some(WeatherRenderer::new(rain, snow));
+        match (&mut self.particles, assets.particles.take()) {
+            (Some(p), Some(sprites)) => {
+                p.replace(&mut self.textures, &mut self.uploads, sprites)?;
+            }
+            (old, new) => {
+                if let Some(old) = old.take() {
+                    old.destroy(&mut self.textures);
+                }
+                *old = new.and_then(|sprites| {
+                    particles::ParticleRenderer::new(&mut self.textures, &mut self.uploads, sprites)
+                        .inspect_err(|e| eprintln!("[render] no particles: {e}"))
+                        .ok()
+                });
+                if let Some(p) = old {
+                    p.set_on(self.show_particles);
+                }
+            }
+        }
         if let Some(old) = std::mem::replace(&mut self.underwater, underwater) {
             self.textures.destroy(old);
         }
@@ -869,6 +934,26 @@ impl Renderer {
 
     pub fn clouds(&self) -> CloudOptions {
         self.cloud_options
+    }
+
+    /// Whether particles are drawn (they are unless said otherwise: a development
+    /// switch).
+    pub fn set_particles(&mut self, on: bool) {
+        self.show_particles = on;
+        if let Some(p) = &mut self.particles {
+            p.set_on(on);
+        }
+    }
+
+    pub fn particles(&self) -> bool {
+        self.show_particles
+    }
+
+    /// How many particles the last frame drew and left out.
+    pub fn particle_stats(&self) -> Option<ParticleStats> {
+        self.particles
+            .as_ref()
+            .map(particles::ParticleRenderer::stats)
     }
 
     /// Whether rain and snow are drawn (they are unless said otherwise).
@@ -1664,6 +1749,19 @@ impl Renderer {
                 if let Some(models) = &mut self.block_entities {
                     models.stage(&mut self.textures, &mut self.uploads);
                 }
+                if let Some(p) = &mut self.particles {
+                    let items = self
+                        .block_entities
+                        .as_ref()
+                        .and_then(BlockEntityRenderer::particle_item_atlas);
+                    p.prepare(
+                        w.frame,
+                        w.scene,
+                        &renderer.particle_sources(items),
+                        camera.position,
+                        &self.textures,
+                    );
+                }
                 if let Some(hud) = &mut self.hud {
                     hud.stage(&mut self.textures, &mut self.uploads);
                 }
@@ -1686,12 +1784,20 @@ impl Renderer {
                     fov: HAND_FOV * fov_scale,
                     ..camera
                 };
+                // Particles face the camera as it looks, not as its steps sway it.
+                let [_, right, up] = camera.axes();
                 Some(Seen {
                     view: View::moved(&camera, aspect, &bob.0),
                     hand: View::new(&hand, aspect),
                     look,
                     front,
                     size,
+                    particles: particles::ParticleCamera {
+                        position: camera.position,
+                        right,
+                        up,
+                        partial_tick: w.partial_tick,
+                    },
                 })
             }
             _ => None,
@@ -1892,6 +1998,7 @@ impl Renderer {
                                     cloud_fog_end: seen.look.cloud_fog_end,
                                     frame: number,
                                     weather: self.weather.as_mut(),
+                                    particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                                 },
                             );
                             // The HUD stays under a menu, and is blurred with the world.
@@ -2073,6 +2180,7 @@ impl Renderer {
                                 cloud_fog_end: seen.look.cloud_fog_end,
                                 frame: number,
                                 weather: self.weather.as_mut(),
+                                particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                             },
                         );
                         // The HUD, over the world and the hands.

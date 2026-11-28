@@ -1,0 +1,542 @@
+//! Particles: squares that face the camera, each showing a sprite of the particle atlas
+//! or a piece of a block's or an item's picture, lit by the light map where the particle
+//! is, drawn between where it was a tick ago and where it is.
+//!
+//! The game thread publishes the particles once a tick ([`ParticleSnapshot`]). When a
+//! new snapshot arrives its records are written out once, as the GPU reads them, into
+//! two lists kept from tick to tick: what is drawn with the world's solid things
+//! (vanilla's opaque particle layers) and what is blended over the translucent terrain
+//! (its translucent layers). A frame copies the lists into its data and draws each
+//! with one instanced draw; where a particle lies between its two places, and how far a
+//! growing one has grown, is the vertex shader's work. So a frame's cost is a copy, and
+//! nothing is allocated once the lists have grown to their size.
+//!
+//! A record names its sheet (the particle atlas, the block atlas or the items'), so
+//! one draw mixes them.
+
+use std::collections::HashMap;
+
+use ruthenium_assets::model::ParticleSprite;
+use ruthenium_assets::particle::{ParticleSprites, PieceSheet};
+use ruthenium_data::v26_3::registries::Block;
+use ruthenium_gpu::{FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing};
+use ruthenium_shaders::interface::PARTICLE;
+use ruthenium_sim::particle::{ParticleRecord, ParticleSnapshot, Sprite};
+use ruthenium_sim::scene::{Frame, Scene};
+
+use crate::atmosphere::Fog;
+use crate::pipelines::PipelineId;
+use crate::terrain::table::{BlockTable, Tint};
+use crate::terrain::tint::{BiomeColour, BiomeTints, TintScratch};
+
+/// Bytes of a PARTICLE record.
+const RECORD_BYTES: usize = PARTICLE.words() as usize * 4;
+
+/// Biome colours kept for the blocks whose pieces fly: more than a fight breaks.
+const MAX_TINTS: usize = 4096;
+
+/// How many particles the last frame drew, and how many it left out for want of room
+/// in the frame's data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParticleStats {
+    pub drawn: u32,
+    pub left_out: u32,
+}
+
+/// The sheets a record's picture can be in, and what block pieces are made from.
+pub(crate) struct Sources<'a> {
+    pub table: &'a BlockTable,
+    pub biomes: &'a BiomeTints,
+    pub blend_radius: u8,
+    pub block_atlas: TextureId,
+    pub item_atlas: Option<TextureId>,
+}
+
+/// The frame's camera as the particles' shader takes it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParticleCamera {
+    pub position: [f64; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub partial_tick: f32,
+}
+
+#[derive(Debug)]
+pub(crate) struct ParticleRenderer {
+    /// The particle atlas.
+    sheet: TextureId,
+    /// By particle type: its pictures in the atlas.
+    sets: Vec<Vec<[f32; 4]>>,
+    /// By item: where its pieces come from.
+    items: Vec<Option<(PieceSheet, ParticleSprite)>>,
+    on: bool,
+    /// The snapshot the lists were written from (which one, and its number), and the
+    /// level it was of.
+    built: Option<(usize, u64, u64)>,
+    /// The block the records' places are counted from.
+    origin: [i32; 3],
+    opaque: Vec<u8>,
+    translucent: Vec<u8>,
+    /// Biome colours by block and kind, as far as pieces have asked for them.
+    tints: HashMap<([i32; 3], u8), u32>,
+    scratch: TintScratch,
+    stats: ParticleStats,
+}
+
+fn sheet_texture(
+    textures: &mut TextureTable,
+    uploads: &mut UploadRing,
+    sprites: &ParticleSprites,
+) -> Result<TextureId, ruthenium_gpu::Error> {
+    let atlas = &sprites.atlas;
+    textures.create_with(
+        uploads,
+        TextureDesc::rgba8(atlas.width, atlas.height),
+        &[&atlas.levels[0].to_rgba8()],
+        ruthenium_gpu::Arrival::NextFrame,
+    )
+}
+
+impl ParticleRenderer {
+    pub fn new(
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        sprites: ParticleSprites,
+    ) -> Result<ParticleRenderer, ruthenium_gpu::Error> {
+        let sheet = sheet_texture(textures, uploads, &sprites)?;
+        Ok(ParticleRenderer {
+            sheet,
+            sets: sprites.sets,
+            items: sprites.items,
+            on: true,
+            built: None,
+            origin: [0; 3],
+            opaque: Vec::new(),
+            translucent: Vec::new(),
+            tints: HashMap::new(),
+            scratch: TintScratch::default(),
+            stats: ParticleStats::default(),
+        })
+    }
+
+    /// Takes a resource reload's pictures in place of the ones it has.
+    pub fn replace(
+        &mut self,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        sprites: ParticleSprites,
+    ) -> Result<(), ruthenium_gpu::Error> {
+        let sheet = sheet_texture(textures, uploads, &sprites)?;
+        textures.destroy(std::mem::replace(&mut self.sheet, sheet));
+        self.sets = sprites.sets;
+        self.items = sprites.items;
+        self.forget();
+        Ok(())
+    }
+
+    /// The pictures go with the renderer.
+    pub fn destroy(self, textures: &mut TextureTable) {
+        textures.destroy(self.sheet);
+    }
+
+    /// Whether particles are drawn (a development switch).
+    pub fn set_on(&mut self, on: bool) {
+        self.on = on;
+    }
+
+    pub fn stats(&self) -> ParticleStats {
+        self.stats
+    }
+
+    /// What was written is of other pictures or another level: written again.
+    fn forget(&mut self) {
+        self.built = None;
+        self.tints.clear();
+        self.opaque.clear();
+        self.translucent.clear();
+    }
+
+    /// Before a frame's draws: takes in the frame's snapshot if it is another than the
+    /// lists were written from.
+    pub fn prepare(
+        &mut self,
+        frame: &Frame,
+        scene: &Scene,
+        sources: &Sources<'_>,
+        camera: [f64; 3],
+        textures: &TextureTable,
+    ) {
+        profiling::scope!("particles_prepare");
+        let snapshot: &ParticleSnapshot = &frame.particles;
+        let identity = (
+            std::ptr::from_ref(snapshot) as usize,
+            snapshot.sequence,
+            frame.epoch,
+        );
+        if self.built == Some(identity) {
+            return;
+        }
+        if self.built.is_none_or(|b| b.2 != frame.epoch) || self.tints.len() > MAX_TINTS {
+            self.tints.clear();
+        }
+        self.built = Some(identity);
+        self.opaque.clear();
+        self.translucent.clear();
+        if !self.on || snapshot.records.is_empty() {
+            return;
+        }
+        self.origin = camera.map(|c| c.floor() as i32);
+        let items = sources.item_atlas.filter(|t| textures.is_ready(*t));
+        for r in &snapshot.records {
+            let Some(look) = self.look(r, scene, sources, items) else {
+                continue;
+            };
+            let out = if look.translucent {
+                &mut self.translucent
+            } else {
+                &mut self.opaque
+            };
+            let at = out.len();
+            out.resize(at + RECORD_BYTES, 0);
+            let record = <&mut [u8; RECORD_BYTES]>::try_from(&mut out[at..]).expect("its size");
+            write_record(record, r, &look, self.origin);
+        }
+    }
+
+    /// Which sheet a particle's picture is in, where, what it is multiplied by and
+    /// whether it is blended. `None` for a picture that is not there (an item's, while
+    /// the items' atlas has not arrived).
+    fn look(
+        &mut self,
+        r: &ParticleRecord,
+        scene: &Scene,
+        sources: &Sources<'_>,
+        items: Option<TextureId>,
+    ) -> Option<Look> {
+        let [red, green, blue, alpha] = r.colour;
+        match r.sprite {
+            Sprite::Sheet { set, pick } => {
+                let set = self.sets.get(set as usize)?;
+                let uv = *set.get(pick.index(set.len()))?;
+                Some(Look {
+                    texture: self.sheet,
+                    uv,
+                    colour: r.colour,
+                    translucent: r.translucent,
+                })
+            }
+            Sprite::Block {
+                state,
+                tint_at,
+                piece,
+            } => {
+                let sprite = sources.table.models.particle(state);
+                let tint = self.block_tint(scene, sources, state, tint_at);
+                let scale = |c: f32, shift: u32| c * (((tint >> shift) & 0xFF) as f32 / 255.0);
+                Some(Look {
+                    texture: sources.block_atlas,
+                    uv: piece_uv(sprite.uv, piece),
+                    colour: [scale(red, 16), scale(green, 8), scale(blue, 0), alpha],
+                    translucent: sprite.translucent,
+                })
+            }
+            Sprite::Item { item, piece } => {
+                let (sheet, sprite) = (*self.items.get(usize::try_from(item).ok()?)?)?;
+                let texture = match sheet {
+                    PieceSheet::Blocks => sources.block_atlas,
+                    PieceSheet::Items => items?,
+                };
+                Some(Look {
+                    texture,
+                    uv: piece_uv(sprite.uv, piece),
+                    colour: r.colour,
+                    translucent: sprite.translucent,
+                })
+            }
+        }
+    }
+
+    /// What a block's pieces are multiplied by (`colorAsTerrainParticle` of its first
+    /// tint layer), 0xRRGGBB: white for a block that is not coloured, and for grass
+    /// blocks, whose pieces are of their dirt.
+    fn block_tint(
+        &mut self,
+        scene: &Scene,
+        sources: &Sources<'_>,
+        state: u32,
+        at: [i32; 3],
+    ) -> u32 {
+        const WHITE: u32 = 0xFF_FFFF;
+        if state as usize >= sources.table.states.len() {
+            return WHITE;
+        }
+        let info = sources.table.state(state);
+        let (first, count) = info.tints;
+        if count == 0 || u32::from(info.block) == Block::GrassBlock as u32 {
+            return WHITE;
+        }
+        let (kind, dy, hand) = match sources.table.tints.get(first as usize) {
+            Some(&Tint::Constant(c)) => return c & WHITE,
+            Some(&Tint::Biome { kind, dy, hand }) => (kind, dy, hand),
+            None => return WHITE,
+        };
+        let block = [at[0], at[1] + i32::from(dy), at[2]];
+        if let Some(&known) = self.tints.get(&(block, kind as u8)) {
+            return known;
+        }
+        let colour = self
+            .biome_colour(scene, sources, kind, block)
+            .unwrap_or(hand)
+            & WHITE;
+        self.tints.insert((block, kind as u8), colour);
+        colour
+    }
+
+    /// A biome colour at a block, blended as the terrain's.
+    fn biome_colour(
+        &mut self,
+        scene: &Scene,
+        sources: &Sources<'_>,
+        kind: BiomeColour,
+        block: [i32; 3],
+    ) -> Option<u32> {
+        let section = block.map(|c| c >> 4);
+        let neighbourhood = scene.pin(section)?;
+        self.scratch.clear();
+        self.scratch.colour(
+            &neighbourhood,
+            sources.biomes,
+            sources.blend_radius,
+            kind,
+            [block[0] & 15, block[1] & 15, block[2] & 15],
+        )
+    }
+
+    /// Draws one of the two lists: the particles drawn with the world's solid things, or
+    /// (`translucent`) those blended over what is behind them. `records` are the word
+    /// offsets of the frame's WORLD_MATRIX and WORLD records.
+    ///
+    /// # Safety
+    /// `pass` is of the frame being recorded and has a depth attachment, the records were
+    /// written this frame, and the block atlas and the light map have arrived.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        records: (u32, u32),
+        textures: &TextureTable,
+        fog: &Fog,
+        camera: &ParticleCamera,
+        translucent: bool,
+    ) {
+        let (list, pipeline) = if translucent {
+            (&self.translucent, PipelineId::ParticleTranslucent)
+        } else {
+            self.stats = ParticleStats::default();
+            (&self.opaque, PipelineId::ParticleOpaque)
+        };
+        if list.is_empty() || !self.on || !textures.is_ready(self.sheet) {
+            return;
+        }
+        // As many as the frame's data still has room for: the rest is left out.
+        let wanted = list.len() / RECORD_BYTES;
+        let room = frame_data.capacity().saturating_sub(frame_data.used()) as usize / RECORD_BYTES;
+        let count = wanted.min(room.saturating_sub(1));
+        self.stats.left_out += (wanted - count) as u32;
+        if count == 0 {
+            return;
+        }
+        let Some((first, bytes)) = frame_data.alloc(count as u32 * PARTICLE.words(), 4) else {
+            self.stats.left_out += count as u32;
+            return;
+        };
+        bytes.copy_from_slice(&list[..count * RECORD_BYTES]);
+        self.stats.drawn += count as u32;
+        let push = particle_push(records, first, fog, camera, self.origin);
+        // SAFETY: the records were written just above; the rest is the caller's.
+        unsafe { pass.draw(pipeline.index(), &push, 6, count as u32) };
+    }
+}
+
+/// A particle's picture and colour, found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    texture: TextureId,
+    /// Left, top, right, bottom.
+    uv: [f32; 4],
+    colour: [f32; 4],
+    translucent: bool,
+}
+
+/// The quarter of a picture a piece shows (`TerrainParticle.getU0` and its like):
+/// `piece` quarters in from the picture's left and top, mirrored sideways.
+fn piece_uv([u0, v0, u1, v1]: [f32; 4], [uo, vo]: [f32; 2]) -> [f32; 4] {
+    let u = |offset: f32| u0 + (u1 - u0) * offset;
+    let v = |offset: f32| v0 + (v1 - v0) * offset;
+    [
+        u((uo + 1.0) / 4.0),
+        v(vo / 4.0),
+        u(uo / 4.0),
+        v((vo + 1.0) / 4.0),
+    ]
+}
+
+/// Writes one PARTICLE record.
+fn write_record(out: &mut [u8; RECORD_BYTES], r: &ParticleRecord, look: &Look, origin: [i32; 3]) {
+    let from_origin = |p: [f64; 3]| [0, 1, 2].map(|i| (p[i] - f64::from(origin[i])) as f32);
+    let (old, position) = (from_origin(r.old), from_origin(r.position));
+    let (age, lifetime) = r
+        .grow
+        .map_or((0.0, 0.0), |(age, lifetime)| (age as f32, lifetime as f32));
+    // `ARGB.colorFromFloat`'s whole 255ths, red in the low byte.
+    let packed = ruthenium_sim::particle::pack_colour(look.colour);
+    let colour = (packed & 0xFF00_FF00) | (packed >> 16 & 0xFF) | (packed & 0xFF) << 16;
+    let words = [
+        old[0].to_bits(),
+        old[1].to_bits(),
+        old[2].to_bits(),
+        r.size.to_bits(),
+        position[0].to_bits(),
+        position[1].to_bits(),
+        position[2].to_bits(),
+        age.to_bits(),
+        look.uv[0].to_bits(),
+        look.uv[1].to_bits(),
+        look.uv[2].to_bits(),
+        look.uv[3].to_bits(),
+        colour,
+        r.light,
+        lifetime.to_bits(),
+        look.texture.index(),
+    ];
+    let (out, _) = out.as_chunks_mut::<4>();
+    for (w, o) in words.iter().zip(out) {
+        *o = w.to_ne_bytes();
+    }
+}
+
+/// Bytes of `particle.vert`'s and `particle.frag`'s push constants.
+const PUSH_BYTES: usize = 96;
+
+fn particle_push(
+    records: (u32, u32),
+    first: u32,
+    fog: &Fog,
+    camera: &ParticleCamera,
+    origin: [i32; 3],
+) -> [u8; PUSH_BYTES] {
+    let mut push = [0u8; PUSH_BYTES];
+    let mut put = |at: usize, word: [u8; 4]| push[at..at + 4].copy_from_slice(&word);
+    put(0, records.0.to_ne_bytes());
+    put(4, records.1.to_ne_bytes());
+    put(8, first.to_ne_bytes());
+    put(12, 1u32.to_ne_bytes());
+    for (i, c) in fog.colour.iter().enumerate() {
+        put(16 + i * 4, c.to_ne_bytes());
+    }
+    let [environmental, render_distance] = fog.lines();
+    put(32, environmental[0].to_ne_bytes());
+    put(36, environmental[1].to_ne_bytes());
+    put(40, render_distance[0].to_ne_bytes());
+    put(44, render_distance[1].to_ne_bytes());
+    for i in 0..3 {
+        put(48 + i * 4, camera.right[i].to_ne_bytes());
+        put(64 + i * 4, camera.up[i].to_ne_bytes());
+        let from_camera = (f64::from(origin[i]) - camera.position[i]) as f32;
+        put(80 + i * 4, from_camera.to_ne_bytes());
+    }
+    put(60, camera.partial_tick.to_ne_bytes());
+    push
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruthenium_data::v26_3::registries::ParticleType;
+    use ruthenium_sim::particle::Pick;
+
+    fn record() -> ParticleRecord {
+        ParticleRecord {
+            old: [10.25, 64.0, -3.5],
+            position: [10.5, 64.5, -3.0],
+            size: 0.15,
+            grow: Some((3, 12)),
+            colour: [1.0, 0.6, 0.0, 0.5],
+            light: 7 << 4 | 15 << 20,
+            sprite: Sprite::Sheet {
+                set: ParticleType::Crit,
+                pick: Pick::First,
+            },
+            translucent: false,
+        }
+    }
+
+    fn word(bytes: &[u8], field: &str) -> u32 {
+        let at = PARTICLE.offset(field) as usize * 4;
+        u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_record_is_written_where_the_shader_reads_it() {
+        let look = Look {
+            texture: TextureId::MISSING,
+            uv: [0.25, 0.5, 0.75, 1.0],
+            colour: [1.0, 0.6, 0.0, 0.5],
+            translucent: false,
+        };
+        let mut out = [0u8; RECORD_BYTES];
+        write_record(&mut out, &record(), &look, [10, 64, -4]);
+        assert_eq!(RECORD_BYTES, 64);
+        assert_eq!(f32::from_bits(word(&out, "old")), 0.25);
+        assert_eq!(f32::from_bits(word(&out, "size")), 0.15);
+        assert_eq!(f32::from_bits(word(&out, "position")), 0.5);
+        assert_eq!(f32::from_bits(word(&out[8..], "position")), 1.0);
+        assert_eq!(f32::from_bits(word(&out, "age")), 3.0);
+        assert_eq!(f32::from_bits(word(&out, "lifetime")), 12.0);
+        assert_eq!(f32::from_bits(word(&out, "uv")), 0.25);
+        // Red in the low byte: 255, 153, 0, and half alpha rounded down.
+        assert_eq!(word(&out, "colour"), 0x7F00_99FF);
+        // Block light in the low half, sky light in the high one, in sixteenths.
+        assert_eq!(word(&out, "light"), 112 | 240 << 16);
+        assert_eq!(word(&out, "texture"), TextureId::MISSING.index());
+        // One that does not grow has no lifetime.
+        let still = ParticleRecord {
+            grow: None,
+            ..record()
+        };
+        write_record(&mut out, &still, &look, [0; 3]);
+        assert_eq!(f32::from_bits(word(&out, "lifetime")), 0.0);
+    }
+
+    #[test]
+    fn a_piece_is_a_quarter_of_its_picture_mirrored() {
+        // A picture from 0.5 to 0.75 across and 0 to 0.5 down; a piece two quarters in
+        // across and none down.
+        let uv = piece_uv([0.5, 0.0, 0.75, 0.5], [2.0, 0.0]);
+        assert_eq!(uv, [0.6875, 0.0, 0.625, 0.125]);
+        // Its left is to the right of its right: mirrored.
+        assert!(uv[0] > uv[2]);
+    }
+
+    #[test]
+    fn the_push_constants_are_laid_out_as_the_shader_declares_them() {
+        let camera = ParticleCamera {
+            position: [10.75, 65.0, -3.5],
+            right: [1.0, 2.0, 3.0],
+            up: [4.0, 5.0, 6.0],
+            partial_tick: 0.25,
+        };
+        let push = particle_push((7, 9), 11, &Fog::NONE, &camera, [10, 64, -4]);
+        let word = |at: usize| u32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12)], [7, 9, 11, 1]);
+        assert_eq!(f32::from_bits(word(48)), 1.0);
+        assert_eq!(f32::from_bits(word(60)), 0.25);
+        assert_eq!(f32::from_bits(word(72)), 6.0);
+        // The origin from the camera.
+        assert_eq!(
+            [80, 84, 88].map(|at| f32::from_bits(word(at))),
+            [-0.75, -1.0, -0.5]
+        );
+    }
+}

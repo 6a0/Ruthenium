@@ -1417,6 +1417,11 @@ impl BlockEntityRenderer {
         self.stats
     }
 
+    /// The items' atlas, which the pieces of items that particles are made of are in.
+    pub(crate) fn particle_item_atlas(&self) -> Option<TextureId> {
+        self.item_atlas
+    }
+
     /// Whether entities cast shadows (the game's Entity Shadows option).
     pub fn set_shadows(&mut self, on: bool) {
         self.show_shadows = on;

@@ -12,7 +12,7 @@ mod sort;
 pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod testing;
-mod tint;
+pub(crate) mod tint;
 mod tracker;
 mod visibility;
 pub(crate) mod world;

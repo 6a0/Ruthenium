@@ -100,10 +100,15 @@ pub enum PipelineId {
     Vignette,
     /// A menu's layer laid over the world behind it.
     Layer,
+    /// Particles: those drawn with the world's solid things, and those blended over
+    /// what is behind them. Both test and write the depth, as vanilla's.
+    ParticleOpaque,
+    ParticleTranslucent,
 }
 
 impl PipelineId {
     pub const ALL: [PipelineId; 53] = [
+    pub const ALL: [PipelineId; 49] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -157,6 +162,8 @@ impl PipelineId {
         PipelineId::Crosshair,
         PipelineId::Vignette,
         PipelineId::Layer,
+        PipelineId::ParticleOpaque,
+        PipelineId::ParticleTranslucent,
     ];
 
     /// The pipeline that draws the same in a pass with a depth attachment, for the
@@ -319,7 +326,20 @@ impl PipelineId {
             depth,
             cull_back: true,
         };
+        // The squares face the camera whichever way they are wound.
+        let particle = |name, blend| GraphicsDesc {
+            name,
+            vertex: shaders::PARTICLE_VERT.words(),
+            fragment: shaders::PARTICLE_FRAG.words(),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            blend,
+            vertex_input: None,
+            depth: Depth::TestAndWrite,
+            cull_back: false,
+        };
         match self {
+            PipelineId::ParticleOpaque => particle("particle_opaque", Blend::Opaque),
+            PipelineId::ParticleTranslucent => particle("particle_translucent", Blend::Alpha),
             PipelineId::ModelSolid => model(
                 "model_solid",
                 &shaders::MODEL_SOLID_FRAG,

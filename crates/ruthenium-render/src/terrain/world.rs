@@ -328,6 +328,8 @@ pub struct WorldAssets {
     pub vignette: Option<crate::sky::SkyImage>,
     /// The container screens' pictures by name (`textures/gui/container/<name>.png`).
     pub containers: Vec<(String, crate::sky::SkyImage)>,
+    /// What particles are drawn from; without it they are not drawn.
+    pub particles: Option<ruthenium_assets::particle::ParticleSprites>,
 }
 
 /// The indices of quads as two triangles each, sharing the diagonal from a quad's first
@@ -2035,6 +2037,21 @@ impl WorldRenderer {
         scene.with_terrain(|terrain| {
             marks.gather(frame, terrain, &self.table, camera, view, target_width);
         });
+    }
+
+    /// What the pieces of blocks that particles are made of are drawn from; `item_atlas`
+    /// is where the pieces of items are.
+    pub(crate) fn particle_sources(
+        &self,
+        item_atlas: Option<TextureId>,
+    ) -> crate::particles::Sources<'_> {
+        crate::particles::Sources {
+            table: &self.table,
+            biomes: &self.biomes,
+            blend_radius: self.options.biome_blend,
+            block_atlas: self.atlas,
+            item_atlas,
+        }
     }
 
     /// The light map and the shared quad indices (their buffer and where in it), which can
