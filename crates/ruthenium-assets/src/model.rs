@@ -225,6 +225,18 @@ pub struct ModelPart {
     pub ambient_occlusion: bool,
     /// Precomputed: whether any quad in this part is in `Layer::Translucent`.
     pub translucent: bool,
+    /// The picture the model's pieces are taken from (its `particle` texture).
+    pub particle: ParticleSprite,
+}
+
+/// The picture a model names for its particles, as it lies in the atlas.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ParticleSprite {
+    /// `[u0, v0, u1, v1]` in the atlas.
+    pub uv: [f32; 4],
+    /// Some of its pixels are neither clear nor opaque: its pieces are blended
+    /// (`SingleQuadParticle.Layer.bySprite`).
+    pub translucent: bool,
 }
 
 /// The storage order of the culled groups, by direction ordinal: north, south, east,
@@ -265,6 +277,7 @@ impl ModelPart {
             ends,
             ambient_occlusion,
             translucent,
+            particle: ParticleSprite::default(),
         }
     }
 }
@@ -1241,6 +1254,35 @@ impl ModelFiles for Resources {
     }
 }
 
+/// The texture an item's pieces are taken from when it breaks or is eaten: its model's
+/// `particle` texture or, where it has none, its first layer's (as the models made
+/// from an item's picture have it). `None` for a model that is missing or names
+/// neither.
+pub fn particle_texture(files: &dyn ModelFiles, model: &Id) -> Option<Id> {
+    let limits = files.limits();
+    let mut chain: Vec<Rc<RawModel>> = Vec::new();
+    let mut seen = vec![model.clone()];
+    let mut next = Some(model.clone());
+    while let Some(id) = next.take() {
+        // A parent that is not a file (the built-in ones) ends the chain.
+        let Some(text) = files.model(&id) else {
+            break;
+        };
+        let raw = parse_model_limited(&text, limits.model_elements, limits.model_textures).ok()?;
+        next = raw
+            .parent
+            .clone()
+            .filter(|p| !seen.contains(p) && seen.len() <= limits.model_parents);
+        seen.extend(next.clone());
+        chain.push(Rc::new(raw));
+    }
+    let resolved = resolve_slots(&chain);
+    resolved
+        .get("particle")
+        .or_else(|| resolved.get("layer0"))
+        .map(|(id, _)| (*id).clone())
+}
+
 /// One entry of a variant list: a model, how it is turned, and its weight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Variant {
@@ -1583,6 +1625,18 @@ impl Baker<'_> {
         let chain = self.chain(model);
         let resolved = resolve_slots(&chain);
         let atlas = self.atlas;
+        // A model without a particle texture has the missing one's (`TextureSlots`
+        // resolves the slot to the missing material).
+        let particle = {
+            let sprite = resolved
+                .get("particle")
+                .and_then(|&(id, _)| atlas.sprite(id))
+                .unwrap_or_else(|| atlas.missing());
+            ParticleSprite {
+                uv: sprite.uv(atlas.width, atlas.height),
+                translucent: sprite.transparency.translucent,
+            }
+        };
         let mut missing_textures = Vec::new();
         let groups = {
             let missing = std::cell::RefCell::new(&mut missing_textures);
@@ -1642,8 +1696,9 @@ impl Baker<'_> {
             ));
         }
         let index = self.parts.len() as u32;
-        self.parts
-            .push(ModelPart::from_groups(groups, ambient_occlusion));
+        let mut part = ModelPart::from_groups(groups, ambient_occlusion);
+        part.particle = particle;
+        self.parts.push(part);
         self.baked.insert(key, index);
         index
     }
@@ -1734,6 +1789,26 @@ impl BlockModels {
             states,
             warnings: baker.warnings,
         }
+    }
+
+    /// The picture a block state's pieces are taken from (`getParticleMaterial`): its
+    /// first model's, whichever of a list is drawn; for a state made of several
+    /// parts, the first of them.
+    pub fn particle(&self, state: u32) -> ParticleSprite {
+        let choice = match self.states.get(state as usize) {
+            Some(StateModel::Simple(c)) => Some(*c),
+            Some(StateModel::Multipart(start, len)) if *len > 0 => {
+                self.multipart.get(*start as usize).copied()
+            }
+            _ => None,
+        };
+        let part = choice
+            .and_then(|c| self.choices.get(c as usize))
+            .and_then(|c| c.entries.first())
+            .map_or(0, |e| e.1);
+        self.parts
+            .get(part as usize)
+            .map_or_else(ParticleSprite::default, |p| p.particle)
     }
 
     /// How many distinct parts were baked.

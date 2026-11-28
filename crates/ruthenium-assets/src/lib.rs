@@ -25,6 +25,7 @@ pub mod meta;
 pub mod mipmap;
 pub mod model;
 pub mod pack;
+pub mod particle;
 pub mod resources;
 pub mod skin;
 pub mod stitch;
