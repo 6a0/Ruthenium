@@ -233,6 +233,7 @@ fn language(resources: &Resources, server: usize) -> HashMap<String, String> {
             }
         }
     }
+    ruthenium_assets::lang::apply_deprecated(resources, &mut out);
     out
 }
 

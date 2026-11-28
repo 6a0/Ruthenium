@@ -70,7 +70,7 @@ impl GameData {
         let Ok(jar) = Zip::open(&imported.client_jar) else {
             return GameData::default();
         };
-        let lang = jar
+        let mut lang: HashMap<String, String> = jar
             .find(LANG)
             .and_then(|i| jar.read(i).ok())
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -83,6 +83,16 @@ impl GameData {
                 _ => None,
             })
             .unwrap_or_default();
+        // The keys the game has renamed since (`ClientLanguage.loadFrom`).
+        if let Some(old) = jar
+            .find("assets/minecraft/lang/deprecated.json")
+            .and_then(|i| jar.read(i).ok())
+            .and_then(|b| {
+                ruthenium_assets::lang::Deprecated::parse(&String::from_utf8_lossy(&b)).ok()
+            })
+        {
+            old.apply(&mut lang);
+        }
         let id = ruthenium_data::v26_3::version::ID;
         let mut known_packs = vec![KnownPack::vanilla("core", id)];
         let mut features: Vec<String> = jar
@@ -655,10 +665,11 @@ fn block_entity_assets(
         eprintln!("[ruthenium] {w}");
     }
     let alt_font = Font::load(resources, &Id::minecraft("alt").expect("a valid id"));
-    let lang = resources
+    let mut lang = resources
         .get(&Id::minecraft(LANG_PATH).expect("a valid id"))
         .and_then(|r| ruthenium_assets::lang::read(&r).ok())
         .unwrap_or_default();
+    ruthenium_assets::lang::apply_deprecated(resources, &mut lang);
     Ok(BlockEntityAssets {
         models,
         textures,
