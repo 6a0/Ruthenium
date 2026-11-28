@@ -5012,6 +5012,69 @@ mod tests {
         assert_eq!(r.game.particles.engine.emitter_count(), 0);
     }
 
+    /// The player's own hands: the first hit knocks one piece off the face hit, and a
+    /// block broken (at once, in creative) falls to pieces, in the same tick.
+    #[test]
+    fn the_players_own_breaking_throws_pieces() {
+        use crate::particle::Sprite;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 0.0,
+        });
+        // Looking down at the stone under its feet.
+        r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+            id: 2,
+            position: [8.5, 0.0, 8.5],
+            delta: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 90.0,
+            relatives: 0,
+        }));
+        for _ in 0..5 {
+            r.frame(50);
+        }
+        let held = |clicks| FrameInput {
+            attack_down: true,
+            attack_clicks: clicks,
+            ..FrameInput::default()
+        };
+        let pieces = |f: &Frame| -> Vec<([f64; 3], [i32; 3])> {
+            let block = |p: &crate::particle::ParticleRecord| match p.sprite {
+                Sprite::Block { tint_at, .. } => Some((p.position, tint_at)),
+                _ => None,
+            };
+            f.particles.records.iter().filter_map(block).collect()
+        };
+        // In survival the stone only starts to break: one piece, a tenth of a block
+        // above its top.
+        let f = r.frame_with(50, held(1));
+        let first = pieces(&f);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].1, [8, -1, 8]);
+        assert_eq!(first[0].0[1], f64::from(0.1f32));
+        // Going on makes none of its own (the server's level events do).
+        let f = r.frame_with(50, held(0));
+        assert!(pieces(&f).len() <= 1);
+        // In creative it breaks at once: 4 x 4 x 4 pieces of it.
+        r.frame(50);
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 1.0,
+        });
+        for _ in 0..40 {
+            r.frame(50);
+        }
+        assert!(pieces(&r.frame(50)).is_empty());
+        let f = r.frame_with(50, held(1));
+        let broken = pieces(&f);
+        assert_eq!(broken.len(), 64);
+        assert!(broken.iter().all(|p| p.1 == [8, -1, 8]));
+    }
+
     #[test]
     fn login_keeps_the_game_busy_for_a_server_tick() {
         use ruthenium_data::v26_3::packets::play as pl;
