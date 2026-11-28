@@ -231,7 +231,9 @@ impl ExplosionParticle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{write_f32, write_i32, write_varint};
+    use crate::packets::play::{Clientbound, DataValue};
+    use crate::wire::{write_f32, write_f64, write_i32, write_varint};
+    use ruthenium_data::v26_3::packets::play as pl;
 
     fn kind_bytes(kind: ParticleType) -> Vec<u8> {
         let mut b = Vec::new();
@@ -330,6 +332,178 @@ mod tests {
             }
         );
         assert_eq!(read(ParticleType::Crit, &|_| {}), ParticleData::None);
+    }
+
+    fn decode(kind: pl::Clientbound, body: &[u8]) -> Clientbound {
+        Clientbound::decode(kind.id(), body).unwrap()
+    }
+
+    #[test]
+    fn the_particles_packet_is_read_field_for_field() {
+        let body = |randomization: i32| {
+            let mut b = kind_bytes(ParticleType::Dust);
+            write_i32(&mut b, 0x33_66_99);
+            write_f32(&mut b, 0.5);
+            b.extend([1, 0]);
+            for v in [1.5, -64.25, 1e6] {
+                write_f64(&mut b, v);
+            }
+            for v in [0.25f32, 0.5, 0.75, 1.0, 2.0, 3.0] {
+                write_f32(&mut b, v);
+            }
+            write_varint(&mut b, 300);
+            write_varint(&mut b, randomization);
+            b
+        };
+        let expected = |randomization| LevelParticles {
+            particle: Particle {
+                kind: ParticleType::Dust,
+                data: ParticleData::Dust {
+                    colour: 0x33_66_99,
+                    scale: 0.5,
+                },
+            },
+            override_limiter: true,
+            always_show: false,
+            position: [1.5, -64.25, 1e6],
+            dist: [0.25, 0.5, 0.75],
+            max_speed: [1.0, 2.0, 3.0],
+            count: 300,
+            randomization,
+        };
+        for (id, randomization) in [
+            (0, Randomization::Default),
+            (1, Randomization::Alternative),
+            (2, Randomization::AlternativeWithSpeed),
+            // An id out of range is the first.
+            (9, Randomization::Default),
+        ] {
+            assert_eq!(
+                decode(pl::Clientbound::LevelParticles, &body(id)),
+                Clientbound::LevelParticles(Box::new(expected(randomization)))
+            );
+        }
+        // A byte more is refused, as any packet's.
+        let mut long = body(0);
+        long.push(0);
+        assert!(Clientbound::decode(pl::Clientbound::LevelParticles.id(), &long).is_err());
+    }
+
+    #[test]
+    fn an_explosion_carries_its_particles() {
+        let mut b = Vec::new();
+        for v in [4.5, 70.0, -8.5] {
+            write_f64(&mut b, v);
+        }
+        write_f32(&mut b, 4.0);
+        write_i32(&mut b, 37);
+        // The knockback, then the explosion's particle, its sound (a registry id, one
+        // more than it is) and the two kinds its blocks throw out.
+        b.push(1);
+        for v in [0.1, 0.2, 0.3] {
+            write_f64(&mut b, v);
+        }
+        b.extend(kind_bytes(ParticleType::ExplosionEmitter));
+        write_varint(&mut b, 12);
+        write_varint(&mut b, 2);
+        for (kind, scaling, weight) in [
+            (ParticleType::Poof, 0.5f32, 1),
+            (ParticleType::Smoke, 1.0, 3),
+        ] {
+            b.extend(kind_bytes(kind));
+            write_f32(&mut b, scaling);
+            write_f32(&mut b, 1.25);
+            write_varint(&mut b, weight);
+        }
+        b.push(1);
+        let Clientbound::Explode {
+            player_knockback,
+            particle_effects: e,
+        } = decode(pl::Clientbound::Explode, &b)
+        else {
+            panic!("not an explosion");
+        };
+        assert_eq!(player_knockback, Some([0.1, 0.2, 0.3]));
+        assert_eq!(
+            (e.center, e.radius, e.block_count),
+            ([4.5, 70.0, -8.5], 4.0, 37)
+        );
+        assert_eq!(e.particle, Particle::simple(ParticleType::ExplosionEmitter));
+        assert_eq!(e.sound, crate::packets::play::SoundEventRef::Registry(11));
+        assert!(e.play_sound);
+        assert_eq!(
+            e.block_particles,
+            [
+                ExplosionParticle {
+                    particle: Particle::simple(ParticleType::Poof),
+                    scaling: 0.5,
+                    speed: 1.25,
+                    weight: 1
+                },
+                ExplosionParticle {
+                    particle: Particle::simple(ParticleType::Smoke),
+                    scaling: 1.0,
+                    speed: 1.25,
+                    weight: 3
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn hits_and_entity_data_carry_particles() {
+        let mut b = Vec::new();
+        write_varint(&mut b, 300);
+        b.push(2);
+        assert_eq!(
+            decode(pl::Clientbound::Animate, &b),
+            Clientbound::Animate {
+                entity_id: 300,
+                action: 2
+            }
+        );
+        // An entity's effect particles (a list: serializer 17), a particle of its own
+        // (16), and a value after them that is still read.
+        let mut b = Vec::new();
+        write_varint(&mut b, 9);
+        b.extend([10, 17, 2]);
+        b.extend(kind_bytes(ParticleType::EntityEffect));
+        write_i32(&mut b, 0x80FF_0000u32 as i32);
+        b.extend(kind_bytes(ParticleType::Flame));
+        b.extend([8, 16]);
+        b.extend(kind_bytes(ParticleType::Block));
+        write_varint(&mut b, 1);
+        b.extend([11, 8, 1, 255]);
+        let Clientbound::SetEntityData {
+            values, complete, ..
+        } = decode(pl::Clientbound::SetEntityData, &b)
+        else {
+            panic!("not entity data");
+        };
+        assert!(complete);
+        assert_eq!(
+            values,
+            [
+                (
+                    10,
+                    DataValue::Particles(vec![
+                        Particle {
+                            kind: ParticleType::EntityEffect,
+                            data: ParticleData::Colour(0x80FF_0000u32 as i32)
+                        },
+                        Particle::simple(ParticleType::Flame),
+                    ])
+                ),
+                (
+                    8,
+                    DataValue::Particle(Box::new(Particle {
+                        kind: ParticleType::Block,
+                        data: ParticleData::Block(1)
+                    }))
+                ),
+                (11, DataValue::Boolean(true)),
+            ]
+        );
     }
 
     #[test]

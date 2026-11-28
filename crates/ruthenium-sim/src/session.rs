@@ -4847,6 +4847,100 @@ mod tests {
         assert!(f.breaking.is_empty(), "{:?}", f.breaking);
     }
 
+    /// The server's particles are in the frame from the tick after their packet, stay
+    /// as they are while the game is frozen, follow the Particles option and the
+    /// switch, and go with the level; and the server is sent the same with them as
+    /// without.
+    #[test]
+    fn particle_packets_reach_the_frame() {
+        use ruthenium_data::v26_3::registries::ParticleType;
+        use ruthenium_protocol::packets::ParticleStatus;
+        use ruthenium_protocol::particle::{LevelParticles, Particle, Randomization};
+        let glitter = |count| {
+            play::Clientbound::LevelParticles(Box::new(LevelParticles {
+                particle: Particle::simple(ParticleType::TotemOfUndying),
+                override_limiter: false,
+                always_show: false,
+                position: [8.5, 3.0, 8.5],
+                dist: [0.0; 3],
+                max_speed: [0.0; 3],
+                count,
+                randomization: Randomization::Default,
+            }))
+        };
+        let option = |status, on| FrameInput {
+            particles: Some((status, on)),
+            ..FrameInput::default()
+        };
+        // The same frames with the server's particles and without: what each frame
+        // carries, and what was sent.
+        let play = |with: bool| {
+            let mut r = start(None);
+            let mut frames = Vec::new();
+            let send = |r: &mut Rig, count| {
+                if with {
+                    r.packet(glitter(count));
+                }
+            };
+            frames.push(r.frame(50));
+            send(&mut r, 5);
+            frames.push(r.frame(0));
+            frames.push(r.frame(50));
+            frames.push(r.frame(50));
+            r.packet(play::Clientbound::TickingState {
+                tick_rate: 20.0,
+                frozen: true,
+            });
+            send(&mut r, 3);
+            frames.push(r.frame(50));
+            frames.push(r.frame(50));
+            r.packet(play::Clientbound::TickingState {
+                tick_rate: 20.0,
+                frozen: false,
+            });
+            frames.push(r.frame(50));
+            r.frame_with(0, option(ParticleStatus::Minimal, true));
+            send(&mut r, 5);
+            frames.push(r.frame(50));
+            frames.push(r.frame_with(0, option(ParticleStatus::All, false)));
+            send(&mut r, 5);
+            frames.push(r.frame(50));
+            r.frame_with(0, option(ParticleStatus::All, true));
+            send(&mut r, 5);
+            frames.push(r.frame(50));
+            r.packet(play::Clientbound::Respawn {
+                spawn: Box::new(spawn(1, "minecraft:the_nether")),
+                data_to_keep: 0,
+            });
+            frames.push(r.frame(50));
+            (frames, r.remote.sent())
+        };
+        let (f, sent) = play(true);
+        let count = |i: usize| f[i].particles.records.len();
+        // Handled in a frame without a tick, they wait for one.
+        assert_eq!([count(0), count(1), count(2)], [0, 0, 5]);
+        assert_eq!(f[2].particles.records[0].position, [8.5, 3.0, 8.5]);
+        // The next tick moves them: another snapshot.
+        assert!(f[3].particles.sequence > f[2].particles.sequence);
+        assert!(f[3].particles.records[0].position[1] < 3.0);
+        assert_eq!(f[3].particles.records[0].old, [8.5, 3.0, 8.5]);
+        // Frozen, nothing moves and nothing new is taken in: the frames share the
+        // snapshot. Then the three that waited come.
+        assert!(Arc::ptr_eq(&f[4].particles, &f[5].particles));
+        assert_eq!([count(4), count(6)], [5, 8]);
+        // Minimal: none of a packet's that doesn't say otherwise. Switched off, what
+        // there is goes and nothing is made. On again; another level starts with none.
+        assert_eq!(
+            [count(7), count(8), count(9), count(10), count(11)],
+            [8, 0, 0, 5, 0]
+        );
+        // Nothing the server is sent depends on any of it.
+        let (plain, sent_plain) = play(false);
+        assert!(plain.iter().all(|f| f.particles.records.is_empty()));
+        assert!(!sent.is_empty());
+        assert_eq!(sent, sent_plain);
+    }
+
     #[test]
     fn login_keeps_the_game_busy_for_a_server_tick() {
         use ruthenium_data::v26_3::packets::play as pl;
