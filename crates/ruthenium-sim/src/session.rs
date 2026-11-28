@@ -4941,6 +4941,77 @@ mod tests {
         assert_eq!(sent, sent_plain);
     }
 
+    /// A critical hit throws its stars out of the entity for three ticks, an enchanted
+    /// one its own, and a totem its glitter for thirty.
+    #[test]
+    fn hits_and_totems_throw_particles_out_of_the_entity() {
+        use crate::particle::Sprite;
+        use ruthenium_data::v26_3::registries::ParticleType;
+        let mut r = start(None);
+        r.frame(50);
+        let id = r.game.world.as_ref().unwrap().player.entity_id;
+        let kinds = |f: &Frame| -> Vec<ParticleType> {
+            let mut kinds: Vec<ParticleType> = f
+                .particles
+                .records
+                .iter()
+                .filter_map(|p| match p.sprite {
+                    Sprite::Sheet { set, .. } => Some(set),
+                    _ => None,
+                })
+                .collect();
+            kinds.dedup();
+            kinds
+        };
+        let animate = |action| play::Clientbound::Animate {
+            entity_id: id,
+            action,
+        };
+        // Waking up (0) makes none; nor does a hit on an entity that is not there.
+        r.packet(animate(0));
+        r.packet(play::Clientbound::Animate {
+            entity_id: id + 77,
+            action: 1,
+        });
+        r.frame(0);
+        assert_eq!(r.game.particles.engine.emitter_count(), 0);
+        r.packet(animate(1));
+        r.frame(0);
+        assert_eq!(r.game.particles.engine.emitter_count(), 1);
+        // The first tick of the three was the packet's; two more follow.
+        let f = r.frame(50);
+        assert_eq!(kinds(&f), [ParticleType::Crit]);
+        assert_eq!(r.game.particles.engine.emitter_count(), 1);
+        let player = f.player.position;
+        assert!(f.particles.records.iter().all(|p| {
+            (p.position[0] - player[0]).abs() < 1.0 && (p.position[1] - player[1] - 0.9).abs() < 1.2
+        }));
+        r.frame(50);
+        assert_eq!(r.game.particles.engine.emitter_count(), 0);
+        for _ in 0..12 {
+            r.frame(50);
+        }
+        assert!(r.frame(50).particles.records.is_empty());
+        r.packet(animate(2));
+        assert_eq!(kinds(&r.frame(50)), [ParticleType::EnchantedHit]);
+        for _ in 0..14 {
+            r.frame(50);
+        }
+        // The totem: entity event 35.
+        r.packet(play::Clientbound::EntityEvent {
+            entity_id: id,
+            event: 35,
+        });
+        assert_eq!(kinds(&r.frame(50)), [ParticleType::TotemOfUndying]);
+        // Its first tick was the packet's, the second this frame's: 27 more leave one.
+        for _ in 0..27 {
+            r.frame(50);
+        }
+        assert_eq!(r.game.particles.engine.emitter_count(), 1);
+        r.frame(50);
+        assert_eq!(r.game.particles.engine.emitter_count(), 0);
+    }
+
     #[test]
     fn login_keeps_the_game_busy_for_a_server_tick() {
         use ruthenium_data::v26_3::packets::play as pl;

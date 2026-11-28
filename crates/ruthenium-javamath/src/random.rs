@@ -95,8 +95,11 @@ impl LegacyRandom {
     }
 
     /// `nextGaussian`: a point in the unit disc, off its centre, turned into two
-    /// independent values of a bell curve; this call's and the next's. (`Math.log` is
-    /// fdlibm's here; HotSpot's intrinsic may differ from it by an ulp.)
+    /// independent values of a bell curve; this call's and the next's. The logarithm is
+    /// the `libm` crate's, the same on every platform. Vanilla takes `Math.log`, which
+    /// HotSpot computes by a routine of its own for each kind of processor (on x86-64
+    /// its last bit is not even `StrictMath`'s for one input in fourteen), so a value
+    /// here can be an ulp off a JVM's, as two JVMs' can be off each other's.
     pub fn next_gaussian(&mut self) -> f64 {
         if let Some(kept) = self.next_gaussian.take() {
             return kept;

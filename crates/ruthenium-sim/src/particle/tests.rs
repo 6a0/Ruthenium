@@ -286,6 +286,10 @@ fn seeded_particles_go_as_vanillas() {
                 },
             }),
             17 => Some(simple(ParticleType::ExplosionEmitter)),
+            18 => Some(Options {
+                kind: ParticleType::BlockCrumble,
+                data: ParticleData::Block(STONE as i32),
+            }),
             _ => None,
         };
         let mut h = Hash(0xcbf2_9ce4_8422_2325);
@@ -377,6 +381,38 @@ fn seeded_particles_go_as_vanillas() {
         &wrong[..wrong.len().min(12)]
     );
     assert!(landed > 50, "only {landed} particles met the floor");
+}
+
+/// `TerrainParticle.DustPillarProvider`: a block's piece thrown up by the speed asked
+/// for and a bell curve's half, hardly sideways, for one to two seconds. (Not among the
+/// golden cases: a bell curve's last bit is the JVM's own.)
+#[test]
+fn a_dust_pillar_is_thrown_up_by_bell_curves() {
+    let (blocks, tags, level) = (blocks(), BlockTags::new(), level(true));
+    let world = world(&level, &blocks, &tags);
+    let mut e = ParticleEngine::new(0);
+    e.seed_generators(11, 0, 0);
+    let pillar = Options {
+        kind: ParticleType::DustPillar,
+        data: ParticleData::Block(STONE as i32),
+    };
+    e.add(&world, &pillar, [8.5, 66.0, 5.5], [0.3, 0.25, -0.3]);
+    let p = e.take_made().0.pop().unwrap();
+    let mut r = ruthenium_javamath::random::LegacyRandom::new(11);
+    let bells = [r.next_gaussian(), r.next_gaussian(), r.next_gaussian()];
+    assert_eq!(
+        p.vel,
+        [bells[0] / 30.0, 0.25 + bells[1] / 2.0, bells[2] / 30.0]
+    );
+    assert_eq!(p.lifetime, r.next_int(20) + 20);
+    assert!(matches!(
+        p.sprite,
+        Sprite::Block {
+            state: STONE,
+            tint_at: [8, 66, 5],
+            ..
+        }
+    ));
 }
 
 fn engine() -> ParticleEngine {
@@ -507,7 +543,15 @@ fn the_engine_holds_no_more_than_its_limit() {
     }
     e.tick(&world, &no_entities);
     assert_eq!(e.counts(), (12288, 0, 0));
-    // In the last quarter fewer and fewer do, and none past the most.
+    // In the last quarter fewer and fewer do, by the square of the room left: of as
+    // many again as the engine holds, some 3300 (a fifth of the quarter stays free).
+    for _ in 0..MAX_PARTICLES {
+        e.create(&world, &glitter, at, [0.0; 3]);
+    }
+    e.tick(&world, &no_entities);
+    let after_one = e.counts().0;
+    assert!((15400..=15700).contains(&after_one), "{after_one}");
+    // And none past the most.
     for round in 0..4 {
         for _ in 0..MAX_PARTICLES + 100 {
             e.create(&world, &glitter, at, [0.0; 3]);
@@ -651,6 +695,16 @@ fn a_broken_block_falls_to_pieces_a_quarter_of_a_block_apart() {
         cube.iter()
             .all(|p| p.colour == [0.6; 3] && p.quad_size <= 0.1)
     );
+    // They fly out from the block's middle: the western half west, the eastern east,
+    // the lower half less up than the upper.
+    let drift = |axis: usize, low: bool| -> f64 {
+        let middle = [3.5, 70.5, 5.5][axis];
+        let side = cube.iter().filter(|p| (p.pos[axis] < middle) == low);
+        side.map(|p| p.vel[axis]).sum()
+    };
+    assert!(drift(0, true) < -0.3 && drift(0, false) > 0.3);
+    assert!(drift(2, true) < -0.3 && drift(2, false) > 0.3);
+    assert!(drift(1, true) < drift(1, false) - 0.6);
     // Half a block: two layers, each piece a quarter of the half up.
     e.destroy_block(&world, [3, 70, 5], slab());
     let (half, _) = e.take_made();
