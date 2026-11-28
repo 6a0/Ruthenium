@@ -33,6 +33,10 @@
 //!   (they aren't predictions), and the abort of an old target carries the new face
 //!   (`MultiPlayerGameMode.java:180`).
 //!
+//! The packets only one kind of menu's screen sends (an anvil's names, a merchant's
+//! trades, a crafter's slot switches, a beacon's effects) are in none of vanilla's
+//! traces: their INV-C10 rules follow those screens' code instead (`menu_packet`).
+//!
 //! Not judged here, as they need more than the stream: INV-S1..S3 (the pick, when the
 //! rotation changes, the physics: the golden replays compare those bit for bit), INV-C4
 //! (the collision flags), the raycast face of INV-C6, INV-C8's hit location, INV-C11's
@@ -49,6 +53,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use ruthenium_data::v26_3::packets::play::{Clientbound as C, Serverbound as S};
+use ruthenium_data::v26_3::registries::Menu as MenuType;
 use ruthenium_net::connection::{Connection, Protocol};
 use ruthenium_protocol::packets::{Common, play};
 use ruthenium_protocol::wire::{Reader, WireError};
@@ -190,6 +195,9 @@ enum Expect {
     },
     /// `handlePing`'s pong (`ClientCommonPacketListenerImpl.java:153`).
     Pong(i32),
+    /// The click a crafter's slot switch goes ahead of (`CrafterScreen.slotClicked`
+    /// sends the switch, then `super.slotClicked` the click on that slot).
+    Click { slot: i32 },
 }
 
 impl Expect {
@@ -198,6 +206,7 @@ impl Expect {
             Expect::Accept { .. } => "INV-C9",
             Expect::Rot { .. } => "INV-T2",
             Expect::Pong(_) => "INV-R1",
+            Expect::Click { .. } => "INV-C10",
         }
     }
 
@@ -206,6 +215,7 @@ impl Expect {
             Expect::Accept { .. } => C::PlayerPosition.name(),
             Expect::Rot { .. } => C::PlayerRotation.name(),
             Expect::Pong(_) => C::Ping.name(),
+            Expect::Click { .. } => S::ContainerSlotStateChanged.name(),
         }
     }
 }
@@ -220,6 +230,23 @@ struct Context {
     riding: Option<bool>,
     /// A screen is open over the world where the key binds would run (so they don't).
     screen: Option<bool>,
+}
+
+/// What the open menu is, for the packets only one kind of menu's screen sends.
+#[derive(Debug, Clone, PartialEq)]
+enum Open {
+    /// The inventory's: no menu over it.
+    Inventory,
+    /// A mount's inventory (`mount_screen_open`).
+    Mount,
+    /// An `open_screen` menu of this `minecraft:menu` type, with a merchant's offers
+    /// as far as they are known (none until they come) and an anvil's name as its menu
+    /// last took it (`AnvilMenu.itemName`, none at first).
+    Menu {
+        kind: i32,
+        offers: Option<usize>,
+        name: Option<String>,
+    },
 }
 
 /// The checker: a state machine over the outbound stream (research 02 §13.2's
@@ -278,6 +305,8 @@ pub struct PacketChecker {
     container: Option<i32>,
     container_state: Option<i32>,
     inventory_state: Option<i32>,
+    /// What the open menu is (`None`: not known).
+    open: Option<Open>,
     context: Context,
 }
 
@@ -320,6 +349,7 @@ impl PacketChecker {
             container: None,
             container_state: None,
             inventory_state: None,
+            open: None,
             context: Context::default(),
         }
     }
@@ -374,7 +404,12 @@ impl PacketChecker {
 
     /// The answer owed to a handled packet didn't come next.
     fn missing_answer(&mut self, e: Expect, instead: &str) {
-        let detail = format!("not answered at once ({instead} came first)");
+        let detail = match e {
+            Expect::Click { slot } => {
+                format!("not followed by the click on slot {slot} ({instead} came first)")
+            }
+            _ => format!("not answered at once ({instead} came first)"),
+        };
         self.flag(e.invariant(), e.answering(), detail);
     }
 
@@ -537,14 +572,45 @@ impl PacketChecker {
                     self.server_slot = Some(*slot);
                 }
             }
-            play::Clientbound::OpenScreen { container_id, .. }
-            | play::Clientbound::MountScreenOpen { container_id, .. } => {
+            play::Clientbound::OpenScreen {
+                container_id,
+                menu_type,
+                ..
+            } => {
                 self.container = Some(*container_id);
                 self.container_state = Some(0);
+                self.open = Some(Open::Menu {
+                    kind: *menu_type,
+                    offers: Some(0),
+                    name: None,
+                });
+            }
+            play::Clientbound::MountScreenOpen { container_id, .. } => {
+                self.container = Some(*container_id);
+                self.container_state = Some(0);
+                self.open = Some(Open::Mount);
             }
             play::Clientbound::ContainerClose { .. } => {
                 self.container = Some(0);
                 self.container_state = None;
+                self.open = Some(Open::Inventory);
+            }
+            play::Clientbound::MerchantOffers {
+                container_id,
+                offers,
+                ..
+            } => {
+                // `handleMerchantOffers`: for the open merchant menu only.
+                if Some(*container_id) == self.container
+                    && let Some(Open::Menu {
+                        kind,
+                        offers: count,
+                        ..
+                    }) = &mut self.open
+                    && *kind == MenuType::Merchant.id() as i32
+                {
+                    *count = Some(offers.len());
+                }
             }
             play::Clientbound::ContainerSetContent {
                 container_id,
@@ -584,6 +650,12 @@ impl PacketChecker {
             "minecraft:open_screen" | "minecraft:mount_screen_open" => {
                 self.container = None;
                 self.container_state = None;
+                self.open = None;
+            }
+            "minecraft:merchant_offers" => {
+                if let Some(Open::Menu { offers, .. }) = &mut self.open {
+                    *offers = None;
+                }
             }
             "minecraft:login" | "minecraft:respawn" => {
                 *self = PacketChecker {
@@ -626,6 +698,7 @@ impl PacketChecker {
         self.container = Some(0);
         self.container_state = None;
         self.inventory_state = Some(0);
+        self.open = Some(Open::Inventory);
         self.context.riding = Some(false);
         self.passengers_changed = false;
     }
@@ -657,7 +730,8 @@ impl PacketChecker {
         // An answer owed comes first.
         if let Some(e) = self.expect.take() {
             if self.answer(e, id, r)? {
-                if in_tick {
+                // A screen's click goes where the screen's events are handled.
+                if in_tick && !matches!(e, Expect::Click { .. }) {
                     self.flag(e.invariant(), name, "an answer sent inside a tick".into());
                 }
                 return Ok(());
@@ -791,9 +865,12 @@ impl PacketChecker {
                 }
                 self.loaded = Some(true);
             }
-            S::ContainerClick => self.container_click(r)?,
+            S::ContainerClick => _ = self.container_click(r)?,
             S::ContainerClose => self.container_close(r)?,
-            S::ContainerButtonClick | S::SetBeacon => self.menu_button(id, r)?,
+            S::ContainerButtonClick => self.menu_button(r)?,
+            S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
+                self.menu_packet(id, r)?;
+            }
             _ => {}
         }
         Ok(())
@@ -803,6 +880,16 @@ impl PacketChecker {
     fn answer(&mut self, e: Expect, id: S, r: &mut Reader<'_>) -> Result<bool, WireError> {
         let name = id.name();
         match (e, id) {
+            (Expect::Click { slot }, S::ContainerClick) => {
+                let (clicked, input) = self.container_click(r)?;
+                // A grid slot switches on a pickup or a hotbar key's swap.
+                if i32::from(clicked) != slot || !matches!(input, 0 | 2) {
+                    let detail = format!(
+                        "followed by a click of kind {input} on slot {clicked}, not on {slot}"
+                    );
+                    self.flag("INV-C10", S::ContainerSlotStateChanged.name(), detail);
+                }
+            }
             (Expect::Pong(want), S::Pong) => {
                 let got = r.i32()?;
                 if got != want {
@@ -915,9 +1002,12 @@ impl PacketChecker {
             S::AcceptTeleportation => {
                 self.flag("INV-C9", name, "an accept answering no teleport".into());
             }
-            S::ContainerClick => self.container_click(r)?,
+            S::ContainerClick => _ = self.container_click(r)?,
             S::ContainerClose => self.container_close(r)?,
-            S::ContainerButtonClick | S::SetBeacon => self.menu_button(id, r)?,
+            S::ContainerButtonClick => self.menu_button(r)?,
+            S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
+                self.menu_packet(id, r)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1224,12 +1314,14 @@ impl PacketChecker {
     }
 
     /// INV-C10: a click in the open menu, with its state id, and a button its kind of
-    /// click takes (`AbstractContainerScreen`'s `slotClicked` calls).
-    fn container_click(&mut self, r: &mut Reader<'_>) -> Result<(), WireError> {
+    /// click takes (`AbstractContainerScreen`'s `slotClicked` calls). The slot and the
+    /// click's kind.
+    fn container_click(&mut self, r: &mut Reader<'_>) -> Result<(i16, i32), WireError> {
         let name = S::ContainerClick.name();
         let container = r.varint()?;
         let state = r.varint()?;
-        let _slot = r.bytes(2)?;
+        let slot = r.bytes(2)?;
+        let slot = i16::from_be_bytes([slot[0], slot[1]]);
         let button = r.u8()? as i8;
         let input = r.varint()?;
         if let Some(open) = self.container {
@@ -1264,19 +1356,12 @@ impl PacketChecker {
                 format!("button {button} with click kind {input}"),
             );
         }
-        Ok(())
+        Ok((slot, input))
     }
 
-    /// INV-C10: a menu's button (`handleInventoryButtonClick`) in the menu that is open,
-    /// and a beacon's effects (`ServerboundSetBeaconPacket`) only from a menu.
-    fn menu_button(&mut self, id: S, r: &mut Reader<'_>) -> Result<(), WireError> {
-        let name = id.name();
-        if id == S::SetBeacon {
-            if self.container == Some(0) {
-                self.flag("INV-C10", name, "with no menu open".into());
-            }
-            return Ok(());
-        }
+    /// INV-C10: a menu's button (`handleInventoryButtonClick`) in the menu that is open.
+    fn menu_button(&mut self, r: &mut Reader<'_>) -> Result<(), WireError> {
+        let name = S::ContainerButtonClick.name();
         let container = r.varint()?;
         let _button = r.varint()?;
         if let Some(open) = self.container
@@ -1300,7 +1385,94 @@ impl PacketChecker {
         }
         self.container = Some(0);
         self.container_state = None;
+        self.open = Some(Open::Inventory);
         Ok(())
+    }
+
+    /// INV-C10: the packets only one kind of menu's screen sends, from that menu, as
+    /// that screen sends them (the server's handlers ignore them from any other menu):
+    /// - `set_beacon`: the beacon's (`BeaconScreen`'s confirm button).
+    /// - `rename_item`: the anvil's (`AnvilScreen.onNameChanged`), sent only when
+    ///   `AnvilMenu.setItemName` takes the name: filtered (`StringUtil.filterText`), at
+    ///   most 50 long and not the name the menu has.
+    /// - `select_trade`: the merchant's (`MerchantScreen.postButtonClick`), one of the
+    ///   offers it has (a button shows only for an offer).
+    /// - `container_slot_state_changed`: the open crafter's, for a grid slot, and
+    ///   followed by the click on that slot (`CrafterScreen.slotClicked`).
+    fn menu_packet(&mut self, id: S, r: &mut Reader<'_>) -> Result<(), WireError> {
+        let name = id.name();
+        match id {
+            S::SetBeacon => _ = self.in_menu(name, MenuType::Beacon),
+            S::RenameItem => {
+                let typed = r.string(32767)?;
+                if !self.in_menu(name, MenuType::Anvil) {
+                    return Ok(());
+                }
+                let taken = filter_text(typed);
+                let length = taken.encode_utf16().count();
+                let Some(Open::Menu { name: last, .. }) = &mut self.open else {
+                    return Ok(());
+                };
+                let detail = if length > ANVIL_NAME_LENGTH {
+                    format!("a name {length} long (the anvil takes {ANVIL_NAME_LENGTH})")
+                } else if last.as_deref() == Some(taken.as_str()) {
+                    format!("the name the anvil has again ({taken:?})")
+                } else {
+                    *last = Some(taken);
+                    return Ok(());
+                };
+                self.flag("INV-C10", name, detail);
+            }
+            S::SelectTrade => {
+                let offer = r.varint()?;
+                if self.in_menu(name, MenuType::Merchant)
+                    && let Some(Open::Menu {
+                        offers: Some(n), ..
+                    }) = self.open
+                    && usize::try_from(offer).ok().is_none_or(|o| o >= n)
+                {
+                    let detail = format!("offer {offer}, the merchant has {n}");
+                    self.flag("INV-C10", name, detail);
+                }
+            }
+            S::ContainerSlotStateChanged => {
+                let slot = r.varint()?;
+                let container = r.varint()?;
+                let _enabled = r.bool()?;
+                if let Some(open) = self.container
+                    && container != open
+                {
+                    let detail = format!("a slot of menu {container}, menu {open} is open");
+                    self.flag("INV-C10", name, detail);
+                } else if self.in_menu(name, MenuType::Crafter3x3) && !(0..9).contains(&slot) {
+                    let detail = format!("slot {slot} is not in the crafter's grid");
+                    self.flag("INV-C10", name, detail);
+                }
+                self.expect = Some(Expect::Click { slot });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the open menu is known to be of the kind `want`, flagging a packet sent
+    /// from another.
+    fn in_menu(&mut self, name: &'static str, want: MenuType) -> bool {
+        let detail = match &self.open {
+            None => return false,
+            Some(Open::Menu { kind, .. }) if *kind == want.id() as i32 => return true,
+            Some(Open::Inventory) => "with no menu open".to_owned(),
+            Some(Open::Mount) => format!("from a mount's inventory (only {want} sends it)"),
+            Some(Open::Menu { kind, .. }) => {
+                let kind = u32::try_from(*kind)
+                    .ok()
+                    .and_then(MenuType::from_id)
+                    .map_or_else(|| format!("type {kind}"), |m| m.name().to_owned());
+                format!("from a {kind} menu (only {want} sends it)")
+            }
+        };
+        self.flag("INV-C10", name, detail);
+        false
     }
 
     /// The session ended: a line about what was found.
@@ -1317,6 +1489,17 @@ impl PacketChecker {
 
 /// Whether two rotations are the same as `sendPosition` sees them (`delta != 0.0` in
 /// doubles).
+/// `AnvilMenu.MAX_NAME_LENGTH`.
+const ANVIL_NAME_LENGTH: usize = 50;
+
+/// `StringUtil.filterText`: the characters chat takes. The checker keeps its own copy, so
+/// a mistake in the anvil's isn't also the checker's.
+fn filter_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '§' && c >= ' ' && c != '\u{7F}')
+        .collect()
+}
+
 fn same_rot(a: (f32, f32), b: (f32, f32)) -> bool {
     same_f32(a.0, b.0) && same_f32(a.1, b.1)
 }
@@ -2039,16 +2222,153 @@ mod tests {
         c.sent(&play::set_beacon(Some(0), None));
         assert_eq!(broken(&c), ["INV-C10"]);
         let mut c = joined();
-        c.handled(&play::Clientbound::OpenScreen {
-            container_id: 4,
-            menu_type: 13,
-            title: ruthenium_protocol::nbt::Tag::String(String::new()),
-        });
+        open(&mut c, 4, MenuType::Beacon);
         c.sent(&play::container_button_click(4, 2));
         c.sent(&play::set_beacon(Some(0), Some(9)));
         assert_eq!(broken(&c), Vec::<&str>::new());
         c.sent(&play::container_button_click(3, 0));
         assert_eq!(broken(&c), ["INV-C10"]);
+        // Only the beacon's screen sends its effects.
+        let mut c = joined();
+        open(&mut c, 4, MenuType::Enchantment);
+        c.sent(&play::set_beacon(Some(0), None));
+        assert_eq!(broken(&c), ["INV-C10"]);
+    }
+
+    fn open(c: &mut PacketChecker, id: i32, kind: MenuType) {
+        c.handled(&play::Clientbound::OpenScreen {
+            container_id: id,
+            menu_type: kind.id() as i32,
+            title: ruthenium_protocol::nbt::Tag::String(String::new()),
+        });
+    }
+
+    #[test]
+    fn an_anvils_names_from_the_anvil_as_its_menu_takes_them() {
+        let mut c = joined();
+        open(&mut c, 2, MenuType::Anvil);
+        c.sent(&play::rename_item(""));
+        c.sent(&play::rename_item("Sword"));
+        c.sent(&play::rename_item(&"x".repeat(50)));
+        // The menu takes the name filtered: one with a § can go out, as the box had it.
+        c.sent(&play::rename_item("S§word"));
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // The same name taken again, once filtered, isn't sent.
+        c.sent(&play::rename_item("Sword"));
+        c.sent(&play::rename_item(&"x".repeat(51)));
+        assert_eq!(broken(&c), ["INV-C10"; 2]);
+        // A new anvil menu has no name yet.
+        open(&mut c, 3, MenuType::Anvil);
+        c.sent(&play::rename_item("Sword"));
+        assert_eq!(broken(&c).len(), 2);
+        // Closed, it names nothing.
+        c.sent(&play::container_close(3));
+        c.sent(&play::rename_item("Other"));
+        assert_eq!(broken(&c).len(), 3);
+        // Only the anvil's screen names.
+        open(&mut c, 4, MenuType::Smithing);
+        c.sent(&play::rename_item("Sword"));
+        c.sent(&play::container_close(4));
+        c.sent(&play::rename_item("Sword"));
+        assert_eq!(broken(&c).len(), 5);
+        let mut c = joined();
+        c.handled(&play::Clientbound::MountScreenOpen {
+            container_id: 5,
+            inventory_columns: 3,
+            entity_id: 9,
+        });
+        c.sent(&play::rename_item(""));
+        assert_eq!(broken(&c), ["INV-C10"]);
+    }
+
+    fn offers(id: i32, n: usize) -> play::Clientbound {
+        use ruthenium_protocol::trade::{ItemCost, MerchantOffer};
+        let offer = MerchantOffer {
+            cost_a: ItemCost {
+                item: 1,
+                count: 1,
+                components: Vec::new(),
+            },
+            result: Default::default(),
+            cost_b: None,
+            out_of_stock: false,
+            uses: 0,
+            max_uses: 12,
+            xp: 1,
+            special_price_diff: 0,
+            price_multiplier: 0.05,
+            demand: 0,
+        };
+        play::Clientbound::MerchantOffers {
+            container_id: id,
+            offers: vec![offer; n],
+            villager_level: 1,
+            villager_xp: 0,
+            show_progress: true,
+            can_restock: true,
+        }
+    }
+
+    #[test]
+    fn a_merchants_trades_from_its_offers() {
+        let mut c = joined();
+        open(&mut c, 3, MenuType::Merchant);
+        // No offers yet: no button to press.
+        c.sent(&play::select_trade(0));
+        assert_eq!(broken(&c), ["INV-C10"]);
+        // Another menu's offers aren't this one's.
+        c.handled(&offers(2, 5));
+        c.sent(&play::select_trade(1));
+        assert_eq!(broken(&c).len(), 2);
+        c.handled(&offers(3, 2));
+        c.sent(&play::select_trade(0));
+        c.sent(&play::select_trade(1));
+        assert_eq!(broken(&c).len(), 2);
+        c.sent(&play::select_trade(2));
+        c.sent(&play::select_trade(-1));
+        assert_eq!(broken(&c).len(), 4);
+        // Only the merchant's screen trades.
+        open(&mut c, 4, MenuType::Anvil);
+        c.handled(&offers(4, 2));
+        c.sent(&play::select_trade(0));
+        assert_eq!(broken(&c).len(), 5);
+    }
+
+    #[test]
+    fn a_crafters_slot_switches_go_ahead_of_their_click() {
+        let click =
+            |id, slot, button, input| play::container_click(id, 0, slot, button, input, &[], None);
+        let mut c = joined();
+        open(&mut c, 7, MenuType::Crafter3x3);
+        c.sent(&play::container_slot_state_changed(4, 7, false));
+        c.sent(&click(7, 4, 0, 0));
+        c.sent(&play::container_slot_state_changed(8, 7, true));
+        c.sent(&click(7, 8, 2, 2));
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // The click on another slot, or none.
+        c.sent(&play::container_slot_state_changed(4, 7, true));
+        c.sent(&click(7, 3, 0, 0));
+        c.sent(&play::container_slot_state_changed(4, 7, true));
+        c.sent(&click(7, 4, 0, 1));
+        c.sent(&play::container_slot_state_changed(4, 7, true));
+        c.sent(&play::container_close(7));
+        assert_eq!(broken(&c), ["INV-C10"; 3]);
+        let mut c = joined();
+        open(&mut c, 7, MenuType::Crafter3x3);
+        c.sent(&play::container_slot_state_changed(4, 7, true));
+        tick(&mut c, 1, &[]);
+        assert_eq!(broken(&c), ["INV-C10"]);
+        // Not a grid slot, another menu's, another kind of menu.
+        let mut c = joined();
+        open(&mut c, 7, MenuType::Crafter3x3);
+        c.sent(&play::container_slot_state_changed(9, 7, true));
+        c.sent(&click(7, 9, 0, 0));
+        c.sent(&play::container_slot_state_changed(4, 6, true));
+        c.sent(&click(7, 4, 0, 0));
+        open(&mut c, 8, MenuType::Crafting);
+        c.sent(&play::container_slot_state_changed(4, 8, true));
+        c.sent(&click(8, 4, 0, 0));
+        assert_eq!(broken(&c), ["INV-C10"; 3]);
     }
 
     #[test]
