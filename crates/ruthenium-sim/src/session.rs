@@ -2788,6 +2788,7 @@ impl Game {
             }
             play::Clientbound::Explode {
                 player_knockback: Some(k),
+                ..
             } => {
                 // `pushFromExplosion`: added to the velocity, if finite.
                 if let Some(w) = &mut self.world
@@ -2799,6 +2800,7 @@ impl Game {
             }
             play::Clientbound::Explode {
                 player_knockback: None,
+                ..
             } => {}
             play::Clientbound::UpdateRecipes {
                 item_sets,
@@ -3518,6 +3520,8 @@ impl Game {
                     self.sounds.pickup(at, orb);
                 }
             }
+            // Read, and not shown yet.
+            play::Clientbound::LevelParticles(_) | play::Clientbound::Animate { .. } => {}
             // The connection groups bundles; it never hands a delimiter on.
             play::Clientbound::BundleDelimiter => {}
             play::Clientbound::Other(kind) => {

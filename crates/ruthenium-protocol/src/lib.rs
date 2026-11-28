@@ -8,6 +8,7 @@
 //! - [`item`]: item stacks and their data components, as play packets carry them.
 //! - [`hashed`]: the hashes of item stacks a container click carries.
 //! - [`profile`]: profiles whose skin is shown.
+//! - [`particle`]: particles and the packet that makes them.
 //! - [`packets`]: the login and configuration packets, and those play shares with them.
 //! - [`chunk`]: a chunk packet's sections, read into one value per block.
 //! - [`commands`]: the server's command graph.
@@ -20,6 +21,7 @@ pub mod hashed;
 pub mod item;
 pub mod nbt;
 pub mod packets;
+pub mod particle;
 pub mod profile;
 pub mod recipe;
 pub mod status;

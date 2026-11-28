@@ -624,6 +624,21 @@ pub mod configuration {
 pub mod play {
     use super::*;
 
+    /// What is seen and heard of an explosion (`ClientboundExplodePacket`, less the
+    /// player's knockback).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ExplosionEffects {
+        pub center: [f64; 3],
+        pub radius: f32,
+        /// How many blocks it broke: how many particles its blocks throw out.
+        pub block_count: i32,
+        /// The explosion's own particle.
+        pub particle: crate::particle::Particle,
+        pub sound: SoundEventRef,
+        pub block_particles: Vec<crate::particle::ExplosionParticle>,
+        pub play_sound: bool,
+    }
+
     /// A sound event on the wire (`SoundEvent.STREAM_CODEC`): an id in the
     /// `sound_event` registry, or an event written out, with the fixed range the server
     /// used to choose who hears it (the client doesn't use it).
@@ -888,19 +903,16 @@ pub mod play {
         Vector3([f32; 3]),
         Quaternion([f32; 4]),
         OptionalGlobalPos(Option<(String, [i32; 3])>),
-        /// Effect particles: how many (only the colour-only `entity_effect` kind is
-        /// read).
-        Particles(usize),
+        /// One particle (an area effect cloud's).
+        Particle(Box<crate::particle::Particle>),
+        /// Effect particles (`DATA_EFFECT_PARTICLES`).
+        Particles(Vec<crate::particle::Particle>),
         /// An item stack (possibly empty): a dropped item, a firework, an item frame's
         /// item.
         Item(ItemStack),
         /// A mannequin's profile.
         Profile(Box<ResolvableProfile>),
     }
-
-    /// The `minecraft:entity_effect` particle type, the one particle the client reads
-    /// out of entity data (a colour, an int).
-    const ENTITY_EFFECT_PARTICLE: i32 = 28;
 
     impl DataValue {
         /// The value for serializer `kind`, or `None` for a kind the client can't read
@@ -923,16 +935,8 @@ pub mod play {
                 11 => DataValue::OptionalBlockPos(optional(r, block_pos)?),
                 13 => DataValue::OptionalEntity(optional(r, |r| r.uuid())?),
                 14 | 15 => DataValue::BlockState(r.varint()?),
-                17 => {
-                    let n = r.count(usize::MAX)?;
-                    for _ in 0..n {
-                        if r.varint()? != ENTITY_EFFECT_PARTICLE {
-                            return Ok(None);
-                        }
-                        r.i32()?;
-                    }
-                    DataValue::Particles(n)
-                }
+                16 => DataValue::Particle(Box::new(crate::particle::Particle::read(r)?)),
+                17 => DataValue::Particles(crate::particle::Particle::read_list(r)?),
                 18 => DataValue::VillagerData([r.varint()?, r.varint()?, r.varint()?]),
                 19 => DataValue::OptionalUnsignedInt(match r.varint()? {
                     0 => None,
@@ -955,7 +959,6 @@ pub mod play {
                 39 => DataValue::Vector3([r.f32()?, r.f32()?, r.f32()?]),
                 40 => DataValue::Quaternion([r.f32()?, r.f32()?, r.f32()?, r.f32()?]),
                 41 => DataValue::Profile(Box::new(ResolvableProfile::read(r)?)),
-                // Particles (16).
                 _ => return Ok(None),
             };
             Ok(Some(v))
@@ -1501,9 +1504,19 @@ pub mod play {
             entity_id: i32,
             movement: [f64; 3],
         },
-        /// An explosion: only the push it gives the local player is read.
+        /// `ClientboundExplodePacket`: the push it gives the local player, and what
+        /// is seen of it.
         Explode {
             player_knockback: Option<[f64; 3]>,
+            particle_effects: Box<ExplosionEffects>,
+        },
+        /// `ClientboundLevelParticlesPacket`.
+        LevelParticles(Box<crate::particle::LevelParticles>),
+        /// `ClientboundAnimatePacket`: 0 wakes a player up, 1 is a critical hit on the
+        /// entity, 2 an enchanted one.
+        Animate {
+            entity_id: i32,
+            action: u8,
         },
         AddEntity(Box<AddEntity>),
         RemoveEntities {
@@ -2104,21 +2117,41 @@ pub mod play {
                     movement: r.lp_vec3()?,
                 },
                 C::Explode => {
-                    // Centre, radius, block count, then the player's knockback; the
-                    // particles and sound after it aren't read.
-                    for _ in 0..3 {
-                        r.f64()?;
-                    }
-                    r.f32()?;
-                    r.i32()?;
+                    // Centre, radius, block count, the player's knockback, the
+                    // explosion's own particle, its sound, the particles of its blocks,
+                    // and whether the sound plays.
+                    let center = [r.f64()?, r.f64()?, r.f64()?];
+                    let radius = r.f32()?;
+                    let block_count = r.i32()?;
                     let player_knockback = if r.bool()? {
                         Some([r.f64()?, r.f64()?, r.f64()?])
                     } else {
                         None
                     };
-                    r.rest();
-                    Clientbound::Explode { player_knockback }
+                    let particle = crate::particle::Particle::read(&mut r)?;
+                    let sound = read_sound_event(&mut r)?;
+                    let block_particles = crate::particle::ExplosionParticle::read_list(&mut r)?;
+                    let play_sound = r.bool()?;
+                    Clientbound::Explode {
+                        player_knockback,
+                        particle_effects: Box::new(ExplosionEffects {
+                            center,
+                            radius,
+                            block_count,
+                            particle,
+                            sound,
+                            block_particles,
+                            play_sound,
+                        }),
+                    }
                 }
+                C::LevelParticles => Clientbound::LevelParticles(Box::new(
+                    crate::particle::LevelParticles::read(&mut r)?,
+                )),
+                C::Animate => Clientbound::Animate {
+                    entity_id: r.varint()?,
+                    action: r.u8()?,
+                },
                 C::AddEntity => Clientbound::AddEntity(Box::new(AddEntity {
                     entity_id: r.varint()?,
                     uuid: r.uuid()?,
@@ -3992,10 +4025,11 @@ mod tests {
             }
         );
 
-        // Entity data: a pose, then a particle, which isn't read: the rest is skipped.
+        // Entity data: a pose, then a painting variant written out, which isn't read: the
+        // rest is skipped.
         let mut b = Vec::new();
         wire::write_varint(&mut b, 9);
-        b.extend([6, 20, 5, 8, 16, 1, 2, 3, 255]);
+        b.extend([6, 20, 5, 8, 34, 0, 2, 3, 255]);
         assert_eq!(
             decode(pl::Clientbound::SetEntityData, &b),
             play::Clientbound::SetEntityData {

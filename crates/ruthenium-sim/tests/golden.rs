@@ -788,6 +788,7 @@ fn handle(
         // `pushFromExplosion`: the knockback is added, if finite.
         Clientbound::Explode {
             player_knockback: Some(k),
+            ..
         } if k.iter().all(|v| v.is_finite()) => {
             p.delta = [p.delta[0] + k[0], p.delta[1] + k[1], p.delta[2] + k[2]];
         }
