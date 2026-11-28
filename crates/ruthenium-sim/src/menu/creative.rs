@@ -14,9 +14,10 @@
 //! access), but the selected tab, which lasts for the client's run as vanilla's does.
 //!
 //! Not here: the player drawn in the inventory tab, the effects beside the window
-//! (`EffectsInInventory`), the tooltip's lines past the name (the tabs' names in blue,
-//! the `#` search's tags), placing the search box's caret with the mouse, and bundles'
-//! own clicks (`ItemSlotMouseAction`), as on the other screens.
+//! (`EffectsInInventory`), placing the search box's caret with the mouse, and bundles'
+//! own clicks (`ItemSlotMouseAction`), as on the other screens. (The tooltip's lines
+//! past the name, the tabs' names in blue and the `#` search's tags, are the
+//! session's: `session/tooltips.rs`.)
 
 pub mod edit_box;
 pub mod hotbars;

@@ -182,6 +182,9 @@ pub struct Settings {
     /// The creative inventory shows the operator's tab to an operator (vanilla's
     /// Operator Items Tab, `operatorItemsTab`, off by default).
     pub operator_items_tab: bool,
+    /// Tooltips say how worn an item is, what it is and how many components it has
+    /// (vanilla's `advancedItemTooltips`, which the debug key's F3 + H flips).
+    pub advanced_tooltips: bool,
 }
 
 /// Vanilla's volume sliders (`soundCategory_*`): any value from 0 to 1, kept exactly.
@@ -269,6 +272,7 @@ impl Default for Settings {
             sound: SoundSettings::default(),
             save_chat_drafts: false,
             operator_items_tab: false,
+            advanced_tooltips: false,
         }
     }
 }
@@ -578,6 +582,7 @@ impl Settings {
             sound,
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
+            advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
         })
     }
 
@@ -982,6 +987,8 @@ impl Settings {
              toggle_sprint = {}\n\
              # The creative inventory's operator tab, for operators (Operator Items Tab).\n\
              operator_items_tab = {}\n\
+             # Tooltips with durability, ids and component counts (F3 + H).\n\
+             advanced_tooltips = {}\n\
              \n\
              [game]\n\
              # {FOV_MIN} to {FOV_MAX} degrees.\n\
@@ -1027,6 +1034,7 @@ impl Settings {
             self.toggle_sneak,
             self.toggle_sprint,
             self.operator_items_tab,
+            self.advanced_tooltips,
             self.game.fov,
             self.game.gui_scale,
             self.game.view_bobbing,
@@ -1351,6 +1359,7 @@ mod tests {
             },
             save_chat_drafts: true,
             operator_items_tab: true,
+            advanced_tooltips: true,
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));

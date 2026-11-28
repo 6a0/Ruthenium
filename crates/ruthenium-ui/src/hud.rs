@@ -193,7 +193,9 @@ pub struct HudSprites {
 
 impl HudSprites {
     pub fn new(sprites: &Sprites) -> HudSprites {
-        HudSprites::with(sprites.texture(), |id| *sprites.get(id))
+        let mut hud = HudSprites::with(sprites.texture(), |id| *sprites.get(id));
+        hud.container.set_tooltip_styles(sprites);
+        hud
     }
 
     /// From any look-up of sprites by id, of the texture `texture`.

@@ -148,6 +148,8 @@ pub struct ContainerView {
     pub creative: Option<Arc<crate::menu::creative::CreativeView>>,
     /// A beacon's, an enchanting table's or a lectern's buttons and state.
     pub station: Option<super::StationView>,
+    /// The tooltip of the stack in the slot under the pointer, if it has one.
+    pub tooltip: Option<Arc<super::ItemTooltip>>,
 }
 
 /// The session's container screen state.
@@ -521,6 +523,9 @@ impl Game {
                         }
                     })
                     .collect();
+                let screen = s.view(m);
+                let carried = p.menus.inventory.carried.clone();
+                let tooltip = self.tooltip_view(screen.hovered, &stacks, &carried);
                 Some(ContainerView {
                     serial: self.containers.serial,
                     kind: s.kind,
@@ -529,13 +534,14 @@ impl Game {
                     image_height: s.image_height,
                     slots: m.slots.iter().map(|sl| (sl.x, sl.y, sl.rule)).collect(),
                     stacks,
-                    carried: p.menus.inventory.carried.clone(),
-                    screen: s.view(m),
+                    carried,
+                    screen,
                     data: Vec::new(),
                     cooldowns,
                     creative: self.creative_view(),
                     station: None,
                     work: None,
+                    tooltip,
                 })
             });
             *lock(&self.container_view) = view.map(Arc::new);
@@ -567,6 +573,8 @@ impl Game {
                     }
                 })
                 .collect();
+            let screen = s.view(m);
+            let tooltip = self.tooltip_view(screen.hovered, &stacks, &m.carried);
             Some(ContainerView {
                 serial: self.containers.serial,
                 kind: s.kind,
@@ -582,12 +590,13 @@ impl Game {
                     .collect(),
                 stacks,
                 carried: m.carried.clone(),
-                screen: s.view(m),
+                screen,
                 data: m.data.clone(),
                 work: m.work().cloned().map(Arc::new),
                 cooldowns,
                 creative: None,
                 station,
+                tooltip,
             })
         });
         *lock(&self.container_view) = view.map(Arc::new);

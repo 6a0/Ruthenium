@@ -25,6 +25,7 @@ mod sound;
 mod telemetry;
 #[cfg(test)]
 mod test_zip;
+mod tooltip_keys;
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -202,6 +203,9 @@ With no command, opens the game window. Options:
                          as vanilla's Cloud Distance
   --cloud-time <ticks>   draw the clouds where they are at that game time, for a
                          picture to hold against another client's
+  --tooltip-details <on|off>
+                         whether an item's tooltip says more than its name (on, the
+                         default), to measure the tooltips' cost against
   --gui-glint <on|off>   whether the items a GUI shows (the hotbar, a container's slots,
                          the cursor's stack) have the glint of enchanted things (on,
                          the default), to measure its cost against

@@ -454,6 +454,8 @@ pub struct Menu {
     /// Whether the crosshair is drawn over the world, and the HUD at all.
     crosshair: bool,
     hud: bool,
+    /// Development: whether an item's tooltip says more than its name.
+    tooltip_details: bool,
     /// The route played once the session is in the world (`--route`).
     route: Option<RoutePlayer>,
     /// The key bindings' rows and what the keyboard holds.
@@ -657,6 +659,7 @@ impl Menu {
             mesh_workers: default_mesh_workers(),
             crosshair: true,
             hud: true,
+            tooltip_details: true,
             route: None,
             keys,
             chat_history: ChatHistory::default(),
@@ -830,6 +833,29 @@ impl Menu {
     /// Whether the HUD is drawn over the world (it is unless said otherwise).
     pub fn set_hud(&mut self, on: bool) {
         self.hud = on;
+    }
+
+    /// Development: whether an item's tooltip says more than its name.
+    pub fn tooltip_set_details(&mut self, on: bool) {
+        self.tooltip_details = on;
+    }
+
+    /// The debug key's F3 + H: flips Advanced Tooltips, and the chat says so. The
+    /// frame stats the modifier's press flipped (`undo`: it was a real key's, and the
+    /// debug screen's key is the modifier's) go back to what they were, as vanilla's
+    /// debug screen stays as it is when its key was held for another.
+    pub fn tooltip_toggle_advanced(&mut self, undo: bool) {
+        let on = !self.settings.settings.advanced_tooltips;
+        self.settings.settings.advanced_tooltips = on;
+        self.settings_changed = Some(Instant::now());
+        if let Some(s) = &self.session {
+            s.tooltip_announce(on);
+        }
+        use ruthenium_sim::keybinds::Action;
+        let binds = self.binds();
+        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
+            self.toggle_frame_stats();
+        }
     }
 
     /// Development: shows the Game Menu as soon as the world is there.
@@ -1239,6 +1265,10 @@ impl Menu {
             s.set_screen_open(!in_world);
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
+            s.tooltip_set_options(
+                self.settings.settings.advanced_tooltips,
+                self.tooltip_details,
+            );
             if let Some(lang) = self.joiner.as_mut().map(|j| j.server_lang()) {
                 s.set_language(lang);
             }

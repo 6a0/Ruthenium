@@ -87,6 +87,7 @@ mod containers;
 mod creative;
 mod packs;
 mod stations;
+mod tooltips;
 mod transfer;
 mod work;
 pub use containers::{At, ContainerView, Pointer, ScreenInput};
@@ -97,6 +98,7 @@ pub use packs::{
 use ruthenium_audio::SoundSource;
 use ruthenium_protocol::profile::ResolvableProfile;
 pub use stations::{BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_pages};
+pub use tooltips::ItemTooltip;
 pub use transfer::Transfer;
 
 #[derive(Debug)]
@@ -274,6 +276,10 @@ struct FrameInput {
     turns: Vec<(f64, f64)>,
     /// The FOV Effects option, when it was set this frame.
     fov_effects: Option<f32>,
+    /// The Advanced Tooltips option and the tooltips' development switch, when they
+    /// were set this frame; and the option as the debug key changed it.
+    tooltip_options: Option<(bool, bool)>,
+    tooltip_announce: Option<bool>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -866,6 +872,8 @@ struct Game {
     /// through respawns.
     camera_eye: EyeEase,
     fov_effects: f32,
+    /// The tooltip options, and the tooltip last made.
+    tooltips: tooltips::Tooltips,
     sounds: crate::sound::GameSounds,
     /// The server's commands, for what of a command to sign (the play listener's).
     commands: CommandTree,
@@ -1089,6 +1097,7 @@ impl Game {
             fov: FovEase::default(),
             camera_eye: EyeEase::default(),
             fov_effects: 1.0,
+            tooltips: tooltips::Tooltips::default(),
             sounds: crate::sound::GameSounds::default(),
             commands: CommandTree::default(),
             profile_keys: None,
@@ -1632,6 +1641,7 @@ impl Game {
         if let Some(scale) = input.fov_effects {
             self.fov_effects = scale;
         }
+        self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();
         }
@@ -2065,6 +2075,7 @@ impl Game {
     /// The block tags movement reads, from the server's tags (block registry ids).
     fn apply_tags(&mut self, tags: &[RegistryTags]) {
         self.apply_menu_tags(tags);
+        self.tooltip_tags(tags);
         self.containers.work.set_tags(tags);
         if let Some(items) = tags.iter().find(|t| t.registry == "minecraft:item") {
             for (tag, ids) in &items.tags {
@@ -2434,6 +2445,7 @@ impl Game {
                 self.transformers = self.configured_transformers();
                 self.chat_types = self.configured_chat_types();
                 self.configure_enchantments();
+                self.tooltip_configure();
                 log_configured(&self.configured, self.server_brand.as_deref());
                 // The connection thread reads the play phase's chunks as they come.
                 self.connection.read_sections(self.biome_bits());

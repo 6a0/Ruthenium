@@ -94,6 +94,11 @@ impl Sprites {
     pub fn texture(&self) -> u32 {
         self.texture
     }
+
+    /// Every sprite's id.
+    pub fn ids(&self) -> impl Iterator<Item = &Id> {
+        self.map.keys()
+    }
 }
 
 /// The most tiles one tiled blit draws. The game's smallest tiled part, the 2 x 2 centre

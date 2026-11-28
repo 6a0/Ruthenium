@@ -895,6 +895,7 @@ mod tests {
             slots: menu.slots.iter().map(|s| (s.x, s.y, s.rule)).collect(),
             stacks: vec![Stack::empty(); menu.slots.len()],
             carried: Stack::empty(),
+            tooltip: None,
             screen: ruthenium_sim::menu::screen::View {
                 left: 0,
                 top: 0,

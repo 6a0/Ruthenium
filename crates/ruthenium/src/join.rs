@@ -123,7 +123,7 @@ impl GameData {
                     block_transformers: Arc::new(block_transformers(&jar)),
                     enchantments: Arc::new(enchantments(&jar)),
                     biomes: biomes(&jar),
-                    registries: Arc::new(local_registries(&jar)),
+                    registries: Arc::new(tooltip_registries(&jar, local_registries(&jar))),
                 })
             }
             Err(e) => {
@@ -186,6 +186,31 @@ fn local_registries(jar: &Zip) -> ruthenium_sim::environment::LocalRegistries {
                 });
             }
             entries.insert(format!("minecraft:{name}"), v);
+        }
+    }
+    out
+}
+
+/// Adds the game's own entries of the registries tooltips read (enchantments, trims,
+/// instruments, songs, banner patterns, paintings), as their files have them.
+fn tooltip_registries(
+    jar: &Zip,
+    mut out: ruthenium_sim::environment::LocalRegistries,
+) -> ruthenium_sim::environment::LocalRegistries {
+    for (registry, dir) in ruthenium_sim::tooltip::LOCAL {
+        let entries = out.entry(registry.to_owned()).or_default();
+        for i in jar.with_prefix(dir) {
+            let name = jar.name(i).strip_prefix(dir);
+            let Some(name) = name.and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            if let Some(v) = jar
+                .read(i)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+            {
+                entries.insert(format!("minecraft:{name}"), v);
+            }
         }
     }
     out

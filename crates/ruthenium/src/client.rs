@@ -215,6 +215,8 @@ pub struct Options {
     pub hud: Option<bool>,
     /// `--gui-glint`: whether the items a GUI shows glint.
     pub gui_glint: Option<bool>,
+    /// `--tooltip-details`: whether an item's tooltip says more than its name.
+    pub tooltip_details: Option<bool>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -312,6 +314,7 @@ impl Options {
             crosshair: None,
             hud: None,
             gui_glint: None,
+            tooltip_details: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -566,7 +569,7 @@ impl Options {
                 | "--fov-effects" | "--block-entities" | "--players" | "--entities"
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
-                | "--face-culling" | "--gui-glint" => {
+                | "--face-culling" | "--gui-glint" | "--tooltip-details" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -587,6 +590,7 @@ impl Options {
                         "--crosshair" => o.crosshair = Some(on),
                         "--hud" => o.hud = Some(on),
                         "--gui-glint" => o.gui_glint = Some(on),
+                        "--tooltip-details" => o.tooltip_details = Some(on),
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
                         "--weather" => o.weather = Some(on),
@@ -832,6 +836,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.hud {
         menu.set_hud(on);
+    }
+    if let Some(on) = opts.tooltip_details {
+        menu.tooltip_set_details(on);
     }
     if let Some(shown) = opts.game_menu {
         menu.show_menu(shown);
@@ -1103,6 +1110,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     // Development: --exercise-swapchain flips VSync (without touching the setting).
     let mut toggle_vsync = false;
     let mut toggle_overlay = false;
+    let mut tooltip_keys = crate::tooltip_keys::TooltipKeys::default();
+    // (F3 + H; with whether the modifier's press flipped the frame stats.)
+    let mut tooltip_toggle: Option<bool> = None;
     let mut toggle_fullscreen = false;
     let mut fullscreen_event: Option<bool> = None;
     // Left mouse button changes (down, x, y, shift) and keys (scancode, down, repeat,
@@ -1168,6 +1178,22 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Event::FocusLost if input.is_none() => menu.focus(false),
             Event::FocusLost => {}
             Event::Fullscreen(on) => fullscreen_event = Some(on),
+            // The debug modifier and the key for advanced tooltips (F3 + H): the
+            // modifier itself goes on to what else it does.
+            Event::Key {
+                scancode,
+                down,
+                repeat: false,
+                ..
+            } if tooltip_keys.key(
+                menu.binds(),
+                menu.capturing(),
+                Key::scancode(scancode),
+                down,
+            ) =>
+            {
+                tooltip_toggle = Some(true)
+            }
             // The fullscreen key works everywhere (`handleGlobalKeyPress`), the debug
             // screen's (the frame stats) except while a key is being bound.
             Event::Key {
@@ -1235,6 +1261,16 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 use crate::input_script::Step;
                 eprintln!("[ruthenium] --input: {step:?}");
                 match step {
+                    Step::Key(code, down)
+                        if tooltip_keys.key(
+                            menu.binds(),
+                            menu.capturing(),
+                            Key::scancode(code),
+                            down,
+                        ) =>
+                    {
+                        tooltip_toggle = Some(false)
+                    }
                     Step::Key(code, down) => keys.push((code, down, false, false, false)),
                     Step::Button(1, down) => {
                         clicks.push((down, script_pointer.0, script_pointer.1, false));
@@ -1343,6 +1379,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         if std::mem::take(&mut toggle_overlay) {
             menu.toggle_frame_stats();
+        }
+        if let Some(undo) = tooltip_toggle.take() {
+            menu.tooltip_toggle_advanced(undo);
         }
         if std::mem::take(&mut toggle_fullscreen) {
             menu.toggle_fullscreen();

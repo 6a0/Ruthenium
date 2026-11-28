@@ -24,6 +24,7 @@ use ruthenium_javamath::mth;
 
 mod creative;
 mod stations;
+mod tooltip;
 mod work;
 
 /// The titles' colour (`-12566464`).
@@ -47,6 +48,8 @@ pub(super) struct ContainerSprites {
     burn: [SpriteInfo; 3],
     tooltip_background: SpriteInfo,
     tooltip_frame: SpriteInfo,
+    /// The sprites of the tooltip styles the packs have.
+    tooltip_styles: tooltip::TooltipStyles,
     creative: creative::CreativeSprites,
     station: stations::StationSprites,
     work: work::WorkSprites,
@@ -64,10 +67,16 @@ impl ContainerSprites {
             burn: kinds.map(|k| s(&format!("container/{k}/burn_progress"))),
             tooltip_background: s("tooltip/background"),
             tooltip_frame: s("tooltip/frame"),
+            tooltip_styles: tooltip::TooltipStyles::default(),
             creative: creative::CreativeSprites::with(s),
             station: stations::StationSprites::with(s),
             work: work::WorkSprites::with(s),
         }
+    }
+
+    /// Finds the tooltip styles among all the sprites there are.
+    pub(super) fn set_tooltip_styles(&mut self, sprites: &crate::draw::Sprites) {
+        self.tooltip_styles = tooltip::TooltipStyles::of(sprites);
     }
 }
 
@@ -586,10 +595,9 @@ impl HudLayout {
         if let Some(h) = hovered
             && carried.is_empty()
             && !v.stacks[h].is_empty()
+            && let Some(tooltip) = v.tooltip.as_deref().filter(|t| t.slot == h)
         {
-            let name = Arc::new(ruthenium_sim::item_name::styled_name(&v.stacks[h]));
-            let line = memory.lines(&name, Wrap::Single, font, lang)[0].clone();
-            self.tooltip(sprites, d, &line);
+            self.tooltip_item(sprites, font, lang, memory, d, tooltip);
         }
         if let Some(cv) = &v.creative {
             self.creative_tooltips(sprites, font, lang, memory, d, cv, left, top);
