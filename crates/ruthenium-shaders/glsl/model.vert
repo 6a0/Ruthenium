@@ -49,6 +49,20 @@ const float FLASH_KEEPS = 63.0 / 255.0;
 const uint LIGHT_FLASH = 0x10000u;
 const uint LIGHT_AS_BLOCK = 0x20000u;
 
+// Where a corner of a face reads a picture laid flat against the face, in blocks: by its
+// place in the model and the way the face looks (the game's sheeted decal, as it lays
+// the glint over a compass or a clock).
+vec2 decal_uv(vec3 p, vec3 n) {
+    vec3 a = abs(n);
+    if (a.y >= a.x && a.y >= a.z) {
+        return vec2(p.x, n.y < 0.0 ? -p.z : p.z);
+    }
+    if (a.z >= a.x) {
+        return vec2(n.z < 0.0 ? -p.x : p.x, -p.y);
+    }
+    return vec2(n.x < 0.0 ? -p.z : p.z, -p.y);
+}
+
 float shade(vec2 light) {
     vec2 lit = max(light, vec2(0.0));
     return min(1.0, (lit.x + lit.y) * POWER + AMBIENT);
@@ -112,7 +126,8 @@ void main() {
     bool hurt = (effects & 1u) != 0u;
     uint glint = effects >> 8u;
     if (glint != 0u) {
-        vec3 uv = vec3(a_uv, 1.0);
+        float decal = glint_decal(glint);
+        vec3 uv = vec3(decal == 0.0 ? a_uv : decal_uv(a_position, a_normal.xyz) * decal, 1.0);
         v_glint_uv = vec2(dot(glint_row_u(glint), uv), dot(glint_row_v(glint), uv));
         v_glint_texture = glint_texture(glint);
         v_glint_strength = glint_strength(glint);

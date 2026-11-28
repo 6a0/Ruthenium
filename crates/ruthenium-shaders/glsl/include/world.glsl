@@ -206,7 +206,7 @@ float shadow_alpha(uint at) {
 }
 
 // The glint over what is enchanted: found by the parts it lies over.
-#define GLINT_WORDS 8u
+#define GLINT_WORDS 9u
 
 // Its picture, an index into the texture table.
 uint glint_texture(uint at) {
@@ -226,6 +226,11 @@ vec3 glint_row_u(uint at) {
 // The second row.
 vec3 glint_row_v(uint at) {
     return vec3(uintBitsToFloat(frame_words[at + 5u]), uintBitsToFloat(frame_words[at + 6u]), uintBitsToFloat(frame_words[at + 7u]));
+}
+
+// 0: the picture is read by the part's texture coordinates. Else by where its faces' corners are in its model, a block being so much of the picture.
+float glint_decal(uint at) {
+    return uintBitsToFloat(frame_words[at + 8u]);
 }
 
 // One line drawn as wide on the screen wherever it is: record number gl_InstanceIndex from the offset in push constants.

@@ -372,6 +372,11 @@ pub const GLINT: Record = Record {
             ty: Ty::Vec3,
             doc: "The second row.",
         },
+        Field {
+            name: "decal",
+            ty: Ty::Float,
+            doc: "0: the picture is read by the part's texture coordinates. Else by where its faces' corners are in its model, a block being so much of the picture.",
+        },
     ],
 };
 
@@ -584,7 +589,8 @@ mod tests {
         assert_eq!((GLYPH.offset("sign"), GLYPH.words()), (11, 13));
         assert_eq!((SHADOW.offset("box"), SHADOW.offset("alpha")), (4, 9));
         assert_eq!(SHADOW.bytes(), 40);
-        assert_eq!((GLINT.offset("row_u"), GLINT.words()), (2, 8));
+        assert_eq!((GLINT.offset("row_u"), GLINT.words()), (2, 9));
+        assert_eq!(GLINT.offset("decal"), 8);
         for r in RECORDS {
             let mut names: Vec<&str> = r.fields.iter().map(|f| f.name).collect();
             names.sort_unstable();

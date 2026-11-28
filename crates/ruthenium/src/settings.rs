@@ -78,6 +78,10 @@ const FOV_NORMAL: u32 = 70;
 const GUI_SCALE_MAX: u32 = 8;
 /// Steps of the sensitivity slider over 0 to 1: one for each percent vanilla shows.
 const SENSITIVITY_STEPS: usize = 200;
+/// Vanilla's Glint Speed and Glint Strength until they are set, in percent
+/// (`Options.java:867-883`).
+const GLINT_SPEED: u32 = 50;
+const GLINT_STRENGTH: u32 = 75;
 
 /// The game's own options, as vanilla has them, as far as there are any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,10 @@ pub struct GameOptions {
     /// percent.
     pub damage_tilt: u32,
     pub fov_effects: u32,
+    /// How fast the glint over enchanted things moves and how strong it is, in percent
+    /// (vanilla's Glint Speed and Glint Strength).
+    pub glint_speed: u32,
+    pub glint_strength: u32,
     /// Clouds: off, flat or with sides; and how far out, in chunks.
     pub clouds: CloudMode,
     pub cloud_distance: u32,
@@ -111,6 +119,8 @@ impl Default for GameOptions {
             attack_indicator: AttackIndicator::Crosshair,
             damage_tilt: 100,
             fov_effects: 100,
+            glint_speed: GLINT_SPEED,
+            glint_strength: GLINT_STRENGTH,
             clouds: CloudMode::Fancy,
             cloud_distance: CLOUD_DISTANCE_MAX,
             weather_radius: weather::MAX_RADIUS,
@@ -285,6 +295,8 @@ pub enum Row {
     ToggleSprint,
     DamageTilt,
     FovEffects,
+    GlintSpeed,
+    GlintStrength,
     Clouds,
     CloudDistance,
     WeatherRadius,
@@ -401,7 +413,15 @@ pub const GAME: [Group; 9] = [
     ("Controls", &CONTROLS),
     ("Online", &[]),
     ("Resources", &[]),
-    ("Accessibility", &[Row::DamageTilt, Row::FovEffects]),
+    (
+        "Accessibility",
+        &[
+            Row::DamageTilt,
+            Row::FovEffects,
+            Row::GlintSpeed,
+            Row::GlintStrength,
+        ],
+    ),
     (
         "Sound",
         &[
@@ -510,6 +530,8 @@ impl Settings {
                 .map_or(g.attack_indicator, |i| i.0),
             damage_tilt: number("damage_tilt", 0..=100, g.damage_tilt),
             fov_effects: number("fov_effects", 0..=100, g.fov_effects),
+            glint_speed: number("glint_speed", 0..=100, g.glint_speed),
+            glint_strength: number("glint_strength", 0..=100, g.glint_strength),
             clouds: get(game, "clouds")
                 .and_then(toml::Value::as_str)
                 .and_then(|s| CLOUDS.into_iter().find(|c| c.1 == s))
@@ -659,6 +681,11 @@ impl Settings {
             return spec;
         }
         let percents = |last: u32| (0..=last).map(|p| format!("{p}%")).collect();
+        let percents_or_off = || {
+            std::iter::once("Off".to_owned())
+                .chain((1..=100).map(|p| format!("{p}%")))
+                .collect()
+        };
         let (label, detail, control) = match row {
             Row::FrameStats => (
                 "Frame Stats",
@@ -774,6 +801,17 @@ impl Settings {
                 "How far speed and fluids change the view",
                 Slider(percents(100)),
             ),
+            // (`percentValueOrOffLabel`.)
+            Row::GlintSpeed => (
+                "Glint Speed",
+                "How fast enchanted items' glint moves",
+                Slider(percents_or_off()),
+            ),
+            Row::GlintStrength => (
+                "Glint Strength",
+                "How strongly enchanted items glint",
+                Slider(percents_or_off()),
+            ),
             // (Vanilla's words and tooltip.)
             Row::SaveChatDrafts => (
                 "Save Unsent Chats",
@@ -833,6 +871,8 @@ impl Settings {
             Row::ToggleSprint => self.toggle_sprint.into(),
             Row::DamageTilt => g.damage_tilt as usize,
             Row::FovEffects => g.fov_effects as usize,
+            Row::GlintSpeed => g.glint_speed as usize,
+            Row::GlintStrength => g.glint_strength as usize,
             Row::Clouds => CLOUDS.iter().position(|c| c.0 == g.clouds).unwrap_or(2),
             Row::CloudDistance => g
                 .cloud_distance
@@ -887,6 +927,8 @@ impl Settings {
             Row::ToggleSprint => self.toggle_sprint = value != 0,
             Row::DamageTilt => g.damage_tilt = percent,
             Row::FovEffects => g.fov_effects = percent,
+            Row::GlintSpeed => g.glint_speed = percent,
+            Row::GlintStrength => g.glint_strength = percent,
             Row::Clouds => {
                 if let Some(c) = CLOUDS.get(value) {
                     g.clouds = c.0;
@@ -954,6 +996,9 @@ impl Settings {
              # Percent.\n\
              damage_tilt = {}\n\
              fov_effects = {}\n\
+             # Percent, 0: off (Glint Speed and Glint Strength).\n\
+             glint_speed = {}\n\
+             glint_strength = {}\n\
              # \"off\", \"fast\" or \"fancy\"; {CLOUD_DISTANCE_MIN} to {CLOUD_DISTANCE_MAX} chunks.\n\
              clouds = \"{}\"\n\
              cloud_distance = {}\n\
@@ -990,6 +1035,8 @@ impl Settings {
             INDICATORS[self.get(Row::AttackIndicator)].1,
             self.game.damage_tilt,
             self.game.fov_effects,
+            self.game.glint_speed,
+            self.game.glint_strength,
             CLOUDS[self.get(Row::Clouds)].1,
             self.game.cloud_distance,
             weather::MIN_RADIUS,
@@ -1270,6 +1317,8 @@ mod tests {
                 attack_indicator: AttackIndicator::Hotbar,
                 damage_tilt: 35,
                 fov_effects: 0,
+                glint_speed: 100,
+                glint_strength: 0,
                 clouds: CloudMode::Fast,
                 cloud_distance: 12,
                 weather_radius: 5,
@@ -1397,7 +1446,7 @@ vsync = true
         // Out of range in the file.
         let s = Settings::parse(
             "[game]\nfov = 111\ngui_scale = -1\nvignette = 3\nattack_indicator = \"x\"\n\
-             damage_tilt = 101\nfov_effects = \"all\"\nclouds = true\ncloud_distance = 129\nweather_radius = 2\n",
+             damage_tilt = 101\nfov_effects = \"all\"\nglint_speed = 101\nglint_strength = -1\nclouds = true\ncloud_distance = 129\nweather_radius = 2\n",
         )
         .unwrap();
         assert_eq!(s.game, GameOptions::default());
@@ -1418,6 +1467,15 @@ vsync = true
         assert_eq!((fps[0].as_str(), fps.len()), ("10 FPS", FPS_STEPS));
         assert_eq!(labels(Row::Sensitivity).len(), 201);
         assert_eq!(labels(Row::FovEffects)[100], "100%");
+        // Glint Speed and Glint Strength: vanilla's defaults, and "Off" at nothing.
+        for (row, default) in [(Row::GlintSpeed, 50), (Row::GlintStrength, 75)] {
+            let l = labels(row);
+            assert_eq!(
+                (l[0].as_str(), l[default].as_str(), l.len()),
+                ("Off", &*format!("{default}%"), 101)
+            );
+            assert_eq!(s.get(row), default);
+        }
         // What is shown first is what is set.
         for row in rows_of(&all_groups()) {
             let spec = s.spec(row);

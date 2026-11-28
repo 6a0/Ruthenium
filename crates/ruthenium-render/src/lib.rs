@@ -492,6 +492,8 @@ pub struct Renderer {
     show_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
+    /// The glint's strength and speed, and whether a GUI's items glint.
+    gui_glint_options: block_entity::renderer::GlintOptions,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
     /// broken, with the world's assets; and whether the outline is drawn.
     marks: Option<BlockMarks>,
@@ -631,6 +633,7 @@ impl Renderer {
             show_players: true,
             show_entities: true,
             entity_shadows: true,
+            gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
             show_hand: true,
@@ -707,6 +710,7 @@ impl Renderer {
             });
             if let Some(b) = &mut self.block_entities {
                 b.set_shadows(self.entity_shadows);
+                b.set_gui_glint_options(self.gui_glint_options);
             }
             // Without the GUI's sprites there is no HUD.
             let vignette = assets.vignette.take();
@@ -816,6 +820,7 @@ impl Renderer {
                         .ok();
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
+                    b.set_gui_glint_options(self.gui_glint_options);
                 }
             }
             // (The block entities' models come from the game's exports, not a pack.)
@@ -1003,6 +1008,28 @@ impl Renderer {
 
     pub fn entity_shadows(&self) -> bool {
         self.entity_shadows
+    }
+
+    /// The game's Glint Strength and Glint Speed options, each 0 to 1 (0.75 and 0.5
+    /// unless said otherwise), for what glints in the world and in a GUI alike.
+    pub fn set_gui_glint(&mut self, strength: f32, speed: f64) {
+        self.gui_glint_options.strength = strength.clamp(0.0, 1.0);
+        self.gui_glint_options.speed = speed.clamp(0.0, 1.0);
+        if let Some(b) = &mut self.block_entities {
+            b.set_gui_glint_options(self.gui_glint_options);
+        }
+    }
+
+    /// Whether the items a GUI shows glint (they do unless said otherwise).
+    pub fn set_gui_glint_shown(&mut self, on: bool) {
+        self.gui_glint_options.gui = on;
+        if let Some(b) = &mut self.block_entities {
+            b.set_gui_glint_options(self.gui_glint_options);
+        }
+    }
+
+    pub fn gui_glint_options(&self) -> block_entity::renderer::GlintOptions {
+        self.gui_glint_options
     }
 
     /// The skins that are wanted for what is in view and have not been asked for.

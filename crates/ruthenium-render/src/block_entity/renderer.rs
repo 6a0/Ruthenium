@@ -113,15 +113,48 @@ const GLYPH_BYTES: u64 = 2 << 20;
 
 /// A colour that leaves the texture as it is.
 const WHITE: u32 = u32::MAX;
-/// How strong the glint is and how fast it moves: the game's own measures of its Glint
-/// Strength and Glint Speed options.
+/// How strong the glint is and how fast it moves until the options say: the game's own
+/// defaults of its Glint Strength and Glint Speed options.
 const GLINT_STRENGTH: f32 = 0.75;
 const GLINT_SPEED: f64 = 0.5;
 /// The glints: which of the two pictures each is drawn from (armour's or items'), and how
 /// large it lies over the pictures of armour, of items' own models (whose pictures are
 /// small parts of an atlas) and of the models the game has for a shield or a trident
-/// (`ARMOR_ENTITY_GLINT_TEXTURING`, `GLINT_TEXTURING`, `ENTITY_GLINT_TEXTURING`).
-const GLINTS: [(usize, f32); 3] = [(0, 0.16), (1, 8.0), (1, 0.5)];
+/// (`ARMOR_ENTITY_GLINT_TEXTURING`, `GLINT_TEXTURING`, `ENTITY_GLINT_TEXTURING`). The
+/// last three lie over a compass or a clock, whose own pictures move: they are read by
+/// where a face's corners are in the model instead (`ItemFeatureRenderer`'s special
+/// foil, `SheetedDecalTextureGenerator`), a block being 128 texels of them
+/// (`SPECIAL_FOIL_TEXTURE_SCALE`), drawn half as large in a GUI and three quarters as
+/// large in the hand of the one who looks (`computeFoilDecalPose`).
+const GLINTS: [(usize, f32, f32); 6] = [
+    (0, 0.16, 0.0),
+    (1, 8.0, 0.0),
+    (1, 0.5, 0.0),
+    (1, 8.0, SPECIAL_FOIL / 0.5),
+    (1, 8.0, SPECIAL_FOIL / 0.75),
+    (1, 8.0, SPECIAL_FOIL),
+];
+/// `ItemFeatureRenderer.SPECIAL_FOIL_TEXTURE_SCALE`.
+const SPECIAL_FOIL: f32 = 0.007_812_5;
+
+/// The game's Glint Strength and Glint Speed options (0 to 1 each), and whether items in
+/// a GUI glint at all (a development switch: they do).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlintOptions {
+    pub strength: f32,
+    pub speed: f64,
+    pub gui: bool,
+}
+
+impl Default for GlintOptions {
+    fn default() -> GlintOptions {
+        GlintOptions {
+            strength: GLINT_STRENGTH,
+            speed: GLINT_SPEED,
+            gui: true,
+        }
+    }
+}
 /// Trims whose places on armour are kept.
 const KEPT_TRIMS: usize = super::trims::KEPT_TRIMS;
 /// Bytes of the one page the items' models are copied into as they are first held.
@@ -141,6 +174,49 @@ enum Glint {
     Armour,
     Item,
     Entity,
+    /// Over a compass or a clock: in a GUI, in the hand of the one who looks, elsewhere.
+    SpecialGui,
+    SpecialNear,
+    Special,
+}
+
+impl Glint {
+    /// Which of [`GLINTS`] it is.
+    fn record(self) -> Option<usize> {
+        match self {
+            Glint::None => None,
+            Glint::Armour => Some(0),
+            Glint::Item => Some(1),
+            Glint::Entity => Some(2),
+            Glint::SpecialGui => Some(3),
+            Glint::SpecialNear => Some(4),
+            Glint::Special => Some(5),
+        }
+    }
+}
+
+/// `CuboidItemModelWrapper.hasSpecialAnimatedTexture`: a compass (the items of
+/// `#minecraft:compasses` as the game's own data pack lists them) or a clock.
+fn special_foil(c: &Components) -> bool {
+    matches!(
+        c.name,
+        "minecraft:compass" | "minecraft:recovery_compass" | "minecraft:clock"
+    )
+}
+
+/// Where a corner of a face reads a picture laid flat against the face, in blocks: what
+/// `SheetedDecalTextureGenerator.setSheetedDecalUv` makes of its place in the model and
+/// its face's direction, before the picture's size. `model.vert` does the same.
+#[cfg(test)]
+fn decal_uv(p: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let [x, y, z] = normal.map(f32::abs);
+    if y >= x && y >= z {
+        [p[0], if normal[1] < 0.0 { -p[2] } else { p[2] }]
+    } else if z >= x {
+        [if normal[2] < 0.0 { -p[0] } else { p[0] }, -p[1]]
+    } else {
+        [if normal[0] < 0.0 { -p[2] } else { p[2] }, -p[1]]
+    }
 }
 
 /// An item's model on its way to the GPU.
@@ -255,8 +331,8 @@ fn tint_colour(tints: &[Tint], index: i32, c: &Components) -> u32 {
 /// Where the glint's picture is read for a part's texture coordinates, at a time
 /// (`TextureTransform.setupGlintTexturing`): moved along, turned by a tenth of a quarter
 /// turn, and scaled.
-fn glint_rows(millis: u64, scale: f32) -> ([f32; 3], [f32; 3]) {
-    let moved = (millis as f64 * GLINT_SPEED * 8.0) as i64;
+fn glint_rows(millis: u64, speed: f64, scale: f32) -> ([f32; 3], [f32; 3]) {
+    let moved = (millis as f64 * speed * 8.0) as i64;
     let along = (moved % 110_000) as f32 / 110_000.0;
     let up = (moved % 30_000) as f32 / 30_000.0;
     let (sin, cos) = 0.174_532_92_f32.sin_cos();
@@ -873,6 +949,8 @@ pub(crate) struct BlockEntityRenderer {
     worn: Vec<(TextureId, u32)>,
     glint_pictures: [Option<TextureId>; 2],
     started: std::time::Instant,
+    /// The glint's strength and speed, as the options have them.
+    gui_glint_options: GlintOptions,
     items: Option<ItemModels>,
     item_atlas: Option<TextureId>,
     /// The items' atlas until its upload has been started.
@@ -1117,6 +1195,7 @@ impl BlockEntityRenderer {
             worn: Vec::new(),
             glint_pictures,
             started: std::time::Instant::now(),
+            gui_glint_options: GlintOptions::default(),
             items,
             item_atlas: None,
             item_atlas_waiting,
@@ -1150,6 +1229,11 @@ impl BlockEntityRenderer {
     /// Whether entities cast shadows (the game's Entity Shadows option).
     pub fn set_shadows(&mut self, on: bool) {
         self.show_shadows = on;
+    }
+
+    /// How strong the glint is, how fast it moves, and whether a GUI's items have it.
+    pub fn set_gui_glint_options(&mut self, options: GlintOptions) {
+        self.gui_glint_options = options;
     }
 
     /// Takes a resource reload's assets (other packs) in place of the ones it has:
@@ -2276,7 +2360,9 @@ impl BlockEntityRenderer {
             }
         }
         // Enchanted, its first layer glints; with a trim, all of it does.
-        let glints = c.glints() && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
+        let glints = c.glints()
+            && self.gui_glint_options.strength > 0.0
+            && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
         let trimmed = c.trim.is_some();
         self.parts.clear();
         self.models.draw_by(model, &mut self.parts, moves);
@@ -2401,7 +2487,17 @@ impl BlockEntityRenderer {
         let has_component = |name: &str, _ignore_default: bool| has_component(stack, name);
         let held = held(stack, how, ground, &has_component);
         {
-            let glints = c.glints();
+            // Without strength there is nothing of it to draw.
+            let glints = c.glints()
+                && self.gui_glint_options.strength > 0.0
+                && (!how.gui || self.gui_glint_options.gui);
+            let foil = match (glints, special_foil(c)) {
+                (false, _) => Glint::None,
+                (true, false) => Glint::Item,
+                (true, true) if how.gui => Glint::SpecialGui,
+                (true, true) if how.first_person => Glint::SpecialNear,
+                (true, true) => Glint::Special,
+            };
             items.resolve_each(id, &held, &mut |leaf| {
                 let (mesh, transformation) = match leaf {
                     Drawn::Model {
@@ -2436,7 +2532,7 @@ impl BlockEntityRenderer {
                         placed,
                         |tint| record_colour(tint_colour(tints, tint, c)),
                         light,
-                        glints,
+                        foil,
                         atlases,
                         textures,
                     ),
@@ -2460,7 +2556,7 @@ impl BlockEntityRenderer {
         placed: Affine,
         colour: impl Fn(i32) -> u32,
         light: u32,
-        glints: bool,
+        foil: Glint,
         atlases: Atlases,
         textures: &TextureTable,
     ) {
@@ -2476,8 +2572,8 @@ impl BlockEntityRenderer {
                 return;
             }
         }
-        let glint = if glints && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t)) {
-            Glint::Item
+        let glint = if self.glint_pictures[1].is_some_and(|t| textures.is_ready(t)) {
+            foil
         } else {
             Glint::None
         };
@@ -3063,18 +3159,23 @@ impl BlockEntityRenderer {
             return;
         }
         // The glints' records first: the parts they lie over name them.
-        let mut glints = [0u32; 3];
-        if self.instances[..count]
-            .iter()
-            .any(|i| i.glint != Glint::None)
-        {
+        let mut glints = [0u32; GLINTS.len()];
+        let mut used = [false; GLINTS.len()];
+        for i in &self.instances[..count] {
+            if let Some(n) = i.glint.record() {
+                used[n] = true;
+            }
+        }
+        if used.contains(&true) {
             let millis = self.started.elapsed().as_millis() as u64;
-            for (n, (of, scale)) in GLINTS.into_iter().enumerate() {
-                let Some(picture) = self.glint_pictures[of] else {
+            let options = self.gui_glint_options;
+            for (n, (of, scale, decal)) in GLINTS.into_iter().enumerate() {
+                let Some(picture) = self.glint_pictures[of].filter(|_| used[n]) else {
                     continue;
                 };
                 if let Some((at, bytes)) = frame_data.alloc(GLINT.words(), 4) {
-                    write_glint(bytes, picture, glint_rows(millis, scale));
+                    let rows = glint_rows(millis, options.speed, scale);
+                    write_glint(bytes, picture, options.strength, rows, decal);
                     glints[n] = at;
                 }
             }
@@ -3525,8 +3626,16 @@ fn write_glyph(
 /// Bytes of one part's record.
 const PART_BYTES: usize = MODEL_PART.bytes() as usize;
 
-/// The record of a glint: its picture, its strength and where the picture is read.
-fn write_glint(bytes: &mut [u8], picture: TextureId, (row_u, row_v): ([f32; 3], [f32; 3])) {
+/// The record of a glint: its picture, its strength and where the picture is read
+/// (`decal`: by the corners' places in the model, so large; 0: by their texture
+/// coordinates).
+fn write_glint(
+    bytes: &mut [u8],
+    picture: TextureId,
+    strength: f32,
+    (row_u, row_v): ([f32; 3], [f32; 3]),
+    decal: f32,
+) {
     let mut put = |field: &str, words: &[[u8; 4]]| {
         let at = GLINT.offset(field) as usize * 4;
         for (i, w) in words.iter().enumerate() {
@@ -3534,15 +3643,15 @@ fn write_glint(bytes: &mut [u8], picture: TextureId, (row_u, row_v): ([f32; 3], 
         }
     };
     put("texture", &[picture.index().to_ne_bytes()]);
-    put("strength", &[GLINT_STRENGTH.to_ne_bytes()]);
+    put("strength", &[strength.to_ne_bytes()]);
     put("row_u", &row_u.map(f32::to_ne_bytes));
     put("row_v", &row_v.map(f32::to_ne_bytes));
+    put("decal", &[decal.to_ne_bytes()]);
 }
 
-/// A part's record; `glints` are the word offsets of the records of the glints over
-/// armour, over items' own models and over the game's models of items, 0 for one that is
-/// not there.
-fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; 3]) {
+/// A part's record; `glints` are the word offsets of the records of the glints
+/// ([`GLINTS`]), 0 for one that is not there.
+fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
     let mut put = |word: usize, value: [u8; 4]| {
         bytes[word * 4..word * 4 + 4].copy_from_slice(&value);
     };
@@ -3550,12 +3659,7 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; 3]) {
     for (n, c) in i.transform.0.as_flattened().iter().enumerate() {
         put(rows + n, c.to_ne_bytes());
     }
-    let glint = match i.glint {
-        Glint::None => 0,
-        Glint::Armour => glints[0],
-        Glint::Item => glints[1],
-        Glint::Entity => glints[2],
-    };
+    let glint = i.glint.record().map_or(0, |n| glints[n]);
     put(
         MODEL_PART.offset("overlay") as usize,
         (u32::from(i.hurt) | glint << 8).to_ne_bytes(),
@@ -3833,7 +3937,7 @@ mod tests {
             source: 0,
         };
         let mut bytes = [0xAAu8; PART_BYTES];
-        write_part(&mut bytes, &i, [5, 9, 11]);
+        write_part(&mut bytes, &i, [5, 9, 11, 13, 17, 19]);
         let word = |n: usize| u32::from_ne_bytes(bytes[n * 4..n * 4 + 4].try_into().unwrap());
         for n in 0..12 {
             assert_eq!(f32::from_bits(word(n)), n as f32);
@@ -3842,6 +3946,21 @@ mod tests {
         assert_eq!(word(14), TextureId::MISSING.index());
         // Hurt, and under the glint of items.
         assert_eq!(word(15), 1 | 9 << 8);
+        // Each glint names its own record; none names none.
+        let overlay = |glint| {
+            let mut bytes = [0u8; PART_BYTES];
+            write_part(&mut bytes, &Instance { glint, ..i }, [5, 9, 11, 13, 17, 19]);
+            u32::from_ne_bytes(bytes[60..64].try_into().unwrap()) >> 8
+        };
+        let all = [
+            Glint::None,
+            Glint::Armour,
+            Glint::Entity,
+            Glint::SpecialGui,
+            Glint::SpecialNear,
+            Glint::Special,
+        ];
+        assert_eq!(all.map(overlay), [0, 5, 11, 13, 17, 19]);
     }
 
     #[test]
@@ -3955,30 +4074,95 @@ mod tests {
 
     #[test]
     fn the_glint_moves_and_is_turned_and_scaled() {
-        let (u, v) = glint_rows(0, 8.0);
+        let (u, v) = glint_rows(0, 0.5, 8.0);
         let (sin, cos) = 0.174_532_92_f32.sin_cos();
         assert_eq!(u, [cos * 8.0, -sin * 8.0, 0.0]);
         assert_eq!(v, [sin * 8.0, cos * 8.0, 0.0]);
         // Four times as fast as the clock: along once in 27.5 s, up once in 7.5.
-        let (u, v) = glint_rows(13_750, 1.0);
+        let (u, v) = glint_rows(13_750, 0.5, 1.0);
         assert_eq!(u[2], -0.5);
         assert!((v[2] - 25_000.0 / 30_000.0).abs() < 1e-6);
-        // Armour's from its own picture, the other two from the items'.
-        assert_eq!(GLINTS.map(|g| g.0), [0, 1, 1]);
+        // Glint Speed: twice as fast at 100%, and still at 0%.
+        assert_eq!(glint_rows(6_875, 1.0, 1.0).0[2], -0.5);
+        let still = glint_rows(123_456, 0.0, 1.0);
+        assert_eq!((still.0[2], still.1[2]), (0.0, 0.0));
+        // Armour's from its own picture, the others from the items'.
+        assert_eq!(GLINTS.map(|g| g.0), [0, 1, 1, 1, 1, 1]);
+        // The options' defaults are the game's.
+        let options = GlintOptions::default();
+        assert_eq!(
+            (options.strength, options.speed, options.gui),
+            (0.75, 0.5, true)
+        );
+    }
+
+    /// The game's own `setSheetedDecalUv` for corners of each face of a model, as
+    /// `putBakedQuadWithGlint` calls it under a GUI item's pose, at each of the three
+    /// sizes (a private tool, FoilGolden.java, printed them).
+    #[test]
+    fn a_compass_glints_by_where_its_faces_are() {
+        const DOWN: [f32; 3] = [0.0, -1.0, 0.0];
+        const UP: [f32; 3] = [0.0, 1.0, 0.0];
+        const NORTH: [f32; 3] = [0.0, 0.0, -1.0];
+        const SOUTH: [f32; 3] = [0.0, 0.0, 1.0];
+        const WEST: [f32; 3] = [-1.0, 0.0, 0.0];
+        const EAST: [f32; 3] = [1.0, 0.0, 0.0];
+        let p = [0.25, 0.5, 0.75];
+        // (direction, the record's size, what the game gave for `p`.)
+        let golden = [
+            (DOWN, Glint::Special, [0.001_953_1, -0.005_859_4]),
+            (UP, Glint::Special, [0.001_953_1, 0.005_859_4]),
+            (NORTH, Glint::Special, [-0.001_953_1, -0.003_906_3]),
+            (SOUTH, Glint::Special, [0.001_953_1, -0.003_906_3]),
+            (WEST, Glint::Special, [-0.005_859_4, -0.003_906_3]),
+            (EAST, Glint::Special, [0.005_859_4, -0.003_906_3]),
+            (DOWN, Glint::SpecialGui, [0.003_906_3, -0.011_718_8]),
+            (UP, Glint::SpecialGui, [0.003_906_3, 0.011_718_8]),
+            (NORTH, Glint::SpecialGui, [-0.003_906_3, -0.007_812_5]),
+            (SOUTH, Glint::SpecialGui, [0.003_906_3, -0.007_812_5]),
+            (WEST, Glint::SpecialGui, [-0.011_718_8, -0.007_812_5]),
+            (EAST, Glint::SpecialGui, [0.011_718_8, -0.007_812_5]),
+            (DOWN, Glint::SpecialNear, [0.002_604_2, -0.007_812_5]),
+            (UP, Glint::SpecialNear, [0.002_604_2, 0.007_812_5]),
+            (NORTH, Glint::SpecialNear, [-0.002_604_2, -0.005_208_3]),
+            (SOUTH, Glint::SpecialNear, [0.002_604_2, -0.005_208_3]),
+            (WEST, Glint::SpecialNear, [-0.007_812_5, -0.005_208_3]),
+            (EAST, Glint::SpecialNear, [0.007_812_5, -0.005_208_3]),
+        ];
+        for (normal, glint, want) in golden {
+            let (_, scale, decal) = GLINTS[glint.record().unwrap()];
+            let got = decal_uv(p, normal).map(|c| c * decal);
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-7, "{normal:?} {glint:?}: {got:?}");
+            }
+            // The picture then lies as large as over any item's own model.
+            assert_eq!(scale, 8.0);
+        }
+        // The others are read by the texture coordinates.
+        assert_eq!([0, 1, 2].map(|n| GLINTS[n].2), [0.0; 3]);
+        // Compasses and the clock, and nothing else.
+        let named = |name| Components {
+            name,
+            ..Components::default()
+        };
+        assert!(special_foil(&named("minecraft:compass")));
+        assert!(special_foil(&named("minecraft:recovery_compass")));
+        assert!(special_foil(&named("minecraft:clock")));
+        assert!(!special_foil(&named("minecraft:diamond_sword")));
     }
 
     #[test]
     fn a_glint_is_written_where_the_shader_reads_it() {
         let mut bytes = vec![0xAAu8; GLINT.bytes() as usize];
         let rows = ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
-        write_glint(&mut bytes, TextureId::MISSING, rows);
+        write_glint(&mut bytes, TextureId::MISSING, 0.6, rows, 0.25);
         let word = |n: usize| u32::from_ne_bytes(bytes[n * 4..n * 4 + 4].try_into().unwrap());
         // Its picture, how strong it is, then where it is read along and up.
         assert_eq!(word(0), TextureId::MISSING.index());
-        assert_eq!(f32::from_bits(word(1)), GLINT_STRENGTH);
-        let rest = [2, 3, 4, 5, 6, 7].map(|n| f32::from_bits(word(n)));
-        assert_eq!(rest, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        assert_eq!(bytes.len(), 32);
+        assert_eq!(f32::from_bits(word(1)), 0.6);
+        let rest = [2, 3, 4, 5, 6, 7, 8].map(|n| f32::from_bits(word(n)));
+        assert_eq!(rest, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.25]);
+        assert_eq!(bytes.len(), 36);
     }
 
     #[test]

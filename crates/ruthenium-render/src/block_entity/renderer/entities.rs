@@ -651,7 +651,7 @@ impl BlockEntityRenderer {
                         tnt_at(base, fuse),
                         |tint| block_tint(table, tints, tint),
                         light,
-                        false,
+                        Glint::None,
                         atlases,
                         textures,
                     );
@@ -686,7 +686,7 @@ impl BlockEntityRenderer {
                         base.translate([-0.5, 0.0, -0.5]),
                         |tint| block_tint(table, tints, tint),
                         light,
-                        false,
+                        Glint::None,
                         atlases,
                         textures,
                     );

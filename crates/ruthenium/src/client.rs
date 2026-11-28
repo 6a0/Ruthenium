@@ -213,6 +213,8 @@ pub struct Options {
     /// Whether the crosshair is drawn (the default), and the HUD at all (the default).
     pub crosshair: Option<bool>,
     pub hud: Option<bool>,
+    /// `--gui-glint`: whether the items a GUI shows glint.
+    pub gui_glint: Option<bool>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -309,6 +311,7 @@ impl Options {
             view_bobbing: None,
             crosshair: None,
             hud: None,
+            gui_glint: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -563,7 +566,7 @@ impl Options {
                 | "--fov-effects" | "--block-entities" | "--players" | "--entities"
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
-                | "--face-culling" => {
+                | "--face-culling" | "--gui-glint" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -583,6 +586,7 @@ impl Options {
                         "--view-bobbing" => o.view_bobbing = Some(on),
                         "--crosshair" => o.crosshair = Some(on),
                         "--hud" => o.hud = Some(on),
+                        "--gui-glint" => o.gui_glint = Some(on),
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
                         "--weather" => o.weather = Some(on),
@@ -728,6 +732,10 @@ pub fn run(opts: &Options, started: Instant) -> ExitCode {
 fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptions) {
     renderer.set_entity_shadows(game.entity_shadows);
     renderer.set_fov_effects(game.fov_effects as f32 / 100.0);
+    renderer.set_gui_glint(
+        game.glint_strength as f32 / 100.0,
+        f64::from(game.glint_speed) / 100.0,
+    );
     renderer.set_clouds(ruthenium_render::clouds::CloudOptions {
         mode: game.clouds,
         range: game.cloud_distance,
@@ -1011,6 +1019,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         renderer.set_entities(on);
     }
     apply_game_options(&mut renderer, &applied.game);
+    if let Some(on) = opts.gui_glint {
+        renderer.set_gui_glint_shown(on);
+    }
     if let Some(on) = opts.hand {
         renderer.set_hand(on);
     }
@@ -1758,6 +1769,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 "block_entities": renderer.block_entities(),
                 "players": renderer.players(),
                 "entity_shadows": renderer.entity_shadows(),
+                "gui_glint": renderer.gui_glint_options().gui,
                 "hand": renderer.hand(),
                 "block_outline": renderer.block_outline(),
                 "view_bobbing": renderer.view_options().bobbing,

@@ -202,6 +202,9 @@ With no command, opens the game window. Options:
                          as vanilla's Cloud Distance
   --cloud-time <ticks>   draw the clouds where they are at that game time, for a
                          picture to hold against another client's
+  --gui-glint <on|off>   whether the items a GUI shows (the hotbar, a container's slots,
+                         the cursor's stack) have the glint of enchanted things (on,
+                         the default), to measure its cost against
   --light-flicker <on|off>
                          whether block light flickers (on, the default); off, two
                          frames of one place and time are the same picture
