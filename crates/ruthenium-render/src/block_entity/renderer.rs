@@ -125,15 +125,21 @@ const GLINT_SPEED: f64 = 0.5;
 /// where a face's corners are in the model instead (`ItemFeatureRenderer`'s special
 /// foil, `SheetedDecalTextureGenerator`), a block being 128 texels of them
 /// (`SPECIAL_FOIL_TEXTURE_SCALE`), drawn half as large in a GUI and three quarters as
-/// large in the hand of the one who looks (`computeFoilDecalPose`).
-const GLINTS: [(usize, f32, f32); 6] = [
+/// large in the hand of the one who looks (`computeFoilDecalPose`). The seventh lies over
+/// a shield, as over the game's other models, but by where the shield's picture is in the
+/// game's atlas of them ([`glint_rows_within`]).
+const GLINTS: [(usize, f32, f32); 7] = [
     (0, 0.16, 0.0),
     (1, 8.0, 0.0),
     (1, 0.5, 0.0),
     (1, 8.0, SPECIAL_FOIL / 0.5),
     (1, 8.0, SPECIAL_FOIL / 0.75),
     (1, 8.0, SPECIAL_FOIL),
+    (1, 0.5, 0.0),
 ];
+/// Which of [`GLINTS`] lies over a shield: as over the game's other models, but read by
+/// where the shield's picture is among the shields' patterns.
+const SHIELD_GLINT: usize = 6;
 /// `ItemFeatureRenderer.SPECIAL_FOIL_TEXTURE_SCALE`.
 const SPECIAL_FOIL: f32 = 0.007_812_5;
 
@@ -178,6 +184,8 @@ enum Glint {
     SpecialGui,
     SpecialNear,
     Special,
+    /// Over a shield without patterns.
+    Shield,
 }
 
 impl Glint {
@@ -191,6 +199,7 @@ impl Glint {
             Glint::SpecialGui => Some(3),
             Glint::SpecialNear => Some(4),
             Glint::Special => Some(5),
+            Glint::Shield => Some(SHIELD_GLINT),
         }
     }
 }
@@ -341,6 +350,25 @@ fn glint_rows(millis: u64, speed: f64, scale: f32) -> ([f32; 3], [f32; 3]) {
         [sin * scale, cos * scale, up],
     )
 }
+
+/// The glint's rows for a picture that is one of many in an atlas, `within` being its
+/// corners there (u0, v0, u1, v1): the game reads the glint by the atlas's coordinates,
+/// so it lies as much larger over the picture as the atlas is, and begins where the
+/// picture does.
+fn glint_rows_within(
+    (row_u, row_v): ([f32; 3], [f32; 3]),
+    [u0, v0, u1, v1]: [f32; 4],
+) -> ([f32; 3], [f32; 3]) {
+    let within = |r: [f32; 3]| {
+        [
+            r[0] * (u1 - u0),
+            r[1] * (v1 - v0),
+            r[0] * u0 + r[1] * v0 + r[2],
+        ]
+    };
+    (within(row_u), within(row_v))
+}
+
 /// What an invisible player is tinted with for those who see it.
 const INVISIBLE: u32 = 0x26FF_FFFF;
 
@@ -368,6 +396,9 @@ pub struct BlockEntityAssets {
     /// The glint over enchanted armour, and over enchanted items
     /// (`textures/misc/enchanted_glint_armor.png`, `enchanted_glint_item.png`).
     pub glint: [Option<SkyImage>; 2],
+    /// Where the picture of a shield without patterns is in the atlas the game makes of
+    /// the shields' pictures (u0, v0, u1, v1): the glint over a shield is read by it.
+    pub gui_glint_shield: Option<[f32; 4]>,
     /// What held things are drawn from; without it they are not drawn.
     pub items: Option<ItemAssets>,
 }
@@ -951,6 +982,8 @@ pub(crate) struct BlockEntityRenderer {
     started: std::time::Instant,
     /// The glint's strength and speed, as the options have them.
     gui_glint_options: GlintOptions,
+    /// Where a shield's picture is in the game's atlas of them.
+    gui_glint_shield: Option<[f32; 4]>,
     items: Option<ItemModels>,
     item_atlas: Option<TextureId>,
     /// The items' atlas until its upload has been started.
@@ -1196,6 +1229,7 @@ impl BlockEntityRenderer {
             glint_pictures,
             started: std::time::Instant::now(),
             gui_glint_options: GlintOptions::default(),
+            gui_glint_shield: assets.gui_glint_shield,
             items,
             item_atlas: None,
             item_atlas_waiting,
@@ -1295,6 +1329,7 @@ impl BlockEntityRenderer {
         self.skulls = p.skulls;
         self.shadow_picture = p.shadow;
         self.glint_pictures = p.glints;
+        self.gui_glint_shield = assets.gui_glint_shield;
         (self.items, self.item_atlas_waiting) = match assets.items {
             Some(i) => (Some(i.models), Some(i.atlas)),
             None => (None, None),
@@ -2639,7 +2674,10 @@ impl BlockEntityRenderer {
         let glint =
             if glints && !patterned && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t))
             {
-                Glint::Entity
+                match special {
+                    Special::Shield => Glint::Shield,
+                    _ => Glint::Entity,
+                }
             } else {
                 Glint::None
             };
@@ -3174,7 +3212,10 @@ impl BlockEntityRenderer {
                     continue;
                 };
                 if let Some((at, bytes)) = frame_data.alloc(GLINT.words(), 4) {
-                    let rows = glint_rows(millis, options.speed, scale);
+                    let mut rows = glint_rows(millis, options.speed, scale);
+                    if let Some(within) = self.gui_glint_shield.filter(|_| n == SHIELD_GLINT) {
+                        rows = glint_rows_within(rows, within);
+                    }
                     write_glint(bytes, picture, options.strength, rows, decal);
                     glints[n] = at;
                 }
@@ -3937,7 +3978,7 @@ mod tests {
             source: 0,
         };
         let mut bytes = [0xAAu8; PART_BYTES];
-        write_part(&mut bytes, &i, [5, 9, 11, 13, 17, 19]);
+        write_part(&mut bytes, &i, [5, 9, 11, 13, 17, 19, 23]);
         let word = |n: usize| u32::from_ne_bytes(bytes[n * 4..n * 4 + 4].try_into().unwrap());
         for n in 0..12 {
             assert_eq!(f32::from_bits(word(n)), n as f32);
@@ -3949,7 +3990,11 @@ mod tests {
         // Each glint names its own record; none names none.
         let overlay = |glint| {
             let mut bytes = [0u8; PART_BYTES];
-            write_part(&mut bytes, &Instance { glint, ..i }, [5, 9, 11, 13, 17, 19]);
+            write_part(
+                &mut bytes,
+                &Instance { glint, ..i },
+                [5, 9, 11, 13, 17, 19, 23],
+            );
             u32::from_ne_bytes(bytes[60..64].try_into().unwrap()) >> 8
         };
         let all = [
@@ -3959,8 +4004,9 @@ mod tests {
             Glint::SpecialGui,
             Glint::SpecialNear,
             Glint::Special,
+            Glint::Shield,
         ];
-        assert_eq!(all.map(overlay), [0, 5, 11, 13, 17, 19]);
+        assert_eq!(all.map(overlay), [0, 5, 11, 13, 17, 19, 23]);
     }
 
     #[test]
@@ -4087,7 +4133,16 @@ mod tests {
         let still = glint_rows(123_456, 0.0, 1.0);
         assert_eq!((still.0[2], still.1[2]), (0.0, 0.0));
         // Armour's from its own picture, the others from the items'.
-        assert_eq!(GLINTS.map(|g| g.0), [0, 1, 1, 1, 1, 1]);
+        assert_eq!(GLINTS.map(|g| g.0), [0, 1, 1, 1, 1, 1, 1]);
+        // A shield's picture is an eighth of its atlas each way, a quarter in from the
+        // left and half down: the glint is read an eighth as fast along it, from where
+        // the atlas's coordinates of its corner are.
+        let rows = ([2.0, 4.0, 0.5], [-4.0, 2.0, 0.25]);
+        let (u, v) = glint_rows_within(rows, [0.25, 0.5, 0.375, 0.625]);
+        assert_eq!(u, [0.25, 0.5, 3.0]);
+        assert_eq!(v, [-0.5, 0.25, 0.25]);
+        // The whole atlas: as it was.
+        assert_eq!(glint_rows_within(rows, [0.0, 0.0, 1.0, 1.0]), rows);
         // The options' defaults are the game's.
         let options = GlintOptions::default();
         assert_eq!(

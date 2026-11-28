@@ -673,8 +673,19 @@ fn block_entity_assets(
             image("textures/misc/enchanted_glint_armor.png"),
             image("textures/misc/enchanted_glint_item.png"),
         ],
+        gui_glint_shield: gui_glint_shield_place(resources),
         items: None,
     })
+}
+
+/// Where the picture of a shield without patterns is in the atlas the game stitches of
+/// the shields' pictures (`atlases/shield_patterns.json`), as u0, v0, u1, v1: the game
+/// reads an enchanted shield's glint by its coordinates there.
+fn gui_glint_shield_place(resources: &Resources) -> Option<[f32; 4]> {
+    let def = ruthenium_assets::atlas::atlas_def("shield_patterns")?;
+    let atlas = ruthenium_assets::atlas::build(resources, def, &AtlasOptions::default()).ok()?;
+    let sprite = atlas.sprite(&Id::minecraft("entity/shield/shield_base_nopattern")?)?;
+    Some(sprite.uv(atlas.width, atlas.height))
 }
 
 /// Takes a trim picture of `width` by `height` from what the trims' pictures have left
