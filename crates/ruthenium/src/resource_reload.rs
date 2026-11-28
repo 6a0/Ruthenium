@@ -194,10 +194,8 @@ fn language(resources: &Resources, server: usize) -> HashMap<String, String> {
                 .iter()
                 .position(|p| std::ptr::eq(p, r.pack()))
                 .is_some_and(|i| i >= first_server);
-            if from_server {
-                if server_bytes_full {
-                    continue;
-                }
+            if from_server && server_bytes_full {
+                continue;
             }
             let max_bytes = from_server.then(|| MAX_LANG_BYTES.saturating_sub(bytes));
             let (max_added, mut dummy_added) = if from_server {

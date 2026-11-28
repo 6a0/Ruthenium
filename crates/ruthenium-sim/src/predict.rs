@@ -128,7 +128,10 @@ impl Predictions {
     }
 
     /// `endPredictionsUpTo` (`handleBlockChangedAck`): the blocks predicted up to
-    /// `sequence` get the server's state back (`syncBlockState`).
+    /// `sequence` get the server's state back (`syncBlockState`). The player goes back
+    /// only if the restored block holds it as the player meets it now
+    /// (`Entity.isColliding`: the player's collision context, so scaffolding it climbs
+    /// in, or powder snow it sinks in, lets it stay).
     pub fn acknowledge(
         &mut self,
         sequence: i32,
@@ -150,7 +153,7 @@ impl Predictions {
                 .is_some()
                 && snap
                 && blocks
-                    .collision(v.state, pos)
+                    .collision_for(v.state, pos, Some(player.who()))
                     .is_some_and(|s| s.overlaps(&player.bounding_box()))
             {
                 player.abs_snap_to(v.player_position);
@@ -254,6 +257,43 @@ mod tests {
         pr.acknowledge(s, &mut level, &blocks, &mut p);
         assert_eq!(level.block(0, -61, 0), STONE);
         assert_eq!(p.position, [0.5, -60.5, 0.5]);
+    }
+
+    /// Climbing in scaffolding (or sinking in powder snow) and breaking it: the server
+    /// refuses, the block comes back around the player, and the player stays where it
+    /// has got to, as vanilla's `isColliding` with the player's context finds nothing
+    /// there. (The block's shape without an entity, scaffolding's top and legs or a
+    /// full block of snow, would move it back.)
+    #[test]
+    fn a_block_restored_around_the_player_holds_it_only_as_the_player_meets_it() {
+        use crate::block::testing::Fixture;
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.floor();
+        let pos = [0, -60, 0];
+        for text in [
+            "minecraft:scaffolding[bottom=false,distance=0,waterlogged=false]",
+            "minecraft:powder_snow",
+        ] {
+            let state = Fixture::state(text);
+            f.set(pos, text);
+            f.player.position = [0.5, -60.0, 0.5];
+            let s = f.predictions.start();
+            assert!(
+                f.predictions
+                    .set_block(&mut f.level, pos, 0, f.player.position)
+            );
+            f.predictions.end();
+            // The player climbs on; the server says the block is still there.
+            f.player.position = [0.5, -59.8, 0.5];
+            f.predictions.server_block(&mut f.level, pos, state);
+            let blocks = f.blocks();
+            f.predictions
+                .acknowledge(s, &mut f.level, blocks, &mut f.player);
+            assert_eq!(f.level.block(pos[0], pos[1], pos[2]), state, "{text}");
+            assert_eq!(f.player.position, [0.5, -59.8, 0.5], "{text}");
+        }
     }
 
     #[test]

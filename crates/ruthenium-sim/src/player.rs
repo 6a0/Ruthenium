@@ -3607,7 +3607,7 @@ impl LocalPlayer {
 
     /// The local player as a collision query's entity: the bottom of its box now,
     /// and whether it descends (`isDescending` is `isShiftKeyDown`: sneak held).
-    fn who(&self) -> Who {
+    pub(crate) fn who(&self) -> Who {
         Who {
             bottom: self.position[1],
             descending: self.keys.shift,
