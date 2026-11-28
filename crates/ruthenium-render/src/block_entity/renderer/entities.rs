@@ -15,7 +15,7 @@ use ruthenium_assets::item::{ItemQuad, Run};
 use ruthenium_assets::model::Layer;
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::JavaRandom;
-use ruthenium_sim::entity::look::{Look, Tip, shared};
+use ruthenium_sim::entity::look::{Look, Stand, Tip, shared, stand};
 use ruthenium_sim::scene::EntityRecord;
 
 use super::*;
@@ -23,14 +23,16 @@ use crate::block_entity::model::{Moved, ORBS};
 use crate::terrain::table::{StateInfo, Tint as BlockTint};
 
 /// The pictures these entities need, by their path below `textures/entity`.
-pub(super) const TEXTURES: [&str; 6] = [
+pub(super) const TEXTURES: [&str; 7] = [
     ARROW,
     ARROW_TIPPED,
     ARROW_SPECTRAL,
     END_CRYSTAL,
     ORB,
     WIND_CHARGE,
+    ARMOR_STAND,
 ];
+const ARMOR_STAND: &str = "armorstand/armorstand";
 const ARROW: &str = "projectiles/arrow";
 const ARROW_TIPPED: &str = "projectiles/arrow_tipped";
 const ARROW_SPECTRAL: &str = "projectiles/arrow_spectral";
@@ -91,19 +93,33 @@ const UNHELD: HeldHow = HeldHow {
 /// Whether an entity this far from the camera (squared) is drawn at all
 /// (`Entity.shouldRenderAtSqrDistance` and its overrides), with the scale the view
 /// distance and the Entity Distance option give (`Entity.getViewScale`).
-fn in_reach(e: &EntityRecord, look: &Look, away: f64, view_scale: f64) -> bool {
+fn in_reach(e: &EntityRecord, look: Option<&Look>, away: f64, view_scale: f64) -> bool {
     let [width, height] = e.size.map(f64::from);
     let size = (width + height + width) / 3.0;
     let within = |reach: f64| away < reach * reach;
     let or = |size: f64, otherwise: f64| if size.is_nan() { otherwise } else { size };
     let fresh = e.age < 2 && away < TOO_NEAR;
     match look {
-        Look::Arrow { .. } | Look::Trident { .. } => {
+        Some(Look::Arrow { .. } | Look::Trident { .. }) => {
             within(or(size * 10.0, 1.0) * 64.0 * view_scale)
         }
-        Look::Thrown { .. } | Look::WindCharge => !fresh && within(or(size * 4.0, 4.0) * 64.0),
-        Look::Firework { attached, .. } => !attached && away < 4096.0,
-        Look::EndCrystal { beam: Some(_), .. } => true,
+        Some(Look::Thrown { .. } | Look::WindCharge) => {
+            !fresh && within(or(size * 4.0, 4.0) * 64.0)
+        }
+        Some(Look::Firework { attached, .. }) => !attached && away < 4096.0,
+        // (`ArmorStand`: four times its box, or four blocks for a marker's, which has
+        // none.)
+        Some(Look::ArmorStand(_)) => {
+            let size = size * 4.0;
+            within(
+                if size.is_nan() || size == 0.0 {
+                    4.0
+                } else {
+                    size
+                } * 64.0,
+            )
+        }
+        Some(Look::EndCrystal { beam: Some(_), .. }) => true,
         _ => within(or(size, 1.0) * 64.0 * view_scale),
     }
 }
@@ -240,6 +256,58 @@ fn tnt_at(base: Affine, fuse: f32) -> Affine {
     at.translate([-0.5; 3])
 }
 
+/// Where an armour stand turned so (its yaw) is drawn, so many ticks after it was last
+/// struck (`LivingEntityRenderer.submit` with `ArmorStandRenderer.setupRotations`):
+/// struck, it wobbles for five ticks.
+fn stand_at(base: Affine, y: f32, since_hit: f32) -> Affine {
+    let mut at = base.rotate_y((180.0 - y) * DEGREES);
+    if since_hit < 5.0 {
+        let wobble = mth::sin(f64::from(since_hit / 1.5 * std::f32::consts::PI)) * 3.0;
+        at = at.rotate_y(wobble * DEGREES);
+    }
+    at.scale([-1.0, -1.0, 1.0]).translate([0.0, -1.501, 0.0])
+}
+
+/// Moves a part of an armour stand's model, or of a piece of armour on it
+/// (`ArmorStandModel.setupAnim`, `ArmorStandArmorModel.setupAnim`); whether it is
+/// shown. `own`: of the stand itself, whose arms and plate are shown as its flags say,
+/// and which has no hat.
+fn stand_part(name: &str, m: &mut Moved, s: &Stand, y: f32, own: bool) -> bool {
+    let turn = |m: &mut Moved, part: usize| m.rotation = s.poses[part].map(|d| d * DEGREES);
+    match name {
+        "head" => turn(m, stand::HEAD),
+        "hat" => return !own,
+        "body" | "right_body_stick" | "left_body_stick" | "shoulder_stick" => turn(m, stand::BODY),
+        "left_arm" => {
+            turn(m, stand::LEFT_ARM);
+            return !own || s.arms;
+        }
+        "right_arm" => {
+            turn(m, stand::RIGHT_ARM);
+            return !own || s.arms;
+        }
+        "left_leg" => turn(m, stand::LEFT_LEG),
+        "right_leg" => turn(m, stand::RIGHT_LEG),
+        // The plate stays as the world lies while the stand turns over it.
+        "base_plate" => {
+            m.rotation[1] = -y * DEGREES;
+            return s.plate;
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Where a hand that is at `on_arm` (its arm's place in the model, itself at `at`)
+/// holds things (`ItemInHandLayer.submitArmWithItem`).
+fn hand_at(at: Affine, on_arm: Affine, left: bool) -> Affine {
+    let side = if left { -1.0 } else { 1.0 };
+    at.then_inner(on_arm)
+        .rotate_x(-std::f32::consts::FRAC_PI_2)
+        .rotate_y(std::f32::consts::PI)
+        .translate([side / 16.0, 0.125, -0.625])
+}
+
 /// Grows the box `bounds` to hold `p`.
 fn include(bounds: &mut Option<([f32; 3], [f32; 3])>, p: [f32; 3]) {
     let (low, high) = bounds.get_or_insert((p, p));
@@ -335,10 +403,14 @@ impl BlockEntityRenderer {
         let facing = towards(seen.camera.axes());
         // `Entity.getViewScale`.
         let view_scale = (f64::from(seen.view_distance) / 8.0).clamp(1.0, 2.5);
+        let axes = seen.camera.axes();
         for e in &frame.entities {
-            let Some(look) = &e.look else {
+            // Avatars are the players' pass's; of the rest, those with a look are drawn,
+            // and any may have a name over it.
+            let look = e.look.as_ref();
+            if e.avatar.is_some() || look.is_none() && e.name.is_none() {
                 continue;
-            };
+            }
             // What is not a player stands still while the game is frozen.
             let partial = if frame.frozen { 1.0 } else { seen.partial };
             let away: f64 = (0..3).map(|i| (e.position[i] - camera[i]).powi(2)).sum();
@@ -354,13 +426,14 @@ impl BlockEntityRenderer {
                     (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
                 })
             };
-            // (`getBoundingBoxForCulling`: a trident's box is larger.)
-            let grow = if matches!(look, Look::Trident { .. }) {
+            // (`getBoundingBoxForCulling`: a trident's box is larger; `shouldRender`: a
+            // box of no size is taken as two blocks about its entity.)
+            let grow = if matches!(look, Some(Look::Trident { .. })) || width + height == 0.0 {
                 2.0
             } else {
                 0.5
             };
-            let beams = matches!(look, Look::EndCrystal { beam: Some(_), .. });
+            let beams = matches!(look, Some(Look::EndCrystal { beam: Some(_), .. }));
             if !(beams || view.sees(corner(-grow, 0.0), corner(grow, 1.0)))
                 || !shown(e.position.map(|c| c.floor() as i32))
             {
@@ -376,8 +449,8 @@ impl BlockEntityRenderer {
                 block
             };
             let block = match look {
-                Look::Orb { .. } => (block + 7).min(15),
-                Look::Thrown { bright: true, .. } => 15,
+                Some(Look::Orb { .. }) => (block + 7).min(15),
+                Some(Look::Thrown { bright: true, .. }) => 15,
                 _ => block,
             };
             let light = record_light(block, sky);
@@ -389,6 +462,13 @@ impl BlockEntityRenderer {
                     .get(path)
                     .copied()
                     .filter(|t| textures.is_ready(*t))
+            };
+            if let Some(name) = &e.name {
+                let top = [from[0], from[1] + e.size[1], from[2]];
+                self.add_name(e.id, name, top, away, (block, sky), axes);
+            }
+            let Some(look) = look else {
+                continue;
             };
             let mut shadow = None;
             match look {
@@ -508,6 +588,54 @@ impl BlockEntityRenderer {
                         light,
                         |name, m| wind_charge_part(name, m, age),
                     );
+                }
+                Look::ArmorStand(s) => {
+                    let s: &Stand = s;
+                    let (y, _) = turned(e, partial);
+                    let since_hit = frame.game_time.saturating_sub(s.last_hit) as f32 + partial;
+                    let at = stand_at(base, y, since_hit);
+                    let model = Model::ArmorStand { small: s.small };
+                    // One that is not seen is not drawn, but for what it wears and holds.
+                    if e.flags & shared::INVISIBLE == 0
+                        && let Some(texture) = usable(self, ARMOR_STAND)
+                    {
+                        self.add_model(
+                            model,
+                            at,
+                            (CUTOUT_FACES, texture, WHITE, Glint::None),
+                            light,
+                            |name, m| stand_part(name, m, s, y, true),
+                        );
+                    }
+                    for place in [1, 2, 3, 0] {
+                        let piece = Model::StandArmour {
+                            small: s.small,
+                            piece: place as u8,
+                        };
+                        self.add_worn(
+                            (at, piece),
+                            &|name, m| stand_part(name, m, s, y, false),
+                            place,
+                            &s.worn[place],
+                            light,
+                            textures,
+                        );
+                    }
+                    for (left, stack) in [(false, &s.held[0]), (true, &s.held[1])] {
+                        if stack.is_empty() {
+                            continue;
+                        }
+                        let arm = if left { "left_arm" } else { "right_arm" };
+                        let on_arm = self.models.part_transform(model, arm, |name, m| {
+                            stand_part(name, m, s, y, true);
+                        });
+                        let Some(on_arm) = on_arm else {
+                            continue;
+                        };
+                        let how = HeldHow { left, ..UNHELD };
+                        let hand = hand_at(at, on_arm, left);
+                        let _ = self.add_held_at(stack, hand, how, light, atlases, textures);
+                    }
                 }
                 Look::Tnt { fuse, state } => {
                     let Some((id, mesh)) = self.block_mesh(*state, MODEL_SEED, table, atlas_size)
@@ -818,16 +946,16 @@ mod tests {
         let orb = Look::Orb { icon: 0 };
         // A box of half a block: 32 blocks, more with a longer view.
         let e = record([0.5, 0.5], 10);
-        assert!(in_reach(&e, &orb, 31.9 * 31.9, 1.0));
-        assert!(!in_reach(&e, &orb, 32.0 * 32.0, 1.0));
-        assert!(in_reach(&e, &orb, 79.9 * 79.9, 2.5));
+        assert!(in_reach(&e, Some(&orb), 31.9 * 31.9, 1.0));
+        assert!(!in_reach(&e, Some(&orb), 32.0 * 32.0, 1.0));
+        assert!(in_reach(&e, Some(&orb), 79.9 * 79.9, 2.5));
         // Arrows ten times as far.
         let arrow = Look::Arrow {
             tip: Tip::Plain,
             shake: 0,
         };
-        assert!(in_reach(&e, &arrow, 319.0 * 319.0, 1.0));
-        assert!(!in_reach(&e, &arrow, 320.0 * 320.0, 1.0));
+        assert!(in_reach(&e, Some(&arrow), 319.0 * 319.0, 1.0));
+        assert!(!in_reach(&e, Some(&arrow), 320.0 * 320.0, 1.0));
         // Thrown things four times as far whatever the view, and not in the face of
         // who threw them.
         let thrown = Look::Thrown {
@@ -836,28 +964,61 @@ mod tests {
             bright: false,
         };
         let e = record([0.25, 0.25], 10);
-        assert!(in_reach(&e, &thrown, 63.9 * 63.9, 2.5));
-        assert!(!in_reach(&e, &thrown, 64.0 * 64.0, 2.5));
-        assert!(!in_reach(&record([0.25, 0.25], 1), &thrown, 12.0, 1.0));
-        assert!(in_reach(&record([0.25, 0.25], 1), &thrown, 12.25, 1.0));
-        assert!(in_reach(&record([0.25, 0.25], 2), &thrown, 12.0, 1.0));
+        assert!(in_reach(&e, Some(&thrown), 63.9 * 63.9, 2.5));
+        assert!(!in_reach(&e, Some(&thrown), 64.0 * 64.0, 2.5));
+        assert!(!in_reach(
+            &record([0.25, 0.25], 1),
+            Some(&thrown),
+            12.0,
+            1.0
+        ));
+        assert!(in_reach(
+            &record([0.25, 0.25], 1),
+            Some(&thrown),
+            12.25,
+            1.0
+        ));
+        assert!(in_reach(&record([0.25, 0.25], 2), Some(&thrown), 12.0, 1.0));
         // A rocket on its player's back is not drawn; a crystal with a beam always is.
         let rocket = |attached| Look::Firework {
             stack: Stack::empty(),
             angled: false,
             attached,
         };
-        assert!(in_reach(&e, &rocket(false), 4095.0, 1.0));
-        assert!(!in_reach(&e, &rocket(false), 4096.0, 1.0));
-        assert!(!in_reach(&e, &rocket(true), 1.0, 1.0));
+        assert!(in_reach(&e, Some(&rocket(false)), 4095.0, 1.0));
+        assert!(!in_reach(&e, Some(&rocket(false)), 4096.0, 1.0));
+        assert!(!in_reach(&e, Some(&rocket(true)), 1.0, 1.0));
         let crystal = |beam| Look::EndCrystal {
             time: 0,
             bottom: true,
             beam,
         };
         let large = record([2.0, 2.0], 5);
-        assert!(!in_reach(&large, &crystal(None), 1.0e6, 1.0));
-        assert!(in_reach(&large, &crystal(Some([0; 3])), 1.0e6, 1.0));
+        assert!(!in_reach(&large, Some(&crystal(None)), 1.0e6, 1.0));
+        assert!(in_reach(&large, Some(&crystal(Some([0; 3]))), 1.0e6, 1.0));
+        // An armour stand four times as far as its box says, whatever the view; a
+        // marker, which has no box, from 256 blocks.
+        let stand = Look::ArmorStand(Default::default());
+        let tall = record([0.5, 1.975], 5);
+        let reach = (0.5 + 1.975 + 0.5) / 3.0 * 4.0 * 64.0;
+        assert!(in_reach(
+            &tall,
+            Some(&stand),
+            (reach - 0.1) * (reach - 0.1),
+            2.5
+        ));
+        assert!(!in_reach(
+            &tall,
+            Some(&stand),
+            (reach + 0.1) * (reach + 0.1),
+            2.5
+        ));
+        let marker = record([0.0, 0.0], 5);
+        assert!(in_reach(&marker, Some(&stand), 255.0 * 255.0, 1.0));
+        assert!(!in_reach(&marker, Some(&stand), 256.0 * 256.0, 1.0));
+        // One that only has a name over it: as far as its box says.
+        assert!(in_reach(&large, None, 127.0 * 127.0, 1.0));
+        assert!(!in_reach(&large, None, 128.0 * 128.0, 1.0));
     }
 
     use std::collections::BTreeMap;
@@ -908,13 +1069,12 @@ mod tests {
         for m in Model::ALL {
             layers.insert(m.layer().to_owned(), empty.clone());
         }
-        for (name, m) in [
-            ("arrow", Model::Arrow),
-            ("end_crystal", Model::EndCrystal),
-            ("wind_charge", Model::WindCharge),
-            ("trident", Model::Trident),
-        ] {
-            layers.insert(m.layer().to_owned(), build(name, ""));
+        // Those the game's tool listed, by the layers' own names.
+        for (layer, path, _) in golden::REST {
+            if path.is_empty() {
+                assert!(layers.contains_key(*layer), "{layer} is a model here");
+                layers.insert((*layer).to_owned(), build(layer, ""));
+            }
         }
         ModelSet::new(&layers.into_iter().collect()).unwrap()
     }
@@ -1017,6 +1177,93 @@ mod tests {
                     wind_charge_part(name, m, *age);
                 },
             );
+        }
+    }
+
+    #[test]
+    fn armour_stands_their_armour_and_their_hands_are_posed_as_the_games() {
+        let set = models();
+        for (n, ([yaw, since_hit, small], poses, own, armour, hands)) in
+            golden::STANDS.iter().enumerate()
+        {
+            let s = Stand {
+                small: *small == 1.0,
+                arms: true,
+                poses: *poses,
+                ..Stand::default()
+            };
+            let at = stand_at(Affine::IDENTITY, *yaw, *since_hit);
+            let model = Model::ArmorStand { small: s.small };
+            parts_are(&set, model, at, own, &format!("stand {n}"), |name, m| {
+                stand_part(name, m, &s, *yaw, true);
+            });
+            for (piece, want) in armour.iter().enumerate() {
+                let model = Model::StandArmour {
+                    small: s.small,
+                    piece: piece as u8,
+                };
+                parts_are(
+                    &set,
+                    model,
+                    at,
+                    want,
+                    &format!("stand {n}, armour {piece}"),
+                    |name, m| {
+                        stand_part(name, m, &s, *yaw, false);
+                    },
+                );
+            }
+            for (arm, want) in ["right_arm", "left_arm"].iter().zip(hands) {
+                let on_arm = set
+                    .part_transform(model, arm, |name, m| {
+                        stand_part(name, m, &s, *yaw, true);
+                    })
+                    .unwrap();
+                close(at.then_inner(on_arm), want, &format!("stand {n}, {arm}"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_armour_stand_shows_what_its_flags_say() {
+        let mut m = Moved {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            then: Affine::IDENTITY,
+        };
+        let bare = Stand::default();
+        let shown = |s: &Stand, name: &str, own: bool| {
+            let mut m = m;
+            stand_part(name, &mut m, s, 0.0, own)
+        };
+        // Its own model: no hat, no arms unless it shows them, a plate unless it has none.
+        assert!(!shown(&bare, "hat", true));
+        assert!(!shown(&bare, "left_arm", true) && !shown(&bare, "right_arm", true));
+        assert!(shown(&bare, "base_plate", true) && shown(&bare, "head", true));
+        let other = Stand {
+            arms: true,
+            plate: false,
+            ..Stand::default()
+        };
+        assert!(shown(&other, "left_arm", true) && shown(&other, "right_arm", true));
+        assert!(!shown(&other, "base_plate", true));
+        // Armour on it is whole whatever the stand shows of itself.
+        assert!(shown(&bare, "hat", false) && shown(&bare, "right_arm", false));
+        assert!(shown(&bare, "left_arm", false));
+        // The plate turns against the stand, by its yaw.
+        stand_part("base_plate", &mut m, &bare, 90.0, true);
+        assert_eq!(m.rotation, [0.0, -90.0 * DEGREES, 0.0]);
+        // A hand holds things at its side of the arm.
+        let right = hand_at(Affine::IDENTITY, Affine::IDENTITY, false).point([0.0; 3]);
+        let left = hand_at(Affine::IDENTITY, Affine::IDENTITY, true).point([0.0; 3]);
+        // (A sixteenth to its side, an eighth along the arm's turn, five eighths down it.)
+        for (got, want) in right.iter().zip([-0.0625, 0.625, -0.125]) {
+            assert!((got - want).abs() < 1e-6, "{right:?}");
+        }
+        assert!(right[0] < -0.06 && left[0] > 0.06);
+        for i in 0..3 {
+            let mirrored = if i == 0 { -left[i] } else { left[i] };
+            assert!((right[i] - mirrored).abs() < 1e-6, "{right:?} {left:?}");
         }
     }
 

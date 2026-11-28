@@ -927,6 +927,22 @@ struct Naming {
     shown: Option<([u64; 3], Arc<NameText>)>,
 }
 
+impl Naming {
+    /// Of an entity that has no name until it is given one, seen from as far as the
+    /// game shows such names (`EntityRenderer.extractNameTags`).
+    fn plain() -> Box<Naming> {
+        Box::new(Naming {
+            custom_name: None,
+            custom_name_visible: false,
+            description: None,
+            distance: 64.0,
+            below_distance: 10.0,
+            rev: 0,
+            shown: None,
+        })
+    }
+}
+
 /// `Mannequin.DEFAULT_DESCRIPTION`.
 const MANNEQUIN_LABEL: &str = "entity.minecraft.mannequin.label";
 
@@ -1151,6 +1167,13 @@ impl Entity {
             }
         } else if t.cube_size_field.is_some() {
             t.size.scale(self.cube_size as f32)
+        } else if self.marker {
+            // `ArmorStand.MARKER_DIMENSIONS`: no size at all, whatever its scale.
+            Size {
+                width: 0.0,
+                height: 0.0,
+                fixed: true,
+            }
         } else if self.baby {
             t.baby_size.unwrap_or_else(|| t.size.scale(t.age_scale))
         } else {
@@ -1478,8 +1501,11 @@ impl Entity {
         } else if Some(field) == t.armor_stand_flags_field
             && let DataValue::Byte(b) = value
         {
-            // `ArmorStand.CLIENT_FLAG_MARKER`.
+            // `ArmorStand.CLIENT_FLAG_MARKER` and `CLIENT_FLAG_SMALL` (`isBaby`): both
+            // change its size.
             self.marker = b & 16 != 0;
+            self.baby = b & 1 != 0;
+            self.refresh_dimensions();
         } else if Some(field) == types.no_gravity_field
             && let DataValue::Boolean(b) = value
         {
@@ -1548,22 +1574,25 @@ impl Entity {
         {
             self.tame = b & 4 != 0;
             self.sitting = b & 1 != 0;
-        } else if let Some(n) = &mut self.naming {
-            if Some(field) == t.custom_name_field
-                && let DataValue::OptionalComponent(name) = value
-            {
-                n.custom_name = name.clone();
-                n.rev += 1;
-            } else if Some(field) == t.custom_name_visible_field
-                && let DataValue::Boolean(b) = value
-            {
-                n.custom_name_visible = *b;
-            } else if Some(field) == t.description_field
-                && let DataValue::OptionalComponent(text) = value
-            {
-                n.description = text.clone();
-                n.rev += 1;
-            }
+        } else if Some(field) == t.custom_name_field
+            && let DataValue::OptionalComponent(name) = value
+        {
+            // (Any entity can be given a name; only those that are keep one.)
+            let n = self.naming.get_or_insert_with(Naming::plain);
+            n.custom_name = name.clone();
+            n.rev += 1;
+        } else if Some(field) == t.custom_name_visible_field
+            && let DataValue::Boolean(b) = value
+        {
+            self.naming
+                .get_or_insert_with(Naming::plain)
+                .custom_name_visible = *b;
+        } else if let Some(n) = &mut self.naming
+            && Some(field) == t.description_field
+            && let DataValue::OptionalComponent(text) = value
+        {
+            n.description = text.clone();
+            n.rev += 1;
         }
     }
 }
@@ -2332,11 +2361,18 @@ impl Entities {
     /// `handleEntityEvent` for another entity: a boat's bubble column events.
     pub fn entity_event(&mut self, id: i32, event: u8) {
         let controlled = self.controlled_by_local(id);
-        if let Some(e) = self.entities.get_mut(&id)
-            && e.info.boat
-            && e.body.is_some()
-        {
+        let game_time = self.game_time;
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        if e.info.boat && e.body.is_some() {
             e.boat_event(event, controlled);
+        }
+        // `ArmorStand.handleEntityEvent`: struck, it wobbles.
+        if event == 32
+            && let Some(l) = &mut e.look
+        {
+            l.struck(game_time);
         }
     }
 
@@ -2502,6 +2538,18 @@ impl Entities {
         slots: &[(u8, ruthenium_protocol::item::ItemStack)],
         items: &Items,
     ) {
+        // What is not an avatar and shows what it holds and wears: an armour stand.
+        if let Some(l) = self.entities.get_mut(&id).and_then(|e| e.look.as_mut()) {
+            for (slot, stack) in slots {
+                let stack = if stack.count > 0 {
+                    items.stack(stack)
+                } else {
+                    Stack::empty()
+                };
+                l.set_equipment(*slot, stack);
+            }
+            return;
+        }
         let Some(a) = self.avatar(id) else {
             return;
         };
@@ -2611,10 +2659,13 @@ impl Entities {
         }
     }
 
-    /// The name over the avatar `e` as [`Self::refresh_names`] left it, if a viewer who is
-    /// a spectator or not and has this scoreboard name is shown it
-    /// (`LivingEntityRenderer.shouldShowName`, `AvatarRenderer.shouldShowName`). How far
-    /// it is seen from is left to the one who draws.
+    /// The name over `e` as [`Self::refresh_names`] left it, if a viewer who is a
+    /// spectator or not and has this scoreboard name is shown it
+    /// (`LivingEntityRenderer.shouldShowName`, `AvatarRenderer.shouldShowName`,
+    /// `MobRenderer.shouldShowName`; `EntityRenderer.shouldShowName` and
+    /// `ArmorStandRenderer.shouldShowName` for what is not alive and for armour stands,
+    /// whose names are shown whenever they are said to be). How far it is seen from is
+    /// left to the one who draws.
     pub fn name_record(
         &self,
         e: &Entity,
@@ -2622,14 +2673,28 @@ impl Entities {
         spectator: bool,
         viewer: &str,
     ) -> Option<NameRecord> {
-        let a = e.avatar.as_deref()?;
         let n = e.naming.as_deref()?;
+        let (invisible, discrete) = match e.avatar.as_deref() {
+            Some(a) => (a.is_invisible(), a.is_discrete()),
+            None => (e.shared_flags & look::shared::INVISIBLE != 0, false),
+        };
+        if !e.info.living || e.info.key == "minecraft:armor_stand" {
+            if !n.custom_name_visible {
+                return None;
+            }
+            return Some(NameRecord {
+                text: n.shown.as_ref()?.1.clone(),
+                discrete,
+                distance: n.distance,
+                below_distance: n.below_distance,
+                offset: 0,
+            });
+        }
         let team = teams.team_of(&e.scoreboard_name);
         let own = teams.team_of(viewer);
         let same = |t: &Team| own.is_some_and(|o| o.name == t.name);
         // `isInvisibleTo`.
-        let visible =
-            !a.is_invisible() || spectator || team.is_some_and(|t| t.see_invisible && same(t));
+        let visible = !invisible || spectator || team.is_some_and(|t| t.see_invisible && same(t));
         let shown = match team {
             Some(t) => match t.name_visibility {
                 visibility::NEVER => false,
@@ -2642,14 +2707,20 @@ impl Entities {
             // (The heads-up display cannot be hidden yet.)
             None => visible && e.passengers.is_empty(),
         };
-        // A player's name is always there to show; another's only if it is said to be.
-        // (Nor while the crosshair is on it: what it is on is not kept.)
-        if !shown || !(e.info.player || n.custom_name.is_some() && n.custom_name_visible) {
+        // A player's name is always there to show; a mannequin's only if it has one that
+        // is said to be shown; a mob's whenever its name is said to be shown. (Nor while
+        // the crosshair is on it: what it is on is not kept.)
+        let said = if e.avatar.is_some() {
+            e.info.player || n.custom_name.is_some() && n.custom_name_visible
+        } else {
+            n.custom_name_visible
+        };
+        if !shown || !said {
             return None;
         }
         Some(NameRecord {
             text: n.shown.as_ref()?.1.clone(),
-            discrete: a.is_discrete(),
+            discrete,
             distance: n.distance,
             below_distance: n.below_distance,
             offset: if e.info.player && e.scoreboard_name == "deadmau5" {
@@ -3998,6 +4069,71 @@ mod tests {
         assert_eq!(e.get(5).unwrap().size, Size::scalable(0.49, 0.98));
         e.set_data(5, &[(6, DataValue::Pose(pose::SLEEPING))], &types());
         assert_eq!(e.get(5).unwrap().size, SLEEPING);
+    }
+
+    /// `ArmorStand.getDefaultDimensions`: a small one has its own size, a marker none
+    /// at all; and its name, once it is said to be shown, is shown whatever it is.
+    #[test]
+    fn a_small_armour_stand_is_smaller_and_a_marker_has_no_size() {
+        let mut stand = data(
+            0,
+            "minecraft:armor_stand",
+            &["ArmorStand", "LivingEntity", "Entity"],
+            (0.5, 1.975),
+            &[
+                ("Entity.DATA_CUSTOM_NAME", 2),
+                ("Entity.DATA_CUSTOM_NAME_VISIBLE", 3),
+                ("ArmorStand.DATA_CLIENT_FLAGS", 15),
+            ],
+        );
+        stand.baby = Some((0.25, 0.9875, false));
+        let types = EntityTypes::new(&[stand]);
+        let mut e = Entities::new(PLAYER_ID, false);
+        e.chunk_loaded(0, 0);
+        let p = play::AddEntity {
+            entity_id: 5,
+            uuid: 1005,
+            entity_type: 0,
+            position: [0.5, -60.0, 0.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        };
+        e.add(&p, &types, &PlayerInfos::default());
+        let size = |e: &Entities| e.get(5).unwrap().size;
+        assert_eq!(size(&e), Size::scalable(0.5, 1.975));
+        e.set_data(5, &[(15, DataValue::Byte(1))], &types);
+        assert_eq!(size(&e), Size::scalable(0.25, 0.9875));
+        e.set_data(5, &[(15, DataValue::Byte(1 | 16))], &types);
+        assert_eq!((size(&e).width, size(&e).height), (0.0, 0.0));
+        assert_eq!(e.get(5).unwrap().bounding_box.max[1], -60.0);
+        e.set_data(5, &[(15, DataValue::Byte(0))], &types);
+        assert_eq!(size(&e), Size::scalable(0.5, 1.975));
+        // No name until it is given one and that is said to be shown; then anybody
+        // sees it, on a team or not.
+        let teams = Teams::default();
+        let name = |e: &mut Entities| {
+            e.refresh_names(&teams, &crate::scoreboard::Scoreboard::default());
+            let stand = e.get(5).unwrap();
+            e.name_record(stand, &teams, false, "Developer")
+        };
+        assert!(name(&mut e).is_none());
+        let line = Tag::String("Hologram".to_owned());
+        e.set_data(
+            5,
+            &[(2, DataValue::OptionalComponent(Some(line.clone())))],
+            &types,
+        );
+        assert!(name(&mut e).is_none());
+        e.set_data(5, &[(3, DataValue::Boolean(true))], &types);
+        let shown = name(&mut e).expect("its name is shown");
+        assert_eq!(shown.text.name, line);
+        assert!(!shown.discrete);
+        assert_eq!((shown.distance, shown.offset), (64.0, 0));
+        e.set_data(5, &[(3, DataValue::Boolean(false))], &types);
+        assert!(name(&mut e).is_none());
     }
 
     #[test]

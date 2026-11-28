@@ -32,7 +32,7 @@ use super::affine::Affine;
 use super::avatar::{self, Figure, Moment};
 use super::equipment::{self, EquipmentSet};
 use super::hand::{self, Hands, Shown};
-use super::model::{Model, ModelSet, PartDraw, Pose, Skull};
+use super::model::{Model, ModelSet, Moved, PartDraw, Pose, Skull};
 use super::nametag;
 use super::place::{self, Chest, DYE_COLOURS, DYES, Kind};
 use super::shadow::{self, Ground, Piece};
@@ -2177,6 +2177,32 @@ impl BlockEntityRenderer {
         light: u32,
         textures: &TextureTable,
     ) {
+        let model = Model::Armour {
+            slim,
+            piece: place as u8,
+        };
+        let wearer = (figure.transform, model);
+        self.add_worn(
+            wearer,
+            &|name, m| figure.place_worn(name, m),
+            place,
+            stack,
+            light,
+            textures,
+        );
+    }
+
+    /// The same for anything that wears armour as a figure does: `wearer` is where its
+    /// model is and the model of the piece, `moves` poses that model's parts.
+    fn add_worn(
+        &mut self,
+        (transform, model): (Affine, Model),
+        moves: &dyn Fn(&str, &mut Moved) -> bool,
+        place: usize,
+        stack: &Stack,
+        light: u32,
+        textures: &TextureTable,
+    ) {
         const SLOTS: [EquipmentSlot; 4] = [
             EquipmentSlot::Head,
             EquipmentSlot::Chest,
@@ -2253,12 +2279,7 @@ impl BlockEntityRenderer {
         let glints = c.glints() && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
         let trimmed = c.trim.is_some();
         self.parts.clear();
-        let model = Model::Armour {
-            slim,
-            piece: place as u8,
-        };
-        self.models
-            .draw_by(model, &mut self.parts, |name, m| figure.place_worn(name, m));
+        self.models.draw_by(model, &mut self.parts, moves);
         for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
             let glint = if glints && (trimmed || n == 0) {
                 Glint::Armour
@@ -2267,7 +2288,7 @@ impl BlockEntityRenderer {
             };
             for p in &self.parts {
                 // Worn things are drawn a little nearer than they are.
-                let mut transform = figure.transform.then_inner(p.transform);
+                let mut transform = transform.then_inner(p.transform);
                 for row in &mut transform.0 {
                     *row = row.map(|c| c * TOWARDS_CAMERA);
                 }

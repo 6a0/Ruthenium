@@ -10,6 +10,8 @@ use ruthenium_data::v26_3::registries::{Block, Item};
 use ruthenium_prepare::exporters::EntityTypeData;
 use ruthenium_protocol::packets::play::{AddEntity, DataValue};
 
+use std::sync::Arc;
+
 use crate::item::{Items, Stack};
 
 /// `Entity.DATA_SHARED_FLAGS_ID`'s bits that drawing reads.
@@ -68,6 +70,64 @@ pub(crate) enum Kind {
         bottom: Option<u8>,
     },
     WindCharge,
+    /// `ArmorStandRenderer`: its flags, and how its six parts are turned ([`Stand::poses`]).
+    ArmorStand {
+        flags: Option<u8>,
+        poses: [Option<u8>; 6],
+    },
+}
+
+/// An armour stand as drawing needs it (`ArmorStandRenderState`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stand {
+    /// `CLIENT_FLAG_SMALL`, `SHOW_ARMS`, not `NO_BASEPLATE`, and `MARKER`.
+    pub small: bool,
+    pub arms: bool,
+    pub plate: bool,
+    pub marker: bool,
+    /// How its head, body, left arm, right arm, left leg and right leg are turned, in
+    /// degrees about x, y and z.
+    pub poses: [[f32; 3]; 6],
+    /// What its main hand and its other hand hold.
+    pub held: [Stack; 2],
+    /// What it wears on its head, chest, legs and feet.
+    pub worn: [Stack; 4],
+    /// The game time it was last struck at (`lastHit`): it wobbles for a moment after.
+    pub last_hit: i64,
+}
+
+/// The places of [`Stand::poses`].
+pub mod stand {
+    pub const HEAD: usize = 0;
+    pub const BODY: usize = 1;
+    pub const LEFT_ARM: usize = 2;
+    pub const RIGHT_ARM: usize = 3;
+    pub const LEFT_LEG: usize = 4;
+    pub const RIGHT_LEG: usize = 5;
+}
+
+impl Default for Stand {
+    /// `ArmorStand`'s own poses (`DEFAULT_HEAD_POSE` and the rest), with a base plate
+    /// and nothing on it.
+    fn default() -> Stand {
+        Stand {
+            small: false,
+            arms: false,
+            plate: true,
+            marker: false,
+            poses: [
+                [0.0; 3],
+                [0.0; 3],
+                [-10.0, 0.0, -10.0],
+                [-15.0, 0.0, 10.0],
+                [-1.0, 0.0, -1.0],
+                [1.0, 0.0, 1.0],
+            ],
+            held: Default::default(),
+            worn: Default::default(),
+            last_hit: i64::MIN / 2,
+        }
+    }
 }
 
 impl Kind {
@@ -129,6 +189,18 @@ impl Kind {
                 bottom: d.field("EndCrystal.DATA_SHOW_BOTTOM"),
             }),
             "wind_charge" | "breeze_wind_charge" => Some(Kind::WindCharge),
+            "armor_stand" => Some(Kind::ArmorStand {
+                flags: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
+                poses: [
+                    "ArmorStand.DATA_HEAD_POSE",
+                    "ArmorStand.DATA_BODY_POSE",
+                    "ArmorStand.DATA_LEFT_ARM_POSE",
+                    "ArmorStand.DATA_RIGHT_ARM_POSE",
+                    "ArmorStand.DATA_LEFT_LEG_POSE",
+                    "ArmorStand.DATA_RIGHT_LEG_POSE",
+                ]
+                .map(|name| d.field(name)),
+            }),
             _ => None,
         }
     }
@@ -186,6 +258,8 @@ pub enum Look {
         beam: Option<[i32; 3]>,
     },
     WindCharge,
+    /// An armour stand. (Shared, not copied, each time a frame takes it.)
+    ArmorStand(Arc<Stand>),
 }
 
 /// `PrimedTnt.DEFAULT_FUSE_TIME`.
@@ -244,6 +318,7 @@ impl Look {
                 beam: None,
             },
             Kind::WindCharge => Look::WindCharge,
+            Kind::ArmorStand { .. } => Look::ArmorStand(Arc::default()),
         }
     }
 
@@ -320,7 +395,41 @@ impl Look {
                 Kind::EndCrystal { bottom: f, .. },
                 DataValue::Boolean(b),
             ) if is(f) => *bottom = *b,
+            (Look::ArmorStand(stand), Kind::ArmorStand { flags, .. }, DataValue::Byte(b))
+                if is(flags) =>
+            {
+                let s = Arc::make_mut(stand);
+                s.small = b & 1 != 0;
+                s.arms = b & 4 != 0;
+                s.plate = b & 8 == 0;
+                s.marker = b & 16 != 0;
+            }
+            (Look::ArmorStand(stand), Kind::ArmorStand { poses, .. }, DataValue::Rotations(r)) => {
+                if let Some(part) = poses.iter().position(is) {
+                    Arc::make_mut(stand).poses[part] = *r;
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// `handleSetEquipment` for one that shows what it holds and wears (an armour
+    /// stand): slot 0 and 1 are its hands, 2 to 5 its feet, legs, chest and head.
+    pub(crate) fn set_equipment(&mut self, slot: u8, stack: Stack) {
+        if let Look::ArmorStand(stand) = self {
+            let s = Arc::make_mut(stand);
+            match slot {
+                0 | 1 => s.held[usize::from(slot)] = stack,
+                2..=5 => s.worn[usize::from(5 - slot)] = stack,
+                _ => {}
+            }
+        }
+    }
+
+    /// `ArmorStand.handleEntityEvent` 32: it was struck now.
+    pub(crate) fn struck(&mut self, game_time: i64) {
+        if let Look::ArmorStand(stand) = self {
+            Arc::make_mut(stand).last_hit = game_time;
         }
     }
 
@@ -586,6 +695,64 @@ mod tests {
                 start: [5, 6, 7]
             }
         );
+    }
+
+    #[test]
+    fn an_armour_stand_is_as_its_flags_poses_and_slots_say() {
+        let d = data(
+            "minecraft:armor_stand",
+            &[
+                ("ArmorStand.DATA_CLIENT_FLAGS", 15),
+                ("ArmorStand.DATA_HEAD_POSE", 16),
+                ("ArmorStand.DATA_BODY_POSE", 17),
+                ("ArmorStand.DATA_LEFT_ARM_POSE", 18),
+                ("ArmorStand.DATA_RIGHT_ARM_POSE", 19),
+                ("ArmorStand.DATA_LEFT_LEG_POSE", 20),
+                ("ArmorStand.DATA_RIGHT_LEG_POSE", 21),
+            ],
+        );
+        let (new, mut look) = after(
+            &d,
+            &added(0, [0.0; 3]),
+            &[
+                (15, DataValue::Byte(1 | 4 | 8)),
+                (16, DataValue::Rotations([10.0, 20.0, 30.0])),
+                (21, DataValue::Rotations([-5.0, 0.0, 5.0])),
+                // (Not one of its fields.)
+                (22, DataValue::Rotations([1.0, 1.0, 1.0])),
+            ],
+        );
+        let Look::ArmorStand(rest) = &new else {
+            panic!("{new:?}");
+        };
+        assert_eq!(**rest, Stand::default());
+        assert!(rest.plate && !rest.small && !rest.arms && !rest.marker);
+        assert_eq!(rest.poses[stand::RIGHT_ARM], [-15.0, 0.0, 10.0]);
+        assert_eq!(rest.poses[stand::LEFT_LEG], [-1.0, 0.0, -1.0]);
+        let one = |n: i32| Stack {
+            identity: 1,
+            item: n,
+            count: 1,
+            ..Stack::empty()
+        };
+        // The hands, then the feet, legs, chest and head.
+        for slot in 0..6 {
+            look.set_equipment(slot, one(i32::from(slot) + 1));
+        }
+        look.set_equipment(7, one(99));
+        look.struck(1234);
+        let Look::ArmorStand(s) = &look else {
+            panic!("{look:?}");
+        };
+        assert!(s.small && s.arms && !s.plate && !s.marker);
+        assert_eq!(s.poses[stand::HEAD], [10.0, 20.0, 30.0]);
+        assert_eq!(s.poses[stand::RIGHT_LEG], [-5.0, 0.0, 5.0]);
+        assert_eq!(s.poses[stand::BODY], [0.0; 3]);
+        assert_eq!(s.held.each_ref().map(|s| s.item), [1, 2]);
+        assert_eq!(s.worn.each_ref().map(|s| s.item), [6, 5, 4, 3]);
+        assert_eq!(s.last_hit, 1234);
+        // The one a frame took earlier is not changed under it.
+        assert_eq!(**rest, Stand::default());
     }
 
     #[test]

@@ -50,13 +50,22 @@ pub enum Model {
     /// An experience orb: one square turned to the camera, with one of the eleven
     /// pictures of its sheet (0 to 10).
     Orb(u8),
+    /// An armour stand, large or small, and a piece of armour on one: on the head, the
+    /// chest, the legs or the feet (0 to 3).
+    ArmorStand {
+        small: bool,
+    },
+    StandArmour {
+        small: bool,
+        piece: u8,
+    },
 }
 
 /// The pictures an experience orb has.
 pub const ORBS: u8 = 11;
 
 impl Model {
-    pub const ALL: [Model; 42] = [
+    pub const ALL: [Model; 52] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -123,6 +132,40 @@ impl Model {
         Model::Orb(8),
         Model::Orb(9),
         Model::Orb(10),
+        Model::ArmorStand { small: false },
+        Model::ArmorStand { small: true },
+        Model::StandArmour {
+            small: false,
+            piece: 0,
+        },
+        Model::StandArmour {
+            small: false,
+            piece: 1,
+        },
+        Model::StandArmour {
+            small: false,
+            piece: 2,
+        },
+        Model::StandArmour {
+            small: false,
+            piece: 3,
+        },
+        Model::StandArmour {
+            small: true,
+            piece: 0,
+        },
+        Model::StandArmour {
+            small: true,
+            piece: 1,
+        },
+        Model::StandArmour {
+            small: true,
+            piece: 2,
+        },
+        Model::StandArmour {
+            small: true,
+            piece: 3,
+        },
     ];
 
     /// The game's model layer.
@@ -153,6 +196,23 @@ impl Model {
             Model::WindCharge => "minecraft:wind_charge#main",
             // (Made here: see [`Model::made`].)
             Model::Orb(_) => "ruthenium:experience_orb#main",
+            Model::ArmorStand { small: false } => "minecraft:armor_stand#main",
+            Model::ArmorStand { small: true } => "minecraft:armor_stand_small#main",
+            Model::StandArmour { small, piece } => {
+                const LARGE: [&str; 4] = [
+                    "minecraft:armor_stand#helmet",
+                    "minecraft:armor_stand#chestplate",
+                    "minecraft:armor_stand#leggings",
+                    "minecraft:armor_stand#boots",
+                ];
+                const SMALL: [&str; 4] = [
+                    "minecraft:armor_stand_small#helmet",
+                    "minecraft:armor_stand_small#chestplate",
+                    "minecraft:armor_stand_small#leggings",
+                    "minecraft:armor_stand_small#boots",
+                ];
+                (if small { SMALL } else { LARGE })[usize::from(piece.min(3))]
+            }
             Model::Armour { slim, piece } => {
                 const WIDE: [&str; 4] = [
                     "minecraft:player#helmet",

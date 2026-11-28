@@ -1962,7 +1962,11 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
-        if frame.entities.iter().all(|e| e.look.is_none()) {
+        if frame
+            .entities
+            .iter()
+            .all(|e| e.avatar.is_some() || e.look.is_none() && e.name.is_none())
+        {
             return;
         }
         let now = Instant::now();
