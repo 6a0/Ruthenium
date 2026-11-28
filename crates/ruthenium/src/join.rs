@@ -780,6 +780,8 @@ pub struct Joiner {
     cache_dir: Option<PathBuf>,
     /// Where the sessions' sounds go.
     sound: ruthenium_audio::SoundHandle,
+    /// The Particles option, which the server is told with the client's other options.
+    pub particle_status: ruthenium_protocol::packets::ParticleStatus,
     /// The signed-in profile's chat key pair, with the access token it is fetched with
     /// (kept across sessions, as vanilla keeps it for the game's run).
     #[cfg(not(feature = "dev-offline"))]
@@ -814,6 +816,7 @@ impl Joiner {
             vanilla_lang: None,
             cache_dir,
             sound: ruthenium_audio::SoundHandle::off(),
+            particle_status: ruthenium_protocol::packets::ParticleStatus::All,
             #[cfg(not(feature = "dev-offline"))]
             profile_keys: None,
         }
@@ -930,7 +933,10 @@ impl Joiner {
                 identity,
                 auth,
                 brand: BRAND.into(),
-                information: ClientInformation::default(),
+                information: ClientInformation {
+                    particles: self.particle_status,
+                    ..ClientInformation::default()
+                },
                 local_only,
                 transfer,
             },

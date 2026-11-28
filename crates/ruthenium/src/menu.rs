@@ -422,6 +422,8 @@ pub struct Menu {
     appear: Ease,
     /// Starts sessions with servers (none: joining isn't possible, as in tests).
     joiner: Option<Joiner>,
+    /// Whether sessions make particles at all (a development switch).
+    particles_on: bool,
     /// The session with a server, while there is one.
     session: Option<Session>,
     /// The server the session is with, as the list names it, and its address.
@@ -643,6 +645,7 @@ impl Menu {
             last_frame: None,
             appear: Ease::default(),
             joiner: None,
+            particles_on: true,
             session: None,
             server_name: String::new(),
             connected_to: String::new(),
@@ -925,6 +928,11 @@ impl Menu {
         self.joiner = Some(joiner);
     }
 
+    /// Whether sessions make particles (they do unless said otherwise).
+    pub fn set_particles_on(&mut self, on: bool) {
+        self.particles_on = on;
+    }
+
     /// Shows a form about the session: `lines` wrapped to the form's width.
     fn session_form(
         &mut self,
@@ -1080,6 +1088,9 @@ impl Menu {
         self.packs.prompt = None;
         let pack_status = self.entry_pack_status(name, address);
         let transferred = self.transferred;
+        if let Some(j) = &mut self.joiner {
+            j.particle_status = self.settings.settings.game.particles;
+        }
         let started = match (&mut self.joiner, transfer) {
             (Some(j), None) => j.join(address, &self.accounts, pack_status),
             (Some(j), Some(t)) => j.join_transfer(t, &self.accounts, pack_status),
@@ -1264,6 +1275,7 @@ impl Menu {
             }
             s.set_screen_open(!in_world);
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
+            s.set_particles(self.settings.settings.game.particles, self.particles_on);
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
             s.tooltip_set_options(
                 self.settings.settings.advanced_tooltips,

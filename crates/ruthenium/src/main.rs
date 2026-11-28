@@ -213,6 +213,7 @@ With no command, opens the game window. Options:
   --gui-glint <on|off>   whether the items a GUI shows (the hotbar, a container's slots,
                          the cursor's stack) have the glint of enchanted things (on,
                          the default), to measure its cost against
+  --particles <on|off>   whether particles are made and drawn (on, the default)
   --light-flicker <on|off>
                          whether block light flickers (on, the default); off, two
                          frames of one place and time are the same picture

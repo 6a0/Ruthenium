@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use ruthenium_audio::{SoundSource, Volumes};
+use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::clouds::CloudMode;
 use ruthenium_render::weather;
@@ -106,6 +107,8 @@ pub struct GameOptions {
     pub cloud_distance: u32,
     /// How far from the camera rain and snow fall, in blocks.
     pub weather_radius: u32,
+    /// Particles: all of them, fewer, or the least.
+    pub particles: ParticleStatus,
 }
 
 impl Default for GameOptions {
@@ -124,9 +127,17 @@ impl Default for GameOptions {
             clouds: CloudMode::Fancy,
             cloud_distance: CLOUD_DISTANCE_MAX,
             weather_radius: weather::MAX_RADIUS,
+            particles: ParticleStatus::All,
         }
     }
 }
+
+/// The Particles option's choices, as vanilla's: its key in the file, its label.
+const PARTICLES: [(ParticleStatus, &str, &str); 3] = [
+    (ParticleStatus::All, "all", "All"),
+    (ParticleStatus::Decreased, "decreased", "Decreased"),
+    (ParticleStatus::Minimal, "minimal", "Minimal"),
+];
 
 /// Vanilla's Cloud Distance slider, in chunks.
 const CLOUD_DISTANCE_MIN: u32 = 2;
@@ -304,6 +315,7 @@ pub enum Row {
     Clouds,
     CloudDistance,
     WeatherRadius,
+    Particles,
     /// A key binding.
     Key(Action),
     /// The heading over a category of key bindings.
@@ -411,6 +423,7 @@ pub const GAME: [Group; 9] = [
             Row::Clouds,
             Row::CloudDistance,
             Row::WeatherRadius,
+            Row::Particles,
             Row::Vignette,
         ],
     ),
@@ -550,6 +563,10 @@ impl Settings {
                 weather::MIN_RADIUS..=weather::MAX_RADIUS,
                 g.weather_radius,
             ),
+            particles: get(game, "particles")
+                .and_then(toml::Value::as_str)
+                .and_then(|s| PARTICLES.into_iter().find(|p| p.1 == s))
+                .map_or(g.particles, |p| p.0),
         };
         let toggle_sneak = flag(controls, "toggle_sneak", d.toggle_sneak);
         let toggle_sprint = flag(controls, "toggle_sprint", d.toggle_sprint);
@@ -783,6 +800,11 @@ impl Settings {
                 "Flat, or with sides and depth",
                 Choice(CLOUDS.iter().map(|c| c.2.to_owned()).collect()),
             ),
+            Row::Particles => (
+                "Particles",
+                "How many of them are shown",
+                Choice(PARTICLES.iter().map(|p| p.2.to_owned()).collect()),
+            ),
             Row::CloudDistance => (
                 "Cloud Distance",
                 "How far out clouds are drawn",
@@ -879,6 +901,10 @@ impl Settings {
             Row::GlintSpeed => g.glint_speed as usize,
             Row::GlintStrength => g.glint_strength as usize,
             Row::Clouds => CLOUDS.iter().position(|c| c.0 == g.clouds).unwrap_or(2),
+            Row::Particles => PARTICLES
+                .iter()
+                .position(|p| p.0 == g.particles)
+                .unwrap_or(0),
             Row::CloudDistance => g
                 .cloud_distance
                 .clamp(CLOUD_DISTANCE_MIN, CLOUD_DISTANCE_MAX)
@@ -937,6 +963,11 @@ impl Settings {
             Row::Clouds => {
                 if let Some(c) = CLOUDS.get(value) {
                     g.clouds = c.0;
+                }
+            }
+            Row::Particles => {
+                if let Some(p) = PARTICLES.get(value) {
+                    g.particles = p.0;
                 }
             }
             Row::CloudDistance => {
@@ -1011,6 +1042,8 @@ impl Settings {
              cloud_distance = {}\n\
              # {} to {} blocks.\n\
              weather_radius = {}\n\
+             # \"all\", \"decreased\" or \"minimal\".\n\
+             particles = \"{}\"\n\
              \n\
              [chat]\n\
              # Escape keeps what is typed as a draft, as vanilla's Save Unsent Chats.\n\
@@ -1050,6 +1083,7 @@ impl Settings {
             weather::MIN_RADIUS,
             weather::MAX_RADIUS,
             self.game.weather_radius,
+            PARTICLES[self.get(Row::Particles)].1,
             self.save_chat_drafts,
             self.keys_toml(),
         ) + &self.sound.toml_section()
@@ -1330,6 +1364,7 @@ mod tests {
                 clouds: CloudMode::Fast,
                 cloud_distance: 12,
                 weather_radius: 5,
+                particles: ParticleStatus::Decreased,
             },
             keys: {
                 let mut k = KeyBinds::DEFAULT;

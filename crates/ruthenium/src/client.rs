@@ -239,6 +239,8 @@ pub struct Options {
     /// Whether rain and snow are drawn (the default), and a game time to scroll them to.
     pub weather: Option<bool>,
     pub weather_time: Option<i64>,
+    /// Whether particles are made and drawn (the default) or left out.
+    pub particles: Option<bool>,
 }
 
 impl Options {
@@ -329,6 +331,7 @@ impl Options {
             cloud_distance: None,
             weather: None,
             weather_time: None,
+            particles: None,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -573,6 +576,10 @@ impl Options {
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" => {
+                | "--fov-effects" | "--block-entities" | "--players" | "--entity-shadows"
+                | "--hand" | "--block-outline" | "--view-bobbing" | "--crosshair" | "--hud"
+                | "--vignette" | "--player-list" | "--weather" | "--face-culling"
+                | "--particles" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -597,6 +604,7 @@ impl Options {
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
                         "--weather" => o.weather = Some(on),
+                        "--particles" => o.particles = Some(on),
                         "--face-culling" => o.face_culling = Some(on),
                         _ => o.translucent = Some(on),
                     }
@@ -1018,6 +1026,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     renderer.set_cloud_time(opts.cloud_time);
     if let Some(on) = opts.weather {
         renderer.set_weather(on);
+    }
+    if let Some(on) = opts.particles {
+        renderer.set_particles(on);
+        menu.set_particles_on(on);
     }
     renderer.set_weather_time(opts.weather_time);
     if let Some(on) = opts.translucent {
@@ -1825,6 +1837,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 "animations": renderer.animate(),
                 "fov_effects": renderer.fov_effects(),
                 "light_flicker": renderer.atmosphere_options().flicker,
+                "particles": renderer.particles(),
                 "mesh_workers": menu.mesh_workers(),
                 "envelope_bytes": ruthenium_render::terrain::POOL_ENVELOPE,
                 "at_capture_start": at_start,
@@ -2195,7 +2208,7 @@ mod tests {
         assert_eq!(global(&m, Key::Keyboard(60)), None, "F3 is free now");
         assert_eq!(global(&m, Key::Mouse(1)), None);
         // While a row awaits a key the debug screen's is the row's; fullscreen is not.
-        m.open_settings_named((1600, 900), Some(30));
+        m.open_settings_named((1600, 900), Some(31));
         m.capture_focused();
         assert!(m.capturing());
         assert_eq!(global(&m, Key::Keyboard(66)), None);
