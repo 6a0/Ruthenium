@@ -372,7 +372,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an enchanted, worn sword",
-        stack: "019f0802000d0729010a02250312031701210528030364",
+        stack: "019f0802000d0728031203290117010a02210525030364",
         advanced: false,
         creative: false,
         player: true,
@@ -394,7 +394,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an enchanted, worn sword, advanced",
-        stack: "019f0802000d0729010a02250312031701210528030364",
+        stack: "019f0802000d0728031203290117010a02210525030364",
         advanced: true,
         creative: false,
         player: true,
@@ -432,7 +432,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a trimmed, enchanted chestplate",
-        stack: "01c50802000d0227031c043a050b",
+        stack: "01c50802000d021c0427033a050b",
         advanced: false,
         creative: false,
         player: true,
@@ -452,7 +452,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a trimmed, enchanted chestplate, advanced",
-        stack: "01c50802000d0227031c043a050b",
+        stack: "01c50802000d021c0427033a050b",
         advanced: true,
         creative: false,
         player: true,
@@ -510,7 +510,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "boots of the depths",
-        stack: "01c30801000d03240209040703",
+        stack: "01c30801000d03070309042402",
         advanced: false,
         creative: false,
         player: true,
@@ -527,7 +527,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an efficient pickaxe",
-        stack: "019c0801000d020d030805",
+        stack: "019c0801000d0208050d03",
         advanced: false,
         creative: false,
         player: true,
@@ -960,7 +960,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its tooltip",
-        stack: "019f0803000d0729010a02250312031701210528030364120100",
+        stack: "019f0803000d0728031203290117010a02210525030364120100",
         advanced: false,
         creative: false,
         player: true,
@@ -968,7 +968,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its tooltip, advanced",
-        stack: "019f0803000d0729010a02250312031701210528030364120100",
+        stack: "019f0803000d0728031203290117010a02210525030364120100",
         advanced: true,
         creative: false,
         player: true,
@@ -976,7 +976,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its tooltip, in the creative inventory",
-        stack: "019f0803000d0729010a02250312031701210528030364120100",
+        stack: "019f0803000d0728031203290117010a02210525030364120100",
         advanced: false,
         creative: true,
         player: true,
@@ -984,7 +984,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its enchantments and modifiers",
-        stack: "019f0805000d0729010a022503120317012105280303640b010800046b657074041200020d10",
+        stack: "019f0805000d0728031203290117010a022105250303640b010800046b657074041200020d10",
         advanced: false,
         creative: false,
         player: true,
@@ -996,7 +996,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its enchantments and modifiers, advanced",
-        stack: "019f0805000d0729010a022503120317012105280303640b010800046b657074041200020d10",
+        stack: "019f0805000d0728031203290117010a022105250303640b010800046b657074041200020d10",
         advanced: true,
         creative: false,
         player: true,
@@ -1010,7 +1010,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its lore, that it can't break and how worn it is",
-        stack: "019f0805000d0729010a022503120317012105280303640b010800046b657074041200030b0403",
+        stack: "019f0805000d0728031203290117010a022105250303640b010800046b657074041200030b0403",
         advanced: false,
         creative: false,
         player: true,
@@ -1032,7 +1032,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a sword that hides its lore, that it can't break and how worn it is, advanced",
-        stack: "019f0805000d0729010a022503120317012105280303640b010800046b657074041200030b0403",
+        stack: "019f0805000d0728031203290117010a022105250303640b010800046b657074041200030b0403",
         advanced: true,
         creative: false,
         player: true,
@@ -1389,8 +1389,40 @@ pub const CASES: &[Case] = &[
         ],
     },
     Case {
+        name: "a crossbow charged with a sword",
+        stack: "01d30b010033019a080101000307",
+        advanced: false,
+        creative: false,
+        player: true,
+        lines: &[
+            "<white:>[item.minecraft.crossbow]",
+            "<-:>[item.minecraft.crossbow.projectile.single (<white:>[chat.square_brackets ([item.minecraft.diamond_sword])]<-:>)]",
+            "<gray:>  ",
+            "<gray:>  [item.modifiers.mainhand]",
+            "<gray:>  <blue:>[attribute.modifier.plus.0 (6) ([attribute.name.attack_damage])]",
+            "<gray:>  <red:>[attribute.modifier.take.0 (2.4) ([attribute.name.attack_speed])]",
+        ],
+    },
+    Case {
+        name: "a crossbow charged with a sword, advanced",
+        stack: "01d30b010033019a080101000307",
+        advanced: true,
+        creative: false,
+        player: true,
+        lines: &[
+            "<white:>[item.minecraft.crossbow]",
+            "<-:>[item.minecraft.crossbow.projectile.single (<white:>[chat.square_brackets ([item.minecraft.diamond_sword])]<-:>)]",
+            "<gray:>  ",
+            "<gray:>  [item.modifiers.mainhand]",
+            "<gray:>  <blue:>[attribute.modifier.plus.0 (6) ([attribute.name.attack_damage])]",
+            "<gray:>  <red:>[attribute.modifier.take.0 (2.4) ([attribute.name.attack_speed])]",
+            "<dark_gray:>minecraft:crossbow",
+            "<dark_gray:>[item.components (18)]",
+        ],
+    },
+    Case {
         name: "a shulker box of seven stacks",
-        stack: "01900501004d0901014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0729010a0225031203170121052803036401f10910000000013702000001a30107000001ef07010000",
+        stack: "01900501004d0901014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0728031203290117010a0221052503036401f10910000000013702000001a30107000001ef07010000",
         advanced: false,
         creative: false,
         player: true,
@@ -1406,7 +1438,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a shulker box of seven stacks, advanced",
-        stack: "01900501004d0901014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0729010a0225031203170121052803036401f10910000000013702000001a30107000001ef07010000",
+        stack: "01900501004d0901014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0728031203290117010a0221052503036401f10910000000013702000001a30107000001ef07010000",
         advanced: true,
         creative: false,
         player: true,
@@ -1424,7 +1456,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a shulker box of four stacks",
-        stack: "019f0501004d0501014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0729010a0225031203170121052803036401f109100000",
+        stack: "019f0501004d0501014000000001f407030200060a080005636f6c6f7200037265640800047465787400055368696e79000b0508000f466f756e6420696e206120636176650a080004746578740007757072696768740100066974616c696300000a080005636f6c6f720005677265656e09000565787472610a00000001080004746578740008616e6420626f6c64010004626f6c640100080004746578740006677265656e20000a0800097472616e736c6174650015626c6f636b2e6d696e6563726166742e73746f6e6500080000019f080102000d0728031203290117010a0221052503036401f109100000",
         advanced: false,
         creative: false,
         player: true,
@@ -1446,7 +1478,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a bundle of two",
-        stack: "01810901003402011000009f080102000d0729010a02250312031701210528030364",
+        stack: "01810901003402011000009f080102000d0728031203290117010a02210525030364",
         advanced: false,
         creative: false,
         player: true,
@@ -1454,7 +1486,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "a bundle of two, advanced",
-        stack: "01810901003402011000009f080102000d0729010a02250312031701210528030364",
+        stack: "01810901003402011000009f080102000d0728031203290117010a02210525030364",
         advanced: true,
         creative: false,
         player: true,
@@ -1568,7 +1600,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an enchanted book",
-        stack: "01f30a01002d0526031701210102011c0a",
+        stack: "01f30a01002d051c0a1701260321010201",
         advanced: false,
         creative: false,
         player: true,
@@ -1583,7 +1615,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an enchanted book, advanced",
-        stack: "01f30a01002d0526031701210102011c0a",
+        stack: "01f30a01002d051c0a1701260321010201",
         advanced: true,
         creative: false,
         player: true,
@@ -1600,7 +1632,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "an enchanted book that is enchanted itself",
-        stack: "01f30a01002d06260317012802210102011c0a",
+        stack: "01f30a01002d0628021c0a1701210126030201",
         advanced: false,
         creative: false,
         player: true,
