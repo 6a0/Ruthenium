@@ -324,7 +324,7 @@ pub struct TypeInfo {
     /// How one that is neither an avatar nor a mob is drawn.
     look: Option<look::Kind>,
     /// A thing that lies or falls about, which the client moves as the server does.
-    loose: Option<crate::vehicle::Loose>,
+    pub(crate) loose: Option<crate::vehicle::Loose>,
     /// `Entity.DATA_SHARED_FLAGS_ID`.
     shared_flags_field: Option<u8>,
 }

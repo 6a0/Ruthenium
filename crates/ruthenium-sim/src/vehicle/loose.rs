@@ -36,7 +36,7 @@ impl Loose {
 }
 
 /// `getDefaultGravity` of all three.
-const GRAVITY: f64 = 0.04;
+pub(super) const GRAVITY: f64 = 0.04;
 /// `Entity.getAirDrag`, a float.
 const AIR_DRAG: f32 = 0.98;
 
@@ -248,6 +248,7 @@ mod tests {
     const TNT: i32 = 1;
     const FALLING: i32 = 2;
     const STONE: u32 = 1;
+    const SLIME: u32 = 2;
     /// `getAirDrag` as the doubles it multiplies.
     const DRAG: f64 = 0.9800000190734863;
 
@@ -282,15 +283,16 @@ mod tests {
         ])
     }
 
-    /// Air and stone (as slippery as stone is), one chunk at the origin.
+    /// Air, stone (as slippery as stone is) and a block that bounces, one chunk at the
+    /// origin.
     fn world() -> (Level, Blocks) {
-        let state = |shape: u32| StatePhysics {
+        let state = |shape: u32, bounce: f32| StatePhysics {
             shape,
             flags: 0,
             friction: 0.6,
             speed_factor: 1.0,
             jump_factor: 1.0,
-            bounce: 0.0,
+            bounce,
             fluid: 0,
             sturdy: 0,
             offset: None,
@@ -314,7 +316,7 @@ mod tests {
                     full: vec![true],
                 },
             ],
-            states: vec![state(0), state(1)],
+            states: vec![state(0, 0.0), state(1, 0.0), state(1, 1.0)],
         });
         let mut level = Level::new(-64, 384);
         level.add_empty_chunk(0, 0);
@@ -471,12 +473,39 @@ mod tests {
         let t = e.get(6).unwrap();
         assert!(t.on_ground);
         assert_eq!(t.delta[0], 0.1 * DRAG * 0.7);
+        // (What was left of its fall, half of it back up: none, the ground took it.)
+        assert_eq!(t.delta[1], 0.0);
+        assert_eq!(t.delta[2], 0.0);
         assert!(!t.removed);
         if let Some(Look::Tnt { fuse, .. }) = &mut e.get_mut(6).unwrap().look {
             *fuse = 1;
         }
         tick(&mut e, &level, &blocks);
         assert!(e.get(6).unwrap().removed);
+    }
+
+    /// On a block that bounces what falls, TNT gets four fifths of the bounce (it is not
+    /// alive), measured against its own gravity; and then, being on the ground, half of
+    /// that turned over: primed TNT does not bounce.
+    #[test]
+    fn primed_tnt_does_not_bounce_where_others_would() {
+        let (mut level, blocks) = world();
+        for x in 0..16 {
+            for z in 0..16 {
+                level.set_block(x, -52, z, SLIME);
+            }
+        }
+        let mut e = entities();
+        add(&mut e, 5, TNT, [8.5, -50.75, 8.5], [0.0, -0.5, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let t = e.get(5).unwrap();
+        assert!(t.on_ground);
+        assert_eq!(t.position[1], -51.0);
+        let fall = -0.5 - 0.04;
+        let portion = (t.position[1] - -50.75) / fall;
+        let bounced = (portion * 0.04 - fall) * f64::from(0.8f32);
+        assert_eq!(t.delta[1], bounced * DRAG * -0.5);
+        assert!(t.delta[1] < 0.0);
     }
 
     /// `FallingBlockEntity.tick`: gravity, the move, the drag; it lies where it lands

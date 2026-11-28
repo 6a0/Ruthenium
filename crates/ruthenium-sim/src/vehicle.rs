@@ -286,6 +286,10 @@ impl Entity {
 
     /// `getGravity` (`getDefaultGravity`): a boat's 0.04, a living one's attribute.
     fn gravity(&self) -> f64 {
+        // What lies or falls about has its class's (`getGravity`).
+        if self.info.loose.is_some() {
+            return if self.no_gravity { 0.0 } else { loose::GRAVITY };
+        }
         match self.body().kind {
             RideKind::Boat { .. } => 0.04,
             _ => self.body().attributes.gravity.value(),

@@ -354,4 +354,261 @@ mod tests {
         assert_eq!(unit_float(0), 0.0);
         assert!(unit_float(u128::MAX) < 1.0);
     }
+
+    fn data(key: &str, fields: &[(&str, u8)]) -> EntityTypeData {
+        EntityTypeData {
+            id: 0,
+            key: key.into(),
+            width: 0.5,
+            height: 0.5,
+            eye_height: 0.4,
+            fixed: false,
+            update_interval: 20,
+            classes: Vec::new(),
+            fields: fields
+                .iter()
+                .map(|(n, id)| ((*n).to_owned(), *id, 0))
+                .collect(),
+            baby: None,
+            passenger_points: Vec::new(),
+            vehicle_points: Vec::new(),
+            attributes: Vec::new(),
+        }
+    }
+
+    fn added(data: i32, position: [f64; 3]) -> AddEntity {
+        AddEntity {
+            entity_id: 7,
+            uuid: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
+            entity_type: 0,
+            position,
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data,
+        }
+    }
+
+    /// A kind, a look new from its add packet, and that look after the data.
+    fn after(d: &EntityTypeData, p: &AddEntity, values: &[(u8, DataValue)]) -> (Look, Look) {
+        let items = Items::new(&[], &std::collections::HashMap::new());
+        let kind = Kind::of(d).expect("the type has a look");
+        let new = Look::new(&kind, p);
+        let mut look = new.clone();
+        for (field, v) in values {
+            look.set_data(&kind, *field, v, &items);
+        }
+        (new, look)
+    }
+
+    #[test]
+    fn each_type_has_the_look_its_renderer_draws() {
+        let kind = |key: &str| Kind::of(&data(key, &[]));
+        assert!(matches!(kind("minecraft:item"), Some(Kind::Item { .. })));
+        for (key, item, large, lit) in [
+            ("minecraft:snowball", "minecraft:snowball", 1.0, false),
+            ("minecraft:ender_pearl", "minecraft:ender_pearl", 1.0, false),
+            ("minecraft:eye_of_ender", "minecraft:ender_eye", 1.0, true),
+            ("minecraft:fireball", "minecraft:fire_charge", 3.0, true),
+            (
+                "minecraft:small_fireball",
+                "minecraft:fire_charge",
+                0.75,
+                true,
+            ),
+        ] {
+            let Some(Kind::Thrown {
+                default,
+                scale,
+                bright,
+                ..
+            }) = kind(key)
+            else {
+                panic!("{key}");
+            };
+            assert_eq!((default, scale, bright), (item, large, lit), "{key}");
+        }
+        assert!(matches!(
+            kind("minecraft:spectral_arrow"),
+            Some(Kind::Arrow { spectral: true, .. })
+        ));
+        assert_eq!(kind("minecraft:breeze_wind_charge"), Some(Kind::WindCharge));
+        // Mobs and avatars have none.
+        assert_eq!(kind("minecraft:zombie"), None);
+        assert_eq!(kind("minecraft:player"), None);
+    }
+
+    #[test]
+    fn an_arrow_is_tipped_by_a_colour_above_none() {
+        let d = data("minecraft:arrow", &[("Arrow.ID_EFFECT_COLOR", 11)]);
+        let tip = |colour| match after(&d, &added(0, [0.0; 3]), &[(11, DataValue::Int(colour))]).1 {
+            Look::Arrow { tip, .. } => tip,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            [tip(-1), tip(0), tip(1), tip(0xFF_0000)],
+            [Tip::Plain, Tip::Plain, Tip::Tipped, Tip::Tipped]
+        );
+        // Another field of the same kind of value is not its colour.
+        let (new, same) = after(&d, &added(0, [0.0; 3]), &[(12, DataValue::Int(5))]);
+        assert_eq!(new, same);
+        // A spectral arrow stays one.
+        let d = data("minecraft:spectral_arrow", &[]);
+        let (new, _) = after(&d, &added(0, [0.0; 3]), &[]);
+        assert_eq!(
+            new,
+            Look::Arrow {
+                tip: Tip::Spectral,
+                shake: 0
+            }
+        );
+    }
+
+    #[test]
+    fn the_data_of_each_kind_sets_its_look() {
+        let p = added(0, [0.0; 3]);
+        let d = data("minecraft:trident", &[("ThrownTrident.ID_FOIL", 12)]);
+        assert_eq!(
+            after(&d, &p, &[(12, DataValue::Boolean(true))]),
+            (Look::Trident { foil: false }, Look::Trident { foil: true })
+        );
+        let d = data(
+            "minecraft:experience_orb",
+            &[("ExperienceOrb.DATA_VALUE", 8)],
+        );
+        assert_eq!(
+            after(&d, &p, &[(8, DataValue::Int(40))]),
+            (Look::Orb { icon: 0 }, Look::Orb { icon: 4 })
+        );
+        let d = data(
+            "minecraft:end_crystal",
+            &[
+                ("EndCrystal.DATA_BEAM_TARGET", 8),
+                ("EndCrystal.DATA_SHOW_BOTTOM", 9),
+            ],
+        );
+        let (new, look) = after(
+            &d,
+            &p,
+            &[
+                (8, DataValue::OptionalBlockPos(Some([1, 2, 3]))),
+                (9, DataValue::Boolean(false)),
+            ],
+        );
+        let Look::EndCrystal { time, bottom, beam } = new else {
+            panic!("{new:?}");
+        };
+        assert!((0..100_000).contains(&time) && bottom && beam.is_none());
+        assert_eq!(
+            look,
+            Look::EndCrystal {
+                time,
+                bottom: false,
+                beam: Some([1, 2, 3])
+            }
+        );
+        let d = data(
+            "minecraft:firework_rocket",
+            &[
+                ("FireworkRocketEntity.DATA_ATTACHED_TO_TARGET", 9),
+                ("FireworkRocketEntity.DATA_SHOT_AT_ANGLE", 10),
+            ],
+        );
+        let (_, look) = after(
+            &d,
+            &p,
+            &[
+                (9, DataValue::OptionalUnsignedInt(Some(4))),
+                (10, DataValue::Boolean(true)),
+            ],
+        );
+        assert!(matches!(
+            look,
+            Look::Firework {
+                angled: true,
+                attached: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tnt_and_falling_blocks_start_as_their_packets_and_classes_say() {
+        let d = data(
+            "minecraft:tnt",
+            &[
+                ("PrimedTnt.DATA_FUSE_ID", 8),
+                ("PrimedTnt.DATA_BLOCK_STATE_ID", 9),
+            ],
+        );
+        let tnt = Block::from_name("minecraft:tnt")
+            .unwrap()
+            .default_state()
+            .id();
+        let (new, mut look) = after(
+            &d,
+            &added(0, [0.0; 3]),
+            &[(8, DataValue::Int(30)), (9, DataValue::BlockState(1))],
+        );
+        assert_eq!(
+            new,
+            Look::Tnt {
+                fuse: 80,
+                state: tnt
+            }
+        );
+        assert_eq!(look, Look::Tnt { fuse: 30, state: 1 });
+        // Its own tick counts the fuse down.
+        look.tick();
+        assert_eq!(look, Look::Tnt { fuse: 29, state: 1 });
+        // A falling block is the state its add packet names, and began where it was.
+        let d = data(
+            "minecraft:falling_block",
+            &[("FallingBlockEntity.DATA_START_POS", 8)],
+        );
+        let (new, look) = after(
+            &d,
+            &added(77, [-0.5, 64.2, 3.9]),
+            &[(8, DataValue::BlockPos([5, 6, 7]))],
+        );
+        assert_eq!(
+            new,
+            Look::FallingBlock {
+                state: 77,
+                start: [-1, 64, 3]
+            }
+        );
+        assert_eq!(
+            look,
+            Look::FallingBlock {
+                state: 77,
+                start: [5, 6, 7]
+            }
+        );
+    }
+
+    #[test]
+    fn a_crystal_and_an_arrow_count_their_own_ticks() {
+        let mut crystal = Look::EndCrystal {
+            time: 5,
+            bottom: true,
+            beam: None,
+        };
+        crystal.tick();
+        assert!(matches!(crystal, Look::EndCrystal { time: 6, .. }));
+        let mut arrow = Look::Arrow {
+            tip: Tip::Plain,
+            shake: 1,
+        };
+        arrow.tick();
+        arrow.tick();
+        assert_eq!(
+            arrow,
+            Look::Arrow {
+                tip: Tip::Plain,
+                shake: 0
+            }
+        );
+    }
 }

@@ -573,6 +573,7 @@ mod tests {
     const ZOMBIE: i32 = 1;
     const WIND_CHARGE: i32 = 2;
     const ARROW: i32 = 3;
+    const TRIDENT: i32 = 4;
     const STONE: u32 = 1;
     const WATER: u32 = 2;
 
@@ -613,6 +614,12 @@ mod tests {
                 "minecraft:zombie",
                 &["Zombie", "Mob", "LivingEntity", "Entity"],
                 (0.6, 1.95),
+            ),
+            data(
+                4,
+                "minecraft:trident",
+                &["ThrownTrident", "AbstractArrow", "Projectile", "Entity"],
+                (0.5, 0.5),
             ),
             data(
                 3,
@@ -963,6 +970,11 @@ mod tests {
         // Where it pointed as the tick began is kept for drawing.
         assert_eq!(a.old_rot, (0.0, 0.0));
         assert!(!a.in_ground);
+        let before = (a.y_rot, a.x_rot);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert_eq!(a.old_rot, before);
+        assert_ne!((a.y_rot, a.x_rot), before);
     }
 
     /// It sticks in the block it strikes, a little way back out of it, and shakes; it
@@ -984,11 +996,11 @@ mod tests {
             Some(super::super::look::Look::Arrow { shake, .. }) => shake,
             _ => -1,
         };
-        assert_eq!(shake(&e), SHAKE_TICKS);
+        assert_eq!(shake(&e), 7);
         tick(&mut e, &level, &blocks, &mut p);
         let a = e.get(5).unwrap();
         assert_eq!(a.position, [6.0 - 0.05000000074505806, -49.5, 8.5]);
-        assert_eq!(shake(&e), SHAKE_TICKS - 1);
+        assert_eq!(shake(&e), 6);
         // Shot off again (the server's motion): it flies.
         e.set_motion(5, [-1.0, 0.0, 0.0]);
         tick(&mut e, &level, &blocks, &mut p);
@@ -1014,6 +1026,28 @@ mod tests {
         assert!(!a.in_ground && !a.removed);
         let back = 5.0 * -0.5 * 0.2 * f64::from(0.99f32);
         assert_eq!(a.delta, [back, -0.05, 0.0]);
+    }
+
+    /// Water takes most of an arrow's motion and hardly any of a trident's, from the
+    /// tick after it went in; the air's drag is left out there.
+    #[test]
+    fn water_slows_an_arrow_more_than_a_trident() {
+        let (mut level, blocks, _) = world();
+        for y in -60..-50 {
+            level.set_block(8, y, 8, WATER);
+        }
+        for (kind, inertia) in [(ARROW, 0.6f32), (TRIDENT, 0.99f32)] {
+            let mut e = Entities::new(PLAYER, false);
+            e.chunk_loaded(0, 0);
+            add(&mut e, 5, kind, [8.5, -51.0, 8.5], [0.0, -0.1, 0.0], 0);
+            let mut p = player_at([2.5, -60.0, 2.5]);
+            tick(&mut e, &level, &blocks, &mut p);
+            let first = e.get(5).unwrap().delta[1];
+            assert_eq!(first, -0.1 * f64::from(0.99f32) - 0.05);
+            tick(&mut e, &level, &blocks, &mut p);
+            let second = e.get(5).unwrap().delta[1];
+            assert_eq!(second, first * f64::from(inertia) - 0.05, "{kind}");
+        }
     }
 
     #[test]

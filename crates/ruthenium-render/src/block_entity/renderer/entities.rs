@@ -149,6 +149,106 @@ fn scatter(amount: usize, seed: i32, depth: f32, mut each: impl FnMut([f32; 3]))
     }
 }
 
+/// Where an item lies on the ground (`ItemEntityRenderer.submit`): it bobs over the
+/// ground, its model's lowest corner (`lowest`, in the item's own space) clear of it,
+/// and turns.
+fn item_lying(base: Affine, age: f32, bob: f32, lowest: f32) -> Affine {
+    let bobbing = mth::sin(f64::from(age / 10.0 + bob)) * 0.1 + 0.1;
+    base.translate([0.0, bobbing + HOVER - lowest, 0.0])
+        .rotate_y(age / 20.0 + bob)
+}
+
+/// Where a thrown item is drawn (`ThrownItemRenderer.submit`): so large, and turned
+/// to the camera.
+fn thrown_at(base: Affine, scale: f32, facing: Affine) -> Affine {
+    base.scale([scale; 3]).then_inner(facing)
+}
+
+/// Where a firework rocket is drawn (`FireworkEntityRenderer.submit`): turned to the
+/// camera, and on its side when it was shot from a crossbow.
+fn rocket_at(base: Affine, facing: Affine, angled: bool) -> Affine {
+    let at = base.then_inner(facing);
+    if angled {
+        at.rotate_z(180.0 * DEGREES)
+            .rotate_y(180.0 * DEGREES)
+            .rotate_x(90.0 * DEGREES)
+    } else {
+        at
+    }
+}
+
+/// Where an arrow turned so (y, x) is drawn (`ArrowRenderer.submit`).
+fn arrow_at(base: Affine, (y, x): (f32, f32)) -> Affine {
+    base.rotate_y((y - 90.0) * DEGREES).rotate_z(x * DEGREES)
+}
+
+/// How far an arrow that still shakes for so long is turned about itself, in radians
+/// (`ArrowModel.setupAnim`).
+fn arrow_wobble(shake: f32) -> f32 {
+    if shake > 0.0 {
+        -mth::sin(f64::from(shake * 3.0)) * shake * DEGREES
+    } else {
+        0.0
+    }
+}
+
+/// Moves a part of an arrow's model: the whole of it wobbles.
+fn arrow_part(name: &str, m: &mut Moved, wobble: f32) -> bool {
+    if name.is_empty() {
+        m.rotation[2] += wobble;
+    }
+    true
+}
+
+/// Where a trident turned so (y, x) is drawn (`ThrownTridentRenderer.submit`).
+fn trident_at(base: Affine, (y, x): (f32, f32)) -> Affine {
+    base.rotate_y((y - 90.0) * DEGREES)
+        .rotate_z((x + 90.0) * DEGREES)
+}
+
+/// Where an experience orb's square is drawn (`ExperienceOrbRenderer.submit`).
+fn orb_at(base: Affine, facing: Affine) -> Affine {
+    base.translate([0.0, 0.1, 0.0])
+        .then_inner(facing)
+        .scale([0.3; 3])
+}
+
+/// Where an end crystal's model is drawn (`EndCrystalRenderer.submit`).
+fn crystal_at(base: Affine) -> Affine {
+    base.scale([2.0; 3]).translate([0.0, -0.5, 0.0])
+}
+
+/// Moves a part of a wind charge's model (`WindChargeModel.setupAnim`): the two turn
+/// against each other.
+fn wind_charge_part(name: &str, m: &mut Moved, age: f32) -> bool {
+    let turn = age * 16.0 * DEGREES;
+    match name {
+        "wind" => m.rotation[1] = turn,
+        "wind_charge" => m.rotation[1] = -turn,
+        _ => {}
+    }
+    true
+}
+
+/// Where primed TNT with so much fuse left is drawn (`TntRenderer.submit`): about its
+/// middle, it swells before it goes off.
+fn tnt_at(base: Affine, fuse: f32) -> Affine {
+    let mut at = base.translate([0.0, 0.5, 0.0]);
+    if fuse < 10.0 {
+        at = at.scale([1.0 + swell(fuse); 3]);
+    }
+    at.translate([-0.5; 3])
+}
+
+/// Grows the box `bounds` to hold `p`.
+fn include(bounds: &mut Option<([f32; 3], [f32; 3])>, p: [f32; 3]) {
+    let (low, high) = bounds.get_or_insert((p, p));
+    for i in 0..3 {
+        low[i] = low[i].min(p[i]);
+        high[i] = high[i].max(p[i]);
+    }
+}
+
 /// What colours a block's faces of one tint where no biome is asked: as a record's
 /// colour.
 fn block_tint(table: &BlockTable, (first, count): (u32, u8), index: i32) -> u32 {
@@ -296,10 +396,7 @@ impl BlockEntityRenderer {
                     let Some((lowest, highest)) = self.ground_bounds(stack) else {
                         continue;
                     };
-                    let bobbing = mth::sin(f64::from(age / 10.0 + bob)) * 0.1 + 0.1;
-                    let lying = base
-                        .translate([0.0, bobbing + HOVER - lowest[1], 0.0])
-                        .rotate_y(age / 20.0 + bob);
+                    let lying = item_lying(base, age, *bob, lowest[1]);
                     let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
                     let mut places = [[0.0; 3]; 5];
                     let mut count = 0;
@@ -326,17 +423,11 @@ impl BlockEntityRenderer {
                     shadow = Some(SMALL_SHADOW);
                 }
                 Look::Thrown { stack, scale, .. } => {
-                    let at = base.scale([*scale; 3]).then_inner(facing);
+                    let at = thrown_at(base, *scale, facing);
                     let _ = self.add_stack_at(stack, at, UNHELD, true, light, atlases, textures);
                 }
                 Look::Firework { stack, angled, .. } => {
-                    let mut at = base.then_inner(facing);
-                    if *angled {
-                        at = at
-                            .rotate_z(180.0 * DEGREES)
-                            .rotate_y(180.0 * DEGREES)
-                            .rotate_x(90.0 * DEGREES);
-                    }
+                    let at = rocket_at(base, facing, *angled);
                     let _ = self.add_stack_at(stack, at, UNHELD, true, light, atlases, textures);
                 }
                 Look::Arrow { tip, shake } => {
@@ -348,36 +439,22 @@ impl BlockEntityRenderer {
                     let Some(texture) = usable(self, path) else {
                         continue;
                     };
-                    let (y, x) = turned(e, partial);
-                    let at = base.rotate_y((y - 90.0) * DEGREES).rotate_z(x * DEGREES);
-                    // `ArrowModel.setupAnim`: one that has just struck shakes.
-                    let shake = *shake as f32 - partial;
-                    let wobble = if shake > 0.0 {
-                        -mth::sin(f64::from(shake * 3.0)) * shake * DEGREES
-                    } else {
-                        0.0
-                    };
+                    let at = arrow_at(base, turned(e, partial));
+                    // One that has just struck shakes.
+                    let wobble = arrow_wobble(*shake as f32 - partial);
                     self.add_model(
                         Model::Arrow,
                         at,
                         (CUTOUT, texture, WHITE, Glint::None),
                         light,
-                        |name, m| {
-                            if name.is_empty() {
-                                m.rotation[2] += wobble;
-                            }
-                            true
-                        },
+                        |name, m| arrow_part(name, m, wobble),
                     );
                 }
                 Look::Trident { foil } => {
                     let Some(texture) = usable(self, TRIDENT) else {
                         continue;
                     };
-                    let (y, x) = turned(e, partial);
-                    let at = base
-                        .rotate_y((y - 90.0) * DEGREES)
-                        .rotate_z((x + 90.0) * DEGREES);
+                    let at = trident_at(base, turned(e, partial));
                     let glint =
                         if *foil && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t)) {
                             Glint::Entity
@@ -396,13 +473,9 @@ impl BlockEntityRenderer {
                     let Some(texture) = usable(self, ORB) else {
                         continue;
                     };
-                    let at = base
-                        .translate([0.0, 0.1, 0.0])
-                        .then_inner(facing)
-                        .scale([0.3; 3]);
                     self.add_model(
                         Model::Orb((*icon).min(ORBS - 1)),
-                        at,
+                        orb_at(base, facing),
                         (SKIN_SORTED, texture, orb_colour(age), Glint::None),
                         light,
                         |_, _| true,
@@ -414,11 +487,10 @@ impl BlockEntityRenderer {
                         continue;
                     };
                     let age = *time as f32 + partial;
-                    let at = base.scale([2.0; 3]).translate([0.0, -0.5, 0.0]);
                     let bottom = *bottom;
                     self.add_model(
                         Model::EndCrystal,
-                        at,
+                        crystal_at(base),
                         (CUTOUT_FACES, texture, WHITE, Glint::None),
                         light,
                         |name, m| crystal_part(name, m, age, bottom),
@@ -429,21 +501,12 @@ impl BlockEntityRenderer {
                     let Some(texture) = usable(self, WIND_CHARGE) else {
                         continue;
                     };
-                    // `WindChargeModel.setupAnim`: the two turn against each other.
-                    let turn = age * 16.0 * DEGREES;
                     self.add_model(
                         Model::WindCharge,
                         base,
                         (SKIN_SORTED, texture, WHITE, Glint::None),
                         light,
-                        |name, m| {
-                            match name {
-                                "wind" => m.rotation[1] = turn,
-                                "wind_charge" => m.rotation[1] = -turn,
-                                _ => {}
-                            }
-                            true
-                        },
+                        |name, m| wind_charge_part(name, m, age),
                     );
                 }
                 Look::Tnt { fuse, state } => {
@@ -452,17 +515,12 @@ impl BlockEntityRenderer {
                         continue;
                     };
                     let fuse = *fuse as f32 - partial + 1.0;
-                    // About its middle, it swells before it goes off.
-                    let mut at = base.translate([0.0, 0.5, 0.0]);
-                    if fuse < 10.0 {
-                        at = at.scale([1.0 + swell(fuse); 3]);
-                    }
                     let light = light | if flashes(fuse) { FLASH } else { 0 };
                     let tints = table.state(*state).tints;
                     self.add_item(
                         id,
                         &mesh,
-                        at.translate([-0.5; 3]),
+                        tnt_at(base, fuse),
                         |tint| block_tint(table, tints, tint),
                         light,
                         false,
@@ -621,13 +679,7 @@ impl BlockEntityRenderer {
         let has = |name: &str, _ignore_default: bool| has_component(stack, name);
         let held = held(stack, UNHELD, true, &has);
         let mut bounds: Option<([f32; 3], [f32; 3])> = None;
-        let mut include = |p: [f32; 3]| {
-            let (low, high) = bounds.get_or_insert((p, p));
-            for i in 0..3 {
-                low[i] = low[i].min(p[i]);
-                high[i] = high[i].max(p[i]);
-            }
-        };
+        let mut include = |p: [f32; 3]| include(&mut bounds, p);
         let mut any = false;
         let (models, parts) = (&self.models, &mut self.parts);
         items.resolve_each(id, &held, &mut |leaf| {
@@ -806,6 +858,248 @@ mod tests {
         let large = record([2.0, 2.0], 5);
         assert!(!in_reach(&large, &crystal(None), 1.0e6, 1.0));
         assert!(in_reach(&large, &crystal(Some([0; 3])), 1.0e6, 1.0));
+    }
+
+    use std::collections::BTreeMap;
+
+    use ruthenium_prepare::exporters::ModelPart as LayerPart;
+
+    use super::super::entity_golden as golden;
+    use crate::terrain::CameraPose;
+
+    /// The models with the game's parts where they rest, and no faces.
+    fn models() -> ModelSet {
+        fn build(model: &str, path: &str) -> LayerPart {
+            let rest = |p: &&(&str, &str, [f32; 9])| p.0 == model;
+            let (_, _, n) = golden::REST
+                .iter()
+                .filter(rest)
+                .find(|p| p.1 == path)
+                .expect("the part is listed");
+            let children = golden::REST
+                .iter()
+                .filter(rest)
+                .filter(|p| {
+                    p.1.strip_prefix(path)
+                        .and_then(|below| below.strip_prefix('/'))
+                        .is_some_and(|name| !name.contains('/'))
+                })
+                .map(|p| {
+                    let name = p.1.rsplit('/').next().unwrap_or_default();
+                    (name.to_owned(), build(model, p.1))
+                })
+                .collect();
+            LayerPart {
+                position: [n[0], n[1], n[2]],
+                rotation: [n[3], n[4], n[5]],
+                scale: [n[6], n[7], n[8]],
+                faces: Vec::new(),
+                children,
+            }
+        }
+        let empty = LayerPart {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            faces: Vec::new(),
+            children: Vec::new(),
+        };
+        let mut layers = BTreeMap::new();
+        for m in Model::ALL {
+            layers.insert(m.layer().to_owned(), empty.clone());
+        }
+        for (name, m) in [
+            ("arrow", Model::Arrow),
+            ("end_crystal", Model::EndCrystal),
+            ("wind_charge", Model::WindCharge),
+            ("trident", Model::Trident),
+        ] {
+            layers.insert(m.layer().to_owned(), build(name, ""));
+        }
+        ModelSet::new(&layers.into_iter().collect()).unwrap()
+    }
+
+    fn close(got: Affine, want: &[f32; 12], what: &str) {
+        for (i, (g, w)) in got.0.as_flattened().iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() < 2e-4,
+                "{what}: {i}: {g} is not {w}\n{got:?}\n{want:?}"
+            );
+        }
+    }
+
+    /// A posed model's parts against the game's, each found by the last name of its path.
+    fn parts_are(
+        set: &ModelSet,
+        model: Model,
+        at: Affine,
+        want: golden::Parts,
+        what: &str,
+        mut moves: impl FnMut(&str, &mut Moved),
+    ) {
+        assert!(!want.is_empty(), "{what}");
+        for (path, rows) in want {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let part = set
+                .part_transform(model, name, &mut moves)
+                .unwrap_or_else(|| panic!("{what}: no part {name}"));
+            close(at.then_inner(part), rows, &format!("{what} {path}"));
+        }
+    }
+
+    fn facing(yaw: f32, pitch: f32) -> Affine {
+        towards(
+            CameraPose {
+                position: [0.0; 3],
+                y_rot: yaw,
+                x_rot: pitch,
+                fov: 70.0,
+            }
+            .axes(),
+        )
+    }
+
+    fn placing(n: &[f32; 9]) -> Option<ItemTransform> {
+        Some(ItemTransform {
+            rotation: [n[0], n[1], n[2]],
+            translation: [n[3], n[4], n[5]],
+            scale: [n[6], n[7], n[8]],
+        })
+    }
+
+    #[test]
+    fn arrows_tridents_crystals_and_wind_charges_are_posed_as_the_games() {
+        let set = models();
+        let i = Affine::IDENTITY;
+        for (n, ([y, x, shake], want)) in golden::ARROWS.iter().enumerate() {
+            let wobble = arrow_wobble(*shake);
+            parts_are(
+                &set,
+                Model::Arrow,
+                arrow_at(i, (*y, *x)),
+                want,
+                &format!("arrow {n}"),
+                |name, m| {
+                    arrow_part(name, m, wobble);
+                },
+            );
+        }
+        for (n, ([y, x], want)) in golden::TRIDENTS.iter().enumerate() {
+            parts_are(
+                &set,
+                Model::Trident,
+                trident_at(i, (*y, *x)),
+                want,
+                &format!("trident {n}"),
+                |_, _| {},
+            );
+        }
+        for (n, (age, want)) in golden::CRYSTALS.iter().enumerate() {
+            parts_are(
+                &set,
+                Model::EndCrystal,
+                crystal_at(i),
+                want,
+                &format!("crystal {n}"),
+                |name, m| {
+                    crystal_part(name, m, *age, true);
+                },
+            );
+        }
+        for (n, (age, want)) in golden::WIND_CHARGES.iter().enumerate() {
+            parts_are(
+                &set,
+                Model::WindCharge,
+                i,
+                want,
+                &format!("wind charge {n}"),
+                |name, m| {
+                    wind_charge_part(name, m, *age);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn orbs_are_the_games_square_in_its_colour() {
+        let set = models();
+        for (n, ([age, icon, yaw, pitch], colour, corners)) in golden::ORBS.iter().enumerate() {
+            let c = orb_colour(*age).to_le_bytes();
+            assert_eq!(c, *colour, "orb {n}");
+            let at = orb_at(Affine::IDENTITY, facing(*yaw, *pitch));
+            let mut parts = Vec::new();
+            set.draw(Model::Orb(*icon as u8), Pose::Rest, &mut parts);
+            assert_eq!((parts.len(), parts[0].quads), (1, 1));
+            let quad = &set.quads()[parts[0].first_quad as usize];
+            for (ours, theirs) in quad.corners.iter().zip(corners) {
+                let [x, y, z, u, v] = *ours;
+                let p = at
+                    .then_inner(parts[0].transform)
+                    .point([x / 16.0, y / 16.0, z / 16.0]);
+                for (g, w) in p.iter().chain(&[u, v]).zip(theirs) {
+                    assert!(
+                        (g - w).abs() < 2e-4,
+                        "orb {n}: {p:?} {u} {v} is not {theirs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn items_lie_fly_and_face_the_camera_as_the_games() {
+        for (n, ([age, bob, count, seed], ground, corners, want)) in
+            golden::ITEMS.iter().enumerate()
+        {
+            let ground = placing(ground);
+            let placed = place_item(Affine::IDENTITY, ground, false);
+            let mut bounds = None;
+            for p in *corners {
+                include(&mut bounds, placed.point(*p));
+            }
+            let (low, high) = bounds.unwrap();
+            let lying = item_lying(Affine::IDENTITY, *age, *bob, low[1]);
+            let mut ours = Vec::new();
+            scatter(*count as usize, *seed as i32, high[2] - low[2], |at| {
+                ours.push(place_item(lying.translate(at), ground, false));
+            });
+            assert_eq!(ours.len(), want.len(), "item {n}");
+            for (k, (got, rows)) in ours.iter().zip(*want).enumerate() {
+                close(*got, rows, &format!("item {n}, the {k}th of its stack"));
+            }
+        }
+        for (n, ([scale, yaw, pitch], ground, want)) in golden::THROWN.iter().enumerate() {
+            let at = thrown_at(Affine::IDENTITY, *scale, facing(*yaw, *pitch));
+            close(
+                place_item(at, placing(ground), false),
+                want,
+                &format!("thrown {n}"),
+            );
+        }
+        for (n, ([angled, yaw, pitch], ground, want)) in golden::ROCKETS.iter().enumerate() {
+            let at = rocket_at(Affine::IDENTITY, facing(*yaw, *pitch), *angled == 1.0);
+            close(
+                place_item(at, placing(ground), false),
+                want,
+                &format!("rocket {n}"),
+            );
+        }
+    }
+
+    #[test]
+    fn primed_tnt_swells_and_flashes_as_the_games() {
+        for (fuse, swollen, lit) in golden::TNT {
+            assert_eq!(
+                (swell(*fuse), flashes(*fuse)),
+                (*swollen, *lit),
+                "fuse {fuse}"
+            );
+        }
+        // About its middle: its middle stays where it is however large it is.
+        for fuse in [80.0, 5.0, 0.0] {
+            let middle = tnt_at(Affine::IDENTITY, fuse).point([0.5; 3]);
+            assert_eq!(middle, [0.0, 0.5, 0.0]);
+        }
     }
 
     #[test]

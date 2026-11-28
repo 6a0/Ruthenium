@@ -47,6 +47,10 @@ use crate::terrain::world::write_world;
 use crate::terrain::{CameraPose, View};
 
 mod entities;
+// (The game's numbers as it writes them, in the shapes its cases have.)
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::type_complexity)]
+mod entity_golden;
 
 /// Bytes of a vertex: position (blocks) and texture coordinate as floats, and the normal.
 pub const VERTEX_BYTES: usize = 24;
