@@ -60,20 +60,21 @@ fn first_model(node: &Value, depth: u32) -> Option<Id> {
     let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
     let kind = kind.strip_prefix("minecraft:").unwrap_or(kind);
     let follow = |key: &str| object.get(key).and_then(|v| first_model(v, depth + 1));
-    let first_of = |key: &str| {
-        object
-            .get(key)?
-            .as_array()?
-            .iter()
-            .find_map(|v| first_model(v.get("model").unwrap_or(v), depth + 1))
+    // The models of a list: a composite's are the entries themselves, a choice's are
+    // each entry's `model`.
+    let first_of = |key: &str, inner: bool| {
+        object.get(key)?.as_array()?.iter().find_map(|v| {
+            let node = if inner { v.get("model")? } else { v };
+            first_model(node, depth + 1)
+        })
     };
     match kind {
         "model" => object.get("model")?.as_str().and_then(Id::parse),
         "special" => object.get("base")?.as_str().and_then(Id::parse),
         "condition" => follow("on_false").or_else(|| follow("on_true")),
-        "composite" => first_of("models"),
-        "select" => follow("fallback").or_else(|| first_of("cases")),
-        "range_dispatch" => follow("fallback").or_else(|| first_of("entries")),
+        "composite" => first_of("models", false),
+        "select" => follow("fallback").or_else(|| first_of("cases", true)),
+        "range_dispatch" => follow("fallback").or_else(|| first_of("entries", true)),
         _ => None,
     }
 }
@@ -204,6 +205,16 @@ mod tests {
             )
             .as_deref(),
             Some("minecraft:item/first")
+        );
+        // A bed is made of two models: the first.
+        assert_eq!(
+            model(
+                r#"{"type": "minecraft:composite", "models": [
+                    {"type": "minecraft:model", "model": "minecraft:block/white_bed_head"},
+                    {"type": "minecraft:model", "model": "minecraft:block/white_bed_foot"}]}"#
+            )
+            .as_deref(),
+            Some("minecraft:block/white_bed_head")
         );
         assert_eq!(model(r#"{"type": "minecraft:empty"}"#), None);
     }

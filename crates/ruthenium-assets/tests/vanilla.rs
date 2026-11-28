@@ -650,3 +650,64 @@ fn item_models_bake_from_the_game() {
         resolve("minecraft:elytra", &held)[0].0
     );
 }
+
+/// The real game's particles: every kind that has a definition has its pictures in the
+/// particle atlas, in the definition's order, and the items have pictures for their
+/// pieces.
+#[test]
+fn particles_have_their_pictures() {
+    use ruthenium_assets::atlas::{AtlasOptions, atlas_def, build};
+    use ruthenium_assets::particle::{ParticleSprites, PieceSheet};
+    use ruthenium_data::v26_3::registries::{Item, ParticleType};
+    let Some(res) = vanilla() else {
+        eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
+        return;
+    };
+    let options = AtlasOptions::default();
+    let blocks = build(&res, atlas_def("blocks").unwrap(), &options).unwrap();
+    let items = build(&res, atlas_def("items").unwrap(), &options).unwrap();
+    let p = ParticleSprites::load(&res, &blocks, Some(&items), &options).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let count = |kind| p.set(kind).len();
+    assert_eq!(count(ParticleType::Crit), 1);
+    assert_eq!(count(ParticleType::Explosion), 16);
+    assert_eq!(count(ParticleType::SweepAttack), 8);
+    assert_eq!(count(ParticleType::Splash), 4);
+    assert_eq!(count(ParticleType::EntityEffect), 8);
+    // A poof starts with the largest of its eight pictures and ends with the smallest.
+    let uv = |name: &str| {
+        let sprite = p.atlas.sprite(&Id::minecraft(name).unwrap()).unwrap();
+        sprite.uv(p.atlas.width, p.atlas.height)
+    };
+    let poof = p.set(ParticleType::Poof);
+    assert_eq!((poof[0], poof[7]), (uv("generic_7"), uv("generic_0")));
+    // The kinds made of blocks' and items' pictures, and the emitters, have none.
+    for kind in [
+        ParticleType::Block,
+        ParticleType::Item,
+        ParticleType::ItemSlime,
+        ParticleType::ExplosionEmitter,
+    ] {
+        assert_eq!(count(kind), 0, "{kind:?}");
+    }
+    // An item's pieces come from its own picture, a block item's from the block's.
+    let piece = |item: Item| p.items[item as usize];
+    assert!(matches!(piece(Item::Apple), Some((PieceSheet::Items, _))));
+    assert!(matches!(
+        piece(Item::SlimeBall),
+        Some((PieceSheet::Items, _))
+    ));
+    assert!(matches!(piece(Item::Stone), Some((PieceSheet::Blocks, _))));
+    let (sheet, stone) = piece(Item::Stone).unwrap();
+    let block = blocks
+        .sprite(&Id::minecraft("block/stone").unwrap())
+        .unwrap();
+    assert_eq!(sheet, PieceSheet::Blocks);
+    assert_eq!(stone.uv, block.uv(blocks.width, blocks.height));
+    let without: Vec<&str> = Item::ALL
+        .iter()
+        .filter(|i| piece(**i).is_none())
+        .map(|i| i.name())
+        .collect();
+    assert_eq!(without, Vec::<&str>::new());
+}
