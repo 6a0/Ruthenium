@@ -1796,6 +1796,28 @@ public final class Scenarios {
                         waitUntilDown(ctx, 100);
                         ctx.waitTicks(15);
                     }),
+            new Scenario("elytra_landing_forward",
+                    "Wearing an elytra, holding W and looking a little down (pitch 10): jump, press jump again in the air to glide, and land still holding W, sliding on until the server ends the glide, then walking on. The same again looking further down (pitch 20), and with a quicker second jump at pitch 5; then all three sprinting (sprint held with W from the start).",
+                    List.of(ELYTRA, UNHURT),
+                    start(-6.5, -60, 0.5, -90, 10), (ctx, server) -> {
+                        int[][] runs = {{10, 4, 0}, {20, 5, 0}, {5, 2, 0}, {10, 4, 1}, {20, 5, 1}, {5, 2, 1}};
+                        for (int[] run : runs) {
+                            tp(ctx, server, -6.5, -60, 0.5, -90, run[0]);
+                            ctx.waitTicks(5);
+                            ctx.getInput().holdKey(W);
+                            if (run[2] == 1) {
+                                ctx.getInput().holdKey(SPRINT);
+                            }
+                            ctx.waitTicks(10);
+                            hold(ctx, 2, JUMP);
+                            ctx.waitTicks(run[1]);
+                            hold(ctx, 2, JUMP);
+                            ctx.waitTicks(40);
+                            ctx.getInput().releaseKey(W);
+                            ctx.getInput().releaseKey(SPRINT);
+                            ctx.waitTicks(10);
+                        }
+                    }),
             new Scenario("elytra_death",
                     "Wearing an elytra, glide east from 20 blocks up and die (/kill) mid-glide: the server ends the glide as the player dies, the body falls, and 20 ticks after dying the client takes it out of the level in mid-air, where it stops; respawn once the death screen's buttons work, back at the spawn point (4 -60 4), and walk.",
                     List.of(ELYTRA, "spawnpoint @a 4 -60 4"),

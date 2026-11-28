@@ -1627,7 +1627,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
 const LOOSE_CROSSHAIR: [&str; 2] = ["wind_charge", "shulker_box"];
 
 /// Scenarios the movement code must reproduce exactly (all of them now).
-const EXACT: [&str; 90] = [
+const EXACT: [&str; 91] = [
     "projectiles",
     "walk_directions",
     "mouse_turn",
@@ -1682,6 +1682,7 @@ const EXACT: [&str; 90] = [
     "death_screen",
     "death_immediate",
     "elytra_glide",
+    "elytra_landing_forward",
     "elytra_death",
     "elytra_water",
     "elytra_fireworks",
@@ -1796,6 +1797,7 @@ fn golden_traces() {
         "death_screen",
         "death_immediate",
         "elytra_glide",
+        "elytra_landing_forward",
         "elytra_death",
         "elytra_water",
         "elytra_fireworks",

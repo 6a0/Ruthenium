@@ -1878,9 +1878,16 @@ impl LocalPlayer {
         )
     }
 
-    /// `isMovingSlowly`: crouching, or crawling (the swimming pose out of water).
+    /// `isMovingSlowly`: crouching, or crawling: visually swimming out of water. A
+    /// living entity swims visually in the swimming pose, and in the gliding pose once
+    /// it no longer glides (`LivingEntity.isVisuallySwimming`): the tick after the
+    /// server ends a glide, before the pose follows, walks at the sneaking speed. (A
+    /// vanilla server sends the standing pose with the flag, which moves the pose at
+    /// once; CultAC takes the pose out of the player's own entity data.)
     fn moving_slowly(&self) -> bool {
-        self.crouching || self.pose == Pose::Swimming && !self.in_water
+        self.crouching
+            || (self.pose == Pose::Swimming || self.pose == Pose::FallFlying && !self.fall_flying())
+                && !self.in_water
     }
 
     /// `isInWater`.
@@ -4481,6 +4488,39 @@ mod tests {
             p.tick(&env, keys);
         }
         assert!(!p.fall_flying() && !p.on_ground);
+    }
+
+    /// The server ends the glide without sending the pose: until the tick's pose update
+    /// the player is still in the gliding pose without gliding, which is crawling.
+    #[test]
+    fn a_glide_ended_by_the_server_crawls_until_the_pose_follows() {
+        let (level, blocks, tags) = world();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        let mut p = standing(&env, play::SURVIVAL);
+        p.entity_id = 7;
+        p.inventory.set(38, elytra());
+        for keys in [JUMP, NONE, JUMP] {
+            p.tick(&env, keys);
+        }
+        assert!(p.fall_flying() && p.pose == Pose::FallFlying);
+        assert!(!p.moving_slowly(), "gliding isn't crawling");
+        let types = player_types();
+        let flags = types.player_fields().shared_flags.unwrap();
+        p.set_data(&[(flags, DataValue::Byte(0))], &types);
+        assert!(p.pose == Pose::FallFlying && p.moving_slowly());
+        let forward = Keys {
+            forward: true,
+            ..NONE
+        };
+        p.tick(&env, forward);
+        assert_eq!(p.pose, Pose::Standing);
+        assert!(!p.moving_slowly());
     }
 
     #[test]
