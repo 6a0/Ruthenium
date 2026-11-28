@@ -36,5 +36,6 @@ public final class Main {
         ModelLayersExporter.export(out.resolve(ModelLayersExporter.FILE));
         BlockSoundExporter.export(out.resolve(BlockSoundExporter.FILE));
         CreativeTabsExporter.export(out.resolve(CreativeTabsExporter.FILE));
+        TooltipExporter.export(out.resolve(TooltipExporter.FILE));
     }
 }

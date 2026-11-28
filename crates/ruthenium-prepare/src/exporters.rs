@@ -15,8 +15,12 @@ use crate::java::Java;
 use crate::step;
 
 mod creative;
+mod tooltip;
 pub use creative::{
     CreativeEntryData, CreativeTabData, CreativeTabsData, PaintingData, read_creative_tabs,
+};
+pub use tooltip::{
+    TooltipAttributeData, TooltipData, TooltipEffectData, TooltipPotionData, read_tooltip_data,
 };
 
 pub const BUNDLE_NAME: &str = "ruthenium-exporters.jar";
@@ -29,6 +33,7 @@ pub const BLOCK_RENDER: &str = "block_render.bin";
 pub const MODEL_LAYERS: &str = "model_layers.bin";
 pub const BLOCK_SOUNDS: &str = "block_sounds.bin";
 pub const CREATIVE_TABS: &str = "creative_tabs.bin";
+pub const TOOLTIP: &str = "tooltip.bin";
 
 /// The exporter bundle: `explicit`, then `RUTHENIUM_EXPORTERS`, then next to
 /// the executable, then `../java/` from it (`target/java/` in a dev build).
@@ -91,6 +96,7 @@ pub fn run(java: &Java, imported: &Imported, bundle: &Path) -> Result<(PathBuf, 
             MODEL_LAYERS,
             BLOCK_SOUNDS,
             CREATIVE_TABS,
+            TOOLTIP,
         ] {
             let expected = tmp.join(file);
             if !expected.is_file() {
