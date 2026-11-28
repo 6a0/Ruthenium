@@ -206,6 +206,10 @@ With no command, opens the game window. Options:
   --tooltip-details <on|off>
                          whether an item's tooltip says more than its name (on, the
                          default), to measure the tooltips' cost against
+  --glint-speed <percent>
+                         how fast the glint moves, 0 to 100, as vanilla's Glint Speed
+                         (the setting's, unless given); at 0 it stands still, and two
+                         clients' pictures of it can be held against each other
   --gui-glint <on|off>   whether the items a GUI shows (the hotbar, a container's slots,
                          the cursor's stack) have the glint of enchanted things (on,
                          the default), to measure its cost against

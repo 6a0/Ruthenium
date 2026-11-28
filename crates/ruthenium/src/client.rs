@@ -217,6 +217,8 @@ pub struct Options {
     pub gui_glint: Option<bool>,
     /// `--tooltip-details`: whether an item's tooltip says more than its name.
     pub tooltip_details: Option<bool>,
+    /// `--glint-speed`: the Glint Speed option, in percent.
+    pub gui_glint_speed: Option<u32>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -315,6 +317,7 @@ impl Options {
             hud: None,
             gui_glint: None,
             tooltip_details: None,
+            gui_glint_speed: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -598,6 +601,12 @@ impl Options {
                         _ => o.translucent = Some(on),
                     }
                 }
+                "--glint-speed" => {
+                    let v = value("percent from 0 to 100")?;
+                    let percent = v.parse::<u32>().ok().filter(|p| *p <= 100);
+                    o.gui_glint_speed =
+                        Some(percent.ok_or(format!("--glint-speed: not 0 to 100: {v}"))?);
+                }
                 "--chunk-fade" => {
                     let v = value("seconds from 0 to 1.5")?;
                     let seconds: f64 = v
@@ -817,6 +826,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     if let Some(on) = opts.fov_effects {
         game.fov_effects = if on { 100 } else { 0 };
     }
+    game.glint_speed = opts.gui_glint_speed.unwrap_or(game.glint_speed);
     game.clouds = opts.clouds.unwrap_or(game.clouds);
     game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
     let mut menu = Menu::new(servers_file, accounts, settings);

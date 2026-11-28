@@ -207,6 +207,11 @@ pub(crate) fn options(backend: &str, render_distance: u32) -> Vec<(&'static str,
     ];
     let mut o: Vec<(&'static str, String)> =
         fancy.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    // For pictures of what glints: vanilla's Glint Speed, 0 to 1 (0 holds the glint
+    // still, as Ruthenium's `--glint-speed 0` does).
+    if let Ok(speed) = std::env::var("RUTHENIUM_BENCH_GLINT_SPEED") {
+        o.push(("glintSpeed", speed));
+    }
     o.extend([
         ("version", "5023".into()),
         ("graphicsPreset", "\"custom\"".into()),
