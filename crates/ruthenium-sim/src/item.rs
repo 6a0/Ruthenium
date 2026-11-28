@@ -586,7 +586,7 @@ fn potion_name(id: i32) -> Option<&'static str> {
 }
 
 /// A component read from a report, as the NBT a packet would bring it in.
-fn json_to_tag(v: &serde_json::Value) -> Tag {
+pub(crate) fn json_to_tag(v: &serde_json::Value) -> Tag {
     use serde_json::Value;
     match v {
         Value::Null => Tag::String(String::new()),
@@ -1284,6 +1284,9 @@ pub struct Items {
     pub creative: Arc<ruthenium_prepare::exporters::CreativeTabsData>,
     /// The server's tags that menus read: items', entity types' and enchantments'.
     pub tags: Arc<MenuTags>,
+    /// What tooltips read: the game's own names and numbers (the `tooltip` export),
+    /// each item's own components, and the session's registries.
+    pub tooltip: crate::tooltip::Data,
 }
 
 /// The server's tags the menus read (`ItemStack.is`, `Entity.is`, `Holder.is`): a
@@ -1505,6 +1508,17 @@ impl Items {
                 path.display()
             ),
         }
+        let path = exports.join(ruthenium_prepare::exporters::TOOLTIP);
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| ruthenium_prepare::exporters::read_tooltip_data(&b))
+        {
+            Ok(d) => items.tooltip.fixed = Arc::new(crate::tooltip::Fixed::from_export(&d)),
+            Err(e) => eprintln!(
+                "[ruthenium] no tooltip data ({}: {e}); run `ruthenium prepare`. Tooltips lack attributes and effects",
+                path.display()
+            ),
+        }
         Ok(items)
     }
 
@@ -1512,6 +1526,7 @@ impl Items {
     pub fn new(classes: &[ItemClassData], reports: &HashMap<String, serde_json::Value>) -> Items {
         let size = classes.iter().map(|c| c.id as usize + 1).max().unwrap_or(0);
         let mut defaults: Vec<Arc<Components>> = (0..size).map(|_| Arc::default()).collect();
+        let mut tooltip_defaults = vec![crate::tooltip::ItemDefaults::default(); size];
         for data in classes {
             let Some(item) = Item::from_id(data.id) else {
                 continue;
@@ -1528,6 +1543,9 @@ impl Items {
             };
             if let Some(v) = reports.get(&data.key).and_then(|r| r.get("components")) {
                 read_defaults(&mut c, v);
+                if let Some(slot) = tooltip_defaults.get_mut(data.id as usize) {
+                    *slot = crate::tooltip::ItemDefaults::from_report(v);
+                }
             }
             if let Some(slot) = defaults.get_mut(data.id as usize) {
                 *slot = Arc::new(c);
@@ -1541,6 +1559,10 @@ impl Items {
             banner_patterns: Vec::new(),
             creative: Arc::default(),
             tags: Arc::default(),
+            tooltip: crate::tooltip::Data {
+                defaults: Arc::new(tooltip_defaults),
+                ..Default::default()
+            },
         }
     }
 
@@ -1855,7 +1877,7 @@ pub const DYE_NAMES: [&str; 16] = [
     "black",
 ];
 
-fn full_identifier(s: &str) -> String {
+pub(crate) fn full_identifier(s: &str) -> String {
     if s.contains(':') {
         s.to_owned()
     } else {
