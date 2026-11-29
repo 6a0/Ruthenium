@@ -486,12 +486,13 @@ pub(super) fn painting(src: Src<'_>) -> Option<Held<super::data::PaintingInfo>> 
     src.read(Kind::PaintingVariant, |r| {
         held(r, |r| {
             let (width, height) = (r.varint()?, r.varint()?);
-            r.identifier()?;
+            let asset_id = r.identifier()?;
             Ok(super::data::PaintingInfo {
                 title: opt(r, text)?,
                 author: opt(r, text)?,
                 width,
                 height,
+                asset_id,
             })
         })
     })

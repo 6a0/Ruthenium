@@ -47,12 +47,16 @@ use crate::terrain::world::write_world;
 use crate::terrain::{CameraPose, View};
 
 mod entities;
+mod mob_anims;
 mod mobs;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod entity_golden;
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::type_complexity)]
+mod mob_anim_golden;
 
 /// Bytes of a vertex: position (blocks) and texture coordinate as floats, and the normal.
 pub const VERTEX_BYTES: usize = 24;
@@ -488,6 +492,9 @@ pub struct BlockEntityAssets {
     pub gui_glint_shield: Option<[f32; 4]>,
     /// What held things are drawn from; without it they are not drawn.
     pub items: Option<ItemAssets>,
+    /// The paintings atlas and its sprite UVs (`atlases/paintings.json`); without it
+    /// paintings are not drawn.
+    pub paintings: Option<PaintingAssets>,
 }
 
 /// The items' models, and the first level of the atlas their pictures are in.
@@ -495,6 +502,16 @@ pub struct BlockEntityAssets {
 pub struct ItemAssets {
     pub models: ItemModels,
     pub atlas: SkyImage,
+}
+
+/// The paintings atlas and each sprite's UV rectangle `[u0, v0, u1, v1]` in it
+/// (`TextureAtlasSprite`), keyed by sprite id (e.g. `"minecraft:kebab"`,
+/// `"minecraft:back"`).
+#[derive(Debug)]
+pub struct PaintingAssets {
+    pub atlas: SkyImage,
+    pub sprites: HashMap<String, [f32; 4]>,
+    pub missing: [f32; 4],
 }
 
 /// The folder of the patterns on shields below `textures/entity`: all its pictures are
@@ -1130,6 +1147,10 @@ pub(crate) struct BlockEntityRenderer {
     item_atlas: Option<TextureId>,
     /// The items' atlas until its upload has been started.
     item_atlas_waiting: Option<SkyImage>,
+    painting_sprites: HashMap<String, [f32; 4]>,
+    painting_missing: [f32; 4],
+    painting_atlas: Option<TextureId>,
+    painting_atlas_waiting: Option<SkyImage>,
     /// The vertices of the items' models that have been held, and where each is.
     item_pool: BufferPool,
     item_ranges: HashMap<u32, ItemRange>,
@@ -1323,6 +1344,10 @@ impl BlockEntityRenderer {
             Some(i) => (Some(i.models), Some(i.atlas)),
             None => (None, None),
         };
+        let (painting_sprites, painting_missing, painting_atlas_waiting) = match assets.paintings {
+            Some(p) => (p.sprites, p.missing, Some(p.atlas)),
+            None => (HashMap::new(), [0.0, 0.0, 1.0, 1.0], None),
+        };
         let mut item_pool = BufferPool::new(
             gpu.clone(),
             PoolConfig {
@@ -1383,6 +1408,10 @@ impl BlockEntityRenderer {
             items,
             item_atlas: None,
             item_atlas_waiting,
+            painting_sprites,
+            painting_missing,
+            painting_atlas: None,
+            painting_atlas_waiting,
             item_pool,
             item_ranges: HashMap::new(),
             items_wanted: Vec::new(),
@@ -1451,6 +1480,7 @@ impl BlockEntityRenderer {
         gone.extend(self.shadow_picture.take());
         gone.extend(self.glint_pictures.iter_mut().filter_map(Option::take));
         gone.extend(self.item_atlas.take());
+        gone.extend(self.painting_atlas.take());
         gone.extend(self.trims.clear());
         self.trim_colouring = None;
         for worn in &mut self.worn_pictures {
@@ -1498,6 +1528,14 @@ impl BlockEntityRenderer {
         (self.items, self.item_atlas_waiting) = match assets.items {
             Some(i) => (Some(i.models), Some(i.atlas)),
             None => (None, None),
+        };
+        (
+            self.painting_sprites,
+            self.painting_missing,
+            self.painting_atlas_waiting,
+        ) = match assets.paintings {
+            Some(p) => (p.sprites, p.missing, Some(p.atlas)),
+            None => (HashMap::new(), [0.0, 0.0, 1.0, 1.0], None),
         };
         if self.items.is_some() && self.item_pool.stats().pages == 0 {
             self.item_pool.grow_now()?;
@@ -1579,6 +1617,25 @@ impl BlockEntityRenderer {
                         }
                     },
                     Err(e) if e.try_again() => self.item_atlas_waiting = Some(atlas),
+                    Err(_) => {}
+                }
+            }
+        }
+        // The paintings' atlas (`atlases/paintings.json`).
+        if let Some(atlas) = self.painting_atlas_waiting.take() {
+            let whole = atlas.rgba.len() == atlas.width as usize * atlas.height as usize * 4;
+            if whole {
+                match textures.create(TextureDesc::rgba8(atlas.width, atlas.height)) {
+                    Ok(id) => match textures.stream(uploads, id, vec![atlas.rgba.clone()]) {
+                        Ok(()) => self.painting_atlas = Some(id),
+                        Err(e) => {
+                            textures.destroy(id);
+                            if e.try_again() {
+                                self.painting_atlas_waiting = Some(atlas);
+                            }
+                        }
+                    },
+                    Err(e) if e.try_again() => self.painting_atlas_waiting = Some(atlas),
                     Err(_) => {}
                 }
             }

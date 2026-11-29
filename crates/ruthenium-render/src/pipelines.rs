@@ -107,8 +107,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 53] = [
-    pub const ALL: [PipelineId; 49] = [
+    pub const ALL: [PipelineId; 55] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,

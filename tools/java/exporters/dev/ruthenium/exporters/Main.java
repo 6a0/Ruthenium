@@ -34,6 +34,7 @@ public final class Main {
         BlockBehaviourExporter.export(out.resolve(BlockBehaviourExporter.FILE));
         BlockRenderExporter.export(out.resolve(BlockRenderExporter.FILE));
         ModelLayersExporter.export(out.resolve(ModelLayersExporter.FILE));
+        AnimationsExporter.export(out.resolve(AnimationsExporter.FILE));
         BlockSoundExporter.export(out.resolve(BlockSoundExporter.FILE));
         CreativeTabsExporter.export(out.resolve(CreativeTabsExporter.FILE));
         TooltipExporter.export(out.resolve(TooltipExporter.FILE));

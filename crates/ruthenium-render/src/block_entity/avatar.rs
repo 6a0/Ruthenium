@@ -749,6 +749,8 @@ mod tests {
                     let mut m = Moved {
                         position,
                         rotation: [0.0; 3],
+                        scale: [1.0; 3],
+                        skip_draw: false,
                         then: Affine::IDENTITY,
                     };
                     limbs.place(name, &mut m);
@@ -941,6 +943,8 @@ mod tests {
             let mut m = Moved {
                 position: [0.0; 3],
                 rotation: [0.0; 3],
+                scale: [1.0; 3],
+                skip_draw: false,
                 then: Affine::IDENTITY,
             };
             f.place(name, &mut m)

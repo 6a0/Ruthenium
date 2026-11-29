@@ -912,12 +912,17 @@ pub mod play {
         Item(ItemStack),
         /// A mannequin's profile.
         Profile(Box<ResolvableProfile>),
+        /// An inline painting variant (`PaintingVariant.DIRECT_STREAM_CODEC`).
+        PaintingVariant {
+            width: i32,
+            height: i32,
+            asset_id: String,
+        },
     }
 
     impl DataValue {
-        /// The value for serializer `kind`, or `None` for a kind the client can't read
-        /// yet (other particles, inline painting variants): everything after it
-        /// is then lost.
+        /// The value for serializer `kind`, or `None` for an unknown kind: everything
+        /// after it is then lost.
         fn read(r: &mut Reader<'_>, kind: i32) -> Result<Option<DataValue>, WireError> {
             let block_pos = |r: &mut Reader<'_>| r.i64().map(unpack_block_pos);
             let v = match kind {
@@ -950,9 +955,21 @@ pub mod play {
                     Ok((r.identifier()?, block_pos(r)?))
                 })?),
                 34 => {
-                    // A painting variant: 0 means the variant follows inline.
+                    // A painting variant: 0 means the variant follows inline
+                    // (`PaintingVariant.DIRECT_STREAM_CODEC`).
                     match r.varint()? {
-                        0 => return Ok(None),
+                        0 => {
+                            let width = r.varint()?;
+                            let height = r.varint()?;
+                            let asset_id = r.identifier()?;
+                            let _title = optional(r, text)?;
+                            let _author = optional(r, text)?;
+                            DataValue::PaintingVariant {
+                                width,
+                                height,
+                                asset_id,
+                            }
+                        }
                         n => DataValue::Id(n - 1),
                     }
                 }
@@ -4025,11 +4042,10 @@ mod tests {
             }
         );
 
-        // Entity data: a pose, then a painting variant written out, which isn't read: the
-        // rest is skipped.
+        // Entity data: a pose, then an unknown serializer kind: the rest is skipped.
         let mut b = Vec::new();
         wire::write_varint(&mut b, 9);
-        b.extend([6, 20, 5, 8, 34, 0, 2, 3, 255]);
+        b.extend([6, 20, 5, 8, 99, 0, 2, 3, 255]);
         assert_eq!(
             decode(pl::Clientbound::SetEntityData, &b),
             play::Clientbound::SetEntityData {
@@ -4270,6 +4286,37 @@ mod tests {
         assert_eq!(
             (stack.item, values[1].1.clone()),
             (850, play::DataValue::Boolean(true))
+        );
+
+        // An inline painting variant (serializer 34, tag 0), followed by a direction.
+        let mut b = Vec::new();
+        wire::write_varint(&mut b, 11);
+        b.extend([9, 34, 0]);
+        wire::write_varint(&mut b, 3);
+        wire::write_varint(&mut b, 2);
+        wire::write_string(&mut b, "minecraft:pool");
+        b.extend([0, 0]); // no title, no author
+        b.extend([8, 12, 2, 255]); // direction = North
+        let play::Clientbound::SetEntityData {
+            values, complete, ..
+        } = decode(pl::Clientbound::SetEntityData, &b)
+        else {
+            panic!()
+        };
+        assert!(complete);
+        assert_eq!(
+            values,
+            vec![
+                (
+                    9,
+                    play::DataValue::PaintingVariant {
+                        width: 3,
+                        height: 2,
+                        asset_id: "minecraft:pool".to_owned(),
+                    }
+                ),
+                (8, play::DataValue::Id(2)),
+            ]
         );
     }
 

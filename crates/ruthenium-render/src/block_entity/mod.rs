@@ -2,6 +2,7 @@
 //! on signs, players, and the player's own hands.
 
 pub mod affine;
+pub(crate) mod animation;
 mod avatar;
 pub mod equipment;
 pub(crate) mod hand;

@@ -574,6 +574,15 @@ pub const LIT_QUAD: Record = Record {
             name: "light_cd",
             ty: Ty::Uint,
             doc: "The same for corners c and d.",
+        },
+        Field {
+            name: "texture",
+            ty: Ty::Uint,
+            doc: "An index into the texture table.",
+        },
+    ],
+};
+
 /// One particle: a square that faces the camera.
 pub const PARTICLE: Record = Record {
     name: "particle",
@@ -622,14 +631,13 @@ pub const PARTICLE: Record = Record {
         Field {
             name: "texture",
             ty: Ty::Uint,
-            doc: "An index into the texture table.",
             doc: "The sheet its picture is in, an index into the texture table.",
         },
     ],
 };
 
 /// Every record `world.glsl` has accessors for.
-pub const RECORDS: [&Record; 13] = [
+pub const RECORDS: [&Record; 14] = [
     &WORLD,
     &WORLD_MATRIX,
     &SECTION,

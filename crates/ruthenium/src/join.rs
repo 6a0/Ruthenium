@@ -459,12 +459,40 @@ pub fn load_world_assets_from(
         })
         .collect();
     let exports = ruthenium_prepare::exporters::exports_dir(&imported);
+    let paintings = ruthenium_assets::atlas::atlas_def("paintings").and_then(|def| {
+        let painting_atlas = ruthenium_assets::atlas::build(resources, def, &options)
+            .inspect_err(|e| eprintln!("[ruthenium] no paintings atlas: {e}"))
+            .ok()?;
+        let sprites = painting_atlas
+            .sprites
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.to_string(),
+                    s.uv(painting_atlas.width, painting_atlas.height),
+                )
+            })
+            .collect();
+        let missing = painting_atlas
+            .missing()
+            .uv(painting_atlas.width, painting_atlas.height);
+        Some(block_entity::PaintingAssets {
+            atlas: SkyImage {
+                width: painting_atlas.width,
+                height: painting_atlas.height,
+                rgba: painting_atlas.levels[0].to_rgba8(),
+            },
+            sprites,
+            missing,
+        })
+    });
     go_on()?;
     let mut block_entities = block_entity_assets(&exports, resources, &sky_image)
         .inspect_err(|e| eprintln!("[ruthenium] no block entities: {e}; run `ruthenium prepare`"))
         .ok();
     if let Some(b) = &mut block_entities {
         b.items = items;
+        b.paintings = paintings;
     }
     // What particles are drawn from: their own atlas, each kind's pictures in it, and
     // the pictures of the items' pieces (in the two atlases above).
@@ -564,7 +592,13 @@ fn block_entity_assets(
 ) -> Result<BlockEntityAssets, String> {
     let file = exports.join(ruthenium_prepare::exporters::MODEL_LAYERS);
     let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let models = ModelSet::new(&ruthenium_prepare::exporters::read_model_layers(&bytes)?)?;
+    let anim_file = exports.join(ruthenium_prepare::exporters::ANIMATIONS);
+    let anim_bytes =
+        std::fs::read(&anim_file).map_err(|e| format!("{}: {e}", anim_file.display()))?;
+    let models = ModelSet::with_animations(
+        &ruthenium_prepare::exporters::read_model_layers(&bytes)?,
+        ruthenium_prepare::exporters::read_animations(&anim_bytes)?,
+    )?;
     // Cap extra entity/equipment/trim/palette texture counts so an untrusted pack cannot
     // exhaust TextureTable slots or Vulkan allocations during reload.
     const MAX_EXTRA_TEXTURES_PER_DIR: usize = 256;
@@ -741,6 +775,7 @@ fn block_entity_assets(
         ],
         gui_glint_shield: gui_glint_shield_place(resources),
         items: None,
+        paintings: None,
     })
 }
 

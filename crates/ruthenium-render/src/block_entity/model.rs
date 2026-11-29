@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use ruthenium_prepare::exporters::{ModelFace, ModelLayers, ModelPart};
+use ruthenium_prepare::exporters::{Animations, ModelFace, ModelLayers, ModelPart};
 
 use super::affine::Affine;
 
@@ -337,6 +337,10 @@ pub struct Moved {
     pub position: [f32; 3],
     /// Radians about x, y and z.
     pub rotation: [f32; 3],
+    /// Per-axis scale (`ModelPart.xScale/yScale/zScale`).
+    pub scale: [f32; 3],
+    /// `ModelPart.skipDraw`: skip this part's own quads while still placing its children.
+    pub skip_draw: bool,
     /// Done to the part before it is turned so.
     pub then: Affine,
 }
@@ -361,16 +365,28 @@ pub struct ModelSet {
     models: Vec<Vec<Part>>,
     /// Index into `models` by layer string (`minecraft:zombie#main`).
     by_name: HashMap<String, usize>,
+    /// Exported keyframe animations from `animations.bin`.
+    animations: Animations,
 }
 
 impl ModelSet {
     /// The models from the prepared game's layers; the name of one that is missing as
     /// the error.
     pub fn new(layers: &ModelLayers) -> Result<ModelSet, String> {
+        ModelSet::with_animations(layers, Animations::default())
+    }
+
+    /// The models from `model_layers.bin` together with the keyframe animations from
+    /// `animations.bin`.
+    pub fn with_animations(
+        layers: &ModelLayers,
+        animations: Animations,
+    ) -> Result<ModelSet, String> {
         let mut set = ModelSet {
             quads: Vec::new(),
             models: Vec::new(),
             by_name: HashMap::new(),
+            animations,
         };
         for model in Model::ALL {
             let made = model.made();
@@ -406,6 +422,21 @@ impl ModelSet {
         self.by_name.contains_key(name)
     }
 
+    /// Keyframe animation definitions loaded from `animations.bin`.
+    pub fn animations(&self) -> &Animations {
+        &self.animations
+    }
+
+    /// Initial `PartPose` position (in sixteenths of a block) of the first part named
+    /// `part_name` in `layer`.
+    pub(crate) fn part_rest_position(&self, layer: &str, part_name: &str) -> Option<[f32; 3]> {
+        let &idx = self.by_name.get(layer)?;
+        self.models[idx]
+            .iter()
+            .find(|p| p.name == part_name)
+            .map(|p| p.position)
+    }
+
     /// Draws the named layer (`minecraft:zombie#main`), posing each part via `moves`.
     pub fn draw_layer(
         &self,
@@ -426,6 +457,34 @@ impl ModelSet {
                 });
             }
         });
+        true
+    }
+
+    /// Like [`ModelSet::draw_layer`], passing this set's [`Animations`] into `moves`.
+    pub fn draw_layer_animated(
+        &self,
+        name: &str,
+        out: &mut Vec<PartDraw>,
+        mut moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+    ) -> bool {
+        let Some(&idx) = self.by_name.get(name) else {
+            return false;
+        };
+        let anims = &self.animations;
+        self.place_index(
+            idx,
+            |part, m| moves(anims, part, m),
+            |part, transform| {
+                if part.quads > 0 {
+                    out.push(PartDraw {
+                        first_quad: part.first_quad,
+                        quads: part.quads,
+                        transform,
+                        over: part.over,
+                    });
+                }
+            },
+        );
         true
     }
 
@@ -451,6 +510,92 @@ impl ModelSet {
             },
         );
         found
+    }
+
+    /// Like [`ModelSet::layer_part_transform`], passing this set's [`Animations`].
+    pub fn layer_part_transform_animated(
+        &self,
+        layer: &str,
+        part_name: &str,
+        mut moves: impl FnMut(&Animations, &str, &mut Moved),
+    ) -> Option<Affine> {
+        let &idx = self.by_name.get(layer)?;
+        let anims = &self.animations;
+        let mut found = None;
+        self.place_index(
+            idx,
+            |part, m| {
+                moves(anims, part, m);
+                true
+            },
+            |part, transform| {
+                if part.name == part_name && found.is_none() {
+                    found = Some(transform);
+                }
+            },
+        );
+        found
+    }
+
+    /// Returns `(slash_path, transform)` for every drawn (visible, non-`skip_draw`,
+    /// non-empty) part of `layer`, matching `ModelPart.render` / `visit` for golden tests.
+    #[cfg(test)]
+    pub(crate) fn layer_drawn_parts(
+        &self,
+        layer: &str,
+        mut moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+    ) -> Vec<(String, Affine)> {
+        let Some(&idx) = self.by_name.get(layer) else {
+            return Vec::new();
+        };
+        let parts = &self.models[idx];
+        let mut paths: Vec<String> = Vec::with_capacity(parts.len());
+        for p in parts {
+            let path = match p.parent {
+                None => String::new(),
+                Some(parent) => format!("{}/{}", paths[parent], p.name),
+            };
+            paths.push(path);
+        }
+        let anims = &self.animations;
+        let mut out = Vec::new();
+        let mut placed: Vec<Option<Affine>> = vec![None; parts.len()];
+        for (i, part) in parts.iter().enumerate() {
+            let mut moved = Moved {
+                position: part.position,
+                rotation: part.rotation,
+                scale: part.scale,
+                skip_draw: false,
+                then: Affine::IDENTITY,
+            };
+            let shown = moves(anims, &part.name, &mut moved);
+            let parent = part.parent.map_or(Some(Affine::IDENTITY), |p| placed[p]);
+            let Some(parent) = parent.filter(|_| shown) else {
+                continue;
+            };
+            let mut transform = parent.translate(moved.position.map(|c| c / 16.0));
+            let [x, y, z] = moved.rotation;
+            if z != 0.0 {
+                transform = transform.rotate_z(z);
+            }
+            if y != 0.0 {
+                transform = transform.rotate_y(y);
+            }
+            if x != 0.0 {
+                transform = transform.rotate_x(x);
+            }
+            if moved.then != Affine::IDENTITY {
+                transform = transform.then_inner(moved.then);
+            }
+            if moved.scale != [1.0; 3] {
+                transform = transform.scale(moved.scale);
+            }
+            placed[i] = Some(transform);
+            if !moved.skip_draw && part.quads > 0 {
+                out.push((paths[i].clone(), transform));
+            }
+        }
+        out
     }
 
     fn add(&mut self, name: &str, from: &ModelPart, parent: Option<usize>, to: &mut Vec<Part>) {
@@ -560,6 +705,8 @@ impl ModelSet {
             let mut moved = Moved {
                 position: part.position,
                 rotation: part.rotation,
+                scale: part.scale,
+                skip_draw: false,
                 then: Affine::IDENTITY,
             };
             let shown = moves(&part.name, &mut moved);
@@ -581,11 +728,13 @@ impl ModelSet {
             if moved.then != Affine::IDENTITY {
                 transform = transform.then_inner(moved.then);
             }
-            if part.scale != [1.0; 3] {
-                transform = transform.scale(part.scale);
+            if moved.scale != [1.0; 3] {
+                transform = transform.scale(moved.scale);
             }
             placed[i] = Some(transform);
-            each(part, transform);
+            if !moved.skip_draw {
+                each(part, transform);
+            }
         }
     }
 }

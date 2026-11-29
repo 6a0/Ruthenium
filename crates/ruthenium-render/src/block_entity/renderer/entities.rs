@@ -1,8 +1,9 @@
 //! Entities that are not avatars: non-living entities (`ItemEntityRenderer`,
 //! `ThrownItemRenderer`, `FireworkEntityRenderer`, `ArrowRenderer`, `ThrownTridentRenderer`,
 //! `ExperienceOrbRenderer`, `EndCrystalRenderer`, `WindChargeRenderer`,
-//! `FishingHookRenderer`, `ItemFrameRenderer`, `DisplayRenderer`, `ArmorStandRenderer`,
-//! `TntRenderer`, `FallingBlockRenderer`) and living mobs (via [`super::mobs`]).
+//! `FishingHookRenderer`, `ItemFrameRenderer`, `PaintingRenderer`, `DisplayRenderer`,
+//! `ArmorStandRenderer`, `TntRenderer`, `FallingBlockRenderer`) and living mobs (via
+//! [`super::mobs`]).
 
 use ruthenium_assets::item::{ItemQuad, Run};
 use ruthenium_assets::model::Layer;
@@ -127,6 +128,10 @@ fn in_reach(e: &EntityRecord, look: Option<&Look>, away: f64, view_scale: f64) -
         Some(Look::EndCrystal { beam: Some(_), .. }) => true,
         Some(Look::FishingHook { .. }) => away < 4096.0,
         Some(Look::ItemFrame { .. }) => within(16.0 * 64.0 * view_scale),
+        Some(Look::Painting { width, height, .. }) => {
+            let size = (f64::from(*width) + f64::from(*height) + 0.0625) / 3.0;
+            within(size * 64.0 * view_scale)
+        }
         Some(Look::Display(d)) => within(f64::from(d.view_range) * 64.0 * view_scale),
         _ => within(or(size, 1.0) * 64.0 * view_scale),
     }
@@ -475,6 +480,22 @@ fn block_cardinal_shade(direction: usize, cardinal: CardinalLight) -> f32 {
     }
 }
 
+/// Vanilla's two-light entity directional shade (`model.vert:109-120`), for dynamic
+/// entity geometry drawn through `lit_quad.vert` (paintings).
+fn entity_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
+    let inv_len = (0.2_f32 * 0.2 + 1.0 + 0.7 * 0.7).sqrt().recip();
+    let first = [0.2 * inv_len, 1.0 * inv_len, -0.7 * inv_len];
+    let second_y = if matches!(cardinal, CardinalLight::Nether) {
+        -1.0
+    } else {
+        1.0
+    };
+    let second = [-0.2 * inv_len, second_y * inv_len, 0.7 * inv_len];
+    let d1 = (first[0] * n[0] + first[1] * n[1] + first[2] * n[2]).max(0.0);
+    let d2 = (second[0] * n[0] + second[1] * n[1] + second[2] * n[2]).max(0.0);
+    ((d1 + d2) * 0.6 + 0.4).min(1.0)
+}
+
 /// Multiplies a `0xRRGGBB` tint colour by a `0..=1` brightness into RGBA8.
 fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
     let scale = |shift: u32| -> u32 {
@@ -711,14 +732,67 @@ impl BlockEntityRenderer {
                 continue;
             }
             let here = avatar::position(e, partial);
-            let [width, height] = match look {
-                Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
-                    [f64::from(d.width), f64::from(d.height)]
+            let (low, size, grow_empty) = match look {
+                Some(Look::ItemFrame {
+                    direction, item, ..
+                }) => {
+                    let span = if item.c.work.map_id { 0.5 } else { 0.375 };
+                    let axis = match (*direction).min(5) {
+                        0 | 1 => 1,
+                        2 | 3 => 2,
+                        _ => 0,
+                    };
+                    let half: [f64; 3] =
+                        std::array::from_fn(|a| if a == axis { 0.03125 } else { span });
+                    (
+                        std::array::from_fn(|a| here[a] - half[a]),
+                        half.map(|h| h * 2.0),
+                        false,
+                    )
                 }
-                _ => e.size.map(f64::from),
+                Some(Look::Painting {
+                    direction,
+                    width,
+                    height,
+                    ..
+                }) => {
+                    let d = (*direction).clamp(2, 5);
+                    let half = [
+                        if d >= 4 {
+                            0.03125
+                        } else {
+                            f64::from(*width) * 0.5
+                        },
+                        f64::from(*height) * 0.5,
+                        if d < 4 {
+                            0.03125
+                        } else {
+                            f64::from(*width) * 0.5
+                        },
+                    ];
+                    (
+                        std::array::from_fn(|a| here[a] - half[a]),
+                        half.map(|h| h * 2.0),
+                        false,
+                    )
+                }
+                Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
+                    let (w, h) = (f64::from(d.width), f64::from(d.height));
+                    (
+                        [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
+                        [w, h, w],
+                        false,
+                    )
+                }
+                _ => {
+                    let [w, h] = e.size.map(f64::from);
+                    (
+                        [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
+                        [w, h, w],
+                        w + h == 0.0,
+                    )
+                }
             };
-            let low = [here[0] - width / 2.0, here[1], here[2] - width / 2.0];
-            let size = [width, height, width];
             let corner = |by: f64, high: f64| -> [f32; 3] {
                 std::array::from_fn(|i| {
                     (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
@@ -726,7 +800,7 @@ impl BlockEntityRenderer {
             };
             // (`getBoundingBoxForCulling`: a trident's box is larger; `shouldRender`: a
             // box of no size is taken as two blocks about its entity.)
-            let grow = if matches!(look, Some(Look::Trident { .. })) || width + height == 0.0 {
+            let grow = if matches!(look, Some(Look::Trident { .. })) || grow_empty {
                 2.0
             } else {
                 0.5
@@ -1038,7 +1112,7 @@ impl BlockEntityRenderer {
                     // offset at `(x, boundingBox.maxY, z)`.
                     let pos = [
                         e.position[0].floor() as i32,
-                        (e.position[1] + height).floor() as i32,
+                        (e.position[1] + f64::from(e.size[1])).floor() as i32,
                         e.position[2].floor() as i32,
                     ];
                     let seed = ruthenium_sim::blocks::seed(start[0], start[1], start[2]);
@@ -1265,6 +1339,181 @@ impl BlockEntityRenderer {
                             atlases,
                             textures,
                         );
+                    }
+                }
+                Look::Painting {
+                    direction,
+                    width,
+                    height,
+                    asset_id,
+                    ..
+                } => {
+                    let Some(atlas_tex) = self.painting_atlas.filter(|t| textures.is_ready(*t))
+                    else {
+                        continue;
+                    };
+                    let dir = (*direction).clamp(2, 5);
+                    let w = (*width).clamp(1, 16);
+                    let h = (*height).clamp(1, 16);
+                    // `PaintingRenderer.submit`: `180 - direction.get2DDataValue() * 90`.
+                    let y_rot = match dir {
+                        2 => 0.0_f32,
+                        3 => 180.0,
+                        4 => 90.0,
+                        _ => -90.0,
+                    };
+                    let rot = Affine::IDENTITY.rotate_y(y_rot * DEGREES);
+                    let mut paint_at = base.then_inner(rot);
+                    for row in &mut paint_at.0 {
+                        *row = row.map(|c| c * TOWARDS_CAMERA);
+                    }
+                    let front = self
+                        .painting_sprites
+                        .get(asset_id.as_str())
+                        .copied()
+                        .unwrap_or(self.painting_missing);
+                    let back = self
+                        .painting_sprites
+                        .get("minecraft:back")
+                        .copied()
+                        .unwrap_or(self.painting_missing);
+                    let u_of = |s: [f32; 4], t: f32| s[0] + (s[2] - s[0]) * t;
+                    let v_of = |s: [f32; 4], t: f32| s[1] + (s[3] - s[1]) * t;
+                    let [back_u0, back_v0, back_u1, back_v1] = back;
+                    let tb_v1 = v_of(back, 0.0625);
+                    let lr_u1 = u_of(back, 0.0625);
+                    let offset_x = -(w as f32) * 0.5;
+                    let offset_y = -(h as f32) * 0.5;
+                    let delta_u = 1.0 / f64::from(w);
+                    let delta_v = 1.0 / f64::from(h);
+                    let cardinal = frame.environment.cardinal_light;
+                    let face_colour = |nx: f32, ny: f32, nz: f32| -> u32 {
+                        let wn = rot.point([nx, ny, nz]);
+                        shaded_tint(0x00FF_FFFF, entity_shade(wn, cardinal))
+                    };
+                    let col_front = face_colour(0.0, 0.0, -1.0);
+                    let col_back = face_colour(0.0, 0.0, 1.0);
+                    let col_top = face_colour(0.0, 1.0, 0.0);
+                    let col_bottom = face_colour(0.0, -1.0, 0.0);
+                    // Matches `PaintingRenderer.java:164-174` edge normals.
+                    let col_right = face_colour(-1.0, 0.0, 0.0);
+                    let col_left = face_colour(1.0, 0.0, 0.0);
+                    const Z: f32 = 0.03125;
+                    let mut push_quad =
+                        |pts: [[f32; 3]; 4], uvs: [[f32; 2]; 4], col: u32, packed: u16| {
+                            self.lit_quads[LIT_SOLID].push(LitQuad {
+                                corners: pts.map(|p| paint_at.point(p)),
+                                uvs,
+                                colours: [col; 4],
+                                lights: [packed; 4],
+                                texture: atlas_tex,
+                            });
+                        };
+                    for segment_x in 0..w {
+                        for segment_y in 0..h {
+                            // Per-segment light (`PaintingRenderer.extractRenderState`).
+                            let seg_off_x = f64::from(segment_x as f32 + offset_x + 0.5);
+                            let seg_off_y = f64::from(segment_y as f32 + offset_y + 0.5);
+                            let mut bx = here[0].floor() as i32;
+                            let by = (here[1] + seg_off_y).floor() as i32;
+                            let mut bz = here[2].floor() as i32;
+                            match dir {
+                                2 => bx = (here[0] + seg_off_x).floor() as i32,
+                                4 => bz = (here[2] - seg_off_x).floor() as i32,
+                                3 => bx = (here[0] - seg_off_x).floor() as i32,
+                                _ => bz = (here[2] + seg_off_x).floor() as i32,
+                            }
+                            let (bl, sl) = terrain
+                                .probe([bx, by, bz])
+                                .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                            let packed = u16::from(bl << 4) | (u16::from(sl << 4) << 8);
+                            let x0 = offset_x + (segment_x + 1) as f32;
+                            let x1 = offset_x + segment_x as f32;
+                            let y0 = offset_y + (segment_y + 1) as f32;
+                            let y1 = offset_y + segment_y as f32;
+                            let front_u0 = u_of(front, (delta_u * f64::from(w - segment_x)) as f32);
+                            let front_u1 =
+                                u_of(front, (delta_u * f64::from(w - (segment_x + 1))) as f32);
+                            let front_v0 = v_of(front, (delta_v * f64::from(h - segment_y)) as f32);
+                            let front_v1 =
+                                v_of(front, (delta_v * f64::from(h - (segment_y + 1))) as f32);
+                            // Front face.
+                            push_quad(
+                                [[x0, y1, -Z], [x1, y1, -Z], [x1, y0, -Z], [x0, y0, -Z]],
+                                [
+                                    [front_u1, front_v0],
+                                    [front_u0, front_v0],
+                                    [front_u0, front_v1],
+                                    [front_u1, front_v1],
+                                ],
+                                col_front,
+                                packed,
+                            );
+                            // Back face.
+                            push_quad(
+                                [[x0, y0, Z], [x1, y0, Z], [x1, y1, Z], [x0, y1, Z]],
+                                [
+                                    [back_u1, back_v0],
+                                    [back_u0, back_v0],
+                                    [back_u0, back_v1],
+                                    [back_u1, back_v1],
+                                ],
+                                col_back,
+                                packed,
+                            );
+                            if segment_y == h - 1 {
+                                push_quad(
+                                    [[x0, y0, -Z], [x1, y0, -Z], [x1, y0, Z], [x0, y0, Z]],
+                                    [
+                                        [back_u0, back_v0],
+                                        [back_u1, back_v0],
+                                        [back_u1, tb_v1],
+                                        [back_u0, tb_v1],
+                                    ],
+                                    col_top,
+                                    packed,
+                                );
+                            }
+                            if segment_y == 0 {
+                                push_quad(
+                                    [[x0, y1, Z], [x1, y1, Z], [x1, y1, -Z], [x0, y1, -Z]],
+                                    [
+                                        [back_u0, back_v0],
+                                        [back_u1, back_v0],
+                                        [back_u1, tb_v1],
+                                        [back_u0, tb_v1],
+                                    ],
+                                    col_bottom,
+                                    packed,
+                                );
+                            }
+                            if segment_x == w - 1 {
+                                push_quad(
+                                    [[x0, y0, Z], [x0, y1, Z], [x0, y1, -Z], [x0, y0, -Z]],
+                                    [
+                                        [lr_u1, back_v0],
+                                        [lr_u1, back_v1],
+                                        [back_u0, back_v1],
+                                        [back_u0, back_v0],
+                                    ],
+                                    col_right,
+                                    packed,
+                                );
+                            }
+                            if segment_x == 0 {
+                                push_quad(
+                                    [[x1, y0, -Z], [x1, y1, -Z], [x1, y1, Z], [x1, y0, Z]],
+                                    [
+                                        [lr_u1, back_v0],
+                                        [lr_u1, back_v1],
+                                        [back_u0, back_v1],
+                                        [back_u0, back_v0],
+                                    ],
+                                    col_left,
+                                    packed,
+                                );
+                            }
+                        }
                     }
                 }
                 Look::Display(d) => {
@@ -2017,6 +2266,8 @@ mod tests {
         let mut m = Moved {
             position: [0.0; 3],
             rotation: [0.0; 3],
+            scale: [1.0; 3],
+            skip_draw: false,
             then: Affine::IDENTITY,
         };
         let bare = Stand::default();
@@ -2215,6 +2466,8 @@ mod tests {
         let mut m = Moved {
             position: [0.0; 3],
             rotation: [0.0; 3],
+            scale: [1.0; 3],
+            skip_draw: false,
             then: Affine::IDENTITY,
         };
         assert!(crystal_part("base", &mut m, 3.0, true));
@@ -2313,5 +2566,21 @@ mod tests {
         }
         assert!(BlockEntityRenderer::skull_of_item("minecraft:carved_pumpkin").is_none());
         assert!(BlockEntityRenderer::skull_of_item("minecraft:diamond_helmet").is_none());
+    }
+
+    #[test]
+    fn entity_shade_matches_overworld_and_nether_lights() {
+        let up = entity_shade([0.0, 1.0, 0.0], CardinalLight::Default);
+        let down = entity_shade([0.0, -1.0, 0.0], CardinalLight::Default);
+        assert!((up - 1.0).abs() < 1e-5, "up face is fully lit: {up}");
+        assert!(
+            (down - 0.4).abs() < 1e-5,
+            "down face has only ambient: {down}"
+        );
+        let nether_down = entity_shade([0.0, -1.0, 0.0], CardinalLight::Nether);
+        assert!(
+            nether_down > down,
+            "nether second light illuminates bottom face: {nether_down} vs {down}"
+        );
     }
 }

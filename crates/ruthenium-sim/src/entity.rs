@@ -60,8 +60,18 @@ pub mod pose {
     pub const SWIMMING: i32 = 3;
     pub const SPIN_ATTACK: i32 = 4;
     pub const CROUCHING: i32 = 5;
+    pub const LONG_JUMPING: i32 = 6;
     pub const DYING: i32 = 7;
+    pub const CROAKING: i32 = 8;
+    pub const USING_TONGUE: i32 = 9;
     pub const SITTING: i32 = 10;
+    pub const ROARING: i32 = 11;
+    pub const SNIFFING: i32 = 12;
+    pub const EMERGING: i32 = 13;
+    pub const DIGGING: i32 = 14;
+    pub const SLIDING: i32 = 15;
+    pub const SHOOTING: i32 = 16;
+    pub const INHALING: i32 = 17;
 }
 
 /// `Team.CollisionRule` ids.
@@ -1095,7 +1105,8 @@ impl Entity {
         } else {
             e.snap_to(p.position, y_rot, x_rot);
         }
-        e.sync_item_frame_pos();
+        e.sync_hanging_pos();
+        e.old_position = e.position;
         e.delta = p.movement;
         e.section = section_key(e.position);
         e.avatar = info.avatar.then(|| {
@@ -1118,13 +1129,20 @@ impl Entity {
                 .iter()
                 .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
                 .unwrap_or(20.0);
-            Box::new(mob::MobSim::new(
+            let mut m = mob::MobSim::new(
                 &info.key,
                 rot,
                 head,
                 max_health,
                 e.on_ground,
-            ))
+                p.entity_id as u64,
+            );
+            // `Warden.recreateFromPacket`: data == 1 spawns emerging from the ground.
+            if info.key == "minecraft:warden" && p.data == 1 {
+                e.pose = pose::EMERGING;
+                m.set_pose(pose::EMERGING, 0);
+            }
+            Box::new(m)
         });
         e
     }
@@ -1279,19 +1297,13 @@ impl Entity {
         }
     }
 
-    /// `ItemFrame.setDirection` / `recalculateBoundingBox` (`ItemFrame.java:82-124`):
-    /// shifts the raw entity position to `blockPos + 0.5 - dir * 0.46875` and sizes the
-    /// bounding box to `0.0625` thick along `dir.axis` and `0.75` (or `1.0` for a map)
-    /// across the other two axes.
-    fn sync_item_frame_pos(&mut self) {
-        let Some(look::Look::ItemFrame {
-            block_pos,
-            direction,
-            ..
-        }) = &self.look
-        else {
-            return;
-        };
+    /// `HangingEntity.recalculateBoundingBox` (`ItemFrame.java:82-124`,
+    /// `Painting.java:152-169`): computes the hanging entity's centre position and
+    /// bounding box from its `block_pos` and facing `direction`. For `ItemFrame`, also
+    /// syncs `codec_base` (`ItemFrame.recalculateBoundingBox` calls
+    /// `syncPacketPositionCodec`, whereas `Painting.trackingPosition` stays at the
+    /// lower block corner).
+    fn sync_hanging_pos(&mut self) {
         const STEPS: [[f64; 3]; 6] = [
             [0.0, -1.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -1300,25 +1312,79 @@ impl Entity {
             [-1.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
         ];
-        let d = usize::from((*direction).min(5));
-        let s = STEPS[d];
-        let center = [
-            f64::from(block_pos[0]) + 0.5 - s[0] * 0.46875,
-            f64::from(block_pos[1]) + 0.5 - s[1] * 0.46875,
-            f64::from(block_pos[2]) + 0.5 - s[2] * 0.46875,
-        ];
-        let axis = match d {
-            0 | 1 => 1,
-            2 | 3 => 2,
-            _ => 0,
-        };
-        let half: [f64; 3] = std::array::from_fn(|a| if a == axis { 0.03125 } else { 0.375 });
-        self.position = center;
-        self.old_position = center;
-        self.bounding_box = Aabb {
-            min: std::array::from_fn(|a| center[a] - half[a]),
-            max: std::array::from_fn(|a| center[a] + half[a]),
-        };
+        match &self.look {
+            Some(look::Look::ItemFrame {
+                block_pos,
+                direction,
+                item,
+                ..
+            }) => {
+                let d = usize::from((*direction).min(5));
+                let s = STEPS[d];
+                let center = [
+                    f64::from(block_pos[0]) + 0.5 - s[0] * 0.46875,
+                    f64::from(block_pos[1]) + 0.5 - s[1] * 0.46875,
+                    f64::from(block_pos[2]) + 0.5 - s[2] * 0.46875,
+                ];
+                let axis = match d {
+                    0 | 1 => 1,
+                    2 | 3 => 2,
+                    _ => 0,
+                };
+                let span = if item.c.work.map_id { 0.5 } else { 0.375 };
+                let half: [f64; 3] =
+                    std::array::from_fn(|a| if a == axis { 0.03125 } else { span });
+                self.position = center;
+                self.bounding_box = Aabb {
+                    min: std::array::from_fn(|a| center[a] - half[a]),
+                    max: std::array::from_fn(|a| center[a] + half[a]),
+                };
+                self.codec_base = center;
+            }
+            Some(look::Look::Painting {
+                block_pos,
+                direction,
+                width,
+                height,
+                ..
+            }) => {
+                let d = usize::from((*direction).clamp(2, 5));
+                let s = STEPS[d];
+                // `Direction.getCounterClockWise`: N->W, S->E, W->S, E->N.
+                let ccw = match d {
+                    2 => STEPS[4],
+                    3 => STEPS[5],
+                    4 => STEPS[3],
+                    _ => STEPS[2],
+                };
+                let h_off = if width % 2 == 0 { 0.5 } else { 0.0 };
+                let v_off = if height % 2 == 0 { 0.5 } else { 0.0 };
+                let center = [
+                    f64::from(block_pos[0]) + 0.5 - s[0] * 0.46875 + ccw[0] * h_off,
+                    f64::from(block_pos[1]) + 0.5 + v_off,
+                    f64::from(block_pos[2]) + 0.5 - s[2] * 0.46875 + ccw[2] * h_off,
+                ];
+                let half = [
+                    if d >= 4 {
+                        0.03125
+                    } else {
+                        f64::from(*width) * 0.5
+                    },
+                    f64::from(*height) * 0.5,
+                    if d < 4 {
+                        0.03125
+                    } else {
+                        f64::from(*width) * 0.5
+                    },
+                ];
+                self.position = center;
+                self.bounding_box = Aabb {
+                    min: std::array::from_fn(|a| center[a] - half[a]),
+                    max: std::array::from_fn(|a| center[a] + half[a]),
+                };
+            }
+            _ => {}
+        }
     }
 
     /// Updates a display entity's position/rotation `LinearInterpolationHandler` length
@@ -1344,6 +1410,16 @@ impl Entity {
     }
 
     pub(crate) fn set_pos(&mut self, p: [f64; 3]) {
+        // `BlockAttachedEntity.setPos`: stores the containing block and recalculates
+        // the wall-attached centre and bounding box instead of taking raw coordinates.
+        if let Some(
+            look::Look::ItemFrame { block_pos, .. } | look::Look::Painting { block_pos, .. },
+        ) = &mut self.look
+        {
+            *block_pos = p.map(|c| c.floor() as i32);
+            self.sync_hanging_pos();
+            return;
+        }
         self.position = p;
         self.bounding_box = self.size.bounding_box(p);
         if self.info.wind_charge {
@@ -1377,8 +1453,8 @@ impl Entity {
         self.position = p;
         self.set_y_rot(y);
         self.set_x_rot(x);
-        self.old_position = p;
         self.set_pos(p);
+        self.old_position = self.position;
         let rot = (self.y_rot, self.x_rot);
         self.old_rot = rot;
         if let Some(a) = &mut self.avatar {
@@ -1582,7 +1658,7 @@ impl Entity {
             return;
         }
         if let Some(m) = &mut self.mob {
-            m.set_data(&t.mob_fields, field, value, game_time);
+            m.set_data(&t.mob_fields, field, value, game_time, self.tick_count);
         }
         if t.living
             && Some(field) == types.health_field
@@ -1594,6 +1670,9 @@ impl Entity {
         {
             self.pose = *p;
             self.refresh_dimensions();
+            if let Some(m) = &mut self.mob {
+                m.set_pose(*p, self.tick_count);
+            }
         } else if Some(field) == t.baby_field
             && let DataValue::Boolean(b) = value
         {
@@ -2484,7 +2563,7 @@ impl Entities {
             l.struck(game_time);
         }
         if let Some(m) = &mut e.mob {
-            m.entity_event(event);
+            m.entity_event(event, e.tick_count);
         }
     }
 
@@ -2922,12 +3001,21 @@ impl Entities {
     }
 
     /// What `handleAddEntity` leaves to the items' table: the stack a thrown item has
-    /// before its data says.
+    /// before its data says, and a painting's default variant from the synced registry.
     pub fn look_added(&mut self, id: i32, items: &crate::item::Items) {
+        let mut painting = false;
         if let Some(e) = self.entities.get_mut(&id)
             && let (Some(l), Some(k)) = (&mut e.look, &e.info.look)
         {
             l.set_default_stack(k, items);
+            painting = matches!(l, look::Look::Painting { .. });
+            if painting {
+                e.sync_hanging_pos();
+                e.old_position = e.position;
+            }
+        }
+        if painting {
+            self.moved(id);
         }
     }
 
@@ -2945,7 +3033,7 @@ impl Entities {
         if e.avatar.is_some() {
             return;
         }
-        let mut frame_dir_changed = false;
+        let mut hanging_changed = false;
         let mut display_pos_rot_steps = None;
         for (field, v) in values {
             if Some(*field) == e.info.shared_flags_field
@@ -2953,10 +3041,21 @@ impl Entities {
             {
                 e.shared_flags = *b as u8;
             } else if let (Some(l), Some(k)) = (&mut e.look, &e.info.look) {
-                if let look::Kind::ItemFrame { direction: f, .. } = k
-                    && *f == Some(*field)
-                {
-                    frame_dir_changed = true;
+                match k {
+                    look::Kind::ItemFrame {
+                        direction: d,
+                        item: it,
+                        ..
+                    } if *d == Some(*field) || *it == Some(*field) => {
+                        hanging_changed = true;
+                    }
+                    look::Kind::Painting {
+                        direction: d,
+                        variant: va,
+                    } if *d == Some(*field) || *va == Some(*field) => {
+                        hanging_changed = true;
+                    }
+                    _ => {}
                 }
                 if let look::Kind::Display { fields, .. } = k
                     && fields.pos_rot_duration == Some(*field)
@@ -2967,8 +3066,11 @@ impl Entities {
                 l.set_data(k, *field, v, items);
             }
         }
-        if frame_dir_changed {
-            e.sync_item_frame_pos();
+        if hanging_changed {
+            e.sync_hanging_pos();
+            if e.tick_count == 0 {
+                e.old_position = e.position;
+            }
             self.moved(id);
         }
         if let Some(steps) = display_pos_rot_steps
@@ -3507,7 +3609,7 @@ impl Entities {
         self.moved(id);
         self.entity_tick(id, cx, player);
         self.avatar_tick(id, cx, player, riding);
-        self.mob_tick(id, player, riding);
+        self.mob_tick(id, cx, player, riding);
         // `rideTick`: seated where its vehicle says; a living one's fall forgotten.
         if riding && let Some(vehicle) = self.vehicle_of(id) {
             self.position_rider(vehicle, id, player);
@@ -3592,11 +3694,40 @@ impl Entities {
 
     /// A living mob's part of its tick: body/head yaw, walk animation, hurt/death, swing,
     /// and mob-specific visual timers.
-    fn mob_tick(&mut self, id: i32, player: &LocalPlayer, riding: bool) {
+    fn mob_tick(&mut self, id: i32, cx: &TickContext<'_, '_>, player: &LocalPlayer, riding: bool) {
         let simulation_distance = self.simulation_distance;
+        let game_time = self.game_time;
+        let camera_eye = [
+            player.position[0],
+            player.position[1] + f64::from(player.dimensions().eye_height),
+            player.position[2],
+        ];
+        let resolve_eye = |target_id: i32| -> Option<[f64; 3]> {
+            if target_id <= 0 {
+                return None;
+            }
+            if Some(target_id) == self.local_id {
+                return Some(camera_eye);
+            }
+            let other = self.entities.get(&target_id)?;
+            Some([other.position[0], other.eye_y(), other.position[2]])
+        };
+        let (guardian_target_eye, wither_targets) =
+            match self.entities.get(&id).and_then(|e| e.mob.as_deref()) {
+                Some(m) => (
+                    m.guardian_target().and_then(&resolve_eye),
+                    m.wither_targets()
+                        .map(|[b, c]| [resolve_eye(b), resolve_eye(c)])
+                        .unwrap_or([None, None]),
+                ),
+                None => return,
+            };
         let Some(e) = self.entities.get_mut(&id) else {
             return;
         };
+        let in_water = touches_water(cx.env, &e.bounding_box);
+        let eye_height = (e.eye_y() - e.position[1]) as f32;
+        let scale = e.scale.value() as f32;
         let Some(m) = &mut e.mob else {
             return;
         };
@@ -3612,6 +3743,13 @@ impl Entities {
             y_rot: e.y_rot,
             x_rot: e.x_rot,
             on_ground: e.on_ground,
+            in_water,
+            baby: e.baby,
+            no_ai: e.no_ai,
+            scale,
+            eye_height,
+            tick_count: e.tick_count,
+            game_time,
             pose: e.pose,
             shared_flags: e.shared_flags,
             health: e.health,
@@ -3620,6 +3758,9 @@ impl Entities {
             suffocating: e.suffocating,
             tame: e.tame,
             sitting: e.sitting,
+            camera_eye,
+            guardian_target_eye,
+            wither_targets,
         });
         if m.sleeping_pos.is_some() {
             e.x_rot = 0.0;
@@ -5028,5 +5169,145 @@ mod tests {
         teams.apply("red", 2, Some(&team(2)), &[]);
         teams.apply("blue", 0, Some(&team(2)), &["Developer".to_owned()]);
         assert!(record(&e, 9, &teams, false).unwrap().hidden);
+    }
+
+    #[test]
+    fn item_frame_keeps_wall_position_across_zero_delta_move_and_sync() {
+        let frame_type = EntityTypeData {
+            id: 74,
+            key: "minecraft:item_frame".to_owned(),
+            classes: vec![
+                "ItemFrame".to_owned(),
+                "HangingEntity".to_owned(),
+                "BlockAttachedEntity".to_owned(),
+                "Entity".to_owned(),
+            ],
+            width: 0.5,
+            height: 0.5,
+            eye_height: 0.0,
+            fixed: false,
+            update_interval: i32::MAX,
+            baby: None,
+            passenger_points: Vec::new(),
+            vehicle_points: Vec::new(),
+            attributes: Vec::new(),
+            fields: vec![
+                ("HangingEntity.DATA_DIRECTION".to_owned(), 8, 12),
+                ("ItemFrame.DATA_ITEM".to_owned(), 9, 7),
+                ("ItemFrame.DATA_ROTATION".to_owned(), 10, 1),
+            ],
+        };
+        let types = EntityTypes::new(&[frame_type]);
+        let players = PlayerInfos::default();
+        let items = Items::default();
+        let mut entities = Entities::new(PLAYER_ID, false);
+        let add = play::AddEntity {
+            entity_id: 200,
+            uuid: 1,
+            entity_type: 74,
+            position: [10.0, 64.0, 20.0],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 2, // North (step = [0, 0, -1])
+        };
+        entities.add(&add, &types, &players);
+        entities.look_added(200, &items);
+
+        let want = [10.5, 64.5, 20.96875];
+        let ent = entities.entities.get(&200).unwrap();
+        assert_eq!(ent.position, want);
+        assert_eq!(ent.old_position, want);
+        assert_eq!(ent.codec_base, want);
+
+        // Tick-0 zero-delta MoveEntityPacket.Pos sent by ServerEntity.sendChanges():
+        // must NOT overwrite position back to [10.0, 64.0, 20.0].
+        entities.move_entity(200, Some(&VecDelta::Linear([0, 0, 0])), None, false);
+        let ent = entities.entities.get(&200).unwrap();
+        assert_eq!(ent.position, want);
+        assert_eq!(ent.codec_base, want);
+
+        // Direction change via entity data recalculates both position and codec_base.
+        entities.set_look_data(200, &[(8, DataValue::Id(3))], &items); // South
+        let want_south = [10.5, 64.5, 20.03125];
+        let ent = entities.entities.get(&200).unwrap();
+        assert_eq!(ent.position, want_south);
+        assert_eq!(ent.codec_base, want_south);
+    }
+
+    #[test]
+    fn painting_computes_vanilla_center_and_box_for_size_and_facing() {
+        let painting_type = EntityTypeData {
+            id: 94,
+            key: "minecraft:painting".to_owned(),
+            classes: vec![
+                "Painting".to_owned(),
+                "HangingEntity".to_owned(),
+                "BlockAttachedEntity".to_owned(),
+                "Entity".to_owned(),
+            ],
+            width: 0.5,
+            height: 0.5,
+            eye_height: 0.0,
+            fixed: false,
+            update_interval: i32::MAX,
+            baby: None,
+            passenger_points: Vec::new(),
+            vehicle_points: Vec::new(),
+            attributes: Vec::new(),
+            fields: vec![
+                ("HangingEntity.DATA_DIRECTION".to_owned(), 8, 12),
+                ("Painting.DATA_PAINTING_VARIANT_ID".to_owned(), 9, 34),
+            ],
+        };
+        let types = EntityTypes::new(&[painting_type]);
+        let players = PlayerInfos::default();
+        let mut items = Items::default();
+        Arc::make_mut(&mut items.tooltip.registries).paintings = vec![
+            Some(crate::tooltip::PaintingInfo {
+                title: None,
+                author: None,
+                width: 1,
+                height: 1,
+                asset_id: "minecraft:kebab".to_owned(),
+            }),
+            Some(crate::tooltip::PaintingInfo {
+                title: None,
+                author: None,
+                width: 2,
+                height: 2,
+                asset_id: "minecraft:bust".to_owned(),
+            }),
+        ];
+        let mut entities = Entities::new(PLAYER_ID, false);
+        let add = play::AddEntity {
+            entity_id: 201,
+            uuid: 2,
+            entity_type: 94,
+            position: [0.0, 64.0, 0.0],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 2, // North (step = [0, 0, -1], ccw = West [-1, 0, 0])
+        };
+        entities.add(&add, &types, &players);
+        entities.look_added(201, &items);
+        let ent = entities.entities.get(&201).unwrap();
+        assert_eq!(ent.position, [0.5, 64.5, 0.96875]);
+        assert_eq!(ent.codec_base, [0.0, 64.0, 0.0]);
+
+        // Switch to 2x2 bust: even width shifts +0.5 along CCW (West = -X), even height +0.5 along +Y.
+        entities.set_look_data(201, &[(9, DataValue::Id(1))], &items);
+        let ent = entities.entities.get(&201).unwrap();
+        assert_eq!(ent.position, [0.0, 65.0, 0.96875]);
+        assert_eq!(ent.bounding_box.min, [-1.0, 64.0, 0.9375]);
+        assert_eq!(ent.bounding_box.max, [1.0, 66.0, 1.0]);
+
+        // Zero-delta MoveEntityPacket preserves painting's block_pos and center.
+        entities.move_entity(201, Some(&VecDelta::Linear([0, 0, 0])), None, false);
+        let ent = entities.entities.get(&201).unwrap();
+        assert_eq!(ent.position, [0.0, 65.0, 0.96875]);
     }
 }

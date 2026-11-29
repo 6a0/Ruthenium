@@ -575,11 +575,7 @@ impl Options {
                 | "--fov-effects" | "--block-entities" | "--players" | "--entities"
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
-                | "--face-culling" | "--gui-glint" | "--tooltip-details" => {
-                | "--fov-effects" | "--block-entities" | "--players" | "--entity-shadows"
-                | "--hand" | "--block-outline" | "--view-bobbing" | "--crosshair" | "--hud"
-                | "--vignette" | "--player-list" | "--weather" | "--face-culling"
-                | "--particles" => {
+                | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,

@@ -187,6 +187,7 @@ pub struct PaintingInfo {
     pub author: Option<Tag>,
     pub width: i32,
     pub height: i32,
+    pub asset_id: String,
 }
 
 /// The session's registries, as far as tooltips read them: by network id.
@@ -283,6 +284,7 @@ impl Registries {
                         author: c.get("author").cloned(),
                         width: c.int("width")?,
                         height: c.int("height")?,
+                        asset_id: c.string("asset_id").unwrap_or_default().to_owned(),
                     })
                 })
                 .collect(),

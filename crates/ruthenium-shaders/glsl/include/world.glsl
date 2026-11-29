@@ -413,6 +413,8 @@ uint lit_quad_light_cd(uint at) {
 // An index into the texture table.
 uint lit_quad_texture(uint at) {
     return frame_words[at + 26u];
+}
+
 // One particle: record number gl_InstanceIndex from the offset in push constants.
 #define PARTICLE_WORDS 16u
 

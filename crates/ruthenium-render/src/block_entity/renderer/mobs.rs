@@ -8,11 +8,13 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI};
 
 use ruthenium_data::v26_3::registries::{EntityType, VillagerProfession, VillagerType};
 use ruthenium_javamath::mth;
+use ruthenium_prepare::exporters::Animations;
 use ruthenium_sim::entity::mob::{MobExtra, MobRecord};
 use ruthenium_sim::item::EquipmentSlot;
 use ruthenium_sim::scene::{EntityRecord, Frame};
 
 use super::entities::{DEGREES, FLASH, UNSHADED, hand_at};
+use super::mob_anims::{self, AdultAxolotlPose, DragonPose};
 use super::*;
 use crate::block_entity::model::Moved;
 
@@ -35,6 +37,7 @@ pub(super) enum AnimFamily {
     Equine,
     Wolf,
     Feline,
+    Fox,
     Spider,
     CubeMob,
     IronGolem,
@@ -50,7 +53,25 @@ pub(super) enum AnimFamily {
     Chicken,
     Vex,
     Fish,
-    GenericHeadLook,
+    Frog,
+    Warden,
+    Camel,
+    Bat,
+    Armadillo,
+    Breeze,
+    CopperGolem,
+    Creaking,
+    Nautilus,
+    Rabbit,
+    Sniffer,
+    Axolotl,
+    Allay,
+    Dolphin,
+    Guardian,
+    EnderDragon,
+    Parrot,
+    Turtle,
+    Wither,
 }
 
 /// Dynamic render-time scale override (`LivingEntityRenderer.scale`). Static scales are
@@ -536,7 +557,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "fox/fox",
             Some("fox/fox_baby"),
             0.4,
-            AnimFamily::Feline,
+            AnimFamily::Fox,
         )
     },
     mob(
@@ -617,7 +638,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "camel/camel",
             Some("camel/camel_baby"),
             0.7,
-            AnimFamily::GenericHeadLook,
+            AnimFamily::Camel,
         )
     },
     mob(
@@ -627,7 +648,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "camel/camel_husk",
         None,
         0.7,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Camel,
     ),
     // --- Spiders, cubes, iconic hostiles & golems ---
     MobSpec {
@@ -826,16 +847,19 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         0.7,
         AnimFamily::Squid,
     ),
-    // --- Remaining mobs (all covered with exact 26.3 layers, textures, head look & overlays) ---
-    mob(
-        "minecraft:allay",
-        "minecraft:allay#main",
-        None,
-        "allay/allay",
-        None,
-        0.4,
-        AnimFamily::GenericHeadLook,
-    ),
+    // --- Keyframe & special procedural mobs ---
+    MobSpec {
+        fullbright: true,
+        ..mob(
+            "minecraft:allay",
+            "minecraft:allay#main",
+            None,
+            "allay/allay",
+            None,
+            0.4,
+            AnimFamily::Allay,
+        )
+    },
     MobSpec {
         baby_age_scale: 0.6,
         ..mob(
@@ -845,7 +869,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "armadillo/armadillo",
             Some("armadillo/armadillo_baby"),
             0.4,
-            AnimFamily::GenericHeadLook,
+            AnimFamily::Armadillo,
         )
     },
     mob(
@@ -855,7 +879,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "axolotl/axolotl_lucy",
         Some("axolotl/axolotl_lucy_baby"),
         0.5,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Axolotl,
     ),
     mob(
         "minecraft:bat",
@@ -864,7 +888,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "bat/bat",
         None,
         0.25,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Bat,
     ),
     mob(
         "minecraft:breeze",
@@ -873,7 +897,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "breeze/breeze",
         None,
         0.5,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Breeze,
     ),
     mob(
         "minecraft:cod",
@@ -891,7 +915,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "copper_golem/copper_golem",
         None,
         0.5,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::CopperGolem,
     ),
     mob(
         "minecraft:creaking",
@@ -900,7 +924,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "creaking/creaking",
         None,
         0.6,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Creaking,
     ),
     MobSpec {
         baby_age_scale: 0.65,
@@ -911,7 +935,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "dolphin/dolphin",
             Some("dolphin/dolphin_baby"),
             0.7,
-            AnimFamily::GenericHeadLook,
+            AnimFamily::Dolphin,
         )
     },
     mob(
@@ -921,7 +945,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "guardian/guardian_elder",
         None,
         1.2,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Guardian,
     ),
     mob(
         "minecraft:ender_dragon",
@@ -930,7 +954,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "enderdragon/dragon",
         None,
         0.5,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::EnderDragon,
     ),
     mob(
         "minecraft:frog",
@@ -939,7 +963,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "frog/frog_temperate",
         None,
         0.3,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Frog,
     ),
     mob(
         "minecraft:guardian",
@@ -948,7 +972,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "guardian/guardian",
         None,
         0.5,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Guardian,
     ),
     mob(
         "minecraft:nautilus",
@@ -957,7 +981,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "nautilus/nautilus",
         Some("nautilus/nautilus_baby"),
         0.7,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Nautilus,
     ),
     mob(
         "minecraft:panda",
@@ -975,7 +999,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "parrot/parrot_red_blue",
         None,
         0.3,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Parrot,
     ),
     mob(
         "minecraft:pufferfish",
@@ -993,7 +1017,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "rabbit/rabbit_brown",
         Some("rabbit/rabbit_brown_baby"),
         0.3,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Rabbit,
     ),
     mob(
         "minecraft:salmon",
@@ -1011,7 +1035,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "sniffer/sniffer",
         Some("sniffer/snifflet"),
         1.1,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Sniffer,
     ),
     mob(
         "minecraft:tadpole",
@@ -1040,7 +1064,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "turtle/turtle",
             Some("turtle/turtle_baby"),
             0.7,
-            AnimFamily::GenericHeadLook,
+            AnimFamily::Turtle,
         )
     },
     mob(
@@ -1050,7 +1074,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "warden/warden",
         None,
         0.9,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Warden,
     ),
     MobSpec {
         dynamic_scale: DynamicScale::Wither,
@@ -1061,7 +1085,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
             "wither/wither",
             None,
             1.0,
-            AnimFamily::GenericHeadLook,
+            AnimFamily::Wither,
         )
     },
     mob(
@@ -1071,7 +1095,7 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         "nautilus/zombie_nautilus",
         None,
         0.7,
-        AnimFamily::GenericHeadLook,
+        AnimFamily::Nautilus,
     ),
 ];
 
@@ -1143,6 +1167,9 @@ const EXTRA_MOB_TEXTURES: &[&str] = &[
     "breeze/breeze_wind",
     "creaking/creaking_eyes",
     "warden/warden_bioluminescent_layer",
+    "warden/warden_pulsating_spots_1",
+    "warden/warden_pulsating_spots_2",
+    "warden/warden_heart",
     "wither/wither_invulnerable",
     "wither/wither_armor",
 ];
@@ -1340,27 +1367,38 @@ fn shulker_attach_transform(at: Affine, attach_face: u8) -> Affine {
 
 /// Per-frame animation parameters passed to the family pose evaluator.
 #[derive(Clone, Copy)]
-struct AnimState<'a> {
-    head_yaw: f32,   // radians, relative to body
-    head_pitch: f32, // radians
-    walk_pos: f32,
-    walk_speed: f32,
-    age: f32,
-    swing: f32,
-    swing_off_hand: bool,
-    left_handed: bool,
-    aggressive: bool,
-    holding_bow: bool,
-    holding_crossbow: bool,
-    holding_item: bool,
-    baby: bool,
-    health_ratio: f32,
-    partial: f32,
-    extra: &'a MobExtra,
+pub(super) struct AnimState<'a> {
+    pub(super) head_yaw: f32,   // radians, relative to body
+    pub(super) head_pitch: f32, // radians
+    pub(super) body_rot: f32,   // degrees
+    pub(super) walk_pos: f32,
+    pub(super) walk_speed: f32,
+    pub(super) age: f32,
+    pub(super) swing: f32,
+    pub(super) swing_off_hand: bool,
+    pub(super) left_handed: bool,
+    pub(super) aggressive: bool,
+    pub(super) holding_bow: bool,
+    pub(super) holding_crossbow: bool,
+    pub(super) holding_item: bool,
+    pub(super) holding_either: bool,
+    pub(super) baby: bool,
+    pub(super) age_scale: f32,
+    pub(super) health_ratio: f32,
+    pub(super) partial: f32,
+    pub(super) extra: &'a MobExtra,
+    pub(super) axolotl_pose: Option<AdultAxolotlPose>,
+    pub(super) dragon_pose: Option<DragonPose>,
 }
 
 /// Poses one part of a mob model for its animation family; returns `false` to hide the part.
-fn pose_part(family: AnimFamily, s: &AnimState<'_>, name: &str, m: &mut Moved) -> bool {
+pub(super) fn pose_part(
+    anims: &Animations,
+    family: AnimFamily,
+    s: &AnimState<'_>,
+    name: &str,
+    m: &mut Moved,
+) -> bool {
     match family {
         AnimFamily::Humanoid {
             zombie_arms,
@@ -1414,8 +1452,8 @@ fn pose_part(family: AnimFamily, s: &AnimState<'_>, name: &str, m: &mut Moved) -
                     let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
                     r_arm_y = -(0.1 - f * 0.6);
                     l_arm_y = 0.1 - f * 0.6;
-                    r_arm_x = -FRAC_PI_2 + f * 1.2 - g * 0.4;
-                    l_arm_x = -FRAC_PI_2 + f * 1.2 - g * 0.4;
+                    r_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
+                    l_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
                 }
             } else if s.holding_crossbow {
                 r_arm_y = -0.3 + s.head_yaw;
@@ -2027,13 +2065,26 @@ fn pose_part(family: AnimFamily, s: &AnimState<'_>, name: &str, m: &mut Moved) -
             }
             true
         }
-        AnimFamily::GenericHeadLook => {
-            if name == "head" {
-                m.rotation[0] = s.head_pitch;
-                m.rotation[1] = s.head_yaw;
-            }
-            true
-        }
+        AnimFamily::Frog => mob_anims::pose_frog(anims, s, name, m),
+        AnimFamily::Warden => mob_anims::pose_warden(anims, s, name, m),
+        AnimFamily::Camel => mob_anims::pose_camel(anims, s, name, m),
+        AnimFamily::Bat => mob_anims::pose_bat(anims, s, name, m),
+        AnimFamily::Armadillo => mob_anims::pose_armadillo(anims, s, name, m),
+        AnimFamily::Breeze => mob_anims::pose_breeze(anims, s, name, m),
+        AnimFamily::CopperGolem => mob_anims::pose_copper_golem(anims, s, name, m),
+        AnimFamily::Creaking => mob_anims::pose_creaking(anims, s, name, m),
+        AnimFamily::Nautilus => mob_anims::pose_nautilus(anims, s, name, m),
+        AnimFamily::Rabbit => mob_anims::pose_rabbit(anims, s, name, m),
+        AnimFamily::Sniffer => mob_anims::pose_sniffer(anims, s, name, m),
+        AnimFamily::Axolotl => mob_anims::pose_axolotl(anims, s, name, m),
+        AnimFamily::Fox => mob_anims::pose_fox(anims, s, name, m),
+        AnimFamily::Allay => mob_anims::pose_allay(s, name, m),
+        AnimFamily::Dolphin => mob_anims::pose_dolphin(s, name, m),
+        AnimFamily::Guardian => mob_anims::pose_guardian(s, name, m),
+        AnimFamily::EnderDragon => mob_anims::pose_dragon(s, name, m),
+        AnimFamily::Parrot => mob_anims::pose_parrot(s, name, m),
+        AnimFamily::Turtle => mob_anims::pose_turtle(s, name, m),
+        AnimFamily::Wither => mob_anims::pose_wither(s, name, m),
     }
 }
 
@@ -2079,10 +2130,13 @@ impl BlockEntityRenderer {
         light: u32,
         hurt: bool,
         away: f32,
-        moves: impl FnMut(&str, &mut Moved) -> bool,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
     ) {
         self.parts.clear();
-        if !self.models.draw_layer(layer_name, &mut self.parts, moves) {
+        if !self
+            .models
+            .draw_layer_animated(layer_name, &mut self.parts, moves)
+        {
             return;
         }
         let first = self.instances.len();
@@ -2166,7 +2220,9 @@ impl BlockEntityRenderer {
                 "strider/strider_cold"
             }
             .to_owned(),
-            ("minecraft:wither", MobExtra::Wither { invuln }) if *invuln > 0 => {
+            ("minecraft:wither", MobExtra::Wither { invuln, .. })
+                if *invuln > 0 && (*invuln > 80 || (*invuln / 5) % 2 != 1) =>
+            {
                 "wither/wither_invulnerable".to_owned()
             }
             ("minecraft:mooshroom", MobExtra::Mooshroom { brown: true }) => if e.baby {
@@ -2247,89 +2303,113 @@ impl BlockEntityRenderer {
         let pos_scale = if e.baby { 3.0 } else { 1.0 };
         let walk_pos = (mob.walk_position - mob.walk_speed.1 * (1.0 - partial)) * pos_scale;
 
-        // `LivingEntityRenderer.submit` + `setupRotations`.
+        // `LivingEntityRenderer.submit` + `setupRotations` (or `EnderDragonRenderer.submit`).
         let mut at = Affine::IDENTITY.translate(origin);
         if mob.scale != 1.0 {
             at = at.scale([mob.scale; 3]);
         }
-        if let MobExtra::Shulker { attach_face, .. } = mob.extra {
-            at = shulker_attach_transform(at, attach_face);
-            at = at.rotate_y((180.0 - (body_rot + 180.0)) * DEGREES);
-        } else {
-            at = at.rotate_y((180.0 - body_rot) * DEGREES);
-        }
-        if mob.death_time > 0 {
-            let dt = mob.death_time as f32 + partial;
-            let fall = (((dt - 1.0) / 20.0 * 1.6).max(0.0).sqrt()).min(1.0);
-            at = at.rotate_z(fall * spec.flip_degrees * DEGREES);
-        }
-        if spec.family == AnimFamily::IronGolem && walk_speed >= 0.01 {
-            at = at.rotate_z(6.5 * DEGREES * tri_wave(walk_pos + 6.0, 13.0));
-        }
-        if spec.family == AnimFamily::Phantom {
-            at = at.rotate_x(head_pitch * DEGREES);
-        }
-        if mob.upside_down {
-            at = at
-                .translate([0.0, (e.size[1] + 0.1) / mob.scale.max(0.0625), 0.0])
-                .rotate_z(PI);
-        }
-        at = at.scale([-1.0, -1.0, 1.0]);
-
-        // Dynamic render-time scale overrides (26.3 only has these 4).
         let mut flash = false;
-        match spec.dynamic_scale {
-            DynamicScale::None => {}
-            DynamicScale::CubeMob { downscale } => {
-                if let MobExtra::CubeMob {
-                    size,
-                    squish,
-                    squish_old,
-                } = mob.extra
-                {
-                    if downscale {
-                        at = at.scale([0.999; 3]).translate([0.0, 0.001, 0.0]);
+        if let MobExtra::EnderDragon {
+            flight_history,
+            dragon_death_time,
+            ..
+        } = &mob.extra
+        {
+            let d_partial = if *dragon_death_time > 0 { 0.0 } else { partial };
+            let yr = flight_history.get_lerped(7, d_partial).1;
+            let rot2 = (flight_history.get_lerped(5, d_partial).0
+                - flight_history.get_lerped(10, d_partial).0) as f32;
+            at = at
+                .rotate_y(-yr * DEGREES)
+                .rotate_x(rot2 * 10.0 * DEGREES)
+                .translate([0.0, 0.0, 1.0])
+                .scale([-1.0, -1.0, 1.0])
+                .translate([0.0, -1.501, 0.0]);
+        } else {
+            if let MobExtra::Shulker { attach_face, .. } = mob.extra {
+                at = shulker_attach_transform(at, attach_face);
+                at = at.rotate_y((180.0 - (body_rot + 180.0)) * DEGREES);
+            } else {
+                at = at.rotate_y((180.0 - body_rot) * DEGREES);
+            }
+            if mob.death_time > 0 {
+                let dt = mob.death_time as f32 + partial;
+                let fall = (((dt - 1.0) / 20.0 * 1.6).max(0.0).sqrt()).min(1.0);
+                at = at.rotate_z(fall * spec.flip_degrees * DEGREES);
+            }
+            if spec.family == AnimFamily::IronGolem && walk_speed >= 0.01 {
+                at = at.rotate_z(6.5 * DEGREES * tri_wave(walk_pos + 6.0, 13.0));
+            }
+            if spec.family == AnimFamily::Phantom {
+                at = at.rotate_x(head_pitch * DEGREES);
+            }
+            if let MobExtra::Fox { flags, .. } = mob.extra
+                && flags & (16 | 64) != 0
+            {
+                // `FoxRenderer.setupRotations`: pitch tilt while pouncing or faceplanted.
+                at = at.rotate_x(-head_pitch * DEGREES);
+            }
+            if mob.upside_down {
+                at = at
+                    .translate([0.0, (e.size[1] + 0.1) / mob.scale.max(0.0625), 0.0])
+                    .rotate_z(PI);
+            }
+            at = at.scale([-1.0, -1.0, 1.0]);
+
+            // Dynamic render-time scale overrides (26.3 only has these 4).
+            match spec.dynamic_scale {
+                DynamicScale::None => {}
+                DynamicScale::CubeMob { downscale } => {
+                    if let MobExtra::CubeMob {
+                        size,
+                        squish,
+                        squish_old,
+                    } = mob.extra
+                    {
+                        if downscale {
+                            at = at.scale([0.999; 3]).translate([0.0, 0.001, 0.0]);
+                        }
+                        let sz = size.max(1) as f32;
+                        let sq = mth::lerp(partial, squish_old, squish);
+                        let ss = sq / (sz * 0.5 + 1.0);
+                        let w = 1.0 / (ss + 1.0);
+                        at = at.scale([w * sz, (1.0 / w) * sz, w * sz]);
                     }
-                    let sz = size.max(1) as f32;
-                    let sq = mth::lerp(partial, squish_old, squish);
-                    let ss = sq / (sz * 0.5 + 1.0);
-                    let w = 1.0 / (ss + 1.0);
-                    at = at.scale([w * sz, (1.0 / w) * sz, w * sz]);
+                }
+                DynamicScale::Creeper => {
+                    if let MobExtra::Creeper {
+                        swell, swell_old, ..
+                    } = mob.extra
+                    {
+                        let g = mth::lerp(partial, swell_old as f32, swell as f32) / 28.0;
+                        let wobble = 1.0 + mth::sin(f64::from(g * 100.0)) * g * 0.01;
+                        let gc = g.clamp(0.0, 1.0);
+                        let g4 = gc * gc * gc * gc;
+                        let xz = (1.0 + g4 * 0.4) * wobble;
+                        let y = (1.0 + g4 * 0.1) / wobble;
+                        at = at.scale([xz, y, xz]);
+                        flash = (g * 10.0) as i32 % 2 != 0 && g > 0.0;
+                    }
+                }
+                DynamicScale::Phantom => {
+                    if let MobExtra::Phantom { size } = mob.extra {
+                        let s = 1.0 + 0.15 * size as f32;
+                        at = at.scale([s; 3]).translate([0.0, 1.3125, 0.1875]);
+                    }
+                }
+                DynamicScale::Wither => {
+                    if let MobExtra::Wither { invuln, .. } = mob.extra {
+                        let s = if invuln > 0 {
+                            2.0 - (invuln as f32 - partial).max(0.0) / 220.0 * 0.5
+                        } else {
+                            2.0
+                        };
+                        at = at.scale([s; 3]);
+                    }
                 }
             }
-            DynamicScale::Creeper => {
-                if let MobExtra::Creeper {
-                    swell, swell_old, ..
-                } = mob.extra
-                {
-                    let g = mth::lerp(partial, swell_old as f32, swell as f32) / 28.0;
-                    let wobble = 1.0 + mth::sin(f64::from(g * 100.0)) * g * 0.01;
-                    let gc = g.clamp(0.0, 1.0);
-                    let g4 = gc * gc * gc * gc;
-                    let xz = (1.0 + g4 * 0.4) * wobble;
-                    let y = (1.0 + g4 * 0.1) / wobble;
-                    at = at.scale([xz, y, xz]);
-                    flash = (g * 10.0) as i32 % 2 != 0 && g > 0.0;
-                }
-            }
-            DynamicScale::Phantom => {
-                if let MobExtra::Phantom { size } = mob.extra {
-                    let s = 1.0 + 0.15 * size as f32;
-                    at = at.scale([s; 3]).translate([0.0, 1.3125, 0.1875]);
-                }
-            }
-            DynamicScale::Wither => {
-                if let MobExtra::Wither { invuln } = mob.extra {
-                    let s = if invuln > 0 {
-                        2.0 - (invuln as f32 - partial).max(0.0) / 220.0 * 0.5
-                    } else {
-                        2.0
-                    };
-                    at = at.scale([s; 3]);
-                }
-            }
+            at = at.translate([0.0, -1.501, 0.0]);
         }
-        at = at.translate([0.0, -1.501, 0.0]);
 
         let light = if spec.fullbright {
             record_light(15, 15)
@@ -2341,9 +2421,61 @@ impl BlockEntityRenderer {
         let main = &mob.held[0];
         let holding_bow = !main.is_empty() && main.c.name == "minecraft:bow";
         let holding_crossbow = !main.is_empty() && main.c.name == "minecraft:crossbow";
+        let holding_either = !mob.held[0].is_empty() || !mob.held[1].is_empty();
+        let age_scale = if e.baby { spec.baby_age_scale } else { 1.0 };
+        let axolotl_pose = if !e.baby
+            && let MobExtra::Axolotl {
+                playing_dead_anim,
+                in_water_anim,
+                on_ground_anim,
+                moving_anim,
+                ..
+            } = mob.extra
+        {
+            Some(AdultAxolotlPose::compute(
+                playing_dead_anim.factor_in_out_sine(partial),
+                in_water_anim.factor_in_out_sine(partial),
+                on_ground_anim.factor_in_out_sine(partial),
+                moving_anim.factor_in_out_sine(partial),
+                age,
+                rel_head_yaw * DEGREES,
+                head_pitch * DEGREES,
+            ))
+        } else {
+            None
+        };
+        let dragon_pose = if let MobExtra::EnderDragon {
+            phase,
+            flap_time,
+            flap_time_old,
+            dragon_death_time,
+            flight_history,
+        } = &mob.extra
+        {
+            let d_partial = if *dragon_death_time > 0 { 0.0 } else { partial };
+            let neck0 = self
+                .models
+                .part_rest_position(layer_name, "neck0")
+                .unwrap_or([0.0, 20.0, -12.0]);
+            let tail0 = self
+                .models
+                .part_rest_position(layer_name, "tail0")
+                .unwrap_or([0.0, 10.0, 60.0]);
+            Some(DragonPose::compute(
+                flight_history,
+                mth::lerp(partial, *flap_time_old, *flap_time),
+                d_partial,
+                matches!(*phase, 5 | 6 | 7 | 10),
+                neck0,
+                tail0,
+            ))
+        } else {
+            None
+        };
         let anim = AnimState {
             head_yaw: rel_head_yaw * DEGREES,
             head_pitch: head_pitch * DEGREES,
+            body_rot,
             walk_pos,
             walk_speed,
             age,
@@ -2354,10 +2486,14 @@ impl BlockEntityRenderer {
             holding_bow,
             holding_crossbow,
             holding_item: !main.is_empty(),
+            holding_either,
             baby: e.baby,
+            age_scale,
             health_ratio: mob.health_ratio,
             partial,
             extra: &mob.extra,
+            axolotl_pose,
+            dragon_pose,
         };
 
         let (base_render_layer, base_colour) = if mob.invisible {
@@ -2374,7 +2510,7 @@ impl BlockEntityRenderer {
             light,
             mob.hurt,
             away_f,
-            |part, m| pose_part(spec.family, &anim, part, m),
+            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
         );
 
         // --- Overlays & Equipment ---
@@ -2389,7 +2525,7 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2402,7 +2538,7 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
                 // `CarriedBlockLayer`.
@@ -2428,7 +2564,7 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2441,7 +2577,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |_, _| true,
+                        |_, _, _| true,
                     );
                 }
             }
@@ -2454,7 +2590,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |_, _| true,
+                        |_, _, _| true,
                     );
                 }
             }
@@ -2470,7 +2606,7 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2487,7 +2623,7 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2505,7 +2641,7 @@ impl BlockEntityRenderer {
                         mob.hurt,
                         away_f,
                         textures,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2532,7 +2668,7 @@ impl BlockEntityRenderer {
                             light,
                             mob.hurt,
                             away_f,
-                            |part, m| pose_part(spec.family, &anim, part, m),
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                         );
                     }
                     if !sheared {
@@ -2549,7 +2685,7 @@ impl BlockEntityRenderer {
                                 light,
                                 mob.hurt,
                                 away_f,
-                                |part, m| pose_part(spec.family, &anim, part, m),
+                                |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                             );
                         }
                     }
@@ -2572,7 +2708,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2585,7 +2721,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2598,7 +2734,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2622,17 +2758,19 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
             "minecraft:snow_golem" => {
                 if let MobExtra::SnowGolem { pumpkin: true } = mob.extra
-                    && let Some(head_t) =
-                        self.models
-                            .layer_part_transform(layer_name, "head", |p, m| {
-                                let _ = pose_part(spec.family, &anim, p, m);
-                            })
+                    && let Some(head_t) = self.models.layer_part_transform_animated(
+                        layer_name,
+                        "head",
+                        |anims, p, m| {
+                            let _ = pose_part(anims, spec.family, &anim, p, m);
+                        },
+                    )
                 {
                     let pumpkin_at = at
                         .then_inner(head_t)
@@ -2668,7 +2806,7 @@ impl BlockEntityRenderer {
                             light,
                             mob.hurt,
                             away_f,
-                            |part, m| pose_part(spec.family, &anim, part, m),
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                         );
                     }
                 }
@@ -2681,7 +2819,7 @@ impl BlockEntityRenderer {
                         light,
                         away_f,
                         textures,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2704,7 +2842,7 @@ impl BlockEntityRenderer {
                             light,
                             mob.hurt,
                             away_f,
-                            |part, m| pose_part(spec.family, &anim, part, m),
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                         );
                     }
                 }
@@ -2721,7 +2859,7 @@ impl BlockEntityRenderer {
                         light,
                         mob.hurt,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
                 if !mob.body_item.is_empty() && !e.baby {
@@ -2733,7 +2871,7 @@ impl BlockEntityRenderer {
                         light,
                         away_f,
                         textures,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
@@ -2746,11 +2884,11 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
                 if let Some(t) = self.mob_texture("breeze/breeze_wind", textures) {
-                    let u = (age * 0.01).rem_euclid(1.0);
+                    let u = (age * 0.02).rem_euclid(1.0);
                     self.add_layer(
                         "minecraft:breeze#wind",
                         at,
@@ -2758,12 +2896,27 @@ impl BlockEntityRenderer {
                         light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
             "minecraft:creaking" => {
-                if let Some(t) = self.mob_texture("creaking/creaking_eyes", textures) {
+                let glowing = match mob.extra {
+                    MobExtra::Creaking {
+                        tearing_down,
+                        eyes_glowing,
+                        active,
+                        ..
+                    } => {
+                        if tearing_down {
+                            eyes_glowing
+                        } else {
+                            active
+                        }
+                    }
+                    _ => false,
+                };
+                if glowing && let Some(t) = self.mob_texture("creaking/creaking_eyes", textures) {
                     self.add_layer(
                         "minecraft:creaking#eyes",
                         at,
@@ -2771,11 +2924,14 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
                 }
             }
             "minecraft:warden" => {
+                let white_alpha = |a: f32| -> u32 {
+                    ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | 0x00FF_FFFF
+                };
                 if let Some(t) = self.mob_texture("warden/warden_bioluminescent_layer", textures) {
                     self.add_layer(
                         "minecraft:warden#bioluminescent",
@@ -2784,8 +2940,71 @@ impl BlockEntityRenderer {
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
-                        |part, m| pose_part(spec.family, &anim, part, m),
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
+                }
+                let spot1 = (mth::cos(f64::from(age * 0.045)) * 0.25).max(0.0);
+                if spot1 > 1.0e-5
+                    && let Some(t) = self.mob_texture("warden/warden_pulsating_spots_1", textures)
+                {
+                    self.add_layer(
+                        "minecraft:warden#pulsating_spots",
+                        at,
+                        (EYES, t, white_alpha(spot1), Glint::None),
+                        fullbright_light | UNSHADED,
+                        false,
+                        away_f,
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                    );
+                }
+                let spot2 = (mth::cos(f64::from(age * 0.045 + PI)) * 0.25).max(0.0);
+                if spot2 > 1.0e-5
+                    && let Some(t) = self.mob_texture("warden/warden_pulsating_spots_2", textures)
+                {
+                    self.add_layer(
+                        "minecraft:warden#pulsating_spots",
+                        at,
+                        (EYES, t, white_alpha(spot2), Glint::None),
+                        fullbright_light | UNSHADED,
+                        false,
+                        away_f,
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                    );
+                }
+                if let MobExtra::Warden {
+                    tendril,
+                    tendril_old,
+                    heart,
+                    heart_old,
+                    ..
+                } = mob.extra
+                {
+                    let ta = mth::lerp(partial, tendril_old as f32, tendril as f32) / 10.0;
+                    if ta > 1.0e-5 {
+                        self.add_layer(
+                            "minecraft:warden#tendrils",
+                            at,
+                            (EYES, base_tex, white_alpha(ta), Glint::None),
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
+                    let ha = mth::lerp(partial, heart_old as f32, heart as f32) / 10.0;
+                    if ha > 1.0e-5
+                        && let Some(t) = self.mob_texture("warden/warden_heart", textures)
+                    {
+                        self.add_layer(
+                            "minecraft:warden#heart",
+                            at,
+                            (EYES, t, white_alpha(ha), Glint::None),
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -2829,7 +3048,7 @@ impl BlockEntityRenderer {
                     light,
                     false,
                     away_f,
-                    |part, m| pose_part(spec.family, &anim, part, m),
+                    |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                 );
             }
         }
@@ -2859,7 +3078,7 @@ impl BlockEntityRenderer {
                 self.add_worn_layer(
                     at,
                     &armor_layer,
-                    &|part, m| pose_part(spec.family, &anim, part, m),
+                    &|anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     place,
                     stack,
                     light,
@@ -2869,8 +3088,8 @@ impl BlockEntityRenderer {
             if !mob.worn[0].is_empty()
                 && let Some(head_t) =
                     self.models
-                        .layer_part_transform(layer_name, "head", |p, m| {
-                            let _ = pose_part(spec.family, &anim, p, m);
+                        .layer_part_transform_animated(layer_name, "head", |anims, p, m| {
+                            let _ = pose_part(anims, spec.family, &anim, p, m);
                         })
             {
                 self.add_head_item(
@@ -2908,8 +3127,8 @@ impl BlockEntityRenderer {
             if !mob.worn[0].is_empty()
                 && let Some(head_t) =
                     self.models
-                        .layer_part_transform(layer_name, "head", |p, m| {
-                            let _ = pose_part(spec.family, &anim, p, m);
+                        .layer_part_transform_animated(layer_name, "head", |anims, p, m| {
+                            let _ = pose_part(anims, spec.family, &anim, p, m);
                         })
             {
                 self.add_head_item(
@@ -2958,7 +3177,7 @@ impl BlockEntityRenderer {
         light: u32,
         away: f32,
         textures: &TextureTable,
-        moves: impl FnMut(&str, &mut Moved) -> bool + Copy,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool + Copy,
     ) {
         let Some(asset) = stack.c.equipment_asset.as_deref() else {
             return;
@@ -3008,7 +3227,7 @@ impl BlockEntityRenderer {
         hurt: bool,
         away: f32,
         textures: &TextureTable,
-        moves: impl FnMut(&str, &mut Moved) -> bool + Copy,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool + Copy,
     ) {
         let dir = key.strip_prefix("minecraft:").unwrap_or(key);
         let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
@@ -3103,14 +3322,29 @@ impl BlockEntityRenderer {
         } else {
             [(&mob.held[0], false), (&mob.held[1], true)]
         };
+        let skeleton_arm = matches!(
+            family,
+            AnimFamily::Humanoid {
+                skeleton_bow: true,
+                ..
+            }
+        );
         for (stack, left) in hands {
             if stack.is_empty() {
                 continue;
             }
             let part = if left { "left_arm" } else { "right_arm" };
-            let Some(arm_t) = self.models.layer_part_transform(layer_name, part, |p, m| {
-                let _ = pose_part(family, anim, p, m);
-            }) else {
+            let Some(arm_t) =
+                self.models
+                    .layer_part_transform_animated(layer_name, part, |anims, p, m| {
+                        let _ = pose_part(anims, family, anim, p, m);
+                        // `SkeletonModel.translateToHand`: shifts the thin 2-texel arm pivot 1 texel
+                        // inward before applying the arm's rotation.
+                        if skeleton_arm && p == part {
+                            m.position[0] += if left { -1.0 } else { 1.0 };
+                        }
+                    })
+            else {
                 continue;
             };
             let how = HeldHow {
@@ -3122,15 +3356,17 @@ impl BlockEntityRenderer {
                 use_ticks: 0,
                 use_remaining: 0,
             };
-            // `ItemInHandLayer`: the hand's offset and turn below the arm.
-            self.add_held_at(
-                stack,
-                hand_at(at, arm_t, left),
-                how,
-                light,
-                atlases,
-                textures,
-            );
+            // `ItemInHandLayer`: the hand's offset and turn below the arm (babies use the
+            // smaller baby offset).
+            let hand_t = if anim.baby {
+                at.then_inner(arm_t)
+                    .rotate_x(-FRAC_PI_2)
+                    .rotate_y(PI)
+                    .translate([0.0, 1.0 / 16.0, -4.5 / 16.0])
+            } else {
+                hand_at(at, arm_t, left)
+            };
+            self.add_held_at(stack, hand_t, how, light, atlases, textures);
         }
     }
 
@@ -3140,7 +3376,7 @@ impl BlockEntityRenderer {
         &mut self,
         transform: Affine,
         layer_name: &str,
-        moves: &dyn Fn(&str, &mut Moved) -> bool,
+        moves: &dyn Fn(&Animations, &str, &mut Moved) -> bool,
         place: usize,
         stack: &Stack,
         light: u32,
@@ -3194,7 +3430,10 @@ impl BlockEntityRenderer {
             && self.gui_glint_options.strength > 0.0
             && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
         self.parts.clear();
-        if self.models.draw_layer(layer_name, &mut self.parts, moves) {
+        if self
+            .models
+            .draw_layer_animated(layer_name, &mut self.parts, moves)
+        {
             for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
                 let glint = if glints && n == 0 {
                     Glint::Armour
@@ -3267,10 +3506,12 @@ mod tests {
 
     #[test]
     fn mob_family_animations_produce_finite_poses() {
+        let anims = Animations::default();
         let extra = MobExtra::None;
         let state = AnimState {
             head_yaw: 0.3,
             head_pitch: -0.2,
+            body_rot: 15.0,
             walk_pos: 5.0,
             walk_speed: 0.8,
             age: 42.5,
@@ -3281,12 +3522,18 @@ mod tests {
             holding_bow: true,
             holding_crossbow: false,
             holding_item: true,
+            holding_either: true,
             baby: false,
+            age_scale: 1.0,
             health_ratio: 0.5,
             partial: 0.5,
             extra: &extra,
+            axolotl_pose: None,
+            dragon_pose: None,
         };
         let parts = [
+            "",
+            "root",
             "head",
             "body",
             "right_arm",
@@ -3313,11 +3560,14 @@ mod tests {
                 let mut m = Moved {
                     position: [0.0; 3],
                     rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    skip_draw: false,
                     then: Affine::IDENTITY,
                 };
-                let _ = pose_part(s.family, &state, part, &mut m);
+                let _ = pose_part(&anims, s.family, &state, part, &mut m);
                 assert!(m.position.iter().all(|c| c.is_finite()), "{} {part}", s.key);
                 assert!(m.rotation.iter().all(|c| c.is_finite()), "{} {part}", s.key);
+                assert!(m.scale.iter().all(|c| c.is_finite()), "{} {part}", s.key);
             }
         }
         // `jeb_` rainbow tint is always opaque.
@@ -3330,7 +3580,8 @@ mod tests {
     #[test]
     fn mob_layers_and_textures_match_prepared_26_3_assets_when_present() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let layers_path = root.join("cache/prepare-test/game/exports/model_layers.bin");
+        let layers_path =
+            root.join("cache/prepare-test/game/versions/26.3/exports/model_layers.bin");
         if layers_path.exists() {
             let bytes = std::fs::read(&layers_path).unwrap();
             let layers = ruthenium_prepare::exporters::read_model_layers(&bytes).unwrap();
@@ -3366,6 +3617,9 @@ mod tests {
                 "minecraft:breeze#wind",
                 "minecraft:creaking#eyes",
                 "minecraft:warden#bioluminescent",
+                "minecraft:warden#pulsating_spots",
+                "minecraft:warden#tendrils",
+                "minecraft:warden#heart",
                 "minecraft:pufferfish_small#main",
                 "minecraft:pufferfish_medium#main",
                 "minecraft:pufferfish_big#main",

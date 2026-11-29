@@ -14,8 +14,13 @@ use crate::import::Imported;
 use crate::java::Java;
 use crate::step;
 
+mod animations;
 mod creative;
 mod tooltip;
+pub use animations::{
+    AnimChannelData, AnimInterp, AnimTarget, AnimationDef, Animations, KeyframeData,
+    read_animations,
+};
 pub use creative::{
     CreativeEntryData, CreativeTabData, CreativeTabsData, PaintingData, read_creative_tabs,
 };
@@ -31,6 +36,7 @@ pub const ITEM_CLASSES: &str = "item_classes.bin";
 pub const BLOCK_BEHAVIOUR: &str = "block_behaviour.bin";
 pub const BLOCK_RENDER: &str = "block_render.bin";
 pub const MODEL_LAYERS: &str = "model_layers.bin";
+pub const ANIMATIONS: &str = "animations.bin";
 pub const BLOCK_SOUNDS: &str = "block_sounds.bin";
 pub const CREATIVE_TABS: &str = "creative_tabs.bin";
 pub const TOOLTIP: &str = "tooltip.bin";
@@ -94,6 +100,7 @@ pub fn run(java: &Java, imported: &Imported, bundle: &Path) -> Result<(PathBuf, 
             BLOCK_BEHAVIOUR,
             BLOCK_RENDER,
             MODEL_LAYERS,
+            ANIMATIONS,
             BLOCK_SOUNDS,
             CREATIVE_TABS,
             TOOLTIP,

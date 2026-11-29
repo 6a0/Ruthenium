@@ -90,6 +90,11 @@ pub(crate) enum Kind {
         rotation: Option<u8>,
         glow: bool,
     },
+    /// `PaintingRenderer`: horizontal direction and painting variant.
+    Painting {
+        direction: Option<u8>,
+        variant: Option<u8>,
+    },
     /// `DisplayRenderer`: shared display fields plus block/item/text sub-kind fields.
     Display {
         fields: DisplayFields,
@@ -578,6 +583,10 @@ impl Kind {
                 rotation: d.field("ItemFrame.DATA_ROTATION"),
                 glow: d.key == "minecraft:glow_item_frame",
             }),
+            "painting" => Some(Kind::Painting {
+                direction: d.field("HangingEntity.DATA_DIRECTION"),
+                variant: d.field("Painting.DATA_PAINTING_VARIANT_ID"),
+            }),
             "block_display" | "item_display" | "text_display" => {
                 let fields = DisplayFields {
                     start_delta: d
@@ -691,6 +700,15 @@ pub enum Look {
         rotation: u8,
         glow: bool,
     },
+    /// A painting: its block position, horizontal direction (2..=5), dimensions in blocks
+    /// (1..=16), and variant sprite asset id (`PaintingVariant.assetId`).
+    Painting {
+        block_pos: [i32; 3],
+        direction: u8,
+        width: i32,
+        height: i32,
+        asset_id: String,
+    },
     /// A block, item, or text display entity.
     Display(Arc<DisplayState>),
 }
@@ -764,6 +782,16 @@ impl Look {
                 rotation: 0,
                 glow,
             },
+            Kind::Painting { .. } => Look::Painting {
+                block_pos: p.position.map(|c| c.floor() as i32),
+                direction: u8::try_from(p.data)
+                    .ok()
+                    .filter(|d| (2..6).contains(d))
+                    .unwrap_or(3),
+                width: 1,
+                height: 1,
+                asset_id: String::new(),
+            },
             Kind::Display { sub, .. } => {
                 let sub = match sub {
                     DisplaySubKind::Block { .. } => DisplaySub::Block { state: 0 },
@@ -786,9 +814,30 @@ impl Look {
         }
     }
 
-    /// The stack a thrown item or a rocket has before its data says: one of the item
-    /// its class throws (`getDefaultItem`).
+    /// The defaults an entity has before its synched data arrives: the stack a thrown
+    /// item or rocket has (`getDefaultItem`), or a painting's default variant
+    /// (`VariantUtils.getAny` = entry 0 of `minecraft:painting_variant`).
     pub(crate) fn set_default_stack(&mut self, kind: &Kind, items: &Items) {
+        if let Look::Painting {
+            width,
+            height,
+            asset_id,
+            ..
+        } = self
+        {
+            if let Some(info) = items
+                .tooltip
+                .registries
+                .paintings
+                .first()
+                .and_then(Option::as_ref)
+            {
+                *width = info.width.clamp(1, 16);
+                *height = info.height.clamp(1, 16);
+                *asset_id = info.asset_id.clone();
+            }
+            return;
+        }
         let name = match kind {
             Kind::Thrown { default, .. } => default,
             Kind::Firework { .. } => "minecraft:firework_rocket",
@@ -909,6 +958,53 @@ impl Look {
                 DataValue::Int(r),
             ) if is(f) => {
                 *rotation = r.rem_euclid(8) as u8;
+            }
+            (
+                Look::Painting { direction, .. },
+                Kind::Painting { direction: f, .. },
+                DataValue::Id(d),
+            ) if is(f) => {
+                if let Ok(d) = u8::try_from(*d)
+                    && (2..6).contains(&d)
+                {
+                    *direction = d;
+                }
+            }
+            (
+                Look::Painting {
+                    width,
+                    height,
+                    asset_id,
+                    ..
+                },
+                Kind::Painting { variant: f, .. },
+                DataValue::Id(idx),
+            ) if is(f) => {
+                if let Ok(i) = usize::try_from(*idx)
+                    && let Some(Some(info)) = items.tooltip.registries.paintings.get(i)
+                {
+                    *width = info.width.clamp(1, 16);
+                    *height = info.height.clamp(1, 16);
+                    *asset_id = info.asset_id.clone();
+                }
+            }
+            (
+                Look::Painting {
+                    width,
+                    height,
+                    asset_id,
+                    ..
+                },
+                Kind::Painting { variant: f, .. },
+                DataValue::PaintingVariant {
+                    width: w,
+                    height: h,
+                    asset_id: id,
+                },
+            ) if is(f) => {
+                *width = (*w).clamp(1, 16);
+                *height = (*h).clamp(1, 16);
+                *asset_id = id.clone();
             }
             (Look::Display(state), Kind::Display { fields, sub }, value) => {
                 let d = Arc::make_mut(state);
@@ -1532,6 +1628,80 @@ mod tests {
             (glide.rot[2] + std::f32::consts::FRAC_PI_2).abs() < 0.01,
             "level gliding approaches -90 deg roll: {}",
             glide.rot[2]
+        );
+    }
+
+    #[test]
+    fn painting_data_updates_from_registry_and_inline_variant() {
+        let d = data(
+            "minecraft:painting",
+            &[
+                ("HangingEntity.DATA_DIRECTION", 8),
+                ("Painting.DATA_PAINTING_VARIANT_ID", 9),
+            ],
+        );
+        let kind = Kind::of(&d).expect("painting kind");
+        let p = added(2, [4.0, 65.0, -3.0]); // dir=2 (North)
+        let mut look = Look::new(&kind, &p);
+        let mut items = Items::default();
+        Arc::make_mut(&mut items.tooltip.registries).paintings = vec![
+            Some(crate::tooltip::PaintingInfo {
+                title: None,
+                author: None,
+                width: 1,
+                height: 1,
+                asset_id: "minecraft:kebab".to_owned(),
+            }),
+            Some(crate::tooltip::PaintingInfo {
+                title: None,
+                author: None,
+                width: 4,
+                height: 3,
+                asset_id: "minecraft:donkey_kong".to_owned(),
+            }),
+        ];
+        look.set_default_stack(&kind, &items);
+        assert_eq!(
+            look,
+            Look::Painting {
+                block_pos: [4, 65, -3],
+                direction: 2,
+                width: 1,
+                height: 1,
+                asset_id: "minecraft:kebab".to_owned(),
+            }
+        );
+        look.set_data(&kind, 8, &DataValue::Id(5), &items); // East
+        look.set_data(&kind, 9, &DataValue::Id(1), &items); // donkey_kong
+        assert_eq!(
+            look,
+            Look::Painting {
+                block_pos: [4, 65, -3],
+                direction: 5,
+                width: 4,
+                height: 3,
+                asset_id: "minecraft:donkey_kong".to_owned(),
+            }
+        );
+        look.set_data(
+            &kind,
+            9,
+            &DataValue::PaintingVariant {
+                width: 2,
+                height: 2,
+                asset_id: "minecraft:void".to_owned(),
+            },
+            &items,
+        );
+        assert_eq!(
+            look,
+            Look::Painting {
+                block_pos: [4, 65, -3],
+                direction: 5,
+                width: 2,
+                height: 2,
+                asset_id: "minecraft:void".to_owned(),
+            }
         );
     }
 }
