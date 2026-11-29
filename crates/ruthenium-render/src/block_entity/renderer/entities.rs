@@ -496,6 +496,28 @@ fn entity_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
     ((d1 + d2) * 0.6 + 0.4).min(1.0)
 }
 
+/// `ItemFrameRenderer.submit`: moves from the entity's wall-attached centre back to its
+/// block centre (`+dir * 0.46875`) and rotates to face `direction` (`0..=5`: D, U, N, S, W, E).
+fn item_frame_transform(base: Affine, direction: u8) -> Affine {
+    let dir = usize::from(direction.min(5));
+    let step = STEPS[dir];
+    let (x_rot, y_rot) = match dir {
+        0 => (90.0_f32, 180.0_f32),
+        1 => (-90.0, 180.0),
+        2 => (0.0, 0.0),
+        3 => (0.0, 180.0),
+        4 => (0.0, 90.0),
+        _ => (0.0, -90.0),
+    };
+    base.translate([
+        step[0] as f32 * 0.46875,
+        step[1] as f32 * 0.46875,
+        step[2] as f32 * 0.46875,
+    ])
+    .rotate_x(x_rot * DEGREES)
+    .rotate_y(y_rot * DEGREES)
+}
+
 /// Multiplies a `0xRRGGBB` tint colour by a `0..=1` brightness into RGBA8.
 fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
     let scale = |shift: u32| -> u32 {
@@ -1273,24 +1295,7 @@ impl BlockEntityRenderer {
                     glow,
                     ..
                 } => {
-                    let dir = usize::from((*direction).min(5));
-                    let step = STEPS[dir];
-                    let (x_rot, y_rot) = match dir {
-                        0 => (90.0_f32, 180.0_f32),
-                        1 => (-90.0, 180.0),
-                        2 => (0.0, 0.0),
-                        3 => (0.0, 180.0),
-                        4 => (0.0, 90.0),
-                        _ => (0.0, -90.0),
-                    };
-                    let frame_at = base
-                        .translate([
-                            step[0] as f32 * 0.46875,
-                            step[1] as f32 * 0.46875,
-                            step[2] as f32 * 0.46875,
-                        ])
-                        .rotate_x(x_rot * DEGREES)
-                        .rotate_y(y_rot * DEGREES);
+                    let frame_at = item_frame_transform(base, *direction);
                     let frame_light = if *glow {
                         record_light(block.max(5), sky)
                     } else {
@@ -1303,6 +1308,8 @@ impl BlockEntityRenderer {
                     };
                     let invisible = e.flags & shared::INVISIBLE != 0;
                     if !invisible && let Some(items) = self.items.take() {
+                        // `ItemFrameRenderer` takes the map frame (slots 1 and 3) only once the
+                        // map's data is known, and no map data is kept yet: the plain frame.
                         let frame_slot = if *glow { 2 } else { 0 };
                         if let Some(mesh_id) = items.frame_meshes[frame_slot]
                             && let Some(model) = items.mesh(mesh_id)
@@ -2582,5 +2589,47 @@ mod tests {
             nether_down > down,
             "nether second light illuminates bottom face: {nether_down} vs {down}"
         );
+    }
+
+    #[test]
+    fn item_frame_transform_places_back_on_wall_for_all_six_directions() {
+        // Matches `ItemFrameRenderer.submit` + `template_item_frame.json` (back face at z = 15.5/16)
+        // for block_pos = [10, 64, 20] across all 6 facing directions.
+        for dir in 0..6u8 {
+            let step = STEPS[usize::from(dir)];
+            let entity_pos = [
+                10.5 - step[0] as f32 * 0.46875,
+                64.5 - step[1] as f32 * 0.46875,
+                20.5 - step[2] as f32 * 0.46875,
+            ];
+            let base = Affine::IDENTITY.translate(entity_pos);
+            let frame_at = item_frame_transform(base, dir);
+            let placed = frame_at.translate([-0.5, -0.5, -0.5]);
+            // `template_item_frame.json` back centre `[0.5, 0.5, 15.5/16]` sits at `entity_pos`.
+            let back_center = placed.point([0.5, 0.5, 15.5 / 16.0]);
+            for a in 0..3 {
+                assert!(
+                    (back_center[a] - entity_pos[a]).abs() < 1e-5,
+                    "dir={dir} axis={a}: got {} want {}",
+                    back_center[a],
+                    entity_pos[a]
+                );
+            }
+            // The outer wall face (`z = 16/16`) sits flush on the supporting block face.
+            let wall_face = placed.point([0.5, 0.5, 1.0]);
+            let want_wall = [
+                10.5 - step[0] as f32 * 0.5,
+                64.5 - step[1] as f32 * 0.5,
+                20.5 - step[2] as f32 * 0.5,
+            ];
+            for a in 0..3 {
+                assert!(
+                    (wall_face[a] - want_wall[a]).abs() < 1e-5,
+                    "dir={dir} wall axis={a}: got {} want {}",
+                    wall_face[a],
+                    want_wall[a]
+                );
+            }
+        }
     }
 }

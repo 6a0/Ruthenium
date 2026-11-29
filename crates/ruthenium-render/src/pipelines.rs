@@ -48,10 +48,13 @@ pub enum PipelineId {
     ModelPattern,
     ModelTranslucent,
     ModelTranslucentFront,
-    /// Repeating cutout translucent (wind charge, energy swirl) and additive emissive
-    /// eyes (spider, enderman, phantom, breeze, warden).
+    /// Repeating cutout translucent (wind charge, energy swirl), unshaded emissive eyes
+    /// (`RenderPipelines.EYES`: spider, enderman, phantom, copper golem, creaking), and
+    /// directionally shaded translucent emissive (`RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`:
+    /// breeze eyes, warden bioluminescent layers).
     ModelRepeatTranslucent,
     ModelEyes,
+    ModelEmissive,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
     LitQuadSolid,
     LitQuadCutout,
@@ -107,7 +110,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 55] = [
+    pub const ALL: [PipelineId; 56] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -134,6 +137,7 @@ impl PipelineId {
         PipelineId::ModelTranslucentFront,
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
+        PipelineId::ModelEmissive,
         PipelineId::LitQuadSolid,
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
@@ -396,6 +400,15 @@ impl PipelineId {
                 Depth::Test,
                 false,
             ),
+            PipelineId::ModelEmissive => model(
+                "model_emissive",
+                &shaders::MODEL_CUTOUT_FACES_FRAG,
+                // `RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`: `ALPHA_CUTOUT 0.1`,
+                // `PER_FACE_LIGHTING`, `BlendFunction.TRANSLUCENT`, no depth write, no cull.
+                Blend::Alpha,
+                Depth::Test,
+                false,
+            ),
             PipelineId::LitQuadSolid => GraphicsDesc {
                 name: "lit_quad_solid",
                 vertex: shaders::LIT_QUAD_VERT.words(),
@@ -583,6 +596,10 @@ mod tests {
         for (i, id) in PipelineId::ALL.iter().enumerate() {
             assert_eq!(id.index(), i);
         }
+        let emissive = PipelineId::ModelEmissive.desc();
+        assert_eq!(emissive.blend, Blend::Alpha);
+        assert_eq!(emissive.depth, Depth::Test);
+        assert!(!emissive.cull_back);
     }
 
     #[test]

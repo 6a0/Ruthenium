@@ -2639,18 +2639,25 @@ impl Entities {
             e.delta = new_delta;
             e.set_y_rot(y);
             e.set_x_rot(x);
-            let (old, _, _, _) = crate::player::calculate_absolute(
-                e.old_position,
-                [0.0; 3],
-                0.0,
-                0.0,
-                position,
-                delta,
-                y_rot,
-                x_rot,
-                relatives,
-            );
-            e.old_position = old;
+            if matches!(
+                e.look,
+                Some(look::Look::ItemFrame { .. } | look::Look::Painting { .. })
+            ) {
+                e.old_position = e.position;
+            } else {
+                let (old, _, _, _) = crate::player::calculate_absolute(
+                    e.old_position,
+                    [0.0; 3],
+                    0.0,
+                    0.0,
+                    position,
+                    delta,
+                    y_rot,
+                    x_rot,
+                    relatives,
+                );
+                e.old_position = old;
+            }
         }
         e.on_ground = on_ground;
         self.moved(id);
@@ -5234,6 +5241,22 @@ mod tests {
         let ent = entities.entities.get(&200).unwrap();
         assert_eq!(ent.position, want_south);
         assert_eq!(ent.codec_base, want_south);
+
+        // Non-interpolated teleport snaps both position and old_position to the wall center.
+        let mut player = LocalPlayer::new();
+        let far = play::PositionChange {
+            position: [200.0, 70.0, 200.0],
+            delta: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            relatives: 0,
+        };
+        entities.teleport(200, &far, false, &mut player);
+        let want_far = [200.5, 70.5, 200.03125];
+        let ent = entities.entities.get(&200).unwrap();
+        assert_eq!(ent.position, want_far);
+        assert_eq!(ent.old_position, want_far);
+        assert_eq!(ent.codec_base, want_far);
     }
 
     #[test]

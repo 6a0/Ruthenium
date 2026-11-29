@@ -707,9 +707,13 @@ const SKIN_INVISIBLE: u8 = 6;
 const ITEM_SORTED: u8 = 7;
 /// Repeating cutout translucent (wind charge, energy swirl), sorted back to front.
 const REPEAT_TRANSLUCENT: u8 = 8;
-/// Emissive eyes (spider, enderman, phantom, breeze, warden), blended as translucent.
+/// Emissive eyes (`RenderTypes.eyes`: spider, enderman, phantom, copper golem, creaking),
+/// blended as translucent without directional shading.
 const EYES: u8 = 9;
-const LAYERS: [PipelineId; 10] = [
+/// Directionally shaded translucent emissive (`RenderTypes.entityTranslucentEmissive`:
+/// breeze eyes, warden bioluminescent layers), alpha-cutout and translucent without depth write.
+const EMISSIVE: u8 = 10;
+const LAYERS: [PipelineId; 11] = [
     PipelineId::ModelSolid,
     PipelineId::ModelCutout,
     PipelineId::ModelCutoutFaces,
@@ -720,6 +724,7 @@ const LAYERS: [PipelineId; 10] = [
     PipelineId::ModelTranslucentFront,
     PipelineId::ModelRepeatTranslucent,
     PipelineId::ModelEyes,
+    PipelineId::ModelEmissive,
 ];
 
 /// Dynamic per-corner lit quad buckets, matching [`LIT_PIPELINES`].

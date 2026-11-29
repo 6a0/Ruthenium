@@ -97,6 +97,10 @@ pub(super) struct MobSpec {
     pub baby_age_scale: f32,
     pub flip_degrees: f32,
     pub fullbright: bool,
+    /// Uses `RenderTypes::entityCutoutCull` (back-face culling enabled) for the adult model.
+    pub cull_back: bool,
+    /// Uses `RenderTypes::entityCutoutCull` (back-face culling enabled) for the baby model.
+    pub baby_cull_back: bool,
     pub family: AnimFamily,
     pub dynamic_scale: DynamicScale,
 }
@@ -120,6 +124,8 @@ const fn mob(
         baby_age_scale: 0.5,
         flip_degrees: 90.0,
         fullbright: false,
+        cull_back: false,
+        baby_cull_back: false,
         family,
         dynamic_scale: DynamicScale::None,
     }
@@ -881,15 +887,20 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         0.5,
         AnimFamily::Axolotl,
     ),
-    mob(
-        "minecraft:bat",
-        "minecraft:bat#main",
-        None,
-        "bat/bat",
-        None,
-        0.25,
-        AnimFamily::Bat,
-    ),
+    // `BatModel`: `RenderTypes::entityCutoutCull` (zero-thickness ears/wings/feet).
+    MobSpec {
+        cull_back: true,
+        baby_cull_back: true,
+        ..mob(
+            "minecraft:bat",
+            "minecraft:bat#main",
+            None,
+            "bat/bat",
+            None,
+            0.25,
+            AnimFamily::Bat,
+        )
+    },
     mob(
         "minecraft:breeze",
         "minecraft:breeze#main",
@@ -1055,8 +1066,10 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
         0.15,
         AnimFamily::Fish,
     ),
+    // `BabyTurtleModel`: `RenderTypes::entityCutoutCull` (zero-thickness baby legs).
     MobSpec {
         baby_age_scale: 0.249,
+        baby_cull_back: true,
         ..mob(
             "minecraft:turtle",
             "minecraft:turtle#main",
@@ -1165,6 +1178,13 @@ const EXTRA_MOB_TEXTURES: &[&str] = &[
     "sulfur_cube/sulfur_cube_inner",
     "breeze/breeze_eyes",
     "breeze/breeze_wind",
+    "copper_golem/copper_golem_exposed",
+    "copper_golem/copper_golem_weathered",
+    "copper_golem/copper_golem_oxidized",
+    "copper_golem/copper_golem_eyes",
+    "copper_golem/copper_golem_eyes_exposed",
+    "copper_golem/copper_golem_eyes_weathered",
+    "copper_golem/copper_golem_eyes_oxidized",
     "creaking/creaking_eyes",
     "warden/warden_bioluminescent_layer",
     "warden/warden_pulsating_spots_1",
@@ -2105,6 +2125,43 @@ fn jeb_colour(age_ticks: i32, partial: f32) -> u32 {
     record_colour(rgb)
 }
 
+/// `CopperGolemOxidationLevels`: body texture by weathering state (`0..=3`).
+fn copper_golem_body_texture(weather: u8) -> &'static str {
+    match weather {
+        1 => "copper_golem/copper_golem_exposed",
+        2 => "copper_golem/copper_golem_weathered",
+        3 => "copper_golem/copper_golem_oxidized",
+        _ => "copper_golem/copper_golem",
+    }
+}
+
+/// `CopperGolemOxidationLevels`: emissive eye texture by weathering state (`0..=3`).
+fn copper_golem_eye_texture(weather: u8) -> &'static str {
+    match weather {
+        1 => "copper_golem/copper_golem_eyes_exposed",
+        2 => "copper_golem/copper_golem_eyes_weathered",
+        3 => "copper_golem/copper_golem_eyes_oxidized",
+        _ => "copper_golem/copper_golem_eyes",
+    }
+}
+
+/// Base render layer and tint for a mob's body: `entityCutoutCull` (`CUTOUT`) for models
+/// with back-face culling (`BatModel`, `BabyTurtleModel`), `entityCutout` (`CUTOUT_FACES`)
+/// for the rest, or `SKIN_INVISIBLE` when translucent-invisible.
+fn mob_base_layer(spec: &MobSpec, baby: bool, invisible: bool) -> (u8, u32) {
+    if invisible {
+        (SKIN_INVISIBLE, INVISIBLE)
+    } else if if baby {
+        spec.baby_cull_back
+    } else {
+        spec.cull_back
+    } {
+        (CUTOUT, WHITE)
+    } else {
+        (CUTOUT_FACES, WHITE)
+    }
+}
+
 impl BlockEntityRenderer {
     /// Looks up a mob texture, queueing a lazy GPU upload on first sight so unused mob
     /// textures consume zero `TextureTable` slots.
@@ -2264,6 +2321,9 @@ impl BlockEntityRenderer {
                 },
             ) => {
                 format!("shulker/shulker_{}", DYES[usize::from(*c).min(15)])
+            }
+            ("minecraft:copper_golem", MobExtra::CopperGolem { weather, .. }) => {
+                copper_golem_body_texture(*weather).to_owned()
             }
             _ => {
                 if e.baby {
@@ -2496,11 +2556,7 @@ impl BlockEntityRenderer {
             dragon_pose,
         };
 
-        let (base_render_layer, base_colour) = if mob.invisible {
-            (SKIN_INVISIBLE, INVISIBLE)
-        } else {
-            (CUTOUT_FACES, WHITE)
-        };
+        let (base_render_layer, base_colour) = mob_base_layer(spec, e.baby, mob.invisible);
 
         // Base mob body.
         self.add_layer(
@@ -2876,12 +2932,14 @@ impl BlockEntityRenderer {
                 }
             }
             "minecraft:breeze" => {
+                // `BreezeEyesLayer`: `RenderTypes.breezeEyes` -> `ENTITY_TRANSLUCENT_EMISSIVE`,
+                // which is fullbright but keeps two-light directional shading (no `UNSHADED`).
                 if let Some(t) = self.mob_texture("breeze/breeze_eyes", textures) {
                     self.add_layer(
                         "minecraft:breeze#eyes",
                         at,
-                        (EYES, t, WHITE, Glint::None),
-                        fullbright_light | UNSHADED,
+                        (EMISSIVE, t, WHITE, Glint::None),
+                        fullbright_light,
                         false,
                         away_f,
                         |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
@@ -2898,6 +2956,27 @@ impl BlockEntityRenderer {
                         away_f,
                         |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                     );
+                }
+            }
+            "minecraft:copper_golem" => {
+                // `CopperGolemRenderer`: `LivingEntityEmissiveLayer` with `RenderTypes::eyes`
+                // and `alwaysVisible = false`.
+                if !mob.invisible {
+                    let weather = match mob.extra {
+                        MobExtra::CopperGolem { weather, .. } => weather,
+                        _ => 0,
+                    };
+                    if let Some(t) = self.mob_texture(copper_golem_eye_texture(weather), textures) {
+                        self.add_layer(
+                            layer_name,
+                            at,
+                            (EYES, t, WHITE, Glint::None),
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
                 }
             }
             "minecraft:creaking" => {
@@ -2929,81 +3008,89 @@ impl BlockEntityRenderer {
                 }
             }
             "minecraft:warden" => {
-                let white_alpha = |a: f32| -> u32 {
-                    ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | 0x00FF_FFFF
-                };
-                if let Some(t) = self.mob_texture("warden/warden_bioluminescent_layer", textures) {
-                    self.add_layer(
-                        "minecraft:warden#bioluminescent",
-                        at,
-                        (EYES, t, WHITE, Glint::None),
-                        fullbright_light | UNSHADED,
-                        false,
-                        away_f,
-                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                    );
-                }
-                let spot1 = (mth::cos(f64::from(age * 0.045)) * 0.25).max(0.0);
-                if spot1 > 1.0e-5
-                    && let Some(t) = self.mob_texture("warden/warden_pulsating_spots_1", textures)
-                {
-                    self.add_layer(
-                        "minecraft:warden#pulsating_spots",
-                        at,
-                        (EYES, t, white_alpha(spot1), Glint::None),
-                        fullbright_light | UNSHADED,
-                        false,
-                        away_f,
-                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                    );
-                }
-                let spot2 = (mth::cos(f64::from(age * 0.045 + PI)) * 0.25).max(0.0);
-                if spot2 > 1.0e-5
-                    && let Some(t) = self.mob_texture("warden/warden_pulsating_spots_2", textures)
-                {
-                    self.add_layer(
-                        "minecraft:warden#pulsating_spots",
-                        at,
-                        (EYES, t, white_alpha(spot2), Glint::None),
-                        fullbright_light | UNSHADED,
-                        false,
-                        away_f,
-                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                    );
-                }
-                if let MobExtra::Warden {
-                    tendril,
-                    tendril_old,
-                    heart,
-                    heart_old,
-                    ..
-                } = mob.extra
-                {
-                    let ta = mth::lerp(partial, tendril_old as f32, tendril as f32) / 10.0;
-                    if ta > 1.0e-5 {
+                // `WardenRenderer`: five `LivingEntityEmissiveLayer`s with
+                // `RenderTypes::entityTranslucentEmissive` and `alwaysVisible = false`.
+                if !mob.invisible {
+                    let white_alpha = |a: f32| -> u32 {
+                        ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | 0x00FF_FFFF
+                    };
+                    if let Some(t) =
+                        self.mob_texture("warden/warden_bioluminescent_layer", textures)
+                    {
                         self.add_layer(
-                            "minecraft:warden#tendrils",
+                            "minecraft:warden#bioluminescent",
                             at,
-                            (EYES, base_tex, white_alpha(ta), Glint::None),
-                            fullbright_light | UNSHADED,
-                            false,
+                            (EMISSIVE, t, WHITE, Glint::None),
+                            fullbright_light,
+                            mob.hurt,
                             away_f,
                             |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                         );
                     }
-                    let ha = mth::lerp(partial, heart_old as f32, heart as f32) / 10.0;
-                    if ha > 1.0e-5
-                        && let Some(t) = self.mob_texture("warden/warden_heart", textures)
+                    let spot1 = (mth::cos(f64::from(age * 0.045)) * 0.25).max(0.0);
+                    if spot1 > 1.0e-5
+                        && let Some(t) =
+                            self.mob_texture("warden/warden_pulsating_spots_1", textures)
                     {
                         self.add_layer(
-                            "minecraft:warden#heart",
+                            "minecraft:warden#pulsating_spots",
                             at,
-                            (EYES, t, white_alpha(ha), Glint::None),
-                            fullbright_light | UNSHADED,
-                            false,
+                            (EMISSIVE, t, white_alpha(spot1), Glint::None),
+                            fullbright_light,
+                            mob.hurt,
                             away_f,
                             |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                         );
+                    }
+                    let spot2 = (mth::cos(f64::from(age * 0.045 + PI)) * 0.25).max(0.0);
+                    if spot2 > 1.0e-5
+                        && let Some(t) =
+                            self.mob_texture("warden/warden_pulsating_spots_2", textures)
+                    {
+                        self.add_layer(
+                            "minecraft:warden#pulsating_spots",
+                            at,
+                            (EMISSIVE, t, white_alpha(spot2), Glint::None),
+                            fullbright_light,
+                            mob.hurt,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
+                    if let MobExtra::Warden {
+                        tendril,
+                        tendril_old,
+                        heart,
+                        heart_old,
+                        ..
+                    } = mob.extra
+                    {
+                        let ta = mth::lerp(partial, tendril_old as f32, tendril as f32) / 10.0;
+                        if ta > 1.0e-5 {
+                            self.add_layer(
+                                "minecraft:warden#tendrils",
+                                at,
+                                (EMISSIVE, base_tex, white_alpha(ta), Glint::None),
+                                fullbright_light,
+                                mob.hurt,
+                                away_f,
+                                |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                            );
+                        }
+                        let ha = mth::lerp(partial, heart_old as f32, heart as f32) / 10.0;
+                        if ha > 1.0e-5
+                            && let Some(t) = self.mob_texture("warden/warden_heart", textures)
+                        {
+                            self.add_layer(
+                                "minecraft:warden#heart",
+                                at,
+                                (EMISSIVE, t, white_alpha(ha), Glint::None),
+                                fullbright_light,
+                                mob.hurt,
+                                away_f,
+                                |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                            );
+                        }
                     }
                 }
             }
@@ -3641,6 +3728,138 @@ mod tests {
             for path in mob_texture_paths() {
                 let file = tex_root.join(format!("{path}.png"));
                 assert!(file.exists(), "missing 26.3 mob texture: {path}.png");
+            }
+        }
+    }
+
+    #[test]
+    fn bat_and_baby_turtle_use_backface_culled_cutout() {
+        let bat = MOB_SPECS.iter().find(|s| s.key == "minecraft:bat").unwrap();
+        let turtle = MOB_SPECS
+            .iter()
+            .find(|s| s.key == "minecraft:turtle")
+            .unwrap();
+        let zombie = MOB_SPECS
+            .iter()
+            .find(|s| s.key == "minecraft:zombie")
+            .unwrap();
+
+        assert_eq!(mob_base_layer(bat, false, false), (CUTOUT, WHITE));
+        assert_eq!(mob_base_layer(turtle, false, false), (CUTOUT_FACES, WHITE));
+        assert_eq!(mob_base_layer(turtle, true, false), (CUTOUT, WHITE));
+        assert_eq!(mob_base_layer(zombie, false, false), (CUTOUT_FACES, WHITE));
+        assert_eq!(
+            mob_base_layer(bat, false, true),
+            (SKIN_INVISIBLE, INVISIBLE)
+        );
+    }
+
+    #[test]
+    fn copper_golem_weathering_selects_body_and_eye_textures() {
+        let paths = mob_texture_paths();
+        let expected = [
+            (
+                0,
+                "copper_golem/copper_golem",
+                "copper_golem/copper_golem_eyes",
+            ),
+            (
+                1,
+                "copper_golem/copper_golem_exposed",
+                "copper_golem/copper_golem_eyes_exposed",
+            ),
+            (
+                2,
+                "copper_golem/copper_golem_weathered",
+                "copper_golem/copper_golem_eyes_weathered",
+            ),
+            (
+                3,
+                "copper_golem/copper_golem_oxidized",
+                "copper_golem/copper_golem_eyes_oxidized",
+            ),
+        ];
+        for (weather, body, eyes) in expected {
+            assert_eq!(copper_golem_body_texture(weather), body);
+            assert_eq!(copper_golem_eye_texture(weather), eyes);
+            assert!(paths.iter().any(|p| p == body), "missing {body}");
+            assert!(paths.iter().any(|p| p == eyes), "missing {eyes}");
+        }
+    }
+
+    #[test]
+    fn skeleton_bow_transform_matches_vanilla_26_3() {
+        // Golden 3x4 matrix from vanilla 26.3 `SkeletonModel` (ageInTicks = 100, bodyRot = 0,
+        // idle) + `SkeletonModel.translateToHand(RIGHT)` + `ItemInHandLayer` + `bow.json`
+        // `thirdperson_righthand` `ItemTransform.apply(false)`.
+        let want: [[f32; 4]; 3] = [
+            [0.122_723, 0.097_818, 0.886_211, -0.805_459],
+            [0.675_442, -0.594_135, -0.027_957, 0.880_676],
+            [0.581_994, 0.668_906, -0.154_427, -0.557_723],
+        ];
+        let at = Affine::IDENTITY
+            .rotate_y(180.0 * DEGREES)
+            .scale([-1.0, -1.0, 1.0])
+            .translate([0.0, -1.501, 0.0]);
+        let anims = Animations::default();
+        let state = AnimState {
+            age: 100.0,
+            walk_pos: 0.0,
+            walk_speed: 0.0,
+            body_rot: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            swing: 0.0,
+            swing_off_hand: false,
+            left_handed: false,
+            aggressive: false,
+            holding_bow: true,
+            holding_crossbow: false,
+            holding_item: true,
+            holding_either: true,
+            baby: false,
+            age_scale: 1.0,
+            health_ratio: 1.0,
+            partial: 0.0,
+            extra: &MobExtra::None,
+            axolotl_pose: None,
+            dragon_pose: None,
+        };
+        let family = MOB_SPECS
+            .iter()
+            .find(|s| s.key == "minecraft:skeleton")
+            .unwrap()
+            .family;
+        let mut arm = Moved {
+            position: [-5.0, 2.0, 0.0],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            skip_draw: false,
+            then: Affine::IDENTITY,
+        };
+        let _ = pose_part(&anims, family, &state, "right_arm", &mut arm);
+        // `SkeletonModel.translateToHand`: 1-texel inward shift before arm rotation.
+        arm.position[0] += 1.0;
+        let arm_t = Affine::IDENTITY
+            .translate(arm.position.map(|c| c / 16.0))
+            .rotate_z(arm.rotation[2])
+            .rotate_y(arm.rotation[1])
+            .rotate_x(arm.rotation[0]);
+        let hand_t = hand_at(at, arm_t, false);
+        let bow = ItemTransform {
+            rotation: [-80.0, 260.0, -40.0],
+            translation: [-1.0 / 16.0, -2.0 / 16.0, 2.5 / 16.0],
+            scale: [0.9; 3],
+        };
+        let placed = place_item(hand_t, Some(bow), false);
+        for r in 0..3 {
+            for c in 0..4 {
+                assert!(
+                    (placed.0[r][c] - want[r][c]).abs() < 1e-4,
+                    "row={r} col={c}: got {} want {}",
+                    placed.0[r][c],
+                    want[r][c]
+                );
             }
         }
     }
