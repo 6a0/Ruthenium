@@ -159,6 +159,59 @@ impl SwingState {
     }
 }
 
+/// `ElytraAnimationState`: wing angles (radians) smoothed 30% per tick toward the
+/// fall-flying, crouching or resting pose.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ElytraAnim {
+    pub rot: [f32; 3],
+    pub old: [f32; 3],
+}
+
+impl ElytraAnim {
+    /// Resting (standing) wing pose (`15°`, `0°`, `-15°`), used as an armour stand's steady pose.
+    pub const fn resting() -> ElytraAnim {
+        let rest = [0.261_799_4, 0.0, -0.261_799_4];
+        ElytraAnim {
+            rot: rest,
+            old: rest,
+        }
+    }
+
+    /// `ElytraAnimationState.tick` (`ElytraAnimationState.java:21-52`).
+    pub fn tick(&mut self, fall_flying: bool, crouching: bool, delta: [f64; 3]) {
+        self.old = self.rot;
+        let target = if fall_flying {
+            let ratio = if delta[1] < 0.0 {
+                let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                if len > 0.0 {
+                    1.0 - ((-delta[1] / len).powf(1.5)) as f32
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            [
+                mth::lerp(ratio, 0.261_799_4, 0.349_065_84),
+                0.0,
+                mth::lerp(ratio, -0.261_799_4, -std::f32::consts::FRAC_PI_2),
+            ]
+        } else if crouching {
+            [0.698_131_7, 0.087_266_46, -std::f32::consts::FRAC_PI_4]
+        } else {
+            [0.261_799_4, 0.0, -0.261_799_4]
+        };
+        for i in 0..3 {
+            self.rot[i] += (target[i] - self.rot[i]) * 0.3;
+        }
+    }
+
+    /// Interpolated `[rot_x, rot_y, rot_z]` at `partial` (`ElytraAnimationState.getRot*`).
+    pub fn at(&self, partial: f32) -> [f32; 3] {
+        std::array::from_fn(|i| mth::lerp(partial, self.old[i], self.rot[i]))
+    }
+}
+
 /// `WalkAnimationState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Walk {
@@ -195,6 +248,7 @@ pub struct Avatar {
     hurt_time: i32,
     death_time: i32,
     fall_fly_ticks: i32,
+    elytra: ElytraAnim,
     /// The movement it eases into, and the steps left.
     movement: [f64; 3],
     movement_old: [f64; 3],
@@ -297,6 +351,8 @@ pub struct AvatarRecord {
     pub held: [Stack; 2],
     /// What it wears on its head, chest, legs and feet ([`WORN_HEAD`] to [`WORN_FEET`]).
     pub worn: [Stack; 4],
+    /// Elytra wing animation angles (`ElytraAnimationState`).
+    pub elytra: ElytraAnim,
 }
 
 /// The places of [`AvatarRecord::worn`].
@@ -348,6 +404,7 @@ impl Avatar {
             hurt_time: 0,
             death_time: 0,
             fall_fly_ticks: 0,
+            elytra: ElytraAnim::default(),
             movement,
             movement_old: [0.0; 3],
             movement_target: [0.0; 3],
@@ -573,6 +630,11 @@ impl Avatar {
         } else {
             0
         };
+        self.elytra.tick(
+            self.flags & FLAG_FALL_FLYING != 0,
+            e.pose == pose::CROUCHING,
+            self.movement,
+        );
         if self.player {
             self.walk(e);
         }
@@ -694,6 +756,7 @@ impl Avatar {
             vehicle_body: None,
             held: [self.main_hand.clone(), self.off_hand.clone()],
             worn: self.worn.clone(),
+            elytra: self.elytra,
         }
     }
 

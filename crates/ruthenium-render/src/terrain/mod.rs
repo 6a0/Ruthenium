@@ -6,8 +6,8 @@ pub(crate) mod facing;
 mod fluid;
 mod lightmap;
 pub(crate) mod medium;
-mod mesher;
-mod smooth;
+pub(crate) mod mesher;
+pub(crate) mod smooth;
 mod sort;
 pub(crate) mod table;
 #[cfg(test)]

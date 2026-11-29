@@ -499,8 +499,92 @@ pub const WEATHER: Record = Record {
     ],
 };
 
+/// One dynamic quad with per-corner position, UV, colour and light (end crystal beams,
+/// smoothly lit falling blocks).
+pub const LIT_QUAD: Record = Record {
+    name: "lit_quad",
+    doc: "One dynamic per-corner lit quad: record number gl_InstanceIndex from the offset in push constants.",
+    fields: &[
+        Field {
+            name: "a",
+            ty: Ty::Vec3,
+            doc: "First corner, in blocks relative to the camera.",
+        },
+        Field {
+            name: "b",
+            ty: Ty::Vec3,
+            doc: "Second corner.",
+        },
+        Field {
+            name: "c",
+            ty: Ty::Vec3,
+            doc: "Third corner.",
+        },
+        Field {
+            name: "d",
+            ty: Ty::Vec3,
+            doc: "Fourth corner.",
+        },
+        Field {
+            name: "uv_a",
+            ty: Ty::Vec2,
+            doc: "Texture coordinate at the first corner.",
+        },
+        Field {
+            name: "uv_b",
+            ty: Ty::Vec2,
+            doc: "At the second.",
+        },
+        Field {
+            name: "uv_c",
+            ty: Ty::Vec2,
+            doc: "At the third.",
+        },
+        Field {
+            name: "uv_d",
+            ty: Ty::Vec2,
+            doc: "At the fourth.",
+        },
+        Field {
+            name: "col_a",
+            ty: Ty::Uint,
+            doc: "RGBA8 colour at the first corner.",
+        },
+        Field {
+            name: "col_b",
+            ty: Ty::Uint,
+            doc: "At the second.",
+        },
+        Field {
+            name: "col_c",
+            ty: Ty::Uint,
+            doc: "At the third.",
+        },
+        Field {
+            name: "col_d",
+            ty: Ty::Uint,
+            doc: "At the fourth.",
+        },
+        Field {
+            name: "light_ab",
+            ty: Ty::Uint,
+            doc: "Packed light (block in low byte, sky in next, 0..240) for corner a in the low half and b in the high.",
+        },
+        Field {
+            name: "light_cd",
+            ty: Ty::Uint,
+            doc: "The same for corners c and d.",
+        },
+        Field {
+            name: "texture",
+            ty: Ty::Uint,
+            doc: "An index into the texture table.",
+        },
+    ],
+};
+
 /// Every record `world.glsl` has accessors for.
-pub const RECORDS: [&Record; 12] = [
+pub const RECORDS: [&Record; 13] = [
     &WORLD,
     &WORLD_MATRIX,
     &SECTION,
@@ -513,6 +597,7 @@ pub const RECORDS: [&Record; 12] = [
     &LINE,
     &CRACK,
     &WEATHER,
+    &LIT_QUAD,
 ];
 
 /// The text of `glsl/include/world.glsl`.

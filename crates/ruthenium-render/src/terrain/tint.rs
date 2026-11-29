@@ -131,6 +131,33 @@ impl BiomeTints {
             .or(self.plains)
             .and_then(|i| self.biomes.get(i))
     }
+
+    /// One block's biome colour of `kind` at `(x, z)` without biome blend
+    /// (`MovingBlockRenderState.getBlockTint`), as `0xRRGGBB`.
+    pub(crate) fn colour_at(
+        &self,
+        biome: Option<u16>,
+        kind: BiomeColour,
+        x: i32,
+        z: i32,
+    ) -> Option<u32> {
+        let tint = self.of(biome)?;
+        let argb = match kind {
+            BiomeColour::Grass if tint.swamp => {
+                let ground = f64::from(biome_info(f64::from(x) * 0.0225, f64::from(z) * 0.0225));
+                if ground < -0.1 {
+                    SWAMP_DARK
+                } else {
+                    SWAMP_LIGHT
+                }
+            }
+            BiomeColour::Grass => tint.grass,
+            BiomeColour::Foliage => tint.foliage,
+            BiomeColour::DryFoliage => tint.dry_foliage,
+            BiomeColour::Water => tint.water,
+        };
+        Some(argb & 0xFF_FFFF)
+    }
 }
 
 /// The widest Biome Blend: 15 x 15 columns.

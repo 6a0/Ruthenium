@@ -267,7 +267,7 @@ unsafe fn draw_world(
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
             models.draw(
-                pass, frame_data, view, &look.fog, *cardinal, *lightmap, *indices,
+                pass, frame_data, view, &look.fog, *cardinal, *lightmap, *indices, size,
             );
         }
     }
@@ -1789,6 +1789,7 @@ impl Renderer {
                 view_distance: w.view_distance,
                 partial: w.partial_tick,
                 sky_darken: look.sky_darken,
+                screen: seen.size,
             };
             if self.show_players {
                 renderer.gather_players(models, w.scene, w.frame, &seen, &self.textures);

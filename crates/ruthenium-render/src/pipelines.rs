@@ -48,6 +48,15 @@ pub enum PipelineId {
     ModelPattern,
     ModelTranslucent,
     ModelTranslucentFront,
+    /// Repeating cutout translucent (wind charge, energy swirl) and additive emissive
+    /// eyes (spider, enderman, phantom, breeze, warden).
+    ModelRepeatTranslucent,
+    ModelEyes,
+    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
+    LitQuadSolid,
+    LitQuadCutout,
+    LitQuadCutoutRepeat,
+    LitQuadTranslucent,
     /// The text on signs, and what surrounds it where it glows.
     SignText,
     SignOutline,
@@ -94,7 +103,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 47] = [
+    pub const ALL: [PipelineId; 53] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -119,6 +128,12 @@ impl PipelineId {
         PipelineId::ModelPattern,
         PipelineId::ModelTranslucent,
         PipelineId::ModelTranslucentFront,
+        PipelineId::ModelRepeatTranslucent,
+        PipelineId::ModelEyes,
+        PipelineId::LitQuadSolid,
+        PipelineId::LitQuadCutout,
+        PipelineId::LitQuadCutoutRepeat,
+        PipelineId::LitQuadTranslucent,
         PipelineId::SignText,
         PipelineId::SignOutline,
         PipelineId::NameTag,
@@ -347,6 +362,61 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelRepeatTranslucent => model(
+                "model_repeat_translucent",
+                &shaders::MODEL_REPEAT_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelEyes => model(
+                "model_eyes",
+                &shaders::MODEL_SOLID_FRAG,
+                // `RenderPipelines.EYES`: `BlendFunction.TRANSLUCENT`.
+                Blend::Alpha,
+                Depth::Test,
+                false,
+            ),
+            PipelineId::LitQuadSolid => GraphicsDesc {
+                name: "lit_quad_solid",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_SOLID_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
+            },
+            PipelineId::LitQuadCutout => GraphicsDesc {
+                name: "lit_quad_cutout",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_CUTOUT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: false,
+            },
+            PipelineId::LitQuadCutoutRepeat => GraphicsDesc {
+                name: "lit_quad_cutout_repeat",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_REPEAT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Opaque,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: false,
+            },
+            PipelineId::LitQuadTranslucent => GraphicsDesc {
+                name: "lit_quad_translucent",
+                vertex: shaders::LIT_QUAD_VERT.words(),
+                fragment: shaders::MODEL_CUTOUT_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Alpha,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: false,
+            },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
             PipelineId::SignOutline => sign(
                 "sign_outline",

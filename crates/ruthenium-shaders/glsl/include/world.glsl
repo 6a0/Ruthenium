@@ -336,3 +336,81 @@ uint weather_alpha(uint at) {
 uint weather_light(uint at) {
     return frame_words[at + 11u];
 }
+
+// One dynamic per-corner lit quad: record number gl_InstanceIndex from the offset in push constants.
+#define LIT_QUAD_WORDS 27u
+
+// First corner, in blocks relative to the camera.
+vec3 lit_quad_a(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]));
+}
+
+// Second corner.
+vec3 lit_quad_b(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 3u]), uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]));
+}
+
+// Third corner.
+vec3 lit_quad_c(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 6u]), uintBitsToFloat(frame_words[at + 7u]), uintBitsToFloat(frame_words[at + 8u]));
+}
+
+// Fourth corner.
+vec3 lit_quad_d(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 9u]), uintBitsToFloat(frame_words[at + 10u]), uintBitsToFloat(frame_words[at + 11u]));
+}
+
+// Texture coordinate at the first corner.
+vec2 lit_quad_uv_a(uint at) {
+    return vec2(uintBitsToFloat(frame_words[at + 12u]), uintBitsToFloat(frame_words[at + 13u]));
+}
+
+// At the second.
+vec2 lit_quad_uv_b(uint at) {
+    return vec2(uintBitsToFloat(frame_words[at + 14u]), uintBitsToFloat(frame_words[at + 15u]));
+}
+
+// At the third.
+vec2 lit_quad_uv_c(uint at) {
+    return vec2(uintBitsToFloat(frame_words[at + 16u]), uintBitsToFloat(frame_words[at + 17u]));
+}
+
+// At the fourth.
+vec2 lit_quad_uv_d(uint at) {
+    return vec2(uintBitsToFloat(frame_words[at + 18u]), uintBitsToFloat(frame_words[at + 19u]));
+}
+
+// RGBA8 colour at the first corner.
+uint lit_quad_col_a(uint at) {
+    return frame_words[at + 20u];
+}
+
+// At the second.
+uint lit_quad_col_b(uint at) {
+    return frame_words[at + 21u];
+}
+
+// At the third.
+uint lit_quad_col_c(uint at) {
+    return frame_words[at + 22u];
+}
+
+// At the fourth.
+uint lit_quad_col_d(uint at) {
+    return frame_words[at + 23u];
+}
+
+// Packed light (block in low byte, sky in next, 0..240) for corner a in the low half and b in the high.
+uint lit_quad_light_ab(uint at) {
+    return frame_words[at + 24u];
+}
+
+// The same for corners c and d.
+uint lit_quad_light_cd(uint at) {
+    return frame_words[at + 25u];
+}
+
+// An index into the texture table.
+uint lit_quad_texture(uint at) {
+    return frame_words[at + 26u];
+}

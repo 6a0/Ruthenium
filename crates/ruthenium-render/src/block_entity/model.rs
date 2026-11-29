@@ -1,6 +1,8 @@
 //! The models block entities are drawn from, made flat: one list of quads for all of them,
 //! and per model its parts with their places in that list and in each other.
 
+use std::collections::HashMap;
+
 use ruthenium_prepare::exporters::{ModelFace, ModelLayers, ModelPart};
 
 use super::affine::Affine;
@@ -59,13 +61,19 @@ pub enum Model {
         small: bool,
         piece: u8,
     },
+    /// Elytra wings, adult or baby (also used by small armour stands).
+    Elytra {
+        baby: bool,
+    },
+    /// A fishing bobber: one square turned to the camera (`FishingHookRenderer`).
+    FishingHook,
 }
 
 /// The pictures an experience orb has.
 pub const ORBS: u8 = 11;
 
 impl Model {
-    pub const ALL: [Model; 52] = [
+    pub const ALL: [Model; 55] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -166,6 +174,9 @@ impl Model {
             small: true,
             piece: 3,
         },
+        Model::Elytra { baby: false },
+        Model::Elytra { baby: true },
+        Model::FishingHook,
     ];
 
     /// The game's model layer.
@@ -213,6 +224,10 @@ impl Model {
                 ];
                 (if small { SMALL } else { LARGE })[usize::from(piece.min(3))]
             }
+            Model::Elytra { baby: false } => "minecraft:elytra#main",
+            Model::Elytra { baby: true } => "minecraft:elytra_baby#main",
+            // (Made here: see [`Model::made`].)
+            Model::FishingHook => "ruthenium:fishing_hook#main",
             Model::Armour { slim, piece } => {
                 const WIDE: [&str; 4] = [
                     "minecraft:player#helmet",
@@ -232,30 +247,48 @@ impl Model {
     }
 
     /// A model that is no layer of the game's but geometry its renderer writes out
-    /// (`ExperienceOrbRenderer.submit`: a square of one block, a quarter of it below
-    /// its entity, with the sixteenth of the sheet that is its picture).
+    /// (`ExperienceOrbRenderer.submit`, `FishingHookRenderer.submit`).
     fn made(self) -> Option<ModelPart> {
-        let Model::Orb(icon) = self else {
-            return None;
-        };
-        let icon = icon.min(ORBS - 1);
-        let (u0, v0) = (f32::from(icon % 4) / 4.0, f32::from(icon / 4) / 4.0);
-        let (u1, v1) = (u0 + 0.25, v0 + 0.25);
-        Some(ModelPart {
-            position: [0.0; 3],
-            rotation: [0.0; 3],
-            scale: [1.0; 3],
-            faces: vec![ModelFace {
-                normal: [0.0, 1.0, 0.0],
-                corners: [
-                    [-8.0, -4.0, 0.0, u0, v1],
-                    [8.0, -4.0, 0.0, u1, v1],
-                    [8.0, 12.0, 0.0, u1, v0],
-                    [-8.0, 12.0, 0.0, u0, v0],
-                ],
-            }],
-            children: Vec::new(),
-        })
+        match self {
+            Model::Orb(icon) => {
+                let icon = icon.min(ORBS - 1);
+                let (u0, v0) = (f32::from(icon % 4) / 4.0, f32::from(icon / 4) / 4.0);
+                let (u1, v1) = (u0 + 0.25, v0 + 0.25);
+                Some(ModelPart {
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: [1.0; 3],
+                    faces: vec![ModelFace {
+                        normal: [0.0, 1.0, 0.0],
+                        corners: [
+                            [-8.0, -4.0, 0.0, u0, v1],
+                            [8.0, -4.0, 0.0, u1, v1],
+                            [8.0, 12.0, 0.0, u1, v0],
+                            [-8.0, 12.0, 0.0, u0, v0],
+                        ],
+                    }],
+                    children: Vec::new(),
+                })
+            }
+            // `FishingHookRenderer.submit`: 1x1 block square centred at origin (scaled 0.5
+            // at draw time), normal (0, 1, 0), UVs (0,1)-(1,1)-(1,0)-(0,0).
+            Model::FishingHook => Some(ModelPart {
+                position: [0.0; 3],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+                faces: vec![ModelFace {
+                    normal: [0.0, 1.0, 0.0],
+                    corners: [
+                        [-8.0, -8.0, 0.0, 0.0, 1.0],
+                        [8.0, -8.0, 0.0, 1.0, 1.0],
+                        [8.0, 8.0, 0.0, 1.0, 0.0],
+                        [-8.0, 8.0, 0.0, 0.0, 0.0],
+                    ],
+                }],
+                children: Vec::new(),
+            }),
+            _ => None,
+        }
     }
 
     fn index(self) -> usize {
@@ -323,8 +356,11 @@ pub struct PartDraw {
 pub struct ModelSet {
     /// Positions in sixteenths of a block, in the part's own space.
     quads: Vec<ModelFace>,
-    /// By the model's place in [`Model::ALL`].
+    /// First `Model::ALL.len()` entries match [`Model::ALL`]; remaining entries are
+    /// every other exported layer from `model_layers.bin` (mobs and overlays).
     models: Vec<Vec<Part>>,
+    /// Index into `models` by layer string (`minecraft:zombie#main`).
+    by_name: HashMap<String, usize>,
 }
 
 impl ModelSet {
@@ -334,6 +370,7 @@ impl ModelSet {
         let mut set = ModelSet {
             quads: Vec::new(),
             models: Vec::new(),
+            by_name: HashMap::new(),
         };
         for model in Model::ALL {
             let made = model.made();
@@ -343,11 +380,77 @@ impl ModelSet {
                     .get(model.layer())
                     .ok_or_else(|| format!("no model layer {}", model.layer()))?,
             };
+            let idx = set.models.len();
             let mut parts = Vec::new();
             set.add("", root, None, &mut parts);
             set.models.push(parts);
+            set.by_name.insert(model.layer().to_owned(), idx);
+        }
+        // Bake every remaining exported layer (mobs, mob armor, mob overlays) into the
+        // same vertex buffer so any mob can be drawn by layer name.
+        for (name, root) in layers.iter() {
+            if set.by_name.contains_key(name) {
+                continue;
+            }
+            let idx = set.models.len();
+            let mut parts = Vec::new();
+            set.add("", root, None, &mut parts);
+            set.models.push(parts);
+            set.by_name.insert(name.to_owned(), idx);
         }
         Ok(set)
+    }
+
+    /// Whether a layer with `name` (`minecraft:zombie#main`) is present in this set.
+    pub fn has_layer(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// Draws the named layer (`minecraft:zombie#main`), posing each part via `moves`.
+    pub fn draw_layer(
+        &self,
+        name: &str,
+        out: &mut Vec<PartDraw>,
+        moves: impl FnMut(&str, &mut Moved) -> bool,
+    ) -> bool {
+        let Some(&idx) = self.by_name.get(name) else {
+            return false;
+        };
+        self.place_index(idx, moves, |part, transform| {
+            if part.quads > 0 {
+                out.push(PartDraw {
+                    first_quad: part.first_quad,
+                    quads: part.quads,
+                    transform,
+                    over: part.over,
+                });
+            }
+        });
+        true
+    }
+
+    /// Where the part `part_name` of the named layer is in model space (in blocks).
+    pub fn layer_part_transform(
+        &self,
+        layer: &str,
+        part_name: &str,
+        mut moves: impl FnMut(&str, &mut Moved),
+    ) -> Option<Affine> {
+        let &idx = self.by_name.get(layer)?;
+        let mut found = None;
+        self.place_index(
+            idx,
+            |part, m| {
+                moves(part, m);
+                true
+            },
+            |part, transform| {
+                if part.name == part_name && found.is_none() {
+                    found = Some(transform);
+                }
+            },
+        );
+        found
     }
 
     fn add(&mut self, name: &str, from: &ModelPart, parent: Option<usize>, to: &mut Vec<Part>) {
@@ -429,12 +532,21 @@ impl ModelSet {
     fn place(
         &self,
         model: Model,
+        moves: impl FnMut(&str, &mut Moved) -> bool,
+        each: impl FnMut(&Part, Affine),
+    ) {
+        self.place_index(model.index(), moves, each);
+    }
+
+    fn place_index(
+        &self,
+        index: usize,
         mut moves: impl FnMut(&str, &mut Moved) -> bool,
         mut each: impl FnMut(&Part, Affine),
     ) {
         /// As many parts as are placed without asking for memory.
-        const FEW: usize = 24;
-        let parts = &self.models[model.index()];
+        const FEW: usize = 32;
+        let parts = &self.models[index];
         // None for those not shown.
         let mut few = [None; FEW];
         let mut many = Vec::new();

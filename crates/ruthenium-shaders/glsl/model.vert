@@ -44,10 +44,14 @@ const float POWER = 0.6;
 const float HURT_KEEPS = 178.0 / 255.0;
 // How much primed TNT keeps while it flashes; the rest is white.
 const float FLASH_KEEPS = 63.0 / 255.0;
-// A part's light says more than its two levels: that it flashes white, and that its faces
-// are shaded by the way they face, as a block's are.
+// A part's light says more than its two levels: that it flashes white, that its faces
+// are shaded by the way they face as a block's are, that directional shading is skipped,
+// and that `overlay >> 8` holds a packed 12+12-bit repeating UV scroll offset instead of
+// a glint record offset.
 const uint LIGHT_FLASH = 0x10000u;
 const uint LIGHT_AS_BLOCK = 0x20000u;
+const uint LIGHT_UNSHADED = 0x40000u;
+const uint LIGHT_UV_SCROLL = 0x80000u;
 
 // Where a corner of a face reads a picture laid flat against the face, in blocks: by its
 // place in the model and the way the face looks (the game's sheeted decal, as it lays
@@ -124,7 +128,11 @@ void main() {
     vec4 color = unpackUnorm4x8(model_part_colour(part)) * lit;
     uint effects = model_part_overlay(part);
     bool hurt = (effects & 1u) != 0u;
-    uint glint = effects >> 8u;
+    bool uv_scroll = (packed_light & LIGHT_UV_SCROLL) != 0u;
+    uint glint = uv_scroll ? 0u : (effects >> 8u);
+    vec2 uv_offset = uv_scroll
+        ? vec2(float((effects >> 8u) & 0xFFFu), float((effects >> 20u) & 0xFFFu)) / 4096.0
+        : vec2(0.0);
     if (glint != 0u) {
         float decal = glint_decal(glint);
         vec3 uv = vec3(decal == 0.0 ? a_uv : decal_uv(a_position, a_normal.xyz) * decal, 1.0);
@@ -141,10 +149,13 @@ void main() {
     v_added = hurt ? vec3(1.0 - HURT_KEEPS, 0.0, 0.0) * lit.rgb
         : flash ? vec3(1.0 - FLASH_KEEPS) * lit.rgb : vec3(0.0);
     bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
+    bool unshaded = (packed_light & LIGHT_UNSHADED) != 0u;
     bool nether = pc.lights == 2u;
-    v_front = vec4(color.rgb * (as_block ? block_shade(n, nether) : shade(facing)), color.a);
-    v_back = vec4(color.rgb * (as_block ? block_shade(-n, nether) : shade(-facing)), color.a);
-    v_uv = a_uv;
+    float front_shade = unshaded ? 1.0 : (as_block ? block_shade(n, nether) : shade(facing));
+    float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
+    v_front = vec4(color.rgb * front_shade, color.a);
+    v_back = vec4(color.rgb * back_shade, color.a);
+    v_uv = a_uv + uv_offset;
     v_spherical = length(position);
     v_cylindrical = max(length(position.xz), abs(position.y));
     v_texture = model_part_texture(part);

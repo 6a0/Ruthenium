@@ -811,6 +811,7 @@ mod tests {
             use_remaining: 0,
             held: Default::default(),
             worn: Default::default(),
+            elytra: Default::default(),
         }
     }
 
@@ -833,6 +834,7 @@ mod tests {
             flags: 0,
             vehicle: None,
             look: None,
+            mob: None,
             avatar: None,
             name: None,
         }

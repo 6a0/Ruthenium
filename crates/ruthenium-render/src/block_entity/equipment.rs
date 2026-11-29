@@ -14,6 +14,8 @@ pub struct Layer {
     /// Whether it takes the stack's dye, and what it is coloured (0xRRGGBB) without one:
     /// nothing, which leaves it out.
     pub dyeable: Option<Option<u32>>,
+    /// Whether a player's cape or elytra skin texture overrides this layer (`use_player_texture`).
+    pub use_player_texture: bool,
 }
 
 impl Layer {
@@ -45,6 +47,9 @@ pub struct Equipment {
     pub leggings: Vec<Layer>,
     /// A glider's wings.
     pub wings: Vec<Layer>,
+    /// Other equipment layer kinds (horse_body, wolf_body, llama_body, *_saddle,
+    /// happy_ghast_body, nautilus_*).
+    extra: HashMap<String, Vec<Layer>>,
     overrides: Vec<TrimOverride>,
 }
 
@@ -88,10 +93,25 @@ impl Equipment {
                             .and_then(Value::as_i64)
                             .map(|c| c as u32 & 0xFF_FFFF)
                     });
-                    Some(Layer { texture, dyeable })
+                    let use_player_texture = l
+                        .get("use_player_texture")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some(Layer {
+                        texture,
+                        dyeable,
+                        use_player_texture,
+                    })
                 })
                 .collect()
         };
+        let extra: HashMap<String, Vec<Layer>> = layers
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "humanoid" | "humanoid_leggings" | "wings"))
+            .take(MAX_EQUIPMENT_LAYERS)
+            .map(|k| (k.clone(), of(k)))
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
         let overrides = json
             .get("trim_overrides")
             .and_then(Value::as_array)
@@ -113,8 +133,14 @@ impl Equipment {
             humanoid: of("humanoid"),
             leggings: of("humanoid_leggings"),
             wings: of("wings"),
+            extra,
             overrides,
         })
+    }
+
+    /// Layers for an extra equipment kind (`horse_body`, `pig_saddle`, `wolf_body`, ...).
+    pub fn extra_layers(&self, kind: &str) -> &[Layer] {
+        self.extra.get(kind).map_or(&[], Vec::as_slice)
     }
 
     /// The picture of a trim on this armour and the palette it is coloured by, if it is:

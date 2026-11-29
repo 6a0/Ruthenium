@@ -223,6 +223,10 @@ pub struct ItemMesh {
     pub ground: Option<ItemTransform>,
     /// In a slot of a GUI.
     pub gui: Option<ItemTransform>,
+    /// In an item frame or an item display (`fixed`).
+    pub fixed: Option<ItemTransform>,
+    /// On a shelf (`on_shelf`).
+    pub on_shelf: Option<ItemTransform>,
     /// How a GUI lights it (`gui_light`, the first of the model and its parents that
     /// says): from the side, as a block, unless from the front, as a flat picture.
     pub gui_side_lit: bool,
@@ -524,6 +528,9 @@ pub struct ItemModels {
     /// (`swap_animation_scale`), for those that say.
     swap_scales: HashMap<String, f32>,
     meshes: Vec<ItemMesh>,
+    /// Item frame block models (`item_frame`, `item_frame_map`, `glow_item_frame`,
+    /// `glow_item_frame_map`), baked into `meshes` when present in the pack.
+    pub frame_meshes: [Option<u32>; 4],
     /// Maximum models resolved per item stack ([`Limits::item_resolved_models`]).
     max_resolved: usize,
     /// What went wrong on the way, for the log.
@@ -885,6 +892,8 @@ impl<'a> Baker<'a> {
         mesh.head = place("head");
         mesh.ground = place("ground");
         mesh.gui = place("gui");
+        mesh.fixed = place("fixed");
+        mesh.on_shelf = place("on_shelf");
         mesh.gui_side_lit = chain.iter().find_map(|m| m.gui_side_lit).unwrap_or(true);
         mesh
     }
@@ -1258,6 +1267,22 @@ fn flat_layer(
     Some(out)
 }
 
+/// Bakes the four fake block-state item frame models (`BlockStateDefinitions`) when the
+/// pack contains them: `[item_frame, item_frame_map, glow_item_frame, glow_item_frame_map]`.
+fn bake_frame_meshes(baker: &mut Baker<'_>) -> [Option<u32>; 4] {
+    const NAMES: [&str; 4] = [
+        "block/item_frame",
+        "block/item_frame_map",
+        "block/glow_item_frame",
+        "block/glow_item_frame_map",
+    ];
+    NAMES.map(|path| {
+        let id = Id::minecraft(path)?;
+        baker.files.model(&id)?;
+        Some(baker.mesh(&id))
+    })
+}
+
 impl ItemModels {
     /// Bakes every item definition of `resources` and the models they name, with the
     /// sprites of the block and item atlases and the grass colour map.
@@ -1290,10 +1315,12 @@ impl ItemModels {
             let item_id = format!("{}:{name}", id.namespace());
             baker.bake_definition(&item_id, &text, &mut out, &mut swap_scales);
         }
+        let frame_meshes = bake_frame_meshes(&mut baker);
         ItemModels {
             definitions: out,
             swap_scales,
             meshes: baker.meshes,
+            frame_meshes,
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
         }
@@ -1317,10 +1344,12 @@ impl ItemModels {
             }
             baker.bake_definition(id, text, &mut out, &mut swap_scales);
         }
+        let frame_meshes = bake_frame_meshes(&mut baker);
         ItemModels {
             definitions: out,
             swap_scales,
             meshes: baker.meshes,
+            frame_meshes,
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
         }

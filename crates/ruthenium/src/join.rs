@@ -16,7 +16,9 @@ use ruthenium_protocol::packets::{ClientInformation, KnownPack};
 use ruthenium_protocol::text::StyledText;
 use ruthenium_render::block_entity::equipment::{self, EquipmentSet};
 use ruthenium_render::block_entity::model::ModelSet;
-use ruthenium_render::block_entity::renderer::{self as block_entity, BlockEntityAssets};
+use ruthenium_render::block_entity::renderer::{
+    self as block_entity, BlockEntityAssets, VillagerHat,
+};
 use ruthenium_render::terrain::{BlockTable, ColourMaps};
 use ruthenium_render::{MOON_PHASES, SkyImage, SkyImages, WorldAssets};
 use ruthenium_sim::blocks::Blocks;
@@ -660,6 +662,35 @@ fn block_entity_assets(
             Some((name, picture))
         })
         .collect();
+    let mut mob_textures: Vec<(String, SkyImage)> = Vec::new();
+    for path in ruthenium_render::block_entity::renderer::mob_texture_paths() {
+        if resources.cancelled() {
+            return Err("the load was cancelled".into());
+        }
+        if let Some(picture) = image(&format!("textures/entity/{path}.png")) {
+            mob_textures.push((path, picture));
+        }
+    }
+    for dir in ruthenium_render::block_entity::renderer::MOB_EQUIPMENT_DIRS {
+        for (_, name) in listed(&format!("textures/entity/{dir}"), ".png") {
+            if resources.cancelled() {
+                return Err("the load was cancelled".into());
+            }
+            let path = format!("{dir}/{name}");
+            if let Some(picture) = image(&format!("textures/entity/{path}.png")) {
+                mob_textures.push((path, picture));
+            }
+        }
+    }
+    let villager_hats = ruthenium_render::block_entity::renderer::villager_hat_paths()
+        .into_iter()
+        .filter_map(|path| {
+            let id = Id::minecraft(&format!("textures/entity/{path}.png"))?;
+            let meta = resources.get(&id)?.metadata().ok()?;
+            let hat = meta.section("villager")?.get("hat")?.as_str()?;
+            Some((path, VillagerHat::parse(hat)))
+        })
+        .collect();
     let font = Font::load(resources, &Id::minecraft("default").expect("a valid id"));
     for w in &font.warnings {
         eprintln!("[ruthenium] {w}");
@@ -673,6 +704,8 @@ fn block_entity_assets(
     Ok(BlockEntityAssets {
         models,
         textures,
+        mob_textures,
+        villager_hats,
         font,
         alt_font,
         lang,

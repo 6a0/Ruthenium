@@ -18,7 +18,7 @@ use ruthenium_gpu::{
 use ruthenium_protocol::nbt;
 use ruthenium_protocol::profile::ResolvableProfile;
 use ruthenium_protocol::text::{Style, StyledText};
-use ruthenium_shaders::interface::{GLINT, GLYPH, MODEL_PART, SHADOW, SIGN};
+use ruthenium_shaders::interface::{GLINT, GLYPH, LINE, LIT_QUAD, MODEL_PART, SHADOW, SIGN};
 use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource};
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::item::{Components, EquipmentSlot, Stack, Trim};
@@ -47,6 +47,8 @@ use crate::terrain::world::write_world;
 use crate::terrain::{CameraPose, View};
 
 mod entities;
+mod mobs;
+pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
@@ -173,8 +175,8 @@ type TrimKey = (String, Option<String>);
 /// Where a trim and an equipment asset are, and whether it is on the legs.
 type TrimPlace = (usize, usize, bool);
 
-/// What glints over a part.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What glints over a part, or scrolls its texture coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Glint {
     None,
     Armour,
@@ -186,13 +188,15 @@ enum Glint {
     Special,
     /// Over a shield without patterns.
     Shield,
+    /// Repeating UV scroll offset `(u, v)` in `[0, 1)` (wind charge, energy swirl).
+    Scroll(f32, f32),
 }
 
 impl Glint {
     /// Which of [`GLINTS`] it is.
     fn record(self) -> Option<usize> {
         match self {
-            Glint::None => None,
+            Glint::None | Glint::Scroll(_, _) => None,
             Glint::Armour => Some(0),
             Glint::Item => Some(1),
             Glint::Entity => Some(2),
@@ -268,24 +272,101 @@ fn has_component(stack: &Stack, name: &str) -> bool {
     })
 }
 
-/// What an item's definition is asked about a stack: held as `how` says, or, with
-/// `ground`, lying on the ground.
+/// `ItemDisplayContext` ordinals (`ItemDisplayContext.java:8-21`), selecting both the
+/// item definition's `"display_context"` string and the model's `display` transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemContext {
+    None,
+    ThirdPersonLeft,
+    ThirdPersonRight,
+    FirstPersonLeft,
+    FirstPersonRight,
+    Head,
+    Gui,
+    Ground,
+    Fixed,
+    OnShelf,
+}
+
+impl ItemContext {
+    fn from_id(id: u8) -> ItemContext {
+        match id {
+            1 => ItemContext::ThirdPersonLeft,
+            2 => ItemContext::ThirdPersonRight,
+            3 => ItemContext::FirstPersonLeft,
+            4 => ItemContext::FirstPersonRight,
+            5 => ItemContext::Head,
+            6 => ItemContext::Gui,
+            7 => ItemContext::Ground,
+            8 => ItemContext::Fixed,
+            9 => ItemContext::OnShelf,
+            _ => ItemContext::None,
+        }
+    }
+
+    fn from_held(how: HeldHow, ground: bool) -> ItemContext {
+        if how.gui {
+            ItemContext::Gui
+        } else if ground {
+            ItemContext::Ground
+        } else {
+            match (how.first_person, how.left) {
+                (false, true) => ItemContext::ThirdPersonLeft,
+                (false, false) => ItemContext::ThirdPersonRight,
+                (true, true) => ItemContext::FirstPersonLeft,
+                (true, false) => ItemContext::FirstPersonRight,
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ItemContext::None => "none",
+            ItemContext::ThirdPersonLeft => "thirdperson_lefthand",
+            ItemContext::ThirdPersonRight => "thirdperson_righthand",
+            ItemContext::FirstPersonLeft => "firstperson_lefthand",
+            ItemContext::FirstPersonRight => "firstperson_righthand",
+            ItemContext::Head => "head",
+            ItemContext::Gui => "gui",
+            ItemContext::Ground => "ground",
+            ItemContext::Fixed => "fixed",
+            ItemContext::OnShelf => "on_shelf",
+        }
+    }
+
+    fn is_left(self) -> bool {
+        matches!(
+            self,
+            ItemContext::ThirdPersonLeft | ItemContext::FirstPersonLeft
+        )
+    }
+
+    fn transform(self, model: &ItemMesh) -> Option<ItemTransform> {
+        match self {
+            ItemContext::None => None,
+            ItemContext::ThirdPersonLeft => model.hands[1],
+            ItemContext::ThirdPersonRight => model.hands[0],
+            ItemContext::FirstPersonLeft => model.first_person[1],
+            ItemContext::FirstPersonRight => model.first_person[0],
+            ItemContext::Head => model.head,
+            ItemContext::Gui => model.gui,
+            ItemContext::Ground => model.ground,
+            ItemContext::Fixed => model.fixed,
+            ItemContext::OnShelf => model.on_shelf,
+        }
+    }
+}
+
+/// What an item's definition is asked about a stack in `context`.
 fn held<'a>(
     stack: &'a Stack,
     how: HeldHow,
-    ground: bool,
+    context: ItemContext,
     has_component: &'a dyn Fn(&str, bool) -> bool,
 ) -> Held<'a> {
     let c = &stack.c;
     Held {
-        context: match (how.first_person, how.left) {
-            _ if how.gui => "gui",
-            _ if ground => "ground",
-            (false, true) => "thirdperson_lefthand",
-            (false, false) => "thirdperson_righthand",
-            (true, true) => "firstperson_lefthand",
-            (true, false) => "firstperson_righthand",
-        },
+        context: context.as_str(),
         left_handed: how.left_handed,
         using: how.using,
         use_ticks: how.use_ticks,
@@ -378,6 +459,12 @@ const INVISIBLE: u32 = 0x26FF_FFFF;
 pub struct BlockEntityAssets {
     pub models: ModelSet,
     pub textures: Vec<(String, SkyImage)>,
+    /// Mob & mob-equipment pictures loaded on the pack thread, uploaded lazily to GPU only
+    /// when a mob of that kind is actually gathered.
+    pub mob_textures: Vec<(String, SkyImage)>,
+    /// How the villagers' clothes cover each other's hats, by the picture's path as in
+    /// `mob_textures` (from each picture's metadata).
+    pub villager_hats: Vec<(String, VillagerHat)>,
     /// What signs and names are written in.
     pub font: Font,
     /// The `minecraft:alt` font (Standard Galactic: an enchanting table's words).
@@ -601,7 +688,11 @@ const SKIN_SORTED: u8 = 5;
 const SKIN_INVISIBLE: u8 = 6;
 /// What of held things is seen through, from back to front.
 const ITEM_SORTED: u8 = 7;
-const LAYERS: [PipelineId; 8] = [
+/// Repeating cutout translucent (wind charge, energy swirl), sorted back to front.
+const REPEAT_TRANSLUCENT: u8 = 8;
+/// Emissive eyes (spider, enderman, phantom, breeze, warden), blended as translucent.
+const EYES: u8 = 9;
+const LAYERS: [PipelineId; 10] = [
     PipelineId::ModelSolid,
     PipelineId::ModelCutout,
     PipelineId::ModelCutoutFaces,
@@ -610,7 +701,52 @@ const LAYERS: [PipelineId; 8] = [
     PipelineId::ModelTranslucent,
     PipelineId::ModelTranslucentFront,
     PipelineId::ModelTranslucentFront,
+    PipelineId::ModelRepeatTranslucent,
+    PipelineId::ModelEyes,
 ];
+
+/// Dynamic per-corner lit quad buckets, matching [`LIT_PIPELINES`].
+const LIT_SOLID: usize = 0;
+const LIT_CUTOUT: usize = 1;
+const LIT_CUTOUT_REPEAT: usize = 2;
+const LIT_TRANSLUCENT: usize = 3;
+const LIT_PIPELINES: [PipelineId; 4] = [
+    PipelineId::LitQuadSolid,
+    PipelineId::LitQuadCutout,
+    PipelineId::LitQuadCutoutRepeat,
+    PipelineId::LitQuadTranslucent,
+];
+
+/// One dynamic quad with per-corner position, UV, colour and light (end crystal beams,
+/// smoothly lit falling blocks).
+#[derive(Debug, Clone, Copy)]
+struct LitQuad {
+    corners: [[f32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    colours: [u32; 4],
+    /// Per-corner packed light: low byte block (0..240), high byte sky (0..240).
+    lights: [u16; 4],
+    texture: TextureId,
+}
+
+/// One gathered text display (`TextDisplayRenderer`), rendered through the sign/nametag
+/// glyph pipelines.
+struct DisplayTextRun {
+    transform: Affine,
+    light: (u8, u8),
+    see_through: bool,
+    away: f32,
+    glyphs: Vec<[u32; GLYPH_WORDS]>,
+}
+
+/// One screen-width world-space line (fishing lines).
+#[derive(Debug, Clone, Copy)]
+struct WorldLine {
+    from: [f32; 3],
+    to: [f32; 3],
+    width: f32,
+    colour: u32,
+}
 
 /// A banner's patterns as last read from its data: their textures and colours.
 struct Patterns {
@@ -739,6 +875,8 @@ pub(crate) struct PlayerView<'a> {
     pub partial: f32,
     /// What the sky's light lacks to its full strength now (`getSkyDarken`).
     pub sky_darken: i32,
+    /// Target viewport size in pixels.
+    pub screen: [f32; 2],
 }
 
 /// How a stack is held, as its item's definition asks.
@@ -943,6 +1081,10 @@ pub(crate) struct BlockEntityRenderer {
     ready: bool,
     models: ModelSet,
     textures: HashMap<String, TextureId>,
+    /// Mob pictures kept CPU-side until a mob using them is gathered.
+    mob_textures_waiting: HashMap<String, SkyImage>,
+    mob_textures_wanted: Vec<String>,
+    villager_hats: HashMap<String, VillagerHat>,
     chests: HashMap<(Chest, bool, usize), TextureId>,
     shulkers: Vec<Option<TextureId>>,
     skulls: Vec<Option<TextureId>>,
@@ -1007,6 +1149,14 @@ pub(crate) struct BlockEntityRenderer {
     /// State of the numbers obfuscated text is picked by.
     random: u64,
     instances: Vec<Instance>,
+    /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
+    lit_quads: [Vec<LitQuad>; 4],
+    /// World-space screen-width lines (fishing hook lines).
+    world_lines: Vec<WorldLine>,
+    /// Gathered `TextDisplay` runs for this frame, and the see-through draw deferred to
+    /// [`Self::draw_over`].
+    display_texts: Vec<DisplayTextRun>,
+    over_displays: Option<([u8; MODEL_PUSH_BYTES], u32)>,
     /// The player's own hands, which are drawn over the whole world: their parts, and
     /// what of them is drawn from back to front.
     hand: Vec<Instance>,
@@ -1246,11 +1396,18 @@ impl BlockEntityRenderer {
             runs: Vec::new(),
             random: 0x9E37_79B9_7F4A_7C15,
             instances: Vec::new(),
+            lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            world_lines: Vec::new(),
+            display_texts: Vec::new(),
+            over_displays: None,
             hand: Vec::new(),
             hand_sorted: Vec::new(),
             gui: [Vec::new(), Vec::new()],
             parts: Vec::new(),
             textures: ids,
+            mob_textures_waiting: assets.mob_textures.into_iter().collect(),
+            mob_textures_wanted: Vec::new(),
+            villager_hats: assets.villager_hats.into_iter().collect(),
             christmas: is_christmas(SystemTime::now()),
             stats: BlockEntityStats::default(),
         })
@@ -1324,6 +1481,9 @@ impl BlockEntityRenderer {
             p.ids.get(&default_path(i)).copied()
         }));
         self.textures = p.ids;
+        self.mob_textures_waiting = assets.mob_textures.into_iter().collect();
+        self.mob_textures_wanted.clear();
+        self.villager_hats = assets.villager_hats.into_iter().collect();
         self.chests = p.chests;
         self.shulkers = p.shulkers;
         self.skulls = p.skulls;
@@ -1370,6 +1530,35 @@ impl BlockEntityRenderer {
             textures.destroy(id);
         }
         self.stage_trims(textures, uploads);
+        // Mob textures are uploaded on demand when a mob using them is gathered.
+        let mut retry_mobs = Vec::new();
+        for path in std::mem::take(&mut self.mob_textures_wanted) {
+            if self.textures.contains_key(&path) {
+                continue;
+            }
+            let Some(i) = self.mob_textures_waiting.remove(&path) else {
+                continue;
+            };
+            if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
+                continue;
+            }
+            match textures.create_with(
+                uploads,
+                TextureDesc::rgba8(i.width, i.height),
+                &[&i.rgba],
+                Arrival::NextFrame,
+            ) {
+                Ok(id) => {
+                    self.textures.insert(path, id);
+                }
+                Err(e) if e.try_again() => {
+                    self.mob_textures_waiting.insert(path.clone(), i);
+                    retry_mobs.push(path);
+                }
+                Err(_) => {}
+            }
+        }
+        self.mob_textures_wanted = retry_mobs;
         // The items' atlas, once the ring has a stream to spare for it.
         if let Some(atlas) = self.item_atlas_waiting.take() {
             let whole = atlas.rgba.len() == atlas.width as usize * atlas.height as usize * 4;
@@ -1464,6 +1653,10 @@ impl BlockEntityRenderer {
     /// Starts a frame's gathering.
     pub fn begin(&mut self) {
         self.instances.clear();
+        self.lit_quads.iter_mut().for_each(Vec::clear);
+        self.world_lines.clear();
+        self.display_texts.clear();
+        self.over_displays = None;
         self.sorted.clear();
         self.hand.clear();
         self.hand_sorted.clear();
@@ -1767,6 +1960,41 @@ impl BlockEntityRenderer {
                 for (place, stack) in r.worn.iter().enumerate() {
                     self.add_armour(&figure, look.slim, place, stack, light, textures);
                 }
+                // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
+                // worn in the head slot.
+                if !r.worn[0].is_empty()
+                    && let Some(on_head) = self.models.part_transform(model, "head", |name, m| {
+                        figure.place_worn(name, m);
+                    })
+                {
+                    let anim_pos = if r.alive {
+                        r.walk_position - r.walk_speed.1 * (1.0 - partial)
+                    } else {
+                        0.0
+                    };
+                    self.add_head_item(
+                        figure.transform.then_inner(on_head),
+                        &r.worn[0],
+                        anim_pos,
+                        light,
+                        atlases,
+                        textures,
+                    );
+                }
+                // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
+                if !r.worn[1].is_empty() {
+                    let player_elytra = look.cape.filter(|_| r.parts & avatar::part::CAPE != 0);
+                    self.add_wings(
+                        figure.transform,
+                        &r.worn[1],
+                        false,
+                        e.pose == ruthenium_sim::entity::pose::CROUCHING,
+                        r.elytra.at(partial),
+                        player_elytra,
+                        light,
+                        textures,
+                    );
+                }
                 for off_hand in [false, true] {
                     self.add_held(&figure, r, look.slim, off_hand, light, atlases, textures);
                 }
@@ -2057,8 +2285,10 @@ impl BlockEntityRenderer {
     /// Notes that the instances from `first` on are drawn from back to front with what
     /// else is, if their layer is.
     fn sort(&mut self, first: usize, layer: u8) {
-        if matches!(layer, SKIN_SORTED | SKIN_INVISIBLE | ITEM_SORTED)
-            && let Some(i) = self.instances.get(first)
+        if matches!(
+            layer,
+            SKIN_SORTED | SKIN_INVISIBLE | ITEM_SORTED | REPEAT_TRANSLUCENT
+        ) && let Some(i) = self.instances.get(first)
         {
             let away = i.transform.0.iter().map(|row| row[3] * row[3]).sum();
             self.sorted.push((away, first..self.instances.len()));
@@ -2430,6 +2660,215 @@ impl BlockEntityRenderer {
         self.worn = drawn;
     }
 
+    /// Which skull model a worn head item corresponds to (`AbstractSkullBlock`), if any.
+    fn skull_of_item(name: &str) -> Option<Skull> {
+        match name {
+            "minecraft:skeleton_skull" => Some(Skull::Skeleton),
+            "minecraft:wither_skeleton_skull" => Some(Skull::WitherSkeleton),
+            "minecraft:player_head" => Some(Skull::Player),
+            "minecraft:zombie_head" => Some(Skull::Zombie),
+            "minecraft:creeper_head" => Some(Skull::Creeper),
+            "minecraft:piglin_head" => Some(Skull::Piglin),
+            "minecraft:dragon_head" => Some(Skull::Dragon),
+            _ => None,
+        }
+    }
+
+    /// `CustomHeadLayer`: draws a skull or a non-armour item (carved pumpkin, block, item)
+    /// worn in the head slot, at `head_transform` (`entity_at * head_part_transform`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_head_item(
+        &mut self,
+        head_transform: Affine,
+        stack: &Stack,
+        anim_pos: f32,
+        light: u32,
+        atlases: Atlases,
+        textures: &TextureTable,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        // Branch A: skull (`CustomHeadLayer.java:53-61`).
+        if let Some(skull) = Self::skull_of_item(stack.c.name) {
+            let at = head_transform.scale([1.1875; 3]);
+            let (layer, texture, nearer) = if skull == Skull::Player
+                && let Some(profile) = &stack.c.profile
+            {
+                let source = Arc::new(SkinSource::Profile((**profile).clone()));
+                let Some(look) = self.skins.look(&source, textures) else {
+                    return;
+                };
+                (skin_layer(&look), look.body, false)
+            } else {
+                let Some(texture) = self.skulls[skull as usize].filter(|t| textures.is_ready(*t))
+                else {
+                    return;
+                };
+                (CUTOUT_FACES, texture, true)
+            };
+            let first = self.instances.len();
+            self.parts.clear();
+            self.models
+                .draw(Model::Skull(skull), Pose::Skull(anim_pos), &mut self.parts);
+            for p in &self.parts {
+                let mut transform = at.then_inner(p.transform);
+                if nearer {
+                    for row in &mut transform.0 {
+                        *row = row.map(|c| c * TOWARDS_CAMERA);
+                    }
+                }
+                self.instances.push(Instance {
+                    batch: (layer, u32::from(p.over), p.first_quad),
+                    quads: p.quads,
+                    transform,
+                    light,
+                    colour: WHITE,
+                    texture,
+                    hurt: false,
+                    glint: Glint::None,
+                    source: 0,
+                });
+            }
+            self.sort(first, layer);
+            return;
+        }
+        // Branch B: non-skull, non-armour item (`LivingEntityRenderer.java:285-293`,
+        // `CustomHeadLayer.java:62-65, 82-86`). Skip items rendered by `HumanoidArmorLayer`.
+        let is_head_armour = stack
+            .c
+            .equippable
+            .is_some_and(|e| e.slot == EquipmentSlot::Head)
+            && stack.c.equipment_asset.is_some();
+        if is_head_armour {
+            return;
+        }
+        let item_at = head_transform
+            .translate([0.0, -0.25, 0.0])
+            .rotate_y(std::f32::consts::PI)
+            .scale([0.625, -0.625, -0.625]);
+        let how = HeldHow {
+            left: false,
+            first_person: false,
+            gui: false,
+            left_handed: false,
+            using: false,
+            use_ticks: 0,
+            use_remaining: 0,
+        };
+        let _ = self.add_stack_in_context(
+            stack,
+            item_at,
+            how,
+            ItemContext::Head,
+            light,
+            atlases,
+            textures,
+        );
+    }
+
+    /// `WingsLayer` (`WingsLayer.java:32-73`, `ElytraModel.java:42-52`): draws elytra
+    /// (or any chest equipment with `wings` layers) on a player, armour stand, or mob.
+    #[allow(clippy::too_many_arguments)]
+    fn add_wings(
+        &mut self,
+        entity_at: Affine,
+        stack: &Stack,
+        baby: bool,
+        crouching: bool,
+        elytra_rot: [f32; 3],
+        player_texture: Option<TextureId>,
+        light: u32,
+        textures: &TextureTable,
+    ) {
+        let c = &stack.c;
+        if stack.is_empty() || c.equippable.is_none_or(|e| e.slot != EquipmentSlot::Chest) {
+            return;
+        }
+        let Some(asset) = c.equipment_asset.as_deref() else {
+            return;
+        };
+        let Some(worn) = self.equipment.get(asset) else {
+            return;
+        };
+        if worn.wings.is_empty() {
+            return;
+        }
+        let mut drawn = std::mem::take(&mut self.worn);
+        drawn.clear();
+        for layer in &worn.wings {
+            let Some(colour) = layer.colour(c.dyed_color) else {
+                continue;
+            };
+            let texture = if layer.use_player_texture {
+                player_texture.or_else(|| {
+                    self.textures
+                        .get(&format!("{}/{}", equipment::WINGS_DIR, layer.texture))
+                        .copied()
+                        .filter(|t| textures.is_ready(*t))
+                })
+            } else {
+                self.textures
+                    .get(&format!("{}/{}", equipment::WINGS_DIR, layer.texture))
+                    .copied()
+                    .filter(|t| textures.is_ready(*t))
+            };
+            if let Some(texture) = texture {
+                drawn.push((texture, record_colour(colour)));
+            }
+        }
+        if drawn.is_empty() {
+            self.worn = drawn;
+            return;
+        }
+        let glints = c.glints()
+            && self.gui_glint_options.strength > 0.0
+            && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
+        let at = entity_at.translate([0.0, 0.0, 0.125]);
+        let wing_y = if crouching { 3.0 } else { 0.0 };
+        self.parts.clear();
+        self.models
+            .draw_by(Model::Elytra { baby }, &mut self.parts, |name, m| {
+                match name {
+                    "left_wing" => {
+                        m.position[1] = wing_y;
+                        m.rotation = elytra_rot;
+                    }
+                    "right_wing" => {
+                        m.position[1] = wing_y;
+                        m.rotation = [elytra_rot[0], -elytra_rot[1], -elytra_rot[2]];
+                    }
+                    _ => {}
+                }
+                true
+            });
+        for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
+            let glint = if glints && n == 0 {
+                Glint::Armour
+            } else {
+                Glint::None
+            };
+            for p in &self.parts {
+                let mut transform = at.then_inner(p.transform);
+                for row in &mut transform.0 {
+                    *row = row.map(|c| c * TOWARDS_CAMERA);
+                }
+                self.instances.push(Instance {
+                    batch: (CUTOUT_FACES, 0, p.first_quad),
+                    quads: p.quads,
+                    transform,
+                    light,
+                    colour,
+                    texture,
+                    hurt: false,
+                    glint,
+                    source: 0,
+                });
+            }
+        }
+        self.worn = drawn;
+    }
+
     /// Adds what a figure holds in its main hand or its other one (`ItemInHandLayer`):
     /// what the stack's item definition draws for it, placed in the hand.
     #[allow(clippy::too_many_arguments)]
@@ -2513,14 +2952,31 @@ impl BlockEntityRenderer {
         atlases: Atlases,
         textures: &TextureTable,
     ) -> Option<bool> {
+        let context = ItemContext::from_held(how, ground);
+        self.add_stack_in_context(stack, hand, how, context, light, atlases, textures)
+    }
+
+    /// Draws a stack's item definition in an explicit `ItemDisplayContext` (`head`,
+    /// `fixed`, `ground`, `gui`, hands, `on_shelf`, `none`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_stack_in_context(
+        &mut self,
+        stack: &Stack,
+        hand: Affine,
+        how: HeldHow,
+        context: ItemContext,
+        light: u32,
+        atlases: Atlases,
+        textures: &TextureTable,
+    ) -> Option<bool> {
         let c = &stack.c;
         let id = c.item_model.as_deref().filter(|_| !stack.is_empty())?;
         // (Taken out for as long as its leaves are read.)
         let items = self.items.take()?;
         let mut side_lit = None;
-        let left = how.left;
+        let left = context.is_left();
         let has_component = |name: &str, _ignore_default: bool| has_component(stack, name);
-        let held = held(stack, how, ground, &has_component);
+        let held = held(stack, how, context, &has_component);
         {
             // Without strength there is nothing of it to draw.
             let glints = c.glints()
@@ -2550,15 +3006,7 @@ impl BlockEntityRenderer {
                     return;
                 };
                 side_lit.get_or_insert(model.gui_side_lit);
-                let place = if how.gui {
-                    model.gui
-                } else if ground {
-                    model.ground
-                } else if how.first_person {
-                    model.first_person[usize::from(left)]
-                } else {
-                    model.hands[usize::from(left)]
-                };
+                let place = context.transform(model);
                 let placed = place_item(hand, place, left).then_inner(Affine(*transformation));
                 match leaf {
                     Drawn::Model { tints, .. } => self.add_item(
@@ -2871,6 +3319,7 @@ impl BlockEntityRenderer {
         cardinal: CardinalLight,
         lightmap: TextureId,
         indices: (vk::Buffer, u64),
+        screen: [f32; 2],
     ) {
         profiling::scope!("block_entities_draw");
         let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
@@ -2892,11 +3341,17 @@ impl BlockEntityRenderer {
                 (range.buffer, range.offset),
             )
         };
+        // SAFETY: the caller's.
+        unsafe { self.draw_lit_quads(pass, frame_data, view, fog, lightmap) };
+        // SAFETY: the caller's.
+        unsafe { self.draw_world_lines(pass, frame_data, view, fog, lightmap, screen) };
         // Over the boards the mesher drew.
         // SAFETY: the caller's.
         unsafe { self.draw_signs(pass, frame_data, view, fog, lightmap) };
         // SAFETY: the caller's.
         unsafe { self.draw_names(pass, frame_data, view, fog, lightmap) };
+        // SAFETY: the caller's.
+        unsafe { self.draw_display_texts(pass, frame_data, view, fog, lightmap) };
     }
 
     /// Draws the player's own hands, as [`Self::gather_hand`] left them, into `pass`,
@@ -3161,6 +3616,11 @@ impl BlockEntityRenderer {
             unsafe { pass.draw(PipelineId::NameTagSheer.index(), &push, 6, glyphs) };
             self.stats.draws += 1;
         }
+        if let Some((push, glyphs)) = self.over_displays.take() {
+            // SAFETY: same as `over`, written by `draw_display_texts`.
+            unsafe { pass.draw(PipelineId::NameTagSheer.index(), &push, 6, glyphs) };
+            self.stats.draws += 1;
+        }
     }
 
     /// # Safety
@@ -3306,6 +3766,189 @@ impl BlockEntityRenderer {
             // (Nothing but what is solid was drawn.)
             if let Some((_, (shadow_push, pieces))) = shadows_at {
                 pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
+                self.stats.draws += 1;
+            }
+        }
+    }
+
+    /// Draws the frame's dynamic per-corner lit quads (end crystal beams, smoothly lit
+    /// falling blocks).
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    unsafe fn draw_lit_quads(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        fog: &Fog,
+        lightmap: TextureId,
+    ) {
+        if self.lit_quads.iter().all(Vec::is_empty) {
+            return;
+        }
+        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+            let n: usize = self.lit_quads.iter().map(Vec::len).sum();
+            self.stats.overflowed += n as u64;
+            return;
+        };
+        for (bucket, pipeline) in LIT_PIPELINES.into_iter().enumerate() {
+            let quads = &self.lit_quads[bucket];
+            if quads.is_empty() {
+                continue;
+            }
+            let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
+                / u64::from(LIT_QUAD.bytes());
+            let count = quads.len().min(room as usize);
+            self.stats.overflowed += (quads.len() - count) as u64;
+            if count == 0 {
+                continue;
+            }
+            let Some((first, bytes)) = frame_data.alloc(count as u32 * LIT_QUAD.words(), 4) else {
+                self.stats.overflowed += count as u64;
+                continue;
+            };
+            for (q, record) in quads[..count]
+                .iter()
+                .zip(bytes.as_chunks_mut::<LIT_QUAD_BYTES>().0)
+            {
+                write_lit_quad(record, q);
+            }
+            let push = model_push([world, matrix, first, 1], fog);
+            // SAFETY: push constants match lit_quad.vert and records were written above.
+            unsafe { pass.draw(pipeline.index(), &push, 6, count as u32) };
+            self.stats.draws += 1;
+        }
+    }
+
+    /// Draws the frame's world-space lines (fishing hook lines) using the Outline pipeline.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    unsafe fn draw_world_lines(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        fog: &Fog,
+        lightmap: TextureId,
+        screen: [f32; 2],
+    ) {
+        if self.world_lines.is_empty() {
+            return;
+        }
+        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+            self.stats.overflowed += self.world_lines.len() as u64;
+            return;
+        };
+        let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
+            / u64::from(LINE.bytes());
+        let count = self.world_lines.len().min(room as usize);
+        self.stats.overflowed += (self.world_lines.len() - count) as u64;
+        if count == 0 {
+            return;
+        }
+        let Some((first, bytes)) = frame_data.alloc(count as u32 * LINE.words(), 4) else {
+            self.stats.overflowed += count as u64;
+            return;
+        };
+        for (line, record) in self.world_lines[..count]
+            .iter()
+            .zip(bytes.as_chunks_mut::<LINE_BYTES>().0)
+        {
+            write_world_line(record, line);
+        }
+        let mut push = [0u8; MODEL_PUSH_BYTES + 8];
+        push[..MODEL_PUSH_BYTES].copy_from_slice(&model_push([world, matrix, first, 1], fog));
+        push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&screen[0].to_ne_bytes());
+        push[MODEL_PUSH_BYTES + 4..MODEL_PUSH_BYTES + 8].copy_from_slice(&screen[1].to_ne_bytes());
+        // SAFETY: push constants match outline.vert/outline.frag and records were written above.
+        unsafe { pass.draw(PipelineId::Outline.index(), &push, 6, count as u32) };
+        self.stats.draws += 1;
+    }
+
+    /// Draws gathered `TextDisplay` entities (normal depth-tested ones here, see-through
+    /// ones saved for [`Self::draw_over`]).
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    unsafe fn draw_display_texts(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        fog: &Fog,
+        lightmap: TextureId,
+    ) {
+        if self.display_texts.is_empty() {
+            return;
+        }
+        self.display_texts.sort_by(|a, b| b.away.total_cmp(&a.away));
+        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+            return;
+        };
+        for see_through in [false, true] {
+            let runs: Vec<usize> = self
+                .display_texts
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.see_through == see_through && !r.glyphs.is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            if runs.is_empty() {
+                continue;
+            }
+            let total_glyphs: usize = runs
+                .iter()
+                .map(|&i| self.display_texts[i].glyphs.len())
+                .sum();
+            let needed = runs.len() as u64 * u64::from(SIGN.bytes())
+                + total_glyphs as u64 * u64::from(GLYPH.bytes());
+            let room = (frame_data.capacity() - frame_data.used())
+                .saturating_sub(RESERVED)
+                .min(GLYPH_BYTES);
+            if needed > room {
+                self.stats.overflowed += total_glyphs as u64;
+                continue;
+            }
+            let Some((signs, sign_bytes)) = frame_data.alloc(runs.len() as u32 * SIGN.words(), 4)
+            else {
+                continue;
+            };
+            for (&idx, record) in runs
+                .iter()
+                .zip(sign_bytes.as_chunks_mut::<SIGN_BYTES>().0.iter_mut())
+            {
+                let r = &self.display_texts[idx];
+                write_sign_record(record, &r.transform, record_light(r.light.0, r.light.1), 0);
+            }
+            let Some((first, glyph_bytes)) =
+                frame_data.alloc(total_glyphs as u32 * GLYPH.words(), 4)
+            else {
+                continue;
+            };
+            let textures = self.pages.textures();
+            let mut out = glyph_bytes
+                .as_chunks_mut::<GLYPH_RECORD_BYTES>()
+                .0
+                .iter_mut();
+            let page =
+                |g: &[u32; GLYPH_WORDS]| textures[g[GLYPH.offset("texture") as usize] as usize];
+            for (n, &idx) in runs.iter().enumerate() {
+                for g in &self.display_texts[idx].glyphs {
+                    if let Some(record) = out.next() {
+                        write_glyph(record, g, page(g), n as u32);
+                    }
+                }
+            }
+            let push = model_push([world, matrix, first, signs], fog);
+            if see_through {
+                self.over_displays = Some((push, total_glyphs as u32));
+            } else {
+                // SAFETY: push constants match sign_text.vert and records were written above.
+                unsafe {
+                    pass.draw(PipelineId::NameTag.index(), &push, 6, total_glyphs as u32);
+                }
                 self.stats.draws += 1;
             }
         }
@@ -3666,6 +4309,55 @@ fn write_glyph(
 
 /// Bytes of one part's record.
 const PART_BYTES: usize = MODEL_PART.bytes() as usize;
+const LIT_QUAD_BYTES: usize = LIT_QUAD.bytes() as usize;
+const LINE_BYTES: usize = LINE.bytes() as usize;
+/// Bit 19 of `MODEL_PART.light`: `overlay >> 8` holds a packed 12+12-bit UV scroll offset.
+const LIGHT_UV_SCROLL: u32 = 1 << 19;
+
+fn write_lit_quad(bytes: &mut [u8], q: &LitQuad) {
+    let mut put = |word: usize, value: [u8; 4]| {
+        bytes[word * 4..word * 4 + 4].copy_from_slice(&value);
+    };
+    let pos = LIT_QUAD.offset("a") as usize;
+    for (ci, corner) in q.corners.iter().enumerate() {
+        for (ai, c) in corner.iter().enumerate() {
+            put(pos + ci * 3 + ai, c.to_ne_bytes());
+        }
+    }
+    let uvs = LIT_QUAD.offset("uv_a") as usize;
+    for (ci, uv) in q.uvs.iter().enumerate() {
+        put(uvs + ci * 2, uv[0].to_ne_bytes());
+        put(uvs + ci * 2 + 1, uv[1].to_ne_bytes());
+    }
+    let cols = LIT_QUAD.offset("col_a") as usize;
+    for (ci, col) in q.colours.iter().enumerate() {
+        put(cols + ci, col.to_ne_bytes());
+    }
+    let ab = u32::from(q.lights[0]) | (u32::from(q.lights[1]) << 16);
+    let cd = u32::from(q.lights[2]) | (u32::from(q.lights[3]) << 16);
+    put(LIT_QUAD.offset("light_ab") as usize, ab.to_ne_bytes());
+    put(LIT_QUAD.offset("light_cd") as usize, cd.to_ne_bytes());
+    put(
+        LIT_QUAD.offset("texture") as usize,
+        q.texture.index().to_ne_bytes(),
+    );
+}
+
+fn write_world_line(bytes: &mut [u8], l: &WorldLine) {
+    let mut put = |word: usize, value: [u8; 4]| {
+        bytes[word * 4..word * 4 + 4].copy_from_slice(&value);
+    };
+    let from = LINE.offset("from") as usize;
+    for (i, c) in l.from.iter().enumerate() {
+        put(from + i, c.to_ne_bytes());
+    }
+    put(LINE.offset("width") as usize, l.width.to_ne_bytes());
+    let to = LINE.offset("to") as usize;
+    for (i, c) in l.to.iter().enumerate() {
+        put(to + i, c.to_ne_bytes());
+    }
+    put(LINE.offset("colour") as usize, l.colour.to_ne_bytes());
+}
 
 /// The record of a glint: its picture, its strength and where the picture is read
 /// (`decal`: by the corners' places in the model, so large; 0: by their texture
@@ -3700,12 +4392,19 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
     for (n, c) in i.transform.0.as_flattened().iter().enumerate() {
         put(rows + n, c.to_ne_bytes());
     }
-    let glint = i.glint.record().map_or(0, |n| glints[n]);
+    let (light, overlay_hi) = match i.glint {
+        Glint::Scroll(u, v) => {
+            let uq = ((u.rem_euclid(1.0) * 4096.0).floor() as u32) & 0xFFF;
+            let vq = ((v.rem_euclid(1.0) * 4096.0).floor() as u32) & 0xFFF;
+            (i.light | LIGHT_UV_SCROLL, uq | (vq << 12))
+        }
+        other => (i.light, other.record().map_or(0, |n| glints[n])),
+    };
     put(
         MODEL_PART.offset("overlay") as usize,
-        (u32::from(i.hurt) | glint << 8).to_ne_bytes(),
+        (u32::from(i.hurt) | overlay_hi << 8).to_ne_bytes(),
     );
-    put(MODEL_PART.offset("light") as usize, i.light.to_ne_bytes());
+    put(MODEL_PART.offset("light") as usize, light.to_ne_bytes());
     put(MODEL_PART.offset("colour") as usize, i.colour.to_ne_bytes());
     put(
         MODEL_PART.offset("texture") as usize,

@@ -7,11 +7,14 @@
 //! None of it feeds back into the player's physics or into what the client sends.
 
 use ruthenium_data::v26_3::registries::{Block, Item};
+use ruthenium_javamath::mth;
 use ruthenium_prepare::exporters::EntityTypeData;
+use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::play::{AddEntity, DataValue};
 
 use std::sync::Arc;
 
+use crate::avatar::ElytraAnim;
 use crate::item::{Items, Stack};
 
 /// `Entity.DATA_SHARED_FLAGS_ID`'s bits that drawing reads.
@@ -75,6 +78,367 @@ pub(crate) enum Kind {
         flags: Option<u8>,
         poses: [Option<u8>; 6],
     },
+    /// `FishingHookRenderer`: hooked entity id + 1, biting flag.
+    FishingHook {
+        hooked: Option<u8>,
+        biting: Option<u8>,
+    },
+    /// `ItemFrameRenderer`: direction, framed item, 8-step rotation, glow flag.
+    ItemFrame {
+        direction: Option<u8>,
+        item: Option<u8>,
+        rotation: Option<u8>,
+        glow: bool,
+    },
+    /// `DisplayRenderer`: shared display fields plus block/item/text sub-kind fields.
+    Display {
+        fields: DisplayFields,
+        sub: DisplaySubKind,
+    },
+}
+
+/// Synched-data field ids of `Display` (`Display.java:46-66`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayFields {
+    pub start_delta: Option<u8>,
+    pub interp_duration: Option<u8>,
+    pub pos_rot_duration: Option<u8>,
+    pub translation: Option<u8>,
+    pub scale: Option<u8>,
+    pub left_rot: Option<u8>,
+    pub right_rot: Option<u8>,
+    pub billboard: Option<u8>,
+    pub brightness: Option<u8>,
+    pub view_range: Option<u8>,
+    pub shadow_radius: Option<u8>,
+    pub shadow_strength: Option<u8>,
+    pub width: Option<u8>,
+    pub height: Option<u8>,
+    pub glow_color: Option<u8>,
+}
+
+/// Subclass synched-data field ids of `BlockDisplay`, `ItemDisplay`, `TextDisplay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplaySubKind {
+    Block {
+        state: Option<u8>,
+    },
+    Item {
+        stack: Option<u8>,
+        display: Option<u8>,
+    },
+    Text {
+        text: Option<u8>,
+        line_width: Option<u8>,
+        background: Option<u8>,
+        opacity: Option<u8>,
+        flags: Option<u8>,
+    },
+}
+
+/// Decomposed display transformation (`com.mojang.math.Transformation`):
+/// `M = Translate(translation) * Rotate(left_rot) * Scale(scale) * Rotate(right_rot)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayTransform {
+    pub translation: [f32; 3],
+    pub left_rot: [f32; 4],
+    pub scale: [f32; 3],
+    pub right_rot: [f32; 4],
+}
+
+impl Default for DisplayTransform {
+    fn default() -> DisplayTransform {
+        DisplayTransform {
+            translation: [0.0; 3],
+            left_rot: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            right_rot: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let b = if dot < 0.0 {
+        dot = -dot;
+        [-b[0], -b[1], -b[2], -b[3]]
+    } else {
+        b
+    };
+    let (s0, s1) = if dot > 0.9995 {
+        (1.0 - t, t)
+    } else {
+        let theta = dot.clamp(-1.0, 1.0).acos();
+        let sin = theta.sin();
+        (((1.0 - t) * theta).sin() / sin, (t * theta).sin() / sin)
+    };
+    let q = [
+        a[0] * s0 + b[0] * s1,
+        a[1] * s0 + b[1] * s1,
+        a[2] * s0 + b[2] * s1,
+        a[3] * s0 + b[3] * s1,
+    ];
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if n > 1.0e-6 {
+        q.map(|c| c / n)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quat_mat3([x, y, z, w]: [f32; 4]) -> [[f32; 3]; 3] {
+    let n = (x * x + y * y + z * z + w * w).sqrt();
+    let [x, y, z, w] = if n > 1.0e-6 {
+        [x / n, y / n, z / n, w / n]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+impl DisplayTransform {
+    /// `Transformation.slerp`: linear translation & scale, spherical quaternion lerp.
+    pub fn slerp(&self, other: &DisplayTransform, t: f32) -> DisplayTransform {
+        if t >= 1.0 {
+            return *other;
+        }
+        if t <= 0.0 {
+            return *self;
+        }
+        DisplayTransform {
+            translation: std::array::from_fn(|i| {
+                mth::lerp(t, self.translation[i], other.translation[i])
+            }),
+            left_rot: quat_slerp(self.left_rot, other.left_rot, t),
+            scale: std::array::from_fn(|i| mth::lerp(t, self.scale[i], other.scale[i])),
+            right_rot: quat_slerp(self.right_rot, other.right_rot, t),
+        }
+    }
+
+    /// 3x4 affine matrix `Translate * LeftRot * Scale * RightRot`.
+    pub fn matrix(&self) -> [[f32; 4]; 3] {
+        let l = quat_mat3(self.left_rot);
+        let r = quat_mat3(self.right_rot);
+        // `ls = l * diag(scale)`
+        let ls: [[f32; 3]; 3] =
+            std::array::from_fn(|row| std::array::from_fn(|col| l[row][col] * self.scale[col]));
+        // `m = ls * r`, plus translation in column 3.
+        std::array::from_fn(|row| {
+            [
+                ls[row][0] * r[0][0] + ls[row][1] * r[1][0] + ls[row][2] * r[2][0],
+                ls[row][0] * r[0][1] + ls[row][1] * r[1][1] + ls[row][2] * r[2][1],
+                ls[row][0] * r[0][2] + ls[row][1] * r[1][2] + ls[row][2] * r[2][2],
+                self.translation[row],
+            ]
+        })
+    }
+}
+
+/// Text display style flag bits (`Display.TextDisplay`, `Display.java:672-676`).
+pub mod text_display {
+    pub const SHADOW: u8 = 1;
+    pub const SEE_THROUGH: u8 = 2;
+    pub const DEFAULT_BACKGROUND: u8 = 4;
+    pub const ALIGN_LEFT: u8 = 8;
+    pub const ALIGN_RIGHT: u8 = 16;
+    /// Default background colour (`0x40000000`).
+    pub const DEFAULT_BG: i32 = 0x4000_0000;
+}
+
+/// Sub-state of a display entity (`BlockDisplay`, `ItemDisplay`, `TextDisplay`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DisplaySub {
+    Block {
+        state: u32,
+    },
+    Item {
+        stack: Stack,
+        /// `ItemDisplayContext` ordinal (0..=9).
+        display: u8,
+    },
+    Text {
+        text: Tag,
+        line_width: i32,
+        /// Current & previous ARGB background colours (for sRGB lerp interpolation).
+        background: i32,
+        prev_background: i32,
+        /// Current & previous signed opacity bytes (`-1` = 255).
+        opacity: i8,
+        prev_opacity: i8,
+        flags: u8,
+    },
+}
+
+/// Client-side state of a display entity (`Display.java`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayState {
+    /// Raw synched fields waiting for the next `tick()` commit.
+    pub raw_start_delta: i32,
+    pub raw_interp_duration: i32,
+    pub raw_pos_rot_duration: i32,
+    pub raw_xform: DisplayTransform,
+    pub raw_shadow_radius: f32,
+    pub raw_shadow_strength: f32,
+    /// `0=FIXED, 1=VERTICAL, 2=HORIZONTAL, 3=CENTER`.
+    pub billboard: u8,
+    /// Packed `(block << 4) | (sky << 20)`, or `-1` for none.
+    pub brightness: i32,
+    pub view_range: f32,
+    pub width: f32,
+    pub height: f32,
+    pub glow_color: i32,
+    /// Interpolation state machine (`Display.java:98-182`).
+    pub interp_start_tick: i64,
+    pub interp_duration: i32,
+    pub last_progress: f32,
+    pub has_state: bool,
+    pub dirty_start: bool,
+    pub dirty_duration: bool,
+    pub dirty_state: bool,
+    pub prev_xform: DisplayTransform,
+    pub cur_xform: DisplayTransform,
+    pub prev_shadow_radius: f32,
+    pub cur_shadow_radius: f32,
+    pub prev_shadow_strength: f32,
+    pub cur_shadow_strength: f32,
+    /// Raw text background/opacity before `tick()` commits them into `sub`.
+    pub raw_text_bg: i32,
+    pub raw_text_opacity: i8,
+    pub sub: DisplaySub,
+}
+
+/// `ARGB.srgbLerp` for `TextDisplay` background colour interpolation.
+pub fn argb_lerp(t: f32, a: i32, b: i32) -> i32 {
+    let ch = |shift: u32| -> u32 {
+        let ca = ((a as u32) >> shift) & 0xFF;
+        let cb = ((b as u32) >> shift) & 0xFF;
+        let v = ca as i32 + (t * (cb as i32 - ca as i32) as f32).floor() as i32;
+        (v.clamp(0, 255) as u32) << shift
+    };
+    (ch(24) | ch(16) | ch(8) | ch(0)) as i32
+}
+
+impl DisplayState {
+    fn new(sub: DisplaySub) -> DisplayState {
+        DisplayState {
+            raw_start_delta: 0,
+            raw_interp_duration: 0,
+            raw_pos_rot_duration: 0,
+            raw_xform: DisplayTransform::default(),
+            raw_shadow_radius: 0.0,
+            raw_shadow_strength: 1.0,
+            billboard: 0,
+            brightness: -1,
+            view_range: 1.0,
+            width: 0.0,
+            height: 0.0,
+            glow_color: -1,
+            interp_start_tick: i64::from(i32::MIN),
+            interp_duration: 0,
+            last_progress: 0.0,
+            has_state: false,
+            dirty_start: false,
+            dirty_duration: false,
+            dirty_state: true,
+            prev_xform: DisplayTransform::default(),
+            cur_xform: DisplayTransform::default(),
+            prev_shadow_radius: 0.0,
+            cur_shadow_radius: 0.0,
+            prev_shadow_strength: 1.0,
+            cur_shadow_strength: 1.0,
+            raw_text_bg: text_display::DEFAULT_BG,
+            raw_text_opacity: -1,
+            sub,
+        }
+    }
+
+    /// `Display.tick` interpolation commit (`Display.java:155-182`).
+    pub fn tick(&mut self, tick_count: i32) {
+        if self.dirty_start {
+            self.dirty_start = false;
+            self.interp_start_tick = i64::from(tick_count) + i64::from(self.raw_start_delta);
+        }
+        if self.dirty_duration {
+            self.dirty_duration = false;
+            self.interp_duration = self.raw_interp_duration;
+        }
+        if self.dirty_state {
+            self.dirty_state = false;
+            let interpolate = self.interp_duration != 0;
+            if interpolate && self.has_state {
+                let p = self.progress(tick_count, 0.0);
+                self.last_progress = p;
+                self.prev_xform = self.prev_xform.slerp(&self.cur_xform, p);
+                self.prev_shadow_radius =
+                    mth::lerp(p, self.prev_shadow_radius, self.cur_shadow_radius);
+                self.prev_shadow_strength =
+                    mth::lerp(p, self.prev_shadow_strength, self.cur_shadow_strength);
+                if let DisplaySub::Text {
+                    background,
+                    prev_background,
+                    opacity,
+                    prev_opacity,
+                    ..
+                } = &mut self.sub
+                {
+                    *prev_background = argb_lerp(p, *prev_background, *background);
+                    *background = self.raw_text_bg;
+                    let cur_op = i32::from(*prev_opacity)
+                        + (p * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32).floor()
+                            as i32;
+                    *prev_opacity = cur_op as i8;
+                    *opacity = self.raw_text_opacity;
+                }
+            } else {
+                self.prev_xform = self.raw_xform;
+                self.prev_shadow_radius = self.raw_shadow_radius;
+                self.prev_shadow_strength = self.raw_shadow_strength;
+                if let DisplaySub::Text {
+                    background,
+                    prev_background,
+                    opacity,
+                    prev_opacity,
+                    ..
+                } = &mut self.sub
+                {
+                    *prev_background = self.raw_text_bg;
+                    *background = self.raw_text_bg;
+                    *prev_opacity = self.raw_text_opacity;
+                    *opacity = self.raw_text_opacity;
+                }
+            }
+            self.cur_xform = self.raw_xform;
+            self.cur_shadow_radius = self.raw_shadow_radius;
+            self.cur_shadow_strength = self.raw_shadow_strength;
+            self.has_state = true;
+        }
+    }
+
+    /// `Display.calculateInterpolationProgress` (`Display.java:368-379`).
+    pub fn progress(&self, tick_count: i32, partial: f32) -> f32 {
+        if self.interp_duration <= 0 {
+            1.0
+        } else {
+            let elapsed = (i64::from(tick_count) - self.interp_start_tick) as f32 + partial;
+            (elapsed / self.interp_duration as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// An armour stand as drawing needs it (`ArmorStandRenderState`).
@@ -94,6 +458,8 @@ pub struct Stand {
     pub worn: [Stack; 4],
     /// The game time it was last struck at (`lastHit`): it wobbles for a moment after.
     pub last_hit: i64,
+    /// Elytra wing animation angles (`ElytraAnimationState`).
+    pub elytra: ElytraAnim,
 }
 
 /// The places of [`Stand::poses`].
@@ -126,6 +492,7 @@ impl Default for Stand {
             held: Default::default(),
             worn: Default::default(),
             last_hit: i64::MIN / 2,
+            elytra: ElytraAnim::resting(),
         }
     }
 }
@@ -201,6 +568,54 @@ impl Kind {
                 ]
                 .map(|name| d.field(name)),
             }),
+            "fishing_bobber" => Some(Kind::FishingHook {
+                hooked: d.field("FishingHook.DATA_HOOKED_ENTITY"),
+                biting: d.field("FishingHook.DATA_BITING"),
+            }),
+            "item_frame" | "glow_item_frame" => Some(Kind::ItemFrame {
+                direction: d.field("HangingEntity.DATA_DIRECTION"),
+                item: d.field("ItemFrame.DATA_ITEM"),
+                rotation: d.field("ItemFrame.DATA_ROTATION"),
+                glow: d.key == "minecraft:glow_item_frame",
+            }),
+            "block_display" | "item_display" | "text_display" => {
+                let fields = DisplayFields {
+                    start_delta: d
+                        .field("Display.DATA_TRANSFORMATION_INTERPOLATION_START_DELTA_TICKS_ID"),
+                    interp_duration: d
+                        .field("Display.DATA_TRANSFORMATION_INTERPOLATION_DURATION_ID"),
+                    pos_rot_duration: d.field("Display.DATA_POS_ROT_INTERPOLATION_DURATION_ID"),
+                    translation: d.field("Display.DATA_TRANSLATION_ID"),
+                    scale: d.field("Display.DATA_SCALE_ID"),
+                    left_rot: d.field("Display.DATA_LEFT_ROTATION_ID"),
+                    right_rot: d.field("Display.DATA_RIGHT_ROTATION_ID"),
+                    billboard: d.field("Display.DATA_BILLBOARD_RENDER_CONSTRAINTS_ID"),
+                    brightness: d.field("Display.DATA_BRIGHTNESS_OVERRIDE_ID"),
+                    view_range: d.field("Display.DATA_VIEW_RANGE_ID"),
+                    shadow_radius: d.field("Display.DATA_SHADOW_RADIUS_ID"),
+                    shadow_strength: d.field("Display.DATA_SHADOW_STRENGTH_ID"),
+                    width: d.field("Display.DATA_WIDTH_ID"),
+                    height: d.field("Display.DATA_HEIGHT_ID"),
+                    glow_color: d.field("Display.DATA_GLOW_COLOR_OVERRIDE_ID"),
+                };
+                let sub = match d.key.as_str() {
+                    "minecraft:block_display" => DisplaySubKind::Block {
+                        state: d.field("BlockDisplay.DATA_BLOCK_STATE_ID"),
+                    },
+                    "minecraft:item_display" => DisplaySubKind::Item {
+                        stack: d.field("ItemDisplay.DATA_ITEM_STACK_ID"),
+                        display: d.field("ItemDisplay.DATA_ITEM_DISPLAY_ID"),
+                    },
+                    _ => DisplaySubKind::Text {
+                        text: d.field("TextDisplay.DATA_TEXT_ID"),
+                        line_width: d.field("TextDisplay.DATA_LINE_WIDTH_ID"),
+                        background: d.field("TextDisplay.DATA_BACKGROUND_COLOR_ID"),
+                        opacity: d.field("TextDisplay.DATA_TEXT_OPACITY_ID"),
+                        flags: d.field("TextDisplay.DATA_STYLE_FLAGS_ID"),
+                    },
+                };
+                Some(Kind::Display { fields, sub })
+            }
             _ => None,
         }
     }
@@ -260,6 +675,24 @@ pub enum Look {
     WindCharge,
     /// An armour stand. (Shared, not copied, each time a frame takes it.)
     ArmorStand(Arc<Stand>),
+    /// A fishing bobber: its casting player's entity id, the entity it hooked, and
+    /// whether a fish is biting.
+    FishingHook {
+        owner: i32,
+        hooked: Option<i32>,
+        biting: bool,
+    },
+    /// An item frame or glow item frame: its block position, facing direction (0..=5),
+    /// framed stack, 8-step rotation, and glow flag.
+    ItemFrame {
+        block_pos: [i32; 3],
+        direction: u8,
+        item: Stack,
+        rotation: u8,
+        glow: bool,
+    },
+    /// A block, item, or text display entity.
+    Display(Arc<DisplayState>),
 }
 
 /// `PrimedTnt.DEFAULT_FUSE_TIME`.
@@ -319,6 +752,37 @@ impl Look {
             },
             Kind::WindCharge => Look::WindCharge,
             Kind::ArmorStand { .. } => Look::ArmorStand(Arc::default()),
+            Kind::FishingHook { .. } => Look::FishingHook {
+                owner: p.data,
+                hooked: None,
+                biting: false,
+            },
+            Kind::ItemFrame { glow, .. } => Look::ItemFrame {
+                block_pos: p.position.map(|c| c.floor() as i32),
+                direction: u8::try_from(p.data).ok().filter(|d| *d < 6).unwrap_or(3),
+                item: Stack::empty(),
+                rotation: 0,
+                glow,
+            },
+            Kind::Display { sub, .. } => {
+                let sub = match sub {
+                    DisplaySubKind::Block { .. } => DisplaySub::Block { state: 0 },
+                    DisplaySubKind::Item { .. } => DisplaySub::Item {
+                        stack: Stack::empty(),
+                        display: 0,
+                    },
+                    DisplaySubKind::Text { .. } => DisplaySub::Text {
+                        text: Tag::String(String::new()),
+                        line_width: 200,
+                        background: text_display::DEFAULT_BG,
+                        prev_background: text_display::DEFAULT_BG,
+                        opacity: -1,
+                        prev_opacity: -1,
+                        flags: 0,
+                    },
+                };
+                Look::Display(Arc::new(DisplayState::new(sub)))
+            }
         }
     }
 
@@ -409,6 +873,162 @@ impl Look {
                     Arc::make_mut(stand).poses[part] = *r;
                 }
             }
+            (
+                Look::FishingHook { hooked, .. },
+                Kind::FishingHook { hooked: f, .. },
+                DataValue::Int(v),
+            ) if is(f) => {
+                *hooked = (*v > 0).then_some(*v - 1);
+            }
+            (
+                Look::FishingHook { biting, .. },
+                Kind::FishingHook { biting: f, .. },
+                DataValue::Boolean(b),
+            ) if is(f) => {
+                *biting = *b;
+            }
+            (
+                Look::ItemFrame { direction, .. },
+                Kind::ItemFrame { direction: f, .. },
+                DataValue::Id(d),
+            ) if is(f) => {
+                if let Ok(d) = u8::try_from(*d)
+                    && d < 6
+                {
+                    *direction = d;
+                }
+            }
+            (Look::ItemFrame { item, .. }, Kind::ItemFrame { item: f, .. }, DataValue::Item(s))
+                if is(f) =>
+            {
+                *item = items.stack(s);
+            }
+            (
+                Look::ItemFrame { rotation, .. },
+                Kind::ItemFrame { rotation: f, .. },
+                DataValue::Int(r),
+            ) if is(f) => {
+                *rotation = r.rem_euclid(8) as u8;
+            }
+            (Look::Display(state), Kind::Display { fields, sub }, value) => {
+                let d = Arc::make_mut(state);
+                match value {
+                    DataValue::Int(v) if is(&fields.start_delta) => {
+                        d.raw_start_delta = *v;
+                        d.dirty_start = true;
+                    }
+                    DataValue::Int(v) if is(&fields.interp_duration) => {
+                        d.raw_interp_duration = *v;
+                        d.dirty_duration = true;
+                    }
+                    DataValue::Int(v) if is(&fields.pos_rot_duration) => {
+                        d.raw_pos_rot_duration = *v;
+                    }
+                    DataValue::Vector3(v) if is(&fields.translation) => {
+                        d.raw_xform.translation = *v;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Vector3(v) if is(&fields.scale) => {
+                        d.raw_xform.scale = *v;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Quaternion(q) if is(&fields.left_rot) => {
+                        d.raw_xform.left_rot = *q;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Quaternion(q) if is(&fields.right_rot) => {
+                        d.raw_xform.right_rot = *q;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Byte(b) if is(&fields.billboard) => {
+                        d.billboard = (*b as u8).min(3);
+                        d.dirty_state = true;
+                    }
+                    DataValue::Int(v) if is(&fields.brightness) => {
+                        d.brightness = *v;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Float(v) if is(&fields.view_range) => d.view_range = *v,
+                    DataValue::Float(v) if is(&fields.shadow_radius) => {
+                        d.raw_shadow_radius = *v;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Float(v) if is(&fields.shadow_strength) => {
+                        d.raw_shadow_strength = *v;
+                        d.dirty_state = true;
+                    }
+                    DataValue::Float(v) if is(&fields.width) => d.width = *v,
+                    DataValue::Float(v) if is(&fields.height) => d.height = *v,
+                    DataValue::Int(v) if is(&fields.glow_color) => d.glow_color = *v,
+                    _ => match (&mut d.sub, sub, value) {
+                        (
+                            DisplaySub::Block { state },
+                            DisplaySubKind::Block { state: f },
+                            DataValue::BlockState(s),
+                        ) if is(f) => {
+                            *state = u32::try_from(*s).unwrap_or(0);
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Item { stack, .. },
+                            DisplaySubKind::Item { stack: f, .. },
+                            DataValue::Item(s),
+                        ) if is(f) => {
+                            *stack = items.stack(s);
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Item { display, .. },
+                            DisplaySubKind::Item { display: f, .. },
+                            DataValue::Byte(b),
+                        ) if is(f) => {
+                            *display = *b as u8;
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Text { text, .. },
+                            DisplaySubKind::Text { text: f, .. },
+                            DataValue::Component(tag),
+                        ) if is(f) => {
+                            *text = tag.clone();
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Text { line_width, .. },
+                            DisplaySubKind::Text { line_width: f, .. },
+                            DataValue::Int(w),
+                        ) if is(f) => {
+                            *line_width = *w;
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Text { .. },
+                            DisplaySubKind::Text { background: f, .. },
+                            DataValue::Int(bg),
+                        ) if is(f) => {
+                            d.raw_text_bg = *bg;
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Text { .. },
+                            DisplaySubKind::Text { opacity: f, .. },
+                            DataValue::Byte(op),
+                        ) if is(f) => {
+                            d.raw_text_opacity = *op;
+                            d.dirty_state = true;
+                        }
+                        (
+                            DisplaySub::Text { flags, .. },
+                            DisplaySubKind::Text { flags: f, .. },
+                            DataValue::Byte(fl),
+                        ) if is(f) => {
+                            *flags = *fl as u8;
+                            d.dirty_state = true;
+                        }
+                        _ => {}
+                    },
+                }
+            }
             _ => {}
         }
     }
@@ -434,12 +1054,22 @@ impl Look {
     }
 
     /// The kind's own count in its entity's tick (`EndCrystal.tick`, `PrimedTnt.tick`,
-    /// `AbstractArrow.tick`).
-    pub(crate) fn tick(&mut self) {
+    /// `AbstractArrow.tick`, `Display.tick`).
+    pub(crate) fn tick(&mut self, tick_count: i32) {
         match self {
             Look::EndCrystal { time, .. } => *time = time.wrapping_add(1),
             Look::Tnt { fuse, .. } => *fuse = fuse.wrapping_sub(1),
             Look::Arrow { shake, .. } if *shake > 0 => *shake -= 1,
+            Look::ArmorStand(stand) => {
+                if !stand.worn[1].is_empty() || stand.elytra.rot != stand.elytra.old {
+                    Arc::make_mut(stand).elytra.tick(false, false, [0.0; 3]);
+                }
+            }
+            Look::Display(state)
+                if state.dirty_start || state.dirty_duration || state.dirty_state =>
+            {
+                Arc::make_mut(state).tick(tick_count);
+            }
             _ => {}
         }
     }
@@ -669,7 +1299,7 @@ mod tests {
         );
         assert_eq!(look, Look::Tnt { fuse: 30, state: 1 });
         // Its own tick counts the fuse down.
-        look.tick();
+        look.tick(1);
         assert_eq!(look, Look::Tnt { fuse: 29, state: 1 });
         // A falling block is the state its add packet names, and began where it was.
         let d = data(
@@ -762,20 +1392,146 @@ mod tests {
             bottom: true,
             beam: None,
         };
-        crystal.tick();
+        crystal.tick(1);
         assert!(matches!(crystal, Look::EndCrystal { time: 6, .. }));
         let mut arrow = Look::Arrow {
             tip: Tip::Plain,
             shake: 1,
         };
-        arrow.tick();
-        arrow.tick();
+        arrow.tick(1);
+        arrow.tick(1);
         assert_eq!(
             arrow,
             Look::Arrow {
                 tip: Tip::Plain,
                 shake: 0
             }
+        );
+    }
+
+    #[test]
+    fn item_frame_and_fishing_hook_data_updates() {
+        let p = added(3, [1.5, 64.5, 2.5]); // dir=3 (South) / owner=3
+        let d = data(
+            "minecraft:glow_item_frame",
+            &[
+                ("ItemFrame.DATA_ITEM", 8),
+                ("ItemFrame.DATA_ROTATION", 9),
+                ("HangingEntity.DATA_DIRECTION", 10),
+            ],
+        );
+        let (new, look) = after(&d, &p, &[(9, DataValue::Int(11)), (10, DataValue::Id(4))]);
+        assert!(matches!(
+            new,
+            Look::ItemFrame {
+                glow: true,
+                direction: 3,
+                rotation: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            look,
+            Look::ItemFrame {
+                glow: true,
+                direction: 4,
+                rotation: 3, // 11 % 8 == 3
+                ..
+            }
+        ));
+
+        let d = data(
+            "minecraft:fishing_bobber",
+            &[
+                ("FishingHook.DATA_HOOKED_ENTITY", 8),
+                ("FishingHook.DATA_BITING", 9),
+            ],
+        );
+        let (new, look) = after(
+            &d,
+            &p,
+            &[(8, DataValue::Int(42)), (9, DataValue::Boolean(true))],
+        );
+        assert_eq!(
+            new,
+            Look::FishingHook {
+                owner: 3,
+                hooked: None,
+                biting: false,
+            }
+        );
+        assert_eq!(
+            look,
+            Look::FishingHook {
+                owner: 3,
+                hooked: Some(41), // entity id + 1 encoding
+                biting: true,
+            }
+        );
+    }
+
+    #[test]
+    fn display_state_interpolates_transform_and_colours() {
+        let a = DisplayTransform {
+            translation: [0.0, 0.0, 0.0],
+            left_rot: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+            right_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let b = DisplayTransform {
+            translation: [2.0, 4.0, -2.0],
+            left_rot: [
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ],
+            scale: [3.0, 1.0, 1.0],
+            right_rot: [0.0, 0.0, 0.0, 1.0],
+        };
+        let mid = a.slerp(&b, 0.5);
+        assert!((mid.translation[0] - 1.0).abs() < 1e-5);
+        assert!((mid.translation[1] - 2.0).abs() < 1e-5);
+        assert!((mid.scale[0] - 2.0).abs() < 1e-5);
+        let m = mid.matrix();
+        assert!((m[0][3] - 1.0).abs() < 1e-5);
+        assert!((m[1][3] - 2.0).abs() < 1e-5);
+        assert!((m[2][3] + 1.0).abs() < 1e-5);
+        // Colour lerp halfway between transparent black and opaque white.
+        assert_eq!(argb_lerp(0.5, 0x0000_0000, -1), 0x7F7F_7F7F);
+
+        let mut st = DisplayState::new(DisplaySub::Block { state: 1 });
+        st.tick(1); // initial commit
+        st.raw_interp_duration = 4;
+        st.raw_start_delta = 0;
+        st.raw_xform = b;
+        st.dirty_start = true;
+        st.dirty_duration = true;
+        st.dirty_state = true;
+        st.tick(10);
+        assert_eq!(st.interp_start_tick, 10);
+        assert!((st.progress(12, 0.0) - 0.5).abs() < 1e-5);
+        assert!((st.progress(14, 0.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn elytra_anim_smooths_toward_crouch_and_glide() {
+        let mut anim = crate::avatar::ElytraAnim::resting();
+        let rest = anim.rot;
+        anim.tick(false, true, [0.0; 3]);
+        assert!(anim.rot[0] > rest[0], "crouching pitches wings up");
+        assert!(anim.rot[2] < rest[2], "crouching spreads wings wider");
+        let mid = anim.at(0.5);
+        assert!((mid[0] - (anim.old[0] + anim.rot[0]) * 0.5).abs() < 1e-6);
+
+        let mut glide = crate::avatar::ElytraAnim::resting();
+        for _ in 0..20 {
+            glide.tick(true, false, [1.0, 0.0, 0.0]);
+        }
+        assert!(
+            (glide.rot[2] + std::f32::consts::FRAC_PI_2).abs() < 0.01,
+            "level gliding approaches -90 deg roll: {}",
+            glide.rot[2]
         );
     }
 }

@@ -1600,6 +1600,9 @@ impl Game {
                         flags: e.shared_flags,
                         vehicle: e.vehicle,
                         look: e.look.clone(),
+                        mob: w
+                            .entities
+                            .mob_record(e, &self.teams, p.spectator, &self.name),
                         avatar: w
                             .entities
                             .avatar_record(e, &self.teams, p.spectator, &self.name),

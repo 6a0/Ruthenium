@@ -1,46 +1,50 @@
-//! Entities that are neither avatars nor mobs, as the game's renderers of their types
-//! draw them (`ItemEntityRenderer`, `ThrownItemRenderer`, `FireworkEntityRenderer`,
-//! `ArrowRenderer`, `ThrownTridentRenderer`, `ExperienceOrbRenderer`,
-//! `EndCrystalRenderer`, `WindChargeRenderer`): from the models and items' models the
-//! block entities and players are drawn from, as more parts of the same draws.
-//!
-//! Primed TNT and falling blocks are drawn from their blocks' models (`TntRenderer`,
-//! `FallingBlockRenderer`), which are kept among the items' models once they are made.
-//! A falling block is lit as one whole, where the game lights each of its corners by
-//! the blocks around it, and its tints are those of no biome.
-//!
-//! Not drawn yet: a crystal's beam, and the wind charge's picture moving over it.
+//! Entities that are not avatars: non-living entities (`ItemEntityRenderer`,
+//! `ThrownItemRenderer`, `FireworkEntityRenderer`, `ArrowRenderer`, `ThrownTridentRenderer`,
+//! `ExperienceOrbRenderer`, `EndCrystalRenderer`, `WindChargeRenderer`,
+//! `FishingHookRenderer`, `ItemFrameRenderer`, `DisplayRenderer`, `ArmorStandRenderer`,
+//! `TntRenderer`, `FallingBlockRenderer`) and living mobs (via [`super::mobs`]).
 
 use ruthenium_assets::item::{ItemQuad, Run};
 use ruthenium_assets::model::Layer;
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::JavaRandom;
-use ruthenium_sim::entity::look::{Look, Stand, Tip, shared, stand};
+use ruthenium_sim::blocks::offset as block_offset;
+use ruthenium_sim::entity::look::{
+    DisplayState, DisplaySub, Look, Stand, Tip, argb_lerp, shared, stand, text_display,
+};
+use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::scene::EntityRecord;
 
 use super::*;
 use crate::block_entity::model::{Moved, ORBS};
+use crate::terrain::BiomeTints;
+use crate::terrain::mesher::STEPS;
+use crate::terrain::smooth::{self, Cell, Face};
 use crate::terrain::table::{StateInfo, Tint as BlockTint};
 
 /// The pictures these entities need, by their path below `textures/entity`.
-pub(super) const TEXTURES: [&str; 7] = [
+pub(super) const TEXTURES: [&str; 9] = [
     ARROW,
     ARROW_TIPPED,
     ARROW_SPECTRAL,
     END_CRYSTAL,
+    END_CRYSTAL_BEAM,
     ORB,
     WIND_CHARGE,
     ARMOR_STAND,
+    FISHING_HOOK,
 ];
 const ARMOR_STAND: &str = "armorstand/armorstand";
 const ARROW: &str = "projectiles/arrow";
 const ARROW_TIPPED: &str = "projectiles/arrow_tipped";
 const ARROW_SPECTRAL: &str = "projectiles/arrow_spectral";
 const END_CRYSTAL: &str = "end_crystal/end_crystal";
+const END_CRYSTAL_BEAM: &str = "end_crystal/end_crystal_beam";
 const ORB: &str = "experience/experience_orb";
 const WIND_CHARGE: &str = "projectiles/wind_charge";
+const FISHING_HOOK: &str = "fishing/fishing_hook";
 
-const DEGREES: f32 = std::f32::consts::PI / 180.0;
+pub(super) const DEGREES: f32 = std::f32::consts::PI / 180.0;
 /// A thrown thing this near (squared, in blocks) is not drawn in its first two ticks
 /// (`MIN_CAMERA_DISTANCE_SQUARED`): it would cover the view of who threw it.
 const TOO_NEAR: f64 = 12.25;
@@ -56,10 +60,11 @@ const APART: f32 = 0.15;
 /// How far a dropped item hovers over the ground at least (`ITEM_MIN_HOVER_HEIGHT`).
 const HOVER: f32 = 0.0625;
 
-/// A part's light says that it flashes white, and that its faces are shaded as a
-/// block's (`model.vert`).
-const FLASH: u32 = 1 << 16;
+/// A part's light says that it flashes white, that its faces are shaded as a block's, or
+/// that directional shading is skipped (`model.vert`).
+pub(super) const FLASH: u32 = 1 << 16;
 const AS_BLOCK: u32 = 1 << 17;
+pub(super) const UNSHADED: u32 = 1 << 18;
 /// The numbers blocks' models are kept under among the items' models have this bit.
 const BLOCK_MESH: u32 = 1 << 31;
 /// Blocks' models kept at most.
@@ -120,6 +125,9 @@ fn in_reach(e: &EntityRecord, look: Option<&Look>, away: f64, view_scale: f64) -
             )
         }
         Some(Look::EndCrystal { beam: Some(_), .. }) => true,
+        Some(Look::FishingHook { .. }) => away < 4096.0,
+        Some(Look::ItemFrame { .. }) => within(16.0 * 64.0 * view_scale),
+        Some(Look::Display(d)) => within(f64::from(d.view_range) * 64.0 * view_scale),
         _ => within(or(size, 1.0) * 64.0 * view_scale),
     }
 }
@@ -300,7 +308,7 @@ fn stand_part(name: &str, m: &mut Moved, s: &Stand, y: f32, own: bool) -> bool {
 
 /// Where a hand that is at `on_arm` (its arm's place in the model, itself at `at`)
 /// holds things (`ItemInHandLayer.submitArmWithItem`).
-fn hand_at(at: Affine, on_arm: Affine, left: bool) -> Affine {
+pub(super) fn hand_at(at: Affine, on_arm: Affine, left: bool) -> Affine {
     let side = if left { -1.0 } else { 1.0 };
     at.then_inner(on_arm)
         .rotate_x(-std::f32::consts::FRAC_PI_2)
@@ -360,6 +368,149 @@ fn crystal_part(name: &str, m: &mut Moved, age: f32, bottom: bool) -> bool {
     true
 }
 
+/// How an end crystal's healing beam is placed and shaped
+/// (`EnderDragonRenderer.submitCrystalBeams`): an 8-sided tapered cone from
+/// `beam_target + (0, 2, 0)` (narrow, opaque black) to `crystal + (0, 2 + crystal_y, 0)`
+/// (wide, white shaded by local normal `(0, -1, 0)`), with scrolling repeating V.
+#[allow(clippy::too_many_arguments)]
+fn crystal_beam_quads(
+    crystal: [f64; 3],
+    target: [i32; 3],
+    camera: [f64; 3],
+    age: f32,
+    light: u16,
+    cardinal: CardinalLight,
+    texture: TextureId,
+    out: &mut Vec<LitQuad>,
+) {
+    let target_center = [
+        f64::from(target[0]) + 0.5,
+        f64::from(target[1]) + 0.5,
+        f64::from(target[2]) + 0.5,
+    ];
+    let dx = (crystal[0] - target_center[0]) as f32;
+    let dy = (crystal[1] - target_center[1]) as f32 + crystal_y(age);
+    let dz = (crystal[2] - target_center[2]) as f32;
+    let horiz = (dx * dx + dz * dz).sqrt();
+    let length = (dx * dx + dy * dy + dz * dz).sqrt();
+    if length <= 1.0e-5 {
+        return;
+    }
+    let at = Affine::IDENTITY
+        .translate([
+            (target_center[0] - camera[0]) as f32,
+            (target_center[1] - camera[1]) as f32 + 2.0,
+            (target_center[2] - camera[2]) as f32,
+        ])
+        .rotate_y(-dz.atan2(dx) - std::f32::consts::FRAC_PI_2)
+        .rotate_x(-horiz.atan2(dy) - std::f32::consts::FRAC_PI_2);
+    // Transform local normal `(0, -1, 0)` through `at`'s rotation to apply entity diffuse
+    // shading (`model.vert` / `core/entity`).
+    let nx = -at.0[0][1];
+    let ny = -at.0[1][1];
+    let nz = -at.0[2][1];
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1.0e-6);
+    let n = [nx / nlen, ny / nlen, nz / nlen];
+    let shade = entity_diffuse_shade(n, cardinal);
+    let c = (shade * 255.0).round().clamp(0.0, 255.0) as u32;
+    let far_colour = 0xFF00_0000 | (c << 16) | (c << 8) | c;
+    let near_colour = 0xFF00_0000;
+    let v0 = -age * 0.01;
+    let v1 = length / 32.0 - age * 0.01;
+    let mut last_sin = 0.0_f32;
+    let mut last_cos = 0.75_f32;
+    let mut last_u = 0.0_f32;
+    for i in 1..=8 {
+        let theta = i as f32 * (std::f32::consts::TAU / 8.0);
+        let sin = mth::sin(f64::from(theta)) * 0.75;
+        let cos = mth::cos(f64::from(theta)) * 0.75;
+        let u = i as f32 / 8.0;
+        out.push(LitQuad {
+            corners: [
+                at.point([last_sin * 0.2, last_cos * 0.2, 0.0]),
+                at.point([last_sin, last_cos, length]),
+                at.point([sin, cos, length]),
+                at.point([sin * 0.2, cos * 0.2, 0.0]),
+            ],
+            uvs: [[last_u, v0], [last_u, v1], [u, v1], [u, v0]],
+            colours: [near_colour, far_colour, far_colour, near_colour],
+            lights: [light; 4],
+            texture,
+        });
+        last_sin = sin;
+        last_cos = cos;
+        last_u = u;
+    }
+}
+
+/// Vanilla two-light entity diffuse factor (`model.vert` / `Lighting.ENTITY`).
+fn entity_diffuse_shade(n: [f32; 3], cardinal: CardinalLight) -> f32 {
+    let norm = |[x, y, z]: [f32; 3]| {
+        let l = (x * x + y * y + z * z).sqrt();
+        [x / l, y / l, z / l]
+    };
+    let first = norm([0.2, 1.0, -0.7]);
+    let second = norm([
+        -0.2,
+        if cardinal == CardinalLight::Nether {
+            -1.0
+        } else {
+            1.0
+        },
+        0.7,
+    ]);
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let lit = dot(first, n).max(0.0) + dot(second, n).max(0.0);
+    (lit * 0.6 + 0.4).min(1.0)
+}
+
+/// Cardinal face shade for a falling block (`CardinalLighting.byFace`).
+fn block_cardinal_shade(direction: usize, cardinal: CardinalLight) -> f32 {
+    match (cardinal, direction) {
+        (CardinalLight::Nether, 0 | 1) => 0.9,
+        (_, 0) => 0.5,
+        (_, 1) => 1.0,
+        (_, 2 | 3) => 0.8,
+        _ => 0.6,
+    }
+}
+
+/// Multiplies a `0xRRGGBB` tint colour by a `0..=1` brightness into RGBA8.
+fn shaded_tint(rgb: u32, brightness: f32) -> u32 {
+    let scale = |shift: u32| -> u32 {
+        ((((rgb >> shift) & 0xFF) as f32) * brightness.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 255.0) as u32
+    };
+    let r = scale(16);
+    let g = scale(8);
+    let b = scale(0);
+    0xFF00_0000 | (b << 16) | (g << 8) | r
+}
+
+/// Resolves a block's tint layer at `pos` using `biomes` (`MovingBlockRenderState.getBlockTint`).
+fn world_block_tint(
+    table: &BlockTable,
+    biomes: &BiomeTints,
+    biome: Option<u16>,
+    (first, count): (u32, u8),
+    index: i32,
+    pos: [i32; 3],
+) -> u32 {
+    let Ok(i) = usize::try_from(index) else {
+        return 0xFF_FFFF;
+    };
+    if i >= usize::from(count) {
+        return 0xFF_FFFF;
+    }
+    match table.tints[first as usize + i] {
+        BlockTint::Constant(c) => c & 0xFF_FFFF,
+        BlockTint::Biome { kind, hand, .. } => biomes
+            .colour_at(biome, kind, pos[0], pos[2])
+            .unwrap_or(hand & 0xFF_FFFF),
+    }
+}
+
 /// An experience orb's colour at an age, as a record's (`ExperienceOrbRenderer`): its
 /// red and blue come and go, and it covers half.
 fn orb_colour(age: f32) -> u32 {
@@ -367,6 +518,146 @@ fn orb_colour(age: f32) -> u32 {
     let red = ((mth::sin(f64::from(phase)) + 1.0) * 0.5 * 255.0) as i32 as u32;
     let blue = ((mth::sin(f64::from(phase + 4.188_790_3)) + 1.0) * 0.1 * 255.0) as i32 as u32;
     128 << 24 | (blue & 0xFF) << 16 | 255 << 8 | red & 0xFF
+}
+
+/// `DisplayRenderer.calculateOrientation` (`DisplayRenderer.java:117-126`):
+/// `rotationYXZ(y_rad, x_rad, 0)` = `rotate_y(y_rad).rotate_x(x_rad)`.
+fn display_orientation(
+    billboard: u8,
+    (entity_y, entity_x): (f32, f32),
+    (cam_y, cam_x): (f32, f32),
+) -> Affine {
+    let (y_deg, x_deg) = match billboard {
+        1 => (-(cam_y - 180.0), entity_x), // VERTICAL
+        2 => (-entity_y, -cam_x),          // HORIZONTAL
+        3 => (-(cam_y - 180.0), -cam_x),   // CENTER
+        _ => (-entity_y, entity_x),        // FIXED
+    };
+    Affine::IDENTITY
+        .rotate_y(y_deg * DEGREES)
+        .rotate_x(x_deg * DEGREES)
+}
+
+/// `FishingHookRenderer.getPlayerHandPos` (`FishingHookRenderer.java:72-96`): world-space
+/// rod tip position for either the local first-person player or a remote third-person player.
+fn fishing_hand_pos(
+    owner: i32,
+    frame: &Frame,
+    seen: &PlayerView<'_>,
+    partial: f32,
+) -> Option<[f64; 3]> {
+    if owner == frame.player.entity_id {
+        let fp = &frame.player.first_person;
+        let rod_in_main = fp.held[0].c.name == "minecraft:fishing_rod";
+        let right_arm = rod_in_main != fp.left_handed;
+        let invert = if right_arm { 1.0_f64 } else { -1.0_f64 };
+        let swing = mth::lerp(seen.partial, fp.swing_progress.0, fp.swing_progress.1);
+        let swing2 = mth::sin(f64::from(swing.sqrt() * std::f32::consts::PI));
+        let fov = f64::from(seen.camera.fov.max(1.0));
+        let vb_scale = 960.0 / fov;
+        let z_near = 0.05_f64;
+        let aspect = f64::from(seen.screen[0]) / f64::from(seen.screen[1].max(1.0));
+        let plane_h = (fov * 0.5 * std::f64::consts::PI / 180.0).tan() * z_near;
+        let plane_w = plane_h * aspect;
+        let [fwd, right, up] = seen.camera.axes();
+        // `getNearPlane().getPointOnPlane(invert * 0.525, -0.1)` where `left = -right`.
+        let mut p = [
+            (f64::from(fwd[0]) * z_near
+                + f64::from(up[0]) * (-0.1 * plane_h)
+                + f64::from(right[0]) * (invert * 0.525 * plane_w))
+                * vb_scale,
+            (f64::from(fwd[1]) * z_near
+                + f64::from(up[1]) * (-0.1 * plane_h)
+                + f64::from(right[1]) * (invert * 0.525 * plane_w))
+                * vb_scale,
+            (f64::from(fwd[2]) * z_near
+                + f64::from(up[2]) * (-0.1 * plane_h)
+                + f64::from(right[2]) * (invert * 0.525 * plane_w))
+                * vb_scale,
+        ];
+        // `Vec3.yRot(swing2 * 0.5)` then `Vec3.xRot(-swing2 * 0.7)` (`Vec3.java:236-252`).
+        let (sy, cy) = (f64::from(swing2 * 0.5)).sin_cos();
+        p = [p[0] * cy + p[2] * sy, p[1], p[2] * cy - p[0] * sy];
+        let (sx, cx) = (f64::from(-swing2 * 0.7)).sin_cos();
+        p = [p[0], p[1] * cx + p[2] * sx, p[2] * cx - p[1] * sx];
+        return Some([
+            seen.camera.position[0] + p[0],
+            seen.camera.position[1] + p[1],
+            seen.camera.position[2] + p[2],
+        ]);
+    }
+    let owner_e = frame
+        .entities
+        .iter()
+        .find(|e| e.id == owner && e.avatar.is_some())?;
+    let r = owner_e.avatar.as_deref()?;
+    let rod_in_main = r.held[0].c.name == "minecraft:fishing_rod";
+    let right_arm = rod_in_main != r.left_handed;
+    let invert = if right_arm { 1.0_f64 } else { -1.0_f64 };
+    let y_rot = f64::from(mth::lerp(partial, r.body_rot.0, r.body_rot.1) * DEGREES);
+    let (sin_y, cos_y) = (f64::from(mth::sin(y_rot)), f64::from(mth::cos(y_rot)));
+    let scale = f64::from(r.scale);
+    let right_off = invert * 0.35 * scale;
+    let fwd_off = 0.8 * scale;
+    let y_off = if owner_e.pose == ruthenium_sim::entity::pose::CROUCHING {
+        -0.1875
+    } else {
+        0.0
+    };
+    let pos = avatar::position(owner_e, partial);
+    Some([
+        pos[0] - cos_y * right_off - sin_y * fwd_off,
+        pos[1] + f64::from(r.eye_height) + y_off - 0.45 * scale,
+        pos[2] - sin_y * right_off + cos_y * fwd_off,
+    ])
+}
+
+/// Word-wraps styled characters into lines no wider than `max_width` pixels (`Font.split`).
+fn wrap_text(
+    chars: &[(char, Style)],
+    max_width: f32,
+    font: &Font,
+) -> Vec<(Vec<(char, Style)>, f32)> {
+    let max_width = max_width.max(1.0);
+    let mut lines: Vec<(Vec<(char, Style)>, f32)> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut cur_w = 0.0_f32;
+    let mut last_space: Option<usize> = None;
+    let char_w = |c: char, style: Style| {
+        let g = font.glyph(c);
+        g.advance + if style.bold { g.bold_offset } else { 0.0 }
+    };
+    for &(c, style) in chars {
+        if c == '\n' {
+            lines.push((std::mem::take(&mut cur), cur_w));
+            cur_w = 0.0;
+            last_space = None;
+            continue;
+        }
+        let w = char_w(c, style);
+        if cur_w + w > max_width && !cur.is_empty() {
+            if let Some(sp) = last_space.take() {
+                let tail: Vec<_> = cur.drain(sp + 1..).collect();
+                cur.pop(); // drop trailing space
+                let head_w = sign::width(&cur, font);
+                lines.push((std::mem::take(&mut cur), head_w));
+                cur = tail;
+                cur_w = sign::width(&cur, font);
+            } else {
+                lines.push((std::mem::take(&mut cur), cur_w));
+                cur_w = 0.0;
+            }
+        }
+        if c == ' ' {
+            last_space = Some(cur.len());
+        }
+        cur.push((c, style));
+        cur_w += w;
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push((cur, cur_w));
+    }
+    lines
 }
 
 /// How an entity is turned between its last two ticks (`getYRot(partialTicks)`,
@@ -390,6 +681,8 @@ impl BlockEntityRenderer {
         frame: &Frame,
         terrain: &Terrain,
         table: &BlockTable,
+        biomes: &BiomeTints,
+        smooth_lighting: bool,
         seen: &PlayerView<'_>,
         textures: &TextureTable,
         (block_atlas, atlas_size): (TextureId, [f32; 2]),
@@ -405,10 +698,10 @@ impl BlockEntityRenderer {
         let view_scale = (f64::from(seen.view_distance) / 8.0).clamp(1.0, 2.5);
         let axes = seen.camera.axes();
         for e in &frame.entities {
-            // Avatars are the players' pass's; of the rest, those with a look are drawn,
-            // and any may have a name over it.
+            // Avatars are the players' pass's; of the rest, mobs and entities with a look
+            // are drawn, and any may have a name over it.
             let look = e.look.as_ref();
-            if e.avatar.is_some() || look.is_none() && e.name.is_none() {
+            if e.avatar.is_some() || look.is_none() && e.mob.is_none() && e.name.is_none() {
                 continue;
             }
             // What is not a player stands still while the game is frozen.
@@ -418,7 +711,12 @@ impl BlockEntityRenderer {
                 continue;
             }
             let here = avatar::position(e, partial);
-            let [width, height] = e.size.map(f64::from);
+            let [width, height] = match look {
+                Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
+                    [f64::from(d.width), f64::from(d.height)]
+                }
+                _ => e.size.map(f64::from),
+            };
             let low = [here[0] - width / 2.0, here[1], here[2] - width / 2.0];
             let size = [width, height, width];
             let corner = |by: f64, high: f64| -> [f32; 3] {
@@ -433,8 +731,11 @@ impl BlockEntityRenderer {
             } else {
                 0.5
             };
-            let beams = matches!(look, Some(Look::EndCrystal { beam: Some(_), .. }));
-            if !(beams || view.sees(corner(-grow, 0.0), corner(grow, 1.0)))
+            let no_cull = matches!(
+                look,
+                Some(Look::EndCrystal { beam: Some(_), .. } | Look::FishingHook { .. })
+            ) || matches!(look, Some(Look::Display(d)) if d.width == 0.0 || d.height == 0.0);
+            if !(no_cull || view.sees(corner(-grow, 0.0), corner(grow, 1.0)))
                 || !shown(e.position.map(|c| c.floor() as i32))
             {
                 continue;
@@ -466,6 +767,18 @@ impl BlockEntityRenderer {
             if let Some(name) = &e.name {
                 let top = [from[0], from[1] + e.size[1], from[2]];
                 self.add_name(e.id, name, top, away, (block, sky), axes);
+            }
+            if let Some(mob) = e.mob.as_deref() {
+                let shadow = self.add_mob(
+                    e, mob, frame, partial, from, away, light, atlases, atlas_size, textures, table,
+                );
+                if let Some((radius, strength)) = shadow {
+                    self.add_shadow(
+                        here, from, radius, strength, away, frame, terrain, table, seen,
+                    );
+                }
+                self.stats.entities += 1;
+                continue;
             }
             let Some(look) = look else {
                 continue;
@@ -562,7 +875,7 @@ impl BlockEntityRenderer {
                     );
                     shadow = Some(SMALL_SHADOW);
                 }
-                Look::EndCrystal { time, bottom, .. } => {
+                Look::EndCrystal { time, bottom, beam } => {
                     let Some(texture) = usable(self, END_CRYSTAL) else {
                         continue;
                     };
@@ -575,17 +888,37 @@ impl BlockEntityRenderer {
                         light,
                         |name, m| crystal_part(name, m, age, bottom),
                     );
+                    if let Some(target) = *beam
+                        && let Some(beam_tex) = usable(self, END_CRYSTAL_BEAM)
+                    {
+                        crystal_beam_quads(
+                            here,
+                            target,
+                            camera,
+                            age,
+                            light as u16,
+                            frame.environment.cardinal_light,
+                            beam_tex,
+                            &mut self.lit_quads[LIT_CUTOUT_REPEAT],
+                        );
+                    }
                     shadow = Some(BLOCK_SHADOW);
                 }
                 Look::WindCharge => {
                     let Some(texture) = usable(self, WIND_CHARGE) else {
                         continue;
                     };
+                    let u_scroll = (age * 0.03).rem_euclid(1.0);
                     self.add_model(
                         Model::WindCharge,
                         base,
-                        (SKIN_SORTED, texture, WHITE, Glint::None),
-                        light,
+                        (
+                            REPEAT_TRANSLUCENT,
+                            texture,
+                            WHITE,
+                            Glint::Scroll(u_scroll, 0.0),
+                        ),
+                        light | UNSHADED,
                         |name, m| wind_charge_part(name, m, age),
                     );
                 }
@@ -617,6 +950,35 @@ impl BlockEntityRenderer {
                             &|name, m| stand_part(name, m, s, y, false),
                             place,
                             &s.worn[place],
+                            light,
+                            textures,
+                        );
+                    }
+                    // `CustomHeadLayer`: skulls and non-armour head items (pumpkins, etc.).
+                    if !s.worn[0].is_empty()
+                        && let Some(on_head) =
+                            self.models.part_transform(model, "head", |name, m| {
+                                stand_part(name, m, s, y, true);
+                            })
+                    {
+                        self.add_head_item(
+                            at.then_inner(on_head),
+                            &s.worn[0],
+                            0.0,
+                            light,
+                            atlases,
+                            textures,
+                        );
+                    }
+                    // `WingsLayer`: elytra on the armour stand's back.
+                    if !s.worn[1].is_empty() {
+                        self.add_wings(
+                            at,
+                            &s.worn[1],
+                            s.small,
+                            false,
+                            s.elytra.at(partial),
+                            None,
                             light,
                             textures,
                         );
@@ -669,28 +1031,421 @@ impl BlockEntityRenderer {
                     {
                         continue;
                     }
-                    let seed = ruthenium_sim::blocks::seed(start[0], start[1], start[2]);
-                    let Some((id, mesh)) = self.block_mesh(*state, seed, table, atlas_size) else {
+                    let Some(atlas_tex) = atlases.blocks else {
                         continue;
                     };
-                    // Lit where its top is, and by itself.
-                    let top = [e.position[0], e.position[1] + height, e.position[2]];
-                    let (block, sky) = terrain
-                        .probe(top.map(|c| c.floor() as i32))
-                        .map_or((0, 15), |p| (p.block_light, p.sky_light));
-                    let light = record_light(block.max(info.light_emission), sky) | AS_BLOCK;
-                    let tints = info.tints;
-                    self.add_item(
-                        id,
-                        &mesh,
-                        base.translate([-0.5, 0.0, -0.5]),
-                        |tint| block_tint(table, tints, tint),
-                        light,
-                        Glint::None,
-                        atlases,
-                        textures,
-                    );
+                    // `FallingBlockRenderer.extractRenderState`: sample light, biome and
+                    // offset at `(x, boundingBox.maxY, z)`.
+                    let pos = [
+                        e.position[0].floor() as i32,
+                        (e.position[1] + height).floor() as i32,
+                        e.position[2].floor() as i32,
+                    ];
+                    let seed = ruthenium_sim::blocks::seed(start[0], start[1], start[2]);
+                    let mut block_parts = Vec::new();
+                    table.models.parts(*state, seed, &mut block_parts);
+                    if block_parts.is_empty() {
+                        continue;
+                    }
+                    let offset = table
+                        .offsets
+                        .get(usize::from(info.offset))
+                        .filter(|_| info.offset != 0)
+                        .map_or([0.0; 3], |o| {
+                            block_offset(pos, o.vertical, o.max_horizontal, o.max_vertical)
+                                .map(|c| c as f32)
+                        });
+                    let origin = [
+                        from[0] - 0.5 + offset[0],
+                        from[1] + offset[1],
+                        from[2] - 0.5 + offset[2],
+                    ];
+                    let biome = terrain.biome_at(pos);
+                    let cardinal = frame.environment.cardinal_light;
+                    let use_ao = smooth_lighting
+                        && info.light_emission == 0
+                        && block_parts[0].ambient_occlusion;
+                    let emissive = info.flags & StateInfo::EMISSIVE != 0;
+                    let collision_full = info.flags & StateInfo::COLLISION_FULL != 0;
+                    let self_flags = (if info.flags & StateInfo::DARK != 0 {
+                        Cell::DARK
+                    } else {
+                        0
+                    }) | (if info.flags & StateInfo::PERMEABLE != 0 {
+                        Cell::PERMEABLE
+                    } else {
+                        0
+                    }) | (if info.flags & StateInfo::SOLID_RENDER != 0 {
+                        Cell::SOLID
+                    } else {
+                        0
+                    });
+                    // `MovingBlockRenderState`: returns `this.blockState` at `pos` and
+                    // `Blocks.AIR` everywhere else, while reading the real world light.
+                    let cell = |d: [i32; 3]| -> Cell {
+                        let p = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+                        let is_self = d == [0, 0, 0];
+                        let (block, sky) = if is_self && emissive {
+                            (15, 15)
+                        } else {
+                            let (b, s) = terrain
+                                .probe(p)
+                                .map_or((0, 15), |pr| (pr.block_light, pr.sky_light));
+                            if is_self {
+                                (b.max(info.light_emission), s)
+                            } else {
+                                (b, s)
+                            }
+                        };
+                        Cell {
+                            block,
+                            sky,
+                            flags: if is_self { self_flags } else { Cell::PERMEABLE },
+                        }
+                    };
+                    for part in &block_parts {
+                        for q in part.all() {
+                            let dir = usize::from(q.direction.min(5));
+                            let shade = match q.shade_direction {
+                                Some(sd) => block_cardinal_shade(usize::from(sd.min(5)), cardinal),
+                                None => 1.0,
+                            };
+                            let tint = world_block_tint(
+                                table,
+                                biomes,
+                                biome,
+                                info.tints,
+                                q.tint_index,
+                                pos,
+                            );
+                            let (brightness, lights) = if use_ao {
+                                let face = Face::of(&q.positions, dir, collision_full);
+                                let lit = smooth::smooth(&face, dir, shade, cell);
+                                let ls = lit.light.map(|l| {
+                                    let [b, s] = smooth::with_emission(l, q.light_emission);
+                                    u16::from(b) | (u16::from(s) << 8)
+                                });
+                                (lit.grey.map(|g| f32::from(g) / 255.0), ls)
+                            } else {
+                                let face = Face::of(&q.positions, dir, collision_full);
+                                let at = if face.cubic { STEPS[dir] } else { [0; 3] };
+                                let c = cell(at);
+                                let [b, s] = smooth::with_emission(
+                                    [c.block << 4, c.sky << 4],
+                                    q.light_emission,
+                                );
+                                let packed = u16::from(b) | (u16::from(s) << 8);
+                                ([shade; 4], [packed; 4])
+                            };
+                            let bucket = match q.layer {
+                                Layer::Solid => LIT_SOLID,
+                                Layer::Cutout => LIT_CUTOUT,
+                                Layer::Translucent => LIT_TRANSLUCENT,
+                            };
+                            self.lit_quads[bucket].push(LitQuad {
+                                corners: q.positions.map(|p| {
+                                    [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]]
+                                }),
+                                uvs: q.uvs.map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
+                                colours: brightness.map(|b| shaded_tint(tint, b)),
+                                lights,
+                                texture: atlas_tex,
+                            });
+                        }
+                    }
                     shadow = Some(BLOCK_SHADOW);
+                }
+                Look::FishingHook { owner, .. } => {
+                    let Some(hand_pos) = fishing_hand_pos(*owner, frame, seen, partial) else {
+                        continue;
+                    };
+                    if let Some(texture) = usable(self, FISHING_HOOK) {
+                        self.add_model(
+                            Model::FishingHook,
+                            base.scale([0.5; 3]).then_inner(facing),
+                            (CUTOUT, texture, WHITE, Glint::None),
+                            light,
+                            |_, _| true,
+                        );
+                    }
+                    // 16-segment sagged black fishing line (`FishingHookRenderer.java:50-63`).
+                    let xa = (hand_pos[0] - here[0]) as f32;
+                    let ya = (hand_pos[1] - (here[1] + 0.25)) as f32;
+                    let za = (hand_pos[2] - here[2]) as f32;
+                    let lw = crate::block_marks::line_width(seen.screen[0]);
+                    let point = |t: f32| {
+                        [
+                            from[0] + xa * t,
+                            from[1] + ya * (t * t + t) * 0.5 + 0.25,
+                            from[2] + za * t,
+                        ]
+                    };
+                    let mut prev = point(0.0);
+                    for i in 1..=16 {
+                        let next = point(i as f32 / 16.0);
+                        self.world_lines.push(WorldLine {
+                            from: prev,
+                            to: next,
+                            width: lw,
+                            colour: 0xFF00_0000,
+                        });
+                        prev = next;
+                    }
+                }
+                Look::ItemFrame {
+                    direction,
+                    item,
+                    rotation,
+                    glow,
+                    ..
+                } => {
+                    let dir = usize::from((*direction).min(5));
+                    let step = STEPS[dir];
+                    let (x_rot, y_rot) = match dir {
+                        0 => (90.0_f32, 180.0_f32),
+                        1 => (-90.0, 180.0),
+                        2 => (0.0, 0.0),
+                        3 => (0.0, 180.0),
+                        4 => (0.0, 90.0),
+                        _ => (0.0, -90.0),
+                    };
+                    let frame_at = base
+                        .translate([
+                            step[0] as f32 * 0.46875,
+                            step[1] as f32 * 0.46875,
+                            step[2] as f32 * 0.46875,
+                        ])
+                        .rotate_x(x_rot * DEGREES)
+                        .rotate_y(y_rot * DEGREES);
+                    let frame_light = if *glow {
+                        record_light(block.max(5), sky)
+                    } else {
+                        light
+                    };
+                    let item_light = if *glow {
+                        record_light(15, 15)
+                    } else {
+                        frame_light
+                    };
+                    let invisible = e.flags & shared::INVISIBLE != 0;
+                    if !invisible && let Some(items) = self.items.take() {
+                        let frame_slot = if *glow { 2 } else { 0 };
+                        if let Some(mesh_id) = items.frame_meshes[frame_slot]
+                            && let Some(model) = items.mesh(mesh_id)
+                        {
+                            let mut placed = frame_at.translate([-0.5, -0.5, -0.5]);
+                            for row in &mut placed.0 {
+                                *row = row.map(|c| c * TOWARDS_CAMERA);
+                            }
+                            self.add_item(
+                                mesh_id,
+                                model,
+                                placed,
+                                |_| WHITE,
+                                frame_light,
+                                Glint::None,
+                                atlases,
+                                textures,
+                            );
+                        }
+                        self.items = Some(items);
+                    }
+                    if !item.is_empty() {
+                        let z_off = if invisible { 0.5 } else { 0.4375 };
+                        let item_at = frame_at
+                            .translate([0.0, 0.0, z_off])
+                            .rotate_z(f32::from(*rotation) * 45.0 * DEGREES)
+                            .scale([0.5; 3]);
+                        let _ = self.add_stack_in_context(
+                            item,
+                            item_at,
+                            UNHELD,
+                            ItemContext::Fixed,
+                            item_light,
+                            atlases,
+                            textures,
+                        );
+                    }
+                }
+                Look::Display(d) => {
+                    let d: &DisplayState = d;
+                    if !d.has_state {
+                        continue;
+                    }
+                    let prog = d.progress(e.age, partial);
+                    let orient = display_orientation(
+                        d.billboard,
+                        turned(e, partial),
+                        (seen.camera.y_rot, seen.camera.x_rot),
+                    );
+                    let xform = d.prev_xform.slerp(&d.cur_xform, prog).matrix();
+                    let at = base.then_inner(orient).then_inner(Affine(xform));
+                    let light_pair = if d.brightness != -1 {
+                        (
+                            ((d.brightness >> 4) & 15) as u8,
+                            ((d.brightness >> 20) & 15) as u8,
+                        )
+                    } else {
+                        (block, sky)
+                    };
+                    let disp_light = record_light(light_pair.0, light_pair.1);
+                    let sr = mth::lerp(prog, d.prev_shadow_radius, d.cur_shadow_radius);
+                    let ss = mth::lerp(prog, d.prev_shadow_strength, d.cur_shadow_strength);
+                    if sr > 0.0 {
+                        shadow = Some((sr, ss));
+                    }
+                    match &d.sub {
+                        DisplaySub::Block { state } => {
+                            let info = table.state(*state);
+                            if info.flags & StateInfo::DRAWN != 0
+                                && let Some((id, mesh)) =
+                                    self.block_mesh(*state, MODEL_SEED, table, atlas_size)
+                            {
+                                let bl = light_pair.0.max(info.light_emission);
+                                let sl = if info.flags & StateInfo::EMISSIVE != 0 {
+                                    15
+                                } else {
+                                    light_pair.1
+                                };
+                                let bl = if info.flags & StateInfo::EMISSIVE != 0 {
+                                    15
+                                } else {
+                                    bl
+                                };
+                                let tints = info.tints;
+                                self.add_item(
+                                    id,
+                                    &mesh,
+                                    at,
+                                    |tint| block_tint(table, tints, tint),
+                                    record_light(bl, sl) | AS_BLOCK,
+                                    Glint::None,
+                                    atlases,
+                                    textures,
+                                );
+                            }
+                        }
+                        DisplaySub::Item { stack, display } => {
+                            if !stack.is_empty() {
+                                let _ = self.add_stack_in_context(
+                                    stack,
+                                    at.rotate_y(std::f32::consts::PI),
+                                    UNHELD,
+                                    ItemContext::from_id(*display),
+                                    disp_light,
+                                    atlases,
+                                    textures,
+                                );
+                            }
+                        }
+                        DisplaySub::Text {
+                            text,
+                            line_width,
+                            background,
+                            prev_background,
+                            opacity,
+                            prev_opacity,
+                            flags,
+                        } => {
+                            let styled: Vec<(char, Style)> =
+                                StyledText::from_nbt_in(text, &self.lang)
+                                    .spans
+                                    .iter()
+                                    .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
+                                    .collect();
+                            let lines = wrap_text(&styled, (*line_width).max(1) as f32, &self.font);
+                            let width =
+                                lines.iter().map(|(_, w)| *w).fold(0.0_f32, f32::max).ceil();
+                            let height = if lines.is_empty() {
+                                0.0
+                            } else {
+                                (lines.len() as f32) * 10.0 - 1.0
+                            };
+                            let text_at = at
+                                .rotate_y(std::f32::consts::PI)
+                                .scale([-0.025, -0.025, -0.025])
+                                .translate([1.0 - width / 2.0, -height, 0.0]);
+                            let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
+                                (u32::from(nametag::BACKGROUND_ALPHA) << 24) as i32
+                            } else {
+                                argb_lerp(prog, *prev_background, *background)
+                            };
+                            let bg_alpha = ((bg as u32) >> 24) as u8;
+                            let bg_rgb = (bg as u32) & 0xFF_FFFF;
+                            let op = (i32::from(*prev_opacity)
+                                + (prog * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32)
+                                    .floor() as i32) as i8
+                                as u8;
+                            let has_shadow = *flags & text_display::SHADOW != 0;
+                            let see_through = *flags & text_display::SEE_THROUGH != 0;
+                            let mut quads = Vec::new();
+                            if bg_alpha > 0 {
+                                quads.push(sign::TextQuad {
+                                    place: [-1.0, -1.0, width, height],
+                                    slant: [0.0; 2],
+                                    nearer: -0.01,
+                                    colour: bg_rgb,
+                                    alpha: bg_alpha,
+                                    ink: sign::Ink::Bar,
+                                    around: 0.0,
+                                });
+                            }
+                            let mut obfuscated = false;
+                            let random = &mut self.random;
+                            let mut pick = |below: usize| next_random(random, below);
+                            for (row, (line, line_w)) in lines.iter().enumerate() {
+                                let x_off = if *flags & text_display::ALIGN_LEFT != 0 {
+                                    0.0
+                                } else if *flags & text_display::ALIGN_RIGHT != 0 {
+                                    width - *line_w
+                                } else {
+                                    (width - *line_w) * 0.5
+                                };
+                                let y_off = (row * 10) as f32;
+                                let mut layout = sign::TextLayout::default();
+                                sign::line(
+                                    &mut layout,
+                                    line,
+                                    &self.font,
+                                    &mut pick,
+                                    [x_off, y_off],
+                                    0xFF_FFFF,
+                                );
+                                obfuscated |= layout.obfuscated;
+                                if has_shadow {
+                                    for q in &layout.text {
+                                        quads.push(sign::TextQuad {
+                                            place: [
+                                                q.place[0] + 1.0,
+                                                q.place[1] + 1.0,
+                                                q.place[2] + 1.0,
+                                                q.place[3] + 1.0,
+                                            ],
+                                            nearer: -0.005,
+                                            colour: (q.colour >> 2) & 0x3F_3F3F,
+                                            alpha: op,
+                                            ..*q
+                                        });
+                                    }
+                                }
+                                for mut q in layout.text {
+                                    q.alpha = op;
+                                    quads.push(q);
+                                }
+                            }
+                            let (glyphs, newest) =
+                                sign::records(&quads, &mut self.pages, &self.font, obfuscated);
+                            if self.pages.arrived(newest) && !glyphs.is_empty() {
+                                self.display_texts.push(DisplayTextRun {
+                                    transform: text_at,
+                                    light: light_pair,
+                                    see_through,
+                                    away: away as f32,
+                                    glyphs,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             self.stats.entities += 1;
@@ -707,6 +1462,38 @@ impl BlockEntityRenderer {
     /// The model of a block state made into an item's, and the number it is kept under:
     /// the parts the state is drawn from with `seed`, all their faces. Nothing when no
     /// more are kept.
+    /// Draws one block state `state` at `at` (enderman carried block, snow golem pumpkin).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_block_at(
+        &mut self,
+        state: u32,
+        at: Affine,
+        light: u32,
+        table: &BlockTable,
+        atlases: Atlases,
+        atlas_size: [f32; 2],
+        textures: &TextureTable,
+    ) {
+        let info = table.state(state);
+        if info.flags & StateInfo::DRAWN == 0 {
+            return;
+        }
+        let Some((id, mesh)) = self.block_mesh(state, MODEL_SEED, table, atlas_size) else {
+            return;
+        };
+        let tints = info.tints;
+        self.add_item(
+            id,
+            &mesh,
+            at,
+            |tint| block_tint(table, tints, tint),
+            light | AS_BLOCK,
+            Glint::None,
+            atlases,
+            textures,
+        );
+    }
+
     fn block_mesh(
         &mut self,
         state: u32,
@@ -805,7 +1592,7 @@ impl BlockEntityRenderer {
             .filter(|_| !stack.is_empty())?;
         let items = self.items.take()?;
         let has = |name: &str, _ignore_default: bool| has_component(stack, name);
-        let held = held(stack, UNHELD, true, &has);
+        let held = held(stack, UNHELD, ItemContext::Ground, &has);
         let mut bounds: Option<([f32; 3], [f32; 3])> = None;
         let mut include = |p: [f32; 3]| include(&mut bounds, p);
         let mut any = false;
@@ -936,6 +1723,7 @@ mod tests {
             flags: 0,
             vehicle: None,
             look: None,
+            mob: None,
             avatar: None,
             name: None,
         }
@@ -1458,5 +2246,72 @@ mod tests {
         assert_eq!(turned(&e, 1.0), (10.0, 30.0));
         // The short way round.
         assert_eq!(turned(&e, 0.5), (360.0, 20.0));
+    }
+
+    #[test]
+    fn crystal_beam_emits_eight_tapered_quads_with_scrolling_v() {
+        let mut out = Vec::new();
+        let tex = TextureId::MISSING;
+        crystal_beam_quads(
+            [0.0, 10.0, 0.0],
+            [0, 18, 0],
+            [0.0, 10.0, 0.0],
+            12.0,
+            0xF0F0,
+            CardinalLight::Default,
+            tex,
+            &mut out,
+        );
+        assert_eq!(out.len(), 8);
+        for q in &out {
+            assert_eq!(q.texture, tex);
+            // Far end (target) is black; near end (crystal) is white-shaded.
+            assert_eq!(q.colours[0] & 0x00FF_FFFF, 0);
+            assert_eq!(q.colours[3] & 0x00FF_FFFF, 0);
+            assert!(q.colours[1] & 0xFF > 100);
+            assert!(q.uvs[1][1] > q.uvs[0][1], "V increases along beam length");
+        }
+    }
+
+    #[test]
+    fn display_orientation_covers_all_billboard_modes() {
+        let fixed = display_orientation(0, (90.0, 0.0), (0.0, 0.0));
+        let p = fixed.point([0.0, 0.0, 1.0]);
+        assert!((p[0] + 1.0).abs() < 1e-5 && p[2].abs() < 1e-5);
+        for mode in 0..=3u8 {
+            let m = display_orientation(mode, (45.0, 15.0), (120.0, -30.0));
+            for row in m.0 {
+                assert!(row.iter().all(|c| c.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_text_splits_newlines_and_wraps_words() {
+        let font = Font::of_glyphs([(' ', Glyph::MISSING)]);
+        let chars: Vec<(char, Style)> = "hello world\nfoo bar baz"
+            .chars()
+            .map(|c| (c, Style::default()))
+            .collect();
+        let lines = wrap_text(&chars, 40.0, &font);
+        assert!(lines.len() >= 3, "expected wrapped lines, got {lines:?}");
+        assert!(lines.iter().all(|(_, w)| *w > 0.0));
+    }
+
+    #[test]
+    fn skull_of_item_recognises_all_skulls_and_excludes_pumpkins() {
+        for name in [
+            "minecraft:skeleton_skull",
+            "minecraft:wither_skeleton_skull",
+            "minecraft:player_head",
+            "minecraft:zombie_head",
+            "minecraft:creeper_head",
+            "minecraft:piglin_head",
+            "minecraft:dragon_head",
+        ] {
+            assert!(BlockEntityRenderer::skull_of_item(name).is_some(), "{name}");
+        }
+        assert!(BlockEntityRenderer::skull_of_item("minecraft:carved_pumpkin").is_none());
+        assert!(BlockEntityRenderer::skull_of_item("minecraft:diamond_helmet").is_none());
     }
 }

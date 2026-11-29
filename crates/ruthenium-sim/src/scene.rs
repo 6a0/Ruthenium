@@ -276,6 +276,16 @@ impl Terrain {
         })
     }
 
+    /// The biome id at a block position, with the level's jitter (`BiomeManager`).
+    pub fn biome_at(&self, pos: [i32; 3]) -> Option<u16> {
+        let cell = crate::biome::zoomed_cell(self.dims.biome_seed, pos);
+        let c = self.column(cell[0] >> 2, cell[2] >> 2)?;
+        let section = (cell[1] >> 2) - self.dims.min_section;
+        let sections = c.sections();
+        let s = sections.get(section.clamp(0, sections.len().saturating_sub(1) as i32) as usize)?;
+        Some(s.biomes.get(cell[0] & 3, cell[1] & 3, cell[2] & 3))
+    }
+
     fn dep(&self, section: SectionKey) -> Dep {
         self.dep_in(self.columns.get(&(section[0], section[2])), section[1])
     }
@@ -610,6 +620,8 @@ pub struct EntityRecord {
     pub vehicle: Option<i32>,
     /// What one that is neither an avatar nor a mob looks like.
     pub look: Option<crate::entity::look::Look>,
+    /// A living mob's animation, equipment and mob-specific state.
+    pub mob: Option<Box<crate::entity::mob::MobRecord>>,
     /// A player's or mannequin's pose and skin.
     pub avatar: Option<Box<crate::avatar::AvatarRecord>>,
     /// What is written over its head, if the player is shown it.
@@ -1645,6 +1657,7 @@ mod tests {
                         flags: 0,
                         vehicle: None,
                         look: None,
+                        mob: None,
                         avatar: None,
                         name: None,
                     }));

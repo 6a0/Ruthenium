@@ -19,6 +19,8 @@ pub(crate) enum Loose {
     Item,
     Tnt,
     FallingBlock,
+    Orb,
+    FishingHook,
 }
 
 impl Loose {
@@ -29,25 +31,51 @@ impl Loose {
             Some(Loose::Tnt)
         } else if d.is("FallingBlockEntity") {
             Some(Loose::FallingBlock)
+        } else if d.is("ExperienceOrb") {
+            Some(Loose::Orb)
+        } else if d.is("FishingHook") {
+            Some(Loose::FishingHook)
         } else {
             None
         }
     }
 }
 
-/// `getDefaultGravity` of all three.
+/// A player that an experience orb may drift toward (`ExperienceOrb.followNearbyPlayer`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrbTarget {
+    pub id: i32,
+    pub position: [f64; 3],
+    pub eye_height: f32,
+}
+
+/// `getDefaultGravity` of items, TNT and falling blocks.
 pub(super) const GRAVITY: f64 = 0.04;
+/// `ExperienceOrb.getDefaultGravity`.
+const ORB_GRAVITY: f64 = 0.03;
+/// `ExperienceOrb.MAX_FOLLOW_DIST` squared (`8.0 * 8.0`).
+const ORB_FOLLOW_DIST_SQR: f64 = 64.0;
+/// `ExperienceOrb.LIFETIME`.
+const ORB_LIFETIME: i32 = 6000;
 /// `Entity.getAirDrag`, a float.
 const AIR_DRAG: f32 = 0.98;
 
 impl Entity {
     /// One client tick of a loose thing, after `commonTick`.
-    pub(crate) fn loose_tick(&mut self, kind: Loose, env: &Env<'_>) {
+    pub(crate) fn loose_tick(
+        &mut self,
+        kind: Loose,
+        env: &Env<'_>,
+        orb_targets: &[OrbTarget],
+        hooked_pos: Option<[f64; 3]>,
+    ) {
         if self.body.is_none() {
             return;
         }
         match kind {
             Loose::Item => self.item_tick(env),
+            Loose::Orb => self.orb_tick(env, orb_targets),
+            Loose::FishingHook => self.fishing_hook_tick(env, hooked_pos),
             Loose::Tnt => {
                 self.apply_gravity();
                 self.loose_move(env, self.delta);
@@ -127,6 +155,149 @@ impl Entity {
         self.update_loose_fluids(env);
     }
 
+    /// `ExperienceOrb.tick` on the client (`ExperienceOrb.java:101-177`): gravity or water
+    /// buoyancy, lava hop, drifting toward the nearest non-spectator living player within
+    /// 8 blocks, collision movement, drag/friction and bounce.
+    fn orb_tick(&mut self, env: &Env<'_>, targets: &[OrbTarget]) {
+        // First client tick is skipped (`ExperienceOrb.java:102-104`).
+        if self.body().first_tick {
+            self.body_mut().first_tick = false;
+            return;
+        }
+        self.base_tick(env);
+        let colliding = !env.no_collision(&self.bounding_box);
+        if self.body().fluids.eye_in(true) {
+            // `ExperienceOrb.setUnderwaterMovement` (`ExperienceOrb.java:234-237`).
+            self.delta = [
+                self.delta[0] * 0.9900000095367432,
+                (self.delta[1] + 5.000000237487257E-4).min(0.05999999865889549),
+                self.delta[2] * 0.9900000095367432,
+            ];
+        } else if !colliding && !self.no_gravity {
+            self.delta[1] -= ORB_GRAVITY;
+        }
+        // Lava hop (`ExperienceOrb.java:113-117`).
+        let bp = [
+            mth::floor(self.position[0]),
+            mth::floor(self.position[1]),
+            mth::floor(self.position[2]),
+        ];
+        if env.blocks.fluid(env.state(bp)).fluid.is_lava() {
+            let h = self
+                .uuid
+                .wrapping_add(u128::from(self.tick_count as u32) * 0x9E37_79B9);
+            let f = |shift: u32| ((h >> shift) as u32 & 0xFF) as f64 / 256.0;
+            self.delta = [
+                (f(0) - f(8)) * 0.2,
+                0.20000000298023224,
+                (f(16) - f(24)) * 0.2,
+            ];
+        }
+        // `followNearbyPlayer` (`ExperienceOrb.java:157-177`).
+        let dist_sqr = |p: [f64; 3], q: [f64; 3]| {
+            let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        let current = self.body().orb_following.and_then(|fid| {
+            targets
+                .iter()
+                .copied()
+                .find(|t| t.id == fid && dist_sqr(t.position, self.position) <= ORB_FOLLOW_DIST_SQR)
+        });
+        let target = current.or_else(|| {
+            let mut best: Option<(f64, OrbTarget)> = None;
+            for &t in targets {
+                let d = dist_sqr(t.position, self.position);
+                if d < ORB_FOLLOW_DIST_SQR && best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, t));
+                }
+            }
+            best.map(|(_, t)| t)
+        });
+        self.body_mut().orb_following = target.map(|t| t.id);
+        if let Some(t) = target {
+            let d = [
+                t.position[0] - self.position[0],
+                t.position[1] + f64::from(t.eye_height) / 2.0 - self.position[1],
+                t.position[2] - self.position[2],
+            ];
+            let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let len = d2.sqrt();
+            let power = 1.0 - len / 8.0;
+            if len > 1.0e-7 {
+                let accel = power * power * 0.1 / len;
+                self.delta = [
+                    self.delta[0] + d[0] * accel,
+                    self.delta[1] + d[1] * accel,
+                    self.delta[2] + d[2] * accel,
+                ];
+            }
+        }
+        let fall_speed = self.delta[1];
+        self.loose_move(env, self.delta);
+        self.apply_effects_from_blocks(env, true);
+        let mut friction = AIR_DRAG;
+        if self.on_ground {
+            friction *= env.blocks.friction(env.state(self.on_pos(env, 0.999_999)));
+        }
+        let f = f64::from(friction);
+        self.delta = [self.delta[0] * f, self.delta[1] * f, self.delta[2] * f];
+        if self.body().vertical_collision_below && fall_speed < -ORB_GRAVITY {
+            self.delta[1] = -fall_speed * 0.4;
+        }
+        self.body_mut().orb_age += 1;
+        if self.body().orb_age >= ORB_LIFETIME {
+            self.removed = true;
+        }
+        self.update_loose_fluids(env);
+    }
+
+    /// `FishingHook.tick` on the client (`FishingHook.java:151-250`): snaps to a hooked
+    /// entity, bobs in water, or flies under `0.03` gravity and `0.92` drag.
+    fn fishing_hook_tick(&mut self, env: &Env<'_>, hooked_pos: Option<[f64; 3]>) {
+        if let Some(pos) = hooked_pos {
+            self.delta = [0.0; 3];
+            self.set_pos(pos);
+            return;
+        }
+        let bp = [
+            mth::floor(self.position[0]),
+            mth::floor(self.position[1]),
+            mth::floor(self.position[2]),
+        ];
+        let fluid = env.blocks.fluid(env.state(bp));
+        let liquid_height = if fluid.fluid.is_water() {
+            fluid.own_height()
+        } else {
+            0.0
+        };
+        let in_water = liquid_height > 0.0;
+        let biting = matches!(self.look, Some(Look::FishingHook { biting: true, .. }));
+        if in_water {
+            let mut force =
+                self.position[1] + self.delta[1] - f64::from(bp[1]) - f64::from(liquid_height);
+            if force.abs() < 0.01 {
+                force += force.signum() * 0.1;
+            }
+            self.delta = [
+                self.delta[0] * 0.9,
+                self.delta[1] - force * 0.1,
+                self.delta[2] * 0.9,
+            ];
+            if biting {
+                self.delta[1] -= 0.025;
+            }
+        } else if !self.on_ground && !self.no_gravity {
+            self.delta[1] -= ORB_GRAVITY;
+        }
+        self.loose_move(env, self.delta);
+        self.apply_effects_from_blocks(env, true);
+        if !in_water && (self.on_ground || self.body().horizontal_collision) {
+            self.delta = [0.0; 3];
+        }
+        self.delta = self.delta.map(|c| c * 0.92);
+    }
+
     /// `ItemEntity.setFluidMovement`: slowed, and lifted while it does not rise fast.
     fn fluid_movement(&mut self, multiplier: f64) {
         let lift = if self.delta[1] < 0.05999999865889549 {
@@ -193,6 +364,8 @@ impl Entity {
                 self.position[1] + movement[1],
                 self.position[2] + movement[2],
             ]);
+            // `Entity.recordMovement` -> `interpolationHandler.applyPredictedMovement`.
+            self.shift_interpolation_target(movement);
             let to = self.position;
             let moves = &mut self.body_mut().movement_this_tick;
             if moves.len() >= 100 {
@@ -280,6 +453,8 @@ mod tests {
                 "FallingBlockEntity",
                 (0.98, 0.98),
             ),
+            data(3, "minecraft:experience_orb", "ExperienceOrb", (0.5, 0.5)),
+            data(4, "minecraft:fishing_bobber", "FishingHook", (0.25, 0.25)),
         ])
     }
 
@@ -530,5 +705,71 @@ mod tests {
         let f = e.get(5).unwrap();
         assert_eq!(f.position[1], -51.0);
         assert!(f.on_ground && !f.removed);
+    }
+
+    /// `ExperienceOrb.tick`: skips tick 1, applies 0.03 gravity, and drifts toward a
+    /// nearby living non-spectator player within 8 blocks.
+    #[test]
+    fn experience_orb_drifts_toward_nearby_player() {
+        const ORB: i32 = 3;
+        let (level, blocks) = world();
+        let mut e = entities();
+        // Local player is at [8.5, -60.0, 8.5] in `tick()`; place orb 4 blocks away along +X.
+        add(&mut e, 7, ORB, [12.5, -59.0, 8.5], [0.0; 3]);
+        // First tick skips movement (vanilla tickCount == 1 early return).
+        tick(&mut e, &level, &blocks);
+        let orb = e.get(7).unwrap();
+        assert_eq!(orb.position, [12.5, -59.0, 8.5]);
+        // Subsequent ticks accelerate toward the player (-X) and fall.
+        for _ in 0..5 {
+            tick(&mut e, &level, &blocks);
+        }
+        let orb = e.get(7).unwrap();
+        assert!(
+            orb.position[0] < 12.5,
+            "orb should drift toward player at x=8.5, got {}",
+            orb.position[0]
+        );
+        assert!(
+            orb.delta[0] < 0.0,
+            "orb velocity should point toward player"
+        );
+
+        // An orb beyond 8 blocks does not drift horizontally.
+        let mut level = level;
+        level.add_empty_chunk(1, 0);
+        e.chunk_loaded(1, 0);
+        add(&mut e, 8, ORB, [19.5, -59.0, 8.5], [0.0; 3]);
+        for _ in 0..5 {
+            tick(&mut e, &level, &blocks);
+        }
+        let far = e.get(8).unwrap();
+        assert_eq!(far.position[0], 19.5, "far orb must not drift horizontally");
+        assert!(far.position[1] < -59.0, "far orb still falls under gravity");
+    }
+
+    /// `FishingHook.tick`: falls under 0.03 gravity + 0.92 drag in air, and snaps to a
+    /// hooked entity when `hooked` is set.
+    #[test]
+    fn fishing_hook_falls_and_snaps_to_hooked_entity() {
+        const HOOK: i32 = 4;
+        let (level, blocks) = world();
+        let mut e = entities();
+        add(&mut e, 9, HOOK, [8.5, -50.0, 8.5], [0.2, 0.0, 0.0]);
+        tick(&mut e, &level, &blocks);
+        let h = e.get(9).unwrap();
+        assert!((h.position[0] - 8.7).abs() < 1e-6);
+        assert!(h.position[1] < -50.0);
+        assert!((h.delta[0] - 0.2 * 0.92).abs() < 1e-6);
+
+        // Hooked onto local player -> snaps to player's 0.8 * height.
+        if let Some(Look::FishingHook { hooked, .. }) = &mut e.get_mut(9).unwrap().look {
+            *hooked = Some(PLAYER);
+        }
+        tick(&mut e, &level, &blocks);
+        let h = e.get(9).unwrap();
+        assert_eq!(h.position[0], 8.5);
+        assert_eq!(h.position[2], 8.5);
+        assert!(h.position[1] < -58.0 && h.position[1] > -60.0);
     }
 }

@@ -1965,7 +1965,7 @@ impl WorldRenderer {
         if frame
             .entities
             .iter()
-            .all(|e| e.avatar.is_some() || e.look.is_none() && e.name.is_none())
+            .all(|e| e.avatar.is_some() || e.look.is_none() && e.mob.is_none() && e.name.is_none())
         {
             return;
         }
@@ -1976,6 +1976,8 @@ impl WorldRenderer {
                 frame,
                 terrain,
                 &self.table,
+                &self.biomes,
+                self.options.smooth_lighting,
                 seen,
                 textures,
                 (self.atlas, self.atlas_size),

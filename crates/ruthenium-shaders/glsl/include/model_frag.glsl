@@ -30,10 +30,18 @@ layout(location = 9) flat in float v_glint_strength;
 layout(location = 0) out vec4 o_color;
 
 void main() {
+    // Entities, block entities, and items sample their textures without mipmaps
+    // (`TextureAtlas` uses `SamplerCache.getClampToEdge(NEAREST)` with `maxLod = 0`):
+    // mipmapping the block atlas causes flat held items seen edge-on to sample blurred
+    // transparent texels past their silhouette.
 #ifdef SAMPLE_REPEAT
-    vec4 color = sample_texture(v_texture, SAMPLER_NEAREST_REPEAT, v_uv);
+    vec4 color = textureLod(
+        sampler2D(u_textures[nonuniformEXT(v_texture)], u_samplers[SAMPLER_NEAREST_REPEAT]),
+        v_uv, 0.0);
 #else
-    vec4 color = sample_texture(v_texture, SAMPLER_NEAREST_CLAMP, v_uv);
+    vec4 color = textureLod(
+        sampler2D(u_textures[nonuniformEXT(v_texture)], u_samplers[SAMPLER_NEAREST_CLAMP]),
+        v_uv, 0.0);
 #endif
 #ifdef ALPHA_CUTOUT
     if (color.a < ALPHA_CUTOUT) {

@@ -48,6 +48,7 @@ use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
 pub mod look;
+pub mod mob;
 mod projectile;
 use projectile::{Flight, ProjectileState};
 
@@ -316,6 +317,8 @@ pub struct TypeInfo {
     tame_flags_field: Option<u8>,
     /// An avatar's own fields.
     avatar_fields: AvatarFields,
+    /// A living mob's own fields.
+    mob_fields: mob::MobFields,
     /// `Entity.DATA_CUSTOM_NAME` and `DATA_CUSTOM_NAME_VISIBLE`, and a mannequin's
     /// `DATA_DESCRIPTION`.
     custom_name_field: Option<u8>,
@@ -589,6 +592,7 @@ impl EntityTypes {
                     customisation: d.field("Avatar.DATA_PLAYER_MODE_CUSTOMISATION"),
                     profile: d.field("Mannequin.DATA_PROFILE"),
                 },
+                mob_fields: mob::MobFields::of(d),
                 tame_flags_field: d.field("TamableAnimal.DATA_FLAGS_ID"),
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
@@ -905,6 +909,8 @@ pub struct Entity {
     pub(crate) sitting: bool,
     /// How a player or mannequin holds itself.
     pub(crate) avatar: Option<Box<Avatar>>,
+    /// How a living mob holds itself, wears equipment and animates.
+    pub(crate) mob: Option<Box<mob::MobSim>>,
     /// What an avatar is called, apart from its profile's name.
     naming: Option<Box<Naming>>,
 }
@@ -1052,6 +1058,7 @@ impl Entity {
             tame: false,
             sitting: false,
             avatar: None,
+            mob: None,
             naming: info.avatar.then(|| {
                 Box::new(Naming {
                     custom_name: None,
@@ -1088,6 +1095,7 @@ impl Entity {
         } else {
             e.snap_to(p.position, y_rot, x_rot);
         }
+        e.sync_item_frame_pos();
         e.delta = p.movement;
         e.section = section_key(e.position);
         e.avatar = info.avatar.then(|| {
@@ -1101,6 +1109,22 @@ impl Entity {
             let head = mth::unpack_degrees(p.y_head_rot);
             let rot = (e.y_rot, e.x_rot);
             Box::new(Avatar::new(info.player, skin, rot, head, p.movement))
+        });
+        e.mob = (info.living && !info.avatar && info.key != "minecraft:armor_stand").then(|| {
+            let head = mth::unpack_degrees(p.y_head_rot);
+            let rot = (e.y_rot, e.x_rot);
+            let max_health = info
+                .default_attributes
+                .iter()
+                .find_map(|(k, v)| (k == "minecraft:max_health").then_some(*v as f32))
+                .unwrap_or(20.0);
+            Box::new(mob::MobSim::new(
+                &info.key,
+                rot,
+                head,
+                max_health,
+                e.on_ground,
+            ))
         });
         e
     }
@@ -1240,6 +1264,85 @@ impl Entity {
     }
 
     /// `setPos`: the position and the box.
+    /// `AbstractInterpolationHandler.applyPredictedMovement`: shifts an active linear
+    /// interpolation target by the client-predicted delta so server corrections blend
+    /// smoothly on top of client movement.
+    pub(crate) fn shift_interpolation_target(&mut self, delta: [f64; 3]) {
+        if let Interpolation::Linear {
+            target, remaining, ..
+        } = &mut self.interpolation
+            && *remaining > 0
+        {
+            for i in 0..3 {
+                target.position[i] += delta[i];
+            }
+        }
+    }
+
+    /// `ItemFrame.setDirection` / `recalculateBoundingBox` (`ItemFrame.java:82-124`):
+    /// shifts the raw entity position to `blockPos + 0.5 - dir * 0.46875` and sizes the
+    /// bounding box to `0.0625` thick along `dir.axis` and `0.75` (or `1.0` for a map)
+    /// across the other two axes.
+    fn sync_item_frame_pos(&mut self) {
+        let Some(look::Look::ItemFrame {
+            block_pos,
+            direction,
+            ..
+        }) = &self.look
+        else {
+            return;
+        };
+        const STEPS: [[f64; 3]; 6] = [
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let d = usize::from((*direction).min(5));
+        let s = STEPS[d];
+        let center = [
+            f64::from(block_pos[0]) + 0.5 - s[0] * 0.46875,
+            f64::from(block_pos[1]) + 0.5 - s[1] * 0.46875,
+            f64::from(block_pos[2]) + 0.5 - s[2] * 0.46875,
+        ];
+        let axis = match d {
+            0 | 1 => 1,
+            2 | 3 => 2,
+            _ => 0,
+        };
+        let half: [f64; 3] = std::array::from_fn(|a| if a == axis { 0.03125 } else { 0.375 });
+        self.position = center;
+        self.old_position = center;
+        self.bounding_box = Aabb {
+            min: std::array::from_fn(|a| center[a] - half[a]),
+            max: std::array::from_fn(|a| center[a] + half[a]),
+        };
+    }
+
+    /// Updates a display entity's position/rotation `LinearInterpolationHandler` length
+    /// (`Display.java:125-127`).
+    fn set_linear_interp_steps(&mut self, steps: i32) {
+        let steps = steps.max(0);
+        if steps == 0 {
+            self.interpolation = Interpolation::Snap;
+        } else {
+            let now = self.current();
+            match &mut self.interpolation {
+                Interpolation::Linear { steps: s, .. } => *s = steps,
+                _ => {
+                    self.interpolation = Interpolation::Linear {
+                        steps,
+                        target: now,
+                        remaining: 0,
+                        last: now,
+                    };
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_pos(&mut self, p: [f64; 3]) {
         self.position = p;
         self.bounding_box = self.size.bounding_box(p);
@@ -1471,12 +1574,15 @@ impl Entity {
     }
 
     /// One field of entity data.
-    fn set_data(&mut self, field: u8, value: &DataValue, types: &EntityTypes) {
+    fn set_data(&mut self, field: u8, value: &DataValue, types: &EntityTypes, game_time: i64) {
         let t = &self.info;
         if let Some(a) = &mut self.avatar
             && a.set_data(&t.avatar_fields, field, value)
         {
             return;
+        }
+        if let Some(m) = &mut self.mob {
+            m.set_data(&t.mob_fields, field, value, game_time);
         }
         if t.living
             && Some(field) == types.health_field
@@ -1551,6 +1657,9 @@ impl Entity {
             && let DataValue::Byte(b) = value
         {
             self.no_ai = b & 1 != 0;
+            if let Some(m) = &mut self.mob {
+                m.set_mob_flags(*b);
+            }
         } else if Some(field) == t.dash_field
             && let DataValue::Boolean(b) = value
         {
@@ -2374,6 +2483,9 @@ impl Entities {
         {
             l.struck(game_time);
         }
+        if let Some(m) = &mut e.mob {
+            m.entity_event(event);
+        }
     }
 
     /// `handleSetEquipment`: what the saddle and body slots hold (`isSaddled`,
@@ -2505,33 +2617,50 @@ impl Entities {
 
     /// `handleRotateMob`.
     pub fn rotate_head(&mut self, id: i32, y_head_rot: i8) {
-        if let Some(a) = self.avatar(id) {
-            a.turn_head(mth::unpack_degrees(y_head_rot));
+        let deg = mth::unpack_degrees(y_head_rot);
+        if let Some(e) = self.entities.get_mut(&id) {
+            if let Some(a) = &mut e.avatar {
+                a.turn_head(deg);
+            } else if let Some(m) = &mut e.mob {
+                m.turn_head(deg);
+            }
         }
     }
 
     /// `handleDamageEvent`.
     pub fn damaged(&mut self, id: i32) {
-        if let Some(a) = self.avatar(id) {
-            a.damaged();
+        if let Some(e) = self.entities.get_mut(&id) {
+            if let Some(a) = &mut e.avatar {
+                a.damaged();
+            } else if let Some(m) = &mut e.mob {
+                m.damaged();
+            }
         }
     }
 
     /// `handleHurtAnimation`.
     pub fn hurt(&mut self, id: i32) {
-        if let Some(a) = self.avatar(id) {
-            a.hurt();
+        if let Some(e) = self.entities.get_mut(&id) {
+            if let Some(a) = &mut e.avatar {
+                a.hurt();
+            } else if let Some(m) = &mut e.mob {
+                m.hurt();
+            }
         }
     }
 
     /// `handleSwingAnimation`.
     pub fn swing(&mut self, id: i32, swing: Swing) {
-        if let Some(a) = self.avatar(id) {
-            a.swing(swing);
+        if let Some(e) = self.entities.get_mut(&id) {
+            if let Some(a) = &mut e.avatar {
+                a.swing(swing);
+            } else if let Some(m) = &mut e.mob {
+                m.swing(swing);
+            }
         }
     }
 
-    /// `handleSetEquipment` for what an avatar holds and wears, as far as it shows.
+    /// `handleSetEquipment` for what an avatar, armour stand or living mob holds and wears.
     pub fn set_worn(
         &mut self,
         id: i32,
@@ -2547,6 +2676,21 @@ impl Entities {
                     Stack::empty()
                 };
                 l.set_equipment(*slot, stack);
+            }
+            return;
+        }
+        if let Some(m) = self
+            .entities
+            .get_mut(&id)
+            .and_then(|e| e.mob.as_deref_mut())
+        {
+            for (slot, stack) in slots {
+                let stack = if stack.count > 0 {
+                    items.stack(stack)
+                } else {
+                    Stack::empty()
+                };
+                m.set_equipment(*slot, stack);
             }
             return;
         }
@@ -2615,9 +2759,45 @@ impl Entities {
         r.vehicle_body = vehicle.filter(|v| v.info.living).map(|v| {
             v.avatar
                 .as_deref()
-                .map_or((v.y_rot, v.y_rot), Avatar::body_rots)
+                .map(Avatar::body_rots)
+                .or_else(|| v.mob.as_deref().map(mob::MobSim::body_rots))
+                .unwrap_or((v.y_rot, v.y_rot))
         });
         Some(Box::new(r))
+    }
+
+    /// What drawing needs of a living mob `e`.
+    pub fn mob_record(
+        &self,
+        e: &Entity,
+        teams: &Teams,
+        spectator: bool,
+        viewer: &str,
+    ) -> Option<Box<mob::MobRecord>> {
+        let m = e.mob.as_deref()?;
+        let sees = spectator
+            || teams.team_of(&e.scoreboard_name).is_some_and(|t| {
+                t.see_invisible && teams.team_of(viewer).is_some_and(|v| v.name == t.name)
+            });
+        let vehicle = e.vehicle.and_then(|v| self.entities.get(&v));
+        let vehicle_body = vehicle.filter(|v| v.info.living).map(|v| {
+            v.avatar
+                .as_deref()
+                .map(Avatar::body_rots)
+                .or_else(|| v.mob.as_deref().map(mob::MobSim::body_rots))
+                .unwrap_or((v.y_rot, v.y_rot))
+        });
+        let custom_name = e.naming.as_deref().and_then(|n| n.custom_name.as_ref());
+        Some(Box::new(m.record(
+            e.scale.value() as f32,
+            e.health,
+            e.shared_flags,
+            e.is_saddled(),
+            sees,
+            custom_name,
+            vehicle_body,
+            e.cube_size,
+        )))
     }
 
     /// Puts together again the names that are out of date: before a frame is published.
@@ -2733,9 +2913,10 @@ impl Entities {
 
     /// `handleSetEntityData`.
     pub fn set_data(&mut self, id: i32, values: &[(u8, DataValue)], types: &EntityTypes) {
+        let game_time = self.game_time;
         if let Some(e) = self.entities.get_mut(&id) {
             for (field, v) in values {
-                e.set_data(*field, v, types);
+                e.set_data(*field, v, types, game_time);
             }
         }
     }
@@ -2764,14 +2945,36 @@ impl Entities {
         if e.avatar.is_some() {
             return;
         }
+        let mut frame_dir_changed = false;
+        let mut display_pos_rot_steps = None;
         for (field, v) in values {
             if Some(*field) == e.info.shared_flags_field
                 && let DataValue::Byte(b) = v
             {
                 e.shared_flags = *b as u8;
             } else if let (Some(l), Some(k)) = (&mut e.look, &e.info.look) {
+                if let look::Kind::ItemFrame { direction: f, .. } = k
+                    && *f == Some(*field)
+                {
+                    frame_dir_changed = true;
+                }
+                if let look::Kind::Display { fields, .. } = k
+                    && fields.pos_rot_duration == Some(*field)
+                    && let DataValue::Int(steps) = v
+                {
+                    display_pos_rot_steps = Some(*steps);
+                }
                 l.set_data(k, *field, v, items);
             }
+        }
+        if frame_dir_changed {
+            e.sync_item_frame_pos();
+            self.moved(id);
+        }
+        if let Some(steps) = display_pos_rot_steps
+            && let Some(e) = self.entities.get_mut(&id)
+        {
+            e.set_linear_interp_steps(steps);
         }
     }
 
@@ -2825,6 +3028,21 @@ impl Entities {
                 } else {
                     n.below_distance = value;
                 }
+            }
+            if name == Some("minecraft:max_health")
+                && let Some(m) = e.mob.as_deref_mut()
+            {
+                let mut attribute = Attribute::new(a.base, 1.0, 1024.0);
+                attribute.modifiers = a
+                    .modifiers
+                    .iter()
+                    .map(|(id, amount, operation)| Modifier {
+                        id: id.clone(),
+                        amount: *amount,
+                        operation: *operation,
+                    })
+                    .collect();
+                m.max_health = (attribute.value() as f32).max(1.0);
             }
             if name == Some(ATTRIBUTE_SCALE) {
                 // Dirty as `setBaseValue`, `removeModifiers` and the adds mark it.
@@ -3145,6 +3363,9 @@ impl Entities {
             if let Some(a) = &mut p.avatar {
                 a.turned_by_boat(body);
             }
+            if let Some(m) = &mut p.mob {
+                m.turned_by_boat(body);
+            }
         }
         self.moved(passenger);
     }
@@ -3269,10 +3490,13 @@ impl Entities {
         if let Some(a) = &mut e.avatar {
             a.set_old_rot(rot.0, rot.1);
         }
+        if let Some(m) = &mut e.mob {
+            m.set_old_rot(rot.0, rot.1);
+        }
         e.interpolate(speed, &free);
         e.tick_count += 1;
         if let Some(l) = &mut e.look {
-            l.tick();
+            l.tick(e.tick_count);
         }
         if riding {
             e.delta = [0.0; 3];
@@ -3283,6 +3507,7 @@ impl Entities {
         self.moved(id);
         self.entity_tick(id, cx, player);
         self.avatar_tick(id, cx, player, riding);
+        self.mob_tick(id, player, riding);
         // `rideTick`: seated where its vehicle says; a living one's fall forgotten.
         if riding && let Some(vehicle) = self.vehicle_of(id) {
             self.position_rider(vehicle, id, player);
@@ -3365,6 +3590,42 @@ impl Entities {
         }
     }
 
+    /// A living mob's part of its tick: body/head yaw, walk animation, hurt/death, swing,
+    /// and mob-specific visual timers.
+    fn mob_tick(&mut self, id: i32, player: &LocalPlayer, riding: bool) {
+        let simulation_distance = self.simulation_distance;
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        let Some(m) = &mut e.mob else {
+            return;
+        };
+        let chunk = |p: [f64; 3], i: usize| mth::floor(p[i]) >> 4;
+        let away = [0, 2]
+            .map(|i| (chunk(e.position, i) - chunk(player.position, i)).abs())
+            .into_iter()
+            .max();
+        m.tick(&mob::MobTickInput {
+            position: e.position,
+            old_position: e.old_position,
+            delta: e.delta,
+            y_rot: e.y_rot,
+            x_rot: e.x_rot,
+            on_ground: e.on_ground,
+            pose: e.pose,
+            shared_flags: e.shared_flags,
+            health: e.health,
+            passenger: riding,
+            simulated: away.is_some_and(|d| d <= simulation_distance),
+            suffocating: e.suffocating,
+            tame: e.tame,
+            sitting: e.sitting,
+        });
+        if m.sleeping_pos.is_some() {
+            e.x_rot = 0.0;
+        }
+    }
+
     /// `tickPassenger` for what rides the local player, after the player's tick.
     fn tick_local_passengers(
         &mut self,
@@ -3419,8 +3680,60 @@ impl Entities {
                 colliders: &colliders,
                 ..*cx.env
             };
+            let orb_targets: Vec<crate::vehicle::OrbTarget> = if kind == crate::vehicle::Loose::Orb
+            {
+                let mut out = Vec::new();
+                if !player.removed && !player.spectator && !player.is_dead_or_dying() {
+                    out.push(crate::vehicle::OrbTarget {
+                        id: self.local_id.unwrap_or(-1),
+                        position: player.position,
+                        eye_height: player.dimensions().eye_height,
+                    });
+                }
+                for other in self.entities.values() {
+                    if other.info.player
+                        && !other.removed
+                        && other.health > 0.0
+                        && !other.is_spectator(cx.players)
+                    {
+                        out.push(crate::vehicle::OrbTarget {
+                            id: other.id,
+                            position: other.position,
+                            eye_height: (other.eye_y() - other.position[1]) as f32,
+                        });
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let hooked_pos = if kind == crate::vehicle::Loose::FishingHook
+                && let Some(look::Look::FishingHook {
+                    hooked: Some(hid), ..
+                }) = self.entities.get(&id).and_then(|e| e.look.as_ref())
+            {
+                if Some(*hid) == self.local_id {
+                    (!player.removed).then(|| {
+                        [
+                            player.position[0],
+                            player.position[1] + f64::from(player.dimensions().height) * 0.8,
+                            player.position[2],
+                        ]
+                    })
+                } else {
+                    self.entities.get(hid).filter(|t| !t.removed).map(|t| {
+                        [
+                            t.position[0],
+                            t.position[1] + f64::from(t.size.height) * 0.8,
+                            t.position[2],
+                        ]
+                    })
+                }
+            } else {
+                None
+            };
             if let Some(e) = self.entities.get_mut(&id) {
-                e.loose_tick(kind, &env);
+                e.loose_tick(kind, &env, &orb_targets, hooked_pos);
             }
             self.moved(id);
             return;

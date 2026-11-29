@@ -32,7 +32,7 @@ use crate::player::{
 use crate::shape::Aabb;
 
 mod loose;
-pub(crate) use loose::Loose;
+pub(crate) use loose::{Loose, OrbTarget};
 
 /// What kind of vehicle an entity type is, for the client's simulation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,6 +134,9 @@ pub(crate) struct Body {
     walk_speed: f32,
     walk_position: f32,
     walk_position_scale: f32,
+    // ExperienceOrb client-side drift.
+    orb_following: Option<i32>,
+    orb_age: i32,
 }
 
 impl Body {
@@ -178,6 +181,8 @@ impl Body {
             walk_speed: 0.0,
             walk_position: 0.0,
             walk_position_scale: 1.0,
+            orb_following: None,
+            orb_age: 0,
         }
     }
 }
@@ -306,7 +311,7 @@ impl Entity {
     }
 
     /// The eyes' height (`getEyeY`).
-    fn eye_y(&self) -> f64 {
+    pub(crate) fn eye_y(&self) -> f64 {
         self.position[1]
             + f64::from(self.info.eye_height * self.size.height / self.info.size.height)
     }

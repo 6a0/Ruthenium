@@ -320,9 +320,10 @@ mod tests {
         let frag = interface(shaders::SKY_FRAG.words());
         assert_eq!(Interface::located(&frag.inputs), outputs);
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
-        // The models' fragment stages also draw text and shadows.
+        // The models' fragment stages also draw text, shadows and dynamic lit quads.
         for vertex in [
             &shaders::MODEL_VERT,
+            &shaders::LIT_QUAD_VERT,
             &shaders::SIGN_TEXT_VERT,
             &shaders::SIGN_OUTLINE_VERT,
             &shaders::SHADOW_VERT,
@@ -345,10 +346,11 @@ mod tests {
         }
     }
 
-    const MODEL_FRAGMENTS: [&shaders::Spirv; 3] = [
+    const MODEL_FRAGMENTS: [&shaders::Spirv; 4] = [
         &shaders::MODEL_SOLID_FRAG,
         &shaders::MODEL_CUTOUT_FRAG,
         &shaders::MODEL_CUTOUT_FACES_FRAG,
+        &shaders::MODEL_REPEAT_FRAG,
     ];
 
     /// A stage's push constants as its module declares them: each member's type and
