@@ -135,7 +135,10 @@ impl GameData {
                     block_transformers: Arc::new(block_transformers(&jar)),
                     enchantments: Arc::new(enchantments(&jar)),
                     biomes: biomes(&jar),
-                    registries: Arc::new(tooltip_registries(&jar, local_registries(&jar))),
+                    registries: Arc::new(dialog_registries(
+                        &jar,
+                        tooltip_registries(&jar, local_registries(&jar)),
+                    )),
                 })
             }
             Err(e) => {
@@ -223,6 +226,35 @@ fn tooltip_registries(
             {
                 entries.insert(format!("minecraft:{name}"), v);
             }
+        }
+    }
+    out
+}
+
+/// Adds the game's own dialogs (`data/minecraft/dialog`: the server links, custom options
+/// and quick actions lists), which a server names without sending.
+fn dialog_registries(
+    jar: &Zip,
+    mut out: ruthenium_sim::environment::LocalRegistries,
+) -> ruthenium_sim::environment::LocalRegistries {
+    const DIR: &str = "data/minecraft/dialog/";
+    let entries = out
+        .entry(ruthenium_sim::session::DIALOG_REGISTRY.to_owned())
+        .or_default();
+    for i in jar.with_prefix(DIR) {
+        let Some(name) = jar
+            .name(i)
+            .strip_prefix(DIR)
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if let Some(v) = jar
+            .read(i)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+        {
+            entries.insert(format!("minecraft:{name}"), v);
         }
     }
     out

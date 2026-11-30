@@ -54,8 +54,10 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 mod chat;
 mod container;
+mod dialog;
 mod keys;
 mod packs;
+pub use dialog::dialog_summary;
 pub use packs::{prompt_lines, toast_lines};
 
 /// Side of the logo texture's top level.
@@ -316,6 +318,8 @@ enum Screen {
     Chat(Box<ChatScreen>),
     /// A container screen over the world (the session runs it).
     Container,
+    /// A server's dialog over the world, or a screen it opened ([`dialog`]).
+    Dialog,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
@@ -471,6 +475,8 @@ pub struct Menu {
     fonts_revision: u32,
     /// The server's resource packs: the prompt, the toast, the reloads.
     packs: packs::PackState,
+    /// The server's dialogs showing, and their input.
+    dialogs: dialog::Dialogs,
 }
 
 impl std::fmt::Debug for Menu {
@@ -673,6 +679,7 @@ impl Menu {
             chat_drafts: Drafts::default(),
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
+            dialogs: dialog::Dialogs::default(),
         }
     }
 
@@ -1204,7 +1211,8 @@ impl Menu {
             s.pause();
         }
         let Some(scale) = self.scale else { return };
-        self.pause = Some(PauseScreen::new(scale, &self.fonts));
+        let addition = self.dialog_pause_addition().map(|(_, label)| label);
+        self.pause = Some(PauseScreen::with_addition(scale, &self.fonts, addition));
         self.screen = Screen::Paused;
     }
 
@@ -1411,6 +1419,8 @@ impl Menu {
                     }
                 }
                 SessionEvent::Respawned if !self.leaving => self.respawned(),
+                SessionEvent::ShowDialog(d) if !self.leaving => self.dialog_open(d),
+                SessionEvent::ClearDialog => self.dialog_clear(),
                 SessionEvent::Reconfiguring if !self.leaving => {
                     self.connecting_form(NetStage::Joining);
                 }
@@ -1421,6 +1431,7 @@ impl Menu {
                 }
                 SessionEvent::Closed(c) => {
                     self.session = None;
+                    self.dialog_session_over();
                     self.bed = false;
                     self.death = None;
                     self.forget_world = true;
@@ -1436,6 +1447,7 @@ impl Menu {
                                 Screen::Game
                                     | Screen::Chat(_)
                                     | Screen::Container
+                                    | Screen::Dialog
                                     | Screen::Paused
                                     | Screen::Form(
                                         FormKind::Connecting
@@ -1487,6 +1499,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Container) {
             self.container_moved();
+        }
+        if matches!(self.screen, Screen::Dialog) {
+            self.dialog_moved();
         }
     }
 
@@ -1659,7 +1674,7 @@ impl Menu {
     /// Whether a text field has focus (the client turns text input on for it).
     pub fn wants_text_input(&self) -> bool {
         matches!(&self.screen, Screen::Form(_, form, _) if form.focused_field().is_some())
-            || matches!(self.screen, Screen::Chat(_))
+            || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
     }
 
@@ -1993,6 +2008,12 @@ impl Menu {
             (Screen::Paused, Action::Settings) => self.open_settings(scale, SettingsOf::Ruthenium),
             (Screen::Paused, Action::GameSettings) => self.open_settings(scale, SettingsOf::Game),
             (Screen::Paused, Action::Cancel) => self.leave(),
+            // `PauseScreen.addCustomDialogButtons`: the dialog over the Game Menu.
+            (Screen::Paused, Action::CustomDialog) => {
+                if let Some((d, _)) = self.dialog_pause_addition() {
+                    self.dialog_open(d);
+                }
+            }
             (Screen::Form(FormKind::CodeOfConduct, ..), Action::Confirm) => {
                 if let Some(s) = &self.session {
                     s.answer_code_of_conduct(true);
@@ -2251,6 +2272,8 @@ impl Menu {
                         self.open_chat(ChatMethod::Message);
                     } else if actions.contains(&ruthenium_sim::keybinds::Action::Command) {
                         self.open_chat(ChatMethod::Command);
+                    } else if actions.contains(&ruthenium_sim::keybinds::Action::QuickActions) {
+                        self.dialog_quick_actions();
                     }
                 }
                 return None;
@@ -2265,12 +2288,22 @@ impl Menu {
                 self.container_key(scancode, down, shift, shortcut, clipboard);
                 return None;
             }
+            Screen::Dialog => {
+                if down {
+                    self.dialog_key(scancode, shift, shortcut, clipboard);
+                }
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             _ => {}
         }
         let action = match &mut self.screen {
             // Handled above; nothing to press while respawning.
-            Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Respawning => None,
+            Screen::Game
+            | Screen::Chat(_)
+            | Screen::Container
+            | Screen::Dialog
+            | Screen::Respawning => None,
             Screen::Paused => {
                 let screen = self.pause.as_mut()?;
                 let key = match scancode {
@@ -2458,6 +2491,9 @@ impl Menu {
         if matches!(self.screen, Screen::Container) {
             self.container_text(text);
         }
+        if matches!(self.screen, Screen::Dialog) {
+            self.dialog_text(text);
+        }
         self.validate_form();
     }
 
@@ -2489,6 +2525,8 @@ impl Menu {
         match (&self.screen, &mut self.servers, &mut self.accounts_screen) {
             (Screen::Game, ..) => self.game.wheel(x, y, self.session.as_ref()),
             (Screen::Container, ..) => self.container_wheel(y),
+            // A dialog is one of vanilla's screens: the wheel options scale it too.
+            (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -2512,6 +2550,10 @@ impl Menu {
         if matches!(self.screen, Screen::Container) {
             self.container_button(button, down);
         }
+        if matches!(self.screen, Screen::Dialog) {
+            let shift = self.shift_held();
+            self.dialog_button(button, down, shift);
+        }
     }
 
     /// The left mouse button went down or up at `(x, y)` (window coordinates): the action
@@ -2532,6 +2574,10 @@ impl Menu {
         if self.button_event(1, down) {
             return None;
         }
+        if matches!(self.screen, Screen::Dialog) {
+            self.dialog_button(1, down, shift);
+            return None;
+        }
         let scale = self.layout(pixel_size);
         let (ux, uy) = scale.from_window(x, y, window_size, pixel_size);
         let time = self.started.elapsed().as_secs_f64();
@@ -2540,6 +2586,7 @@ impl Menu {
                 self.game.mouse_button(1, down, self.session.as_ref());
                 None
             }
+            Screen::Dialog => None,
             // The bed screen's Leave Bed. (Clicks in the edit box and on the chat's links:
             // not yet.)
             Screen::Chat(chat) if chat.in_bed() => {
@@ -2842,6 +2889,7 @@ impl Menu {
         };
         renderer.set_chat_input(chat);
         self.container_frame(renderer, pixel_size, window_size);
+        self.dialog_frame(renderer, pixel_size);
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
         if matches!(self.screen, Screen::Game) && self.game.should_pause() {
@@ -2963,7 +3011,7 @@ impl Menu {
                     p.draw(&mut self.shapes, &mut self.text, atlas, logo);
                 }
             }
-            Screen::Game | Screen::Chat(_) | Screen::Container => {
+            Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Dialog => {
                 let drawn = renderer.world_ready();
                 let debug = self.settings.settings.frame_stats;
                 // Over a drawn world the readout only shows with the statistics: its

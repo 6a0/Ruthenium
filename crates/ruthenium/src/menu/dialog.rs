@@ -1,0 +1,668 @@
+//! The servers' dialogs as screens (`DialogScreen` and the screens it opens), in
+//! vanilla's look ([`ruthenium_ui::hud::dialog`]), and what they do
+//! (`DialogScreen.runAction`, `handleDialogClickEvent`, `Screen.defaultHandleClickEvent`,
+//! `ClientCommonPacketListenerImpl.showDialog` and `clearDialog`,
+//! `ClientPacketListener.sendUnattendedCommand`).
+//!
+//! The screens showing are a stack over what was there before (`base`): a dialog or the
+//! waiting screen at the bottom, and over it the warning about custom screens, a link's
+//! or a command's confirmation. A dialog's "previous screen" is the base: a dialog
+//! opened from another takes the other's (`showDialog`), so the stack never grows by
+//! dialogs. Input waits for the frame, which has the font to place it with.
+
+use std::sync::Arc;
+
+use ruthenium_protocol::dialog::{self as d, AfterAction, ClickEvent, Dialog, Kind, Text};
+use ruthenium_sim::command::CommandCheck;
+use ruthenium_ui::hud::dialog::{
+    DialogItem, DialogScreen, DrawContext, Outcome, ScreenKind, UiEvent, UiKey,
+};
+
+use super::chat::{ChatMethod, ExitReason};
+use super::{Clipboard, Menu, Screen};
+
+/// The vanilla defaults of the Chat Links and Chat Links Prompt options (the options
+/// themselves are not in the MC Options yet).
+const CHAT_LINKS: bool = true;
+const CHAT_LINKS_PROMPT: bool = true;
+
+/// What was showing under the dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Back {
+    /// The world, no screen (or the chat, put away with its draft).
+    #[default]
+    World,
+    /// The Game Menu.
+    GameMenu,
+    /// A container screen, which the session keeps open meanwhile.
+    Container,
+}
+
+/// A screen of the stack.
+#[derive(Debug)]
+struct Shown {
+    screen: DialogScreen,
+    role: Role,
+}
+
+/// What a screen is for.
+#[derive(Debug, Clone)]
+enum Role {
+    Dialog,
+    Waiting,
+    /// `DialogScreen.WarningScreen`: Disconnect, Back.
+    Warning,
+    /// `ConfirmLinkScreen`: Open in Browser, Copy to Clipboard, Cancel; then `then`.
+    Link {
+        url: String,
+        then: Target,
+    },
+    /// A command's confirmation: run it (or copy it), or back.
+    Command {
+        command: String,
+        check: CommandCheck,
+        then: Target,
+    },
+}
+
+/// What a dialog's action shows after (`runAction`'s `screenToActivate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The dialog itself (`after_action: none`).
+    Current,
+    /// What was there before (`close`).
+    Base,
+    /// The waiting screen (`wait_for_response`).
+    Waiting,
+}
+
+/// See the module docs.
+#[derive(Debug, Default)]
+pub(super) struct Dialogs {
+    stack: Vec<Shown>,
+    base: Back,
+    /// Input since the last frame, in GUI units.
+    queued: Vec<UiEvent>,
+    /// Text for the clipboard, until the client takes it.
+    clipboard: Option<String>,
+    /// The left button is held.
+    held: bool,
+}
+
+/// `Component.translatable(key, args)`.
+fn translated(key: &str, args: Vec<ruthenium_protocol::nbt::Tag>) -> Text {
+    let mut c = ruthenium_protocol::nbt::Compound::new();
+    c.put(
+        "translate",
+        ruthenium_protocol::nbt::Tag::String(key.into()),
+    );
+    c.put("with", ruthenium_protocol::nbt::Tag::List(args));
+    Arc::new(ruthenium_protocol::nbt::Tag::Compound(c))
+}
+
+/// `Util.getPlatform().openUri`.
+fn open_uri(url: &str) {
+    let opener = if cfg!(target_os = "windows") {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(e) = opener {
+        eprintln!("[dialog] couldn't open {url}: {e}");
+    }
+}
+
+/// A dialog in a line, for the log: its type, title, body, inputs and buttons.
+pub fn dialog_summary(d: &Dialog, lang: &dyn ruthenium_protocol::text::Lang) -> String {
+    let plain = |t: &Text| ruthenium_protocol::text::StyledText::from_nbt_in(t, lang).plain();
+    let kind = match &d.kind {
+        Kind::Notice { .. } => "notice",
+        Kind::Confirmation { .. } => "confirmation",
+        Kind::MultiAction { .. } => "multi_action",
+        Kind::ServerLinks { .. } => "server_links",
+        Kind::DialogList { .. } => "dialog_list",
+    };
+    let mut buttons: Vec<String> = d.main_actions().iter().map(|b| plain(&b.label)).collect();
+    if let Kind::MultiAction { actions, .. } = &d.kind {
+        buttons.extend(actions.iter().map(|b| plain(&b.label)));
+    }
+    if let Some(b) = d.exit_action() {
+        buttons.push(format!("exit: {}", plain(&b.label)));
+    }
+    let inputs: Vec<&str> = d.common.inputs.iter().map(|i| i.key.as_str()).collect();
+    format!(
+        "{kind} {:?}, {} body part(s), inputs {inputs:?}, buttons {buttons:?}",
+        plain(&d.common.title),
+        d.common.body.len()
+    )
+}
+
+impl Menu {
+    /// Whether a dialog's screens show.
+    pub(super) fn dialog_showing(&self) -> bool {
+        matches!(self.screen, Screen::Dialog)
+    }
+
+    /// What shows under the dialogs now.
+    fn dialog_current_back(&self) -> Back {
+        match self.screen {
+            Screen::Paused => Back::GameMenu,
+            Screen::Container => Back::Container,
+            _ => Back::World,
+        }
+    }
+
+    /// The dialog's screen for `dialog`, its list and its items made.
+    fn dialog_screen(&self, dialog: Arc<Dialog>) -> Option<DialogScreen> {
+        let session = self.session.as_ref()?;
+        let context = session.dialog_context();
+        let list = match &dialog.kind {
+            Kind::MultiAction { actions, .. } => actions.clone(),
+            Kind::ServerLinks { button_width, .. } => context
+                .links
+                .iter()
+                .map(|l| d::Button {
+                    label: l.name(),
+                    tooltip: None,
+                    width: *button_width,
+                    action: Some(d::Action::Click(ClickEvent::OpenUrl(l.link.clone()))),
+                })
+                .collect(),
+            Kind::DialogList {
+                dialogs,
+                button_width,
+                ..
+            } => context
+                .set(dialogs)
+                .into_iter()
+                .map(|sub| d::Button {
+                    label: sub.common.external_title().clone(),
+                    tooltip: None,
+                    width: *button_width,
+                    action: Some(d::Action::Click(ClickEvent::ShowDialog(
+                        d::DialogRef::Inline(sub),
+                    ))),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let items = session
+            .dialog_items(&dialog)
+            .into_iter()
+            .map(|(stack, tooltip)| DialogItem { stack, tooltip })
+            .collect();
+        let kind = ScreenKind::Dialog {
+            dialog,
+            list,
+            items,
+        };
+        Some(self.dialog_new_screen(kind))
+    }
+
+    fn dialog_new_screen(&self, kind: ScreenKind) -> DialogScreen {
+        DialogScreen::new(kind)
+    }
+
+    /// Shows the stack's top: the dialog screens over the world, keys let go.
+    fn dialog_enter(&mut self) {
+        if matches!(self.screen, Screen::Chat(_)) {
+            self.chat_removed(ExitReason::Interrupted);
+        }
+        if matches!(self.screen, Screen::Settings) {
+            self.settings_screen = None;
+            self.save_settings();
+        }
+        self.pause = None;
+        self.game.release(self.session.as_ref());
+        self.screen = Screen::Dialog;
+    }
+
+    /// `showDialog`: a dialog opens, in the place of a dialog or the waiting screen
+    /// (taking their previous screen), else over what shows.
+    pub(super) fn dialog_open(&mut self, dialog: Arc<Dialog>) {
+        let Some(screen) = self.dialog_screen(dialog.clone()) else {
+            return;
+        };
+        let _ = dialog;
+        let shown = Shown {
+            screen,
+            role: Role::Dialog,
+        };
+        let warning_on_top = matches!(
+            self.dialogs.stack.last(),
+            Some(Shown {
+                role: Role::Warning,
+                ..
+            })
+        );
+        if self.dialog_showing() && warning_on_top {
+            // (`updateReturnScreen`: the warning stays, and returns to the new one.)
+            let under = self.dialogs.stack.len() - 1;
+            if under > 0 && matches!(self.dialogs.stack[0].role, Role::Dialog | Role::Waiting) {
+                self.dialogs.stack[0] = shown;
+            } else {
+                self.dialogs.stack.insert(0, shown);
+            }
+            return;
+        }
+        if !self.dialog_showing() {
+            self.dialogs.base = self.dialog_current_back();
+        }
+        self.dialogs.stack = vec![shown];
+        self.dialog_enter();
+    }
+
+    /// `clearDialog`: a dialog showing goes back to its previous screen (under the
+    /// warning, the warning returns there).
+    pub(super) fn dialog_clear(&mut self) {
+        if !self.dialog_showing() {
+            return;
+        }
+        match self.dialogs.stack.last().map(|s| &s.role) {
+            Some(Role::Warning) => {
+                if self.dialogs.stack.len() > 1
+                    && matches!(self.dialogs.stack[0].role, Role::Dialog)
+                {
+                    self.dialogs.stack.remove(0);
+                }
+            }
+            Some(Role::Dialog) => self.dialog_activate(Target::Base),
+            _ => {}
+        }
+    }
+
+    /// Goes to what an action shows after.
+    fn dialog_activate(&mut self, target: Target) {
+        match target {
+            Target::Current => {
+                // Back to the dialog under what was opened over it.
+                self.dialogs.stack.truncate(1);
+                if self.dialogs.stack.is_empty() {
+                    self.dialog_to_base();
+                }
+            }
+            Target::Base => self.dialog_to_base(),
+            Target::Waiting => {
+                let screen = self.dialog_new_screen(ScreenKind::Waiting {
+                    since: std::time::Instant::now(),
+                });
+                self.dialogs.stack = vec![Shown {
+                    screen,
+                    role: Role::Waiting,
+                }];
+            }
+        }
+    }
+
+    /// The dialogs go: back to what was there before them.
+    pub(super) fn dialog_to_base(&mut self) {
+        self.dialogs.stack.clear();
+        self.dialogs.queued.clear();
+        if !self.dialog_showing() {
+            return;
+        }
+        match self.dialogs.base {
+            Back::World => self.enter_game(),
+            Back::GameMenu => self.pause(),
+            Back::Container => {
+                self.screen = Screen::Container;
+            }
+        }
+    }
+
+    /// The session is gone: the dialogs with it.
+    pub(super) fn dialog_session_over(&mut self) {
+        self.dialogs.stack.clear();
+        self.dialogs.queued.clear();
+    }
+
+    /// `DialogScreen.runAction`.
+    fn dialog_run(&mut self, event: Option<ClickEvent>, after: AfterAction) {
+        let target = match after {
+            AfterAction::None => Target::Current,
+            AfterAction::Close => Target::Base,
+            AfterAction::WaitForResponse => Target::Waiting,
+        };
+        let Some(event) = event else {
+            self.dialog_activate(target);
+            return;
+        };
+        match event {
+            ClickEvent::RunCommand(command) => {
+                self.dialog_command(d::trim_slash(&command).to_owned(), target)
+            }
+            ClickEvent::ShowDialog(r) => {
+                let found = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.dialog_context().resolve_ref(&r));
+                match found {
+                    Some(dialog) => self.dialog_open(dialog),
+                    None => self.dialog_activate(target),
+                }
+            }
+            ClickEvent::Custom { id, payload } => {
+                if let Some(s) = &self.session {
+                    s.dialog_custom_action(&id, payload);
+                }
+                self.dialog_activate(target);
+            }
+            // `clickUrlAction`: nothing without Chat Links; the confirmation first with its
+            // prompt; the screen stays either way.
+            ClickEvent::OpenUrl(url) => {
+                if !CHAT_LINKS {
+                    return;
+                }
+                if CHAT_LINKS_PROMPT {
+                    let screen = self.dialog_new_screen(ScreenKind::Confirm {
+                        title: d::translatable("chat.link.confirmTrusted"),
+                        message: d::literal(&url),
+                        warning: None,
+                        buttons: vec![
+                            (d::translatable("chat.link.open"), 100),
+                            (d::translatable("chat.copy"), 100),
+                            (d::translatable("gui.cancel"), 100),
+                        ],
+                    });
+                    self.dialogs.stack.push(Shown {
+                        screen,
+                        role: Role::Link { url, then: target },
+                    });
+                } else {
+                    open_uri(&url);
+                }
+            }
+            ClickEvent::CopyToClipboard(value) => {
+                self.dialogs.clipboard = Some(value);
+                self.dialog_activate(target);
+            }
+            // `insertText` does nothing on these screens; a page is a book's.
+            ClickEvent::SuggestCommand(_) | ClickEvent::ChangePage(_) => {
+                if matches!(event, ClickEvent::ChangePage(_)) {
+                    eprintln!("[dialog] Don't know how to handle {event:?}");
+                }
+                self.dialog_activate(target);
+            }
+        }
+    }
+
+    /// `sendUnattendedCommand`: sent if it parses, needs no signature and no permissions;
+    /// else the confirmation over the dialog.
+    fn dialog_command(&mut self, command: String, then: Target) {
+        let Some(s) = &self.session else {
+            return;
+        };
+        let check = s.dialog_check_command(&command);
+        if check == CommandCheck::NoIssues {
+            s.dialog_send_command(&command);
+            self.dialog_activate(then);
+            return;
+        }
+        let key = match check {
+            CommandCheck::ParseErrors => "multiplayer.confirm_command.parse_errors",
+            CommandCheck::SignatureRequired => "multiplayer.confirm_command.signature_required",
+            _ => "multiplayer.confirm_command.permissions_required",
+        };
+        let accept = match check {
+            CommandCheck::SignatureRequired
+                if then == Target::Base && self.dialogs.base == Back::World =>
+            {
+                "multiplayer.confirm_command.suggest_command"
+            }
+            CommandCheck::SignatureRequired => "gui.copy_to_clipboard",
+            _ => "multiplayer.confirm_command.run_command",
+        };
+        let mut yellow = ruthenium_protocol::nbt::Compound::new();
+        yellow.put(
+            "text",
+            ruthenium_protocol::nbt::Tag::String(command.clone()),
+        );
+        yellow.put(
+            "color",
+            ruthenium_protocol::nbt::Tag::String("yellow".into()),
+        );
+        let screen = self.dialog_new_screen(ScreenKind::Confirm {
+            title: d::translatable("multiplayer.confirm_command.title"),
+            message: translated(key, vec![ruthenium_protocol::nbt::Tag::Compound(yellow)]),
+            warning: None,
+            buttons: vec![
+                (d::translatable(accept), 150),
+                (d::translatable("gui.back"), 150),
+            ],
+        });
+        self.dialogs.stack.push(Shown {
+            screen,
+            role: Role::Command {
+                command,
+                check,
+                then,
+            },
+        });
+    }
+
+    /// What a screen asked for.
+    fn dialog_outcome(&mut self, o: Outcome) {
+        let role = match self.dialogs.stack.last() {
+            Some(s) => s.role.clone(),
+            None => return,
+        };
+        match (o, role) {
+            (Outcome::Click, _) => self.clicks += 1,
+            (Outcome::Copy(text), _) => self.dialogs.clipboard = Some(text),
+            (Outcome::Run(event, after), Role::Dialog) => self.dialog_run(event, after),
+            // `onClose`: the cancel action, then back to the previous screen.
+            (Outcome::Close(event), Role::Dialog) => self.dialog_run(event, AfterAction::Close),
+            (Outcome::Warning, _) => {
+                let disconnect = d::translatable("menu.disconnect");
+                let screen = self.dialog_new_screen(ScreenKind::Confirm {
+                    title: d::translatable("menu.custom_screen_info.title"),
+                    message: d::translatable("menu.custom_screen_info.contents"),
+                    warning: None,
+                    buttons: vec![(disconnect, 150), (d::translatable("gui.back"), 150)],
+                });
+                self.dialogs.stack.push(Shown {
+                    screen,
+                    role: Role::Warning,
+                });
+            }
+            (Outcome::Pressed(0), Role::Warning) => {
+                eprintln!("[dialog] disconnected: custom screen rejected");
+                self.dialog_session_over();
+                self.leave();
+            }
+            (Outcome::Pressed(_) | Outcome::Escape, Role::Warning) => {
+                self.dialogs.stack.pop();
+                if self.dialogs.stack.is_empty() {
+                    self.dialog_to_base();
+                }
+            }
+            (Outcome::Pressed(i), Role::Link { url, then }) => {
+                match i {
+                    0 => open_uri(&url),
+                    1 => self.dialogs.clipboard = Some(url),
+                    _ => {}
+                }
+                self.dialog_activate(then);
+            }
+            (Outcome::Escape, Role::Link { then, .. }) => self.dialog_activate(then),
+            (
+                Outcome::Pressed(0),
+                Role::Command {
+                    command,
+                    check,
+                    then,
+                },
+            ) => match check {
+                CommandCheck::SignatureRequired
+                    if then == Target::Base && self.dialogs.base == Back::World =>
+                {
+                    self.dialog_to_base();
+                    self.open_chat(ChatMethod::Command);
+                    if let Screen::Chat(chat) = &mut self.screen {
+                        chat.type_text(&command);
+                    }
+                }
+                CommandCheck::SignatureRequired => {
+                    self.dialogs.clipboard = Some(format!("/{command}"));
+                    self.dialog_activate(then);
+                }
+                _ => {
+                    if let Some(s) = &self.session {
+                        s.dialog_send_command(&command);
+                    }
+                    self.dialog_activate(then);
+                }
+            },
+            // Back: to the screen it opened over.
+            (Outcome::Pressed(_) | Outcome::Escape, Role::Command { .. }) => {
+                self.dialogs.stack.pop();
+            }
+            (Outcome::Back, Role::Waiting) => self.dialog_to_base(),
+            _ => {}
+        }
+    }
+
+    /// Input over the dialogs, for the next frame.
+    pub(super) fn dialog_input(&mut self, e: UiEvent) {
+        self.dialogs.queued.push(e);
+    }
+
+    /// The pointer in GUI units.
+    fn dialog_pointer(&self) -> (f64, f64) {
+        self.gui_pointer().map_or((-1.0, -1.0), |p| (p.x, p.y))
+    }
+
+    /// Text a dialog's screen put on the clipboard since the last call.
+    pub fn dialog_take_clipboard(&mut self) -> Option<String> {
+        self.dialogs.clipboard.take()
+    }
+
+    /// A key went down over the dialogs.
+    pub(super) fn dialog_key(
+        &mut self,
+        scancode: u32,
+        shift: bool,
+        shortcut: bool,
+        clipboard: &dyn Clipboard,
+    ) {
+        let paste = shortcut && scancode == ruthenium_ui::hud::dialog::scancode::V;
+        self.dialog_input(UiEvent::Key(UiKey {
+            scancode,
+            shift,
+            ctrl: shortcut,
+            clipboard: paste.then(|| clipboard.get()).flatten(),
+        }));
+    }
+
+    pub(super) fn dialog_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.dialog_input(UiEvent::Char(c));
+        }
+    }
+
+    pub(super) fn dialog_button(&mut self, button: u8, down: bool, shift: bool) {
+        let (x, y) = self.dialog_pointer();
+        if button == 1 {
+            self.dialogs.held = down;
+        }
+        self.dialog_input(if down {
+            UiEvent::Press {
+                x,
+                y,
+                button,
+                shift,
+            }
+        } else {
+            UiEvent::Release { x, y, button }
+        });
+    }
+
+    pub(super) fn dialog_moved(&mut self) {
+        let (x, y) = self.dialog_pointer();
+        self.dialog_input(UiEvent::Moved { x, y });
+    }
+
+    pub(super) fn dialog_wheel(&mut self, amount: f32) {
+        let (x, y) = self.dialog_pointer();
+        self.dialog_input(UiEvent::Scroll {
+            x,
+            y,
+            amount: f64::from(amount),
+        });
+    }
+
+    /// The frame's part: the input taken in, what it asked for done, and the screen on
+    /// top laid out and drawn for the renderer.
+    pub(super) fn dialog_frame(
+        &mut self,
+        renderer: &mut ruthenium_render::Renderer,
+        pixel_size: (u32, u32),
+    ) {
+        let gui = ruthenium_ui::GuiScale::new(
+            pixel_size.0,
+            pixel_size.1,
+            self.settings.settings.game.gui_scale,
+            false,
+        );
+        let size = [gui.width as i32, gui.height as i32];
+        let millis = self.started.elapsed().as_millis() as i64;
+        let (px, py) = self.dialog_pointer();
+        let showing = self.dialog_showing();
+        let queued = std::mem::take(&mut self.dialogs.queued);
+        let outcomes = renderer.dialog_frame(|frame| {
+            let Some(f) = frame else {
+                return Vec::new();
+            };
+            f.layers.begin();
+            let Some(top) = self.dialogs.stack.last_mut().filter(|_| showing) else {
+                return Vec::new();
+            };
+            top.screen.layout(size, f.font, f.lang);
+            let mut out = Vec::new();
+            for e in queued {
+                out.extend(top.screen.event(e, f.font));
+            }
+            top.screen.pointer(px, py);
+            let cx = DrawContext {
+                sprites: f.sprites,
+                font: f.font,
+                lang: f.lang,
+                millis,
+                background: f.background,
+            };
+            top.screen.draw(f.layers, &cx);
+            out
+        });
+        for o in outcomes {
+            self.dialog_outcome(o);
+        }
+    }
+
+    /// `Minecraft.getQuickActionsDialog`: the quick actions key in the world.
+    pub(super) fn dialog_quick_actions(&mut self) {
+        let dialog = self
+            .session
+            .as_ref()
+            .and_then(|s| s.dialog_context().quick_actions());
+        if let Some(d) = dialog {
+            self.dialog_open(d);
+        }
+    }
+
+    /// The Game Menu's button for the server's dialogs (`PauseScreen.getCustomAdditions`):
+    /// its dialog, and what the button says.
+    pub(super) fn dialog_pause_addition(&mut self) -> Option<(Arc<Dialog>, String)> {
+        let d = self.session.as_ref()?.dialog_context().pause_addition()?;
+        let lang = self.joiner.as_mut().map(|j| j.server_lang());
+        let empty = std::collections::HashMap::new();
+        let lang = lang.as_deref().unwrap_or(&empty);
+        let label =
+            ruthenium_protocol::text::StyledText::from_nbt_in(d.common.external_title(), lang)
+                .plain();
+        Some((d, label))
+    }
+}

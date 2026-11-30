@@ -1597,6 +1597,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         let hud = menu.hud_params();
         renderer.set_key_bindings(menu.bound_keys());
+        // What a dialog's screen copied (the frame before), to the window's clipboard.
+        if let Some(text) = menu.dialog_take_clipboard() {
+            window.set_clipboard_text(&text);
+        }
         let gui = if opts.empty_window {
             None
         } else {

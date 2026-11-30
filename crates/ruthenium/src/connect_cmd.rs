@@ -836,6 +836,13 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     session.respawn();
                 }
                 SessionEvent::Respawned => println!("{t:7.3}s  respawned"),
+                SessionEvent::ShowDialog(d) => {
+                    println!(
+                        "{t:7.3}s  dialog: {}",
+                        crate::menu::dialog_summary(d, &data.lang)
+                    );
+                }
+                SessionEvent::ClearDialog => println!("{t:7.3}s  dialog cleared"),
                 SessionEvent::InBed => println!("{t:7.3}s  in bed"),
                 SessionEvent::WokeUp => println!("{t:7.3}s  woke up"),
                 SessionEvent::PackPrompt(p) => {
