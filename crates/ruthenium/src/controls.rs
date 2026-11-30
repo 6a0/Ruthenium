@@ -176,6 +176,20 @@ pub fn parse_chat_drafts(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether Command Suggestions is on (`autoSuggestions`, on by default), read as the
+/// other booleans are.
+pub fn parse_auto_suggestions(text: &str) -> bool {
+    OptionsTxt::parse(text)
+        .bool("autoSuggestions")
+        .unwrap_or(true)
+}
+
+/// Command Suggestions in the most recently saved `options.txt`, and where it is.
+pub fn vanilla_auto_suggestions() -> Option<(bool, PathBuf)> {
+    let (text, path) = newest_options()?;
+    Some((parse_auto_suggestions(&text), path))
+}
+
 /// Save Unsent Chats in the most recently saved `options.txt`, and where it is.
 pub fn vanilla_chat_drafts() -> Option<(bool, PathBuf)> {
     let (text, path) = newest_options()?;
@@ -354,6 +368,17 @@ mod tests {
         ("toggleSprint:true\u{85}\n", "00000"),
         ("invertXMouse:true\n\ninvertXMouse:false//true\n", "00000"),
     ];
+
+    #[test]
+    fn command_suggestions_default_on_as_vanillas() {
+        assert!(parse_auto_suggestions(""));
+        assert!(!parse_auto_suggestions("autoSuggestions:false\n"));
+        assert!(parse_auto_suggestions(
+            "autoSuggestions:false\nautoSuggestions:true\n"
+        ));
+        // A value vanilla can't read leaves the default.
+        assert!(parse_auto_suggestions("autoSuggestions:no\n"));
+    }
 
     #[test]
     fn reads_boolean_options_as_vanilla_does() {

@@ -837,6 +837,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             f.import_sound(crate::sound::vanilla_volumes);
             f.import_chat_drafts(crate::controls::vanilla_chat_drafts);
             f.import_vanilla(crate::controls::vanilla_options);
+            f.import_auto_suggestions(crate::controls::vanilla_auto_suggestions);
             f
         }
         _ => SettingsFile::transient(),

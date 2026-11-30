@@ -234,6 +234,10 @@ pub struct Settings {
     /// `saveChatDrafts`). Imported from vanilla's `options.txt` when the file doesn't set
     /// it.
     pub save_chat_drafts: bool,
+    /// Command suggestions show as a command is typed (vanilla's Command Suggestions,
+    /// `autoSuggestions`, on by default); off, Tab shows them. Imported from vanilla's
+    /// `options.txt` when the file doesn't set it.
+    pub auto_suggestions: bool,
     /// The creative inventory shows the operator's tab to an operator (vanilla's
     /// Operator Items Tab, `operatorItemsTab`, off by default).
     pub operator_items_tab: bool,
@@ -373,6 +377,7 @@ impl Default for Settings {
             toggle_sprint: false,
             sound: SoundSettings::default(),
             save_chat_drafts: false,
+            auto_suggestions: true,
             operator_items_tab: false,
             advanced_tooltips: false,
             toggle_attack: false,
@@ -448,6 +453,7 @@ pub enum Row {
     ChatWidth,
     ChatHeightFocused,
     ChatHeightUnfocused,
+    AutoSuggestions,
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
@@ -618,6 +624,7 @@ pub const GAME: [Group; 9] = [
             Row::ChatWidth,
             Row::ChatHeightFocused,
             Row::ChatHeightUnfocused,
+            Row::AutoSuggestions,
             Row::SaveChatDrafts,
         ],
     ),
@@ -829,6 +836,7 @@ impl Settings {
             mouse,
             sound,
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
+            auto_suggestions: flag(chat, "auto_suggestions", d.auto_suggestions),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
@@ -879,6 +887,15 @@ impl Settings {
             t.get("chat")
                 .and_then(toml::Value::as_table)
                 .is_some_and(|c| c.contains_key("save_drafts"))
+        })
+    }
+
+    /// Whether `text` sets Command Suggestions (else it's imported from vanilla).
+    pub fn has_auto_suggestions(text: &str) -> bool {
+        text.parse::<toml::Table>().is_ok_and(|t| {
+            t.get("chat")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|c| c.contains_key("auto_suggestions"))
         })
     }
 
@@ -1297,6 +1314,8 @@ impl Settings {
                 "Servers may name you in their status",
                 Switch,
             ),
+            // (Vanilla's words; it has no tooltip.)
+            Row::AutoSuggestions => ("Command Suggestions", "", Switch),
             // Above.
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys => ("", "", Switch),
             Row::Volume(s) => {
@@ -1402,6 +1421,7 @@ impl Settings {
             Row::ChatWidth => percent_step(self.chat.width),
             Row::ChatHeightFocused => percent_step(self.chat.height_focused),
             Row::ChatHeightUnfocused => percent_step(self.chat.height_unfocused),
+            Row::AutoSuggestions => self.auto_suggestions.into(),
         }
     }
 
@@ -1503,6 +1523,7 @@ impl Settings {
             Row::ChatWidth => self.chat.width = f64::from(percent) / 100.0,
             Row::ChatHeightFocused => self.chat.height_focused = f64::from(percent) / 100.0,
             Row::ChatHeightUnfocused => self.chat.height_unfocused = f64::from(percent) / 100.0,
+            Row::AutoSuggestions => self.auto_suggestions = value != 0,
         }
     }
 
@@ -1577,6 +1598,9 @@ impl Settings {
              # Escape keeps what is typed as a draft, as vanilla's Save Unsent Chats.\n\
              save_drafts = {}\n\
              {chat_look}\
+             # Suggestions show as a command is typed (else on Tab), as vanilla's Command\n\
+             # Suggestions.\n\
+             auto_suggestions = {}\n\
              \n\
              [keys]\n\
              # Each of vanilla's key bindings by its name, and its key as options.txt names\n\
@@ -1614,6 +1638,7 @@ impl Settings {
             self.game.weather_radius,
             PARTICLES[self.get(Row::Particles)].1,
             self.save_chat_drafts,
+            self.auto_suggestions,
             self.keys_toml(),
             allow_listing = self.allow_server_listing,
             more_controls = self.controls_toml(),
@@ -1783,6 +1808,8 @@ pub struct SettingsFile {
     has_chat_drafts: bool,
     /// The options of [`IMPORTS`] the file did not set, by their place there.
     unset: Vec<usize>,
+    /// Whether the file set Command Suggestions.
+    has_auto_suggestions: bool,
 }
 
 /// How one setting is taken from vanilla's options: `None` where the file doesn't give
@@ -2024,6 +2051,7 @@ impl SettingsFile {
             has_sound: true,
             has_chat_drafts: true,
             unset: Vec::new(),
+            has_auto_suggestions: true,
         }
     }
 
@@ -2051,6 +2079,9 @@ impl SettingsFile {
         let has_keys = text.as_ref().is_ok_and(|t| Settings::has_keys(t));
         let has_sound = text.as_ref().is_ok_and(|t| Settings::has_sound(t));
         let has_chat_drafts = text.as_ref().is_ok_and(|t| Settings::has_chat_drafts(t));
+        let has_auto_suggestions = text
+            .as_ref()
+            .is_ok_and(|t| Settings::has_auto_suggestions(t));
         SettingsFile {
             saved: settings.clone(),
             settings,
@@ -2060,6 +2091,7 @@ impl SettingsFile {
             has_sound,
             has_chat_drafts,
             unset: unset_imports(text.as_deref().ok()),
+            has_auto_suggestions,
         }
     }
 
@@ -2186,6 +2218,25 @@ impl SettingsFile {
         self.saved.save_chat_drafts = !self.settings.save_chat_drafts;
     }
 
+    /// Takes Command Suggestions from `import` (vanilla's) if the file didn't set it, as
+    /// [`SettingsFile::import_chat_drafts`] does.
+    pub fn import_auto_suggestions(&mut self, import: impl FnOnce() -> Option<(bool, PathBuf)>) {
+        if self.has_auto_suggestions {
+            return;
+        }
+        self.has_auto_suggestions = true;
+        if let Some((on, from)) = import() {
+            eprintln!(
+                "[ruthenium] Command Suggestions {} from {}",
+                if on { "on" } else { "off" },
+                from.display()
+            );
+            self.settings.auto_suggestions = on;
+        }
+        // Written even when it's the default, so the import happens once.
+        self.saved.auto_suggestions = !self.settings.auto_suggestions;
+    }
+
     /// Writes the settings if they changed since they were read or last saved.
     pub fn save(&mut self) {
         if self.settings == self.saved {
@@ -2294,6 +2345,7 @@ mod tests {
                 ],
             },
             save_chat_drafts: true,
+            auto_suggestions: false,
             operator_items_tab: true,
             advanced_tooltips: true,
             toggle_attack: true,
@@ -2318,6 +2370,7 @@ mod tests {
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
+        assert!(Settings::has_auto_suggestions(&s.to_toml()));
         assert!(!Settings::has_chat_drafts("[chat]\n"));
         assert!(!Settings::has_chat_drafts("save_drafts = true\n"));
         assert!(Settings::has_mouse(&s.to_toml()));
@@ -2670,9 +2723,56 @@ vsync = true
     }
 
     #[test]
+    fn command_suggestions_are_on_by_default_and_imported_once() {
+        let spec = Settings::default().spec(Row::AutoSuggestions);
+        assert_eq!(
+            (spec.label.as_str(), spec.control, spec.value),
+            ("Command Suggestions", ControlSpec::Switch, 1)
+        );
+        assert!(
+            !Settings::parse("[chat]\nauto_suggestions = false\n")
+                .unwrap()
+                .auto_suggestions
+        );
+        assert!(Settings::parse("[chat]\n").unwrap().auto_suggestions);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = SettingsFile::path_in(&tmp.path().join("suggest"));
+        // Vanilla's off: taken, and written at once.
+        let mut f = SettingsFile::load(path.clone());
+        f.import_auto_suggestions(|| Some((false, PathBuf::from("options.txt"))));
+        assert!(!f.settings.auto_suggestions);
+        f.save();
+        let mut again = SettingsFile::load(path.clone());
+        assert!(!again.settings.auto_suggestions);
+        again.import_auto_suggestions(|| panic!("imported twice"));
+        // None to import: the default is written, so it is asked once.
+        let path = SettingsFile::path_in(&tmp.path().join("default"));
+        let mut f = SettingsFile::load(path.clone());
+        f.import_auto_suggestions(|| None);
+        f.save();
+        let mut again = SettingsFile::load(path);
+        assert!(again.settings.auto_suggestions);
+        again.import_auto_suggestions(|| panic!("imported twice"));
+    }
+
+    #[test]
     fn save_unsent_chats_is_imported_once_and_is_the_chat_pages() {
         let chat = GAME.iter().find(|g| g.0 == "Chat").unwrap();
         assert_eq!(chat.1.last(), Some(&Row::SaveChatDrafts));
+        // (After the heights, as in `ChatOptionsScreen`.)
+        let at = chat
+            .1
+            .iter()
+            .position(|r| *r == Row::AutoSuggestions)
+            .unwrap();
+        assert_eq!(
+            chat.1[at - 1..],
+            [
+                Row::ChatHeightUnfocused,
+                Row::AutoSuggestions,
+                Row::SaveChatDrafts
+            ]
+        );
         let spec = Settings::default().spec(Row::SaveChatDrafts);
         assert_eq!(
             (spec.label.as_str(), spec.control, spec.value),
