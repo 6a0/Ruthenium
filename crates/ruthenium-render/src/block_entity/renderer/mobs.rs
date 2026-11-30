@@ -2145,21 +2145,42 @@ fn copper_golem_eye_texture(weather: u8) -> &'static str {
     }
 }
 
-/// Base render layer and tint for a mob's body: `entityCutoutCull` (`CUTOUT`) for models
-/// with back-face culling (`BatModel`, `BabyTurtleModel`), `entityCutout` (`CUTOUT_FACES`)
-/// for the rest, or `SKIN_INVISIBLE` when translucent-invisible.
-fn mob_base_layer(spec: &MobSpec, baby: bool, invisible: bool) -> (u8, u32) {
-    if invisible {
-        (SKIN_INVISIBLE, INVISIBLE)
+/// Base render layer and tint for a mob's body (`LivingEntityRenderer.getRenderType`):
+/// `entityCutoutCull` (`CUTOUT`) for models with back-face culling (`BatModel`,
+/// `BabyTurtleModel`), `entityCutout` (`CUTOUT_FACES`) for the rest, `SKIN_INVISIBLE` when
+/// invisible but seen through, and none when the viewer does not see it (`hidden`).
+fn mob_base_layer(spec: &MobSpec, baby: bool, invisible: bool, hidden: bool) -> Option<(u8, u32)> {
+    if hidden {
+        None
+    } else if invisible {
+        Some((SKIN_INVISIBLE, INVISIBLE))
     } else if if baby {
         spec.baby_cull_back
     } else {
         spec.cull_back
     } {
-        (CUTOUT, WHITE)
+        Some((CUTOUT, WHITE))
     } else {
-        (CUTOUT_FACES, WHITE)
+        Some((CUTOUT_FACES, WHITE))
     }
+}
+
+/// The shadow a mob casts, `(radius, strength)` (`MobRenderer.getShadowRadius` and its
+/// overrides). None for an invisible mob, even one the viewer sees through
+/// (`EntityRenderer.extractShadow` asks `state.isInvisible`).
+fn mob_shadow(spec: &MobSpec, mob: &MobRecord, baby: bool) -> Option<(f32, f32)> {
+    if mob.invisible {
+        return None;
+    }
+    let radius = match &mob.extra {
+        MobExtra::CubeMob { size, .. } => (*size).max(1) as f32 * 0.25 * mob.scale,
+        MobExtra::Pufferfish { puff } => (0.1 + 0.1 * *puff as f32) * mob.scale,
+        _ => {
+            let age_scale = if baby { spec.baby_age_scale } else { 1.0 };
+            spec.shadow_radius * mob.scale * age_scale
+        }
+    };
+    (radius > 0.0).then_some((radius, SHADOW_STRENGTH))
 }
 
 impl BlockEntityRenderer {
@@ -2236,9 +2257,6 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
         table: &BlockTable,
     ) -> Option<(f32, f32)> {
-        if mob.hidden {
-            return None;
-        }
         let spec = spec_of(e.entity_type)?;
         let age = e.age as f32 + partial;
         let away_f = away as f32;
@@ -2556,18 +2574,23 @@ impl BlockEntityRenderer {
             dragon_pose,
         };
 
-        let (base_render_layer, base_colour) = mob_base_layer(spec, e.baby, mob.invisible);
-
-        // Base mob body.
-        self.add_layer(
-            layer_name,
-            at,
-            (base_render_layer, base_tex, base_colour, Glint::None),
-            light,
-            mob.hurt,
-            away_f,
-            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-        );
+        // Base mob body. One the viewer does not see is not drawn, but its layers are: what it
+        // wears and holds, its eyes, and so on (`LivingEntityRenderer.submit`). Those that
+        // copy the body's look are not drawn on any invisible mob (`!state.isInvisible` in
+        // `RenderLayer.coloredCutoutModelCopyLayerRender` and the layers below).
+        if let Some((base_render_layer, base_colour)) =
+            mob_base_layer(spec, e.baby, mob.invisible, mob.hidden)
+        {
+            self.add_layer(
+                layer_name,
+                at,
+                (base_render_layer, base_tex, base_colour, Glint::None),
+                light,
+                mob.hurt,
+                away_f,
+                |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+            );
+        }
 
         // --- Overlays & Equipment ---
         let fullbright_light = record_light(15, 15);
@@ -2637,7 +2660,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:sulfur_cube" => {
+            "minecraft:sulfur_cube" if !mob.invisible => {
                 if let Some(t) = self.mob_texture("sulfur_cube/sulfur_cube_inner", textures) {
                     self.add_layer(
                         "minecraft:sulfur_cube#inner",
@@ -2701,7 +2724,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:sheep" => {
+            "minecraft:sheep" if !mob.invisible => {
                 if let MobExtra::Sheep {
                     colour,
                     sheared,
@@ -2747,7 +2770,7 @@ impl BlockEntityRenderer {
                     }
                 }
             }
-            "minecraft:drowned" => {
+            "minecraft:drowned" if !mob.invisible => {
                 let (ol, ot) = if e.baby {
                     (
                         "minecraft:drowned_baby#outer",
@@ -2768,7 +2791,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:stray" => {
+            "minecraft:stray" if !mob.invisible => {
                 if let Some(t) = self.mob_texture("skeleton/stray_overlay", textures) {
                     self.add_layer(
                         "minecraft:stray#outer",
@@ -2781,7 +2804,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:bogged" => {
+            "minecraft:bogged" if !mob.invisible => {
                 if let Some(t) = self.mob_texture("skeleton/bogged_overlay", textures) {
                     self.add_layer(
                         "minecraft:bogged#outer",
@@ -2794,7 +2817,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:iron_golem" => {
+            "minecraft:iron_golem" if !mob.invisible => {
                 let crack = if mob.health_ratio < 0.25 {
                     Some("iron_golem/iron_golem_crackiness_high")
                 } else if mob.health_ratio < 0.5 {
@@ -2818,7 +2841,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:snow_golem" => {
+            "minecraft:snow_golem" if !mob.invisible => {
                 if let MobExtra::SnowGolem { pumpkin: true } = mob.extra
                     && let Some(head_t) = self.models.layer_part_transform_animated(
                         layer_name,
@@ -2847,6 +2870,7 @@ impl BlockEntityRenderer {
                 if let MobExtra::Wolf {
                     collar, tame: true, ..
                 } = mob.extra
+                    && !mob.invisible
                 {
                     let ct = if e.baby {
                         "wolf/wolf_collar_baby"
@@ -2879,7 +2903,7 @@ impl BlockEntityRenderer {
                     );
                 }
             }
-            "minecraft:cat" => {
+            "minecraft:cat" if !mob.invisible => {
                 if let MobExtra::Cat {
                     collar, tame: true, ..
                 } = mob.extra
@@ -2905,6 +2929,7 @@ impl BlockEntityRenderer {
             }
             "minecraft:horse" => {
                 if let MobExtra::Horse { markings, .. } = mob.extra
+                    && !mob.invisible
                     && let Some(mt) = horse_marking_texture(markings, e.baby)
                     && let Some(t) = self.mob_texture(mt, textures)
                 {
@@ -3241,16 +3266,7 @@ impl BlockEntityRenderer {
             }
         }
 
-        // Shadow radius (`MobRenderer.getShadowRadius` + overrides).
-        let radius = match &mob.extra {
-            MobExtra::CubeMob { size, .. } => (*size).max(1) as f32 * 0.25 * mob.scale,
-            MobExtra::Pufferfish { puff } => (0.1 + 0.1 * *puff as f32) * mob.scale,
-            _ => {
-                let age_scale = if e.baby { spec.baby_age_scale } else { 1.0 };
-                spec.shadow_radius * mob.scale * age_scale
-            }
-        };
-        (radius > 0.0).then_some((radius, SHADOW_STRENGTH))
+        mob_shadow(spec, mob, e.baby)
     }
 
     /// Draws an equipment-asset layer on a mob (horse armour, wolf armour, etc.).
@@ -3744,14 +3760,84 @@ mod tests {
             .find(|s| s.key == "minecraft:zombie")
             .unwrap();
 
-        assert_eq!(mob_base_layer(bat, false, false), (CUTOUT, WHITE));
-        assert_eq!(mob_base_layer(turtle, false, false), (CUTOUT_FACES, WHITE));
-        assert_eq!(mob_base_layer(turtle, true, false), (CUTOUT, WHITE));
-        assert_eq!(mob_base_layer(zombie, false, false), (CUTOUT_FACES, WHITE));
         assert_eq!(
-            mob_base_layer(bat, false, true),
-            (SKIN_INVISIBLE, INVISIBLE)
+            mob_base_layer(bat, false, false, false),
+            Some((CUTOUT, WHITE))
         );
+        assert_eq!(
+            mob_base_layer(turtle, false, false, false),
+            Some((CUTOUT_FACES, WHITE))
+        );
+        assert_eq!(
+            mob_base_layer(turtle, true, false, false),
+            Some((CUTOUT, WHITE))
+        );
+        assert_eq!(
+            mob_base_layer(zombie, false, false, false),
+            Some((CUTOUT_FACES, WHITE))
+        );
+        assert_eq!(
+            mob_base_layer(bat, false, true, false),
+            Some((SKIN_INVISIBLE, INVISIBLE))
+        );
+    }
+
+    /// A zombie's record, standing still, invisible or not and seen or not.
+    fn zombie(invisible: bool, hidden: bool) -> MobRecord {
+        MobRecord {
+            body_rot: (0.0, 0.0),
+            head_rot: (0.0, 0.0),
+            rot_old: (0.0, 0.0),
+            walk_speed: (0.0, 0.0),
+            walk_position: 0.0,
+            swing: (0.0, 0.0),
+            swing_off_hand: false,
+            hurt: false,
+            death_time: 0,
+            scale: 1.0,
+            health_ratio: 1.0,
+            upside_down: false,
+            shaking: false,
+            hidden,
+            invisible,
+            left_handed: false,
+            aggressive: false,
+            saddled: false,
+            held: Default::default(),
+            worn: Default::default(),
+            body_item: Default::default(),
+            elytra: Default::default(),
+            vehicle_body: None,
+            extra: MobExtra::None,
+        }
+    }
+
+    #[test]
+    fn a_mob_the_viewer_does_not_see_has_no_body_but_one_seen_through_has() {
+        let spec = MOB_SPECS
+            .iter()
+            .find(|s| s.key == "minecraft:zombie")
+            .unwrap();
+        // (What it wears and holds is drawn either way: `add_mob` goes on to its layers.)
+        assert_eq!(mob_base_layer(spec, false, true, true), None);
+        assert_eq!(
+            mob_base_layer(spec, false, true, false),
+            Some((SKIN_INVISIBLE, INVISIBLE))
+        );
+    }
+
+    #[test]
+    fn an_invisible_mob_casts_no_shadow_even_where_it_is_seen() {
+        let spec = MOB_SPECS
+            .iter()
+            .find(|s| s.key == "minecraft:zombie")
+            .unwrap();
+        assert_eq!(
+            mob_shadow(spec, &zombie(false, false), false),
+            Some((0.5, SHADOW_STRENGTH))
+        );
+        assert_eq!(mob_shadow(spec, &zombie(true, false), false), None);
+        assert_eq!(mob_shadow(spec, &zombie(true, true), false), None);
     }
 
     #[test]
