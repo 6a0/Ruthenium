@@ -130,6 +130,21 @@ pub struct UploadTicket {
     batch: u64,
 }
 
+/// How far the uploads staged since the last frame reach: [`UploadRing::rollback`] takes
+/// back everything staged after it.
+#[derive(Clone, Copy, Debug)]
+pub struct UploadMark {
+    ring: crate::staging::Checkpoint,
+    /// The clock (calls of `record` and `drain`) when it was made: nothing may have
+    /// been submitted or retired since.
+    clock: u64,
+    staged: u64,
+    frame_buffers: (usize, u64),
+    copy_buffers: (usize, u64),
+    frame_images: (usize, usize, u64),
+    copy_images: (usize, usize, u64),
+}
+
 /// How soon a buffer copy is needed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Urgency {
@@ -262,6 +277,18 @@ impl BufferCopies {
         self.bytes = 0;
     }
 
+    /// How far it is filled: its regions and their bytes.
+    fn mark(&self) -> (usize, u64) {
+        (self.regions.len(), self.bytes)
+    }
+
+    /// Drops the regions pushed since `mark`.
+    fn truncate(&mut self, (regions, bytes): (usize, u64)) {
+        self.ends.truncate(regions);
+        self.regions.truncate(regions);
+        self.bytes = bytes;
+    }
+
     /// # Safety
     /// `cmd` is recording; every source and destination is alive.
     unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
@@ -326,6 +353,21 @@ impl ImageCopies {
         self.dsts.clear();
         self.regions.clear();
         self.bytes = 0;
+    }
+
+    /// How far it is filled: its images, its regions and their bytes.
+    fn mark(&self) -> (usize, usize, u64) {
+        (self.images.len(), self.regions.len(), self.bytes)
+    }
+
+    /// Drops the images and the regions pushed since `mark`. Only for images first
+    /// written since then: a region added since to an image written before would stay
+    /// listed under that image while its bytes go.
+    fn truncate(&mut self, (images, regions, bytes): (usize, usize, u64)) {
+        self.images.truncate(images);
+        self.dsts.truncate(regions);
+        self.regions.truncate(regions);
+        self.bytes = bytes;
     }
 
     /// # Safety
@@ -768,6 +810,50 @@ impl UploadRing {
     /// the default).
     pub fn hold_streams(&mut self, hold: bool) {
         self.hold_streams = hold;
+    }
+
+    /// Whether as many images stream as can at once: [`Self::begin_stream`] would answer
+    /// [`UploadError::Full`]. (A caller that hands over the levels can ask first and
+    /// keep them for a later frame.)
+    pub fn streams_full(&self) -> bool {
+        self.streams.len() == MAX_STREAMS
+    }
+
+    /// Where the uploads staged so far end, for [`Self::rollback`].
+    pub fn mark(&self) -> UploadMark {
+        UploadMark {
+            ring: self.ring.checkpoint(),
+            clock: self.clock,
+            staged: self.budget.staged(),
+            frame_buffers: self.frame_buffers.mark(),
+            copy_buffers: self.copy_buffers.mark(),
+            frame_images: self.frame_images.mark(),
+            copy_images: self.copy_images.mark(),
+        }
+    }
+
+    /// Takes back the buffer and image uploads staged since `mark` (several uploads that
+    /// are of use only together, when one of them finds the ring full): their copies
+    /// are never recorded, their ring bytes are free again and the budget has them back.
+    /// Tickets handed out since stay unready until the batch they name closes (with
+    /// nothing in it, if nothing else is staged for it), so whatever waits on them, such
+    /// as a texture destroyed meanwhile, retires then. The images must be ones first
+    /// written since `mark`, and are left unwritten. Streams begun since are not taken
+    /// back: cancel them ([`StreamHandle::cancel`]).
+    ///
+    /// # Panics
+    /// If a frame was recorded, or the ring drained, since `mark`.
+    pub fn rollback(&mut self, mark: UploadMark) {
+        assert_eq!(
+            self.clock, mark.clock,
+            "uploads submitted since the mark can't be taken back"
+        );
+        self.ring.rollback(mark.ring);
+        self.budget.rewind(mark.staged);
+        self.frame_buffers.truncate(mark.frame_buffers);
+        self.copy_buffers.truncate(mark.copy_buffers);
+        self.frame_images.truncate(mark.frame_images);
+        self.copy_images.truncate(mark.copy_images);
     }
 
     /// Whole images whose first upload went on the transfer queue.
@@ -1863,5 +1949,50 @@ mod tests {
         let offsets: Vec<u64> = copies.regions.iter().map(|r| r.buffer_offset).collect();
         assert_eq!(offsets, vec![100, 250]);
         assert_eq!(copies.bytes, 100);
+    }
+
+    #[test]
+    fn copies_taken_back_to_a_mark_leave_the_ones_before_it() {
+        use ash::vk::Handle;
+        let dst = |raw| ImageDst {
+            image: vk::Image::from_raw(raw),
+            format: vk::Format::R8G8B8A8_UNORM,
+            extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            mip_levels: 1,
+            fresh: true,
+            background: false,
+        };
+        let region = |offset| image_copy(offset, &ImageRegion::default());
+        let mut images = ImageCopies::new();
+        images.images.push(dst(1));
+        images.push(dst(1).image, region(0), 100);
+        let mark = images.mark();
+        for (raw, offset) in [(2, 100), (3, 200)] {
+            images.images.push(dst(raw));
+            images.push(dst(raw).image, region(offset), 100);
+        }
+        images.truncate(mark);
+        assert_eq!(images.images.len(), 1);
+        assert_eq!(images.dsts, vec![dst(1).image]);
+        assert_eq!(images.regions.len(), 1);
+        assert_eq!(images.bytes, 100);
+
+        let copy = |size| vk::BufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size,
+        };
+        let (src, to) = (vk::Buffer::from_raw(1), vk::Buffer::from_raw(2));
+        let mut buffers = BufferCopies::new();
+        buffers.push(src, to, copy(8));
+        let mark = buffers.mark();
+        buffers.push(src, to, copy(16));
+        buffers.push(src, to, copy(32));
+        buffers.truncate(mark);
+        assert_eq!((buffers.ends.len(), buffers.regions.len()), (1, 1));
+        assert_eq!(buffers.bytes, 8);
     }
 }

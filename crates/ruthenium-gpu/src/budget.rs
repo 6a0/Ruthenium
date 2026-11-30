@@ -308,6 +308,11 @@ impl Budget {
         }
     }
 
+    /// What was staged after `staged` bytes was taken back.
+    pub(crate) fn rewind(&mut self, staged: u64) {
+        self.staged = self.staged.min(staged);
+    }
+
     /// A frame recorded what was staged: the next frame's allowance starts. Its pace has
     /// to be reported again, or the fixed ceiling applies.
     pub(crate) fn frame_recorded(&mut self) {
@@ -329,6 +334,19 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn bytes_taken_back_are_allowed_again() {
+        let mut b = Budget::new(100, PacingConfig::DISCRETE);
+        b.spend(30);
+        let mark = b.staged();
+        b.spend(70);
+        assert!(!b.admit(10, 1));
+        b.rewind(mark);
+        assert_eq!(b.staged(), 30);
+        assert!(b.admit(70, 1));
+        assert!(!b.admit(71, 1));
+    }
 
     #[test]
     fn a_large_upload_is_not_starved_by_small_ones() {

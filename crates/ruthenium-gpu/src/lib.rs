@@ -67,7 +67,7 @@ pub use textures::{
 };
 pub use upload::{
     Drained, ImageDst, ImageRegion, StreamHandle, StreamOutcome, StreamProgress, UploadError,
-    UploadRing, UploadStats, UploadTicket, Urgency,
+    UploadMark, UploadRing, UploadStats, UploadTicket, Urgency,
 };
 pub use upload_check::{UploadCheck, UploadCheckReport};
 pub use users::{Completed, Users};
