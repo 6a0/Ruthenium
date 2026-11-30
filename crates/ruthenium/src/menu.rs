@@ -886,6 +886,7 @@ impl Menu {
             options: ruthenium_ui::hud::HudOptions {
                 crosshair: self.crosshair,
                 attack_indicator: game.attack_indicator,
+                chat: self.settings.settings.chat,
             },
             millis: self.started.elapsed().as_millis() as i64,
             now: Instant::now(),
@@ -1536,7 +1537,7 @@ impl Menu {
         }
         if let Some(s) = &mut self.settings_screen {
             let rows = rows_of(&self.settings_of.groups());
-            if let Some(i) = rows.iter().position(|r| *r == row) {
+            for (i, _) in rows.iter().enumerate().filter(|(_, r)| **r == row) {
                 s.set_value(i, self.settings.settings.get(row));
             }
         }
@@ -1570,12 +1571,23 @@ impl Menu {
     fn settings_event(&mut self, e: SettingsEvent) {
         match e {
             SettingsEvent::Changed { setting, value } => {
-                if let Some(row) = rows_of(&self.settings_of.groups()).get(setting) {
-                    self.settings.settings.set(*row, value);
+                let rows = rows_of(&self.settings_of.groups());
+                if let Some(&row) = rows.get(setting) {
+                    self.settings.settings.set(row, value);
                     self.settings_changed = Some(Instant::now());
                     let s = &self.settings.settings;
                     self.game.set_toggles(s.toggle_sneak, s.toggle_sprint);
                     self.game.options_set_toggles(s.toggle_attack, s.toggle_use);
+                    // The same option in another section follows (vanilla shows the
+                    // chat's look on Chat Settings and on Accessibility Settings).
+                    let now = s.get(row);
+                    if let Some(screen) = &mut self.settings_screen {
+                        for (i, _) in rows.iter().enumerate().filter(|(_, r)| **r == row) {
+                            if i != setting {
+                                screen.set_value(i, now);
+                            }
+                        }
+                    }
                 }
             }
             SettingsEvent::Pressed { .. } | SettingsEvent::Reset { .. } => self.key_row_event(e),
@@ -3998,6 +4010,20 @@ mod tests {
             value: 0,
         });
         assert!(!m.settings().game.vignette && !m.settings().reduce_motion);
+        // An option on two pages: the other one shows it too.
+        let rows = rows_of(&GAME);
+        let both: Vec<usize> = (0..rows.len())
+            .filter(|&i| rows[i] == Row::ChatOpacity)
+            .collect();
+        assert_eq!(both.len(), 2);
+        m.settings_event(SettingsEvent::Changed {
+            setting: both[1],
+            value: 30,
+        });
+        assert_eq!(m.settings().chat.opacity, 0.3);
+        // (The row moved shows it already; the event came from it.)
+        let screen = m.settings_screen.as_ref().unwrap();
+        assert_eq!(screen.value(both[0]), Some(30));
         // F3's row is not one of these; F11's is.
         m.toggle_frame_stats();
         assert!(m.settings().frame_stats);

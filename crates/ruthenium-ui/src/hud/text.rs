@@ -25,17 +25,8 @@ use super::{
 
 /// Room between lines' tops.
 const LINE: i32 = 9;
-/// The chat's options, as they are by default: its width in GUI units (`chatWidth`), the
-/// lines it shows while it is not typed in (`chatHeightUnfocused` and `chatLineSpacing`),
-/// and how much of what is behind it its ground covers (`textBackgroundOpacity`).
-const CHAT_WIDTH: i32 = 320;
-const CHAT_LINES: usize = 10;
-const CHAT_GROUND: f32 = 0.5;
 /// Lines the chat keeps (`trimmedMessages`).
 const CHAT_KEPT: usize = 100;
-/// Lines the chat shows while it is typed in (`chatHeightFocused` at its default, 180
-/// units, over 9 a line).
-const CHAT_FOCUSED_LINES: i32 = 20;
 /// The chat screen's edit box: the ground behind it (`getBackgroundColor` with the
 /// background only for the chat), its text (`EditBox.DEFAULT_TEXT_COLOR`), the
 /// selection (`textHighlight`'s blue, drawn see-through) and its length in UTF-16 units.
@@ -389,6 +380,40 @@ fn chat_alpha(age: i32) -> f32 {
     (t * t) as f32
 }
 
+/// Where the chat goes, in its own units (`ChatComponent.extractRenderState`).
+struct ChatGeometry {
+    /// The Chat Text Size.
+    scale: f32,
+    /// How wide it is drawn (`Mth.ceil(getWidth() / scale)`), and how wide its lines are
+    /// broken (`Mth.floor(getWidth() / getScale())`, `addMessageToDisplayQueue`).
+    max_width: i32,
+    wrap: i32,
+    /// Its lowest line's bottom (`Mth.floor((screenHeight - 40) / scale)`).
+    bottom: i32,
+    /// A line's room, and from its bottom up to its words.
+    entry: i32,
+    to_text: i32,
+}
+
+impl ChatGeometry {
+    /// None at a size of nothing, where nothing of it is seen.
+    fn of(o: &super::ChatOptions, height: i32) -> Option<ChatGeometry> {
+        let scale = o.scale as f32;
+        if scale <= 0.0 {
+            return None;
+        }
+        let width = super::ChatOptions::width_units(o.width);
+        Some(ChatGeometry {
+            scale,
+            max_width: mth::ceil(f64::from(width as f32 / scale)),
+            wrap: mth::floor(f64::from(width) / o.scale),
+            bottom: mth::floor_f32((height - 40) as f32 / scale),
+            entry: o.line_height(),
+            to_text: o.bottom_to_text(),
+        })
+    }
+}
+
 /// `Mth.positiveCeilDiv`.
 fn ceil_div(a: i32, b: i32) -> i32 {
     -(-a).div_euclid(b)
@@ -607,6 +632,27 @@ impl HudLayout {
         }
     }
 
+    /// A chat line's words at `(x, y)` of the chat's own units, under its scale (the
+    /// pose's `scale`, then `translate(4, 0)`).
+    fn chat_line(&mut self, line: &Arc<TextLine>, chat: &ChatGeometry, y: i32, color: u32) {
+        if color >> 24 == 0 || line.chars.is_empty() {
+            return;
+        }
+        let t = self.next_text();
+        t.line = Some(line.clone());
+        t.scale = chat.scale;
+        (t.x, t.y) = (4.0 * chat.scale, y as f32 * chat.scale);
+        (t.color, t.shadow) = (color, true);
+    }
+
+    /// A fill in the chat's own units, under its scale.
+    fn chat_fill(&mut self, chat: &ChatGeometry, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        let s = chat.scale;
+        let at = |v: i32| v as f32 * s;
+        self.over
+            .fill_f32(at(x0 + 4), at(y0), at(x1 + 4), at(y1), color);
+    }
+
     /// `ChatComponent.extractRenderState`, for a chat that is not typed in.
     pub(super) fn chat(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
@@ -614,7 +660,11 @@ impl HudLayout {
         if v.chat.is_some() {
             return;
         }
-        let bottom = v.height - 40;
+        let o = &v.options.chat;
+        let Some(chat) = ChatGeometry::of(o, v.height) else {
+            return;
+        };
+        let page = o.lines_per_page(false).max(0) as usize;
         // The lines that show, the newest first: the first of them is the lowest.
         let mut shown: Vec<(&ChatMessage, f32, Arc<TextLine>)> = Vec::new();
         'messages: for message in v.hud.texts.chat.iter() {
@@ -624,29 +674,31 @@ impl HudLayout {
                 break;
             }
             let icon = message.tag.is_some_and(|t| t.icon);
-            let width = CHAT_WIDTH - if icon { CHAT_ICON } else { 0 };
+            let width = chat.wrap - if icon { CHAT_ICON } else { 0 };
             let lines = w
                 .memory
                 .lines(&message.content, Wrap::Chat(width), w.font, w.lang);
             for line in lines.iter().rev() {
-                if shown.len() == CHAT_LINES.min(CHAT_KEPT) {
+                if shown.len() == page.min(CHAT_KEPT) {
                     break 'messages;
                 }
                 shown.push((message, alpha, line.clone()));
             }
         }
         // The highest first: the ground of all of them, and then what they say.
+        let (entry, text) = (chat.entry, chat.to_text);
         for (i, (_, alpha, _)) in shown.iter().enumerate().rev() {
-            let y = bottom - i as i32 * LINE;
-            let ground = black(alpha * CHAT_GROUND);
-            self.over.fill(0, y - LINE, CHAT_WIDTH + 12, y, ground);
+            let y = chat.bottom - i as i32 * entry;
+            let ground = black(alpha * o.background as f32);
+            self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
         }
+        let strength = o.text_opacity();
         for (i, (message, alpha, line)) in shown.iter().enumerate().rev() {
-            let y = bottom - i as i32 * LINE;
-            self.plain(line, 4, y - 8, white(*alpha), true);
+            let y = chat.bottom - i as i32 * entry;
+            self.chat_line(line, &chat, y - text, white(alpha * strength));
             if let Some(tag) = message.tag {
-                let colour = black(*alpha) | tag.colour;
-                self.over.fill(0, y - LINE, 2, y, colour);
+                let colour = black(alpha * strength) | tag.colour;
+                self.chat_fill(&chat, -4, y - entry, -2, y, colour);
             }
         }
     }
@@ -860,6 +912,8 @@ impl HudLayout {
         let v = w.view;
         let Some(input) = v.chat else { return };
         let (width, height) = (v.width, v.height);
+        let o = &v.options.chat;
+        let chat_wrap = ChatGeometry::of(o, height).map_or(i32::MAX, |g| g.wrap);
         self.over
             .fill(2, height - 14, width - 2, height - 2, CHAT_INPUT_GROUND);
         // Every line kept, the newest first (`trimmedMessages`).
@@ -875,7 +929,7 @@ impl HudLayout {
                 found = true;
             }
             let icon = message.tag.is_some_and(|t| t.icon);
-            let wrap = CHAT_WIDTH - if icon { CHAT_ICON } else { 0 };
+            let wrap = chat_wrap - if icon { CHAT_ICON } else { 0 };
             let split = w
                 .memory
                 .lines(&message.content, Wrap::Chat(wrap), w.font, w.lang);
@@ -898,7 +952,8 @@ impl HudLayout {
         }
         // (The screen takes the new lines in from `chat_shown` for the frames after.)
         // `scrollChat`'s bounds.
-        scroll = scroll.min(total - CHAT_FOCUSED_LINES);
+        let page = o.lines_per_page(true);
+        scroll = scroll.min(total - page);
         if scroll <= 0 {
             scroll = 0;
             new_since = false;
@@ -908,36 +963,38 @@ impl HudLayout {
             added: if found { newer } else { 0 },
             newest: v.hud.texts.chat.first().cloned(),
         });
-        let bottom = height - 40;
-        let page = &lines[scroll as usize
-            ..lines
-                .len()
-                .min(scroll as usize + CHAT_FOCUSED_LINES as usize)];
-        for i in (0..page.len()).rev() {
-            let y = bottom - i as i32 * LINE;
-            self.over
-                .fill(0, y - LINE, CHAT_WIDTH + 12, y, black(CHAT_GROUND));
-        }
-        for (i, (message, line)) in page.iter().enumerate().rev() {
-            let y = bottom - i as i32 * LINE;
-            self.plain(line, 4, y - 8, white(1.0), true);
-            if let Some(tag) = message.tag {
-                self.over.fill(0, y - LINE, 2, y, BLACK | tag.colour);
+        if let Some(chat) = ChatGeometry::of(o, height) {
+            let page =
+                &lines[scroll as usize..lines.len().min(scroll as usize + page.max(0) as usize)];
+            let (entry, text) = (chat.entry, chat.to_text);
+            let ground = black(o.background as f32);
+            for i in (0..page.len()).rev() {
+                let y = chat.bottom - i as i32 * entry;
+                self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
             }
-        }
-        // The scroll bar (its `y` is mostly negative, so it is mostly faint).
-        let count = page.len() as i32;
-        if total > 0 && count != total {
-            let chat_height = count * LINE;
-            let virtual_height = total * LINE;
-            let y = scroll * chat_height / total - bottom;
-            let bar = chat_height * chat_height / virtual_height;
-            let alpha: u32 = if y > 0 { 170 } else { 96 };
-            let colour = if new_since { 0xCC_3333 } else { 0x33_33AA };
-            let x = 4 + CHAT_WIDTH + 4;
-            self.over.fill(x, -y, x + 2, -y - bar, alpha << 24 | colour);
-            self.over
-                .fill(x + 2, -y, x + 1, -y - bar, alpha << 24 | 0xCC_CCCC);
+            let strength = o.text_opacity();
+            for (i, (message, line)) in page.iter().enumerate().rev() {
+                let y = chat.bottom - i as i32 * entry;
+                self.chat_line(line, &chat, y - text, white(strength));
+                if let Some(tag) = message.tag {
+                    let colour = black(strength) | tag.colour;
+                    self.chat_fill(&chat, -4, y - entry, -2, y, colour);
+                }
+            }
+            // The scroll bar (its `y` is mostly negative, so it is mostly faint).
+            let count = page.len() as i32;
+            if total > 0 && count != total {
+                let chat_height = count * entry;
+                let virtual_height = total * entry;
+                let y = scroll * chat_height / total - chat.bottom;
+                let bar = chat_height * chat_height / virtual_height;
+                let alpha: u32 = if y > 0 { 170 } else { 96 };
+                let colour = if new_since { 0xCC_3333 } else { 0x33_33AA };
+                let x = chat.max_width + 4;
+                self.chat_fill(&chat, x, -y, x + 2, -y - bar, alpha << 24 | colour);
+                let light = alpha << 24 | 0xCC_CCCC;
+                self.chat_fill(&chat, x + 2, -y, x + 1, -y - bar, light);
+            }
         }
         self.edit_box(w, input);
     }
@@ -1235,6 +1292,17 @@ mod tests {
 
     /// A HUD of 427 by 240 with nothing on it but its texts.
     fn lay_with(hud: &HudRecord, partial: f32, now: Instant, memory: &mut HudMemory) -> Laid {
+        lay_with_options(hud, partial, now, memory, HudOptions::default())
+    }
+
+    /// The same with these options.
+    fn lay_with_options(
+        hud: &HudRecord,
+        partial: f32,
+        now: Instant,
+        memory: &mut HudMemory,
+        options: HudOptions,
+    ) -> Laid {
         let names = RefCell::new(Vec::new());
         let sprites = HudSprites::with(7, |id| {
             let mut names = names.borrow_mut();
@@ -1255,7 +1323,7 @@ mod tests {
             height: 240,
             millis: 0,
             now,
-            options: HudOptions::default(),
+            options,
             chat: None,
         };
         let mut health = HudHealth::default();
@@ -1621,6 +1689,11 @@ mod tests {
     }
 
     fn chat_of(messages: &[(&str, i32)], ticks: i32) -> Laid {
+        chat_with(messages, ticks, crate::hud::ChatOptions::default())
+    }
+
+    /// The chat of `chat_of` under these chat options.
+    fn chat_with(messages: &[(&str, i32)], ticks: i32, chat: crate::hud::ChatOptions) -> Laid {
         use ruthenium_sim::hud_text::HudTextState;
         let mut state = HudTextState::default();
         for (says, added) in messages {
@@ -1642,7 +1715,71 @@ mod tests {
             texts,
             ..HudRecord::default()
         };
-        lay_with(&hud, 0.0, Instant::now(), &mut HudMemory::default())
+        let options = HudOptions {
+            chat,
+            ..HudOptions::default()
+        };
+        lay_with_options(
+            &hud,
+            0.0,
+            Instant::now(),
+            &mut HudMemory::default(),
+            options,
+        )
+    }
+
+    /// The chat options (`ChatComponent.extractRenderState` and its getters): how many
+    /// lines, how far apart, how wide, how strong and how large.
+    #[test]
+    fn the_chat_follows_its_options() {
+        use crate::hud::ChatOptions;
+        let long = "x".repeat(60);
+        let many: Vec<(&str, i32)> = (0..30).map(|_| ("line", 0)).collect();
+        let d = ChatOptions::default();
+        assert_eq!((d.lines_per_page(false), d.lines_per_page(true)), (10, 20));
+        // Unfocused Height to the full 180 units: twenty lines.
+        let tall = ChatOptions {
+            height_unfocused: 1.0,
+            ..d
+        };
+        assert_eq!(chat_with(&many, 0, tall).texts().len(), 20);
+        // Line Spacing all the way: 18 units a line, the words 12 over its bottom, and 5
+        // of them in the 90 units.
+        let spaced = ChatOptions {
+            line_spacing: 1.0,
+            ..d
+        };
+        let l = chat_with(&many, 0, spaced);
+        let ys: Vec<i32> = l.texts().iter().map(|t| t.1[1]).collect();
+        assert_eq!(ys, [116, 134, 152, 170, 188]);
+        assert_eq!(l.over()[4], (String::new(), [0, 182, 332, 18], 127 << 24));
+        // Opacities: the words at least a tenth (25 of 255), the ground none.
+        let faint = ChatOptions {
+            opacity: 0.0,
+            background: 0.0,
+            ..d
+        };
+        let l = chat_with(&[("hi", 0)], 0, faint);
+        assert_eq!(l.texts()[0].3, 25 << 24 | 0xFF_FFFF);
+        assert_eq!(l.over()[0].2, 0);
+        // Width at nothing: 40 units, the long line broken to fit.
+        let narrow = ChatOptions { width: 0.0, ..d };
+        let l = chat_with(&[(&long, 0)], 0, narrow);
+        assert!(l.texts().len() > 1, "{:?}", l.texts());
+        assert_eq!(l.over()[0].1[2], 52);
+        // Half size: the bottom at 400 of its units, drawn at half; twice as wide in them.
+        let half = ChatOptions { scale: 0.5, ..d };
+        let l = chat_with(&[(&long, 0)], 0, half);
+        let t = &l.layout.texts()[0];
+        assert_eq!((t.x, t.y, t.scale), (2.0, 196.0, 0.5));
+        assert_eq!(l.texts().len(), 1, "the line is not broken");
+        // (From 195.5 to 200: whole units as the helper cuts them.)
+        assert_eq!(l.over()[0].1, [0, 195, 326, 5]);
+        assert_eq!(l.layout.over.quads()[0].rect, [0.0, 195.5, 326.0, 200.0]);
+        // At no size at all nothing is drawn.
+        let none = ChatOptions { scale: 0.0, ..d };
+        let l = chat_with(&[("hi", 0)], 0, none);
+        assert!(l.texts().is_empty() && l.over().is_empty());
     }
 
     #[test]

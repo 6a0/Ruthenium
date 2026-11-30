@@ -97,11 +97,12 @@ pub enum AttackIndicator {
     Hotbar,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudOptions {
     pub attack_indicator: AttackIndicator,
     /// Whether the crosshair is drawn, and the attack indicator under it.
     pub crosshair: bool,
+    pub chat: ChatOptions,
 }
 
 impl Default for HudOptions {
@@ -109,7 +110,78 @@ impl Default for HudOptions {
         HudOptions {
             attack_indicator: AttackIndicator::default(),
             crosshair: true,
+            chat: ChatOptions::default(),
         }
+    }
+}
+
+/// The chat's options, as vanilla keeps them (each 0 to 1): Chat Text Opacity
+/// (`chatOpacity`), Text Background Opacity (`textBackgroundOpacity`), Chat Text Size
+/// (`chatScale`), Line Spacing (`chatLineSpacing`), Width (`chatWidth`), and Focused and
+/// Unfocused Height (`chatHeightFocused`, `chatHeightUnfocused`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChatOptions {
+    pub opacity: f64,
+    pub background: f64,
+    pub scale: f64,
+    pub line_spacing: f64,
+    pub width: f64,
+    pub height_focused: f64,
+    pub height_unfocused: f64,
+}
+
+impl Default for ChatOptions {
+    fn default() -> ChatOptions {
+        ChatOptions {
+            opacity: 1.0,
+            background: 0.5,
+            scale: 1.0,
+            line_spacing: 0.0,
+            width: 1.0,
+            height_focused: 1.0,
+            height_unfocused: ChatOptions::DEFAULT_UNFOCUSED,
+        }
+    }
+}
+
+impl ChatOptions {
+    /// `ChatComponent.defaultUnfocusedPct`: 90 units, ten lines.
+    pub const DEFAULT_UNFOCUSED: f64 = 70.0 / 160.0;
+
+    /// `ChatComponent.getWidth(double)`: 40 to 320 GUI units.
+    pub fn width_units(width: f64) -> i32 {
+        mth::floor(width * 280.0 + 40.0)
+    }
+
+    /// `ChatComponent.getHeight(double)`: 20 to 180 GUI units.
+    pub fn height_units(height: f64) -> i32 {
+        mth::floor(height * 160.0 + 20.0)
+    }
+
+    /// `getLineHeight`: a line's room, in the chat's own units.
+    pub fn line_height(&self) -> i32 {
+        (9.0 * (self.line_spacing + 1.0)) as i32
+    }
+
+    /// `getLinesPerPage`: the lines shown, typed in (`focused`) or not.
+    pub fn lines_per_page(&self, focused: bool) -> i32 {
+        let height = if focused {
+            self.height_focused
+        } else {
+            self.height_unfocused
+        };
+        Self::height_units(height) / self.line_height().max(1)
+    }
+
+    /// The words' strength (`chatOpacity * 0.9F + 0.1F`, in floats).
+    pub fn text_opacity(&self) -> f32 {
+        self.opacity as f32 * 0.9 + 0.1
+    }
+
+    /// From a line's bottom up to its words (`entryBottomToMessageY`).
+    pub fn bottom_to_text(&self) -> i32 {
+        let s = self.line_spacing;
+        (8.0 * (s + 1.0) - 4.0 * s).round() as i32
     }
 }
 

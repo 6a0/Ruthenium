@@ -15,7 +15,7 @@ use ruthenium_render::clouds::CloudMode;
 use ruthenium_render::weather;
 use ruthenium_sim::input::MouseOptions;
 use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
-use ruthenium_ui::hud::AttackIndicator;
+use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
 use ruthenium_ui::modern::{ControlSpec, SectionSpec, SettingSpec};
 
 use crate::vanilla_options::VanillaOptions;
@@ -253,6 +253,8 @@ pub struct Settings {
     pub skin: SkinOptions,
     /// Servers may name the player in their status (`allowServerListing`).
     pub allow_server_listing: bool,
+    /// How the chat is drawn: its opacities, size, spacing, width and heights.
+    pub chat: ChatOptions,
 }
 
 /// Skin Customization: the parts of the skin shown (`PlayerModelPart`'s bits: cape,
@@ -377,6 +379,7 @@ impl Default for Settings {
             discrete_scroll: false,
             skin: SkinOptions::default(),
             allow_server_listing: true,
+            chat: ChatOptions::default(),
         }
     }
 }
@@ -434,6 +437,13 @@ pub enum Row {
     ModelPart(u8),
     MainHand,
     AllowServerListing,
+    ChatOpacity,
+    TextBackgroundOpacity,
+    ChatScale,
+    ChatLineSpacing,
+    ChatWidth,
+    ChatHeightFocused,
+    ChatHeightUnfocused,
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
@@ -566,6 +576,9 @@ pub const GAME: [Group; 9] = [
     (
         "Accessibility",
         &[
+            Row::TextBackgroundOpacity,
+            Row::ChatOpacity,
+            Row::ChatLineSpacing,
             Row::ViewBobbing,
             Row::FovEffects,
             Row::DamageTilt,
@@ -590,7 +603,19 @@ pub const GAME: [Group; 9] = [
             Row::Volume(SoundSource::Ui),
         ],
     ),
-    ("Chat", &[Row::SaveChatDrafts]),
+    (
+        "Chat",
+        &[
+            Row::ChatOpacity,
+            Row::TextBackgroundOpacity,
+            Row::ChatScale,
+            Row::ChatLineSpacing,
+            Row::ChatWidth,
+            Row::ChatHeightFocused,
+            Row::ChatHeightUnfocused,
+            Row::SaveChatDrafts,
+        ],
+    ),
     (
         "Skin",
         &[
@@ -807,6 +832,23 @@ impl Settings {
             discrete_scroll: flag(controls, "discrete_scroll", d.discrete_scroll),
             skin,
             allow_server_listing: flag(multiplayer, "allow_server_listing", d.allow_server_listing),
+            chat: {
+                let unit = |key, default: f64| {
+                    float(chat, key)
+                        .filter(|v| (0.0..=1.0).contains(v))
+                        .unwrap_or(default)
+                };
+                let c = d.chat;
+                ChatOptions {
+                    opacity: unit("opacity", c.opacity),
+                    background: unit("text_background_opacity", c.background),
+                    scale: unit("scale", c.scale),
+                    line_spacing: unit("line_spacing", c.line_spacing),
+                    width: unit("width", c.width),
+                    height_focused: unit("height_focused", c.height_focused),
+                    height_unfocused: unit("height_unfocused", c.height_unfocused),
+                }
+            },
         })
     }
 
@@ -1180,6 +1222,65 @@ impl Settings {
                 "The hand you hold things in",
                 Choice(vec!["Left".into(), "Right".into()]),
             ),
+            // (`percentValueLabel` of `value * 0.9 + 0.1`.)
+            Row::ChatOpacity => (
+                "Chat Text Opacity",
+                "How strongly the chat's words show",
+                Slider(
+                    (0..=100)
+                        .map(|p| {
+                            format!("{}%", ((f64::from(p) / 100.0 * 0.9 + 0.1) * 100.0) as i32)
+                        })
+                        .collect(),
+                ),
+            ),
+            Row::TextBackgroundOpacity => (
+                "Text Background Opacity",
+                "How dark the ground behind the chat is",
+                Slider((0..=100).map(|p| format!("{p}%")).collect()),
+            ),
+            // (`optionStatus` off at nothing.)
+            Row::ChatScale => (
+                "Chat Text Size",
+                "How large the chat is drawn",
+                Slider(
+                    std::iter::once("OFF".to_owned())
+                        .chain((1..=100).map(|p| format!("{p}%")))
+                        .collect(),
+                ),
+            ),
+            Row::ChatLineSpacing => (
+                "Line Spacing",
+                "Room between the chat's lines",
+                Slider((0..=100).map(|p| format!("{p}%")).collect()),
+            ),
+            // (`pixelValueLabel` of `ChatComponent.getWidth` and `getHeight`.)
+            Row::ChatWidth => (
+                "Width",
+                "How wide the chat is",
+                Slider(
+                    (0..=100)
+                        .map(|p| format!("{}px", ChatOptions::width_units(f64::from(p) / 100.0)))
+                        .collect(),
+                ),
+            ),
+            Row::ChatHeightFocused | Row::ChatHeightUnfocused => (
+                if row == Row::ChatHeightFocused {
+                    "Focused Height"
+                } else {
+                    "Unfocused Height"
+                },
+                if row == Row::ChatHeightFocused {
+                    "How tall the chat is while typing"
+                } else {
+                    "How tall the chat is otherwise"
+                },
+                Slider(
+                    (0..=100)
+                        .map(|p| format!("{}px", ChatOptions::height_units(f64::from(p) / 100.0)))
+                        .collect(),
+                ),
+            ),
             Row::AllowServerListing => (
                 "Allow Server Listings",
                 "Servers may name you in their status",
@@ -1281,6 +1382,14 @@ impl Settings {
             Row::ModelPart(bit) => usize::from(self.skin.parts >> bit & 1),
             Row::MainHand => usize::from(!self.skin.left_handed),
             Row::AllowServerListing => self.allow_server_listing.into(),
+            // (Vanilla's own may lie between two steps: the nearest shows.)
+            Row::ChatOpacity => percent_step(self.chat.opacity),
+            Row::TextBackgroundOpacity => percent_step(self.chat.background),
+            Row::ChatScale => percent_step(self.chat.scale),
+            Row::ChatLineSpacing => percent_step(self.chat.line_spacing),
+            Row::ChatWidth => percent_step(self.chat.width),
+            Row::ChatHeightFocused => percent_step(self.chat.height_focused),
+            Row::ChatHeightUnfocused => percent_step(self.chat.height_unfocused),
         }
     }
 
@@ -1374,6 +1483,13 @@ impl Settings {
             }
             Row::MainHand => self.skin.left_handed = value == 0,
             Row::AllowServerListing => self.allow_server_listing = value != 0,
+            Row::ChatOpacity => self.chat.opacity = f64::from(percent) / 100.0,
+            Row::TextBackgroundOpacity => self.chat.background = f64::from(percent) / 100.0,
+            Row::ChatScale => self.chat.scale = f64::from(percent) / 100.0,
+            Row::ChatLineSpacing => self.chat.line_spacing = f64::from(percent) / 100.0,
+            Row::ChatWidth => self.chat.width = f64::from(percent) / 100.0,
+            Row::ChatHeightFocused => self.chat.height_focused = f64::from(percent) / 100.0,
+            Row::ChatHeightUnfocused => self.chat.height_unfocused = f64::from(percent) / 100.0,
         }
     }
 
@@ -1447,6 +1563,7 @@ impl Settings {
              [chat]\n\
              # Escape keeps what is typed as a draft, as vanilla's Save Unsent Chats.\n\
              save_drafts = {}\n\
+             {chat_look}\
              \n\
              [keys]\n\
              # Each of vanilla's key bindings by its name, and its key as options.txt names\n\
@@ -1488,6 +1605,7 @@ impl Settings {
             allow_listing = self.allow_server_listing,
             more_controls = self.controls_toml(),
             more_game = self.game_toml(),
+            chat_look = self.chat_toml(),
         ) + &self.sound.toml_section()
             + &self.skin_toml()
     }
@@ -1528,6 +1646,30 @@ impl Settings {
             self.sprint_window,
             self.wheel_sensitivity,
             self.discrete_scroll,
+        )
+    }
+
+    /// The `[chat]` lines of how the chat is drawn.
+    fn chat_toml(&self) -> String {
+        let c = &self.chat;
+        format!(
+            "# Vanilla's chat options, each 0 to 1, exactly: Chat Text Opacity, Text\n\
+             # Background Opacity, Chat Text Size, Line Spacing, Width (40 to 320 GUI\n\
+             # units), Focused and Unfocused Height (20 to 180 units).\n\
+             opacity = {:?}\n\
+             text_background_opacity = {:?}\n\
+             scale = {:?}\n\
+             line_spacing = {:?}\n\
+             width = {:?}\n\
+             height_focused = {:?}\n\
+             height_unfocused = {:?}\n",
+            c.opacity,
+            c.background,
+            c.scale,
+            c.line_spacing,
+            c.width,
+            c.height_focused,
+            c.height_unfocused,
         )
     }
 
@@ -1770,6 +1912,34 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
         s.game.high_contrast_outline = v.boolean("highContrastBlockOutline")?;
         Some(())
     }),
+    ("chat", "opacity", |v, s| {
+        s.chat.opacity = v.unit("chatOpacity")?;
+        Some(())
+    }),
+    ("chat", "text_background_opacity", |v, s| {
+        s.chat.background = v.unit("textBackgroundOpacity")?;
+        Some(())
+    }),
+    ("chat", "scale", |v, s| {
+        s.chat.scale = v.unit("chatScale")?;
+        Some(())
+    }),
+    ("chat", "line_spacing", |v, s| {
+        s.chat.line_spacing = v.unit("chatLineSpacing")?;
+        Some(())
+    }),
+    ("chat", "width", |v, s| {
+        s.chat.width = v.unit("chatWidth")?;
+        Some(())
+    }),
+    ("chat", "height_focused", |v, s| {
+        s.chat.height_focused = v.unit("chatHeightFocused")?;
+        Some(())
+    }),
+    ("chat", "height_unfocused", |v, s| {
+        s.chat.height_unfocused = v.unit("chatHeightUnfocused")?;
+        Some(())
+    }),
     ("skin", "cape", |v, s| part(v, s, 0)),
     ("skin", "jacket", |v, s| part(v, s, 1)),
     ("skin", "left_sleeve", |v, s| part(v, s, 2)),
@@ -1789,6 +1959,11 @@ fn part(v: &VanillaOptions, s: &mut Settings, bit: u8) -> Option<()> {
     let on = v.plain_boolean(&name)?;
     s.skin.parts = s.skin.parts & !(1 << bit) | u8::from(on) << bit;
     Some(())
+}
+
+/// A value from 0 to 1 as the nearest step of a slider of percents.
+fn percent_step(v: f64) -> usize {
+    (v * 100.0).round().clamp(0.0, 100.0) as usize
 }
 
 /// A value from 0 to 1 as the nearest percent.
@@ -2111,6 +2286,15 @@ mod tests {
                 left_handed: true,
             },
             allow_server_listing: false,
+            chat: ChatOptions {
+                opacity: 0.3943661971830986,
+                background: 0.0,
+                scale: 0.75,
+                line_spacing: 1.0,
+                width: 0.1,
+                height_focused: 0.5,
+                height_unfocused: 0.0,
+            },
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -2155,10 +2339,14 @@ vsync = true
     fn screen_values_map_to_settings_and_back() {
         let mut s = Settings::default();
         // (Key bindings' rows have no values: they act.)
-        let rows: Vec<Row> = rows_of(&all_groups())
-            .into_iter()
-            .filter(|r| !matches!(r, Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys))
-            .collect();
+        // (A row shown in two sections is one setting.)
+        let mut rows: Vec<Row> = Vec::new();
+        for r in rows_of(&all_groups()) {
+            if !matches!(r, Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys) && !rows.contains(&r)
+            {
+                rows.push(r);
+            }
+        }
         // Every row keeps what it is set to, and each is a row of its own.
         for (i, &row) in rows.iter().enumerate() {
             let others: Vec<usize> = rows.iter().map(|&r| s.get(r)).collect();
@@ -2255,12 +2443,23 @@ vsync = true
         for row in [Row::MenuSize, Row::Vsync, Row::MaxFps, Row::Fullscreen] {
             assert!(game.contains(&row) && !own.contains(&row));
         }
-        // The title screen has all of them, each once.
+        // The title screen has all of them, each once but those vanilla shows on two
+        // screens (the chat's look, on Chat Settings and Accessibility Settings).
+        let twice = [
+            Row::ChatOpacity,
+            Row::TextBackgroundOpacity,
+            Row::ChatLineSpacing,
+        ];
         let all = rows_of(&all_groups());
         assert_eq!(all.len(), own.len() + game.len());
         for (i, r) in all.iter().enumerate() {
-            assert!(!all[..i].contains(r), "{r:?}");
+            let before = all[..i].iter().filter(|x| *x == r).count();
+            assert!(before == 0 || before == 1 && twice.contains(r), "{r:?}");
             assert!(own.contains(r) || game.contains(r));
+        }
+        for g in ["Chat", "Accessibility"] {
+            let rows = GAME.iter().find(|x| x.0 == g).unwrap().1;
+            assert!(twice.iter().all(|r| rows.contains(r)), "{g}");
         }
         let titles: Vec<&str> = GAME.iter().map(|g| g.0).collect();
         let first = ["Video", "Controls", "Online", "Resources", "Accessibility"];
@@ -2453,7 +2652,7 @@ vsync = true
     #[test]
     fn save_unsent_chats_is_imported_once_and_is_the_chat_pages() {
         let chat = GAME.iter().find(|g| g.0 == "Chat").unwrap();
-        assert_eq!(chat.1, [Row::SaveChatDrafts]);
+        assert_eq!(chat.1.last(), Some(&Row::SaveChatDrafts));
         let spec = Settings::default().spec(Row::SaveChatDrafts);
         assert_eq!(
             (spec.label.as_str(), spec.control, spec.value),

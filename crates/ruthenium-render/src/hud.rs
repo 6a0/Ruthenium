@@ -105,7 +105,7 @@ impl Vignette {
 }
 
 /// How a frame's HUD is to be drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudParams {
     /// The GUI Scale option: the largest scale taken, or 0 for the largest that fits.
     pub gui_scale: u32,

@@ -140,6 +140,18 @@ impl DrawList {
         });
     }
 
+    /// A solid rectangle between two corners given in fractions of a unit (under a
+    /// scaled pose), in either order.
+    pub fn fill_f32(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
+        self.quads.push(Quad {
+            rect: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+            uv: [0.0; 4],
+            color,
+            texture: NO_TEXTURE,
+            slant: [0.0; 2],
+        });
+    }
+
     /// A solid rectangle between two corners, in either order.
     pub fn fill(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
         self.push(
