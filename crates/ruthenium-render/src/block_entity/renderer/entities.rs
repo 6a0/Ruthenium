@@ -6,7 +6,7 @@
 //! [`super::mobs`]).
 
 use ruthenium_assets::item::{ItemQuad, Run};
-use ruthenium_assets::model::Layer;
+use ruthenium_assets::model::{BakedQuad, Layer};
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::JavaRandom;
 use ruthenium_sim::blocks::offset as block_offset;
@@ -478,6 +478,13 @@ fn block_cardinal_shade(direction: usize, cardinal: CardinalLight) -> f32 {
         (_, 2 | 3) => 0.8,
         _ => 0.6,
     }
+}
+
+/// The shade a falling block's quad takes (`BlockModelLighter.getDirectionalBrightness`):
+/// that of the direction it overrides its shade with, or else of its own.
+fn falling_quad_shade(q: &BakedQuad, cardinal: CardinalLight) -> f32 {
+    let direction = q.shade_direction.unwrap_or(q.direction);
+    block_cardinal_shade(usize::from(direction.min(5)), cardinal)
 }
 
 /// Vanilla's two-light entity directional shade (`model.vert:109-120`), for dynamic
@@ -1209,10 +1216,7 @@ impl BlockEntityRenderer {
                     for part in &block_parts {
                         for q in part.all() {
                             let dir = usize::from(q.direction.min(5));
-                            let shade = match q.shade_direction {
-                                Some(sd) => block_cardinal_shade(usize::from(sd.min(5)), cardinal),
-                                None => 1.0,
-                            };
+                            let shade = falling_quad_shade(q, cardinal);
                             let tint = world_block_tint(
                                 table,
                                 biomes,
@@ -2645,6 +2649,32 @@ mod tests {
         }
         assert!(BlockEntityRenderer::skull_of_item("minecraft:carved_pumpkin").is_none());
         assert!(BlockEntityRenderer::skull_of_item("minecraft:diamond_helmet").is_none());
+    }
+
+    #[test]
+    fn a_falling_blocks_faces_are_shaded_by_their_own_direction_or_their_override() {
+        let quad = |direction: u8, shade_direction: Option<u8>| BakedQuad {
+            positions: [[0.0; 3]; 4],
+            uvs: [[0.0; 2]; 4],
+            direction,
+            tint_index: -1,
+            shade_direction,
+            light_emission: 0,
+            layer: Layer::Solid,
+            animated: false,
+        };
+        // `CardinalLighting.DEFAULT` and `NETHER`, by `Direction`: down, up, north, south,
+        // west, east.
+        let usual = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
+        let nether = [0.9, 0.9, 0.8, 0.8, 0.6, 0.6];
+        for d in 0..6 {
+            let own = quad(d as u8, None);
+            assert_eq!(falling_quad_shade(&own, CardinalLight::Default), usual[d]);
+            assert_eq!(falling_quad_shade(&own, CardinalLight::Nether), nether[d]);
+            // (`shade_direction_override`: the side of a block shaded as its top.)
+            let over = quad(d as u8, Some(1));
+            assert_eq!(falling_quad_shade(&over, CardinalLight::Default), 1.0);
+        }
     }
 
     #[test]
