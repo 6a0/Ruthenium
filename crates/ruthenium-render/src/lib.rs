@@ -833,15 +833,22 @@ impl Renderer {
         if let Some(sky) = &mut self.sky {
             sky.replace_pictures(&mut self.textures, &mut self.uploads, &assets.sky);
         }
-        // Replace clouds even if the new pack's clouds.png failed to decode, so a previous
-        // server's clouds never persist across sessions.
-        if let Some(clouds) = &mut self.clouds {
-            let cells = assets
-                .clouds
-                .take()
-                .or_else(|| CloudCells::from_rgba(1, 1, &[0, 0, 0, 0]));
-            if let Some(cells) = cells {
-                clouds.set_cells(cells);
+        match (&mut self.clouds, assets.clouds.take()) {
+            // Replace clouds even if the new pack's clouds.png failed to decode, so a
+            // previous server's clouds never persist across sessions.
+            (Some(clouds), cells) => {
+                if let Some(cells) = cells.or_else(|| CloudCells::from_rgba(1, 1, &[0, 0, 0, 0])) {
+                    clouds.set_cells(cells);
+                }
+            }
+            // Clouds missing until now come with the first picture that has them.
+            (None, cells) => {
+                let gpu = self.frames.gpu().clone();
+                self.clouds = cells.and_then(|cells| {
+                    CloudRenderer::new(&gpu, cells)
+                        .inspect_err(|e| eprintln!("[render] no clouds: {e}"))
+                        .ok()
+                });
             }
         }
         if let Some(weather) = self.weather.take() {
