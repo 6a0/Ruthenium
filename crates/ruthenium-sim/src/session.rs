@@ -5098,6 +5098,100 @@ mod tests {
         }
     }
 
+    /// A mob's body armour breaking (entity event 65: a wolf's) and its saddle breaking
+    /// (68) throw five pieces of what its equipment holds there, as its armour does
+    /// (49); the local player wears neither, and throws none.
+    #[test]
+    fn a_mobs_body_armour_and_saddle_breaking_throw_pieces() {
+        use crate::particle::Sprite;
+        use ruthenium_data::v26_3::registries::{EntityType, Item};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.frame(50);
+        let own = r.game.world.as_ref().unwrap().player.entity_id;
+        let pieces = |f: &Frame| -> Vec<i32> {
+            f.particles
+                .records
+                .iter()
+                .filter_map(|p| match p.sprite {
+                    Sprite::Item { item, .. } => Some(item),
+                    _ => None,
+                })
+                .collect()
+        };
+        let item = |name: &str| Item::from_name(name).unwrap().id() as i32;
+        let cases = [
+            (
+                900,
+                "minecraft:wolf",
+                play::EQUIPMENT_BODY,
+                "minecraft:wolf_armor",
+                65,
+            ),
+            (
+                901,
+                "minecraft:pig",
+                play::EQUIPMENT_SADDLE,
+                "minecraft:saddle",
+                68,
+            ),
+            (
+                902,
+                "minecraft:zombie",
+                play::EQUIPMENT_HEAD,
+                "minecraft:iron_helmet",
+                49,
+            ),
+        ];
+        for (entity_id, kind, slot, worn, event) in cases {
+            r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id,
+                uuid: entity_id as u128,
+                entity_type: EntityType::from_name(kind).unwrap().id() as i32,
+                position: [8.5, 0.0, 10.5],
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            })));
+            let stack = ruthenium_protocol::item::ItemStack {
+                item: item(worn),
+                count: 1,
+                ..Default::default()
+            };
+            r.packet(play::Clientbound::SetEquipment {
+                entity_id,
+                slots: vec![(slot, stack)],
+            });
+            for _ in 0..40 {
+                r.frame(50);
+            }
+            assert!(pieces(&r.frame(50)).is_empty(), "{kind}");
+            r.packet(play::Clientbound::EntityEvent { entity_id, event });
+            assert_eq!(pieces(&r.frame(50)), [item(worn); 5], "{kind}");
+            // The other slot's event finds nothing there.
+            let other = if event == 65 { 68 } else { 65 };
+            for _ in 0..40 {
+                r.frame(50);
+            }
+            r.packet(play::Clientbound::EntityEvent {
+                entity_id,
+                event: other,
+            });
+            assert!(pieces(&r.frame(50)).is_empty(), "{kind} {other}");
+        }
+        for event in [65, 68] {
+            r.packet(play::Clientbound::EntityEvent {
+                entity_id: own,
+                event,
+            });
+            assert!(pieces(&r.frame(50)).is_empty());
+        }
+    }
+
     /// The prepared game's totem has `death_protection` by default; a stick has not.
     #[test]
     fn a_totem_protects_from_death_by_default() {

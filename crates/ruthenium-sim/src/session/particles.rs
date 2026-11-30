@@ -30,6 +30,13 @@ const ANIMATE_MAGIC_CRITICAL_HIT: u8 = 2;
 const ENTITY_EVENT_POOF: u8 = 60;
 const ENTITY_EVENT_BREAK_FIRST: u8 = 47;
 const ENTITY_EVENT_BREAK_LAST: u8 = 52;
+/// `LivingEntity.handleEntityEvent` 65 and 68: the body slot's item broke (a wolf's
+/// armour), and the saddle slot's.
+const ENTITY_EVENT_BREAK_BODY: u8 = 65;
+const ENTITY_EVENT_BREAK_SADDLE: u8 = 68;
+/// The slots of [`Game::particle_item_pieces`] after the six of events 47 to 52.
+const SLOT_BODY: usize = 6;
+const SLOT_SADDLE: usize = 7;
 
 /// The entities followed at once: every one with effects or a sprint is one a server
 /// sent, but a server decides how many it sends.
@@ -246,12 +253,17 @@ impl Game {
                 let slot = usize::from(event - ENTITY_EVENT_BREAK_FIRST);
                 self.particle_item_pieces(entity_id, Some(slot), 5);
             }
+            ENTITY_EVENT_BREAK_BODY => self.particle_item_pieces(entity_id, Some(SLOT_BODY), 5),
+            ENTITY_EVENT_BREAK_SADDLE => {
+                self.particle_item_pieces(entity_id, Some(SLOT_SADDLE), 5);
+            }
             _ => {}
         }
     }
 
     /// `spawnItemParticles` of what an entity holds or wears (`slot`: main hand, off
-    /// hand, head, chest, legs, feet) or, without a slot, of what it is using.
+    /// hand, head, chest, legs, feet, body, saddle: `getItemBySlot`) or, without a slot,
+    /// of what it is using.
     fn particle_item_pieces(&mut self, entity_id: i32, slot: Option<usize>, count: u32) {
         let (teams, name) = (&self.teams, &self.name);
         let Some(w) = &self.world else {
@@ -268,13 +280,26 @@ impl Game {
                     let slot = [Head, Chest, Legs, Feet][worn - 2];
                     Some(p.inventory.get(p.inventory.slot_of(slot)))
                 }
+                // The body and the saddle: a player wears neither.
                 Some(_) => None,
                 None => Some(p.active_item()),
             };
             stack.map(|s| (pieces_of(s), p.eye_position(), (p.y_rot, p.x_rot)))
         } else {
             w.entities.get(entity_id).and_then(|e| {
-                let record = w.entities.avatar_record(e, teams, p.spectator, name)?;
+                let Some(record) = w.entities.avatar_record(e, teams, p.spectator, name) else {
+                    // A mob: what its equipment holds; it uses nothing that breaks.
+                    let m = e.mob.as_deref()?;
+                    let stack = match slot? {
+                        hand @ (0 | 1) => &m.held[hand],
+                        worn @ 2..=5 => &m.worn[worn - 2],
+                        SLOT_BODY => &m.body_item,
+                        SLOT_SADDLE => &m.saddle_item,
+                        _ => return None,
+                    };
+                    let eye = [e.position[0], e.eye_y(), e.position[2]];
+                    return Some((pieces_of(stack), eye, (e.y_rot, e.x_rot)));
+                };
                 let stack = match slot {
                     Some(hand @ (0 | 1)) => &record.held[hand],
                     // Head, chest, legs, feet, as the avatar's record has them.
