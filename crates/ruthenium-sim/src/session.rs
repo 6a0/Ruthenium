@@ -5012,6 +5012,58 @@ mod tests {
         assert_eq!(r.game.particles.engine.emitter_count(), 0);
     }
 
+    /// The player's own helmet breaking (entity event 49) throws five pieces of it, as
+    /// its hands' items and anyone else's armour do; the chest, legs and feet (50 to 52)
+    /// likewise.
+    #[test]
+    fn the_players_own_armour_breaking_throws_pieces() {
+        use crate::particle::Sprite;
+        let mut r = start(None);
+        r.frame(50);
+        let id = r.game.world.as_ref().unwrap().player.entity_id;
+        let pieces = |f: &Frame| -> Vec<i32> {
+            f.particles
+                .records
+                .iter()
+                .filter_map(|p| match p.sprite {
+                    Sprite::Item { item, .. } => Some(item),
+                    _ => None,
+                })
+                .collect()
+        };
+        let worn = [
+            ("minecraft:iron_helmet", 39, 49),
+            ("minecraft:iron_chestplate", 38, 50),
+            ("minecraft:iron_leggings", 37, 51),
+            ("minecraft:iron_boots", 36, 52),
+        ];
+        for (name, slot, event) in worn {
+            let item = ruthenium_data::v26_3::registries::Item::from_name(name)
+                .unwrap()
+                .id() as i32;
+            let inventory = &mut r.game.world.as_mut().unwrap().player.inventory;
+            inventory.set(
+                slot,
+                crate::item::Stack {
+                    identity: 1,
+                    item,
+                    count: 1,
+                    ..crate::item::Stack::empty()
+                },
+            );
+            // Last tick's pieces have gone by the time of the next.
+            for _ in 0..40 {
+                r.frame(50);
+            }
+            assert!(pieces(&r.frame(50)).is_empty(), "{name}");
+            r.packet(play::Clientbound::EntityEvent {
+                entity_id: id,
+                event,
+            });
+            assert_eq!(pieces(&r.frame(50)), [item; 5], "{name}");
+        }
+    }
+
     /// The player's own hands: the first hit knocks one piece off the face hit, and a
     /// block broken (at once, in creative) falls to pieces, in the same tick.
     #[test]

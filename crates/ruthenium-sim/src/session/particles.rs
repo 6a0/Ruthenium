@@ -262,6 +262,12 @@ impl Game {
             let stack = match slot {
                 Some(0) => Some(p.hand(Hand::Main)),
                 Some(1) => Some(p.hand(Hand::Off)),
+                // `getItemBySlot`: what it wears, from its inventory's armour slots.
+                Some(worn @ 2..=5) => {
+                    use crate::item::EquipmentSlot::{Chest, Feet, Head, Legs};
+                    let slot = [Head, Chest, Legs, Feet][worn - 2];
+                    Some(p.inventory.get(p.inventory.slot_of(slot)))
+                }
                 Some(_) => None,
                 None => Some(p.active_item()),
             };
