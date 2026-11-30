@@ -91,9 +91,11 @@ pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 mod packs;
 mod particles;
 mod stations;
+mod suggest;
 mod tooltips;
 mod transfer;
 mod work;
+
 pub use containers::{At, ContainerView, Pointer, ScreenInput};
 pub use packs::{
     DownloadProgress, KeptPacks, MAX_ACTIVE, MAX_PROMPTED, MAX_TRACKED, PackPrompt, PackToast,
@@ -102,6 +104,7 @@ pub use packs::{
 use ruthenium_audio::SoundSource;
 use ruthenium_protocol::profile::ResolvableProfile;
 pub use stations::{BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_pages};
+pub use suggest::{SuggestAnswer, SuggestData};
 pub use tooltips::ItemTooltip;
 pub use transfer::Transfer;
 
@@ -250,6 +253,9 @@ enum Command {
     DialogRun(String),
     /// A dialog's custom click action.
     DialogCustom(String, Option<ruthenium_protocol::nbt::Tag>),
+    /// A question for the server about a command's suggestions
+    /// (`ServerboundCommandSuggestionPacket`): its id and the command as typed.
+    Suggest(i32, String),
 }
 
 /// The local camera for drawing: the latest frame, and where the player looks once
@@ -371,6 +377,9 @@ pub struct Session {
     kept: packs::KeptPacks,
     /// What dialogs read of the game thread.
     dialogs: dialogs::SharedDialogs,
+    /// What the command suggestions read, and the connection's question ids.
+    suggest: Arc<Mutex<suggest::Shared>>,
+    suggest_asks: Mutex<crate::command::suggest::Asks>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -442,6 +451,8 @@ impl Session {
         let handover = kept.clone();
         let dialogs = dialogs::SharedDialogs::default();
         let game_dialogs = dialogs.clone();
+        let suggest = Arc::new(Mutex::new(suggest::Shared::default()));
+        let game_suggest = suggest.clone();
         let thread = std::thread::Builder::new()
             .name("game".into())
             .spawn(move || {
@@ -457,6 +468,7 @@ impl Session {
                 game.handover = handover;
                 game.cookies = cookies;
                 game.dialogs = game_dialogs;
+                game.suggest.shared = game_suggest;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -470,7 +482,37 @@ impl Session {
             thread: Some(thread),
             kept,
             dialogs,
+            suggest,
+            suggest_asks: Mutex::default(),
         })
+    }
+
+    /// What the chat screen's command suggestions read (`ClientSuggestionProvider`), once
+    /// the server has sent its commands, and what the crosshair is on now.
+    pub fn suggest_data(&self) -> Option<(Arc<SuggestData>, crate::command::Target)> {
+        let s = self
+            .suggest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((s.data.clone()?, s.target))
+    }
+
+    /// The connection's question ids (`ClientSuggestionProvider.pendingSuggestionsId`).
+    pub fn suggest_asks(&self) -> MutexGuard<'_, crate::command::suggest::Asks> {
+        lock(&self.suggest_asks)
+    }
+
+    /// Sends the questions the suggestions asked (`customSuggestion`).
+    pub fn suggest_send(&self) {
+        let outbox = std::mem::take(&mut lock(&self.suggest_asks).outbox);
+        for (id, text) in outbox {
+            self.handoff.push_control(Command::Suggest(id, text));
+        }
+    }
+
+    /// The server's answers since the last call, oldest first.
+    pub fn suggest_answers(&self) -> Vec<SuggestAnswer> {
+        std::mem::take(&mut lock(&self.suggest).answers)
     }
 
     /// The events since the last call, oldest first.
@@ -942,6 +984,8 @@ struct Game {
     handover: packs::KeptPacks,
     /// The level's particles.
     particles: particles::Particles,
+    /// What the command suggestions read.
+    suggest: suggest::GameSuggest,
 }
 
 /// The feature flag that switches minecarts to their new movement, which doesn't
@@ -1180,6 +1224,7 @@ impl Game {
             transfer: None,
             handover: packs::KeptPacks::default(),
             particles: particles::Particles::new(),
+            suggest: suggest::GameSuggest::default(),
         }
     }
 
@@ -1262,6 +1307,11 @@ impl Game {
             Command::ResourcesReloaded(ok) => self.resources_reloaded(ok),
             Command::DialogRun(command) => self.dialog_command(&command),
             Command::DialogCustom(id, payload) => self.dialog_custom(&id, payload.as_ref()),
+            Command::Suggest(id, text) => {
+                if self.phase == Phase::Play {
+                    self.connection.send(play::command_suggestion(id, &text));
+                }
+            }
         }
     }
 
@@ -1440,6 +1490,13 @@ impl Game {
         let Some(w) = &mut self.world else {
             return;
         };
+        let level = w.player.permission_level;
+        self.suggest.sync(
+            &self.players,
+            &self.teams,
+            &self.configured.registries,
+            level,
+        );
         self.publisher.publish_level(&mut w.level);
         w.entities.refresh_names(&self.teams, &self.scoreboard);
         let now = Instant::now();
@@ -1487,6 +1544,20 @@ impl Game {
             });
         // `Hud.extractCrosshair`'s part of the full attack indicator: the crosshair is
         // on something that lives, within what the held item reaches.
+        // (What `ClientSuggestionProvider` reads of `Minecraft.hitResult`.)
+        self.suggest.set_target(match &hit {
+            Some(pick::HitResult::Block(b)) if !b.miss => crate::command::Target::Block {
+                pos: b.pos,
+                location: b.location,
+            },
+            Some(pick::HitResult::Entity { id, .. }) => w
+                .entities
+                .get(*id)
+                .map_or(crate::command::Target::None, |e| {
+                    crate::command::Target::Entity(e.uuid)
+                }),
+            _ => crate::command::Target::None,
+        });
         let target_alive = match hit {
             Some(pick::HitResult::Entity { id, location }) => {
                 let p = &w.player;
@@ -2167,6 +2238,7 @@ impl Game {
 
     /// The block tags movement reads, from the server's tags (block registry ids).
     fn apply_tags(&mut self, tags: &[RegistryTags]) {
+        self.suggest.set_tags(tags);
         self.apply_menu_tags(tags);
         self.tooltip_tags(tags);
         self.containers.work.set_tags(tags);
@@ -2587,6 +2659,7 @@ impl Game {
                 }
                 self.hud_text.reconfigure();
                 self.commands = CommandTree::default();
+                self.suggest.reset();
                 self.connection
                     .switch(Protocol::Configuration, play::configuration_acknowledged());
                 self.phase = Phase::Configuration;
@@ -2601,6 +2674,7 @@ impl Game {
                 self.report(SessionEvent::Reconfiguring);
             }
             play::Clientbound::Login(login) => {
+                self.suggest.set_levels(&login.levels);
                 eprintln!(
                     "[session] joined {} as entity {} (view {}, simulation {}, game type {})",
                     login.spawn.dimension,
@@ -3386,7 +3460,10 @@ impl Game {
                                 w.player.complete_using_item(&env);
                             }
                         }
-                        24..=28 => w.player.permission_level = i32::from(event) - 24,
+                        24..=28 => {
+                            w.player.permission_level = i32::from(event) - 24;
+                            self.suggest.changed();
+                        }
                         _ => {}
                     }
                 } else if let Some(w) = &mut self.world {
@@ -3552,12 +3629,27 @@ impl Game {
                 }
             }
             play::Clientbound::Commands(tree) => {
+                self.suggest.set_tree(&tree);
                 self.commands = *tree;
                 self.dialog_set_commands();
             }
             play::Clientbound::ServerLinks(links) => self.dialog_links(links),
             play::Clientbound::ShowDialog(shown) => self.dialog_show(shown),
             play::Clientbound::ClearDialog => self.report(SessionEvent::ClearDialog),
+            play::Clientbound::CommandSuggestions {
+                id,
+                start,
+                length,
+                entries,
+            } => self.suggest.answer(SuggestAnswer {
+                id,
+                start,
+                length,
+                entries,
+            }),
+            play::Clientbound::CustomChatCompletions { action, entries } => {
+                self.suggest.completions(action, &entries);
+            }
             play::Clientbound::DisguisedChat { message, kind } => {
                 let ticks = self.hud.ticks();
                 self.hud_text
@@ -6004,6 +6096,96 @@ mod tests {
                 play::custom_click_action("test:x", Some(&Tag::Byte(1))).unwrap(),
                 play::chat_command("tp 1 2 3"),
             ]
+        );
+    }
+
+    #[test]
+    fn command_suggestions_read_the_session() {
+        use ruthenium_data::v26_3::packets::play as pl;
+        use ruthenium_net::connection::Sent;
+        use ruthenium_protocol::wire::Reader;
+        let sent = |r: &mut Rig| -> Vec<(u32, Vec<u8>)> {
+            r.remote
+                .sent()
+                .into_iter()
+                .filter_map(|s| match s {
+                    Sent::Packet(p) => {
+                        let mut rd = Reader::new(&p);
+                        let id = rd.varint().ok()? as u32;
+                        Some((id, rd.rest().to_vec()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let id = |p: pl::Serverbound| p.id();
+        let mut r = rig(None);
+        r.game.phase = Phase::Play;
+        r.packet(login());
+        r.packet(play::Clientbound::Commands(Box::new(
+            crate::chat::tests::tree(),
+        )));
+        r.packet(play::Clientbound::CustomChatCompletions {
+            action: 0,
+            entries: vec!["hello".into(), "there".into()],
+        });
+        r.packet(play::Clientbound::CustomChatCompletions {
+            action: 1,
+            entries: vec!["there".into()],
+        });
+        r.frame(50);
+        let shared = r.game.suggest.shared.clone();
+        let data = shared
+            .lock()
+            .unwrap()
+            .data
+            .clone()
+            .expect("the data, once there are commands");
+        assert_eq!(data.tree.nodes, crate::chat::tests::tree().nodes);
+        assert_eq!(data.source.levels, ["minecraft:overworld"]);
+        assert_eq!(data.source.custom_completions, ["hello"]);
+        assert!(!data.source.selectors);
+        // Operator level 2: selectors.
+        r.packet(play::Clientbound::EntityEvent {
+            entity_id: 7,
+            event: 26,
+        });
+        r.frame(50);
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .data
+                .as_ref()
+                .unwrap()
+                .source
+                .selectors
+        );
+        // A question goes out as the packet; the answer comes back for the main thread.
+        sent(&mut r);
+        r.game.control(Command::Suggest(3, "/tp ".into()));
+        let out: Vec<_> = sent(&mut r)
+            .into_iter()
+            .filter(|p| p.0 == id(pl::Serverbound::CommandSuggestion))
+            .collect();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, [3, 4, b'/', b't', b'p', b' ']);
+        let answer = SuggestAnswer {
+            id: 3,
+            start: 4,
+            length: 0,
+            entries: vec![("Steve".into(), None)],
+        };
+        r.packet(play::Clientbound::CommandSuggestions {
+            id: answer.id,
+            start: answer.start,
+            length: answer.length,
+            entries: answer.entries.clone(),
+        });
+        r.frame(50);
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().answers),
+            [answer]
         );
     }
 }

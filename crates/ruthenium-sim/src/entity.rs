@@ -1916,6 +1916,11 @@ impl Teams {
     }
 
     /// `getPlayersTeam`.
+    /// The teams' names (`Scoreboard.getTeamNames`), for command suggestions.
+    pub fn suggest_names(&self) -> impl Iterator<Item = &str> {
+        self.teams.keys().map(String::as_str)
+    }
+
     pub fn team_of(&self, scoreboard_name: &str) -> Option<&Team> {
         self.teams.get(self.members.get(scoreboard_name)?)
     }

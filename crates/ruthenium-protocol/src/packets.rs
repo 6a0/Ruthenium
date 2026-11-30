@@ -173,6 +173,11 @@ fn text(r: &mut Reader<'_>) -> Result<Tag, WireError> {
     r.nbt()?.ok_or(WireError::Invalid("text component"))
 }
 
+/// `text` for [`optional`].
+fn text_component(r: &mut Reader<'_>) -> Result<Tag, WireError> {
+    text(r)
+}
+
 fn optional<T>(
     r: &mut Reader<'_>,
     f: impl FnOnce(&mut Reader<'_>) -> Result<T, WireError>,
@@ -1897,6 +1902,21 @@ pub mod play {
         },
         /// `ClientboundCommandsPacket`: the commands the player may use.
         Commands(Box<crate::commands::CommandTree>),
+        /// `ClientboundCommandSuggestionsPacket`: the server's answer to a
+        /// `command_suggestion`: its id, the range (in UTF-16 units of the command
+        /// asked about) and each suggestion with its tooltip.
+        CommandSuggestions {
+            id: i32,
+            start: i32,
+            length: i32,
+            entries: Vec<(String, Option<Tag>)>,
+        },
+        /// `ClientboundCustomChatCompletionsPacket`: the chat's completions change (0
+        /// adds, 1 removes, 2 sets; any other id adds, as `ByIdMap`'s `ZERO` reads it).
+        CustomChatCompletions {
+            action: i32,
+            entries: Vec<String>,
+        },
         /// `ClientboundBundleDelimiterPacket`: opens or closes a bundle. Never reaches the
         /// game thread: the connection groups the packets between two into one event, as
         /// vanilla's `PacketBundlePacker` makes a `ClientboundBundlePacket`.
@@ -2618,6 +2638,30 @@ pub mod play {
                 C::Commands => {
                     Clientbound::Commands(Box::new(crate::commands::CommandTree::read(&mut r)?))
                 }
+                C::CommandSuggestions => {
+                    let (id, start, length) = (r.varint()?, r.varint()?, r.varint()?);
+                    let n = r.count(r.remaining())?;
+                    let mut entries = Vec::with_capacity(n.min(1024));
+                    for _ in 0..n {
+                        let text = r.string(MAX_STRING)?.to_owned();
+                        entries.push((text, optional(&mut r, text_component)?));
+                    }
+                    Clientbound::CommandSuggestions {
+                        id,
+                        start,
+                        length,
+                        entries,
+                    }
+                }
+                C::CustomChatCompletions => {
+                    let action = r.varint()?;
+                    let n = r.count(r.remaining())?;
+                    let mut entries = Vec::with_capacity(n.min(1024));
+                    for _ in 0..n {
+                        entries.push(r.string(MAX_STRING)?.to_owned());
+                    }
+                    Clientbound::CustomChatCompletions { action, entries }
+                }
                 C::TakeItemEntity => Clientbound::TakeItemEntity {
                     item_id: r.varint()?,
                     player_id: r.varint()?,
@@ -2735,6 +2779,15 @@ pub mod play {
                 o.extend_from_slice(s);
             }
             last_seen.write(o);
+        })
+    }
+
+    /// `ServerboundCommandSuggestionPacket`: a question about what may come at the end of
+    /// `command` (as typed, with its slash), answered under `id`.
+    pub fn command_suggestion(id: i32, command: &str) -> Vec<u8> {
+        wire::packet(pl::Serverbound::CommandSuggestion.id(), |o| {
+            wire::write_varint(o, id);
+            wire::write_string(o, command)
         })
     }
 
@@ -3214,6 +3267,66 @@ mod tests {
         let tag = Tag::String(s.to_owned());
         crate::nbt::write_network(o, &tag).unwrap();
         tag
+    }
+
+    /// The suggestion packets as 26.3's codecs write them (`PacketBytes.java`).
+    #[test]
+    fn command_suggestion_packets_are_vanillas() {
+        use play::Clientbound;
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len() / 2)
+                .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+                .collect()
+        };
+        let body = hex(
+            "071e0202056b696c6c7300036bc3a9010a080005636f6c6f7200037265640800097472616e736c617465001d617267756d656e742e656e746974792e73656c6563746f722e73656c6600",
+        );
+        let p = Clientbound::decode(pl::Clientbound::CommandSuggestions.id(), &body).unwrap();
+        let Clientbound::CommandSuggestions {
+            id,
+            start,
+            length,
+            entries,
+        } = p
+        else {
+            panic!("{p:?}")
+        };
+        assert_eq!((id, start, length, entries.len()), (7, 30, 2, 2));
+        assert_eq!((entries[0].0.as_str(), &entries[0].1), ("kills", &None));
+        let Some(Tag::Compound(tooltip)) = &entries[1].1 else {
+            panic!("{entries:?}")
+        };
+        assert_eq!(entries[1].0, "k\u{e9}");
+        assert_eq!(
+            tooltip.get("translate"),
+            Some(&Tag::String("argument.entity.selector.self".into()))
+        );
+        assert_eq!(tooltip.get("color"), Some(&Tag::String("red".into())));
+        assert!(
+            Clientbound::decode(
+                pl::Clientbound::CommandSuggestions.id(),
+                &body[..body.len() - 1]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            Clientbound::decode(
+                pl::Clientbound::CustomChatCompletions.id(),
+                &hex("01020161026263")
+            )
+            .unwrap(),
+            Clientbound::CustomChatCompletions {
+                action: 1,
+                entries: vec!["a".into(), "bc".into()]
+            }
+        );
+        let ask = play::command_suggestion(300, "/tp St");
+        let mut r = Reader::new(&ask);
+        assert_eq!(
+            r.varint().unwrap(),
+            pl::Serverbound::CommandSuggestion.id() as i32
+        );
+        assert_eq!(r.rest(), hex("ac02062f7470205374"));
     }
 
     #[test]
