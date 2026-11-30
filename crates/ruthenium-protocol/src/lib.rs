@@ -12,11 +12,13 @@
 //! - [`packets`]: the login and configuration packets, and those play shares with them.
 //! - [`chunk`]: a chunk packet's sections, read into one value per block.
 //! - [`commands`]: the server's command graph.
+//! - [`dialog`]: the dialogs servers show, server links, and the custom click action.
 
 #![forbid(unsafe_code)]
 
 pub mod chunk;
 pub mod commands;
+pub mod dialog;
 pub mod hashed;
 pub mod item;
 pub mod nbt;

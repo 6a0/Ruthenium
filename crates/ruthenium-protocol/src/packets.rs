@@ -461,10 +461,12 @@ pub mod configuration {
         },
         UpdateTags(Vec<RegistryTags>),
         SelectKnownPacks(Vec<KnownPack>),
-        /// Not read yet: server links and dialogs.
-        ServerLinks,
+        /// `ClientboundServerLinksPacket`.
+        ServerLinks(Vec<crate::dialog::ServerLink>),
+        /// `ClientboundClearDialogPacket`.
         ClearDialog,
-        ShowDialog,
+        /// `ClientboundShowDialogPacket` (the dialog alone in this phase).
+        ShowDialog(crate::dialog::Shown),
         CodeOfConduct(String),
     }
 
@@ -546,14 +548,10 @@ pub mod configuration {
                 }
                 C::CustomReportDetails => Clientbound::Common(Common::read_report_details(&mut r)?),
                 C::ServerLinks => {
-                    r.rest();
-                    Clientbound::ServerLinks
+                    Clientbound::ServerLinks(crate::dialog::read_server_links(&mut r)?)
                 }
                 C::ClearDialog => Clientbound::ClearDialog,
-                C::ShowDialog => {
-                    r.rest();
-                    Clientbound::ShowDialog
-                }
+                C::ShowDialog => Clientbound::ShowDialog(crate::dialog::read_inline(&mut r)?),
                 C::CodeOfConduct => Clientbound::CodeOfConduct(r.string(MAX_STRING)?.to_owned()),
             };
             r.finish()?;
@@ -594,6 +592,16 @@ pub mod configuration {
 
     pub fn pong(id: i32) -> Vec<u8> {
         wire::packet(cfg::Serverbound::Pong.id(), |o| wire::write_i32(o, id))
+    }
+
+    /// `ServerboundCustomClickActionPacket` (`None`: the payload is too large to send).
+    pub fn custom_click_action(id: &str, payload: Option<&Tag>) -> Option<Vec<u8>> {
+        let mut body = Vec::new();
+        crate::dialog::write_custom_click_action(&mut body, id, payload)?;
+        Some(wire::packet(
+            cfg::Serverbound::CustomClickAction.id(),
+            |o| o.extend_from_slice(&body),
+        ))
     }
 
     pub fn resource_pack(id: u128, action: PackAction) -> Vec<u8> {
@@ -1893,6 +1901,12 @@ pub mod play {
         /// game thread: the connection groups the packets between two into one event, as
         /// vanilla's `PacketBundlePacker` makes a `ClientboundBundlePacket`.
         BundleDelimiter,
+        /// `ClientboundServerLinksPacket`.
+        ServerLinks(Vec<crate::dialog::ServerLink>),
+        /// `ClientboundClearDialogPacket`.
+        ClearDialog,
+        /// `ClientboundShowDialogPacket`: a registry entry, or the dialog itself.
+        ShowDialog(crate::dialog::Shown),
         /// Any other packet, not read yet.
         Other(pl::Clientbound),
     }
@@ -2609,6 +2623,11 @@ pub mod play {
                     player_id: r.varint()?,
                     amount: r.varint()?,
                 },
+                C::ServerLinks => {
+                    Clientbound::ServerLinks(crate::dialog::read_server_links(&mut r)?)
+                }
+                C::ClearDialog => Clientbound::ClearDialog,
+                C::ShowDialog => Clientbound::ShowDialog(crate::dialog::read_holder(&mut r)?),
                 other => {
                     r.rest();
                     Clientbound::Other(other)
@@ -2629,6 +2648,15 @@ pub mod play {
 
     pub fn pong(id: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::Pong.id(), |o| wire::write_i32(o, id))
+    }
+
+    /// `ServerboundCustomClickActionPacket` (`None`: the payload is too large to send).
+    pub fn custom_click_action(id: &str, payload: Option<&Tag>) -> Option<Vec<u8>> {
+        let mut body = Vec::new();
+        crate::dialog::write_custom_click_action(&mut body, id, payload)?;
+        Some(wire::packet(pl::Serverbound::CustomClickAction.id(), |o| {
+            o.extend_from_slice(&body)
+        }))
     }
 
     /// The client's answer to a teleport: its id and where the player now is.
