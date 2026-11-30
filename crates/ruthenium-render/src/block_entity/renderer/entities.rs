@@ -669,50 +669,56 @@ fn fishing_hand_pos(
     ])
 }
 
-/// Word-wraps styled characters into lines no wider than `max_width` pixels (`Font.split`).
+/// Word-wraps styled characters into lines no wider than `max_width` pixels, each with
+/// its width (`Font.split`, `StringSplitter.splitLines`): a line ends at a newline, or
+/// where a character would take it past the width, at the last space before that
+/// character if there is one. The newline or space it ends at is dropped; a text that
+/// ends with a newline has an empty line after it, and an empty text has no lines.
 fn wrap_text(
     chars: &[(char, Style)],
     max_width: f32,
     font: &Font,
 ) -> Vec<(Vec<(char, Style)>, f32)> {
     let max_width = max_width.max(1.0);
+    let char_w = |c: char, style: Style| font.glyph(c).advance(style.bold);
     let mut lines: Vec<(Vec<(char, Style)>, f32)> = Vec::new();
-    let mut cur: Vec<(char, Style)> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    let mut last_space: Option<usize> = None;
-    let char_w = |c: char, style: Style| {
-        let g = font.glyph(c);
-        g.advance + if style.bold { g.bold_offset } else { 0.0 }
-    };
-    for &(c, style) in chars {
-        if c == '\n' {
-            lines.push((std::mem::take(&mut cur), cur_w));
-            cur_w = 0.0;
-            last_space = None;
-            continue;
-        }
-        let w = char_w(c, style);
-        if cur_w + w > max_width && !cur.is_empty() {
-            if let Some(sp) = last_space.take() {
-                let tail: Vec<_> = cur.drain(sp + 1..).collect();
-                cur.pop(); // drop trailing space
-                let head_w = sign::width(&cur, font);
-                lines.push((std::mem::take(&mut cur), head_w));
-                cur = tail;
-                cur_w = sign::width(&cur, font);
-            } else {
-                lines.push((std::mem::take(&mut cur), cur_w));
-                cur_w = 0.0;
+    let mut push = |line: &[(char, Style)]| lines.push((line.to_vec(), sign::width(line, font)));
+    let mut rest = chars;
+    let mut ended_by_newline = false;
+    while !rest.is_empty() {
+        // `LineBreakFinder`: where the line from the start of the rest ends, if before the
+        // rest does. Its first character that is not of no width always fits.
+        let mut width = 0.0_f32;
+        let mut any_wide = false;
+        let mut last_space = None;
+        let mut end = None;
+        for (i, &(c, style)) in rest.iter().enumerate() {
+            if c == '\n' {
+                end = Some(i);
+                break;
             }
+            if c == ' ' {
+                last_space = Some(i);
+            }
+            let w = char_w(c, style);
+            width += w;
+            if any_wide && width > max_width {
+                end = Some(last_space.unwrap_or(i));
+                break;
+            }
+            any_wide |= w != 0.0;
         }
-        if c == ' ' {
-            last_space = Some(cur.len());
-        }
-        cur.push((c, style));
-        cur_w += w;
+        let Some(end) = end else {
+            push(rest);
+            return lines;
+        };
+        push(&rest[..end]);
+        ended_by_newline = rest[end].0 == '\n';
+        let skip = usize::from(matches!(rest[end].0, '\n' | ' '));
+        rest = &rest[end + skip..];
     }
-    if !cur.is_empty() || lines.is_empty() {
-        lines.push((cur, cur_w));
+    if ended_by_newline {
+        push(&[]);
     }
     lines
 }
@@ -1623,11 +1629,7 @@ impl BlockEntityRenderer {
                             let lines = wrap_text(&styled, (*line_width).max(1) as f32, &self.font);
                             let width =
                                 lines.iter().map(|(_, w)| *w).fold(0.0_f32, f32::max).ceil();
-                            let height = if lines.is_empty() {
-                                0.0
-                            } else {
-                                (lines.len() as f32) * 10.0 - 1.0
-                            };
+                            let height = (lines.len() as f32) * 10.0 - 1.0;
                             let text_at = at
                                 .rotate_y(std::f32::consts::PI)
                                 .scale([-0.025, -0.025, -0.025])
@@ -2622,16 +2624,47 @@ mod tests {
         }
     }
 
+    /// The lines `text` is wrapped into at `max_width`, where every character is 6 wide but
+    /// a space, which is 4 (as in the game's font for `A` and ` `).
+    fn wrapped(text: &str, max_width: f32) -> Vec<(String, f32)> {
+        let space = Glyph {
+            advance: 4.0,
+            ..Glyph::MISSING
+        };
+        let font = Font::of_glyphs([(' ', space)]);
+        let chars: Vec<(char, Style)> = text.chars().map(|c| (c, Style::default())).collect();
+        wrap_text(&chars, max_width, &font)
+            .into_iter()
+            .map(|(line, width)| (line.into_iter().map(|(c, _)| c).collect(), width))
+            .collect()
+    }
+
+    /// (Each case's lines are those 26.3's `StringSplitter.splitLines` gives with the same
+    /// widths.)
     #[test]
-    fn wrap_text_splits_newlines_and_wraps_words() {
-        let font = Font::of_glyphs([(' ', Glyph::MISSING)]);
-        let chars: Vec<(char, Style)> = "hello world\nfoo bar baz"
-            .chars()
-            .map(|c| (c, Style::default()))
-            .collect();
-        let lines = wrap_text(&chars, 40.0, &font);
-        assert!(lines.len() >= 3, "expected wrapped lines, got {lines:?}");
-        assert!(lines.iter().all(|(_, w)| *w > 0.0));
+    fn wrap_text_splits_lines_as_the_games_string_splitter() {
+        let lines = |text, max_width| -> Vec<String> {
+            wrapped(text, max_width)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
+        };
+        assert_eq!(lines("", 200.0), Vec::<String>::new());
+        assert_eq!(lines("A", 200.0), ["A"]);
+        // A newline at the end leaves an empty line after it.
+        assert_eq!(lines("A\n", 200.0), ["A", ""]);
+        assert_eq!(lines("A\n\n", 200.0), ["A", "", ""]);
+        assert_eq!(lines("\nA", 200.0), ["", "A"]);
+        // A space that would go past the width ends the line, and goes with it.
+        assert_eq!(lines("A ", 6.0), ["A"]);
+        assert_eq!(lines("A B", 6.0), ["A", "B"]);
+        // Words wrap at their last space; one too long is cut where it does not fit.
+        assert_eq!(lines("AA BB", 20.0), ["AA", "BB"]);
+        assert_eq!(lines("AAAAA", 20.0), ["AAA", "AA"]);
+        assert_eq!(lines("A AAAA", 20.0), ["A", "AAA", "A"]);
+        // The first character always fits.
+        assert_eq!(lines("AA", 1.0), ["A", "A"]);
+        assert_eq!(wrapped("AA B", 200.0), [("AA B".to_owned(), 22.0)]);
     }
 
     #[test]
