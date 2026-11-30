@@ -12,7 +12,7 @@ use ruthenium_gpu::{
 use ruthenium_protocol::text::{BoundKeys, WithKeys};
 use ruthenium_sim::hud::OFF_HAND;
 use ruthenium_sim::item::Stack;
-use ruthenium_sim::scene::Frame;
+use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
 use ruthenium_ui::hud::{
     ChatInput, ChatShown, ContainerDraw, HudHealth, HudLayout, HudMemory, HudOptions, HudSprites,
@@ -47,6 +47,29 @@ pub(crate) struct EyeLight {
     pub level: i32,
     /// The dimension's ambient light.
     pub ambient: f32,
+}
+
+impl EyeLight {
+    /// The light in the block of the player's eyes as its last tick left them
+    /// (`Hud.updateVignetteBrightness`: the camera entity's position and its own eye
+    /// height), not where the camera is drawn between two ticks: whether a frame
+    /// comes early or late in the tick, the vignette takes the same light.
+    pub(crate) fn at_eyes(terrain: &Terrain, frame: &Frame, sky_darken: i32) -> EyeLight {
+        let p = &frame.player;
+        let eyes = [
+            p.position[0],
+            p.position[1] + f64::from(p.eye_height),
+            p.position[2],
+        ]
+        .map(|c| c.floor() as i32);
+        let (block, sky) = terrain.probe(eyes).map_or((0, 15), |p| {
+            (i32::from(p.block_light), i32::from(p.sky_light))
+        });
+        EyeLight {
+            level: block.max(sky - sky_darken),
+            ambient: frame.environment.ambient_light,
+        }
+    }
 }
 
 /// The vignette (`Hud.updateVignetteBrightness`, `extractVignette`): how dark it is, and
@@ -160,6 +183,40 @@ mod tests {
         assert_eq!(v.darkness, before);
         v.update(2, 5000 + 1_000_000, DAY);
         assert!((v.darkness - before * 0.99f32.powi(200)).abs() < 1e-4);
+    }
+
+    /// A tick that took the eyes from a lit block up into a dark one: the vignette
+    /// takes the dark one's light whenever in the tick the frame is drawn, as the game
+    /// reads it at the player's eyes and not at the camera drawn between the ticks.
+    #[test]
+    fn the_vignette_takes_the_light_where_the_tick_left_the_eyes() {
+        use crate::terrain::testing::{self, World};
+        let mut w = World::new(&[(0, 0)]);
+        // Blocks 16 to 31 high: no sky, block light 4 (as the server sends it for a
+        // section with a block in it).
+        w.set(0, 30, 0, testing::stone());
+        w.light(0, 1, 0, 0, 4);
+        w.publish();
+        let mut frame = Frame::new(
+            std::time::Instant::now(),
+            Arc::default(),
+            Arc::from("minecraft:overworld"),
+        );
+        frame.player.old_position = [8.5, 14.0, 8.5];
+        frame.player.position = [8.5, 14.5, 8.5];
+        frame.player.eye_height = 1.62;
+        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
+        assert_eq!(
+            light,
+            EyeLight {
+                level: 4,
+                ambient: 0.0
+            }
+        );
+        // Where the tick began, the sky's 15 less the 3 it lacks now.
+        frame.player.position = frame.player.old_position;
+        let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
+        assert_eq!(light.level, 12);
     }
 }
 

@@ -1920,17 +1920,9 @@ impl Renderer {
             }
             if let (Some(hud), Some(params), Some(s)) = (&mut self.hud, &w.hud, surface) {
                 // The light at the eyes, as the vignette takes it.
-                let eyes = w.camera.position.map(|c| c.floor() as i32);
-                let (block, sky) = w
+                let light = w
                     .scene
-                    .with_terrain(|t| t.probe(eyes))
-                    .map_or((0, 15), |p| {
-                        (i32::from(p.block_light), i32::from(p.sky_light))
-                    });
-                let light = hud::EyeLight {
-                    level: block.max(sky - look.sky_darken),
-                    ambient: w.frame.environment.ambient_light,
-                };
+                    .with_terrain(|t| hud::EyeLight::at_eyes(t, w.frame, look.sky_darken));
                 hud.gather(
                     w.frame,
                     w.partial_tick,
