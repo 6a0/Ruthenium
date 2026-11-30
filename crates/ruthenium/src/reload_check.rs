@@ -1,17 +1,24 @@
 //! `--exercise-reloads`: a world's first load and resource reloads that fail on the way,
 //! made from vanilla's own assets, on the real renderer. The run fails if a texture
 //! outlives the load or reload it was made for, if clouds missing from one picture don't
-//! come with the next one that has them, or if the items' vertices a reload retired are
-//! never taken back.
+//! come with the next one that has them, if the items' vertices a reload retired are
+//! never taken back, or if a reload that finds the upload ring full puts anything in
+//! place, isn't put in place once there is room, or waits without end.
 //!
 //! The failures are made by spoiling what was built: a block atlas or a particle atlas
 //! too large for any GPU (`TextureTable::create` refuses it as a real failure would).
+//! The full ring is a reload's own, right after another one, or one filled on purpose
+//! with one-texel textures until it takes no more images for the frame.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
+use ruthenium_gpu::{Arrival, TextureDesc};
 use ruthenium_render::{Renderer, WorldAssets};
+
+use crate::resource_reload::InstallRetry;
 
 /// Items asked for at once: enough to take a share of the items' vertex page.
 const ITEMS: u32 = 256;
@@ -20,6 +27,23 @@ const ITEMS: u32 = 256;
 const SETTLE: u32 = 60;
 /// Meshing threads of the world the check loads (it meshes nothing).
 const WORKERS: usize = 1;
+/// Frames the upload ring is kept full under a waiting reload before it is let go.
+const HELD_FULL: u32 = 10;
+/// How long the reload kept waiting for good waits, and its tries at the least.
+const GIVE_UP_AFTER: Duration = Duration::from_millis(250);
+const GIVE_UP_TRIES: u32 = 5;
+/// One-texel textures made at most to fill the upload ring for a frame.
+const MAX_FILLERS: usize = 4096;
+
+/// A reload whose world assets the renderer refused for now, tried again each frame.
+struct Waiting {
+    assets: Box<WorldAssets>,
+    retry: InstallRetry,
+    /// Frames the ring is still kept full before each try; `None`: for good, until the
+    /// reload gives up, as it has to.
+    held: Option<u32>,
+    what: &'static str,
+}
 
 pub struct ReloadCheck {
     game: PathBuf,
@@ -28,6 +52,7 @@ pub struct ReloadCheck {
     done: bool,
     /// Textures alive after a reload that worked.
     live: u32,
+    waiting: Option<Waiting>,
 }
 
 impl ReloadCheck {
@@ -38,6 +63,7 @@ impl ReloadCheck {
             failures: Vec::new(),
             done: false,
             live: 0,
+            waiting: None,
         }
     }
 
@@ -72,6 +98,7 @@ impl ReloadCheck {
         let (step, settling) = (self.frame / SETTLE, !self.frame.is_multiple_of(SETTLE));
         let result = match step {
             _ if settling => {
+                self.try_again(renderer);
                 // The items' steps: their vertices are made and staged as in play.
                 if step >= 5 {
                     renderer.exercise_items(ITEMS);
@@ -88,8 +115,18 @@ impl ReloadCheck {
                 Ok(())
             }
             6 => self.retire_items(renderer),
-            _ => {
+            7 => {
                 self.items_taken_back(renderer);
+                Ok(())
+            }
+            _ if self.waiting.is_some() => Err(format!(
+                "{} still waits after {SETTLE} frames",
+                self.waiting.as_ref().map_or("", |w| w.what)
+            )),
+            8 => self.back_to_back(renderer),
+            9 => self.held_full(renderer),
+            10 => self.full_for_good(renderer),
+            _ => {
                 self.done = true;
                 Ok(())
             }
@@ -202,6 +239,199 @@ impl ReloadCheck {
         if retired.retiring == 0 {
             return Err("the reload retired no item's vertices".to_owned());
         }
+        Ok(())
+    }
+
+    /// Fills the upload ring for this frame: one-texel textures, each its own image, until
+    /// the ring (or the texture table) takes no more. They are destroyed again with
+    /// [`Self::unfill`] once the reload has tried.
+    fn fill(renderer: &mut Renderer) -> Result<Vec<ruthenium_gpu::TextureId>, String> {
+        let mut fillers = Vec::new();
+        loop {
+            if fillers.len() == MAX_FILLERS {
+                Self::unfill(renderer, fillers);
+                return Err(format!(
+                    "{MAX_FILLERS} one-texel textures didn't fill the ring"
+                ));
+            }
+            match renderer.create_texture(TextureDesc::rgba8(1, 1), &[&[0; 4]], Arrival::NextFrame)
+            {
+                Ok(id) => fillers.push(id),
+                Err(e) if e.try_again() => return Ok(fillers),
+                Err(e) => {
+                    Self::unfill(renderer, fillers);
+                    return Err(format!("a one-texel texture failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn unfill(renderer: &mut Renderer, fillers: Vec<ruthenium_gpu::TextureId>) {
+        for id in fillers {
+            renderer.destroy_texture(id);
+        }
+    }
+
+    /// Tries a reload's world assets: on a full ring, they must come back with nothing
+    /// of them in place (the textures alive, the world and its clouds as they were).
+    /// Returns them if they have to wait.
+    fn install(
+        &mut self,
+        renderer: &mut Renderer,
+        assets: WorldAssets,
+        what: &str,
+    ) -> Result<Option<Box<WorldAssets>>, String> {
+        let before = renderer.texture_stats().live;
+        let ring = renderer.upload_stats().ring_occupied;
+        match renderer.install_world(assets, WORKERS) {
+            Ok(()) => Ok(None),
+            Err(r) => match r.assets {
+                Some(assets) => {
+                    let after = renderer.texture_stats().live;
+                    if after != before {
+                        self.fail(format!(
+                            "{what}, refused on a full ring, left {} texture(s) behind",
+                            i64::from(after) - i64::from(before)
+                        ));
+                    }
+                    let taken = renderer.upload_stats().ring_occupied;
+                    if taken != ring {
+                        self.fail(format!(
+                            "{what}, refused on a full ring, kept {} bytes of it staged",
+                            i128::from(taken) - i128::from(ring)
+                        ));
+                    }
+                    if !renderer.has_world() || !renderer.has_clouds() {
+                        self.fail(format!("{what}, refused on a full ring, took the world's"));
+                    }
+                    Ok(Some(assets))
+                }
+                None => Err(format!("{what} failed: {}", r.error)),
+            },
+        }
+    }
+
+    /// A reload put in place leaves as many textures as one reload does.
+    fn installed(&mut self, renderer: &Renderer, what: &str) {
+        let after = renderer.texture_stats().live;
+        if after != self.live {
+            self.fail(format!(
+                "{what} left {} texture(s) behind once in place",
+                i64::from(after) - i64::from(self.live)
+            ));
+        }
+    }
+
+    /// Once a frame while a reload waits: the ring kept full as asked, and the reload
+    /// tried again, until it is in place or gives up.
+    fn try_again(&mut self, renderer: &mut Renderer) {
+        let Some(mut w) = self.waiting.take() else {
+            return;
+        };
+        let full = match w.held {
+            Some(0) => false,
+            Some(n) => {
+                w.held = Some(n - 1);
+                true
+            }
+            None => true,
+        };
+        let fillers = if full {
+            match Self::fill(renderer) {
+                Ok(f) => f,
+                Err(e) => return self.fail(e),
+            }
+        } else {
+            Vec::new()
+        };
+        let tried = self.install(renderer, *w.assets, w.what);
+        Self::unfill(renderer, fillers);
+        match tried {
+            Ok(None) if w.held.is_none() => {
+                self.fail(format!("{} was put in place on a ring kept full", w.what));
+            }
+            Ok(None) => {
+                eprintln!(
+                    "[reload-check] {} in place after {} refusal(s)",
+                    w.what,
+                    w.retry.refused()
+                );
+                self.installed(renderer, w.what);
+            }
+            Ok(Some(assets)) => {
+                let now = Instant::now();
+                if w.retry.again(now) {
+                    w.assets = assets;
+                    self.waiting = Some(w);
+                } else if w.held.is_some() {
+                    self.fail(format!(
+                        "{} gave up after {} refusal(s) with room in the ring",
+                        w.what,
+                        w.retry.refused()
+                    ));
+                } else {
+                    eprintln!(
+                        "[reload-check] {} gave up after {} refusal(s) in {:.2} s",
+                        w.what,
+                        w.retry.refused(),
+                        w.retry.waited(now).as_secs_f64()
+                    );
+                }
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    /// A reload right after another one, in the same frame: the first one's pictures
+    /// fill the ring's images for the frame, so the second has to wait, and is in place
+    /// a frame later.
+    fn back_to_back(&mut self, renderer: &mut Renderer) -> Result<(), String> {
+        let (first, second) = (self.assets(renderer)?, self.assets(renderer)?);
+        renderer
+            .replace_world(first, WORKERS)
+            .map_err(|e| format!("the first of two reloads failed: {e}"))?;
+        let what = "the second of two reloads in a frame";
+        match self.install(renderer, second, what)? {
+            None => Err(format!("{what} found room: the ring was never full")),
+            Some(assets) => {
+                let now = Instant::now();
+                let mut retry = InstallRetry::new(now);
+                retry.again(now);
+                self.waiting = Some(Waiting {
+                    assets,
+                    retry,
+                    held: Some(0),
+                    what,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// A reload on a ring kept full for a few frames waits that long, and is in place
+    /// once the ring has room.
+    fn held_full(&mut self, renderer: &mut Renderer) -> Result<(), String> {
+        let assets = Box::new(self.assets(renderer)?);
+        self.waiting = Some(Waiting {
+            assets,
+            retry: InstallRetry::new(Instant::now()),
+            held: Some(HELD_FULL),
+            what: "a reload on a ring kept full",
+        });
+        self.try_again(renderer);
+        Ok(())
+    }
+
+    /// A reload on a ring that stays full gives up after its time, leaving nothing.
+    fn full_for_good(&mut self, renderer: &mut Renderer) -> Result<(), String> {
+        let assets = Box::new(self.assets(renderer)?);
+        self.waiting = Some(Waiting {
+            assets,
+            retry: InstallRetry::with_patience(Instant::now(), GIVE_UP_AFTER, GIVE_UP_TRIES),
+            held: None,
+            what: "a reload on a ring full for good",
+        });
+        self.try_again(renderer);
         Ok(())
     }
 
