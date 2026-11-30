@@ -77,8 +77,10 @@ pub(crate) struct ParticleRenderer {
     origin: [i32; 3],
     opaque: Vec<u8>,
     translucent: Vec<u8>,
-    /// Biome colours by block and kind, as far as pieces have asked for them.
+    /// Biome colours by block and kind, as far as pieces have asked for them, and the
+    /// level and the terrain (its stamp) they were read from.
     tints: HashMap<([i32; 3], u8), u32>,
+    tints_read: Option<(u64, u64)>,
     scratch: TintScratch,
     stats: ParticleStats,
 }
@@ -114,6 +116,7 @@ impl ParticleRenderer {
             opaque: Vec::new(),
             translucent: Vec::new(),
             tints: HashMap::new(),
+            tints_read: None,
             scratch: TintScratch::default(),
             stats: ParticleStats::default(),
         })
@@ -152,6 +155,7 @@ impl ParticleRenderer {
     fn forget(&mut self) {
         self.built = None;
         self.tints.clear();
+        self.tints_read = None;
         self.opaque.clear();
         self.translucent.clear();
     }
@@ -176,9 +180,8 @@ impl ParticleRenderer {
         if self.built == Some(identity) {
             return;
         }
-        if self.built.is_none_or(|b| b.2 != frame.epoch) || self.tints.len() > MAX_TINTS {
-            self.tints.clear();
-        }
+        let terrain = scene.with_terrain(|t| t.stamp());
+        self.keep_tints_of(frame.epoch, terrain);
         self.built = Some(identity);
         self.opaque.clear();
         self.translucent.clear();
@@ -200,6 +203,18 @@ impl ParticleRenderer {
             out.resize(at + RECORD_BYTES, 0);
             let record = <&mut [u8; RECORD_BYTES]>::try_from(&mut out[at..]).expect("its size");
             write_record(record, r, &look, self.origin);
+        }
+    }
+
+    /// Forgets the biome colours read from other terrain than the level `epoch`'s at
+    /// stamp `terrain`: another level's, or this one's before anything changed in it.
+    /// Biomes filled or sent anew, and chunks come or gone, change the blends; new
+    /// pieces are coloured as the terrain is now, as the game colours each piece when
+    /// it is made.
+    fn keep_tints_of(&mut self, epoch: u64, terrain: u64) {
+        if self.tints_read != Some((epoch, terrain)) || self.tints.len() > MAX_TINTS {
+            self.tints.clear();
+            self.tints_read = Some((epoch, terrain));
         }
     }
 
@@ -538,5 +553,59 @@ mod tests {
             [80, 84, 88].map(|at| f32::from_bits(word(at))),
             [-0.75, -1.0, -0.5]
         );
+    }
+
+    /// Leaves fall to pieces in plains, the biome all around becomes swamp, and more
+    /// leaves fall at the same block: the new pieces take the swamp's colour, as the
+    /// terrain does, not the plains' colour read for the first ones.
+    #[test]
+    fn pieces_made_after_a_biome_changed_take_its_colour() {
+        use crate::terrain::testing;
+        use crate::terrain::tint::tests::{tints, world};
+        let table = testing::table();
+        let biomes = tints();
+        let sources = Sources {
+            table: &table,
+            biomes: &biomes,
+            blend_radius: 2,
+            block_atlas: TextureId::MISSING,
+            item_atlas: None,
+        };
+        let mut renderer = ParticleRenderer {
+            sheet: TextureId::MISSING,
+            sets: Vec::new(),
+            items: Vec::new(),
+            on: true,
+            built: None,
+            origin: [0; 3],
+            opaque: Vec::new(),
+            translucent: Vec::new(),
+            tints: HashMap::new(),
+            tints_read: None,
+            scratch: TintScratch::default(),
+            stats: ParticleStats::default(),
+        };
+        let chunks: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|x| (-1..=1).map(move |z| (x, z)))
+            .collect();
+        let mut w = world(1, &chunks);
+        w.publish();
+        let (grass, at) = (testing::grass(), [8, 5, 8]);
+        let stamp = |w: &testing::World| w.scene.with_terrain(|t| t.stamp());
+        renderer.keep_tints_of(1, stamp(&w));
+        let plains = renderer.block_tint(&w.scene, &sources, grass, at);
+        assert_eq!(plains, 0x79_C05A);
+        // `/fillbiome` over the blend's reach and more: swamp (the made-up game's 3).
+        w.level.fill_biome([-16, -16, -16], [31, 47, 31], 3);
+        w.publish();
+        renderer.keep_tints_of(1, stamp(&w));
+        let swamp = renderer.block_tint(&w.scene, &sources, grass, at);
+        assert!(
+            [0x4C_763C, 0x6A_7039].contains(&swamp),
+            "{swamp:06x} is a swamp's grass"
+        );
+        // While nothing changes, what was read is kept.
+        renderer.keep_tints_of(1, stamp(&w));
+        assert_eq!(renderer.tints.len(), 1);
     }
 }
