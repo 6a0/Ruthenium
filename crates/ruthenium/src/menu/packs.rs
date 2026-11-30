@@ -9,6 +9,7 @@
 //! [`MAX_PROMPT_LINES`] lines, wrapped and scrolled, with nothing in it that can be
 //! clicked.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -20,7 +21,7 @@ use ruthenium_ui::modern::{Action, Rect};
 use ruthenium_ui::text::{TextStyle, Weight};
 
 use super::{FormKind, Menu, Screen, button};
-use crate::resource_reload::{Reloaded, Reloader, Request};
+use crate::resource_reload::{InstallRetry, Reloaded, Reloader, Request, in_order};
 
 /// Characters of the server's own prompt shown (the rest is cut): a server's text
 /// component can be as long as a packet, and the form lays out every line.
@@ -63,6 +64,26 @@ pub(super) struct PackState {
     pub vanilla_failed: Option<u64>,
     /// When a reload last failed for good: vanilla's `resourcePack.load_fail` toast.
     pub load_failed: Option<Instant>,
+    /// Reloads built and not yet put in place, oldest first: the first one's world
+    /// assets wait for room in the upload ring (see [`InstallRetry`]).
+    pub reload_installs: VecDeque<Built>,
+}
+
+/// A reload as built, waiting its turn to be put in place.
+#[derive(Debug)]
+pub(super) struct Built {
+    request: Request,
+    result: Result<Reloaded, String>,
+    /// Since when its world assets have been refused, if they have.
+    retry: Option<InstallRetry>,
+}
+
+/// What became of a reload's resources.
+enum Applied {
+    /// In place (true), or the renderer couldn't take them (false).
+    Done(bool),
+    /// The renderer has no room for its world assets now: tried again next frame.
+    Waiting(Box<Reloaded>, InstallRetry),
 }
 
 /// Swaps of the sound engine's files, numbered: the swap back to vanilla's at a
@@ -457,6 +478,7 @@ impl Menu {
             // this fast path while assets are stale or sounds differ.
             if !self.packs.stale
                 && !reloader.busy()
+                && self.packs.reload_installs.is_empty()
                 && renderer.has_world()
                 && r.packs == self.packs.given
                 && self.packs.sounds_of == self.packs.given
@@ -474,7 +496,7 @@ impl Menu {
         // The first world's assets (or recovering from a failed vanilla cleanup reload):
         // vanilla's, unless a reload is already building them, or one failed in this
         // session (tried again only once the next session starts).
-        let busy = reloader.busy();
+        let busy = reloader.busy() || !self.packs.reload_installs.is_empty();
         let want = self.vanilla_wanted(self.session.is_some(), renderer.has_world(), busy);
         let Some(reloader) = &mut self.packs.reloader else {
             return;
@@ -491,41 +513,66 @@ impl Menu {
                 );
             }
         }
-        let mut completed = Vec::new();
-        while let Some(item) = reloader.poll(max) {
-            completed.push(item);
+        while let Some((request, result)) = reloader.poll(max) {
+            self.packs.reload_installs.push_back(Built {
+                request,
+                result,
+                retry: None,
+            });
         }
-        for (request, result) in completed {
-            let active = request.session == 0
-                || (self.session.is_some() && request.session == self.packs.session_number);
-            if !active {
-                eprintln!(
-                    "[ruthenium] dropping reload from ended session {}",
-                    request.session
-                );
-                continue;
-            }
-            let (ok, superseded) = match result {
-                Ok(r) => (self.apply_reload(r, &request, renderer), false),
-                Err(e) => {
-                    eprintln!("[ruthenium] the resource reload failed: {e}");
-                    (false, crate::resource_reload::superseded(&e))
+        let mut installs = std::mem::take(&mut self.packs.reload_installs);
+        in_order(&mut installs, |built| self.reload_install(built, renderer));
+        installs.append(&mut self.packs.reload_installs);
+        self.packs.reload_installs = installs;
+    }
+
+    /// Puts a built reload in place and tells the session that asked how it went, or
+    /// hands it back when its world assets have to wait for room.
+    fn reload_install(&mut self, built: Built, renderer: &mut Renderer) -> Option<Built> {
+        let Built {
+            request,
+            result,
+            retry,
+        } = built;
+        let active = request.session == 0
+            || (self.session.is_some() && request.session == self.packs.session_number);
+        if !active {
+            eprintln!(
+                "[ruthenium] dropping reload from ended session {}",
+                request.session
+            );
+            return None;
+        }
+        let (ok, superseded) = match result {
+            Ok(r) => match self.apply_reload(r, &request, retry, renderer) {
+                Applied::Done(ok) => (ok, false),
+                Applied::Waiting(r, retry) => {
+                    return Some(Built {
+                        request,
+                        result: Ok(*r),
+                        retry: Some(retry),
+                    });
                 }
-            };
-            if !ok && request.session == 0 {
-                // The first world's assets didn't build: ask again with the next session.
-                self.packs.world_requested = false;
-                if !superseded {
-                    self.vanilla_reload_failed();
-                }
+            },
+            Err(e) => {
+                eprintln!("[ruthenium] the resource reload failed: {e}");
+                (false, crate::resource_reload::superseded(&e))
             }
-            if request.session == self.packs.session_number
-                && request.session != 0
-                && let Some(s) = &self.session
-            {
-                s.resources_reloaded(ok);
+        };
+        if !ok && request.session == 0 {
+            // The first world's assets didn't build: ask again with the next session.
+            self.packs.world_requested = false;
+            if !superseded {
+                self.vanilla_reload_failed();
             }
         }
+        if request.session == self.packs.session_number
+            && request.session != 0
+            && let Some(s) = &self.session
+        {
+            s.resources_reloaded(ok);
+        }
+        None
     }
 
     /// Whether this frame asks for vanilla's own resources: in a session, the first
@@ -538,23 +585,44 @@ impl Menu {
     }
 
     /// Puts a reload's resources in use: false if the renderer couldn't take them (then
-    /// `stale` is set so a clean vanilla restoration reload is never skipped).
-    fn apply_reload(&mut self, r: Reloaded, request: &Request, renderer: &mut Renderer) -> bool {
-        if let Some(world) = r.world {
+    /// `stale` is set so a clean vanilla restoration reload is never skipped). World
+    /// assets the renderer has no room for now wait, nothing of them in place, and are
+    /// tried again next frame, for as long as `retry` (since when they have waited)
+    /// allows; then the reload fails as above.
+    fn apply_reload(
+        &mut self,
+        mut r: Reloaded,
+        request: &Request,
+        retry: Option<InstallRetry>,
+        renderer: &mut Renderer,
+    ) -> Applied {
+        if let Some(world) = r.world.take() {
             let had = renderer.has_world();
-            let done = if had {
-                renderer.replace_world(world, self.mesh_workers)
-            } else {
-                renderer.load_world(world, self.mesh_workers)
-            };
-            if let Err(e) = done {
+            if let Err(refused) = renderer.install_world(world, self.mesh_workers) {
+                let e = refused.error;
+                if let Some(assets) = refused.assets {
+                    let now = Instant::now();
+                    let mut retry = retry.unwrap_or_else(|| {
+                        eprintln!("[ruthenium] the world's new assets wait for room: {e}");
+                        InstallRetry::new(now)
+                    });
+                    if retry.again(now) {
+                        r.world = Some(*assets);
+                        return Applied::Waiting(Box::new(r), retry);
+                    }
+                    eprintln!(
+                        "[ruthenium] gave up on the world's new assets after {} tries in {:.1} s",
+                        retry.refused(),
+                        retry.waited(now).as_secs_f64()
+                    );
+                }
                 eprintln!("[ruthenium] the world's new assets didn't load: {e}");
-                // `replace_world` may have replaced sky/HUD/block entities before failing,
-                // so mark stale to guarantee a clean vanilla reload runs on recovery/leave.
+                // Nothing of them is in place, but mark stale anyway, so a clean vanilla
+                // reload runs on recovery or leave and the fast path never skips it.
                 if had {
                     self.packs.stale = true;
                 }
-                return false;
+                return Applied::Done(false);
             }
         }
         if let Some(j) = &mut self.joiner {
@@ -575,7 +643,7 @@ impl Menu {
                 String::new()
             }
         );
-        true
+        Applied::Done(true)
     }
 
     /// Vanilla's own resources didn't build (a cleanup after a session, or the first

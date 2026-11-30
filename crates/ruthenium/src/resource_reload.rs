@@ -60,6 +60,76 @@ impl std::fmt::Debug for Reloaded {
     }
 }
 
+/// How long a reload's world assets wait for room in the upload ring or the texture
+/// table (`Renderer::install_world` refused them for now) before the reload fails: at
+/// least this long, and at least [`INSTALL_ATTEMPTS`] tries. Vanilla uploads a reload's
+/// textures at once behind its loading overlay and never waits; here a reload right
+/// after another one (a server's packs pushed back to back) can find the ring still full
+/// of the first one's pictures, which takes a frame or two to clear.
+pub const INSTALL_PATIENCE: Duration = Duration::from_secs(5);
+/// Tries (one a frame) a reload's world assets get before [`INSTALL_PATIENCE`] can end
+/// them: a stall of the frame loop is not a reason to give up.
+pub const INSTALL_ATTEMPTS: u32 = 30;
+
+/// How long a reload's world assets have been waiting for room: they are tried again
+/// every frame until they fit, or until they have waited long enough and the reload
+/// fails as one whose assets the renderer can't take.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallRetry {
+    since: Instant,
+    refused: u32,
+    patience: Duration,
+    attempts: u32,
+}
+
+impl InstallRetry {
+    /// The first refusal, at `now`, with [`INSTALL_PATIENCE`] and [`INSTALL_ATTEMPTS`].
+    pub fn new(now: Instant) -> InstallRetry {
+        InstallRetry::with_patience(now, INSTALL_PATIENCE, INSTALL_ATTEMPTS)
+    }
+
+    /// The first refusal, at `now`, giving up only after `patience` and `attempts`
+    /// tries (`--exercise-reloads` waits less).
+    pub fn with_patience(now: Instant, patience: Duration, attempts: u32) -> InstallRetry {
+        InstallRetry {
+            since: now,
+            refused: 0,
+            patience,
+            attempts,
+        }
+    }
+
+    /// An attempt was refused at `now`: whether to try again in a later frame (false:
+    /// give up).
+    pub fn again(&mut self, now: Instant) -> bool {
+        self.refused = self.refused.saturating_add(1);
+        self.refused < self.attempts || now.saturating_duration_since(self.since) < self.patience
+    }
+
+    /// Attempts refused so far.
+    pub fn refused(&self) -> u32 {
+        self.refused
+    }
+
+    /// How long the assets have waited by `now`.
+    pub fn waited(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since)
+    }
+}
+
+/// Hands the items of `queue` to `handle` in order, until it hands one back (it has to
+/// wait): that one stays first, and the ones behind it wait with it. Reloads are put in
+/// place in the order they were asked for, so a later one can never be undone by an
+/// earlier one that had to wait.
+pub fn in_order<T>(queue: &mut VecDeque<T>, mut handle: impl FnMut(T) -> Option<T>) {
+    while let Some(item) = queue.pop_front() {
+        if let Some(waiting) = handle(item) {
+            queue.push_front(waiting);
+            return;
+        }
+    }
+}
+
 /// The largest side of an atlas a reload builds: the GPU's, and with server packs in
 /// the stack at most [`MAX_SERVER_ATLAS`].
 pub fn atlas_limit(max_texture: u32, server_packs: usize) -> u32 {
@@ -506,6 +576,63 @@ impl Reloader {
 mod tests {
     use super::*;
     use crate::test_zip::zip as zip_bytes;
+
+    #[test]
+    fn a_waiting_reload_holds_back_the_ones_after_it() {
+        let mut queue: VecDeque<(u32, bool)> = [(1, false), (2, true), (3, false)].into();
+        let mut seen = Vec::new();
+        in_order(&mut queue, |(n, wait)| {
+            seen.push(n);
+            wait.then_some((n, false))
+        });
+        assert_eq!(seen, [1, 2]);
+        assert_eq!(queue, [(2, false), (3, false)]);
+        in_order(&mut queue, |(n, _)| {
+            seen.push(n);
+            None
+        });
+        assert_eq!(seen, [1, 2, 2, 3]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn refused_assets_wait_for_both_the_time_and_the_tries() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        // Fast frames: the time runs out last.
+        let mut r = InstallRetry::with_patience(start, ms(100), 3);
+        for i in 0..20 {
+            assert!(r.again(start + ms(i)), "try {i} within the time");
+        }
+        assert!(!r.again(start + ms(100)));
+        assert_eq!(r.refused(), 21);
+        // A stall: the time is up after one try, but the tries aren't.
+        let mut r = InstallRetry::with_patience(start, ms(100), 3);
+        assert!(r.again(start + ms(500)));
+        assert!(r.again(start + ms(600)));
+        assert!(!r.again(start + ms(700)));
+        assert_eq!(r.waited(start + ms(700)), ms(700));
+        // A clock that goes backwards counts no time.
+        let mut r = InstallRetry::with_patience(start + ms(10), ms(100), 1);
+        assert!(r.again(start));
+    }
+
+    #[test]
+    fn reloads_wait_a_bounded_while_for_room() {
+        let start = Instant::now();
+        let mut r = InstallRetry::new(start);
+        let mut frames = 0;
+        let mut now = start;
+        // One try a frame at 60 frames a second.
+        while r.again(now) {
+            frames += 1;
+            now += Duration::from_micros(16_667);
+            assert!(frames < 10_000, "never gives up");
+        }
+        assert!(r.waited(now) >= INSTALL_PATIENCE);
+        assert!(r.waited(now) < INSTALL_PATIENCE + Duration::from_millis(20));
+        assert!(frames >= INSTALL_ATTEMPTS);
+    }
 
     /// `name` inside a fresh temporary folder, deleted with the guard even when the
     /// test fails.
