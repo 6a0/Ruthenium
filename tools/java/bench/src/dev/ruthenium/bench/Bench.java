@@ -138,6 +138,10 @@ public final class Bench {
         stableSinceNs = -1;
     }
 
+    /// Frames between the chat's text and the picture.
+    private static final int CHAT_FRAMES = 4;
+    private int chatFrames = -1;
+
     private boolean isWorld() {
         return !scene.equals("menu");
     }
@@ -312,6 +316,19 @@ public final class Bench {
         if (routeRun.finished()) {
             boolean endPicture = Boolean.getBoolean("ruthenium.bench.hand") || Boolean.getBoolean("ruthenium.bench.hud");
             if (endPicture && mc.level != null && mc.player != null && !pictureSaved) {
+                // With a chat text: the chat opened and the text typed into it (as typing
+                // does, so a command's suggestions show), a few frames before the picture.
+                String chat = System.getProperty("ruthenium.bench.chat");
+                if (chat != null && chatFrames < 0) {
+                    mc.gui.setScreen(new net.minecraft.client.gui.screens.ChatScreen("", false));
+                    if (mc.gui.screen() instanceof net.minecraft.client.gui.screens.ChatScreen screen) {
+                        screen.insertText(chat, false);
+                    }
+                    chatFrames = 0;
+                }
+                if (chat != null && chatFrames++ < CHAT_FRAMES) {
+                    return;
+                }
                 if (!pictureRequested) {
                     pictureRequested = true;
                     Path picture = out.resolveSibling(out.getFileName().toString().replaceFirst("\\.json$", "") + ".png");

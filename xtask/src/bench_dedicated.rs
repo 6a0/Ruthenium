@@ -42,7 +42,7 @@ use crate::gpu::Gpu;
 use crate::routes::{self, Checked, Route};
 use crate::server::{self, Server};
 
-const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
+const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
 /// The view and simulation distance of the server and the render distance of the
 /// clients, as in the integrated-server scenes.
 const VIEW_DISTANCE: i32 = 12;
@@ -101,6 +101,7 @@ struct Options {
     hud: bool,
     /// Both clients show the player list.
     player_list: bool,
+    chat: Option<String>,
     /// Commands a data pack runs every tick: what would fade is always new.
     tick: Vec<String>,
     /// The time of day the scenes are set to, in ticks of the day (noon unless said
@@ -152,6 +153,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         hand: false,
         hud: false,
         player_list: false,
+        chat: None,
         tick: Vec::new(),
         time: 6000,
         at: None,
@@ -252,6 +254,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         o.at = Some(([n[0], n[1], n[2]], yaw, pitch));
                     }
                     "--setup" => o.setup.push(value.clone()),
+                    "--chat" => o.chat = Some(value.clone()),
                     "--weather-time" => o.weather_time = Some(num(value)? as i64),
                     "--clouds" => {
                         let (mode, time) = value.split_once('@').unwrap_or((value, "0"));
@@ -738,6 +741,9 @@ impl Harness<'_> {
         if self.o.player_list {
             command.args(["--player-list", "on"]);
         }
+        if let Some(chat) = &self.o.chat {
+            command.args(["--chat", chat]);
+        }
         command.args(options);
         if self.o.screenshot {
             // The frame after the route's end, next to the run's file.
@@ -1164,6 +1170,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         hand: o.hand,
         hud: o.hud,
         player_list: o.player_list,
+        chat: o.chat.clone(),
         clouds: o.clouds.clone(),
         weather_time: o.weather_time,
         render_distance: VIEW_DISTANCE as u32,

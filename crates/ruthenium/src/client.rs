@@ -230,6 +230,9 @@ pub struct Options {
     pub game_menu: Option<crate::menu::ShownMenu>,
     /// Show the player list without its key (default: no).
     pub player_list: Option<bool>,
+    /// Development: with `--route` and `--screenshot`, type this into the chat as the
+    /// route ends, and take the picture a few frames later (its suggestions showing).
+    pub chat: Option<String>,
     /// Whether animated textures play (the default) or hold still.
     pub animations: Option<bool>,
     /// Whether the field of view narrows in water and lava (the default).
@@ -328,6 +331,7 @@ impl Options {
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
             player_list: None,
+            chat: None,
             animations: None,
             fov_effects: None,
             clouds: None,
@@ -394,6 +398,7 @@ impl Options {
                 "--exercise-streaming" => o.exercise_streaming = true,
                 "--bench-out" => o.bench_out = Some(value("a file")?.into()),
                 "--screenshot" => o.screenshot = Some(value("a file")?.into()),
+                "--chat" => o.chat = Some(value("the text")?),
                 "--screenshot-after" => {
                     let v = value("a number of seconds")?;
                     let s: f64 = v
@@ -1408,6 +1413,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         // The game's frame runs every time round, drawn or not, as vanilla's `runTick`.
         let t_game = Instant::now();
         menu.game_frame(&|| Some(terrain_state(&renderer)));
+        let mut type_chat = false;
         if let Some(route) = menu.route() {
             if route.outcome().is_some() {
                 // With --screenshot, the frame after the route's end is captured (the
@@ -1417,7 +1423,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 if opts.screenshot.is_none() || frames_after_route > 200 {
                     break;
                 }
-                if !screenshot_requested {
+                // --chat: the text typed first, the picture four frames on.
+                type_chat = opts.chat.is_some() && frames_after_route == 1;
+                let typed = opts.chat.is_none() || frames_after_route > 5;
+                if typed && !screenshot_requested {
                     renderer.request_screenshot();
                     screenshot_requested = true;
                 }
@@ -1429,6 +1438,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                     renderer.reset_world_latencies();
                 }
             }
+        }
+        if type_chat && let Some(text) = &opts.chat {
+            menu.dev_chat(text);
         }
         if let Some(size) = resized.take() {
             renderer.frames_mut().resize(size);

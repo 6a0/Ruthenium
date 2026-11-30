@@ -809,11 +809,19 @@ impl Menu {
         for a in session.suggest_answers() {
             if session.suggest_asks().complete(a.id) {
                 answers.push(a);
+            } else if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() {
+                eprintln!("[suggest] answer {} is stale", a.id);
             }
         }
         let pointer = self
             .gui_pointer()
             .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
+        if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() && list.is_some() {
+            eprintln!(
+                "[suggest] list at {list:?}, pointer {pointer:?} ({:?})",
+                self.mouse
+            );
+        }
         self.chat_suggest(|chat, ctx, _| {
             let Some(ctx) = ctx else { return };
             for a in answers {
@@ -822,6 +830,12 @@ impl Menu {
             }
             chat.suggest_frame(list, pointer, ctx);
         });
+    }
+
+    /// Development (`--chat`): the chat opened and `text` typed into it, as typing does.
+    pub fn dev_chat(&mut self, text: &str) {
+        self.open_chat(ChatMethod::Message);
+        self.chat_suggest(|chat, ctx, _| chat.type_text(text, ctx));
     }
 
     /// A key on the chat screen (down or repeated).

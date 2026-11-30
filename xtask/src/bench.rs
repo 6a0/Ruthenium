@@ -53,6 +53,9 @@ pub(crate) struct Options {
     pub hud: bool,
     /// With the player list showing.
     pub player_list: bool,
+    /// Text typed into the chat as the picture's route ends (a command shows its
+    /// suggestions).
+    pub chat: Option<String>,
     /// With a picture: vanilla draws its clouds (`fast` or `fancy`) where they are at
     /// this game time.
     pub clouds: Option<(String, i64)>,
@@ -80,6 +83,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         hand: false,
         hud: false,
         player_list: false,
+        chat: None,
         clouds: None,
         weather_time: None,
         render_distance: 12,
@@ -290,6 +294,9 @@ pub(crate) fn launch(
         format!("-Druthenium.bench.hud={}", o.hud),
         format!("-Druthenium.bench.playerList={}", o.player_list),
     ];
+    if let Some(chat) = &o.chat {
+        jvm_args.push(format!("-Druthenium.bench.chat={chat}"));
+    }
     if let Some((mode, time)) = &o.clouds {
         jvm_args.push(format!("-Druthenium.bench.clouds={mode}"));
         jvm_args.push(format!("-Druthenium.bench.cloudTime={time}"));

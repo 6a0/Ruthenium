@@ -1308,6 +1308,9 @@ impl Game {
             Command::DialogRun(command) => self.dialog_command(&command),
             Command::DialogCustom(id, payload) => self.dialog_custom(&id, payload.as_ref()),
             Command::Suggest(id, text) => {
+                if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() {
+                    eprintln!("[suggest] asks {id}: {text:?}");
+                }
                 if self.phase == Phase::Play {
                     self.connection.send(play::command_suggestion(id, &text));
                 }
@@ -3641,12 +3644,21 @@ impl Game {
                 start,
                 length,
                 entries,
-            } => self.suggest.answer(SuggestAnswer {
-                id,
-                start,
-                length,
-                entries,
-            }),
+            } => {
+                if std::env::var_os("RUTHENIUM_SUGGEST_LOG").is_some() {
+                    let texts: Vec<&str> = entries.iter().map(|(t, _)| t.as_str()).collect();
+                    let tips = entries.iter().filter(|(_, t)| t.is_some()).count();
+                    eprintln!(
+                        "[suggest] answer {id}: {start}+{length} {texts:?} ({tips} with tooltips)"
+                    );
+                }
+                self.suggest.answer(SuggestAnswer {
+                    id,
+                    start,
+                    length,
+                    entries,
+                });
+            }
             play::Clientbound::CustomChatCompletions { action, entries } => {
                 self.suggest.completions(action, &entries);
             }

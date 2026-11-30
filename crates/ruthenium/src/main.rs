@@ -180,6 +180,9 @@ With no command, opens the game window. Options:
                          default), as vanilla's Vignette
   --player-list <on|off> whether the player list shows without its key held (off, the
                          default)
+  --chat <text>          with --route and --screenshot: type <text> into the chat as
+                         the route ends and take the picture a few frames later
+                         (development: a command's suggestions beside vanilla's)
   --hud <on|off>         whether the HUD is drawn over the world (on, the default);
                          off, for a picture to hold against another client's without
                          its HUD
