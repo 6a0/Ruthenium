@@ -747,26 +747,11 @@ impl<M> Tracker<M> {
     /// is drawn from now on. Returns the mesh it replaces. A result for a section that
     /// is no longer tracked is handed back as it came.
     pub fn install(&mut self, stamp: Stamp, mesh: Option<M>) -> Option<M> {
-        let now = self.now.at;
-        let Some(e) = self.sections.get_mut(&stamp.section) else {
+        let key = stamp.section;
+        let Some(since) = self.settle(stamp) else {
             return mesh;
         };
-        let key = stamp.section;
-        // A first result is one, with something to draw or without.
-        let since = *e.first_at.get_or_insert(now);
-        e.meshing = false;
-        e.in_flight = None;
-        // The stamp's place is kept from one mesh to the next.
-        match &mut e.stamp {
-            Some(kept) => **kept = stamp,
-            None => e.stamp = Some(Box::new(stamp)),
-        }
-        if e.dirty != 0 {
-            // It changed again meanwhile, and was left out of the order of work while
-            // its job was out.
-            self.unsorted += 1;
-            self.fresh.push(key);
-        }
+        let e = self.sections.get_mut(&key).expect("a section just settled");
         match (e.mesh, mesh) {
             (Some(index), Some(mesh)) => Some(std::mem::replace(
                 &mut self.meshes[index as usize].mesh,
@@ -788,6 +773,37 @@ impl<M> Tracker<M> {
             }
             (None, None) => None,
         }
+    }
+
+    /// A job's result that could not be put in place (there was no room for it): the
+    /// section keeps the mesh it has, and is not meshed again for this state of the
+    /// level, where it would only fail again.
+    pub fn keep(&mut self, stamp: Stamp) {
+        self.settle(stamp);
+    }
+
+    /// Notes that a section's job came back, for `stamp`'s state of the level. Returns
+    /// when the section's first result came; none for a section no longer tracked.
+    fn settle(&mut self, stamp: Stamp) -> Option<Instant> {
+        let now = self.now.at;
+        let e = self.sections.get_mut(&stamp.section)?;
+        let key = stamp.section;
+        // A first result is one, with something to draw or without.
+        let since = *e.first_at.get_or_insert(now);
+        e.meshing = false;
+        e.in_flight = None;
+        // The stamp's place is kept from one mesh to the next.
+        match &mut e.stamp {
+            Some(kept) => **kept = stamp,
+            None => e.stamp = Some(Box::new(stamp)),
+        }
+        if e.dirty != 0 {
+            // It changed again meanwhile, and was left out of the order of work while
+            // its job was out.
+            self.unsorted += 1;
+            self.fresh.push(key);
+        }
+        Some(since)
     }
 }
 
@@ -915,6 +931,49 @@ mod tests {
         assert_eq!(t.stats().stale, 1);
         // It is meshed again, from the level as it is now.
         assert_eq!(mesh_all(&mut t, &world), vec![[0, 0, 0]]);
+    }
+
+    #[test]
+    fn a_result_that_found_no_room_leaves_the_section_its_mesh() {
+        let mut world = World::new(&surrounded());
+        let (x, y, z) = block(&world);
+        world.set(x, y, z, testing::stone());
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::new();
+        let mut removed = Vec::new();
+        t.sync(&world.scene, &mut removed);
+        mesh_all(&mut t, &world);
+        let drawn =
+            |t: &Tracker<SectionKey>| t.meshes().find(|(k, _)| *k == [0, 0, 0]).map(|m| *m.1);
+        assert_eq!(drawn(&t), Some([0, 0, 0]));
+        // A change, whose mesh finds no room in the pool.
+        let changed = |world: &mut World, t: &mut Tracker<SectionKey>, x| {
+            world.set(x, y, z, testing::stone());
+            world.publish();
+            t.sync(&world.scene, &mut Vec::new());
+            let job = t.next_job(&world.scene, CAMERA).unwrap();
+            assert_eq!(job.neighbourhood.section(), [0, 0, 0]);
+            let stamp = job.neighbourhood.stamp().clone();
+            assert!(t.accept(&world.scene, &stamp));
+            stamp
+        };
+        let stamp = changed(&mut world, &mut t, x + 1);
+        t.keep(stamp);
+        // The section draws what it drew, and is not meshed again for the same level.
+        assert_eq!(drawn(&t), Some([0, 0, 0]));
+        assert!(t.next_job(&world.scene, CAMERA).is_none());
+        // The next mesh that is placed hands the old one back, to let go of its ranges.
+        let stamp = changed(&mut world, &mut t, x + 2);
+        assert_eq!(t.install(stamp, Some([7, 7, 7])), Some([0, 0, 0]));
+        assert_eq!(drawn(&t), Some([7, 7, 7]));
+        // As does the chunk leaving, after another failure.
+        let stamp = changed(&mut world, &mut t, x + 3);
+        t.keep(stamp);
+        world.level.forget_chunk(0, 0);
+        world.publish();
+        t.sync(&world.scene, &mut removed);
+        assert!(removed.contains(&[7, 7, 7]));
+        assert_eq!(drawn(&t), None);
     }
 
     #[test]

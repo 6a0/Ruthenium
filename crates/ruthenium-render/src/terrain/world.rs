@@ -1612,7 +1612,7 @@ impl WorldRenderer {
         // Its section keeps what it draws now and is not meshed again for this state
         // of the level: trying again would only fail again.
         let stamp = self.pending[p].stamp.clone();
-        self.tracker.install(stamp, None);
+        self.tracker.keep(stamp);
     }
 
     /// Moves a waiting result one stage on if it can go. `false`: it is done with (its
