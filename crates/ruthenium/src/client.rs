@@ -792,9 +792,21 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     profiling::tracy_client::Client::start();
 
     let env = ruthenium_prepare::discover::Env::from_process();
+    // --exercise-reloads writes none of the user's files: without --data-dir it runs on
+    // a folder of its own (removed when the run ends), reading only the game files of
+    // the per-user one.
+    let reload_data = match (opts.exercise_reloads, &opts.data_dir) {
+        (true, None) => Some(crate::reload_check::CheckData::new()?),
+        _ => None,
+    };
+    let reload_game = crate::reload_check::game_dir(
+        opts.data_dir.as_deref(),
+        ruthenium_prepare::default_data_dir(&env).as_deref(),
+    );
     let data_dir = opts
         .data_dir
         .clone()
+        .or_else(|| reload_data.as_ref().map(|d| d.path().to_owned()))
         .or_else(|| ruthenium_prepare::default_data_dir(&env));
     let servers_file = opts
         .servers_file
@@ -1086,10 +1098,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     if opts.exercise_textures {
         renderer.enable_table_check()?;
     }
-    let mut reload_check = match &data_dir {
-        Some(d) if opts.exercise_reloads => {
-            Some(crate::reload_check::ReloadCheck::new(d.join("game")))
-        }
+    let mut reload_check = match reload_game {
+        Some(game) if opts.exercise_reloads => Some(crate::reload_check::ReloadCheck::new(game)),
         None if opts.exercise_reloads => {
             return Err("--exercise-reloads needs a data folder".into());
         }

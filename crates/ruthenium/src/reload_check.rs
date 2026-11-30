@@ -10,7 +10,7 @@
 //! The full ring is a reload's own, right after another one, or one filled on purpose
 //! with one-texel textures until it takes no more images for the frame.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -43,6 +43,43 @@ struct Waiting {
     /// reload gives up, as it has to.
     held: Option<u32>,
     what: &'static str,
+}
+
+/// The data folder `--exercise-reloads` runs on when it is given none: a new, empty one
+/// of its own, removed when this goes, so the check never writes the user's files (it
+/// reads only the game files, from the per-user folder: [`game_dir`]).
+pub struct CheckData(PathBuf);
+
+impl CheckData {
+    pub fn new() -> std::io::Result<CheckData> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "ruthenium-reload-check-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(CheckData(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CheckData {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("[reload-check] could not remove {}: {e}", self.0.display());
+        }
+    }
+}
+
+/// The game files the check builds its assets from: the given data folder's, else the
+/// per-user one's (read only).
+pub fn game_dir(given: Option<&Path>, per_user: Option<&Path>) -> Option<PathBuf> {
+    given.or(per_user).map(|d| d.join("game"))
 }
 
 pub struct ReloadCheck {
@@ -450,5 +487,32 @@ impl ReloadCheck {
                 s.retiring_bytes
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_check_s_own_data_folder_goes_with_it() {
+        let data = CheckData::new().unwrap();
+        let path = data.path().to_owned();
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        std::fs::create_dir_all(path.join("config")).unwrap();
+        std::fs::write(path.join("config/client.toml"), "").unwrap();
+        let other = CheckData::new().unwrap();
+        assert_ne!(other.path(), path);
+        drop(data);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_game_files_come_from_the_given_folder_else_the_user_s() {
+        let (given, user) = (Path::new("/given"), Path::new("/user"));
+        assert_eq!(game_dir(Some(given), Some(user)), Some(given.join("game")));
+        assert_eq!(game_dir(None, Some(user)), Some(user.join("game")));
+        assert_eq!(game_dir(None, None), None);
     }
 }

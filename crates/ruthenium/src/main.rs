@@ -106,7 +106,8 @@ With no command, opens the game window. Options:
                          that some loads fail, and back to back on a full upload
                          ring, then quit (development; a texture or vertex range left
                          behind, or a reload put in place in part, never or for good
-                         on a full ring, fails the run)
+                         on a full ring, fails the run); runs on a data folder of its
+                         own unless --data-dir is given, reading only the game files
   --screenshot <file>    write the window to a PNG, then quit (development); runs
                          on the default settings unless --data-dir is given
   --screenshot-resize <WxH>
