@@ -61,6 +61,11 @@ impl<'a> OptionsTxt<'a> {
         OptionsTxt { values }
     }
 
+    /// Every name and its value, as the file gives them.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        self.values.iter().map(|(n, v)| (*n, *v))
+    }
+
     /// The value the file gives `name`, as it is written.
     pub(crate) fn get(&self, name: &str) -> Option<&'a str> {
         self.values.get(name).copied()
@@ -175,6 +180,12 @@ pub fn parse_chat_drafts(text: &str) -> bool {
 pub fn vanilla_chat_drafts() -> Option<(bool, PathBuf)> {
     let (text, path) = newest_options()?;
     Some((parse_chat_drafts(&text), path))
+}
+
+/// The most recently saved `options.txt` as vanilla reads it, and where it is.
+pub fn vanilla_options() -> Option<(crate::vanilla_options::VanillaOptions, PathBuf)> {
+    let (text, path) = newest_options()?;
+    Some((crate::vanilla_options::VanillaOptions::read(&text), path))
 }
 
 /// The key bindings of the most recently saved `options.txt`, and whether sneak and

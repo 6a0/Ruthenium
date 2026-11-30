@@ -27,6 +27,7 @@ mod telemetry;
 #[cfg(test)]
 mod test_zip;
 mod tooltip_keys;
+mod vanilla_options;
 
 use std::process::ExitCode;
 use std::time::Instant;
