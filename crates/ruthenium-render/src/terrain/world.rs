@@ -1863,10 +1863,10 @@ impl WorldRenderer {
         }
     }
 
-    /// What a camera is in, whose field of view is the option's; `aspect` is the
-    /// target's width over its height.
-    pub fn medium_at(&self, scene: &Scene, camera: &CameraPose, aspect: f32) -> Medium {
-        scene.with_terrain(|t| medium::medium_at(t, &self.table, camera, aspect))
+    /// What a camera is in, its near plane measured with the FOV option's `fov`
+    /// degrees; `aspect` is the target's width over its height.
+    pub fn medium_at(&self, scene: &Scene, camera: &CameraPose, fov: f32, aspect: f32) -> Medium {
+        scene.with_terrain(|t| medium::medium_at(t, &self.table, camera, fov, aspect))
     }
 
     /// Gathers the block entities of the sections `view` can see into, for this frame.

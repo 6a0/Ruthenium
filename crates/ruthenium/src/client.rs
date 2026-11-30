@@ -1599,6 +1599,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let world = world.as_ref().map(|w| WorldFrame {
             scene: &w.scene,
             camera: w.camera,
+            fov_option: w.fov_option,
             view_distance: w.view_distance,
             frame: &w.frame,
             partial_tick: w.partial_tick,

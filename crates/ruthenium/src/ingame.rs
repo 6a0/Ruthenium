@@ -314,6 +314,9 @@ fn clicks(binds: &KeyBinds, key: Key) -> impl Iterator<Item = Click> + '_ {
 pub struct WorldView {
     pub scene: Scene,
     pub camera: CameraPose,
+    /// The FOV option's degrees, which the camera's own field of view widens or
+    /// narrows from.
+    pub fov_option: f32,
     /// The render distance in chunks, as the server was told it.
     pub view_distance: i32,
     /// The game thread's frame the camera is of, and how far its tick had come.
@@ -344,6 +347,7 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
             // The option's degrees times the eased modifier (`Camera.calculateFov`).
             fov: p.fov.field_of_view(fov, partial_tick),
         },
+        fov_option: fov,
         // What every session tells its server (`crate::join`).
         view_distance: i32::from(ClientInformation::default().view_distance),
         frame: camera.frame.clone(),

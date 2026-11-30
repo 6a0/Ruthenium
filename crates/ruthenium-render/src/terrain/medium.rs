@@ -36,12 +36,15 @@ fn surface(terrain: &Terrain, table: &BlockTable, pos: [i32; 3], fluid: FluidSta
     pos[1] as f32 + height
 }
 
-/// What a camera at `camera` is in, whose field of view is the option's. `aspect` is the
-/// target's width over its height.
+/// What a camera at `camera` is in. Its near plane is measured with the FOV option's
+/// `fov` degrees, not the camera's own field of view, which sprinting and the like
+/// widen (`getNearPlane(options.fov())`); `aspect` is the target's width over its
+/// height.
 pub(crate) fn medium_at(
     terrain: &Terrain,
     table: &BlockTable,
     camera: &CameraPose,
+    fov: f32,
     aspect: f32,
 ) -> Medium {
     let block_of = |p: [f64; 3]| p.map(|c| c.floor() as i32);
@@ -54,7 +57,7 @@ pub(crate) fn medium_at(
     }
     let [forward, right, up] = camera.axes().map(|axis| axis.map(f64::from));
     let near = f64::from(NEAR_PLANE);
-    let height = f64::from(camera.fov.to_radians() / 2.0).tan() * near;
+    let height = f64::from(fov.to_radians() / 2.0).tan() * near;
     let width = height * f64::from(aspect);
     // The plane's middle, then its corners: top left and right, bottom left and right.
     for (x, y) in [
@@ -98,7 +101,7 @@ mod tests {
         let table = testing::table();
         world
             .scene
-            .with_terrain(|t| medium_at(t, &table, camera, 16.0 / 9.0))
+            .with_terrain(|t| medium_at(t, &table, camera, 70.0, 16.0 / 9.0))
     }
 
     /// Looking along the horizon from a height in the block at 8, 8.
@@ -183,5 +186,27 @@ mod tests {
         w.set(8, 4, 8, stone());
         w.publish();
         assert_eq!(level(&w, 4.5), Medium::Air);
+    }
+
+    /// Sprinting widens the camera's field of view from 70 degrees to 77, but the
+    /// near plane asked about is the option's: an eye 0.066 beside powder snow, looking
+    /// along its side, stays in the air (at 77 degrees the plane would reach 0.071
+    /// sideways, into the snow).
+    #[test]
+    fn the_near_plane_is_the_options_not_the_sprinting_cameras() {
+        let mut w = World::new(&[(0, 0)]);
+        w.set(8, 4, 8, testing::state("minecraft:powder_snow", &[]));
+        w.set(8, 10, 8, lava(0));
+        w.publish();
+        for fov in [70.0, 77.0] {
+            let camera = |x: f64, y: f64| CameraPose {
+                fov,
+                ..camera([x, y, 8.5], 0.0, 0.0)
+            };
+            assert_eq!(at(&w, &camera(9.066, 4.5)), Medium::Air, "{fov}");
+            assert_eq!(at(&w, &camera(7.934, 10.5)), Medium::Air, "{fov}");
+            // Nearer, the option's plane reaches it too.
+            assert_eq!(at(&w, &camera(9.06, 4.5)), Medium::PowderSnow, "{fov}");
+        }
     }
 }

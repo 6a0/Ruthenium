@@ -147,6 +147,10 @@ pub struct WorldFrame<'a> {
     /// What the game thread publishes: the level, to mesh from.
     pub scene: &'a Scene,
     pub camera: CameraPose,
+    /// The FOV option's degrees, before sprinting, flying, items and fluids widen or
+    /// narrow the camera's: what vanilla measures the near plane with when it asks
+    /// what the camera is in and where the fishing line leaves the rod.
+    pub fov_option: f32,
     /// How many chunks far the world is drawn: the render distance the server was
     /// told.
     pub view_distance: i32,
@@ -1690,7 +1694,7 @@ impl Renderer {
                 let started = std::time::Instant::now();
                 let size = [s.extent.width as f32, s.extent.height.max(1) as f32];
                 let aspect = size[0] / size[1];
-                let medium = renderer.medium_at(w.scene, &w.camera, aspect);
+                let medium = renderer.medium_at(w.scene, &w.camera, w.fov_option, aspect);
                 let fov_scale = medium.fov_scale(self.fov_effects);
                 let mut camera = w.camera;
                 camera.fov *= fov_scale;
