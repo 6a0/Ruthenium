@@ -59,8 +59,8 @@ use ruthenium_gpu::{
     Arrival, DepthTarget, Encoder, FrameData, FrameLoop, Gpu, GpuOptions, GpuTime, Instance,
     InstanceDesc, PipelineCache, PipelineLayout, Pipelines, PoolStats, PresentPolicy, Presented,
     Screenshot, StreamCheck, StreamCheckReport, SwapchainInfo, TextureDesc, TextureId,
-    TextureTable, TextureTableStats, UploadCheck, UploadCheckReport, UploadRing, UploadStats,
-    Validation, vk,
+    TextureTable, TextureTableStats, UploadCheck, UploadCheckReport, UploadPhase, UploadRing,
+    UploadStats, Validation, vk,
 };
 use ruthenium_platform::{Platform, Window};
 use ruthenium_sim::avatar::SkinSource;
@@ -68,14 +68,14 @@ use ruthenium_sim::scene::{Frame, Scene};
 
 use atmosphere::{Atmosphere, Look, WaterOverlay};
 use block_entity::affine::Affine;
-use block_entity::renderer::{BlockEntityRenderer, PlayerView};
+use block_entity::renderer::{BlockEntityRenderer, Pictures, PlayerView};
 use block_entity::skins::LoadedSkin;
 use block_marks::{BlockMarks, When};
 use clouds::{CloudCells, CloudOptions, CloudRenderer};
 use ruthenium_gpu::SamplerId;
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_ui::Quad;
-use sky::{Sky, SkyRenderer};
+use sky::{Sky, SkyPictures, SkyRenderer};
 use terrain::View;
 use terrain::world::WorldRenderer;
 use weather::WeatherRenderer;
@@ -467,6 +467,110 @@ const UPLOAD_BUDGET_INTEGRATED: u64 = 3 << 19;
 /// sections, model parts and glyphs.
 const FRAME_DATA_BYTES: u64 = 4 << 20;
 
+/// A world's assets the renderer didn't take ([`Renderer::install_world`]), and why.
+pub struct WorldRefused {
+    pub error: ruthenium_gpu::Error,
+    /// The assets, as they were given, when the upload ring or the texture table was
+    /// full for now ([`ruthenium_gpu::Error::try_again`]): to try again with in a later
+    /// frame. None after any other failure.
+    pub assets: Option<Box<WorldAssets>>,
+}
+
+impl std::fmt::Debug for WorldRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldRefused")
+            .field("error", &self.error)
+            .field("assets", &self.assets.is_some())
+            .finish()
+    }
+}
+
+/// The textures an install of a world's assets has made so far
+/// ([`Renderer::install_world`]): destroyed again if it can't finish.
+#[derive(Default)]
+pub(crate) struct Made(Vec<TextureId>);
+
+impl Made {
+    /// A whole picture's texture (one whose bytes are its size's), to arrive in the next
+    /// frame. `Ok(None)`: no picture, or one the GPU can't take, which is left out.
+    /// `Err`: the upload ring or the texture table is full for now
+    /// ([`ruthenium_gpu::Error::try_again`]).
+    pub(crate) fn picture(
+        &mut self,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        image: Option<&SkyImage>,
+    ) -> Result<Option<TextureId>, ruthenium_gpu::Error> {
+        let Some(i) = image else {
+            return Ok(None);
+        };
+        if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
+            return Ok(None);
+        }
+        let made = textures.create_with(
+            uploads,
+            TextureDesc::rgba8(i.width, i.height),
+            &[&i.rgba],
+            Arrival::NextFrame,
+        );
+        match made {
+            Ok(id) => {
+                self.0.push(id);
+                Ok(Some(id))
+            }
+            Err(e) if e.try_again() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// A texture made otherwise.
+    pub(crate) fn keep(&mut self, id: TextureId) {
+        self.0.push(id);
+    }
+
+    fn destroy(self, textures: &mut TextureTable) {
+        for id in self.0 {
+            textures.destroy(id);
+        }
+    }
+}
+
+/// The textures an install made before putting anything in place.
+struct Fresh {
+    sky: SkyPictures,
+    rain: Option<TextureId>,
+    snow: Option<TextureId>,
+    underwater: Option<TextureId>,
+    /// The particles' sheet.
+    particles: Option<TextureId>,
+    block_entities: Option<Pictures>,
+    cracks: [Option<TextureId>; block_marks::STAGES],
+    atlas: TextureId,
+}
+
+/// What a first load takes from the assets beside the terrain's.
+struct Rest {
+    clouds: Option<CloudCells>,
+    particles: Option<ruthenium_assets::particle::ParticleSprites>,
+    block_entities: Option<block_entity::renderer::BlockEntityAssets>,
+    gui: Option<ruthenium_assets::atlas::Atlas>,
+    vignette: Option<SkyImage>,
+    containers: Vec<(String, SkyImage)>,
+}
+
+impl Rest {
+    fn take(assets: &mut WorldAssets) -> Rest {
+        Rest {
+            clouds: assets.clouds.take(),
+            particles: assets.particles.take(),
+            block_entities: assets.block_entities.take(),
+            gui: assets.gui.take(),
+            vignette: assets.vignette.take(),
+            containers: std::mem::take(&mut assets.containers),
+        }
+    }
+}
+
 /// Draws frames into the window.
 #[derive(Debug)]
 pub struct Renderer {
@@ -710,107 +814,17 @@ impl Renderer {
     /// Takes the world's assets: creates the block atlas's texture (which then streams
     /// to the GPU over the next frames) and the terrain's first buffer page, and starts
     /// `workers` meshing threads. Call it behind a loading screen. A world already
-    /// loaded is kept as it is.
+    /// loaded is kept as it is. Nothing is put in place if it fails (see
+    /// [`Self::install_world`], which hands the assets back when they can be tried again).
     pub fn load_world(
         &mut self,
-        mut assets: WorldAssets,
+        assets: WorldAssets,
         workers: usize,
     ) -> Result<(), ruthenium_gpu::Error> {
-        if self.world.is_none() {
-            let gpu = self.frames.gpu().clone();
-            // The terrain first, from its part of the assets: if it can't be made, nothing
-            // else is made either, so a later load (the next session's) has nothing of this
-            // one's to replace, and loses no textures.
-            let sky = std::mem::take(&mut assets.sky);
-            let clouds = assets.clouds.take();
-            let (rain, snow) = (assets.rain.take(), assets.snow.take());
-            let particles = assets.particles.take();
-            let block_entities = assets.block_entities.take();
-            let (gui, vignette) = (assets.gui.take(), assets.vignette.take());
-            let containers = std::mem::take(&mut assets.containers);
-            let cracks = std::mem::take(&mut assets.cracks);
-            let underwater = assets.underwater.take();
-            let world = WorldRenderer::new(
-                &gpu,
-                &mut self.textures,
-                &mut self.uploads,
-                assets,
-                workers,
-                self.terrain_culling,
-            )?;
-            // A sky that cannot be made is left out: the world is drawn without it.
-            self.sky = match SkyRenderer::new(&gpu, &mut self.textures, &mut self.uploads, &sky) {
-                Ok(sky) => Some(sky),
-                Err(e) => {
-                    eprintln!("[render] no sky: {e}");
-                    None
-                }
-            };
-            // Without the clouds picture there are no clouds.
-            self.clouds = clouds.and_then(|cells| {
-                CloudRenderer::new(&gpu, cells)
-                    .inspect_err(|e| eprintln!("[render] no clouds: {e}"))
-                    .ok()
-            });
-            let mut picture = |image: &Option<SkyImage>| {
-                let i = image.as_ref()?;
-                self.textures
-                    .create_with(
-                        &mut self.uploads,
-                        TextureDesc::rgba8(i.width, i.height),
-                        &[&i.rgba],
-                        Arrival::NextFrame,
-                    )
-                    .ok()
-            };
-            let (rain, snow) = (picture(&rain), picture(&snow));
-            self.weather = Some(WeatherRenderer::new(rain, snow));
-            self.particles = particles.and_then(|sprites| {
-                particles::ParticleRenderer::new(&mut self.textures, &mut self.uploads, sprites)
-                    .inspect_err(|e| eprintln!("[render] no particles: {e}"))
-                    .ok()
-            });
-            if let Some(p) = &mut self.particles {
-                p.set_on(self.show_particles);
-            }
-            self.block_entities = block_entities.and_then(|models| {
-                BlockEntityRenderer::new(&gpu, &mut self.textures, &mut self.uploads, models)
-                    .inspect_err(|e| eprintln!("[render] no block entities: {e}"))
-                    .ok()
-            });
-            if let Some(b) = &mut self.block_entities {
-                b.set_shadows(self.entity_shadows);
-                b.set_gui_glint_options(self.gui_glint_options);
-            }
-            // Without the GUI's sprites there is no HUD.
-            self.hud = gui.map(|atlas| hud::Hud::new(atlas, vignette, containers));
-            let mut marks = BlockMarks::new(&mut self.textures, &mut self.uploads, &cracks);
-            marks.set_outline(self.block_outline);
-            self.marks = Some(marks);
-            // Without its picture, water is in front of nothing.
-            self.underwater = underwater.and_then(|i| {
-                self.textures
-                    .create_with(
-                        &mut self.uploads,
-                        TextureDesc::rgba8(i.width, i.height),
-                        &[&i.rgba],
-                        Arrival::NextFrame,
-                    )
-                    .ok()
-            });
-            self.world = Some(world);
-            self.set_terrain_draws(self.terrain_draws);
-            if let Some(w) = &mut self.world {
-                w.set_smooth_lighting(self.smooth_lighting);
-                w.set_biome_blend(self.biome_blend);
-                w.set_shader(self.terrain_shader);
-                w.set_fade_ms(self.chunk_fade_ms);
-                w.set_translucent(self.translucent);
-                w.set_face_culling(self.face_culling);
-                w.set_animate(self.animate);
-            }
+        if self.world.is_some() {
+            return Ok(());
         }
-        Ok(())
+        self.install_world(assets, workers).map_err(|r| r.error)
     }
 
     /// Takes a resource reload's assets (a server's packs over vanilla's, or vanilla's
@@ -820,18 +834,194 @@ impl Renderer {
     /// are replaced in place, and every loaded section is meshed again with the new block
     /// table and atlas. Until the new atlas has arrived the world is not drawn, and the
     /// sections come back as their meshes are made, as when a level loads. Without a
-    /// world loaded yet it is [`Self::load_world`].
+    /// world loaded yet it is [`Self::load_world`]. Nothing is replaced if it fails (see
+    /// [`Self::install_world`]).
     pub fn replace_world(
+        &mut self,
+        assets: WorldAssets,
+        workers: usize,
+    ) -> Result<(), ruthenium_gpu::Error> {
+        self.install_world(assets, workers).map_err(|r| r.error)
+    }
+
+    /// [`Self::replace_world`], or [`Self::load_world`] without a world loaded yet, all
+    /// or nothing. Every texture the assets need is made first, their uploads staged as
+    /// one burst ([`UploadPhase::Loading`]: vanilla reloads behind its `LoadingOverlay`),
+    /// and only then is anything put in place. If the upload ring or the texture table is
+    /// full for now ([`ruthenium_gpu::Error::try_again`]: a reload right after another
+    /// one, say), the textures made are destroyed, their uploads taken back, and the
+    /// assets come back with the error, to try again in a later frame; the world is drawn
+    /// with what it had meanwhile. Any other failure puts nothing in place either, so a
+    /// first load that fails leaves no texture behind.
+    pub fn install_world(
         &mut self,
         mut assets: WorldAssets,
         workers: usize,
-    ) -> Result<(), ruthenium_gpu::Error> {
-        if self.world.is_none() {
-            return self.load_world(assets, workers);
+    ) -> Result<(), WorldRefused> {
+        let first = self.world.is_none();
+        let phase = self.uploads.phase();
+        self.uploads.set_phase(UploadPhase::Loading);
+        let mark = self.uploads.mark();
+        let mut made = Made::default();
+        let fresh = self.make_fresh(&mut made, &mut assets, first);
+        self.uploads.set_phase(phase);
+        let undo = |r: &mut Renderer, made: Made| {
+            made.destroy(&mut r.textures);
+            r.uploads.rollback(mark);
+        };
+        let fresh = match fresh {
+            Ok(f) => f,
+            Err(error) => {
+                undo(self, made);
+                let assets = error.try_again().then(|| Box::new(assets));
+                return Err(WorldRefused { error, assets });
+            }
+        };
+        if first {
+            let gpu = self.frames.gpu().clone();
+            let culling = self.terrain_culling;
+            let rest = Rest::take(&mut assets);
+            match WorldRenderer::new(
+                &gpu,
+                &mut self.uploads,
+                fresh.atlas,
+                assets,
+                workers,
+                culling,
+            ) {
+                Ok(world) => self.load_rest(world, fresh, rest),
+                Err(error) => {
+                    undo(self, made);
+                    return Err(WorldRefused {
+                        error,
+                        assets: None,
+                    });
+                }
+            }
+        } else {
+            self.replace_rest(fresh, assets);
         }
+        Ok(())
+    }
+
+    /// Makes every texture of a world's assets, the block atlas last (its levels are taken
+    /// only once it is sure to stream), and anything else that can fail; nothing is put
+    /// in place. The textures made are in `made`, also when it fails.
+    fn make_fresh(
+        &mut self,
+        made: &mut Made,
+        assets: &mut WorldAssets,
+        first: bool,
+    ) -> Result<Fresh, ruthenium_gpu::Error> {
+        let (t, u) = (&mut self.textures, &mut self.uploads);
+        let sky = SkyPictures::make(made, t, u, &assets.sky)?;
+        let rain = made.picture(t, u, assets.rain.as_ref())?;
+        let snow = made.picture(t, u, assets.snow.as_ref())?;
+        let underwater = made.picture(t, u, assets.underwater.as_ref())?;
+        let particles = match &assets.particles {
+            Some(sprites) => match particles::sheet_texture(t, u, sprites) {
+                Ok(id) => {
+                    made.keep(id);
+                    Some(id)
+                }
+                // A reload whose sheet can't be made fails (the old sheet stays), as
+                // does a full ring at any time; a first load goes on without particles.
+                Err(e) if e.try_again() || (!first && self.particles.is_some()) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    eprintln!("[render] no particles: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let block_entities = match &assets.block_entities {
+            Some(b) => Some(block_entity::renderer::make_pictures(made, t, u, b)?),
+            None => None,
+        };
+        let cracks = BlockMarks::make_stages(made, t, u, &assets.cracks)?;
+        if !first
+            && let (Some(b), Some(models)) = (&mut self.block_entities, &assets.block_entities)
+        {
+            b.reserve_items(models)?;
+        }
+        let atlas = terrain::world::make_atlas(&mut self.textures, &mut self.uploads, assets)?;
+        made.keep(atlas);
+        Ok(Fresh {
+            sky,
+            rain,
+            snow,
+            underwater,
+            particles,
+            block_entities,
+            cracks,
+            atlas,
+        })
+    }
+
+    /// A first load's world renderer is made: the rest of the assets are put in place.
+    fn load_rest(&mut self, world: WorldRenderer, fresh: Fresh, rest: Rest) {
+        let gpu = self.frames.gpu().clone();
+        // A sky that cannot be made is left out: the world is drawn without it.
+        self.sky = SkyRenderer::new(&gpu, &mut self.textures, fresh.sky)
+            .inspect_err(|e| eprintln!("[render] no sky: {e}"))
+            .ok();
+        // Without the clouds picture there are no clouds.
+        self.clouds = rest.clouds.and_then(|cells| {
+            CloudRenderer::new(&gpu, cells)
+                .inspect_err(|e| eprintln!("[render] no clouds: {e}"))
+                .ok()
+        });
+        self.weather = Some(WeatherRenderer::new(fresh.rain, fresh.snow));
+        self.particles = fresh
+            .particles
+            .zip(rest.particles)
+            .map(|(sheet, sprites)| particles::ParticleRenderer::new(sheet, sprites));
+        if let Some(p) = &mut self.particles {
+            p.set_on(self.show_particles);
+        }
+        self.block_entities = match (rest.block_entities, fresh.block_entities) {
+            (Some(models), Some(pictures)) => {
+                BlockEntityRenderer::new(&gpu, &mut self.textures, models, pictures)
+                    .inspect_err(|e| eprintln!("[render] no block entities: {e}"))
+                    .ok()
+            }
+            _ => None,
+        };
+        if let Some(b) = &mut self.block_entities {
+            b.set_shadows(self.entity_shadows);
+            b.set_gui_glint_options(self.gui_glint_options);
+        }
+        // Without the GUI's sprites there is no HUD.
+        self.hud = rest
+            .gui
+            .map(|atlas| hud::Hud::new(atlas, rest.vignette, rest.containers));
+        let mut marks = BlockMarks::new(fresh.cracks);
+        marks.set_outline(self.block_outline);
+        self.marks = Some(marks);
+        // Without its picture, water is in front of nothing.
+        self.underwater = fresh.underwater;
+        self.world = Some(world);
+        self.set_terrain_draws(self.terrain_draws);
+        if let Some(w) = &mut self.world {
+            w.set_smooth_lighting(self.smooth_lighting);
+            w.set_biome_blend(self.biome_blend);
+            w.set_shader(self.terrain_shader);
+            w.set_fade_ms(self.chunk_fade_ms);
+            w.set_translucent(self.translucent);
+            w.set_face_culling(self.face_culling);
+            w.set_animate(self.animate);
+        }
+    }
+
+    /// A reload's textures are made: they and the rest of its assets go in place of the
+    /// loaded world's.
+    fn replace_rest(&mut self, fresh: Fresh, mut assets: WorldAssets) {
         let frame = self.last_frame;
-        if let Some(sky) = &mut self.sky {
-            sky.replace_pictures(&mut self.textures, &mut self.uploads, &assets.sky);
+        match &mut self.sky {
+            Some(sky) => sky.replace_pictures(&mut self.textures, fresh.sky),
+            None => fresh.sky.destroy(&mut self.textures),
         }
         match (&mut self.clouds, assets.clouds.take()) {
             // Replace clouds even if the new pack's clouds.png failed to decode, so a
@@ -856,50 +1046,43 @@ impl Renderer {
                 self.textures.destroy(id);
             }
         }
-        let mut picture = |image: &Option<SkyImage>| {
-            let i = image.as_ref()?;
-            self.textures
-                .create_with(
-                    &mut self.uploads,
-                    TextureDesc::rgba8(i.width, i.height),
-                    &[&i.rgba],
-                    Arrival::NextFrame,
-                )
-                .ok()
-        };
-        let (rain, snow) = (picture(&assets.rain), picture(&assets.snow));
-        let underwater = picture(&assets.underwater);
-        self.weather = Some(WeatherRenderer::new(rain, snow));
-        // In place at once, before anything below can fail and leave it in no one's hands.
-        if let Some(old) = std::mem::replace(&mut self.underwater, underwater) {
+        self.weather = Some(WeatherRenderer::new(fresh.rain, fresh.snow));
+        if let Some(old) = std::mem::replace(&mut self.underwater, fresh.underwater) {
             self.textures.destroy(old);
         }
-        match (&mut self.particles, assets.particles.take()) {
-            (Some(p), Some(sprites)) => {
-                p.replace(&mut self.textures, &mut self.uploads, sprites)?;
-            }
+        match (
+            &mut self.particles,
+            fresh.particles.zip(assets.particles.take()),
+        ) {
+            (Some(p), Some((sheet, sprites))) => p.replace(&mut self.textures, sheet, sprites),
             (old, new) => {
                 if let Some(old) = old.take() {
                     old.destroy(&mut self.textures);
                 }
-                *old = new.and_then(|sprites| {
-                    particles::ParticleRenderer::new(&mut self.textures, &mut self.uploads, sprites)
-                        .inspect_err(|e| eprintln!("[render] no particles: {e}"))
-                        .ok()
-                });
+                *old = new.map(|(sheet, sprites)| particles::ParticleRenderer::new(sheet, sprites));
                 if let Some(p) = old {
                     p.set_on(self.show_particles);
                 }
             }
         }
-        match (&mut self.block_entities, assets.block_entities.take()) {
-            (Some(b), Some(models)) => {
-                b.replace_assets(&mut self.textures, &mut self.uploads, models, frame)?;
+        match (
+            &mut self.block_entities,
+            assets.block_entities.take(),
+            fresh.block_entities,
+        ) {
+            (Some(b), Some(models), Some(pictures)) => {
+                b.replace_assets(
+                    &mut self.textures,
+                    &mut self.uploads,
+                    models,
+                    pictures,
+                    frame,
+                );
             }
-            (None, Some(models)) => {
+            (None, Some(models), Some(pictures)) => {
                 let gpu = self.frames.gpu().clone();
                 self.block_entities =
-                    BlockEntityRenderer::new(&gpu, &mut self.textures, &mut self.uploads, models)
+                    BlockEntityRenderer::new(&gpu, &mut self.textures, models, pictures)
                         .inspect_err(|e| eprintln!("[render] no block entities: {e}"))
                         .ok();
                 if let Some(b) = &mut self.block_entities {
@@ -908,7 +1091,7 @@ impl Renderer {
                 }
             }
             // (The block entities' models come from the game's exports, not a pack.)
-            (_, None) => {}
+            _ => {}
         }
         let vignette = assets.vignette.take();
         let containers = std::mem::take(&mut assets.containers);
@@ -923,13 +1106,23 @@ impl Renderer {
         if let Some(old) = old {
             old.destroy(&mut self.textures);
         }
-        if let Some(marks) = &mut self.marks {
-            marks.replace_pictures(&mut self.textures, &mut self.uploads, &assets.cracks);
+        match &mut self.marks {
+            Some(marks) => marks.replace_pictures(&mut self.textures, fresh.cracks),
+            None => {
+                for id in fresh.cracks.into_iter().flatten() {
+                    self.textures.destroy(id);
+                }
+            }
         }
         if let Some(w) = &mut self.world {
-            w.replace_assets(&mut self.textures, &mut self.uploads, assets, frame)?;
+            w.replace_assets(
+                &mut self.textures,
+                &mut self.uploads,
+                fresh.atlas,
+                assets,
+                frame,
+            );
         }
-        Ok(())
     }
 
     /// Whether the block atlas's animated textures play (they do unless said otherwise).

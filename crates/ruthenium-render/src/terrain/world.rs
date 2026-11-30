@@ -987,14 +987,44 @@ pub(crate) fn write_section(bytes: &mut [u8], origin: [i32; 3], visibility: f32)
     put(bytes, SECTION_VISIBILITY, visibility.to_ne_bytes());
 }
 
+/// Creates the block atlas's texture and starts streaming its levels into it (they
+/// arrive over the next frames). A full texture table, or as many streams as the upload
+/// ring takes at once ([`Error::try_again`]), leave `assets` as they were, to try again
+/// in a later frame; otherwise the levels are taken, and on any error the texture is
+/// gone again.
+pub(crate) fn make_atlas(
+    textures: &mut TextureTable,
+    uploads: &mut UploadRing,
+    assets: &mut WorldAssets,
+) -> Result<TextureId, Error> {
+    let desc = TextureDesc {
+        width: assets.atlas_width,
+        height: assets.atlas_height,
+        mip_levels: assets.atlas_levels.len() as u32,
+        format: vk::Format::R8G8B8A8_UNORM,
+    };
+    let atlas = textures.create(desc)?;
+    // (`stream` would drop the levels with its `Full`.)
+    if uploads.streams_full() {
+        textures.destroy(atlas);
+        return Err(Error::Upload(UploadError::Full));
+    }
+    if let Err(e) = textures.stream(uploads, atlas, std::mem::take(&mut assets.atlas_levels)) {
+        textures.destroy(atlas);
+        return Err(Error::Upload(e));
+    }
+    Ok(atlas)
+}
+
 impl WorldRenderer {
-    /// Creates the atlas texture and the vertex pool's first page, and starts `workers`
-    /// meshing threads, and with `culling` the visibility graph's. Not on a frame's
-    /// path: behind the screen that says the world is loading.
-    pub fn new(
+    /// Takes the atlas's texture ([`make_atlas`]; the caller's again if this fails),
+    /// creates the vertex pool's first page, and starts `workers` meshing threads, and
+    /// with `culling` the visibility graph's. Not on a frame's path: behind the screen
+    /// that says the world is loading.
+    pub(crate) fn new(
         gpu: &Arc<Gpu>,
-        textures: &mut TextureTable,
         uploads: &mut UploadRing,
+        atlas: TextureId,
         assets: WorldAssets,
         workers: usize,
         culling: bool,
@@ -1016,17 +1046,6 @@ impl WorldRenderer {
         let indices = pool
             .alloc(INDEX_BYTES, VERTEX_BYTES as u64)
             .map_err(|e| Error::Unsupported(format!("no room for the quad indices: {e:?}")))?;
-        let desc = TextureDesc {
-            width: assets.atlas_width,
-            height: assets.atlas_height,
-            mip_levels: assets.atlas_levels.len() as u32,
-            format: vk::Format::R8G8B8A8_UNORM,
-        };
-        let atlas = textures.create(desc)?;
-        if let Err(e) = textures.stream(uploads, atlas, assets.atlas_levels) {
-            textures.destroy(atlas);
-            return Err(Error::Upload(e));
-        }
         Ok(WorldRenderer {
             atlas,
             atlas_size: [assets.atlas_width as f32, assets.atlas_height as f32],
@@ -1104,24 +1123,16 @@ impl WorldRenderer {
     /// colour maps. Every section's mesh is forgotten, as on a new level, and every
     /// loaded section is meshed again from the new table (vanilla's `allChanged`); the
     /// meshing threads start again with it.
-    pub fn replace_assets(
+    ///
+    /// The new atlas's texture comes made ([`make_atlas`]).
+    pub(crate) fn replace_assets(
         &mut self,
         textures: &mut TextureTable,
         uploads: &mut UploadRing,
+        atlas: TextureId,
         assets: WorldAssets,
         frame: u64,
-    ) -> Result<(), Error> {
-        let desc = TextureDesc {
-            width: assets.atlas_width,
-            height: assets.atlas_height,
-            mip_levels: assets.atlas_levels.len() as u32,
-            format: vk::Format::R8G8B8A8_UNORM,
-        };
-        let atlas = textures.create(desc)?;
-        if let Err(e) = textures.stream(uploads, atlas, assets.atlas_levels) {
-            textures.destroy(atlas);
-            return Err(Error::Upload(e));
-        }
+    ) {
         // The old threads mesh with the old table: their results are of a session
         // that is over once `clear` has counted on.
         self.workers.stop();
@@ -1138,7 +1149,6 @@ impl WorldRenderer {
         self.clear(uploads, frame);
         self.tracker.rescan_next();
         self.workers = Workers::start(&self.table, self.worker_count);
-        Ok(())
     }
 
     /// Ends the worker threads. They write into the upload ring's staging memory, so

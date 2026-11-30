@@ -6,12 +6,13 @@
 #[cfg(test)]
 use ruthenium_assets::model::Layer;
 use ruthenium_assets::model::{BakedQuad, ModelPart};
-use ruthenium_gpu::{Arrival, FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing};
+use ruthenium_gpu::{FrameData, Pass, TextureId, TextureTable, UploadRing};
 use ruthenium_prepare::exporters::ModelFace;
 use ruthenium_shaders::interface::{CRACK, LINE};
 use ruthenium_sim::blocks::{offset as block_offset, seed};
 use ruthenium_sim::scene::{Frame, Terrain};
 
+use crate::Made;
 use crate::atmosphere::Fog;
 use crate::block_entity::affine::Affine;
 use crate::block_entity::renderer::{MODEL_PUSH_BYTES, model_push};
@@ -101,26 +102,23 @@ pub(crate) struct BlockMarks {
 
 impl BlockMarks {
     /// Puts the stages' pictures on the GPU: `pictures` in their order, as far as there
-    /// are any.
-    pub fn new(
+    /// are any (see [`Made::picture`]: a full upload ring or texture table is an error,
+    /// the textures made so far in `made`).
+    pub(crate) fn make_stages(
+        made: &mut Made,
         textures: &mut TextureTable,
         uploads: &mut UploadRing,
         pictures: &[SkyImage],
-    ) -> BlockMarks {
+    ) -> Result<[Option<TextureId>; STAGES], ruthenium_gpu::Error> {
         let mut stages = [None; STAGES];
         for (stage, i) in stages.iter_mut().zip(pictures) {
-            if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
-                continue;
-            }
-            *stage = textures
-                .create_with(
-                    uploads,
-                    TextureDesc::rgba8(i.width, i.height),
-                    &[&i.rgba],
-                    Arrival::NextFrame,
-                )
-                .ok();
+            *stage = made.picture(textures, uploads, Some(i))?;
         }
+        Ok(stages)
+    }
+
+    /// Takes the stages' textures ([`Self::make_stages`]).
+    pub(crate) fn new(stages: [Option<TextureId>; STAGES]) -> BlockMarks {
         BlockMarks {
             stages,
             show_outline: true,
@@ -139,17 +137,17 @@ impl BlockMarks {
 
     /// Takes a resource reload's pictures of the stages in place of the ones it has
     /// (destroyed).
-    pub fn replace_pictures(
+    pub(crate) fn replace_pictures(
         &mut self,
         textures: &mut TextureTable,
-        uploads: &mut UploadRing,
-        pictures: &[SkyImage],
+        stages: [Option<TextureId>; STAGES],
     ) {
-        for id in self.stages.iter_mut().filter_map(Option::take) {
+        for id in std::mem::replace(&mut self.stages, stages)
+            .into_iter()
+            .flatten()
+        {
             textures.destroy(id);
         }
-        let fresh = BlockMarks::new(textures, uploads, pictures);
-        self.stages = fresh.stages;
     }
 
     pub fn stats(&self) -> MarkStats {

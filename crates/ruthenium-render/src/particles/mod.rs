@@ -85,7 +85,8 @@ pub(crate) struct ParticleRenderer {
     stats: ParticleStats,
 }
 
-fn sheet_texture(
+/// The sprites' sheet as a texture, to arrive in the next frame.
+pub(crate) fn sheet_texture(
     textures: &mut TextureTable,
     uploads: &mut UploadRing,
     sprites: &ParticleSprites,
@@ -100,13 +101,9 @@ fn sheet_texture(
 }
 
 impl ParticleRenderer {
-    pub fn new(
-        textures: &mut TextureTable,
-        uploads: &mut UploadRing,
-        sprites: ParticleSprites,
-    ) -> Result<ParticleRenderer, ruthenium_gpu::Error> {
-        let sheet = sheet_texture(textures, uploads, &sprites)?;
-        Ok(ParticleRenderer {
+    /// Takes the sprites and their sheet's texture ([`sheet_texture`]).
+    pub(crate) fn new(sheet: TextureId, sprites: ParticleSprites) -> ParticleRenderer {
+        ParticleRenderer {
             sheet,
             sets: sprites.sets,
             items: sprites.items,
@@ -119,22 +116,21 @@ impl ParticleRenderer {
             tints_read: None,
             scratch: TintScratch::default(),
             stats: ParticleStats::default(),
-        })
+        }
     }
 
-    /// Takes a resource reload's pictures in place of the ones it has.
-    pub fn replace(
+    /// Takes a resource reload's pictures (and their sheet's texture) in place of the
+    /// ones it has.
+    pub(crate) fn replace(
         &mut self,
         textures: &mut TextureTable,
-        uploads: &mut UploadRing,
+        sheet: TextureId,
         sprites: ParticleSprites,
-    ) -> Result<(), ruthenium_gpu::Error> {
-        let sheet = sheet_texture(textures, uploads, &sprites)?;
+    ) {
         textures.destroy(std::mem::replace(&mut self.sheet, sheet));
         self.sets = sprites.sets;
         self.items = sprites.items;
         self.forget();
-        Ok(())
     }
 
     /// The pictures go with the renderer.

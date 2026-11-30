@@ -39,6 +39,7 @@ use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
 use super::skins::{LoadedSkin, Look, Skins, default_path};
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
+use crate::Made;
 use crate::atmosphere::Fog;
 use crate::pipelines::PipelineId;
 use crate::sky::SkyImage;
@@ -1238,7 +1239,7 @@ fn pattern_texture(id: &str) -> String {
 }
 
 /// The pictures of a set of assets, on the GPU.
-struct Pictures {
+pub(crate) struct Pictures {
     ids: HashMap<String, TextureId>,
     chests: HashMap<(Chest, bool, usize), TextureId>,
     shulkers: Vec<Option<TextureId>>,
@@ -1249,24 +1250,17 @@ struct Pictures {
 
 /// Creates the textures of the pictures below `textures/entity` (and the shadow's and
 /// the glints'), and finds the chests', shulker boxes' and skulls' among them.
-fn make_pictures(
+/// A full upload ring or texture table is an error (see [`Made::picture`]), with the
+/// textures made so far in `made`.
+pub(crate) fn make_pictures(
+    made: &mut Made,
     textures: &mut TextureTable,
     uploads: &mut UploadRing,
-    list: &[(String, SkyImage)],
-    shadow: Option<SkyImage>,
-    glint: [Option<SkyImage>; 2],
-) -> Pictures {
+    assets: &BlockEntityAssets,
+) -> Result<Pictures, Error> {
     let mut ids = HashMap::new();
-    for (path, i) in list {
-        if i.rgba.is_empty() || i.rgba.len() != i.width as usize * i.height as usize * 4 {
-            continue;
-        }
-        if let Ok(id) = textures.create_with(
-            uploads,
-            TextureDesc::rgba8(i.width, i.height),
-            &[&i.rgba],
-            Arrival::NextFrame,
-        ) {
+    for (path, i) in &assets.textures {
+        if let Some(id) = made.picture(textures, uploads, Some(i))? {
             ids.insert(path.clone(), id);
         }
     }
@@ -1286,64 +1280,48 @@ fn make_pictures(
         .map(|p| ids.get(&p).copied())
         .collect();
     let skulls = SKULLS.map(|s| ids.get(skull_texture(s)).copied()).to_vec();
-    let mut picture = |i: Option<SkyImage>| {
-        i.filter(|i| !i.rgba.is_empty() && i.rgba.len() == i.width as usize * i.height as usize * 4)
-            .and_then(|i| {
-                textures
-                    .create_with(
-                        uploads,
-                        TextureDesc::rgba8(i.width, i.height),
-                        &[&i.rgba],
-                        Arrival::NextFrame,
-                    )
-                    .ok()
-            })
-    };
-    let shadow = picture(shadow);
-    let glints = glint.map(&mut picture);
-    Pictures {
+    let shadow = made.picture(textures, uploads, assets.shadow.as_ref())?;
+    let glints = [
+        made.picture(textures, uploads, assets.glint[0].as_ref())?,
+        made.picture(textures, uploads, assets.glint[1].as_ref())?,
+    ];
+    Ok(Pictures {
         ids,
         chests,
         shulkers,
         skulls,
         shadow,
         glints,
+    })
+}
+
+impl Pictures {
+    fn destroy(self, textures: &mut TextureTable) {
+        let ids = self.ids.into_values().chain(self.shadow);
+        for id in ids.chain(self.glints.into_iter().flatten()) {
+            textures.destroy(id);
+        }
     }
 }
 
 impl BlockEntityRenderer {
-    /// Creates the models' buffer and the pictures' textures. Not on a frame's path.
-    pub fn new(
+    /// Creates the models' buffer, and takes the pictures' textures ([`make_pictures`]),
+    /// which are destroyed if it fails. Not on a frame's path.
+    pub(crate) fn new(
         gpu: &Arc<Gpu>,
         textures: &mut TextureTable,
-        uploads: &mut UploadRing,
         assets: BlockEntityAssets,
+        pictures: Pictures,
     ) -> Result<BlockEntityRenderer, Error> {
-        let bytes = vertices(&assets.models);
-        let page = (bytes.len() as u64).next_power_of_two().max(1 << 16);
-        let mut pool = BufferPool::new(
-            gpu.clone(),
-            PoolConfig {
-                page_bytes: page,
-                budget_bytes: page,
-                low_watermark: 0,
-                high_watermark: page,
-                release_after: u32::MAX,
-                granule: 8,
-            },
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        );
-        pool.grow_now()?;
-        let range = pool
-            .alloc(bytes.len() as u64, 8)
-            .map_err(|e| Error::Unsupported(format!("no room for the models: {e:?}")))?;
-        let p = make_pictures(
-            textures,
-            uploads,
-            &assets.textures,
-            assets.shadow,
-            assets.glint,
-        );
+        let pools = BlockEntityRenderer::pools(gpu, &assets);
+        let (pool, range, bytes, item_pool) = match pools {
+            Ok(p) => p,
+            Err(e) => {
+                pictures.destroy(textures);
+                return Err(e);
+            }
+        };
+        let p = pictures;
         let (ids, chests, shulkers, skulls, shadow_picture, glint_pictures) =
             (p.ids, p.chests, p.shulkers, p.skulls, p.shadow, p.glints);
         // (Their atlas is too large to stage at once: it is streamed, from `stage` on.)
@@ -1355,21 +1333,6 @@ impl BlockEntityRenderer {
             Some(p) => (p.sprites, p.missing, Some(p.atlas)),
             None => (HashMap::new(), [0.0, 0.0, 1.0, 1.0], None),
         };
-        let mut item_pool = BufferPool::new(
-            gpu.clone(),
-            PoolConfig {
-                page_bytes: ITEM_PAGE,
-                budget_bytes: ITEM_PAGE,
-                low_watermark: 0,
-                high_watermark: ITEM_PAGE,
-                release_after: u32::MAX,
-                granule: 8,
-            },
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        );
-        if items.is_some() {
-            item_pool.grow_now()?;
-        }
         Ok(BlockEntityRenderer {
             pool,
             range,
@@ -1449,6 +1412,49 @@ impl BlockEntityRenderer {
         })
     }
 
+    /// The models' vertex buffer (its range and the vertices to stage into it) and the
+    /// items' vertex pool.
+    #[allow(clippy::type_complexity)]
+    fn pools(
+        gpu: &Arc<Gpu>,
+        assets: &BlockEntityAssets,
+    ) -> Result<(BufferPool, RangeHandle, Vec<u8>, BufferPool), Error> {
+        let bytes = vertices(&assets.models);
+        let page = (bytes.len() as u64).next_power_of_two().max(1 << 16);
+        let mut pool = BufferPool::new(
+            gpu.clone(),
+            PoolConfig {
+                page_bytes: page,
+                budget_bytes: page,
+                low_watermark: 0,
+                high_watermark: page,
+                release_after: u32::MAX,
+                granule: 8,
+            },
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        );
+        pool.grow_now()?;
+        let range = pool
+            .alloc(bytes.len() as u64, 8)
+            .map_err(|e| Error::Unsupported(format!("no room for the models: {e:?}")))?;
+        let mut item_pool = BufferPool::new(
+            gpu.clone(),
+            PoolConfig {
+                page_bytes: ITEM_PAGE,
+                budget_bytes: ITEM_PAGE,
+                low_watermark: 0,
+                high_watermark: ITEM_PAGE,
+                release_after: u32::MAX,
+                granule: 8,
+            },
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        );
+        if assets.items.is_some() {
+            item_pool.grow_now()?;
+        }
+        Ok((pool, range, bytes, item_pool))
+    }
+
     pub fn stats(&self) -> BlockEntityStats {
         self.stats
     }
@@ -1475,13 +1481,17 @@ impl BlockEntityRenderer {
     /// patterns, trims, worn layers) is laid out again. The models' vertices stay: the
     /// models come from the game's exported layers, not from a pack. The players' skins
     /// stay too.
-    pub fn replace_assets(
+    ///
+    /// The pictures' textures come made ([`make_pictures`]), and the items' vertex pool
+    /// has a page if there are items ([`Self::reserve_items`]).
+    pub(crate) fn replace_assets(
         &mut self,
         textures: &mut TextureTable,
         uploads: &mut UploadRing,
         assets: BlockEntityAssets,
+        pictures: Pictures,
         frame: u64,
-    ) -> Result<(), Error> {
+    ) {
         let mut gone: std::collections::HashSet<TextureId> = std::collections::HashSet::new();
         gone.extend(self.textures.drain().map(|(_, id)| id));
         gone.extend(self.shadow_picture.take());
@@ -1512,13 +1522,7 @@ impl BlockEntityRenderer {
         self.items_wanted.clear();
         self.block_meshes.clear();
         self.block_mesh_ids.clear();
-        let p = make_pictures(
-            textures,
-            uploads,
-            &assets.textures,
-            assets.shadow,
-            assets.glint,
-        );
+        let p = pictures;
         self.skins.set_defaults(std::array::from_fn(|i| {
             p.ids.get(&default_path(i)).copied()
         }));
@@ -1544,9 +1548,6 @@ impl BlockEntityRenderer {
             Some(p) => (p.sprites, p.missing, Some(p.atlas)),
             None => (HashMap::new(), [0.0, 0.0, 1.0, 1.0], None),
         };
-        if self.items.is_some() && self.item_pool.stats().pages == 0 {
-            self.item_pool.grow_now()?;
-        }
         self.font = assets.font;
         self.alt_font = assets.alt_font;
         self.lang = assets.lang;
@@ -1568,6 +1569,15 @@ impl BlockEntityRenderer {
         self.names.clear();
         self.name_runs.clear();
         self.runs.clear();
+    }
+
+    /// Gives the items' vertex pool its first page if `assets` have items and it has none
+    /// yet: the one thing taking them in can fail on, asked for before anything is
+    /// replaced ([`Self::replace_assets`]).
+    pub(crate) fn reserve_items(&mut self, assets: &BlockEntityAssets) -> Result<(), Error> {
+        if assets.items.is_some() && self.item_pool.stats().pages == 0 {
+            self.item_pool.grow_now()?;
+        }
         Ok(())
     }
 

@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use ruthenium_gpu::{
-    Arrival, BufferPool, Error, FrameData, Gpu, Pass, PoolConfig, RangeHandle, SamplerId,
-    TextureDesc, TextureId, TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput,
-    vk,
+    BufferPool, Error, FrameData, Gpu, Pass, PoolConfig, RangeHandle, SamplerId, TextureId,
+    TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput, vk,
 };
 use ruthenium_javamath::mth;
 use ruthenium_shaders::interface::SKY;
 
+use crate::Made;
 use crate::atmosphere::fog_line;
 use crate::pipelines::PipelineId;
 use crate::terrain::View;
@@ -607,34 +607,57 @@ pub(crate) fn sky_push(
     push
 }
 
-/// A picture's texture, for a whole picture (one whose bytes are its size's).
-fn picture(
-    textures: &mut TextureTable,
-    uploads: &mut UploadRing,
-    image: &Option<SkyImage>,
-) -> Option<TextureId> {
-    let i = image.as_ref()?;
-    if i.rgba.len() != i.width as usize * i.height as usize * 4 || i.rgba.is_empty() {
-        return None;
-    }
-    textures
-        .create_with(
-            uploads,
-            TextureDesc::rgba8(i.width, i.height),
-            &[&i.rgba],
-            Arrival::NextFrame,
-        )
-        .ok()
+/// The textures of the sun's, the moon's phases' and the End sky's pictures.
+#[derive(Clone, Copy)]
+pub(crate) struct SkyPictures {
+    sun: Option<TextureId>,
+    moon: [Option<TextureId>; 8],
+    end_sky: Option<TextureId>,
 }
 
-impl SkyRenderer {
-    /// Builds the meshes and creates the pictures' textures. Not on a frame's path.
-    pub fn new(
-        gpu: &Arc<Gpu>,
+impl SkyPictures {
+    /// Makes the pictures' textures (see [`Made::picture`]): a full upload ring or
+    /// texture table is an error, the textures made so far in `made`.
+    pub(crate) fn make(
+        made: &mut Made,
         textures: &mut TextureTable,
         uploads: &mut UploadRing,
         images: &SkyImages,
+    ) -> Result<SkyPictures, Error> {
+        let mut picture =
+            |image: &Option<SkyImage>| made.picture(textures, uploads, image.as_ref());
+        let sun = picture(&images.sun)?;
+        let mut moon = [None; 8];
+        for (m, image) in moon.iter_mut().zip(&images.moon) {
+            *m = picture(image)?;
+        }
+        Ok(SkyPictures {
+            sun,
+            moon,
+            end_sky: picture(&images.end_sky)?,
+        })
+    }
+
+    pub(crate) fn destroy(self, textures: &mut TextureTable) {
+        let ids = [self.sun, self.end_sky].into_iter().chain(self.moon);
+        for id in ids.flatten() {
+            textures.destroy(id);
+        }
+    }
+}
+
+impl SkyRenderer {
+    /// Builds the meshes, and takes the pictures' textures (destroyed if it fails). Not
+    /// on a frame's path.
+    pub(crate) fn new(
+        gpu: &Arc<Gpu>,
+        textures: &mut TextureTable,
+        pictures: SkyPictures,
     ) -> Result<SkyRenderer, Error> {
+        SkyRenderer::with_pictures(gpu, &pictures).inspect_err(|_| pictures.destroy(textures))
+    }
+
+    fn with_pictures(gpu: &Arc<Gpu>, pictures: &SkyPictures) -> Result<SkyRenderer, Error> {
         let (bytes, pieces) = meshes();
         let page = (bytes.len() as u64).next_power_of_two().max(1 << 16);
         let mut pool = BufferPool::new(
@@ -653,10 +676,7 @@ impl SkyRenderer {
         let range = pool
             .alloc(bytes.len() as u64, 8)
             .map_err(|e| Error::Unsupported(format!("no room for the sky's meshes: {e:?}")))?;
-        let mut texture = |image: &Option<SkyImage>| picture(textures, uploads, image);
-        let sun = texture(&images.sun);
-        let moon = std::array::from_fn(|i| texture(&images.moon[i]));
-        let end_sky = texture(&images.end_sky);
+        let SkyPictures { sun, moon, end_sky } = *pictures;
         Ok(SkyRenderer {
             pool,
             range,
@@ -673,21 +693,18 @@ impl SkyRenderer {
 
     /// Takes a resource reload's pictures of the sun, the moon and the End's sky in place
     /// of the ones it has (destroyed); the meshes stay.
-    pub fn replace_pictures(
-        &mut self,
-        textures: &mut TextureTable,
-        uploads: &mut UploadRing,
-        images: &SkyImages,
-    ) {
-        let old = [self.sun.take(), self.end_sky.take()]
-            .into_iter()
-            .chain(self.moon.iter_mut().map(Option::take));
-        for id in old.flatten() {
-            textures.destroy(id);
-        }
-        self.sun = picture(textures, uploads, &images.sun);
-        self.moon = std::array::from_fn(|i| picture(textures, uploads, &images.moon[i]));
-        self.end_sky = picture(textures, uploads, &images.end_sky);
+    pub(crate) fn replace_pictures(&mut self, textures: &mut TextureTable, pictures: SkyPictures) {
+        let old = SkyPictures {
+            sun: self.sun,
+            moon: self.moon,
+            end_sky: self.end_sky,
+        };
+        old.destroy(textures);
+        SkyPictures {
+            sun: self.sun,
+            moon: self.moon,
+            end_sky: self.end_sky,
+        } = pictures;
     }
 
     /// Stages the meshes, until that has worked once: before the frame's
