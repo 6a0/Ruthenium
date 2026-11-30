@@ -718,17 +718,36 @@ impl Renderer {
     ) -> Result<(), ruthenium_gpu::Error> {
         if self.world.is_none() {
             let gpu = self.frames.gpu().clone();
+            // The terrain first, from its part of the assets: if it can't be made, nothing
+            // else is made either, so a later load (the next session's) has nothing of this
+            // one's to replace, and loses no textures.
+            let sky = std::mem::take(&mut assets.sky);
+            let clouds = assets.clouds.take();
+            let (rain, snow) = (assets.rain.take(), assets.snow.take());
+            let particles = assets.particles.take();
+            let block_entities = assets.block_entities.take();
+            let (gui, vignette) = (assets.gui.take(), assets.vignette.take());
+            let containers = std::mem::take(&mut assets.containers);
+            let cracks = std::mem::take(&mut assets.cracks);
+            let underwater = assets.underwater.take();
+            let world = WorldRenderer::new(
+                &gpu,
+                &mut self.textures,
+                &mut self.uploads,
+                assets,
+                workers,
+                self.terrain_culling,
+            )?;
             // A sky that cannot be made is left out: the world is drawn without it.
-            self.sky =
-                match SkyRenderer::new(&gpu, &mut self.textures, &mut self.uploads, &assets.sky) {
-                    Ok(sky) => Some(sky),
-                    Err(e) => {
-                        eprintln!("[render] no sky: {e}");
-                        None
-                    }
-                };
+            self.sky = match SkyRenderer::new(&gpu, &mut self.textures, &mut self.uploads, &sky) {
+                Ok(sky) => Some(sky),
+                Err(e) => {
+                    eprintln!("[render] no sky: {e}");
+                    None
+                }
+            };
             // Without the clouds picture there are no clouds.
-            self.clouds = assets.clouds.take().and_then(|cells| {
+            self.clouds = clouds.and_then(|cells| {
                 CloudRenderer::new(&gpu, cells)
                     .inspect_err(|e| eprintln!("[render] no clouds: {e}"))
                     .ok()
@@ -744,9 +763,9 @@ impl Renderer {
                     )
                     .ok()
             };
-            let (rain, snow) = (picture(&assets.rain), picture(&assets.snow));
+            let (rain, snow) = (picture(&rain), picture(&snow));
             self.weather = Some(WeatherRenderer::new(rain, snow));
-            self.particles = assets.particles.take().and_then(|sprites| {
+            self.particles = particles.and_then(|sprites| {
                 particles::ParticleRenderer::new(&mut self.textures, &mut self.uploads, sprites)
                     .inspect_err(|e| eprintln!("[render] no particles: {e}"))
                     .ok()
@@ -754,7 +773,7 @@ impl Renderer {
             if let Some(p) = &mut self.particles {
                 p.set_on(self.show_particles);
             }
-            self.block_entities = assets.block_entities.take().and_then(|models| {
+            self.block_entities = block_entities.and_then(|models| {
                 BlockEntityRenderer::new(&gpu, &mut self.textures, &mut self.uploads, models)
                     .inspect_err(|e| eprintln!("[render] no block entities: {e}"))
                     .ok()
@@ -764,17 +783,12 @@ impl Renderer {
                 b.set_gui_glint_options(self.gui_glint_options);
             }
             // Without the GUI's sprites there is no HUD.
-            let vignette = assets.vignette.take();
-            let containers = std::mem::take(&mut assets.containers);
-            self.hud = assets
-                .gui
-                .take()
-                .map(|atlas| hud::Hud::new(atlas, vignette, containers));
-            let mut marks = BlockMarks::new(&mut self.textures, &mut self.uploads, &assets.cracks);
+            self.hud = gui.map(|atlas| hud::Hud::new(atlas, vignette, containers));
+            let mut marks = BlockMarks::new(&mut self.textures, &mut self.uploads, &cracks);
             marks.set_outline(self.block_outline);
             self.marks = Some(marks);
             // Without its picture, water is in front of nothing.
-            self.underwater = assets.underwater.as_ref().and_then(|i| {
+            self.underwater = underwater.and_then(|i| {
                 self.textures
                     .create_with(
                         &mut self.uploads,
@@ -784,14 +798,7 @@ impl Renderer {
                     )
                     .ok()
             });
-            self.world = Some(WorldRenderer::new(
-                &gpu,
-                &mut self.textures,
-                &mut self.uploads,
-                assets,
-                workers,
-                self.terrain_culling,
-            )?);
+            self.world = Some(world);
             self.set_terrain_draws(self.terrain_draws);
             if let Some(w) = &mut self.world {
                 w.set_smooth_lighting(self.smooth_lighting);
