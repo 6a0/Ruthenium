@@ -1571,6 +1571,26 @@ impl BlockEntityRenderer {
         Ok(())
     }
 
+    /// The items' vertex pool, as full as it is (for `--exercise-reloads`).
+    pub fn item_pool_stats(&self) -> ruthenium_gpu::PoolStats {
+        self.item_pool.stats()
+    }
+
+    /// Asks for the vertices of the first `count` items' models, as holding them does
+    /// (for `--exercise-reloads`, which holds no items).
+    pub fn want_items(&mut self, count: u32) {
+        let Some(items) = &self.items else {
+            return;
+        };
+        for mesh in 0..count {
+            let drawn = items.mesh(mesh).is_some_and(|m| !m.quads.is_empty());
+            if drawn && !self.item_ranges.contains_key(&mesh) {
+                self.item_ranges.insert(mesh, ItemRange::Wanted);
+                self.items_wanted.push(mesh);
+            }
+        }
+    }
+
     /// Stages the models, until that has worked once, and the glyphs that wait for it:
     /// before the frame's `UploadRing::record`.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {

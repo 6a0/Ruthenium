@@ -1516,6 +1516,28 @@ impl Renderer {
         self.textures.stats()
     }
 
+    /// Whether there are clouds to draw: the last picture of them could be read.
+    pub fn has_clouds(&self) -> bool {
+        self.clouds.is_some()
+    }
+
+    /// The items' vertex pool (for `--exercise-reloads`); none without block entities.
+    pub fn item_pool_stats(&self) -> Option<PoolStats> {
+        self.block_entities
+            .as_ref()
+            .map(BlockEntityRenderer::item_pool_stats)
+    }
+
+    /// Asks for the vertices of the first `count` items' models and stages them, as a
+    /// frame with those items in it does (for `--exercise-reloads`, which draws no world:
+    /// call it before a frame's [`Self::render`]).
+    pub fn exercise_items(&mut self, count: u32) {
+        if let Some(b) = &mut self.block_entities {
+            b.want_items(count);
+            b.stage(&mut self.textures, &mut self.uploads);
+        }
+    }
+
     /// Creates a texture and stages its levels (see [`TextureTable::create_with`]). A
     /// full upload ring or texture table ([`ruthenium_gpu::Error::try_again`]) is an error
     /// the caller retries in a later frame.
