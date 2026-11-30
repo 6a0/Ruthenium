@@ -863,11 +863,8 @@ impl DialogScreen {
         if let Some(f) = &footer {
             f.leaves(&mut order);
         }
-        let warning = order.iter().position(|&i| widgets[i].part == Part::Warning);
-        if let Some(at) = warning {
-            let w = order.remove(at);
-            order.insert(0, w);
-        }
+        // (The warning button's tab order group, -10, puts it first: where the header's
+        // place in the order has it already.)
         order.retain(|&i| widgets[i].part.focusable());
         Laid {
             size,
