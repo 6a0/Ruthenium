@@ -188,11 +188,23 @@ impl Layer {
         }
     }
 
+    /// The image the layer's blurred side is read from: the half-size one if [`Self::blur`]
+    /// drew it, else the sharp one. (Without a blur, as with Reduce Motion, the half-size
+    /// image may never have been drawn, and an image never drawn may not be sampled, even
+    /// at a weight of nothing.)
+    fn soft_source(&self, veil: &Veil) -> &Target {
+        if veil.menu_blur > 0.0 {
+            &self.a
+        } else {
+            &self.full
+        }
+    }
+
     /// The push constants that lay it over the window ([`PipelineId::Layer`]).
     pub fn push(&self, veil: &Veil) -> [u8; PUSH] {
         let mut b = blur_push(&self.full, [veil.menu_opacity, 0.0], 4);
         let soft = (veil.menu_blur / LAYER_COARSE).clamp(0.0, 1.0);
-        b[32..36].copy_from_slice(&self.a.id.index().to_ne_bytes());
+        b[32..36].copy_from_slice(&self.soft_source(veil).id.index().to_ne_bytes());
         b[36..40].copy_from_slice(&soft.to_ne_bytes());
         b
     }
@@ -367,16 +379,18 @@ mod tests {
         assert!(coming.wants_layer() && faint.wants_layer());
     }
 
-    #[test]
-    fn push_constants_are_laid_out_as_the_shader_says() {
-        let target = |index: u32| Target {
+    fn target(index: u32) -> Target {
+        Target {
             id: TextureId::MISSING,
             extent: vk::Extent2D {
                 width: 4 * index,
                 height: 2,
             },
-        };
-        let layer = Layer {
+        }
+    }
+
+    fn layer() -> Layer {
+        Layer {
             full: target(2),
             a: target(1),
             b: target(1),
@@ -385,7 +399,12 @@ mod tests {
                 width: 8,
                 height: 2,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn push_constants_are_laid_out_as_the_shader_says() {
+        let layer = layer();
         let float = |b: &[u8], at: usize| f32::from_ne_bytes(b[at..at + 4].try_into().unwrap());
         let mode = |b: &[u8]| u32::from_ne_bytes(b[20..24].try_into().unwrap());
         let b = layer.push(&Veil {
@@ -420,6 +439,23 @@ mod tests {
             (mode(&b), float(&b, 8), float(&b, 24), float(&b, 28)),
             (3, 2.0, 0.25, 0.75)
         );
+    }
+
+    #[test]
+    fn an_unblurred_layer_reads_no_image_it_did_not_draw() {
+        // Reduce Motion fades the menu without a blur: the half-size image is never drawn
+        // (it is undefined, and may not be sampled), so the sharp one stands in for it.
+        let layer = layer();
+        let fading = Veil {
+            menu_opacity: 0.5,
+            ..PLAIN
+        };
+        assert!(std::ptr::eq(layer.soft_source(&fading), &layer.full));
+        let blurred = Veil {
+            menu_blur: 0.5,
+            ..fading
+        };
+        assert!(std::ptr::eq(layer.soft_source(&blurred), &layer.a));
     }
 
     #[test]
