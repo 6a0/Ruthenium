@@ -1574,6 +1574,12 @@ impl BlockEntityRenderer {
     /// Stages the models, until that has worked once, and the glyphs that wait for it:
     /// before the frame's `UploadRing::record`.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        // The items' vertices a reload retired are taken back once the frames that drew
+        // them are done. (The pool's one page comes with the items' models: without it
+        // there is nothing to take back, and no page is to be made here.)
+        if self.item_pool.stats().pages > 0 {
+            self.item_pool.maintain(&uploads.completed());
+        }
         self.pages.stage(textures, uploads);
         self.skins.stage(textures, uploads);
         for id in self.trims.take_gone() {
