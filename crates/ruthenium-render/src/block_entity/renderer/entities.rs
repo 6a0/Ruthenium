@@ -669,6 +669,29 @@ fn fishing_hand_pos(
     ])
 }
 
+/// The block entity models a block display shows for a state of `kind`, with their poses
+/// (`BuiltInBlockModels`): a chest shut, a shulker box closed, a skull still and a
+/// banner's cloth hanging as at the start of its wave. None for a player's head, which
+/// would need its owner's skin, or a sign, whose text is not part of its model.
+fn display_models(kind: Kind, state: u32) -> Vec<(Model, Pose)> {
+    match kind {
+        Kind::Chest(_) => vec![(place::chest_half(state).0, Pose::Rest)],
+        Kind::Shulker(_) => vec![(Model::Shulker, Pose::Shulker(0.0))],
+        Kind::Skull { skull, .. } if skull != Skull::Player => {
+            vec![(Model::Skull(skull), Pose::Skull(0.0))]
+        }
+        Kind::Banner { wall: false, .. } => vec![
+            (Model::StandingBanner, Pose::Rest),
+            (Model::StandingFlag, Pose::Flag(0.0)),
+        ],
+        Kind::Banner { wall: true, .. } => vec![
+            (Model::WallBanner, Pose::Rest),
+            (Model::WallFlag, Pose::Flag(0.0)),
+        ],
+        Kind::Skull { .. } | Kind::Sign { .. } => Vec::new(),
+    }
+}
+
 /// Word-wraps styled characters into lines no wider than `max_width` pixels, each with
 /// its width (`Font.split`, `StringSplitter.splitLines`): a line ends at a newline, or
 /// where a character would take it past the width, at the last space before that
@@ -1570,21 +1593,31 @@ impl BlockEntityRenderer {
                     match &d.sub {
                         DisplaySub::Block { state } => {
                             let info = table.state(*state);
+                            // (`BlockModelRenderState.submit`: the display's light, or the
+                            // block's own where that is more.)
+                            let bl = light_pair.0.max(info.light_emission);
+                            let sl = if info.flags & StateInfo::EMISSIVE != 0 {
+                                15
+                            } else {
+                                light_pair.1
+                            };
+                            let bl = if info.flags & StateInfo::EMISSIVE != 0 {
+                                15
+                            } else {
+                                bl
+                            };
+                            // A block drawn as a block entity (a chest) shows that model,
+                            // which its block model (a particle picture) has no faces for.
+                            self.add_display_block_entity(
+                                *state,
+                                at,
+                                record_light(bl, sl),
+                                textures,
+                            );
                             if info.flags & StateInfo::DRAWN != 0
                                 && let Some((id, mesh)) =
                                     self.block_mesh(*state, MODEL_SEED, table, atlas_size)
                             {
-                                let bl = light_pair.0.max(info.light_emission);
-                                let sl = if info.flags & StateInfo::EMISSIVE != 0 {
-                                    15
-                                } else {
-                                    light_pair.1
-                                };
-                                let bl = if info.flags & StateInfo::EMISSIVE != 0 {
-                                    15
-                                } else {
-                                    bl
-                                };
                                 let tints = info.tints;
                                 self.add_item(
                                     id,
@@ -1724,6 +1757,74 @@ impl BlockEntityRenderer {
                 self.add_shadow(
                     here, from, radius, strength, away, frame, terrain, table, seen,
                 );
+            }
+        }
+    }
+
+    /// Adds the block entity model a block display shows for `state` at `at` (the block's
+    /// corner), if it has one (`BlockDisplayRenderer`, `SpecialBlockModelWrapper`): drawn in
+    /// `light`, without the lid's opening, a banner's patterns or a skull's owner.
+    fn add_display_block_entity(
+        &mut self,
+        state: u32,
+        at: Affine,
+        light: u32,
+        textures: &TextureTable,
+    ) {
+        let Some(kind) = Kind::of(state) else {
+            return;
+        };
+        let models = display_models(kind, state);
+        // The picture and layer the models are drawn with, as `Self::gather` draws them.
+        let (layer, texture) = match kind {
+            Kind::Chest(chest) => {
+                let half = place::chest_half(state).1;
+                let half = HALVES.iter().position(|h| *h == half).unwrap_or(0);
+                let texture = self.chests.get(&(chest, self.christmas, half)).copied();
+                (CUTOUT, texture)
+            }
+            Kind::Shulker(dye) => (
+                CUTOUT_FACES,
+                self.shulkers[dye.map_or(0, |d| usize::from(d) + 1)],
+            ),
+            Kind::Skull { skull, .. } => {
+                let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
+                (CUTOUT_FACES, self.skulls[i])
+            }
+            Kind::Banner { .. } => (SOLID, self.textures.get("banner/banner_base").copied()),
+            Kind::Sign { .. } => return,
+        };
+        let usable = |t: Option<TextureId>| t.filter(|t| textures.is_ready(*t));
+        let Some(texture) = usable(texture) else {
+            return;
+        };
+        // A banner's flag has its dye's colour over it (its base pattern).
+        let ground = match kind {
+            Kind::Banner { dye, .. } => usable(self.textures.get("banner/base").copied())
+                .map(|t| (t, record_colour(DYE_COLOURS[usize::from(dye)]))),
+            _ => None,
+        };
+        let outer = at.then_inner(place::transform(kind, state));
+        for (model, pose) in models {
+            let flag = matches!(model, Model::StandingFlag | Model::WallFlag);
+            self.parts.clear();
+            self.models.draw(model, pose, &mut self.parts);
+            for p in &self.parts {
+                let base = Some((layer, texture, WHITE));
+                let over = ground.filter(|_| flag).map(|(t, c)| (PATTERN, t, c));
+                for (layer, texture, colour) in [base, over].into_iter().flatten() {
+                    self.instances.push(Instance {
+                        batch: (layer, u32::from(p.over), p.first_quad),
+                        quads: p.quads,
+                        transform: outer.then_inner(p.transform),
+                        light,
+                        colour,
+                        texture,
+                        hurt: false,
+                        glint: Glint::None,
+                        source: 0,
+                    });
+                }
             }
         }
     }
@@ -2622,6 +2723,54 @@ mod tests {
                 assert!(row.iter().all(|c| c.is_finite()));
             }
         }
+    }
+
+    /// The first state of block `name` with `properties`.
+    fn block_state(name: &str, properties: &[(&str, &str)]) -> u32 {
+        use ruthenium_data::v26_3::blocks::{BlockState, STATE_COUNT};
+        (0..STATE_COUNT as u32)
+            .find(|&id| {
+                BlockState::from_id(id).unwrap().block().name() == name
+                    && properties
+                        .iter()
+                        .all(|(p, v)| ruthenium_sim::block::state::get(id, p) == Some(*v))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn block_displays_show_the_block_entity_models_of_their_states() {
+        let models = |name: &str, properties: &[(&str, &str)]| {
+            let state = block_state(name, properties);
+            Kind::of(state).map(|kind| display_models(kind, state))
+        };
+        let chest = |half| models("minecraft:chest", &[("facing", "east"), ("type", half)]);
+        assert_eq!(chest("single"), Some(vec![(Model::Chest, Pose::Rest)]));
+        assert_eq!(chest("left"), Some(vec![(Model::ChestLeft, Pose::Rest)]));
+        assert_eq!(
+            models("minecraft:ender_chest", &[]),
+            Some(vec![(Model::Chest, Pose::Rest)])
+        );
+        assert_eq!(
+            models("minecraft:red_shulker_box", &[]),
+            Some(vec![(Model::Shulker, Pose::Shulker(0.0))])
+        );
+        assert_eq!(
+            models("minecraft:zombie_wall_head", &[]),
+            Some(vec![(Model::Skull(Skull::Zombie), Pose::Skull(0.0))])
+        );
+        assert_eq!(
+            models("minecraft:white_wall_banner", &[]),
+            Some(vec![
+                (Model::WallBanner, Pose::Rest),
+                (Model::WallFlag, Pose::Flag(0.0))
+            ])
+        );
+        // A player's head has no owner here; a sign's text is not its model; a block of
+        // its own model has none.
+        assert_eq!(models("minecraft:player_head", &[]), Some(Vec::new()));
+        assert_eq!(models("minecraft:oak_sign", &[]), Some(Vec::new()));
+        assert_eq!(models("minecraft:stone", &[]), None);
     }
 
     /// The lines `text` is wrapped into at `max_width`, where every character is 6 wide but
