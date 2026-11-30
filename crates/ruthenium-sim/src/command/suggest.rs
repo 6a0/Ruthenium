@@ -519,6 +519,8 @@ impl CommandSuggestions {
         rect: Option<ListRect>,
         input: &mut dyn Input,
     ) -> bool {
+        // (The list's place is known once the HUD has drawn it; vanilla knows it from
+        // the start, so the mouse has not "moved" before then.)
         let (Some(list), Some(rect)) = (&mut self.list, rect) else {
             return false;
         };
@@ -713,6 +715,12 @@ mod tests {
         assert!(cs.list().is_none());
         assert_eq!(cs.key(Key::Tab, false, &mut f, &mut w.ctx()), (true, false));
         assert_eq!(texts(&cs), ["tick", "time", "title"]);
+        // (Literals are matched ignoring case.)
+        let mut upper = field("/TI");
+        let mut other = CommandSuggestions::new();
+        other.edited(&mut upper, &mut w.ctx());
+        other.key(Key::Tab, false, &mut upper, &mut w.ctx());
+        assert_eq!(texts(&other), ["tick", "time", "title"]);
         assert_eq!((f.value.as_str(), f.ghost.as_deref()), ("/ti", Some("ck")));
         // Tab again puts it in; then each Tab goes on to the next, Shift+Tab back.
         assert_eq!(cs.key(Key::Tab, false, &mut f, &mut w.ctx()), (true, true));
@@ -839,6 +847,14 @@ mod tests {
         cs.key(Key::Down, false, &mut f, &mut w.ctx());
         assert!(cs.hover((20, 118), rect, &mut f));
         assert_eq!(cs.list().unwrap().current, 2);
+        // A new list under a pointer that stands still: its line is selected once the
+        // list has been drawn (vanilla's first frame of it).
+        cs.key(Key::Escape, false, &mut f, &mut w.ctx());
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert!(!cs.hover((20, 118), None, &mut f));
+        assert_eq!(cs.list().unwrap().current, 0);
+        assert!(cs.hover((20, 118), rect, &mut f));
+        assert_eq!(cs.list().unwrap().current, 1);
         // On a line's edge it is not over it (`>` and `<`).
         assert!(!cs.hover((20, 112), rect, &mut f));
         assert_eq!(

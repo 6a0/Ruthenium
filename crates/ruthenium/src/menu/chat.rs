@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn up_and_down_move_in_the_list_while_it_is_up_and_in_the_history_else() {
-        let h = history(&["/tp Steve"]);
+        let h = history(&["/ti", "/tp Steve"]);
         let clip = Clip::default();
         let mut w = Suggest::new();
         let mut s = ChatScreen::new("", &h);
@@ -1290,11 +1290,15 @@ mod tests {
             (s.text(), s.input(Instant::now()).suggestion),
             ("/t", Some("p".into()))
         );
-        // Escape, then Up: the history; its message shows no list until it is edited.
+        // Escape, then Up: the history; its messages show no list until edited.
         key(&mut s, &mut w, SCANCODE_ESCAPE);
         key(&mut s, &mut w, SCANCODE_UP);
         assert_eq!(s.text(), "/tp Steve");
         assert!(listed(&s).is_empty());
+        key(&mut s, &mut w, SCANCODE_UP);
+        assert_eq!(s.text(), "/ti");
+        assert!(listed(&s).is_empty());
+        key(&mut s, &mut w, SCANCODE_DOWN);
         // The command's colours: grey, then the argument in aqua.
         assert_eq!(
             s.input(Instant::now()).colours,
