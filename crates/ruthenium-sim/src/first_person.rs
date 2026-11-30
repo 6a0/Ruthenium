@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use ruthenium_javamath::random::JavaRandom;
+
 use crate::avatar::{SkinSource, Swing, SwingState};
 use crate::item::Stack;
 
@@ -147,6 +149,8 @@ pub struct FirstPersonRecord {
     /// How long each hand's item takes to use, and a crossbow in it to load, in ticks.
     pub use_duration: [i32; 2],
     pub charge_duration: [i32; 2],
+    /// The item a totem's pop holds up before the eyes, while it does.
+    pub item_activation: Option<ItemActivationRecord>,
 }
 
 impl Default for FirstPersonRecord {
@@ -179,6 +183,7 @@ impl Default for FirstPersonRecord {
             use_remaining: 0,
             use_duration: [0; 2],
             charge_duration: [0; 2],
+            item_activation: None,
         }
     }
 }
@@ -318,6 +323,80 @@ impl FirstPerson {
         }
         r.heights = self.heights;
     }
+}
+
+/// `ItemActivation.ANIMATION_LENGTH`: the ticks an activated item is shown for.
+pub const ITEM_ACTIVATION_TICKS: i32 = 40;
+
+/// `ItemActivation`: the item that saved the local player from death (entity event 35,
+/// a totem's pop), held up before its eyes for two seconds. Kept by the play listener's
+/// level, as vanilla's goes from the old player to the new one in `handleRespawn`; gone
+/// with the level (`GameRenderer.resetData`).
+#[derive(Debug, Clone)]
+pub struct ItemActivation {
+    item: Option<Stack>,
+    ticks: i32,
+    off: (f32, f32),
+    /// The player's own random numbers (`Entity.random`, unseeded in vanilla).
+    random: JavaRandom,
+}
+
+/// What drawing needs of an [`ItemActivation`] under way (`ItemActivationRenderState`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemActivationRecord {
+    pub item: Stack,
+    /// The ticks it has left, 40 to 1.
+    pub ticks: i32,
+    /// Where it sways to, each from -1 to 1 (`offX`, `offY`).
+    pub off: (f32, f32),
+}
+
+impl ItemActivation {
+    pub fn new(seed: i64) -> ItemActivation {
+        ItemActivation {
+            item: None,
+            ticks: 0,
+            off: (0.0, 0.0),
+            random: JavaRandom::new(seed),
+        }
+    }
+
+    /// `activate`: `item` is shown from the start, swaying to a side of its own.
+    pub fn activate(&mut self, item: Stack) {
+        self.item = Some(item);
+        self.ticks = ITEM_ACTIVATION_TICKS;
+        let x = self.random.next_float() * 2.0 - 1.0;
+        let y = self.random.next_float() * 2.0 - 1.0;
+        self.off = (x, y);
+    }
+
+    /// `tick` (`GameRenderer.tick`, while the level runs normally).
+    pub fn tick(&mut self) {
+        if self.ticks > 0 {
+            self.ticks -= 1;
+            if self.ticks == 0 {
+                self.item = None;
+            }
+        }
+    }
+
+    /// `isActive`: what is shown now.
+    pub fn record(&self) -> Option<ItemActivationRecord> {
+        let item = self.item.as_ref().filter(|_| self.ticks > 0)?;
+        Some(ItemActivationRecord {
+            item: item.clone(),
+            ticks: self.ticks,
+            off: self.off,
+        })
+    }
+}
+
+/// `ClientPacketListener.findTotem`: the first hand (the main hand, then the other) whose
+/// stack has `death_protection`; with none, the caller shows a plain totem.
+pub fn find_totem<'a>(main: &'a Stack, off: &'a Stack) -> Option<&'a Stack> {
+    [main, off]
+        .into_iter()
+        .find(|s| !s.is_empty() && s.c.death_protection)
 }
 
 /// A block someone is breaking (`BlockDestructionProgress`).

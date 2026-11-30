@@ -507,6 +507,8 @@ pub struct Components {
     pub spin_attack_strength: f32,
     /// `glider`: worn in its equippable slot, it lets the player glide.
     pub glider: bool,
+    /// `death_protection`: it saves its holder from death, as a totem does.
+    pub death_protection: bool,
     /// `getUseDuration`, worked out when the stack was made.
     pub use_duration: i32,
     /// Loading time after applying this stack's enchantments.
@@ -741,6 +743,7 @@ impl Components {
                 Some(Kind::Compostable) => self.compostable = false,
                 Some(Kind::JukeboxPlayable) => self.jukebox_playable = false,
                 Some(Kind::Glider) => self.glider = false,
+                Some(Kind::DeathProtection) => self.death_protection = false,
                 Some(Kind::ItemModel) => self.item_model = None,
                 Some(Kind::DyedColor) => self.dyed_color = None,
                 Some(Kind::EnchantmentGlintOverride) => self.glint_override = None,
@@ -926,6 +929,7 @@ impl Components {
                 }
                 Component::StoredEnchantments(e) => self.stored_enchantments = e.clone(),
                 Component::Glider => self.glider = true,
+                Component::DeathProtection => self.death_protection = true,
                 Component::Tool {
                     rules,
                     default_mining_speed,
@@ -1657,6 +1661,7 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
     c.compostable = has("minecraft:compostable");
     c.jukebox_playable = has("minecraft:jukebox_playable");
     c.glider = has("minecraft:glider");
+    c.death_protection = has("minecraft:death_protection");
     c.cooking_fuel = has("minecraft:cooking_fuel");
     c.brewing_fuel = has("minecraft:brewing_fuel");
     c.enchantable = has("minecraft:enchantable");

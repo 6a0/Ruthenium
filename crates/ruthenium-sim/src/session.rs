@@ -922,6 +922,20 @@ const LEVEL_EVENT_RECORD_STARTS: i32 = 1010;
 /// `EntityEvent.USE_ITEM_COMPLETE`.
 const ENTITY_EVENT_USE_ITEM_COMPLETE: u8 = 9;
 
+/// `new ItemStack(Items.TOTEM_OF_UNDYING)`: what a pop shows when neither hand holds
+/// anything with `death_protection`.
+fn totem_of_undying(physics: Option<&Physics>) -> crate::item::Stack {
+    let id = ruthenium_data::v26_3::registries::Item::TotemOfUndying.id() as i32;
+    match physics {
+        Some(p) => p.items.new_stack(id, 1),
+        None => crate::item::Stack {
+            item: id,
+            count: 1,
+            ..crate::item::Stack::empty()
+        },
+    }
+}
+
 /// What the game thread knows of the level it is in.
 #[derive(Debug)]
 struct World {
@@ -965,6 +979,9 @@ struct World {
     /// Chunks the server forgot while the player was dead, kept for drawing until it
     /// lives again (or the server sends them anew).
     forgotten_while_dead: Vec<(i32, i32)>,
+    /// The item a totem's pop holds up before the eyes: the level's, so it stays
+    /// through a respawn.
+    item_activation: first_person::ItemActivation,
 }
 
 impl World {
@@ -1028,6 +1045,7 @@ impl World {
             placements: 0,
             destruction: Destruction::default(),
             forgotten_while_dead: Vec::new(),
+            item_activation: first_person::ItemActivation::new(now ^ 0x5DEE_CE66),
         }
     }
 }
@@ -1544,6 +1562,7 @@ impl Game {
                 s.camera_eye = camera_eye;
                 let r = &mut s.first_person;
                 p.first_person.record(r);
+                r.item_activation = w.item_activation.record();
                 if !Arc::ptr_eq(&r.skin, own_skin) {
                     r.skin = own_skin.clone();
                 }
@@ -2257,6 +2276,11 @@ impl Game {
         let Some(w) = &mut self.world else {
             return;
         };
+        // `gameRenderer.tick`, while the level runs normally: the item a totem showed
+        // goes on.
+        if !w.frozen {
+            w.item_activation.tick();
+        }
         let Some(physics) = &self.physics else {
             self.use_keys = UseKeys {
                 use_down: self.use_keys.use_down,
@@ -3279,6 +3303,16 @@ impl Game {
                     && entity_id == w.player.entity_id
                 {
                     match event {
+                        // `handleEntityEvent`: the item that saved the player is shown
+                        // (`displayItemActivation(findTotem(player))`).
+                        crate::sound::ENTITY_EVENT_TOTEM => {
+                            let p = &w.player;
+                            let shown =
+                                first_person::find_totem(p.hand(Hand::Main), p.hand(Hand::Off))
+                                    .cloned()
+                                    .unwrap_or_else(|| totem_of_undying(self.physics.as_ref()));
+                            w.item_activation.activate(shown);
+                        }
                         2 => {
                             let last = &mut w.player.first_person.last_kinetic_hit;
                             if last.is_none_or(|time| w.game_time.saturating_sub(time) > 10) {
@@ -5062,6 +5096,129 @@ mod tests {
             });
             assert_eq!(pieces(&r.frame(50)), [item; 5], "{name}");
         }
+    }
+
+    /// The prepared game's totem has `death_protection` by default; a stick has not.
+    #[test]
+    fn a_totem_protects_from_death_by_default() {
+        use ruthenium_data::v26_3::registries::Item;
+        let Some(physics) = physics() else {
+            return;
+        };
+        assert!(totem_of_undying(Some(&physics)).c.death_protection);
+        let stick = physics.items.new_stack(Item::Stick.id() as i32, 1);
+        assert!(!stick.c.death_protection);
+    }
+
+    /// A totem's pop on the local player (entity event 35) holds up the totem in its
+    /// hand for 40 ticks, counted down while the level runs normally; with none in hand,
+    /// a plain totem. The main hand's comes first; anyone else's pop shows nothing, and
+    /// the item stays through a respawn.
+    #[test]
+    fn a_totems_pop_holds_the_totem_up_for_two_seconds() {
+        use crate::first_person::ITEM_ACTIVATION_TICKS;
+        use ruthenium_data::v26_3::registries::Item;
+        let mut r = start(None);
+        r.frame(50);
+        let id = r.game.world.as_ref().unwrap().player.entity_id;
+        let shown = |f: &Frame| {
+            f.player
+                .first_person
+                .item_activation
+                .as_ref()
+                .map(|a| (a.item.item, a.ticks))
+        };
+        let pop = |r: &mut Rig, entity_id: i32| {
+            r.packet(play::Clientbound::EntityEvent {
+                entity_id,
+                event: 35,
+            });
+        };
+        // Someone else's pop is theirs.
+        pop(&mut r, id + 77);
+        assert_eq!(shown(&r.frame(0)), None);
+        // Nothing in hand: a plain totem, from the start.
+        let totem = Item::TotemOfUndying.id() as i32;
+        pop(&mut r, id);
+        assert_eq!(shown(&r.frame(0)), Some((totem, ITEM_ACTIVATION_TICKS)));
+        let off = r
+            .frame(0)
+            .player
+            .first_person
+            .item_activation
+            .as_ref()
+            .unwrap()
+            .off;
+        assert!((-1.0..1.0).contains(&off.0) && (-1.0..1.0).contains(&off.1));
+        // One tick a frame of 50 ms, to the last.
+        for left in (1..ITEM_ACTIVATION_TICKS).rev() {
+            assert_eq!(shown(&r.frame(50)), Some((totem, left)));
+        }
+        assert_eq!(shown(&r.frame(50)), None);
+        // What has `death_protection` in a hand is what saved the player: the main
+        // hand's before the other's.
+        let saving = |item: i32| crate::item::Stack {
+            identity: 1,
+            item,
+            count: 1,
+            c: Arc::new(crate::item::Components {
+                death_protection: true,
+                ..Default::default()
+            }),
+            ..crate::item::Stack::empty()
+        };
+        let (paper, stick) = (Item::Paper.id() as i32, Item::Stick.id() as i32);
+        let inventory = &mut r.game.world.as_mut().unwrap().player.inventory;
+        inventory.set(40, saving(paper));
+        pop(&mut r, id);
+        assert_eq!(shown(&r.frame(0)), Some((paper, ITEM_ACTIVATION_TICKS)));
+        let inventory = &mut r.game.world.as_mut().unwrap().player.inventory;
+        inventory.set(0, saving(stick));
+        pop(&mut r, id);
+        assert_eq!(shown(&r.frame(0)), Some((stick, ITEM_ACTIVATION_TICKS)));
+        // A plain stick is no totem.
+        let inventory = &mut r.game.world.as_mut().unwrap().player.inventory;
+        inventory.set(
+            0,
+            crate::item::Stack {
+                identity: 2,
+                item: stick,
+                count: 1,
+                ..crate::item::Stack::empty()
+            },
+        );
+        pop(&mut r, id);
+        assert_eq!(shown(&r.frame(0)), Some((paper, ITEM_ACTIVATION_TICKS)));
+        // A frozen game holds it where it is.
+        r.packet(play::Clientbound::TickingState {
+            tick_rate: 20.0,
+            frozen: true,
+        });
+        for _ in 0..5 {
+            assert_eq!(shown(&r.frame(50)), Some((paper, ITEM_ACTIVATION_TICKS)));
+        }
+        r.packet(play::Clientbound::TickingState {
+            tick_rate: 20.0,
+            frozen: false,
+        });
+        assert_eq!(
+            shown(&r.frame(50)),
+            Some((paper, ITEM_ACTIVATION_TICKS - 1))
+        );
+        // Through a respawn it goes on.
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        assert_eq!(
+            shown(&r.frame(50)),
+            Some((paper, ITEM_ACTIVATION_TICKS - 2))
+        );
+        // Back to configuration: gone with the level.
+        r.packet(play::Clientbound::StartConfiguration);
+        r.game.phase = Phase::Play;
+        r.packet(login());
+        assert_eq!(shown(&r.frame(50)), None);
     }
 
     /// The player's own hands: the first hit knocks one piece off the face hit, and a
