@@ -18,6 +18,8 @@ use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::AttackIndicator;
 use ruthenium_ui::modern::{ControlSpec, SectionSpec, SettingSpec};
 
+use crate::vanilla_options::VanillaOptions;
+
 /// Vanilla's frame-rate slider: 10 to 250 FPS in steps of 10, then Unlimited
 /// (`Options.framerateLimit`, 10..260 where 260 means unlimited).
 pub const FPS_STEP: u32 = 10;
@@ -85,7 +87,7 @@ const GLINT_SPEED: u32 = 50;
 const GLINT_STRENGTH: u32 = 75;
 
 /// The game's own options, as vanilla has them, as far as there are any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GameOptions {
     /// From top to bottom, in degrees.
     pub fov: u32,
@@ -109,6 +111,21 @@ pub struct GameOptions {
     pub weather_radius: u32,
     /// Particles: all of them, fewer, or the least.
     pub particles: ParticleStatus,
+    /// How far the world is drawn and asked of the server, in chunks (`renderDistance`).
+    pub render_distance: u32,
+    /// The Brightness option (`gamma`), 0 to 1, exactly as vanilla keeps it.
+    pub brightness: f64,
+    /// Over how many columns each way biome colours are blended (`biomeBlendRadius`,
+    /// 0 to 7).
+    pub biome_blend: u32,
+    /// How far entities are drawn, against the usual (`entityDistanceScaling`, 0.5 to 5
+    /// in quarters).
+    pub entity_distance: f64,
+    /// How long a new section fades in, in seconds (`chunkSectionFadeInTime`, 0 to 2 in
+    /// twentieths).
+    pub chunk_fade: f64,
+    /// The block outline drawn cyan over black (`highContrastBlockOutline`).
+    pub high_contrast_outline: bool,
 }
 
 impl Default for GameOptions {
@@ -128,6 +145,12 @@ impl Default for GameOptions {
             cloud_distance: CLOUD_DISTANCE_MAX,
             weather_radius: weather::MAX_RADIUS,
             particles: ParticleStatus::All,
+            render_distance: RENDER_DISTANCE,
+            brightness: 0.5,
+            biome_blend: 2,
+            entity_distance: 1.0,
+            chunk_fade: 0.75,
+            high_contrast_outline: false,
         }
     }
 }
@@ -138,6 +161,24 @@ const PARTICLES: [(ParticleStatus, &str, &str); 3] = [
     (ParticleStatus::Decreased, "decreased", "Decreased"),
     (ParticleStatus::Minimal, "minimal", "Minimal"),
 ];
+
+/// Vanilla's Render Distance slider, in chunks (its maximum with a gigabyte of memory or
+/// more, `Options`' constructor).
+const RENDER_DISTANCE_MIN: u32 = 2;
+const RENDER_DISTANCE_MAX: u32 = 32;
+const RENDER_DISTANCE: u32 = 12;
+/// Biome Blend's largest radius.
+const BIOME_BLEND_MAX: u32 = 7;
+/// Entity Distance's slider: quarters from 0.5 to 5 (`IntRange(2, 20)` over 4).
+const ENTITY_DISTANCE_STEPS: (u32, u32) = (2, 20);
+/// Chunk Fade Time's slider: twentieths of a second up to 2 (`IntRange(0, 40)` over 20).
+const CHUNK_FADE_STEPS: u32 = 40;
+/// Sprint Window: up to 10 ticks, 7 until set.
+const SPRINT_WINDOW_MAX: u32 = 10;
+const SPRINT_WINDOW: u32 = 7;
+/// Scroll Sensitivity's slider: hundredths of a power of ten from -2 to 1
+/// (`Options.logMouse`).
+const WHEEL_STEPS: (i32, i32) = (-200, 100);
 
 /// Vanilla's Cloud Distance slider, in chunks.
 const CLOUD_DISTANCE_MIN: u32 = 2;
@@ -196,7 +237,52 @@ pub struct Settings {
     /// Tooltips say how worn an item is, what it is and how many components it has
     /// (vanilla's `advancedItemTooltips`, which the debug key's F3 + H flips).
     pub advanced_tooltips: bool,
+    /// Attack and Use toggle instead of being held (vanilla's `toggleAttack`,
+    /// `toggleUse`).
+    pub toggle_attack: bool,
+    pub toggle_use: bool,
+    /// Ticks within which a second tap of forward starts a sprint (`sprintWindow`; 0:
+    /// never).
+    pub sprint_window: u32,
+    /// What the wheel's motion is multiplied by (`mouseWheelSensitivity`, 0.01 to 10,
+    /// exactly as vanilla keeps it), and whether any motion counts as one notch
+    /// (`discrete_mouse_scroll`).
+    pub wheel_sensitivity: f64,
+    pub discrete_scroll: bool,
+    /// What of the skin is shown, and the main hand (Skin Customization).
+    pub skin: SkinOptions,
+    /// Servers may name the player in their status (`allowServerListing`).
+    pub allow_server_listing: bool,
 }
+
+/// Skin Customization: the parts of the skin shown (`PlayerModelPart`'s bits: cape,
+/// jacket, left sleeve, right sleeve, left and right pants leg, hat) and the main hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkinOptions {
+    pub parts: u8,
+    pub left_handed: bool,
+}
+
+impl Default for SkinOptions {
+    fn default() -> SkinOptions {
+        SkinOptions {
+            parts: 0x7F,
+            left_handed: false,
+        }
+    }
+}
+
+/// The skin's parts by bit: their keys in the file (and in vanilla's `modelPart_` lines),
+/// and their names (`options.modelPart.*`).
+const MODEL_PARTS: [(&str, &str); 7] = [
+    ("cape", "Cape"),
+    ("jacket", "Jacket"),
+    ("left_sleeve", "Left Sleeve"),
+    ("right_sleeve", "Right Sleeve"),
+    ("left_pants_leg", "Left Pant Leg"),
+    ("right_pants_leg", "Right Pant Leg"),
+    ("hat", "Hat"),
+];
 
 /// Vanilla's volume sliders (`soundCategory_*`): any value from 0 to 1, kept exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -284,6 +370,13 @@ impl Default for Settings {
             save_chat_drafts: false,
             operator_items_tab: false,
             advanced_tooltips: false,
+            toggle_attack: false,
+            toggle_use: false,
+            sprint_window: SPRINT_WINDOW,
+            wheel_sensitivity: 1.0,
+            discrete_scroll: false,
+            skin: SkinOptions::default(),
+            allow_server_listing: true,
         }
     }
 }
@@ -325,18 +418,52 @@ pub enum Row {
     /// A category's volume.
     Volume(SoundSource),
     SaveChatDrafts,
+    Brightness,
+    RenderDistance,
+    BiomeBlend,
+    EntityDistance,
+    ChunkFade,
+    HighContrastOutline,
+    ToggleAttack,
+    ToggleUse,
+    SprintWindow,
+    WheelSensitivity,
+    DiscreteScroll,
+    OperatorItemsTab,
+    /// A part of the skin shown or not, by its bit.
+    ModelPart(u8),
+    MainHand,
+    AllowServerListing,
 }
 
-/// The Controls page: the mouse, Sneak and Sprint (hold or toggle), Reset Keys, then
-/// every key binding under its heading in the order vanilla lists them.
-const CONTROLS: [Row; 6 + Category::ALL.len() + keybinds::COUNT] = {
-    let mut rows = [Row::Sensitivity; 6 + Category::ALL.len() + keybinds::COUNT];
-    rows[1] = Row::InvertX;
-    rows[2] = Row::InvertY;
-    rows[3] = Row::ToggleSneak;
-    rows[4] = Row::ToggleSprint;
-    rows[5] = Row::ResetKeys;
-    let (mut n, mut i) = (6, 0);
+/// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
+/// then `ControlsScreen`'s, then Reset Keys.
+const CONTROLS_HEAD: [Row; 12] = [
+    Row::Sensitivity,
+    Row::WheelSensitivity,
+    Row::DiscreteScroll,
+    Row::InvertX,
+    Row::InvertY,
+    Row::ToggleSneak,
+    Row::ToggleSprint,
+    Row::ToggleAttack,
+    Row::ToggleUse,
+    Row::SprintWindow,
+    Row::OperatorItemsTab,
+    Row::ResetKeys,
+];
+
+/// The Controls page: the mouse, Sneak, Sprint, Attack and Use (hold or toggle), the
+/// sprint window and the operator tab, Reset Keys, then every key binding under its
+/// heading in the order vanilla lists them.
+const CONTROLS: [Row; CONTROLS_HEAD.len() + Category::ALL.len() + keybinds::COUNT] = {
+    let mut rows = [Row::Sensitivity; CONTROLS_HEAD.len() + Category::ALL.len() + keybinds::COUNT];
+    let mut h = 0;
+    while h < CONTROLS_HEAD.len() {
+        rows[h] = CONTROLS_HEAD[h];
+        h += 1;
+    }
+    let (mut n, mut i) = (CONTROLS_HEAD.len(), 0);
     let mut last = None;
     while i < keybinds::COUNT {
         let a = Action::SORTED[i];
@@ -406,37 +533,45 @@ pub const RUTHENIUM: [Group; 2] = [
     ("Menus", &[Row::ReduceMotion]),
 ];
 
-/// What vanilla has too, under vanilla's headings. Those without any are to come.
+/// What vanilla has too, under vanilla's headings and in the order of vanilla's screens
+/// (Video: FOV from the options screen itself, then `VideoSettingsScreen`'s display,
+/// quality and preferences). Those without any are to come.
 pub const GAME: [Group; 9] = [
     (
         "Video",
         &[
             Row::Fov,
+            Row::MaxFps,
+            Row::Vsync,
             Row::GuiScale,
             Row::MenuSize,
-            Row::Vsync,
-            Row::MaxFps,
             Row::Fullscreen,
-            Row::AttackIndicator,
-            Row::ViewBobbing,
-            Row::EntityShadows,
+            Row::Brightness,
+            Row::BiomeBlend,
+            Row::RenderDistance,
             Row::Clouds,
+            Row::Particles,
+            Row::EntityShadows,
+            Row::EntityDistance,
             Row::CloudDistance,
             Row::WeatherRadius,
-            Row::Particles,
             Row::Vignette,
+            Row::AttackIndicator,
+            Row::ChunkFade,
         ],
     ),
     ("Controls", &CONTROLS),
-    ("Online", &[]),
+    ("Online", &[Row::AllowServerListing]),
     ("Resources", &[]),
     (
         "Accessibility",
         &[
-            Row::DamageTilt,
+            Row::ViewBobbing,
             Row::FovEffects,
+            Row::DamageTilt,
             Row::GlintSpeed,
             Row::GlintStrength,
+            Row::HighContrastOutline,
         ],
     ),
     (
@@ -456,7 +591,19 @@ pub const GAME: [Group; 9] = [
         ],
     ),
     ("Chat", &[Row::SaveChatDrafts]),
-    ("Skin", &[]),
+    (
+        "Skin",
+        &[
+            Row::ModelPart(0),
+            Row::ModelPart(1),
+            Row::ModelPart(2),
+            Row::ModelPart(3),
+            Row::ModelPart(4),
+            Row::ModelPart(5),
+            Row::ModelPart(6),
+            Row::MainHand,
+        ],
+    ),
     ("Language", &[]),
 ];
 
@@ -500,6 +647,13 @@ impl Settings {
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(default)
         };
+        fn float(t: Option<&toml::Table>, key: &str) -> Option<f64> {
+            match get(t, key)? {
+                toml::Value::Float(v) => Some(*v),
+                toml::Value::Integer(n) => Some(*n as f64),
+                _ => None,
+            }
+        }
         let max_fps = match get(display, "max_fps") {
             Some(toml::Value::String(s)) if s == "unlimited" => None,
             Some(toml::Value::Integer(n)) => u32::try_from(*n)
@@ -567,7 +721,53 @@ impl Settings {
                 .and_then(toml::Value::as_str)
                 .and_then(|s| PARTICLES.into_iter().find(|p| p.1 == s))
                 .map_or(g.particles, |p| p.0),
+            render_distance: number(
+                "render_distance",
+                RENDER_DISTANCE_MIN..=RENDER_DISTANCE_MAX,
+                g.render_distance,
+            ),
+            brightness: float(game, "brightness")
+                .filter(|v| (0.0..=1.0).contains(v))
+                .unwrap_or(g.brightness),
+            biome_blend: number("biome_blend", 0..=BIOME_BLEND_MAX, g.biome_blend),
+            entity_distance: float(game, "entity_distance")
+                .map(|v| v * 4.0)
+                .filter(|q| {
+                    q.fract() == 0.0
+                        && (f64::from(ENTITY_DISTANCE_STEPS.0)..=f64::from(ENTITY_DISTANCE_STEPS.1))
+                            .contains(q)
+                })
+                .map_or(g.entity_distance, |q| q / 4.0),
+            chunk_fade: float(game, "chunk_fade")
+                .map(|v| (v * 20.0).round())
+                .filter(|s| (0.0..=f64::from(CHUNK_FADE_STEPS)).contains(s))
+                .map_or(g.chunk_fade, |s| s / 20.0),
+            high_contrast_outline: flag(game, "high_contrast_outline", g.high_contrast_outline),
         };
+        let skin_section = section("skin");
+        let mut skin = d.skin;
+        for (bit, (key, _)) in MODEL_PARTS.iter().enumerate() {
+            if let Some(on) = get(skin_section, key).and_then(toml::Value::as_bool) {
+                skin.parts = skin.parts & !(1 << bit) | u8::from(on) << bit;
+            }
+        }
+        skin.left_handed = match get(skin_section, "main_hand").and_then(toml::Value::as_str) {
+            Some("left") => true,
+            Some("right") => false,
+            _ => d.skin.left_handed,
+        };
+        let wheel_sensitivity = float(controls, "wheel_sensitivity")
+            .filter(|v| {
+                (crate::vanilla_options::log_mouse(WHEEL_STEPS.0)
+                    ..=crate::vanilla_options::log_mouse(WHEEL_STEPS.1))
+                    .contains(v)
+            })
+            .unwrap_or(d.wheel_sensitivity);
+        let sprint_window = get(controls, "sprint_window")
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n <= SPRINT_WINDOW_MAX)
+            .unwrap_or(d.sprint_window);
         let toggle_sneak = flag(controls, "toggle_sneak", d.toggle_sneak);
         let toggle_sprint = flag(controls, "toggle_sprint", d.toggle_sprint);
         let mut keys = d.keys;
@@ -600,6 +800,13 @@ impl Settings {
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
+            toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
+            toggle_use: flag(controls, "toggle_use", d.toggle_use),
+            sprint_window,
+            wheel_sensitivity,
+            discrete_scroll: flag(controls, "discrete_scroll", d.discrete_scroll),
+            skin,
+            allow_server_listing: flag(multiplayer, "allow_server_listing", d.allow_server_listing),
         })
     }
 
@@ -702,7 +909,6 @@ impl Settings {
         if let Some(spec) = self.key_spec(row, &KeyNaming::PLAIN) {
             return spec;
         }
-        let percents = |last: u32| (0..=last).map(|p| format!("{p}%")).collect();
         let percents_or_off = || {
             std::iter::once("Off".to_owned())
                 .chain((1..=100).map(|p| format!("{p}%")))
@@ -774,10 +980,19 @@ impl Settings {
             Row::ViewBobbing => ("View Bobbing", "The view sways with your steps", Switch),
             Row::EntityShadows => ("Entity Shadows", "Shadows under players", Switch),
             Row::Vignette => ("Vignette", "The corners darken in the dark", Switch),
+            // (`options.sensitivity.min` and `.max` at the ends, else twice the value.)
             Row::Sensitivity => (
                 "Sensitivity",
                 "How far the mouse turns the view",
-                Slider(percents(SENSITIVITY_STEPS as u32)),
+                Slider(
+                    (0..=SENSITIVITY_STEPS)
+                        .map(|p| match p {
+                            0 => "*yawn*".to_owned(),
+                            SENSITIVITY_STEPS => "HYPERSPEED!!!".to_owned(),
+                            p => format!("{p}%"),
+                        })
+                        .collect(),
+                ),
             ),
             Row::InvertX => ("Invert Mouse X", "Left turns right", Switch),
             Row::InvertY => ("Invert Mouse Y", "Up looks down", Switch),
@@ -793,7 +1008,7 @@ impl Settings {
             Row::DamageTilt => (
                 "Damage Tilt",
                 "How far the view tilts when you are hurt",
-                Slider(percents(100)),
+                Slider(percents_or_off()),
             ),
             Row::Clouds => (
                 "Clouds",
@@ -826,7 +1041,7 @@ impl Settings {
             Row::FovEffects => (
                 "FOV Effects",
                 "How far speed and fluids change the view",
-                Slider(percents(100)),
+                Slider(percents_or_off()),
             ),
             // (`percentValueOrOffLabel`.)
             Row::GlintSpeed => (
@@ -843,6 +1058,131 @@ impl Settings {
             Row::SaveChatDrafts => (
                 "Save Unsent Chats",
                 "Unsent messages will be saved and can be sent the next time chat is opened.",
+                Switch,
+            ),
+            // (`options.gamma`: its words at 0, 50 and 100.)
+            Row::Brightness => (
+                "Brightness",
+                "How bright dark places are",
+                Slider(
+                    (0..=100)
+                        .map(|p| match p {
+                            0 => "Moody".to_owned(),
+                            50 => "Default".to_owned(),
+                            100 => "Bright".to_owned(),
+                            p => p.to_string(),
+                        })
+                        .collect(),
+                ),
+            ),
+            Row::RenderDistance => (
+                "Render Distance",
+                "How far around you the world is drawn",
+                Slider(
+                    (RENDER_DISTANCE_MIN..=RENDER_DISTANCE_MAX)
+                        .map(|c| format!("{c} chunks"))
+                        .collect(),
+                ),
+            ),
+            // (`options.biomeBlendRadius.<2r + 1>`.)
+            Row::BiomeBlend => (
+                "Biome Blend",
+                "How far biome colours blend",
+                Slider(
+                    [
+                        "OFF (Fastest)",
+                        "3x3 (Fast)",
+                        "5x5 (Normal)",
+                        "7x7 (High)",
+                        "9x9 (Very High)",
+                        "11x11 (Extreme)",
+                        "13x13 (Showoff)",
+                        "15x15 (Maximum)",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ),
+            ),
+            Row::EntityDistance => (
+                "Entity Distance",
+                "How far away entities are drawn",
+                Slider(
+                    (ENTITY_DISTANCE_STEPS.0..=ENTITY_DISTANCE_STEPS.1)
+                        .map(|q| format!("{}%", q * 25))
+                        .collect(),
+                ),
+            ),
+            // (`options.chunkFade.none`, `options.chunkFade.seconds` with two places.)
+            Row::ChunkFade => (
+                "Chunk Fade Time",
+                "How long new chunks fade in",
+                Slider(
+                    (0..=CHUNK_FADE_STEPS)
+                        .map(|s| match s {
+                            0 => "None".to_owned(),
+                            s => format!("{:.2} s", f64::from(s) / 20.0),
+                        })
+                        .collect(),
+                ),
+            ),
+            Row::HighContrastOutline => (
+                "High Contrast Block Outlines",
+                "Enhances the block outline contrast of the targeted block.",
+                Switch,
+            ),
+            Row::ToggleAttack | Row::ToggleUse => (
+                if row == Row::ToggleAttack {
+                    "Attack/Destroy"
+                } else {
+                    "Use Item/Place Block"
+                },
+                "Hold its key, or press it once to start and again to stop",
+                Choice(vec!["Hold".into(), "Toggle".into()]),
+            ),
+            Row::SprintWindow => (
+                "Sprint Window",
+                "Ticks to tap forward twice in to sprint",
+                Slider(
+                    (0..=SPRINT_WINDOW_MAX)
+                        .map(|t| match t {
+                            0 => "Off".to_owned(),
+                            t => t.to_string(),
+                        })
+                        .collect(),
+                ),
+            ),
+            Row::WheelSensitivity => (
+                "Scroll Sensitivity",
+                "How far a turn of the wheel scrolls",
+                Slider(
+                    (WHEEL_STEPS.0..=WHEEL_STEPS.1)
+                        .map(|i| format!("{:.2}", crate::vanilla_options::log_mouse(i)))
+                        .collect(),
+                ),
+            ),
+            Row::DiscreteScroll => (
+                "Discrete Scrolling",
+                "Every turn of the wheel scrolls by one step",
+                Switch,
+            ),
+            Row::OperatorItemsTab => (
+                "Operator Items Tab",
+                "The creative inventory's tab of operator blocks, for operators",
+                Switch,
+            ),
+            Row::ModelPart(bit) => (
+                MODEL_PARTS.get(usize::from(bit)).map_or("", |p| p.1),
+                "Shown on your skin",
+                Switch,
+            ),
+            Row::MainHand => (
+                "Main Hand",
+                "The hand you hold things in",
+                Choice(vec!["Left".into(), "Right".into()]),
+            ),
+            Row::AllowServerListing => (
+                "Allow Server Listings",
+                "Servers may name you in their status",
                 Switch,
             ),
             // Above.
@@ -918,6 +1258,29 @@ impl Settings {
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Volume(s) => (self.sound.volumes[s.index()] * 100.0).round() as usize,
             Row::SaveChatDrafts => self.save_chat_drafts.into(),
+            // (Vanilla's own may lie between two steps: the nearest shows.)
+            Row::Brightness => (g.brightness * 100.0).round() as usize,
+            Row::RenderDistance => g
+                .render_distance
+                .clamp(RENDER_DISTANCE_MIN, RENDER_DISTANCE_MAX)
+                .abs_diff(RENDER_DISTANCE_MIN) as usize,
+            Row::BiomeBlend => g.biome_blend.min(BIOME_BLEND_MAX) as usize,
+            Row::EntityDistance => ((g.entity_distance * 4.0) as u32)
+                .clamp(ENTITY_DISTANCE_STEPS.0, ENTITY_DISTANCE_STEPS.1)
+                .abs_diff(ENTITY_DISTANCE_STEPS.0) as usize,
+            Row::ChunkFade => ((g.chunk_fade * 20.0).round() as u32).min(CHUNK_FADE_STEPS) as usize,
+            Row::HighContrastOutline => g.high_contrast_outline.into(),
+            Row::ToggleAttack => self.toggle_attack.into(),
+            Row::ToggleUse => self.toggle_use.into(),
+            Row::SprintWindow => self.sprint_window.min(SPRINT_WINDOW_MAX) as usize,
+            Row::WheelSensitivity => crate::vanilla_options::unlog_mouse(self.wheel_sensitivity)
+                .clamp(WHEEL_STEPS.0, WHEEL_STEPS.1)
+                .abs_diff(WHEEL_STEPS.0) as usize,
+            Row::DiscreteScroll => self.discrete_scroll.into(),
+            Row::OperatorItemsTab => self.operator_items_tab.into(),
+            Row::ModelPart(bit) => usize::from(self.skin.parts >> bit & 1),
+            Row::MainHand => usize::from(!self.skin.left_handed),
+            Row::AllowServerListing => self.allow_server_listing.into(),
         }
     }
 
@@ -979,6 +1342,38 @@ impl Settings {
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys => {}
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
             Row::SaveChatDrafts => self.save_chat_drafts = value != 0,
+            Row::Brightness => g.brightness = f64::from(percent) / 100.0,
+            Row::RenderDistance => {
+                g.render_distance = (RENDER_DISTANCE_MIN + value as u32).min(RENDER_DISTANCE_MAX);
+            }
+            Row::BiomeBlend => g.biome_blend = (value as u32).min(BIOME_BLEND_MAX),
+            Row::EntityDistance => {
+                let q = (ENTITY_DISTANCE_STEPS.0 + value as u32).min(ENTITY_DISTANCE_STEPS.1);
+                g.entity_distance = f64::from(q) / 4.0;
+            }
+            Row::ChunkFade => {
+                g.chunk_fade = f64::from((value as u32).min(CHUNK_FADE_STEPS)) / 20.0;
+            }
+            Row::HighContrastOutline => g.high_contrast_outline = value != 0,
+            Row::ToggleAttack => self.toggle_attack = value != 0,
+            Row::ToggleUse => self.toggle_use = value != 0,
+            Row::SprintWindow => self.sprint_window = (value as u32).min(SPRINT_WINDOW_MAX),
+            Row::WheelSensitivity => {
+                let i = (WHEEL_STEPS.0 + value.min(300) as i32).min(WHEEL_STEPS.1);
+                self.wheel_sensitivity = crate::vanilla_options::log_mouse(i);
+            }
+            Row::DiscreteScroll => self.discrete_scroll = value != 0,
+            Row::OperatorItemsTab => self.operator_items_tab = value != 0,
+            Row::ModelPart(bit) => {
+                let mask = 1u8 << bit.min(6);
+                self.skin.parts = if value != 0 {
+                    self.skin.parts | mask
+                } else {
+                    self.skin.parts & !mask
+                };
+            }
+            Row::MainHand => self.skin.left_handed = value == 0,
+            Row::AllowServerListing => self.allow_server_listing = value != 0,
         }
     }
 
@@ -1006,6 +1401,8 @@ impl Settings {
              \n\
              [multiplayer]\n\
              last_server = {last_server}\n\
+             # The server may name you in its status (Allow Server Listings).\n\
+             allow_server_listing = {allow_listing}\n\
              \n\
              [controls]\n\
              # Vanilla's mouseSensitivity (0 to 1; 0.5 is vanilla's 100%), exactly: the\n\
@@ -1020,6 +1417,7 @@ impl Settings {
              operator_items_tab = {}\n\
              # Tooltips with durability, ids and component counts (F3 + H).\n\
              advanced_tooltips = {}\n\
+             {more_controls}\
              \n\
              [game]\n\
              # {FOV_MIN} to {FOV_MAX} degrees.\n\
@@ -1044,6 +1442,7 @@ impl Settings {
              weather_radius = {}\n\
              # \"all\", \"decreased\" or \"minimal\".\n\
              particles = \"{}\"\n\
+             {more_game}\
              \n\
              [chat]\n\
              # Escape keeps what is typed as a draft, as vanilla's Save Unsent Chats.\n\
@@ -1086,7 +1485,91 @@ impl Settings {
             PARTICLES[self.get(Row::Particles)].1,
             self.save_chat_drafts,
             self.keys_toml(),
+            allow_listing = self.allow_server_listing,
+            more_controls = self.controls_toml(),
+            more_game = self.game_toml(),
         ) + &self.sound.toml_section()
+            + &self.skin_toml()
+    }
+
+    /// What the server is told of the options (`Options.buildPlayerInformation`): the
+    /// render distance, the skin's parts, the main hand, whether it may list the player,
+    /// and the particles; the language and the chat as vanilla's defaults.
+    pub fn client_information(&self) -> ruthenium_protocol::packets::ClientInformation {
+        use ruthenium_protocol::packets::{ClientInformation, MainHand};
+        ClientInformation {
+            view_distance: self.game.render_distance as u8,
+            model_parts: self.skin.parts,
+            main_hand: if self.skin.left_handed {
+                MainHand::Left
+            } else {
+                MainHand::Right
+            },
+            allows_listing: self.allow_server_listing,
+            particles: self.game.particles,
+            ..ClientInformation::default()
+        }
+    }
+
+    /// The `[controls]` lines of Attack and Use, the sprint window and the wheel.
+    fn controls_toml(&self) -> String {
+        format!(
+            "# Whether Attack and Use toggle instead of being held.\n\
+             toggle_attack = {}\n\
+             toggle_use = {}\n\
+             # Ticks within which tapping forward twice sprints, 0 to {SPRINT_WINDOW_MAX} (0: never).\n\
+             sprint_window = {}\n\
+             # Vanilla's mouseWheelSensitivity (0.01 to 10), exactly; and whether any motion\n\
+             # of the wheel scrolls one step.\n\
+             wheel_sensitivity = {:?}\n\
+             discrete_scroll = {}\n",
+            self.toggle_attack,
+            self.toggle_use,
+            self.sprint_window,
+            self.wheel_sensitivity,
+            self.discrete_scroll,
+        )
+    }
+
+    /// The `[game]` lines of the options that came after the first ones.
+    fn game_toml(&self) -> String {
+        let g = &self.game;
+        format!(
+            "# {RENDER_DISTANCE_MIN} to {RENDER_DISTANCE_MAX} chunks.\n\
+             render_distance = {}\n\
+             # Vanilla's gamma (0 to 1; 0.5 is the default), exactly.\n\
+             brightness = {:?}\n\
+             # 0 to {BIOME_BLEND_MAX} columns each way.\n\
+             biome_blend = {}\n\
+             # 0.5 to 5 in quarters.\n\
+             entity_distance = {:?}\n\
+             # Seconds, 0 to 2 in twentieths.\n\
+             chunk_fade = {:?}\n\
+             high_contrast_outline = {}\n",
+            g.render_distance,
+            g.brightness,
+            g.biome_blend,
+            g.entity_distance,
+            g.chunk_fade,
+            g.high_contrast_outline,
+        )
+    }
+
+    /// The `[skin]` section: each part shown or not, and the main hand.
+    fn skin_toml(&self) -> String {
+        let mut s =
+            "\n[skin]\n# The parts of the skin shown, and the main hand (\"left\" or \"right\").\n"
+                .to_owned();
+        for (bit, (key, _)) in MODEL_PARTS.iter().enumerate() {
+            s.push_str(&format!("{key} = {}\n", self.skin.parts >> bit & 1 != 0));
+        }
+        let hand = if self.skin.left_handed {
+            "left"
+        } else {
+            "right"
+        };
+        s.push_str(&format!("main_hand = \"{hand}\"\n"));
+        s
     }
 
     /// The `[keys]` lines: every binding, in `options.txt`'s order.
@@ -1141,6 +1624,193 @@ pub struct SettingsFile {
     has_sound: bool,
     /// Whether the file set Save Unsent Chats.
     has_chat_drafts: bool,
+    /// The options of [`IMPORTS`] the file did not set, by their place there.
+    unset: Vec<usize>,
+}
+
+/// How one setting is taken from vanilla's options: `None` where the file doesn't give
+/// it (or gives what vanilla doesn't read).
+type ImportFn = fn(&VanillaOptions, &mut Settings) -> Option<()>;
+
+/// What is taken once from vanilla's `options.txt` besides the mouse, the key bindings,
+/// the volumes and Save Unsent Chats: each setting by its section and key in
+/// `client.toml`, and how vanilla's value sets it (as `Options`' codecs read it; see
+/// [`crate::vanilla_options`]). Percent sliders take the nearest percent.
+const IMPORTS: &[(&str, &str, ImportFn)] = &[
+    ("display", "vsync", |v, s| {
+        s.vsync = v.boolean("enableVsync")?;
+        Some(())
+    }),
+    ("display", "max_fps", |v, s| {
+        let fps = v.max_fps()? as u32;
+        s.max_fps = (fps <= FPS_MAX).then_some(fps);
+        Some(())
+    }),
+    ("display", "fullscreen", |v, s| {
+        s.fullscreen = v.boolean("fullscreen")?;
+        Some(())
+    }),
+    ("multiplayer", "last_server", |v, s| {
+        let address = v.raw("lastServer")?;
+        (address.encode_utf16().count() <= MAX_SERVER).then_some(())?;
+        s.last_server = address.to_owned();
+        Some(())
+    }),
+    ("multiplayer", "allow_server_listing", |v, s| {
+        s.allow_server_listing = v.boolean("allowServerListing")?;
+        Some(())
+    }),
+    ("controls", "operator_items_tab", |v, s| {
+        s.operator_items_tab = v.boolean("operatorItemsTab")?;
+        Some(())
+    }),
+    ("controls", "advanced_tooltips", |v, s| {
+        s.advanced_tooltips = v.plain_boolean("advancedItemTooltips")?;
+        Some(())
+    }),
+    ("controls", "toggle_attack", |v, s| {
+        s.toggle_attack = v.boolean("toggleAttack")?;
+        Some(())
+    }),
+    ("controls", "toggle_use", |v, s| {
+        s.toggle_use = v.boolean("toggleUse")?;
+        Some(())
+    }),
+    ("controls", "sprint_window", |v, s| {
+        s.sprint_window = v.int_range("sprintWindow", 0, SPRINT_WINDOW_MAX as i32, 7)? as u32;
+        Some(())
+    }),
+    ("controls", "wheel_sensitivity", |v, s| {
+        s.wheel_sensitivity = v.wheel_sensitivity()?;
+        Some(())
+    }),
+    ("controls", "discrete_scroll", |v, s| {
+        s.discrete_scroll = v.boolean("discrete_mouse_scroll")?;
+        Some(())
+    }),
+    ("game", "fov", |v, s| {
+        s.game.fov = v.fov()? as u32;
+        Some(())
+    }),
+    ("game", "gui_scale", |v, s| {
+        // (Vanilla keeps any scale and uses the largest that fits.)
+        s.game.gui_scale = (v.gui_scale()? as u32).min(GUI_SCALE_MAX);
+        Some(())
+    }),
+    ("game", "view_bobbing", |v, s| {
+        s.game.view_bobbing = v.boolean("bobView")?;
+        Some(())
+    }),
+    ("game", "entity_shadows", |v, s| {
+        s.game.entity_shadows = v.boolean("entityShadows")?;
+        Some(())
+    }),
+    ("game", "vignette", |v, s| {
+        s.game.vignette = v.boolean("vignette")?;
+        Some(())
+    }),
+    ("game", "attack_indicator", |v, s| {
+        s.game.attack_indicator = INDICATORS[v.wrapped("attackIndicator", 3)?].0;
+        Some(())
+    }),
+    ("game", "damage_tilt", |v, s| {
+        s.game.damage_tilt = percent_of(v.unit("damageTiltStrength")?);
+        Some(())
+    }),
+    ("game", "fov_effects", |v, s| {
+        s.game.fov_effects = percent_of(v.fov_effects()?);
+        Some(())
+    }),
+    ("game", "glint_speed", |v, s| {
+        s.game.glint_speed = percent_of(v.unit("glintSpeed")?);
+        Some(())
+    }),
+    ("game", "glint_strength", |v, s| {
+        s.game.glint_strength = percent_of(v.unit("glintStrength")?);
+        Some(())
+    }),
+    ("game", "clouds", |v, s| {
+        s.game.clouds = CLOUDS[v.clouds()?].0;
+        Some(())
+    }),
+    ("game", "cloud_distance", |v, s| {
+        s.game.cloud_distance = v.int_range("cloudRange", 2, 128, 128)? as u32;
+        Some(())
+    }),
+    ("game", "weather_radius", |v, s| {
+        let r = v.int_range("weatherRadius", 3, 10, 10)? as u32;
+        s.game.weather_radius = r.clamp(weather::MIN_RADIUS, weather::MAX_RADIUS);
+        Some(())
+    }),
+    ("game", "particles", |v, s| {
+        s.game.particles = PARTICLES[v.wrapped("particles", 3)?].0;
+        Some(())
+    }),
+    ("game", "render_distance", |v, s| {
+        s.game.render_distance = v.int_range("renderDistance", 2, 32, 12)? as u32;
+        Some(())
+    }),
+    ("game", "brightness", |v, s| {
+        s.game.brightness = v.unit("gamma")?;
+        Some(())
+    }),
+    ("game", "biome_blend", |v, s| {
+        s.game.biome_blend = v.int_range("biomeBlendRadius", 0, 7, 2)? as u32;
+        Some(())
+    }),
+    ("game", "entity_distance", |v, s| {
+        s.game.entity_distance = v.entity_distance()?;
+        Some(())
+    }),
+    ("game", "chunk_fade", |v, s| {
+        s.game.chunk_fade = v.chunk_fade()?;
+        Some(())
+    }),
+    ("game", "high_contrast_outline", |v, s| {
+        s.game.high_contrast_outline = v.boolean("highContrastBlockOutline")?;
+        Some(())
+    }),
+    ("skin", "cape", |v, s| part(v, s, 0)),
+    ("skin", "jacket", |v, s| part(v, s, 1)),
+    ("skin", "left_sleeve", |v, s| part(v, s, 2)),
+    ("skin", "right_sleeve", |v, s| part(v, s, 3)),
+    ("skin", "left_pants_leg", |v, s| part(v, s, 4)),
+    ("skin", "right_pants_leg", |v, s| part(v, s, 5)),
+    ("skin", "hat", |v, s| part(v, s, 6)),
+    ("skin", "main_hand", |v, s| {
+        s.skin.left_handed = v.named("mainHand", &["left", "right"])? == 0;
+        Some(())
+    }),
+];
+
+/// A skin part's `modelPart_` line (plain `true` or not).
+fn part(v: &VanillaOptions, s: &mut Settings, bit: u8) -> Option<()> {
+    let name = format!("modelPart_{}", MODEL_PARTS[usize::from(bit)].0);
+    let on = v.plain_boolean(&name)?;
+    s.skin.parts = s.skin.parts & !(1 << bit) | u8::from(on) << bit;
+    Some(())
+}
+
+/// A value from 0 to 1 as the nearest percent.
+fn percent_of(v: f64) -> u32 {
+    (v * 100.0).round().clamp(0.0, 100.0) as u32
+}
+
+/// The places in [`IMPORTS`] of the options `text` (a `client.toml`) doesn't set.
+fn unset_imports(text: Option<&str>) -> Vec<usize> {
+    let table = text.and_then(|t| t.parse::<toml::Table>().ok());
+    IMPORTS
+        .iter()
+        .enumerate()
+        .filter(|(_, (section, key, _))| {
+            !table
+                .as_ref()
+                .and_then(|t| t.get(*section))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|s| s.contains_key(*key))
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 impl SettingsFile {
@@ -1159,6 +1829,7 @@ impl SettingsFile {
             has_keys: true,
             has_sound: true,
             has_chat_drafts: true,
+            unset: Vec::new(),
         }
     }
 
@@ -1194,7 +1865,36 @@ impl SettingsFile {
             has_keys,
             has_sound,
             has_chat_drafts,
+            unset: unset_imports(text.as_deref().ok()),
         }
+    }
+
+    /// Takes from `read` (vanilla's options) each option of [`IMPORTS`] the file didn't
+    /// set; they are saved with the next change, or on quitting, so this happens once.
+    pub fn import_vanilla(&mut self, read: impl FnOnce() -> Option<(VanillaOptions, PathBuf)>) {
+        let unset = std::mem::take(&mut self.unset);
+        if unset.is_empty() {
+            return;
+        }
+        if let Some((vanilla, from)) = read() {
+            let taken = unset
+                .iter()
+                .filter(|&&i| (IMPORTS[i].2)(&vanilla, &mut self.settings).is_some())
+                .count();
+            eprintln!(
+                "[ruthenium] {taken} of {} options from {}{}",
+                unset.len(),
+                from.display(),
+                vanilla
+                    .stopped_at
+                    .as_ref()
+                    .map_or(String::new(), |s| format!(
+                        " (vanilla stops reading it at {s})"
+                    ))
+            );
+        }
+        // Written even when they are the defaults, so the import happens once.
+        self.saved.game.brightness = f64::NAN;
     }
 
     /// Takes the key bindings, and whether sneak and sprint toggle, from `import`
@@ -1365,6 +2065,12 @@ mod tests {
                 cloud_distance: 12,
                 weather_radius: 5,
                 particles: ParticleStatus::Decreased,
+                render_distance: 7,
+                brightness: 0.3943661971830986,
+                biome_blend: 0,
+                entity_distance: 3.25,
+                chunk_fade: 1.35,
+                high_contrast_outline: true,
             },
             keys: {
                 let mut k = KeyBinds::DEFAULT;
@@ -1395,6 +2101,16 @@ mod tests {
             save_chat_drafts: true,
             operator_items_tab: true,
             advanced_tooltips: true,
+            toggle_attack: true,
+            toggle_use: true,
+            sprint_window: 0,
+            wheel_sensitivity: crate::vanilla_options::log_mouse(-88),
+            discrete_scroll: true,
+            skin: SkinOptions {
+                parts: 0b101_0110,
+                left_handed: true,
+            },
+            allow_server_listing: false,
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -1587,14 +2303,16 @@ vsync = true
         let controls = GAME.iter().find(|g| g.0 == "Controls").unwrap();
         let rows = controls.1.to_vec();
         let start = rows.iter().position(|&r| r == Row::ResetKeys).unwrap();
+        // Vanilla's mouse settings, then its controls screen's options.
+        assert_eq!(rows[..start], CONTROLS_HEAD[..CONTROLS_HEAD.len() - 1]);
         assert_eq!(
-            &rows[start - 5..start],
+            &rows[..5],
             [
                 Row::Sensitivity,
+                Row::WheelSensitivity,
+                Row::DiscreteScroll,
                 Row::InvertX,
                 Row::InvertY,
-                Row::ToggleSneak,
-                Row::ToggleSprint
             ]
         );
         let keys: Vec<Action> = rows
@@ -1814,5 +2532,154 @@ vsync = true
         let old = std::fs::read_to_string(path.with_file_name("client.toml_old")).unwrap();
         assert!(old.contains("max_fps = \"unlimited\""));
         assert_eq!(SettingsFile::load(path).settings.max_fps, Some(60));
+    }
+
+    #[test]
+    fn vanillas_options_are_taken_once_where_the_file_has_none() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("client.toml");
+        std::fs::write(&path, "[game]\nfov = 90\n[skin]\nhat = true\n").unwrap();
+        let mut f = SettingsFile::load(path.clone());
+        let vanilla = "version:4671\nfov:0.5\nrenderDistance:20\ngamma:1.0\nbiomeBlendRadius:5\n\
+            entityDistanceScaling:2.5\nchunkSectionFadeInTime:0.25\nhighContrastBlockOutline:true\n\
+            toggleAttack:true\ntoggleUse:true\nsprintWindow:0\nmouseWheelSensitivity:2.0\n\
+            discrete_mouse_scroll:true\nmodelPart_hat:false\nmodelPart_cape:false\n\
+            mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
+            glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
+            lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
+            fovEffectScale:0.25\ndamageTiltStrength:0.0\noperatorItemsTab:true\n";
+        f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
+        let s = f.settings.clone();
+        // What the file had stays.
+        assert_eq!(s.game.fov, 90);
+        assert_eq!(
+            s.skin.parts,
+            0x7F & !1,
+            "the hat the file's, the cape vanilla's"
+        );
+        let g = &s.game;
+        assert_eq!(
+            (
+                g.render_distance,
+                g.brightness,
+                g.biome_blend,
+                g.entity_distance,
+                g.chunk_fade
+            ),
+            (20, 1.0, 5, 2.5, 0.25)
+        );
+        assert!(g.high_contrast_outline && !g.view_bobbing);
+        assert_eq!((g.glint_speed, g.fov_effects, g.damage_tilt), (30, 25, 0));
+        assert_eq!(
+            (g.clouds, g.particles),
+            (CloudMode::Fast, ParticleStatus::Minimal)
+        );
+        assert_eq!(g.attack_indicator, AttackIndicator::Hotbar);
+        assert_eq!(g.gui_scale, GUI_SCALE_MAX, "as large as Ruthenium goes");
+        assert!(s.toggle_attack && s.toggle_use && s.discrete_scroll && s.operator_items_tab);
+        assert_eq!(s.sprint_window, 0);
+        assert_eq!(s.wheel_sensitivity, crate::vanilla_options::log_mouse(30));
+        assert!(s.skin.left_handed && !s.allow_server_listing);
+        assert_eq!((s.max_fps, s.vsync), (None, false));
+        assert_eq!(s.last_server, "example.org");
+        assert!(s.advanced_tooltips);
+        // Saved as it is, and never taken again.
+        f.save();
+        let mut again = SettingsFile::load(path);
+        assert_eq!(again.settings, s);
+        again.import_vanilla(|| panic!("vanilla's options read twice"));
+        // Defaults where vanilla's file says nothing usable.
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let mut fresh = SettingsFile::load(tmp2.path().join("client.toml"));
+        fresh.import_vanilla(|| Some((VanillaOptions::read("fov:x\n"), PathBuf::from("o"))));
+        assert_eq!(fresh.settings, Settings::default());
+        fresh.save();
+        assert!(
+            tmp2.path().join("client.toml").exists(),
+            "written once, all the same"
+        );
+    }
+
+    #[test]
+    fn the_server_is_told_the_options_it_reads() {
+        use ruthenium_protocol::packets::{ClientInformation, MainHand};
+        assert_eq!(
+            Settings::default().client_information(),
+            ClientInformation::default()
+        );
+        let mut s = Settings::default();
+        s.set(Row::RenderDistance, 30);
+        s.set(Row::ModelPart(6), 0);
+        s.set(Row::ModelPart(0), 0);
+        s.set(Row::MainHand, 0);
+        s.set(Row::AllowServerListing, 0);
+        s.set(Row::Particles, 2);
+        let info = s.client_information();
+        assert_eq!(info.view_distance, 32);
+        assert_eq!(info.model_parts, 0b011_1110);
+        assert_eq!(info.main_hand, MainHand::Left);
+        assert!(!info.allows_listing);
+        assert_eq!(info.particles, ParticleStatus::Minimal);
+        assert_eq!(info.language, "en_us");
+    }
+
+    #[test]
+    fn the_new_sliders_step_as_vanillas() {
+        let mut s = Settings::default();
+        // Defaults show where vanilla's do.
+        assert_eq!(s.get(Row::RenderDistance), 10, "12 chunks");
+        assert_eq!(s.get(Row::Brightness), 50);
+        assert_eq!(s.get(Row::BiomeBlend), 2);
+        assert_eq!(s.get(Row::EntityDistance), 2, "100%");
+        assert_eq!(s.get(Row::ChunkFade), 15, "0.75 s");
+        assert_eq!(s.get(Row::SprintWindow), 7);
+        assert_eq!(s.get(Row::WheelSensitivity), 200, "1.00");
+        assert_eq!(s.get(Row::MainHand), 1, "right");
+        // Their values.
+        s.set(Row::EntityDistance, 18);
+        s.set(Row::ChunkFade, 40);
+        s.set(Row::WheelSensitivity, 0);
+        s.set(Row::Brightness, 100);
+        assert_eq!(
+            (
+                s.game.entity_distance,
+                s.game.chunk_fade,
+                s.wheel_sensitivity,
+                s.game.brightness
+            ),
+            (5.0, 2.0, 0.01, 1.0)
+        );
+        let labels = |s: &Settings, row| match s.spec(row).control {
+            ControlSpec::Slider(l) => l,
+            other => panic!("{other:?}"),
+        };
+        let blend = labels(&s, Row::BiomeBlend);
+        assert_eq!([&blend[0], &blend[7]], ["OFF (Fastest)", "15x15 (Maximum)"]);
+        let gamma = labels(&s, Row::Brightness);
+        assert_eq!(
+            [&gamma[0], &gamma[50], &gamma[100], &gamma[1]],
+            ["Moody", "Default", "Bright", "1"]
+        );
+        let wheel = labels(&s, Row::WheelSensitivity);
+        assert_eq!(
+            [&wheel[0], &wheel[200], &wheel[300]],
+            ["0.01", "1.00", "10.00"]
+        );
+        assert_eq!(labels(&s, Row::ChunkFade)[..2], ["None", "0.05 s"]);
+        assert_eq!(labels(&s, Row::SprintWindow)[..2], ["Off", "1"]);
+        let sens = labels(&s, Row::Sensitivity);
+        assert_eq!(
+            [&sens[0], &sens[100], &sens[200]],
+            ["*yawn*", "100%", "HYPERSPEED!!!"]
+        );
+        for row in [Row::DamageTilt, Row::FovEffects] {
+            assert_eq!(labels(&s, row)[0], "Off", "{row:?}");
+        }
+        // Vanilla's sections: View Bobbing is Accessibility's, the skin has its own.
+        let in_group = |title| GAME.iter().find(|g| g.0 == title).unwrap().1;
+        assert!(in_group("Accessibility").contains(&Row::ViewBobbing));
+        assert!(!in_group("Video").contains(&Row::ViewBobbing));
+        assert_eq!(in_group("Skin").len(), 8);
+        assert_eq!(in_group("Online"), [Row::AllowServerListing]);
     }
 }

@@ -614,6 +614,10 @@ impl Menu {
             settings.settings.toggle_sneak,
             settings.settings.toggle_sprint,
         );
+        game.options_set_toggles(
+            settings.settings.toggle_attack,
+            settings.settings.toggle_use,
+        );
         Menu {
             fonts: Fonts::new(&WEIGHTS),
             atlas: Atlas::Building(handle),
@@ -895,7 +899,10 @@ impl Menu {
             return None;
         }
         let fov = self.settings.settings.game.fov as f32;
-        crate::ingame::world_view(self.session.as_ref()?, Instant::now(), fov)
+        let mut view = crate::ingame::world_view(self.session.as_ref()?, Instant::now(), fov)?;
+        // The Render Distance option, as the server is told it.
+        view.view_distance = self.settings.settings.game.render_distance as i32;
+        Some(view)
     }
 
     /// Hands the world's drawing assets to the renderer once they are built (they
@@ -1089,7 +1096,7 @@ impl Menu {
         let pack_status = self.entry_pack_status(name, address);
         let transferred = self.transferred;
         if let Some(j) = &mut self.joiner {
-            j.particle_status = self.settings.settings.game.particles;
+            j.information = self.settings.settings.client_information();
         }
         let started = match (&mut self.joiner, transfer) {
             (Some(j), None) => j.join(address, &self.accounts, pack_status),
@@ -1277,6 +1284,7 @@ impl Menu {
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
             s.set_particles(self.settings.settings.game.particles, self.particles_on);
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
+            s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
             s.tooltip_set_options(
                 self.settings.settings.advanced_tooltips,
                 self.tooltip_details,
@@ -1567,6 +1575,7 @@ impl Menu {
                     self.settings_changed = Some(Instant::now());
                     let s = &self.settings.settings;
                     self.game.set_toggles(s.toggle_sneak, s.toggle_sprint);
+                    self.game.options_set_toggles(s.toggle_attack, s.toggle_use);
                 }
             }
             SettingsEvent::Pressed { .. } | SettingsEvent::Reset { .. } => self.key_row_event(e),
@@ -1579,6 +1588,10 @@ impl Menu {
                     Screen::Paused
                 };
                 self.save_settings();
+                // (`Options.save` tells the server of them: `broadcastOptions`.)
+                if let Some(s) = &self.session {
+                    s.options_set_information(self.settings.settings.client_information());
+                }
             }
         }
     }
@@ -2442,17 +2455,28 @@ impl Menu {
         if let Screen::Form(_, form, _) = &mut self.screen {
             form.wheel(notches);
         }
+        // What reaches vanilla's screens and the hotbar is scaled by the wheel options
+        // (`MouseHandler.onScroll`); Ruthenium's own menus take the wheel as it is.
+        let o = &self.settings.settings;
+        let scaled = |v: f32| {
+            ruthenium_sim::input::scaled_scroll(
+                f64::from(v),
+                o.discrete_scroll,
+                o.wheel_sensitivity,
+            )
+        };
+        let (x, y, chat_notches) = (scaled(raw.0), scaled(raw.1), scaled(notches) as f32);
         // (Shift held: one line a notch.)
         let held = self.keys.physical();
         if let Screen::Chat(chat) = &mut self.screen {
             let shift = [225, 229]
                 .into_iter()
                 .any(|k| held.contains(&ruthenium_sim::input::Key::scancode(k)));
-            chat.wheel(notches, shift);
+            chat.wheel(chat_notches, shift);
         }
         match (&self.screen, &mut self.servers, &mut self.accounts_screen) {
-            (Screen::Game, ..) => self.game.wheel(raw.0, raw.1, self.session.as_ref()),
-            (Screen::Container, ..) => self.container_wheel(raw.1),
+            (Screen::Game, ..) => self.game.wheel(x, y, self.session.as_ref()),
+            (Screen::Container, ..) => self.container_wheel(y),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -3891,18 +3915,21 @@ mod tests {
         // Ruthenium's own first; the next page is Video.
         press(&mut m, SCANCODE_PAGE_DOWN, false, false, &clip);
         assert_eq!(m.settings_screen.as_ref().unwrap().page(), 1);
-        // Menu Size, its third row: the next layout is larger.
-        for _ in 0..3 {
+        // The frame rate, its second row, one step down from Unlimited; then VSync off
+        // with Left.
+        for _ in 0..2 {
             press(&mut m, SCANCODE_DOWN, false, false, &clip);
         }
-        press(&mut m, SCANCODE_RIGHT, false, false, &clip);
-        // VSync off with Left, then the frame rate one step down from Unlimited.
+        press(&mut m, SCANCODE_LEFT, false, false, &clip);
+        assert_eq!(m.settings().max_fps, Some(crate::settings::FPS_MAX));
         press(&mut m, SCANCODE_DOWN, false, false, &clip);
         press(&mut m, SCANCODE_LEFT, false, false, &clip);
         assert!(!m.settings().vsync);
-        press(&mut m, SCANCODE_DOWN, false, false, &clip);
-        press(&mut m, SCANCODE_LEFT, false, false, &clip);
-        assert_eq!(m.settings().max_fps, Some(crate::settings::FPS_MAX));
+        // Menu Size, two rows on: the next layout is larger.
+        for _ in 0..2 {
+            press(&mut m, SCANCODE_DOWN, false, false, &clip);
+        }
+        press(&mut m, SCANCODE_RIGHT, false, false, &clip);
         let after = m.layout((1600, 900));
         assert!(after.px > before.px, "{} -> {}", before.px, after.px);
         // F3 from anywhere shows on the screen too.

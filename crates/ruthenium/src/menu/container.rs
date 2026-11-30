@@ -164,13 +164,10 @@ impl Menu {
 
     /// The wheel turned over the screen (`mouseScrolled`; SDL's vertical amount): the
     /// creative screen and the workstations' lists scroll.
-    pub(super) fn container_wheel(&mut self, y: f32) {
+    pub(super) fn container_wheel(&mut self, y: f64) {
         let at = self.pointer_at();
         if let Some(s) = &self.session {
-            s.screen_input(ScreenInput::Scroll {
-                y: f64::from(y),
-                at,
-            });
+            s.screen_input(ScreenInput::Scroll { y, at });
         }
     }
 

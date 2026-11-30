@@ -767,6 +767,13 @@ fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptio
         bobbing: game.view_bobbing,
         damage_tilt: game.damage_tilt as f32 / 100.0,
     });
+    let mut air = renderer.atmosphere_options();
+    air.brightness = game.brightness as f32;
+    renderer.set_atmosphere_options(air);
+    renderer.set_biome_blend(game.biome_blend as u8);
+    renderer.set_chunk_fade_ms((game.chunk_fade * 1000.0).round() as u32);
+    renderer.set_entity_distance(game.entity_distance);
+    renderer.set_high_contrast_outline(game.high_contrast_outline);
 }
 
 fn policy(vsync: bool) -> PresentPolicy {
@@ -828,6 +835,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             f.import_keys(crate::controls::vanilla_keys);
             f.import_sound(crate::sound::vanilla_volumes);
             f.import_chat_drafts(crate::controls::vanilla_chat_drafts);
+            f.import_vanilla(crate::controls::vanilla_options);
             f
         }
         _ => SettingsFile::transient(),
@@ -849,6 +857,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     game.glint_speed = opts.gui_glint_speed.unwrap_or(game.glint_speed);
     game.clouds = opts.clouds.unwrap_or(game.clouds);
+    game.biome_blend = opts.biome_blend.map_or(game.biome_blend, u32::from);
+    if let Some(ms) = opts.chunk_fade_ms {
+        game.chunk_fade = f64::from(ms) / 1000.0;
+    }
     game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
     let mut menu = Menu::new(servers_file, accounts, settings);
     crate::menu::load_unifont(data_dir.as_ref().map(|d| d.join("game")));
@@ -2239,7 +2251,10 @@ mod tests {
         assert_eq!(global(&m, Key::Keyboard(60)), None, "F3 is free now");
         assert_eq!(global(&m, Key::Mouse(1)), None);
         // While a row awaits a key the debug screen's is the row's; fullscreen is not.
-        m.open_settings_named((1600, 900), Some(31));
+        let key_row = crate::settings::rows_of(&crate::settings::all_groups())
+            .iter()
+            .position(|r| *r == crate::settings::Row::Key(Binding::Forward));
+        m.open_settings_named((1600, 900), key_row);
         m.capture_focused();
         assert!(m.capturing());
         assert_eq!(global(&m, Key::Keyboard(66)), None);

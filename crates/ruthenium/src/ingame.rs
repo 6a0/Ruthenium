@@ -52,6 +52,12 @@ pub struct InGame {
     sprint: ToggleKey,
     toggle_sneak: bool,
     toggle_sprint: bool,
+    /// Attack and Use, and whether each toggles (`toggleAttack`, `toggleUse`); only
+    /// toggled ones are read from these, held ones from the keys.
+    attack: ToggleKey,
+    use_key: ToggleKey,
+    toggle_attack: bool,
+    toggle_use: bool,
 }
 
 impl Default for InGame {
@@ -69,6 +75,10 @@ impl Default for InGame {
             sprint: ToggleKey::default(),
             toggle_sneak: false,
             toggle_sprint: false,
+            attack: ToggleKey::default(),
+            use_key: ToggleKey::default(),
+            toggle_attack: false,
+            toggle_use: false,
         }
     }
 }
@@ -95,10 +105,19 @@ impl InGame {
         self.toggle_sprint = sprint;
     }
 
-    /// The player respawned (`LocalPlayer.respawn`): toggled sneak and sprint are off.
+    /// Whether Attack and Use toggle from now on.
+    pub fn options_set_toggles(&mut self, attack: bool, use_key: bool) {
+        self.toggle_attack = attack;
+        self.toggle_use = use_key;
+    }
+
+    /// The player respawned (`LocalPlayer.respawn`): toggled bindings are off
+    /// (`KeyMapping.resetToggleKeys`).
     pub fn respawned(&mut self, session: Option<&Session>) {
         self.sneak.reset();
         self.sprint.reset();
+        self.attack.reset();
+        self.use_key.reset();
         self.send_held(session);
     }
 
@@ -136,6 +155,15 @@ impl InGame {
             let held = read_again.then(|| self.held.is_down(key));
             state.screen_closed(toggle, keyboard, held);
         }
+        // A toggled attack comes back (`shouldRestore`), a toggled use does not.
+        for (state, action, toggle, restores) in [
+            (&mut self.attack, Action::Attack, self.toggle_attack, true),
+            (&mut self.use_key, Action::Use, self.toggle_use, false),
+        ] {
+            let key = self.binds.get(action);
+            let keyboard = matches!(key, Key::Keyboard(_)) && !key.is_unbound() && restores;
+            state.screen_closed(toggle, keyboard, None);
+        }
         self.send_held(session);
     }
 
@@ -144,6 +172,8 @@ impl InGame {
         self.held.release_all();
         self.sneak.release(self.toggle_sneak);
         self.sprint.release(self.toggle_sprint);
+        self.attack.release(self.toggle_attack);
+        self.use_key.release(self.toggle_use);
         self.let_go(session);
     }
 
@@ -175,8 +205,14 @@ impl InGame {
             self.held.release_all();
             self.sneak.set(false, self.toggle_sneak);
             self.sprint.set(false, self.toggle_sprint);
+            self.attack.set(false, self.toggle_attack);
+            self.use_key.set(false, self.toggle_use);
             self.let_go(session);
-            if self.sneak.is_down() || self.sprint.is_down() {
+            if self.sneak.is_down()
+                || self.sprint.is_down()
+                || self.attack.is_down()
+                || self.use_key.is_down()
+            {
                 self.send_held(session);
             }
         }
@@ -203,6 +239,8 @@ impl InGame {
             match a {
                 Action::Sneak => self.sneak.set(down, self.toggle_sneak),
                 Action::Sprint => self.sprint.set(down, self.toggle_sprint),
+                Action::Attack => self.attack.set(down, self.toggle_attack),
+                Action::Use => self.use_key.set(down, self.toggle_use),
                 _ => {}
             }
         }
@@ -237,13 +275,31 @@ impl InGame {
         };
         let (held, binds) = (&self.held, &self.binds);
         s.set_keys(self.keys());
-        s.set_attack(held.action_down(binds, Action::Attack));
-        s.set_use(held.action_down(binds, Action::Use));
+        s.set_attack(self.attack_down());
+        s.set_use(self.use_down());
         s.set_player_list(held.action_down(binds, Action::PlayerList));
         s.set_hotbar_activators(
             held.action_down(binds, Action::SaveToolbarActivator),
             held.action_down(binds, Action::LoadToolbarActivator),
         );
+    }
+
+    /// Attack as the game reads it: toggled, or held.
+    fn attack_down(&self) -> bool {
+        if self.toggle_attack {
+            self.attack.is_down()
+        } else {
+            self.held.action_down(&self.binds, Action::Attack)
+        }
+    }
+
+    /// Use as the game reads it: toggled, or held.
+    fn use_down(&self) -> bool {
+        if self.toggle_use {
+            self.use_key.is_down()
+        } else {
+            self.held.action_down(&self.binds, Action::Use)
+        }
     }
 
     /// The movement keys as the game reads them: sneak and sprint as toggled or held.
@@ -260,9 +316,10 @@ impl InGame {
         self.motion.moved(dx, dy, self.focused);
     }
 
-    /// The wheel, as SDL reports it (no natural-scrolling flip, as vanilla reads it).
-    pub fn wheel(&mut self, x: f32, y: f32, session: Option<&Session>) {
-        if let Some(w) = self.wheel.scrolled(f64::from(x), f64::from(y))
+    /// The wheel, as SDL reports it (no natural-scrolling flip, as vanilla reads it) and
+    /// the wheel options scale it.
+    pub fn wheel(&mut self, x: f64, y: f64, session: Option<&Session>) {
+        if let Some(w) = self.wheel.scrolled(x, y)
             && let Some(s) = session.filter(|_| !self.scripted)
         {
             s.scroll(w);
@@ -773,6 +830,55 @@ mod tests {
         g.release(None);
         g.enter(None, std::iter::empty());
         assert!(!g.keys().shift);
+    }
+
+    /// Toggle Attack and Toggle Use (`ToggleKeyMapping` with `toggleAttack`, `toggleUse`):
+    /// a press flips them, a screen lets go of them, and only Attack comes back after
+    /// it (`shouldRestore`), on a keyboard key.
+    #[test]
+    fn attack_and_use_toggle_and_only_attack_comes_back_after_a_screen() {
+        let mut g = InGame::default();
+        // Held, as the buttons are.
+        g.mouse_button(1, true, None);
+        assert!(g.attack_down());
+        g.mouse_button(1, false, None);
+        assert!(!g.attack_down());
+        g.options_set_toggles(true, true);
+        g.mouse_button(1, true, None);
+        g.mouse_button(1, false, None);
+        g.mouse_button(3, true, None);
+        g.mouse_button(3, false, None);
+        assert!(g.attack_down() && g.use_down());
+        g.mouse_button(3, true, None);
+        assert!(!g.use_down(), "a second press stops it");
+        // On buttons, a screen ends them.
+        g.release(None);
+        g.enter(None, std::iter::empty());
+        assert!(!g.attack_down() && !g.use_down());
+        // On keys, Attack comes back and Use does not.
+        let mut b = KeyBinds::DEFAULT;
+        b.set(Action::Attack, Key::Keyboard(13));
+        b.set(Action::Use, Key::Keyboard(14));
+        g.set_binds(&b);
+        g.key(13, true, None);
+        g.key(14, true, None);
+        assert!(g.attack_down() && g.use_down());
+        g.release(None);
+        assert!(!g.attack_down() && !g.use_down());
+        g.enter(None, std::iter::empty());
+        assert!(g.attack_down() && !g.use_down());
+        // Losing the focus keeps it; a respawn ends it.
+        g.set_focus(false, None);
+        assert!(g.attack_down());
+        g.set_focus(true, None);
+        g.respawned(None);
+        assert!(!g.attack_down());
+        // Off again: held as the keys are.
+        g.options_set_toggles(false, false);
+        g.key(13, true, None);
+        assert!(g.attack_down());
+        g.key(13, false, None);
+        assert!(!g.attack_down());
     }
 
     #[test]

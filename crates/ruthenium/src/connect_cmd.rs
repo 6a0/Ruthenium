@@ -744,6 +744,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut settings = SettingsFile::load(SettingsFile::path_in(&data_dir));
     settings.import_mouse(crate::controls::vanilla_mouse);
     settings.import_sound(crate::sound::vanilla_volumes);
+    settings.import_vanilla(crate::controls::vanilla_options);
     let audio = crate::sound::start(
         &sound,
         Some(data_dir.join("game")),
@@ -764,6 +765,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut joiner = Joiner::new(Some(data_dir.join("game")), cache_dir);
     joiner.set_sound(audio.handle());
     let data = joiner.data();
+    joiner.information = settings.settings.client_information();
     let mut session = joiner.join(&address, &accounts, server_packs)?;
     ruthenium_sim::menu::creative::hotbars::set_path(Some(data_dir.join("hotbar.nbt")));
     let creative_options = |s: &Session, j: &mut Joiner| {
