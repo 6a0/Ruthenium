@@ -897,11 +897,55 @@ pub(crate) struct PlayerView<'a> {
     pub fov_option: f32,
     pub view: &'a View,
     pub view_distance: i32,
+    /// The Entity Distance option (`entityDistanceScaling`): the view scale's factor.
+    pub entity_distance: f64,
     pub partial: f32,
     /// What the sky's light lacks to its full strength now (`getSkyDarken`).
     pub sky_darken: i32,
     /// Target viewport size in pixels.
     pub screen: [f32; 2],
+}
+
+#[cfg(test)]
+mod view_scale_tests {
+    #[test]
+    fn entities_are_seen_as_far_as_the_entity_distance_says() {
+        use crate::{CameraPose, View};
+        let camera = CameraPose {
+            position: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            fov: 70.0,
+        };
+        let view = View::new(&camera, 16.0 / 9.0);
+        let seen = |view_distance, entity_distance| {
+            super::PlayerView {
+                camera: &camera,
+                fov_option: 70.0,
+                view: &view,
+                view_distance,
+                entity_distance,
+                partial: 0.0,
+                sky_darken: 0,
+                screen: [1.0; 2],
+            }
+            .view_scale()
+        };
+        // `Mth.clamp(renderDistance / 8.0, 1.0, 2.5) * entityDistanceScaling`.
+        assert_eq!(seen(12, 1.0), 1.5);
+        assert_eq!(seen(4, 1.0), 1.0);
+        assert_eq!(seen(32, 1.0), 2.5);
+        assert_eq!(seen(12, 0.5), 0.75);
+        assert_eq!(seen(16, 5.0), 10.0);
+    }
+}
+
+impl PlayerView<'_> {
+    /// `Entity.getViewScale` as `LevelExtractor` sets it: the render distance over 8
+    /// (1 to 2.5), times the Entity Distance option.
+    pub(crate) fn view_scale(&self) -> f64 {
+        (f64::from(self.view_distance) / 8.0).clamp(1.0, 2.5) * self.entity_distance
+    }
 }
 
 /// How a stack is held, as its item's definition asks.
@@ -1999,7 +2043,7 @@ impl BlockEntityRenderer {
             .shadow_picture
             .filter(|t| self.show_shadows && textures.is_ready(*t));
         // `Entity.getViewScale`.
-        let scale = (f64::from(seen.view_distance) / 8.0).clamp(1.0, 2.5);
+        let scale = seen.view_scale();
         for e in &frame.entities {
             let Some(r) = e.avatar.as_deref() else {
                 continue;

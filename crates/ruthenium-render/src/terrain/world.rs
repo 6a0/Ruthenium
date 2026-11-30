@@ -1151,6 +1151,16 @@ impl WorldRenderer {
         self.workers = Workers::start(&self.table, self.worker_count);
     }
 
+    /// Meshes every section again, as after a resource reload but with the same assets
+    /// (vanilla's `allChanged` for an option the meshes are made with, as Biome Blend):
+    /// the meshes are forgotten and the meshing threads start again.
+    pub fn remesh_all(&mut self, uploads: &mut UploadRing, frame: u64) {
+        self.workers.stop();
+        self.clear(uploads, frame);
+        self.tracker.rescan_next();
+        self.workers = Workers::start(&self.table, self.worker_count);
+    }
+
     /// Ends the worker threads. They write into the upload ring's staging memory, so
     /// this comes before the ring goes.
     pub fn stop_workers(&mut self) {

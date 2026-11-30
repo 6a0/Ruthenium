@@ -781,7 +781,7 @@ impl BlockEntityRenderer {
         };
         let facing = towards(seen.camera.axes());
         // `Entity.getViewScale`.
-        let view_scale = (f64::from(seen.view_distance) / 8.0).clamp(1.0, 2.5);
+        let view_scale = seen.view_scale();
         let axes = seen.camera.axes();
         for e in &frame.entities {
             // Avatars are the players' pass's; of the rest, mobs and entities with a look
@@ -2230,6 +2230,7 @@ mod tests {
                 fov_option: 70.0,
                 view: &view,
                 view_distance: 8,
+                entity_distance: 1.0,
                 partial,
                 sky_darken: 0,
                 screen: [1600.0, 900.0],

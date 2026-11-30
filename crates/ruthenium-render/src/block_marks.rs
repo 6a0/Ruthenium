@@ -27,6 +27,31 @@ use crate::terrain_vertex::{position_code, position_of};
 pub const STAGES: usize = 10;
 /// The outline's colour: black, two fifths opaque (red in the low byte).
 const OUTLINE: u32 = 102 << 24;
+/// High Contrast Block Outlines (`LevelRenderer.submitBlockOutline`): the outline in
+/// cyan (-11010079), over the same edges in opaque black 7 pixels wide
+/// (`secondaryBlockOutline`).
+const OUTLINE_HIGH_CONTRAST: u32 = 0xFFE1_FF57;
+const OUTLINE_UNDER: u32 = 0xFF00_0000;
+const UNDER_WIDTH: f32 = 7.0;
+
+/// What is drawn of the outline's edges, in order: each edge's width and colour (with
+/// High Contrast Block Outlines, the wide black edges first, then the cyan ones).
+fn outline_strokes(
+    lines: &[[[f32; 3]; 2]],
+    width: f32,
+    high_contrast: bool,
+) -> impl Iterator<Item = (&[[f32; 3]; 2], f32, u32)> {
+    let under = lines
+        .iter()
+        .filter(move |_| high_contrast)
+        .map(|l| (l, UNDER_WIDTH, OUTLINE_UNDER));
+    let colour = if high_contrast {
+        OUTLINE_HIGH_CONTRAST
+    } else {
+        OUTLINE
+    };
+    under.chain(lines.iter().map(move |l| (l, width, colour)))
+}
 /// A block's cracks are drawn as far as this from the camera, in blocks, squared.
 const CRACKS_WITHIN: f64 = 1024.0;
 /// Quads of cracks drawn in a frame at most.
@@ -89,6 +114,8 @@ pub(crate) struct BlockMarks {
     /// The stages' pictures.
     stages: [Option<TextureId>; STAGES],
     show_outline: bool,
+    /// High Contrast Block Outlines.
+    high_contrast: bool,
     /// The outline's edges, each from the camera, and whether its block is seen through.
     lines: Vec<[[f32; 3]; 2]>,
     outline_translucent: bool,
@@ -122,6 +149,7 @@ impl BlockMarks {
         BlockMarks {
             stages,
             show_outline: true,
+            high_contrast: false,
             lines: Vec::new(),
             outline_translucent: false,
             width: 2.5,
@@ -133,6 +161,11 @@ impl BlockMarks {
 
     pub fn set_outline(&mut self, on: bool) {
         self.show_outline = on;
+    }
+
+    /// High Contrast Block Outlines (`highContrastBlockOutline`).
+    pub fn set_high_contrast(&mut self, on: bool) {
+        self.high_contrast = on;
     }
 
     /// Takes a resource reload's pictures of the stages in place of the ones it has
@@ -344,13 +377,15 @@ impl BlockMarks {
             }
         }
         if outline {
-            let count = self.lines.len().min(room(frame_data, LINE.bytes()));
+            let strokes = self.lines.len() * if self.high_contrast { 2 } else { 1 };
+            let count = strokes.min(room(frame_data, LINE.bytes()));
             if let Some((first, bytes)) = frame_data
                 .alloc(count as u32 * LINE.words(), 4)
                 .filter(|_| count > 0)
             {
-                for (line, record) in self.lines.iter().zip(bytes.as_chunks_mut::<32>().0) {
-                    write_line(record, line, self.width, OUTLINE);
+                let drawn = outline_strokes(&self.lines, self.width, self.high_contrast);
+                for ((line, width, colour), record) in drawn.zip(bytes.as_chunks_mut::<32>().0) {
+                    write_line(record, line, width, colour);
                 }
                 let mut push = [0u8; MODEL_PUSH_BYTES + 8];
                 push[..MODEL_PUSH_BYTES]
@@ -471,6 +506,29 @@ mod tests {
                 assert!((value - want).abs() < 1e-6, "face {direction}: {actual:?}");
             }
         }
+    }
+
+    #[test]
+    fn high_contrast_outlines_are_cyan_over_wide_black() {
+        let lines = [[[0.0; 3], [1.0, 0.0, 0.0]], [[0.0; 3], [0.0, 1.0, 0.0]]];
+        let plain: Vec<(f32, u32)> = outline_strokes(&lines, 2.5, false)
+            .map(|s| (s.1, s.2))
+            .collect();
+        assert_eq!(plain, [(2.5, 102 << 24); 2]);
+        let strokes: Vec<(usize, f32, u32)> = outline_strokes(&lines, 2.5, true)
+            .map(|(l, w, c)| (lines.iter().position(|x| x == l).unwrap(), w, c))
+            .collect();
+        // Black under first, then the cyan of vanilla's -11010079 (0xFF57FFE1 ARGB).
+        assert_eq!(
+            strokes,
+            [
+                (0, 7.0, 0xFF00_0000),
+                (1, 7.0, 0xFF00_0000),
+                (0, 2.5, 0xFFE1_FF57),
+                (1, 2.5, 0xFFE1_FF57)
+            ]
+        );
+        assert_eq!(-11010079i32 as u32, 0xFF57_FFE1);
     }
 
     #[test]

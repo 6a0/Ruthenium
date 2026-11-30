@@ -612,6 +612,8 @@ pub struct Renderer {
     terrain_culling: bool,
     smooth_lighting: bool,
     biome_blend: u8,
+    /// The Entity Distance option.
+    entity_distance: f64,
     terrain_shader: TerrainShader,
     chunk_fade_ms: u32,
     /// Whether the terrain's translucent layer is drawn.
@@ -659,6 +661,8 @@ pub struct Renderer {
     /// broken, with the world's assets; and whether the outline is drawn.
     marks: Option<BlockMarks>,
     block_outline: bool,
+    /// High Contrast Block Outlines.
+    high_contrast_outline: bool,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
     view_options: ViewOptions,
@@ -771,6 +775,7 @@ impl Renderer {
             terrain_culling: true,
             smooth_lighting: true,
             biome_blend: 2,
+            entity_distance: 1.0,
             terrain_shader: TerrainShader::default(),
             chunk_fade_ms: terrain::DEFAULT_FADE_MS,
             translucent: true,
@@ -799,6 +804,7 @@ impl Renderer {
             gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
+            high_contrast_outline: false,
             show_hand: true,
             view_options: ViewOptions::default(),
             hud: None,
@@ -1015,6 +1021,7 @@ impl Renderer {
             .map(|atlas| hud::Hud::new(atlas, rest.vignette, rest.containers));
         let mut marks = BlockMarks::new(fresh.cracks);
         marks.set_outline(self.block_outline);
+        marks.set_high_contrast(self.high_contrast_outline);
         self.marks = Some(marks);
         // Without its picture, water is in front of nothing.
         self.underwater = fresh.underwater;
@@ -1292,6 +1299,15 @@ impl Renderer {
         }
     }
 
+    /// High Contrast Block Outlines (`highContrastBlockOutline`): the outline cyan over
+    /// a wide black one.
+    pub fn set_high_contrast_outline(&mut self, on: bool) {
+        self.high_contrast_outline = on;
+        if let Some(m) = &mut self.marks {
+            m.set_high_contrast(on);
+        }
+    }
+
     pub fn block_outline(&self) -> bool {
         self.block_outline
     }
@@ -1412,9 +1428,24 @@ impl Renderer {
 
     /// Biome Blend: over how many columns each way grass, leaves and water take the mean
     /// of the biomes' colours (0 to 7; 2 unless said otherwise). Takes effect when the
-    /// world's assets are loaded ([`Self::load_world`]).
+    /// world's assets are loaded ([`Self::load_world`]), and from then on every section
+    /// is meshed again when it changes.
     pub fn set_biome_blend(&mut self, radius: u8) {
         self.biome_blend = radius.min(terrain::MAX_BLEND_RADIUS);
+        // A change once there is a world meshes it all again (the option's
+        // `allChanged`).
+        if let Some(w) = &mut self.world
+            && w.biome_blend() != self.biome_blend
+        {
+            w.set_biome_blend(self.biome_blend);
+            w.remesh_all(&mut self.uploads, self.last_frame);
+        }
+    }
+
+    /// Entity Distance (`entityDistanceScaling`, 0.5 to 5; 1 unless said otherwise): how
+    /// far entities are drawn against the usual.
+    pub fn set_entity_distance(&mut self, scale: f64) {
+        self.entity_distance = scale;
     }
 
     pub fn biome_blend(&self) -> u8 {
@@ -2157,6 +2188,7 @@ impl Renderer {
                 fov_option: w.fov_option,
                 view,
                 view_distance: w.view_distance,
+                entity_distance: self.entity_distance,
                 partial: w.partial_tick,
                 sky_darken: look.sky_darken,
                 screen: seen.size,
