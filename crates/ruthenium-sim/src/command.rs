@@ -34,6 +34,7 @@ pub fn signable_arguments(
         tree,
         chars: &chars,
         selectors: permission_level >= 2,
+        restricted: true,
     };
     let parsed = parser.parse_nodes(tree.root, 0, Context::new(tree.root));
     let mut out = Vec::new();
@@ -61,6 +62,52 @@ pub fn signable_arguments(
     out
 }
 
+/// `ClientPacketListener.verifyCommand`: what running a command from a dialog or a
+/// click (`sendUnattendedCommand`) needs first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCheck {
+    /// It is sent as it is.
+    NoIssues,
+    /// It does not parse as a whole command (`isValidCommand`).
+    ParseErrors,
+    /// It has arguments a chat session would sign.
+    SignatureRequired,
+    /// It parses only with the player's permissions (restricted nodes, selectors).
+    PermissionsRequired,
+}
+
+/// Checks `command` (no slash) against the server's graph: parsed with the player's
+/// permissions and restricted commands allowed, then with none.
+pub fn check_unattended(tree: &CommandTree, command: &str, permission_level: i32) -> CommandCheck {
+    let chars: Vec<char> = command.chars().collect();
+    let parse = |selectors: bool, restricted: bool| {
+        let parser = Parser {
+            tree,
+            chars: &chars,
+            selectors,
+            restricted,
+        };
+        let parsed = parser.parse_nodes(tree.root, 0, Context::new(tree.root));
+        // `isValidCommand`: all of it read, no errors, and its last node runs.
+        let mut last = &parsed.context;
+        while let Some(child) = last.child.as_deref() {
+            last = child;
+        }
+        let runs = last.last.is_some_and(|n| tree.nodes[n].executable);
+        parsed.cursor >= chars.len() && !parsed.errors && runs
+    };
+    if !parse(permission_level >= 2, true) {
+        return CommandCheck::ParseErrors;
+    }
+    if !signable_arguments(tree, command, permission_level).is_empty() {
+        return CommandCheck::SignatureRequired;
+    }
+    if !parse(false, false) {
+        return CommandCheck::PermissionsRequired;
+    }
+    CommandCheck::NoIssues
+}
+
 fn node_name(node: &CommandNode) -> Option<&String> {
     match &node.kind {
         NodeKind::Argument { name, .. } => Some(name),
@@ -75,6 +122,8 @@ struct Context {
     root: usize,
     arguments: Vec<(usize, usize, usize)>,
     child: Option<Box<Context>>,
+    /// The last node parsed in it, whose command it would run (`withCommand`).
+    last: Option<usize>,
 }
 
 impl Context {
@@ -83,6 +132,7 @@ impl Context {
             root,
             arguments: Vec::new(),
             child: None,
+            last: None,
         }
     }
 }
@@ -109,6 +159,9 @@ struct Parser<'a> {
     tree: &'a CommandTree,
     chars: &'a [char],
     selectors: bool,
+    /// Nodes only players allowed restricted commands may use are tried
+    /// (`ClientPacketListener`'s `ALLOW_RESTRICTED_COMMANDS`).
+    restricted: bool,
 }
 
 impl Parser<'_> {
@@ -118,6 +171,10 @@ impl Parser<'_> {
         let mut potentials: Vec<Parsed> = Vec::new();
         for child in self.relevant(node, cursor) {
             let n = &self.tree.nodes[child];
+            // (`canUse`: a restricted node is not there for who may not use it.)
+            if n.restricted && !self.restricted {
+                continue;
+            }
             let mut context = context.clone();
             let mut r = Reader {
                 chars: self.chars,
@@ -144,6 +201,7 @@ impl Parser<'_> {
                 errors = true;
                 continue;
             }
+            context.last = Some(child);
             if r.can_read(if n.redirect.is_none() { 2 } else { 1 }) {
                 r.cursor += 1;
                 if let Some(redirect) = n.redirect {
