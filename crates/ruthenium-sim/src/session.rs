@@ -85,8 +85,8 @@ use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 
 mod containers;
 mod creative;
-mod options;
 mod dialogs;
+mod options;
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 mod packs;
 mod particles;
