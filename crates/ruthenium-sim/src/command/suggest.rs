@@ -1,0 +1,941 @@
+//! `CommandSuggestions` as the chat screen uses it (`ChatScreen.init`: not commands
+//! only, shown from the first character, one line before the selected one kept
+//! when scrolling, ten lines, anchored to the bottom, never hidden by Tab): what is
+//! typed is parsed as it changes (`updateCommandInfo`), the suggestions at the caret
+//! are worked out (asking the server where a node says so), the usage or the parse
+//! error is put above the edit box when there are none (`updateUsageInfo`), and the
+//! list of suggestions takes Tab, Shift+Tab, Up, Down, Escape, the wheel and the
+//! mouse (`SuggestionsList`). Text that is not a command completes player names and
+//! the server's chat completions on Tab.
+//!
+//! Where things are drawn is worked out by the HUD, which knows the font; it hands
+//! the list's rectangle back for the mouse ([`ListRect`]).
+
+use ruthenium_protocol::commands::{CommandTree, NodeKind};
+use ruthenium_protocol::nbt::{Compound, Tag};
+
+use super::dispatcher::{Completion, Dispatcher, ParseResults};
+use super::error::{self, CommandError};
+use super::source::Source;
+use super::suggestion::{self, Builder, Suggestion, Suggestions};
+
+/// `suggestionLineLimit`.
+pub const LINES: usize = 10;
+/// `lineStartOffset`.
+const LINE_START_OFFSET: usize = 1;
+/// `LINE_HEIGHT`.
+pub const LINE_HEIGHT: i32 = 12;
+
+/// The edit box as the suggestions use it. Places are in characters.
+pub trait Input {
+    fn value(&self) -> String;
+    fn cursor(&self) -> usize;
+    /// `setValue`: the text (cut to the box's length), the caret and the selection's
+    /// end at its end. The suggestions are told by the caller of [`CommandSuggestions::key`]
+    /// and the like through their return value, not by this.
+    fn set_value(&mut self, value: &str);
+    /// `setCursorPosition` and `setHighlightPos` to the same place.
+    fn set_cursor(&mut self, at: usize);
+    /// `setSuggestion`: the grey text after the caret.
+    fn set_suggestion(&mut self, suggestion: Option<String>);
+}
+
+/// The client's questions to the server (`ClientSuggestionProvider`'s
+/// `pendingSuggestionsId`): one connection's, kept from chat screen to chat screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asks {
+    pending_id: i32,
+    /// `ServerboundCommandSuggestionPacket`s to send: the id and the command.
+    pub outbox: Vec<(i32, String)>,
+}
+
+impl Default for Asks {
+    fn default() -> Asks {
+        Asks {
+            pending_id: -1,
+            outbox: Vec::new(),
+        }
+    }
+}
+
+impl Asks {
+    /// `customSuggestion`: a new question, which makes any earlier one stale.
+    fn ask(&mut self, text: &str) -> i32 {
+        self.pending_id += 1;
+        self.outbox.push((self.pending_id, text.to_owned()));
+        self.pending_id
+    }
+
+    /// `completeCustomSuggestions`: whether an answer is to the question waiting
+    /// (then none waits, and the next question is 0 again).
+    pub fn complete(&mut self, id: i32) -> bool {
+        if id == self.pending_id && id >= 0 {
+            self.pending_id = -1;
+            return true;
+        }
+        false
+    }
+}
+
+/// What the suggestions work with.
+#[derive(Debug)]
+pub struct Ctx<'a> {
+    pub tree: &'a CommandTree,
+    pub source: &'a Source,
+    pub asks: &'a mut Asks,
+    /// The Command Suggestions option (`autoSuggestions`).
+    pub auto: bool,
+}
+
+/// `pendingSuggestions`.
+#[derive(Debug, Clone, PartialEq)]
+enum Pending {
+    Done(Suggestions),
+    /// Waiting for the server (or never to come).
+    Waiting,
+}
+
+/// `SuggestionsList`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuggestionsList {
+    pub list: Vec<Suggestion>,
+    /// Where the suggestions' range starts (the list is drawn from there).
+    pub range_start: usize,
+    original: String,
+    pub offset: usize,
+    pub current: usize,
+    tab_cycles: bool,
+    last_mouse: (i32, i32),
+}
+
+/// Where the HUD drew the list (`rect`), in GUI units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl ListRect {
+    /// `Rect2i.contains` (both edges in).
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+}
+
+/// See the module docs.
+#[derive(Debug, Clone, Default)]
+pub struct CommandSuggestions {
+    parse: Option<ParseResults>,
+    parse_is_command: bool,
+    parse_is_message: bool,
+    pending: Option<Pending>,
+    /// The completion whose question to the server is still open.
+    waiting: Option<Completion>,
+    list: Option<SuggestionsList>,
+    /// `commandUsage`, and where it is drawn from (`commandUsagePosition`: the place
+    /// in the text, or the left edge).
+    usage: Vec<UsageLine>,
+    usage_at: Option<usize>,
+    allow_suggestions: bool,
+    keep_suggestions: bool,
+}
+
+/// `Character.isWhitespace`'s ASCII part, as `\\s` matches it.
+fn regex_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\u{B}' | '\u{C}' | '\r')
+}
+
+/// `getLastWordIndex`: where the last word starts (after the last run of spaces).
+fn last_word_index(text: &[char]) -> usize {
+    let mut result = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if regex_space(text[i]) {
+            while i < text.len() && regex_space(text[i]) {
+                i += 1;
+            }
+            result = i;
+        } else {
+            i += 1;
+        }
+    }
+    result
+}
+
+/// A literal component in a colour.
+fn coloured(text: &str, colour: &str) -> Tag {
+    let mut c = Compound::new();
+    c.put("text", Tag::String(text.to_owned()));
+    c.put("color", Tag::String(colour.to_owned()));
+    Tag::Compound(c)
+}
+
+/// `LITERAL_STYLE`, `UNPARSED_STYLE` and `ARGUMENT_STYLES`' colours.
+pub const LITERAL_COLOUR: u32 = 0xAAAAAA;
+pub const UNPARSED_COLOUR: u32 = 0xFF5555;
+pub const ARGUMENT_COLOURS: [u32; 5] = [0x55FFFF, 0xFFFF55, 0x55FF55, 0xFF55FF, 0xFFAA00];
+
+impl CommandSuggestions {
+    pub fn new() -> CommandSuggestions {
+        CommandSuggestions::default()
+    }
+
+    /// `setAllowSuggestions`.
+    pub fn set_allow(&mut self, allow: bool) {
+        self.allow_suggestions = allow;
+        if !allow {
+            self.list = None;
+        }
+    }
+
+    /// The list, if it is up (`isVisible`).
+    pub fn list(&self) -> Option<&SuggestionsList> {
+        self.list.as_ref()
+    }
+
+    /// The lines above the edit box when there is no list, and the place in the text
+    /// they are drawn from (`None`: the left edge).
+    pub fn usage(&self) -> (&[UsageLine], Option<usize>) {
+        (&self.usage, self.usage_at)
+    }
+
+    /// `ChatScreen.onEdited`: the text changed.
+    pub fn edited(&mut self, input: &mut dyn Input, ctx: &mut Ctx<'_>) {
+        self.set_allow(true);
+        self.update(input, ctx);
+    }
+
+    /// `updateCommandInfo`.
+    pub fn update(&mut self, input: &mut dyn Input, ctx: &mut Ctx<'_>) {
+        let command = input.value();
+        let chars: Vec<char> = command.chars().collect();
+        if self.parse.as_ref().is_some_and(|p| p.input != chars) {
+            self.parse = None;
+            self.parse_is_command = false;
+            self.parse_is_message = false;
+        }
+        if !self.keep_suggestions {
+            input.set_suggestion(None);
+            self.list = None;
+        }
+        self.usage.clear();
+        let slash = chars.first() == Some(&'/');
+        let cursor = input.cursor().min(chars.len());
+        if slash {
+            let dispatcher = Dispatcher::new(ctx.tree, ctx.source);
+            if self.parse.is_none() {
+                let parse = dispatcher.parse(&command, 1);
+                self.parse_is_command = true;
+                self.parse_is_message = parse
+                    .visit_arguments(ctx.tree, false)
+                    .iter()
+                    .any(|a| a.message);
+                self.parse = Some(parse);
+            }
+            if cursor >= 1 && (self.list.is_none() || !self.keep_suggestions) {
+                let Some(parse) = &self.parse else { return };
+                let completion = dispatcher.completion(parse, cursor);
+                let asks = completion.asks();
+                if asks == 0 {
+                    let done = completion.merge(None).unwrap_or_default();
+                    self.pending = Some(Pending::Done(done.clone()));
+                    self.update_usage(done, input, ctx);
+                } else {
+                    for _ in 0..asks {
+                        ctx.asks.ask(&completion.asked);
+                    }
+                    // (Each question cancels the one before: with two, none is answered.)
+                    self.waiting = (asks == 1).then_some(completion);
+                    self.pending = Some(Pending::Waiting);
+                }
+            }
+        } else if !crate::chat::is_blank(&command) {
+            self.parse_is_message = true;
+            let partial = &chars[..cursor];
+            let mut b = Builder::new(partial, last_word_index(partial));
+            suggestion::suggest(ctx.source.custom_tab_suggestions(), &mut b);
+            self.pending = Some(Pending::Done(b.build()));
+            self.usage_at = None;
+        } else {
+            self.pending = None;
+        }
+    }
+
+    /// The server answered the question waiting (`ClientboundCommandSuggestionsPacket`,
+    /// already matched by [`Asks::complete`]): its range is in UTF-16 units of the
+    /// command asked about.
+    pub fn answered(
+        &mut self,
+        start: usize,
+        length: usize,
+        entries: Vec<(String, Option<Tag>)>,
+        input: &mut dyn Input,
+        ctx: &mut Ctx<'_>,
+    ) {
+        let Some(completion) = self.waiting.take() else {
+            return;
+        };
+        let asked: Vec<char> = completion.asked.chars().collect();
+        let to_chars = |units: usize| {
+            let mut u = 0;
+            for (i, c) in asked.iter().enumerate() {
+                if u >= units {
+                    return i;
+                }
+                u += c.len_utf16();
+            }
+            asked.len() + units.saturating_sub(u)
+        };
+        let (s, e) = (to_chars(start), to_chars(start + length));
+        let answer = Suggestions {
+            start: s,
+            end: e,
+            list: entries
+                .into_iter()
+                .map(|(text, tooltip)| Suggestion {
+                    start: s,
+                    end: e,
+                    text,
+                    tooltip,
+                    int: None,
+                })
+                .collect(),
+        };
+        let Some(result) = completion.merge(Some(&answer)) else {
+            return;
+        };
+        let current = matches!(self.pending, Some(Pending::Waiting));
+        if current {
+            self.pending = Some(Pending::Done(result.clone()));
+        }
+        // (`thenAccept`: whatever is pending now, if it is done.)
+        if matches!(self.pending, Some(Pending::Done(_))) {
+            self.update_usage(result, input, ctx);
+        }
+    }
+
+    /// `updateUsageInfo`.
+    fn update_usage(&mut self, suggestions: Suggestions, input: &mut dyn Input, ctx: &mut Ctx<'_>) {
+        let Some(parse) = self.parse.clone() else {
+            return;
+        };
+        let value: Vec<char> = input.value().chars().collect();
+        let cursor = input.cursor().min(value.len());
+        let mut trailing = false;
+        if cursor == value.len() {
+            if suggestions.is_empty() && !parse.errors.is_empty() {
+                let mut literals = 0;
+                for (_, e) in &parse.errors {
+                    if e.key == error::LITERAL_INCORRECT {
+                        literals += 1;
+                    } else {
+                        self.usage.push(UsageLine::error(e, &parse.input));
+                    }
+                }
+                if literals > 0 {
+                    let e = CommandError::at(error::UNKNOWN_ARGUMENT, &[], parse.cursor);
+                    self.usage.push(UsageLine::error(&e, &parse.input));
+                }
+            } else if parse.unread() {
+                trailing = true;
+            }
+        }
+        let (_, parent, start) = parse.context.suggestion_context(cursor);
+        if self.usage.is_empty() {
+            let dispatcher = Dispatcher::new(ctx.tree, ctx.source);
+            let entries: Vec<UsageLine> = dispatcher
+                .smart_usage(parent)
+                .into_iter()
+                .filter(|&(node, _)| !matches!(ctx.tree.nodes[node].kind, NodeKind::Literal(_)))
+                .map(|(_, usage)| UsageLine::Usage(usage))
+                .collect();
+            if entries.is_empty()
+                && trailing
+                && let Some(e) = parse.parse_exception()
+            {
+                self.usage.push(UsageLine::error(&e, &parse.input));
+            }
+            self.usage.extend(entries);
+        }
+        self.usage_at = (!self.usage.is_empty()).then_some(start);
+        self.list = None;
+        if self.allow_suggestions && ctx.auto {
+            self.show(input);
+        }
+    }
+
+    /// `showSuggestions`: the list, if the suggestions are there and there are some.
+    pub fn show(&mut self, input: &mut dyn Input) {
+        let Some(Pending::Done(s)) = &self.pending else {
+            return;
+        };
+        if s.is_empty() {
+            return;
+        }
+        let sorted = self.sorted(s, input);
+        let mut list = SuggestionsList {
+            list: sorted,
+            range_start: s.start,
+            original: input.value(),
+            offset: 0,
+            current: 0,
+            tab_cycles: false,
+            last_mouse: (0, 0),
+        };
+        list.select(0, input);
+        self.list = Some(list);
+    }
+
+    /// `sortSuggestions`: those that start with the last word typed (or with
+    /// `minecraft:` and it) first.
+    fn sorted(&self, s: &Suggestions, input: &dyn Input) -> Vec<Suggestion> {
+        let value: Vec<char> = input.value().chars().collect();
+        let partial = &value[..input.cursor().min(value.len())];
+        let last: String = partial[last_word_index(partial)..].iter().collect();
+        let last = suggestion::lowercase(&last);
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        for x in &s.list {
+            if x.text.starts_with(&last) || x.text.starts_with(&format!("minecraft:{last}")) {
+                first.push(x.clone());
+            } else {
+                rest.push(x.clone());
+            }
+        }
+        first.extend(rest);
+        first
+    }
+
+    /// `hide`.
+    pub fn hide(&mut self) {
+        self.list = None;
+    }
+
+    /// `keyPressed`: whether the key was taken, and whether the text changed (the
+    /// screen is then edited, as `setValue` tells its responder).
+    pub fn key(
+        &mut self,
+        key: Key,
+        shift: bool,
+        input: &mut dyn Input,
+        ctx: &mut Ctx<'_>,
+    ) -> (bool, bool) {
+        if let Some(list) = &mut self.list {
+            match key {
+                Key::Up => {
+                    list.cycle(-1, input);
+                    list.tab_cycles = false;
+                    return (true, false);
+                }
+                Key::Down => {
+                    list.cycle(1, input);
+                    list.tab_cycles = false;
+                    return (true, false);
+                }
+                Key::Tab => {
+                    if list.tab_cycles {
+                        list.cycle(if shift { -1 } else { 1 }, input);
+                    }
+                    self.use_suggestion(input, ctx);
+                    return (true, true);
+                }
+                Key::Escape => {
+                    self.hide();
+                    input.set_suggestion(None);
+                    return (true, false);
+                }
+                Key::Other => {}
+            }
+        }
+        // (The chat's suggestions are never hidden, so Tab shows them.)
+        if key != Key::Tab {
+            return (false, false);
+        }
+        self.show(input);
+        (true, false)
+    }
+
+    /// `useSuggestion`: the selected suggestion goes in place, the caret after it.
+    fn use_suggestion(&mut self, input: &mut dyn Input, ctx: &mut Ctx<'_>) {
+        let Some(list) = &self.list else { return };
+        let s = list.list[list.current].clone();
+        let value = s.apply(&list.original);
+        self.keep_suggestions = true;
+        input.set_value(&value);
+        self.edited(input, ctx);
+        let end = s.start + s.text.chars().count();
+        input.set_cursor(end);
+        if let Some(list) = &mut self.list {
+            let current = list.current;
+            list.select(current, input);
+            list.tab_cycles = true;
+        }
+        self.keep_suggestions = false;
+    }
+
+    /// `mouseScrolled` over the list (`rect` where it was drawn).
+    pub fn wheel(&mut self, notches: f64, mouse: (i32, i32), rect: Option<ListRect>) -> bool {
+        let (Some(list), Some(rect)) = (&mut self.list, rect) else {
+            return false;
+        };
+        if !rect.contains(mouse.0, mouse.1) {
+            return false;
+        }
+        let scroll = notches.clamp(-1.0, 1.0);
+        let max = list.list.len().saturating_sub(LINES) as i32;
+        list.offset = ((list.offset as f64 - scroll) as i32).clamp(0, max) as usize;
+        true
+    }
+
+    /// `mouseClicked`: a click in the list uses the line clicked.
+    pub fn click(
+        &mut self,
+        mouse: (i32, i32),
+        rect: Option<ListRect>,
+        input: &mut dyn Input,
+        ctx: &mut Ctx<'_>,
+    ) -> (bool, bool) {
+        let (Some(list), Some(rect)) = (&mut self.list, rect) else {
+            return (false, false);
+        };
+        if !rect.contains(mouse.0, mouse.1) {
+            return (false, false);
+        }
+        let line = (mouse.1 - rect.y) / LINE_HEIGHT + list.offset as i32;
+        if line >= 0 && (line as usize) < list.list.len() {
+            list.select(line as usize, input);
+            self.use_suggestion(input, ctx);
+            return (true, true);
+        }
+        (true, false)
+    }
+
+    /// The list's frame (`SuggestionsList.extractRenderState`): the line under a mouse
+    /// that has moved is selected. Whether the mouse is over a line (its tooltip shows).
+    pub fn hover(
+        &mut self,
+        mouse: (i32, i32),
+        rect: Option<ListRect>,
+        input: &mut dyn Input,
+    ) -> bool {
+        let (Some(list), Some(rect)) = (&mut self.list, rect) else {
+            return false;
+        };
+        let moved = list.last_mouse != mouse;
+        if moved {
+            list.last_mouse = mouse;
+        }
+        let shown = list.list.len().min(LINES);
+        let mut hovered = false;
+        for i in 0..shown {
+            let top = rect.y + LINE_HEIGHT * i as i32;
+            if mouse.0 > rect.x
+                && mouse.0 < rect.x + rect.width
+                && mouse.1 > top
+                && mouse.1 < top + LINE_HEIGHT
+            {
+                if moved {
+                    list.select(i + list.offset, input);
+                }
+                hovered = true;
+            }
+        }
+        hovered
+    }
+
+    /// `formatChat`: the text's colours by the parse (the arguments of the last
+    /// context in turn, red from where it stopped reading, grey between), as
+    /// character ranges; `None` when the text is not a command parsed.
+    pub fn colours(&self) -> Option<Vec<(usize, usize, u32)>> {
+        let parse = self.parse.as_ref()?;
+        let len = parse.input.len();
+        let mut out = Vec::new();
+        let mut unformatted = 0;
+        let context = parse.context.last_child();
+        let mut next = None::<usize>;
+        for a in &context.arguments {
+            let colour = next.map_or(0, |n| (n + 1) % ARGUMENT_COLOURS.len());
+            next = Some(colour);
+            let start = a.start;
+            if start >= len {
+                break;
+            }
+            let end = a.end.min(len);
+            if end > 0 {
+                out.push((unformatted, start, LITERAL_COLOUR));
+                out.push((start, end, ARGUMENT_COLOURS[colour]));
+                unformatted = end;
+            }
+        }
+        if parse.unread() {
+            let start = parse.cursor;
+            if start < len {
+                out.push((unformatted, start, LITERAL_COLOUR));
+                out.push((start, len, UNPARSED_COLOUR));
+                unformatted = len;
+            }
+        }
+        out.push((unformatted, len, LITERAL_COLOUR));
+        out.retain(|&(s, e, _)| s < e);
+        Some(out)
+    }
+}
+
+/// A line of `commandUsage`: an exception (white) or a node's usage (grey).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageLine {
+    Error { error: CommandError, shown: Tag },
+    Usage(String),
+}
+
+impl UsageLine {
+    fn error(e: &CommandError, input: &[char]) -> UsageLine {
+        UsageLine::Error {
+            error: e.clone(),
+            shown: e.shown(input),
+        }
+    }
+
+    /// What is drawn (`getExceptionMessage`, or the usage in `USAGE_FORMAT`).
+    pub fn tag(&self) -> Tag {
+        match self {
+            UsageLine::Error { shown, .. } => shown.clone(),
+            UsageLine::Usage(u) => coloured(u, "gray"),
+        }
+    }
+}
+
+/// The keys the list takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Up,
+    Down,
+    /// `isCycleFocus`.
+    Tab,
+    Escape,
+    Other,
+}
+
+impl SuggestionsList {
+    /// `select`: the line, around the ends; the grey text shows what it would add.
+    fn select(&mut self, index: usize, input: &mut dyn Input) {
+        let n = self.list.len();
+        self.current = index % n.max(1);
+        let applied = self.list[self.current].apply(&self.original);
+        let value = input.value();
+        input.set_suggestion(applied.strip_prefix(value.as_str()).map(str::to_owned));
+    }
+
+    /// `cycle`: the next or the one before, scrolled into view.
+    fn cycle(&mut self, direction: i32, input: &mut dyn Input) {
+        let n = self.list.len() as i32;
+        let index = (self.current as i32 + direction).rem_euclid(n.max(1));
+        self.select(index as usize, input);
+        let first = self.offset;
+        let last = self.offset + LINES - 1;
+        let max = self.list.len().saturating_sub(LINES);
+        if self.current < first {
+            self.offset = self.current.min(max);
+        } else if self.current > last {
+            self.offset = (self.current + LINE_START_OFFSET)
+                .saturating_sub(LINES)
+                .min(max);
+        }
+    }
+
+    /// The line's tooltip, if the selected one has one.
+    pub fn tooltip(&self) -> Option<&Tag> {
+        self.list.get(self.current)?.tooltip.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::golden_tests::{Field, source, tree};
+    use super::*;
+
+    struct World {
+        tree: CommandTree,
+        source: Source,
+        asks: Asks,
+        auto: bool,
+    }
+
+    impl World {
+        fn new(auto: bool) -> World {
+            World {
+                tree: tree(),
+                source: source(true, true),
+                asks: Asks::default(),
+                auto,
+            }
+        }
+        fn ctx(&mut self) -> Ctx<'_> {
+            Ctx {
+                tree: &self.tree,
+                source: &self.source,
+                asks: &mut self.asks,
+                auto: self.auto,
+            }
+        }
+    }
+
+    fn field(s: &str) -> Field {
+        Field {
+            value: s.to_owned(),
+            cursor: s.chars().count(),
+            ghost: None,
+        }
+    }
+
+    /// Types `text` at the end, as the edit box and `onEdited` do.
+    fn type_text(cs: &mut CommandSuggestions, f: &mut Field, w: &mut World, text: &str) {
+        f.value.push_str(text);
+        f.cursor = f.value.chars().count();
+        cs.edited(f, &mut w.ctx());
+    }
+
+    fn texts(cs: &CommandSuggestions) -> Vec<String> {
+        cs.list().map_or(Vec::new(), |l| {
+            l.list.iter().map(|s| s.text.clone()).collect()
+        })
+    }
+
+    #[test]
+    fn tab_shows_the_list_then_applies_and_cycles() {
+        let mut w = World::new(false);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/");
+        cs.update(&mut f, &mut w.ctx());
+        type_text(&mut cs, &mut f, &mut w, "ti");
+        // Off: nothing until Tab, which only shows the list (the grey text is the first's).
+        assert!(cs.list().is_none());
+        assert_eq!(cs.key(Key::Tab, false, &mut f, &mut w.ctx()), (true, false));
+        assert_eq!(texts(&cs), ["tick", "time", "title"]);
+        assert_eq!((f.value.as_str(), f.ghost.as_deref()), ("/ti", Some("ck")));
+        // Tab again puts it in; then each Tab goes on to the next, Shift+Tab back.
+        assert_eq!(cs.key(Key::Tab, false, &mut f, &mut w.ctx()), (true, true));
+        assert_eq!((f.value.as_str(), f.cursor), ("/tick", 5));
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert_eq!(f.value, "/time");
+        cs.key(Key::Tab, true, &mut f, &mut w.ctx());
+        assert_eq!(f.value, "/tick");
+        // Up and Down move the selection without putting it in.
+        cs.key(Key::Down, false, &mut f, &mut w.ctx());
+        assert_eq!((f.value.as_str(), cs.list().unwrap().current), ("/tick", 1));
+        // Escape closes the list and the grey text, then is the screen's.
+        assert_eq!(
+            cs.key(Key::Escape, false, &mut f, &mut w.ctx()),
+            (true, false)
+        );
+        assert!(cs.list().is_none() && f.ghost.is_none());
+        assert_eq!(
+            cs.key(Key::Escape, false, &mut f, &mut w.ctx()),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn the_option_shows_the_list_as_it_is_typed() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/");
+        // Opened with a slash: suggestions are not allowed until something is typed.
+        cs.update(&mut f, &mut w.ctx());
+        assert!(cs.list().is_none());
+        type_text(&mut cs, &mut f, &mut w, "gamem");
+        assert_eq!(texts(&cs), ["gamemode"]);
+        type_text(&mut cs, &mut f, &mut w, "ode ");
+        assert_eq!(
+            texts(&cs),
+            ["adventure", "creative", "spectator", "survival"]
+        );
+        // Past what the command takes: the usage, or the error in red when at the end.
+        type_text(&mut cs, &mut f, &mut w, "nope");
+        assert!(cs.list().is_none());
+        let (lines, at) = cs.usage();
+        assert_eq!(at, Some(10));
+        assert!(
+            matches!(&lines[0], UsageLine::Error { error, .. } if error.key == "argument.gamemode.invalid")
+        );
+    }
+
+    #[test]
+    fn the_last_word_typed_sorts_first() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/give @s ");
+        cs.edited(&mut f, &mut w.ctx());
+        type_text(&mut cs, &mut f, &mut w, "ston");
+        let t = texts(&cs);
+        // `minecraft:ston...` before those that only match after a separator.
+        let first_other = t
+            .iter()
+            .position(|s| !s.starts_with("minecraft:ston"))
+            .unwrap();
+        assert!(first_other > 0);
+        assert!(
+            t[first_other..]
+                .iter()
+                .all(|s| !s.starts_with("minecraft:ston"))
+        );
+        assert!(t[first_other..].iter().any(|s| s.contains("_stone")));
+        // A whole item: only what may follow it.
+        type_text(&mut cs, &mut f, &mut w, "e");
+        assert_eq!(texts(&cs), ["["]);
+    }
+
+    #[test]
+    fn a_long_list_scrolls_with_the_selection() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/");
+        cs.update(&mut f, &mut w.ctx());
+        type_text(&mut cs, &mut f, &mut w, "s");
+        let n = cs.list().unwrap().list.len();
+        assert!(n > LINES, "{n}");
+        for _ in 0..LINES {
+            cs.key(Key::Down, false, &mut f, &mut w.ctx());
+        }
+        // The eleventh line: scrolled one (`current + lineStartOffset - limit`).
+        let l = cs.list().unwrap();
+        assert_eq!((l.current, l.offset), (LINES, 1));
+        // Up from the first wraps to the last, scrolled to the end.
+        for _ in 0..=LINES {
+            cs.key(Key::Up, false, &mut f, &mut w.ctx());
+        }
+        let l = cs.list().unwrap();
+        assert_eq!((l.current, l.offset), (n - 1, n - LINES));
+        // The wheel over the list scrolls it, within its ends.
+        let rect = Some(ListRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 120,
+        });
+        assert!(cs.wheel(1.0, (5, 5), rect));
+        assert_eq!(cs.list().unwrap().offset, n - LINES - 1);
+        assert!(!cs.wheel(1.0, (500, 5), rect));
+    }
+
+    #[test]
+    fn the_mouse_selects_what_it_moves_over_and_clicks_put_it_in() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/");
+        cs.update(&mut f, &mut w.ctx());
+        type_text(&mut cs, &mut f, &mut w, "ti");
+        let rect = Some(ListRect {
+            x: 10,
+            y: 100,
+            width: 40,
+            height: 36,
+        });
+        // Over the second line: it is selected once the mouse has moved.
+        assert!(cs.hover((20, 118), rect, &mut f));
+        assert_eq!(cs.list().unwrap().current, 1);
+        // Keys move the selection away; the mouse standing still leaves it.
+        cs.key(Key::Down, false, &mut f, &mut w.ctx());
+        assert!(cs.hover((20, 118), rect, &mut f));
+        assert_eq!(cs.list().unwrap().current, 2);
+        // On a line's edge it is not over it (`>` and `<`).
+        assert!(!cs.hover((20, 112), rect, &mut f));
+        assert_eq!(
+            cs.click((20, 130), rect, &mut f, &mut w.ctx()),
+            (true, true)
+        );
+        assert_eq!(f.value, "/title");
+        assert_eq!(
+            cs.click((200, 130), rect, &mut f, &mut w.ctx()),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn the_server_is_asked_and_only_its_last_answer_counts() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/scoreboard objectives remove ");
+        cs.edited(&mut f, &mut w.ctx());
+        assert_eq!(
+            w.asks.outbox,
+            [(0, "/scoreboard objectives remove ".to_owned())]
+        );
+        assert!(cs.list().is_none());
+        type_text(&mut cs, &mut f, &mut w, "k");
+        assert_eq!(
+            w.asks.outbox[1],
+            (1, "/scoreboard objectives remove k".to_owned())
+        );
+        // The answer to the first is stale; the second's is taken, and the ids start over.
+        assert!(!w.asks.complete(0));
+        assert!(w.asks.complete(1));
+        let answer = vec![("kills".to_owned(), None), ("kd".to_owned(), None)];
+        cs.answered(30, 1, answer, &mut f, &mut w.ctx());
+        // (One part: the server's list as it came, not sorted again.)
+        assert_eq!(texts(&cs), ["kills", "kd"]);
+        assert_eq!(cs.list().unwrap().range_start, 30);
+        assert!(!w.asks.complete(1));
+        type_text(&mut cs, &mut f, &mut w, "i");
+        assert_eq!(w.asks.outbox[2].0, 0);
+    }
+
+    #[test]
+    fn chat_text_completes_names_and_the_servers_completions() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("hi st");
+        cs.edited(&mut f, &mut w.ctx());
+        // Never shown by themselves; Tab shows them, from the last word.
+        assert!(cs.list().is_none());
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert_eq!(texts(&cs), ["Steve"]);
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert_eq!(f.value, "hi Steve");
+        w.source.modify_completions(2, &["stars".to_owned()]);
+        let mut f = field("st");
+        cs.edited(&mut f, &mut w.ctx());
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert_eq!(texts(&cs), ["stars", "Steve"]);
+        w.source.modify_completions(1, &["stars".to_owned()]);
+        cs.edited(&mut f, &mut w.ctx());
+        cs.key(Key::Tab, false, &mut f, &mut w.ctx());
+        assert_eq!(texts(&cs), ["Steve"]);
+        // Blank: nothing.
+        let mut f = field("  ");
+        cs.edited(&mut f, &mut w.ctx());
+        assert_eq!(cs.key(Key::Tab, false, &mut f, &mut w.ctx()), (true, false));
+        assert!(cs.list().is_none());
+    }
+
+    #[test]
+    fn arguments_are_coloured_in_turn_and_the_rest_red() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        let mut f = field("/give @s stone 5 x");
+        cs.edited(&mut f, &mut w.ctx());
+        let colours = cs.colours().unwrap();
+        assert_eq!(
+            colours,
+            [
+                (0, 6, LITERAL_COLOUR),
+                (6, 8, ARGUMENT_COLOURS[0]),
+                (8, 9, LITERAL_COLOUR),
+                (9, 14, ARGUMENT_COLOURS[1]),
+                (14, 15, LITERAL_COLOUR),
+                (15, 16, ARGUMENT_COLOURS[2]),
+                (16, 17, LITERAL_COLOUR),
+                (17, 18, UNPARSED_COLOUR),
+            ]
+        );
+        // (`tp @s` read as `<destination>` reads everything it can without an error, so
+        // the rest is red from there, as brigadier picks.)
+        let mut f = field("/tp @s ~ ~1 ~ 5 x");
+        cs.edited(&mut f, &mut w.ctx());
+        assert_eq!(cs.colours().unwrap()[3], (7, 17, UNPARSED_COLOUR));
+        let mut f = field("hello");
+        cs.edited(&mut f, &mut w.ctx());
+        assert!(cs.colours().is_none());
+    }
+}

@@ -28,7 +28,7 @@ pub fn allowed_character(c: char) -> bool {
 /// Java's `Character.isWhitespace`: the space separators but the non-breaking ones, the
 /// line and paragraph separators, and the controls tab to carriage return and the
 /// file to unit separators.
-fn java_whitespace(c: char) -> bool {
+pub(crate) fn java_whitespace(c: char) -> bool {
     matches!(c,
         '\t'..='\r'
         | '\u{1C}'..='\u{20}'
