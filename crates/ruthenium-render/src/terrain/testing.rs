@@ -93,6 +93,17 @@ fn fluid_bits(level: u8, lava: bool) -> u8 {
     (kind + if lava { 2 } else { 0 }) | falling | amount << 4
 }
 
+/// A flat box at the top of its block (as the chorus plant's top arm) whose east side
+/// is culled by the block above it.
+pub(crate) fn cap_culled_up() -> u32 {
+    state("minecraft:chorus_plant", &[])
+}
+
+/// The same box with its east side culled by nothing.
+pub(crate) fn cap() -> u32 {
+    state("minecraft:chorus_flower", &[])
+}
+
 /// A cube that gives off light 15.
 pub(crate) fn glowstone() -> u32 {
     state("minecraft:glowstone", &[])
@@ -206,6 +217,15 @@ const CROSS: &str = r##"{"ambientocclusion": false, "textures": {"t": "block/hol
      "faces": {"west": {"texture": "#t", "tintindex": 0},
                "east": {"texture": "#t", "tintindex": 0}}}]}"##;
 
+/// The flat box at the top of a block with only its east side: `cullface` is what
+/// culls it, or nothing.
+fn cap_model(cullface: &str) -> String {
+    format!(
+        r##"{{"textures": {{"t": "block/a"}}, "elements": [{{"from": [2, 14, 2],
+        "to": [14, 16, 14], "faces": {{"east": {{"texture": "#t"{cullface}}}}}}}]}}"##
+    )
+}
+
 /// A table of nothing but these states, face shapes and fluids: no state has a model.
 pub(crate) fn bare_table(
     states: Vec<super::table::StateInfo>,
@@ -248,6 +268,8 @@ pub(crate) fn table() -> Arc<BlockTable> {
     block("oak_slab", "slab", SLAB.into());
     block("short_grass", "cross", CROSS.into());
     block("tall_grass", "cross", CROSS.into());
+    block("chorus_plant", "cap_up", cap_model(r#", "cullface": "up""#));
+    block("chorus_flower", "cap", cap_model(""));
     let atlas = atlas();
     let models = BlockModels::bake(&files, &atlas);
 
@@ -343,6 +365,8 @@ pub(crate) fn table() -> Arc<BlockTable> {
         (grass(), [0; 6], false),
         (tall_grass(false), [0; 6], false),
         (tall_grass(true), [0; 6], false),
+        (cap_culled_up(), [0; 6], false),
+        (cap(), [0; 6], false),
     ] {
         let r = &mut render.states[id as usize];
         r.flags = StateRender::MODEL;

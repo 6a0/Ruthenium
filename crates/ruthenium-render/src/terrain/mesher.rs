@@ -536,6 +536,10 @@ impl Mesher {
                             }
                             if smooth {
                                 for q in quads {
+                                    // Lit by the way the quad looks, which a model's
+                                    // culling face need not be
+                                    // (`BlockModelLighter.prepareQuadAmbientOcclusion`).
+                                    let d = usize::from(q.direction);
                                     let face = Face::of(&q.positions, d, collision_full);
                                     let lit = smooth::smooth(&face, d, shade_of(q), |o| {
                                         let p = [x + o[0], y + o[1], z + o[2]];
@@ -795,6 +799,33 @@ mod tests {
                 assert_eq!((f.block_light, f.sky_light), (s.block_light, s.sky_light));
             }
         }
+    }
+
+    #[test]
+    fn a_quad_is_lit_the_way_it_looks_whatever_face_culls_it() {
+        // The east side of a flat box at the top of its block, culled by the block
+        // above it (as the chorus plant's top arm is) or by nothing, with stone beside
+        // its east edge and air above.
+        let mut world = World::new(&[(0, 0)]);
+        world.set(5, 5, 5, testing::cap_culled_up());
+        world.set(9, 5, 5, testing::cap());
+        world.set(6, 5, 5, testing::stone());
+        world.set(10, 5, 5, testing::stone());
+        let m = smooth_mesh(&mut world, [0, 0, 0]);
+        let side = |x: f32| {
+            let found: Vec<_> = quads(&m)
+                .into_iter()
+                .filter(|q| facing(q) == Some(5) && corners(q).iter().all(|c| c[0] == x))
+                .collect();
+            assert_eq!(found.len(), 1, "one east side at x {x}");
+            found[0].map(|v| (v.colour, v.block_light, v.sky_light))
+        };
+        let culled = side(5.875);
+        // Both are lit from the places around the east side, all of them open: an
+        // east face's shade, 0.6, at full sky light. The stone beside it is not one
+        // of them.
+        assert_eq!(culled, [([153, 153, 153, 255], 0, 240); 4]);
+        assert_eq!(culled, side(9.875));
     }
 
     #[test]
