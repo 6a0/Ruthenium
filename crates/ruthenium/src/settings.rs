@@ -126,6 +126,8 @@ pub struct GameOptions {
     pub chunk_fade: f64,
     /// The block outline drawn cyan over black (`highContrastBlockOutline`).
     pub high_contrast_outline: bool,
+    /// Smooth Lighting (`ao`): blocks lit corner by corner, or a face at a time.
+    pub smooth_lighting: bool,
 }
 
 impl Default for GameOptions {
@@ -151,6 +153,7 @@ impl Default for GameOptions {
             entity_distance: 1.0,
             chunk_fade: 0.75,
             high_contrast_outline: false,
+            smooth_lighting: true,
         }
     }
 }
@@ -427,6 +430,7 @@ pub enum Row {
     EntityDistance,
     ChunkFade,
     HighContrastOutline,
+    SmoothLighting,
     ToggleAttack,
     ToggleUse,
     SprintWindow,
@@ -559,6 +563,7 @@ pub const GAME: [Group; 9] = [
             Row::Brightness,
             Row::BiomeBlend,
             Row::RenderDistance,
+            Row::SmoothLighting,
             Row::Clouds,
             Row::Particles,
             Row::EntityShadows,
@@ -768,6 +773,7 @@ impl Settings {
                 .filter(|s| (0.0..=f64::from(CHUNK_FADE_STEPS)).contains(s))
                 .map_or(g.chunk_fade, |s| s / 20.0),
             high_contrast_outline: flag(game, "high_contrast_outline", g.high_contrast_outline),
+            smooth_lighting: flag(game, "smooth_lighting", g.smooth_lighting),
         };
         let skin_section = section("skin");
         let mut skin = d.skin;
@@ -1167,6 +1173,11 @@ impl Settings {
                         .collect(),
                 ),
             ),
+            Row::SmoothLighting => (
+                "Smooth Lighting",
+                "Corners darken where blocks meet",
+                Switch,
+            ),
             Row::HighContrastOutline => (
                 "High Contrast Block Outlines",
                 "Enhances the block outline contrast of the targeted block.",
@@ -1371,6 +1382,7 @@ impl Settings {
                 .abs_diff(ENTITY_DISTANCE_STEPS.0) as usize,
             Row::ChunkFade => ((g.chunk_fade * 20.0).round() as u32).min(CHUNK_FADE_STEPS) as usize,
             Row::HighContrastOutline => g.high_contrast_outline.into(),
+            Row::SmoothLighting => g.smooth_lighting.into(),
             Row::ToggleAttack => self.toggle_attack.into(),
             Row::ToggleUse => self.toggle_use.into(),
             Row::SprintWindow => self.sprint_window.min(SPRINT_WINDOW_MAX) as usize,
@@ -1464,6 +1476,7 @@ impl Settings {
                 g.chunk_fade = f64::from((value as u32).min(CHUNK_FADE_STEPS)) / 20.0;
             }
             Row::HighContrastOutline => g.high_contrast_outline = value != 0,
+            Row::SmoothLighting => g.smooth_lighting = value != 0,
             Row::ToggleAttack => self.toggle_attack = value != 0,
             Row::ToggleUse => self.toggle_use = value != 0,
             Row::SprintWindow => self.sprint_window = (value as u32).min(SPRINT_WINDOW_MAX),
@@ -1687,13 +1700,15 @@ impl Settings {
              entity_distance = {:?}\n\
              # Seconds, 0 to 2 in twentieths.\n\
              chunk_fade = {:?}\n\
-             high_contrast_outline = {}\n",
+             high_contrast_outline = {}\n\
+             smooth_lighting = {}\n",
             g.render_distance,
             g.brightness,
             g.biome_blend,
             g.entity_distance,
             g.chunk_fade,
             g.high_contrast_outline,
+            g.smooth_lighting,
         )
     }
 
@@ -1906,6 +1921,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("game", "chunk_fade", |v, s| {
         s.game.chunk_fade = v.chunk_fade()?;
+        Some(())
+    }),
+    ("game", "smooth_lighting", |v, s| {
+        s.game.smooth_lighting = v.boolean("ao")?;
         Some(())
     }),
     ("game", "high_contrast_outline", |v, s| {
@@ -2246,6 +2265,7 @@ mod tests {
                 entity_distance: 3.25,
                 chunk_fade: 1.35,
                 high_contrast_outline: true,
+                smooth_lighting: false,
             },
             keys: {
                 let mut k = KeyBinds::DEFAULT;
@@ -2746,7 +2766,7 @@ vsync = true
             mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
             lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
-            fovEffectScale:0.25\ndamageTiltStrength:0.0\noperatorItemsTab:true\n";
+            fovEffectScale:0.25\ndamageTiltStrength:0.0\noperatorItemsTab:true\nao:false\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
         let s = f.settings.clone();
         // What the file had stays.
@@ -2767,7 +2787,7 @@ vsync = true
             ),
             (20, 1.0, 5, 2.5, 0.25)
         );
-        assert!(g.high_contrast_outline && !g.view_bobbing);
+        assert!(g.high_contrast_outline && !g.view_bobbing && !g.smooth_lighting);
         assert_eq!((g.glint_speed, g.fov_effects, g.damage_tilt), (30, 25, 0));
         assert_eq!(
             (g.clouds, g.particles),

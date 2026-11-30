@@ -2,7 +2,8 @@
 //! once (see `crate::settings::SettingsFile::import_vanilla`).
 //!
 //! `Options.load` splits the lines into names and values, runs the data fixers over them
-//! (here the ones that touch an option Ruthenium imports: `OptionsFancyGraphicsToGraphicsModeFix`,
+//! (here the ones that touch an option Ruthenium imports: `OptionsAmbientOcclusionFix`,
+//! `OptionsFancyGraphicsToGraphicsModeFix`,
 //! `OptionsAddTextBackgroundFix` and `OptionsGraphicsModeSplitFix`), then visits every option
 //! in `processOptions`' order. An `OptionInstance`'s value is read as JSON by Gson's lenient
 //! reader (`LenientJsonParser`) and decoded by the option's codec; a value the codec refuses,
@@ -891,6 +892,16 @@ fn fix(values: &mut HashMap<String, String>, version: i32) {
             values.insert("graphicsMode".into(), mode.into());
         }
     }
+    if version < 3214 {
+        // `OptionsAmbientOcclusionFix`: Smooth Lighting's old levels.
+        if let Some(ao) = values.get_mut("ao") {
+            match ao.as_str() {
+                "0" => *ao = "false".into(),
+                "1" | "2" => *ao = "true".into(),
+                _ => {}
+            }
+        }
+    }
     if version < 4651 {
         // `OptionsGraphicsModeSplitFix`: fast, fancy or fabulous, fancy without a mode.
         let mode = values.get("graphicsMode").cloned();
@@ -1004,7 +1015,8 @@ mod tests {
             | "discrete_mouse_scroll"
             | "allowServerListing"
             | "backgroundForChatOnly"
-            | "chatColors" => v.boolean(name).map(|b| b.to_string()),
+            | "chatColors"
+            | "ao" => v.boolean(name).map(|b| b.to_string()),
             "lastServer" => v.raw(name).map(str::to_owned),
             n if n == "advancedItemTooltips" || n.starts_with("modelPart_") => {
                 v.plain_boolean(n).map(|b| b.to_string())
@@ -1065,6 +1077,7 @@ mod tests {
         "modelPart_right_pants_leg",
         "modelPart_hat",
         "mouseSensitivity",
+        "ao",
     ];
 
     #[test]

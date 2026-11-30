@@ -1421,9 +1421,18 @@ impl Renderer {
 
     /// Whether blocks are lit corner by corner from the blocks around them (Smooth
     /// Lighting, on unless said otherwise) or a face at a time. Takes effect when the
-    /// world's assets are loaded ([`Self::load_world`]).
+    /// world's assets are loaded ([`Self::load_world`]), and from then on every section
+    /// is meshed again when it changes.
     pub fn set_smooth_lighting(&mut self, smooth: bool) {
         self.smooth_lighting = smooth;
+        // A change once there is a world meshes it all again (vanilla's `ao` option:
+        // `allChanged`).
+        if let Some(w) = &mut self.world
+            && w.smooth_lighting() != smooth
+        {
+            w.set_smooth_lighting(smooth);
+            w.remesh_all(&mut self.uploads, self.last_frame);
+        }
     }
 
     /// Biome Blend: over how many columns each way grass, leaves and water take the mean

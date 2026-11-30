@@ -2,6 +2,62 @@
 // reading it sets (name, value as vanilla holds it), "!abort" where it stops.
 pub(crate) const OPTIONS_GOLDEN: &[(&str, &[(&str, &str)])] = &[
     (
+        "ao:0\n",
+        &[("ao", "false"), ("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "ao:1\n",
+        &[("ao", "true"), ("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "ao:2\n",
+        &[("ao", "true"), ("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "ao:3\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:3213\nao:1\n",
+        &[("ao", "true"), ("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:3214\nao:1\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:4671\nao:2\n",
+        &[("preferredGraphicsBackend", "default")],
+    ),
+    (
+        "version:4671\nao:true\n",
+        &[("ao", "true"), ("preferredGraphicsBackend", "default")],
+    ),
+    (
+        "fancyGraphics:false\n",
+        &[("cutoutLeaves", "false"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "false"), ("weatherRadius", "5"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:2555\nfancyGraphics:true\ngraphicsMode:0\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:4650\ngraphicsMode:2\nvignette:true\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "true"), ("vignette", "true"), ("weatherRadius", "10")],
+    ),
+    (
+        "version:1935\nchatOpacity:0.5\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("chatOpacity", "0.5"), ("textBackgroundOpacity", "0.275"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "version:1936\nchatOpacity:0.5\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("chatOpacity", "0.5"), ("onboardAccessibility", "false")],
+    ),
+    (
+        "chatOpacity:x\n",
+        &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("vignette", "true"), ("weatherRadius", "10"), ("textBackgroundOpacity", "0.5"), ("onboardAccessibility", "false")],
+    ),
+    (
         "version:4650\nchatColors:0.25\nparticles:3\nbobView:-0.5\nadvancedItemTooltips:32\nresourcePacks:'0.5'\nmodelPart_left_sleeve:1e400\n",
         &[("cutoutLeaves", "true"), ("preferredGraphicsBackend", "default"), ("graphicsPreset", "custom"), ("improvedTransparency", "false"), ("particles", "ALL"), ("vignette", "true"), ("weatherRadius", "10"), ("!abort", "resourcePacks")],
     ),

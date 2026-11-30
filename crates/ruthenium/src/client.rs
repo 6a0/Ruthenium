@@ -771,6 +771,7 @@ fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptio
     air.brightness = game.brightness as f32;
     renderer.set_atmosphere_options(air);
     renderer.set_biome_blend(game.biome_blend as u8);
+    renderer.set_smooth_lighting(game.smooth_lighting);
     renderer.set_chunk_fade_ms((game.chunk_fade * 1000.0).round() as u32);
     renderer.set_entity_distance(game.entity_distance);
     renderer.set_high_contrast_outline(game.high_contrast_outline);
@@ -858,6 +859,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     game.glint_speed = opts.gui_glint_speed.unwrap_or(game.glint_speed);
     game.clouds = opts.clouds.unwrap_or(game.clouds);
     game.biome_blend = opts.biome_blend.map_or(game.biome_blend, u32::from);
+    game.smooth_lighting = opts.smooth_lighting.unwrap_or(game.smooth_lighting);
     if let Some(ms) = opts.chunk_fade_ms {
         game.chunk_fade = f64::from(ms) / 1000.0;
     }
