@@ -33,8 +33,6 @@ const LABEL: u32 = 0xFF40_4040;
 const YELLOW: u32 = 0xFFFF_FF55;
 /// What lies over a slot a drag fills (`-2130706433`).
 const DRAG: u32 = 0x80FF_FFFF;
-/// The carried stack is drawn nearer than the slots' (`nextStratum`), in GUI units.
-const CARRIED_Z: f32 = 32.0;
 
 /// The container screens' sprites.
 #[derive(Debug, Clone)]
@@ -286,7 +284,10 @@ impl HudLayout {
     }
 
     /// Lays out a container screen over the HUD. `stacks` gets what its items show
-    /// (`HudItem::slot` numbers them).
+    /// (`HudItem::slot` numbers them, in both layouts). `front` gets what is drawn
+    /// over all of this one, its items and texts alike: the stack on the cursor, and
+    /// the tooltips.
+    #[allow(clippy::too_many_arguments)]
     pub fn container(
         &mut self,
         sprites: &HudSprites,
@@ -295,8 +296,10 @@ impl HudLayout {
         memory: &mut HudMemory,
         d: &ContainerDraw<'_>,
         stacks: &mut Vec<Stack>,
+        front: &mut HudLayout,
     ) {
         self.clear();
+        front.clear();
         stacks.clear();
         memory.begin();
         let s = &sprites.container;
@@ -569,6 +572,32 @@ impl HudLayout {
                 WHITE,
             );
         }
+        // `extractCarriedItem`'s `nextStratum`: the stack on the cursor, and all that
+        // is drawn after it, lie over everything above, the slots' counts too.
+        front.container_front(sprites, font, lang, memory, d, stacks, (left, top), hovered);
+    }
+
+    /// The part of a container screen drawn over its slots, their items and their
+    /// texts: the stack on the cursor with its count, then the tooltips.
+    #[allow(clippy::too_many_arguments)]
+    fn container_front(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        lang: &dyn Lang,
+        memory: &mut HudMemory,
+        d: &ContainerDraw<'_>,
+        stacks: &mut Vec<Stack>,
+        (left, top): (i32, i32),
+        hovered: Option<usize>,
+    ) {
+        let v = d.view;
+        let carried = &v.carried;
+        let drag = v
+            .screen
+            .quick_craft
+            .as_ref()
+            .filter(|_| !carried.is_empty());
         // `extractCarriedItem`: what a drag leaves on the cursor.
         if !carried.is_empty() {
             let shown = match drag {
@@ -578,7 +607,7 @@ impl HudLayout {
             if !shown.is_empty() {
                 let (x, y) = (d.mouse.0 - 8, d.mouse.1 - 8);
                 self.decorations(font, &shown, x, y, None, 0.0);
-                self.item(stacks, shown, x, y, CARRIED_Z);
+                self.item(stacks, shown, x, y, 0.0);
             }
         }
         self.work_front(sprites, d);

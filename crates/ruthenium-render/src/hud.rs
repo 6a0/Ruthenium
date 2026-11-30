@@ -264,6 +264,12 @@ struct Screen {
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
+    /// What is drawn over all of that (`nextStratum`): the stack on the cursor and
+    /// the tooltips, with their items and their quads over them.
+    front: HudLayout,
+    front_items: GuiItems,
+    front_over: Vec<Quad>,
+    front_glyphs: u32,
     shown: bool,
 }
 
@@ -508,6 +514,7 @@ impl Hud {
                 &mut s.memory,
                 &draw,
                 &mut s.stacks,
+                &mut s.front,
             );
             models.gather_gui_items(
                 &s.layout.items,
@@ -520,6 +527,17 @@ impl Hud {
             s.items = models.take_gui_items();
             s.over.clear();
             s.glyphs = models.gui_over(&s.layout, textures, &mut s.over);
+            models.gather_gui_items(
+                &s.front.items,
+                &s.stacks,
+                scale.scale as f32,
+                None,
+                block_atlas,
+                textures,
+            );
+            s.front_items = models.take_gui_items();
+            s.front_over.clear();
+            s.front_glyphs = models.gui_over(&s.front, textures, &mut s.front_over);
             s.shown = true;
         }
         self.vignette_quad = self
@@ -634,7 +652,22 @@ impl Hud {
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
             quads(pass, frame_data, PipelineId::WorldGui, &s.over);
-            screen_glyphs = s.glyphs;
+            // The cursor's stratum: its stack over the window's items and their counts,
+            // and its own count and the tooltips over that.
+            quads(
+                pass,
+                frame_data,
+                PipelineId::WorldGui,
+                s.front.under.quads(),
+            );
+            if let Some((lightmap, indices)) = shared.filter(|_| !s.front.items.is_empty()) {
+                pass.clear_depth();
+                models.put_gui_items(std::mem::take(&mut s.front_items));
+                // SAFETY: the caller's.
+                unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+            }
+            quads(pass, frame_data, PipelineId::WorldGui, &s.front_over);
+            screen_glyphs = s.glyphs + s.front_glyphs;
         }
         self.stats = HudStats {
             quads: drawn.saturating_sub(self.glyphs + screen_glyphs),

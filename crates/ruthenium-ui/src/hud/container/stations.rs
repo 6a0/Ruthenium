@@ -913,9 +913,21 @@ mod tests {
     /// Lays out `v` on a 400 by 300 GUI with the pointer at `mouse`; the window's
     /// corner.
     fn draw(names: &Names, v: &ContainerView, mouse: (i32, i32)) -> (HudLayout, (i32, i32)) {
+        let (layout, _, corner) = draw_layers(names, v, mouse);
+        (layout, corner)
+    }
+
+    /// As [`draw`], with what is laid out over it: the stack on the cursor and the
+    /// tooltips.
+    fn draw_layers(
+        names: &Names,
+        v: &ContainerView,
+        mouse: (i32, i32),
+    ) -> (HudLayout, HudLayout, (i32, i32)) {
         let sprites = names.sprites();
         let (font, alt) = (font(), font());
         let mut layout = HudLayout::default();
+        let mut front = HudLayout::default();
         let d = ContainerDraw {
             view: v,
             width: 400,
@@ -932,9 +944,11 @@ mod tests {
             &mut HudMemory::default(),
             &d,
             &mut Vec::new(),
+            &mut front,
         );
         (
             layout,
+            front,
             ((400 - v.image_width) / 2, (300 - v.image_height) / 2),
         )
     }
@@ -1126,7 +1140,7 @@ mod tests {
         };
         let v = view(Kind::Beacon, vec![1, 1, 0], Some(st));
         // Over haste: lit, with its name beside it.
-        let (l, (x, y)) = draw(&names, &v, (bx + 80, by + 30));
+        let (l, front, (x, y)) = draw_layers(&names, &v, (bx + 80, by + 30));
         let b = |n: &str| names.of(&l.under, &format!("container/beacon/{n}"));
         assert_eq!(b("button_selected"), [[x + 53, y + 22, 22, 22]]);
         assert_eq!(b("button_highlighted"), [[x + 77, y + 22, 22, 22]]);
@@ -1137,21 +1151,51 @@ mod tests {
         );
         assert_eq!(b("confirm"), [[x + 166, y + 109, 18, 18]]);
         let t = texts(&l);
-        // The two labels instead of the title, and the tooltip last.
+        // The two labels instead of the title, and the tooltip over everything.
         assert!(!t.iter().any(|t| t.0 == "Title"));
         let primary = &t[0];
         assert_eq!(
             (primary.1, primary.2, primary.3),
             (x + 62 - primary.0.len() as i32 * 3, y + 10, 0xFFE0_E0E0)
         );
-        assert_eq!(t.last().unwrap().0, "effect.minecraft.haste");
+        assert_eq!(texts(&front)[0].0, "effect.minecraft.haste");
         // One line: eight high, and twelve more all round.
         let w = "effect.minecraft.haste".len() as i32 * 6;
-        let ground = names.of(&l.over, "tooltip/background");
+        let ground = names.of(&front.over, "tooltip/background");
         assert_eq!(
             (ground.len(), ground[0][2], ground[0][3]),
             (1, w + 24, 8 + 24)
         );
+    }
+
+    /// A stack on the cursor over another slot's count: the slots' items and counts
+    /// are laid out first, the carried stack and its own count over all of them
+    /// (`extractCarriedItem`'s `nextStratum`), so the digits below don't show
+    /// through it.
+    #[test]
+    fn the_stack_on_the_cursor_lies_over_the_slots_counts() {
+        let names = Names(RefCell::new(Vec::new()));
+        let mut v = view(Kind::Chest(3), Vec::new(), None);
+        let stack = |count| Stack {
+            identity: 1,
+            item: 1,
+            count,
+            ..Stack::empty()
+        };
+        v.stacks[0] = stack(5);
+        v.carried = stack(3);
+        let (sx, sy, _) = v.slots[0];
+        let (left, top) = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        // The pointer over the slot's digits.
+        let mouse = (left + sx + 14, top + sy + 12);
+        let (back, front, _) = draw_layers(&names, &v, mouse);
+        let at =
+            |l: &HudLayout| -> Vec<(i32, i32)> { l.items.iter().map(|i| (i.x, i.y)).collect() };
+        assert_eq!(at(&back), [(left + sx, top + sy)]);
+        assert_eq!(at(&front), [(mouse.0 - 8, mouse.1 - 8)]);
+        let digits = |l: &HudLayout| -> Vec<String> { texts(l).into_iter().map(|t| t.0).collect() };
+        assert!(digits(&back).contains(&"5".to_string()));
+        assert_eq!(digits(&front), ["3"]);
     }
 
     #[test]
