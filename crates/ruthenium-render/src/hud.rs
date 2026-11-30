@@ -14,6 +14,7 @@ use ruthenium_sim::hud::OFF_HAND;
 use ruthenium_sim::item::Stack;
 use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
+use ruthenium_ui::hud::dialog::DialogLayers;
 use ruthenium_ui::hud::{
     ChatInput, ChatShown, ContainerDraw, HudHealth, HudLayout, HudMemory, HudOptions, HudSprites,
     HudView,
@@ -253,6 +254,32 @@ pub(crate) struct Hud {
     /// The container screen over the HUD this frame: its layout, its stacks, its items,
     /// and the quads over them with how many are glyphs'.
     screen: Option<Box<Screen>>,
+    /// A dialog's screen over all of it, as the client laid it out
+    /// ([`crate::Renderer::dialog_frame`]), and its layers' quads and items.
+    dialog: DialogLayers,
+    dialog_drawn: Vec<DialogPiece>,
+}
+
+/// One layer of a dialog's screen, made ready to draw: the quads under its items, its
+/// items, and the quads over them (clipped to its scissor).
+#[derive(Debug, Default)]
+struct DialogPiece {
+    under: Vec<Quad>,
+    items: GuiItems,
+    has_items: bool,
+    over: Vec<Quad>,
+    glyphs: u32,
+}
+
+fn clipped(quads: &[Quad], clip: Option<[i32; 4]>, out: &mut Vec<Quad>) {
+    match clip {
+        None => out.extend_from_slice(quads),
+        Some(c) => out.extend(
+            quads
+                .iter()
+                .filter_map(|q| ruthenium_ui::hud::dialog::clip_quad(q, c)),
+        ),
+    }
 }
 
 /// A container screen as laid out for a frame.
@@ -303,6 +330,63 @@ impl Hud {
             containers_waiting: containers,
             containers: Vec::new(),
             screen: None,
+            dialog: DialogLayers::default(),
+            dialog_drawn: Vec::new(),
+        }
+    }
+
+    /// What a dialog's screen is drawn with, once the GUI atlas is there: its sprites, its
+    /// layers to fill, and the in-world menu background's texture.
+    pub fn dialog_parts(
+        &mut self,
+        textures: &TextureTable,
+    ) -> Option<(&HudSprites, &mut DialogLayers, Option<u32>)> {
+        let background = self
+            .containers
+            .iter()
+            .find(|(n, _)| n == ruthenium_ui::hud::MENU_BACKGROUND)
+            .map(|(_, t)| *t)
+            .filter(|t| textures.is_ready(*t))
+            .map(TextureId::index);
+        let (_, sprites) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0))?;
+        Some((sprites, &mut self.dialog, background))
+    }
+
+    /// The dialog's layers made ready to draw: their items gathered, their texts made
+    /// quads, all of it clipped to each layer's scissor.
+    fn gather_dialog(
+        &mut self,
+        models: &mut BlockEntityRenderer,
+        scale: f32,
+        block_atlas: TextureId,
+        textures: &TextureTable,
+    ) {
+        let n = if self.dialog.shown {
+            self.dialog.layers().len()
+        } else {
+            0
+        };
+        self.dialog_drawn.resize_with(n, DialogPiece::default);
+        for (i, layer) in self.dialog.layers().iter().enumerate() {
+            let piece = &mut self.dialog_drawn[i];
+            piece.under.clear();
+            clipped(layer.layout.under.quads(), layer.clip, &mut piece.under);
+            piece.has_items = !layer.layout.items.is_empty();
+            if piece.has_items {
+                models.gather_gui_items(
+                    &layer.layout.items,
+                    &self.dialog.stacks,
+                    scale,
+                    None,
+                    block_atlas,
+                    textures,
+                );
+                piece.items = models.take_gui_items();
+            }
+            let mut over = Vec::new();
+            piece.glyphs = models.gui_over(&layer.layout, textures, &mut over);
+            piece.over.clear();
+            clipped(&over, layer.clip, &mut piece.over);
         }
     }
 
@@ -540,6 +624,7 @@ impl Hud {
             s.front_glyphs = models.gui_over(&s.front, textures, &mut s.front_over);
             s.shown = true;
         }
+        self.gather_dialog(models, scale.scale as f32, block_atlas, textures);
         self.vignette_quad = self
             .vignette_picture
             // (Fully faded, it would darken nothing.)
@@ -668,6 +753,20 @@ impl Hud {
             }
             quads(pass, frame_data, PipelineId::WorldGui, &s.front_over);
             screen_glyphs = s.glyphs + s.front_glyphs;
+        }
+        // A dialog's screen over all of that, layer by layer.
+        for piece in &mut self.dialog_drawn {
+            quads(pass, frame_data, PipelineId::WorldGui, &piece.under);
+            if piece.has_items
+                && let Some((lightmap, indices)) = shared
+            {
+                pass.clear_depth();
+                models.put_gui_items(std::mem::take(&mut piece.items));
+                // SAFETY: the caller's.
+                unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+            }
+            quads(pass, frame_data, PipelineId::WorldGui, &piece.over);
+            screen_glyphs += piece.glyphs;
         }
         self.stats = HudStats {
             quads: drawn.saturating_sub(self.glyphs + screen_glyphs),

@@ -38,6 +38,17 @@ pub use block_marks::{MarkStats, STAGES as CRACK_STAGES};
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hud::{HudParams, HudStats};
+
+/// What a dialog's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
+#[allow(missing_debug_implementations)]
+pub struct DialogFrame<'a> {
+    pub sprites: &'a ruthenium_ui::hud::HudSprites,
+    pub font: &'a ruthenium_assets::Font,
+    pub lang: &'a dyn ruthenium_protocol::text::Lang,
+    /// The in-world menu background's texture, once it is there.
+    pub background: Option<u32>,
+    pub layers: &'a mut ruthenium_ui::hud::dialog::DialogLayers,
+}
 pub use overlay::{LINES as OVERLAY_LINES, Overlay, OverlayStats};
 pub use particles::ParticleStats;
 pub use pipelines::PipelineId;
@@ -1572,6 +1583,32 @@ impl Renderer {
         screen: Option<(Arc<ruthenium_sim::session::ContainerView>, (f64, f64))>,
     ) {
         self.container_screen = screen;
+    }
+
+    /// Lets `f` lay out and fill a dialog's screen for this frame with the GUI's sprites
+    /// and the game's font and language, once they are there (`None` before); it is
+    /// drawn over the HUD. Layers left empty draw nothing.
+    pub fn dialog_frame<R>(&mut self, f: impl FnOnce(Option<DialogFrame<'_>>) -> R) -> R {
+        let keys = self.key_bindings.clone();
+        match (self.hud.as_mut(), self.block_entities.as_ref()) {
+            (Some(hud), Some(models)) => match hud.dialog_parts(&self.textures) {
+                Some((sprites, layers, background)) => {
+                    let lang = ruthenium_protocol::text::WithKeys {
+                        lang: models.lang(),
+                        keys: &keys,
+                    };
+                    f(Some(DialogFrame {
+                        sprites,
+                        font: models.font(),
+                        lang: &lang,
+                        background,
+                        layers,
+                    }))
+                }
+                None => f(None),
+            },
+            _ => f(None),
+        }
     }
 
     pub fn set_chat_input(&mut self, input: Option<ruthenium_ui::hud::ChatInput>) {
