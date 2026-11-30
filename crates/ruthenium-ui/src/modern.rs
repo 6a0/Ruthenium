@@ -302,6 +302,8 @@ pub enum Action {
     CopyCode,
     /// Steps a choice button to its next value (the resource pack setting).
     Cycle,
+    /// The Game Menu's button for the server's dialogs.
+    CustomDialog,
 }
 
 /// A pill button.

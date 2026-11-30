@@ -23,13 +23,23 @@ pub struct PauseScreen {
     pub buttons: Vec<Button>,
     labels: Vec<Text>,
     logo: Rect,
+    /// The server's dialogs' button (`PauseScreen.addCustomDialogButtons`): what it says.
+    addition: Option<String>,
 }
 
 impl PauseScreen {
     pub fn new(scale: UiScale, fonts: &Fonts) -> PauseScreen {
+        PauseScreen::with_addition(scale, fonts, None)
+    }
+
+    /// The Game Menu with the server's dialogs' button: a wide one under Back to Game,
+    /// before the options, where vanilla's stands before its Options row.
+    pub fn with_addition(scale: UiScale, fonts: &Fonts, addition: Option<String>) -> PauseScreen {
+        let n = if addition.is_some() { 5 } else { 4 };
         let mut screen = PauseScreen {
+            addition,
             scale,
-            states: ButtonStates::new(4),
+            states: ButtonStates::new(n),
             buttons: Vec::new(),
             labels: Vec::new(),
             logo: Rect {
@@ -47,8 +57,10 @@ impl PauseScreen {
     pub fn layout(&mut self, scale: UiScale, fonts: &Fonts) {
         self.scale = scale;
         let cx = 0.5 * scale.width;
-        // The window's middle is the middle of the gap in the row of two.
-        let top = 0.5 * scale.height - 1.5 * HEIGHT - GAP;
+        // The window's middle is the middle of the rows (with three, of the gap in the row
+        // of two).
+        let rows = if self.addition.is_some() { 4.0 } else { 3.0 };
+        let top = 0.5 * scale.height - 0.5 * (rows * HEIGHT + (rows - 1.0) * GAP);
         // A window too low for all of it gets a smaller logo.
         let logo = LOGO.min(top - SPACE - MARGIN).max(0.0);
         self.logo = Rect {
@@ -65,22 +77,41 @@ impl PauseScreen {
             label,
             action,
         };
-        self.buttons = vec![
-            button("Back to Game", Action::Back, left, row(0.0), WIDTH),
-            button("Ruthenium Options", Action::Settings, left, row(1.0), half),
+        let extra = if self.addition.is_some() { 1.0 } else { 0.0 };
+        self.buttons = vec![button("Back to Game", Action::Back, left, row(0.0), WIDTH)];
+        if self.addition.is_some() {
+            self.buttons
+                .push(button("", Action::CustomDialog, left, row(1.0), WIDTH));
+        }
+        self.buttons.extend([
+            button(
+                "Ruthenium Options",
+                Action::Settings,
+                left,
+                row(1.0 + extra),
+                half,
+            ),
             button(
                 "MC Options",
                 Action::GameSettings,
                 left + half + GAP,
-                row(1.0),
+                row(1.0 + extra),
                 half,
             ),
-            button("Disconnect", Action::Cancel, left, row(2.0), WIDTH),
-        ];
+            button("Disconnect", Action::Cancel, left, row(2.0 + extra), WIDTH),
+        ]);
+        let addition = self.addition.clone().unwrap_or_default();
         self.labels = self
             .buttons
             .iter()
-            .map(|b| Text::new(fonts, b.label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01))
+            .map(|b| {
+                let label = if b.action == Action::CustomDialog {
+                    &addition
+                } else {
+                    b.label
+                };
+                Text::new(fonts, label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01)
+            })
             .collect();
     }
 
@@ -163,6 +194,37 @@ mod tests {
             let p = PauseScreen::new(UiScale::sized(640, 360, factor), &fonts);
             assert!(p.logo.y >= 0.0 && p.logo.w <= LOGO);
         }
+    }
+
+    #[test]
+    fn the_servers_dialogs_button_stands_under_back_to_game() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let p = PauseScreen::with_addition(
+            UiScale::new(1600, 900),
+            &fonts,
+            Some("Server Links...".into()),
+        );
+        let actions: Vec<Action> = p.buttons.iter().map(|b| b.action).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Back,
+                Action::CustomDialog,
+                Action::Settings,
+                Action::GameSettings,
+                Action::Cancel
+            ]
+        );
+        let r: Vec<Rect> = p.buttons.iter().map(|b| b.rect).collect();
+        // As wide as Back to Game, a row under it, the rest a row lower.
+        assert_eq!((r[1].x, r[1].w), (r[0].x, r[0].w));
+        assert_eq!(r[1].y - r[0].y, HEIGHT + GAP);
+        assert_eq!(r[2].y - r[1].y, HEIGHT + GAP);
+        assert_eq!(r[4].y - r[2].y, HEIGHT + GAP);
+        // The four rows stand about the window's middle.
+        assert_eq!(0.5 * (r[0].y + r[4].y + r[4].h), 450.0);
+        assert_eq!(p.states.len(), 5);
+        assert!(p.labels[1].width(&p.scale) > 0.0);
     }
 
     #[test]
