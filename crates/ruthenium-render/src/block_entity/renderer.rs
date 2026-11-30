@@ -3733,6 +3733,16 @@ impl BlockEntityRenderer {
         vertices: (vk::Buffer, u64),
     ) {
         if self.instances.is_empty() {
+            // Shadows may come without any part (a text display's): they are drawn alone.
+            if !self.shadows.is_empty()
+                && let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap)
+                && let Some((push, pieces)) = self.write_shadows(frame_data, [world, matrix], fog)
+            {
+                // SAFETY: the push constants are model.vert's and point at the shadows'
+                // records, written just above.
+                unsafe { pass.draw(PipelineId::Shadow.index(), &push, 6, pieces) };
+                self.stats.draws += 1;
+            }
             return;
         }
         // From back to front, each one's second layer over its first.
