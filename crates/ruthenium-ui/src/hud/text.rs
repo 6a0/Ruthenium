@@ -36,6 +36,15 @@ const CHAT_INPUT_SELECTION: u32 = 0x8000_00FF;
 /// A draft's text (`ChatFormatting.GRAY`), slanted.
 const CHAT_DRAFT: u32 = 0xAA_AAAA;
 const CHAT_INPUT_MAX: usize = 256;
+/// `CommandSuggestions`: lines of the list and the usage, ten at most, its ground
+/// (`ChatScreen`'s `-805306368`), the selected line's colour and the others', and the
+/// edit box's grey suggestion (`-8355712`).
+const SUGGEST_LINE: i32 = 12;
+const SUGGEST_LINES: usize = 10;
+const SUGGEST_GROUND: u32 = 0xD000_0000;
+const SUGGEST_SELECTED: u32 = 0xFFFF_FF00;
+const SUGGEST_OTHER: u32 = 0xFFAA_AAAA;
+const SUGGEST_GHOST: u32 = 0xFF80_8080;
 /// The room a changed message's icon takes.
 const CHAT_ICON: i32 = 9 + 4 + 2;
 /// What was laid out is forgotten after this many frames without it.
@@ -962,6 +971,7 @@ impl HudLayout {
             lines: lines.len(),
             added: if found { newer } else { 0 },
             newest: v.hud.texts.chat.first().cloned(),
+            suggest_list: None,
         });
         if let Some(chat) = ChatGeometry::of(o, height) {
             let page =
@@ -997,6 +1007,109 @@ impl HudLayout {
             }
         }
         self.edit_box(w, input);
+        let list = self.command_suggestions(w, input);
+        if let Some(shown) = &mut self.chat_shown {
+            shown.suggest_list = list;
+        }
+    }
+
+    /// `CommandSuggestions.extractRenderState`: the list if it is up, else the usage
+    /// lines above the edit box. Returns where the list was drawn.
+    fn command_suggestions(
+        &mut self,
+        w: &mut Words<'_, '_>,
+        input: &ChatInput,
+    ) -> Option<[i32; 4]> {
+        let v = w.view;
+        let font = w.font;
+        let value = input.text.as_str();
+        // `EditBox.getScreenX` (at 4) and `getInnerWidth` (the screen less 4).
+        let screen_x = |at: usize| 4 + text_width(font, &value[..at.min(value.len())]);
+        let inner = v.width - 4;
+        // `Mth.clamp` of ints.
+        let clamp = |x: i32, lo: i32, hi: i32| if x < lo { lo } else { x.min(hi) };
+        if let Some(l) = &input.suggest.list {
+            let widest = l
+                .texts
+                .iter()
+                .map(|t| text_width(font, t))
+                .max()
+                .unwrap_or(0);
+            let x = clamp(screen_x(l.range_start), 0, screen_x(0) + inner - widest);
+            let y = v.height - 12;
+            let shown = l.texts.len().min(SUGGEST_LINES);
+            let (rx, ry) = (x - 1, y - 3 - shown as i32 * SUGGEST_LINE);
+            let (rw, rh) = (widest + 1, shown as i32 * SUGGEST_LINE);
+            let previous = l.offset > 0;
+            let next = l.texts.len() > l.offset + shown;
+            if previous || next {
+                self.over.fill(rx, ry - 1, rx + rw, ry, SUGGEST_GROUND);
+                self.over
+                    .fill(rx, ry + rh, rx + rw, ry + rh + 1, SUGGEST_GROUND);
+                for dx in (0..rw).step_by(2) {
+                    if previous {
+                        self.over.fill(rx + dx, ry - 1, rx + dx + 1, ry, WHITE);
+                    }
+                    if next {
+                        self.over
+                            .fill(rx + dx, ry + rh, rx + dx + 1, ry + rh + 1, WHITE);
+                    }
+                }
+            }
+            for i in 0..shown {
+                let top = ry + SUGGEST_LINE * i as i32;
+                self.over
+                    .fill(rx, top, rx + rw, top + SUGGEST_LINE, SUGGEST_GROUND);
+                let index = i + l.offset;
+                let colour = if index == l.current {
+                    SUGGEST_SELECTED
+                } else {
+                    SUGGEST_OTHER
+                };
+                if let Some(t) = l.texts.get(index) {
+                    self.text(format_args!("{t}"), rx + 1, top + 2, colour, true);
+                }
+            }
+            if let Some((tip, mx, my)) = &l.tooltip {
+                let line = w.line(tip);
+                self.suggest_tooltip(w.sprites, &line, (*mx, *my), (v.width, v.height));
+            }
+            return Some([rx, ry, rw, rh]);
+        }
+        // `extractUsage`.
+        let lines: Vec<Arc<TextLine>> = input.suggest.usage.iter().map(|t| w.line(t)).collect();
+        let width = lines.iter().map(|l| l.width).max().unwrap_or(0);
+        let x = match input.suggest.usage_at {
+            Some(at) if !lines.is_empty() => clamp(screen_x(at), 0, screen_x(0) + inner - width),
+            _ => 0,
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let y = v.height - 27 - SUGGEST_LINE * i as i32;
+            self.over
+                .fill(x - 1, y, x + width + 1, y + SUGGEST_LINE, SUGGEST_GROUND);
+            self.plain(line, x, y + 2, WHITE, true);
+        }
+        None
+    }
+
+    /// `setTooltipForNextFrame` of one line at the pointer (`DefaultTooltipPositioner`,
+    /// `TooltipRenderUtil`).
+    fn suggest_tooltip(
+        &mut self,
+        sprites: &HudSprites,
+        line: &Arc<TextLine>,
+        (mx, my): (i32, i32),
+        (sw, sh): (i32, i32),
+    ) {
+        let (w, h) = (line.width, 8);
+        let (mut x, mut y) = (mx + 12, my - 12);
+        if x + w > sw {
+            x = (x - 24 - w).max(4);
+        }
+        if y + h + 3 > sh {
+            y = sh - (h + 3);
+        }
+        self.tooltip_lines(sprites, std::slice::from_ref(line), (x, y));
     }
 
     /// The chat screen's `EditBox` (`extractWidgetRenderState`): no border, at 4 and
@@ -1019,7 +1132,7 @@ impl HudLayout {
                 shown
             };
             if !half.is_empty() {
-                self.edit_text(half, input.draft, draw_x, text_y, font);
+                self.edit_text(half, display, input, draw_x, text_y, font);
             }
             draw_x += text_width(font, half) + 1;
         }
@@ -1037,7 +1150,17 @@ impl HudLayout {
         }
         if !shown.is_empty() && on_screen && input.caret < shown_end {
             let rest = &value[input.caret..shown_end];
-            self.edit_text(rest, input.draft, draw_x, text_y, font);
+            self.edit_text(rest, input.caret, input, draw_x, text_y, font);
+        }
+        // The suggestion's grey rest, after the caret at the end.
+        if !insert && let Some(s) = &input.suggestion {
+            self.text(
+                format_args!("{s}"),
+                cursor_x - 1,
+                text_y,
+                SUGGEST_GHOST,
+                true,
+            );
         }
         let anchor = input.anchor.clamp(display, shown_end);
         if anchor != input.caret {
@@ -1068,10 +1191,35 @@ impl HudLayout {
         }
     }
 
-    /// Part of the edit box's text: a draft's grey and slanted (`formatChat`'s style over
-    /// the box's colour), else as it is.
-    fn edit_text(&mut self, s: &str, draft: bool, x: i32, y: i32, font: &Font) {
-        if draft {
+    /// Part of the edit box's text, from byte `start` of it: a draft's grey and slanted
+    /// (`ChatScreen.formatChat`'s style over the box's colour), else a command's colours
+    /// (`CommandSuggestions.formatChat`), else as it is.
+    fn edit_text(&mut self, s: &str, start: usize, input: &ChatInput, x: i32, y: i32, font: &Font) {
+        if !input.draft
+            && let Some(colours) = &input.colours
+        {
+            let chars = s
+                .char_indices()
+                .map(|(i, c)| {
+                    let at = start + i;
+                    let colour = colours
+                        .iter()
+                        .find(|&&(a, b, _)| a <= at && at < b)
+                        .map(|&(_, _, c)| c);
+                    (
+                        c,
+                        Style {
+                            color: colour,
+                            ..Style::default()
+                        },
+                    )
+                })
+                .collect();
+            let line = TextLine::new(chars, font);
+            self.plain(&Arc::new(line), x, y, CHAT_INPUT_TEXT, true);
+            return;
+        }
+        if input.draft {
             let style = Style {
                 color: Some(CHAT_DRAFT),
                 italic: true,
@@ -1390,6 +1538,102 @@ mod tests {
             texts,
             ..HudRecord::default()
         }
+    }
+
+    #[test]
+    fn the_suggestions_list_is_drawn_over_the_edit_box_where_vanillas_is() {
+        use super::super::{SuggestDraw, SuggestListDraw};
+        let hud = many(0);
+        let mut input = ChatInput {
+            text: "/ti".into(),
+            caret: 3,
+            anchor: 3,
+            suggestion: Some("ck".into()),
+            suggest: SuggestDraw {
+                list: Some(SuggestListDraw {
+                    texts: vec!["tick".into(), "time".into(), "title".into()],
+                    offset: 0,
+                    current: 1,
+                    range_start: 1,
+                    tooltip: None,
+                }),
+                ..SuggestDraw::default()
+            },
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        // From under the slash (`getScreenX(1)`), one less; three lines of twelve, three
+        // above the box's line; as wide as the widest and one.
+        assert_eq!(
+            l.layout.chat_shown.as_ref().unwrap().suggest_list,
+            Some([9, 189, 31, 36])
+        );
+        let over = l.over();
+        for i in 0..3 {
+            assert!(over.contains(&(String::new(), [9, 189 + 12 * i, 31, 12], SUGGEST_GROUND)));
+        }
+        let texts = l.texts();
+        assert!(texts.contains(&("tick".into(), [10, 191], 1, SUGGEST_OTHER)));
+        assert!(texts.contains(&("time".into(), [10, 203], 1, SUGGEST_SELECTED)));
+        assert!(texts.contains(&("title".into(), [10, 215], 1, SUGGEST_OTHER)));
+        // The grey rest after the caret at the end, one to the left of it.
+        assert!(texts.contains(&("ck".into(), [22, 228], 1, SUGGEST_GHOST)));
+        // Twelve, scrolled: the dotted edges above and below, the lines from the offset.
+        let all: Vec<String> = (0..12).map(|i| format!("s{i}")).collect();
+        input.suggest.list = Some(SuggestListDraw {
+            texts: all,
+            offset: 1,
+            current: 1,
+            range_start: 1,
+            tooltip: None,
+        });
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        let [x, y, w, h] = l.layout.chat_shown.as_ref().unwrap().suggest_list.unwrap();
+        assert_eq!((x, y, w, h), (9, 105, 19, 120));
+        let over = l.over();
+        assert!(over.contains(&(String::new(), [9, 104, 19, 1], SUGGEST_GROUND)));
+        assert!(over.contains(&(String::new(), [9, 104, 1, 1], WHITE)));
+        assert!(over.contains(&(String::new(), [11, 225, 1, 1], WHITE)));
+        let texts = l.texts();
+        assert!(texts.contains(&("s1".into(), [10, 107], 1, SUGGEST_SELECTED)));
+        assert!(!texts.iter().any(|t| t.0 == "s0" || t.0 == "s11"));
+        // Near the right edge it is pulled in, to end where the box does.
+        input.text = format!("/{}", "x".repeat(68));
+        input.caret = input.text.len();
+        input.suggest.list = Some(SuggestListDraw {
+            texts: vec!["abcdefghij".into()],
+            range_start: input.text.len(),
+            ..SuggestListDraw::default()
+        });
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        let [x, ..] = l.layout.chat_shown.as_ref().unwrap().suggest_list.unwrap();
+        assert_eq!(x, 4 + 423 - 60 - 1);
+    }
+
+    #[test]
+    fn the_usage_lines_go_above_the_edit_box_from_their_argument() {
+        use super::super::SuggestDraw;
+        let hud = many(0);
+        let input = ChatInput {
+            text: "/tp ".into(),
+            caret: 4,
+            anchor: 4,
+            suggest: SuggestDraw {
+                list: None,
+                usage: vec![text("<location>"), text("<targets>")],
+                usage_at: Some(4),
+            },
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert_eq!(l.layout.chat_shown.as_ref().unwrap().suggest_list, None);
+        // At `getScreenX(4)`: the box's 4 and "/tp " (6 * 3 + 4); 27 and then 12 a line up.
+        let texts = l.texts();
+        assert!(texts.contains(&("<location>".into(), [26, 215], 1, WHITE)));
+        assert!(texts.contains(&("<targets>".into(), [26, 203], 1, WHITE)));
+        let over = l.over();
+        assert!(over.contains(&(String::new(), [25, 213, 62, 12], SUGGEST_GROUND)));
+        assert!(over.contains(&(String::new(), [25, 201, 62, 12], SUGGEST_GROUND)));
     }
 
     #[test]

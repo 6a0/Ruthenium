@@ -24,16 +24,24 @@
 //! It then becomes the plain chat screen with what was typed, unless that is nothing or
 //! the draft still as it was brought back, which closes it ([`ChatScreen::woke_up`]).
 //!
-//! Not yet: tab completion and the command's suggestions, clicking in the edit box or on
-//! the chat's links and hovering its text, and the chat restrictions.
+//! Commands are parsed as they are typed and their suggestions offered
+//! (`CommandSuggestions`, [`ruthenium_sim::command::suggest`]): the list over the edit box,
+//! taking Tab, Shift+Tab, Up, Down, Escape, the wheel and the mouse before the screen
+//! does; the usage or the error above the box when there is none; the command's
+//! colours and the grey rest of the selected suggestion in the box. Plain chat
+//! completes names on Tab.
+//!
+//! Not yet: clicking in the edit box or on the chat's links and hovering its text, and
+//! the chat restrictions.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ruthenium_sim::command::suggest::{CommandSuggestions, Ctx, Input, Key, ListRect};
 use ruthenium_sim::hud_text::ChatMessage;
-use ruthenium_ui::hud::{ChatInput, ChatShown};
+use ruthenium_ui::hud::{ChatInput, ChatShown, SuggestDraw, SuggestListDraw};
 use ruthenium_ui::modern::TextField;
 
 use super::{
@@ -42,6 +50,9 @@ use super::{
     SCANCODE_PAGE_DOWN, SCANCODE_PAGE_UP, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_UP, SCANCODE_V,
     SCANCODE_X,
 };
+
+/// Tab (`KeyEvent.isCycleFocus`).
+pub const SCANCODE_TAB: u32 = 43;
 
 /// The longest message, in UTF-16 units (`setMaxLength(256)`).
 const MAX_LENGTH: usize = 256;
@@ -267,6 +278,53 @@ pub struct ChatScreen {
     draft: bool,
     /// It is the bed screen (`InBedChatScreen`).
     bed: bool,
+    /// The command suggestions, the grey rest of the selected one in the box, whether
+    /// they have been set up (`init`), where the HUD last drew their list, and the
+    /// pointer over one of its lines.
+    suggest: CommandSuggestions,
+    ghost: Option<String>,
+    suggest_ready: bool,
+    list_rect: Option<ListRect>,
+    hovered: Option<(i32, i32)>,
+}
+
+/// The edit box as the suggestions see it (places in characters).
+struct Edit<'a> {
+    field: &'a mut TextField,
+    ghost: &'a mut Option<String>,
+}
+
+impl Input for Edit<'_> {
+    fn value(&self) -> String {
+        self.field.value().to_owned()
+    }
+
+    fn cursor(&self) -> usize {
+        self.field.value()[..self.field.caret()].chars().count()
+    }
+
+    fn set_value(&mut self, value: &str) {
+        *self.field = TextField::new(value, MAX_LENGTH);
+    }
+
+    fn set_cursor(&mut self, at: usize) {
+        let byte = self
+            .field
+            .value()
+            .char_indices()
+            .nth(at)
+            .map_or(self.field.value().len(), |(i, _)| i);
+        self.field.move_to(byte, false);
+    }
+
+    fn set_suggestion(&mut self, suggestion: Option<String>) {
+        *self.ghost = suggestion;
+    }
+}
+
+/// A character place in `s` as a byte offset.
+fn byte_at(s: &str, chars: usize) -> usize {
+    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
 }
 
 impl ChatScreen {
@@ -286,7 +344,90 @@ impl ChatScreen {
             lines: 0,
             draft,
             bed: false,
+            suggest: CommandSuggestions::new(),
+            ghost: None,
+            suggest_ready: false,
+            list_rect: None,
+            hovered: None,
         }
+    }
+
+    fn edit_parts(&mut self) -> (&mut CommandSuggestions, Edit<'_>) {
+        (
+            &mut self.suggest,
+            Edit {
+                field: &mut self.field,
+                ghost: &mut self.ghost,
+            },
+        )
+    }
+
+    /// `init`'s part: suggestions not allowed until the text is edited, and the command
+    /// as it is worked out (`updateCommandInfo`).
+    fn suggest_init(&mut self, ctx: &mut Ctx<'_>) {
+        if std::mem::replace(&mut self.suggest_ready, true) {
+            return;
+        }
+        let (s, mut e) = self.edit_parts();
+        s.set_allow(false);
+        s.update(&mut e, ctx);
+    }
+
+    /// `onEdited`: the edit box told its responder.
+    fn suggest_edited(&mut self, ctx: Option<&mut Ctx<'_>>) {
+        if let Some(ctx) = ctx {
+            self.suggest_init(ctx);
+            let (s, mut e) = self.edit_parts();
+            s.edited(&mut e, ctx);
+        }
+    }
+
+    /// The frame's part: the suggestions set up (as `init` would have), the list where
+    /// the HUD last drew it, and the line under a pointer that moved selected.
+    pub fn suggest_frame(
+        &mut self,
+        rect: Option<[i32; 4]>,
+        pointer: Option<(i32, i32)>,
+        ctx: &mut Ctx<'_>,
+    ) {
+        self.suggest_init(ctx);
+        self.list_rect = rect.map(|[x, y, width, height]| ListRect {
+            x,
+            y,
+            width,
+            height,
+        });
+        let rect = self.list_rect;
+        let (s, mut e) = self.edit_parts();
+        let over = pointer.is_some_and(|p| s.hover(p, rect, &mut e));
+        self.hovered = if over { pointer } else { None };
+    }
+
+    /// The server's answer to the question waiting (already matched by its id).
+    pub fn suggest_answered(
+        &mut self,
+        start: usize,
+        length: usize,
+        entries: Vec<(String, Option<ruthenium_protocol::nbt::Tag>)>,
+        ctx: &mut Ctx<'_>,
+    ) {
+        self.suggest_init(ctx);
+        let (s, mut e) = self.edit_parts();
+        s.answered(start, length, entries, &mut e, ctx);
+    }
+
+    /// A click (`mouseClicked`): the suggestions' list takes it first. Whether it did.
+    pub fn click(&mut self, pointer: (i32, i32), ctx: Option<&mut Ctx<'_>>) -> bool {
+        let Some(ctx) = ctx else { return false };
+        self.suggest_init(ctx);
+        let rect = self.list_rect;
+        let (s, mut e) = self.edit_parts();
+        let (taken, edited) = s.click(pointer, rect, &mut e, ctx);
+        if edited {
+            self.draft = false;
+            self.focused = Instant::now();
+        }
+        taken
     }
 
     /// `init` again, when it comes back: at the end of the history, the caret at the
@@ -321,11 +462,12 @@ impl ChatScreen {
     /// Enter on the bed screen, once the text has gone (`closeOnSubmit` off): it stays,
     /// emptied (`setValue("")`, which tells the responder) and scrolled down; Up and Down
     /// go on from where they were.
-    pub fn sent_in_bed(&mut self) {
+    pub fn sent_in_bed(&mut self, ctx: Option<&mut Ctx<'_>>) {
         self.field = TextField::new("", MAX_LENGTH);
         self.draft = false;
         self.focused = Instant::now();
         self.reset_scroll();
+        self.suggest_edited(ctx);
     }
 
     /// `InBedChatScreen.onPlayerWokeUp`: the text that goes on in a plain chat screen,
@@ -344,11 +486,15 @@ impl ChatScreen {
     }
 
     /// Typed text (`charTyped`): what the chat allows of it.
-    pub fn type_text(&mut self, text: &str) {
-        if self.insert_edits() && text.chars().any(ruthenium_sim::chat::allowed_character) {
+    pub fn type_text(&mut self, text: &str, ctx: Option<&mut Ctx<'_>>) {
+        let edits = self.insert_edits() && text.chars().any(ruthenium_sim::chat::allowed_character);
+        if edits {
             self.draft = false;
         }
         self.field.insert(text);
+        if edits {
+            self.suggest_edited(ctx);
+        }
     }
 
     /// A key went down (or repeated): `ChatScreen.keyPressed`, the edit box's keys first.
@@ -359,12 +505,34 @@ impl ChatScreen {
         shortcut: bool,
         history: &ChatHistory,
         clipboard: &dyn Clipboard,
+        mut ctx: Option<&mut Ctx<'_>>,
     ) -> ChatOutcome {
+        // The suggestions' keys first (`CommandSuggestions.keyPressed`).
+        if let Some(ctx) = ctx.as_deref_mut() {
+            self.suggest_init(ctx);
+            let key = match scancode {
+                SCANCODE_UP => Key::Up,
+                SCANCODE_DOWN => Key::Down,
+                SCANCODE_TAB => Key::Tab,
+                SCANCODE_ESCAPE => Key::Escape,
+                _ => Key::Other,
+            };
+            let (s, mut e) = self.edit_parts();
+            let (taken, edited) = s.key(key, shift, &mut e, ctx);
+            if edited {
+                self.draft = false;
+            }
+            if taken {
+                self.focused = Instant::now();
+                return ChatOutcome::Stay;
+            }
+        }
         // Backspace on a draft as it was brought back clears it all.
         if self.draft && scancode == SCANCODE_BACKSPACE {
             self.field = TextField::new("", MAX_LENGTH);
             self.draft = false;
             self.focused = Instant::now();
+            self.suggest_edited(ctx);
             return ChatOutcome::Stay;
         }
         let before = self.field.value().len();
@@ -427,12 +595,18 @@ impl ChatScreen {
                 self.scroll_chat(-LINES_PER_PAGE + 1);
                 false
             }
-            SCANCODE_UP => self.move_in_history(-1, history),
-            SCANCODE_DOWN => self.move_in_history(1, history),
+            SCANCODE_UP | SCANCODE_DOWN => {
+                let moved =
+                    self.move_in_history(if scancode == SCANCODE_UP { -1 } else { 1 }, history);
+                self.history_edited(moved, ctx.as_deref_mut());
+                self.focused = Instant::now();
+                return ChatOutcome::Stay;
+            }
             _ => return ChatOutcome::Stay,
         };
         if edited {
             self.draft = false;
+            self.suggest_edited(ctx);
         }
         // (Anything that edits or moves the caret shows it at once.)
         if !matches!(scancode, SCANCODE_PAGE_UP | SCANCODE_PAGE_DOWN) {
@@ -441,25 +615,39 @@ impl ChatScreen {
         ChatOutcome::Stay
     }
 
+    /// After `moveInHistory`: the text set tells the responder; a message from the
+    /// history then allows no suggestions until it is edited, the text being typed does.
+    fn history_edited(&mut self, moved: Option<bool>, ctx: Option<&mut Ctx<'_>>) {
+        let Some(from_history) = moved else { return };
+        self.draft = false;
+        self.focused = Instant::now();
+        self.suggest_edited(ctx);
+        if from_history {
+            self.suggest.set_allow(false);
+        }
+    }
+
     /// `moveInHistory`: back (-1) or on (1) through the messages sent; past the last,
-    /// the text that was being typed. Whether it moved (and so set the text).
-    fn move_in_history(&mut self, dir: i32, history: &ChatHistory) -> bool {
+    /// the text that was being typed. Whether it moved (and so set the text), and to a
+    /// message of the history.
+    fn move_in_history(&mut self, dir: i32, history: &ChatHistory) -> Option<bool> {
         let max = history.len();
         let pos = (self.history_pos as i64 + i64::from(dir)).clamp(0, max as i64) as usize;
         if pos == self.history_pos {
-            return false;
+            return None;
         }
         if pos == max {
             self.history_pos = max;
             self.field = TextField::new(&self.buffer, MAX_LENGTH);
+            Some(false)
         } else {
             if self.history_pos == max {
                 self.buffer = self.field.value().to_owned();
             }
             self.field = TextField::new(history.get(pos).unwrap_or(""), MAX_LENGTH);
             self.history_pos = pos;
+            Some(true)
         }
-        true
     }
 
     /// `ChatComponent.scrollChat`, in range of the lines last drawn.
@@ -475,9 +663,15 @@ impl ChatScreen {
         }
     }
 
-    /// The wheel (`mouseScrolled`): a notch at a time, seven lines unless Shift is held.
-    pub fn wheel(&mut self, notches: f32, shift: bool) {
+    /// The wheel (`mouseScrolled`): over the suggestions' list, it scrolls; else the chat,
+    /// a notch at a time, seven lines unless Shift is held.
+    pub fn wheel(&mut self, notches: f32, shift: bool, pointer: Option<(i32, i32)>) {
         let n = notches.clamp(-1.0, 1.0);
+        if let Some(p) = pointer
+            && self.suggest.wheel(f64::from(n), p, self.list_rect)
+        {
+            return;
+        }
         let n = if shift { n } else { n * SCROLL_SPEED as f32 };
         self.scroll_chat(n as i32);
     }
@@ -519,6 +713,39 @@ impl ChatScreen {
             newest: self.newest.clone(),
             new_since_scroll: self.new_since_scroll,
             draft: self.draft,
+            colours: self.suggest.colours().map(|c| {
+                let v = self.field.value();
+                c.into_iter()
+                    .map(|(a, b, colour)| (byte_at(v, a), byte_at(v, b), colour))
+                    .collect()
+            }),
+            suggestion: self.ghost.clone(),
+            suggest: self.suggest_draw(),
+        }
+    }
+
+    /// What the HUD draws of the suggestions.
+    fn suggest_draw(&self) -> SuggestDraw {
+        let v = self.field.value();
+        if let Some(l) = self.suggest.list() {
+            return SuggestDraw {
+                list: Some(SuggestListDraw {
+                    texts: l.list.iter().map(|s| s.text.clone()).collect(),
+                    offset: l.offset,
+                    current: l.current,
+                    range_start: byte_at(v, l.range_start),
+                    tooltip: self
+                        .hovered
+                        .and_then(|(x, y)| Some((Arc::new(l.tooltip()?.clone()), x, y))),
+                }),
+                ..SuggestDraw::default()
+            };
+        }
+        let (usage, at) = self.suggest.usage();
+        SuggestDraw {
+            list: None,
+            usage: usage.iter().map(|u| Arc::new(u.tag())).collect(),
+            usage_at: at.map(|a| byte_at(v, a)),
         }
     }
 }
@@ -552,13 +779,13 @@ mod tests {
     fn typing_keeps_what_the_chat_allows_up_to_256() {
         let h = ChatHistory::default();
         let mut s = ChatScreen::new("/", &h);
-        s.type_text("say a§b\tc\u{7F}é😀");
+        s.type_text("say a§b\tc\u{7F}é😀", None);
         assert_eq!(s.text(), "/say abcé😀");
-        s.type_text(&"x".repeat(300));
+        s.type_text(&"x".repeat(300), None);
         assert_eq!(s.text().encode_utf16().count(), 256);
         // A pair that does not fit is not cut in half.
         let mut s = ChatScreen::new(&"x".repeat(255), &h);
-        s.type_text("😀y");
+        s.type_text("😀y", None);
         assert_eq!(s.text(), "x".repeat(255));
     }
 
@@ -567,8 +794,9 @@ mod tests {
         let h = ChatHistory::default();
         let clip = Clip::default();
         let mut s = ChatScreen::new("hello big world", &h);
-        let key =
-            |s: &mut ChatScreen, code, shift, shortcut| s.key(code, shift, shortcut, &h, &clip);
+        let key = |s: &mut ChatScreen, code, shift, shortcut| {
+            s.key(code, shift, shortcut, &h, &clip, None)
+        };
         key(&mut s, SCANCODE_LEFT, false, true);
         key(&mut s, SCANCODE_BACKSPACE, false, true);
         assert_eq!(s.text(), "hello world");
@@ -586,7 +814,7 @@ mod tests {
             key(&mut s, SCANCODE_ESCAPE, false, false),
             ChatOutcome::Close
         );
-        s.type_text("hi");
+        s.type_text("hi", None);
         assert_eq!(
             key(&mut s, SCANCODE_KP_ENTER, false, false),
             ChatOutcome::Send("hi".into())
@@ -597,7 +825,7 @@ mod tests {
     fn close(d: &mut Drafts, method: ChatMethod, typed: &str, reason: ExitReason, save: bool) {
         let h = ChatHistory::default();
         let mut s = d.open(method, &h);
-        s.type_text(typed);
+        s.type_text(typed, None);
         d.removed(&mut s, reason, save);
     }
 
@@ -631,7 +859,7 @@ mod tests {
         d.removed(&mut ChatScreen::new("", &h), Interrupted, false);
         assert_eq!(d.latest(), None);
         let mut s = ChatScreen::new("", &h);
-        s.type_text("  \u{3000}");
+        s.type_text("  \u{3000}", None);
         d.removed(&mut s, Interrupted, true);
         assert_eq!(d.latest(), None);
         // A non-breaking space is not whitespace to Java.
@@ -690,16 +918,16 @@ mod tests {
         close(&mut d, Message, "first", Interrupted, false);
         // Brought back and closed again untouched (the caret moved): the same draft.
         let mut s = d.open(Message, &h);
-        s.key(SCANCODE_LEFT, false, false, &h, &clip);
-        s.key(SCANCODE_HOME, true, false, &h, &clip);
+        s.key(SCANCODE_LEFT, false, false, &h, &clip, None);
+        s.key(SCANCODE_HOME, true, false, &h, &clip, None);
         assert!(s.is_draft());
         d.latest = draft("changed meanwhile", Message);
         d.removed(&mut s, Interrupted, false);
         assert_eq!(d.latest().cloned(), draft("changed meanwhile", Message));
         // Edited: it is a draft no more, and what it says now is kept.
         let mut s = d.open(Message, &h);
-        s.key(SCANCODE_END, false, false, &h, &clip);
-        s.type_text("!");
+        s.key(SCANCODE_END, false, false, &h, &clip, None);
+        s.type_text("!", None);
         assert!(!s.is_draft());
         d.removed(&mut s, Interrupted, false);
         assert_eq!(d.latest().cloned(), draft("changed meanwhile!", Message));
@@ -710,7 +938,8 @@ mod tests {
         let clip = Clip::default();
         let h = history(&["sent"]);
         let draft_of = |text: &str| ChatScreen::with(text, true, &h);
-        let key = |s: &mut ChatScreen, code, shortcut| s.key(code, false, shortcut, &h, &clip);
+        let key =
+            |s: &mut ChatScreen, code, shortcut| s.key(code, false, shortcut, &h, &clip, None);
         // Backspace, with or without the shortcut, wherever the caret: all of it.
         for shortcut in [false, true] {
             let mut s = draft_of("one two");
@@ -718,7 +947,7 @@ mod tests {
             key(&mut s, SCANCODE_BACKSPACE, shortcut);
             assert_eq!((s.text(), s.is_draft()), ("", false));
             // Once it is not a draft, Backspace takes a character again.
-            s.type_text("ab");
+            s.type_text("ab", None);
             key(&mut s, SCANCODE_BACKSPACE, false);
             assert_eq!(s.text(), "a");
         }
@@ -748,7 +977,7 @@ mod tests {
                 key(s, SCANCODE_HOME, false);
                 key(s, SCANCODE_DELETE, false);
             },
-            &|s| s.type_text("x"),
+            &|s| s.type_text("x", None),
             &|s| {
                 key(s, SCANCODE_V, true);
             },
@@ -770,18 +999,18 @@ mod tests {
         }
         // Characters the chat leaves out are not typed, so they edit nothing.
         let mut s = draft_of("one two");
-        s.type_text("§\t");
+        s.type_text("§\t", None);
         assert!(s.is_draft() && s.text() == "one two");
         // A full box takes nothing, so it is not edited either; a selection makes room.
         let full = "x".repeat(MAX_LENGTH);
         let mut s = draft_of(&full);
-        s.type_text("y");
+        s.type_text("y", None);
         key(&mut s, SCANCODE_V, true);
         key(&mut s, SCANCODE_X, true);
         assert!(s.is_draft() && s.text() == full);
         key(&mut s, SCANCODE_LEFT, false);
         s.field.step(true, false, true);
-        s.type_text("y");
+        s.type_text("y", None);
         assert!(!s.is_draft() && s.text() == "x".repeat(MAX_LENGTH - 1) + "y");
     }
 
@@ -792,15 +1021,15 @@ mod tests {
         let mut d = Drafts::default();
         assert!(d.restore(&h).is_none());
         let mut s = ChatScreen::new("", &h);
-        s.type_text("half typed");
-        s.key(SCANCODE_LEFT, true, false, &h, &clip);
-        s.key(SCANCODE_UP, false, false, &h, &clip);
-        s.key(SCANCODE_DOWN, false, false, &h, &clip);
+        s.type_text("half typed", None);
+        s.key(SCANCODE_LEFT, true, false, &h, &clip, None);
+        s.key(SCANCODE_UP, false, false, &h, &clip, None);
+        s.key(SCANCODE_DOWN, false, false, &h, &clip, None);
         s.shown(ChatShown {
             lines: 60,
             ..ChatShown::default()
         });
-        s.key(SCANCODE_PAGE_UP, false, false, &h, &clip);
+        s.key(SCANCODE_PAGE_UP, false, false, &h, &clip, None);
         s.new_since_scroll = true;
         d.removed(&mut s, ExitReason::Interrupted, false);
         assert_eq!(
@@ -816,7 +1045,7 @@ mod tests {
         let i = s.input(Instant::now());
         assert_eq!((i.text.as_str(), i.caret, i.anchor), ("half typed", 10, 10));
         assert_eq!((i.scroll, i.new_since_scroll, i.draft), (0, false, false));
-        s.key(SCANCODE_UP, false, false, &more, &clip);
+        s.key(SCANCODE_UP, false, false, &more, &clip, None);
         assert_eq!(s.text(), "c");
         // A draft put away comes back a draft.
         let mut s = ChatScreen::with("old", true, &h);
@@ -840,19 +1069,19 @@ mod tests {
         let h = history(&["one", "/two", "three"]);
         let clip = Clip::default();
         let mut s = ChatScreen::new("", &h);
-        s.type_text("draft");
-        s.key(SCANCODE_UP, false, false, &h, &clip);
+        s.type_text("draft", None);
+        s.key(SCANCODE_UP, false, false, &h, &clip, None);
         assert_eq!(s.text(), "three");
-        s.key(SCANCODE_UP, false, false, &h, &clip);
-        s.key(SCANCODE_UP, false, false, &h, &clip);
-        s.key(SCANCODE_UP, false, false, &h, &clip);
+        s.key(SCANCODE_UP, false, false, &h, &clip, None);
+        s.key(SCANCODE_UP, false, false, &h, &clip, None);
+        s.key(SCANCODE_UP, false, false, &h, &clip, None);
         assert_eq!(s.text(), "one");
-        s.key(SCANCODE_DOWN, false, false, &h, &clip);
+        s.key(SCANCODE_DOWN, false, false, &h, &clip, None);
         assert_eq!(s.text(), "/two");
-        s.key(SCANCODE_DOWN, false, false, &h, &clip);
-        s.key(SCANCODE_DOWN, false, false, &h, &clip);
+        s.key(SCANCODE_DOWN, false, false, &h, &clip, None);
+        s.key(SCANCODE_DOWN, false, false, &h, &clip, None);
         assert_eq!(s.text(), "draft");
-        s.key(SCANCODE_DOWN, false, false, &h, &clip);
+        s.key(SCANCODE_DOWN, false, false, &h, &clip, None);
         assert_eq!(s.text(), "draft");
     }
 
@@ -884,13 +1113,13 @@ mod tests {
             ..ChatShown::default()
         });
         assert_eq!(s.input(Instant::now()).scroll, 0);
-        s.key(SCANCODE_PAGE_UP, false, false, &h, &clip);
+        s.key(SCANCODE_PAGE_UP, false, false, &h, &clip, None);
         assert_eq!(s.input(Instant::now()).scroll, 19);
-        s.wheel(3.0, false);
+        s.wheel(3.0, false, None);
         assert_eq!(s.input(Instant::now()).scroll, 26);
-        s.wheel(1.0, false);
+        s.wheel(1.0, false, None);
         assert_eq!(s.input(Instant::now()).scroll, 30);
-        s.wheel(-1.0, true);
+        s.wheel(-1.0, true, None);
         assert_eq!(s.input(Instant::now()).scroll, 29);
         // Two lines came: they push it up two, once.
         let message = |n: i32| {
@@ -915,6 +1144,7 @@ mod tests {
             lines: 52,
             added: 2,
             newest: new.clone(),
+            suggest_list: None,
         };
         s.shown(shown.clone());
         s.shown(shown);
@@ -924,8 +1154,8 @@ mod tests {
             i.newest
                 .is_some_and(|n| Arc::ptr_eq(&n, new.as_ref().unwrap()))
         );
-        s.key(SCANCODE_PAGE_DOWN, false, false, &h, &clip);
-        s.key(SCANCODE_PAGE_DOWN, false, false, &h, &clip);
+        s.key(SCANCODE_PAGE_DOWN, false, false, &h, &clip, None);
+        s.key(SCANCODE_PAGE_DOWN, false, false, &h, &clip, None);
         let i = s.input(Instant::now());
         assert_eq!((i.scroll, i.new_since_scroll), (0, false));
         // At the bottom, new lines leave it there.
@@ -933,7 +1163,195 @@ mod tests {
             lines: 53,
             added: 1,
             newest: Some(message(2)),
+            suggest_list: None,
         });
         assert_eq!(s.input(Instant::now()).scroll, 0);
+    }
+
+    /// `tp <targets>` and `time set <time>`, for the suggestions.
+    fn tree() -> ruthenium_protocol::commands::CommandTree {
+        use ruthenium_data::v26_3::registries::CommandArgumentType;
+        use ruthenium_protocol::commands::{ArgumentType, CommandNode, CommandTree, NodeKind};
+        let node = |kind, children: &[usize], executable| CommandNode {
+            kind,
+            executable,
+            restricted: false,
+            children: children.to_vec(),
+            redirect: None,
+        };
+        let argument = |name: &str, kind| NodeKind::Argument {
+            name: name.into(),
+            kind,
+            suggestions: None,
+        };
+        let _ = CommandArgumentType::Entity;
+        CommandTree {
+            nodes: vec![
+                node(NodeKind::Root, &[1, 3], false),
+                node(NodeKind::Literal("tp".into()), &[2], false),
+                node(
+                    argument(
+                        "targets",
+                        ArgumentType::Entity {
+                            single: false,
+                            players_only: false,
+                        },
+                    ),
+                    &[],
+                    true,
+                ),
+                node(NodeKind::Literal("time".into()), &[4], false),
+                node(NodeKind::Literal("set".into()), &[5], false),
+                node(argument("time", ArgumentType::Time { min: 0 }), &[], true),
+            ],
+            root: 0,
+        }
+    }
+
+    struct Suggest {
+        tree: ruthenium_protocol::commands::CommandTree,
+        source: ruthenium_sim::command::Source,
+        asks: ruthenium_sim::command::suggest::Asks,
+    }
+
+    impl Suggest {
+        fn new() -> Suggest {
+            Suggest {
+                tree: tree(),
+                source: ruthenium_sim::command::Source {
+                    players: vec!["Steve".into(), "Alex".into()],
+                    ..Default::default()
+                },
+                asks: Default::default(),
+            }
+        }
+        fn ctx(&mut self) -> Ctx<'_> {
+            Ctx {
+                tree: &self.tree,
+                source: &self.source,
+                asks: &mut self.asks,
+                auto: true,
+            }
+        }
+    }
+
+    fn listed(s: &ChatScreen) -> Vec<String> {
+        s.input(Instant::now())
+            .suggest
+            .list
+            .map_or(Vec::new(), |l| l.texts)
+    }
+
+    #[test]
+    fn suggestions_take_tab_and_escape_before_the_screen() {
+        let h = ChatHistory::default();
+        let clip = Clip::default();
+        let mut w = Suggest::new();
+        let mut s = ChatScreen::new("/", &h);
+        // Opened with a slash: nothing until something is typed.
+        s.suggest_frame(None, None, &mut w.ctx());
+        assert!(listed(&s).is_empty());
+        s.type_text("t", Some(&mut w.ctx()));
+        assert_eq!(listed(&s), ["time", "tp"]);
+        let i = s.input(Instant::now());
+        assert_eq!(i.suggestion.as_deref(), Some("ime"));
+        assert_eq!(i.suggest.list.unwrap().range_start, 1);
+        // Tab puts the selected one in, the caret after it.
+        let key = |s: &mut ChatScreen, w: &mut Suggest, code, shift| {
+            s.key(code, shift, false, &h, &clip, Some(&mut w.ctx()))
+        };
+        assert_eq!(key(&mut s, &mut w, SCANCODE_TAB, false), ChatOutcome::Stay);
+        assert_eq!((s.text(), s.input(Instant::now()).caret), ("/time", 5));
+        // Escape closes the list first, then the screen.
+        assert_eq!(
+            key(&mut s, &mut w, SCANCODE_ESCAPE, false),
+            ChatOutcome::Stay
+        );
+        assert!(listed(&s).is_empty());
+        assert_eq!(
+            key(&mut s, &mut w, SCANCODE_ESCAPE, false),
+            ChatOutcome::Close
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_in_the_list_while_it_is_up_and_in_the_history_else() {
+        let h = history(&["/tp Steve"]);
+        let clip = Clip::default();
+        let mut w = Suggest::new();
+        let mut s = ChatScreen::new("", &h);
+        s.suggest_frame(None, None, &mut w.ctx());
+        s.type_text("/t", Some(&mut w.ctx()));
+        let key = |s: &mut ChatScreen, w: &mut Suggest, code| {
+            s.key(code, false, false, &h, &clip, Some(&mut w.ctx()))
+        };
+        key(&mut s, &mut w, SCANCODE_DOWN);
+        assert_eq!(
+            (s.text(), s.input(Instant::now()).suggestion),
+            ("/t", Some("p".into()))
+        );
+        // Escape, then Up: the history; its message shows no list until it is edited.
+        key(&mut s, &mut w, SCANCODE_ESCAPE);
+        key(&mut s, &mut w, SCANCODE_UP);
+        assert_eq!(s.text(), "/tp Steve");
+        assert!(listed(&s).is_empty());
+        // The command's colours: grey, then the argument in aqua.
+        assert_eq!(
+            s.input(Instant::now()).colours,
+            Some(vec![(0, 4, 0xAAAAAA), (4, 9, 0x55FFFF)])
+        );
+        // Back down to what was typed: suggestions are allowed again.
+        key(&mut s, &mut w, SCANCODE_DOWN);
+        assert_eq!(
+            (s.text(), listed(&s)),
+            ("/t", vec!["time".into(), "tp".into()])
+        );
+    }
+
+    #[test]
+    fn the_mouse_and_the_wheel_go_to_the_list_where_it_was_drawn() {
+        let h = ChatHistory::default();
+        let mut w = Suggest::new();
+        let mut s = ChatScreen::new("/time set ", &h);
+        s.suggest_frame(None, None, &mut w.ctx());
+        s.shown(ChatShown {
+            lines: 60,
+            ..ChatShown::default()
+        });
+        s.type_text("1", Some(&mut w.ctx()));
+        // (The units, from after the number.)
+        assert_eq!(listed(&s), ["d", "s", "t"]);
+        let rect = Some([60, 192, 13, 36]);
+        // The pointer moves over the second line: selected, its tooltip none.
+        s.suggest_frame(rect, Some((65, 210)), &mut w.ctx());
+        assert_eq!(s.input(Instant::now()).suggest.list.unwrap().current, 1);
+        // The wheel over the list is the list's (nothing to scroll), not the chat's.
+        s.wheel(1.0, false, Some((65, 210)));
+        assert_eq!(s.input(Instant::now()).scroll, 0);
+        s.wheel(1.0, false, Some((5, 5)));
+        assert_eq!(s.input(Instant::now()).scroll, 7);
+        // A click on the third line puts it in.
+        assert!(s.click((65, 222), Some(&mut w.ctx())));
+        assert_eq!(s.text(), "/time set 1t");
+        assert!(!s.click((5, 5), Some(&mut w.ctx())));
+    }
+
+    #[test]
+    fn plain_chat_completes_names_on_tab() {
+        let h = ChatHistory::default();
+        let clip = Clip::default();
+        let mut w = Suggest::new();
+        let mut s = ChatScreen::new("", &h);
+        s.suggest_frame(None, None, &mut w.ctx());
+        s.type_text("hi st", Some(&mut w.ctx()));
+        assert!(listed(&s).is_empty());
+        s.key(SCANCODE_TAB, false, false, &h, &clip, Some(&mut w.ctx()));
+        assert_eq!(listed(&s), ["Steve"]);
+        s.key(SCANCODE_TAB, false, false, &h, &clip, Some(&mut w.ctx()));
+        assert_eq!(s.text(), "hi Steve");
+        // Without the session's data, Tab does nothing.
+        let mut s = ChatScreen::new("hi st", &h);
+        s.key(SCANCODE_TAB, false, false, &h, &clip, None);
+        assert_eq!(s.text(), "hi st");
     }
 }

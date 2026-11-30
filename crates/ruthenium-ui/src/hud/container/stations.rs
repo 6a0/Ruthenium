@@ -586,7 +586,12 @@ impl HudLayout {
 
     /// `GuiGraphicsExtractor.tooltip` of these lines at `(x, y)` (no gap after the
     /// first line).
-    fn tooltip_lines(&mut self, sprites: &HudSprites, lines: &[Arc<TextLine>], (x, y): (i32, i32)) {
+    pub(in crate::hud) fn tooltip_lines(
+        &mut self,
+        sprites: &HudSprites,
+        lines: &[Arc<TextLine>],
+        (x, y): (i32, i32),
+    ) {
         let s = &sprites.container;
         let (w, h) = tooltip_size(lines);
         let (x0, y0, pw, ph) = (x - 12, y - 12, w + 24, h + 24);

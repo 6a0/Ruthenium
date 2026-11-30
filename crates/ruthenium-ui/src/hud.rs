@@ -381,6 +381,35 @@ pub struct ChatInput {
     /// The text is a draft brought back and not yet edited: grey and slanted
     /// (`ChatScreen.formatChat`).
     pub draft: bool,
+    /// The command's colours (`CommandSuggestions.formatChat`): byte ranges of the text
+    /// and their colours; `None` when the text is not a command parsed.
+    pub colours: Option<Vec<(usize, usize, u32)>>,
+    /// The grey text after the caret (`EditBox.suggestion`).
+    pub suggestion: Option<String>,
+    /// The command suggestions' list, or the lines above the box.
+    pub suggest: SuggestDraw,
+}
+
+/// What `CommandSuggestions.extractRenderState` draws: the list if it is up, else the
+/// usage lines.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestDraw {
+    pub list: Option<SuggestListDraw>,
+    pub usage: Vec<Arc<ruthenium_protocol::nbt::Tag>>,
+    /// Where in the text (a byte offset) the usage is drawn from; `None`: the left edge.
+    pub usage_at: Option<usize>,
+}
+
+/// `SuggestionsList`: every suggestion's text, the first shown and the selected one,
+/// where in the text (a byte offset) the suggestions start, and the selected one's
+/// tooltip at the pointer when the pointer is over a line.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SuggestListDraw {
+    pub texts: Vec<String>,
+    pub offset: usize,
+    pub current: usize,
+    pub range_start: usize,
+    pub tooltip: Option<(Arc<ruthenium_protocol::nbt::Tag>, i32, i32)>,
 }
 
 /// How the chat screen's chat was drawn: its lines, how many of them came after the
@@ -391,6 +420,8 @@ pub struct ChatShown {
     pub lines: usize,
     pub added: i32,
     pub newest: Option<Arc<ruthenium_sim::hud_text::ChatMessage>>,
+    /// Where the suggestions' list was drawn (`x`, `y`, width, height), for the mouse.
+    pub suggest_list: Option<[i32; 4]>,
 }
 
 /// One frame's HUD.

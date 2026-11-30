@@ -142,17 +142,21 @@ impl GameSuggest {
             levels: self.levels.clone(),
             selectors,
             deny_restricted: false,
-            registries: registries
-                .iter()
-                .map(|(r, e)| (r.clone(), e.iter().map(|x| x.id.clone()).collect()))
-                .collect(),
-            tags: self.tags.clone(),
+            registries: Arc::new(
+                registries
+                    .iter()
+                    .map(|(r, e)| (r.clone(), e.iter().map(|x| x.id.clone()).collect()))
+                    .collect(),
+            ),
+            tags: Arc::new(self.tags.clone()),
             // (The sound events the game has, as the sound manager's are when no pack
             // adds any.)
-            sounds: ruthenium_data::v26_3::registries::SoundEvent::NAMES
-                .iter()
-                .map(|&s| s.to_owned())
-                .collect(),
+            sounds: Arc::new(
+                ruthenium_data::v26_3::registries::SoundEvent::NAMES
+                    .iter()
+                    .map(|&s| s.to_owned())
+                    .collect(),
+            ),
             post_effects: Vec::new(),
             target: Target::None,
         };

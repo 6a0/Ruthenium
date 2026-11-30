@@ -81,18 +81,22 @@ pub(super) fn source(selectors: bool, block: bool) -> Source {
         .to_vec(),
         selectors,
         deny_restricted: false,
-        registries: SYNCED
-            .iter()
-            .map(|&(r, e)| (r.to_owned(), e.iter().map(|&s| s.to_owned()).collect()))
-            .collect(),
-        tags,
-        sounds: [
-            "minecraft:entity.pig.ambient",
-            "minecraft:block.stone.break",
-            "mod:custom/sound",
-        ]
-        .map(String::from)
-        .to_vec(),
+        registries: std::sync::Arc::new(
+            SYNCED
+                .iter()
+                .map(|&(r, e)| (r.to_owned(), e.iter().map(|&s| s.to_owned()).collect()))
+                .collect(),
+        ),
+        tags: std::sync::Arc::new(tags),
+        sounds: std::sync::Arc::new(
+            [
+                "minecraft:entity.pig.ambient",
+                "minecraft:block.stone.break",
+                "mod:custom/sound",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ),
         post_effects: ["minecraft:creeper", "minecraft:spider"]
             .map(String::from)
             .to_vec(),

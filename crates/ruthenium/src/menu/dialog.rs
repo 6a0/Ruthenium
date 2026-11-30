@@ -506,9 +506,8 @@ impl Menu {
                 {
                     self.dialog_to_base();
                     self.open_chat(ChatMethod::Command);
-                    if let Screen::Chat(chat) = &mut self.screen {
-                        chat.type_text(&command);
-                    }
+                    // (Typed as the chat's own text, so its suggestions follow.)
+                    self.chat_suggest(|chat, ctx, _| chat.type_text(&command, ctx));
                 }
                 CommandCheck::SignatureRequired => {
                     self.dialogs.clipboard = Some(format!("/{command}"));

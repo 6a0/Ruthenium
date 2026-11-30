@@ -3,6 +3,8 @@
 //! the client's own, the sounds and post effects the resources have, the server's
 //! chat completions, and what the crosshair is on.
 
+use std::sync::Arc;
+
 use ruthenium_data::v26_3::registries as data;
 
 /// A registry's tags: each tag's id and its elements' ids.
@@ -39,11 +41,11 @@ pub struct Source {
     /// (`ClientPacketListener.verifyCommand`).
     pub deny_restricted: bool,
     /// The registries the server sent, with their elements in order.
-    pub registries: Vec<(String, Vec<String>)>,
+    pub registries: Arc<Vec<(String, Vec<String>)>>,
     /// Each registry's tags and their elements' ids.
-    pub tags: Vec<(String, RegistryTags)>,
+    pub tags: Arc<Vec<(String, RegistryTags)>>,
     /// `getAvailableSounds`.
-    pub sounds: Vec<String>,
+    pub sounds: Arc<Vec<String>>,
     /// `getAvailablePostEffects`.
     pub post_effects: Vec<String>,
     pub target: Target,

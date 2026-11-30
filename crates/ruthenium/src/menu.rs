@@ -768,13 +768,74 @@ impl Menu {
         }
     }
 
+    /// Runs `f` on the chat screen with what its command suggestions read (none before
+    /// the server has sent its commands), then sends the questions they asked.
+    fn chat_suggest<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut ChatScreen,
+            Option<&mut ruthenium_sim::command::suggest::Ctx<'_>>,
+            &ChatHistory,
+        ) -> R,
+    ) -> Option<R> {
+        let Screen::Chat(chat) = &mut self.screen else {
+            return None;
+        };
+        let session = self.session.as_ref();
+        let Some((s, (data, target))) = session.and_then(|s| Some((s, s.suggest_data()?))) else {
+            return Some(f(chat, None, &self.chat_history));
+        };
+        let mut source = data.source.clone();
+        source.target = target;
+        let mut asks = s.suggest_asks();
+        let mut ctx = ruthenium_sim::command::suggest::Ctx {
+            tree: &data.tree,
+            source: &source,
+            asks: &mut asks,
+            auto: self.settings.settings.auto_suggestions,
+        };
+        let r = f(chat, Some(&mut ctx), &self.chat_history);
+        drop(asks);
+        s.suggest_send();
+        Some(r)
+    }
+
+    /// The frame's part of the command suggestions: the server's answers matched with
+    /// the question waiting (whatever screen is open), the chat screen's list where the
+    /// HUD drew it and the pointer over it.
+    fn chat_suggest_frame(&mut self, list: Option<[i32; 4]>) {
+        let Some(session) = &self.session else { return };
+        let mut answers = Vec::new();
+        for a in session.suggest_answers() {
+            if session.suggest_asks().complete(a.id) {
+                answers.push(a);
+            }
+        }
+        let pointer = self
+            .gui_pointer()
+            .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
+        self.chat_suggest(|chat, ctx, _| {
+            let Some(ctx) = ctx else { return };
+            for a in answers {
+                let (start, length) = (a.start.max(0) as usize, a.length.max(0) as usize);
+                chat.suggest_answered(start, length, a.entries, ctx);
+            }
+            chat.suggest_frame(list, pointer, ctx);
+        });
+    }
+
     /// A key on the chat screen (down or repeated).
     fn chat_key(&mut self, scancode: u32, shift: bool, shortcut: bool, clipboard: &dyn Clipboard) {
-        let Screen::Chat(chat) = &mut self.screen else {
+        let Some((outcome, bed)) = self.chat_suggest(|chat, ctx, history| {
+            let bed = chat.in_bed();
+            (
+                chat.key(scancode, shift, shortcut, history, clipboard, ctx),
+                bed,
+            )
+        }) else {
             return;
         };
-        let bed = chat.in_bed();
-        match chat.key(scancode, shift, shortcut, &self.chat_history, clipboard) {
+        match outcome {
             ChatOutcome::Stay => {}
             // The bed screen's Escape (`onClose`) asks to leave the bed; it stays.
             ChatOutcome::Close if bed => {
@@ -798,9 +859,10 @@ impl Menu {
                         s.send_chat(&message);
                     }
                 }
-                match &mut self.screen {
-                    Screen::Chat(chat) if bed => chat.sent_in_bed(),
-                    _ => self.enter_game(),
+                if bed {
+                    self.chat_suggest(|chat, ctx, _| chat.sent_in_bed(ctx));
+                } else {
+                    self.enter_game();
                 }
             }
         }
@@ -2485,9 +2547,7 @@ impl Menu {
         if let Screen::Form(_, form, _) = &mut self.screen {
             form.edit(&self.fonts, |f| f.insert(text));
         }
-        if let Screen::Chat(chat) = &mut self.screen {
-            chat.type_text(text);
-        }
+        self.chat_suggest(|chat, ctx, _| chat.type_text(text, ctx));
         if matches!(self.screen, Screen::Container) {
             self.container_text(text);
         }
@@ -2516,11 +2576,14 @@ impl Menu {
         let (x, y, chat_notches) = (scaled(raw.0), scaled(raw.1), scaled(notches) as f32);
         // (Shift held: one line a notch.)
         let held = self.keys.physical();
+        let pointer = self
+            .gui_pointer()
+            .map(|p| (p.x.floor() as i32, p.y.floor() as i32));
         if let Screen::Chat(chat) = &mut self.screen {
             let shift = [225, 229]
                 .into_iter()
                 .any(|k| held.contains(&ruthenium_sim::input::Key::scancode(k)));
-            chat.wheel(chat_notches, shift);
+            chat.wheel(chat_notches, shift, pointer);
         }
         match (&self.screen, &mut self.servers, &mut self.accounts_screen) {
             (Screen::Game, ..) => self.game.wheel(x, y, self.session.as_ref()),
@@ -2577,6 +2640,16 @@ impl Menu {
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_button(1, down, shift);
             return None;
+        }
+        // `ChatScreen.mouseClicked`: the suggestions' list first.
+        if down
+            && matches!(self.screen, Screen::Chat(_))
+            && let Some(p) = self.gui_pointer()
+        {
+            let p = (p.x.floor() as i32, p.y.floor() as i32);
+            if self.chat_suggest(|chat, ctx, _| chat.click(p, ctx)) == Some(true) {
+                return None;
+            }
         }
         let scale = self.layout(pixel_size);
         let (ux, uy) = scale.from_window(x, y, window_size, pixel_size);
@@ -2878,9 +2951,11 @@ impl Menu {
         self.check_pack_prompt();
         self.expire_pack_toast();
         // The chat screen, as the HUD draws it.
+        let shown = renderer.chat_shown();
+        self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
         let chat = match &mut self.screen {
             Screen::Chat(chat) => {
-                if let Some(shown) = renderer.chat_shown() {
+                if let Some(shown) = shown {
                     chat.shown(shown);
                 }
                 Some(chat.input(now))
