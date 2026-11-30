@@ -1,0 +1,115 @@
+//! Server dialogs in vanilla's look (`client/gui/screens/dialog`): `DialogScreen` and its
+//! kinds (`SimpleDialogScreen`, `MultiButtonDialogScreen`, `ServerLinksDialogScreen`,
+//! `DialogListDialogScreen`), their bodies (`DialogBodyHandlers`) and inputs
+//! (`InputControlHandlers`), and the screens around them: `WaitingForResponseScreen`
+//! and the `ConfirmScreen`s (the custom screen warning, `ConfirmLinkScreen`, a command's
+//! confirmation).
+//!
+//! A screen is laid out as vanilla lays it out (the `layout` module: header, a scrolled
+//! body and footer for a dialog, a centred column for a confirmation), in GUI units for
+//! the GUI scale, with the vanilla font; its widgets are vanilla's widgets
+//! (`Button`, `EditBox`, `MultiLineEditBox`, `Checkbox`, `CycleButton`,
+//! `AbstractSliderButton`, `FocusableTextWidget`, `ItemDisplayWidget`, `ImageButton`)
+//! drawn with their sprites, with the focus, hover, tooltips and scrolling of
+//! `Screen`, `ContainerEventHandler` and `AbstractScrollArea`. What the screen asks
+//! for (an action to run, to close) is returned to the caller, which owns the screens'
+//! order and the connection.
+//!
+//! Drawn as layers (`DialogLayers`): each a [`HudLayout`] drawn whole, clipped to a
+//! rectangle where vanilla scissors (the scrolled body, a long label scrolling in its
+//! button, a multi-line box's text).
+
+pub mod layout;
+#[cfg(test)]
+mod layout_golden;
+mod multiline;
+mod widgets;
+
+pub(in crate::hud) use widgets::DialogSprites;
+pub use widgets::{
+    DialogItem, DialogScreen, DrawContext, Outcome, ScreenKind, UiEvent, UiKey, scancode,
+};
+
+use ruthenium_sim::item::Stack;
+
+use super::HudLayout;
+
+/// One layer of a screen: what it draws, and where (a scissor), if it is clipped.
+#[derive(Debug, Default)]
+pub struct DialogLayer {
+    pub layout: HudLayout,
+    pub clip: Option<[i32; 4]>,
+}
+
+/// A screen's layers for a frame, in the order they are drawn, and the stacks their
+/// items show ([`super::HudItem::slot`] numbers them).
+#[derive(Debug, Default)]
+pub struct DialogLayers {
+    layers: Vec<DialogLayer>,
+    used: usize,
+    pub stacks: Vec<Stack>,
+    /// The screen's size in GUI units, as laid out.
+    pub size: [i32; 2],
+    /// Something is drawn this frame.
+    pub shown: bool,
+}
+
+impl DialogLayers {
+    pub fn begin(&mut self) {
+        self.used = 0;
+        self.stacks.clear();
+        self.shown = false;
+    }
+
+    /// The layers drawn this frame.
+    pub fn layers(&self) -> &[DialogLayer] {
+        &self.layers[..self.used]
+    }
+
+    /// A new layer, clipped to `clip` (x0, y0, x1, y1) if given.
+    pub(crate) fn layer(&mut self, clip: Option<[i32; 4]>) -> &mut HudLayout {
+        if self.used == self.layers.len() {
+            self.layers.push(DialogLayer::default());
+        }
+        let l = &mut self.layers[self.used];
+        self.used += 1;
+        l.layout.clear();
+        l.clip = clip;
+        &mut l.layout
+    }
+
+    /// The last layer, to go on drawing in.
+    pub(crate) fn current(&mut self) -> &mut HudLayout {
+        if self.used == 0 {
+            return self.layer(None);
+        }
+        &mut self.layers[self.used - 1].layout
+    }
+
+    pub(crate) fn current_clip(&self) -> Option<[i32; 4]> {
+        self.used.checked_sub(1).and_then(|i| self.layers[i].clip)
+    }
+}
+
+/// Clips a quad to `clip` (x0, y0, x1, y1), its texture coordinates with it; `None` if
+/// nothing of it is left. A slanted quad's slant is kept as it is.
+pub fn clip_quad(q: &crate::Quad, clip: [i32; 4]) -> Option<crate::Quad> {
+    let [cx0, cy0, cx1, cy1] = clip.map(|v| v as f32);
+    let [x0, y0, x1, y1] = q.rect;
+    let (nx0, ny0, nx1, ny1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
+    if nx0 >= nx1 || ny0 >= ny1 {
+        return None;
+    }
+    let mut out = *q;
+    if q.texture != crate::NO_TEXTURE && x1 > x0 && y1 > y0 {
+        let [u0, v0, u1, v1] = q.uv;
+        let fx = |x: f32| u0 + (u1 - u0) * (x - x0) / (x1 - x0);
+        let fy = |y: f32| v0 + (v1 - v0) * (y - y0) / (y1 - y0);
+        out.uv = [fx(nx0), fy(ny0), fx(nx1), fy(ny1)];
+    }
+    out.rect = [nx0, ny0, nx1, ny1];
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests;

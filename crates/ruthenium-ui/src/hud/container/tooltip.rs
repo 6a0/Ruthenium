@@ -79,6 +79,30 @@ fn line_y(i: usize) -> i32 {
 }
 
 impl HudLayout {
+    /// A tooltip's ground and frame around text of `w` x `h` at `(x, y)`
+    /// (`TooltipRenderUtil.extractTooltipBackground`), in the sprites of `style` if the
+    /// packs have them.
+    pub(in crate::hud) fn tooltip_box(
+        &mut self,
+        sprites: &HudSprites,
+        style: Option<&str>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        let s = &sprites.container;
+        let (background, frame) = style
+            .and_then(|style| s.tooltip_styles.get(style))
+            .unwrap_or((&s.tooltip_background, &s.tooltip_frame));
+        let (x0, y0) = (x - AROUND, y - AROUND);
+        let (pw, ph) = (w + 2 * AROUND, h + 2 * AROUND);
+        self.over
+            .blit(background, sprites.texture, x0, y0, pw, ph, WHITE);
+        self.over
+            .blit(frame, sprites.texture, x0, y0, pw, ph, WHITE);
+    }
+
     /// The tooltip of the stack under the pointer.
     pub(super) fn tooltip_item(
         &mut self,

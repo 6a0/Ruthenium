@@ -2613,6 +2613,7 @@ dependencies = [
  "ruthenium-javamath",
  "ruthenium-protocol",
  "ruthenium-sim",
+ "serde_json",
 ]
 
 [[package]]

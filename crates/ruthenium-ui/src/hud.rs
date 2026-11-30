@@ -9,6 +9,7 @@
 //! the quads over them, with the texts and the faces each between two of those quads.
 
 mod container;
+pub mod dialog;
 mod text;
 
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use ruthenium_protocol::text::Lang;
 use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 
 pub use self::container::{
-    BACKGROUNDS, ContainerDraw, background_name, background_path, view_background,
+    BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
 use self::text::Words;
 pub use self::text::{HudFace, HudMemory, HudText, TextLine};
@@ -261,6 +262,7 @@ pub struct HudSprites {
     ping: [SpriteInfo; 6],
     missing: SpriteInfo,
     container: self::container::ContainerSprites,
+    dialog: self::dialog::DialogSprites,
 }
 
 impl HudSprites {
@@ -309,6 +311,7 @@ impl HudSprites {
             ping: ["unknown", "1", "2", "3", "4", "5"].map(|n| s(&format!("icon/ping_{n}"))),
             missing: s("missingno"),
             container: self::container::ContainerSprites::with(&s),
+            dialog: self::dialog::DialogSprites::with(&s),
         }
     }
 

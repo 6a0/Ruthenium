@@ -126,6 +126,7 @@ pub fn background_name(kind: Kind) -> &'static str {
 pub fn background_path(name: &str) -> String {
     match name {
         "book" => "textures/gui/book.png".into(),
+        MENU_BACKGROUND => "textures/gui/inworld_menu_background.png".into(),
         n => format!("textures/gui/container/{n}.png"),
     }
 }
@@ -149,8 +150,13 @@ fn placeholder_body_end(inventory: bool, image_height: i32) -> i32 {
     image_height - if inventory { 96 } else { 7 }
 }
 
-/// Every picture a container screen may need.
+/// The in-world menu background (`Screen.INWORLD_MENU_BACKGROUND`), which the dialogs'
+/// screens are drawn over: kept among the screens' pictures under this name.
+pub const MENU_BACKGROUND: &str = "inworld_menu_background";
+
+/// Every picture a container screen (or a dialog's) may need.
 pub const BACKGROUNDS: &[&str] = &[
+    MENU_BACKGROUND,
     "inventory",
     "generic_54",
     "dispenser",
@@ -230,7 +236,7 @@ impl HudLayout {
 
     /// `itemDecorations`: how worn it is, how long until it can be used again, and how
     /// many there are (or `count`, in its colour).
-    fn decorations(
+    pub(in crate::hud) fn decorations(
         &mut self,
         font: &Font,
         stack: &Stack,
