@@ -258,6 +258,9 @@ pub(crate) struct Hud {
     /// ([`crate::Renderer::dialog_frame`]), and its layers' quads and items.
     dialog: DialogLayers,
     dialog_drawn: Vec<DialogPiece>,
+    /// The dialog was gathered without a world this frame (during the configuration):
+    /// it is drawn alone, over the menus' background, without its items.
+    dialog_alone: bool,
 }
 
 /// One layer of a dialog's screen, made ready to draw: the quads under its items, its
@@ -332,6 +335,74 @@ impl Hud {
             screen: None,
             dialog: DialogLayers::default(),
             dialog_drawn: Vec::new(),
+            dialog_alone: false,
+        }
+    }
+
+    /// Whether a dialog's screen was laid out for this frame.
+    pub fn dialog_shown(&self) -> bool {
+        self.dialog.shown
+    }
+
+    /// The dialog's layers without a world (the configuration): their quads only.
+    pub fn gather_dialog_alone(
+        &mut self,
+        models: &mut BlockEntityRenderer,
+        textures: &TextureTable,
+    ) {
+        self.dialog_alone =
+            self.dialog.shown && self.atlas.as_ref().is_some_and(|a| textures.is_ready(a.0));
+        if !self.dialog_alone {
+            return;
+        }
+        let n = self.dialog.layers().len();
+        self.dialog_drawn.resize_with(n, DialogPiece::default);
+        for (i, layer) in self.dialog.layers().iter().enumerate() {
+            let piece = &mut self.dialog_drawn[i];
+            piece.under.clear();
+            clipped(layer.layout.under.quads(), layer.clip, &mut piece.under);
+            piece.has_items = false;
+            let mut over = Vec::new();
+            piece.glyphs = models.gui_over(&layer.layout, textures, &mut over);
+            piece.over.clear();
+            clipped(&over, layer.clip, &mut piece.over);
+        }
+    }
+
+    /// Draws a dialog gathered alone into `pass` (no depth attachment), on a target of
+    /// `size` pixels.
+    ///
+    /// # Safety
+    /// As [`Self::draw`]; the frame's uploads have been recorded.
+    pub unsafe fn draw_dialog_alone(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        size: [f32; 2],
+    ) {
+        if !std::mem::take(&mut self.dialog_alone) || self.dialog.size[0] <= 0 {
+            return;
+        }
+        let scale = (size[0] / self.dialog.size[0] as f32).round();
+        for piece in &self.dialog_drawn {
+            for quads in [&piece.under, &piece.over] {
+                if quads.is_empty() {
+                    continue;
+                }
+                let Some((first, bytes)) = frame_data.alloc(quads.len() as u32, gui::QUAD_BYTES)
+                else {
+                    return;
+                };
+                gui::write_quads(quads, bytes);
+                let mut push = [0u8; 16];
+                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                push[12..16].copy_from_slice(&first.to_ne_bytes());
+                // SAFETY: the GUI pipeline of a pass without depth, its push constants as
+                // gui.vert declares them; the quads were just written.
+                unsafe { pass.draw(PipelineId::Gui.index(), &push, 6, quads.len() as u32) };
+            }
         }
     }
 
@@ -624,6 +695,7 @@ impl Hud {
             s.front_glyphs = models.gui_over(&s.front, textures, &mut s.front_over);
             s.shown = true;
         }
+        self.dialog_alone = false;
         self.gather_dialog(models, scale.scale as f32, block_atlas, textures);
         self.vignette_quad = self
             .vignette_picture

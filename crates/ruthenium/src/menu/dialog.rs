@@ -36,6 +36,8 @@ pub(super) enum Back {
     GameMenu,
     /// A container screen, which the session keeps open meanwhile.
     Container,
+    /// The connecting screen: a dialog during the configuration.
+    Connecting,
 }
 
 /// A screen of the stack.
@@ -152,6 +154,7 @@ impl Menu {
         match self.screen {
             Screen::Paused => Back::GameMenu,
             Screen::Container => Back::Container,
+            Screen::Form(super::FormKind::Connecting, ..) => Back::Connecting,
             _ => Back::World,
         }
     }
@@ -311,6 +314,7 @@ impl Menu {
             Back::Container => {
                 self.screen = Screen::Container;
             }
+            Back::Connecting => self.connecting_form(ruthenium_net::connection::Stage::Joining),
         }
     }
 

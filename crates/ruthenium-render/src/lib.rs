@@ -2133,6 +2133,16 @@ impl Renderer {
         if let (Some(_), Some(s)) = (&view, surface) {
             self.ensure_depth(s.extent)?;
         }
+        // A dialog during the configuration: its glyphs' pages go up without a world.
+        let dialog_alone = view.is_none() && self.hud.as_ref().is_some_and(hud::Hud::dialog_shown);
+        if dialog_alone {
+            if let Some(models) = &mut self.block_entities {
+                models.stage(&mut self.textures, &mut self.uploads);
+            }
+            if let Some(hud) = &mut self.hud {
+                hud.stage(&mut self.textures, &mut self.uploads);
+            }
+        }
         if let Some(c) = &mut self.terrain_check {
             c.stage(&mut self.uploads);
         }
@@ -2174,6 +2184,12 @@ impl Renderer {
                 models.note_ready(&self.uploads);
             }
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
+        }
+        if dialog_alone
+            && world.is_none()
+            && let Some(models) = &mut self.block_entities
+        {
+            models.note_ready(&self.uploads);
         }
         // The world is drawn once everything its draws read has arrived.
         let view = view.filter(|_| {
@@ -2277,6 +2293,11 @@ impl Renderer {
                 );
             }
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
+        } else if let (None, Some(hud), Some(models)) =
+            (&view, &mut self.hud, &mut self.block_entities)
+        {
+            // A dialog during the configuration, with no world to draw it over.
+            hud.gather_dialog_alone(models, &self.textures);
         }
         self.frame_data.begin_frame(ctx.slot());
         let gpu = self.frames.gpu().clone();
@@ -2535,13 +2556,23 @@ impl Renderer {
                             let push = b.copy_push(veil.as_ref().filter(|_| world_in_backdrop));
                             pass.draw(PipelineId::Blur.index(), &push, 3, 1);
                         }
+                        if let Some(hud) = &mut self.hud {
+                            let size = [t.extent.width as f32, t.extent.height as f32];
+                            hud.draw_dialog_alone(&mut pass, &mut self.frame_data, size);
+                        }
                     }
-                    _ => pass.draw(
-                        PipelineId::Background.index(),
-                        &background.push_constants(self.stars),
-                        3,
-                        1,
-                    ),
+                    _ => {
+                        pass.draw(
+                            PipelineId::Background.index(),
+                            &background.push_constants(self.stars),
+                            3,
+                            1,
+                        );
+                        if let Some(hud) = &mut self.hud {
+                            let size = [t.extent.width as f32, t.extent.height as f32];
+                            hud.draw_dialog_alone(&mut pass, &mut self.frame_data, size);
+                        }
+                    }
                 }
                 match layer {
                     Some(push) => pass.draw(PipelineId::Layer.index(), &push, 3, 1),
