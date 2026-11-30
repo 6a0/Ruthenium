@@ -86,6 +86,8 @@ use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 mod containers;
 mod creative;
 mod options;
+mod dialogs;
+pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 mod packs;
 mod particles;
 mod stations;
@@ -220,6 +222,11 @@ pub enum SessionEvent {
     /// The server transferred the player: the session's [`SessionEvent::Closed`] comes
     /// next, and the client connects there with the cookies (`handleTransfer`).
     Transfer(Transfer),
+    /// The server shows a dialog (`handleShowDialog`), looked up in the registry if it
+    /// named one.
+    ShowDialog(Arc<ruthenium_protocol::dialog::Dialog>),
+    /// The server took its dialog away (`handleClearDialog`).
+    ClearDialog,
     /// The last event.
     Closed(Closed),
 }
@@ -239,6 +246,10 @@ enum Command {
     PackPrompt(Option<bool>),
     /// The client's reload of the resources ended (it worked or not).
     ResourcesReloaded(bool),
+    /// A dialog's command, sent as it is.
+    DialogRun(String),
+    /// A dialog's custom click action.
+    DialogCustom(String, Option<ruthenium_protocol::nbt::Tag>),
 }
 
 /// The local camera for drawing: the latest frame, and where the player looks once
@@ -358,6 +369,8 @@ pub struct Session {
     thread: Option<JoinHandle<()>>,
     /// The server packs the game thread hands on with a transfer in play.
     kept: packs::KeptPacks,
+    /// What dialogs read of the game thread.
+    dialogs: dialogs::SharedDialogs,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -427,6 +440,8 @@ impl Session {
         let game_handoff = handoff.clone();
         let kept = packs::KeptPacks::default();
         let handover = kept.clone();
+        let dialogs = dialogs::SharedDialogs::default();
+        let game_dialogs = dialogs.clone();
         let thread = std::thread::Builder::new()
             .name("game".into())
             .spawn(move || {
@@ -441,6 +456,7 @@ impl Session {
                 game.packs = packs::Packs::for_session(server_packs);
                 game.handover = handover;
                 game.cookies = cookies;
+                game.dialogs = game_dialogs;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -453,6 +469,7 @@ impl Session {
             turns: Mutex::default(),
             thread: Some(thread),
             kept,
+            dialogs,
         })
     }
 
@@ -788,6 +805,8 @@ struct Game {
     sent_information: Option<ClientInformation>,
     /// The Sprint Window option, which the player is given each frame.
     sprint_window: i32,
+    /// What dialogs read of the game thread ([`Session::dialog_context`]).
+    dialogs: dialogs::SharedDialogs,
     /// The connection, with the packet-order checker on what is sent
     /// ([`crate::packet_check`]).
     connection: crate::packet_check::Outbound,
@@ -1087,6 +1106,7 @@ impl Game {
             information,
             sent_information: None,
             sprint_window: 7,
+            dialogs: dialogs::SharedDialogs::default(),
             connection: crate::packet_check::Outbound::new(connection),
             known_packs,
             events,
@@ -1240,6 +1260,8 @@ impl Game {
             Command::Chat(message) => self.send_chat(&message),
             Command::PackPrompt(answer) => self.answer_pack_prompt(answer),
             Command::ResourcesReloaded(ok) => self.resources_reloaded(ok),
+            Command::DialogRun(command) => self.dialog_command(&command),
+            Command::DialogCustom(id, payload) => self.dialog_custom(&id, payload.as_ref()),
         }
     }
 
@@ -1408,6 +1430,7 @@ impl Game {
         }
         self.publish();
         self.update_view();
+        self.dialog_frame();
         true
     }
 
@@ -2526,6 +2549,7 @@ impl Game {
                 self.chat_types = self.configured_chat_types();
                 self.configure_enchantments();
                 self.tooltip_configure();
+                self.dialog_configure();
                 log_configured(&self.configured, self.server_brand.as_deref());
                 // The connection thread reads the play phase's chunks as they come.
                 self.connection.read_sections(self.biome_bits());
@@ -2536,10 +2560,9 @@ impl Game {
                 self.report(SessionEvent::Playing);
             }
             cfg::Clientbound::ResetChat | cfg::Clientbound::PostEffects => {}
-            cfg::Clientbound::ServerLinks => {}
-            cfg::Clientbound::ShowDialog | cfg::Clientbound::ClearDialog => {
-                eprintln!("[session] the server sent a dialog: not shown yet");
-            }
+            cfg::Clientbound::ServerLinks(links) => self.dialog_links(links),
+            cfg::Clientbound::ShowDialog(shown) => self.dialog_show(shown),
+            cfg::Clientbound::ClearDialog => self.report(SessionEvent::ClearDialog),
         }
         Ok(())
     }
@@ -2837,6 +2860,7 @@ impl Game {
             }
             play::Clientbound::UpdateTags(tags) => {
                 self.apply_tags(&tags);
+                self.dialog_tags(&tags);
                 // `handleUpdateTags`: the creative tag search is made again.
                 self.creative.state.forget_trees();
             }
@@ -3527,7 +3551,13 @@ impl Game {
                     self.connection.send(play::chat_ack(offset));
                 }
             }
-            play::Clientbound::Commands(tree) => self.commands = *tree,
+            play::Clientbound::Commands(tree) => {
+                self.commands = *tree;
+                self.dialog_set_commands();
+            }
+            play::Clientbound::ServerLinks(links) => self.dialog_links(links),
+            play::Clientbound::ShowDialog(shown) => self.dialog_show(shown),
+            play::Clientbound::ClearDialog => self.report(SessionEvent::ClearDialog),
             play::Clientbound::DisguisedChat { message, kind } => {
                 let ticks = self.hud.ticks();
                 self.hud_text
@@ -5908,5 +5938,72 @@ mod tests {
         );
         assert_eq!(crate::menu::Placeholder::mount(5).before, 17);
         assert_eq!(crate::menu::Placeholder::mount(0).before, 2);
+    }
+
+    /// `handleShowDialog` (a registry entry, an entry without data, an inline dialog),
+    /// `handleClearDialog`, and a dialog's custom action and command as they are sent.
+    #[test]
+    fn dialogs_are_shown_cleared_and_answered() {
+        use ruthenium_protocol::dialog::{Dialog, Shown};
+        use ruthenium_protocol::nbt::{Compound, Tag};
+        let notice = |title: &str| {
+            let mut c = Compound::new();
+            c.put("type", Tag::String("minecraft:notice".into()));
+            c.put("title", Tag::String(title.into()));
+            Tag::Compound(c)
+        };
+        let mut r = rig(None);
+        r.game.phase = Phase::Play;
+        r.packet(login());
+        r.game.configured.registries.push((
+            dialogs::DIALOG.into(),
+            vec![
+                entry("test:a", Some(notice("A"))),
+                entry("minecraft:quick_actions", None),
+            ],
+        ));
+        r.game.dialog_configure();
+        r.packet(play::Clientbound::ShowDialog(Shown::Registry(0)));
+        // Named without data, and no game's own to look it up in: nothing.
+        r.packet(play::Clientbound::ShowDialog(Shown::Registry(1)));
+        r.packet(play::Clientbound::ShowDialog(Shown::Registry(9)));
+        let inline = Dialog::from_tag(&notice("B")).unwrap();
+        r.packet(play::Clientbound::ShowDialog(Shown::Inline(Arc::new(
+            inline,
+        ))));
+        r.packet(play::Clientbound::ClearDialog);
+        r.frame(50);
+        let seen: Vec<String> = r
+            ._events
+            .try_iter()
+            .filter_map(|e| match e {
+                SessionEvent::ShowDialog(d) => Some(format!("{:?}", d.common.title)),
+                SessionEvent::ClearDialog => Some("clear".into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seen, [r#"String("A")"#, r#"String("B")"#, "clear"]);
+        // What a dialog sends: its custom action with the payload behind its length, and
+        // a command as it is.
+        r.remote.sent();
+        r.game
+            .control(Command::DialogCustom("test:x".into(), Some(Tag::Byte(1))));
+        r.game.control(Command::DialogRun("tp 1 2 3".into()));
+        let sent: Vec<Vec<u8>> = r
+            .remote
+            .sent()
+            .into_iter()
+            .filter_map(|s| match s {
+                Sent::Packet(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                play::custom_click_action("test:x", Some(&Tag::Byte(1))).unwrap(),
+                play::chat_command("tp 1 2 3"),
+            ]
+        );
     }
 }

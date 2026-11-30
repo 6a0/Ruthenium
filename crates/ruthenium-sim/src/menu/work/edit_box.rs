@@ -249,8 +249,9 @@ impl EditBox {
         i
     }
 
-    /// `moveCursorTo`.
-    fn move_cursor_to(&mut self, at: usize, extend: bool) {
+    /// `moveCursorTo`: the caret to `at` (UTF-16 units), the selection with it unless
+    /// `extend`.
+    pub fn move_cursor_to(&mut self, at: usize, extend: bool) {
         self.set_cursor(at);
         if !extend {
             self.highlight = self.cursor;

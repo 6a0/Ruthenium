@@ -104,6 +104,11 @@ impl Session {
 }
 
 impl Game {
+    /// Whether tooltips are advanced (the option, or F3 + H).
+    pub(super) fn tooltips_advanced(&self) -> bool {
+        self.tooltips.advanced
+    }
+
     /// The frame's tooltip options, and the debug key's line in the chat.
     pub(super) fn tooltip_input(&mut self, options: Option<(bool, bool)>, announce: Option<bool>) {
         if let Some((advanced, details)) = options {
