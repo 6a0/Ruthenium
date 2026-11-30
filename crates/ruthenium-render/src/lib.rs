@@ -870,6 +870,10 @@ impl Renderer {
         let (rain, snow) = (picture(&assets.rain), picture(&assets.snow));
         let underwater = picture(&assets.underwater);
         self.weather = Some(WeatherRenderer::new(rain, snow));
+        // In place at once, before anything below can fail and leave it in no one's hands.
+        if let Some(old) = std::mem::replace(&mut self.underwater, underwater) {
+            self.textures.destroy(old);
+        }
         match (&mut self.particles, assets.particles.take()) {
             (Some(p), Some(sprites)) => {
                 p.replace(&mut self.textures, &mut self.uploads, sprites)?;
@@ -887,9 +891,6 @@ impl Renderer {
                     p.set_on(self.show_particles);
                 }
             }
-        }
-        if let Some(old) = std::mem::replace(&mut self.underwater, underwater) {
-            self.textures.destroy(old);
         }
         match (&mut self.block_entities, assets.block_entities.take()) {
             (Some(b), Some(models)) => {
