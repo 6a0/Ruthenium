@@ -139,6 +139,18 @@ impl ScrollWheel {
     }
 }
 
+/// What the wheel's motion counts for (`MouseHandler.onScroll`): with Discrete
+/// Scrolling only its sign (`Math.signum`, 0 staying 0), times the Scroll Sensitivity
+/// option; the same for the screens and the hotbar.
+pub fn scaled_scroll(offset: f64, discrete: bool, sensitivity: f64) -> f64 {
+    let offset = if discrete && offset != 0.0 && !offset.is_nan() {
+        offset.signum()
+    } else {
+        offset
+    };
+    offset * sensitivity
+}
+
 /// `ScrollWheelHandler.getNextScrollWheelSelection`.
 pub fn next_scroll_selection(wheel: f64, current: i32, limit: i32) -> i32 {
     let step = signum(wheel) as i32;
@@ -360,6 +372,21 @@ mod tests {
             (f64::from(0.1f32) + f64::from(0.2f32), f64::from(-0.3f32))
         );
         assert_eq!(m.take(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_wheel_options_scale_its_motion() {
+        assert_eq!(scaled_scroll(0.4, false, 1.0), 0.4);
+        assert_eq!(scaled_scroll(0.4, true, 1.0), 1.0);
+        assert_eq!(scaled_scroll(-3.0, true, 2.5), -2.5);
+        assert_eq!(scaled_scroll(0.0, true, 2.0), 0.0, "no motion stays none");
+        assert_eq!(scaled_scroll(2.0, false, 0.5), 1.0);
+        // A slow wheel at a low sensitivity takes notches to make one.
+        let mut w = ScrollWheel::default();
+        let notches: Vec<Option<i32>> = (0..4)
+            .map(|_| w.scrolled(0.0, scaled_scroll(1.0, false, 0.5)))
+            .collect();
+        assert_eq!(notches, [None, Some(1), None, Some(1)]);
     }
 
     #[test]

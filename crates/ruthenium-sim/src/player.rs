@@ -719,6 +719,9 @@ pub struct LocalPlayer {
     jumping: bool,
     no_jump_delay: i32,
     sprint_trigger_time: i32,
+    /// The Sprint Window option: ticks within which forward pressed again sprints
+    /// (`Options.sprintWindow`, 7 unless set; 0: never).
+    pub sprint_window: i32,
     supporting_block: Option<[i32; 3]>,
     on_ground_no_blocks: bool,
     /// The fluids the player's box is in, as last updated.
@@ -950,6 +953,7 @@ impl LocalPlayer {
             jumping: false,
             no_jump_delay: 0,
             sprint_trigger_time: 0,
+            sprint_window: 7,
             supporting_block: None,
             on_ground_no_blocks: false,
             fluids: FluidInteraction::default(),
@@ -2237,8 +2241,8 @@ impl LocalPlayer {
                 if self.sprint_trigger_time > 0 {
                     self.set_sprinting(true);
                 } else {
-                    // The double-tap window (`Options.sprintWindow`, default 7).
-                    self.sprint_trigger_time = 7;
+                    // The double-tap window (`Options.sprintWindow`).
+                    self.sprint_trigger_time = self.sprint_window;
                 }
             }
             if keys.sprint {
@@ -4380,6 +4384,42 @@ mod tests {
         record.fill(&crate::hud::HudState::default(), &p, true, false, false);
         assert_eq!((record.armor, record.max_health), (7, 30.0));
         assert!(record.survival && record.hardcore && !record.spectator);
+    }
+
+    /// Tapping forward twice sprints if the second tap comes within the Sprint Window
+    /// (`LocalPlayer.aiStep`: `sprintTriggerTime` counts down from it).
+    #[test]
+    fn a_second_tap_of_forward_sprints_within_the_window() {
+        let (level, blocks, tags) = world();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        let forward = Keys {
+            forward: true,
+            ..NONE
+        };
+        // Forward, `gap` ticks without it, forward again.
+        let sprints = |window: i32, gap: usize| {
+            let mut p = standing(&env, play::SURVIVAL);
+            p.sprint_window = window;
+            p.tick(&env, forward);
+            for _ in 0..gap {
+                p.tick(&env, NONE);
+            }
+            p.tick(&env, forward);
+            p.sprinting
+        };
+        // Vanilla's default: up to five ticks between.
+        assert!(sprints(7, 5) && !sprints(7, 6));
+        assert!(sprints(3, 1) && !sprints(3, 2));
+        assert!(sprints(10, 8) && !sprints(10, 9));
+        // Off: never.
+        assert!(!sprints(0, 1));
+        assert_eq!(LocalPlayer::new().sprint_window, 7);
     }
 
     #[test]

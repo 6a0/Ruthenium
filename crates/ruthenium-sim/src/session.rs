@@ -85,6 +85,7 @@ use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 
 mod containers;
 mod creative;
+mod options;
 mod packs;
 mod particles;
 mod stations;
@@ -283,6 +284,10 @@ struct FrameInput {
     tooltip_announce: Option<bool>,
     /// The Particles option and the particles' development switch, when set this frame.
     particles: Option<(ruthenium_protocol::packets::ParticleStatus, bool)>,
+    /// The options were saved this frame: what the server is to be told of them.
+    information: Option<ClientInformation>,
+    /// The Sprint Window option, when it was set this frame.
+    sprint_window: Option<i32>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -681,6 +686,18 @@ impl Session {
         lock(&self.input).particles = Some((status, on));
     }
 
+    /// The options were saved (`Options.save`, `broadcastOptions`): the first-person
+    /// skin follows them, and in play the server is told if they differ from what it
+    /// was told last.
+    pub fn options_set_information(&self, information: ClientInformation) {
+        lock(&self.input).information = Some(information);
+    }
+
+    /// The Sprint Window option (`sprintWindow`), in ticks, from the next tick on.
+    pub fn options_set_sprint_window(&self, ticks: i32) {
+        lock(&self.input).sprint_window = Some(ticks);
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -767,6 +784,10 @@ enum Phase {
 
 struct Game {
     information: ClientInformation,
+    /// What the server was told of the options in play (`remoteClientInformation`).
+    sent_information: Option<ClientInformation>,
+    /// The Sprint Window option, which the player is given each frame.
+    sprint_window: i32,
     /// The connection, with the packet-order checker on what is sent
     /// ([`crate::packet_check`]).
     connection: crate::packet_check::Outbound,
@@ -1064,6 +1085,8 @@ impl Game {
             .map(|p| Arc::new(LightTable::of(&p.blocks)));
         Game {
             information,
+            sent_information: None,
+            sprint_window: 7,
             connection: crate::packet_check::Outbound::new(connection),
             known_packs,
             events,
@@ -1682,6 +1705,12 @@ impl Game {
         if let Some((status, on)) = input.particles {
             self.particle_options(status, on);
         }
+        if let Some(information) = &input.information {
+            self.options_information(information.clone());
+        }
+        if let Some(ticks) = input.sprint_window {
+            self.sprint_window = ticks;
+        }
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();
         }
@@ -1694,6 +1723,7 @@ impl Game {
         let Some(w) = &mut self.world else {
             return;
         };
+        w.player.sprint_window = self.sprint_window;
         if input.paused {
             let mut out = Vec::new();
             w.game_mode.stop_destroy_block(&mut w.player, &mut out);
@@ -3718,6 +3748,7 @@ fn reason_text(r: &Reason) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod options;
     mod stations;
 
     use super::*;

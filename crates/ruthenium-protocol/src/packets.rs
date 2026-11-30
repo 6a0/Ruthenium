@@ -2653,6 +2653,11 @@ pub mod play {
         wire::packet(pl::Serverbound::ClientTickEnd.id(), |_| {})
     }
 
+    /// `ServerboundClientInformationPacket` in play: the options, saved anew.
+    pub fn client_information(info: &ClientInformation) -> Vec<u8> {
+        wire::packet(pl::Serverbound::ClientInformation.id(), |o| info.write(o))
+    }
+
     pub fn player_loaded() -> Vec<u8> {
         wire::packet(pl::Serverbound::PlayerLoaded.id(), |_| {})
     }
