@@ -1,6 +1,7 @@
 //! Block entities drawn from models (chests, shulker boxes, skulls and banners), the text
 //! on signs, players, and the player's own hands.
 
+pub(crate) mod activation;
 pub mod affine;
 pub(crate) mod animation;
 mod avatar;

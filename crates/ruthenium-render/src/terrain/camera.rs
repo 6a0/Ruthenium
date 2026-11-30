@@ -157,6 +157,35 @@ impl View {
         }
     }
 
+    /// The view of what is placed in the eye's own space (x to the right, y up, ahead at
+    /// negative z, the eye at the origin), with a field of view of `fov` degrees from top
+    /// to bottom: what vanilla's screen effects are drawn with (a fresh pose stack under
+    /// the HUD's projection, `GameRenderer.render3dHud`).
+    pub fn eye_space(fov: f32, aspect: f32) -> View {
+        let g = 1.0 / (fov.to_radians() / 2.0).tan();
+        let gx = g / aspect;
+        // As [`Self::moved`]'s with the camera's axes the space's own.
+        let rows = [
+            [gx, 0.0, 0.0, 0.0],
+            [0.0, -g, 0.0, 0.0],
+            [0.0, 0.0, 0.0, NEAR_PLANE],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        View {
+            block: [0; 3],
+            offset: [0.0; 3],
+            eye: [0.0; 3],
+            view_projection: std::array::from_fn(|i| rows[i % 4][i / 4]),
+            planes: [
+                [gx, 0.0, -1.0, 0.0],
+                [-gx, 0.0, -1.0, 0.0],
+                [0.0, g, -1.0, 0.0],
+                [0.0, -g, -1.0, 0.0],
+                [0.0, 0.0, -1.0, -NEAR_PLANE],
+            ],
+        }
+    }
+
     /// The view of a GUI's models on a target of `size` pixels: positions are pixels from
     /// the target's top left corner, and depths from 1000 behind the screen to 1000 before
     /// it (`GuiItemAtlas`'s projection). Everything is seen.
@@ -254,6 +283,40 @@ mod tests {
             // And it is not the unmoved eye.
             assert!(v.eye != [0.25, 0.5, 0.25]);
         }
+    }
+
+    #[test]
+    fn the_eyes_own_space_is_a_camera_at_the_origin_looking_north() {
+        // Yaw 180 looks north (-z) with east (+x) to its right: the eye's own space.
+        let camera = View::new(&pose(180.0, 0.0), 16.0 / 9.0);
+        let eye = View::eye_space(70.0, 16.0 / 9.0);
+        for (a, b) in eye.view_projection.iter().zip(camera.view_projection) {
+            assert!(
+                close(*a, b),
+                "{:?} vs {:?}",
+                eye.view_projection,
+                camera.view_projection
+            );
+        }
+        for (a, b) in eye
+            .planes
+            .iter()
+            .flatten()
+            .zip(camera.planes.iter().flatten())
+        {
+            assert!(close(*a, *b), "{:?} vs {:?}", eye.planes, camera.planes);
+        }
+        assert_eq!(
+            (eye.block, eye.offset, eye.eye),
+            ([0; 3], [0.0; 3], [0.0; 3])
+        );
+        // Ahead is seen, behind is not.
+        assert!(eye.sees([-0.1, -0.1, -5.0], [0.1, 0.1, -4.0]));
+        assert!(!eye.sees([-0.1, -0.1, 4.0], [0.1, 0.1, 5.0]));
+        assert!(
+            eye.project([0.0, 0.0, -2.0])
+                .is_some_and(|p| close(p[0], 0.0) && p[2] > 0.0)
+        );
     }
 
     #[test]

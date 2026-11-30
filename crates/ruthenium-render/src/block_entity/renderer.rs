@@ -921,7 +921,8 @@ struct HeldHow {
 }
 
 /// Which lights shade a model (`model.vert`'s `lights`): the level's usual two, the
-/// Nether's, and those of an item in a GUI, a flat one's and a block's.
+/// Nether's, and those of an item in a GUI, a flat one's and a block's (`ITEMS_FLAT` and
+/// `ITEMS_3D`, which a totem's pop is lit by too).
 const LIGHTS_USUAL: u32 = 1;
 const LIGHTS_NETHER: u32 = 2;
 const LIGHTS_GUI_FLAT: u32 = 3;
@@ -1190,6 +1191,11 @@ pub(crate) struct BlockEntityRenderer {
     /// what of them is drawn from back to front.
     hand: Vec<Instance>,
     hand_sorted: Vec<(f32, std::ops::Range<usize>)>,
+    /// The item a totem's pop holds up, drawn over the hands in the eye's own space: its
+    /// parts, what of them is drawn from back to front, and the view it is seen with.
+    activation: Vec<Instance>,
+    activation_sorted: Vec<(f32, std::ops::Range<usize>)>,
+    activation_view: Option<View>,
     /// The items a GUI shows, drawn over everything with a view and lights of their own:
     /// the flat ones, and those lit from the side as blocks are.
     gui: [Vec<Instance>; 2],
@@ -1401,6 +1407,9 @@ impl BlockEntityRenderer {
             over_displays: None,
             hand: Vec::new(),
             hand_sorted: Vec::new(),
+            activation: Vec::new(),
+            activation_sorted: Vec::new(),
+            activation_view: None,
             gui: [Vec::new(), Vec::new()],
             parts: Vec::new(),
             textures: ids,
@@ -1765,6 +1774,9 @@ impl BlockEntityRenderer {
         self.sorted.clear();
         self.hand.clear();
         self.hand_sorted.clear();
+        self.activation.clear();
+        self.activation_sorted.clear();
+        self.activation_view = None;
         self.gui.iter_mut().for_each(Vec::clear);
         self.skins.begin();
         self.runs.clear();
@@ -2255,6 +2267,62 @@ impl BlockEntityRenderer {
         }
         std::mem::swap(&mut self.instances, &mut self.hand);
         std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
+    }
+
+    /// Gathers the item a totem's pop holds up before the eyes, if one does, for
+    /// [`Self::draw_item_activation`] (`ScreenEffectRenderer.renderItemActivationAnimation`):
+    /// its model in the `fixed` display context, as `updateForTopItem` resolves it, lit
+    /// fully, seen with `eye` ([`View::eye_space`]) on a target of `size` pixels. Not
+    /// with the player's sleep, game mode or camera: vanilla draws it whenever the HUD is.
+    pub fn gather_item_activation(
+        &mut self,
+        frame: &Frame,
+        partial: f32,
+        eye: &View,
+        size: [f32; 2],
+        block_atlas: TextureId,
+        textures: &TextureTable,
+    ) {
+        let Some(a) = &frame.player.first_person.item_activation else {
+            return;
+        };
+        let atlases = Atlases {
+            items: self.item_atlas.filter(|t| textures.is_ready(*t)),
+            blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
+        };
+        let at = super::activation::pose(a.ticks, partial, a.off, size[0] / size[1].max(1.0));
+        let how = HeldHow {
+            left: false,
+            first_person: false,
+            gui: false,
+            left_handed: false,
+            using: false,
+            use_ticks: 0,
+            use_remaining: 0,
+        };
+        // `LightTexture.FULL_BRIGHT` (15728880).
+        let light = record_light(15, 15);
+        std::mem::swap(&mut self.instances, &mut self.activation);
+        std::mem::swap(&mut self.sorted, &mut self.activation_sorted);
+        let _ = self.add_stack_in_context(
+            &a.item,
+            at,
+            how,
+            ItemContext::Fixed,
+            light,
+            atlases,
+            textures,
+        );
+        std::mem::swap(&mut self.instances, &mut self.activation);
+        std::mem::swap(&mut self.sorted, &mut self.activation_sorted);
+        if !self.activation.is_empty() {
+            self.activation_view = Some(*eye);
+        }
+    }
+
+    /// Whether a totem's pop has something to draw this frame.
+    pub fn has_item_activation(&self) -> bool {
+        self.activation_view.is_some()
     }
 
     /// Adds the player's own bare arm at `at` (`AvatarRenderer.renderHand`): the arm of
@@ -3507,6 +3575,49 @@ impl BlockEntityRenderer {
         self.shadows = shadows;
         std::mem::swap(&mut self.instances, &mut self.hand);
         std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
+    }
+
+    /// Draws what [`Self::gather_item_activation`] gathered, with the depths the hands
+    /// left (vanilla's "Screen effects" pass shares the hands' depth buffer), under
+    /// `Lighting.Entry.ITEMS_3D`'s two lights in the eye's own space.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    pub unsafe fn draw_item_activation(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        fog: &Fog,
+        lightmap: TextureId,
+        indices: (vk::Buffer, u64),
+    ) {
+        let Some(view) = self.activation_view else {
+            return;
+        };
+        let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
+            return;
+        };
+        std::mem::swap(&mut self.instances, &mut self.activation);
+        std::mem::swap(&mut self.sorted, &mut self.activation_sorted);
+        let shadows = std::mem::take(&mut self.shadows);
+        let parts = self.stats.parts;
+        // SAFETY: the caller's.
+        unsafe {
+            self.draw_models(
+                pass,
+                frame_data,
+                &view,
+                fog,
+                LIGHTS_GUI_SIDE,
+                lightmap,
+                indices,
+                (range.buffer, range.offset),
+            )
+        };
+        self.stats.parts = parts;
+        self.shadows = shadows;
+        std::mem::swap(&mut self.instances, &mut self.activation);
+        std::mem::swap(&mut self.sorted, &mut self.activation_sorted);
     }
 
     /// The game's font, as the signs are written in it.

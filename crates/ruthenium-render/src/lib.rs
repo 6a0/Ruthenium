@@ -201,6 +201,9 @@ fn water_quad(overlay: &WaterOverlay, texture: TextureId, size: [f32; 2], fov: f
 struct Seen {
     view: View,
     hand: View,
+    /// The eye's own space, with the hands' field of view: what a totem's pop is seen
+    /// with.
+    eye: View,
     look: Look,
     front: Option<Front>,
     size: [f32; 2],
@@ -367,6 +370,19 @@ unsafe fn draw_world(
             models.draw_hand(
                 pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
             );
+        }
+    }
+    // Then what a totem's pop holds up, against the hands' depths, as vanilla's screen
+    // effects are drawn after the hands.
+    if let Some(((models, _), (lightmap, indices))) = &mut models
+        && models.has_item_activation()
+    {
+        if hand.is_none() {
+            pass.clear_depth();
+        }
+        // SAFETY: the caller's; the world is ready, and with it what it shares.
+        unsafe {
+            models.draw_item_activation(pass, frame_data, &look.fog, *lightmap, *indices);
         }
     }
     if let Some(f) = front
@@ -2023,6 +2039,7 @@ impl Renderer {
                 Some(Seen {
                     view: View::moved(&camera, aspect, &bob.0),
                     hand: View::new(&hand, aspect),
+                    eye: View::eye_space(hand.fov, aspect),
                     look,
                     front,
                     size,
@@ -2110,6 +2127,18 @@ impl Renderer {
             models.begin();
             if let Some(hud) = &mut self.hud {
                 hud.begin();
+            }
+            // What a totem's pop holds up, unless the HUD is hidden
+            // (`ScreenEffectRenderer.submit`'s `hideGui`).
+            if w.hud.is_some() {
+                models.gather_item_activation(
+                    w.frame,
+                    w.partial_tick,
+                    &seen.eye,
+                    seen.size,
+                    renderer.block_atlas(),
+                    &self.textures,
+                );
             }
             if self.show_block_entities {
                 renderer.gather_block_entities(
