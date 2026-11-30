@@ -892,6 +892,8 @@ impl ViewOptions {
 /// What [`BlockEntityRenderer::gather_players`] takes of the frame besides the players.
 pub(crate) struct PlayerView<'a> {
     pub camera: &'a CameraPose,
+    /// The FOV option's degrees (where the first-person fishing line leaves the rod).
+    pub fov_option: f32,
     pub view: &'a View,
     pub view_distance: i32,
     pub partial: f32,

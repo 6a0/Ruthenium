@@ -583,6 +583,8 @@ fn display_orientation(
 
 /// `FishingHookRenderer.getPlayerHandPos` (`FishingHookRenderer.java:72-96`): world-space
 /// rod tip position for either the local first-person player or a remote third-person player.
+/// The first-person one is measured with the FOV option (not the camera's sprinting or
+/// flying field of view) from the player's own eyes (not the camera's eased ones).
 fn fishing_hand_pos(
     owner: i32,
     frame: &Frame,
@@ -596,7 +598,7 @@ fn fishing_hand_pos(
         let invert = if right_arm { 1.0_f64 } else { -1.0_f64 };
         let swing = mth::lerp(seen.partial, fp.swing_progress.0, fp.swing_progress.1);
         let swing2 = mth::sin(f64::from(swing.sqrt() * std::f32::consts::PI));
-        let fov = f64::from(seen.camera.fov.max(1.0));
+        let fov = f64::from(seen.fov_option.max(1.0));
         let vb_scale = 960.0 / fov;
         let z_near = 0.05_f64;
         let aspect = f64::from(seen.screen[0]) / f64::from(seen.screen[1].max(1.0));
@@ -623,10 +625,15 @@ fn fishing_hand_pos(
         p = [p[0] * cy + p[2] * sy, p[1], p[2] * cy - p[0] * sy];
         let (sx, cx) = (f64::from(-swing2 * 0.7)).sin_cos();
         p = [p[0], p[1] * cx + p[2] * sx, p[2] * cx - p[1] * sx];
+        // `owner.getEyePosition(partialTicks)`.
+        let pl = &frame.player;
+        let t = f64::from(partial);
+        let eye: [f64; 3] =
+            std::array::from_fn(|i| pl.old_position[i] + (pl.position[i] - pl.old_position[i]) * t);
         return Some([
-            seen.camera.position[0] + p[0],
-            seen.camera.position[1] + p[1],
-            seen.camera.position[2] + p[2],
+            eye[0] + p[0],
+            eye[1] + f64::from(pl.eye_height) + p[1],
+            eye[2] + p[2],
         ]);
     }
     let owner_e = frame
@@ -2063,6 +2070,71 @@ mod tests {
         // One that only has a name over it: as far as its box says.
         assert!(in_reach(&large, None, 127.0 * 127.0, 1.0));
         assert!(!in_reach(&large, None, 128.0 * 128.0, 1.0));
+    }
+
+    /// The first-person fishing line leaves the rod where the FOV option and the
+    /// player's own eyes put it: sprinting's wider view and a crouch's easing camera
+    /// don't move it.
+    #[test]
+    fn the_first_person_line_leaves_from_the_options_near_plane_at_the_eyes() {
+        let mut frame = Frame::new(
+            std::time::Instant::now(),
+            Arc::default(),
+            Arc::from("minecraft:overworld"),
+        );
+        let p = &mut frame.player;
+        p.entity_id = 7;
+        p.old_position = [10.0, 64.0, 20.0];
+        p.position = [10.0, 64.0, 21.0];
+        p.eye_height = 1.27;
+        p.first_person.held[0] = Stack {
+            item: 1,
+            count: 1,
+            c: Arc::new(ruthenium_sim::item::Components {
+                name: "minecraft:fishing_rod",
+                ..Default::default()
+            }),
+            ..Stack::empty()
+        };
+        let partial = 0.25;
+        // Looking south, level, with the rod still: from the eyes, 0.05 ahead, a tenth
+        // of the plane's height down and 0.525 of its width to the right (west), all
+        // times 960 / 70. At 70 degrees the plane is tan(35°) * 0.05 high, and 16:9
+        // as wide.
+        let height = (35.0_f64).to_radians().tan() * 0.05;
+        let scale = 960.0 / 70.0;
+        let want = [
+            10.0 - 0.525 * height * 16.0 / 9.0 * scale,
+            64.0 + 1.27 - 0.1 * height * scale,
+            20.25 + 0.05 * scale,
+        ];
+        // The camera as drawn: sprinting at 77 degrees, or crouching, its eyes
+        // easing down from 1.62.
+        for (fov, eye) in [(70.0, 1.27), (77.0, 1.27), (70.0, 1.5), (77.0, 1.4)] {
+            let camera = CameraPose {
+                position: [10.0, 64.0 + eye, 20.25],
+                y_rot: 0.0,
+                x_rot: 0.0,
+                fov,
+            };
+            let view = View::new(&camera, 16.0 / 9.0);
+            let seen = PlayerView {
+                camera: &camera,
+                fov_option: 70.0,
+                view: &view,
+                view_distance: 8,
+                partial,
+                sky_darken: 0,
+                screen: [1600.0, 900.0],
+            };
+            let got = fishing_hand_pos(7, &frame, &seen, partial).expect("the local player");
+            for axis in 0..3 {
+                assert!(
+                    (got[axis] - want[axis]).abs() < 1e-5,
+                    "fov {fov}, eye {eye}: {got:?}, not {want:?}"
+                );
+            }
+        }
     }
 
     use std::collections::BTreeMap;

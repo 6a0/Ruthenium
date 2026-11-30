@@ -1895,6 +1895,7 @@ impl Renderer {
             }
             let seen = PlayerView {
                 camera: &w.camera,
+                fov_option: w.fov_option,
                 view,
                 view_distance: w.view_distance,
                 partial: w.partial_tick,
