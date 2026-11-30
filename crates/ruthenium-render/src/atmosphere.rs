@@ -579,6 +579,13 @@ impl Atmosphere {
                     63.0
                 };
                 let moon_phase = read(Attribute::MoonPhase).moon_phase();
+                // `SkyRenderer.shouldRenderDarkDisc`: the player's eyes (wherever the
+                // camera is) below the horizon, and not under water.
+                let player = &frame.player;
+                let old = player.old_position[1];
+                let eye_y = old
+                    + f64::from(partial) * (player.position[1] - old)
+                    + f64::from(player.eye_height);
                 Sky::Overworld(OverworldSky {
                     colour: sky_colour,
                     sunrise,
@@ -588,7 +595,7 @@ impl Atmosphere {
                     moon_phase,
                     rain_brightness: 1.0 - frame.rain,
                     star_brightness: float(read(Attribute::StarBrightness)),
-                    dark_disc: camera.position[1] - horizon < 0.0,
+                    dark_disc: eye_y - horizon < 0.0 && !player.eye_in_water,
                 })
             }
         };
@@ -1009,6 +1016,30 @@ mod tests {
             look(Medium::Water, 0.0, set).0.fog.environmental[1]
         };
         assert_eq!((reach(1.0), reach(0.0)), (96.0, 24.0));
+    }
+
+    #[test]
+    fn the_dark_disc_is_under_the_players_eyes_below_the_horizon_out_of_water() {
+        let disc = |medium, change: &dyn Fn(&mut Frame)| match look(medium, 0.0, change).0.sky {
+            Sky::Overworld(s) => s.dark_disc,
+            other => panic!("no overworld sky: {other:?}"),
+        };
+        // The eyes are at 5.62, below the sea's level.
+        assert!(disc(Medium::Air, &|_| {}));
+        // Under water it is not drawn, though the sky is.
+        assert!(!disc(Medium::Water, &|f| f.player.eye_in_water = true));
+        // It is the player's eyes that count, not the camera, which stays below.
+        let raised = |f: &mut Frame| {
+            f.player.old_position[1] = 60.0;
+            f.player.position[1] = 62.0;
+        };
+        assert!(!disc(Medium::Air, &raised));
+        // ... where they are as far into the tick as the frame is: all the way.
+        let sunk = |f: &mut Frame| {
+            f.player.old_position[1] = 70.0;
+            f.player.position[1] = 60.0;
+        };
+        assert!(disc(Medium::Air, &sunk));
     }
 
     #[test]
