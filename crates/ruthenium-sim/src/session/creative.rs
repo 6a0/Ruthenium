@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::containers::ScreenInput;
+use super::containers::{At, ScreenInput};
 use super::{Game, SessionEvent};
 use crate::inventory::Hand;
 use crate::item::Items;
@@ -210,16 +210,20 @@ impl Game {
                     creative::mouse_dragged(s, screen, c, x, y);
                     false
                 }
-                ScreenInput::Key { binds, ctrl, .. } => {
+                // The window's keys act on the slot the last frame drew as hovered; a
+                // script's on the place it names.
+                ScreenInput::Key { binds, ctrl, at } => {
                     let k = CreativeKey {
                         binds: *binds,
                         ctrl: *ctrl,
                         ..CreativeKey::default()
                     };
-                    creative::key_pressed(s, screen, c, &k, x, y)
+                    let pointer = (!matches!(at, At::Gui(..))).then_some((x, y));
+                    creative::key_pressed(s, screen, c, &k, pointer)
                 }
-                ScreenInput::CreativeKey { key, .. } => {
-                    creative::key_pressed(s, screen, c, key, x, y)
+                ScreenInput::CreativeKey { key, at } => {
+                    let pointer = (!matches!(at, At::Gui(..))).then_some((x, y));
+                    creative::key_pressed(s, screen, c, key, pointer)
                 }
                 ScreenInput::KeyReleased => {
                     creative::key_released(s);

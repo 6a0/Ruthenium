@@ -511,19 +511,24 @@ impl Screen {
 
     /// `keyPressed` (a press or a held key's repeat), with the pointer at `(mx, my)`.
     /// Returns whether the screen closes (`onClose`: Escape, or the inventory key).
+    ///
+    /// The slot a key acts on is `hoveredSlot`: the one the last frame drew under the
+    /// pointer (the pointer may have moved since, unseen). A script's key names its place
+    /// instead (`pointer`), and there the slot under it counts.
     pub fn key_pressed(
         &mut self,
         c: &mut dyn Clicker,
         binds: Binds,
         ctrl: bool,
-        mx: f64,
-        my: f64,
+        pointer: Option<(f64, f64)>,
     ) -> bool {
         if binds.escape || binds.inventory {
             return true;
         }
-        // (The slot the last frame drew as hovered: the pointer in whole units.)
-        self.hovered = self.slot_at(c.menu(), mx.floor(), my.floor());
+        if let Some((mx, my)) = pointer {
+            // (In whole units, as drawing takes the pointer.)
+            self.hovered = self.slot_at(c.menu(), mx.floor(), my.floor());
+        }
         // `checkHotbarKeyPressed` (its answer is not looked at).
         if let Some(h) = self.hovered.filter(|_| c.menu().carried.is_empty()) {
             if binds.swap_offhand {
@@ -799,7 +804,7 @@ mod tests {
         let p0 = at(&s, &f, 0);
         let mut hot = Binds::default();
         hot.hotbar[2] = true;
-        assert!(!s.key_pressed(&mut f, hot, false, p0.0, p0.1));
+        assert!(!s.key_pressed(&mut f, hot, false, Some(p0)));
         assert_eq!(f.clicks, [(0, 2, Input::Swap)]);
         assert_eq!(f.inv.items[2].count, 10);
         let off = Binds {
@@ -807,29 +812,29 @@ mod tests {
             ..Binds::default()
         };
         let p1 = at(&s, &f, 1);
-        s.key_pressed(&mut f, off, false, p1.0, p1.1);
+        s.key_pressed(&mut f, off, false, Some(p1));
         assert_eq!(f.clicks[1], (1, 40, Input::Swap));
         // The drop key only over a stack; with ctrl all of it.
         let drop = Binds {
             drop: true,
             ..Binds::default()
         };
-        s.key_pressed(&mut f, drop, true, p1.0, p1.1);
+        s.key_pressed(&mut f, drop, true, Some(p1));
         assert_eq!(f.clicks.len(), 2);
         f.menu.own[1] = stone(&f, 4);
-        s.key_pressed(&mut f, drop, true, p1.0, p1.1);
+        s.key_pressed(&mut f, drop, true, Some(p1));
         assert_eq!(f.clicks[2], (1, 1, Input::Throw));
         assert!(f.menu.own[1].is_empty());
         let esc = Binds {
             escape: true,
             ..Binds::default()
         };
-        assert!(s.key_pressed(&mut f, esc, false, p1.0, p1.1));
+        assert!(s.key_pressed(&mut f, esc, false, Some(p1)));
         let inv = Binds {
             inventory: true,
             ..Binds::default()
         };
-        assert!(s.key_pressed(&mut f, inv, false, p1.0, p1.1));
+        assert!(s.key_pressed(&mut f, inv, false, Some(p1)));
     }
 
     #[test]

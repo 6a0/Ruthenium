@@ -1076,14 +1076,14 @@ fn is_digit(scancode: u32) -> bool {
     matches!(scancode, 30..=39 | 89..=98)
 }
 
-/// `keyPressed`: whether the screen closes.
+/// `keyPressed`: whether the screen closes. The slot it acts on is the one the last
+/// frame drew as hovered, or the one under a script's named place (`pointer`).
 pub fn key_pressed(
     s: &mut CreativeScreen,
     screen: &mut Screen,
     c: &mut Ctx<'_>,
     k: &CreativeKey,
-    x: f64,
-    y: f64,
+    pointer: Option<(f64, f64)>,
 ) -> bool {
     s.ignore_text_input = false;
     if c.creative.selected_type() != TabType::Search {
@@ -1094,10 +1094,12 @@ pub fn key_pressed(
             }
             return false;
         }
-        return screen.key_pressed(&mut Clicks { s, c }, k.binds, k.ctrl, x, y);
+        return screen.key_pressed(&mut Clicks { s, c }, k.binds, k.ctrl, pointer);
     }
-    // (The slot the last frame drew as hovered.)
-    let hovered = screen.slot_at(s.menu(), x.floor(), y.floor());
+    let hovered = match pointer {
+        Some((x, y)) => screen.slot_at(s.menu(), x.floor(), y.floor()),
+        None => screen.hovered,
+    };
     let quick_swap = !hovered.is_some_and(|h| s.is_creative_slot(h))
         || hovered.is_some_and(|h| !s.menu().item(c.inv, h).is_empty());
     if quick_swap && is_digit(k.key.scancode) {
@@ -1130,7 +1132,7 @@ pub fn key_pressed(
     if s.search.captures_input() && !k.binds.escape {
         return false;
     }
-    screen.key_pressed(&mut Clicks { s, c }, k.binds, k.ctrl, x, y)
+    screen.key_pressed(&mut Clicks { s, c }, k.binds, k.ctrl, pointer)
 }
 
 /// `keyReleased`.

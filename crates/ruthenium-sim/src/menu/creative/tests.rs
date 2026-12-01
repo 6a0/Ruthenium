@@ -441,7 +441,7 @@ fn the_search_tab_takes_keys_as_vanillas_does() {
                 chat: true,
                 ..CreativeKey::default()
             };
-            assert!(!key_pressed(s, screen, c, &chat, -1.0, -1.0));
+            assert!(!key_pressed(s, screen, c, &chat, Some((-1.0, -1.0))));
             assert_eq!(c.creative.selected_type(), TabType::Search);
             char_typed(s, c, "t");
             assert_eq!(s.search.value(), "", "the chat key's character is left out");
@@ -455,15 +455,14 @@ fn the_search_tab_takes_keys_as_vanillas_does() {
             // The inventory key is the box's.
             let mut e = key(8);
             e.binds.inventory = true;
-            assert!(!key_pressed(s, screen, c, &e, -1.0, -1.0));
+            assert!(!key_pressed(s, screen, c, &e, Some((-1.0, -1.0))));
             // Backspace.
             assert!(!key_pressed(
                 s,
                 screen,
                 c,
                 &key(edit_box::SCANCODE_BACKSPACE),
-                -1.0,
-                -1.0
+                Some((-1.0, -1.0))
             ));
             assert_eq!((s.search.value().as_str(), s.items.len()), ("o", 3));
             // A number over the first slot (Stone) swaps it into the hotbar.
@@ -473,7 +472,7 @@ fn the_search_tab_takes_keys_as_vanillas_does() {
             );
             let mut two = key(31);
             two.binds.hotbar[1] = true;
-            key_pressed(s, screen, c, &two, x, y);
+            key_pressed(s, screen, c, &two, Some((x, y)));
             assert_eq!(c.inv.get(1).item, golden::POOL[0].0);
             assert_eq!(
                 c.inv.get(1).count,
@@ -485,7 +484,7 @@ fn the_search_tab_takes_keys_as_vanillas_does() {
             key_released(s);
             let mut esc = key(41);
             esc.binds.escape = true;
-            assert!(key_pressed(s, screen, c, &esc, -1.0, -1.0));
+            assert!(key_pressed(s, screen, c, &esc, Some((-1.0, -1.0))));
         },
     );
 }

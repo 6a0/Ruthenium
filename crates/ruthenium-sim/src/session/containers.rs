@@ -440,8 +440,10 @@ impl Game {
                 if swallow && !binds.escape {
                     return;
                 }
-                let (x, y) = self.place(at);
-                if self.with_screen(|s, c| s.key_pressed(c, binds, ctrl, x, y)) == Some(true) {
+                // The window's keys act on the slot the last frame drew as hovered; a
+                // script's on the place it names.
+                let pointer = (!matches!(at, At::Gui(..))).then(|| self.place(at));
+                if self.with_screen(|s, c| s.key_pressed(c, binds, ctrl, pointer)) == Some(true) {
                     // `onClose`.
                     self.close_container();
                 }
