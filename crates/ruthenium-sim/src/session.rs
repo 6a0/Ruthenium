@@ -3882,6 +3882,7 @@ fn reason_text(r: &Reason) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod clicks;
     mod options;
     mod stations;
 

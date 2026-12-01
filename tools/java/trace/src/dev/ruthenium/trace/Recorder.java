@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.ruthenium.trace.mixin.AbstractContainerScreenAccessor;
 import dev.ruthenium.trace.mixin.KeyMappingAccessor;
 import dev.ruthenium.trace.mixin.LivingEntityAccessor;
 import dev.ruthenium.trace.mixin.MultiPlayerGameModeAccessor;
@@ -19,9 +20,15 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.input.CharacterEvent;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -34,6 +41,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.phys.BlockHitResult;
@@ -74,7 +82,9 @@ public final class Recorder {
             "minecraft:set_passengers", "minecraft:set_player_team", "minecraft:player_info_update",
             "minecraft:cooldown", "minecraft:player_combat_kill", "minecraft:respawn", "minecraft:move_vehicle",
             "minecraft:initialize_border", "minecraft:set_border_center", "minecraft:set_border_lerp_size",
-            "minecraft:set_border_size", "minecraft:set_border_warning_delay", "minecraft:set_border_warning_distance");
+            "minecraft:set_border_size", "minecraft:set_border_warning_delay", "minecraft:set_border_warning_distance",
+            "minecraft:open_screen", "minecraft:container_close", "minecraft:container_set_data",
+            "minecraft:mount_screen_open", "minecraft:merchant_offers");
 
     private static final Gson GSON = new GsonBuilder().serializeSpecialFloatingPointValues().disableHtmlEscaping().create();
     private static final Object LOCK = new Object();
@@ -384,6 +394,146 @@ public final class Recorder {
                 o.addProperty("destroyProgress", a.ruthenium$destroyProgress());
                 o.addProperty("destroyTicks", a.ruthenium$destroyTicks());
                 o.addProperty("destroyDelay", a.ruthenium$destroyDelay());
+            }
+            write(o);
+        }
+    }
+
+    /** A {@code screen} record's common fields: the event, the screen's class and the GUI's size. */
+    private static JsonObject screenRecord(String ev, Screen screen) {
+        Minecraft mc = Minecraft.getInstance();
+        JsonObject o = record("screen");
+        o.addProperty("n", tick);
+        o.addProperty("f", frame);
+        o.addProperty("ev", ev);
+        o.addProperty("screen", screen.getClass().getSimpleName());
+        o.addProperty("gw", mc.getWindow().getGuiScaledWidth());
+        o.addProperty("gh", mc.getWindow().getGuiScaledHeight());
+        if (screen instanceof AbstractContainerScreen<?> s) {
+            Slot hovered = ((AbstractContainerScreenAccessor) s).ruthenium$hoveredSlot();
+            o.addProperty("hovered", hovered == null ? -1 : hovered.index);
+        }
+        return o;
+    }
+
+    /** The names of the key mappings an event matches. */
+    private static JsonArray binds(Predicate<KeyMapping> matches) {
+        JsonArray a = new JsonArray();
+        for (KeyMapping key : Minecraft.getInstance().options.keyMappings) {
+            if (matches.test(key)) {
+                a.add(key.getName());
+            }
+        }
+        return a;
+    }
+
+    private static boolean recording() {
+        return out != null && Thread.currentThread() == gameThread;
+    }
+
+    /**
+     * A mouse button pressed or released over a screen, or moved with a button held (a drag): where
+     * (GUI units), the button (SDL's numbering), the modifiers, the key mappings on the button and,
+     * for a press, whether the game counted it as a double click.
+     */
+    public static void mouse(String ev, Screen screen, MouseButtonEvent event, boolean doubleClick, double dx, double dy) {
+        synchronized (LOCK) {
+            if (!recording()) {
+                return;
+            }
+            JsonObject o = screenRecord(ev, screen);
+            o.addProperty("x", event.x());
+            o.addProperty("y", event.y());
+            o.addProperty("button", event.button());
+            o.addProperty("mods", event.modifiers());
+            if (ev.equals("press")) {
+                o.addProperty("double", doubleClick);
+            }
+            if (ev.equals("drag")) {
+                o.addProperty("dx", dx);
+                o.addProperty("dy", dy);
+            }
+            o.add("binds", binds(key -> key.matchesMouse(event)));
+            write(o);
+        }
+    }
+
+    /** The wheel over a screen: where, and the amounts after the options scaled them. */
+    public static void scroll(Screen screen, double x, double y, double scrollX, double scrollY) {
+        synchronized (LOCK) {
+            if (!recording()) {
+                return;
+            }
+            JsonObject o = screenRecord("scroll", screen);
+            o.addProperty("x", x);
+            o.addProperty("y", y);
+            o.addProperty("sx", scrollX);
+            o.addProperty("sy", scrollY);
+            write(o);
+        }
+    }
+
+    /**
+     * A key pressed (or repeated) or released over a screen: the scancode and key code, the
+     * modifiers, whether it is Escape, the key mappings on it and where the pointer is.
+     */
+    public static void key(String ev, Screen screen, KeyEvent event) {
+        synchronized (LOCK) {
+            if (!recording()) {
+                return;
+            }
+            Minecraft mc = Minecraft.getInstance();
+            JsonObject o = screenRecord(ev, screen);
+            o.addProperty("x", mc.mouseHandler.getScaledXPos(mc.getWindow()));
+            o.addProperty("y", mc.mouseHandler.getScaledYPos(mc.getWindow()));
+            o.addProperty("key", event.key());
+            o.addProperty("keycode", event.keycode());
+            o.addProperty("mods", event.modifiers());
+            o.addProperty("escape", event.isEscape());
+            o.add("binds", binds(key -> key.matches(event)));
+            write(o);
+        }
+    }
+
+    /** A character typed into a screen. */
+    public static void typed(Screen screen, CharacterEvent event) {
+        synchronized (LOCK) {
+            if (!recording()) {
+                return;
+            }
+            JsonObject o = screenRecord("char", screen);
+            o.addProperty("codepoint", event.codepoint());
+            write(o);
+        }
+    }
+
+    /**
+     * A screen set (or taken away): a {@code menu} record with its class and the GUI's size, and
+     * for a container screen its menu's id, where its window is, and its slots' identity hash
+     * codes (a drag's slots go out in the order of a {@code HashSet} of them, which these decide).
+     */
+    public static void screenSet(Screen screen) {
+        synchronized (LOCK) {
+            if (!recording()) {
+                return;
+            }
+            Minecraft mc = Minecraft.getInstance();
+            JsonObject o = record("menu");
+            o.addProperty("n", tick);
+            o.addProperty("f", frame);
+            o.addProperty("screen", screen == null ? "" : screen.getClass().getSimpleName());
+            o.addProperty("gw", mc.getWindow().getGuiScaledWidth());
+            o.addProperty("gh", mc.getWindow().getGuiScaledHeight());
+            if (screen instanceof AbstractContainerScreen<?> s) {
+                AbstractContainerScreenAccessor a = (AbstractContainerScreenAccessor) s;
+                o.addProperty("containerId", s.getMenu().containerId);
+                o.addProperty("left", a.ruthenium$leftPos());
+                o.addProperty("top", a.ruthenium$topPos());
+                JsonArray hashes = new JsonArray();
+                for (Slot slot : s.getMenu().slots) {
+                    hashes.add(Integer.toUnsignedLong(System.identityHashCode(slot)));
+                }
+                o.add("hashes", hashes);
             }
             write(o);
         }

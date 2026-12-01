@@ -12,6 +12,10 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestServerContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.worldselection.WorldCreationUiState;
@@ -31,9 +35,11 @@ public final class TraceGameTests implements FabricClientGameTest {
                 .adjustSettings(s -> s.setGameMode(WorldCreationUiState.SelectedGameMode.SURVIVAL))
                 .create()) {
             sp.getConnection().waitForChunksRender();
-            for (Scenario scenario : Scenarios.ALL) {
-                if (only.isEmpty() || only.contains(scenario.name())) {
-                    run(ctx, sp, scenario, dir);
+            for (List<Scenario> scenarios : List.of(Scenarios.ALL, InventoryScenarios.ALL)) {
+                for (Scenario scenario : scenarios) {
+                    if (only.isEmpty() || only.contains(scenario.name())) {
+                        run(ctx, sp, scenario, dir);
+                    }
                 }
             }
         }
@@ -130,7 +136,39 @@ public final class TraceGameTests implements FabricClientGameTest {
             o.addProperty("rainLevel", (Float) field(net.minecraft.world.level.Level.class, mc.level, "rainLevel"));
             o.addProperty("thunderLevel", (Float) field(net.minecraft.world.level.Level.class, mc.level, "thunderLevel"));
         }
+        if (mc.getConnection() != null) {
+            // The keys of the synchronised registries item stacks refer to by id, in id
+            // order: what hashing a stack's components (container clicks) needs.
+            JsonObject registries = new JsonObject();
+            RegistryAccess access = mc.getConnection().registryAccess();
+            keys(registries, access, Registries.ENCHANTMENT);
+            keys(registries, access, Registries.TRIM_MATERIAL);
+            keys(registries, access, Registries.TRIM_PATTERN);
+            keys(registries, access, Registries.BANNER_PATTERN);
+            keys(registries, access, Registries.JUKEBOX_SONG);
+            keys(registries, access, Registries.INSTRUMENT);
+            keys(registries, access, Registries.PAINTING_VARIANT);
+            o.add("registries", registries);
+            // The enabled features (which items the creative tabs hold).
+            JsonArray features = new JsonArray();
+            if (mc.level != null) {
+                net.minecraft.world.flag.FeatureFlags.REGISTRY.toNames(mc.level.enabledFeatures()).stream()
+                        .map(Object::toString).sorted().forEach(features::add);
+            }
+            o.add("features", features);
+        }
         o.addProperty("harness", "Fabric client gametest: one client tick per frame, one server tick per client tick");
         return o;
+    }
+
+    /** A synchronised registry's entry keys, in id order. */
+    private static <T> void keys(JsonObject out, RegistryAccess access, ResourceKey<? extends Registry<T>> key) {
+        access.<T>lookup(key).ifPresent(registry -> {
+            JsonArray names = new JsonArray();
+            for (int i = 0; i < registry.size(); i++) {
+                names.add(String.valueOf(registry.getKey(registry.byId(i))));
+            }
+            out.add(key.identifier().toString(), names);
+        });
     }
 }

@@ -8,10 +8,14 @@
     "ListenerAndPacketMixin"
   ],
   "client": [
+    "AbstractContainerScreenAccessor",
     "ClientLevelMixin",
+    "GuiMixin",
+    "KeyboardHandlerMixin",
     "KeyMappingAccessor",
     "LivingEntityAccessor",
     "MinecraftMixin",
+    "MouseHandlerMixin",
     "MultiPlayerGameModeAccessor"
   ],
   "injectors": {
