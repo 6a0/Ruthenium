@@ -381,7 +381,11 @@ impl HudModule for Coordinates {
                     "direction",
                     "Direction",
                     "Which way you face",
-                    &[("off", "Off"), ("four", "Four Ways"), ("eight", "Eight Ways")],
+                    &[
+                        ("off", "Off"),
+                        ("four", "Four Ways"),
+                        ("eight", "Eight Ways"),
+                    ],
                 )
             },
             SettingDef::switch("biome", "Biome", "The biome you stand in", false),
@@ -433,15 +437,7 @@ mod tests {
     use ruthenium_ui::hud::HudExtras;
 
     fn cx(names: &KeyNames) -> HudCtx<'_> {
-        HudCtx {
-            fps: None,
-            ping: None,
-            cps: [0, 0],
-            keys: Keys::default(),
-            key_names: names,
-            place: None,
-            preview: false,
-        }
+        HudCtx::empty(names)
     }
 
     fn defaults(m: &dyn HudModule) -> Vec<usize> {
@@ -534,7 +530,7 @@ mod tests {
         assert_eq!(drawn("fps", &preview, &[1, 1, 0, 0]).2[0].0, "240 FPS");
         assert_eq!(drawn("ping", &preview, &[1, 1, 0]).2[0].0, "20 ms");
         // Every module shows something there.
-        for m in MODULES {
+        for &m in MODULES {
             assert!(
                 drawn(m.id(), &preview, &defaults(m)).0.is_some(),
                 "{}",
@@ -569,10 +565,7 @@ mod tests {
         // One line, to a hundredth, eight ways, with the biome.
         let (_, _, texts) = drawn("coordinates", &here, &[1, 1, 0, 1, 2, 2, 1]);
         assert_eq!(texts.len(), 1);
-        assert_eq!(
-            texts[0].0,
-            "XYZ: -12.26 / 70.00 / 300.87 | E | Dark Forest"
-        );
+        assert_eq!(texts[0].0, "XYZ: -12.26 / 70.00 / 300.87 | E | Dark Forest");
         // No direction; the biome where no chunk is loaded.
         let nowhere = HudCtx {
             place: Some(Whereabouts {
@@ -585,7 +578,11 @@ mod tests {
         let said: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
         assert_eq!(said, ["X: -12.3", "Y: 70.0", "Z: 300.9", "Biome: ?"]);
         // Out of a world, nothing.
-        assert!(drawn("coordinates", &cx(&names), &defaults(coords)).0.is_none());
+        assert!(
+            drawn("coordinates", &cx(&names), &defaults(coords))
+                .0
+                .is_none()
+        );
     }
 
     #[test]

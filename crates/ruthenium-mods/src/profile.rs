@@ -147,6 +147,7 @@ fn read_value(def: &SettingDef, v: &toml::Value) -> Option<usize> {
                 .contains(&n)
                 .then(|| ((n - min) / step) as usize)
         }
+        Kind::Colour => crate::colour::parse(v.as_str()?).map(|c| c as usize),
     }
 }
 
@@ -159,6 +160,7 @@ fn write_value(def: &SettingDef, value: usize) -> String {
             toml::Value::String(key.into()).to_string()
         }
         Kind::Slider { min, step, .. } => (min + value as i32 * step.max(1)).to_string(),
+        Kind::Colour => toml::Value::String(crate::colour::format(value as u32)).to_string(),
     }
 }
 

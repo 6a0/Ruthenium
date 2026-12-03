@@ -21,10 +21,40 @@ pub enum Symbol {
     Keys,
     /// Three axes from a corner, the third coming out of the page: a position.
     Axes,
+    /// A potion bottle: the effects on the player. (A stand-in until it is drawn.)
+    Effects,
+    /// A chestplate: armour and what the hands hold. (A stand-in until it is drawn.)
+    Armour,
+    /// A speech bubble: the chat. (A stand-in until it is drawn.)
+    Chat,
+    /// A long bar, part filled: the boss bars. (A stand-in until it is drawn.)
+    BossBar,
+    /// Rows of names: the player list. (A stand-in until it is drawn.)
+    PlayerList,
+    /// A wedge opening from an eye: the field of view. (A stand-in until it is drawn.)
+    Fov,
+    /// A magnifying glass: zoom. (A stand-in until it is drawn.)
+    Zoom,
+    /// A cross with a gap: the crosshair. (A stand-in until it is drawn.)
+    Crosshair,
+    /// A cube's outline: the block overlay. (A stand-in until it is drawn.)
+    Outline,
+    /// An item lying flat: item physics. (A stand-in until it is drawn.)
+    ItemPhysics,
+    /// A server rack: the server's address. (A stand-in until it is drawn.)
+    Server,
+    /// A clock face: the time. (A stand-in until it is drawn.)
+    Clock,
+    /// A calendar page: the date. (A stand-in until it is drawn.)
+    Calendar,
+    /// An hourglass: time played. (A stand-in until it is drawn.)
+    Hourglass,
+    /// A pad with a dot: mouse movement. (A stand-in until it is drawn.)
+    Trackpad,
 }
 
 /// The sheet is this many cells wide and high.
-const GRID: u32 = 3;
+const GRID: u32 = 6;
 /// A cell's side in the largest level, and how many levels there are (down to cells of
 /// four texels).
 const CELL: u32 = 128;
@@ -87,12 +117,27 @@ impl Shape {
 
 impl Symbol {
     /// Every symbol, in the sheet's order (row by row).
-    pub const ALL: [Symbol; 5] = [
+    pub const ALL: &'static [Symbol] = &[
         Symbol::Gauge,
         Symbol::Signal,
         Symbol::Mouse,
         Symbol::Keys,
         Symbol::Axes,
+        Symbol::Effects,
+        Symbol::Armour,
+        Symbol::Chat,
+        Symbol::BossBar,
+        Symbol::PlayerList,
+        Symbol::Fov,
+        Symbol::Zoom,
+        Symbol::Crosshair,
+        Symbol::Outline,
+        Symbol::ItemPhysics,
+        Symbol::Server,
+        Symbol::Clock,
+        Symbol::Calendar,
+        Symbol::Hourglass,
+        Symbol::Trackpad,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -137,6 +182,22 @@ impl Symbol {
                 bar(0.4, 0.53, 0.88, 0.66, leaf(0.065)),
                 (Shape::Line([0.43, 0.63], [0.17, 0.87], 0.13), 0.55),
             ],
+            // Stand-ins, each a box of its own width, until each is drawn.
+            Symbol::Effects => vec![bar(0.25, 0.25, 0.75, 0.75, leaf(0.06))],
+            Symbol::Armour => vec![bar(0.25, 0.25, 0.77, 0.75, leaf(0.06))],
+            Symbol::Chat => vec![bar(0.25, 0.25, 0.79, 0.75, leaf(0.06))],
+            Symbol::BossBar => vec![bar(0.25, 0.25, 0.81, 0.75, leaf(0.06))],
+            Symbol::PlayerList => vec![bar(0.25, 0.25, 0.83, 0.75, leaf(0.06))],
+            Symbol::Fov => vec![bar(0.25, 0.25, 0.55, 0.75, leaf(0.06))],
+            Symbol::Zoom => vec![bar(0.25, 0.25, 0.57, 0.75, leaf(0.06))],
+            Symbol::Crosshair => vec![bar(0.25, 0.25, 0.59, 0.75, leaf(0.06))],
+            Symbol::Outline => vec![bar(0.25, 0.25, 0.61, 0.75, leaf(0.06))],
+            Symbol::ItemPhysics => vec![bar(0.25, 0.25, 0.63, 0.75, leaf(0.06))],
+            Symbol::Server => vec![bar(0.25, 0.25, 0.65, 0.75, leaf(0.06))],
+            Symbol::Clock => vec![bar(0.25, 0.25, 0.67, 0.75, leaf(0.06))],
+            Symbol::Calendar => vec![bar(0.25, 0.25, 0.69, 0.75, leaf(0.06))],
+            Symbol::Hourglass => vec![bar(0.25, 0.25, 0.71, 0.75, leaf(0.06))],
+            Symbol::Trackpad => vec![bar(0.25, 0.25, 0.73, 0.75, leaf(0.06))],
         }
     }
 
@@ -172,7 +233,7 @@ pub struct SymbolSheet {
 impl SymbolSheet {
     /// Draws them.
     pub fn new() -> SymbolSheet {
-        let pieces = Symbol::ALL.map(Symbol::pieces);
+        let pieces: Vec<Vec<Piece>> = Symbol::ALL.iter().map(|s| s.pieces()).collect();
         let levels = (0..LEVELS)
             .map(|level| {
                 let cell = CELL >> level;
@@ -236,7 +297,8 @@ mod tests {
         assert_eq!(sheet.size >> (LEVELS - 1), GRID * 4);
         let c = CELL as usize;
         let mut filled = Vec::new();
-        for symbol in Symbol::ALL {
+        assert!(Symbol::ALL.len() <= (GRID * GRID) as usize);
+        for &symbol in Symbol::ALL {
             let texels = cell(&sheet, symbol);
             // Its edge is clear (nothing runs into the next cell), and a good part of
             // it is solid, none of it more than half the cell.

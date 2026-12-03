@@ -278,6 +278,17 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize) -> SettingSpec {
                 .map(|k| format!("{}{suffix}", min + k as i32 * step.max(1)))
                 .collect(),
         ),
+        // A stand-in until the colour picker: the presets, at the one nearest.
+        Kind::Colour => ControlSpec::Slider(
+            ruthenium_mods::colour::PRESETS
+                .iter()
+                .map(|p| p.0.to_owned())
+                .collect(),
+        ),
+    };
+    let value = match def.kind {
+        Kind::Colour => ruthenium_mods::colour::nearest_preset(value as u32),
+        _ => value,
     };
     SettingSpec {
         label: def.label.into(),
@@ -598,8 +609,14 @@ impl Menu {
                 let Some(def) = MODULES[module].settings().get(setting) else {
                     return;
                 };
-                let last = def.kind.values().saturating_sub(1);
-                self.mods.profile.state_mut(module).values[setting] = value.min(last);
+                let value = match def.kind {
+                    // (The stand-in's rows are the presets.)
+                    Kind::Colour => ruthenium_mods::colour::PRESETS
+                        .get(value)
+                        .map_or(def.default, |p| p.1 as usize),
+                    _ => value.min(def.kind.values().saturating_sub(1)),
+                };
+                self.mods.profile.state_mut(module).values[setting] = value;
                 self.mods.changed = Some(Instant::now());
             }
             HubEvent::EditHud | HubEvent::Setting(SettingsEvent::Pressed { setting: EDIT_ROW }) => {
@@ -909,7 +926,11 @@ impl Menu {
             Some(f.environment.biomes.get(usize::from(id))?.id.as_str())
         });
         if let Some(id) = biome
-            && self.mods.biome.as_ref().is_none_or(|(known, _)| known != id)
+            && self
+                .mods
+                .biome
+                .as_ref()
+                .is_none_or(|(known, _)| known != id)
         {
             let lang = self.joiner.as_mut().map(|j| j.server_lang());
             let name = biome_name(id, lang.as_deref().map(|l| l as &dyn Lang));
@@ -1011,13 +1032,8 @@ mod tests {
         assert_eq!((view.screen, view.px), ([480.0, 270.0], 4.0));
         let names = KeyNames::default();
         let cx = HudCtx {
-            fps: None,
-            ping: None,
-            cps: [0, 0],
-            keys: ruthenium_mods::Keys::default(),
-            key_names: &names,
-            place: None,
             preview: true,
+            ..HudCtx::empty(&names)
         };
         let server = ServerPolicy::default();
         let gate = Gate {

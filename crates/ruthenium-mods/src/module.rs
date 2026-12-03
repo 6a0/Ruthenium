@@ -35,17 +35,38 @@ pub enum Category {
     Input,
     /// Where the player is.
     World,
+    /// The player's own state: effects, armour, what the hands hold.
+    Status,
+    /// The game's own HUD parts, moved and changed: chat, boss bars, the player list.
+    Interface,
+    /// How the world is seen: field of view, zoom, crosshair, outline, items.
+    View,
+    /// Readouts that are not the game's: the server, the time, the session.
+    Info,
 }
 
 impl Category {
-    /// Every category, in the order the screens list them.
-    pub const ALL: [Category; 3] = [Category::Performance, Category::Input, Category::World];
+    /// Every category, in the order the screens list them (one without modules has no
+    /// lane).
+    pub const ALL: &'static [Category] = &[
+        Category::Performance,
+        Category::Input,
+        Category::World,
+        Category::Status,
+        Category::Interface,
+        Category::View,
+        Category::Info,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Category::Performance => "Performance",
             Category::Input => "Input",
             Category::World => "World",
+            Category::Status => "Status",
+            Category::Interface => "Interface",
+            Category::View => "View",
+            Category::Info => "Info",
         }
     }
 }
@@ -150,6 +171,8 @@ pub enum Kind {
         step: i32,
         suffix: &'static str,
     },
+    /// A colour: the value is the colour itself, `0xAARRGGBB` (see [`crate::colour`]).
+    Colour,
 }
 
 impl Kind {
@@ -157,6 +180,7 @@ impl Kind {
     pub fn values(&self) -> usize {
         match *self {
             Kind::Switch => 2,
+            Kind::Colour => u32::MAX as usize + 1,
             Kind::Choice(options) => options.len(),
             Kind::Slider { min, max, step, .. } => ((max - min) / step.max(1)) as usize + 1,
         }
@@ -203,6 +227,22 @@ impl SettingDef {
             detail,
             kind: Kind::Choice(options),
             default: 0,
+        }
+    }
+
+    /// A colour, starting as `argb` (`0xAARRGGBB`).
+    pub const fn colour(
+        key: &'static str,
+        label: &'static str,
+        detail: &'static str,
+        argb: u32,
+    ) -> SettingDef {
+        SettingDef {
+            key,
+            label,
+            detail,
+            kind: Kind::Colour,
+            default: argb as usize,
         }
     }
 }
@@ -283,6 +323,23 @@ pub struct HudCtx<'a> {
     pub preview: bool,
 }
 
+impl<'a> HudCtx<'a> {
+    /// Nothing known, out of the editor. Tests and stand-ins start from this
+    /// (`HudCtx { ping: Some(20), ..HudCtx::empty(&names) }`), so a new field is added
+    /// here and where the client fills it, and nowhere else.
+    pub fn empty(key_names: &'a KeyNames) -> HudCtx<'a> {
+        HudCtx {
+            fps: None,
+            ping: None,
+            cps: [0, 0],
+            keys: Keys::default(),
+            key_names,
+            place: None,
+            preview: false,
+        }
+    }
+}
+
 /// How wide text is in the HUD's font, in GUI units.
 pub trait Measure {
     fn width(&self, text: &str) -> f32;
@@ -354,8 +411,9 @@ pub trait HudModule: std::fmt::Debug + Sync {
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]>;
 }
 
-/// Every module there is, in the order they are drawn and listed.
-pub static MODULES: [&dyn HudModule; 5] = [
+/// Every module there is, in the order they are drawn and listed. A module's place here
+/// is not kept anywhere (profiles name modules by id), so new ones go where they fit.
+pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::FpsCounter,
     &crate::modules::Ping,
     &crate::modules::ClicksPerSecond,
@@ -441,10 +499,7 @@ pub(crate) mod tests {
             ..gate
         };
         assert_eq!(hidden(fps, true, &forbidding), None);
-        assert_eq!(
-            hidden(&StandIn, true, &forbidding),
-            Some(Hidden::Server)
-        );
+        assert_eq!(hidden(&StandIn, true, &forbidding), Some(Hidden::Server));
         let reduced = Gate {
             reduced_debug_info: true,
             ..gate

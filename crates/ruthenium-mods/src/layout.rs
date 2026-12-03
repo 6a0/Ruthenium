@@ -104,7 +104,7 @@ pub fn lay_out(
 mod tests {
     use super::*;
     use crate::module::tests::Sixes;
-    use crate::module::{Fps, KeyNames, Keys, ServerPolicy, by_id};
+    use crate::module::{Fps, KeyNames, ServerPolicy, by_id};
     use crate::place::{Anchor, Placement};
 
     fn lay(profile: &Profile, view: View, hud_hidden: bool) -> (HudExtras, Layout) {
@@ -114,12 +114,8 @@ mod tests {
                 average: 120.0,
                 low_1: 90.0,
             }),
-            ping: None,
-            cps: [0, 0],
-            keys: Keys::default(),
-            key_names: &names,
-            place: None,
             preview: view.editing,
+            ..HudCtx::empty(&names)
         };
         let server = ServerPolicy::default();
         let gate = Gate {

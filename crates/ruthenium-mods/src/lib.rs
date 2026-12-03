@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clicks;
+pub mod colour;
 pub mod editor;
 pub mod layout;
 pub mod module;
