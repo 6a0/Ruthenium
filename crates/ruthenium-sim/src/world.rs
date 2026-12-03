@@ -876,23 +876,30 @@ impl Level {
     /// `getNoiseBiome`: the biome of a quarter-chunk cell (its y clamped into the
     /// level); plains where no chunk is.
     pub fn noise_biome(&self, cell: [i32; 3]) -> Climate {
-        let Some(c) = self.chunks.get(&(cell[0] >> 2, cell[2] >> 2)) else {
-            return Climate::PLAINS;
-        };
+        self.noise_biome_id(cell)
+            .and_then(|id| self.biomes.climates.get(usize::from(id)).copied())
+            .unwrap_or(Climate::PLAINS)
+    }
+
+    /// The network id of a quarter-chunk cell's biome (its y clamped into the level);
+    /// `None` where no chunk is.
+    fn noise_biome_id(&self, cell: [i32; 3]) -> Option<u16> {
+        let c = self.chunks.get(&(cell[0] >> 2, cell[2] >> 2))?;
         let min_q = self.min_y >> 2;
         let qy = cell[1].clamp(min_q, min_q + (self.height >> 2) - 1);
         let s = (((qy << 2) >> 4) - (self.min_y >> 4)) as usize;
-        let id = c.sections[s].biomes.get(cell[0] & 3, qy & 3, cell[2] & 3);
-        self.biomes
-            .climates
-            .get(usize::from(id))
-            .copied()
-            .unwrap_or(Climate::PLAINS)
+        Some(c.sections[s].biomes.get(cell[0] & 3, qy & 3, cell[2] & 3))
     }
 
     /// `getBiome`: the biome a block is in.
     pub fn biome(&self, pos: [i32; 3]) -> Climate {
         self.noise_biome(crate::biome::zoomed_cell(self.biomes.seed, pos))
+    }
+
+    /// The network id of the biome a block is in (`getBiome`, as the debug screen
+    /// names it); `None` where no chunk is.
+    pub fn biome_id(&self, pos: [i32; 3]) -> Option<u16> {
+        self.noise_biome_id(crate::biome::zoomed_cell(self.biomes.seed, pos))
     }
 
     /// The highest of a column's loaded sections that isn't all air, as the index of

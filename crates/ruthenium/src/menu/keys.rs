@@ -13,7 +13,7 @@ use ruthenium_sim::keybinds::{Action, KeyBinds};
 use ruthenium_ui::modern::SettingsEvent;
 
 use super::{Menu, SCANCODE_ESCAPE, Screen};
-use crate::settings::{KeyNaming, Row, rows_of};
+use crate::settings::{GAME, KeyNaming, Row, rows_of};
 
 /// What the keyboard's layout calls a key, by scancode.
 pub type SystemNames = Box<dyn Fn(i32) -> Option<String>>;
@@ -53,6 +53,11 @@ impl KeysState {
 
     pub(super) fn bound(&self) -> Arc<BoundKeys> {
         self.bound.clone()
+    }
+
+    /// What the keyboard's layout calls the key of this scancode.
+    pub(super) fn system_name(&self, scancode: i32) -> Option<String> {
+        (self.system)(scancode)
     }
 }
 
@@ -171,7 +176,7 @@ impl Menu {
 
     /// A key binding row, Reset Keys or a row's Reset.
     pub(super) fn key_row_event(&mut self, e: SettingsEvent) {
-        let rows = rows_of(&self.settings_of.groups());
+        let rows = rows_of(&GAME);
         match e {
             SettingsEvent::Pressed { setting } => match rows.get(setting) {
                 Some(&Row::Key(a)) => {
@@ -218,6 +223,7 @@ impl Menu {
         let binds = self.settings.settings.keys.clone();
         self.game.set_binds(&binds);
         self.keys.bound = Arc::new(binds.bound_keys(&*self.keys.system));
+        self.mods_keys_changed();
         self.show_keys();
     }
 
@@ -226,7 +232,7 @@ impl Menu {
         if self.settings_screen.is_none() {
             return;
         }
-        let rows = rows_of(&self.settings_of.groups());
+        let rows = rows_of(&GAME);
         let specs: Vec<_> = self.with_key_naming(|m, naming| {
             rows.iter()
                 .enumerate()

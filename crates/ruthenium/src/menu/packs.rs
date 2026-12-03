@@ -246,7 +246,11 @@ impl Menu {
             None => {
                 matches!(
                     self.screen,
-                    Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Paused
+                    Screen::Game
+                        | Screen::Chat(_)
+                        | Screen::Container
+                        | Screen::HudEditor
+                        | Screen::Paused
                 ) || self.game_menu_open()
             }
         };

@@ -26,6 +26,7 @@ ruthenium-audio = { path = "../ruthenium-audio", features = ["device"] }
 ruthenium-auth = { path = "../ruthenium-auth" }
 ruthenium-data = { path = "../ruthenium-data" }
 ruthenium-gpu = { path = "../ruthenium-gpu" }
+ruthenium-mods = { path = "../ruthenium-mods" }
 ruthenium-net = { path = "../ruthenium-net" }
 ruthenium-platform = { path = "../ruthenium-platform" }
 ruthenium-prepare = { path = "../ruthenium-prepare" }

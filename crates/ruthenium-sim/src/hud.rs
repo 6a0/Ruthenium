@@ -240,6 +240,14 @@ pub struct HudRecord {
     pub attack_delay: f32,
     /// The crosshair is on something alive that an attack would reach.
     pub target_alive: bool,
+    /// The player's own latency as the server's player list has it, in milliseconds
+    /// (none while the list does not have the player).
+    pub ping: Option<i32>,
+    /// The server reduces the debug information (`Player.isReducedDebugInfo`).
+    pub reduced_debug_info: bool,
+    /// The network id of the biome the player's feet are in (the environment's
+    /// `biomes` name it); `None` where no chunk is.
+    pub biome: Option<u16>,
     pub texts: HudTexts,
 }
 
@@ -273,6 +281,9 @@ impl Default for HudRecord {
             attack_strength: 0.0,
             attack_delay: 0.0,
             target_alive: false,
+            ping: None,
+            reduced_debug_info: false,
+            biome: None,
             texts: HudTexts::default(),
         }
     }

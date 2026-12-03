@@ -2423,6 +2423,7 @@ dependencies = [
  "ruthenium-auth",
  "ruthenium-data",
  "ruthenium-gpu",
+ "ruthenium-mods",
  "ruthenium-net",
  "ruthenium-platform",
  "ruthenium-prepare",
@@ -2499,6 +2500,15 @@ version = "0.0.0"
 dependencies = [
  "libm",
  "sha2",
+]
+
+[[package]]
+name = "ruthenium-mods"
+version = "0.0.0"
+dependencies = [
+ "ruthenium-assets",
+ "ruthenium-ui",
+ "toml",
 ]
 
 [[package]]

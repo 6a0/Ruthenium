@@ -1611,6 +1611,19 @@ impl Renderer {
         }
     }
 
+    /// Lets `f` lay out what Ruthenium draws over the next frame's HUD (its modules, the
+    /// HUD editor's marks), in the HUD's units and the game's font, once there is a HUD
+    /// (`None` before). What was laid out for a frame is drawn in that frame alone.
+    pub fn hud_extras<R>(
+        &mut self,
+        f: impl FnOnce(&ruthenium_assets::Font, &mut ruthenium_ui::hud::HudExtras) -> R,
+    ) -> Option<R> {
+        let (hud, models) = (self.hud.as_mut()?, self.block_entities.as_ref()?);
+        let extras = hud.extras_mut();
+        extras.clear();
+        Some(f(models.font(), extras))
+    }
+
     pub fn set_chat_input(&mut self, input: Option<ruthenium_ui::hud::ChatInput>) {
         self.chat_input = input;
     }

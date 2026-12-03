@@ -186,6 +186,9 @@ With no command, opens the game window. Options:
   --hud <on|off>         whether the HUD is drawn over the world (on, the default);
                          off, for a picture to hold against another client's without
                          its HUD
+  --hud-profile <file>   keep the HUD modules' profile in <file> instead of the data
+                         folder's config/profiles/default.toml (development: pictures
+                         of the modules and of the HUD editor)
   --animations <on|off>  whether animated textures (water, lava, fire) play (on, the
                          default); off, they show their first frame
   --sound <on|off>       whether there is sound at all (on, the default); off opens no

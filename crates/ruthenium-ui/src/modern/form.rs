@@ -285,7 +285,7 @@ impl TextStyle {
 /// `text` in lines no wider than `max` pixels, broken after spaces where it can be and
 /// between characters where a word is wider than a line (text without spaces, as Chinese
 /// and Japanese are written).
-fn wrap_to(fonts: &Fonts, text: &str, style: TextStyle, max: f32) -> Vec<String> {
+pub(super) fn wrap_to(fonts: &Fonts, text: &str, style: TextStyle, max: f32) -> Vec<String> {
     wrap_by(text, max, |s| fonts.shape(s, style).width)
 }
 

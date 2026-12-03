@@ -1,0 +1,423 @@
+//! A HUD profile: every module's state (shown or not, where, its settings), and the TOML
+//! file it is kept in.
+//!
+//! ```toml
+//! schema = 1
+//!
+//! [profile]
+//! name = "default"
+//!
+//! [hud.fps]
+//! enabled = true
+//! place = { anchor = "top_left", offset = [4.0, 4.0], scale = 1.0 }
+//! background = true
+//! ```
+//!
+//! Reading takes what it understands and keeps the rest: keys it does not know (a newer
+//! version's settings and modules, a hand's notes) are written back as they were. A value
+//! out of its range takes its default. A file whose `schema` is newer than this version's
+//! is not read at all, so that it is not written over with less.
+
+use crate::module::{Kind, MODULES, SettingDef};
+use crate::place::{Anchor, Placement, clamp_scale};
+
+/// The file's layout version; a change that old versions would misread raises it.
+pub const SCHEMA: i64 = 1;
+
+/// The profile every installation starts with.
+pub const DEFAULT_NAME: &str = "default";
+
+/// The furthest from its anchor a file can put a module, in GUI units.
+const MAX_OFFSET: f32 = 16_384.0;
+
+/// Why a profile file was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// It is not TOML: what is wrong with it.
+    Syntax(String),
+    /// A newer Ruthenium wrote it, at this schema: it is not to be written over.
+    Newer(i64),
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::Syntax(e) => f.write_str(e),
+            ParseError::Newer(n) => write!(
+                f,
+                "it is of schema {n}, which a newer Ruthenium wrote (this one reads up to {SCHEMA})"
+            ),
+        }
+    }
+}
+
+/// One module's state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleState {
+    /// The player has it on.
+    pub enabled: bool,
+    pub placement: Placement,
+    /// A value for each of the module's settings.
+    pub values: Vec<usize>,
+}
+
+/// See the module docs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    /// By the modules' places in [`MODULES`].
+    states: Vec<ModuleState>,
+    /// What each module's table held besides.
+    unknown: Vec<toml::Table>,
+    /// What the file held besides: its own keys, without `schema`, `profile.name` and
+    /// the modules there are.
+    rest: toml::Table,
+}
+
+impl Default for Profile {
+    /// Every module off, where it stands by default, with its default settings.
+    fn default() -> Profile {
+        Profile {
+            name: DEFAULT_NAME.into(),
+            states: MODULES
+                .iter()
+                .map(|m| ModuleState {
+                    enabled: false,
+                    placement: m.default_placement(),
+                    values: m.settings().iter().map(|s| s.default).collect(),
+                })
+                .collect(),
+            unknown: vec![toml::Table::new(); MODULES.len()],
+            rest: toml::Table::new(),
+        }
+    }
+}
+
+fn number(v: &toml::Value) -> Option<f32> {
+    match v {
+        toml::Value::Float(f) => Some(*f as f32),
+        toml::Value::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
+    .filter(|f| f.is_finite())
+}
+
+/// A placement from a file's `place`: what is missing or unusable as in `default`.
+fn read_placement(v: Option<&toml::Value>, default: Placement) -> Placement {
+    let Some(t) = v.and_then(toml::Value::as_table) else {
+        return default;
+    };
+    let anchor = t
+        .get("anchor")
+        .and_then(toml::Value::as_str)
+        .and_then(Anchor::parse);
+    let offset = t
+        .get("offset")
+        .and_then(toml::Value::as_array)
+        .filter(|a| a.len() == 2)
+        .and_then(|a| Some([number(&a[0])?, number(&a[1])?]))
+        .map(|o| o.map(|v| v.clamp(-MAX_OFFSET, MAX_OFFSET)));
+    // An offset is from its own anchor: one without the other says nothing.
+    let (anchor, offset) = match (anchor, offset) {
+        (Some(a), Some(o)) => (a, o),
+        _ => (default.anchor, default.offset),
+    };
+    Placement {
+        anchor,
+        offset,
+        scale: t
+            .get("scale")
+            .and_then(number)
+            .map_or(default.scale, clamp_scale),
+    }
+}
+
+/// A setting's value from a file's.
+fn read_value(def: &SettingDef, v: &toml::Value) -> Option<usize> {
+    match def.kind {
+        Kind::Switch => v.as_bool().map(usize::from),
+        Kind::Choice(options) => {
+            let key = v.as_str()?;
+            options.iter().position(|o| o.0 == key)
+        }
+        Kind::Slider { min, max, step, .. } => {
+            let n = i32::try_from(v.as_integer()?).ok()?;
+            let step = step.max(1);
+            (min..=max)
+                .contains(&n)
+                .then(|| ((n - min) / step) as usize)
+        }
+    }
+}
+
+/// A setting's value as a file has it.
+fn write_value(def: &SettingDef, value: usize) -> String {
+    match def.kind {
+        Kind::Switch => (value != 0).to_string(),
+        Kind::Choice(options) => {
+            let key = options.get(value).or(options.first()).map_or("", |o| o.0);
+            toml::Value::String(key.into()).to_string()
+        }
+        Kind::Slider { min, step, .. } => (min + value as i32 * step.max(1)).to_string(),
+    }
+}
+
+/// A key as TOML takes it: bare where it can be.
+fn key(k: &str) -> String {
+    let bare = !k.is_empty()
+        && k.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if bare {
+        k.to_owned()
+    } else {
+        toml::Value::String(k.into()).to_string()
+    }
+}
+
+/// A table's entries as lines; tables in it are written in one line each.
+fn lines(table: &toml::Table, out: &mut String) {
+    for (k, v) in table {
+        out.push_str(&format!("{} = {v}\n", key(k)));
+    }
+}
+
+impl Profile {
+    /// Reads a profile file; see the module docs.
+    pub fn parse(text: &str) -> Result<Profile, ParseError> {
+        let mut rest: toml::Table = text
+            .parse()
+            .map_err(|e: toml::de::Error| ParseError::Syntax(e.to_string()))?;
+        match rest.remove("schema") {
+            Some(toml::Value::Integer(n)) if n > SCHEMA => {
+                return Err(ParseError::Newer(n));
+            }
+            _ => {}
+        }
+        // (Something else where these tables belong says nothing, and could not be
+        // written back beside them.)
+        for table in ["profile", "hud"] {
+            if rest.get(table).is_some_and(|v| !v.is_table()) {
+                rest.remove(table);
+            }
+        }
+        let mut profile = Profile::default();
+        if let Some(toml::Value::Table(p)) = rest.get_mut("profile") {
+            match p.remove("name") {
+                Some(toml::Value::String(name)) if !name.is_empty() => profile.name = name,
+                _ => {}
+            }
+            if p.is_empty() {
+                rest.remove("profile");
+            }
+        }
+        if let Some(toml::Value::Table(hud)) = rest.get_mut("hud") {
+            for (i, module) in MODULES.iter().enumerate() {
+                let Some(toml::Value::Table(mut t)) = hud.remove(module.id()) else {
+                    continue;
+                };
+                let state = &mut profile.states[i];
+                if let Some(on) = t.get("enabled").and_then(toml::Value::as_bool) {
+                    state.enabled = on;
+                }
+                state.placement = read_placement(t.get("place"), state.placement);
+                t.remove("enabled");
+                t.remove("place");
+                for (def, value) in module.settings().iter().zip(&mut state.values) {
+                    if let Some(v) = t.remove(def.key).and_then(|v| read_value(def, &v)) {
+                        *value = v;
+                    }
+                }
+                profile.unknown[i] = t;
+            }
+            if hud.is_empty() {
+                rest.remove("hud");
+            }
+        }
+        profile.rest = rest;
+        Ok(profile)
+    }
+
+    /// The profile as its file; see the module docs.
+    pub fn to_toml(&self) -> String {
+        let mut s = String::from(
+            "# A Ruthenium HUD profile: which modules show, where, and how.\n\
+             # Ruthenium Options and the HUD editor write it (Right Shift in a world); it can\n\
+             # be edited by hand\n\
+             # while Ruthenium is not running.\n",
+        );
+        s.push_str(&format!("schema = {SCHEMA}\n"));
+        // What is not a table has to come before the first one.
+        for (k, v) in self.rest.iter().filter(|(_, v)| !v.is_table()) {
+            s.push_str(&format!("{} = {v}\n", key(k)));
+        }
+        s.push_str(&format!(
+            "\n[profile]\nname = {}\n",
+            toml::Value::String(self.name.clone())
+        ));
+        if let Some(toml::Value::Table(p)) = self.rest.get("profile") {
+            lines(p, &mut s);
+        }
+        for (i, module) in MODULES.iter().enumerate() {
+            let state = &self.states[i];
+            let p = &state.placement;
+            s.push_str(&format!(
+                "\n# {}: {}.\n[hud.{}]\nenabled = {}\n\
+                 place = {{ anchor = \"{}\", offset = [{:?}, {:?}], scale = {:?} }}\n",
+                module.name(),
+                module.about(),
+                module.id(),
+                state.enabled,
+                p.anchor.key(),
+                p.offset[0],
+                p.offset[1],
+                p.scale,
+            ));
+            for (def, &value) in module.settings().iter().zip(&state.values) {
+                s.push_str(&format!("{} = {}\n", def.key, write_value(def, value)));
+            }
+            lines(&self.unknown[i], &mut s);
+        }
+        // Modules this version does not have; and what is no module at all, kept as it
+        // was all the same.
+        if let Some(toml::Value::Table(hud)) = self.rest.get("hud") {
+            for (id, v) in hud {
+                if let toml::Value::Table(t) = v {
+                    s.push_str(&format!("\n[hud.{}]\n", key(id)));
+                    lines(t, &mut s);
+                }
+            }
+            if hud.values().any(|v| !v.is_table()) {
+                s.push_str("\n[hud]\n");
+                for (id, v) in hud.iter().filter(|(_, v)| !v.is_table()) {
+                    s.push_str(&format!("{} = {v}\n", key(id)));
+                }
+            }
+        }
+        for (k, v) in &self.rest {
+            if let (toml::Value::Table(t), false) = (v, ["profile", "hud"].contains(&k.as_str())) {
+                s.push_str(&format!("\n[{}]\n", key(k)));
+                lines(t, &mut s);
+            }
+        }
+        s
+    }
+
+    /// The state of the module at this place in [`MODULES`].
+    pub fn state(&self, module: usize) -> &ModuleState {
+        &self.states[module]
+    }
+
+    pub fn state_mut(&mut self, module: usize) -> &mut ModuleState {
+        &mut self.states[module]
+    }
+
+    /// A module back where it stands by default, at its own size.
+    pub fn reset_placement(&mut self, module: usize) {
+        self.states[module].placement = MODULES[module].default_placement();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::by_id;
+
+    #[test]
+    fn a_profile_comes_back_from_its_file_as_it_was() {
+        let mut p = Profile::default();
+        assert_eq!(Profile::parse(&p.to_toml()), Ok(p.clone()));
+        assert_eq!(Profile::parse(""), Ok(Profile::default()));
+        p.name = "pvp \"1\"".into();
+        let fps = by_id("fps").unwrap();
+        *p.state_mut(fps) = ModuleState {
+            enabled: true,
+            placement: Placement {
+                anchor: Anchor::BottomRight,
+                offset: [-12.5, -3.0],
+                scale: 1.35,
+            },
+            values: vec![0, 0, 4, 1],
+        };
+        let keys = by_id("keystrokes").unwrap();
+        p.state_mut(keys).enabled = true;
+        p.state_mut(keys).placement.anchor = Anchor::Centre;
+        let text = p.to_toml();
+        assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");
+        assert!(text.contains(
+            "[hud.fps]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-12.5, -3.0], scale = 1.35 }\nbackground = false\nshadow = false\ncolor = \"yellow\"\nlows = true\n"
+        ), "{text}");
+        assert!(text.contains("anchor = \"center\""));
+    }
+
+    #[test]
+    fn what_a_file_says_wrongly_takes_its_default() {
+        let d = Profile::default();
+        let fps = by_id("fps").unwrap();
+        let p = Profile::parse(
+            "[hud.fps]\nenabled = \"yes\"\ncolor = \"plaid\"\nlows = 3\n\
+             place = { anchor = \"middle\", offset = [900.0, 1], scale = 40 }\n\
+             [hud.ping]\nplace = { anchor = \"right\", offset = [1e30, nan] }\n\
+             [hud.cps]\nplace = { anchor = \"right\", offset = [-70000, 2], scale = 0.01 }\n",
+        )
+        .unwrap();
+        let s = p.state(fps);
+        assert_eq!((s.enabled, &s.values), (false, &d.state(fps).values));
+        // An anchor that is none: the offset is not taken either; the size is its own.
+        assert_eq!(
+            s.placement,
+            Placement {
+                scale: 3.0,
+                ..d.state(fps).placement
+            }
+        );
+        // An offset that is no number: neither.
+        let ping = by_id("ping").unwrap();
+        assert_eq!(p.state(ping).placement, d.state(ping).placement);
+        let cps = p.state(by_id("cps").unwrap()).placement;
+        assert_eq!(
+            (cps.anchor, cps.offset, cps.scale),
+            (Anchor::Right, [-MAX_OFFSET, 2.0], 0.5)
+        );
+        assert!(matches!(
+            Profile::parse("[hud\n"),
+            Err(ParseError::Syntax(_))
+        ));
+        // Not tables where tables belong: nothing.
+        assert_eq!(Profile::parse("hud = 3\nprofile = \"x\"\n"), Ok(d));
+    }
+
+    #[test]
+    fn what_a_file_holds_besides_is_kept() {
+        let text = "schema = 1\nnote = \"mine\"\n\n[profile]\nname = \"a\"\nauto_servers = [\"*.example.org\"]\n\n\
+            [hud.fps]\nenabled = true\nupdate_hz = 4\nstyle = { text = \"#E8ECF8\", shadow = true }\n\n\
+            [hud.minimap]\nenabled = true\n\"odd key\" = 1\n\n[hud]\nscale = 2\n\n[mods.zoom]\nfactor = 4.0\n";
+        let p = Profile::parse(text).unwrap();
+        assert!(p.state(by_id("fps").unwrap()).enabled);
+        let again = p.to_toml();
+        for kept in [
+            "note = \"mine\"",
+            "auto_servers = [\"*.example.org\"]",
+            "update_hz = 4",
+            "style = { shadow = true, text = \"#E8ECF8\" }",
+            "[hud.minimap]\nenabled = true\n\"odd key\" = 1",
+            "[hud]\nscale = 2",
+            "[mods]\nzoom = { factor = 4.0 }",
+        ] {
+            assert!(again.contains(kept), "{kept}: {again}");
+        }
+        // And it reads as the same again.
+        let read: toml::Table = again.parse().unwrap();
+        assert_eq!(read["schema"].as_integer(), Some(SCHEMA));
+        assert_eq!(Profile::parse(&again), Ok(p));
+    }
+
+    #[test]
+    fn a_newer_versions_file_is_left_alone() {
+        let e = Profile::parse("schema = 2\n[hud.fps]\nenabled = true\n").unwrap_err();
+        assert_eq!(e, ParseError::Newer(2));
+        assert!(e.to_string().contains("schema 2"), "{e}");
+        // An older or unmarked one is read.
+        assert!(Profile::parse("schema = 0\n").is_ok());
+        assert!(Profile::parse("schema = \"one\"\n").is_ok());
+    }
+}

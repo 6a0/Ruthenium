@@ -1,0 +1,307 @@
+//! The modules' symbols, drawn in the logo's manner: solid pieces leaning to the right as
+//! the logo's strokes do, round at the upper left and the lower right corner and sharp
+//! at the others, in the logo's crimson running to its orange from the upper left to the
+//! lower right.
+//!
+//! They are drawn here, at start-up, from a few shapes each: nothing of them is in the
+//! binary but this. [`SymbolSheet`] holds all of them side by side in one texture, each
+//! level drawn at its own size (so a small symbol is as sharp as a large one).
+
+/// What a module's slab shows for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Symbol {
+    /// A dial with its needle: how fast the game runs.
+    #[default]
+    Gauge,
+    /// Bars growing to the right: the connection.
+    Signal,
+    /// A mouse, its left button lit: clicks.
+    Mouse,
+    /// Four keys, one over three: the movement keys.
+    Keys,
+    /// Three axes from a corner, the third coming out of the page: a position.
+    Axes,
+}
+
+/// The sheet is this many cells wide and high.
+const GRID: u32 = 3;
+/// A cell's side in the largest level, and how many levels there are (down to cells of
+/// four texels).
+const CELL: u32 = 128;
+const LEVELS: u32 = 6;
+/// How far a piece leans to the right over its height (the logo's strokes: 10 degrees).
+const SLANT: f32 = 0.18;
+/// The logo's colours (sRGB), from the upper left to the lower right.
+const CRIMSON: [f32; 3] = [207.0, 40.0, 70.0];
+const ORANGE: [f32; 3] = [255.0, 160.0, 90.0];
+
+/// A shape in a cell (0 to 1 both ways, y down), before it leans.
+#[derive(Debug, Clone, Copy)]
+enum Shape {
+    /// A box `x0, y0, x1, y1` with corners of these radii: upper left, upper right,
+    /// lower right, lower left.
+    Bar([f32; 4], [f32; 4]),
+    /// A line from a point to another, this thick, with round ends.
+    Line([f32; 2], [f32; 2], f32),
+    /// The upper half of a ring about a centre: its middle radius and its thickness.
+    HalfRing([f32; 2], f32, f32),
+}
+
+/// A shape and how opaque it is.
+type Piece = (Shape, f32);
+
+/// The logo's corners: round at the upper left and the lower right.
+const fn leaf(r: f32) -> [f32; 4] {
+    [r, 0.0, r, 0.0]
+}
+
+impl Shape {
+    /// How far `p` is from the shape's edge: negative inside.
+    fn distance(self, p: [f32; 2]) -> f32 {
+        match self {
+            Shape::Bar([x0, y0, x1, y1], radii) => {
+                let half = [0.5 * (x1 - x0), 0.5 * (y1 - y0)];
+                let d = [p[0] - 0.5 * (x0 + x1), p[1] - 0.5 * (y0 + y1)];
+                let r = match (d[0] > 0.0, d[1] > 0.0) {
+                    (false, false) => radii[0],
+                    (true, false) => radii[1],
+                    (true, true) => radii[2],
+                    (false, true) => radii[3],
+                };
+                let q = [d[0].abs() - half[0] + r, d[1].abs() - half[1] + r];
+                q[0].max(q[1]).min(0.0) + q[0].max(0.0).hypot(q[1].max(0.0)) - r
+            }
+            Shape::Line(a, b, width) => {
+                let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+                let along = (ap[0] * ab[0] + ap[1] * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]);
+                let t = along.clamp(0.0, 1.0);
+                (ap[0] - t * ab[0]).hypot(ap[1] - t * ab[1]) - 0.5 * width
+            }
+            Shape::HalfRing(c, radius, width) => {
+                let ring = ((p[0] - c[0]).hypot(p[1] - c[1]) - radius).abs() - 0.5 * width;
+                ring.max(p[1] - c[1])
+            }
+        }
+    }
+}
+
+impl Symbol {
+    /// Every symbol, in the sheet's order (row by row).
+    pub const ALL: [Symbol; 5] = [
+        Symbol::Gauge,
+        Symbol::Signal,
+        Symbol::Mouse,
+        Symbol::Keys,
+        Symbol::Axes,
+    ];
+
+    /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
+    pub fn uv(self) -> [f32; 4] {
+        let i = self as u32;
+        let (col, row) = ((i % GRID) as f32, (i / GRID) as f32);
+        let g = GRID as f32;
+        [col / g, row / g, (col + 1.0) / g, (row + 1.0) / g]
+    }
+
+    fn pieces(self) -> Vec<Piece> {
+        let bar = |x0: f32, y0: f32, x1: f32, y1: f32, radii: [f32; 4]| {
+            (Shape::Bar([x0, y0, x1, y1], radii), 1.0)
+        };
+        match self {
+            Symbol::Gauge => vec![
+                (Shape::HalfRing([0.5, 0.72], 0.34, 0.14), 1.0),
+                (Shape::Line([0.47, 0.74], [0.64, 0.5], 0.12), 1.0),
+            ],
+            Symbol::Signal => vec![
+                bar(0.17, 0.58, 0.35, 0.84, leaf(0.08)),
+                bar(0.41, 0.38, 0.59, 0.84, leaf(0.08)),
+                bar(0.65, 0.16, 0.83, 0.84, leaf(0.08)),
+            ],
+            Symbol::Mouse => vec![
+                bar(0.27, 0.14, 0.48, 0.44, [0.1, 0.0, 0.0, 0.0]),
+                (
+                    Shape::Bar([0.52, 0.14, 0.73, 0.44], [0.0, 0.08, 0.0, 0.0]),
+                    0.42,
+                ),
+                bar(0.27, 0.48, 0.73, 0.86, [0.0, 0.0, 0.18, 0.06]),
+            ],
+            Symbol::Keys => vec![
+                bar(0.375, 0.23, 0.625, 0.48, leaf(0.085)),
+                bar(0.08, 0.525, 0.33, 0.775, leaf(0.085)),
+                bar(0.375, 0.525, 0.625, 0.775, leaf(0.085)),
+                bar(0.67, 0.525, 0.92, 0.775, leaf(0.085)),
+            ],
+            Symbol::Axes => vec![
+                // Up and to the right from the corner, solid; towards the viewer, lighter.
+                bar(0.4, 0.12, 0.53, 0.66, leaf(0.065)),
+                bar(0.4, 0.53, 0.88, 0.66, leaf(0.065)),
+                (Shape::Line([0.43, 0.63], [0.17, 0.87], 0.13), 0.55),
+            ],
+        }
+    }
+
+    /// The symbol's colour and coverage at `p` of its cell, a cell being `size` texels
+    /// wide: RGBA8, premultiplied.
+    fn texel(pieces: &[Piece], p: [f32; 2], size: f32) -> [u8; 4] {
+        // Upright again: the top of the cell leans to the right.
+        let upright = [p[0] + SLANT * (p[1] - 0.5), p[1]];
+        let mut alpha = 0.0f32;
+        for &(shape, opacity) in pieces {
+            let covered = (0.5 - shape.distance(upright) * size).clamp(0.0, 1.0);
+            alpha = alpha.max(opacity * covered);
+        }
+        let t = (p[0] + p[1] - 0.45).clamp(0.0, 1.0);
+        let mut out = [0, 0, 0, (alpha * 255.0).round() as u8];
+        for c in 0..3 {
+            let v = CRIMSON[c] + (ORANGE[c] - CRIMSON[c]) * t;
+            out[c] = (v * alpha).round() as u8;
+        }
+        out
+    }
+}
+
+/// Every symbol in one texture.
+#[derive(Debug, Clone)]
+pub struct SymbolSheet {
+    /// Side of level 0.
+    pub size: u32,
+    /// RGBA8, premultiplied, level 0 first, each half the one before.
+    pub levels: Vec<Vec<u8>>,
+}
+
+impl SymbolSheet {
+    /// Draws them.
+    pub fn new() -> SymbolSheet {
+        let pieces = Symbol::ALL.map(Symbol::pieces);
+        let levels = (0..LEVELS)
+            .map(|level| {
+                let cell = CELL >> level;
+                let side = (GRID * cell) as usize;
+                let mut pixels = vec![0u8; side * side * 4];
+                for (i, out) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = ((i % side) as u32, (i / side) as u32);
+                    let symbol = ((y / cell) * GRID + x / cell) as usize;
+                    let Some(pieces) = pieces.get(symbol) else {
+                        continue;
+                    };
+                    let p = [
+                        ((x % cell) as f32 + 0.5) / cell as f32,
+                        ((y % cell) as f32 + 0.5) / cell as f32,
+                    ];
+                    *out = Symbol::texel(pieces, p, cell as f32);
+                }
+                pixels
+            })
+            .collect();
+        SymbolSheet {
+            size: GRID * CELL,
+            levels,
+        }
+    }
+}
+
+impl Default for SymbolSheet {
+    fn default() -> SymbolSheet {
+        SymbolSheet::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texels of `symbol`'s cell in level 0.
+    fn cell(sheet: &SymbolSheet, symbol: Symbol) -> Vec<[u8; 4]> {
+        let side = sheet.size as usize;
+        let i = symbol as usize;
+        let (col, row) = (i % GRID as usize, i / GRID as usize);
+        let c = CELL as usize;
+        let texels = sheet.levels[0].as_chunks::<4>().0;
+        (0..c * c)
+            .map(|k| texels[(row * c + k / c) * side + col * c + k % c])
+            .collect()
+    }
+
+    #[test]
+    fn every_symbol_is_drawn_in_its_cell_at_every_level() {
+        let sheet = SymbolSheet::new();
+        assert_eq!(sheet.levels.len(), LEVELS as usize);
+        for (l, level) in sheet.levels.iter().enumerate() {
+            let side = (sheet.size >> l) as usize;
+            assert_eq!(level.len(), side * side * 4);
+            // Premultiplied: no channel exceeds alpha (but by rounding).
+            let texels = level.as_chunks::<4>().0;
+            assert!(texels.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        }
+        assert_eq!(sheet.size >> (LEVELS - 1), GRID * 4);
+        let c = CELL as usize;
+        let mut filled = Vec::new();
+        for symbol in Symbol::ALL {
+            let texels = cell(&sheet, symbol);
+            // Its edge is clear (nothing runs into the next cell), and a good part of
+            // it is solid, none of it more than half the cell.
+            let edge = |k: usize| [k % c, k / c].iter().any(|v| *v == 0 || *v == c - 1);
+            assert!(
+                (0..c * c).filter(|k| edge(*k)).all(|k| texels[k][3] == 0),
+                "{symbol:?}"
+            );
+            let solid = texels.iter().filter(|p| p[3] == 255).count() as f32 / (c * c) as f32;
+            assert!((0.1..0.5).contains(&solid), "{symbol:?}: {solid}");
+            filled.push(texels.iter().map(|p| p[3]).collect::<Vec<u8>>());
+            let uv = symbol.uv();
+            let side = 1.0 / GRID as f32;
+            assert!(
+                (uv[2] - uv[0] - side).abs() < 1e-6 && (uv[3] - uv[1] - side).abs() < 1e-6,
+                "{uv:?}"
+            );
+        }
+        // No two are alike, and no two stand in the same cell.
+        for a in 0..filled.len() {
+            for b in 0..a {
+                assert_ne!(filled[a], filled[b]);
+                assert_ne!(Symbol::ALL[a].uv(), Symbol::ALL[b].uv());
+            }
+        }
+    }
+
+    #[test]
+    fn the_pieces_lean_and_run_from_crimson_to_orange() {
+        let sheet = SymbolSheet::new();
+        let c = CELL as usize;
+        // The tall bar of the signal: its left edge is further right at its top.
+        let texels = cell(&sheet, Symbol::Signal);
+        // (It stands right of 0.6 at both rows, 0.3 and 0.7 down; the bar before it ends
+        // left of that.)
+        let left = |y: usize| {
+            (c * 6 / 10..c)
+                .find(|&x| texels[y * c + x][3] == 255)
+                .unwrap()
+        };
+        let (top, bottom) = (left(c * 3 / 10), left(c * 7 / 10));
+        assert!(top > bottom, "{top} {bottom}");
+        assert_eq!(top - bottom, (SLANT * 0.4 * c as f32).round() as usize);
+        // Redder at the upper left than at the lower right.
+        let solid: Vec<(usize, [u8; 4])> = texels
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, p)| p[3] == 255)
+            .collect();
+        let (first, last) = (solid[0].1, solid[solid.len() - 1].1);
+        assert!(
+            first[1] < last[1] && first[0] <= last[0],
+            "{first:?} {last:?}"
+        );
+        // A corner of a key that is round, and one that is sharp.
+        let keys = cell(&sheet, Symbol::Keys);
+        let at = |x: f32, y: f32| keys[(y * c as f32) as usize * c + (x * c as f32) as usize][3];
+        // (The middle key of the lower row: 0.375 to 0.625 by 0.525 to 0.775, leaning.)
+        let lean = |x: f32, y: f32| x - SLANT * (y - 0.5);
+        assert_eq!(
+            at(lean(0.387, 0.537), 0.537),
+            0,
+            "its upper left is cut round"
+        );
+        assert_eq!(at(lean(0.613, 0.537), 0.537), 255, "its upper right is not");
+    }
+}

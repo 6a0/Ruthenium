@@ -547,15 +547,11 @@ impl KeyNaming<'_> {
 /// A titled group of rows.
 pub type Group = (&'static str, &'static [Row]);
 
-/// What is Ruthenium's own.
-pub const RUTHENIUM: [Group; 2] = [
-    ("Overlay", &[Row::FrameStats]),
-    ("Menus", &[Row::ReduceMotion]),
-];
-
-/// What vanilla has too, under vanilla's headings and in the order of vanilla's screens
-/// (Video: FOV from the options screen itself, then `VideoSettingsScreen`'s display,
-/// quality and preferences). Those without any are to come.
+/// Every setting, under vanilla's headings and in the order of vanilla's screens (Video:
+/// FOV from the options screen itself, then `VideoSettingsScreen`'s display, quality
+/// and preferences), Ruthenium's own among them where a player would look for them
+/// (Menu Size beside GUI Scale, Frame Stats after the display's, Reduce Motion last on
+/// Accessibility). Those without any are to come.
 pub const GAME: [Group; 9] = [
     (
         "Video",
@@ -566,6 +562,7 @@ pub const GAME: [Group; 9] = [
             Row::GuiScale,
             Row::MenuSize,
             Row::Fullscreen,
+            Row::FrameStats,
             Row::Brightness,
             Row::BiomeBlend,
             Row::RenderDistance,
@@ -596,6 +593,7 @@ pub const GAME: [Group; 9] = [
             Row::GlintSpeed,
             Row::GlintStrength,
             Row::HighContrastOutline,
+            Row::ReduceMotion,
         ],
     ),
     (
@@ -643,12 +641,6 @@ pub const GAME: [Group; 9] = [
     ),
     ("Language", &[]),
 ];
-
-/// All of it, for the title screen's Settings.
-pub fn all_groups() -> Vec<Group> {
-    let own: Group = ("Ruthenium", &[Row::FrameStats, Row::ReduceMotion]);
-    std::iter::once(own).chain(GAME).collect()
-}
 
 /// The rows of some groups, in the order a screen counts them.
 pub fn rows_of(groups: &[Group]) -> Vec<Row> {
@@ -2255,7 +2247,7 @@ impl SettingsFile {
 
 /// Writes `text` beside `path`, keeps the old file as `<name>_old`, then moves the new
 /// one into place.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -2414,7 +2406,7 @@ vsync = true
         // (Key bindings' rows have no values: they act.)
         // (A row shown in two sections is one setting.)
         let mut rows: Vec<Row> = Vec::new();
-        for r in rows_of(&all_groups()) {
+        for r in rows_of(&GAME) {
             if !matches!(r, Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys) && !rows.contains(&r)
             {
                 rows.push(r);
@@ -2498,7 +2490,7 @@ vsync = true
             assert_eq!(s.get(row), default);
         }
         // What is shown first is what is set.
-        for row in rows_of(&all_groups()) {
+        for row in rows_of(&GAME) {
             let spec = s.spec(row);
             let steps = match &spec.control {
                 ControlSpec::Switch => 2,
@@ -2510,25 +2502,26 @@ vsync = true
     }
 
     #[test]
-    fn what_vanilla_has_is_the_games_and_the_rest_ruthenium_s() {
-        let (own, game) = (rows_of(&RUTHENIUM), rows_of(&GAME));
-        assert_eq!(own, [Row::FrameStats, Row::ReduceMotion]);
+    fn ruthenium_s_own_settings_are_among_vanilla_s_sections() {
+        let game = rows_of(&GAME);
+        // Ruthenium's own are among them: the frame statistics with the display's, less
+        // motion with what makes the game easier to look at.
+        let in_group = |g: &str| GAME.iter().find(|x| x.0 == g).unwrap().1;
+        assert!(in_group("Video").contains(&Row::FrameStats));
+        assert_eq!(in_group("Accessibility").last(), Some(&Row::ReduceMotion));
         for row in [Row::MenuSize, Row::Vsync, Row::MaxFps, Row::Fullscreen] {
-            assert!(game.contains(&row) && !own.contains(&row));
+            assert!(game.contains(&row));
         }
-        // The title screen has all of them, each once but those vanilla shows on two
-        // screens (the chat's look, on Chat Settings and Accessibility Settings).
+        // Each is there once, but those vanilla shows on two screens (the chat's look,
+        // on Chat Settings and Accessibility Settings).
         let twice = [
             Row::ChatOpacity,
             Row::TextBackgroundOpacity,
             Row::ChatLineSpacing,
         ];
-        let all = rows_of(&all_groups());
-        assert_eq!(all.len(), own.len() + game.len());
-        for (i, r) in all.iter().enumerate() {
-            let before = all[..i].iter().filter(|x| *x == r).count();
+        for (i, r) in game.iter().enumerate() {
+            let before = game[..i].iter().filter(|x| *x == r).count();
             assert!(before == 0 || before == 1 && twice.contains(r), "{r:?}");
-            assert!(own.contains(r) || game.contains(r));
         }
         for g in ["Chat", "Accessibility"] {
             let rows = GAME.iter().find(|x| x.0 == g).unwrap().1;

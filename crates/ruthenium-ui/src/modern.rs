@@ -8,19 +8,25 @@ use crate::text::{Fonts, GlyphAtlas, Line, TextList, TextStyle, Weight};
 pub mod accounts;
 pub mod bed;
 pub mod form;
+pub mod hub;
+pub mod hud_editor;
 pub mod list;
 pub mod pause;
 pub mod servers;
 pub mod settings;
+pub mod symbol;
 pub mod transition;
 
 pub use accounts::{AccountView, AccountsScreen};
 pub use bed::BedScreen;
 pub use form::{Field, FormButton, FormScreen, FormSpec, TextField};
+pub use hub::{HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec};
+pub use hud_editor::{HudEditorBar, HudEditorButton};
 pub use list::ScrollList;
 pub use pause::PauseScreen;
 pub use servers::{Ping, RowView, ServerListScreen};
 pub use settings::{ControlSpec, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen};
+pub use symbol::{Symbol, SymbolSheet};
 pub use transition::{MenuLook, MenuTransition};
 
 /// Window pixels per UI unit: the layout is designed for a window 900 units tall, so it
@@ -242,6 +248,25 @@ impl ShapeList {
     /// A texture over `r` (UI units), premultiplied alpha.
     pub fn image(&mut self, scale: &UiScale, r: Rect, texture: u32) {
         self.image_rounded(scale, r, 0.0, texture);
+    }
+
+    /// The part `uv` (`u0, v0, u1, v1`) of a texture over `r` (UI units), premultiplied
+    /// alpha, this opaque.
+    pub fn image_part(
+        &mut self,
+        scale: &UiScale,
+        r: Rect,
+        texture: u32,
+        uv: [f32; 4],
+        opacity: f32,
+    ) {
+        self.image_rounded(scale, r, 0.0, texture);
+        if let Some(shape) = self.shapes.last_mut() {
+            shape.fill = [opacity; 4];
+            if let Some(image) = &mut shape.image {
+                image.uv = uv;
+            }
+        }
     }
 
     /// A texture over `r` with rounded corners (UI units), premultiplied alpha.

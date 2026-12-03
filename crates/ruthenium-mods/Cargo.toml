@@ -1,0 +1,16 @@
+[package]
+name = "ruthenium-mods"
+description = "Ruthenium's HUD modules: what they show, where they stand, the profile they are kept in and the editor that moves them (CPU side only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ruthenium-assets = { path = "../ruthenium-assets" }
+ruthenium-ui = { path = "../ruthenium-ui" }
+toml = "1.2.1"

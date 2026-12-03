@@ -129,6 +129,15 @@ impl DrawList {
         &self.quads
     }
 
+    pub fn quads_mut(&mut self) -> &mut [Quad] {
+        &mut self.quads
+    }
+
+    /// Quads laid out elsewhere, over those there are.
+    pub fn extend(&mut self, quads: &[Quad]) {
+        self.quads.extend_from_slice(quads);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, uv: [f32; 4], color: u32, texture: u32) {
         self.quads.push(Quad {

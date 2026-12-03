@@ -499,6 +499,22 @@ impl HudLayout {
         self.styled(line, [0, 0], 1, x, y, color, shadow);
     }
 
+    /// Ruthenium's own ([`super::HudExtras`]), over what is laid out so far.
+    pub(super) fn extras(&mut self, extras: &super::HudExtras) {
+        let base = self.over.quads().len();
+        self.over.extend(extras.quads());
+        for e in extras.texts() {
+            // (As `styled`: nothing for what is not seen at all.)
+            if e.color >> 24 == 0 || e.text.is_empty() {
+                continue;
+            }
+            let t = self.next_text();
+            t.text.push_str(&e.text);
+            (t.x, t.y, t.scale, t.color, t.shadow) = (e.x, e.y, e.scale, e.color, e.shadow);
+            t.at = base + e.at;
+        }
+    }
+
     /// `extractSelectedItemName`.
     pub(super) fn selected_name(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
@@ -1473,6 +1489,7 @@ mod tests {
             now,
             options,
             chat: None,
+            extras: None,
         };
         let mut health = HudHealth::default();
         layout.build(&sprites, &font(), &(), &view, &mut health, memory);
@@ -1500,6 +1517,7 @@ mod tests {
             now: Instant::now(),
             options: HudOptions::default(),
             chat: Some(input),
+            extras: None,
         };
         layout.build(
             &sprites,

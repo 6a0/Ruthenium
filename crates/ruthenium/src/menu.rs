@@ -32,7 +32,7 @@ use ruthenium_ui::logo::Logo;
 use ruthenium_ui::modern::{
     AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Ease, Field, FormButton,
     FormScreen, FormSpec, Key, MenuTransition, PauseScreen, Presence, SettingsEvent,
-    SettingsScreen, ShapeList, TitleScreen, UiScale, WEIGHTS,
+    SettingsScreen, ShapeList, SymbolSheet, TitleScreen, UiScale, WEIGHTS,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{
@@ -49,15 +49,19 @@ use crate::ingame::InGame;
 use crate::join::Joiner;
 use crate::route::RoutePlayer;
 use crate::servers::{Selected, Servers, valid_address};
-use crate::settings::{GAME, Group, RUTHENIUM, Row, Settings, SettingsFile, all_groups, rows_of};
+use crate::settings::{GAME, Row, Settings, SettingsFile, rows_of};
 use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason};
+
+pub use mods::HubView;
 
 mod chat;
 mod container;
 mod dialog;
 mod keys;
+mod mods;
 mod packs;
 pub use dialog::dialog_summary;
+pub use mods::hud_profile_path;
 pub use packs::{prompt_lines, toast_lines};
 
 /// Side of the logo texture's top level.
@@ -108,6 +112,7 @@ const DEFAULT_NAME: &str = "Minecraft Server";
 struct Prepared {
     atlas: GlyphAtlas,
     logo: Logo,
+    symbols: SymbolSheet,
     icon: Vec<u8>,
     ms: f64,
 }
@@ -118,13 +123,17 @@ enum Atlas {
     Upload {
         atlas: GlyphAtlas,
         logo: Logo,
+        symbols: SymbolSheet,
         atlas_texture: Option<TextureId>,
         logo_texture: Option<TextureId>,
+        symbols_texture: Option<TextureId>,
     },
     Ready {
         atlas: GlyphAtlas,
         texture: TextureId,
         logo: TextureId,
+        /// The modules' symbols (a [`SymbolSheet`]).
+        symbols: TextureId,
     },
     Failed,
 }
@@ -320,30 +329,23 @@ enum Screen {
     Container,
     /// A server's dialog over the world, or a screen it opened ([`dialog`]).
     Dialog,
+    /// The HUD editor over the world ([`mods`]).
+    HudEditor,
+    /// Ruthenium Options over the Game Menu's veil ([`mods`]).
+    Hub,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
     Respawning,
 }
 
-/// Which settings the Settings screen shows, and from where.
+/// Where the Settings screen was opened from (it shows the same settings from both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsOf {
-    /// All of them, from the title screen.
+    /// The title screen.
     Title,
-    /// Ruthenium's, and the game's own, from the Game Menu.
-    Ruthenium,
+    /// MC Options on the Game Menu.
     Game,
-}
-
-impl SettingsOf {
-    fn groups(self) -> Vec<Group> {
-        match self {
-            SettingsOf::Title => all_groups(),
-            SettingsOf::Ruthenium => RUTHENIUM.to_vec(),
-            SettingsOf::Game => GAME.to_vec(),
-        }
-    }
 }
 
 /// Development: what of the Game Menu to show for a screenshot.
@@ -351,7 +353,8 @@ impl SettingsOf {
 pub enum ShownMenu {
     /// The menu, so far come (0 to 1).
     Coming(f32),
-    RutheniumOptions,
+    /// Ruthenium Options, on this tab or module.
+    RutheniumOptions(HubView),
     /// MC Options, on this page.
     GameOptions(usize),
 }
@@ -359,7 +362,10 @@ pub enum ShownMenu {
 impl ShownMenu {
     pub fn parse(s: &str) -> Option<ShownMenu> {
         match s {
-            "ruthenium" => Some(ShownMenu::RutheniumOptions),
+            "ruthenium" => Some(ShownMenu::RutheniumOptions(HubView::Modules)),
+            _ if s.starts_with("ruthenium:") => {
+                HubView::parse(&s["ruthenium:".len()..]).map(ShownMenu::RutheniumOptions)
+            }
             "mc" => Some(ShownMenu::GameOptions(0)),
             _ if s.starts_with("mc:") => {
                 let page: usize = s["mc:".len()..].parse().ok()?;
@@ -477,6 +483,8 @@ pub struct Menu {
     packs: packs::PackState,
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
+    /// The HUD modules: their profile, what they read, and the HUD editor.
+    mods: mods::Mods,
 }
 
 impl std::fmt::Debug for Menu {
@@ -569,15 +577,17 @@ fn prepare() -> Prepared {
     {
         eprintln!("[ruthenium] no thread for the fallback fonts: {e}");
     }
-    let (atlas, logo) = std::thread::scope(|s| {
-        let logo = s.spawn(|| Logo::new(LOGO_SIZE, ICON_SIZE));
+    let (atlas, logo, symbols) = std::thread::scope(|s| {
+        let logo = s.spawn(|| (Logo::new(LOGO_SIZE, ICON_SIZE), SymbolSheet::new()));
         let atlas = glyph_atlas();
-        (atlas, logo.join().expect("the logo thread"))
+        let (logo, symbols) = logo.join().expect("the logo thread");
+        (atlas, logo, symbols)
     });
     let icon = logo.icon.clone();
     Prepared {
         atlas,
         logo,
+        symbols,
         icon,
         ms: started.elapsed().as_secs_f64() * 1e3,
     }
@@ -624,7 +634,7 @@ impl Menu {
             settings.settings.toggle_attack,
             settings.settings.toggle_use,
         );
-        Menu {
+        let mut menu = Menu {
             fonts: Fonts::new(&WEIGHTS),
             atlas: Atlas::Building(handle),
             atlas_work: AtlasWork::Idle,
@@ -680,7 +690,10 @@ impl Menu {
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
             dialogs: dialog::Dialogs::default(),
-        }
+            mods: mods::Mods::new(),
+        };
+        menu.mods_keys_changed();
+        menu
     }
 
     /// Keeps the commands sent in `path` (`command_history.txt`), and has those it keeps.
@@ -1040,6 +1053,7 @@ impl Menu {
             self.settings_screen = None;
             self.save_settings();
         }
+        self.hub_gone();
         let message = lines
             .iter()
             .flat_map(|l| l.split('\n').map(str::to_owned))
@@ -1244,6 +1258,7 @@ impl Menu {
             self.settings_screen = None;
             self.save_settings();
         }
+        self.hub_gone();
         match (&self.screen, &mut self.pause) {
             // The Game Menu goes as it came.
             (Screen::Paused, Some(p)) => {
@@ -1264,7 +1279,7 @@ impl Menu {
     /// Whether the Game Menu or its options are open.
     fn game_menu_open(&self) -> bool {
         match self.screen {
-            Screen::Paused => true,
+            Screen::Paused | Screen::Hub => true,
             Screen::Settings => self.settings_of != SettingsOf::Title,
             _ => false,
         }
@@ -1524,6 +1539,7 @@ impl Menu {
                                     | Screen::Chat(_)
                                     | Screen::Container
                                     | Screen::Dialog
+                                    | Screen::HudEditor
                                     | Screen::Paused
                                     | Screen::Form(
                                         FormKind::Connecting
@@ -1537,6 +1553,7 @@ impl Menu {
                             );
                         if session_bound {
                             self.settings_screen = None;
+                            self.hub_gone();
                             self.screen = Screen::Servers;
                         }
                         if let Some(r) = &mut self.route {
@@ -1607,6 +1624,7 @@ impl Menu {
         if let Screen::Form(_, form, _) = &mut self.screen {
             form.states.cancel();
         }
+        self.mods_cancel();
     }
 
     /// How many buttons were pressed since the last call: each plays the click.
@@ -1627,7 +1645,7 @@ impl Menu {
             self.settings_changed = Some(Instant::now());
         }
         if let Some(s) = &mut self.settings_screen {
-            let rows = rows_of(&self.settings_of.groups());
+            let rows = rows_of(&GAME);
             for (i, _) in rows.iter().enumerate().filter(|(_, r)| **r == row) {
                 s.set_value(i, self.settings.settings.get(row));
             }
@@ -1652,17 +1670,18 @@ impl Menu {
         self.set_setting(Row::Fullscreen, usize::from(on));
     }
 
-    /// Saves the settings if they changed.
+    /// Saves the settings and the HUD profile if they changed.
     pub fn save_settings(&mut self) {
         self.settings.save();
         self.settings_changed = None;
+        self.mods_save();
     }
 
     /// A change on the Settings screen, or leaving it.
     fn settings_event(&mut self, e: SettingsEvent) {
         match e {
             SettingsEvent::Changed { setting, value } => {
-                let rows = rows_of(&self.settings_of.groups());
+                let rows = rows_of(&GAME);
                 if let Some(&row) = rows.get(setting) {
                     self.settings.settings.set(row, value);
                     self.settings_changed = Some(Instant::now());
@@ -1701,9 +1720,8 @@ impl Menu {
 
     /// Opens the Settings screen.
     fn open_settings(&mut self, scale: UiScale, of: SettingsOf) {
-        let groups = of.groups();
         let sections =
-            self.with_key_naming(|m, names| m.settings.settings.sections_named(&groups, names));
+            self.with_key_naming(|m, names| m.settings.settings.sections_named(&GAME, names));
         let fonts = &self.fonts;
         if of != SettingsOf::Title {
             self.transition.change_screen();
@@ -1711,9 +1729,6 @@ impl Menu {
         self.settings_of = of;
         let mut screen = match of {
             SettingsOf::Title => SettingsScreen::paged(scale, fonts, "Settings", sections),
-            SettingsOf::Ruthenium => {
-                SettingsScreen::new(scale, fonts, "Ruthenium Options", sections)
-            }
             SettingsOf::Game => SettingsScreen::paged(scale, fonts, "MC Options", sections),
         };
         screen.set_reduce_motion(self.settings.settings.reduce_motion);
@@ -1742,6 +1757,7 @@ impl Menu {
         if let Some(b) = &mut self.bed_button {
             b.states.set_reduce_motion(still);
         }
+        self.mods_motion(still);
         if let Screen::Form(_, form, _) = &mut self.screen {
             form.states.set_reduce_motion(still);
         }
@@ -1785,6 +1801,7 @@ impl Menu {
         if let Some(b) = &mut self.bed_button {
             b.layout(scale, &self.fonts, None);
         }
+        self.mods_layout();
         self.accounts_seen = None;
         self.sync_accounts();
         if let Screen::Form(_, form, _) = &mut self.screen {
@@ -2081,7 +2098,7 @@ impl Menu {
                 Action::Cancel | Action::Back,
             ) => self.leave(),
             (Screen::Paused, Action::Back) => self.enter_game(),
-            (Screen::Paused, Action::Settings) => self.open_settings(scale, SettingsOf::Ruthenium),
+            (Screen::Paused, Action::Settings) => self.open_hub(scale, HubView::Modules),
             (Screen::Paused, Action::GameSettings) => self.open_settings(scale, SettingsOf::Game),
             (Screen::Paused, Action::Cancel) => self.leave(),
             // `PauseScreen.addCustomDialogButtons`: the dialog over the Game Menu.
@@ -2338,6 +2355,20 @@ impl Menu {
                 return None;
             }
             Screen::Game => {
+                // Ruthenium Options' key, while no binding is on it.
+                if down
+                    && !repeat
+                    && scancode == mods::SCANCODE_RIGHT_SHIFT
+                    && self.route.is_none()
+                    && self.options_key_free()
+                    && let Some(scale) = self.scale
+                {
+                    self.open_hub_over_world(scale);
+                    return None;
+                }
+                if down && !repeat {
+                    self.mods_pressed(ruthenium_sim::input::Key::scancode(scancode));
+                }
                 self.game.key(scancode, down, self.session.as_ref());
                 // `handleKeybinds`: the Chat key opens the chat, the Command key with a
                 // slash typed.
@@ -2370,6 +2401,16 @@ impl Menu {
                 }
                 return None;
             }
+            Screen::HudEditor => {
+                if down {
+                    self.hud_editor_key(scancode, repeat, shift, shortcut);
+                }
+                return None;
+            }
+            Screen::Hub => {
+                self.hub_key(scancode, down, repeat, nav);
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             _ => {}
         }
@@ -2379,6 +2420,8 @@ impl Menu {
             | Screen::Chat(_)
             | Screen::Container
             | Screen::Dialog
+            | Screen::HudEditor
+            | Screen::Hub
             | Screen::Respawning => None,
             Screen::Paused => {
                 let screen = self.pause.as_mut()?;
@@ -2604,6 +2647,8 @@ impl Menu {
             (Screen::Container, ..) => self.container_wheel(y),
             // A dialog is one of vanilla's screens: the wheel options scale it too.
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
+            (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
+            (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -2622,7 +2667,15 @@ impl Menu {
             return;
         }
         if matches!(self.screen, Screen::Game) {
+            if down {
+                self.mods_pressed(ruthenium_sim::input::Key::button(button));
+            }
             self.game.mouse_button(button, down, self.session.as_ref());
+        }
+        if matches!(self.screen, Screen::HudEditor)
+            && let Some((ux, uy)) = self.hud_editor_pointer()
+        {
+            self.hud_editor_button(button, down, ux, uy);
         }
         if matches!(self.screen, Screen::Container) {
             self.container_button(button, down);
@@ -2670,7 +2723,18 @@ impl Menu {
         let time = self.started.elapsed().as_secs_f64();
         let action = match &mut self.screen {
             Screen::Game => {
+                if down {
+                    self.mods_pressed(ruthenium_sim::input::Key::button(1));
+                }
                 self.game.mouse_button(1, down, self.session.as_ref());
+                None
+            }
+            Screen::HudEditor => {
+                self.hud_editor_button(1, down, ux, uy);
+                None
+            }
+            Screen::Hub => {
+                self.hub_button(down, ux, uy);
                 None
             }
             Screen::Dialog => None,
@@ -2825,8 +2889,10 @@ impl Menu {
                     Atlas::Upload {
                         atlas: p.atlas,
                         logo: p.logo,
+                        symbols: p.symbols,
                         atlas_texture: None,
                         logo_texture: None,
+                        symbols_texture: None,
                     }
                 }
                 Err(_) => {
@@ -2837,8 +2903,10 @@ impl Menu {
             Atlas::Upload {
                 atlas,
                 logo,
+                symbols,
                 mut atlas_texture,
                 mut logo_texture,
+                mut symbols_texture,
             } => {
                 let mut failed = false;
                 if atlas_texture.is_none() {
@@ -2867,18 +2935,36 @@ impl Menu {
                         }
                     }
                 }
-                match (atlas_texture, logo_texture) {
+                if symbols_texture.is_none() && !failed {
+                    let desc = TextureDesc {
+                        mip_levels: symbols.levels.len() as u32,
+                        ..TextureDesc::rgba8(symbols.size, symbols.size)
+                    };
+                    let levels: Vec<&[u8]> = symbols.levels.iter().map(Vec::as_slice).collect();
+                    match renderer.create_texture(desc, &levels, Arrival::Background) {
+                        Ok(t) => symbols_texture = Some(t),
+                        Err(e) if e.try_again() => {}
+                        Err(e) => {
+                            eprintln!("[ruthenium] no symbols: upload: {e}");
+                            failed = true;
+                        }
+                    }
+                }
+                match (atlas_texture, logo_texture, symbols_texture) {
                     _ if failed => Atlas::Failed,
-                    (Some(texture), Some(logo)) => Atlas::Ready {
+                    (Some(texture), Some(logo), Some(symbols)) => Atlas::Ready {
                         atlas,
                         texture,
                         logo,
+                        symbols,
                     },
                     _ => Atlas::Upload {
                         atlas,
                         logo,
+                        symbols,
                         atlas_texture,
                         logo_texture,
+                        symbols_texture,
                     },
                 }
             }
@@ -2979,6 +3065,7 @@ impl Menu {
         renderer.set_chat_input(chat);
         self.container_frame(renderer, pixel_size, window_size);
         self.dialog_frame(renderer, pixel_size);
+        self.mods_frame(renderer, pixel_size, window_size);
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
         if matches!(self.screen, Screen::Game) && self.game.should_pause() {
@@ -2991,7 +3078,7 @@ impl Menu {
             self.pause();
             match shown {
                 ShownMenu::Coming(_) => {}
-                ShownMenu::RutheniumOptions => self.open_settings(scale, SettingsOf::Ruthenium),
+                ShownMenu::RutheniumOptions(view) => self.open_hub(scale, view),
                 ShownMenu::GameOptions(page) => {
                     self.open_settings(scale, SettingsOf::Game);
                     if let Some(s) = &mut self.settings_screen {
@@ -3039,15 +3126,20 @@ impl Menu {
         let list = self.accounts.list();
         let face = face_of(list.first().and_then(|a| a.skin.as_ref()));
         let row_faces: Vec<Option<u32>> = list.iter().map(|a| face_of(a.skin.as_ref())).collect();
-        let (atlas, texture, logo) = match &self.atlas {
+        let (atlas, texture, logo, symbols) = match &self.atlas {
             Atlas::Ready {
                 atlas,
                 texture,
                 logo,
-            } if renderer.texture_ready(*texture) && renderer.texture_ready(*logo) => {
-                (Some(atlas), texture.index(), Some(logo.index()))
-            }
-            _ => (None, 0, None),
+                symbols,
+            } if renderer.texture_ready(*texture) && renderer.texture_ready(*logo) => (
+                Some(atlas),
+                texture.index(),
+                Some(logo.index()),
+                // (The slabs come without their symbols until those have arrived.)
+                renderer.texture_ready(*symbols).then(|| symbols.index()),
+            ),
+            _ => (None, 0, None, None),
         };
         self.shapes.clear();
         self.text.clear();
@@ -3060,7 +3152,7 @@ impl Menu {
         if self.session.is_none() {
             self.transition.end();
         }
-        let options = matches!(self.screen, Screen::Settings);
+        let options = matches!(self.screen, Screen::Settings | Screen::Hub);
         self.transition
             .step(self.game_menu_open() || self.death_veiled(), options, dt);
         if let Some(ShownMenu::Coming(share)) = self.shown_menu {
@@ -3070,6 +3162,7 @@ impl Menu {
             self.pause = None;
         }
         let mut settings_ev = None;
+        let mut hub_ev = None;
         // The bed screen's Leave Bed, over the chat, where vanilla's is at the HUD's scale.
         let bed = matches!(&self.screen, Screen::Chat(c) if c.in_bed());
         if bed {
@@ -3092,6 +3185,20 @@ impl Menu {
             }
             // Only the veil, going.
             Screen::Respawning => {}
+            Screen::HudEditor => {
+                self.mods
+                    .draw_bar(pointer, dt, atlas, &mut self.shapes, &mut self.text);
+            }
+            Screen::Hub => {
+                hub_ev = self.mods.draw_hub(
+                    pointer,
+                    dt,
+                    atlas,
+                    (logo, symbols),
+                    &mut self.shapes,
+                    &mut self.text,
+                );
+            }
             Screen::Paused => {
                 if let Some(p) = &mut self.pause {
                     let hit = pointer.and_then(|(x, y)| p.hit(x, y));
@@ -3185,6 +3292,9 @@ impl Menu {
         );
         if let Some(e) = settings_ev {
             self.settings_event(e);
+        }
+        if let Some(e) = hub_ev {
+            self.hub_event(e);
         }
         let missing = self.text.take_missing();
         self.take_in_glyphs(missing);
@@ -4061,9 +4171,8 @@ mod tests {
         press(&mut m, SCANCODE_DOWN, false, false, &clip);
         press(&mut m, SCANCODE_RETURN, false, false, &clip);
         assert!(matches!(m.screen, Screen::Settings));
-        // Ruthenium's own first; the next page is Video.
-        press(&mut m, SCANCODE_PAGE_DOWN, false, false, &clip);
-        assert_eq!(m.settings_screen.as_ref().unwrap().page(), 1);
+        // Video is the first page (Ruthenium's own settings are among vanilla's).
+        assert_eq!(m.settings_screen.as_ref().unwrap().page(), 0);
         // The frame rate, its second row, one step down from Unlimited; then VSync off
         // with Left.
         for _ in 0..2 {
@@ -4084,7 +4193,8 @@ mod tests {
         // F3 from anywhere shows on the screen too.
         m.toggle_frame_stats();
         let s = m.settings_screen.as_ref().unwrap();
-        assert_eq!(s.value(0), Some(1));
+        let stats = rows_of(&GAME).iter().position(|r| *r == Row::FrameStats);
+        assert_eq!(s.value(stats.unwrap()), Some(1));
         assert!(!path.exists(), "saved only after a pause or on leaving");
         press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
         assert!(matches!(m.screen, Screen::Title));
@@ -4118,20 +4228,22 @@ mod tests {
         key(&mut m, SCANCODE_RETURN);
         assert!(matches!(m.screen, Screen::Game));
         // The two options beside each other, and back to the menu from both.
-        for (moves, of, name) in [
-            (2, SettingsOf::Ruthenium, "Overlay"),
-            (3, SettingsOf::Game, "Video"),
-        ] {
+        for (moves, ruthenium) in [(2, true), (3, false)] {
             key(&mut m, SCANCODE_ESCAPE);
             for _ in 0..moves {
                 key(&mut m, SCANCODE_RIGHT);
             }
             m.transition = MenuTransition::at(1.0);
             key(&mut m, SCANCODE_RETURN);
-            assert!(matches!(m.screen, Screen::Settings) && m.game_menu_open());
-            assert_eq!(m.settings_of, of);
-            let screen = m.settings_screen.as_ref().unwrap();
-            assert_eq!(screen.sections[0].title, name);
+            assert!(m.game_menu_open());
+            if ruthenium {
+                assert!(matches!(m.screen, Screen::Hub) && m.settings_screen.is_none());
+            } else {
+                assert!(matches!(m.screen, Screen::Settings));
+                assert_eq!(m.settings_of, SettingsOf::Game);
+                let screen = m.settings_screen.as_ref().unwrap();
+                assert_eq!(screen.sections[0].title, "Video");
+            }
             // They come as the menu did.
             assert!(m.transition.shows() && !m.transition.menu_shows());
             key(&mut m, SCANCODE_ESCAPE);
@@ -4187,13 +4299,11 @@ mod tests {
     fn every_option_s_words_fit_at_every_menu_size() {
         let settings = Settings::default();
         let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
-        for of in [SettingsOf::Title, SettingsOf::Ruthenium, SettingsOf::Game] {
-            for factor in [0.9, 1.0, 1.15, 1.3] {
-                let scale = UiScale::sized(1600, 900, factor);
-                let sections = settings.sections(&of.groups());
-                let screen = SettingsScreen::paged(scale, &fonts, "x", sections);
-                assert!(screen.cut_off().is_empty(), "{of:?} {:?}", screen.cut_off());
-            }
+        for factor in [0.9, 1.0, 1.15, 1.3] {
+            let scale = UiScale::sized(1600, 900, factor);
+            let sections = settings.sections(&GAME);
+            let screen = SettingsScreen::paged(scale, &fonts, "x", sections);
+            assert!(screen.cut_off().is_empty(), "{:?}", screen.cut_off());
         }
     }
 
@@ -4204,7 +4314,7 @@ mod tests {
         assert_eq!(ShownMenu::parse("mc:4"), Some(ShownMenu::GameOptions(4)));
         assert_eq!(
             ShownMenu::parse("ruthenium"),
-            Some(ShownMenu::RutheniumOptions)
+            Some(ShownMenu::RutheniumOptions(HubView::Modules))
         );
         for bad in ["", "1.5", "-1", "x", "NaN", "mc:", "mc:9"] {
             assert_eq!(ShownMenu::parse(bad), None, "{bad}");

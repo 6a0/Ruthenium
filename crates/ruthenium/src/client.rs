@@ -98,6 +98,9 @@ pub struct Options {
     pub data_dir: Option<std::path::PathBuf>,
     /// The server list file (default: `servers.dat` in Ruthenium's data folder).
     pub servers_file: Option<std::path::PathBuf>,
+    /// Development: the HUD profile's file, whatever the data folder (pictures of the
+    /// HUD's modules run on a profile of their own).
+    pub hud_profile: Option<std::path::PathBuf>,
     /// Development: start on this menu screen (`servers`, `add`, `direct`, `delete`,
     /// `accounts`, `sign-in`, `code`, `sign-in-failed`, `sign-out`, `settings`).
     pub screen: Option<String>,
@@ -274,6 +277,7 @@ impl Options {
             screenshot_after: Duration::ZERO,
             data_dir: None,
             servers_file: None,
+            hud_profile: None,
             screen: None,
             select: None,
             capture: false,
@@ -675,10 +679,11 @@ impl Options {
                     );
                 }
                 "--servers-file" => o.servers_file = Some(value("a file")?.into()),
+                "--hud-profile" => o.hud_profile = Some(value("a file")?.into()),
                 "--game-menu" => {
                     let v = value("0 to 1, ruthenium, mc or mc:<page>")?;
                     o.game_menu = Some(crate::menu::ShownMenu::parse(&v).ok_or(format!(
-                        "--game-menu: not 0 to 1, ruthenium, mc or mc:<page>: {v}"
+                        "--game-menu: not 0 to 1, ruthenium, ruthenium:<modules|settings|info|crowd|a module's id>, mc or mc:<page>: {v}"
                     ))?);
                 }
                 "--screen" => o.screen = Some(value("a screen name")?),
@@ -831,11 +836,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         ruthenium_prepare::default_cache_dir(&env).as_deref(),
     );
     // Benchmarks run on the defaults, and so do screenshots unless given a data folder.
+    let kept = opts.bench_out.is_none() && (opts.screenshot.is_none() || opts.data_dir.is_some());
     let mut settings = match &data_dir {
-        Some(d)
-            if opts.bench_out.is_none()
-                && (opts.screenshot.is_none() || opts.data_dir.is_some()) =>
-        {
+        Some(d) if kept => {
             let mut f = SettingsFile::load(SettingsFile::path_in(d));
             f.import_mouse(crate::controls::vanilla_mouse);
             f.import_keys(crate::controls::vanilla_keys);
@@ -873,6 +876,14 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut menu = Menu::new(servers_file, accounts, settings);
     crate::menu::load_unifont(data_dir.as_ref().map(|d| d.join("game")));
     menu.set_command_history(data_dir.as_ref().map(|d| d.join("command_history.txt")));
+    // The HUD's modules are off unless a profile says otherwise: none is read where
+    // the settings are not.
+    let kept_in = data_dir.as_ref().filter(|_| kept);
+    menu.set_hud_profile(
+        opts.hud_profile
+            .clone()
+            .or_else(|| kept_in.map(|d| crate::menu::hud_profile_path(d))),
+    );
     ruthenium_sim::menu::creative::hotbars::set_path(
         data_dir.as_ref().map(|d| d.join("hotbar.nbt")),
     );
@@ -1764,6 +1775,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             if opts.stats {
                 print_line(&f, &c, &g, mode);
             }
+            if f.samples > 0 {
+                menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
+            }
             if renderer.overlay_mut().visible() && f.samples > 0 {
                 use std::fmt::Write as _;
                 mode_name.clear();
@@ -2270,7 +2284,7 @@ mod tests {
         assert_eq!(global(&m, Key::Keyboard(60)), None, "F3 is free now");
         assert_eq!(global(&m, Key::Mouse(1)), None);
         // While a row awaits a key the debug screen's is the row's; fullscreen is not.
-        let key_row = crate::settings::rows_of(&crate::settings::all_groups())
+        let key_row = crate::settings::rows_of(&crate::settings::GAME)
             .iter()
             .position(|r| *r == crate::settings::Row::Key(Binding::Forward));
         m.open_settings_named((1600, 900), key_row);

@@ -10,6 +10,7 @@
 
 mod container;
 pub mod dialog;
+mod extras;
 mod text;
 
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
+pub use self::extras::{ExtraText, HudExtras};
 use self::text::Words;
 pub use self::text::{HudFace, HudMemory, HudText, TextLine};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
@@ -363,6 +365,8 @@ pub struct HudView<'a> {
     pub options: HudOptions,
     /// The chat screen, while it is open over the HUD.
     pub chat: Option<&'a ChatInput>,
+    /// Ruthenium's own, over the game's HUD and under its words.
+    pub extras: Option<&'a HudExtras>,
 }
 
 /// The chat screen as the HUD draws it (`ChatScreen`): what is typed, the caret and
@@ -552,6 +556,9 @@ impl HudLayout {
         }
         self.effects(sprites, view);
         self.bosses(words);
+        if let Some(extras) = view.extras {
+            self.extras(extras);
+        }
         self.words(words);
     }
 
@@ -1079,6 +1086,7 @@ mod tests {
             now: Instant::now(),
             options,
             chat: None,
+            extras: None,
         };
         let mut memory = HudMemory::default();
         layout.build(&sprites, &font(), &(), &view, health, &mut memory);

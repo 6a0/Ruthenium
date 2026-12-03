@@ -311,6 +311,23 @@ impl InGame {
         }
     }
 
+    /// What the HUD's modules show of the keys: the movement and action bindings as the
+    /// game reads them now (none while a screen has the keys).
+    pub fn mod_keys(&self) -> ruthenium_mods::Keys {
+        let keys = self.keys();
+        ruthenium_mods::Keys {
+            forward: keys.forward,
+            left: keys.left,
+            back: keys.backward,
+            right: keys.right,
+            jump: keys.jump,
+            sneak: keys.shift,
+            sprint: keys.sprint,
+            attack: self.attack_down(),
+            use_item: self.use_down(),
+        }
+    }
+
     /// Relative mouse motion (SDL's `xrel`, `yrel`).
     pub fn mouse_moved(&mut self, dx: f32, dy: f32) {
         self.motion.moved(dx, dy, self.focused);

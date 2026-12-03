@@ -154,20 +154,20 @@ const NOTHING: &str = "Nothing here yet";
 /// keyboard.
 const SLIDE_TAU: f32 = 0.08;
 
-const CARD_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.035];
+pub(super) const CARD_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.035];
 const ROW_HOVER: [f32; 4] = [0.92, 0.94, 1.0, 0.05];
 const TAB_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.04];
 const TAB_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.12];
-const HAIRLINE: [f32; 4] = [0.85, 0.88, 1.0, 0.09];
-const ACCENT: [f32; 4] = [0.45, 0.62, 1.0, 0.92];
-const TRACK_OFF: [f32; 4] = [0.75, 0.8, 1.0, 0.16];
-const KNOB: [f32; 4] = [0.97, 0.98, 1.0, 1.0];
+pub(super) const HAIRLINE: [f32; 4] = [0.85, 0.88, 1.0, 0.09];
+pub(super) const ACCENT: [f32; 4] = [0.45, 0.62, 1.0, 0.92];
+pub(super) const TRACK_OFF: [f32; 4] = [0.75, 0.8, 1.0, 0.16];
+pub(super) const KNOB: [f32; 4] = [0.97, 0.98, 1.0, 1.0];
 const SEGMENTS: [f32; 4] = [0.6, 0.66, 0.85, 0.12];
-const SEGMENT_ON: [f32; 4] = [0.88, 0.92, 1.0, 0.24];
+pub(super) const SEGMENT_ON: [f32; 4] = [0.88, 0.92, 1.0, 0.24];
 const SEGMENT_HOVER: [f32; 4] = [0.88, 0.92, 1.0, 0.07];
 /// A key shared with another binding: its pill and text.
 const CONFLICT: [f32; 4] = [1.0, 0.78, 0.3, 0.22];
-const CONFLICT_TEXT: [f32; 4] = [1.0, 0.86, 0.55, 1.0];
+pub(super) const CONFLICT_TEXT: [f32; 4] = [1.0, 0.86, 0.55, 1.0];
 /// A row awaiting a key: its pill and ring.
 const CAPTURE_FILL: [f32; 4] = [0.45, 0.62, 1.0, 0.3];
 
@@ -349,7 +349,7 @@ impl Tabs {
 }
 
 /// Slow at both ends.
-fn smooth(t: f32) -> f32 {
+pub(super) fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -386,6 +386,9 @@ pub struct SettingsScreen {
     capture_detail: Text,
     pointer: Option<(f32, f32)>,
     still: bool,
+    /// Where the rows show when the screen is a part of another ([`Self::framed`]):
+    /// it has no title and no Done then.
+    frame: Option<Rect>,
 }
 
 impl SettingsScreen {
@@ -396,7 +399,30 @@ impl SettingsScreen {
         name: &str,
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
-        SettingsScreen::with(scale, fonts, name, sections, false)
+        SettingsScreen::with(scale, fonts, name, sections, false, None)
+    }
+
+    /// Only the rows, scrolling in `frame` (UI units): a part of another screen, which
+    /// has the title and the way out. A section without a title has no header.
+    pub fn framed(
+        scale: UiScale,
+        fonts: &Fonts,
+        frame: Rect,
+        sections: Vec<SectionSpec>,
+    ) -> SettingsScreen {
+        SettingsScreen::with(scale, fonts, "", sections, false, Some(frame))
+    }
+
+    /// Where a framed screen's rows show from the next [`Self::layout`] on.
+    pub fn set_frame(&mut self, frame: Rect) {
+        self.frame = Some(frame);
+    }
+
+    /// The page that shows fades in again (the screen came back into view).
+    pub fn fade_in(&mut self) {
+        if !self.still {
+            self.pages[self.page].shown = 0.0;
+        }
     }
 
     /// The same with a page for each section, and the carousel of their names.
@@ -406,7 +432,7 @@ impl SettingsScreen {
         name: &str,
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
-        SettingsScreen::with(scale, fonts, name, sections, true)
+        SettingsScreen::with(scale, fonts, name, sections, true, None)
     }
 
     fn with(
@@ -415,6 +441,7 @@ impl SettingsScreen {
         name: &str,
         sections: Vec<SectionSpec>,
         paged: bool,
+        frame: Option<Rect>,
     ) -> SettingsScreen {
         let n: usize = sections.iter().map(|s| s.settings.len()).sum();
         let pages = if paged { sections.len().max(1) } else { 1 };
@@ -469,6 +496,7 @@ impl SettingsScreen {
             capture_detail: blank(),
             pointer: None,
             still: false,
+            frame,
             sections,
         };
         screen.pages[0].shown = 1.0;
@@ -537,6 +565,17 @@ impl SettingsScreen {
             w,
             h: (y0 - FOOTER_GAP - top).max(ROW_H),
         };
+        if let Some(frame) = self.frame {
+            self.area = frame;
+            self.done.rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            };
+            // (Done is the last control.)
+            self.states.set_enabled(self.states.len() - 1, false);
+        }
         let old = std::mem::take(&mut self.rows);
         self.headers.clear();
         let mut y = 0.0;
@@ -547,7 +586,7 @@ impl SettingsScreen {
             } else if k > 0 {
                 y += SECTION_GAP;
             }
-            if self.tabs.is_none() {
+            if self.tabs.is_none() && !section.title.is_empty() {
                 self.headers.push(Header {
                     text: Text::new(
                         fonts,
@@ -1167,7 +1206,7 @@ impl SettingsScreen {
     /// Adds the screen's shapes and text.
     pub fn draw(&self, shapes: &mut ShapeList, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
         let s = &self.scale;
-        if let Some(atlas) = atlas {
+        if let Some(atlas) = atlas.filter(|_| self.frame.is_none()) {
             let title = Rect {
                 x: 0.0,
                 y: if self.tabs.is_some() { TITLE_Y } else { 36.0 },
@@ -1186,6 +1225,9 @@ impl SettingsScreen {
         }
         shapes.set_clip(Clip::NONE);
         text.set_clip(Clip::NONE);
+        if self.frame.is_some() {
+            return;
+        }
         let n = self.rows.len();
         draw_button(
             shapes,

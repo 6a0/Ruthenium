@@ -16,8 +16,8 @@ use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
 use ruthenium_ui::hud::dialog::DialogLayers;
 use ruthenium_ui::hud::{
-    ChatInput, ChatShown, ContainerDraw, HudHealth, HudLayout, HudMemory, HudOptions, HudSprites,
-    HudView,
+    ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudLayout, HudMemory, HudOptions,
+    HudSprites, HudView,
 };
 use ruthenium_ui::{GuiScale, Quad, Sprites};
 
@@ -261,6 +261,9 @@ pub(crate) struct Hud {
     /// The dialog was gathered without a world this frame (during the configuration):
     /// it is drawn alone, over the menus' background, without its items.
     dialog_alone: bool,
+    /// What the client lays out over the HUD for the next frame
+    /// ([`crate::Renderer::hud_extras`]): each frame's [`Self::gather`] takes them.
+    extras: HudExtras,
 }
 
 /// One layer of a dialog's screen, made ready to draw: the quads under its items, its
@@ -336,7 +339,13 @@ impl Hud {
             dialog: DialogLayers::default(),
             dialog_drawn: Vec::new(),
             dialog_alone: false,
+            extras: HudExtras::new(),
         }
+    }
+
+    /// The next frame's extras, to fill.
+    pub fn extras_mut(&mut self) -> &mut HudExtras {
+        &mut self.extras
     }
 
     /// Whether a dialog's screen was laid out for this frame.
@@ -585,6 +594,7 @@ impl Hud {
         // (Whether or not it is drawn: `Hud.tick`.)
         self.vignette.update(frame.epoch, frame.ticks, light);
         let Some((_, sprites)) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0)) else {
+            self.extras.clear();
             return;
         };
         let scale = GuiScale::new(size[0], size[1], params.gui_scale, false);
@@ -597,6 +607,7 @@ impl Hud {
             now: params.now,
             options: params.options,
             chat,
+            extras: (!self.extras.is_empty()).then_some(&self.extras),
         };
         if !self
             .keys_seen
@@ -618,6 +629,8 @@ impl Hud {
             &mut self.health,
             &mut self.memory,
         );
+        // (Laid out for this frame alone.)
+        self.extras.clear();
         // An item in use shows it in its slot too: the selected one, or the other hand's.
         let r = &frame.player.first_person;
         let using = r.using.map(|off_hand| {

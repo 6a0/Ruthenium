@@ -928,6 +928,9 @@ struct Game {
     held_keys: Keys,
     /// The world is hardcore (the login says).
     hardcore: bool,
+    /// The server reduces the debug information (the login's, then entity events 22
+    /// and 23).
+    reduced_debug_info: bool,
     /// The HUD's own counters (`Hud.tick`), and what it says in words.
     hud: crate::hud::HudState,
     hud_text: HudTextState,
@@ -1195,6 +1198,7 @@ impl Game {
             bed_screen: false,
             held_keys: Keys::default(),
             hardcore: false,
+            reduced_debug_info: false,
             hud: crate::hud::HudState::continuing(),
             hud_text: HudTextState::default(),
             chat_types: ChatTypes::default(),
@@ -1623,6 +1627,8 @@ impl Game {
         });
         let own_skin = &self.own_skin;
         let (hud, hardcore) = (&self.hud, self.hardcore);
+        let reduced_debug_info = self.reduced_debug_info;
+        let ping = self.players.get(self.uuid).map(|info| info.latency);
         let (hud_text, players) = (&mut self.hud_text, &self.players);
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
         let (own_name, list, faces) = (&self.name, self.player_list, self.online_mode);
@@ -1689,6 +1695,9 @@ impl Game {
                 r.parts = self.information.model_parts;
                 r.left_handed = self.information.main_hand == MainHand::Left;
                 f.hud.fill(hud, p, hardcore, r.left_handed, target_alive);
+                f.hud.ping = ping;
+                f.hud.reduced_debug_info = reduced_debug_info;
+                f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
                 hud_text.fill(
                     &mut f.hud.texts,
                     hud.highlight(),
@@ -2710,6 +2719,7 @@ impl Game {
                 world.player.entity_id = login.player_id;
                 world.player.show_death_screen = login.show_death_screen;
                 self.hardcore = login.hardcore;
+                self.reduced_debug_info = login.reduced_debug_info;
                 self.online_mode = login.online_mode;
                 self.world = Some(world);
                 // A new chat session for every login, once its key pair is had.
@@ -3463,6 +3473,9 @@ impl Game {
                                 w.player.complete_using_item(&env);
                             }
                         }
+                        // `Player.handleEntityEvent`: the debug information is
+                        // reduced (22) or whole again (23).
+                        22 | 23 => self.reduced_debug_info = event == 22,
                         24..=28 => {
                             w.player.permission_level = i32::from(event) - 24;
                             self.suggest.changed();

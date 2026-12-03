@@ -1,0 +1,497 @@
+//! What a HUD module is.
+//!
+//! A module has a stable id (its name in a profile), a name and a line about it for the
+//! screens, a default placement, a list of settings, and a way to draw itself from a
+//! [`HudCtx`]: a read-only picture of what the client knows. That is all a module gets:
+//! it cannot press a key, send a packet or change the game.
+//!
+//! Whether a module may show is not its own business either ([`hidden`]): the player
+//! turned it on, the HUD is not hidden, the server does not forbid it (only modules that
+//! are [`Policy::ServerDependent`] can be forbidden; what Ruthenium holds to be unfair is
+//! not written at all), and what it needs to know is not withheld (a module that shows
+//! where the player is hides when the server reduces the debug information, as the
+//! game's own debug screen does).
+
+use ruthenium_ui::hud::HudExtras;
+use ruthenium_ui::modern::Symbol;
+
+use crate::place::Placement;
+
+/// Whether servers have a say about a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// It shows the player nothing the game does not show already: always allowed.
+    Safe,
+    /// A server may turn it off; `default_on` is how it starts where none has said.
+    ServerDependent { default_on: bool },
+}
+
+/// What a module is about: the screens list the modules of one together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    /// How the game runs: frame rate, latency.
+    Performance,
+    /// What the player presses.
+    Input,
+    /// Where the player is.
+    World,
+}
+
+impl Category {
+    /// Every category, in the order the screens list them.
+    pub const ALL: [Category; 3] = [Category::Performance, Category::Input, Category::World];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Performance => "Performance",
+            Category::Input => "Input",
+            Category::World => "World",
+        }
+    }
+}
+
+/// What a module needs to know that a server may withhold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataReq(u8);
+
+impl DataReq {
+    /// Nothing a server withholds: the frame rate, the keys, the player's own state.
+    pub const NONE: DataReq = DataReq(0);
+    /// Where the player is: coordinates, direction, speed, biome.
+    pub const WORLD_POSITION: DataReq = DataReq(1);
+    /// Light levels.
+    pub const LIGHT: DataReq = DataReq(2);
+
+    pub const fn with(self, other: DataReq) -> DataReq {
+        DataReq(self.0 | other.0)
+    }
+
+    pub const fn needs(self, other: DataReq) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+/// The modules a server has turned off, by id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerPolicy {
+    pub disabled: Vec<String>,
+}
+
+impl ServerPolicy {
+    pub fn allows(&self, id: &str) -> bool {
+        !self.disabled.iter().any(|d| d == id)
+    }
+}
+
+/// What decides, besides the player, whether modules show.
+#[derive(Debug, Clone, Copy)]
+pub struct Gate<'a> {
+    /// The HUD is hidden (F1).
+    pub hud_hidden: bool,
+    /// The server reduces the debug information (`reducedDebugInfo`).
+    pub reduced_debug_info: bool,
+    pub server: &'a ServerPolicy,
+}
+
+/// Why a module does not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hidden {
+    /// The player has it off.
+    Off,
+    HudHidden,
+    /// The server does not allow it.
+    Server,
+    /// The server withholds what it shows.
+    ReducedDebugInfo,
+}
+
+impl Hidden {
+    /// For the editor, under a module that does not show.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Hidden::Off => "Off",
+            Hidden::HudHidden => "The HUD is hidden",
+            Hidden::Server => "Not allowed on this server",
+            Hidden::ReducedDebugInfo => "This server reduces debug info",
+        }
+    }
+}
+
+/// Why `module` does not show, if it does not; see the module docs.
+pub fn hidden(module: &dyn HudModule, enabled: bool, gate: &Gate<'_>) -> Option<Hidden> {
+    if !enabled {
+        return Some(Hidden::Off);
+    }
+    if matches!(module.policy(), Policy::ServerDependent { .. }) && !gate.server.allows(module.id())
+    {
+        return Some(Hidden::Server);
+    }
+    let needs = module.requires();
+    if gate.reduced_debug_info
+        && (needs.needs(DataReq::WORLD_POSITION) || needs.needs(DataReq::LIGHT))
+    {
+        return Some(Hidden::ReducedDebugInfo);
+    }
+    gate.hud_hidden.then_some(Hidden::HudHidden)
+}
+
+/// What a setting is set with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// On (1) or off (0).
+    Switch,
+    /// One of these: each one's name in a profile and on the screen.
+    Choice(&'static [(&'static str, &'static str)]),
+    /// A whole number from `min` to `max` in steps of `step`, shown with `suffix`;
+    /// the value counts the steps from `min`.
+    Slider {
+        min: i32,
+        max: i32,
+        step: i32,
+        suffix: &'static str,
+    },
+}
+
+impl Kind {
+    /// How many values there are.
+    pub fn values(&self) -> usize {
+        match *self {
+            Kind::Switch => 2,
+            Kind::Choice(options) => options.len(),
+            Kind::Slider { min, max, step, .. } => ((max - min) / step.max(1)) as usize + 1,
+        }
+    }
+}
+
+/// One setting of a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingDef {
+    /// Its name in a profile.
+    pub key: &'static str,
+    pub label: &'static str,
+    /// A line saying what it does.
+    pub detail: &'static str,
+    pub kind: Kind,
+    pub default: usize,
+}
+
+impl SettingDef {
+    pub const fn switch(
+        key: &'static str,
+        label: &'static str,
+        detail: &'static str,
+        on: bool,
+    ) -> SettingDef {
+        SettingDef {
+            key,
+            label,
+            detail,
+            kind: Kind::Switch,
+            default: on as usize,
+        }
+    }
+
+    pub const fn choice(
+        key: &'static str,
+        label: &'static str,
+        detail: &'static str,
+        options: &'static [(&'static str, &'static str)],
+    ) -> SettingDef {
+        SettingDef {
+            key,
+            label,
+            detail,
+            kind: Kind::Choice(options),
+            default: 0,
+        }
+    }
+}
+
+/// The frame rate over the last second or so.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fps {
+    pub average: f32,
+    /// The rate of the slowest hundredth of the frames.
+    pub low_1: f32,
+}
+
+/// The movement and action bindings: whether each is held (a toggled one: on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Keys {
+    pub forward: bool,
+    pub left: bool,
+    pub back: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub sneak: bool,
+    pub sprint: bool,
+    pub attack: bool,
+    pub use_item: bool,
+}
+
+/// What the keys of [`Keys`] are called, as short as the binding's key can be named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyNames {
+    pub forward: String,
+    pub left: String,
+    pub back: String,
+    pub right: String,
+    pub attack: String,
+    pub use_item: String,
+}
+
+impl Default for KeyNames {
+    /// The default bindings' keys.
+    fn default() -> KeyNames {
+        KeyNames {
+            forward: "W".into(),
+            left: "A".into(),
+            back: "S".into(),
+            right: "D".into(),
+            attack: "LMB".into(),
+            use_item: "RMB".into(),
+        }
+    }
+}
+
+/// Where the player is, as its last tick left it (what the debug screen shows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Whereabouts<'a> {
+    /// The player's feet.
+    pub position: [f64; 3],
+    /// Its yaw in degrees, the game's way: 0 looks south (+Z), 90 west.
+    pub yaw: f32,
+    /// The name of the biome its feet are in, as the player's language has it; `None`
+    /// where no chunk is loaded.
+    pub biome: Option<&'a str>,
+}
+
+/// What the modules may read. A value that is not known is `None`: its module shows
+/// nothing then, except in the editor ([`HudCtx::preview`]).
+#[derive(Debug, Clone, Copy)]
+pub struct HudCtx<'a> {
+    pub fps: Option<Fps>,
+    /// The player's own latency as the server's player list has it, in milliseconds.
+    pub ping: Option<i32>,
+    /// Presses of the attack and of the use binding within the last second.
+    pub cps: [u32; 2],
+    pub keys: Keys,
+    pub key_names: &'a KeyNames,
+    /// Where the player is (`None`: not in a world).
+    pub place: Option<Whereabouts<'a>>,
+    /// The HUD editor is open: a module with nothing to show shows what it could.
+    pub preview: bool,
+}
+
+/// How wide text is in the HUD's font, in GUI units.
+pub trait Measure {
+    fn width(&self, text: &str) -> f32;
+}
+
+impl Measure for ruthenium_assets::Font {
+    fn width(&self, text: &str) -> f32 {
+        ruthenium_ui::hud::text_width(self, text) as f32
+    }
+}
+
+/// What a module draws with: fills and lines of text, from its own top left corner in GUI
+/// units at a scale of 1. The layout moves and sizes them to the module's placement.
+#[allow(missing_debug_implementations)]
+pub struct Painter<'a> {
+    pub(crate) measure: &'a dyn Measure,
+    pub(crate) out: &'a mut HudExtras,
+}
+
+/// The height of a line of text's glyphs, and of a line.
+pub const GLYPH_HEIGHT: f32 = 8.0;
+pub const LINE_HEIGHT: f32 = 9.0;
+
+impl Painter<'_> {
+    /// A rectangle from `(x, y)`, `w` by `h`, in `0xAARRGGBB`.
+    pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        self.out.fill(x, y, x + w, y + h, color);
+    }
+
+    pub fn text(
+        &mut self,
+        text: std::fmt::Arguments<'_>,
+        x: f32,
+        y: f32,
+        color: u32,
+        shadow: bool,
+    ) {
+        self.out.text(text, x, y, color, shadow);
+    }
+
+    pub fn width(&self, text: &str) -> f32 {
+        self.measure.width(text)
+    }
+}
+
+/// See the module docs.
+pub trait HudModule: std::fmt::Debug + Sync {
+    /// Its name in profiles and in a server's policy: never changed.
+    fn id(&self) -> &'static str;
+    fn name(&self) -> &'static str;
+    /// A line saying what it shows.
+    fn about(&self) -> &'static str;
+    fn category(&self) -> Category;
+    /// What stands for it on its slab in Ruthenium Options.
+    fn symbol(&self) -> Symbol;
+    fn policy(&self) -> Policy {
+        Policy::Safe
+    }
+    fn requires(&self) -> DataReq {
+        DataReq::NONE
+    }
+    /// Where it stands until it is moved.
+    fn default_placement(&self) -> Placement;
+    fn settings(&self) -> &'static [SettingDef] {
+        &[]
+    }
+    /// Draws itself with `values` (one for each of its settings) and says how large it
+    /// is; `None` (having drawn nothing) while it has nothing to show.
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]>;
+}
+
+/// Every module there is, in the order they are drawn and listed.
+pub static MODULES: [&dyn HudModule; 5] = [
+    &crate::modules::FpsCounter,
+    &crate::modules::Ping,
+    &crate::modules::ClicksPerSecond,
+    &crate::modules::Keystrokes,
+    &crate::modules::Coordinates,
+];
+
+/// The module with this id, by its place in [`MODULES`].
+pub fn by_id(id: &str) -> Option<usize> {
+    MODULES.iter().position(|m| m.id() == id)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Every character six units wide, as the game's digits are.
+    pub(crate) struct Sixes;
+
+    impl Measure for Sixes {
+        fn width(&self, text: &str) -> f32 {
+            6.0 * text.chars().count() as f32
+        }
+    }
+
+    /// A module a server may turn off that shows where the player is.
+    #[derive(Debug)]
+    struct StandIn;
+
+    impl HudModule for StandIn {
+        fn id(&self) -> &'static str {
+            "stand_in"
+        }
+        fn name(&self) -> &'static str {
+            "Stand-in"
+        }
+        fn about(&self) -> &'static str {
+            ""
+        }
+        fn category(&self) -> Category {
+            Category::Performance
+        }
+        fn symbol(&self) -> Symbol {
+            Symbol::Gauge
+        }
+        fn policy(&self) -> Policy {
+            Policy::ServerDependent { default_on: true }
+        }
+        fn requires(&self) -> DataReq {
+            DataReq::WORLD_POSITION
+        }
+        fn default_placement(&self) -> Placement {
+            Placement::new(crate::Anchor::TopLeft, 0.0, 0.0)
+        }
+        fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_module_shows_when_the_player_the_server_and_the_hud_let_it() {
+        let open = ServerPolicy::default();
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &open,
+        };
+        let fps = MODULES[by_id("fps").unwrap()];
+        assert_eq!(hidden(fps, true, &gate), None);
+        assert_eq!(hidden(fps, false, &gate), Some(Hidden::Off));
+        let f1 = Gate {
+            hud_hidden: true,
+            ..gate
+        };
+        assert_eq!(hidden(fps, true, &f1), Some(Hidden::HudHidden));
+        // A server cannot turn a safe module off, and less debug information hides only
+        // what shows where the player is.
+        let strict = ServerPolicy {
+            disabled: vec!["fps".into(), "stand_in".into(), "coordinates".into()],
+        };
+        let forbidding = Gate {
+            server: &strict,
+            ..gate
+        };
+        assert_eq!(hidden(fps, true, &forbidding), None);
+        assert_eq!(
+            hidden(&StandIn, true, &forbidding),
+            Some(Hidden::Server)
+        );
+        let reduced = Gate {
+            reduced_debug_info: true,
+            ..gate
+        };
+        assert_eq!(hidden(fps, true, &reduced), None);
+        assert_eq!(
+            hidden(&StandIn, true, &reduced),
+            Some(Hidden::ReducedDebugInfo)
+        );
+        assert_eq!(hidden(&StandIn, true, &gate), None);
+        // The coordinates are the player's own: no server turns them off, but they hide
+        // with the debug screen's.
+        let coordinates = MODULES[by_id("coordinates").unwrap()];
+        assert_eq!(hidden(coordinates, true, &forbidding), None);
+        assert_eq!(
+            hidden(coordinates, true, &reduced),
+            Some(Hidden::ReducedDebugInfo)
+        );
+    }
+
+    #[test]
+    fn modules_have_ids_of_their_own_and_settings_that_start_within_range() {
+        for (i, m) in MODULES.iter().enumerate() {
+            assert_eq!(by_id(m.id()), Some(i), "{} is not another's id", m.id());
+            assert!(
+                m.id().chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{} can be a bare TOML key",
+                m.id()
+            );
+            let settings = m.settings();
+            for (j, s) in settings.iter().enumerate() {
+                assert!(s.default < s.kind.values(), "{}.{}", m.id(), s.key);
+                assert!(
+                    !["enabled", "place"].contains(&s.key)
+                        && settings[..j].iter().all(|o| o.key != s.key),
+                    "{}.{} is a key of its own",
+                    m.id(),
+                    s.key
+                );
+            }
+        }
+        let slider = Kind::Slider {
+            min: 10,
+            max: 100,
+            step: 5,
+            suffix: "%",
+        };
+        assert_eq!(slider.values(), 19);
+    }
+}
