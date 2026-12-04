@@ -30,7 +30,7 @@ impl Clipboard for Window {
 use ruthenium_render::{GuiFrame, Renderer};
 use ruthenium_ui::logo::Logo;
 use ruthenium_ui::modern::{
-    AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Ease, Field, FormButton,
+    AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, Field, FormButton,
     FormScreen, FormSpec, Key, MenuTransition, PauseScreen, Presence, SettingsEvent,
     SettingsScreen, ShapeList, SymbolSheet, TitleScreen, UiScale, WEIGHTS,
 };
@@ -257,6 +257,7 @@ fn sign_in_spec(stage: &Stage) -> FormSpec {
     FormSpec {
         title: title.into(),
         message,
+        centre: Default::default(),
         code,
         fields: Vec::new(),
         buttons,
@@ -773,11 +774,13 @@ impl Menu {
         eprintln!("[menu] the level loading form");
         self.preserve_chat();
         let title = self.server_name.clone();
-        self.session_form(
+        // (Where the connecting screen had its stage.)
+        self.session_form_at(
             FormKind::Playing,
             &title,
             &["Loading the world..."],
             vec![button("Disconnect", Action::Cancel)],
+            Centre::Message,
         );
     }
 
@@ -1061,6 +1064,18 @@ impl Menu {
         lines: &[&str],
         buttons: Vec<FormButton>,
     ) {
+        self.session_form_at(kind, title, lines, buttons, Centre::Form);
+    }
+
+    /// A session's form with `centre` in the middle of the screen.
+    fn session_form_at(
+        &mut self,
+        kind: FormKind,
+        title: &str,
+        lines: &[&str],
+        buttons: Vec<FormButton>,
+        centre: Centre,
+    ) {
         let Some(scale) = self.scale else { return };
         // (A chat screen is interrupted: its draft is kept.)
         self.chat_removed(ExitReason::Interrupted);
@@ -1077,6 +1092,7 @@ impl Menu {
         let spec = FormSpec {
             title: title.into(),
             message,
+            centre,
             code: None,
             fields: Vec::new(),
             buttons,
@@ -1085,13 +1101,15 @@ impl Menu {
         self.screen = Screen::Form(kind, Box::new(form), PackStatus::Prompt);
     }
 
+    /// The connecting screen, its stage in the middle of the screen.
     fn connecting_form(&mut self, stage: NetStage) {
         let title = self.server_name.clone();
-        self.session_form(
+        self.session_form_at(
             FormKind::Connecting,
             &title,
             &[crate::join::stage_text(stage)],
             vec![button("Cancel", Action::Cancel)],
+            Centre::Message,
         );
     }
 
@@ -1905,6 +1923,7 @@ impl Menu {
                 FormSpec {
                     title: String::new(),
                     message: Vec::new(),
+                    centre: Default::default(),
                     code: None,
                     fields: Vec::new(),
                     buttons: Vec::new(),
@@ -1971,6 +1990,7 @@ impl Menu {
                     }
                     .into(),
                     message: Vec::new(),
+                    centre: Default::default(),
                     code: None,
                     fields: vec![name_field(&e.name), addr_field(&e.ip)],
                     buttons: vec![
@@ -1985,6 +2005,7 @@ impl Menu {
                 FormSpec {
                     title: "Direct Connect".into(),
                     message: Vec::new(),
+                    centre: Centre::Field,
                     code: None,
                     fields: vec![addr_field(&self.settings.settings.last_server)],
                     buttons: vec![
@@ -2003,6 +2024,7 @@ impl Menu {
                             format!("'{}' will be removed from your list.", e.name),
                             "This can't be undone.".into(),
                         ],
+                        centre: Default::default(),
                         code: None,
                         fields: Vec::new(),
                         buttons: vec![
@@ -2024,6 +2046,7 @@ impl Menu {
                             format!("{} will be signed out of Ruthenium.", a.name),
                             "You can sign in again at any time.".into(),
                         ],
+                        centre: Default::default(),
                         code: None,
                         fields: Vec::new(),
                         buttons: vec![
@@ -4610,5 +4633,45 @@ mod tests {
         assert!(matches!(m.screen, Screen::Servers));
         press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
         assert!(matches!(m.screen, Screen::Title));
+    }
+
+    #[test]
+    fn direct_connect_joins_a_saved_server_under_its_name() {
+        let (_tmp, dir) = temp("servers");
+        let path = dir.join("servers.dat");
+        let mut list = ServerList::default();
+        list.add(ServerEntry::new("doss", "siegelands.org"), false);
+        list.add(ServerEntry::new("Minecraft Server", "other.example"), true);
+        list.save(&path).unwrap();
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(
+            Some(path.clone()),
+            Accounts::disabled(),
+            SettingsFile::transient(),
+        );
+        m.layout((1600, 900));
+        m.act(Action::Multiplayer, None, &clip);
+        // The same server as saved, written otherwise: the host's case and the default
+        // port don't matter.
+        for typed in ["siegelands.org", "Siegelands.ORG", " siegelands.org:25565"] {
+            m.act(Action::DirectConnect, None, &clip);
+            press(&mut m, SCANCODE_A, false, true, &clip);
+            m.text_input(typed);
+            press(&mut m, SCANCODE_RETURN, false, false, &clip);
+            assert_eq!(
+                (m.server_name.as_str(), m.server_address.as_str()),
+                ("doss", "siegelands.org"),
+                "{typed:?}"
+            );
+            press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        }
+        // Nothing new is remembered; another port is another server.
+        assert_eq!(ServerList::load(&path).hidden.len(), 1);
+        m.act(Action::DirectConnect, None, &clip);
+        press(&mut m, SCANCODE_A, false, true, &clip);
+        m.text_input("siegelands.org:25570");
+        press(&mut m, SCANCODE_RETURN, false, false, &clip);
+        assert_eq!(m.server_name, "Minecraft Server");
+        assert_eq!(ServerList::load(&path).hidden[0].ip, "siegelands.org:25570");
     }
 }

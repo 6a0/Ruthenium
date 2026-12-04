@@ -231,6 +231,19 @@ impl Fonts {
             let (shape, bbox) = unifont::outline(self.fallback()?.unifont?, c, bold)?;
             return Some((shape, bbox, unifont::ROWS_PER_EM));
         }
+        let (bbox, em) = self.glyph_box((id, glyph))?;
+        let shape = fdsm_ttf_parser::load_shape_from_face(self.face_of(id)?, GlyphId(glyph))?;
+        Some((shape, bbox, em))
+    }
+
+    /// A glyph's box (`x_min, y_min, x_max, y_max`, its font's units, y up) and the
+    /// units to the em; none for a glyph without ink.
+    fn glyph_box(&self, (id, glyph): (FaceId, u16)) -> Option<([f64; 4], f64)> {
+        if let FaceId::Unifont { plane, bold } = id {
+            let c = unifont::char_of(plane, glyph)?;
+            let (_, bbox) = unifont::outline(self.fallback()?.unifont?, c, bold)?;
+            return Some((bbox, unifont::ROWS_PER_EM));
+        }
         let face = self.face_of(id)?;
         let gid = GlyphId(glyph);
         // A variable font's set weight moves the outline from its stored box: measure it.
@@ -239,9 +252,29 @@ impl Fonts {
         } else {
             face.glyph_bounding_box(gid)?
         };
-        let shape = fdsm_ttf_parser::load_shape_from_face(face, gid)?;
         let bbox = [bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max].map(f64::from);
-        Some((shape, bbox, f64::from(face.units_per_em())))
+        Some((bbox, f64::from(face.units_per_em())))
+    }
+
+    /// The box round a shaped line's ink (`x_min, y_min, x_max, y_max`), in pixels from
+    /// its origin with y down; none for a line without ink.
+    pub fn ink(&self, line: &Line) -> Option<[f32; 4]> {
+        line.glyphs
+            .iter()
+            .filter_map(|g| {
+                let (b, em) = self.glyph_box(g.key())?;
+                let k = (f64::from(line.size) / em) as f32;
+                let b = b.map(|v| v as f32 * k);
+                Some([g.x + b[0], g.y - b[3], g.x + b[2], g.y - b[1]])
+            })
+            .reduce(|a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
     }
 
     pub fn weights(&self) -> impl Iterator<Item = Weight> + '_ {
@@ -919,6 +952,31 @@ impl TextList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lines_ink_is_measured_round_its_glyphs() {
+        let fonts = Fonts::new(&[Weight::SEMIBOLD]);
+        let style = TextStyle {
+            size: 100.0,
+            weight: Weight::SEMIBOLD,
+            tracking: 0.0,
+        };
+        let cap = fonts.cap_height(Weight::SEMIBOLD) * 100.0;
+        // A capital stands on the baseline and reaches the cap height.
+        let [x0, y0, x1, y1] = fonts.ink(&fonts.shape("H", style)).unwrap();
+        assert!((y0 + cap).abs() < 1.0 && y1.abs() < 1.0, "{y0} {y1}");
+        assert!(x0 > 0.0 && x1 < fonts.shape("H", style).width);
+        // An arrow sits lower than the capitals' middle: centring it by its ink, not
+        // its capitals, is what puts it in the middle of its button.
+        for arrow in ["\u{2039}", "\u{203a}"] {
+            let [_, y0, _, y1] = fonts.ink(&fonts.shape(arrow, style)).unwrap();
+            assert!(0.5 * (y0 + y1) > -0.5 * cap + 2.0, "{arrow}: {y0} {y1}");
+        }
+        // Two glyphs: one box round both.
+        let [a0, _, a1, _] = fonts.ink(&fonts.shape("HH", style)).unwrap();
+        assert!((a0 - x0).abs() < 0.01 && a1 > x1 + 50.0);
+        assert_eq!(fonts.ink(&fonts.shape(" ", style)), None);
+    }
 
     #[test]
     fn shapes_with_kerning_and_tracking() {

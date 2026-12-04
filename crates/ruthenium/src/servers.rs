@@ -481,10 +481,17 @@ impl Servers {
         self.dirty = true;
     }
 
-    /// Direct Connect: remembers an address not in the list as a hidden server (as
-    /// vanilla does) and returns the entry to join.
+    /// Direct Connect: joins the entry saved for the address, so it joins under the
+    /// name the player gave it; an address not in the list is remembered as a hidden
+    /// server (as vanilla does). The address matches as typed, else as the same server
+    /// (the host in any case, the default port written or not), shown entries first.
     pub fn direct(&mut self, ip: &str) -> ServerEntry {
         if let Some(s) = self.list.find(ip) {
+            return s.clone();
+        }
+        let key = crate::menu::server_key(ip);
+        let same = |s: &&ServerEntry| crate::menu::server_key(&s.ip) == key;
+        if let Some(s) = self.list.servers.iter().chain(&self.list.hidden).find(same) {
             return s.clone();
         }
         let s = ServerEntry::new("Minecraft Server", ip);

@@ -21,7 +21,7 @@ pub mod transition;
 pub use accounts::{AccountView, AccountsScreen};
 pub use bed::BedScreen;
 pub use colour_picker::{ColourPicker, PickerEvent, PickerKey};
-pub use form::{Field, FormButton, FormScreen, FormSpec, TextField};
+pub use form::{Centre, Field, FormButton, FormScreen, FormSpec, TextField};
 pub use hub::{HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec};
 pub use hud_editor::{HudEditorBar, HudEditorButton};
 pub use list::ScrollList;
@@ -764,6 +764,9 @@ pub(crate) struct Text {
     pub(crate) line: Line,
     /// Cap height in pixels.
     pub(crate) cap: f32,
+    /// The box round its ink (pixels from the origin, y down), for text centred by its
+    /// ink rather than its capitals: see [`Text::ink_centred`].
+    ink: Option<[f32; 4]>,
 }
 
 impl Text {
@@ -787,7 +790,15 @@ impl Text {
         Text {
             cap: fonts.cap_height(weight) * px,
             line,
+            ink: None,
         }
+    }
+
+    /// Centred by its ink from now on, not by its advance and capitals: for a mark (an
+    /// arrow) that sits off the capitals' middle.
+    pub(crate) fn ink_centred(mut self, fonts: &Fonts) -> Text {
+        self.ink = fonts.ink(&self.line);
+        self
     }
 
     /// Width in UI units.
@@ -850,14 +861,11 @@ impl Text {
         color: [f32; 4],
     ) {
         let (cx, cy) = ((r.x + 0.5 * r.w) * scale.px, (r.y + 0.5 * r.h) * scale.px);
-        list.line_scaled(
-            atlas,
-            &self.line,
-            cx - 0.5 * k * self.line.width,
-            cy + 0.5 * k * self.cap,
-            k,
-            color,
-        );
+        let (x, y) = match self.ink {
+            Some([x0, y0, x1, y1]) => (cx - 0.5 * k * (x0 + x1), cy - 0.5 * k * (y0 + y1)),
+            None => (cx - 0.5 * k * self.line.width, cy + 0.5 * k * self.cap),
+        };
+        list.line_scaled(atlas, &self.line, x, y, k, color);
     }
 }
 

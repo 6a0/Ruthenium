@@ -1485,6 +1485,7 @@ impl Menu {
         let spec = ruthenium_ui::modern::FormSpec {
             title: m.name().into(),
             message: vec![def.detail.into()],
+            centre: Default::default(),
             code: None,
             fields: vec![ruthenium_ui::modern::Field {
                 label: def.label.into(),

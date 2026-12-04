@@ -58,6 +58,20 @@ pub struct FormSpec {
     pub fields: Vec<Field>,
     /// [`Action::Cycle`] buttons get a row each; the rest share the last row.
     pub buttons: Vec<FormButton>,
+    /// What sits in the middle of the screen.
+    pub centre: Centre,
+}
+
+/// What a form puts in the middle of the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Centre {
+    /// The whole form, a little above the middle.
+    #[default]
+    Form,
+    /// The first message line (the connecting screen's stage), if there is one.
+    Message,
+    /// The first text field (Direct Connect's address), if there is one.
+    Field,
 }
 
 /// Editable text with a caret and a selection (byte offsets at character boundaries).
@@ -266,6 +280,8 @@ pub struct FormScreen {
 
 /// The message lines' size.
 const MESSAGE_SIZE: f32 = 17.0;
+/// From a message line to the next.
+const MESSAGE_LINE_H: f32 = 26.0;
 const MESSAGE_STYLE: TextStyle = TextStyle {
     size: MESSAGE_SIZE,
     weight: Weight::REGULAR,
@@ -519,7 +535,7 @@ impl FormScreen {
             .collect();
         let shown = self.window.map_or(lines.len(), |w| lines.len().min(w));
         self.scroll = self.scroll.min(lines.len() - shown);
-        let msg_h = shown as f32 * 26.0;
+        let msg_h = shown as f32 * MESSAGE_LINE_H;
         let code_h = if self.spec.code.is_some() {
             CODE_H
         } else {
@@ -533,7 +549,23 @@ impl FormScreen {
             + 10.0
             + rows as f32 * (BUTTON_H + BUTTON_GAP);
         let x = 0.5 * scale.width - 0.5 * WIDTH;
-        let mut y = ((scale.height - height) * 0.42).max(24.0);
+        // (How far down the form the middle of what it centres is.)
+        let anchor = match self.spec.centre {
+            Centre::Message if msg_h > 0.0 => Some(44.0 + 18.0 + 0.5 * MESSAGE_LINE_H),
+            Centre::Field if !self.fields.is_empty() => Some(
+                44.0 + if msg_h > 0.0 { 18.0 + msg_h } else { 0.0 }
+                    + code_h
+                    + 30.0
+                    + LABEL_GAP
+                    + 0.5 * FIELD_H,
+            ),
+            _ => None,
+        };
+        let mut y = match anchor {
+            Some(a) => 0.5 * scale.height - a,
+            None => (scale.height - height) * 0.42,
+        }
+        .max(24.0);
         self.title = Text::new(
             fonts,
             &self.spec.title,
@@ -567,9 +599,9 @@ impl FormScreen {
                     x,
                     y,
                     w: WIDTH,
-                    h: 26.0,
+                    h: MESSAGE_LINE_H,
                 };
-                y += 26.0;
+                y += MESSAGE_LINE_H;
                 (t, r)
             })
             .collect();
@@ -787,7 +819,7 @@ impl FormScreen {
                 Some(view) => {
                     // The lines scrolled to, in the message's place.
                     text.set_clip(Clip::rect(super::px_rect(s, view)));
-                    let up = self.scroll as f32 * 26.0;
+                    let up = self.scroll as f32 * MESSAGE_LINE_H;
                     for (t, r) in &self.message {
                         let r = Rect { y: r.y - up, ..*r };
                         if r.y + r.h > view.y && r.y < view.y + view.h {
@@ -804,7 +836,7 @@ impl FormScreen {
         // Where a scrolled message is: a thin bar beside it.
         if let Some(view) = self.message_view {
             let total = self.message.len().max(1) as f32;
-            let shown = view.h / 26.0;
+            let shown = view.h / MESSAGE_LINE_H;
             let bar = Rect {
                 x: view.x + view.w + 8.0,
                 y: view.y + view.h * self.scroll as f32 / total,
@@ -967,6 +999,7 @@ mod tests {
         let spec = FormSpec {
             title: "Add Server".into(),
             message: vec![],
+            centre: Default::default(),
             code: None,
             fields: vec![
                 Field {
@@ -1020,6 +1053,56 @@ mod tests {
     }
 
     #[test]
+    fn a_form_centres_its_field_or_its_message() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let middle = 0.5 * scale.height;
+        let button = |label: &str, action| FormButton {
+            label: label.into(),
+            action,
+        };
+        let direct = |centre| FormSpec {
+            title: "Direct Connect".into(),
+            message: vec![],
+            centre,
+            code: None,
+            fields: vec![Field {
+                label: "Server Address".into(),
+                value: "".into(),
+                max: 128,
+                hint: "".into(),
+            }],
+            buttons: vec![
+                button("Join Server", Action::Confirm),
+                button("Cancel", Action::Cancel),
+            ],
+        };
+        let form = FormScreen::new(scale, &fonts, direct(Centre::Field));
+        let r = form.fields[0].rect;
+        assert!((r.y + 0.5 * r.h - middle).abs() < 0.01, "{r:?}");
+        // The whole form sits higher, the field above the middle.
+        let form = FormScreen::new(scale, &fonts, direct(Centre::Form));
+        assert!(form.fields[0].rect.y + 0.5 * FIELD_H < middle - 1.0);
+
+        let connecting = |centre| FormSpec {
+            title: "doss".into(),
+            message: vec!["Encrypting...".into()],
+            centre,
+            code: None,
+            fields: vec![],
+            buttons: vec![button("Cancel", Action::Cancel)],
+        };
+        let form = FormScreen::new(scale, &fonts, connecting(Centre::Message));
+        let r = form.message[0].1;
+        assert!((r.y + 0.5 * r.h - middle).abs() < 0.01, "{r:?}");
+        let form = FormScreen::new(scale, &fonts, connecting(Centre::Form));
+        assert!((form.message[0].1.y + 0.5 * MESSAGE_LINE_H - middle).abs() > 1.0);
+        // A form without the part named centres as a whole.
+        let plain = FormScreen::new(scale, &fonts, connecting(Centre::Field));
+        assert_eq!(plain.title_rect, form.title_rect);
+    }
+
+    #[test]
     fn messages_wrap_to_the_form_by_width() {
         let fonts = Fonts::new(&WEIGHTS);
         let style = MESSAGE_STYLE.with_px(1.0);
@@ -1056,6 +1139,7 @@ mod tests {
         let spec = |lines: usize| FormSpec {
             title: "Prompt".into(),
             message: (0..lines).map(|i| format!("line {i}")).collect(),
+            centre: Default::default(),
             code: None,
             fields: Vec::new(),
             buttons: vec![FormButton {

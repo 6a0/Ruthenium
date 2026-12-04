@@ -395,8 +395,8 @@ impl HubScreen {
         self.done_label = label("Done");
         self.edit_label = label("Edit HUD");
         self.back_label = label("\u{2039}  Modules");
-        self.chevrons =
-            ["\u{2039}", "\u{203a}"].map(|c| Text::new(fonts, c, s, 20.0, Weight::SEMIBOLD, 0.0));
+        self.chevrons = ["\u{2039}", "\u{203a}"]
+            .map(|c| Text::new(fonts, c, s, 20.0, Weight::SEMIBOLD, 0.0).ink_centred(fonts));
         let body_y = window.y + HEADER_H;
         let body_h = h - HEADER_H;
         self.view = Rect {
