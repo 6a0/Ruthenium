@@ -65,6 +65,8 @@ pub struct InGame {
     zoom_cinematic: bool,
     zoom_smooth: [SmoothDouble; 2],
     zoom_turned: Option<Instant>,
+    /// The motion that turned the camera since Mouse Movement's pad last took it.
+    trackpad_motion: [f64; 2],
 }
 
 /// The longest frame the smooth camera eases over (a frame after a screen closed is
@@ -94,6 +96,7 @@ impl Default for InGame {
             zoom_cinematic: false,
             zoom_smooth: [SmoothDouble::default(); 2],
             zoom_turned: None,
+            trackpad_motion: [0.0; 2],
         }
     }
 }
@@ -343,6 +346,12 @@ impl InGame {
         }
     }
 
+    /// The mouse's motion that turned the camera since the last call, before the
+    /// sensitivity: what Mouse Movement's pad moves by.
+    pub fn trackpad_take(&mut self) -> [f64; 2] {
+        std::mem::take(&mut self.trackpad_motion)
+    }
+
     /// Relative mouse motion (SDL's `xrel`, `yrel`).
     pub fn mouse_moved(&mut self, dx: f32, dy: f32) {
         self.motion.moved(dx, dy, self.focused);
@@ -379,6 +388,11 @@ impl InGame {
             s.set_player_list(true);
         }
         let (dx, dy) = self.motion.take();
+        if self.focused && !self.scripted {
+            // What turns the camera, for Mouse Movement's pad.
+            self.trackpad_motion[0] += dx;
+            self.trackpad_motion[1] += dy;
+        }
         let now = Instant::now();
         let seconds = self.zoom_turned.replace(now).map_or(0.0, |t| {
             (now - t).as_secs_f64().min(ZOOM_SMOOTH_MAX_SECONDS)
@@ -842,6 +856,37 @@ mod tests {
         assert!(g.zoom_held());
         g.release(None);
         assert!(!g.zoom_held());
+    }
+
+    #[test]
+    fn the_trackpad_gets_the_motion_that_turns_the_camera() {
+        let mouse = MouseOptions::default();
+        let mut g = InGame::default();
+        g.enter(None, std::iter::empty());
+        // The first motion after the grab is dropped, as the camera drops it.
+        g.mouse_moved(50.0, 50.0);
+        g.mouse_moved(3.0, -2.0);
+        g.mouse_moved(4.0, 1.0);
+        g.frame(&mouse, None);
+        assert_eq!(g.trackpad_take(), [7.0, -1.0]);
+        assert_eq!(g.trackpad_take(), [0.0, 0.0], "taken once");
+        // Frames sum until it is taken.
+        g.mouse_moved(1.0, 0.0);
+        g.frame(&mouse, None);
+        g.mouse_moved(1.0, 0.0);
+        g.frame(&mouse, None);
+        assert_eq!(g.trackpad_take(), [2.0, 0.0]);
+        // Out of focus or under a route the camera does not turn, and the pad gets
+        // nothing either.
+        g.set_focus(false, None);
+        g.mouse_moved(5.0, 5.0);
+        g.frame(&mouse, None);
+        assert_eq!(g.trackpad_take(), [0.0, 0.0]);
+        g.set_focus(true, None);
+        g.set_scripted();
+        g.mouse_moved(5.0, 5.0);
+        g.frame(&mouse, None);
+        assert_eq!(g.trackpad_take(), [0.0, 0.0]);
     }
 
     #[test]

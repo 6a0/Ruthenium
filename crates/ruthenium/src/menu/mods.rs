@@ -23,7 +23,7 @@ use ruthenium_mods::{
     Category, Clicks, Editor, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
     Profile, ServerPolicy, View, Whereabouts, lay_out,
 };
-use ruthenium_mods::{JoinedServer, LocalTime};
+use ruthenium_mods::{JoinedServer, LocalTime, Trackpad};
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::Renderer;
 use ruthenium_sim::input::Key;
@@ -144,6 +144,9 @@ pub(super) struct Mods {
     zoom_at: Option<Instant>,
     /// The local time's offset from UTC (seconds), and when it was last asked.
     utc_offset: Option<(Instant, i32)>,
+    /// Mouse Movement's dot, and when it was last stepped.
+    trackpad: Trackpad,
+    trackpad_last: Option<Instant>,
     /// The session (by its number) whose world first showed then: Playtime counts from
     /// there.
     playtime_since: Option<(u64, Instant)>,
@@ -172,6 +175,8 @@ impl Mods {
             zoom: ZoomState::default(),
             zoom_at: None,
             utc_offset: None,
+            trackpad: Trackpad::new(),
+            trackpad_last: None,
             playtime_since: None,
         }
     }
@@ -1048,6 +1053,14 @@ impl Menu {
         };
         let hud_parts = renderer.hud_parts_shown();
         let keys = self.game.mod_keys();
+        // Mouse Movement's pad, with the motion the camera turned by since the last frame.
+        let motion = self.game.trackpad_take();
+        let dt = self
+            .mods
+            .trackpad_last
+            .map_or(0.0, |t| (now - t).as_secs_f32());
+        self.mods.trackpad_last = Some(now);
+        self.mods.trackpad.frame(&self.mods.profile, motion, dt);
         // Playtime: from the first frame in this session's world (a new join or a
         // transfer starts again).
         let playtime = playtime_frame(
@@ -1085,6 +1098,7 @@ impl Menu {
             fps,
             biome: biome_named,
             zoom,
+            trackpad,
             ..
         } = &mut self.mods;
         let place = frame.as_ref().map(|f| Whereabouts {
@@ -1103,6 +1117,7 @@ impl Menu {
             clock,
             joined,
             playtime,
+            trackpad: frame.is_some().then_some(&*trackpad),
             preview: view.editing,
             hud_parts,
             utc_offset,

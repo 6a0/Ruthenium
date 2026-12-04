@@ -11,6 +11,7 @@ use ruthenium_ui::modern::Symbol;
 
 pub(crate) mod info;
 pub(crate) mod interface;
+pub(crate) mod trackpad;
 pub mod view;
 
 /// The colours text can be given: the game's chat colours that read on a dark ground.

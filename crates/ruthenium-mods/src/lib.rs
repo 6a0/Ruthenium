@@ -38,6 +38,7 @@ pub use module::{
 };
 pub use module::{JoinedServer, LocalTime};
 pub use modules::interface::chat_keep;
+pub use modules::trackpad::Trackpad;
 pub use modules::view;
 pub use place::{Anchor, Placement, Rect};
 pub use profile::{ModuleState, ParseError, Profile};

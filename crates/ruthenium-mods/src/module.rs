@@ -353,6 +353,9 @@ pub struct HudCtx<'a> {
     /// How long the player has been on this server: since this session's world first
     /// showed (a transfer is a new session).
     pub playtime: Option<std::time::Duration>,
+    /// The mouse's motion as the Mouse Movement module's pad has it (`None`: not in a
+    /// world).
+    pub trackpad: Option<&'a crate::Trackpad>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -377,6 +380,7 @@ impl<'a> HudCtx<'a> {
             clock: None,
             joined: None,
             playtime: None,
+            trackpad: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
@@ -485,6 +489,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::info::Clock,
     &crate::modules::info::Date,
     &crate::modules::info::Playtime,
+    &crate::modules::trackpad::MouseMovement,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

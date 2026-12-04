@@ -277,7 +277,25 @@ impl Symbol {
                 (Shape::Line([0.71, 0.27], [0.29, 0.73], 0.09), 1.0),
                 (Shape::Bar([0.38, 0.62, 0.62, 0.74], leaf(0.04)), 0.55),
             ],
-            Symbol::Trackpad => vec![bar(0.25, 0.25, 0.73, 0.75, leaf(0.06))],
+            Symbol::Trackpad => {
+                // The pad's frame, the dot thrown up and to the right, its trail fading.
+                let mut v = vec![
+                    bar(0.14, 0.16, 0.86, 0.24, leaf(0.06)),
+                    bar(0.14, 0.76, 0.86, 0.84, leaf(0.06)),
+                    bar(0.14, 0.16, 0.22, 0.84, leaf(0.06)),
+                    bar(0.78, 0.16, 0.86, 0.84, leaf(0.06)),
+                ];
+                for (k, (x, y)) in [(0.35, 0.6), (0.44, 0.52), (0.54, 0.45)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let at = [x, y];
+                    let dot = Shape::Line(at, [x + 1e-3, y], 0.05 + 0.025 * k as f32);
+                    v.push((dot, 0.35 + 0.15 * k as f32));
+                }
+                v.push((Shape::Line([0.63, 0.39], [0.631, 0.39], 0.16), 1.0));
+                v
+            }
         }
     }
 
