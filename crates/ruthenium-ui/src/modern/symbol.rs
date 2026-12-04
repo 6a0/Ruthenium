@@ -84,10 +84,21 @@ pub enum Symbol {
     TimeOfDay,
     /// A cloud and the rain under it: the weather. (A stand-in until it is drawn.)
     Weather,
+    /// A name tag over a head: nametags. (A stand-in until it is drawn.)
+    Nametag,
+    /// A name tag struck through: the nick hider. (A stand-in until it is drawn.)
+    NickHider,
+    /// A chip with its pins: memory. (A stand-in until it is drawn.)
+    Memory,
+    /// A stopwatch: the server's ticks a second. (A stand-in until it is drawn.)
+    Tps,
+    /// Three sheets stacked, each over the last: resource packs. (A stand-in until it is
+    /// drawn.)
+    Packs,
 }
 
 /// The sheet is this many cells wide and high.
-const GRID: u32 = 6;
+const GRID: u32 = 7;
 /// A cell's side in the largest level, and how many levels there are (down to cells of
 /// four texels).
 const CELL: u32 = 128;
@@ -186,6 +197,11 @@ impl Symbol {
         Symbol::Fullbright,
         Symbol::TimeOfDay,
         Symbol::Weather,
+        Symbol::Nametag,
+        Symbol::NickHider,
+        Symbol::Memory,
+        Symbol::Tps,
+        Symbol::Packs,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -509,6 +525,33 @@ impl Symbol {
                 (Shape::Line([0.3, 0.64], [0.24, 0.84], 0.08), 0.6),
                 (Shape::Line([0.52, 0.64], [0.46, 0.84], 0.08), 0.6),
                 (Shape::Line([0.74, 0.64], [0.68, 0.84], 0.08), 0.6),
+            ],
+            Symbol::Nametag => vec![
+                bar(0.12, 0.14, 0.88, 0.38, leaf(0.06)),
+                (Shape::Bar([0.34, 0.5, 0.66, 0.86], leaf(0.08)), 0.6),
+            ],
+            Symbol::NickHider => vec![
+                bar(0.12, 0.34, 0.42, 0.66, leaf(0.08)),
+                bar(0.58, 0.34, 0.88, 0.66, leaf(0.08)),
+                (Shape::Line([0.38, 0.86], [0.62, 0.14], 0.08), 1.0),
+            ],
+            Symbol::Memory => vec![
+                bar(0.24, 0.24, 0.76, 0.76, leaf(0.08)),
+                (Shape::Line([0.36, 0.1], [0.36, 0.2], 0.07), 0.6),
+                (Shape::Line([0.64, 0.1], [0.64, 0.2], 0.07), 0.6),
+                (Shape::Line([0.36, 0.8], [0.36, 0.9], 0.07), 0.6),
+                (Shape::Line([0.64, 0.8], [0.64, 0.9], 0.07), 0.6),
+            ],
+            Symbol::Tps => vec![
+                (Shape::HalfRing([0.5, 0.6], 0.28, 0.12), 1.0),
+                (Shape::Line([0.5, 0.6], [0.66, 0.42], 0.09), 1.0),
+                bar(0.42, 0.12, 0.58, 0.2, [0.0; 4]),
+                (Shape::Bar([0.2, 0.7, 0.8, 0.8], leaf(0.04)), 0.6),
+            ],
+            Symbol::Packs => vec![
+                (Shape::Bar([0.3, 0.12, 0.88, 0.5], leaf(0.08)), 0.4),
+                (Shape::Bar([0.21, 0.31, 0.79, 0.69], leaf(0.08)), 0.65),
+                bar(0.12, 0.5, 0.7, 0.88, leaf(0.08)),
             ],
         }
     }
