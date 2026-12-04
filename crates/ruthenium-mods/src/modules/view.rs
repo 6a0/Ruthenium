@@ -7,7 +7,7 @@
 //! with a [`ZoomState`], and [`item_physics_on`] every frame. None of it reaches the
 //! server: the rotation the server is sent is the camera's as it turns, and a dropped
 //! item's place is the server's. The FOV Changer and Item Physics have no part on the HUD
-//! (they draw nothing, the editor included: [`VIEW_NO_HUD`]); Zoom shows how far it zooms
+//! (they draw nothing, the editor included: [`HudModule::on_hud`]); Zoom shows how far it zooms
 //! while it does.
 
 use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
@@ -17,14 +17,6 @@ use crate::module::{
 use crate::place::{Anchor, Placement};
 use crate::profile::Profile;
 use ruthenium_ui::modern::Symbol;
-
-/// The modules here that draw nothing on the HUD, by id.
-pub const VIEW_NO_HUD: &[&str] = &["fov", "item_physics"];
-
-/// Whether a module stands on the HUD (and so in the editor).
-pub fn view_draws(id: &str) -> bool {
-    !VIEW_NO_HUD.contains(&id)
-}
 
 /// Whether the module `id` acts now: on, and allowed. The HUD being hidden (F1) does not
 /// stop what changes the camera.
@@ -87,6 +79,9 @@ impl HudModule for FovChanger {
     }
     fn symbol(&self) -> Symbol {
         Symbol::Fov
+    }
+    fn on_hud(&self) -> bool {
+        false
     }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 0.0, 0.0)
@@ -403,6 +398,9 @@ impl HudModule for ItemPhysics {
     fn symbol(&self) -> Symbol {
         Symbol::ItemPhysics
     }
+    fn on_hud(&self) -> bool {
+        false
+    }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 0.0, 0.0)
     }
@@ -684,12 +682,13 @@ mod tests {
             preview: true,
             ..HudCtx::empty(&names)
         };
-        for id in VIEW_NO_HUD {
+        for id in ["fov", "item_physics"] {
             let m = MODULES[by_id(id).unwrap()];
             let values: Vec<usize> = m.settings().iter().map(|s| s.default).collect();
             assert_eq!(drawn(id, &preview, &values), (None, vec![]), "{id}");
             assert_eq!(m.category(), Category::View);
+            assert!(!m.on_hud(), "{id}");
         }
-        assert!(view_draws("zoom") && !view_draws("fov"));
+        assert!(MODULES[by_id("zoom").unwrap()].on_hud());
     }
 }

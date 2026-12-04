@@ -1532,10 +1532,7 @@ mod tests {
         assert!(matches!(m.screen, Screen::HudEditor) && !m.wants_mouse_grab());
         assert!(!m.in_world() && m.mods.bar.is_some());
         frame(&mut m);
-        let on_hud = MODULES
-            .iter()
-            .filter(|m| view_mods::view_draws(m.id()))
-            .count();
+        let on_hud = MODULES.iter().filter(|m| m.on_hud()).count();
         assert_eq!(m.mods.layout.placed.len(), on_hud);
         // The right button turns the module under the pointer on (it is off at first).
         point(&mut m, 10.0, 8.0);

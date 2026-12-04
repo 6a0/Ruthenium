@@ -528,6 +528,12 @@ pub trait HudModule: std::fmt::Debug + Sync {
     fn requires(&self) -> DataReq {
         DataReq::NONE
     }
+    /// Whether it draws a part of the HUD where it is placed. A module that changes how
+    /// the game draws something of its own (the crosshair, the outline) draws nothing
+    /// there: the editor has nothing of it to show or move.
+    fn on_hud(&self) -> bool {
+        true
+    }
     /// Where it stands until it is moved.
     fn default_placement(&self) -> Placement;
     fn settings(&self) -> &'static [SettingDef] {
