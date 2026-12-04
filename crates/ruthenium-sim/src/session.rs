@@ -1716,6 +1716,7 @@ impl Game {
                 r.left_handed = self.information.main_hand == MainHand::Left;
                 f.hud.fill(hud, p, hardcore, r.left_handed, target_alive);
                 f.hud.ping = ping;
+                f.hud.tick_rate = w.tick_rate;
                 f.hud.reduced_debug_info = reduced_debug_info;
                 f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
                 hud_text.fill(

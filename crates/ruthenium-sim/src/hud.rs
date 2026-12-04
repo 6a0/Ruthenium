@@ -235,6 +235,14 @@ pub struct HudRecord {
     pub cooldowns: [Cooldown; SLOTS],
     /// The main hand is the left one.
     pub left_handed: bool,
+    /// What the player wears: head, chest, legs, feet.
+    pub armour: [Stack; 4],
+    /// How many of what each hand holds (the main hand's, then the off hand's) the
+    /// inventory has in all, the hand's own among them; for a bow or a crossbow, how
+    /// many arrows (what it shoots, `ProjectileWeaponItem.ARROW_ONLY`).
+    pub held_counts: [i32; 2],
+    /// The server's ticks a second (`TickRateManager.tickrate`).
+    pub tick_rate: f32,
     /// `getAttackStrengthScale(0)` and `getCurrentItemAttackStrengthDelay`.
     pub attack_strength: f32,
     pub attack_delay: f32,
@@ -278,6 +286,9 @@ impl Default for HudRecord {
             pop: [0; SLOTS],
             cooldowns: [Cooldown::default(); SLOTS],
             left_handed: false,
+            armour: Default::default(),
+            held_counts: [0; 2],
+            tick_rate: 20.0,
             attack_strength: 0.0,
             attack_delay: 0.0,
             target_alive: false,
@@ -354,10 +365,50 @@ impl HudRecord {
         }
         self.pop = state.pop;
         self.left_handed = left_handed;
+        for (i, worn) in self.armour.iter_mut().enumerate() {
+            // Head (39) down to feet (36).
+            let stack = p.inventory.get(39 - i);
+            if worn != stack {
+                *worn = stack.clone();
+            }
+        }
+        let held = [
+            p.inventory.hand(crate::inventory::Hand::Main),
+            p.inventory.hand(crate::inventory::Hand::Off),
+        ];
+        self.held_counts = held.map(|h| held_count(&p.inventory, h));
         self.attack_strength = p.attack_strength_scale(0.0);
         self.attack_delay = p.attack_strength_delay();
         self.target_alive = target_alive;
     }
+}
+
+/// The item tag `#minecraft:arrows` (`data/minecraft/tags/item/arrows.json`).
+const ARROWS: [&str; 3] = [
+    "minecraft:arrow",
+    "minecraft:tipped_arrow",
+    "minecraft:spectral_arrow",
+];
+
+/// How many of what `held` is the inventory has (`Inventory.countItem`); for a bow or a
+/// crossbow, how many arrows (`BowItem.java:107`, `CrossbowItem.java:60`); nothing for
+/// an empty hand.
+fn held_count(inventory: &crate::inventory::Inventory, held: &Stack) -> i32 {
+    if held.is_empty() {
+        return 0;
+    }
+    let weapon = matches!(held.c.name, "minecraft:bow" | "minecraft:crossbow");
+    (0..crate::inventory::SIZE)
+        .map(|i| inventory.get(i))
+        .filter(|s| {
+            if weapon {
+                !s.is_empty() && ARROWS.contains(&s.c.name)
+            } else {
+                s.same_item(held)
+            }
+        })
+        .map(|s| s.count)
+        .sum()
 }
 
 #[cfg(test)]
@@ -492,6 +543,51 @@ mod tests {
         assert_eq!(record.pop[0], 3);
         assert_eq!(record.selected, 1);
         assert_eq!(record.slots[0].item, 6);
+    }
+
+    #[test]
+    fn the_record_has_the_armour_worn_and_counts_what_the_hands_hold() {
+        use crate::item::Components;
+        use std::sync::Arc;
+        let stack = |identity, item, count, name: &'static str| Stack {
+            identity,
+            item,
+            count,
+            c: Arc::new(Components {
+                name,
+                ..Components::default()
+            }),
+            ..Stack::empty()
+        };
+        let mut p = LocalPlayer::new();
+        let hud = HudState::default();
+        let mut record = HudRecord::default();
+        record.fill(&hud, &p, false, false, false);
+        assert_eq!(record.held_counts, [0, 0]);
+        assert!(record.armour.iter().all(Stack::is_empty));
+        // Stone in the hand and two more stacks of it; a helmet and boots worn.
+        p.inventory.set(0, stack(1, 1, 10, "minecraft:stone"));
+        p.inventory.set(20, stack(2, 1, 64, "minecraft:stone"));
+        p.inventory.set(35, stack(3, 1, 3, "minecraft:stone"));
+        p.inventory.set(39, stack(4, 7, 1, "minecraft:iron_helmet"));
+        p.inventory.set(36, stack(5, 8, 1, "minecraft:iron_boots"));
+        // A bow in the other hand, and arrows of every kind, and something else.
+        p.inventory.set(40, stack(6, 9, 1, "minecraft:bow"));
+        p.inventory.set(5, stack(7, 10, 16, "minecraft:arrow"));
+        p.inventory
+            .set(6, stack(8, 11, 2, "minecraft:spectral_arrow"));
+        p.inventory
+            .set(7, stack(9, 12, 5, "minecraft:tipped_arrow"));
+        p.inventory
+            .set(8, stack(10, 13, 7, "minecraft:firework_rocket"));
+        record.fill(&hud, &p, false, false, false);
+        assert_eq!(record.held_counts, [77, 23]);
+        let worn: Vec<i32> = record.armour.iter().map(|s| s.item).collect();
+        assert_eq!(worn, [7, 0, 0, 8]);
+        // An empty main hand counts nothing, though the inventory has empty slots.
+        p.inventory.selected = 1;
+        record.fill(&hud, &p, false, false, false);
+        assert_eq!(record.held_counts[0], 0);
     }
 
     #[test]
