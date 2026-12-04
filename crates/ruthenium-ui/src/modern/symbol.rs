@@ -21,9 +21,9 @@ pub enum Symbol {
     Keys,
     /// Three axes from a corner, the third coming out of the page: a position.
     Axes,
-    /// A potion bottle: the effects on the player. (A stand-in until it is drawn.)
+    /// A potion bottle, its lower half full: the effects on the player.
     Effects,
-    /// A chestplate: armour and what the hands hold. (A stand-in until it is drawn.)
+    /// A chestplate: armour and what the hands hold.
     Armour,
     /// A speech bubble with its tail at the lower left: the chat.
     Chat,
@@ -184,8 +184,23 @@ impl Symbol {
                 (Shape::Line([0.43, 0.63], [0.17, 0.87], 0.13), 0.55),
             ],
             // Stand-ins, each a box of its own width, until each is drawn.
-            Symbol::Effects => vec![bar(0.25, 0.25, 0.75, 0.75, leaf(0.06))],
-            Symbol::Armour => vec![bar(0.25, 0.25, 0.77, 0.75, leaf(0.06))],
+            Symbol::Effects => vec![
+                // The cork, lighter; the neck; the empty part of the bottle, lighter, over
+                // what fills it.
+                (Shape::Bar([0.42, 0.1, 0.58, 0.18], leaf(0.03)), 0.55),
+                bar(0.44, 0.19, 0.56, 0.36, [0.0; 4]),
+                (
+                    Shape::Bar([0.24, 0.36, 0.76, 0.57], [0.16, 0.0, 0.0, 0.0]),
+                    0.42,
+                ),
+                bar(0.24, 0.6, 0.76, 0.88, [0.0, 0.0, 0.16, 0.0]),
+            ],
+            Symbol::Armour => vec![
+                // Two shoulders, the body between and under them, a cut for the neck.
+                bar(0.14, 0.14, 0.4, 0.44, leaf(0.08)),
+                bar(0.6, 0.14, 0.86, 0.44, leaf(0.08)),
+                bar(0.28, 0.3, 0.72, 0.86, leaf(0.12)),
+            ],
             Symbol::Chat => vec![
                 bar(0.14, 0.2, 0.86, 0.62, leaf(0.14)),
                 (Shape::Line([0.3, 0.58], [0.2, 0.82], 0.13), 1.0),
