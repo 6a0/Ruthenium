@@ -32,6 +32,9 @@ pub struct Trackpad {
     len: usize,
     /// Since the trail last took a place.
     since: f32,
+    /// The pad's width over its height: a count of motion moves the dot as far across as
+    /// down, so a wide pad gives the side to side turns (most of them) the more room.
+    aspect: f32,
 }
 
 impl Default for Trackpad {
@@ -57,6 +60,7 @@ impl Trackpad {
             trail: [[0.0; 2]; TRAIL_LEN],
             len: 0,
             since: 0.0,
+            aspect: 1.0,
         }
     }
 
@@ -101,12 +105,14 @@ impl Trackpad {
             return;
         }
         let rate = RATES[state.values.get(MOUSE_RETURN).copied().unwrap_or(1).min(2)];
+        self.aspect = aspect(state.values.get(MOUSE_SHAPE).copied().unwrap_or(0));
         self.step(motion, dt, rate);
     }
 
-    /// Where the dot is: -1 to 1 across and down from the middle, never at the edge.
+    /// Where the dot is: -1 to 1 across and down from the middle, never at the edge (of
+    /// a pad [`Trackpad::aspect`] times as wide as high).
     pub fn dot(&self) -> [f32; 2] {
-        soft_limit(self.push)
+        soft_limit([self.push[0], self.push[1] * self.aspect])
     }
 
     /// Where it was lately, oldest first.
@@ -130,6 +136,7 @@ static PREVIEW: Trackpad = Trackpad {
     ],
     len: TRAIL_LEN,
     since: 0.0,
+    aspect: 1.0,
 };
 
 #[derive(Debug)]
@@ -140,6 +147,12 @@ const MOUSE_SIZE: usize = 0;
 const MOUSE_DOT: usize = 1;
 const MOUSE_RETURN: usize = 2;
 const MOUSE_TRAIL: usize = 3;
+const MOUSE_SHAPE: usize = 4;
+
+/// The pad's width over its height for each Shape: wide, square.
+fn aspect(shape: usize) -> f32 {
+    if shape == 0 { 2.0 } else { 1.0 }
+}
 
 /// The dot's side, the room it keeps from the edge, and the middle's mark.
 const DOT: f32 = 4.0;
@@ -174,13 +187,13 @@ impl HudModule for MouseMovement {
         Placement::new(Anchor::BottomRight, -4.0, -74.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 4] = [
+        const SETTINGS: [SettingDef; 5] = [
             SettingDef {
                 // 58 units: as wide as the keystrokes.
                 default: 13,
                 ..SettingDef {
                     key: "size",
-                    label: "Pad Size",
+                    label: "Pad Width",
                     detail: "",
                     kind: Kind::Slider {
                         min: 32,
@@ -202,31 +215,46 @@ impl HudModule for MouseMovement {
                 )
             },
             SettingDef::switch("trail", "Trail", "Where the dot was a moment ago", true),
+            SettingDef::choice(
+                "shape",
+                "Shape",
+                "Wide: half as high, for the side to side turns most are",
+                &[("wide", "Wide"), ("square", "Square")],
+            ),
         ];
         &SETTINGS
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         let pad = cx.trackpad.or(cx.preview.then_some(&PREVIEW))?;
         let value = |i: usize| values.get(i).copied();
-        let side = 32.0 + 2.0 * value(MOUSE_SIZE).unwrap_or(13).min(32) as f32;
+        let w = 32.0 + 2.0 * value(MOUSE_SIZE).unwrap_or(13).min(32) as f32;
+        // (An even number of units high, so its middle is on a whole unit as the
+        // width's is.)
+        let h = 2.0 * (0.5 * w / aspect(value(MOUSE_SHAPE).unwrap_or(0))).round();
         let colour = value(MOUSE_DOT).map_or(0xFFFF_A05A, |c| c as u32);
-        p.fill(0.0, 0.0, side, side, GROUND);
+        p.fill(0.0, 0.0, w, h, GROUND);
         // The middle: a small cross.
-        let mid = 0.5 * side;
-        p.fill(mid - 0.5, mid - 0.5 * MARK, 1.0, MARK, MARK_COLOUR);
+        let mid = [0.5 * w, 0.5 * h];
+        p.fill(mid[0] - 0.5, mid[1] - 0.5 * MARK, 1.0, MARK, MARK_COLOUR);
         p.fill(
-            mid - 0.5 * MARK,
-            mid - 0.5,
+            mid[0] - 0.5 * MARK,
+            mid[1] - 0.5,
             0.5 * (MARK - 1.0),
             1.0,
             MARK_COLOUR,
         );
-        p.fill(mid + 0.5, mid - 0.5, 0.5 * (MARK - 1.0), 1.0, MARK_COLOUR);
-        let reach = mid - 0.5 * DOT - INSET;
+        p.fill(
+            mid[0] + 0.5,
+            mid[1] - 0.5,
+            0.5 * (MARK - 1.0),
+            1.0,
+            MARK_COLOUR,
+        );
+        let reach = mid.map(|m| m - 0.5 * DOT - INSET);
         let square = |p: &mut Painter<'_>, at: [f32; 2], d: f32, c: u32| {
             p.fill(
-                mid + at[0] * reach - 0.5 * d,
-                mid + at[1] * reach - 0.5 * d,
+                mid[0] + at[0] * reach[0] - 0.5 * d,
+                mid[1] + at[1] * reach[1] - 0.5 * d,
                 d,
                 d,
                 c,
@@ -241,7 +269,7 @@ impl HudModule for MouseMovement {
             }
         }
         square(p, pad.dot(), DOT, colour);
-        Some([side, side])
+        Some([w, h])
     }
 }
 
@@ -316,6 +344,26 @@ mod tests {
         let mut quick = pad.clone();
         quick.step([0.0, 0.0], 0.5, 12.0);
         assert!(quick.dot()[0] < slow.dot()[0]);
+    }
+
+    #[test]
+    fn on_a_wide_pad_a_count_moves_the_dot_as_far_across_as_down() {
+        let mut profile = Profile::default();
+        profile.state_mut(index()).enabled = true;
+        let (mut across, mut down) = (Trackpad::new(), Trackpad::new());
+        across.frame(&profile, [1.0, 0.0], 0.0);
+        down.frame(&profile, [0.0, 1.0], 0.0);
+        // The pad is twice as wide as high, so the dot goes half as far of its height
+        // across as of its height down: the same in units.
+        let (x, y) = (across.dot()[0], down.dot()[1]);
+        // (As near as `tanh` is to straight so near the middle.)
+        assert!((2.0 * x - y).abs() < 1e-3 * y, "{x} {y}");
+        // Square: the same share both ways.
+        profile.state_mut(index()).values[MOUSE_SHAPE] = 1;
+        let (mut across, mut down) = (Trackpad::new(), Trackpad::new());
+        across.frame(&profile, [10.0, 0.0], 0.0);
+        down.frame(&profile, [0.0, 10.0], 0.0);
+        assert_eq!(across.dot()[0], down.dot()[1]);
     }
 
     #[test]
@@ -396,11 +444,11 @@ mod tests {
         let mut p = Profile::default();
         let s = p.state_mut(index());
         s.enabled = true;
-        s.values = vec![20, 0x80CF_2846, 0, 0];
+        s.values = vec![20, 0x80CF_2846, 0, 0, 1];
         let text = p.to_toml();
         assert!(
             text.contains(
-                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\ntrail = false\n"
+                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\ntrail = false\nshape = \"square\"\n"
             ),
             "{text}"
         );
@@ -418,16 +466,17 @@ mod tests {
         };
         let values = defaults();
         let (size, fills) = drawn(&cx, &values);
-        // 58 units square on the ground, the middle's cross in three pieces, no trail
-        // yet, the dot last: as far right as the pad lets it, in the middle down.
-        assert_eq!(size, Some([58.0, 58.0]));
+        // 58 units wide and 30 high on the ground, the middle's cross in three pieces,
+        // no trail yet, the dot last: as far right as the pad lets it, in the middle
+        // down.
+        assert_eq!(size, Some([58.0, 30.0]));
         assert_eq!(fills.len(), 5);
-        assert_eq!(fills[0], ([0.0, 0.0, 58.0, 58.0], GROUND));
+        assert_eq!(fills[0], ([0.0, 0.0, 58.0, 30.0], GROUND));
         let (rect, colour) = fills[4];
         assert_eq!(colour, 0xFFFF_A05A);
         let right = 58.0 - INSET;
         assert!((rect[0] + rect[2] - right).abs() < 0.01 && rect[0] + rect[2] <= right);
-        assert_eq!((rect[1], rect[2], rect[3]), (27.0, DOT, DOT));
+        assert_eq!((rect[1], rect[2], rect[3]), (13.0, DOT, DOT));
         // A larger pad, another colour, with the trail: older places smaller and fainter.
         for _ in 0..3 {
             pad.step([0.0, 0.0], TRAIL_STEP, 6.0);
@@ -436,8 +485,13 @@ mod tests {
             trackpad: Some(&pad),
             ..HudCtx::empty(&names)
         };
-        let (size, fills) = drawn(&cx, &[32, 0xFF55_FF55, 1, 1]);
-        assert_eq!(size, Some([96.0, 96.0]));
+        let (size, fills) = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0]);
+        assert_eq!(size, Some([96.0, 48.0]));
+        // Square, as it was.
+        assert_eq!(
+            drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 1]).0,
+            Some([96.0, 96.0])
+        );
         assert_eq!(fills.len(), 4 + 3 + 1);
         let trail = &fills[4..7];
         assert!(trail[0].0[2] < trail[2].0[2]);
@@ -445,7 +499,7 @@ mod tests {
         assert!(trail.iter().all(|f| f.1 & 0x00FF_FFFF == 0x0055_FF55));
         assert_eq!(fills[7].1, 0xFF55_FF55);
         // Without the trail: none of it.
-        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 0]).1.len(), 5);
+        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 0, 0]).1.len(), 5);
         // Out of a world nothing, but in the editor.
         let away = HudCtx::empty(&names);
         assert_eq!(drawn(&away, &values).0, None);
