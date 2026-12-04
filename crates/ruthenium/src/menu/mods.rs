@@ -177,6 +177,8 @@ pub(super) struct Mods {
     /// named in.
     effects_names: Vec<(i32, i32, String)>,
     effects_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
+    /// What the readouts show that is read now and then (the memory).
+    readouts: super::readouts::Readouts,
 }
 
 impl Mods {
@@ -208,6 +210,7 @@ impl Mods {
             server_icon: super::server_icon::ServerIcon::default(),
             effects_names: Vec::new(),
             effects_lang: None,
+            readouts: super::readouts::Readouts::default(),
         }
     }
 
@@ -1237,6 +1240,18 @@ impl Menu {
                 minute: t.minute,
                 second: t.second,
             });
+        // The client's memory, now and then while the Memory module is on.
+        let memory = self.mods.readouts.memory(
+            now,
+            ruthenium_mods::readout_memory_wanted(&self.mods.profile),
+            |gpu| {
+                Some(ruthenium_mods::MemoryUse {
+                    resident: ruthenium_platform::resident_bytes()?,
+                    system: ruthenium_platform::system_ram_bytes(),
+                    gpu: gpu.then(|| renderer.gpu().memory_report().allocated()),
+                })
+            },
+        );
         // The server list's entry, as the player typed its address.
         let joined = (!self.leaving).then_some(JoinedServer {
             name: &self.server_name,
@@ -1330,9 +1345,9 @@ impl Menu {
             preview: view.editing,
             hud_parts,
             utc_offset,
-            memory: None,
+            memory,
             tps: frame.as_ref().map(|f| f.hud.tps),
-            packs: None,
+            packs: (!self.leaving).then_some(self.packs.readout_names.as_slice()),
         };
         let gate = Gate {
             hud_hidden,

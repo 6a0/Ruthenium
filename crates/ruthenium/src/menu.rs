@@ -61,6 +61,7 @@ mod keys;
 mod mods;
 mod packs;
 mod playtime;
+mod readouts;
 mod server_icon;
 pub use dialog::dialog_summary;
 pub use mods::hud_profile_path;

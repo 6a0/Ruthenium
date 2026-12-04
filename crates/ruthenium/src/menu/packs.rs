@@ -67,6 +67,9 @@ pub(super) struct PackState {
     /// Reloads built and not yet put in place, oldest first: the first one's world
     /// assets wait for room in the upload ring (see [`InstallRetry`]).
     pub reload_installs: VecDeque<Built>,
+    /// The server packs in use (`given`), lowest first, as the Resource Packs readout
+    /// names them.
+    pub readout_names: Vec<String>,
 }
 
 /// A reload as built, waiting its turn to be put in place.
@@ -639,6 +642,11 @@ impl Menu {
         }
         self.packs.stale = false;
         self.packs.given = request.packs.clone();
+        self.packs.readout_names = r
+            .descriptions
+            .iter()
+            .map(|d| super::readouts::pack_name(d, &*r.lang))
+            .collect();
         eprintln!(
             "[ruthenium] resources in use: vanilla's{}",
             if r.packs > 0 {
