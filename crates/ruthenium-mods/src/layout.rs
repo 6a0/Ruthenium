@@ -77,8 +77,14 @@ pub fn lay_out(
         if why.is_some() && !view.editing {
             continue;
         }
-        let (quads, texts) = (out.quads().len(), out.texts().len());
-        let Some(size) = module.draw(cx, &state.values, &mut Painter { measure, out }) else {
+        let (quads, texts, items) = (out.quads().len(), out.texts().len(), out.items().len());
+        let hides_effects = out.effects_hide_vanilla;
+        let drawn = module.draw(cx, &state.values, &mut Painter { measure, out });
+        // A module that does not show hides nothing of the game's.
+        if why.is_some() {
+            out.effects_hide_vanilla = hides_effects;
+        }
+        let Some(size) = drawn else {
             continue;
         };
         let scale = state.placement.scale;
@@ -101,6 +107,16 @@ pub fn lay_out(
             t.y = rect.y + t.y * scale;
             t.scale *= scale;
             t.color = fade(t.color, k);
+        }
+        // (Items are drawn as they are, even faintly shown modules'.)
+        for item in &mut out.items_mut()[items..] {
+            item.x = rect.x + item.x * scale;
+            item.y = rect.y + item.y * scale;
+            item.scale *= scale;
+        }
+        // What it drew before its first item is under the items.
+        if let Some(first) = out.items().get(items).map(|i| i.at) {
+            out.sink(quads, first);
         }
         layout.placed.push(Placed {
             module: i,
@@ -198,6 +214,98 @@ mod tests {
         assert_eq!((r.x, r.y), (10.5, 7.5));
         // The profile keeps what it was given.
         assert_eq!(p.state(fps).placement.offset, [10.3, 7.6]);
+    }
+
+    #[test]
+    fn items_stand_with_their_module_over_its_ground() {
+        use ruthenium_sim::hud::HudEffect;
+        use ruthenium_sim::item::{Components, Stack};
+        let helmet = Stack {
+            identity: 1,
+            item: 5,
+            count: 1,
+            c: std::sync::Arc::new(Components {
+                max_damage: Some(100),
+                damage: Some(50),
+                ..Components::default()
+            }),
+            ..Stack::empty()
+        };
+        let empty = Stack::empty();
+        let effects = [crate::StatusEffect {
+            effect: HudEffect {
+                id: 0,
+                amplifier: 0,
+                duration: 100,
+                ambient: false,
+                show_icon: true,
+            },
+            name: "Speed",
+        }];
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            effects: &effects,
+            equipment: Some(crate::Equipment {
+                armour: [&helmet, &empty, &empty, &empty],
+                hands: [&empty, &empty],
+                held_counts: [0, 0],
+            }),
+            ..HudCtx::empty(&names)
+        };
+        let mut p = Profile::default();
+        let armour = by_id("armour_status").unwrap();
+        p.state_mut(armour).enabled = true;
+        p.state_mut(armour).values[0] = 1;
+        p.state_mut(armour).placement = Placement {
+            anchor: Anchor::TopLeft,
+            offset: [10.0, 20.0],
+            scale: 2.0,
+        };
+        let effects_module = by_id("potion_effects").unwrap();
+        let hide = MODULES[effects_module]
+            .settings()
+            .iter()
+            .position(|s| s.key == "hide_vanilla")
+            .unwrap();
+        p.state_mut(effects_module).values[hide] = 1;
+        let server = ServerPolicy::default();
+        let gate = |hud_hidden| Gate {
+            hud_hidden,
+            reduced_debug_info: false,
+            server: &server,
+        };
+        let lay = |p: &Profile, view: View, hud_hidden: bool| {
+            let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+            lay_out(
+                p,
+                &cx,
+                &gate(hud_hidden),
+                view,
+                &Sixes,
+                &mut out,
+                &mut layout,
+            );
+            out
+        };
+        let out = lay(&p, VIEW, false);
+        // The helmet twice as large, three and two units in from the corner, at twice
+        // that; its ground under it, its bar over it.
+        let item = &out.items()[0];
+        assert_eq!((item.x, item.y, item.scale), (16.0, 24.0, 2.0));
+        assert_eq!(out.quads()[0].rect[..2], [10.0, 20.0]);
+        assert!(out.is_under(0));
+        assert!((1..out.quads().len()).all(|i| !out.is_under(i)));
+        // The effects are off: the game's icons stay.
+        assert!(!out.effects_hide_vanilla);
+        p.state_mut(effects_module).enabled = true;
+        assert!(lay(&p, VIEW, false).effects_hide_vanilla);
+        // In the editor, hidden with the HUD, it shows faintly and hides nothing.
+        let editing = View {
+            editing: true,
+            ..VIEW
+        };
+        assert!(!lay(&p, editing, true).effects_hide_vanilla);
+        assert!(lay(&p, editing, false).effects_hide_vanilla);
     }
 
     #[test]

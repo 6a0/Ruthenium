@@ -20,8 +20,8 @@ use ruthenium_mods::module::{by_id, hidden};
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
 use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
-    Category, Clicks, Editor, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
-    Profile, ServerPolicy, View, Whereabouts, lay_out,
+    Category, Clicks, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES,
+    ParseError, Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
 };
 use ruthenium_mods::{JoinedServer, LocalTime, Trackpad};
 use ruthenium_protocol::text::Lang;
@@ -99,6 +99,26 @@ fn playtime_frame(
         .map(|(_, start)| now - start)
 }
 
+/// An effect's name as the inventory writes it (`EffectsInInventory.getEffectName`,
+/// `EffectsInInventory.java:129`): its translation (`effect.minecraft.<name>`), and for
+/// a level from II to X that level's (`enchantment.level.<n>`) after a space. Without a
+/// translation, the name's words with capitals and the level in Roman numerals.
+fn effects_name(id: i32, amplifier: i32, lang: Option<&dyn Lang>) -> String {
+    let path = ruthenium_ui::hud::effect_name(id).unwrap_or("unknown");
+    let mut name = lang
+        .and_then(|l| l.get(&format!("effect.minecraft.{path}")))
+        .map_or_else(|| biome_name(path, None), str::to_owned);
+    if (1..=9).contains(&amplifier) {
+        const ROMAN: [&str; 9] = ["II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"];
+        let level = lang
+            .and_then(|l| l.get(&format!("enchantment.level.{}", amplifier + 1)))
+            .unwrap_or(ROMAN[amplifier as usize - 1]);
+        name.push(' ');
+        name.push_str(level);
+    }
+    name
+}
+
 /// Where the HUD profile is kept under the data folder.
 pub fn hud_profile_path(data_dir: &Path) -> PathBuf {
     data_dir
@@ -150,6 +170,10 @@ pub(super) struct Mods {
     /// The session (by its number) whose world first showed then: Playtime counts from
     /// there.
     playtime_since: Option<(u64, Instant)>,
+    /// Effects' names in words by their id and level, in the language they were
+    /// named in.
+    effects_names: Vec<(i32, i32, String)>,
+    effects_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
 }
 
 impl Mods {
@@ -178,6 +202,8 @@ impl Mods {
             trackpad: Trackpad::new(),
             trackpad_last: None,
             playtime_since: None,
+            effects_names: Vec::new(),
+            effects_lang: None,
         }
     }
 
@@ -1065,6 +1091,33 @@ impl Menu {
             let name = biome_name(id, lang.as_deref().map(|l| l as &dyn Lang));
             self.mods.biome = Some((id.to_owned(), name));
         }
+        // Effects are named once for each level, in the server's language.
+        if let Some(f) = frame.as_ref()
+            && !f.hud.effects.is_empty()
+        {
+            let lang = self.joiner.as_mut().map(|j| j.server_lang());
+            let m = &mut self.mods;
+            let same = match (&lang, &m.effects_lang) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                m.effects_names.clear();
+                m.effects_lang = lang.clone();
+            }
+            for e in &f.hud.effects {
+                if !m
+                    .effects_names
+                    .iter()
+                    .any(|(id, amp, _)| (*id, *amp) == (e.id, e.amplifier))
+                {
+                    let lang = lang.as_deref().map(|l| l as &dyn Lang);
+                    let name = effects_name(e.id, e.amplifier, lang);
+                    m.effects_names.push((e.id, e.amplifier, name));
+                }
+            }
+        }
         let (now, hud_hidden) = (Instant::now(), !self.hud);
         // (Asked again now and then: a change of the clocks shows within a while.)
         let utc_offset = match self.mods.utc_offset {
@@ -1123,8 +1176,31 @@ impl Menu {
             biome: biome_named,
             zoom,
             trackpad,
+            effects_names,
             ..
         } = &mut self.mods;
+        let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
+            f.hud
+                .effects
+                .iter()
+                .map(|&effect| StatusEffect {
+                    effect,
+                    name: effects_names
+                        .iter()
+                        .find(|(id, amp, _)| (*id, *amp) == (effect.id, effect.amplifier))
+                        .map_or("", |(.., n)| n.as_str()),
+                })
+                .collect()
+        });
+        let equipment = frame.as_ref().map(|f| {
+            let h = &f.hud;
+            let selected = usize::try_from(h.selected).unwrap_or(0).min(8);
+            Equipment {
+                armour: [&h.armour[0], &h.armour[1], &h.armour[2], &h.armour[3]],
+                hands: [&h.slots[selected], &h.slots[ruthenium_sim::hud::OFF_HAND]],
+                held_counts: h.held_counts,
+            }
+        });
         let place = frame.as_ref().map(|f| Whereabouts {
             position: f.player.position,
             yaw: f.player.y_rot,
@@ -1142,6 +1218,9 @@ impl Menu {
             joined,
             playtime,
             trackpad: frame.is_some().then_some(&*trackpad),
+            effects: &effects,
+            tick_rate: frame.as_ref().map_or(20.0, |f| f.hud.tick_rate),
+            equipment,
             preview: view.editing,
             hud_parts,
             utc_offset,
@@ -1227,6 +1306,28 @@ mod tests {
             playtime_frame(&mut since, 2, true, at(93)),
             Some(Duration::from_secs(3))
         );
+    }
+
+    #[test]
+    fn effects_are_named_with_their_level_as_the_inventory_names_them() {
+        let lang: std::collections::HashMap<String, String> = [
+            ("effect.minecraft.speed", "Vitesse"),
+            ("enchantment.level.2", "II"),
+            ("enchantment.level.10", "X"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let named = |id, amplifier| effects_name(id, amplifier, Some(&lang));
+        // Level I is not written, nor anything past X.
+        assert_eq!(named(0, 0), "Vitesse");
+        assert_eq!(named(0, 1), "Vitesse II");
+        assert_eq!(named(0, 9), "Vitesse X");
+        assert_eq!(named(0, 10), "Vitesse");
+        // Without a translation: the name's words, the level in Roman numerals.
+        assert_eq!(named(15, 2), "Night Vision III");
+        assert_eq!(effects_name(9, 3, None), "Regeneration IV");
+        assert_eq!(effects_name(400, 0, None), "Unknown");
     }
 
     #[test]

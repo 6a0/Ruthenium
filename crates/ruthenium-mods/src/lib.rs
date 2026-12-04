@@ -33,8 +33,8 @@ pub use clicks::Clicks;
 pub use editor::Editor;
 pub use layout::{Layout, Placed, View, lay_out};
 pub use module::{
-    Category, DataReq, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind, MODULES,
-    Measure, Painter, Policy, ServerPolicy, SettingDef, Whereabouts,
+    Category, DataReq, Equipment, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind,
+    MODULES, Measure, Painter, Policy, ServerPolicy, SettingDef, StatusEffect, Whereabouts,
 };
 pub use module::{JoinedServer, LocalTime};
 pub use modules::interface::chat_keep;

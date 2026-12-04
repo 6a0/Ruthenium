@@ -11,8 +11,10 @@ use ruthenium_ui::modern::Symbol;
 
 pub(crate) mod info;
 pub(crate) mod interface;
+mod status;
 pub(crate) mod trackpad;
 pub mod view;
+pub(crate) use status::{ArmourStatus, PotionEffects};
 
 /// Text's colour, white until it is set: a colour setting's value is the colour.
 const WHITE: u32 = 0xFFFF_FFFF;

@@ -358,6 +358,37 @@ mod tests {
     }
 
     #[test]
+    fn the_status_modules_settings_come_back_from_the_file() {
+        let mut p = Profile::default();
+        let effects = by_id("potion_effects").unwrap();
+        let armour = by_id("armour_status").unwrap();
+        let text = p.to_toml();
+        assert!(
+            text.contains("layout = \"vertical\"\nicon = true\nname = true\ntime = true\nsort = \"game\"\nblink = true\nhidden = false\nhide_vanilla = false\ntime_color = \"#808080\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("durability = \"number\"\ncount = false\nwarn_below = 10\nwarn_color = \"#FF5555\"\n"),
+            "{text}"
+        );
+        p.state_mut(effects).enabled = true;
+        p.state_mut(effects).values = vec![0, 1, 3, 1, 0, 1, 0, 2, 0, 1, 1, 0x80AB_CDEF];
+        p.state_mut(armour).values = vec![1, 0, 0, 1, 1, 0, 1, 2, 1, 10, 0xFF12_3456];
+        let text = p.to_toml();
+        assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");
+        assert!(text.contains("sort = \"name\""), "{text}");
+        assert!(text.contains("time_color = \"#80ABCDEF\""), "{text}");
+        assert!(
+            text.contains("warn_below = 50\nwarn_color = \"#123456\""),
+            "{text}"
+        );
+        // Out of range: the default.
+        let p =
+            Profile::parse("[hud.armour_status]\nwarn_below = 55\nwarn_color = \"red\"\n").unwrap();
+        assert_eq!(p.state(armour).values[9..], [2, 0xFFFF_5555]);
+    }
+
+    #[test]
     fn what_a_file_says_wrongly_takes_its_default() {
         let d = Profile::default();
         let fps = by_id("fps").unwrap();

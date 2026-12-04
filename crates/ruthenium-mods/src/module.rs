@@ -12,7 +12,9 @@
 //! where the player is hides when the server reduces the debug information, as the
 //! game's own debug screen does).
 
-use ruthenium_ui::hud::{HudExtras, HudParts, PartPlace, PartsShown};
+use ruthenium_sim::hud::HudEffect;
+use ruthenium_sim::item::Stack;
+use ruthenium_ui::hud::{HudExtras, HudParts, HudSprite, PartPlace, PartsShown};
 use ruthenium_ui::modern::Symbol;
 
 use crate::place::Placement;
@@ -331,6 +333,27 @@ pub struct JoinedServer<'a> {
     pub address: &'a str,
 }
 
+/// One of the player's own effects, and its name as the inventory writes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusEffect<'a> {
+    pub effect: HudEffect,
+    /// The effect's name, with its level from II to X after it
+    /// (`EffectsInInventory.getEffectName`, `EffectsInInventory.java:129`).
+    pub name: &'a str,
+}
+
+/// What the player wears and holds, as its last tick left it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Equipment<'a> {
+    /// Head, chest, legs, feet.
+    pub armour: [&'a Stack; 4],
+    /// The main hand's, then the off hand's.
+    pub hands: [&'a Stack; 2],
+    /// How many of what each hand holds the inventory has in all (for a bow or a
+    /// crossbow: arrows).
+    pub held_counts: [i32; 2],
+}
+
 /// What the modules may read. A value that is not known is `None`: its module shows
 /// nothing then, except in the editor ([`HudCtx::preview`]).
 #[derive(Debug, Clone, Copy)]
@@ -356,6 +379,13 @@ pub struct HudCtx<'a> {
     /// The mouse's motion as the Mouse Movement module's pad has it (`None`: not in a
     /// world).
     pub trackpad: Option<&'a crate::Trackpad>,
+    /// The player's own effects (none out of a world), in no order.
+    pub effects: &'a [StatusEffect<'a>],
+    /// The server's ticks a second (`TickRateManager.tickrate`): what an effect's
+    /// time left is counted in.
+    pub tick_rate: f32,
+    /// What the player wears and holds (`None`: not in a world).
+    pub equipment: Option<Equipment<'a>>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -381,6 +411,9 @@ impl<'a> HudCtx<'a> {
             joined: None,
             playtime: None,
             trackpad: None,
+            effects: &[],
+            tick_rate: 20.0,
+            equipment: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
@@ -430,6 +463,52 @@ impl Painter<'_> {
 
     pub fn width(&self, text: &str) -> f32 {
         self.measure.width(text)
+    }
+
+    /// One of the game's sprites over `(x, y)`, `w` by `h`, tinted with `color`
+    /// (`0xFFFFFFFF`: as it is).
+    pub fn sprite(&mut self, sprite: HudSprite, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        self.out.sprite(sprite, x, y, x + w, y + h, color);
+    }
+
+    /// A stack as the hotbar draws it, 16 units square from `(x, y)`: the item, then
+    /// over it what `itemDecorations` adds (`GuiGraphicsExtractor.java:930`): how worn
+    /// it is and how many there are, or `count` instead of its own count. Anything
+    /// the module drew before its first item is under the items, the rest over them.
+    pub fn item(&mut self, stack: &Stack, x: f32, y: f32, count: Option<&str>) {
+        if stack.is_empty() {
+            return;
+        }
+        self.out.item(stack, x, y, 1.0);
+        // itemBar.
+        if let Some((width, colour)) = ruthenium_ui::hud::item_bar(stack) {
+            self.fill(x + 2.0, y + 13.0, 13.0, 2.0, 0xFF00_0000);
+            self.fill(x + 2.0, y + 13.0, width as f32, 1.0, colour);
+        }
+        // itemCount.
+        let own;
+        let amount = match count {
+            Some(c) => c,
+            None if stack.count != 1 => {
+                own = stack.count.to_string();
+                &own
+            }
+            None => return,
+        };
+        let w = self.width(amount);
+        self.text(
+            format_args!("{amount}"),
+            x + 19.0 - 2.0 - w,
+            y + 6.0 + 3.0,
+            0xFFFF_FFFF,
+            true,
+        );
+    }
+
+    /// The game's own effect icons in the top right corner are not drawn while this
+    /// module shows.
+    pub fn hide_vanilla_effects(&mut self) {
+        self.out.effects_hide_vanilla = true;
     }
 }
 
@@ -490,6 +569,8 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::info::Date,
     &crate::modules::info::Playtime,
     &crate::modules::trackpad::MouseMovement,
+    &crate::modules::PotionEffects,
+    &crate::modules::ArmourStatus,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

@@ -2507,6 +2507,7 @@ name = "ruthenium-mods"
 version = "0.0.0"
 dependencies = [
  "ruthenium-assets",
+ "ruthenium-sim",
  "ruthenium-ui",
  "toml",
 ]

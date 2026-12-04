@@ -12,5 +12,6 @@ workspace = true
 
 [dependencies]
 ruthenium-assets = { path = "../ruthenium-assets" }
+ruthenium-sim = { path = "../ruthenium-sim" }
 ruthenium-ui = { path = "../ruthenium-ui" }
 toml = "1.2.1"
