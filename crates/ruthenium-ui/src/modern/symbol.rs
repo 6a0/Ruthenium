@@ -25,11 +25,11 @@ pub enum Symbol {
     Effects,
     /// A chestplate: armour and what the hands hold. (A stand-in until it is drawn.)
     Armour,
-    /// A speech bubble: the chat. (A stand-in until it is drawn.)
+    /// A speech bubble with its tail at the lower left: the chat.
     Chat,
-    /// A long bar, part filled: the boss bars. (A stand-in until it is drawn.)
+    /// A name over a long bar, part filled: the boss bars.
     BossBar,
-    /// Rows of names: the player list. (A stand-in until it is drawn.)
+    /// Rows of a face and a name: the player list.
     PlayerList,
     /// A wedge opening to the right from an eye, its far side lighter: the field of
     /// view.
@@ -186,9 +186,24 @@ impl Symbol {
             // Stand-ins, each a box of its own width, until each is drawn.
             Symbol::Effects => vec![bar(0.25, 0.25, 0.75, 0.75, leaf(0.06))],
             Symbol::Armour => vec![bar(0.25, 0.25, 0.77, 0.75, leaf(0.06))],
-            Symbol::Chat => vec![bar(0.25, 0.25, 0.79, 0.75, leaf(0.06))],
-            Symbol::BossBar => vec![bar(0.25, 0.25, 0.81, 0.75, leaf(0.06))],
-            Symbol::PlayerList => vec![bar(0.25, 0.25, 0.83, 0.75, leaf(0.06))],
+            Symbol::Chat => vec![
+                bar(0.14, 0.2, 0.86, 0.62, leaf(0.14)),
+                (Shape::Line([0.3, 0.58], [0.2, 0.82], 0.13), 1.0),
+            ],
+            Symbol::BossBar => vec![
+                // The name, the bar's ground lighter, what is left of it solid.
+                bar(0.32, 0.3, 0.68, 0.4, leaf(0.05)),
+                (Shape::Bar([0.1, 0.5, 0.9, 0.7], leaf(0.07)), 0.42),
+                bar(0.1, 0.5, 0.6, 0.7, leaf(0.07)),
+            ],
+            Symbol::PlayerList => vec![
+                bar(0.12, 0.2, 0.26, 0.34, leaf(0.05)),
+                bar(0.31, 0.2, 0.88, 0.34, leaf(0.05)),
+                bar(0.12, 0.43, 0.26, 0.57, leaf(0.05)),
+                bar(0.31, 0.43, 0.76, 0.57, leaf(0.05)),
+                bar(0.12, 0.66, 0.26, 0.8, leaf(0.05)),
+                bar(0.31, 0.66, 0.82, 0.8, leaf(0.05)),
+            ],
             Symbol::Fov => vec![
                 // The eye, and the two edges of what it sees; the far side lighter.
                 bar(0.12, 0.43, 0.26, 0.57, leaf(0.05)),
