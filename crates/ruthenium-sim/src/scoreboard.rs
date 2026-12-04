@@ -78,6 +78,12 @@ struct Score {
     format: Option<NumberFormat>,
 }
 
+/// Whether a score is written as its number: in the default format or a styled one.
+fn numeric(formats: [Option<&NumberFormat>; 2]) -> bool {
+    let [own, objective] = formats;
+    matches!(own.or(objective), None | Some(NumberFormat::Styled(_)))
+}
+
 /// A score as it is written: as it says itself, else as its objective says, else in
 /// `colour`.
 fn written(value: i32, formats: [Option<&NumberFormat>; 2], colour: Option<&str>) -> Tag {
@@ -113,6 +119,16 @@ pub struct Sidebar {
     pub title: Arc<Tag>,
     /// Each line's name and score, from the top.
     pub lines: Vec<(Arc<Tag>, Arc<Tag>)>,
+    /// Which lines' scores are written as numbers (the default format or a styled one;
+    /// not a fixed text nor a blank), a bit each from the top's lowest.
+    pub numbers: u16,
+}
+
+impl Sidebar {
+    /// Whether line `i`'s score is written as a number.
+    pub fn is_number(&self, i: usize) -> bool {
+        i < 16 && self.numbers >> i & 1 != 0
+    }
 }
 
 /// `String.CASE_INSENSITIVE_ORDER`.
@@ -254,9 +270,10 @@ impl Scoreboard {
                 .then_with(|| a.cmp(b))
         });
         scores.truncate(SIDEBAR_LINES);
-        let lines = scores
-            .into_iter()
-            .map(|(owner, score)| {
+        let mut numbers = 0;
+        let lines = (0..)
+            .zip(scores)
+            .map(|(i, (owner, score))| {
                 let name = score
                     .display
                     .clone()
@@ -264,12 +281,14 @@ impl Scoreboard {
                 let name = teams.decorated(owner, name);
                 let formats = [score.format.as_ref(), objective.format.as_ref()];
                 let value = written(score.value, formats, Some("red"));
+                numbers |= u16::from(numeric(formats)) << i;
                 (Arc::new(name), Arc::new(value))
             })
             .collect();
         Some(Sidebar {
             title: Arc::new(objective.display_name.clone()),
             lines,
+            numbers,
         })
     }
 
@@ -514,9 +533,17 @@ mod tests {
             options: 0,
         };
         teams.apply("t", 0, Some(&params), &["cy".to_owned(), "Kai".to_owned()]);
-        let bar = plain(&s.sidebar("Kai", &teams).unwrap());
+        let shown = s.sidebar("Kai", &teams).unwrap();
+        let bar = plain(&shown);
         let boss = team_name(&text("["), text("Boss"), &text("]"), Some(12));
         assert_eq!(bar[0], (boss, text("top")));
+        // Words in a fixed format are no number; a blank is none either, a style is.
+        assert_eq!(shown.numbers, 0b1110);
+        assert!(!shown.is_number(0) && shown.is_number(1) && !shown.is_number(16));
+        s.set_score("Abe", "o", 2, None, Some(NumberFormat::Blank));
+        let style = NumberFormat::Styled(Tag::Compound(Compound::new()));
+        s.set_score("bea", "o", 2, None, Some(style));
+        assert_eq!(s.sidebar("Kai", &teams).unwrap().numbers, 0b1100);
         // A team's colour has a sidebar of its own, which only its members see.
         s.set_objective("own", 0, Some(text("Team")), false, None);
         s.set_display(play::DISPLAY_SLOT_TEAM + 12, "own");

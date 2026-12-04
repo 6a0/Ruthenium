@@ -641,11 +641,11 @@ impl HudLayout {
     }
 
     /// The boss bars where their module puts them (`Hud.extractBossOverlay`), unless it
-    /// hides them.
+    /// is off.
     pub(super) fn moved_bosses(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
         let parts = v.extras.map(|e| e.parts).unwrap_or_default();
-        if parts.bosses.is_some_and(|b| b.hidden) {
+        if parts.off.bosses {
             return;
         }
         let mark = self.part_mark();
@@ -706,18 +706,31 @@ impl HudLayout {
         bottom.map(|b| [left, top, right - left, b - top].map(|v| v as f32))
     }
 
-    /// `displayScoreboardSidebar`.
+    /// `displayScoreboardSidebar`, where its module puts it and as its settings say,
+    /// unless it is off.
     pub(super) fn sidebar(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
         let Some(bar) = &v.hud.texts.sidebar else {
             return;
         };
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        if parts.off.sidebar {
+            return;
+        }
+        let part = parts.sidebar;
+        let titled = part.is_none_or(|p| p.title);
+        let shadow = part.is_some_and(|p| p.shadow);
+        // (A number the module hides is as a score written blank: no room for it.)
+        let numbers = part.is_none_or(|p| p.numbers);
+        let shows = |i: usize| numbers || !bar.is_number(i);
+        let mark = self.part_mark();
         let title = w.line(&bar.title);
         let spacer = text_width(w.font, ": ");
         let lines = bar.lines.iter();
         let lines: Vec<_> = lines.map(|(n, s)| (w.line(n), w.line(s))).collect();
-        let width = lines.iter().fold(title.width, |width, (name, score)| {
-            let score = if score.width > 0 {
+        let widest = if titled { title.width } else { 0 };
+        let width = (0..).zip(&lines).fold(widest, |width, (i, (name, score))| {
+            let score = if score.width > 0 && shows(i) {
                 spacer + score.width
             } else {
                 0
@@ -729,16 +742,39 @@ impl HudLayout {
         let left = v.width - width - 3;
         let right = v.width - 3 + 2;
         let header = bottom - count * LINE;
-        self.over
-            .fill(left - 2, header - LINE - 1, right, header - 1, black(0.4));
-        self.over
-            .fill(left - 2, header - 1, right, bottom, black(0.3));
-        let x = left + width / 2 - title.width / 2;
-        self.plain(&title, x, header - LINE, WHITE, false);
+        let (ground, title_ground) = match part.and_then(|p| p.background) {
+            None => (black(0.3), black(0.4)),
+            Some(k) if k > 0.0 => (black(k), black((k + 0.1).min(1.0))),
+            Some(_) => (0, 0),
+        };
+        if titled && title_ground != 0 {
+            self.over
+                .fill(left - 2, header - LINE - 1, right, header - 1, title_ground);
+        }
+        if ground != 0 {
+            self.over.fill(left - 2, header - 1, right, bottom, ground);
+        }
+        if titled {
+            let x = left + width / 2 - title.width / 2;
+            self.plain(&title, x, header - LINE, WHITE, shadow);
+        }
         for (i, (name, score)) in (0..).zip(&lines) {
-            let y = header + i * LINE;
-            self.plain(name, left, y, WHITE, false);
-            self.plain(score, right - score.width, y, WHITE, false);
+            let y = header + i as i32 * LINE;
+            self.plain(name, left, y, WHITE, shadow);
+            if shows(i) {
+                self.plain(score, right - score.width, y, WHITE, shadow);
+            }
+        }
+        let top = if titled {
+            header - LINE - 1
+        } else {
+            header - 1
+        };
+        let from = [left - 2, top, right - (left - 2), bottom - top].map(|v| v as f32);
+        self.parts_shown.sidebar = Some(from);
+        if let Some(place) = part.and_then(|p| p.place) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
         }
     }
 
@@ -867,7 +903,8 @@ impl HudLayout {
             .fill_f32(at(x0 + 4), at(y0), at(x1 + 4), at(y1), color);
     }
 
-    /// `ChatComponent.extractRenderState`, for a chat that is not typed in.
+    /// `ChatComponent.extractRenderState`, for a chat that is not typed in, unless its
+    /// module is off.
     pub(super) fn chat(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
         // (`Hud.extractChat`: the chat screen draws it then.)
@@ -879,6 +916,9 @@ impl HudLayout {
             return;
         };
         let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        if parts.off.chat {
+            return;
+        }
         let decor = ChatDecor::of(parts.chat.as_ref(), w.font);
         let page = o.lines_per_page(false).max(0) as usize;
         let mark = self.part_mark();
@@ -929,15 +969,16 @@ impl HudLayout {
         }
     }
 
-    /// The player list, while it is asked for (`PlayerTabOverlay.extractRenderState`).
+    /// The player list, while it is asked for (`PlayerTabOverlay.extractRenderState`)
+    /// and its module is not off.
     pub(super) fn player_list(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
-        let Some(list) = &v.hud.texts.players else {
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        let Some(list) = v.hud.texts.players.as_ref().filter(|_| !parts.off.list) else {
             // (`setVisible`: the hearts begin anew when it shows again.)
             w.memory.healths.clear();
             return;
         };
-        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
         let part = parts.list;
         let ping = part.map_or(ListPing::Bars, |p| p.ping);
         let per_column = part.map_or(LIST_ROWS, |p| p.rows.max(1));
@@ -2447,6 +2488,7 @@ mod tests {
             sidebar: Some(Arc::new(Sidebar {
                 title: text("Top"),
                 lines: vec![line("abcd", "12"), line("x", ""), line("y", "7")],
+                numbers: u16::MAX,
             })),
             ..HudTexts::default()
         });
@@ -2485,6 +2527,7 @@ mod tests {
             sidebar: Some(Arc::new(Sidebar {
                 title: text("T"),
                 lines: vec![line("widest", ""), line("a", "1")],
+                numbers: u16::MAX,
             })),
             ..HudTexts::default()
         });
@@ -2494,6 +2537,7 @@ mod tests {
             sidebar: Some(Arc::new(Sidebar {
                 title: text("A wide title"),
                 lines: vec![line("a", "1")],
+                numbers: u16::MAX,
             })),
             ..HudTexts::default()
         });
@@ -2798,6 +2842,7 @@ mod tests {
             sidebar: Some(Arc::new(Sidebar {
                 title: text("s"),
                 lines: Vec::new(),
+                numbers: u16::MAX,
             })),
             overlay: Some(Overlay {
                 text: text("o"),
@@ -2936,20 +2981,20 @@ mod tests {
             faces: true,
             ..list(vec![player(1, "aaaa", 20)], ListScores::None)
         }));
+        hud.texts.sidebar = Some(sidebar_of(&[("abcd", "12"), ("y", "7")]));
         let game = lay_parts(&hud, HudParts::default(), None);
         let unmoved = HudParts {
             chat: Some(chat_part(None)),
-            bosses: Some(BossPart {
-                place: None,
-                hidden: false,
-            }),
+            bosses: Some(BossPart { place: None }),
             list: Some(ListPart {
                 place: None,
                 ping: ListPing::Bars,
                 heads: true,
                 rows: 20,
             }),
+            sidebar: Some(sidebar_part(None)),
             px: 2.0,
+            ..HudParts::default()
         };
         let modules = lay_parts(&hud, unmoved, None);
         assert_eq!(placed_texts(&game), placed_texts(&modules));
@@ -2962,7 +3007,33 @@ mod tests {
         assert!(shown.chat_lines);
         assert_eq!(shown.bosses, Some([182.0, 14.0]));
         assert_eq!(shown.list, Some([9.0 + 24.0 + 13.0 + 2.0, 10.0]));
+        // The sidebar where it was: "abcd: 12" wide and two units to the left and to the
+        // right, its title and two lines high and a unit over.
+        let bottom = 120.0 + 6.0;
+        assert_eq!(
+            shown.sidebar,
+            Some([427.0 - 46.0 - 5.0, bottom - 28.0, 50.0, 28.0])
+        );
         assert_eq!(modules.layout.parts_shown, shown);
+    }
+
+    /// A sidebar titled "Top" with these lines (names and scores), every score a number.
+    fn sidebar_of(lines: &[(&str, &str)]) -> Arc<Sidebar> {
+        Arc::new(Sidebar {
+            title: text("Top"),
+            lines: lines.iter().map(|(n, s)| (text(n), text(s))).collect(),
+            numbers: u16::MAX,
+        })
+    }
+
+    fn sidebar_part(place: Option<crate::hud::PartPlace>) -> crate::hud::SidebarPart {
+        crate::hud::SidebarPart {
+            place,
+            numbers: true,
+            title: true,
+            background: None,
+            shadow: false,
+        }
     }
 
     #[test]
@@ -2996,7 +3067,6 @@ mod tests {
             chat: Some(chat_part(Some(chat))),
             bosses: Some(BossPart {
                 place: Some(bosses),
-                hidden: false,
             }),
             list: Some(ListPart {
                 place: Some(list_place),
@@ -3005,6 +3075,7 @@ mod tests {
                 rows: 20,
             }),
             px: 1.0,
+            ..HudParts::default()
         };
         let l = lay_parts(&hud, parts, None);
         let texts = placed_texts(&l);
@@ -3027,18 +3098,105 @@ mod tests {
         let face = &l.layout.faces[0];
         assert_eq!((face.x, face.y, face.size), (lx + 2.0, ly + 2.0, 16.0));
         assert_eq!(texts[3], ("aaaa".into(), [lx + 2.0 + 18.0, ly + 2.0], 2.0));
-        // Hidden bars are not there, and say no size.
-        let hidden = HudParts {
-            bosses: Some(BossPart {
-                place: Some(bosses),
-                hidden: true,
-            }),
-            ..parts
+    }
+
+    #[test]
+    fn a_part_whose_module_is_off_is_not_drawn_but_an_open_chat_is() {
+        use crate::hud::{HudParts, PartsOff};
+        let mut hud = chat_record(&["first", "second"], 0);
+        hud.texts.bosses = Arc::new(vec![BossBar::new(1, text("abc"), 0.5, 2, 0)]);
+        hud.texts.players = Some(Arc::new(list(
+            vec![player(1, "aaaa", 20)],
+            ListScores::None,
+        )));
+        hud.texts.sidebar = Some(sidebar_of(&[("abcd", "12")]));
+        let off = HudParts {
+            off: PartsOff {
+                chat: true,
+                bosses: true,
+                list: true,
+                sidebar: true,
+            },
+            ..HudParts::default()
         };
-        let l = lay_parts(&hud, hidden, None);
+        // Nothing of them, and no size said; the hotbar's sprites are all there is.
+        let l = lay_parts(&hud, off, None);
+        assert!(placed_texts(&l).is_empty(), "{:?}", placed_texts(&l));
         assert!(!l.over().iter().any(|q| q.0.starts_with("boss_bar")));
-        assert!(!placed_texts(&l).iter().any(|t| t.0 == "abc"));
-        assert_eq!(l.layout.parts_shown.bosses, None);
+        assert!(l.layout.faces.is_empty());
+        assert_eq!(l.layout.parts_shown, Default::default());
+        // Typed in, the chat shows its lines all the same, where the game puts them.
+        let input = ChatInput::default();
+        let game = lay_parts(&hud, HudParts::default(), Some(&input));
+        let l = lay_parts(&hud, off, Some(&input));
+        let said = |l: &Laid| -> Vec<(String, [f32; 2], f32)> {
+            let all = placed_texts(l);
+            all.into_iter()
+                .filter(|t| t.0 == "first" || t.0 == "second")
+                .collect()
+        };
+        assert_eq!(said(&l).len(), 2);
+        assert_eq!(said(&l), said(&game));
+    }
+
+    #[test]
+    fn the_sidebar_module_hides_numbers_and_title_and_sets_ground_and_shadow() {
+        use crate::hud::{HudParts, PartPlace};
+        let mut hud = HudRecord::default();
+        let mut bar = Sidebar::clone(&sidebar_of(&[("abcd", "12"), ("x", "top")]));
+        // The second line's score is a server's words (a fixed format).
+        bar.numbers = 0b01;
+        hud.texts.sidebar = Some(Arc::new(bar));
+        let with = |part| HudParts {
+            sidebar: Some(part),
+            ..HudParts::default()
+        };
+        // No numbers, no title, no ground, shadowed: as wide as "x: top", from where
+        // its lines begin.
+        let bare = crate::hud::SidebarPart {
+            numbers: false,
+            title: false,
+            background: Some(0.0),
+            shadow: true,
+            ..sidebar_part(None)
+        };
+        let l = lay_parts(&hud, with(bare), None);
+        let width = 6 + 10 + 18;
+        let (left, right) = (427 - width - 3, 426);
+        let bottom = 120 + 18 / 3;
+        assert_eq!(
+            l.texts(),
+            [
+                ("abcd".into(), [left, bottom - 18], 1, WHITE),
+                ("x".into(), [left, bottom - 9], 1, WHITE),
+                ("top".into(), [right - 18, bottom - 9], 1, WHITE),
+            ]
+        );
+        assert!(l.layout.texts().iter().all(|t| t.shadow));
+        assert!(l.over().is_empty());
+        let box_ = [left - 2, bottom - 19, right - left + 2, 19].map(|v| v as f32);
+        assert_eq!(l.layout.parts_shown.sidebar, Some(box_));
+        // A ground of a half; its title's a tenth stronger.
+        let half = crate::hud::SidebarPart {
+            background: Some(0.5),
+            ..sidebar_part(None)
+        };
+        let l = lay_parts(&hud, with(half), None);
+        let grounds: Vec<u32> = l.over().iter().map(|q| q.2).collect();
+        assert_eq!(grounds, [153 << 24, 127 << 24]);
+        // Moved to the top left corner, twice as large: the box starts there.
+        let corner = PartPlace {
+            unit: [0.0, 0.0],
+            offset: [4.0, 4.0],
+            scale: 2.0,
+        };
+        let l = lay_parts(&hud, with(sidebar_part(Some(corner))), None);
+        let texts = placed_texts(&l);
+        assert_eq!(texts[0].0, "Top");
+        assert_eq!(
+            texts[1],
+            ("abcd".into(), [4.0 + 4.0, 4.0 + 2.0 * 10.0], 2.0)
+        );
     }
 
     #[test]

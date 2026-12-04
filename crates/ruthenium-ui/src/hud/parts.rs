@@ -1,13 +1,13 @@
-//! The game's own HUD parts (the chat, the boss bars and the player list) as Ruthenium's
-//! modules move and change them.
+//! The game's own HUD parts (the chat, the boss bars, the player list and the sidebar) as
+//! Ruthenium's modules move and change them.
 //!
 //! A part's module is placed by the HUD editor as any module is, but what it shows is
 //! the game's own part, laid out by [`super::HudLayout`] as vanilla lays it out and then
 //! moved, as a whole, to where the module stands and made as large as the module is
 //! ([`HudLayout::part_move`]). The client says where through [`HudParts`], in the
 //! frame's [`super::HudExtras`]; a part no module places is drawn exactly as vanilla
-//! draws it. The layout says back how large each part was ([`PartsShown`]): that is the
-//! size of its module.
+//! draws it, and one whose module is off ([`PartsOff`]) is not drawn. The layout says
+//! back how large each part was ([`PartsShown`]): that is the size of its module.
 
 use super::HudLayout;
 
@@ -69,8 +69,6 @@ pub struct ChatPart {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BossPart {
     pub place: Option<PartPlace>,
-    /// None are drawn.
-    pub hidden: bool,
 }
 
 /// How the player list shows each player's latency.
@@ -96,21 +94,59 @@ pub struct ListPart {
     pub rows: i32,
 }
 
+/// The sidebar (the objective the scoreboard shows at the right) as its module has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarPart {
+    pub place: Option<PartPlace>,
+    /// The scores written as numbers show (what a server writes there in words, a
+    /// fixed number format's, shows either way).
+    pub numbers: bool,
+    /// The objective's name shows over the lines, on its own ground.
+    pub title: bool,
+    /// How strong the lines' ground is (0 to 1; the title's a tenth more), instead of the
+    /// game's 0.3 and 0.4 (`Options.getBackgroundColor`).
+    pub background: Option<f32>,
+    /// The words have the shadow the game's sidebar does not.
+    pub shadow: bool,
+}
+
+/// The game's parts whose modules are off: they are not drawn. (An open chat still
+/// shows its lines: the player reads and types there.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PartsOff {
+    pub chat: bool,
+    pub bosses: bool,
+    pub list: bool,
+    pub sidebar: bool,
+}
+
+impl PartsOff {
+    fn any(&self) -> bool {
+        self.chat || self.bosses || self.list || self.sidebar
+    }
+}
+
 /// Which of the game's parts modules place, and how; a part that is `None` is the
-/// game's own.
+/// game's own, unless [`Self::off`] says it is not drawn at all.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HudParts {
     pub chat: Option<ChatPart>,
     pub bosses: Option<BossPart>,
     pub list: Option<ListPart>,
+    pub sidebar: Option<SidebarPart>,
+    pub off: PartsOff,
     /// Pixels to a GUI unit, which a moved part starts on.
     pub px: f32,
 }
 
 impl HudParts {
-    /// Whether a module places any part.
+    /// Whether a module places or hides any part.
     pub fn any(&self) -> bool {
-        self.chat.is_some() || self.bosses.is_some() || self.list.is_some()
+        self.chat.is_some()
+            || self.bosses.is_some()
+            || self.list.is_some()
+            || self.sidebar.is_some()
+            || self.off.any()
     }
 }
 
@@ -126,6 +162,10 @@ pub struct PartsShown {
     pub bosses: Option<[f32; 2]>,
     /// The player list from its header's ground to its footer's.
     pub list: Option<[f32; 2]>,
+    /// The sidebar from its title's ground to its last line's: where it was drawn
+    /// before a module moved it, and how large (`x, y, w, h`; vanilla's place depends
+    /// on how many lines it has, so its module stands there until it is moved).
+    pub sidebar: Option<[f32; 4]>,
 }
 
 /// Where a part's drawing begins in the layout's lists.

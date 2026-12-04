@@ -264,11 +264,15 @@ impl Editor {
         };
         let before = profile.state(placed.module).clone();
         // From where the profile has it, not from the whole pixels it is drawn on:
-        // steps add up exactly.
-        let from = before
-            .placement
-            .rect(placed.size, layout.screen)
-            .kept_on(layout.screen);
+        // steps add up exactly. (A part that stands where the game drew it is there.)
+        let from = if before.placement == MODULES[placed.module].default_placement() {
+            placed.rect
+        } else {
+            before
+                .placement
+                .rect(placed.size, layout.screen)
+                .kept_on(layout.screen)
+        };
         let to = Rect {
             x: from.x + dx,
             y: from.y + dy,

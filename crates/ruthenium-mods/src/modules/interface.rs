@@ -1,4 +1,5 @@
-//! The game's own HUD parts as modules: the chat, the boss bars and the player list.
+//! The game's own HUD parts as modules: the chat, the boss bars, the player list and the
+//! sidebar.
 //!
 //! The editor moves and sizes them as any module, but what shows is the game's own part:
 //! each says where and how in the frame's [`HudParts`] ([`HudModule::place_part`]), and
@@ -6,10 +7,16 @@
 //! ([`ruthenium_ui::hud::PartPlace`]). Each is as large as the part was last drawn
 //! ([`crate::HudCtx::hud_parts`]); in the editor, a part that shows nothing shows a
 //! sketch of itself instead. Each starts where the game puts its part, and while it is
-//! there, as large, the part is drawn exactly where the game draws it: turning one on
-//! changes nothing until it is moved or one of its settings is.
+//! there, as large, the part is drawn exactly where the game draws it.
+//!
+//! They are on from the start, so that the game looks as it does until one is moved or
+//! one of its settings is changed; turned off, the part is not drawn at all
+//! ([`HudModule::interface_hide_part`]). The chat's history still shows while the chat
+//! is open (T), where the game puts it: that is where the player reads and types.
 
-use ruthenium_ui::hud::{BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace};
+use ruthenium_ui::hud::{
+    BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace, SidebarPart,
+};
 use ruthenium_ui::modern::Symbol;
 
 use crate::module::{
@@ -34,7 +41,16 @@ const CHAT_BACKGROUND: usize = 3;
 
 /// The messages each History keeps.
 const CHAT_KEPT: [usize; 3] = [100, 500, 1000];
-/// The ground's strength each Background gives (`None`: the game's option's).
+/// A Background setting's choices, and the ground's strength each gives (`None`: as the
+/// game's options have it).
+const GROUND_CHOICES: &[(&str, &str)] = &[
+    ("options", "As Options"),
+    ("off", "Off"),
+    ("quarter", "25%"),
+    ("half", "50%"),
+    ("three_quarters", "75%"),
+    ("full", "100%"),
+];
 const CHAT_GROUNDS: [Option<f32>; 6] = [
     None,
     Some(0.0),
@@ -86,6 +102,12 @@ impl HudModule for Chat {
     fn symbol(&self) -> Symbol {
         Symbol::Chat
     }
+    fn default_enabled(&self) -> bool {
+        true
+    }
+    fn interface_hide_part(&self, parts: &mut HudParts) {
+        parts.off.chat = true;
+    }
     /// Where the game puts it: from the left edge, the bottom of its lowest line 40
     /// units over the screen's (`ChatComponent.BOTTOM_MARGIN`,
     /// `ChatComponent.java:47`, `:148`).
@@ -120,14 +142,7 @@ impl HudModule for Chat {
                 "background",
                 "Background",
                 "Instead of the Text Background Opacity option",
-                &[
-                    ("options", "As Options"),
-                    ("off", "Off"),
-                    ("quarter", "25%"),
-                    ("half", "50%"),
-                    ("three_quarters", "75%"),
-                    ("full", "100%"),
-                ],
+                GROUND_CHOICES,
             ),
         ];
         &SETTINGS
@@ -210,7 +225,7 @@ impl HudModule for BossBar {
         "Boss Bar"
     }
     fn about(&self) -> &'static str {
-        "The bars of bosses and events, moved, sized or hidden"
+        "The bars of bosses and events where you put them"
     }
     fn category(&self) -> Category {
         Category::Interface
@@ -218,31 +233,25 @@ impl HudModule for BossBar {
     fn symbol(&self) -> Symbol {
         Symbol::BossBar
     }
+    fn default_enabled(&self) -> bool {
+        true
+    }
+    fn interface_hide_part(&self, parts: &mut HudParts) {
+        parts.off.bosses = true;
+    }
     /// Where the game puts them: in the middle, the first name's top 3 units down (its
     /// bar at 12, `BossHealthOverlay.java:63`, the name a line over it, `:72`).
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::Top, 0.0, 3.0)
     }
-    fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 1] = [SettingDef::switch(
-            "hide",
-            "Hide",
-            "No boss bars at all",
-            false,
-        )];
-        &SETTINGS
-    }
     fn place_part(
         &self,
         _cx: &HudCtx<'_>,
-        values: &[usize],
+        _values: &[usize],
         place: Option<PartPlace>,
         parts: &mut HudParts,
     ) {
-        parts.bosses = Some(BossPart {
-            place,
-            hidden: values.first().is_some_and(|v| *v != 0),
-        });
+        parts.bosses = Some(BossPart { place });
     }
     fn draw(&self, cx: &HudCtx<'_>, _: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         if let Some(size) = cx.hud_parts.bosses {
@@ -301,6 +310,12 @@ impl HudModule for PlayerList {
     }
     fn symbol(&self) -> Symbol {
         Symbol::PlayerList
+    }
+    fn default_enabled(&self) -> bool {
+        true
+    }
+    fn interface_hide_part(&self, parts: &mut HudParts) {
+        parts.off.list = true;
     }
     /// Where the game puts it: in the middle, its ground from 9 units down (the first
     /// line at 10, `PlayerTabOverlay.java:159`, the ground a unit over it, `:180`).
@@ -448,13 +463,170 @@ fn list_sketch(values: &[usize], p: &mut Painter<'_>) -> [f32; 2] {
     size
 }
 
+#[derive(Debug)]
+pub(crate) struct Scoreboard;
+
+/// Its settings, in order.
+const BOARD_NUMBERS: usize = 0;
+const BOARD_TITLE: usize = 1;
+const BOARD_BACKGROUND: usize = 2;
+const BOARD_SHADOW: usize = 3;
+
+/// What the editor shows in a sidebar that is not up: a title, and names with their
+/// scores, the highest first (as the game sorts them).
+const BOARD_TITLE_SAMPLE: &str = "Kills";
+const BOARD_SAMPLE: [(&str, &str); 4] = [
+    ("Steve", "12"),
+    ("Alex", "9"),
+    ("Notch", "4"),
+    ("jeb_", "1"),
+];
+/// A score's colour (`StyledFormat.SIDEBAR_DEFAULT`: `ChatFormatting.RED`).
+const RED: u32 = 0xFFFF_5555;
+
+impl HudModule for Scoreboard {
+    fn id(&self) -> &'static str {
+        "scoreboard"
+    }
+    fn name(&self) -> &'static str {
+        "Scoreboard"
+    }
+    fn about(&self) -> &'static str {
+        "The sidebar's scores where you put them, with or without the red numbers"
+    }
+    fn category(&self) -> Category {
+        Category::Interface
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Scoreboard
+    }
+    fn default_enabled(&self) -> bool {
+        true
+    }
+    /// At the right, a unit from the edge (`Hud.displayScoreboardSidebar`,
+    /// `Hud.java:711`), with the middle of a titled sidebar of four lines. The game's
+    /// own sidebar stands as high as its lines make it (its lines' bottom a third of
+    /// their height under the screen's middle): until the module is moved it is where
+    /// the game drew it ([`HudModule::interface_part_origin`]).
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::Right, -1.0, -11.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; 4] = [
+            SettingDef::switch(
+                "numbers",
+                "Score Numbers",
+                "The red numbers at the right (words a server writes there stay)",
+                true,
+            ),
+            SettingDef::switch(
+                "title",
+                "Title",
+                "The objective's name over the scores",
+                true,
+            ),
+            SettingDef::choice(
+                "background",
+                "Background",
+                "Instead of the game's 30% (40% under the title)",
+                GROUND_CHOICES,
+            ),
+            SettingDef::switch(
+                "shadow",
+                "Text Shadow",
+                "Words with a shadow, as the chat's",
+                false,
+            ),
+        ];
+        &SETTINGS
+    }
+    fn interface_hide_part(&self, parts: &mut HudParts) {
+        parts.off.sidebar = true;
+    }
+    fn interface_part_origin(&self, cx: &HudCtx<'_>) -> Option<[f32; 2]> {
+        cx.hud_parts.sidebar.map(|[x, y, ..]| [x, y])
+    }
+    fn place_part(
+        &self,
+        _cx: &HudCtx<'_>,
+        values: &[usize],
+        place: Option<PartPlace>,
+        parts: &mut HudParts,
+    ) {
+        let on = |k: usize| values.get(k).is_none_or(|v| *v != 0);
+        let ground = values.get(BOARD_BACKGROUND).copied().unwrap_or(0);
+        parts.sidebar = Some(SidebarPart {
+            place,
+            numbers: on(BOARD_NUMBERS),
+            title: on(BOARD_TITLE),
+            background: CHAT_GROUNDS[ground.min(CHAT_GROUNDS.len() - 1)],
+            shadow: values.get(BOARD_SHADOW).is_some_and(|v| *v != 0),
+        });
+    }
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        if let Some([_, _, w, h]) = cx.hud_parts.sidebar {
+            return Some([w, h]);
+        }
+        cx.preview.then(|| board_sketch(values, p))
+    }
+}
+
+/// A sidebar in the game's manner, as the settings would show it; its size.
+fn board_sketch(values: &[usize], p: &mut Painter<'_>) -> [f32; 2] {
+    let on = |k: usize| values.get(k).is_none_or(|v| *v != 0);
+    let (numbers, titled) = (on(BOARD_NUMBERS), on(BOARD_TITLE));
+    let shadow = values.get(BOARD_SHADOW).is_some_and(|v| *v != 0);
+    let ground = values.get(BOARD_BACKGROUND).copied().unwrap_or(0);
+    let (ground, title_ground) = match CHAT_GROUNDS[ground.min(CHAT_GROUNDS.len() - 1)] {
+        None => (0.3, 0.4),
+        Some(k) if k > 0.0 => (k, (k + 0.1).min(1.0)),
+        Some(_) => (0.0, 0.0),
+    };
+    let black = |k: f32| ((k * 255.0) as u32) << 24;
+    let spacer = p.width(": ");
+    let widest = if titled {
+        p.width(BOARD_TITLE_SAMPLE)
+    } else {
+        0.0
+    };
+    let width = BOARD_SAMPLE.iter().fold(widest, |w, (name, score)| {
+        let score = if numbers {
+            spacer + p.width(score)
+        } else {
+            0.0
+        };
+        w.max(p.width(name) + score)
+    });
+    let count = BOARD_SAMPLE.len() as f32;
+    let (w, header) = (width + 4.0, if titled { LINE_HEIGHT + 1.0 } else { 1.0 });
+    let h = header + count * LINE_HEIGHT;
+    if titled {
+        if title_ground > 0.0 {
+            p.fill(0.0, 0.0, w, LINE_HEIGHT, black(title_ground));
+        }
+        let x = 2.0 + (0.5 * (width - p.width(BOARD_TITLE_SAMPLE))).floor();
+        p.text(format_args!("{BOARD_TITLE_SAMPLE}"), x, 1.0, WHITE, shadow);
+    }
+    if ground > 0.0 {
+        p.fill(0.0, header - 1.0, w, h - header + 1.0, black(ground));
+    }
+    for (i, (name, score)) in BOARD_SAMPLE.iter().enumerate() {
+        let y = header + i as f32 * LINE_HEIGHT;
+        p.text(format_args!("{name}"), 2.0, y, WHITE, shadow);
+        if numbers {
+            p.text(format_args!("{score}"), w - p.width(score), y, RED, shadow);
+        }
+    }
+    [w, h]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::{Layout, View, lay_out};
     use crate::module::tests::Sixes;
     use crate::module::{Gate, KeyNames, MODULES, ServerPolicy, by_id};
-    use ruthenium_ui::hud::{HudExtras, PartsShown};
+    use ruthenium_ui::hud::{HudExtras, PartsOff, PartsShown};
 
     const VIEW: View = View {
         screen: [480.0, 270.0],
@@ -490,22 +662,19 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_the_games_until_their_module_moves_or_changes_them() {
+    fn parts_are_the_games_until_their_module_moves_changes_or_hides_them() {
         let mut p = Profile::default();
         let shown = PartsShown {
             chat: Some([332.0, 90.0]),
             chat_lines: true,
             bosses: Some([182.0, 14.0]),
             list: Some([120.0, 28.0]),
+            sidebar: Some([400.0, 98.0, 50.0, 28.0]),
         };
-        // Off: nothing is said of them.
-        let (out, layout) = lay(&p, shown, VIEW);
-        assert_eq!(out.parts.chat, None);
-        assert!(layout.placed.is_empty());
-        // On, where they start: the game's place, the module as large as the part.
-        let chat = on(&mut p, "chat");
-        let bosses = on(&mut p, "boss_bar");
-        let list = on(&mut p, "player_list");
+        // On from the start, where they start: the game's place, the module as large as
+        // the part.
+        let [chat, bosses, list, board] =
+            ["chat", "boss_bar", "player_list", "scoreboard"].map(|id| by_id(id).unwrap());
         let (out, layout) = lay(&p, shown, VIEW);
         let part = out.parts.chat.unwrap();
         assert_eq!(part.place, None);
@@ -513,24 +682,35 @@ mod tests {
             (part.stamps, part.background, part.lines, part.utc_offset),
             (ChatStamps::Off, None, 100, 3600)
         );
-        let b = out.parts.bosses.unwrap();
-        assert_eq!((b.place, b.hidden), (None, false));
+        assert_eq!(out.parts.bosses.unwrap().place, None);
         let l = out.parts.list.unwrap();
         assert_eq!(
             (l.place, l.ping, l.heads, l.rows),
             (None, ListPing::Bars, true, 20)
         );
+        let s = out.parts.sidebar.unwrap();
+        assert_eq!(
+            (s.place, s.numbers, s.title, s.background, s.shadow),
+            (None, true, true, None, false)
+        );
+        assert_eq!(out.parts.off, PartsOff::default());
         assert_eq!(out.parts.px, 2.0);
         // (Nothing of their own is drawn outside the editor.)
         assert!(out.quads().is_empty() && out.texts().is_empty());
-        let rect = |i: usize| layout.placed.iter().find(|p| p.module == i).unwrap().rect;
-        let r = rect(chat);
+        let rect = |l: &Layout, i: usize| l.placed.iter().find(|p| p.module == i).unwrap().rect;
+        let r = rect(&layout, chat);
         assert_eq!(
             (r.x, r.y, r.w, r.h),
             (0.0, 270.0 - 40.0 - 90.0, 332.0, 90.0)
         );
-        assert_eq!((rect(bosses).x, rect(bosses).y), (149.0, 3.0));
-        assert_eq!((rect(list).x, rect(list).y), (180.0, 9.0));
+        assert_eq!(
+            (rect(&layout, bosses).x, rect(&layout, bosses).y),
+            (149.0, 3.0)
+        );
+        assert_eq!((rect(&layout, list).x, rect(&layout, list).y), (180.0, 9.0));
+        // The sidebar's module stands where the game drew it.
+        let r = rect(&layout, board);
+        assert_eq!((r.x, r.y, r.w, r.h), (400.0, 98.0, 50.0, 28.0));
         // Moved and made larger: the placement goes to the HUD as it is.
         p.state_mut(chat).placement = Placement {
             anchor: Anchor::TopRight,
@@ -538,8 +718,9 @@ mod tests {
             scale: 1.5,
         };
         p.state_mut(chat).values = vec![2, 1, 2, 1];
-        p.state_mut(bosses).values = vec![1];
         p.state_mut(list).values = vec![1, 0, 7];
+        p.state_mut(board).placement = Placement::new(Anchor::Left, 2.0, 0.0);
+        p.state_mut(board).values = vec![0, 0, 3, 1];
         let (out, layout) = lay(&p, shown, VIEW);
         let part = out.parts.chat.unwrap();
         assert_eq!(
@@ -555,21 +736,54 @@ mod tests {
             (ChatStamps::Seconds, Some(0.0), 1000)
         );
         // (Wider than the screen: from its left edge.)
-        let r = layout
-            .placed
-            .iter()
-            .find(|q| q.module == chat)
-            .unwrap()
-            .rect;
+        let r = rect(&layout, chat);
         assert_eq!((r.x, r.y, r.w, r.h), (0.0, 4.0, 498.0, 135.0));
-        assert!(out.parts.bosses.unwrap().hidden);
         let l = out.parts.list.unwrap();
         assert_eq!((l.ping, l.heads, l.rows), (ListPing::Number, false, 40));
-        // Turned off again: the game's own.
+        let s = out.parts.sidebar.unwrap();
+        assert_eq!(
+            (
+                s.place.unwrap().unit,
+                s.numbers,
+                s.title,
+                s.background,
+                s.shadow
+            ),
+            ([0.0, 0.5], false, false, Some(0.5), true)
+        );
+        // Moved, the sidebar's module is where its placement says.
+        let r = rect(&layout, board);
+        assert_eq!((r.x, r.y), (2.0, 135.0 - 14.0));
+        // Turned off: not drawn at all, and nothing else is said of it.
         p.state_mut(chat).enabled = false;
-        let (out, _) = lay(&p, shown, VIEW);
+        p.state_mut(board).enabled = false;
+        let (out, layout) = lay(&p, shown, VIEW);
         assert_eq!(out.parts.chat, None);
+        assert_eq!(out.parts.sidebar, None);
+        assert!(out.parts.off.chat && out.parts.off.sidebar);
+        assert!(!out.parts.off.bosses && !out.parts.off.list);
         assert!(out.parts.bosses.is_some());
+        assert!(
+            layout
+                .placed
+                .iter()
+                .all(|q| q.module != chat && q.module != board)
+        );
+        // Hidden with the HUD, a part is the game's (which hides it too).
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            hud_parts: shown,
+            ..HudCtx::empty(&names)
+        };
+        let server = ServerPolicy::default();
+        let gate = Gate {
+            hud_hidden: true,
+            reduced_debug_info: false,
+            server: &server,
+        };
+        let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+        lay_out(&p, &cx, &gate, VIEW, &Sixes, &mut out, &mut layout);
+        assert!(!out.parts.off.bosses && out.parts.bosses.is_none());
     }
 
     #[test]
@@ -579,7 +793,7 @@ mod tests {
         let bosses = on(&mut p, "boss_bar");
         let list = on(&mut p, "player_list");
         p.state_mut(chat).values = vec![2, 1, 2, 5];
-        p.state_mut(bosses).values = vec![1];
+        p.state_mut(bosses).enabled = false;
         p.state_mut(list).values = vec![2, 0, 15];
         p.state_mut(list).placement = Placement {
             anchor: Anchor::Right,
@@ -605,6 +819,8 @@ mod tests {
         assert_eq!(chat_keep(&p), (100, false));
         let chat = by_id("chat").unwrap();
         p.state_mut(chat).values = vec![0, 1, 1, 0];
+        assert_eq!(chat_keep(&p), (500, true), "on from the start");
+        p.state_mut(chat).enabled = false;
         assert_eq!(chat_keep(&p), (100, false), "off: the game's");
         p.state_mut(chat).enabled = true;
         assert_eq!(chat_keep(&p), (500, true));
@@ -631,6 +847,7 @@ mod tests {
         assert!(said.contains(&"<Steve> gg"), "{said:?}");
         assert!(said.contains(&"Ender Dragon"));
         assert!(said.contains(&"Notch"));
+        assert!(said.contains(&"Kills"));
         // Every one of them is there to be moved, the list as large as its sketch.
         let placed = |id: &str| {
             layout
@@ -642,6 +859,15 @@ mod tests {
         let list = placed("player_list").unwrap();
         // Four rows of a face, "Steve" and the bars: 9 + 30 + 13 wide, and a unit about.
         assert_eq!(list.size, [9.0 + 30.0 + 13.0 + 2.0, 4.0 * 9.0 + 1.0]);
+        // The sidebar's: "Steve: 12" and two units each side; its title and four lines,
+        // a unit over them. Where it starts, it stands as a sidebar of four lines would.
+        let board = placed("scoreboard").unwrap();
+        assert_eq!(board.size, [54.0 + 4.0, 10.0 + 36.0]);
+        let vanilla_top = 135.0 - 4.0 * 6.0 - 10.0;
+        assert_eq!(
+            (board.rect.x, board.rect.y),
+            (480.0 - 1.0 - 58.0, vanilla_top)
+        );
         // Outside the editor, a part that is not drawn leaves its module out.
         let (_, layout) = lay(&p, nothing, VIEW);
         assert!(
@@ -704,6 +930,59 @@ mod tests {
         );
         assert!(out.quads().is_empty());
         assert_eq!(out.texts()[0].x, 4.0);
+    }
+
+    #[test]
+    fn the_scoreboard_sketch_follows_its_settings() {
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            preview: true,
+            ..HudCtx::empty(&names)
+        };
+        let board = MODULES[by_id("scoreboard").unwrap()];
+        let draw = |values: &[usize]| {
+            let mut out = HudExtras::new();
+            let size = board.draw(
+                &cx,
+                values,
+                &mut Painter {
+                    measure: &Sixes,
+                    out: &mut out,
+                },
+            );
+            (size.unwrap(), out)
+        };
+        // As it starts: the title on its ground over the lines' ground, red numbers
+        // against the right edge.
+        let (size, out) = draw(&[1, 1, 0, 0]);
+        assert_eq!(size, [58.0, 46.0]);
+        let grounds: Vec<([f32; 4], u32)> = out.quads().iter().map(|q| (q.rect, q.color)).collect();
+        assert_eq!(
+            grounds,
+            [
+                ([0.0, 0.0, 58.0, 9.0], 102 << 24),
+                ([0.0, 9.0, 58.0, 46.0], 76 << 24)
+            ]
+        );
+        let twelve = out.texts().iter().find(|t| t.text == "12").unwrap();
+        assert_eq!((twelve.x, twelve.y, twelve.color), (58.0 - 12.0, 10.0, RED));
+        assert!(out.texts().iter().all(|t| !t.shadow));
+        // No numbers, no title, no ground, shadowed: as wide as "Notch" and "Steve".
+        let (size, out) = draw(&[0, 0, 1, 1]);
+        assert_eq!(size, [34.0, 37.0]);
+        assert!(out.quads().is_empty());
+        let said: Vec<&str> = out.texts().iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(said, ["Steve", "Alex", "Notch", "jeb_"]);
+        assert_eq!(out.texts()[0].y, 1.0);
+        assert!(out.texts().iter().all(|t| t.shadow));
+        // Outside the editor, without a sidebar, nothing.
+        let mut out = HudExtras::new();
+        let plain = HudCtx::empty(&names);
+        let p = &mut Painter {
+            measure: &Sixes,
+            out: &mut out,
+        };
+        assert_eq!(board.draw(&plain, &[1, 1, 0, 0], p), None);
     }
 
     #[test]

@@ -64,15 +64,19 @@ pub fn lay_out(
     for (i, module) in MODULES.iter().enumerate() {
         let state = profile.state(i);
         let why = hidden(*module, state.enabled, gate);
+        // (A part's module where it starts is the part where the game puts it.)
+        let unmoved = state.placement == module.default_placement();
         if why.is_none() {
-            // (A part's module where it starts is the part where the game puts it.)
             let p = state.placement;
-            let place = (p != module.default_placement()).then(|| PartPlace {
+            let place = (!unmoved).then(|| PartPlace {
                 unit: p.anchor.unit(),
                 offset: p.offset,
                 scale: p.scale,
             });
             module.place_part(cx, &state.values, place, &mut out.parts);
+        }
+        if why == Some(Hidden::Off) {
+            module.interface_hide_part(&mut out.parts);
         }
         if why.is_some() && !view.editing {
             continue;
@@ -91,6 +95,9 @@ pub fn lay_out(
         let mut rect = state.placement.rect(size, view.screen).kept_on(view.screen);
         rect.x = on_pixel(rect.x, view.px);
         rect.y = on_pixel(rect.y, view.px);
+        if let Some([x, y]) = unmoved.then(|| module.interface_part_origin(cx)).flatten() {
+            (rect.x, rect.y) = (x, y);
+        }
         let k = if why.is_some() { FAINT } else { 1.0 };
         for q in &mut out.quads_mut()[quads..] {
             let [x0, y0, x1, y1] = q.rect;
@@ -164,9 +171,23 @@ mod tests {
     #[test]
     fn modules_that_are_on_stand_where_they_are_placed() {
         let mut p = Profile::default();
-        // Nothing is on at first.
+        // At first only the game's own parts are on, and they draw nothing of their own:
+        // the chat is there all the same, as large as it is.
         let (out, layout) = lay(&p, VIEW, false);
-        assert!(out.is_empty() && layout.placed.is_empty());
+        assert!(out.quads().is_empty() && out.texts().is_empty());
+        let ids: Vec<&str> = layout
+            .placed
+            .iter()
+            .map(|q| MODULES[q.module].id())
+            .collect();
+        assert_eq!(ids, ["chat"]);
+        for i in 0..MODULES.len() {
+            p.state_mut(i).enabled = false;
+        }
+        // (Off, the game's parts are not drawn: nothing else is said of them.)
+        let (out, layout) = lay(&p, VIEW, false);
+        assert!(out.quads().is_empty() && out.texts().is_empty() && layout.placed.is_empty());
+        assert!(out.parts.off.chat && out.parts.chat.is_none());
         let (fps, ping) = (by_id("fps").unwrap(), by_id("ping").unwrap());
         p.state_mut(fps).enabled = true;
         p.state_mut(ping).enabled = true;
@@ -195,7 +216,7 @@ mod tests {
         assert_eq!((t.x, t.y, t.scale, t.at), (386.0, 246.0, 2.0, 1));
         // Hidden with the HUD.
         let (out, layout) = lay(&p, VIEW, true);
-        assert!(out.is_empty() && layout.placed.is_empty());
+        assert!(out.quads().is_empty() && out.texts().is_empty() && layout.placed.is_empty());
     }
 
     #[test]

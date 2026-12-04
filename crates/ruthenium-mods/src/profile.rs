@@ -2,7 +2,7 @@
 //! file it is kept in.
 //!
 //! ```toml
-//! schema = 1
+//! schema = 2
 //!
 //! [profile]
 //! name = "default"
@@ -16,13 +16,21 @@
 //! Reading takes what it understands and keeps the rest: keys it does not know (a newer
 //! version's settings and modules, a hand's notes) are written back as they were. A value
 //! out of its range takes its default. A file whose `schema` is newer than this version's
-//! is not read at all, so that it is not written over with less.
+//! is not read at all, so that it is not written over with less; one without a `schema`
+//! is read as this version's.
+//!
+//! Schema 1 had every module off from the start, and the game's own parts (the chat, the
+//! boss bars, the player list) showed as the game draws them while their modules were
+//! off. Since schema 2 those modules are on from the start and off hides the part: a
+//! schema-1 file's module that was off is read as on, where it starts and with its
+//! settings as they start (what showed then), and a Boss Bar that was on with its old
+//! Hide setting as off.
 
-use crate::module::{Kind, MODULES, SettingDef};
+use crate::module::{HudModule, Kind, MODULES, SettingDef};
 use crate::place::{Anchor, Placement, clamp_scale};
 
 /// The file's layout version; a change that old versions would misread raises it.
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
 
 /// The profile every installation starts with.
 pub const DEFAULT_NAME: &str = "default";
@@ -61,6 +69,17 @@ pub struct ModuleState {
     pub values: Vec<usize>,
 }
 
+impl ModuleState {
+    /// How `module` starts.
+    fn default_of(module: &dyn HudModule) -> ModuleState {
+        ModuleState {
+            enabled: module.default_enabled(),
+            placement: module.default_placement(),
+            values: module.settings().iter().map(|s| s.default).collect(),
+        }
+    }
+}
+
 /// See the module docs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -75,17 +94,14 @@ pub struct Profile {
 }
 
 impl Default for Profile {
-    /// Every module off, where it stands by default, with its default settings.
+    /// Every module as it starts: on or off ([`HudModule::default_enabled`]), where it
+    /// stands by default, with its default settings.
     fn default() -> Profile {
         Profile {
             name: DEFAULT_NAME.into(),
             states: MODULES
                 .iter()
-                .map(|m| ModuleState {
-                    enabled: false,
-                    placement: m.default_placement(),
-                    values: m.settings().iter().map(|s| s.default).collect(),
-                })
+                .map(|m| ModuleState::default_of(*m))
                 .collect(),
             unknown: vec![toml::Table::new(); MODULES.len()],
             rest: toml::Table::new(),
@@ -195,12 +211,13 @@ impl Profile {
         let mut rest: toml::Table = text
             .parse()
             .map_err(|e: toml::de::Error| ParseError::Syntax(e.to_string()))?;
-        match rest.remove("schema") {
+        let schema = match rest.remove("schema") {
             Some(toml::Value::Integer(n)) if n > SCHEMA => {
                 return Err(ParseError::Newer(n));
             }
-            _ => {}
-        }
+            Some(toml::Value::Integer(n)) => n,
+            _ => SCHEMA,
+        };
         // (Something else where these tables belong says nothing, and could not be
         // written back beside them.)
         for table in ["profile", "hud"] {
@@ -224,7 +241,10 @@ impl Profile {
                     continue;
                 };
                 let state = &mut profile.states[i];
-                if let Some(on) = t.get("enabled").and_then(toml::Value::as_bool) {
+                let on = t.get("enabled").and_then(toml::Value::as_bool);
+                // (Schema 1: off was the game's own part, as the game draws it.)
+                let as_it_starts = schema < 2 && module.default_enabled() && on == Some(false);
+                if let Some(on) = on {
                     state.enabled = on;
                 }
                 state.placement = read_placement(t.get("place"), state.placement);
@@ -234,6 +254,16 @@ impl Profile {
                     if let Some(v) = t.remove(def.key).and_then(|v| read_value(def, &v)) {
                         *value = v;
                     }
+                }
+                if schema < 2 && module.id() == "boss_bar" {
+                    // (Schema 1's Hide: no bars while the module was on.)
+                    let hide = t.remove("hide").and_then(|v| v.as_bool());
+                    if hide == Some(true) && state.enabled {
+                        state.enabled = false;
+                    }
+                }
+                if as_it_starts {
+                    *state = ModuleState::default_of(*module);
                 }
                 profile.unknown[i] = t;
             }
@@ -477,11 +507,64 @@ mod tests {
 
     #[test]
     fn a_newer_versions_file_is_left_alone() {
-        let e = Profile::parse("schema = 2\n[hud.fps]\nenabled = true\n").unwrap_err();
-        assert_eq!(e, ParseError::Newer(2));
-        assert!(e.to_string().contains("schema 2"), "{e}");
+        let e = Profile::parse("schema = 3\n[hud.fps]\nenabled = true\n").unwrap_err();
+        assert_eq!(e, ParseError::Newer(3));
+        assert!(e.to_string().contains("schema 3"), "{e}");
         // An older or unmarked one is read.
         assert!(Profile::parse("schema = 0\n").is_ok());
         assert!(Profile::parse("schema = \"one\"\n").is_ok());
+    }
+
+    #[test]
+    fn the_games_parts_start_on_and_a_schema_1_file_keeps_what_it_showed() {
+        let d = Profile::default();
+        let on: Vec<&str> = MODULES
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| d.state(*i).enabled)
+            .map(|(_, m)| m.id())
+            .collect();
+        assert_eq!(on, ["chat", "boss_bar", "player_list", "scoreboard"]);
+        let (chat, bosses, list, board) = (
+            by_id("chat").unwrap(),
+            by_id("boss_bar").unwrap(),
+            by_id("player_list").unwrap(),
+            by_id("scoreboard").unwrap(),
+        );
+        // Schema 1 (as the files it wrote were): the chat off, moved and stamped (it
+        // showed as the game's, where the game puts it); the boss bars on and hidden;
+        // the list on and moved; no sidebar at all; the frame rate off.
+        let old = "schema = 1\n\
+            [hud.fps]\nenabled = false\n\
+            [hud.chat]\nenabled = false\nplace = { anchor = \"top_left\", offset = [4.0, 4.0], scale = 1.5 }\n\
+            timestamps = \"seconds\"\nnote = \"mine\"\n\
+            [hud.boss_bar]\nenabled = true\nhide = true\n\
+            [hud.player_list]\nenabled = true\nplace = { anchor = \"left\", offset = [2.0, 0.0], scale = 1.0 }\n";
+        let p = Profile::parse(old).unwrap();
+        assert_eq!(p.state(chat), d.state(chat));
+        assert!(!p.state(bosses).enabled);
+        assert!(p.state(list).enabled);
+        assert_eq!(p.state(list).placement.anchor, Anchor::Left);
+        assert_eq!(p.state(board), d.state(board));
+        assert!(!p.state(by_id("fps").unwrap()).enabled);
+        // What it did not know is kept; the old Hide is not.
+        let text = p.to_toml();
+        assert!(text.contains("note = \"mine\""), "{text}");
+        assert!(!text.contains("hide ="), "{text}");
+        assert!(
+            text.starts_with("#") && text.contains("\nschema = 2\n"),
+            "{text}"
+        );
+        // Written again, it is of schema 2: off is off.
+        let mut off = p.clone();
+        off.state_mut(chat).enabled = false;
+        assert_eq!(Profile::parse(&off.to_toml()), Ok(off));
+        // A boss bar off with Hide was the game's: on now. Without a schema (a file
+        // written by hand), off is off.
+        let p =
+            Profile::parse("schema = 1\n[hud.boss_bar]\nenabled = false\nhide = true\n").unwrap();
+        assert!(p.state(bosses).enabled);
+        let p = Profile::parse("[hud.chat]\nenabled = false\n").unwrap();
+        assert!(!p.state(chat).enabled);
     }
 }

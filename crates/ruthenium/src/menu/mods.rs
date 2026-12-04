@@ -1793,15 +1793,26 @@ mod tests {
         m.screen = Screen::Paused;
         m.act(Button::Settings, None, &NoClipboard);
         assert!(matches!(m.screen, Screen::Hub) && m.game_menu_open());
-        // Every module under its category, with its settings; nothing keeps one hidden.
+        // Every module under its category, with its settings, on as it starts (the
+        // game's own parts are); nothing keeps one hidden.
         let spec = m.hub_spec();
         assert_eq!(spec.modules.len(), MODULES.len());
         for (module, shown) in MODULES.iter().zip(&spec.modules) {
             assert_eq!(spec.categories[shown.category], module.category().name());
             assert_eq!(shown.name, module.name());
             assert_eq!(shown.settings.len(), module.settings().len());
-            assert_eq!((shown.enabled, &shown.note), (false, &None));
+            assert_eq!(
+                (shown.enabled, &shown.note),
+                (module.default_enabled(), &None)
+            );
         }
+        let on: Vec<&str> = MODULES
+            .iter()
+            .zip(&spec.modules)
+            .filter(|(_, shown)| shown.enabled)
+            .map(|(m, _)| m.name())
+            .collect();
+        assert_eq!(on, ["Chat", "Boss Bar", "Player List", "Scoreboard"]);
         let click = |m: &mut Menu, x: f32, y: f32| {
             m.hub_button(true, x, y);
             m.hub_button(false, x, y);

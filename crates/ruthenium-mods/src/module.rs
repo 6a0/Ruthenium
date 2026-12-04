@@ -534,6 +534,11 @@ pub trait HudModule: std::fmt::Debug + Sync {
     fn policy(&self) -> Policy {
         Policy::Safe
     }
+    /// Whether it is on in a new profile: the game's own parts are (they show as the
+    /// game shows them until moved, and off hides them), the rest are not.
+    fn default_enabled(&self) -> bool {
+        false
+    }
     fn requires(&self) -> DataReq {
         DataReq::NONE
     }
@@ -563,6 +568,16 @@ pub trait HudModule: std::fmt::Debug + Sync {
         _parts: &mut HudParts,
     ) {
     }
+    /// A module that is one of the game's own HUD parts says in `parts` that the part is
+    /// not drawn: called each frame the player has the module off.
+    fn interface_hide_part(&self, _parts: &mut HudParts) {}
+    /// Where the game drew its part last (its top left corner), for a module that is
+    /// one of them and stands where it starts: a part whose place in the game is not a
+    /// fixed one from a corner or an edge (the sidebar's depends on its lines) is
+    /// outlined there in the editor and picked up from there.
+    fn interface_part_origin(&self, _cx: &HudCtx<'_>) -> Option<[f32; 2]> {
+        None
+    }
 }
 
 /// Every module there is, in the order they are drawn and listed. A module's place here
@@ -578,6 +593,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::interface::Chat,
     &crate::modules::interface::BossBar,
     &crate::modules::interface::PlayerList,
+    &crate::modules::interface::Scoreboard,
     &crate::modules::info::ServerAddress,
     &crate::modules::info::Clock,
     &crate::modules::info::Date,

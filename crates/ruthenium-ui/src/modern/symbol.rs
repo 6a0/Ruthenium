@@ -52,6 +52,8 @@ pub enum Symbol {
     Hourglass,
     /// A pad with a dot: mouse movement. (A stand-in until it is drawn.)
     Trackpad,
+    /// A title over rows of a name and a short score on a faint ground: the sidebar.
+    Scoreboard,
 }
 
 /// The sheet is this many cells wide and high.
@@ -139,6 +141,7 @@ impl Symbol {
         Symbol::Calendar,
         Symbol::Hourglass,
         Symbol::Trackpad,
+        Symbol::Scoreboard,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -331,6 +334,19 @@ impl Symbol {
                     v.push((dot, 0.35 + 0.15 * k as f32));
                 }
                 v.push((Shape::Line([0.63, 0.39], [0.631, 0.39], 0.16), 1.0));
+                v
+            }
+            Symbol::Scoreboard => {
+                // The title over the ground faintly; three rows of a name and its score,
+                // the scores lighter.
+                let mut v = vec![
+                    bar(0.3, 0.12, 0.7, 0.24, leaf(0.05)),
+                    (Shape::Bar([0.14, 0.3, 0.86, 0.88], leaf(0.08)), 0.22),
+                ];
+                for (y, name) in [(0.37, 0.56), (0.55, 0.5), (0.73, 0.44)] {
+                    v.push(bar(0.2, y, name, y + 0.09, leaf(0.04)));
+                    v.push((Shape::Bar([0.66, y, 0.8, y + 0.09], leaf(0.04)), 0.6));
+                }
                 v
             }
         }
