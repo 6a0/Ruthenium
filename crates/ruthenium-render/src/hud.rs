@@ -533,7 +533,8 @@ impl Hud {
             }
             return;
         }
-        let sprites = HudSprites::new(&Sprites::from_atlas(&atlas, id.index()));
+        let mut sprites = HudSprites::new(&Sprites::from_atlas(&atlas, id.index()));
+        sprites.saturation_set_rim(ruthenium_ui::hud::SaturationRim::from_atlas(&atlas));
         self.atlas = Some((id, sprites));
     }
 

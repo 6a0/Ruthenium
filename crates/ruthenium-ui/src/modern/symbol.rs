@@ -76,8 +76,8 @@ pub enum Symbol {
     /// Four short strokes about an empty middle, as an X: the hit indicator. (A
     /// stand-in until it is drawn.)
     HitMarker,
-    /// A food bar, its lighter rim over the full part: saturation. (A stand-in until
-    /// it is drawn.)
+    /// A drumstick in a lighter rim, as the rim the module draws round the food icons:
+    /// saturation.
     Saturation,
     /// A bulb over its base: fullbright. (A stand-in until it is drawn.)
     Fullbright,
@@ -473,8 +473,13 @@ impl Symbol {
                 (Shape::Line([0.82, 0.82], [0.62, 0.62], 0.13), 1.0),
             ],
             Symbol::Saturation => vec![
-                (Shape::Bar([0.12, 0.3, 0.88, 0.7], leaf(0.12)), 0.45),
-                bar(0.18, 0.37, 0.62, 0.63, leaf(0.08)),
+                // The meat, round at the logo's corners, in its rim; the bone out of it to
+                // the lower right, and its two knuckles.
+                (Shape::Bar([0.1, 0.1, 0.66, 0.62], leaf(0.24)), 0.42),
+                bar(0.18, 0.18, 0.58, 0.54, leaf(0.18)),
+                (Shape::Line([0.5, 0.48], [0.76, 0.74], 0.1), 1.0),
+                (Shape::Line([0.7, 0.82], [0.71, 0.83], 0.14), 1.0),
+                (Shape::Line([0.84, 0.68], [0.85, 0.69], 0.14), 1.0),
             ],
             Symbol::Fullbright => vec![
                 bar(0.28, 0.12, 0.72, 0.58, leaf(0.2)),

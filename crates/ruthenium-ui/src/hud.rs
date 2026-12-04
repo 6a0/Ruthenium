@@ -13,6 +13,7 @@ mod crosshair;
 pub mod dialog;
 mod extras;
 mod parts;
+mod saturation;
 mod text;
 
 use std::sync::Arc;
@@ -36,6 +37,7 @@ pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
     PartsOff, PartsShown, SidebarPart, TitlePart,
 };
+pub use self::saturation::{SaturationRim, SaturationStyle};
 use self::text::Words;
 pub use self::text::{HudFace, HudMemory, HudText, TextLine};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
@@ -118,6 +120,8 @@ pub struct HudOptions {
     pub chat: ChatOptions,
     /// Ruthenium's Crosshair module, drawn in place of the game's crosshair while it is on.
     pub crosshair_style: Option<CrosshairStyle>,
+    /// Ruthenium's Saturation module's marks on the food row, while it is on.
+    pub saturation: Option<SaturationStyle>,
 }
 
 impl Default for HudOptions {
@@ -127,6 +131,7 @@ impl Default for HudOptions {
             crosshair: true,
             chat: ChatOptions::default(),
             crosshair_style: None,
+            saturation: None,
         }
     }
 }
@@ -278,6 +283,8 @@ pub struct HudSprites {
     /// The empty equipment slots' marks, as [`HudSprite::EmptySlot`] orders them.
     empty_slots: [SpriteInfo; 6],
     missing: SpriteInfo,
+    /// The food icon's outline, for the Saturation module's rim.
+    saturation_rim: SaturationRim,
     container: self::container::ContainerSprites,
     dialog: self::dialog::DialogSprites,
 }
@@ -336,9 +343,15 @@ impl HudSprites {
             ]
             .map(|n| s(&format!("container/slot/{n}"))),
             missing: s("missingno"),
+            saturation_rim: SaturationRim::default(),
             container: self::container::ContainerSprites::with(&s),
             dialog: self::dialog::DialogSprites::with(&s),
         }
+    }
+
+    /// The food icon's outline as the atlas has it ([`SaturationRim::from_atlas`]).
+    pub fn saturation_set_rim(&mut self, rim: SaturationRim) {
+        self.saturation_rim = rim;
     }
 
     /// Where one of the extras' sprites is.
@@ -926,6 +939,7 @@ impl HudLayout {
 
         // extractFood. (A mount's hearts, which take its place, are not drawn yet.)
         let hungry = usize::from(has(HUNGER));
+        let saturation = saturation::saturation_plan(v.options.saturation, h, v.partial);
         for i in 0..10 {
             let mut y = base;
             if h.saturation <= 0.0 && h.ticks % (h.food * 3 + 1) == 0 {
@@ -941,6 +955,9 @@ impl HudLayout {
                     self.over.blit(&s.food[hungry][1], t, x, y, 9, 9, WHITE)
                 }
                 std::cmp::Ordering::Greater => {}
+            }
+            if let Some(plan) = &saturation {
+                self.saturation_icon(s, plan, hungry, i, x, y);
             }
         }
 

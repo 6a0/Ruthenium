@@ -289,6 +289,9 @@ pub struct HudRecord {
     pub armor: i32,
     pub food: i32,
     pub saturation: f32,
+    /// The player rides something alive, whose hearts take the food's place
+    /// (`Hud.getVehicleMaxHearts` above 0: `Hud.java:747`, `:804-809`).
+    pub vehicle_hearts: bool,
     pub air: i32,
     pub max_air: i32,
     pub eye_in_water: bool,
@@ -350,6 +353,7 @@ impl Default for HudRecord {
             armor: 0,
             food: 0,
             saturation: 0.0,
+            vehicle_hearts: false,
             air: MAX_AIR,
             max_air: MAX_AIR,
             eye_in_water: false,

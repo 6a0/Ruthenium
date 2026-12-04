@@ -367,6 +367,15 @@ pub struct ToggleState {
     pub flying: bool,
 }
 
+/// The player's food and saturation, as the server last set them (`set_health`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nourishment {
+    /// 0 to 20.
+    pub food: i32,
+    /// 0 to the food.
+    pub saturation: f32,
+}
+
 /// What the modules may read. A value that is not known is `None`: its module shows
 /// nothing then, except in the editor ([`HudCtx::preview`]).
 #[derive(Debug, Clone, Copy)]
@@ -410,6 +419,9 @@ pub struct HudCtx<'a> {
     pub kit: Option<&'a [KitCount]>,
     /// Sprint/sneak toggle and active movement states (`None`: not in a world).
     pub toggles: Option<ToggleState>,
+    /// The food and the saturation, where the game draws the food row (`None`: not in a
+    /// world, out of survival and adventure, riding something alive).
+    pub nourishment: Option<Nourishment>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -443,6 +455,7 @@ impl<'a> HudCtx<'a> {
             cooldowns: &[],
             kit: None,
             toggles: None,
+            nourishment: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
@@ -635,6 +648,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::trackpad::MouseMovement,
     &crate::modules::PotionEffects,
     &crate::modules::ArmourStatus,
+    &crate::modules::saturation::Saturation,
     &crate::modules::combat::ItemCooldowns,
     &crate::modules::combat::KitCounter,
     &crate::modules::Crosshair,

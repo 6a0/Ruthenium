@@ -1740,6 +1740,12 @@ impl Game {
                 f.hud.reduced_debug_info = reduced_debug_info;
                 f.hud.server_policy = server_policy.clone();
                 f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
+                // (`getVehicleMaxHearts`: a living vehicle under 1.5 health has none; not
+                // told apart here.)
+                f.hud.vehicle_hearts = p
+                    .riding
+                    .as_ref()
+                    .is_some_and(|r| w.entities.get(r.vehicle).is_some_and(|e| e.info.living));
                 hud_text.fill(
                     &mut f.hud.texts,
                     hud.highlight(),

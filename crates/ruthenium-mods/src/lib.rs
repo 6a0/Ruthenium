@@ -31,8 +31,8 @@ pub use editor::Editor;
 pub use layout::{Layout, Placed, View, lay_out};
 pub use module::{
     Category, DataReq, Equipment, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind,
-    MODULES, Measure, Painter, Policy, ServerPolicy, SettingDef, StatusEffect, ToggleState,
-    Whereabouts,
+    MODULES, Measure, Nourishment, Painter, Policy, ServerPolicy, SettingDef, StatusEffect,
+    ToggleState, Whereabouts,
 };
 pub use module::{JoinedServer, LocalTime};
 pub use modules::hitboxes::{HitboxStyle, hitbox_style};
@@ -41,6 +41,7 @@ pub use modules::interface::chat_keep;
 pub use modules::overlays::{
     HitColourStyle, OverlayTweaks, VANILLA_HIT_COLOUR, hit_colour_style, overlay_tweaks,
 };
+pub use modules::saturation::saturation_style;
 pub use modules::trackpad::Trackpad;
 pub use modules::view;
 pub use modules::world_look::{WorldLook, WorldWeather, world_look};

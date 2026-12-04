@@ -681,6 +681,16 @@ impl Menu {
         ruthenium_mods::crosshair_style(&self.mods.profile, &gate)
     }
 
+    /// How the Saturation module marks the food row (`None`: the game's row as it is).
+    pub(super) fn saturation_style(&self) -> Option<ruthenium_ui::hud::SaturationStyle> {
+        let gate = Gate {
+            hud_hidden: !self.hud,
+            reduced_debug_info: false,
+            server: &self.mods.server,
+        };
+        ruthenium_mods::saturation_style(&self.mods.profile, &gate)
+    }
+
     /// Opens Ruthenium Options over the world, from where its key was pressed: the keys
     /// are let go and the mouse is free, and it closes into the world again.
     pub(super) fn open_hub_over_world(&mut self, scale: UiScale) {
@@ -1296,6 +1306,13 @@ impl Menu {
                 .map_or(&[][..], |f| f.hud.active_cooldowns.as_slice()),
             kit: frame.as_ref().map(|f| f.hud.kit.as_slice()),
             toggles,
+            nourishment: frame
+                .as_ref()
+                .filter(|f| f.hud.survival && !f.hud.vehicle_hearts)
+                .map(|f| ruthenium_mods::Nourishment {
+                    food: f.hud.food,
+                    saturation: f.hud.saturation,
+                }),
             preview: view.editing,
             hud_parts,
             utc_offset,
