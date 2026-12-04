@@ -308,6 +308,8 @@ struct FrameInput {
     information: Option<ClientInformation>,
     /// The Sprint Window option, when it was set this frame.
     sprint_window: Option<i32>,
+    /// How the chat is kept (the Chat module), when it was set this frame.
+    chat_keep: Option<crate::hud_text::ChatKeep>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -764,6 +766,12 @@ impl Session {
     /// The Sprint Window option (`sprintWindow`), in ticks, from the next tick on.
     pub fn options_set_sprint_window(&self, ticks: i32) {
         lock(&self.input).sprint_window = Some(ticks);
+    }
+
+    /// How much of the chat is kept and whether repeats are stacked (the Chat module;
+    /// vanilla's when it is off), from the next frame on.
+    pub fn chat_set_keep(&self, keep: crate::hud_text::ChatKeep) {
+        lock(&self.input).chat_keep = Some(keep);
     }
 
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
@@ -1831,6 +1839,9 @@ impl Game {
         }
         if let Some(ticks) = input.sprint_window {
             self.sprint_window = ticks;
+        }
+        if let Some(keep) = input.chat_keep {
+            self.hud_text.chat_set_keep(keep);
         }
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();

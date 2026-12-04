@@ -80,6 +80,43 @@ pub struct ChatMessage {
     pub content: Arc<Tag>,
     pub tag: Option<ChatTag>,
     signature: Option<Signature>,
+    /// When it came in, in seconds since 1970 began (UTC), for the chat's timestamps.
+    pub received: i64,
+    /// How many times it came one right after another: more than once only where
+    /// repeats are stacked ([`ChatKeep::stack`]).
+    pub repeats: u32,
+}
+
+/// How much of the chat is kept, and whether a message that comes again right after
+/// itself is counted on it rather than added again (Ruthenium's Chat module; vanilla
+/// keeps [`ChatKeep::VANILLA`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatKeep {
+    /// Messages kept (`ChatComponent.MAX_CHAT_HISTORY`: 100).
+    pub messages: usize,
+    /// An exact repeat of the newest message (the same words and the same mark) is
+    /// not added: the newest counts it, and shows again as if it had just come.
+    pub stack: bool,
+}
+
+impl ChatKeep {
+    pub const VANILLA: ChatKeep = ChatKeep {
+        messages: MESSAGES,
+        stack: false,
+    };
+}
+
+impl Default for ChatKeep {
+    fn default() -> ChatKeep {
+        ChatKeep::VANILLA
+    }
+}
+
+/// Seconds since 1970 began, by the system's clock.
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// The message over the hotbar.
@@ -387,6 +424,8 @@ pub struct HudTextState {
     /// The sidebar and the player list as they were last made, and of what.
     sidebar: Option<([u64; 2], Option<Arc<Sidebar>>)>,
     players: Option<([u64; 3], Arc<PlayerList>)>,
+    /// How much of the chat is kept, and how.
+    keep: ChatKeep,
 }
 
 impl Default for HudTextState {
@@ -406,6 +445,7 @@ impl Default for HudTextState {
             footer: None,
             sidebar: None,
             players: None,
+            keep: ChatKeep::VANILLA,
         }
     }
 }
@@ -490,7 +530,23 @@ impl HudTextState {
     }
 
     fn add(&mut self, ticks: i32, text: Tag, signature: Option<Signature>, tag: Option<ChatTag>) {
+        let received = unix_seconds();
         let chat = Arc::make_mut(&mut self.chat);
+        if self.keep.stack
+            && let Some(newest) = chat.first_mut()
+            && newest.tag == tag
+            && *newest.content == text
+        {
+            // (A new one in its place: what was made of the old one is let go of.)
+            *newest = Arc::new(ChatMessage {
+                added: ticks,
+                signature,
+                received,
+                repeats: newest.repeats.saturating_add(1),
+                ..ChatMessage::clone(newest)
+            });
+            return;
+        }
         chat.insert(
             0,
             Arc::new(ChatMessage {
@@ -498,9 +554,19 @@ impl HudTextState {
                 content: Arc::new(text),
                 tag,
                 signature,
+                received,
+                repeats: 1,
             }),
         );
-        chat.truncate(MESSAGES);
+        chat.truncate(self.keep.messages);
+    }
+
+    /// From now on keeps the chat as `keep` says; what is past its length goes now.
+    pub fn chat_set_keep(&mut self, keep: ChatKeep) {
+        self.keep = keep;
+        if self.chat.len() > keep.messages {
+            Arc::make_mut(&mut self.chat).truncate(keep.messages);
+        }
     }
 
     /// `handleSystemMessage`.
@@ -624,7 +690,7 @@ impl HudTextState {
         let Some(i) = found else {
             return;
         };
-        let added = self.chat[i].added;
+        let (added, received) = (self.chat[i].added, self.chat[i].received);
         if ticks < added + DELETION_DELAY {
             self.deletions
                 .push((signature.clone(), added + DELETION_DELAY));
@@ -639,6 +705,8 @@ impl HudTextState {
             content: Arc::new(Tag::Compound(marker)),
             tag: Some(ChatTag::SYSTEM),
             signature: None,
+            received,
+            repeats: 1,
         });
     }
 
@@ -714,6 +782,7 @@ impl HudTextState {
             overlay: self.overlay.take(),
             chat: std::mem::take(&mut self.chat),
             deletions: std::mem::take(&mut self.deletions),
+            keep: self.keep,
             ..HudTextState::default()
         };
     }
@@ -1218,6 +1287,54 @@ mod tests {
         assert!(s.deletions.is_empty());
         // One that is not known ends the connection.
         assert!(s.delete_chat(300, &cached(3)).is_err());
+    }
+
+    #[test]
+    fn the_chat_module_keeps_more_and_stacks_repeats_in_a_row() {
+        let mut s = HudTextState::default();
+        let longer = ChatKeep {
+            messages: 500,
+            stack: true,
+        };
+        s.chat_set_keep(longer);
+        for i in 0..600 {
+            s.system_message(i, text(&i.to_string()));
+        }
+        assert_eq!(shown(&mut s).chat.len(), 500);
+        // The same words again, right after: counted on the newest, which shows anew.
+        s.system_message(700, text("599"));
+        s.system_message(701, text("599"));
+        let chat = shown(&mut s).chat;
+        assert_eq!(chat.len(), 500);
+        assert_eq!(
+            (plain(&chat[0].content).as_str(), chat[0].repeats),
+            ("599", 3)
+        );
+        assert_eq!((chat[0].added, chat[1].repeats), (701, 1));
+        assert!(chat[0].received > 1_700_000_000, "{}", chat[0].received);
+        // Only in a row, and only the same mark: a player's "599" is another message.
+        s.system_message(702, text("x"));
+        s.system_message(703, text("599"));
+        let chat = shown(&mut s).chat;
+        assert_eq!(
+            (chat[0].repeats, chat[1].repeats, chat[2].repeats),
+            (1, 1, 3)
+        );
+        let t = types();
+        s.player_chat(704, 0, &said(0, "599", None), true, &t)
+            .unwrap();
+        assert_eq!(shown(&mut s).chat[0].repeats, 1);
+        // Kept through a reconfiguration; back to vanilla's, the oldest go at once and
+        // repeats are added again.
+        s.reconfigure();
+        s.system_message(705, text("y"));
+        s.system_message(706, text("y"));
+        assert_eq!(shown(&mut s).chat[0].repeats, 2);
+        s.chat_set_keep(ChatKeep::VANILLA);
+        assert_eq!(shown(&mut s).chat.len(), 100);
+        s.system_message(707, text("y"));
+        let chat = shown(&mut s).chat;
+        assert_eq!((chat[0].repeats, chat[1].repeats, chat.len()), (1, 2, 100));
     }
 
     #[test]
