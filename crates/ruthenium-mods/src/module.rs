@@ -678,6 +678,9 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::Crosshair,
     &crate::modules::hits::HitIndicator,
     &crate::modules::BlockOverlay,
+    &crate::modules::readouts::Memory,
+    &crate::modules::readouts::Tps,
+    &crate::modules::readouts::ResourcePacks,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

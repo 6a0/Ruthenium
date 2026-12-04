@@ -43,7 +43,7 @@ pub use modules::interface::chat_keep;
 pub use modules::overlays::{
     HitColourStyle, OverlayTweaks, VANILLA_HIT_COLOUR, hit_colour_style, overlay_tweaks,
 };
-pub use modules::readouts::{MemoryUse, MemoryWanted};
+pub use modules::readouts::{MemoryUse, MemoryWanted, readout_memory_wanted};
 pub use modules::saturation::saturation_style;
 pub use modules::trackpad::Trackpad;
 pub use modules::view;
