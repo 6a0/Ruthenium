@@ -211,7 +211,7 @@ impl HudModule for Tps {
         "The server's ticks a second, measured from the time it sends"
     }
     fn default_placement(&self) -> Placement {
-        Placement::new(Anchor::TopRight, -4.0, 74.0)
+        Placement::new(Anchor::TopRight, -4.0, 84.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
         const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
@@ -346,7 +346,7 @@ impl HudModule for ResourcePacks {
         "The resource packs in use, the server's over the game's own"
     }
     fn default_placement(&self) -> Placement {
-        Placement::new(Anchor::TopRight, -4.0, 88.0)
+        Placement::new(Anchor::TopRight, -4.0, 98.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
         const SETTINGS: [SettingDef; LINE_SETTINGS + 5] = [
