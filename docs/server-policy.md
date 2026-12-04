@@ -10,6 +10,12 @@ A server can turn off only the modules that are the server's to decide. Modules 
 |---|---|---|
 | `zoom` | Zoom | Narrows the field of view while a key is held |
 | `overlays` | Overlays | Lowers or fades the first-person fire, lowers a held shield, scales the totem's pop |
+| `combo_counter` | Combo Counter | Counts the player's hits in a row that the server took, until the player is hit |
+| `hit_indicator` | Hit Indicator | Marks the crosshair when the server takes the player's hit |
+| `saturation` | Saturation | Shows the player's saturation on the food bar |
+| `fullbright` | Fullbright | Lights the world beyond the game's brightest setting |
+| `time_changer` | Time Changer | Shows the sky at a time of day of the player's choosing |
+| `weather_changer` | Weather Changer | Shows clear skies, rain or a storm whatever the weather is |
 
 The list grows as modules are added. Use `"*"` to turn off every module a server may turn off, including ones added later.
 

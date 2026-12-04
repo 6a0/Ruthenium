@@ -70,6 +70,21 @@ pub enum Symbol {
     ActionBar,
     /// A large title bar over a smaller subtitle bar: titles.
     Titles,
+    /// Three strikes, each taller than the last: the combo counter. (A stand-in until
+    /// it is drawn.)
+    Combo,
+    /// Four short strokes about an empty middle, as an X: the hit indicator. (A
+    /// stand-in until it is drawn.)
+    HitMarker,
+    /// A food bar, its lighter rim over the full part: saturation. (A stand-in until
+    /// it is drawn.)
+    Saturation,
+    /// A bulb over its base: fullbright. (A stand-in until it is drawn.)
+    Fullbright,
+    /// A sun half over the horizon: the time of day. (A stand-in until it is drawn.)
+    TimeOfDay,
+    /// A cloud and the rain under it: the weather. (A stand-in until it is drawn.)
+    Weather,
 }
 
 /// The sheet is this many cells wide and high.
@@ -166,6 +181,12 @@ impl Symbol {
         Symbol::Toggle,
         Symbol::ActionBar,
         Symbol::Titles,
+        Symbol::Combo,
+        Symbol::HitMarker,
+        Symbol::Saturation,
+        Symbol::Fullbright,
+        Symbol::TimeOfDay,
+        Symbol::Weather,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -439,6 +460,40 @@ impl Symbol {
                 // A tall main title bar over a narrower, lighter subtitle bar.
                 bar(0.12, 0.24, 0.88, 0.5, leaf(0.09)),
                 (Shape::Bar([0.26, 0.6, 0.74, 0.74], leaf(0.06)), 0.65),
+            ],
+            Symbol::Combo => vec![
+                bar(0.14, 0.6, 0.3, 0.84, leaf(0.06)),
+                bar(0.42, 0.4, 0.58, 0.84, leaf(0.06)),
+                bar(0.7, 0.16, 0.86, 0.84, leaf(0.06)),
+            ],
+            Symbol::HitMarker => vec![
+                (Shape::Line([0.18, 0.18], [0.38, 0.38], 0.13), 1.0),
+                (Shape::Line([0.82, 0.18], [0.62, 0.38], 0.13), 1.0),
+                (Shape::Line([0.18, 0.82], [0.38, 0.62], 0.13), 1.0),
+                (Shape::Line([0.82, 0.82], [0.62, 0.62], 0.13), 1.0),
+            ],
+            Symbol::Saturation => vec![
+                (Shape::Bar([0.12, 0.3, 0.88, 0.7], leaf(0.12)), 0.45),
+                bar(0.18, 0.37, 0.62, 0.63, leaf(0.08)),
+            ],
+            Symbol::Fullbright => vec![
+                bar(0.28, 0.12, 0.72, 0.58, leaf(0.2)),
+                bar(0.38, 0.62, 0.62, 0.72, [0.0; 4]),
+                (Shape::Bar([0.4, 0.76, 0.6, 0.86], leaf(0.04)), 0.6),
+            ],
+            Symbol::TimeOfDay => vec![
+                (Shape::HalfRing([0.5, 0.62], 0.22, 0.16), 1.0),
+                bar(0.1, 0.68, 0.9, 0.8, leaf(0.05)),
+                (Shape::Line([0.5, 0.14], [0.5, 0.26], 0.09), 0.6),
+                (Shape::Line([0.16, 0.36], [0.24, 0.42], 0.09), 0.6),
+                (Shape::Line([0.84, 0.36], [0.76, 0.42], 0.09), 0.6),
+            ],
+            Symbol::Weather => vec![
+                bar(0.14, 0.3, 0.86, 0.54, leaf(0.12)),
+                bar(0.3, 0.16, 0.62, 0.34, leaf(0.1)),
+                (Shape::Line([0.3, 0.64], [0.24, 0.84], 0.08), 0.6),
+                (Shape::Line([0.52, 0.64], [0.46, 0.84], 0.08), 0.6),
+                (Shape::Line([0.74, 0.64], [0.68, 0.84], 0.08), 0.6),
             ],
         }
     }

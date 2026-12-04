@@ -35,7 +35,8 @@ pub enum Category {
     Performance,
     /// What the player presses.
     Input,
-    /// Where the player is.
+    /// Where the player is, and how the world about it looks: its light, its sky, its
+    /// weather.
     World,
     /// The player's own state: effects, armour, what the hands hold.
     Status,
