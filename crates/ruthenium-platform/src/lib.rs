@@ -4,12 +4,14 @@
 //! Vanilla 26.3 also runs on SDL3, so key codes, IME and relative-mouse behaviour match it.
 //! Everything here must be used from the main thread: SDL's video subsystem requires it.
 
+mod clock;
 mod event;
 mod keyboard;
 mod sleep;
 mod utc_offset;
 mod window;
 
+pub use clock::{LocalDateTime, local_now};
 pub use event::Event;
 pub use keyboard::key_name;
 pub use sleep::{Sleeper, next_deadline};
