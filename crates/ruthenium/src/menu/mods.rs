@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use ruthenium_mods::module::{by_id, hidden};
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
+use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
     Category, Clicks, Editor, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
     Profile, ServerPolicy, View, Whereabouts, lay_out,
@@ -118,6 +119,9 @@ pub(super) struct Mods {
     server: ServerPolicy,
     /// The last biome the player stood in, by its id, and its name in words.
     biome: Option<(String, String)>,
+    /// The Zoom module's zoom, and when the last frame was.
+    zoom: ZoomState,
+    zoom_at: Option<Instant>,
 }
 
 impl Mods {
@@ -140,6 +144,8 @@ impl Mods {
             names: KeyNames::default(),
             server: ServerPolicy::default(),
             biome: None,
+            zoom: ZoomState::default(),
+            zoom_at: None,
         }
     }
 
@@ -381,6 +387,64 @@ impl Menu {
     /// The frame rate over the last second or so, for the modules that show it.
     pub fn set_fps(&mut self, average: f32, low_1: f32) {
         self.mods.fps = Some(Fps { average, low_1 });
+    }
+
+    /// The modules that change the camera, every frame before the world's turn: the Zoom
+    /// module follows its key (held in the world, with no screen open) and has the mouse
+    /// turn as it zooms; the FOV Changer's shares of the causes go to the game thread.
+    pub(super) fn zoom_frame(&mut self, in_world: bool) {
+        let now = Instant::now();
+        let seconds = self
+            .mods
+            .zoom_at
+            .replace(now)
+            .map_or(0.0, |t| (now - t).as_secs_f32());
+        let m = &mut self.mods;
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &m.server,
+        };
+        let held = in_world && self.game.zoom_held();
+        m.zoom
+            .frame(held, view_mods::zoom_config(&m.profile, &gate), seconds);
+        self.game
+            .zoom_set_turn(m.zoom.turn_scale(), m.zoom.cinematic());
+        if let Some(s) = &self.session {
+            let causes =
+                view_mods::fov_change(&m.profile, &gate).map(|c| ruthenium_sim::fov::FovCauses {
+                    flying: c.shares.flying,
+                    sprint: c.shares.sprint,
+                    speed: c.shares.speed,
+                    bow: c.shares.bow,
+                    spyglass: c.shares.spyglass,
+                });
+            s.fov_set_causes(causes);
+        }
+    }
+
+    /// The wheel in the world: the Zoom module's while its key is held (if it takes the
+    /// wheel), else the hotbar's. True if the zoom took it.
+    pub(super) fn zoom_wheel(&mut self, notches: f32) -> bool {
+        self.mods.zoom.wheel(notches)
+    }
+
+    /// The field of view the camera starts from, in degrees: the FOV Changer's own,
+    /// else the game's FOV option.
+    pub(super) fn fov_degrees(&self) -> f32 {
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &self.mods.server,
+        };
+        view_mods::fov_change(&self.mods.profile, &gate)
+            .and_then(|c| c.degrees)
+            .unwrap_or(self.settings.settings.game.fov) as f32
+    }
+
+    /// What the field of view is divided by for the Zoom module (1: not zoomed).
+    pub(super) fn zoom_divisor(&self) -> f32 {
+        self.mods.zoom.divisor()
     }
 
     /// Saves the HUD profile if it changed.
@@ -916,6 +980,15 @@ impl Menu {
         let Some(session) = &self.session else {
             return;
         };
+        let item_physics = view_mods::item_physics_on(
+            &self.mods.profile,
+            &Gate {
+                hud_hidden: false,
+                reduced_debug_info: false,
+                server: &self.mods.server,
+            },
+        );
+        renderer.item_physics_set(item_physics);
         let frame = session.scene().frame();
         let (ping, reduced_debug_info) = frame
             .as_ref()
@@ -947,6 +1020,7 @@ impl Menu {
             clicks,
             fps,
             biome: biome_named,
+            zoom,
             ..
         } = &mut self.mods;
         let place = frame.as_ref().map(|f| Whereabouts {
@@ -961,6 +1035,7 @@ impl Menu {
             keys,
             key_names: names,
             place,
+            zoom: zoom.shown(),
             preview: view.editing,
         };
         let gate = Gate {
@@ -1082,6 +1157,51 @@ mod tests {
     }
 
     #[test]
+    fn the_view_modules_reach_the_camera_through_the_menu() {
+        let mut m = menu();
+        let zoom = by_id("zoom").unwrap();
+        let fov = by_id("fov").unwrap();
+        // Off: the game's field of view, and the zoom's key and the wheel do nothing.
+        m.settings.settings.game.fov = 80;
+        assert_eq!((m.fov_degrees(), m.zoom_divisor()), (80.0, 1.0));
+        key(&mut m, 6, false, false);
+        m.key(6, true, false, false, false, &NoClipboard);
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 1.0);
+        assert!(!m.zoom_wheel(1.0));
+        m.key(6, false, false, false, false, &NoClipboard);
+        // On (without the glide): four times while its key is held, the wheel its own.
+        m.mods.profile.state_mut(zoom).enabled = true;
+        m.mods.profile.state_mut(zoom).values[4] = 0;
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 1.0);
+        m.key(6, true, false, false, false, &NoClipboard);
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 4.0);
+        m.wheel(1.0, (0.0, 1.0));
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 5.0);
+        // A screen over the world lets go of it.
+        m.open_hud_editor();
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 1.0);
+        m.enter_game();
+        m.key(6, false, false, false, false, &NoClipboard);
+        m.game_frame(&|| None);
+        // Not on a server that turns it off.
+        m.mods.server.disabled = vec!["zoom".into()];
+        m.key(6, true, false, false, false, &NoClipboard);
+        m.game_frame(&|| None);
+        assert_eq!(m.zoom_divisor(), 1.0);
+        // The FOV Changer's own field of view, within the game's range.
+        m.mods.profile.state_mut(fov).enabled = true;
+        assert_eq!(m.fov_degrees(), 80.0);
+        m.mods.profile.state_mut(fov).values[0] = 1;
+        m.mods.profile.state_mut(fov).values[1] = 80;
+        assert_eq!(m.fov_degrees(), 110.0);
+    }
+
+    #[test]
     fn keys_are_named_as_short_as_a_key_has_room_for() {
         let short = |key, system| short_name(key, system);
         assert_eq!(short(Key::Keyboard(26), Some("W")), "W");
@@ -1166,7 +1286,11 @@ mod tests {
         assert!(matches!(m.screen, Screen::HudEditor) && !m.wants_mouse_grab());
         assert!(!m.in_world() && m.mods.bar.is_some());
         frame(&mut m);
-        assert_eq!(m.mods.layout.placed.len(), MODULES.len());
+        let on_hud = MODULES
+            .iter()
+            .filter(|m| view_mods::view_draws(m.id()))
+            .count();
+        assert_eq!(m.mods.layout.placed.len(), on_hud);
         // The right button turns the module under the pointer on (it is off at first).
         point(&mut m, 10.0, 8.0);
         m.other_mouse_button(3, true);

@@ -9,6 +9,8 @@ use crate::module::{
 use crate::place::{Anchor, Placement};
 use ruthenium_ui::modern::Symbol;
 
+pub mod view;
+
 /// The colours text can be given: the game's chat colours that read on a dark ground.
 const COLOURS: &[(&str, &str)] = &[
     ("white", "White"),
@@ -529,8 +531,8 @@ mod tests {
         };
         assert_eq!(drawn("fps", &preview, &[1, 1, 0, 0]).2[0].0, "240 FPS");
         assert_eq!(drawn("ping", &preview, &[1, 1, 0]).2[0].0, "20 ms");
-        // Every module shows something there.
-        for &m in MODULES {
+        // Every module with a part on the HUD shows something there.
+        for &m in MODULES.iter().filter(|m| view::view_draws(m.id())) {
             assert!(
                 drawn(m.id(), &preview, &defaults(m)).0.is_some(),
                 "{}",

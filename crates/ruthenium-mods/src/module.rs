@@ -319,6 +319,8 @@ pub struct HudCtx<'a> {
     pub key_names: &'a KeyNames,
     /// Where the player is (`None`: not in a world).
     pub place: Option<Whereabouts<'a>>,
+    /// How many times closer the Zoom module shows the world, while its key is held.
+    pub zoom: Option<f32>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
 }
@@ -335,6 +337,7 @@ impl<'a> HudCtx<'a> {
             keys: Keys::default(),
             key_names,
             place: None,
+            zoom: None,
             preview: false,
         }
     }
@@ -419,6 +422,9 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::ClicksPerSecond,
     &crate::modules::Keystrokes,
     &crate::modules::Coordinates,
+    &crate::modules::view::FovChanger,
+    &crate::modules::view::Zoom,
+    &crate::modules::view::ItemPhysics,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

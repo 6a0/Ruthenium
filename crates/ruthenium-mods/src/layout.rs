@@ -199,7 +199,11 @@ mod tests {
             ..VIEW
         };
         let (out, layout) = lay(&p, editing, false);
-        assert_eq!(layout.placed.len(), MODULES.len());
+        let on_hud = MODULES
+            .iter()
+            .filter(|m| crate::view::view_draws(m.id()))
+            .count();
+        assert_eq!(layout.placed.len(), on_hud);
         assert_eq!(layout.placed[fps].hidden, None);
         let ping = by_id("ping").unwrap();
         assert_eq!(layout.placed[ping].hidden, Some(Hidden::Off));

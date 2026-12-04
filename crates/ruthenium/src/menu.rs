@@ -995,8 +995,10 @@ impl Menu {
         if self.packs.stale {
             return None;
         }
-        let fov = self.settings.settings.game.fov as f32;
+        let fov = self.fov_degrees();
         let mut view = crate::ingame::world_view(self.session.as_ref()?, Instant::now(), fov)?;
+        // The Zoom module narrows what the camera sees, not the option it starts from.
+        view.camera.fov /= self.zoom_divisor();
         // The Render Distance option, as the server is told it.
         view.view_distance = self.settings.settings.game.render_distance as i32;
         Some(view)
@@ -1368,6 +1370,7 @@ impl Menu {
     /// it what is drawn when it has to know.
     pub fn game_frame(&mut self, terrain: &dyn Fn() -> Option<crate::route::Terrain>) {
         let in_world = matches!(self.screen, Screen::Game);
+        self.zoom_frame(in_world);
         if in_world {
             self.game
                 .frame(&self.settings.settings.mouse, self.session.as_ref());
@@ -2643,7 +2646,11 @@ impl Menu {
             chat.wheel(chat_notches, shift, pointer);
         }
         match (&self.screen, &mut self.servers, &mut self.accounts_screen) {
-            (Screen::Game, ..) => self.game.wheel(x, y, self.session.as_ref()),
+            (Screen::Game, ..) => {
+                if !self.zoom_wheel(notches) {
+                    self.game.wheel(x, y, self.session.as_ref());
+                }
+            }
             (Screen::Container, ..) => self.container_wheel(y),
             // A dialog is one of vanilla's screens: the wheel options scale it too.
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),

@@ -21,7 +21,7 @@ use ruthenium_data::v26_3::registries::MobEffect;
 use ruthenium_protocol::packets::ClientInformation;
 use ruthenium_render::{CameraPose, WorldStats};
 use ruthenium_sim::input::{
-    self, HeldKeys, Key, KeyBinds, MouseMotion, MouseOptions, ScrollWheel, ToggleKey,
+    self, HeldKeys, Key, KeyBinds, MouseMotion, MouseOptions, ScrollWheel, SmoothDouble, ToggleKey,
 };
 use ruthenium_sim::keybinds::Action;
 use ruthenium_sim::player::Pose;
@@ -58,7 +58,18 @@ pub struct InGame {
     use_key: ToggleKey,
     toggle_attack: bool,
     toggle_use: bool,
+    /// The Zoom module: what the mouse's turn is scaled by (1: the game's), and whether
+    /// the game's smooth camera turns the view, with its two axes' easing and when the
+    /// last frame turned.
+    zoom_scale: f64,
+    zoom_cinematic: bool,
+    zoom_smooth: [SmoothDouble; 2],
+    zoom_turned: Option<Instant>,
 }
+
+/// The longest frame the smooth camera eases over (a frame after a screen closed is
+/// longer).
+const ZOOM_SMOOTH_MAX_SECONDS: f64 = 0.1;
 
 impl Default for InGame {
     fn default() -> InGame {
@@ -79,6 +90,10 @@ impl Default for InGame {
             use_key: ToggleKey::default(),
             toggle_attack: false,
             toggle_use: false,
+            zoom_scale: 1.0,
+            zoom_cinematic: false,
+            zoom_smooth: [SmoothDouble::default(); 2],
+            zoom_turned: None,
         }
     }
 }
@@ -343,7 +358,20 @@ impl InGame {
         }
     }
 
-    /// The frame's turn of the camera, after its events.
+    /// Whether the Zoom module's key is held in the world.
+    pub fn zoom_held(&self) -> bool {
+        self.held.action_down(&self.binds, Action::Zoom)
+    }
+
+    /// How the Zoom module has the mouse turn the camera from now on: its turn scaled by
+    /// `scale` (1: as the game turns it), and with the game's smooth camera or not.
+    pub fn zoom_set_turn(&mut self, scale: f64, cinematic: bool) {
+        self.zoom_scale = scale;
+        self.zoom_cinematic = cinematic;
+    }
+
+    /// The frame's turn of the camera, after its events. The Zoom module may turn it
+    /// slower, or smoothly; what the server is sent is the camera's rotation as it turns.
     pub fn frame(&mut self, mouse: &MouseOptions, session: Option<&Session>) {
         if self.player_list
             && let Some(s) = session
@@ -351,13 +379,47 @@ impl InGame {
             s.set_player_list(true);
         }
         let (dx, dy) = self.motion.take();
-        if !self.focused || self.scripted || (dx == 0.0 && dy == 0.0) {
-            return;
-        }
-        let (xo, yo) = input::turn_amount(dx, dy, mouse);
-        if let Some(s) = session {
+        let now = Instant::now();
+        let seconds = self.zoom_turned.replace(now).map_or(0.0, |t| {
+            (now - t).as_secs_f64().min(ZOOM_SMOOTH_MAX_SECONDS)
+        });
+        if let Some((xo, yo)) = self.zoom_turn_amount(dx, dy, seconds, mouse)
+            && let Some(s) = session
+        {
             s.turn(xo, yo);
         }
+    }
+
+    /// The camera's turn for the motion `(dx, dy)` gathered over a frame of `seconds`:
+    /// the game's (`turnPlayer`), scaled as the Zoom module says, or with its smooth
+    /// camera (which glides on after the mouse stops); `None` for no turn.
+    fn zoom_turn_amount(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        seconds: f64,
+        mouse: &MouseOptions,
+    ) -> Option<(f64, f64)> {
+        if self.zoom_cinematic && self.focused && !self.scripted {
+            let (xo, yo) = input::smooth_turn_amount(
+                dx,
+                dy,
+                seconds,
+                mouse,
+                self.zoom_scale,
+                &mut self.zoom_smooth,
+            );
+            return (xo != 0.0 || yo != 0.0).then_some((xo, yo));
+        }
+        self.zoom_smooth = [SmoothDouble::default(); 2];
+        if !self.focused || self.scripted || (dx == 0.0 && dy == 0.0) {
+            return None;
+        }
+        let (xo, yo) = input::turn_amount(dx, dy, mouse);
+        if self.zoom_scale == 1.0 {
+            return Some((xo, yo));
+        }
+        Some((xo * self.zoom_scale, yo * self.zoom_scale))
     }
 }
 
@@ -748,6 +810,38 @@ mod tests {
         assert_eq!(wrap_degrees(180.0), -180.0);
         assert_eq!(wrap_degrees(-540.0), -180.0);
         assert_eq!(wrap_degrees(725.0), 5.0);
+    }
+
+    #[test]
+    fn the_zoom_turns_the_camera_slower_or_smoothly_and_else_as_the_game() {
+        let mouse = MouseOptions::DEFAULT;
+        let mut g = InGame::default();
+        // As the game turns it, to the bit; nothing without motion.
+        let game = input::turn_amount(12.5, -3.0, &mouse);
+        assert_eq!(g.zoom_turn_amount(12.5, -3.0, 0.016, &mouse), Some(game));
+        assert_eq!(g.zoom_turn_amount(0.0, 0.0, 0.016, &mouse), None);
+        // Zoomed four times with the slower mouse: a quarter of it.
+        g.zoom_set_turn(0.25, false);
+        assert_eq!(
+            g.zoom_turn_amount(12.5, -3.0, 0.016, &mouse),
+            Some((game.0 * 0.25, game.1 * 0.25))
+        );
+        // The smooth camera: less at first, and on after the mouse stops.
+        g.zoom_set_turn(0.25, true);
+        let (first, _) = g.zoom_turn_amount(12.5, 0.0, 0.016, &mouse).unwrap();
+        assert!(first > 0.0 && first < game.0 * 0.25);
+        let (then, _) = g.zoom_turn_amount(0.0, 0.0, 0.016, &mouse).unwrap();
+        assert!(then > 0.0);
+        // Out of it, the glide is forgotten and the turn is the game's again.
+        g.zoom_set_turn(1.0, false);
+        assert_eq!(g.zoom_turn_amount(12.5, -3.0, 0.016, &mouse), Some(game));
+        assert_eq!(g.zoom_smooth, [SmoothDouble::default(); 2]);
+        // The zoom's key, held in the world (C by default).
+        assert!(!g.zoom_held());
+        g.key(6, true, None);
+        assert!(g.zoom_held());
+        g.release(None);
+        assert!(!g.zoom_held());
     }
 
     #[test]
