@@ -657,6 +657,16 @@ impl Menu {
         }
     }
 
+    /// How the Crosshair module has the crosshair drawn (`None`: as the game draws it).
+    pub(super) fn crosshair_style(&self) -> Option<ruthenium_ui::hud::CrosshairStyle> {
+        let gate = Gate {
+            hud_hidden: !self.hud,
+            reduced_debug_info: false,
+            server: &self.mods.server,
+        };
+        ruthenium_mods::crosshair_style(&self.mods.profile, &gate)
+    }
+
     /// Opens Ruthenium Options over the world, from where its key was pressed: the keys
     /// are let go and the mouse is free, and it closes into the world again.
     pub(super) fn open_hub_over_world(&mut self, scale: UiScale) {
@@ -1230,6 +1240,20 @@ impl Menu {
             reduced_debug_info,
             server,
         };
+        // The outline is not the HUD's: it stays with the HUD hidden, as the game's.
+        let world_gate = Gate {
+            hud_hidden: false,
+            ..gate
+        };
+        let overlay = ruthenium_mods::block_overlay_style(profile, &world_gate).map(|o| {
+            ruthenium_render::BlockOverlay {
+                outline: o.outline,
+                width: o.width,
+                fill: o.fill,
+                through: o.through,
+            }
+        });
+        renderer.set_block_overlay(overlay);
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, extras, layout);
             if view.editing {

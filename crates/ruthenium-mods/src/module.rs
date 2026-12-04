@@ -577,6 +577,8 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::trackpad::MouseMovement,
     &crate::modules::PotionEffects,
     &crate::modules::ArmourStatus,
+    &crate::modules::Crosshair,
+    &crate::modules::BlockOverlay,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

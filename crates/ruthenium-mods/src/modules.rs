@@ -15,6 +15,10 @@ mod status;
 pub(crate) mod trackpad;
 pub mod view;
 pub(crate) use status::{ArmourStatus, PotionEffects};
+mod sight;
+
+pub(crate) use sight::{BlockOverlay, Crosshair};
+pub use sight::{OverlayStyle, block_overlay_style, crosshair_style};
 
 /// Text's colour, white until it is set: a colour setting's value is the colour.
 const WHITE: u32 = 0xFFFF_FFFF;

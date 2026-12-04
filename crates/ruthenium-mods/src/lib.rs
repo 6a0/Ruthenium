@@ -40,5 +40,6 @@ pub use module::{JoinedServer, LocalTime};
 pub use modules::interface::chat_keep;
 pub use modules::trackpad::Trackpad;
 pub use modules::view;
+pub use modules::{OverlayStyle, block_overlay_style, crosshair_style};
 pub use place::{Anchor, Placement, Rect};
 pub use profile::{ModuleState, ParseError, Profile};

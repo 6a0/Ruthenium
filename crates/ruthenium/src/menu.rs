@@ -983,7 +983,7 @@ impl Menu {
                 crosshair: self.crosshair,
                 attack_indicator: game.attack_indicator,
                 chat: self.settings.settings.chat,
-                crosshair_style: None,
+                crosshair_style: self.crosshair_style(),
             },
             millis: self.started.elapsed().as_millis() as i64,
             now: Instant::now(),

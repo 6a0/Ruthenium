@@ -36,9 +36,9 @@ pub enum Symbol {
     Fov,
     /// A magnifying glass, a ring and its handle: zoom.
     Zoom,
-    /// A cross with a gap: the crosshair. (A stand-in until it is drawn.)
+    /// Four arms about a fainter middle: the crosshair.
     Crosshair,
-    /// A cube's outline: the block overlay. (A stand-in until it is drawn.)
+    /// A cube's edges over its faintly filled front: the block overlay.
     Outline,
     /// An item lying flat on the ground, another falling to it: item physics.
     ItemPhysics,
@@ -241,8 +241,30 @@ impl Symbol {
                 pieces.push((Shape::Bar([0.3, 0.3, 0.54, 0.54], [0.12; 4]), 0.25));
                 pieces
             }
-            Symbol::Crosshair => vec![bar(0.25, 0.25, 0.59, 0.75, leaf(0.06))],
-            Symbol::Outline => vec![bar(0.25, 0.25, 0.61, 0.75, leaf(0.06))],
+            Symbol::Crosshair => vec![
+                bar(0.435, 0.1, 0.565, 0.36, leaf(0.05)),
+                bar(0.435, 0.64, 0.565, 0.9, leaf(0.05)),
+                bar(0.1, 0.435, 0.36, 0.565, leaf(0.05)),
+                bar(0.64, 0.435, 0.9, 0.565, leaf(0.05)),
+                (Shape::Bar([0.45, 0.45, 0.55, 0.55], leaf(0.03)), 0.55),
+            ],
+            Symbol::Outline => {
+                // The front face, and the back one up and to the right of it.
+                let (f0, f1, back) = ([0.16, 0.38], [0.6, 0.82], 0.2);
+                let edge = |a: [f32; 2], b: [f32; 2]| (Shape::Line(a, b, 0.075), 1.0);
+                vec![
+                    (Shape::Bar([f0[0], f0[1], f1[0], f1[1]], leaf(0.0)), 0.3),
+                    edge([f0[0], f0[1]], [f1[0], f0[1]]),
+                    edge([f1[0], f0[1]], [f1[0], f1[1]]),
+                    edge([f1[0], f1[1]], [f0[0], f1[1]]),
+                    edge([f0[0], f1[1]], [f0[0], f0[1]]),
+                    edge([f0[0] + back, f0[1] - back], [f1[0] + back, f0[1] - back]),
+                    edge([f1[0] + back, f0[1] - back], [f1[0] + back, f1[1] - back]),
+                    edge([f0[0], f0[1]], [f0[0] + back, f0[1] - back]),
+                    edge([f1[0], f0[1]], [f1[0] + back, f0[1] - back]),
+                    edge([f1[0], f1[1]], [f1[0] + back, f1[1] - back]),
+                ]
+            }
             Symbol::ItemPhysics => vec![
                 // The ground, an item lying on it, and one falling (lighter).
                 (Shape::Bar([0.1, 0.78, 0.9, 0.86], leaf(0.03)), 0.45),
