@@ -26,7 +26,7 @@ use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
-pub use self::extras::{ExtraText, HudExtras};
+pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudSprite, SPRITE_QUAD};
 pub use self::parts::{
     BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace, PartsShown,
 };
@@ -266,6 +266,8 @@ pub struct HudSprites {
     boss_notches: [[SpriteInfo; 2]; 4],
     /// Unknown, then one to five bars.
     ping: [SpriteInfo; 6],
+    /// The empty equipment slots' marks, as [`HudSprite::EmptySlot`] orders them.
+    empty_slots: [SpriteInfo; 6],
     missing: SpriteInfo,
     container: self::container::ContainerSprites,
     dialog: self::dialog::DialogSprites,
@@ -315,9 +317,32 @@ impl HudSprites {
                 ["background", "progress"].map(|part| s(&format!("boss_bar/notched_{n}_{part}")))
             }),
             ping: ["unknown", "1", "2", "3", "4", "5"].map(|n| s(&format!("icon/ping_{n}"))),
+            empty_slots: [
+                "helmet",
+                "chestplate",
+                "leggings",
+                "boots",
+                "sword",
+                "shield",
+            ]
+            .map(|n| s(&format!("container/slot/{n}"))),
             missing: s("missingno"),
             container: self::container::ContainerSprites::with(&s),
             dialog: self::dialog::DialogSprites::with(&s),
+        }
+    }
+
+    /// Where one of the extras' sprites is.
+    fn extra(&self, sprite: HudSprite) -> &SpriteInfo {
+        match sprite {
+            HudSprite::Effect(id) => usize::try_from(id)
+                .ok()
+                .and_then(|i| self.effects.get(i))
+                .unwrap_or(&self.missing),
+            HudSprite::EmptySlot(i) => self
+                .empty_slots
+                .get(usize::from(i))
+                .unwrap_or(&self.missing),
         }
     }
 
@@ -489,6 +514,51 @@ pub fn text_width(font: &Font, text: &str) -> i32 {
     width.ceil() as i32
 }
 
+/// An effect's name in the `minecraft:mob_effect` registry (`speed`), by its id.
+pub fn effect_name(id: i32) -> Option<&'static str> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| EFFECTS.get(i))
+        .map(|e| e.0)
+}
+
+/// `MobEffectInstance.compareTo`: the inventory lists effects in this order, the HUD
+/// in the reverse.
+pub fn effect_order(a: &HudEffect, b: &HudEffect) -> std::cmp::Ordering {
+    compare_effects(a, b)
+}
+
+/// How strongly an effect's icon is drawn (`Hud.java:514`): fully, but for one that is
+/// not ambient and ends within 200 ticks, which fades in and out the faster the nearer
+/// its end.
+pub fn effect_alpha(e: &HudEffect) -> f32 {
+    if e.ambient || e.duration == -1 || e.duration > 200 {
+        return 1.0;
+    }
+    let left = e.duration;
+    let used_seconds = 10 - left / 20;
+    let alpha = clamp(left as f32 / 10.0 / 5.0 * 0.5, 0.0, 0.5)
+        + mth::cos(f64::from(left as f32 * std::f32::consts::PI / 5.0))
+            * clamp(used_seconds as f32 / 10.0 * 0.25, 0.0, 0.25);
+    clamp(alpha, 0.0, 1.0)
+}
+
+/// `ItemStack.getBarWidth` and `getBarColor` of a stack whose bar shows
+/// (`isBarVisible`: a damaged one, `Item.java:234`): how many of its 13 units are
+/// filled, and in what (opaque).
+pub fn item_bar(stack: &ruthenium_sim::item::Stack) -> Option<(i32, u32)> {
+    let c = &stack.c;
+    let damage = c.damage.unwrap_or(0);
+    if !c.damageable() || damage <= 0 {
+        return None;
+    }
+    let max = c.max_damage.unwrap_or(0);
+    // Math.round, then the clamp.
+    let width = mth::floor_f32(13.0 - damage as f32 * 13.0 / max as f32 + 0.5).clamp(0, 13);
+    let left = ((max as f32 - damage as f32) / max as f32).max(0.0);
+    Some((width, BLACK | hsv_to_rgb(left / 3.0, 1.0, 1.0)))
+}
+
 /// `MobEffectInstance.compareTo`.
 fn compare_effects(a: &HudEffect, b: &HudEffect) -> std::cmp::Ordering {
     const CUT_OFF: i32 = 32147;
@@ -561,10 +631,12 @@ impl HudLayout {
         if !view.hud.spectator {
             self.selected_name(words);
         }
-        self.effects(sprites, view);
+        if !view.extras.is_some_and(|e| e.effects_hide_vanilla) {
+            self.effects(sprites, view);
+        }
         self.moved_bosses(words);
         if let Some(extras) = view.extras {
-            self.extras(extras);
+            self.extras(sprites, extras);
         }
         self.words(words);
     }
@@ -710,14 +782,7 @@ impl HudLayout {
             squeeze,
             z: 0.0,
         });
-        let c = &stack.c;
-        let damage = c.damage.unwrap_or(0);
-        if c.damageable() && damage > 0 {
-            let max = c.max_damage.unwrap_or(0);
-            // Math.round, then the clamp.
-            let width = mth::floor_f32(13.0 - damage as f32 * 13.0 / max as f32 + 0.5).clamp(0, 13);
-            let left = ((max as f32 - damage as f32) / max as f32).max(0.0);
-            let colour = BLACK | hsv_to_rgb(left / 3.0, 1.0, 1.0);
+        if let Some((width, colour)) = item_bar(stack) {
             self.over.fill(x + 2, y + 13, x + 15, y + 15, BLACK);
             self.over.fill(x + 2, y + 13, x + 2 + width, y + 14, colour);
         }
@@ -951,21 +1016,13 @@ impl HudLayout {
                 x -= 25 * bad;
                 y += 26;
             }
-            let mut alpha = 1.0;
             if e.ambient {
                 self.over
                     .blit(&s.effect_background_ambient, t, x, y, 24, 24, WHITE);
             } else {
                 self.over.blit(&s.effect_background, t, x, y, 24, 24, WHITE);
-                if e.duration != -1 && e.duration <= 200 {
-                    let left = e.duration;
-                    let used_seconds = 10 - left / 20;
-                    alpha = clamp(left as f32 / 10.0 / 5.0 * 0.5, 0.0, 0.5)
-                        + mth::cos(f64::from(left as f32 * std::f32::consts::PI / 5.0))
-                            * clamp(used_seconds as f32 / 10.0 * 0.25, 0.0, 0.25);
-                    alpha = clamp(alpha, 0.0, 1.0);
-                }
             }
+            let alpha = effect_alpha(e);
             let sprite = known.map_or(&s.missing, |i| &s.effects[i]);
             self.over
                 .blit(sprite, t, x + 3, y + 3, 18, 18, white(alpha));
@@ -1253,6 +1310,68 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn the_extras_sprites_are_the_huds_and_what_is_sunk_goes_under_the_items() {
+        let names = Names(RefCell::new(Vec::new()));
+        let sprites = names.sprites();
+        let hud = HudRecord {
+            effects: vec![effect(1, 400)],
+            ..survivor()
+        };
+        let mut extras = HudExtras::new();
+        extras.fill(10.0, 10.0, 40.0, 30.0, 0x8000_0000);
+        extras.item(&stack(1, Components::default()), 12.0, 12.0, 1.0);
+        extras.sprite(HudSprite::Effect(1), 20.0, 12.0, 38.0, 30.0, 0x80FF_FFFF);
+        extras.text(format_args!("1:00"), 20.0, 20.0, WHITE, true);
+        extras.sink(0, 1);
+        let lay = |extras: &HudExtras| {
+            let mut layout = HudLayout::new();
+            let view = HudView {
+                hud: &hud,
+                partial: 0.0,
+                width: 427,
+                height: 240,
+                millis: 5000,
+                now: Instant::now(),
+                options: HudOptions::default(),
+                chat: None,
+                extras: Some(extras),
+            };
+            let mut memory = HudMemory::default();
+            layout.build(
+                &sprites,
+                &font(),
+                &(),
+                &view,
+                &mut HudHealth::default(),
+                &mut memory,
+            );
+            Laid {
+                names: Names(names.0.clone()),
+                layout,
+            }
+        };
+        let l = lay(&extras);
+        // The ground after the hotbar's quads under the items; the icon over them, the
+        // HUD's own sprite of it, tinted as it was asked.
+        let under = l.names.drawn(&l.layout.under);
+        assert_eq!(under.last(), Some(&(String::new(), [10, 10, 30, 20])));
+        let icons = l.of("mob_effect/slowness");
+        assert_eq!(icons.len(), 2, "the game's in the corner, and the extras'");
+        assert_eq!(icons[1].1, [20, 12, 18, 18]);
+        let last = l.layout.over.quads().last().unwrap();
+        assert_eq!((last.texture, last.color), (7, 0x80FF_FFFF));
+        // The words over the icon.
+        let t = l.layout.texts().last().unwrap();
+        assert_eq!(
+            (t.text.as_str(), t.at),
+            ("1:00", l.layout.over.quads().len())
+        );
+        // A module that shows the effects hides the game's.
+        extras.effects_hide_vanilla = true;
+        assert_eq!(lay(&extras).of("mob_effect/").len(), 1);
     }
 
     fn effect(id: i32, duration: i32) -> HudEffect {

@@ -1,7 +1,13 @@
 //! What Ruthenium lays out over the game's HUD (its modules, the HUD editor's marks), in
-//! the HUD's units: fills, and plain lines of text in the game's font. They are drawn
-//! after the boss bars and before the sidebar, the chat and the player list, so the
-//! game's own words stay over them.
+//! the HUD's units: fills, the game's own sprites, items, and plain lines of text in the
+//! game's font. They are drawn after the boss bars and before the sidebar, the chat and
+//! the player list, so the game's own words stay over them.
+//!
+//! Items are drawn with the hotbar's, in one layer between the HUD's quads under them
+//! and those over them: what is to be seen under an item (a module's ground) is marked
+//! so ([`HudExtras::sink`]), and goes under all the items; the rest goes over them.
+
+use ruthenium_sim::item::Stack;
 
 use super::HudParts;
 use crate::draw::{DrawList, Quad};
@@ -21,6 +27,35 @@ pub struct ExtraText {
     pub at: usize,
 }
 
+/// One of the game's GUI sprites the extras can draw (stretched over their rectangle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudSprite {
+    /// An effect's icon (`Hud.getMobEffectSprite`: `mob_effect/<name>`), by its
+    /// `minecraft:mob_effect` registry id; the missing sprite for one the game does not
+    /// have.
+    Effect(i32),
+    /// An empty equipment slot's mark as the inventory shows it (`container/slot/...`):
+    /// head, chest, legs, feet, then the main hand (a sword) and the off hand (a
+    /// shield).
+    EmptySlot(u8),
+}
+
+/// An item among the extras: drawn as the hotbar draws its items, 16 units square at a
+/// scale of 1, from its top left corner.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExtraItem {
+    pub stack: Stack,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    /// How many of the extras' quads were laid out before it.
+    pub at: usize,
+}
+
+/// A sprite's quad until the HUD's sprites are known: its texture says so, and the
+/// first of its texture coordinates is the sprite's place in [`HudExtras::sprites`].
+pub const SPRITE_QUAD: u32 = u32::MAX - 1;
+
 /// One frame's extras, in the order they are drawn.
 #[derive(Debug, Default)]
 pub struct HudExtras {
@@ -30,6 +65,14 @@ pub struct HudExtras {
     used: usize,
     /// The game's own parts that modules move and change.
     pub parts: HudParts,
+    /// The sprites of the quads marked [`SPRITE_QUAD`].
+    sprites: Vec<HudSprite>,
+    items: Vec<ExtraItem>,
+    /// Runs of `quads` (`from, to`, in order) that go under the items.
+    under: Vec<[usize; 2]>,
+    /// The game's own effect icons in the top right corner are not drawn this frame
+    /// (a module shows the effects instead).
+    pub effects_hide_vanilla: bool,
 }
 
 impl HudExtras {
@@ -41,15 +84,84 @@ impl HudExtras {
         self.quads.clear();
         self.used = 0;
         self.parts = HudParts::default();
+        self.sprites.clear();
+        self.items.clear();
+        self.under.clear();
+        self.effects_hide_vanilla = false;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.quads.quads().is_empty() && self.used == 0 && !self.parts.any()
+        self.quads.quads().is_empty()
+            && self.used == 0
+            && self.items.is_empty()
+            && !self.effects_hide_vanilla
+            && !self.parts.any()
     }
 
     /// A solid rectangle between two corners, in either order.
     pub fn fill(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
         self.quads.fill_f32(x0, y0, x1, y1, color);
+    }
+
+    /// One of the game's sprites over a rectangle between two corners, tinted with
+    /// `color` (white: as it is).
+    pub fn sprite(&mut self, sprite: HudSprite, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
+        self.quads.fill_f32(x0, y0, x1, y1, color);
+        if let Some(q) = self.quads.quads_mut().last_mut() {
+            q.texture = SPRITE_QUAD;
+            q.uv = [self.sprites.len() as f32, 0.0, 0.0, 0.0];
+        }
+        self.sprites.push(sprite);
+    }
+
+    /// The sprite a quad marked [`SPRITE_QUAD`] stands for.
+    pub fn sprite_of(&self, quad: &Quad) -> Option<HudSprite> {
+        (quad.texture == SPRITE_QUAD)
+            .then(|| self.sprites.get(quad.uv[0] as usize).copied())
+            .flatten()
+    }
+
+    /// An item, `scale` times 16 units square from `(x, y)`, over everything added
+    /// before it but for what is sunk under the items.
+    pub fn item(&mut self, stack: &Stack, x: f32, y: f32, scale: f32) {
+        self.items.push(ExtraItem {
+            stack: stack.clone(),
+            x,
+            y,
+            scale,
+            at: self.quads.quads().len(),
+        });
+    }
+
+    pub fn items(&self) -> &[ExtraItem] {
+        &self.items
+    }
+
+    pub fn items_mut(&mut self) -> &mut [ExtraItem] {
+        &mut self.items
+    }
+
+    /// Quads `from..to` go under the items (all of them, and the hotbar's).
+    pub fn sink(&mut self, from: usize, to: usize) {
+        let to = to.min(self.quads.quads().len());
+        if from < to {
+            self.under.push([from, to]);
+        }
+    }
+
+    /// Whether quad `i` goes under the items.
+    pub fn is_under(&self, i: usize) -> bool {
+        self.under.iter().any(|[a, b]| (*a..*b).contains(&i))
+    }
+
+    /// How many of the first `n` quads go over the items.
+    pub fn over_before(&self, n: usize) -> usize {
+        let sunk: usize = self
+            .under
+            .iter()
+            .map(|[a, b]| (*b).min(n).saturating_sub(*a))
+            .sum();
+        n - sunk
     }
 
     /// A line of text from `(x, y)`, over everything added before it.
@@ -87,5 +199,33 @@ impl HudExtras {
 
     pub fn texts_mut(&mut self) -> &mut [ExtraText] {
         &mut self.texts[..self.used]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sprites_are_marked_and_sunk_quads_counted_out() {
+        let mut e = HudExtras::new();
+        e.fill(0.0, 0.0, 10.0, 10.0, 0x8000_0000);
+        e.sprite(HudSprite::Effect(3), 1.0, 1.0, 19.0, 19.0, 0xFFFF_FFFF);
+        e.sprite(HudSprite::EmptySlot(4), 1.0, 1.0, 17.0, 17.0, 0x80FF_FFFF);
+        assert_eq!(e.sprite_of(&e.quads()[0]), None);
+        assert_eq!(e.sprite_of(&e.quads()[1]), Some(HudSprite::Effect(3)));
+        assert_eq!(e.sprite_of(&e.quads()[2]), Some(HudSprite::EmptySlot(4)));
+        assert_eq!(e.quads()[2].rect, [1.0, 1.0, 17.0, 17.0]);
+        // The ground under the items, the sprites over them.
+        e.sink(0, 1);
+        e.sink(3, 3);
+        assert!(e.is_under(0) && !e.is_under(1) && !e.is_under(2));
+        assert_eq!([0, 1, 2, 3].map(|n| e.over_before(n)), [0, 0, 1, 2]);
+        assert!(!e.is_empty());
+        e.clear();
+        assert!(e.is_empty() && e.items().is_empty());
+        // Hiding the game's effect icons is something to do, even with nothing drawn.
+        e.effects_hide_vanilla = true;
+        assert!(!e.is_empty());
     }
 }

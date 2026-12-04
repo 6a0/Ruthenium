@@ -264,6 +264,8 @@ pub(crate) struct Hud {
     /// What the client lays out over the HUD for the next frame
     /// ([`crate::Renderer::hud_extras`]): each frame's [`Self::gather`] takes them.
     extras: HudExtras,
+    /// This frame's extras have items, gathered with the hotbar's.
+    extra_items: bool,
 }
 
 /// One layer of a dialog's screen, made ready to draw: the quads under its items, its
@@ -340,6 +342,7 @@ impl Hud {
             dialog_drawn: Vec::new(),
             dialog_alone: false,
             extras: HudExtras::new(),
+            extra_items: false,
         }
     }
 
@@ -634,8 +637,6 @@ impl Hud {
             &mut self.health,
             &mut self.memory,
         );
-        // (Laid out for this frame alone.)
-        self.extras.clear();
         // An item in use shows it in its slot too: the selected one, or the other hand's.
         let r = &frame.player.first_person;
         let using = r.using.map(|off_hand| {
@@ -655,6 +656,18 @@ impl Hud {
             block_atlas,
             textures,
         );
+        // The modules' items with the hotbar's, in the same layer.
+        self.extra_items = !self.extras.items().is_empty();
+        if self.extra_items {
+            models.gather_extra_items(
+                self.extras.items(),
+                scale.scale as f32,
+                block_atlas,
+                textures,
+            );
+        }
+        // (Laid out for this frame alone.)
+        self.extras.clear();
         self.items = models.take_gui_items();
         self.over.clear();
         self.glyphs = models.gui_over(&self.layout, textures, &mut self.over);
@@ -802,7 +815,9 @@ impl Hud {
             PipelineId::WorldGui,
             self.layout.under.quads(),
         );
-        if let Some((lightmap, indices)) = shared.filter(|_| !self.layout.items.is_empty()) {
+        if let Some((lightmap, indices)) =
+            shared.filter(|_| !self.layout.items.is_empty() || self.extra_items)
+        {
             // Among themselves the items' faces hide each other; nothing of the world
             // hides them.
             pass.clear_depth();

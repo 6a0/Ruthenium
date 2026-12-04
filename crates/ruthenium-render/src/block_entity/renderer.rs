@@ -26,7 +26,7 @@ use ruthenium_sim::scene::{Frame, SectionKey, Terrain};
 use ruthenium_sim::scoreboard::{NameRecord, NameText};
 use ruthenium_ui::NO_TEXTURE;
 use ruthenium_ui::Quad;
-use ruthenium_ui::hud::{HudFace, HudItem, HudLayout, HudText};
+use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
 
 use super::affine::Affine;
 use super::avatar::{self, Figure, Moment};
@@ -3745,6 +3745,53 @@ impl BlockEntityRenderer {
             };
             // How its first model is lit, all of it is.
             if let Some(side_lit) = self.add_held_at(stack, at, how, light, atlases, textures) {
+                self.gui[usize::from(side_lit)].append(&mut self.instances);
+            }
+            self.instances.clear();
+            self.sorted.clear();
+        }
+        std::mem::swap(&mut self.instances, &mut gathered);
+        self.sorted = sorted;
+    }
+
+    /// The HUD's extras' items ([`ruthenium_ui::hud::HudExtras`]), with those gathered so
+    /// far: as the hotbar's, but anywhere and of any size, in GUI units; `scale` is the
+    /// GUI scale.
+    pub fn gather_extra_items(
+        &mut self,
+        items: &[ExtraItem],
+        scale: f32,
+        block_atlas: TextureId,
+        textures: &TextureTable,
+    ) {
+        let atlases = Atlases {
+            items: self.item_atlas.filter(|t| textures.is_ready(*t)),
+            blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
+        };
+        let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
+        let sorted = std::mem::take(&mut self.sorted);
+        let mut gathered = std::mem::take(&mut self.instances);
+        for item in items {
+            // As the hotbar's: the middle of its square, a square wide, upright.
+            let side = 16.0 * item.scale * scale;
+            let at = Affine::IDENTITY
+                .translate([
+                    (item.x + 8.0 * item.scale) * scale,
+                    (item.y + 8.0 * item.scale) * scale,
+                    0.0,
+                ])
+                .scale([side, -side, side]);
+            let how = HeldHow {
+                left: false,
+                first_person: false,
+                gui: true,
+                left_handed: false,
+                using: false,
+                use_ticks: 0,
+                use_remaining: 0,
+            };
+            if let Some(side_lit) = self.add_held_at(&item.stack, at, how, light, atlases, textures)
+            {
                 self.gui[usize::from(side_lit)].append(&mut self.instances);
             }
             self.instances.clear();

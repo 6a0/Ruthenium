@@ -596,10 +596,23 @@ impl HudLayout {
         self.styled(line, [0, 0], 1, x, y, color, shadow);
     }
 
-    /// Ruthenium's own ([`super::HudExtras`]), over what is laid out so far.
-    pub(super) fn extras(&mut self, extras: &super::HudExtras) {
+    /// Ruthenium's own ([`super::HudExtras`]), over what is laid out so far: what is
+    /// sunk under the items after the quads under them, the rest over all of it, the
+    /// sprites where the HUD's sprites are.
+    pub(super) fn extras(&mut self, sprites: &super::HudSprites, extras: &super::HudExtras) {
         let base = self.over.quads().len();
-        self.over.extend(extras.quads());
+        for (i, q) in extras.quads().iter().enumerate() {
+            let mut q = *q;
+            if let Some(sprite) = extras.sprite_of(&q) {
+                q.texture = sprites.texture;
+                q.uv = sprites.extra(sprite).uv;
+            }
+            if extras.is_under(i) {
+                self.under.extend(&[q]);
+            } else {
+                self.over.extend(&[q]);
+            }
+        }
         for e in extras.texts() {
             // (As `styled`: nothing for what is not seen at all.)
             if e.color >> 24 == 0 || e.text.is_empty() {
@@ -608,7 +621,7 @@ impl HudLayout {
             let t = self.next_text();
             t.text.push_str(&e.text);
             (t.x, t.y, t.scale, t.color, t.shadow) = (e.x, e.y, e.scale, e.color, e.shadow);
-            t.at = base + e.at;
+            t.at = base + extras.over_before(e.at);
         }
     }
 
