@@ -7,6 +7,7 @@
 mod clock;
 mod event;
 mod keyboard;
+mod memory;
 mod sleep;
 mod utc_offset;
 mod window;
@@ -14,6 +15,7 @@ mod window;
 pub use clock::{LocalDateTime, local_now};
 pub use event::Event;
 pub use keyboard::key_name;
+pub use memory::{resident_bytes, system_ram_bytes};
 pub use sleep::{Sleeper, next_deadline};
 pub use utc_offset::utc_offset;
 pub use window::{DEFAULT_SIZE, Platform, Window};
