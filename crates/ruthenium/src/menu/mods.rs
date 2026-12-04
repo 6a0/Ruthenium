@@ -1347,6 +1347,16 @@ impl Menu {
             }
         });
         renderer.set_hitbox_style(hitbox_style);
+        // Fullbright, Time Changer, Weather Changer: what the world is drawn with only.
+        let world_look = ruthenium_mods::world_look(profile, &world_gate);
+        renderer.set_look_overrides(ruthenium_render::LookOverrides {
+            fullbright: world_look.fullbright,
+            time_of_day: world_look.time_of_day,
+            weather: world_look.weather.map(|w| {
+                let [rain, thunder] = w.levels();
+                ruthenium_render::DrawnWeather { rain, thunder }
+            }),
+        });
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, extras, layout);
             if view.editing {

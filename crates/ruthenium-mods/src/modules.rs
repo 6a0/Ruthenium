@@ -19,6 +19,7 @@ mod status;
 pub(crate) mod toggle;
 pub(crate) mod trackpad;
 pub mod view;
+pub(crate) mod world_look;
 pub(crate) use status::{ArmourStatus, PotionEffects};
 mod sight;
 

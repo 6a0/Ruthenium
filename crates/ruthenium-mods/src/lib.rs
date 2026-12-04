@@ -43,6 +43,7 @@ pub use modules::overlays::{
 };
 pub use modules::trackpad::Trackpad;
 pub use modules::view;
+pub use modules::world_look::{WorldLook, WorldWeather, world_look};
 pub use modules::{OverlayStyle, block_overlay_style, crosshair_style};
 pub use place::{Anchor, Placement, Rect};
 pub use profile::{ModuleState, ParseError, Profile};
