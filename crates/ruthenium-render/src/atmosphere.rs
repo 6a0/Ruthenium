@@ -21,7 +21,7 @@ use ruthenium_sim::attributes::{Attribute, AttributeSystem, BiomeWeights, Probe,
 use ruthenium_sim::biome::zoomed_cell;
 use ruthenium_sim::environment::Environment;
 use ruthenium_sim::player::Pose;
-use ruthenium_sim::scene::{Frame, Scene};
+use ruthenium_sim::scene::{ClockSample, Frame, Scene};
 
 use crate::clouds::CloudLook;
 use crate::sky::{OverworldSky, Sky};
@@ -318,6 +318,9 @@ pub struct AtmosphereOptions {
     pub brightness: f32,
     /// The Cloud Distance option, in chunks: where the clouds' fog ends at the most.
     pub cloud_range: u32,
+    /// What modules change about the light, the time and the weather drawn (none unless
+    /// said otherwise).
+    pub overrides: LookOverrides,
 }
 
 impl Default for AtmosphereOptions {
@@ -327,8 +330,103 @@ impl Default for AtmosphereOptions {
             flicker: true,
             brightness: 0.5,
             cloud_range: 128,
+            overrides: LookOverrides::default(),
         }
     }
+}
+
+/// How the world is drawn in place of how the server has it: the Fullbright, Time
+/// Changer and Weather Changer modules. Drawing only: the level, the simulation and
+/// everything sent keep the server's time and weather (rain drives riptide), and none
+/// of this reaches the light engine. `None` everywhere (the default) is vanilla's
+/// picture, unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LookOverrides {
+    /// The light map's brightness factor in place of the Brightness option (whose
+    /// "Bright" is 1.0): 10.0 is a gamma of 1000%. It gives way to Darkness as that
+    /// sets in ([`lightmap_brightness`]).
+    pub fullbright: Option<f32>,
+    /// The time of day the sky and the light are drawn at, in ticks from 0 to 23999
+    /// (6000 is noon): the dimension's clock at that time of its current day
+    /// ([`drawn_clocks`]).
+    pub time_of_day: Option<i64>,
+    /// The rain and thunder drawn, where the level can have weather
+    /// ([`weather_levels`]).
+    pub weather: Option<DrawnWeather>,
+}
+
+/// Rain and thunder levels as the level keeps them (`Level.rainLevel`,
+/// `thunderLevel`), 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnWeather {
+    pub rain: f32,
+    pub thunder: f32,
+}
+
+/// How much the Darkness effect takes from the light map's brightness
+/// (`getEffectBlendFactor(DARKNESS)` times the Darkness Effects option,
+/// `LightmapRenderStateExtractor.java:68-69`). Darkness is not drawn yet: when it is,
+/// its blend factor goes here (and its pulse into `darkness_scale`).
+const DARKNESS: f32 = 0.0;
+
+/// The light map's brightness factor (`LightmapRenderStateExtractor.java:67-70`): the
+/// Brightness option less what Darkness takes, `max(0, gamma - darkness)`. Fullbright's
+/// strength stands in for the option, and gives way to Darkness as it sets in: with
+/// Darkness all there the factor is vanilla's, so the effect is never lifted.
+pub fn lightmap_brightness(option: f32, fullbright: Option<f32>, darkness: f32) -> f32 {
+    let gamma = match fullbright {
+        Some(strength) => strength + (option - strength) * darkness.clamp(0.0, 1.0),
+        None => option,
+    };
+    (gamma - darkness).max(0.0)
+}
+
+/// `clocks` with the dimension's `clock` at `time_of_day` (ticks, 0 to 23999) of the
+/// day it is on, into `out` (emptied first): the timelines then give the attributes of
+/// that time, and the moon its phase of the server's day. A clock the server never set
+/// counts as at 0 ticks (`ClientClockManager`), and is added. The other clocks are
+/// as they are.
+pub fn drawn_clocks(
+    clocks: &[ClockSample],
+    clock: Option<i32>,
+    time_of_day: i64,
+    out: &mut Vec<ClockSample>,
+) {
+    out.clear();
+    out.extend_from_slice(clocks);
+    let Some(id) = clock else {
+        return;
+    };
+    let at = |total: i64| total - total.rem_euclid(24_000) + time_of_day.rem_euclid(24_000);
+    match out.iter_mut().find(|c| c.clock == id) {
+        Some(c) => {
+            c.total_ticks = at(c.total_ticks);
+            c.partial_tick = 0.0;
+        }
+        None => out.push(ClockSample {
+            clock: id,
+            total_ticks: at(0),
+            partial_tick: 0.0,
+            rate: 1.0,
+        }),
+    }
+}
+
+/// `Level.canHaveWeather`: a dimension with sky light, no ceiling, not the End.
+fn can_have_weather(frame: &Frame) -> bool {
+    let environment = &frame.environment;
+    environment.has_skylight && !environment.has_ceiling && &*frame.dimension != "minecraft:the_end"
+}
+
+/// The rain level and the thunder level drawn (`getRainLevel`, `getThunderLevel`:
+/// thunder counts as far as it rains): the server's, or the Weather Changer's where the
+/// level can have weather.
+pub fn weather_levels(frame: &Frame, overrides: &LookOverrides) -> (f32, f32) {
+    let (rain, thunder) = match overrides.weather {
+        Some(w) if can_have_weather(frame) => (w.rain, w.thunder),
+        _ => (frame.rain, frame.thunder),
+    };
+    (rain, thunder * rain)
 }
 
 /// What a frame looks like for the air it is seen through.
@@ -387,6 +485,8 @@ pub(crate) struct Atmosphere {
     random: u64,
     /// What the light map was last made from: it changes once a tick.
     lightmap: LightmapInputs,
+    /// The clocks as the Time Changer has them (kept for their room).
+    clocks: Vec<ClockSample>,
 }
 
 impl Atmosphere {
@@ -403,6 +503,7 @@ impl Atmosphere {
             flicker: 0.0,
             random: 0x9E37_79B9_7F4A_7C15,
             lightmap: LightmapInputs::default(),
+            clocks: Vec::new(),
         }
     }
 
@@ -437,10 +538,7 @@ impl Atmosphere {
             || self.epoch != frame.epoch
         {
             // `Level.canHaveWeather`.
-            let weather = environment.has_skylight
-                && !environment.has_ceiling
-                && &*frame.dimension != "minecraft:the_end";
-            self.system = Some(AttributeSystem::new(environment, weather));
+            self.system = Some(AttributeSystem::new(environment, can_have_weather(frame)));
             self.plains = environment
                 .biomes
                 .iter()
@@ -455,8 +553,20 @@ impl Atmosphere {
         }
         let block = camera.position.map(|c| c.floor() as i32);
         let dims = scene.with_terrain(|t| t.dims());
-        // The thunder's level counts as far as it rains (`Level.getThunderLevel`).
-        let thunder = frame.thunder * frame.rain;
+        let overrides = &options.overrides;
+        let (rain, thunder) = weather_levels(frame, overrides);
+        let clocks = match overrides.time_of_day {
+            Some(time) => {
+                drawn_clocks(
+                    &frame.clocks,
+                    environment.default_clock,
+                    time,
+                    &mut self.clocks,
+                );
+                &self.clocks[..]
+            }
+            None => &frame.clocks[..],
+        };
         let ticked = self.tick != Some(frame.ticks);
         if ticked && let Some(system) = &self.system {
             // Where no chunk is loaded the client has plains.
@@ -473,8 +583,8 @@ impl Atmosphere {
             self.probe.tick(
                 system,
                 &Sample {
-                    clocks: &frame.clocks,
-                    rain: frame.rain,
+                    clocks,
+                    rain,
                     thunder,
                     biomes: Some(&weights),
                     biome: Some(biome),
@@ -502,7 +612,7 @@ impl Atmosphere {
                 night_vision_factor: 0.0,
                 darkness_scale: 0.0,
                 boss_overlay_darkening: 0.0,
-                brightness: options.brightness,
+                brightness: lightmap_brightness(options.brightness, overrides.fullbright, DARKNESS),
             };
         }
         // The rain draws the fog in over a few ticks, by the frame's share of a tick.
@@ -511,7 +621,7 @@ impl Atmosphere {
         });
         self.last_frame = Some(now);
         // Only the air's fog takes part: inside anything else it stays as it was.
-        if medium == Medium::Air && (frame.rain > 0.0 || self.rain_fog != 0.0) {
+        if medium == Medium::Air && (rain > 0.0 || self.rain_fog != 0.0) {
             let (sky_light, precipitation) = scene.with_terrain(|t| {
                 let light = t.probe(block).map_or(15, |p| p.sky_light);
                 let cell = zoomed_cell(dims.biome_seed, block);
@@ -522,7 +632,7 @@ impl Atmosphere {
                     .is_none_or(|b| b.has_precipitation);
                 (light, rains)
             });
-            let target = rain_fog_target(frame.rain, sky_light, precipitation);
+            let target = rain_fog_target(rain, sky_light, precipitation);
             let ticks = elapsed * 1000.0 / frame.ms_per_tick.max(1.0);
             self.rain_fog += (target - self.rain_fog) * ticks * 0.2;
         }
@@ -542,7 +652,7 @@ impl Atmosphere {
             water_fog_colour: rgb(read(Attribute::WaterFogColor)),
             water_fog_start: float(read(Attribute::WaterFogStartDistance)),
             water_fog_end: float(read(Attribute::WaterFogEndDistance)),
-            rain: frame.rain,
+            rain,
             thunder,
             rain_fog: self.rain_fog,
             forward: camera.axes()[0],
@@ -593,7 +703,7 @@ impl Atmosphere {
                     moon_angle: float(read(Attribute::MoonAngle)) * RADIANS,
                     star_angle: float(read(Attribute::StarAngle)) * RADIANS,
                     moon_phase,
-                    rain_brightness: 1.0 - frame.rain,
+                    rain_brightness: 1.0 - rain,
                     star_brightness: float(read(Attribute::StarBrightness)),
                     dark_disc: eye_y - horizon < 0.0 && !player.eye_in_water,
                 })
@@ -1129,5 +1239,244 @@ mod tests {
         assert_eq!(fog(&snow).colour[..3], rgb24(0x9F_BBCC));
         // The edge of the view is fogged the same in all of them.
         assert_eq!(fog(&snow).render_distance, fog(&noon()).render_distance);
+    }
+
+    /// An overworld whose sky is black at night by a day timeline on clock 0, as
+    /// `timeline/day.json` darkens it, and which can have weather unless `ceiling`.
+    fn day_and_night(ceiling: bool) -> Arc<Environment> {
+        let day = serde_json::json!({
+            "clock": "minecraft:overworld",
+            "period_ticks": 24000,
+            "tracks": {
+                "minecraft:visual/sky_color": {
+                    "keyframes": [
+                        {"ticks": 133, "value": "#ffffff"},
+                        {"ticks": 11867, "value": "#ffffff"},
+                        {"ticks": 13670, "value": "#000000"},
+                        {"ticks": 22330, "value": "#000000"}
+                    ],
+                    "modifier": "multiply"
+                },
+                "minecraft:visual/sky_light_factor": {
+                    "keyframes": [
+                        {"ticks": 730, "value": 1.0},
+                        {"ticks": 11270, "value": 1.0},
+                        {"ticks": 13140, "value": 0.24},
+                        {"ticks": 22860, "value": 0.24}
+                    ],
+                    "modifier": "multiply"
+                }
+            }
+        });
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("minecraft:visual/sky_color".into(), "#78a7ff".into());
+        Arc::new(Environment {
+            dimension_type: "minecraft:overworld".into(),
+            skybox: "minecraft:overworld".into(),
+            has_skylight: true,
+            has_ceiling: ceiling,
+            attributes,
+            timelines: vec![ruthenium_sim::environment::Timeline {
+                id: "minecraft:day".into(),
+                clock: Some(0),
+                definition: day,
+            }],
+            clocks: vec!["minecraft:overworld".into()],
+            default_clock: Some(0),
+            ..Environment::default()
+        })
+    }
+
+    /// The look of an outdoor frame of `environment` at the overworld clock's `ticks`,
+    /// as `change` has the frame, with `overrides`: after two ticks and a frame.
+    fn drawn(
+        environment: &Arc<Environment>,
+        ticks: i64,
+        overrides: LookOverrides,
+        change: impl Fn(&mut Frame),
+    ) -> Look {
+        let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
+        world.publish();
+        let mut frame = Frame::new(
+            Instant::now(),
+            environment.clone(),
+            Arc::from("minecraft:overworld"),
+        );
+        frame.player.position = [8.5, 70.0, 8.5];
+        frame.player.eye_height = 1.62;
+        frame.clocks = vec![ClockSample {
+            clock: 0,
+            total_ticks: ticks,
+            partial_tick: 0.25,
+            rate: 1.0,
+        }];
+        change(&mut frame);
+        let camera = CameraPose {
+            position: [8.5, 71.62, 8.5],
+            y_rot: 64.0,
+            x_rot: 0.0,
+            fov: 70.0,
+        };
+        let mut air = Atmosphere::new();
+        let options = AtmosphereOptions {
+            overrides,
+            ..AtmosphereOptions::default()
+        };
+        let now = Instant::now();
+        let mut look = None;
+        for k in 0..3u32 {
+            frame.ticks = u64::from(k.min(1));
+            let at = now + std::time::Duration::from_millis(50 * u64::from(k));
+            look = Some(air.update(
+                &frame,
+                1.0,
+                &camera,
+                Medium::Air,
+                &world.scene,
+                12,
+                at,
+                &options,
+            ));
+        }
+        look.expect("three frames")
+    }
+
+    fn sky_colour(look: &Look) -> [f32; 3] {
+        match look.sky {
+            Sky::Overworld(s) => s.colour,
+            other => panic!("no overworld sky: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_time_changer_draws_the_sky_and_light_of_its_time_of_the_servers_day() {
+        let env = day_and_night(false);
+        let days = 3 * 24_000;
+        let none = LookOverrides::default();
+        let noon = drawn(&env, days + 6000, none, |_| {});
+        let midnight = drawn(&env, days + 18_000, none, |_| {});
+        // Not the same picture to begin with.
+        assert_ne!(sky_colour(&noon), sky_colour(&midnight));
+        assert!(midnight.lightmap.sky_factor < noon.lightmap.sky_factor);
+        // At midnight, drawn at noon: the server's noon, sky, light and all.
+        let at_noon = LookOverrides {
+            time_of_day: Some(6000),
+            ..none
+        };
+        assert_eq!(drawn(&env, days + 18_000, at_noon, |_| {}), noon);
+        // And at noon drawn at midnight, the server's midnight.
+        let at_midnight = LookOverrides {
+            time_of_day: Some(18_000),
+            ..none
+        };
+        assert_eq!(drawn(&env, days + 6000, at_midnight, |_| {}), midnight);
+    }
+
+    #[test]
+    fn the_weather_changer_draws_its_weather_where_the_level_can_have_any() {
+        let env = day_and_night(false);
+        let none = LookOverrides::default();
+        let storm = |f: &mut Frame| {
+            f.rain = 1.0;
+            f.thunder = 1.0;
+        };
+        let clear = drawn(&env, 6000, none, |_| {});
+        let stormy = drawn(&env, 6000, none, storm);
+        assert_ne!(clear, stormy);
+        assert!(stormy.sky_darken > clear.sky_darken);
+        let drawn_storm = LookOverrides {
+            weather: Some(DrawnWeather {
+                rain: 1.0,
+                thunder: 1.0,
+            }),
+            ..none
+        };
+        let drawn_clear = LookOverrides {
+            weather: Some(DrawnWeather {
+                rain: 0.0,
+                thunder: 0.0,
+            }),
+            ..none
+        };
+        assert_eq!(drawn(&env, 6000, drawn_storm, |_| {}), stormy);
+        assert_eq!(drawn(&env, 6000, drawn_clear, storm), clear);
+        // Under a ceiling there is no weather to draw: the server's stands.
+        let roofed = day_and_night(true);
+        assert_eq!(
+            drawn(&roofed, 6000, drawn_storm, |_| {}),
+            drawn(&roofed, 6000, none, |_| {})
+        );
+        // The frame keeps the server's weather for the rest of the game.
+        let mut frame = Frame::new(Instant::now(), env.clone(), Arc::from("minecraft:the_end"));
+        frame.rain = 0.5;
+        assert_eq!(weather_levels(&frame, &drawn_storm), (0.5, 0.0));
+        frame.dimension = Arc::from("minecraft:overworld");
+        assert_eq!(weather_levels(&frame, &drawn_storm), (1.0, 1.0));
+        frame.thunder = 0.5;
+        assert_eq!(weather_levels(&frame, &none), (0.5, 0.25));
+        assert_eq!(frame.rain, 0.5);
+    }
+
+    #[test]
+    fn fullbright_sets_the_light_maps_brightness_and_gives_way_to_darkness() {
+        let env = day_and_night(false);
+        let bright = LookOverrides {
+            fullbright: Some(10.0),
+            ..LookOverrides::default()
+        };
+        assert_eq!(drawn(&env, 6000, bright, |_| {}).lightmap.brightness, 10.0);
+        let plain = drawn(&env, 6000, LookOverrides::default(), |_| {});
+        assert_eq!(plain.lightmap.brightness, 0.5);
+        // Off, the option less the darkness, exactly (`max(0, gamma - darkness)`).
+        for option in [0.0, 0.25, 0.5, 1.0] {
+            assert_eq!(lightmap_brightness(option, None, 0.0), option);
+            assert_eq!(
+                lightmap_brightness(option, None, 0.75),
+                (option - 0.75).max(0.0)
+            );
+        }
+        // On, its strength; with Darkness all there, vanilla's factor; between, between.
+        assert_eq!(lightmap_brightness(0.5, Some(10.0), 0.0), 10.0);
+        assert_eq!(lightmap_brightness(0.5, Some(10.0), 1.0), 0.0);
+        assert_eq!(lightmap_brightness(1.0, Some(10.0), 1.0), 0.0);
+        let half = lightmap_brightness(0.5, Some(10.0), 0.5);
+        assert_eq!(half, 10.0 + (0.5 - 10.0) * 0.5 - 0.5);
+        // The Darkness Effects option at 40%: what vanilla leaves of the option, lifted
+        // by what is left of fullbright.
+        let some = lightmap_brightness(0.5, Some(10.0), 0.4);
+        assert!(some > lightmap_brightness(0.5, None, 0.4) && some < 10.0);
+    }
+
+    #[test]
+    fn a_drawn_clock_keeps_its_day_and_the_other_clocks() {
+        let clock = |clock, total_ticks| ClockSample {
+            clock,
+            total_ticks,
+            partial_tick: 0.5,
+            rate: 1.0,
+        };
+        let mut out = vec![clock(7, 7)];
+        let clocks = [clock(0, 5 * 24_000 + 13_000), clock(1, 99)];
+        drawn_clocks(&clocks, Some(0), 6000, &mut out);
+        assert_eq!(
+            out,
+            [
+                ClockSample {
+                    partial_tick: 0.0,
+                    ..clock(0, 5 * 24_000 + 6000)
+                },
+                clock(1, 99)
+            ]
+        );
+        // Before the first day, within it; a time of day out of range wraps.
+        drawn_clocks(&[clock(0, -100)], Some(0), 24_000 + 500, &mut out);
+        assert_eq!(out[0].total_ticks, -24_000 + 500);
+        // A clock the server never set counts from 0, and is added.
+        drawn_clocks(&clocks[1..], Some(0), 18_000, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[1].clock, out[1].total_ticks), (0, 18_000));
+        // A dimension with no clock of its own has nothing to change.
+        drawn_clocks(&clocks, None, 6000, &mut out);
+        assert_eq!(out, clocks);
     }
 }

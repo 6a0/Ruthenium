@@ -23,7 +23,8 @@ pub struct LightmapInputs {
     pub night_vision_factor: f32,
     pub darkness_scale: f32,
     pub boss_overlay_darkening: f32,
-    /// The Brightness option, 0 to 1.
+    /// The brightness factor: the Brightness option, 0 to 1, or Fullbright's strength
+    /// beyond it (`atmosphere::lightmap_brightness`).
     pub brightness: f32,
 }
 
@@ -190,5 +191,44 @@ mod tests {
         // Sky light does nothing there, and nothing is black.
         assert_eq!(texel(&t, 3, 0), texel(&t, 3, 15));
         assert!(texel(&t, 0, 0)[0] > 0x30);
+    }
+
+    #[test]
+    fn fullbright_lifts_the_dark_and_darkness_still_takes_it() {
+        use crate::atmosphere::lightmap_brightness;
+        // The overworld's ambient light (`#0a0a0a`).
+        let overworld = LightmapInputs {
+            ambient_color: rgb(0x0A_0A0A),
+            ..LightmapInputs::default()
+        };
+        let at = |brightness| LightmapInputs {
+            brightness,
+            ..overworld
+        };
+        // No light at all: nearly black at vanilla's Bright, white at 1000%.
+        assert!(texel(&at(1.0).texels(), 0, 0)[0] < 40);
+        let bright = at(lightmap_brightness(0.5, Some(10.0), 0.0)).texels();
+        assert_eq!(texel(&bright, 0, 0), [255; 4]);
+        // Nothing is darker than at Bright. (Where light is strong enough to fill a
+        // channel the curve lifts nothing, as vanilla's: torchlit places keep their
+        // warmth while dimmer ones turn white.)
+        let vanilla_bright = at(1.0).texels();
+        assert!(bright.iter().zip(&vanilla_bright).all(|(b, v)| b >= v));
+        assert_eq!(
+            texel(&bright, 11, 11)[..3],
+            texel(&vanilla_bright, 11, 11)[..3]
+        );
+        // With Darkness all there (its pulse at its deepest), vanilla's light map.
+        let dark = |brightness| {
+            LightmapInputs {
+                brightness,
+                darkness_scale: 0.45,
+                ..overworld
+            }
+            .texels()
+        };
+        let vanilla = dark(lightmap_brightness(0.5, None, 1.0));
+        assert_eq!(dark(lightmap_brightness(0.5, Some(10.0), 1.0)), vanilla);
+        assert_eq!(texel(&vanilla, 3, 3), [0, 0, 0, 255]);
     }
 }

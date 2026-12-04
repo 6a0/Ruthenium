@@ -32,7 +32,9 @@ pub mod weather;
 #[cfg(test)]
 mod weather_golden;
 
-pub use atmosphere::{AtmosphereOptions, Fog, FogInputs, Medium, fog, rain_fog_target};
+pub use atmosphere::{
+    AtmosphereOptions, DrawnWeather, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
+};
 pub use backdrop::Veil;
 pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
@@ -1515,6 +1517,12 @@ impl Renderer {
         self.atmosphere_options
     }
 
+    /// What the Fullbright, Time Changer and Weather Changer modules change about the
+    /// world drawn (drawing only; none unless said otherwise).
+    pub fn set_look_overrides(&mut self, overrides: LookOverrides) {
+        self.atmosphere_options.overrides = overrides;
+    }
+
     /// Whether blocks are lit corner by corner from the blocks around them (Smooth
     /// Lighting, on unless said otherwise) or a face at a time. Takes effect when the
     /// world's assets are loaded ([`Self::load_world`]), and from then on every section
@@ -2158,7 +2166,12 @@ impl Renderer {
                     let moment = weather::Moment {
                         camera: camera.position,
                         radius: self.weather_radius as i32,
-                        intensity: if self.show_weather { w.frame.rain } else { 0.0 },
+                        intensity: if self.show_weather {
+                            atmosphere::weather_levels(w.frame, &self.atmosphere_options.overrides)
+                                .0
+                        } else {
+                            0.0
+                        },
                         game_time,
                         partial,
                     };
