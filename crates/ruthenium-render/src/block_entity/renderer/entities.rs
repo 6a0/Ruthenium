@@ -1717,12 +1717,16 @@ impl BlockEntityRenderer {
                             prev_opacity,
                             flags,
                         } => {
-                            let styled: Vec<(char, Style)> =
+                            let mut styled: Vec<(char, Style)> =
                                 StyledText::from_nbt_in(text, &self.lang)
                                     .spans
                                     .iter()
                                     .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
                                     .collect();
+                            // (Nick Hider: a hologram that names the player.)
+                            if let Some(nick) = &self.nick {
+                                nick.apply(&mut styled);
+                            }
                             let lines = wrap_text(&styled, (*line_width).max(1) as f32, &self.font);
                             let width =
                                 lines.iter().map(|(_, w)| *w).fold(0.0_f32, f32::max).ceil();

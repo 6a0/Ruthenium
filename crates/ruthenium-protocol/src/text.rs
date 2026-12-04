@@ -23,6 +23,8 @@ use serde_json::Value;
 
 use crate::nbt::Tag;
 
+pub mod nick;
+
 const MAX_DEPTH: usize = 16;
 
 /// Characters one component may expand to: a translation's `%1$s` repeated, nested in

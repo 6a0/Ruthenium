@@ -1487,7 +1487,7 @@ impl Menu {
                     let lang = lang.as_deref().unwrap_or(&empty);
                     let mut lines = Vec::new();
                     if let Some(c) = &cause {
-                        lines.push(crate::join::plain_text(c, lang));
+                        lines.push(self.mods.nick_text(crate::join::plain_text(c, lang)));
                     }
                     lines.push(format!("Score: {score}"));
                     self.game.release(self.session.as_ref());
@@ -1600,6 +1600,7 @@ impl Menu {
                     }
                     return;
                 }
+                SessionEvent::LoggedIn { name } => self.mods.nick_logged_in(name),
                 _ => {}
             }
         }

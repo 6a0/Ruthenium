@@ -310,6 +310,9 @@ struct FrameInput {
     sprint_window: Option<i32>,
     /// How the chat is kept (the Chat module), when it was set this frame.
     chat_keep: Option<crate::hud_text::ChatKeep>,
+    /// Whether Nick Hider shows the player's own skin as the default skin for its id,
+    /// when it was set this frame.
+    nick_default_skin: Option<bool>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -774,6 +777,12 @@ impl Session {
         lock(&self.input).chat_keep = Some(keep);
     }
 
+    /// Nick Hider: the player's own skin is shown (its arm, its face in the player list)
+    /// as the game's default skin for its id, or as it is. Only what is drawn changes.
+    pub fn nick_set_default_skin(&self, on: bool) {
+        lock(&self.input).nick_default_skin = Some(on);
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -975,8 +984,10 @@ struct Game {
     /// How many chunks from the player the server ticks.
     simulation_distance: i32,
     /// Whose skin the player's own arm wears: its entry of the player list, signed or
-    /// not.
+    /// not; or the default skin for its id while Nick Hider says so
+    /// (`nick_default_skin`).
     own_skin: Arc<SkinSource>,
+    nick_default_skin: bool,
     /// The outline last published, with the block state, the place and whether the
     /// held item filled it that it was made for.
     outline: Option<(Target, bool)>,
@@ -1238,6 +1249,7 @@ impl Game {
             scoreboard: Scoreboard::default(),
             simulation_distance: i32::MAX,
             own_skin: Arc::new(SkinSource::Profile(Default::default())),
+            nick_default_skin: false,
             outline: None,
             fov: FovEase::default(),
             camera_eye: EyeEase::default(),
@@ -1549,16 +1561,12 @@ impl Game {
             .players
             .get(self.uuid)
             .and_then(|i| i.textures.as_ref());
-        let same = matches!(&*self.own_skin, SkinSource::Profile(p)
-            if p.id == Some(self.uuid) && p.properties.first() == textures);
-        if !same {
-            self.own_skin = Arc::new(SkinSource::Profile(ResolvableProfile {
-                id: Some(self.uuid),
-                name: Some(self.name.clone()),
-                properties: textures.cloned().into_iter().collect(),
-                ..ResolvableProfile::default()
-            }));
-        }
+        self.own_skin = own_skin(
+            &self.own_skin,
+            self.uuid,
+            &self.name,
+            textures.filter(|_| !self.nick_default_skin),
+        );
         // What the crosshair is on now (`Minecraft.pick` with the frame's partial
         // tick), where its outline is drawn (`shouldRenderBlockOutline`,
         // `extractBlockOutline`).
@@ -1876,6 +1884,10 @@ impl Game {
         }
         if let Some(keep) = input.chat_keep {
             self.hud_text.chat_set_keep(keep);
+        }
+        if let Some(on) = input.nick_default_skin {
+            self.nick_default_skin = on;
+            self.hud_text.nick_set_default_skin(on.then_some(self.uuid));
         }
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();
@@ -4009,6 +4021,28 @@ fn reason_text(r: &Reason) -> String {
     }
 }
 
+/// The skin the player's own arm wears (`was`, if it is that already): its profile with
+/// `textures`, its entry's in the player list; without them, the game's default skin
+/// for its id, as for a player who has none (Nick Hider's Default Skin gives none).
+fn own_skin(
+    was: &Arc<SkinSource>,
+    uuid: u128,
+    name: &str,
+    textures: Option<&ruthenium_protocol::packets::Property>,
+) -> Arc<SkinSource> {
+    let same = matches!(&**was, SkinSource::Profile(p)
+        if p.id == Some(uuid) && p.properties.first() == textures);
+    if same {
+        return was.clone();
+    }
+    Arc::new(SkinSource::Profile(ResolvableProfile {
+        id: Some(uuid),
+        name: Some(name.to_owned()),
+        properties: textures.cloned().into_iter().collect(),
+        ..ResolvableProfile::default()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     mod clicks;
@@ -5129,6 +5163,52 @@ mod tests {
         r.packet(login());
         let t = r.frame(1).hud.texts.clone();
         assert!(t.chat.len() == 2 && t.bosses.is_empty() && t.sidebar.is_none());
+    }
+
+    #[test]
+    fn nick_hider_gives_the_players_own_arm_and_entry_the_default_skin() {
+        use ruthenium_protocol::packets::Property;
+        let mut r = rig(None);
+        r.packet(login());
+        (r.game.uuid, r.game.name) = (7, "Me".into());
+        let skin = Property {
+            name: "textures".into(),
+            value: "e30=".into(),
+            signature: Some("signed".into()),
+        };
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD,
+            entries: vec![play::PlayerInfoEntry {
+                uuid: 7,
+                name: Some("Me".into()),
+                properties: vec![skin.clone()],
+                listed: Some(true),
+                ..Default::default()
+            }],
+        });
+        let arm = |f: &Frame| match &*f.player.first_person.skin {
+            SkinSource::Profile(p) => (p.id, p.properties.clone(), p.lookup()),
+            SkinSource::Player { .. } => panic!("the own arm's skin is its profile's"),
+        };
+        let shown = r.frame(1);
+        assert_eq!(arm(&shown), (Some(7), vec![skin.clone()], None));
+        let on = FrameInput {
+            nick_default_skin: Some(true),
+            ..FrameInput::default()
+        };
+        // Without the textures: the default skin for the id, and nothing looked up.
+        let hidden = r.frame_with(1, on);
+        assert_eq!(arm(&hidden), (Some(7), Vec::new(), None));
+        let list = r.game.hud_text.nick_skin;
+        assert_eq!(list, Some(7));
+        // It stays until it is turned off.
+        assert_eq!(arm(&r.frame(1)), (Some(7), Vec::new(), None));
+        let off = FrameInput {
+            nick_default_skin: Some(false),
+            ..FrameInput::default()
+        };
+        assert_eq!(arm(&r.frame_with(1, off)), (Some(7), vec![skin], None));
+        assert_eq!(r.game.hud_text.nick_skin, None);
     }
 
     #[test]

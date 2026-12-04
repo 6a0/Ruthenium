@@ -549,6 +549,15 @@ impl Hud {
         self.health = old.health;
     }
 
+    /// Nick Hider's swap of the player's own name in every text the HUD and its screens
+    /// lay out, or none.
+    pub fn nick_set(&mut self, nick: Option<&ruthenium_protocol::text::nick::NickSwap>) {
+        self.memory.nick_set(nick);
+        if let Some(s) = &mut self.screen {
+            s.memory.nick_set(nick);
+        }
+    }
+
     /// Destroys its textures (a resource reload makes a new HUD).
     pub fn destroy(self, textures: &mut TextureTable) {
         let ids = self
@@ -680,7 +689,12 @@ impl Hud {
                 .map(|(_, t)| *t)
                 .filter(|t| textures.is_ready(*t))
                 .map(TextureId::index);
-            let s = self.screen.get_or_insert_with(Default::default);
+            let nick = self.memory.nick();
+            let s = self.screen.get_or_insert_with(|| {
+                let mut s = Screen::default();
+                s.memory.nick_set(nick);
+                Box::new(s)
+            });
             let draw = ContainerDraw {
                 view,
                 width: scale.width as i32,

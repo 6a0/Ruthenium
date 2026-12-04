@@ -426,6 +426,9 @@ pub struct HudTextState {
     players: Option<([u64; 3], Arc<PlayerList>)>,
     /// How much of the chat is kept, and how.
     keep: ChatKeep,
+    /// Nick Hider: the player's own id, while its entry in the list shows the default
+    /// skin for it.
+    pub(crate) nick_skin: Option<u128>,
 }
 
 impl Default for HudTextState {
@@ -446,6 +449,7 @@ impl Default for HudTextState {
             sidebar: None,
             players: None,
             keep: ChatKeep::VANILLA,
+            nick_skin: None,
         }
     }
 }
@@ -559,6 +563,15 @@ impl HudTextState {
             }),
         );
         chat.truncate(self.keep.messages);
+    }
+
+    /// Nick Hider: the player's own entry in the list shows the default skin for `own`
+    /// (its id), or its own skin (`None`); the list is made again when this changes.
+    pub fn nick_set_default_skin(&mut self, own: Option<u128>) {
+        if self.nick_skin != own {
+            self.nick_skin = own;
+            self.players = None;
+        }
     }
 
     /// From now on keeps the chat as `keep` says; what is past its length goes now.
@@ -783,6 +796,7 @@ impl HudTextState {
             chat: std::mem::take(&mut self.chat),
             deletions: std::mem::take(&mut self.deletions),
             keep: self.keep,
+            nick_skin: self.nick_skin,
             ..HudTextState::default()
         };
     }
@@ -891,7 +905,8 @@ impl HudTextState {
                     score: scores.list_score(&p.name).map(|(v, t)| (v, Arc::new(t))),
                     skin: Arc::new(SkinSource::Player {
                         id,
-                        textures: p.textures.clone(),
+                        // (Nick Hider: the default skin for the id.)
+                        textures: p.textures.clone().filter(|_| self.nick_skin != Some(id)),
                     }),
                     show_hat: p.show_hat,
                     flipped: matches!(p.name.as_str(), "Dinnerbone" | "Grumm"),
@@ -1489,6 +1504,55 @@ mod tests {
         scores.set_score("Ann", "o", 14, None, None);
         let list = fill(&mut s, true, &scores).unwrap();
         assert_eq!(list.players[1].score.as_ref().unwrap().0, 14);
+    }
+
+    #[test]
+    fn nick_hider_shows_the_own_entry_with_the_default_skin_for_its_id() {
+        let mut players = PlayerInfos::default();
+        let skin = ruthenium_protocol::packets::Property {
+            name: "textures".into(),
+            value: "e30=".into(),
+            signature: Some("signed".into()),
+        };
+        let entry = |uuid, name: &str| play::PlayerInfoEntry {
+            uuid,
+            name: Some(name.into()),
+            properties: vec![skin.clone()],
+            listed: Some(true),
+            game_mode: Some(0),
+            ..Default::default()
+        };
+        players.update(play::PLAYER_INFO_ADD, &[entry(7, "Me"), entry(8, "Other")]);
+        let (teams, scores) = (Teams::default(), Scoreboard::default());
+        let mut s = HudTextState::default();
+        let mut out = HudTexts::default();
+        let mut fill = |s: &mut HudTextState| {
+            s.fill(&mut out, 0, "Me", true, true, &players, &teams, &scores);
+            out.players.clone().unwrap()
+        };
+        let textures = |list: &PlayerList, id| match &*list
+            .players
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .skin
+        {
+            SkinSource::Player { id: of, textures } => (*of, textures.clone()),
+            SkinSource::Profile(_) => panic!("a list entry's skin is its player's"),
+        };
+        let own = fill(&mut s);
+        assert_eq!(textures(&own, 7), (7, Some(skin.clone())));
+        s.nick_set_default_skin(Some(7));
+        let hidden = fill(&mut s);
+        assert_eq!(textures(&hidden, 7), (7, None));
+        assert_eq!(textures(&hidden, 8), (8, Some(skin.clone())));
+        // The same list until it changes back, kept through a reconfiguration.
+        s.nick_set_default_skin(Some(7));
+        assert!(Arc::ptr_eq(&hidden, &fill(&mut s)));
+        s.reconfigure();
+        assert_eq!(textures(&fill(&mut s), 7), (7, None));
+        s.nick_set_default_skin(None);
+        assert_eq!(textures(&fill(&mut s), 7), (7, Some(skin)));
     }
 
     #[test]

@@ -221,12 +221,28 @@ pub struct HudMemory {
     /// The chat screen's edit box: where its text is shown from (a byte offset), and the
     /// text and caret it was last moved for.
     edit: (usize, String, usize),
+    /// Nick Hider: the player's own name shown as another in every text laid out.
+    nick: Option<ruthenium_protocol::text::nick::NickSwap>,
 }
 
 impl HudMemory {
     /// Lets go of every line laid out (what they say changed: the key bindings).
     pub fn forget_lines(&mut self) {
         self.lines.clear();
+    }
+
+    /// Nick Hider's swap of the player's name, or none: the lines are laid out again
+    /// when it changes. (What is being typed is never swapped: it is what is sent.)
+    pub fn nick_set(&mut self, nick: Option<&ruthenium_protocol::text::nick::NickSwap>) {
+        if self.nick.as_ref() != nick {
+            self.nick = nick.cloned();
+            self.lines.clear();
+        }
+    }
+
+    /// Nick Hider's swap of the player's name, if it is on.
+    pub fn nick(&self) -> Option<&ruthenium_protocol::text::nick::NickSwap> {
+        self.nick.as_ref()
     }
 
     /// A frame begins: what has not been asked for in a while is let go of.
@@ -285,12 +301,15 @@ impl HudMemory {
         font: &Font,
         lang: &dyn Lang,
     ) -> Arc<[Arc<TextLine>]> {
-        let frame = self.frame;
+        let (frame, nick) = (self.frame, &self.nick);
         let kept = self
             .lines
             .entry((Arc::as_ptr(text) as usize, wrap))
             .or_insert_with(|| {
-                let chars = characters(text, lang);
+                let mut chars = characters(text, lang);
+                if let Some(nick) = nick {
+                    nick.apply(&mut chars);
+                }
                 let line = |chars| Arc::new(TextLine::new(chars, font));
                 let lines = match wrap {
                     Wrap::Single => vec![line(chars)],
@@ -1766,6 +1785,32 @@ mod tests {
         m.lines(&t, Wrap::Chat(20), &f, &());
         m.begin();
         assert_eq!(m.lines.len(), 1);
+    }
+
+    #[test]
+    fn nick_hider_swaps_the_name_in_what_is_laid_out_and_lays_it_out_again() {
+        use ruthenium_protocol::text::nick::NickSwap;
+        let (f, mut m) = (font(), HudMemory::default());
+        let t = text("<Developer> hi developer, Developers");
+        let words = |m: &mut HudMemory| {
+            let lines = m.lines(&t, Wrap::Single, &f, &());
+            (shown(&lines[0].chars), lines[0].width)
+        };
+        let before = words(&mut m);
+        assert_eq!(before.0, "<Developer> hi developer, Developers");
+        let nick = NickSwap::new("Developer", "You").unwrap();
+        m.nick_set(Some(&nick));
+        // Laid out again, and as wide as it is now.
+        assert_eq!(
+            words(&mut m),
+            ("<You> hi You, Developers".into(), 6 * 21 + 4 * 3)
+        );
+        // The same swap again keeps what was laid out.
+        let kept = m.lines(&t, Wrap::Single, &f, &());
+        m.nick_set(Some(&nick.clone()));
+        assert!(Arc::ptr_eq(&kept, &m.lines(&t, Wrap::Single, &f, &())));
+        m.nick_set(None);
+        assert_eq!(words(&mut m), before);
     }
 
     struct Laid {

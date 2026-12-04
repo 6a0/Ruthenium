@@ -1276,6 +1276,10 @@ pub(crate) struct BlockEntityRenderer {
     hurt_colour: u32,
     /// Whether worn armour flashes along with a hurt entity.
     hurt_armour: bool,
+    /// How names over heads are drawn (the Nametags module), and Nick Hider's swap of
+    /// the player's own name in them and in text displays.
+    nametag_style: nametag::NametagStyle,
+    nick: Option<ruthenium_protocol::text::nick::NickSwap>,
     /// The item a totem's pop holds up, drawn over the hands in the eye's own space: its
     /// parts, what of them is drawn from back to front, and the view it is seen with.
     activation: Vec<Instance>,
@@ -1500,6 +1504,8 @@ impl BlockEntityRenderer {
             overlay_tweaks: OverlayTweaks::default(),
             hurt_colour: VANILLA_HURT_COLOUR,
             hurt_armour: false,
+            nametag_style: nametag::NametagStyle::default(),
+            nick: None,
             activation: Vec::new(),
             activation_sorted: Vec::new(),
             activation_view: None,
@@ -1603,6 +1609,23 @@ impl BlockEntityRenderer {
     /// Whether worn armour flashes when the entity wearing it is hurt.
     pub fn set_hurt_armour(&mut self, on: bool) {
         self.hurt_armour = on;
+    }
+
+    /// How names over heads are drawn; they are laid out again when it changes.
+    pub fn nametag_set_style(&mut self, style: nametag::NametagStyle) {
+        if self.nametag_style != style {
+            self.nametag_style = style;
+            self.names.clear();
+        }
+    }
+
+    /// Nick Hider's swap of the player's own name, or none; names over heads are laid
+    /// out again when it changes.
+    pub fn nick_set(&mut self, nick: Option<&ruthenium_protocol::text::nick::NickSwap>) {
+        if self.nick.as_ref() != nick {
+            self.nick = nick.cloned();
+            self.names.clear();
+        }
     }
 
     /// Takes a resource reload's assets (other packs) in place of the ones it has:
@@ -2552,14 +2575,20 @@ impl BlockEntityRenderer {
             if self.names.len() >= KEPT_NAMES {
                 self.names.clear();
             }
-            let lang = &self.lang;
-            let line = |text: &nbt::Tag| NameGlyphs {
-                line: StyledText::from_nbt_in(text, lang)
+            let (lang, nick) = (&self.lang, &self.nick);
+            let line = |text: &nbt::Tag| {
+                let mut line: Vec<(char, Style)> = StyledText::from_nbt_in(text, lang)
                     .spans
                     .iter()
                     .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
-                    .collect(),
-                ..NameGlyphs::default()
+                    .collect();
+                if let Some(nick) = nick {
+                    nick.apply(&mut line);
+                }
+                NameGlyphs {
+                    line,
+                    ..NameGlyphs::default()
+                }
             };
             let mut named = Named {
                 text: name.text.clone(),
@@ -2576,6 +2605,7 @@ impl BlockEntityRenderer {
                     &self.font,
                     &mut self.pages,
                     &mut self.random,
+                    &self.nametag_style,
                 );
             }
             self.names.insert(id, named);
@@ -2597,6 +2627,7 @@ impl BlockEntityRenderer {
                     &self.font,
                     &mut self.pages,
                     &mut self.random,
+                    &self.nametag_style,
                 );
             }
             if !self.pages.arrived(glyphs.newest) {
@@ -2605,7 +2636,7 @@ impl BlockEntityRenderer {
             self.name_runs.push(NameRun {
                 id,
                 line,
-                transform: nametag::transform(top, lift, axes),
+                transform: nametag::transform(top, lift, axes, self.nametag_style.scale),
                 light,
                 discrete: name.discrete,
                 away: away as f32,
@@ -4753,9 +4784,10 @@ fn lay_out_name(
     font: &Font,
     pages: &mut GlyphPages,
     random: &mut u64,
+    style: &nametag::NametagStyle,
 ) {
     let mut pick = |below: usize| next_random(random, below);
-    let laid = nametag::layout(&glyphs.line, offset, font, &mut pick);
+    let laid = nametag::layout(&glyphs.line, offset, font, &mut pick, style);
     // What changes every frame does not wait for its pictures.
     let (solid, a) = sign::records(&laid.solid, pages, font, laid.obfuscated);
     let (sheer, b) = sign::records(&laid.sheer, pages, font, laid.obfuscated);

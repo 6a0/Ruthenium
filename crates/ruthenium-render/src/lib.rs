@@ -36,6 +36,7 @@ pub use atmosphere::{
     AtmosphereOptions, DrawnWeather, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
 };
 pub use backdrop::Veil;
+pub use block_entity::nametag::NametagStyle;
 pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
 pub use colour_check::ColourCheckReport;
@@ -679,6 +680,10 @@ pub struct Renderer {
     /// Entity hurt tint colour (ABGR) and whether worn armour tints too.
     hurt_colour_abgr: u32,
     hurt_armour: bool,
+    /// How names over heads are drawn (the Nametags module), and Nick Hider's swap of the
+    /// player's own name in what is shown.
+    nametag_style: NametagStyle,
+    nick: Option<ruthenium_protocol::text::nick::NickSwap>,
     /// The glint's strength and speed, and whether a GUI's items glint.
     gui_glint_options: block_entity::renderer::GlintOptions,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
@@ -834,6 +839,8 @@ impl Renderer {
             overlay_tweaks: OverlayTweaks::default(),
             hurt_colour_abgr: terrain::world::VANILLA_HURT_COLOUR,
             hurt_armour: false,
+            nametag_style: NametagStyle::default(),
+            nick: None,
             gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
@@ -1054,11 +1061,15 @@ impl Renderer {
             b.set_overlay_tweaks(self.overlay_tweaks);
             b.set_hurt_colour_abgr(self.hurt_colour_abgr);
             b.set_hurt_armour(self.hurt_armour);
+            b.nametag_set_style(self.nametag_style);
+            b.nick_set(self.nick.as_ref());
         }
         // Without the GUI's sprites there is no HUD.
-        self.hud = rest
-            .gui
-            .map(|atlas| hud::Hud::new(atlas, rest.vignette, rest.containers));
+        self.hud = rest.gui.map(|atlas| {
+            let mut hud = hud::Hud::new(atlas, rest.vignette, rest.containers);
+            hud.nick_set(self.nick.as_ref());
+            hud
+        });
         let mut marks = BlockMarks::new(fresh.cracks);
         marks.set_outline(self.block_outline);
         marks.set_high_contrast(self.high_contrast_outline);
@@ -1168,6 +1179,7 @@ impl Renderer {
             if let Some(old) = &old {
                 hud.continue_from(old);
             }
+            hud.nick_set(self.nick.as_ref());
             hud
         });
         if let Some(old) = old {
@@ -1370,6 +1382,36 @@ impl Renderer {
         self.overlay_tweaks = tweaks;
         if let Some(b) = &mut self.block_entities {
             b.set_overlay_tweaks(tweaks);
+        }
+    }
+
+    /// How names over heads are drawn (the Nametags module; the default is the game's).
+    pub fn nametag_set_style(&mut self, style: NametagStyle) {
+        self.nametag_style = style;
+        if let Some(b) = &mut self.block_entities {
+            b.nametag_set_style(style);
+        }
+    }
+
+    /// Nick Hider: the player's own name (`own.0`) shown as `own.1` in the HUD's texts,
+    /// its screens' and names over heads; `None`: as it is. Cheap to call every frame:
+    /// what is laid out is laid out again only when this changes.
+    pub fn nick_set(&mut self, own: Option<(&str, &str)>) {
+        let same = match (&self.nick, own) {
+            (Some(swap), Some((name, with))) => swap.is(name, with),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.nick =
+            own.and_then(|(name, with)| ruthenium_protocol::text::nick::NickSwap::new(name, with));
+        if let Some(b) = &mut self.block_entities {
+            b.nick_set(self.nick.as_ref());
+        }
+        if let Some(h) = &mut self.hud {
+            h.nick_set(self.nick.as_ref());
         }
     }
 

@@ -179,6 +179,9 @@ pub(super) struct Mods {
     effects_lang: Option<std::sync::Arc<std::collections::HashMap<String, String>>>,
     /// What the readouts show that is read now and then (the memory).
     readouts: super::readouts::Readouts,
+    /// The name the server knows the player by (its profile's, from the login), which
+    /// Nick Hider shows as another.
+    nick_own: String,
 }
 
 impl Mods {
@@ -211,6 +214,29 @@ impl Mods {
             effects_names: Vec::new(),
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
+            nick_own: String::new(),
+        }
+    }
+
+    /// The server knows the player by `name` (`LoginFinished`'s profile): the name Nick
+    /// Hider hides.
+    pub(super) fn nick_logged_in(&mut self, name: String) {
+        self.nick_own = name;
+    }
+
+    /// `text` with the player's own name in it shown as Nick Hider has it (for what the
+    /// menus write themselves, such as the death screen's cause).
+    pub(super) fn nick_text(&self, text: String) -> String {
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &self.server,
+        };
+        let swap = ruthenium_mods::nick_hider(&self.profile, &gate)
+            .and_then(|n| ruthenium_protocol::text::nick::NickSwap::new(&self.nick_own, n.name));
+        match swap {
+            Some(swap) => swap.apply_str(&text),
+            None => text,
         }
     }
 
@@ -1275,6 +1301,7 @@ impl Menu {
             zoom,
             trackpad,
             effects_names,
+            nick_own,
             ..
         } = &mut self.mods;
         let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
@@ -1422,6 +1449,19 @@ impl Menu {
         // The Chat module's history and stacking, or the game's.
         let (messages, stack) = ruthenium_mods::chat_keep(profile);
         session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
+        // Nametags and Nick Hider: only what is drawn (laid out again only on a change).
+        let nametags = ruthenium_mods::nametag_style(profile, &world_gate);
+        renderer.nametag_set_style(nametags.map_or_else(Default::default, |n| {
+            ruthenium_render::NametagStyle {
+                background: n.background,
+                shadow: n.shadow,
+                scale: n.scale,
+                own: n.own,
+            }
+        }));
+        let nick = ruthenium_mods::nick_hider(profile, &world_gate);
+        renderer.nick_set(nick.map(|n| (nick_own.as_str(), n.name)));
+        session.nick_set_default_skin(nick.is_some_and(|n| n.default_skin));
     }
 }
 
@@ -2113,6 +2153,90 @@ mod tests {
         assert_eq!(HubView::parse("info"), Some(HubView::Info));
         assert_eq!(HubView::parse("keystrokes"), Some(HubView::Module(2)));
         assert_eq!(HubView::parse("nothing"), None);
+    }
+
+    #[test]
+    fn a_name_setting_is_typed_in_a_form_and_comes_back_to_its_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = hud_profile_path(tmp.path());
+        let mut m = menu();
+        m.set_hud_profile(Some(path.clone()));
+        let nick = by_id("nick_hider").unwrap();
+        let scale = m.scale.unwrap();
+        m.open_hub_over_world(scale);
+        m.open_hub(scale, HubView::Module(nick));
+        m.mods.hub_over_world = true;
+        // Its row shows the name; Return on it (the first Down comes to the switch)
+        // opens the form over the world, with the name in it.
+        assert!(matches!(
+            &m.hub_spec().modules[nick].settings[0].control,
+            ruthenium_ui::modern::ControlSpec::Button { label, enabled: true } if label == "You"
+        ));
+        for _ in 0..2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        let Screen::Form(
+            super::super::FormKind::ModuleText {
+                module,
+                setting,
+                over_world,
+            },
+            form,
+            _,
+        ) = &m.screen
+        else {
+            panic!("no form");
+        };
+        assert_eq!((*module, *setting, *over_world), (nick, 0, true));
+        assert_eq!(form.field(0).value(), "You");
+        assert!(m.game_menu_open() && m.mods.hub.is_none() && m.wants_text_input());
+        for _ in 0..3 {
+            key(&mut m, SCANCODE_BACKSPACE, false, false);
+        }
+        m.text_input("Ghost");
+        // Cancel keeps the name; the window comes back on the module's page.
+        m.act(Button::Cancel, None, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub) && m.mods.hub_over_world);
+        assert_eq!(m.mods.hub.as_ref().unwrap().open(), Some(nick));
+        assert_eq!(m.mods.profile.state(nick).text(0), "You");
+        // Done keeps what was typed (cleaned); nothing typed is the name it starts with.
+        for (typed, kept) in [("  Ghost  ", "Ghost"), ("", "You")] {
+            m.mod_text_open(nick, 0);
+            for _ in 0..8 {
+                key(&mut m, SCANCODE_BACKSPACE, false, false);
+            }
+            m.text_input(typed);
+            m.mods.changed = None;
+            m.act(Button::Confirm, None, &NoClipboard);
+            assert!(matches!(m.screen, Screen::Hub));
+            assert_eq!(m.mods.hub.as_ref().unwrap().open(), Some(nick));
+            assert_eq!(m.mods.profile.state(nick).text(0), kept);
+            // (Saved a moment later, as any change.)
+            assert!(m.mods.changed.is_some());
+        }
+        // Escape there goes back to the slabs, then into the world: the name is in the
+        // file.
+        m.mod_text_open(nick, 0);
+        m.text_input("!");
+        m.act(Button::Confirm, None, &NoClipboard);
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Game));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("name = \"You!\"\n"), "{text}");
+        // What the menus write themselves (the death screen's cause) shows the name too,
+        // while the module is on.
+        m.mods.nick_logged_in("Dev".into());
+        assert_eq!(
+            m.mods.nick_text("Dev was slain by dev".into()),
+            "Dev was slain by dev"
+        );
+        m.mods.profile.state_mut(nick).enabled = true;
+        assert_eq!(
+            m.mods.nick_text("Dev was slain by dev".into()),
+            "You! was slain by You!"
+        );
     }
 
     #[test]

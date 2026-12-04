@@ -40,6 +40,7 @@ pub use modules::hitboxes::{HitboxStyle, hitbox_style};
 pub use modules::hits::hit_marker_style;
 pub use modules::info::server_icon_wanted;
 pub use modules::interface::chat_keep;
+pub use modules::nametags::{NametagStyle, NickHide, nametag_style, nick_hider};
 pub use modules::overlays::{
     HitColourStyle, OverlayTweaks, VANILLA_HIT_COLOUR, hit_colour_style, overlay_tweaks,
 };
