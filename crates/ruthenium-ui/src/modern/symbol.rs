@@ -234,10 +234,49 @@ impl Symbol {
                 bar(0.16, 0.56, 0.78, 0.73, leaf(0.06)),
                 (Shape::Line([0.46, 0.16], [0.66, 0.4], 0.15), 1.0),
             ],
-            Symbol::Server => vec![bar(0.25, 0.25, 0.65, 0.75, leaf(0.06))],
-            Symbol::Clock => vec![bar(0.25, 0.25, 0.67, 0.75, leaf(0.06))],
-            Symbol::Calendar => vec![bar(0.25, 0.25, 0.69, 0.75, leaf(0.06))],
-            Symbol::Hourglass => vec![bar(0.25, 0.25, 0.71, 0.75, leaf(0.06))],
+            Symbol::Server => {
+                // Three units of a rack, each with its light apart at the right.
+                let mut v = Vec::new();
+                for y in [0.17, 0.41, 0.65] {
+                    v.push(bar(0.16, y, 0.63, y + 0.18, leaf(0.07)));
+                    v.push((Shape::Bar([0.69, y + 0.05, 0.8, y + 0.13], leaf(0.04)), 0.6));
+                }
+                v
+            }
+            Symbol::Clock => {
+                // A ring of short strokes, and two hands.
+                let (c, r) = ([0.5, 0.5], 0.33);
+                let at = |k: f32| {
+                    let a = k * std::f32::consts::TAU / 20.0;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                };
+                let mut v: Vec<Piece> = (0..20)
+                    .map(|k| (Shape::Line(at(k as f32), at(k as f32 + 1.0), 0.1), 1.0))
+                    .collect();
+                v.push((Shape::Line(c, [0.5, 0.29], 0.09), 1.0));
+                v.push((Shape::Line(c, [0.65, 0.58], 0.09), 1.0));
+                v
+            }
+            Symbol::Calendar => {
+                // A page: its binding over two rows of days, one of them today.
+                let mut v = vec![bar(0.17, 0.17, 0.83, 0.37, leaf(0.07))];
+                for (row, y) in [0.43, 0.63].into_iter().enumerate() {
+                    for (col, x) in [0.17, 0.4, 0.63].into_iter().enumerate() {
+                        let today = row == 1 && col == 1;
+                        let shape = Shape::Bar([x, y, x + 0.2, y + 0.16], leaf(0.05));
+                        v.push((shape, if today { 1.0 } else { 0.5 }));
+                    }
+                }
+                v
+            }
+            Symbol::Hourglass => vec![
+                // Its two ends, the glass crossing between, the sand run down.
+                bar(0.2, 0.13, 0.8, 0.24, leaf(0.05)),
+                bar(0.2, 0.76, 0.8, 0.87, leaf(0.05)),
+                (Shape::Line([0.29, 0.27], [0.71, 0.73], 0.09), 1.0),
+                (Shape::Line([0.71, 0.27], [0.29, 0.73], 0.09), 1.0),
+                (Shape::Bar([0.38, 0.62, 0.62, 0.74], leaf(0.04)), 0.55),
+            ],
             Symbol::Trackpad => vec![bar(0.25, 0.25, 0.73, 0.75, leaf(0.06))],
         }
     }

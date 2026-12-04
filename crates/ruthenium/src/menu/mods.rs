@@ -23,6 +23,7 @@ use ruthenium_mods::{
     Category, Clicks, Editor, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
     Profile, ServerPolicy, View, Whereabouts, lay_out,
 };
+use ruthenium_mods::{JoinedServer, LocalTime};
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::Renderer;
 use ruthenium_sim::input::Key;
@@ -81,6 +82,23 @@ fn biome_name(id: &str, lang: Option<&dyn Lang>) -> String {
         .join(" ")
 }
 
+/// How long the player has been on the server: from the first frame in the world of
+/// session `number` (`since` keeps it), `None` before that and once another session
+/// has begun.
+fn playtime_frame(
+    since: &mut Option<(u64, Instant)>,
+    number: u64,
+    in_world: bool,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    if in_world && since.is_none_or(|(known, _)| known != number) {
+        *since = Some((number, now));
+    }
+    since
+        .filter(|(known, _)| *known == number)
+        .map(|(_, start)| now - start)
+}
+
 /// Where the HUD profile is kept under the data folder.
 pub fn hud_profile_path(data_dir: &Path) -> PathBuf {
     data_dir
@@ -126,6 +144,9 @@ pub(super) struct Mods {
     zoom_at: Option<Instant>,
     /// The local time's offset from UTC (seconds), and when it was last asked.
     utc_offset: Option<(Instant, i32)>,
+    /// The session (by its number) whose world first showed then: Playtime counts from
+    /// there.
+    playtime_since: Option<(u64, Instant)>,
 }
 
 impl Mods {
@@ -151,6 +172,7 @@ impl Mods {
             zoom: ZoomState::default(),
             zoom_at: None,
             utc_offset: None,
+            playtime_since: None,
         }
     }
 
@@ -1026,6 +1048,33 @@ impl Menu {
         };
         let hud_parts = renderer.hud_parts_shown();
         let keys = self.game.mod_keys();
+        // Playtime: from the first frame in this session's world (a new join or a
+        // transfer starts again).
+        let playtime = playtime_frame(
+            &mut self.mods.playtime_since,
+            self.packs.session_number,
+            frame.is_some(),
+            now,
+        );
+        // The local time, only for the modules that show it.
+        let on = |id: &str| by_id(id).is_some_and(|i| self.mods.profile.state(i).enabled);
+        let clock = (view.editing || on("clock") || on("date"))
+            .then(ruthenium_platform::local_now)
+            .flatten()
+            .map(|t| LocalTime {
+                year: t.year,
+                month: t.month,
+                day: t.day,
+                weekday: t.weekday,
+                hour: t.hour,
+                minute: t.minute,
+                second: t.second,
+            });
+        // The server list's entry, as the player typed its address.
+        let joined = (!self.leaving).then_some(JoinedServer {
+            name: &self.server_name,
+            address: &self.server_address,
+        });
         let Mods {
             profile,
             layout,
@@ -1051,6 +1100,9 @@ impl Menu {
             key_names: names,
             place,
             zoom: zoom.shown(),
+            clock,
+            joined,
+            playtime,
             preview: view.editing,
             hud_parts,
             utc_offset,
@@ -1103,6 +1155,39 @@ mod tests {
     }
 
     const SIZE: (u32, u32) = (1920, 1080);
+
+    #[test]
+    fn playtime_counts_from_the_world_of_each_session() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut since = None;
+        // Joining: nothing until the world shows.
+        assert_eq!(playtime_frame(&mut since, 1, false, at(0)), None);
+        assert_eq!(
+            playtime_frame(&mut since, 1, true, at(5)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            playtime_frame(&mut since, 1, true, at(65)),
+            Some(Duration::from_secs(60))
+        );
+        // A screen over the world, or a respawn's moment without a world, still counts.
+        assert_eq!(
+            playtime_frame(&mut since, 1, false, at(70)),
+            Some(Duration::from_secs(65))
+        );
+        // A new join (or a transfer) is a new session: from its own world again.
+        assert_eq!(playtime_frame(&mut since, 2, false, at(80)), None);
+        assert_eq!(
+            playtime_frame(&mut since, 2, true, at(90)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            playtime_frame(&mut since, 2, true, at(93)),
+            Some(Duration::from_secs(3))
+        );
+    }
 
     #[test]
     fn biomes_are_named_by_the_language_else_by_their_path() {

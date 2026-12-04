@@ -306,6 +306,31 @@ pub struct Whereabouts<'a> {
     pub biome: Option<&'a str>,
 }
 
+/// A moment as the calendar and the clock on the wall have it, in the system's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    /// 1 to 12.
+    pub month: u8,
+    /// 1 to 31.
+    pub day: u8,
+    /// 0 (Sunday) to 6.
+    pub weekday: u8,
+    /// 0 to 23.
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+/// The server the player is on, as its entry in the server list has it (a direct
+/// connection's entry is "Minecraft Server", as vanilla names it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinedServer<'a> {
+    pub name: &'a str,
+    /// As the player typed it.
+    pub address: &'a str,
+}
+
 /// What the modules may read. A value that is not known is `None`: its module shows
 /// nothing then, except in the editor ([`HudCtx::preview`]).
 #[derive(Debug, Clone, Copy)]
@@ -321,6 +346,13 @@ pub struct HudCtx<'a> {
     pub place: Option<Whereabouts<'a>>,
     /// How many times closer the Zoom module shows the world, while its key is held.
     pub zoom: Option<f32>,
+    /// The local date and time.
+    pub clock: Option<LocalTime>,
+    /// The server the player is on (`None`: not on one).
+    pub joined: Option<JoinedServer<'a>>,
+    /// How long the player has been on this server: since this session's world first
+    /// showed (a transfer is a new session).
+    pub playtime: Option<std::time::Duration>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -342,6 +374,9 @@ impl<'a> HudCtx<'a> {
             key_names,
             place: None,
             zoom: None,
+            clock: None,
+            joined: None,
+            playtime: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
@@ -446,6 +481,10 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::interface::Chat,
     &crate::modules::interface::BossBar,
     &crate::modules::interface::PlayerList,
+    &crate::modules::info::ServerAddress,
+    &crate::modules::info::Clock,
+    &crate::modules::info::Date,
+    &crate::modules::info::Playtime,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

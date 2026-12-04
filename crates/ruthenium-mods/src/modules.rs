@@ -9,6 +9,7 @@ use crate::module::{
 use crate::place::{Anchor, Placement};
 use ruthenium_ui::modern::Symbol;
 
+pub(crate) mod info;
 pub(crate) mod interface;
 pub mod view;
 

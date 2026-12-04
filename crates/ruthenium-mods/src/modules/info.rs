@@ -1,0 +1,557 @@
+//! Readouts that are not the game's: the server the player is on, the time and the date
+//! on the player's own clock, and how long the player has been on the server. None of
+//! them is about the world, so none hides when a server reduces the debug information.
+
+use std::time::Duration;
+
+use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
+use crate::module::{Category, HudCtx, HudModule, JoinedServer, LocalTime, Painter, SettingDef};
+use crate::place::{Anchor, Placement};
+use ruthenium_ui::modern::Symbol;
+
+/// What the editor shows where a value is not known.
+const PREVIEW_SERVER: JoinedServer<'static> = JoinedServer {
+    name: "Example Server",
+    address: "mc.example.io",
+};
+const PREVIEW_TIME: LocalTime = LocalTime {
+    year: 2026,
+    month: 12,
+    day: 3,
+    weekday: 4,
+    hour: 15,
+    minute: 7,
+    second: 9,
+};
+const PREVIEW_PLAYTIME: Duration = Duration::from_secs(3909);
+
+fn value(values: &[usize], i: usize) -> usize {
+    values.get(i).copied().unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub(crate) struct ServerAddress;
+
+/// Its setting past the first three.
+const ADDRESS_SHOW: usize = LINE_SETTINGS;
+
+/// What Server Address says of `server`: `show` is its Show setting.
+fn address_text(server: JoinedServer<'_>, show: usize) -> String {
+    let name = server.name.trim();
+    // A name that is the address (`--join`), or none: the address alone.
+    let named = !name.is_empty() && name != server.address;
+    match show {
+        1 if named => name.to_owned(),
+        2 if named => format!("{name} | {}", server.address),
+        _ => server.address.to_owned(),
+    }
+}
+
+impl HudModule for ServerAddress {
+    fn id(&self) -> &'static str {
+        "server_address"
+    }
+    fn category(&self) -> Category {
+        Category::Info
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Server
+    }
+    fn name(&self) -> &'static str {
+        "Server Address"
+    }
+    fn about(&self) -> &'static str {
+        "The server you are on, as your server list has it"
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::TopLeft, 4.0, 90.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 1] = [
+            BACKGROUND,
+            SHADOW,
+            COLOUR,
+            SettingDef::choice(
+                "show",
+                "Text",
+                "Your typed address, its name in your list, or both",
+                &[("address", "Address"), ("name", "Name"), ("both", "Both")],
+            ),
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        let server = cx.joined.or(cx.preview.then_some(PREVIEW_SERVER))?;
+        let text = address_text(server, value(values, ADDRESS_SHOW));
+        Some(line(p, &text, values))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Clock;
+
+/// Its settings past the first three.
+const CLOCK_HOURS: usize = LINE_SETTINGS;
+const CLOCK_SECONDS: usize = LINE_SETTINGS + 1;
+
+/// The time on a 24-hour clock (`15:07`) or a 12-hour one (`3:07 PM`, midnight
+/// `12:00 AM`), with the seconds or without.
+fn clock_text(t: LocalTime, twelve: bool, seconds: bool) -> String {
+    let secs = if seconds {
+        format!(":{:02}", t.second)
+    } else {
+        String::new()
+    };
+    if twelve {
+        let hour = (u32::from(t.hour) + 11) % 12 + 1;
+        let half = if t.hour < 12 { "AM" } else { "PM" };
+        format!("{hour}:{:02}{secs} {half}", t.minute)
+    } else {
+        format!("{:02}:{:02}{secs}", t.hour, t.minute)
+    }
+}
+
+impl HudModule for Clock {
+    fn id(&self) -> &'static str {
+        "clock"
+    }
+    fn category(&self) -> Category {
+        Category::Info
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Clock
+    }
+    fn name(&self) -> &'static str {
+        "Clock"
+    }
+    fn about(&self) -> &'static str {
+        "The time on your computer's clock"
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::TopLeft, 4.0, 104.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+            BACKGROUND,
+            SHADOW,
+            COLOUR,
+            SettingDef::choice(
+                "hours",
+                "Hours",
+                "",
+                &[("24", "24-Hour"), ("12", "12-Hour")],
+            ),
+            SettingDef::switch("seconds", "Seconds", "", false),
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        let t = cx.clock.or(cx.preview.then_some(PREVIEW_TIME))?;
+        let text = clock_text(
+            t,
+            value(values, CLOCK_HOURS) == 1,
+            value(values, CLOCK_SECONDS) != 0,
+        );
+        Some(line(p, &text, values))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Date;
+
+/// Its settings past the first three.
+const DATE_FORMAT: usize = LINE_SETTINGS;
+const DATE_WEEKDAY: usize = LINE_SETTINGS + 1;
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+/// From Sunday, as the system counts them.
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// The date in `format` (the Format setting's place), after the day's name if
+/// `weekday`.
+fn date_text(t: LocalTime, format: usize, weekday: bool) -> String {
+    let month = MONTHS[usize::from(t.month.clamp(1, 12)) - 1];
+    let (y, m, d) = (t.year, t.month, t.day);
+    let date = match format {
+        1 => format!("{d} {month} {y}"),
+        2 => format!("{month} {d}, {y}"),
+        3 => format!("{d:02}/{m:02}/{y}"),
+        4 => format!("{m:02}/{d:02}/{y}"),
+        _ => format!("{y:04}-{m:02}-{d:02}"),
+    };
+    if weekday {
+        format!("{}, {date}", WEEKDAYS[usize::from(t.weekday % 7)])
+    } else {
+        date
+    }
+}
+
+impl HudModule for Date {
+    fn id(&self) -> &'static str {
+        "date"
+    }
+    fn category(&self) -> Category {
+        Category::Info
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Calendar
+    }
+    fn name(&self) -> &'static str {
+        "Date"
+    }
+    fn about(&self) -> &'static str {
+        "Today's date on your computer's calendar"
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::TopLeft, 4.0, 118.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+            BACKGROUND,
+            SHADOW,
+            COLOUR,
+            SettingDef::choice(
+                "format",
+                "Format",
+                "",
+                &[
+                    ("iso", "2026-12-31"),
+                    ("day_month_year", "31 December 2026"),
+                    ("month_day_year", "December 31, 2026"),
+                    ("dd_mm_yyyy", "31/12/2026"),
+                    ("mm_dd_yyyy", "12/31/2026"),
+                ],
+            ),
+            SettingDef::switch(
+                "weekday",
+                "Weekday",
+                "The day's name before the date",
+                false,
+            ),
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        let t = cx.clock.or(cx.preview.then_some(PREVIEW_TIME))?;
+        let text = date_text(
+            t,
+            value(values, DATE_FORMAT),
+            value(values, DATE_WEEKDAY) != 0,
+        );
+        Some(line(p, &text, values))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Playtime;
+
+/// Its settings past the first three.
+const PLAYTIME_FORMAT: usize = LINE_SETTINGS;
+const PLAYTIME_LABEL: usize = LINE_SETTINGS + 1;
+
+/// A time played as a clock has it (`1:05:09`, `0:04:02`) or in words (`1h 5m`, and
+/// `4m 2s` within the first hour).
+fn playtime_text(played: Duration, words: bool) -> String {
+    let s = played.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    match (words, h) {
+        (false, _) => format!("{h}:{m:02}:{s:02}"),
+        (true, 0) => format!("{m}m {s}s"),
+        (true, _) => format!("{h}h {m}m"),
+    }
+}
+
+impl HudModule for Playtime {
+    fn id(&self) -> &'static str {
+        "playtime"
+    }
+    fn category(&self) -> Category {
+        Category::Info
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::Hourglass
+    }
+    fn name(&self) -> &'static str {
+        "Playtime"
+    }
+    fn about(&self) -> &'static str {
+        "How long you have been on this server since you joined"
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::TopLeft, 4.0, 132.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+            BACKGROUND,
+            SHADOW,
+            COLOUR,
+            SettingDef::choice(
+                "format",
+                "Format",
+                "",
+                &[("clock", "1:05:09"), ("words", "1h 5m")],
+            ),
+            SettingDef::switch("label", "Label", "\"Playtime:\" before the time", true),
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        let played = cx.playtime.or(cx.preview.then_some(PREVIEW_PLAYTIME))?;
+        let time = playtime_text(played, value(values, PLAYTIME_FORMAT) == 1);
+        let text = if value(values, PLAYTIME_LABEL) != 0 {
+            format!("Playtime: {time}")
+        } else {
+            time
+        };
+        Some(line(p, &text, values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::tests::Sixes;
+    use crate::module::{KeyNames, MODULES, by_id};
+    use ruthenium_ui::hud::HudExtras;
+
+    /// What the module `id` says and how large it is, with its default settings but
+    /// for `set` (each a setting's place and value).
+    fn said(id: &str, cx: &HudCtx<'_>, set: &[(usize, usize)]) -> Option<(String, [f32; 2])> {
+        let m = MODULES[by_id(id).unwrap()];
+        let mut values: Vec<usize> = m.settings().iter().map(|s| s.default).collect();
+        for &(i, v) in set {
+            values[i] = v;
+        }
+        let mut out = HudExtras::new();
+        let size = m.draw(
+            cx,
+            &values,
+            &mut Painter {
+                measure: &Sixes,
+                out: &mut out,
+            },
+        );
+        let texts: Vec<String> = out.texts().iter().map(|t| t.text.clone()).collect();
+        match size {
+            Some(size) => {
+                assert_eq!(texts.len(), 1, "{id}: one line");
+                Some((texts[0].clone(), size))
+            }
+            None => {
+                assert!(texts.is_empty() && out.quads().is_empty(), "{id}");
+                None
+            }
+        }
+    }
+
+    const NIGHT: LocalTime = LocalTime {
+        year: 2027,
+        month: 1,
+        day: 9,
+        weekday: 6,
+        hour: 0,
+        minute: 4,
+        second: 5,
+    };
+
+    #[test]
+    fn the_clock_tells_the_time_both_ways() {
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            clock: Some(PREVIEW_TIME),
+            ..HudCtx::empty(&names)
+        };
+        // 24 hours without seconds by default: five characters on the line's ground.
+        assert_eq!(
+            said("clock", &cx, &[]),
+            Some(("15:07".into(), [36.0, 12.0]))
+        );
+        assert_eq!(
+            said("clock", &cx, &[(CLOCK_SECONDS, 1)]).unwrap().0,
+            "15:07:09"
+        );
+        assert_eq!(
+            said("clock", &cx, &[(CLOCK_HOURS, 1)]).unwrap().0,
+            "3:07 PM"
+        );
+        assert_eq!(
+            said("clock", &cx, &[(CLOCK_HOURS, 1), (CLOCK_SECONDS, 1)])
+                .unwrap()
+                .0,
+            "3:07:09 PM"
+        );
+        // Midnight and noon on a 12-hour clock; the small hours on a 24-hour one.
+        assert_eq!(clock_text(NIGHT, true, false), "12:04 AM");
+        assert_eq!(clock_text(NIGHT, false, true), "00:04:05");
+        let noon = LocalTime { hour: 12, ..NIGHT };
+        assert_eq!(clock_text(noon, true, false), "12:04 PM");
+        let eleven = LocalTime { hour: 23, ..NIGHT };
+        assert_eq!(clock_text(eleven, true, false), "11:04 PM");
+        // Not known: nothing, but in the editor.
+        let unknown = HudCtx::empty(&names);
+        assert_eq!(said("clock", &unknown, &[]), None);
+        let preview = HudCtx {
+            preview: true,
+            ..unknown
+        };
+        assert_eq!(said("clock", &preview, &[]).unwrap().0, "15:07");
+    }
+
+    #[test]
+    fn the_date_is_written_in_each_format() {
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            clock: Some(NIGHT),
+            ..HudCtx::empty(&names)
+        };
+        let texts: Vec<String> = (0..5)
+            .map(|f| said("date", &cx, &[(DATE_FORMAT, f)]).unwrap().0)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "2027-01-09",
+                "9 January 2027",
+                "January 9, 2027",
+                "09/01/2027",
+                "01/09/2027"
+            ]
+        );
+        // ISO by default; the weekday before it (the 9th of January 2027 is a Saturday).
+        assert_eq!(said("date", &cx, &[]).unwrap().0, "2027-01-09");
+        assert_eq!(
+            said("date", &cx, &[(DATE_FORMAT, 2), (DATE_WEEKDAY, 1)])
+                .unwrap()
+                .0,
+            "Saturday, January 9, 2027"
+        );
+        let sunday = LocalTime {
+            weekday: 0,
+            month: 12,
+            ..NIGHT
+        };
+        assert_eq!(date_text(sunday, 1, true), "Sunday, 9 December 2027");
+        assert_eq!(said("date", &HudCtx::empty(&names), &[]), None);
+    }
+
+    #[test]
+    fn playtime_counts_hours_minutes_and_seconds() {
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            playtime: Some(Duration::from_millis(3_909_999)),
+            ..HudCtx::empty(&names)
+        };
+        // A whole second is shown only once it is over.
+        assert_eq!(said("playtime", &cx, &[]).unwrap().0, "Playtime: 1:05:09");
+        assert_eq!(
+            said(
+                "playtime",
+                &cx,
+                &[(PLAYTIME_FORMAT, 1), (PLAYTIME_LABEL, 0)]
+            )
+            .unwrap()
+            .0,
+            "1h 5m"
+        );
+        assert_eq!(playtime_text(Duration::from_secs(242), false), "0:04:02");
+        assert_eq!(playtime_text(Duration::from_secs(242), true), "4m 2s");
+        assert_eq!(playtime_text(Duration::ZERO, true), "0m 0s");
+        assert_eq!(
+            playtime_text(Duration::from_secs(100 * 3600), false),
+            "100:00:00"
+        );
+        assert_eq!(said("playtime", &HudCtx::empty(&names), &[]), None);
+    }
+
+    #[test]
+    fn their_settings_come_back_from_the_file() {
+        use crate::profile::Profile;
+        let mut p = Profile::default();
+        for (id, set) in [
+            ("server_address", [(ADDRESS_SHOW, 2), (0, 0)]),
+            ("clock", [(CLOCK_HOURS, 1), (CLOCK_SECONDS, 1)]),
+            ("date", [(DATE_FORMAT, 4), (DATE_WEEKDAY, 1)]),
+            ("playtime", [(PLAYTIME_FORMAT, 1), (PLAYTIME_LABEL, 0)]),
+        ] {
+            let s = p.state_mut(by_id(id).unwrap());
+            s.enabled = true;
+            for (i, v) in set {
+                s.values[i] = v;
+            }
+        }
+        let text = p.to_toml();
+        for line in [
+            "show = \"both\"",
+            "background = false",
+            "hours = \"12\"\nseconds = true",
+            "format = \"mm_dd_yyyy\"\nweekday = true",
+            "format = \"words\"\nlabel = false",
+            "[hud.playtime]\nenabled = true\nplace = { anchor = \"top_left\", offset = [4.0, 132.0], scale = 1.0 }",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert_eq!(Profile::parse(&text), Ok(p));
+    }
+
+    #[test]
+    fn the_server_is_named_as_the_player_asked() {
+        let names = KeyNames::default();
+        let listed = JoinedServer {
+            name: "Siege",
+            address: "mc.example.org:25570",
+        };
+        let cx = HudCtx {
+            joined: Some(listed),
+            ..HudCtx::empty(&names)
+        };
+        // The address as typed, port and all, on the line's ground.
+        let width = 6.0 * "mc.example.org:25570".len() as f32 + 6.0;
+        assert_eq!(
+            said("server_address", &cx, &[]),
+            Some(("mc.example.org:25570".into(), [width, 12.0]))
+        );
+        assert_eq!(
+            said("server_address", &cx, &[(ADDRESS_SHOW, 1)]).unwrap().0,
+            "Siege"
+        );
+        assert_eq!(
+            said("server_address", &cx, &[(ADDRESS_SHOW, 2)]).unwrap().0,
+            "Siege | mc.example.org:25570"
+        );
+        // Joined by its address alone (`--join`): the name is the address, said once.
+        let bare = JoinedServer {
+            name: "127.0.0.1:25650",
+            address: "127.0.0.1:25650",
+        };
+        assert_eq!(address_text(bare, 2), "127.0.0.1:25650");
+        assert_eq!(address_text(bare, 1), "127.0.0.1:25650");
+        let unnamed = JoinedServer {
+            name: " ",
+            ..listed
+        };
+        assert_eq!(address_text(unnamed, 1), "mc.example.org:25570");
+        // Not on a server: nothing.
+        assert_eq!(said("server_address", &HudCtx::empty(&names), &[]), None);
+    }
+}
