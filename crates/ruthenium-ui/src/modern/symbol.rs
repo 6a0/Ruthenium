@@ -31,15 +31,16 @@ pub enum Symbol {
     BossBar,
     /// Rows of names: the player list. (A stand-in until it is drawn.)
     PlayerList,
-    /// A wedge opening from an eye: the field of view. (A stand-in until it is drawn.)
+    /// A wedge opening to the right from an eye, its far side lighter: the field of
+    /// view.
     Fov,
-    /// A magnifying glass: zoom. (A stand-in until it is drawn.)
+    /// A magnifying glass, a ring and its handle: zoom.
     Zoom,
     /// A cross with a gap: the crosshair. (A stand-in until it is drawn.)
     Crosshair,
     /// A cube's outline: the block overlay. (A stand-in until it is drawn.)
     Outline,
-    /// An item lying flat: item physics. (A stand-in until it is drawn.)
+    /// An item lying flat on the ground, another falling to it: item physics.
     ItemPhysics,
     /// A server rack: the server's address. (A stand-in until it is drawn.)
     Server,
@@ -188,11 +189,36 @@ impl Symbol {
             Symbol::Chat => vec![bar(0.25, 0.25, 0.79, 0.75, leaf(0.06))],
             Symbol::BossBar => vec![bar(0.25, 0.25, 0.81, 0.75, leaf(0.06))],
             Symbol::PlayerList => vec![bar(0.25, 0.25, 0.83, 0.75, leaf(0.06))],
-            Symbol::Fov => vec![bar(0.25, 0.25, 0.55, 0.75, leaf(0.06))],
-            Symbol::Zoom => vec![bar(0.25, 0.25, 0.57, 0.75, leaf(0.06))],
+            Symbol::Fov => vec![
+                // The eye, and the two edges of what it sees; the far side lighter.
+                bar(0.12, 0.43, 0.26, 0.57, leaf(0.05)),
+                (Shape::Line([0.3, 0.46], [0.84, 0.18], 0.11), 1.0),
+                (Shape::Line([0.3, 0.54], [0.84, 0.82], 0.11), 1.0),
+                (Shape::Line([0.86, 0.3], [0.86, 0.7], 0.08), 0.45),
+            ],
+            Symbol::Zoom => {
+                // A ring of short strokes (their round ends close it), and the handle.
+                let (c, r) = ([0.42, 0.42], 0.24);
+                let at = |k: usize| {
+                    let a = k as f32 * std::f32::consts::TAU / 16.0;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                };
+                let mut pieces: Vec<Piece> = (0..16)
+                    .map(|k| (Shape::Line(at(k), at(k + 1), 0.11), 1.0))
+                    .collect();
+                pieces.push((Shape::Line([0.6, 0.6], [0.82, 0.82], 0.15), 1.0));
+                // The glass, faintly.
+                pieces.push((Shape::Bar([0.3, 0.3, 0.54, 0.54], [0.12; 4]), 0.25));
+                pieces
+            }
             Symbol::Crosshair => vec![bar(0.25, 0.25, 0.59, 0.75, leaf(0.06))],
             Symbol::Outline => vec![bar(0.25, 0.25, 0.61, 0.75, leaf(0.06))],
-            Symbol::ItemPhysics => vec![bar(0.25, 0.25, 0.63, 0.75, leaf(0.06))],
+            Symbol::ItemPhysics => vec![
+                // The ground, an item lying on it, and one falling (lighter).
+                (Shape::Bar([0.1, 0.78, 0.9, 0.86], leaf(0.03)), 0.45),
+                bar(0.16, 0.56, 0.78, 0.73, leaf(0.06)),
+                (Shape::Line([0.46, 0.16], [0.66, 0.4], 0.15), 1.0),
+            ],
             Symbol::Server => vec![bar(0.25, 0.25, 0.65, 0.75, leaf(0.06))],
             Symbol::Clock => vec![bar(0.25, 0.25, 0.67, 0.75, leaf(0.06))],
             Symbol::Calendar => vec![bar(0.25, 0.25, 0.69, 0.75, leaf(0.06))],
