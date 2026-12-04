@@ -7,11 +7,13 @@
 mod event;
 mod keyboard;
 mod sleep;
+mod utc_offset;
 mod window;
 
 pub use event::Event;
 pub use keyboard::key_name;
 pub use sleep::{Sleeper, next_deadline};
+pub use utc_offset::utc_offset;
 pub use window::{DEFAULT_SIZE, Platform, Window};
 
 use std::ffi::CStr;
