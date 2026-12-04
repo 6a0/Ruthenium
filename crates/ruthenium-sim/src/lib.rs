@@ -80,6 +80,7 @@ pub mod session;
 pub mod shape;
 pub mod sound;
 pub mod tooltip;
+pub mod tps;
 pub mod transform;
 pub mod use_on;
 pub mod vehicle;

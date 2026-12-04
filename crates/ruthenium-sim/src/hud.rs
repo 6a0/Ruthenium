@@ -341,6 +341,8 @@ pub struct HudRecord {
     pub texts: HudTexts,
     /// The player's own hits the server took, and its hurts, by [`Self::ticks`].
     pub hits: crate::hits::HitLog,
+    /// The server's ticks a second as measured from its time packets.
+    pub tps: crate::tps::TpsReading,
 }
 
 impl Default for HudRecord {
@@ -385,6 +387,7 @@ impl Default for HudRecord {
             kit: std::array::from_fn(|_| KitCount::default()),
             texts: HudTexts::default(),
             hits: crate::hits::HitLog::default(),
+            tps: crate::tps::TpsReading::default(),
         }
     }
 }

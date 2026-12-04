@@ -1011,6 +1011,8 @@ struct Game {
     particles: particles::Particles,
     /// What the command suggestions read.
     suggest: suggest::GameSuggest,
+    /// The server's ticks a second, measured from its time packets (the TPS module).
+    tps: crate::tps::TpsMeter,
 }
 
 /// The feature flag that switches minecarts to their new movement, which doesn't
@@ -1253,6 +1255,7 @@ impl Game {
             handover: packs::KeptPacks::default(),
             particles: particles::Particles::new(),
             suggest: suggest::GameSuggest::default(),
+            tps: crate::tps::TpsMeter::default(),
         }
     }
 
@@ -1518,6 +1521,7 @@ impl Game {
     /// Publishes the level's changes and the frame for drawing (vanilla's extract, on
     /// the game thread: the cost follows what changed and how many entities there are).
     fn publish(&mut self) {
+        let now_ms = self.millis();
         let Some(w) = &mut self.world else {
             return;
         };
@@ -1668,6 +1672,7 @@ impl Game {
         let (hud, hardcore) = (&self.hud, self.hardcore);
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
+        let tps = self.tps.reading(now_ms, w.tick_rate, w.frozen);
         let ping = self.players.get(self.uuid).map(|info| info.latency);
         let (hud_text, players) = (&mut self.hud_text, &self.players);
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
@@ -1746,6 +1751,7 @@ impl Game {
                     .riding
                     .as_ref()
                     .is_some_and(|r| w.entities.get(r.vehicle).is_some_and(|e| e.info.living));
+                f.hud.tps = tps;
                 hud_text.fill(
                     &mut f.hud.texts,
                     hud.highlight(),
@@ -2767,6 +2773,7 @@ impl Game {
                 self.scoreboard = Scoreboard::default();
                 // The server behind a proxy may be another now: it says anew.
                 self.server_policy = Default::default();
+                self.tps.reset();
                 self.report(SessionEvent::Reconfiguring);
             }
             play::Clientbound::Login(login) => {
@@ -2810,6 +2817,7 @@ impl Game {
                 self.reduced_debug_info = login.reduced_debug_info;
                 self.online_mode = login.online_mode;
                 self.world = Some(world);
+                self.tps.reset();
                 // A new chat session for every login, once its key pair is had.
                 self.chat_session = None;
                 self.keys_pending = false;
@@ -3098,6 +3106,11 @@ impl Game {
             }
             play::Clientbound::TickingState { tick_rate, frozen } => {
                 if let Some(w) = &mut self.world {
+                    // A new rate, or the game frozen or thawed: the time packets before
+                    // it measure another rate.
+                    if (w.tick_rate, w.frozen) != (tick_rate, frozen) {
+                        self.tps.reset();
+                    }
                     w.tick_rate = tick_rate;
                     w.frozen = frozen;
                 }
@@ -3714,6 +3727,7 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     w.game_time = game_time;
                     w.clocks.handle_updates(game_time, &clocks);
+                    self.tps.time_packet(now, game_time);
                 }
             }
             // The world border's packets.
@@ -4000,6 +4014,7 @@ fn reason_text(r: &Reason) -> String {
 mod tests {
     mod clicks;
     mod options;
+    mod readouts;
     mod stations;
 
     use super::*;
