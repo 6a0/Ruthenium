@@ -34,6 +34,7 @@ pub use module::{
     MODULES, Measure, Painter, Policy, ServerPolicy, SettingDef, StatusEffect, Whereabouts,
 };
 pub use module::{JoinedServer, LocalTime};
+pub use modules::info::server_icon_wanted;
 pub use modules::interface::chat_keep;
 pub use modules::trackpad::Trackpad;
 pub use modules::view;

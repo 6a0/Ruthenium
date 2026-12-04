@@ -374,6 +374,11 @@ pub struct HudCtx<'a> {
     /// How long the player has been on this server: since this session's world first
     /// showed (a transfer is a new session).
     pub playtime: Option<std::time::Duration>,
+    /// How long the player has been on this server in all, over every session, as
+    /// the client keeps count of it.
+    pub playtime_all: Option<std::time::Duration>,
+    /// The icon of the server the player is on, as its list entry or its status has it.
+    pub server_icon: Option<ruthenium_ui::hud::HudImage>,
     /// The mouse's motion as the Mouse Movement module's pad has it (`None`: not in a
     /// world).
     pub trackpad: Option<&'a crate::Trackpad>,
@@ -407,6 +412,8 @@ impl<'a> HudCtx<'a> {
             clock: None,
             joined: None,
             playtime: None,
+            playtime_all: None,
+            server_icon: None,
             trackpad: None,
             effects: &[],
             tick_rate: 20.0,
@@ -466,6 +473,11 @@ impl Painter<'_> {
     /// (`0xFFFFFFFF`: as it is).
     pub fn sprite(&mut self, sprite: HudSprite, x: f32, y: f32, w: f32, h: f32, color: u32) {
         self.out.sprite(sprite, x, y, x + w, y + h, color);
+    }
+
+    /// A picture of the client's own over `(x, y)`, `w` by `h`, as it is.
+    pub fn image(&mut self, image: ruthenium_ui::hud::HudImage, x: f32, y: f32, w: f32, h: f32) {
+        self.out.image(image, x, y, x + w, y + h, 0xFFFF_FFFF);
     }
 
     /// A stack as the hotbar draws it, 16 units square from `(x, y)`: the item, then

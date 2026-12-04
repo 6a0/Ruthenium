@@ -60,9 +60,12 @@ mod dialog;
 mod keys;
 mod mods;
 mod packs;
+mod playtime;
+mod server_icon;
 pub use dialog::dialog_summary;
 pub use mods::hud_profile_path;
 pub use packs::{prompt_lines, toast_lines};
+pub use playtime::{playtime_path, server_key};
 
 /// Side of the logo texture's top level.
 const LOGO_SIZE: u32 = 512;
@@ -1171,6 +1174,8 @@ impl Menu {
     /// Starts a session for the server list entry `name` at `address`: a join, or a
     /// transfer's.
     fn begin_session(&mut self, name: &str, address: &str, transfer: Option<Transfer>) {
+        // (The session before, a transfer's, has its time counted.)
+        self.playtime_save(true);
         self.server_name = name.to_owned();
         self.server_address = address.to_owned();
         self.connected_to = match &transfer {
@@ -1420,6 +1425,7 @@ impl Menu {
         if let Some(s) = &self.session {
             s.disconnect();
         }
+        self.playtime_save(true);
         // Drop the server's language, sounds, toast, and reloads right away instead of
         // waiting for the connection thread's Closed event.
         self.packs_session_over();
@@ -1525,6 +1531,7 @@ impl Menu {
                     return;
                 }
                 SessionEvent::Closed(c) => {
+                    self.playtime_save(true);
                     self.session = None;
                     self.dialog_session_over();
                     self.bed = false;
@@ -1679,6 +1686,7 @@ impl Menu {
         self.settings.save();
         self.settings_changed = None;
         self.mods_save();
+        self.playtime_save(false);
     }
 
     /// A change on the Settings screen, or leaving it.

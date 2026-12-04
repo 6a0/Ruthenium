@@ -31,7 +31,7 @@ pub use self::crosshair::{
     CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
     CrosshairStyle, IndicatorStyle,
 };
-pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudSprite, SPRITE_QUAD};
+pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
 pub use self::parts::{
     BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace, PartsShown,
 };

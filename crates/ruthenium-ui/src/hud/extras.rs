@@ -40,6 +40,14 @@ pub enum HudSprite {
     EmptySlot(u8),
 }
 
+/// A picture of the client's own among the extras (a server's icon): a texture it
+/// uploaded once, by its index in the renderer's texture table, read texel-exact with
+/// its mip levels (so one made with them stays crisp when drawn smaller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudImage {
+    pub texture: u32,
+}
+
 /// An item among the extras: drawn as the hotbar draws its items, 16 units square at a
 /// scale of 1, from its top left corner.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -112,6 +120,16 @@ impl HudExtras {
             q.uv = [self.sprites.len() as f32, 0.0, 0.0, 0.0];
         }
         self.sprites.push(sprite);
+    }
+
+    /// A picture of the client's own, stretched over a rectangle between two corners and
+    /// tinted with `color` (white: as it is).
+    pub fn image(&mut self, image: HudImage, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
+        self.quads.fill_f32(x0, y0, x1, y1, color);
+        if let Some(q) = self.quads.quads_mut().last_mut() {
+            q.texture = image.texture;
+            q.uv = [0.0, 0.0, 1.0, 1.0];
+        }
     }
 
     /// The sprite a quad marked [`SPRITE_QUAD`] stands for.
@@ -227,5 +245,17 @@ mod tests {
         // Hiding the game's effect icons is something to do, even with nothing drawn.
         e.effects_hide_vanilla = true;
         assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn images_keep_their_texture_and_are_no_sprites() {
+        let mut e = HudExtras::new();
+        e.image(HudImage { texture: 7 }, 3.0, 2.0, 11.0, 10.0, 0xFFFF_FFFF);
+        let q = e.quads()[0];
+        assert_eq!(
+            (q.texture, q.uv, q.rect),
+            (7, [0.0, 0.0, 1.0, 1.0], [3.0, 2.0, 11.0, 10.0])
+        );
+        assert_eq!(e.sprite_of(&q), None);
     }
 }

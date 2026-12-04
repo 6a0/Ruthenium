@@ -102,7 +102,7 @@ struct Lan {
 }
 
 /// A favicon as premultiplied RGBA, if it is a 64 x 64 PNG.
-fn decode_icon(png: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_icon(png: &[u8]) -> Option<Vec<u8>> {
     // The server's own bytes: nothing larger than an icon is decoded.
     let img = Image::decode_png_with(
         png,
@@ -527,6 +527,38 @@ pub fn entry_named<'a>(
     }
 }
 
+/// The favicon (PNG) the server list keeps for the server joined as `name` at `ip`: the
+/// entry `ServerList.saveSingleServer` would write to, else the first whose address is
+/// the same server's (as the Playtime module keys them: `--join` names no entry). The
+/// list is `list` if the Multiplayer screen holds it, else read from `path`.
+pub fn listed_icon(
+    list: Option<&ServerList>,
+    path: Option<&std::path::Path>,
+    name: &str,
+    ip: &str,
+) -> Option<Vec<u8>> {
+    let loaded;
+    let list = match (list, path) {
+        (Some(l), _) => l,
+        (None, Some(p)) => {
+            loaded = ServerList::load(p);
+            &loaded
+        }
+        (None, None) => return None,
+    };
+    // (Shown entries before hidden ones, as `entry_named` looks.)
+    let all = || list.servers.iter().chain(&list.hidden);
+    let key = crate::menu::server_key(ip);
+    all()
+        .find(|e| e.name == name && e.ip == ip)
+        .and_then(|e| e.icon.clone())
+        .or_else(|| {
+            all()
+                .filter(|e| crate::menu::server_key(&e.ip) == key)
+                .find_map(|e| e.icon.clone())
+        })
+}
+
 /// Whether `ip` would parse to a real address (the Done and Join buttons).
 pub fn valid_address(ip: &str) -> bool {
     ServerAddress::is_valid(ip)
@@ -548,6 +580,46 @@ mod tests {
         ] {
             assert_eq!(java_hash(s), java, "{s:?}");
         }
+    }
+
+    #[test]
+    fn the_joined_servers_icon_is_found_in_the_list() {
+        let with = |name: &str, ip: &str, icon: &[u8]| ServerEntry {
+            icon: Some(icon.to_vec()),
+            ..ServerEntry::new(name, ip)
+        };
+        let list = ServerList {
+            servers: vec![
+                ServerEntry::new("Bare", "bare.example.org"),
+                with("Siege", "mc.example.org", b"siege"),
+                with("Siege Again", "MC.example.org:25565", b"again"),
+                with("Other Port", "mc.example.org:25570", b"port"),
+            ],
+            hidden: vec![with("Minecraft Server", "hidden.example.org", b"hidden")],
+        };
+        let icon = |name: &str, ip: &str| listed_icon(Some(&list), None, name, ip);
+        // The entry joined, by its name and address.
+        assert_eq!(
+            icon("Siege Again", "MC.example.org:25565").unwrap(),
+            b"again"
+        );
+        // Joined by the address alone: the first entry for the same server.
+        assert_eq!(icon("mc.example.org", "mc.example.org").unwrap(), b"siege");
+        assert_eq!(icon("x", "Mc.Example.Org:25565").unwrap(), b"siege");
+        assert_eq!(icon("x", "mc.example.org:25570").unwrap(), b"port");
+        assert_eq!(icon("x", "hidden.example.org").unwrap(), b"hidden");
+        // An entry without one: none, unless another entry for it has one.
+        assert_eq!(icon("Bare", "bare.example.org"), None);
+        assert_eq!(icon("x", "elsewhere.example.org"), None);
+        assert_eq!(listed_icon(None, None, "Siege", "mc.example.org"), None);
+        // Read from the file when the list is not open.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.dat");
+        list.save(&path).unwrap();
+        assert_eq!(
+            listed_icon(None, Some(&path), "x", "mc.example.org:25570").unwrap(),
+            b"port"
+        );
     }
 
     #[test]

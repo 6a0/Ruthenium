@@ -168,6 +168,10 @@ pub(super) struct Mods {
     /// The session (by its number) whose world first showed then: Playtime counts from
     /// there.
     playtime_since: Option<(u64, Instant)>,
+    /// All the time on each server, kept in its file.
+    playtime_book: super::playtime::PlaytimeBook,
+    /// The icon of the server the player is on.
+    server_icon: super::server_icon::ServerIcon,
     /// Effects' names in words by their id and level, in the language they were
     /// named in.
     effects_names: Vec<(i32, i32, String)>,
@@ -199,6 +203,8 @@ impl Mods {
             trackpad: Trackpad::new(),
             trackpad_last: None,
             playtime_since: None,
+            playtime_book: super::playtime::PlaytimeBook::default(),
+            server_icon: super::server_icon::ServerIcon::default(),
             effects_names: Vec::new(),
             effects_lang: None,
         }
@@ -428,6 +434,29 @@ impl Menu {
     /// Keeps the HUD profile in `path` (`None`: nowhere), and has what it holds.
     pub fn set_hud_profile(&mut self, path: Option<PathBuf>) {
         self.mods.load(path);
+    }
+
+    /// Keeps all the time on each server in `path` (`None`: in memory only).
+    pub fn set_playtime_path(&mut self, path: Option<PathBuf>) {
+        self.mods.playtime_book = super::playtime::PlaytimeBook::new(path);
+    }
+
+    /// Writes the time the session has added to its server's (`end`: the session is
+    /// over, and counts no more).
+    pub(super) fn playtime_save(&mut self, end: bool) {
+        let m = &mut self.mods;
+        let Some(session) = m.playtime_book.session() else {
+            return;
+        };
+        let played = m
+            .playtime_since
+            .filter(|(known, _)| *known == session)
+            .map(|(_, start)| start.elapsed());
+        if end {
+            m.playtime_book.end(played);
+        } else if let Some(played) = played {
+            m.playtime_book.save(played);
+        }
     }
 
     /// The frame rate over the last second or so, for the modules that show it.
@@ -1054,6 +1083,7 @@ impl Menu {
     ) {
         let view = self.mods_before_frame(pixel_size, window_size);
         let Some(session) = &self.session else {
+            self.mods.server_icon.forget(renderer);
             return;
         };
         let item_physics = view_mods::item_physics_on(
@@ -1140,6 +1170,31 @@ impl Menu {
             frame.is_some(),
             now,
         );
+        // All the time on this server, while the session lasts.
+        let number = self.packs.session_number;
+        let playtime_all = if self.leaving {
+            None
+        } else {
+            self.mods
+                .playtime_book
+                .frame(number, &self.server_address, playtime)
+        };
+        // The server's icon: its list entry's, else its status's.
+        let want_icon = !self.leaving && ruthenium_mods::server_icon_wanted(&self.mods.profile);
+        let (servers, servers_path) = (&self.servers, &self.servers_path);
+        let (name, address) = (&self.server_name, &self.server_address);
+        let server_icon = self
+            .mods
+            .server_icon
+            .frame(renderer, number, address, want_icon, || {
+                crate::servers::listed_icon(
+                    servers.as_ref().map(|s| &s.list),
+                    servers_path.as_deref(),
+                    name,
+                    address,
+                )
+            })
+            .map(|texture| ruthenium_ui::hud::HudImage { texture });
         // The local time, only for the modules that show it.
         let on = |id: &str| by_id(id).is_some_and(|i| self.mods.profile.state(i).enabled);
         let clock = (view.editing || on("clock") || on("date"))
@@ -1209,6 +1264,8 @@ impl Menu {
             clock,
             joined,
             playtime,
+            playtime_all,
+            server_icon,
             trackpad: frame.is_some().then_some(&*trackpad),
             effects: &effects,
             tick_rate: frame.as_ref().map_or(20.0, |f| f.hud.tick_rate),

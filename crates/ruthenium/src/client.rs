@@ -884,6 +884,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             .clone()
             .or_else(|| kept_in.map(|d| crate::menu::hud_profile_path(d))),
     );
+    menu.set_playtime_path(kept_in.map(|d| crate::menu::playtime_path(d)));
     ruthenium_sim::menu::creative::hotbars::set_path(
         data_dir.as_ref().map(|d| d.join("hotbar.nbt")),
     );

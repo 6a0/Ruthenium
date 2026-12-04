@@ -4,9 +4,12 @@
 
 use std::time::Duration;
 
-use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
-use crate::module::{Category, HudCtx, HudModule, JoinedServer, LocalTime, Painter, SettingDef};
+use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line};
+use crate::module::{
+    Category, GLYPH_HEIGHT, HudCtx, HudModule, JoinedServer, LocalTime, Painter, SettingDef,
+};
 use crate::place::{Anchor, Placement};
+use ruthenium_ui::hud::HudImage;
 use ruthenium_ui::modern::Symbol;
 
 /// What the editor shows where a value is not known.
@@ -32,8 +35,41 @@ fn value(values: &[usize], i: usize) -> usize {
 #[derive(Debug)]
 pub(crate) struct ServerAddress;
 
-/// Its setting past the first three.
+/// Its settings past the first three.
 const ADDRESS_SHOW: usize = LINE_SETTINGS;
+const ADDRESS_ICON: usize = LINE_SETTINGS + 1;
+
+/// A line of text as [`line`] draws it, after `icon` if there is one: the icon as tall
+/// as the text's glyphs (8 units: 16 pixels at a GUI scale of 2, a quarter of a 64-texel
+/// favicon, which its mip levels give texel for pixel), then the room the ground leaves
+/// at the edges, then the text. No icon, no room for one.
+fn icon_line(
+    p: &mut Painter<'_>,
+    icon: Option<HudImage>,
+    text: &str,
+    values: &[usize],
+) -> [f32; 2] {
+    let Some(icon) = icon else {
+        return line(p, text, values);
+    };
+    let lead = GLYPH_HEIGHT + PAD_X;
+    let size = [
+        p.width(text) + 2.0 * PAD_X + lead,
+        GLYPH_HEIGHT + 2.0 * PAD_Y,
+    ];
+    if value(values, 0) != 0 {
+        p.fill(0.0, 0.0, size[0], size[1], GROUND);
+    }
+    p.image(icon, PAD_X, PAD_Y, GLYPH_HEIGHT, GLYPH_HEIGHT);
+    p.text(
+        format_args!("{text}"),
+        PAD_X + lead,
+        PAD_Y,
+        colour(values, 2),
+        value(values, 1) != 0,
+    );
+    size
+}
 
 /// What Server Address says of `server`: `show` is its Show setting.
 fn address_text(server: JoinedServer<'_>, show: usize) -> String {
@@ -45,6 +81,15 @@ fn address_text(server: JoinedServer<'_>, show: usize) -> String {
         2 if named => format!("{name} | {}", server.address),
         _ => server.address.to_owned(),
     }
+}
+
+/// Whether Server Address is on and shows the server's icon: the client looks for the
+/// icon only then.
+pub fn server_icon_wanted(profile: &crate::profile::Profile) -> bool {
+    crate::module::by_id(ServerAddress.id()).is_some_and(|i| {
+        let state = profile.state(i);
+        state.enabled && value(&state.values, ADDRESS_ICON) != 0
+    })
 }
 
 impl HudModule for ServerAddress {
@@ -61,13 +106,13 @@ impl HudModule for ServerAddress {
         "Server Address"
     }
     fn about(&self) -> &'static str {
-        "The server you are on, as your server list has it"
+        "The server you are on, as your server list has it, and its icon"
     }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 4.0, 90.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 1] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -77,13 +122,20 @@ impl HudModule for ServerAddress {
                 "Your typed address, its name in your list, or both",
                 &[("address", "Address"), ("name", "Name"), ("both", "Both")],
             ),
+            SettingDef::switch(
+                "icon",
+                "Icon",
+                "The server's icon before the text, as your server list shows it",
+                true,
+            ),
         ];
         &SETTINGS
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         let server = cx.joined.or(cx.preview.then_some(PREVIEW_SERVER))?;
         let text = address_text(server, value(values, ADDRESS_SHOW));
-        Some(line(p, &text, values))
+        let icon = cx.server_icon.filter(|_| value(values, ADDRESS_ICON) != 0);
+        Some(icon_line(p, icon, &text, values))
     }
 }
 
@@ -269,6 +321,7 @@ pub(crate) struct Playtime;
 /// Its settings past the first three.
 const PLAYTIME_FORMAT: usize = LINE_SETTINGS;
 const PLAYTIME_LABEL: usize = LINE_SETTINGS + 1;
+const PLAYTIME_COUNT: usize = LINE_SETTINGS + 2;
 
 /// A time played as a clock has it (`1:05:09`, `0:04:02`) or in words (`1h 5m`, and
 /// `4m 2s` within the first hour).
@@ -296,13 +349,13 @@ impl HudModule for Playtime {
         "Playtime"
     }
     fn about(&self) -> &'static str {
-        "How long you have been on this server since you joined"
+        "How long you have been on this server since you joined, or in all"
     }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 4.0, 132.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -313,11 +366,21 @@ impl HudModule for Playtime {
                 &[("clock", "1:05:09"), ("words", "1h 5m")],
             ),
             SettingDef::switch("label", "Label", "\"Playtime:\" before the time", true),
+            SettingDef::choice(
+                "count",
+                "Count",
+                "Since you joined, or all your time in the world on this server",
+                &[("session", "This Session"), ("all", "All Time Here")],
+            ),
         ];
         &SETTINGS
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
-        let played = cx.playtime.or(cx.preview.then_some(PREVIEW_PLAYTIME))?;
+        let counted = match value(values, PLAYTIME_COUNT) {
+            1 => cx.playtime_all,
+            _ => cx.playtime,
+        };
+        let played = counted.or(cx.preview.then_some(PREVIEW_PLAYTIME))?;
         let time = playtime_text(played, value(values, PLAYTIME_FORMAT) == 1);
         let text = if value(values, PLAYTIME_LABEL) != 0 {
             format!("Playtime: {time}")
@@ -482,6 +545,34 @@ mod tests {
             "100:00:00"
         );
         assert_eq!(said("playtime", &HudCtx::empty(&names), &[]), None);
+        // All the time on this server, when asked for.
+        let both = HudCtx {
+            playtime_all: Some(Duration::from_secs(100 * 3600 + 120)),
+            ..cx
+        };
+        assert_eq!(said("playtime", &both, &[]).unwrap().0, "Playtime: 1:05:09");
+        assert_eq!(
+            said(
+                "playtime",
+                &both,
+                &[(PLAYTIME_COUNT, 1), (PLAYTIME_FORMAT, 1)]
+            )
+            .unwrap()
+            .0,
+            "Playtime: 100h 2m"
+        );
+        // Not known yet: nothing, but the stand-in in the editor.
+        assert_eq!(said("playtime", &cx, &[(PLAYTIME_COUNT, 1)]), None);
+        let preview = HudCtx {
+            preview: true,
+            ..cx
+        };
+        assert_eq!(
+            said("playtime", &preview, &[(PLAYTIME_COUNT, 1)])
+                .unwrap()
+                .0,
+            "Playtime: 1:05:09"
+        );
     }
 
     #[test]
@@ -492,7 +583,7 @@ mod tests {
             ("server_address", [(ADDRESS_SHOW, 2), (0, 0)]),
             ("clock", [(CLOCK_HOURS, 1), (CLOCK_SECONDS, 1)]),
             ("date", [(DATE_FORMAT, 4), (DATE_WEEKDAY, 1)]),
-            ("playtime", [(PLAYTIME_FORMAT, 1), (PLAYTIME_LABEL, 0)]),
+            ("playtime", [(PLAYTIME_FORMAT, 1), (PLAYTIME_COUNT, 1)]),
         ] {
             let s = p.state_mut(by_id(id).unwrap());
             s.enabled = true;
@@ -506,7 +597,7 @@ mod tests {
             "background = false",
             "hours = \"12\"\nseconds = true",
             "format = \"mm_dd_yyyy\"\nweekday = true",
-            "format = \"words\"\nlabel = false",
+            "format = \"words\"\nlabel = true\ncount = \"all\"",
             "[hud.playtime]\nenabled = true\nplace = { anchor = \"top_left\", offset = [4.0, 132.0], scale = 1.0 }",
         ] {
             assert!(text.contains(line), "{line}: {text}");
@@ -553,5 +644,71 @@ mod tests {
         assert_eq!(address_text(unnamed, 1), "mc.example.org:25570");
         // Not on a server: nothing.
         assert_eq!(said("server_address", &HudCtx::empty(&names), &[]), None);
+    }
+
+    #[test]
+    fn the_server_icon_stands_before_the_address() {
+        let names = KeyNames::default();
+        let joined = JoinedServer {
+            name: "Siege",
+            address: "mc.example.org",
+        };
+        let icon = HudImage { texture: 42 };
+        let cx = HudCtx {
+            joined: Some(joined),
+            server_icon: Some(icon),
+            ..HudCtx::empty(&names)
+        };
+        let m = MODULES[by_id("server_address").unwrap()];
+        let draw = |cx: &HudCtx<'_>, set: &[(usize, usize)]| {
+            let mut values: Vec<usize> = m.settings().iter().map(|s| s.default).collect();
+            for &(i, v) in set {
+                values[i] = v;
+            }
+            let mut out = HudExtras::new();
+            let size = m.draw(
+                cx,
+                &values,
+                &mut Painter {
+                    measure: &Sixes,
+                    out: &mut out,
+                },
+            );
+            (size.unwrap(), out)
+        };
+        // The ground, the icon at text height, the text after it and the room.
+        let text = 6.0 * "mc.example.org".len() as f32;
+        let (size, out) = draw(&cx, &[]);
+        assert_eq!(size, [text + 6.0 + 11.0, 12.0]);
+        let quads = out.quads();
+        assert_eq!(quads.len(), 2);
+        assert_eq!(
+            (quads[1].texture, quads[1].rect),
+            (42, [3.0, 2.0, 11.0, 10.0])
+        );
+        assert_eq!((out.texts()[0].x, out.texts()[0].y), (14.0, 2.0));
+        // Icon off, or none known: the line as it was, with no room left for one.
+        let plain = said("server_address", &cx, &[(ADDRESS_ICON, 0)]).unwrap();
+        assert_eq!(plain, ("mc.example.org".into(), [text + 6.0, 12.0]));
+        let none = HudCtx {
+            server_icon: None,
+            ..cx
+        };
+        assert_eq!(
+            said("server_address", &none, &[]).unwrap().1,
+            [text + 6.0, 12.0]
+        );
+        // The client looks for the icon only while the module is on with it.
+        let mut p = crate::profile::Profile::default();
+        assert!(!server_icon_wanted(&p));
+        let s = p.state_mut(by_id("server_address").unwrap());
+        s.enabled = true;
+        assert!(server_icon_wanted(&p));
+        p.state_mut(by_id("server_address").unwrap()).values[ADDRESS_ICON] = 0;
+        assert!(!server_icon_wanted(&p));
+        // Without the ground, the icon alone.
+        let (_, out) = draw(&cx, &[(0, 0)]);
+        assert_eq!(out.quads().len(), 1);
+        assert_eq!(out.quads()[0].texture, 42);
     }
 }
