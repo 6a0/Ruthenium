@@ -1,4 +1,4 @@
-//! The modules there are: the frame rate, the ping, clicks a second, the keys held and
+//! The modules there are: the frame rate, the ping, the keys held and
 //! where the player is. Each shows the player only what the client knows of its own
 //! doing.
 
@@ -141,53 +141,6 @@ impl HudModule for Ping {
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         let ping = cx.ping.or(cx.preview.then_some(20))?;
         Some(line(p, &format!("{} ms", ping.max(0)), values))
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ClicksPerSecond;
-
-impl HudModule for ClicksPerSecond {
-    fn id(&self) -> &'static str {
-        "cps"
-    }
-    fn category(&self) -> Category {
-        Category::Input
-    }
-    fn symbol(&self) -> Symbol {
-        Symbol::Mouse
-    }
-    fn name(&self) -> &'static str {
-        "CPS"
-    }
-    fn about(&self) -> &'static str {
-        "Your clicks within the last second"
-    }
-    fn default_placement(&self) -> Placement {
-        Placement::new(Anchor::TopLeft, 4.0, 32.0)
-    }
-    fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 1] = [
-            BACKGROUND,
-            SHADOW,
-            COLOUR,
-            SettingDef::switch(
-                "use_button",
-                "Use Button",
-                "The use binding's presses beside the attack binding's",
-                false,
-            ),
-        ];
-        &SETTINGS
-    }
-    fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
-        let both = values.get(LINE_SETTINGS).is_some_and(|v| *v != 0);
-        let text = if both {
-            format!("{} | {} CPS", cx.cps[0], cx.cps[1])
-        } else {
-            format!("{} CPS", cx.cps[0])
-        };
-        Some(line(p, &text, values))
     }
 }
 
@@ -486,7 +439,6 @@ mod tests {
                 low_1: 97.2,
             }),
             ping: Some(37),
-            cps: [9, 4],
             ..cx(&names)
         };
         let (size, fills, texts) = drawn("fps", &known, &defaults(fps));
@@ -503,8 +455,6 @@ mod tests {
             [("144 FPS | 1% 97".into(), 3.0, 2.0, 0xFFFF_AA00, false)]
         );
         assert_eq!(drawn("ping", &known, &[1, 1, 0]).2[0].0, "37 ms");
-        assert_eq!(drawn("cps", &known, &[1, 1, 0, 0]).2[0].0, "9 CPS");
-        assert_eq!(drawn("cps", &known, &[1, 1, 0, 1]).2[0].0, "9 | 4 CPS");
     }
 
     #[test]

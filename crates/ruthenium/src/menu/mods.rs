@@ -1,5 +1,5 @@
 //! Ruthenium's HUD modules in the client: the profile and the file it is kept in, what
-//! the modules read (the frame rate, the player's latency, the keys, clicks a second),
+//! the modules read (the frame rate, the player's latency, the keys held),
 //! the HUD editor's screen, and Ruthenium Options: the window with the modules' slabs
 //! and their settings.
 //!
@@ -20,8 +20,8 @@ use ruthenium_mods::module::{by_id, hidden};
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
 use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
-    Category, Clicks, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES,
-    ParseError, Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
+    Category, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
+    Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
 };
 use ruthenium_mods::{JoinedServer, LocalTime, Trackpad};
 use ruthenium_protocol::text::Lang;
@@ -151,8 +151,6 @@ pub(super) struct Mods {
     sizes: Option<((u32, u32), (u32, u32))>,
     /// Wheel notches not yet made a step of.
     wheel: f32,
-    /// Presses of the attack and of the use binding.
-    clicks: [Clicks; 2],
     fps: Option<Fps>,
     names: KeyNames,
     /// What the server allows (nothing says otherwise yet).
@@ -191,7 +189,6 @@ impl Mods {
             hub_over_world: false,
             sizes: None,
             wheel: 0.0,
-            clicks: [Clicks::default(), Clicks::default()],
             fps: None,
             names: KeyNames::default(),
             server: ServerPolicy::default(),
@@ -556,19 +553,6 @@ impl Menu {
             use_item: name(Action::Use),
         };
         self.mods.names = names;
-    }
-
-    /// A key or button went down in the world: presses of the attack and of the use
-    /// binding are counted for clicks a second.
-    pub(super) fn mods_pressed(&mut self, key: Key) {
-        let now = Instant::now();
-        for a in self.settings.settings.keys.on(key) {
-            match a {
-                Action::Attack => self.mods.clicks[0].press(now),
-                Action::Use => self.mods.clicks[1].press(now),
-                _ => {}
-            }
-        }
     }
 
     /// What Ruthenium Options shows: every module under its category, as the profile
@@ -1181,7 +1165,6 @@ impl Menu {
             editor,
             names,
             server,
-            clicks,
             fps,
             biome: biome_named,
             zoom,
@@ -1219,7 +1202,6 @@ impl Menu {
         let cx = HudCtx {
             fps: *fps,
             ping,
-            cps: [clicks[0].count(now), clicks[1].count(now)],
             keys,
             key_names: names,
             place,
@@ -1860,34 +1842,8 @@ mod tests {
         }
         // What it opens on, for pictures.
         assert_eq!(HubView::parse("info"), Some(HubView::Info));
-        assert_eq!(HubView::parse("keystrokes"), Some(HubView::Module(3)));
+        assert_eq!(HubView::parse("keystrokes"), Some(HubView::Module(2)));
         assert_eq!(HubView::parse("nothing"), None);
-    }
-
-    #[test]
-    fn presses_of_attack_and_use_in_the_world_are_counted() {
-        let mut m = menu();
-        let count = |m: &mut Menu| {
-            let now = Instant::now();
-            [m.mods.clicks[0].count(now), m.mods.clicks[1].count(now)]
-        };
-        m.other_mouse_button(3, true);
-        m.other_mouse_button(3, false);
-        m.other_mouse_button(3, true);
-        assert_eq!(count(&mut m), [0, 2]);
-        // A key bound to attack counts once however long it is held.
-        m.settings
-            .settings
-            .keys
-            .set(Action::Attack, Key::scancode(9));
-        m.key(9, true, false, false, false, &NoClipboard);
-        m.key(9, true, true, false, false, &NoClipboard);
-        m.key(9, false, false, false, false, &NoClipboard);
-        assert_eq!(count(&mut m), [1, 2]);
-        // Not under a screen.
-        m.open_hud_editor();
-        m.key(9, true, false, false, false, &NoClipboard);
-        assert_eq!(count(&mut m), [1, 2]);
     }
 
     #[test]

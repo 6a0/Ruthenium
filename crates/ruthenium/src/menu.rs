@@ -2371,9 +2371,6 @@ impl Menu {
                     self.open_hub_over_world(scale);
                     return None;
                 }
-                if down && !repeat {
-                    self.mods_pressed(ruthenium_sim::input::Key::scancode(scancode));
-                }
                 self.game.key(scancode, down, self.session.as_ref());
                 // `handleKeybinds`: the Chat key opens the chat, the Command key with a
                 // slash typed.
@@ -2679,9 +2676,6 @@ impl Menu {
             return;
         }
         if matches!(self.screen, Screen::Game) {
-            if down {
-                self.mods_pressed(ruthenium_sim::input::Key::button(button));
-            }
             self.game.mouse_button(button, down, self.session.as_ref());
         }
         if matches!(self.screen, Screen::HudEditor)
@@ -2735,9 +2729,6 @@ impl Menu {
         let time = self.started.elapsed().as_secs_f64();
         let action = match &mut self.screen {
             Screen::Game => {
-                if down {
-                    self.mods_pressed(ruthenium_sim::input::Key::button(1));
-                }
                 self.game.mouse_button(1, down, self.session.as_ref());
                 None
             }

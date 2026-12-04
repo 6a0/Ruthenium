@@ -396,7 +396,7 @@ mod tests {
             "[hud.fps]\nenabled = \"yes\"\ncolor = \"plaid\"\nlows = 3\n\
              place = { anchor = \"middle\", offset = [900.0, 1], scale = 40 }\n\
              [hud.ping]\nplace = { anchor = \"right\", offset = [1e30, nan] }\n\
-             [hud.cps]\nplace = { anchor = \"right\", offset = [-70000, 2], scale = 0.01 }\n",
+             [hud.keystrokes]\nplace = { anchor = \"right\", offset = [-70000, 2], scale = 0.01 }\n",
         )
         .unwrap();
         let s = p.state(fps);
@@ -412,9 +412,9 @@ mod tests {
         // An offset that is no number: neither.
         let ping = by_id("ping").unwrap();
         assert_eq!(p.state(ping).placement, d.state(ping).placement);
-        let cps = p.state(by_id("cps").unwrap()).placement;
+        let keys = p.state(by_id("keystrokes").unwrap()).placement;
         assert_eq!(
-            (cps.anchor, cps.offset, cps.scale),
+            (keys.anchor, keys.offset, keys.scale),
             (Anchor::Right, [-MAX_OFFSET, 2.0], 0.5)
         );
         assert!(matches!(
@@ -459,12 +459,12 @@ mod tests {
         };
         let p = Profile::parse(
             "[hud.fps]\ncolor = \"gold\"\n[hud.ping]\ncolor = \"purple\"\n\
-             [hud.cps]\ncolor = \"#80ff0000\"\n[hud.keystrokes]\ncolor = \"plaid\"\n",
+             [hud.coordinates]\ncolor = \"#80ff0000\"\n[hud.keystrokes]\ncolor = \"plaid\"\n",
         )
         .unwrap();
         assert_eq!(colour(&p, "fps"), 0xFFFF_AA00);
         assert_eq!(colour(&p, "ping"), 0xFFFF_55FF);
-        assert_eq!(colour(&p, "cps"), 0x80FF_0000);
+        assert_eq!(colour(&p, "coordinates"), 0x80FF_0000);
         // What is no colour: the default, white.
         assert_eq!(colour(&p, "keystrokes"), 0xFFFF_FFFF);
         // Written back as the colour itself, and read so again.

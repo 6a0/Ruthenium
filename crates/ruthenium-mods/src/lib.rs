@@ -11,7 +11,6 @@
 //! - [`layout`]: a frame's modules laid out into the HUD's lists.
 //! - [`snap`] and [`editor`]: the HUD editor: dragging with snapping, resizing, nudging,
 //!   undo and redo.
-//! - [`clicks`]: clicks a second, counted from presses.
 //!
 //! Modules read; they never act. Nothing here reaches the network, the input or the
 //! game's state, so a module cannot automate anything. What a module may show is its
@@ -19,7 +18,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod clicks;
 pub mod colour;
 pub mod editor;
 pub mod layout;
@@ -29,7 +27,6 @@ pub mod place;
 pub mod profile;
 pub mod snap;
 
-pub use clicks::Clicks;
 pub use editor::Editor;
 pub use layout::{Layout, Placed, View, lay_out};
 pub use module::{

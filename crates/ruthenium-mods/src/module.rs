@@ -361,8 +361,6 @@ pub struct HudCtx<'a> {
     pub fps: Option<Fps>,
     /// The player's own latency as the server's player list has it, in milliseconds.
     pub ping: Option<i32>,
-    /// Presses of the attack and of the use binding within the last second.
-    pub cps: [u32; 2],
     pub keys: Keys,
     pub key_names: &'a KeyNames,
     /// Where the player is (`None`: not in a world).
@@ -402,7 +400,6 @@ impl<'a> HudCtx<'a> {
         HudCtx {
             fps: None,
             ping: None,
-            cps: [0, 0],
             keys: Keys::default(),
             key_names,
             place: None,
@@ -561,7 +558,6 @@ pub trait HudModule: std::fmt::Debug + Sync {
 pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::FpsCounter,
     &crate::modules::Ping,
-    &crate::modules::ClicksPerSecond,
     &crate::modules::Keystrokes,
     &crate::modules::Coordinates,
     &crate::modules::view::FovChanger,
