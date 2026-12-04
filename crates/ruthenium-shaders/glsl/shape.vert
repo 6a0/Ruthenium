@@ -7,8 +7,9 @@
 struct Shape {
     vec4 rect;   // x0, y0, x1, y1 in pixels from the top left
     vec4 fill;   // straight-alpha RGBA: the colour, the glass tint, or the image's tint
-    vec4 params; // corner radius (px), kind (0 flat, 1 glass, 2 image), highlight, refraction (px)
-    vec4 uv;     // image: u0, v0, u1, v1
+    vec4 params; // corner radius (px), kind (0 flat, 1 glass, 2 image, 3 across, 4 down,
+                 // 5 checkerboard), highlight (5: the cell's width, px), refraction (px)
+    vec4 uv;     // image: u0, v0, u1, v1; painted (3 to 5): the second colour
     uvec4 tex;   // x: image texture index; y: ring width (float bits); z, w: clip fades (float bits)
     vec4 clip;   // x0, y0, x1, y1 in pixels
     vec4 extra;  // x: opacity; y: glass bevel width (px); z, w: the clip's side fades (px)

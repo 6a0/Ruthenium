@@ -2,7 +2,7 @@
 
 use ruthenium_gpu::SamplerId;
 use ruthenium_ui::Quad;
-use ruthenium_ui::modern::Shape;
+use ruthenium_ui::modern::{Paint, Shape};
 use ruthenium_ui::text::GlyphQuad;
 
 /// Bytes per quad in the frame's data (std430: two vec4s and four uints).
@@ -50,14 +50,18 @@ pub fn write_glyphs(glyphs: &[GlyphQuad], out: &mut [u8]) {
 
 pub fn write_shapes(shapes: &[Shape], out: &mut [u8]) {
     for (s, chunk) in shapes.iter().zip(out.as_chunks_mut::<112>().0) {
-        // params.y: 0 flat, 1 glass, 2 image.
-        let kind = match (s.image, s.glass) {
-            (Some(_), _) => 2.0,
-            (None, true) => 1.0,
-            (None, false) => 0.0,
+        // params.y: 0 flat, 1 glass, 2 image, 3 painted across, 4 down, 5 checkered (its
+        // second colour in uv, a checker's cell in params.z).
+        let (kind, second, cell) = match (s.image, s.glass, s.paint) {
+            (Some(_), ..) => (2.0, None, s.highlight),
+            (None, true, _) => (1.0, None, s.highlight),
+            (None, false, None) => (0.0, None, s.highlight),
+            (None, false, Some(Paint::Across(c))) => (3.0, Some(c), s.highlight),
+            (None, false, Some(Paint::Down(c))) => (4.0, Some(c), s.highlight),
+            (None, false, Some(Paint::Checker(c, cell))) => (5.0, Some(c), cell),
         };
-        let params = [s.radius, kind, s.highlight, s.refraction];
-        let uv = s.image.map_or([0.0; 4], |i| i.uv);
+        let params = [s.radius, kind, cell, s.refraction];
+        let uv = s.image.map(|i| i.uv).or(second).unwrap_or([0.0; 4]);
         let words = chunk.as_chunks_mut::<4>().0;
         for (w, v) in words
             .iter_mut()
@@ -157,5 +161,38 @@ mod tests {
         );
         let halves = [0.0, 0.25, 4.0, -1.25, 1e-6].map(half);
         assert_eq!(halves, [0, 0x3400, 0x4400, 0xBD00, 0]);
+    }
+
+    #[test]
+    fn painted_shapes_carry_their_second_colour_where_the_shader_reads_it() {
+        use ruthenium_ui::modern::{Rect, ShapeList, UiScale};
+        let s = UiScale::new(900, 900);
+        let r = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 30.0,
+            h: 40.0,
+        };
+        let (white, red) = ([1.0; 4], [1.0, 0.0, 0.0, 1.0]);
+        let mut shapes = ShapeList::new();
+        shapes.rounded(&s, r, 2.0, white);
+        shapes.gradient(&s, r, 2.0, white, red, false);
+        shapes.gradient(&s, r, 2.0, white, red, true);
+        shapes.checker(&s, r, 2.0, 4.0, white, red);
+        let mut out = vec![0u8; 4 * 112];
+        write_shapes(shapes.shapes(), &mut out);
+        let word = |shape: usize, i: usize| {
+            let at = shape * 112 + 4 * i;
+            f32::from_ne_bytes(out[at..at + 4].try_into().unwrap())
+        };
+        // params.y is the kind; uv the second colour; a checker's cell in params.z.
+        let kinds: Vec<f32> = (0..4).map(|k| word(k, 9)).collect();
+        assert_eq!(kinds, [0.0, 3.0, 4.0, 5.0]);
+        for k in 1..4 {
+            assert_eq!([12, 13, 14, 15].map(|i| word(k, i)), red);
+            assert_eq!([4, 5, 6, 7].map(|i| word(k, i)), white);
+        }
+        assert_eq!([12, 13, 14, 15].map(|i| word(0, i)), [0.0; 4]);
+        assert_eq!(word(3, 10), 4.0);
     }
 }

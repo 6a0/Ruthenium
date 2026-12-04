@@ -131,8 +131,22 @@ pub struct Shape {
     pub image: Option<ShapeImage>,
     /// Flat shapes: keep only a band this many pixels wide inside the edge (0 fills).
     pub ring: f32,
+    /// Flat shapes: painted from `fill` to another colour instead of filled with it.
+    pub paint: Option<Paint>,
     /// Set by [`ShapeList::push`] from the list's current clip.
     pub clip: Clip,
+}
+
+/// How a flat [`Shape`] goes from its fill to a second colour (straight alpha, mixed as
+/// the menus blend: in the window's encoded values).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Paint {
+    /// From the left edge to the right.
+    Across([f32; 4]),
+    /// From the top edge to the bottom.
+    Down([f32; 4]),
+    /// A checkerboard of the two in square cells this many pixels wide, from the top left.
+    Checker([f32; 4], f32),
 }
 
 /// A texture shown by a [`Shape`].
@@ -209,6 +223,7 @@ impl ShapeList {
             bevel,
             image: None,
             ring: 0.0,
+            paint: None,
             clip: Clip::NONE,
         });
     }
@@ -236,8 +251,47 @@ impl ShapeList {
             bevel: 0.0,
             image: None,
             ring: width * px,
+            paint: None,
             clip: Clip::NONE,
         });
+    }
+
+    /// A flat rounded rectangle (UI units) going from `from` to `to`: across it, or
+    /// down it (`down`).
+    pub fn gradient(
+        &mut self,
+        scale: &UiScale,
+        r: Rect,
+        radius: f32,
+        from: [f32; 4],
+        to: [f32; 4],
+        down: bool,
+    ) {
+        self.rounded(scale, r, radius, from);
+        if let Some(shape) = self.shapes.last_mut() {
+            shape.paint = Some(if down {
+                Paint::Down(to)
+            } else {
+                Paint::Across(to)
+            });
+        }
+    }
+
+    /// A flat rounded rectangle (UI units) checkered in `a` and `b`, cells `cell` units
+    /// wide.
+    pub fn checker(
+        &mut self,
+        scale: &UiScale,
+        r: Rect,
+        radius: f32,
+        cell: f32,
+        a: [f32; 4],
+        b: [f32; 4],
+    ) {
+        self.rounded(scale, r, radius, a);
+        if let Some(shape) = self.shapes.last_mut() {
+            shape.paint = Some(Paint::Checker(b, cell * scale.px));
+        }
     }
 
     /// A flat ring `width` units wide just inside the edge of the pill `r` (UI units).
@@ -284,6 +338,7 @@ impl ShapeList {
                 uv: [0.0, 0.0, 1.0, 1.0],
             }),
             ring: 0.0,
+            paint: None,
             clip: Clip::NONE,
         });
     }

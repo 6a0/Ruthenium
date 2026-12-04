@@ -3,7 +3,9 @@
 // shapes (the "Liquid Glass" pills) show the blurred backdrop through a tint, bent
 // inwards at a narrow bevelled edge lit from the top left, flat inside it (a slab); image
 // shapes show a texture (the logo). A shape with a ring width keeps only a band that wide
-// inside its edge (the focus ring). Every shape is clipped to its clip rectangle.
+// inside its edge (the focus ring). Painted shapes go from one colour to another across
+// or down them, or are a checkerboard of the two (the colour picker). Every shape is
+// clipped to its clip rectangle.
 
 #include "push.glsl"
 #include "textures.glsl"
@@ -69,6 +71,22 @@ void main() {
             discard;
         }
         o_color = vec4(c.rgb / c.a, c.a * coverage);
+        return;
+    }
+    if (s.params.y >= 3.0) {
+        // Painted: from `fill` to `uv` across the shape (3) or down it (4), straight
+        // alpha mixed as the menus blend; or a checkerboard of the two in cells `params.z`
+        // pixels wide (5), what shows under a colour that is not opaque.
+        vec2 at = p - s.rect.xy;
+        vec4 c;
+        if (s.params.y == 5.0) {
+            vec2 cell = floor(at / max(s.params.z, 1.0));
+            c = mod(cell.x + cell.y, 2.0) < 0.5 ? s.fill : s.uv;
+        } else {
+            vec2 t = clamp(at / max(s.rect.zw - s.rect.xy, vec2(1.0)), 0.0, 1.0);
+            c = mix(s.fill, s.uv, s.params.y == 3.0 ? t.x : t.y);
+        }
+        o_color = vec4(c.rgb, c.a * coverage);
         return;
     }
     if (s.params.y == 0.0 || pc.backdrop == 0u) {
