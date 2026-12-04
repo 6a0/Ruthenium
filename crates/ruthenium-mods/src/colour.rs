@@ -1,5 +1,9 @@
 //! Colours in settings: `0xAARRGGBB`, written in a profile as `"#RRGGBB"` (opaque) or
-//! `"#AARRGGBB"`, and the preset colours a colour setting offers first.
+//! `"#AARRGGBB"` (or, read, by a preset's name), and the preset colours a colour
+//! setting offers first. Ruthenium Options sets them with its colour picker
+//! (`ruthenium_ui::modern::ColourPicker`), whose hex field reads them as files do.
+
+use ruthenium_ui::modern::colour_picker::{format_hex, parse_hex};
 
 /// The preset colours, by name: Ruthenium's own, then the game's sixteen text colours
 /// (white and black among them).
@@ -26,25 +30,27 @@ pub const PRESETS: &[(&str, u32)] = &[
 
 /// `"#RRGGBB"` (opaque) or `"#AARRGGBB"`, either case; `None` for anything else.
 pub fn parse(s: &str) -> Option<u32> {
-    let hex = s.strip_prefix('#')?;
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let v = u32::from_str_radix(hex, 16).ok()?;
-    match hex.len() {
-        6 => Some(0xFF00_0000 | v),
-        8 => Some(v),
-        _ => None,
-    }
+    s.starts_with('#').then(|| parse_hex(s)).flatten()
 }
 
 /// As [`parse`] reads it: `"#RRGGBB"` when opaque, else `"#AARRGGBB"`.
 pub fn format(argb: u32) -> String {
-    if argb >> 24 == 0xFF {
-        format!("#{:06X}", argb & 0x00FF_FFFF)
-    } else {
-        format!("#{argb:08X}")
+    format_hex(argb)
+}
+
+/// A preset by its name in a file: in lower case, `_` for a space (`dark_aqua`), as
+/// the game names its text colours (`ChatFormatting`, reference/26.3/src/net/minecraft/
+/// ChatFormatting.java:8); and `purple`, which was light purple's name when Text Colour
+/// was a choice of eight (`white`, `gray`, `red`, `gold`, `yellow`, `green`, `aqua`,
+/// `purple`), so that a profile from then keeps its colour.
+pub fn named(name: &str) -> Option<u32> {
+    if name == "purple" {
+        return named("light_purple");
     }
+    PRESETS
+        .iter()
+        .find(|p| p.0.to_lowercase().replace(' ', "_") == name)
+        .map(|p| p.1)
 }
 
 /// The preset nearest to `argb` (by its red, green, blue and alpha), by its place in
@@ -78,5 +84,28 @@ mod tests {
         }
         assert_eq!(PRESETS[nearest_preset(0xFFFE_FEFE)].0, "White");
         assert_eq!(PRESETS[nearest_preset(0xFFCF_2846)].0, "Crimson");
+    }
+
+    #[test]
+    fn the_old_text_colours_and_the_presets_are_read_by_name() {
+        // The eight names Text Colour had, each its colour then.
+        let old = [
+            ("white", 0xFFFF_FFFF),
+            ("gray", 0xFFAA_AAAA),
+            ("red", 0xFFFF_5555),
+            ("gold", 0xFFFF_AA00),
+            ("yellow", 0xFFFF_FF55),
+            ("green", 0xFF55_FF55),
+            ("aqua", 0xFF55_FFFF),
+            ("purple", 0xFFFF_55FF),
+        ];
+        for (name, colour) in old {
+            assert_eq!(named(name), Some(colour), "{name}");
+        }
+        assert_eq!(named("dark_aqua"), Some(0xFF00_AAAA));
+        assert_eq!(named("crimson"), Some(0xFFCF_2846));
+        for bad in ["Gold", "dark aqua", "plaid", ""] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
     }
 }

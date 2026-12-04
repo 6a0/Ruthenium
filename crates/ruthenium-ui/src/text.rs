@@ -841,6 +841,25 @@ impl TextList {
         }
     }
 
+    /// For a colour picker's card over a page: the glyphs from the `from`-th on fade by
+    /// `k` (as the veil over them does), and those that reach into `cover` (pixels:
+    /// left, top, right, bottom) go, as text is drawn after every shape.
+    pub fn colour_cover(&mut self, from: usize, k: f32, cover: [f32; 4]) {
+        let mut i = 0;
+        self.quads.retain(|q| {
+            i += 1;
+            let r = q.rect;
+            i <= from
+                || r[2] <= cover[0]
+                || r[0] >= cover[2]
+                || r[3] <= cover[1]
+                || r[1] >= cover[3]
+        });
+        for q in self.quads.iter_mut().skip(from) {
+            q.clip.opacity *= k;
+        }
+    }
+
     /// The clip for glyphs added from now on.
     pub fn set_clip(&mut self, clip: crate::Clip) {
         self.clip = clip;
@@ -1565,5 +1584,30 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
         // Off, they are Nunito's missing glyph.
         let plain = Fonts::nunito(&[Weight::REGULAR]).shape("ᴇ", style);
         assert_eq!(plain.glyphs[0].key(), (FaceId::Nunito(Weight::REGULAR), 0));
+    }
+
+    #[test]
+    fn a_colour_pickers_card_hides_the_page_text_under_it_and_veils_the_rest() {
+        let glyph = |x: f32, y: f32| GlyphQuad {
+            rect: [x, y, x + 10.0, y + 10.0],
+            uv: [0.0; 4],
+            color: [1.0; 4],
+            range: 1.0,
+            clip: crate::Clip::NONE,
+        };
+        let mut text = TextList::new();
+        // Before the page (another screen's): kept as it was.
+        text.quads.push(glyph(100.0, 100.0));
+        // The page: one over the card, one touching its edge from outside, one in it.
+        text.quads
+            .extend([glyph(0.0, 0.0), glyph(90.0, 0.0), glyph(95.0, 95.0)]);
+        text.colour_cover(1, 0.5, [100.0, 100.0, 200.0, 200.0]);
+        let left: Vec<_> = text
+            .quads()
+            .iter()
+            .map(|q| (q.rect[0], q.clip.opacity))
+            .collect();
+        let full = crate::Clip::NONE.opacity;
+        assert_eq!(left, [(100.0, full), (0.0, 0.5 * full), (90.0, 0.5 * full)]);
     }
 }

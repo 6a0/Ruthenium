@@ -1771,6 +1771,7 @@ impl Menu {
         matches!(&self.screen, Screen::Form(_, form, _) if form.focused_field().is_some())
             || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
+            || self.hub_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -2613,6 +2614,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_text(text);
+        }
+        if matches!(self.screen, Screen::Hub) {
+            self.hub_text(text);
         }
         self.validate_form();
     }

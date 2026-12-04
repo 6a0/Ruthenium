@@ -14,30 +14,12 @@ pub(crate) mod interface;
 pub(crate) mod trackpad;
 pub mod view;
 
-/// The colours text can be given: the game's chat colours that read on a dark ground.
-const COLOURS: &[(&str, &str)] = &[
-    ("white", "White"),
-    ("gray", "Gray"),
-    ("red", "Red"),
-    ("gold", "Gold"),
-    ("yellow", "Yellow"),
-    ("green", "Green"),
-    ("aqua", "Aqua"),
-    ("purple", "Purple"),
-];
-const COLOUR_VALUES: [u32; 8] = [
-    0xFFFF_FFFF,
-    0xFFAA_AAAA,
-    0xFFFF_5555,
-    0xFFFF_AA00,
-    0xFFFF_FF55,
-    0xFF55_FF55,
-    0xFF55_FFFF,
-    0xFFFF_55FF,
-];
+/// Text's colour, white until it is set: a colour setting's value is the colour.
+const WHITE: u32 = 0xFFFF_FFFF;
 
-fn colour(value: usize) -> u32 {
-    COLOUR_VALUES[value.min(COLOUR_VALUES.len() - 1)]
+/// The colour setting `i` of `values` holds.
+fn colour(values: &[usize], i: usize) -> u32 {
+    values.get(i).map_or(WHITE, |&v| v as u32)
 }
 
 /// The ground under a module's text: half-clear black, as under the chat's lines.
@@ -49,7 +31,9 @@ const PAD_Y: f32 = 2.0;
 const BACKGROUND: SettingDef =
     SettingDef::switch("background", "Background", "A dark ground under it", true);
 const SHADOW: SettingDef = SettingDef::switch("shadow", "Text Shadow", "", true);
-const COLOUR: SettingDef = SettingDef::choice("color", "Text Colour", "", COLOURS);
+/// (A choice of eight of the game's colours by name before the colour picker: a
+/// profile's `color = "gold"` is read as that colour, see `colour::named`.)
+const COLOUR: SettingDef = SettingDef::colour("color", "Text Colour", "", WHITE);
 
 /// The settings every one-line module starts with, in this order.
 const LINE_SETTINGS: usize = 3;
@@ -65,7 +49,7 @@ fn line(p: &mut Painter<'_>, text: &str, values: &[usize]) -> [f32; 2] {
         format_args!("{text}"),
         PAD_X,
         PAD_Y,
-        colour(value(2)),
+        colour(values, 2),
         value(1) != 0,
     );
     size
@@ -247,7 +231,7 @@ impl HudModule for Keystrokes {
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         let value = |i: usize| values.get(i).copied().unwrap_or(0);
-        let (shadow, text) = (value(0) != 0, colour(value(1)));
+        let (shadow, text) = (value(0) != 0, colour(values, 1));
         let key = |p: &mut Painter<'_>, x: f32, y: f32, w: f32, h: f32, name: &str, held: bool| {
             p.fill(x, y, w, h, if held { HELD_GROUND } else { GROUND });
             // On whole units, as the game's text is.
@@ -308,7 +292,7 @@ fn lines(p: &mut Painter<'_>, texts: &[String], values: &[usize]) -> [f32; 2] {
             format_args!("{text}"),
             PAD_X,
             y,
-            colour(value(2)),
+            colour(values, 2),
             value(1) != 0,
         );
     }
@@ -505,7 +489,7 @@ mod tests {
         assert_eq!(fills, [([0.0, 0.0, 48.0, 12.0], GROUND)]);
         assert_eq!(texts, [("144 FPS".into(), 3.0, 2.0, 0xFFFF_FFFF, true)]);
         // Without the ground, without the shadow, in gold, with the lows.
-        let (size, fills, texts) = drawn("fps", &known, &[0, 0, 3, 1]);
+        let (size, fills, texts) = drawn("fps", &known, &[0, 0, 0xFFFF_AA00, 1]);
         assert_eq!(size, Some([6.0 * 15.0 + 6.0, 12.0]));
         assert!(fills.is_empty());
         assert_eq!(

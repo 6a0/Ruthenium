@@ -37,9 +37,9 @@ use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{GlyphAtlas, TextList};
 
 use super::{
-    Menu, SAVE_AFTER, SCANCODE_DOWN, SCANCODE_ESCAPE, SCANCODE_KP_ENTER, SCANCODE_LEFT,
-    SCANCODE_PAGE_DOWN, SCANCODE_PAGE_UP, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_SPACE,
-    SCANCODE_UP, Screen,
+    Menu, SAVE_AFTER, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
+    SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_PAGE_DOWN,
+    SCANCODE_PAGE_UP, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_SPACE, SCANCODE_UP, Screen,
 };
 
 /// SDL scancodes: the editor's own key, undo and redo, reset; Alt and Control.
@@ -316,17 +316,8 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize) -> SettingSpec {
                 .map(|k| format!("{}{suffix}", min + k as i32 * step.max(1)))
                 .collect(),
         ),
-        // A stand-in until the colour picker: the presets, at the one nearest.
-        Kind::Colour => ControlSpec::Slider(
-            ruthenium_mods::colour::PRESETS
-                .iter()
-                .map(|p| p.0.to_owned())
-                .collect(),
-        ),
-    };
-    let value = match def.kind {
-        Kind::Colour => ruthenium_mods::colour::nearest_preset(value as u32),
-        _ => value,
+        // (A swatch: the colour picker sets it.)
+        Kind::Colour => ControlSpec::Colour,
     };
     SettingSpec {
         label: def.label.into(),
@@ -599,6 +590,11 @@ impl Menu {
         HubSpec {
             categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),
             modules,
+            colour_presets: ruthenium_mods::colour::PRESETS
+                .iter()
+                .map(|&(name, c)| (name.to_owned(), c))
+                .collect(),
+            recent_colours: self.settings.settings.recent_colours.clone(),
             settings: vec![SectionSpec {
                 title: "HUD".into(),
                 settings: vec![SettingSpec {
@@ -682,9 +678,24 @@ impl Menu {
     /// Ruthenium Options is put away (it closed, or another screen took its place), and
     /// the profile saved.
     pub(super) fn hub_gone(&mut self) {
+        // (A colour picker open as it goes: its colour counts as picked.)
+        let used = self.mods.hub.as_mut().and_then(HubScreen::close_picker);
+        if let Some(HubEvent::ColourUsed(c)) = used {
+            self.colour_used(c);
+        }
         if self.mods.hub.take().is_some() {
             self.mods.save();
         }
+    }
+
+    /// A colour was picked: first among the colours picked last, in the client's
+    /// settings.
+    fn colour_used(&mut self, colour: u32) {
+        ruthenium_ui::modern::colour_picker::remember(
+            &mut self.settings.settings.recent_colours,
+            colour,
+        );
+        self.settings.save();
     }
 
     /// What the player did on Ruthenium Options.
@@ -705,19 +716,14 @@ impl Menu {
                 let Some(def) = MODULES[module].settings().get(setting) else {
                     return;
                 };
-                let value = match def.kind {
-                    // (The stand-in's rows are the presets.)
-                    Kind::Colour => ruthenium_mods::colour::PRESETS
-                        .get(value)
-                        .map_or(def.default, |p| p.1 as usize),
-                    _ => value.min(def.kind.values().saturating_sub(1)),
-                };
+                let value = value.min(def.kind.values().saturating_sub(1));
                 self.mods.profile.state_mut(module).values[setting] = value;
                 self.mods.changed = Some(Instant::now());
             }
             HubEvent::EditHud | HubEvent::Setting(SettingsEvent::Pressed { setting: EDIT_ROW }) => {
                 self.open_hud_editor();
             }
+            HubEvent::ColourUsed(c) => self.colour_used(c),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
         }
@@ -747,6 +753,10 @@ impl Menu {
             SCANCODE_PAGE_UP => HubKey::TabLeft,
             SCANCODE_PAGE_DOWN => HubKey::TabRight,
             SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE if !repeat => HubKey::Activate,
+            SCANCODE_BACKSPACE => HubKey::Erase,
+            SCANCODE_DELETE => HubKey::Delete,
+            SCANCODE_HOME => HubKey::Home,
+            SCANCODE_END => HubKey::End,
             _ => match nav {
                 Some(MenuKey::Next) => HubKey::Next,
                 Some(MenuKey::Previous) => HubKey::Previous,
@@ -778,6 +788,20 @@ impl Menu {
             }
             self.hub_event(e);
         }
+    }
+
+    /// Typed text on Ruthenium Options: for a colour picker's hex field.
+    pub(super) fn hub_text(&mut self, text: &str) {
+        let e = self.mods.hub.as_mut().and_then(|h| h.text_input(text));
+        if let Some(e) = e {
+            self.hub_event(e);
+        }
+    }
+
+    /// Whether Ruthenium Options wants typed text (a colour picker's hex field).
+    pub(super) fn hub_wants_text(&self) -> bool {
+        matches!(self.screen, Screen::Hub)
+            && self.mods.hub.as_ref().is_some_and(HubScreen::wants_text)
     }
 
     /// The wheel on Ruthenium Options: `notches` up, `sideways` to the right.
@@ -1146,6 +1170,7 @@ mod tests {
     use ruthenium_ui::modern::Action as Button;
     use ruthenium_ui::text::Fonts;
 
+    use super::super::SCANCODE_TAB;
     use super::*;
     use crate::account::Accounts;
     use crate::settings::SettingsFile;
@@ -1636,13 +1661,36 @@ mod tests {
             .iter()
             .position(|s| s.key == "color")
             .unwrap();
-        m.hub_event(HubEvent::ModuleSetting {
-            module: 0,
-            setting: colour,
-            value: 99,
-        });
-        let last = MODULES[0].settings()[colour].kind.values() - 1;
-        assert_eq!(m.mods.profile.state(0).values[colour], last);
+        // Its colour's row, by the keys (the first Down comes to the switch): the
+        // picker. A preset clicked there is the module's colour at once; typed into the
+        // hex field, another.
+        for _ in 0..colour + 2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        let picker = m.mods.hub.as_ref().unwrap().picker().unwrap();
+        let gold = ruthenium_mods::colour::PRESETS
+            .iter()
+            .position(|p| p.0 == "Gold")
+            .unwrap();
+        let r = picker.preset_rect(gold);
+        click(&mut m, r.x + 4.0, r.y + 4.0);
+        assert_eq!(m.mods.profile.state(0).values[colour], 0xFFFF_AA00);
+        assert!(!m.wants_text_input());
+        // (The click left the focus on the presets; the hex field is before them.)
+        key(&mut m, SCANCODE_TAB, true, false);
+        assert!(m.wants_text_input());
+        m.text_input("55fFfF");
+        assert_eq!(m.mods.profile.state(0).values[colour], 0xFF55_FFFF);
+        key(&mut m, SCANCODE_BACKSPACE, false, false);
+        assert_eq!(m.mods.profile.state(0).values[colour], 0xFF55_FFFF);
+        // Escape closes it, not the module's page: the colour is the first of those
+        // picked last, in the client's settings.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert!(hub.picker().is_none() && hub.open() == Some(0));
+        assert_eq!(m.settings.settings.recent_colours, [0xFF55_FFFF]);
+        assert!(m.hub_spec().recent_colours == [0xFF55_FFFF] && !m.wants_text_input());
         m.hub_event(HubEvent::Enabled {
             module: 0,
             on: true,
@@ -1718,5 +1766,37 @@ mod tests {
         m.open_hud_editor();
         m.key(9, true, false, false, false, &NoClipboard);
         assert_eq!(count(&mut m), [1, 2]);
+    }
+
+    #[test]
+    fn a_colour_picker_open_as_the_window_goes_counts_as_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = hud_profile_path(tmp.path());
+        let mut m = menu();
+        m.set_hud_profile(Some(path.clone()));
+        m.screen = Screen::Paused;
+        m.act(Button::Settings, None, &NoClipboard);
+        let slab = m.mods.hub.as_ref().unwrap().slab_rect(0);
+        m.hub_button(true, slab.x + 8.0, slab.y + 8.0);
+        m.hub_button(false, slab.x + 8.0, slab.y + 8.0);
+        let colour = MODULES[0]
+            .settings()
+            .iter()
+            .position(|s| s.key == "color")
+            .unwrap();
+        for _ in 0..colour + 2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        // Down the square from its top left corner (white): a grey.
+        key(&mut m, SCANCODE_DOWN, false, false);
+        let grey = m.mods.profile.state(0).values[colour] as u32;
+        assert!(m.mods.hub.as_ref().unwrap().picker().is_some() && grey != 0xFFFF_FFFF);
+        // Right Shift puts the window away with the picker on it.
+        key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
+        assert!(m.mods.hub.is_none());
+        assert_eq!(m.settings.settings.recent_colours, [grey]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(Profile::parse(&text).as_ref(), Ok(&m.mods.profile));
     }
 }

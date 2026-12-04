@@ -147,7 +147,13 @@ fn read_value(def: &SettingDef, v: &toml::Value) -> Option<usize> {
                 .contains(&n)
                 .then(|| ((n - min) / step) as usize)
         }
-        Kind::Colour => crate::colour::parse(v.as_str()?).map(|c| c as usize),
+        // (Or a preset's name, as Text Colour's choices were written.)
+        Kind::Colour => {
+            let s = v.as_str()?;
+            crate::colour::parse(s)
+                .or_else(|| crate::colour::named(s))
+                .map(|c| c as usize)
+        }
     }
 }
 
@@ -338,7 +344,7 @@ mod tests {
                 offset: [-12.5, -3.0],
                 scale: 1.35,
             },
-            values: vec![0, 0, 4, 1],
+            values: vec![0, 0, 0xFFFF_FF55, 1],
         };
         let keys = by_id("keystrokes").unwrap();
         p.state_mut(keys).enabled = true;
@@ -346,7 +352,7 @@ mod tests {
         let text = p.to_toml();
         assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");
         assert!(text.contains(
-            "[hud.fps]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-12.5, -3.0], scale = 1.35 }\nbackground = false\nshadow = false\ncolor = \"yellow\"\nlows = true\n"
+            "[hud.fps]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-12.5, -3.0], scale = 1.35 }\nbackground = false\nshadow = false\ncolor = \"#FFFF55\"\nlows = true\n"
         ), "{text}");
         assert!(text.contains("anchor = \"center\""));
     }
@@ -411,6 +417,31 @@ mod tests {
         let read: toml::Table = again.parse().unwrap();
         assert_eq!(read["schema"].as_integer(), Some(SCHEMA));
         assert_eq!(Profile::parse(&again), Ok(p));
+    }
+
+    #[test]
+    fn a_text_colour_written_by_name_keeps_its_colour() {
+        let colour = |p: &Profile, id: &str| {
+            let m = by_id(id).unwrap();
+            let k = MODULES[m].settings().iter().position(|s| s.key == "color");
+            p.state(m).values[k.unwrap()]
+        };
+        let p = Profile::parse(
+            "[hud.fps]\ncolor = \"gold\"\n[hud.ping]\ncolor = \"purple\"\n\
+             [hud.cps]\ncolor = \"#80ff0000\"\n[hud.keystrokes]\ncolor = \"plaid\"\n",
+        )
+        .unwrap();
+        assert_eq!(colour(&p, "fps"), 0xFFFF_AA00);
+        assert_eq!(colour(&p, "ping"), 0xFFFF_55FF);
+        assert_eq!(colour(&p, "cps"), 0x80FF_0000);
+        // What is no colour: the default, white.
+        assert_eq!(colour(&p, "keystrokes"), 0xFFFF_FFFF);
+        // Written back as the colour itself, and read so again.
+        let text = p.to_toml();
+        assert!(text.contains("[hud.fps]\nenabled = false\n"), "{text}");
+        assert!(text.contains("color = \"#FFAA00\"\n"), "{text}");
+        assert!(text.contains("color = \"#80FF0000\"\n"), "{text}");
+        assert_eq!(Profile::parse(&text), Ok(p));
     }
 
     #[test]

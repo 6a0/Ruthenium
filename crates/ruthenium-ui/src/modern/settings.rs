@@ -16,7 +16,8 @@
 //! saying what else is on it, when another binding shares it; "Press a key" while the
 //! next press is awaited), and a Reset pill while the key is not the default. A click on
 //! the row (or Enter) asks for a new key, the Reset pill (or Delete) takes the default
-//! back. Headings split such rows into cards, and a row may hold a button instead.
+//! back. Headings split such rows into cards, and a row may hold a button instead, or a
+//! colour's swatch (a click on the row, or Enter, asks for a colour picker).
 //!
 //! The screen keeps layout, values, scrolling, focus and motion; the client keeps the
 //! settings themselves, applies each [`SettingsEvent::Changed`] and saves, and takes
@@ -49,6 +50,9 @@ pub enum ControlSpec {
     Heading,
     /// A button with this label, and whether it can be pressed.
     Button { label: String, enabled: bool },
+    /// A colour (the value: `0xAARRGGBB`), shown as a swatch; a click on the row (or
+    /// Enter) presses it, for a colour picker.
+    Colour,
 }
 
 /// One setting as the screen starts with it.
@@ -58,7 +62,7 @@ pub struct SettingSpec {
     /// A short line under the label.
     pub detail: String,
     pub control: ControlSpec,
-    /// The switch's state (0 or 1), the slider's step or the choice's index.
+    /// The switch's state (0 or 1), the slider's step, the choice's index or the colour.
     pub value: usize,
 }
 
@@ -118,6 +122,10 @@ const RESET_W: f32 = 76.0;
 const RESET_H: f32 = 32.0;
 const KEY_GAP: f32 = 10.0;
 const ACTION_W: f32 = 150.0;
+/// A colour row's swatch.
+const SWATCH_W: f32 = 64.0;
+const SWATCH_H: f32 = 32.0;
+const SWATCH_RADIUS: f32 = 10.0;
 /// A heading between cards.
 const HEADING_H: f32 = 46.0;
 /// What a row awaiting a key says.
@@ -186,6 +194,7 @@ enum Control {
         label: Text,
         enabled: bool,
     },
+    Colour,
 }
 
 impl Control {
@@ -194,6 +203,7 @@ impl Control {
             Control::Switch => 2,
             Control::Slider(t) | Control::Choice(t) => t.len().max(1),
             Control::Key { .. } | Control::Heading | Control::Button { .. } => 1,
+            Control::Colour => u32::MAX as usize + 1,
         }
     }
 
@@ -229,6 +239,7 @@ impl Control {
                 label: Text::new(fonts, label, s, 15.0, Weight::SEMIBOLD, 0.01),
                 enabled: *enabled,
             },
+            ControlSpec::Colour => Control::Colour,
         }
     }
 
@@ -848,6 +859,16 @@ impl SettingsScreen {
         }
     }
 
+    /// A colour row's swatch.
+    fn swatch_rect(r: Rect) -> Rect {
+        Rect {
+            x: r.x + r.w - PAD - SWATCH_W,
+            y: r.y + 0.5 * (r.h - SWATCH_H),
+            w: SWATCH_W,
+            h: SWATCH_H,
+        }
+    }
+
     /// A button row's pill.
     fn action_rect(r: Rect) -> Rect {
         Rect {
@@ -909,6 +930,7 @@ impl SettingsScreen {
             Control::Choice(l) => self.segments(r, l).first().map_or(r.x + r.w, |s| s.x),
             Control::Key { .. } => Self::key_rect(r).x,
             Control::Button { .. } => Self::action_rect(r).x,
+            Control::Colour => Self::swatch_rect(r).x,
             Control::Heading => r.x + r.w,
         }
     }
@@ -1027,6 +1049,7 @@ impl SettingsScreen {
             }
             Control::Button { enabled, .. } => (*enabled && Self::action_rect(r).contains(x, y))
                 .then_some(SettingsEvent::Pressed { setting: i }),
+            Control::Colour => Some(SettingsEvent::Pressed { setting: i }),
         }
     }
 
@@ -1045,7 +1068,7 @@ impl SettingsScreen {
             Control::Switch => self.change(i, 1 - row.value.min(1)),
             Control::Choice(_) => self.change(i, (row.value + 1) % row.control.steps()),
             Control::Slider(_) | Control::Heading => None,
-            Control::Key { .. } | Control::Button { .. } => {
+            Control::Key { .. } | Control::Button { .. } | Control::Colour => {
                 Some(SettingsEvent::Pressed { setting: i })
             }
         }
@@ -1132,6 +1155,10 @@ impl SettingsScreen {
             tabs.update(dt, self.page, self.still);
         }
         for (i, r) in self.rows.iter_mut().enumerate() {
+            // (A colour does not slide from one to the next.)
+            if matches!(r.control, Control::Colour) {
+                continue;
+            }
             let target = r.value as f32;
             if self.still || self.dragging == Some(i) {
                 r.shown.value = target;
@@ -1410,6 +1437,11 @@ impl SettingsScreen {
                 );
             }
             Control::Heading => {}
+            Control::Colour => {
+                let colour = row.value as u32;
+                let r = Self::swatch_rect(r);
+                super::colour_picker::swatch(shapes, s, r, SWATCH_RADIUS, colour);
+            }
             Control::Choice(labels) => {
                 let segs = self.segments(r, labels);
                 if let (Some(a), Some(b)) = (segs.first(), segs.last()) {
@@ -2119,5 +2151,59 @@ mod tests {
         sc.layout(UiScale::new(1280, 720), &Fonts::new(&WEIGHTS));
         assert_eq!(sc.page(), 4);
         assert_eq!(whole(&sc), [2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_colour_row_shows_its_swatch_and_is_pressed_for_a_picker() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let translucent = 0x80FF_AA00;
+        let spec = vec![SectionSpec {
+            title: String::new(),
+            settings: vec![SettingSpec {
+                label: "Text Colour".into(),
+                detail: String::new(),
+                control: ControlSpec::Colour,
+                value: translucent,
+            }],
+        }];
+        let frame = Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 680.0,
+            h: 400.0,
+        };
+        let mut s = SettingsScreen::framed(UiScale::new(1600, 900), &fonts, frame, spec);
+        // The value is the colour, whole.
+        assert_eq!(s.value(0), Some(translucent));
+        s.set_value(0, 0xFFFF_FFFF);
+        assert_eq!(s.value(0), Some(0xFFFF_FFFF));
+        s.set_value(0, translucent);
+        // Left and Right change nothing; Enter, and a click on the row, ask for a picker.
+        s.focus(Some(0));
+        assert_eq!(s.adjust(1), None);
+        s.key(Key::Activate, true);
+        let pressed = Some(SettingsEvent::Pressed { setting: 0 });
+        assert_eq!(s.key(Key::Activate, false), pressed);
+        let (x, y) = (frame.x + 30.0, frame.y + 30.0);
+        s.pointer(Some((x, y)));
+        assert_eq!(s.mouse_down(x, y), None);
+        assert_eq!(s.mouse_up(x, y), pressed);
+        assert_eq!(s.value(0), Some(translucent));
+        // Its swatch at the row's right: a checkerboard (it is not opaque), the colour,
+        // an edge.
+        s.update(1.0);
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        s.draw(&mut shapes, &mut text, None);
+        let all = shapes.shapes();
+        let fill = super::super::colour_picker::rgba(translucent as u32);
+        let at = all.iter().position(|sh| sh.fill == fill).unwrap();
+        assert!(matches!(
+            all[at - 1].paint,
+            Some(super::super::Paint::Checker(..))
+        ));
+        assert_eq!(all[at + 1].rect, all[at].rect);
+        let right = (frame.x + frame.w - PAD) * s.scale.px;
+        assert!((all[at].rect[2] - right).abs() < 1e-3);
+        assert!(s.cut_off().is_empty());
     }
 }

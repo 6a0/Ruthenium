@@ -17,7 +17,12 @@
 //! Down between lanes and up to the header), Tab goes through everything, Enter opens
 //! the focused slab; Page Up and Page Down turn the tabs; Escape goes back from a
 //! module's settings, and closes the window otherwise.
+//!
+//! A colour setting's row shows a swatch; pressing it opens a [`ColourPicker`] over the
+//! window, which has the keys and the pointer until it closes (Done, Escape, a click
+//! outside it), the focus back on the row.
 
+use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
 use super::form::wrap_to;
 use super::settings::{ACCENT, CONFLICT_TEXT, HAIRLINE, KNOB, SEGMENT_ON, TRACK_OFF, smooth};
 use super::symbol::Symbol;
@@ -97,6 +102,8 @@ const SLAB_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.13];
 const SLAB_ON: [f32; 4] = [0.50, 0.66, 1.0, 0.13];
 const SLAB_ON_HOVER: [f32; 4] = [0.56, 0.72, 1.0, 0.22];
 const LABEL_DISABLED: [f32; 4] = [0.85, 0.87, 1.0, 0.25];
+/// Over the window while a colour picker shows.
+const PICKER_VEIL: [f32; 4] = [0.02, 0.025, 0.06, 0.55];
 
 /// A module on the Modules tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +131,10 @@ pub struct HubSpec {
     pub settings: Vec<SectionSpec>,
     /// The Info tab: what each paragraph is about (or nothing), and the paragraph.
     pub info: Vec<(String, String)>,
+    /// The colours a colour picker offers first, by name.
+    pub colour_presets: Vec<(String, u32)>,
+    /// The colours picked last, newest first.
+    pub recent_colours: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +166,9 @@ pub enum HubEvent {
     },
     /// A row of the Settings tab changed or was pressed.
     Setting(SettingsEvent),
+    /// A colour picker closed on a colour other than the one it opened with: for the
+    /// colours picked last (the window's own list has it first already).
+    ColourUsed(u32),
     EditHud,
     /// The window turned to another tab, a module's settings or back, or a lane on:
     /// nothing changed.
@@ -180,6 +194,11 @@ pub enum HubKey {
     /// Page Up and Page Down.
     TabLeft,
     TabRight,
+    /// Backspace, Delete, Home and End: a colour picker's hex field's.
+    Erase,
+    Delete,
+    Home,
+    End,
 }
 
 /// The controls of the window, as its [`ButtonStates`] counts them: the tabs, these,
@@ -264,6 +283,8 @@ pub struct HubScreen {
     detail_note: Option<Text>,
     settings: SettingsScreen,
     info: Vec<Info>,
+    /// The colour picker over the open module's rows, and the row it is for.
+    picker: Option<(usize, ColourPicker)>,
     pointer: Option<(f32, f32)>,
     /// How far what is under the header has come, from 0 to 1.
     shown: f32,
@@ -305,6 +326,7 @@ impl HubScreen {
             detail_note: None,
             settings,
             info: Vec::new(),
+            picker: None,
             pointer: None,
             shown: 1.0,
             still: false,
@@ -406,6 +428,11 @@ impl HubScreen {
         }
         if let Some(m) = self.open {
             self.name_detail(m, fonts);
+        }
+        let area = self.picker_area();
+        if let (Some(m), Some((row, picker))) = (self.open, &mut self.picker) {
+            let label = &self.spec.modules[m].settings[*row - 1].label;
+            picker.layout(scale, fonts, area, label, &self.spec.colour_presets);
         }
         self.lay_out_lanes(fonts);
         let column = rows_w * scale.px;
@@ -728,6 +755,9 @@ impl HubScreen {
         if let Some(d) = &mut self.detail {
             d.set_reduce_motion(on);
         }
+        if let Some((_, p)) = &mut self.picker {
+            p.set_reduce_motion(on);
+        }
     }
 
     /// What is under the header comes anew.
@@ -747,6 +777,7 @@ impl HubScreen {
         self.tab = tab;
         self.open = None;
         self.detail = None;
+        self.picker = None;
         self.settings.cancel();
         self.settings.focus(None);
         self.page_in();
@@ -760,6 +791,7 @@ impl HubScreen {
         let was = self.open.filter(|_| self.tab == HubTab::Modules);
         self.tab = HubTab::Modules;
         self.open = m;
+        self.picker = None;
         self.detail = m.map(|m| {
             let module = &self.spec.modules[m];
             let mut rows = vec![SettingSpec {
@@ -802,9 +834,19 @@ impl HubScreen {
         }
     }
 
-    /// What an event of the rows that show means.
-    fn rows_event(&mut self, e: SettingsEvent) -> Option<HubEvent> {
+    /// What an event of the rows that show means; a colour's row pressed opens a colour
+    /// picker (`fonts`: when the event can do that; `keyboard`: its focus shows).
+    fn rows_event(
+        &mut self,
+        e: SettingsEvent,
+        fonts: Option<&Fonts>,
+        keyboard: bool,
+    ) -> Option<HubEvent> {
         match (self.tab, self.open, e) {
+            (HubTab::Modules, Some(_), SettingsEvent::Pressed { setting }) => {
+                self.open_picker(setting, keyboard, fonts?);
+                self.picker.as_ref().map(|_| HubEvent::Turned)
+            }
             (HubTab::Settings, _, SettingsEvent::Done) => None,
             (HubTab::Settings, _, e) => Some(HubEvent::Setting(e)),
             (HubTab::Modules, Some(m), SettingsEvent::Changed { setting: 0, value }) => {
@@ -855,21 +897,34 @@ impl HubScreen {
     /// dragged follows it.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> Option<HubEvent> {
         self.pointer = at;
+        if let Some((_, picker)) = &mut self.picker {
+            self.states.hover(None);
+            let e = picker.pointer(at)?;
+            return self.picker_event(e);
+        }
         self.states.hover(at.and_then(|(x, y)| self.hit(x, y)));
         let e = self.rows()?.pointer(at)?;
-        self.rows_event(e)
+        self.rows_event(e, None, false)
     }
 
     /// The left button went down at `(x, y)`.
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Option<HubEvent> {
+        if let Some((_, picker)) = &mut self.picker {
+            let e = picker.mouse_down(x, y)?;
+            return self.picker_event(e);
+        }
         let hit = self.hit(x, y);
         self.states.mouse_down(hit);
         let e = self.rows()?.mouse_down(x, y)?;
-        self.rows_event(e)
+        self.rows_event(e, None, false)
     }
 
     /// The left button went up at `(x, y)`.
     pub fn mouse_up(&mut self, x: f32, y: f32, fonts: &Fonts) -> Option<HubEvent> {
+        if let Some((_, picker)) = &mut self.picker {
+            let e = picker.mouse_up(x, y)?;
+            return self.picker_event(e);
+        }
         let hit = self.hit(x, y);
         if let Some(i) = self.states.mouse_up(hit) {
             if let Some(rows) = self.rows() {
@@ -878,7 +933,7 @@ impl HubScreen {
             return self.act(i, Some((x, y)), fonts);
         }
         let e = self.rows()?.mouse_up(x, y)?;
-        self.rows_event(e)
+        self.rows_event(e, Some(fonts), false)
     }
 
     /// Control `i` was pressed, with the pointer at `at` or by the keyboard.
@@ -917,6 +972,9 @@ impl HubScreen {
     /// The wheel turned `notches` (positive scrolls up), or `sideways` (positive: to
     /// the right); with Shift held the wheel turns the lane under the pointer.
     pub fn wheel(&mut self, notches: f32, sideways: f32, shift: bool) {
+        if self.picker.is_some() {
+            return;
+        }
         if let Some(rows) = self.rows() {
             rows.wheel(notches);
             return;
@@ -998,6 +1056,25 @@ impl HubScreen {
 
     /// A key went down or up.
     pub fn key(&mut self, key: HubKey, down: bool, fonts: &Fonts) -> Option<HubEvent> {
+        if let Some((_, picker)) = &mut self.picker {
+            let key = match key {
+                HubKey::Next => PickerKey::Next,
+                HubKey::Previous => PickerKey::Previous,
+                HubKey::Left => PickerKey::Left,
+                HubKey::Right => PickerKey::Right,
+                HubKey::Up => PickerKey::Up,
+                HubKey::Down => PickerKey::Down,
+                HubKey::Activate => PickerKey::Activate,
+                HubKey::Back => PickerKey::Back,
+                HubKey::Erase => PickerKey::Erase,
+                HubKey::Delete => PickerKey::Delete,
+                HubKey::Home => PickerKey::Home,
+                HubKey::End => PickerKey::End,
+                HubKey::TabLeft | HubKey::TabRight => return None,
+            };
+            let e = picker.key(key, down)?;
+            return self.picker_event(e);
+        }
         match key {
             HubKey::Back if down => {
                 if self.tab == HubTab::Modules && self.open.is_some() {
@@ -1013,6 +1090,7 @@ impl HubScreen {
                 return None;
             }
             HubKey::Back | HubKey::TabLeft | HubKey::TabRight => return None,
+            HubKey::Erase | HubKey::Delete | HubKey::Home | HubKey::End => return None,
             _ => {}
         }
         if let Some(rows) = self.rows() {
@@ -1024,7 +1102,7 @@ impl HubScreen {
                 HubKey::Activate => rows.key(Key::Activate, down),
                 _ => None,
             };
-            return self.rows_event(e?);
+            return self.rows_event(e?, Some(fonts), true);
         }
         match key {
             HubKey::Activate => {
@@ -1056,9 +1134,102 @@ impl HubScreen {
         None
     }
 
-    /// Whether a slider is being dragged.
+    /// Whether a slider, or a colour picker's square or strip, is being dragged.
     pub fn dragging(&self) -> bool {
-        self.detail.as_ref().is_some_and(SettingsScreen::dragging) || self.settings.dragging()
+        self.detail.as_ref().is_some_and(SettingsScreen::dragging)
+            || self.settings.dragging()
+            || self.picker.as_ref().is_some_and(|p| p.1.dragging())
+    }
+
+    /// The colour picker that shows, if one does.
+    pub fn picker(&self) -> Option<&ColourPicker> {
+        self.picker.as_ref().map(|p| &p.1)
+    }
+
+    /// Where a colour picker stands: in the window, under its header.
+    fn picker_area(&self) -> Rect {
+        Rect {
+            y: self.window.y + HEADER_H,
+            h: (self.window.h - HEADER_H).max(1.0),
+            ..self.window
+        }
+    }
+
+    /// Opens a colour picker for row `row` of the open module's (its switch is row 0),
+    /// if that is a colour's; `keyboard`: its focus shows.
+    fn open_picker(&mut self, row: usize, keyboard: bool, fonts: &Fonts) {
+        let Some(m) = self.open else { return };
+        let module = &self.spec.modules[m];
+        let Some(setting) = row.checked_sub(1).and_then(|k| module.settings.get(k)) else {
+            return;
+        };
+        if setting.control != ControlSpec::Colour {
+            return;
+        }
+        let mut picker = ColourPicker::new(
+            self.scale,
+            fonts,
+            &setting.label,
+            setting.value as u32,
+            &self.spec.colour_presets,
+            &self.spec.recent_colours,
+            self.picker_area(),
+        );
+        picker.set_reduce_motion(self.still);
+        picker.set_focus(Part::Square, keyboard);
+        self.states.hover(None);
+        if let Some(d) = &mut self.detail {
+            d.cancel();
+            d.pointer(None);
+        }
+        self.picker = Some((row, picker));
+    }
+
+    /// Closes the colour picker, the focus back on its row: [`HubEvent::ColourUsed`]
+    /// when the colour changed, the colours picked last having it first.
+    pub fn close_picker(&mut self) -> Option<HubEvent> {
+        let (row, picker) = self.picker.take()?;
+        if let Some(d) = &mut self.detail {
+            d.states.set_focus(Some(row), picker.focus().1);
+        }
+        let colour = picker.colour();
+        if colour == picker.original() {
+            return Some(HubEvent::Turned);
+        }
+        remember(&mut self.spec.recent_colours, colour);
+        Some(HubEvent::ColourUsed(colour))
+    }
+
+    /// What the colour picker's event means: the open module's setting changed, or the
+    /// picker closed.
+    fn picker_event(&mut self, e: PickerEvent) -> Option<HubEvent> {
+        match e {
+            PickerEvent::Close => self.close_picker(),
+            PickerEvent::Changed(colour) => {
+                let (row, m) = (self.picker.as_ref()?.0, self.open?);
+                let setting = row - 1;
+                self.spec.modules[m].settings.get_mut(setting)?.value = colour as usize;
+                if let Some(d) = &mut self.detail {
+                    d.set_value(row, colour as usize);
+                }
+                Some(HubEvent::ModuleSetting {
+                    module: m,
+                    setting,
+                    value: colour as usize,
+                })
+            }
+        }
+    }
+
+    /// Typed text, for the colour picker's hex field.
+    pub fn text_input(&mut self, text: &str) -> Option<HubEvent> {
+        let e = self.picker.as_mut()?.1.text(text)?;
+        self.picker_event(e)
+    }
+
+    /// Whether typed text is wanted: the colour picker's hex field has the focus.
+    pub fn wants_text(&self) -> bool {
+        self.picker.as_ref().is_some_and(|p| p.1.wants_text())
     }
 
     /// Drops a press or a drag (the window lost focus).
@@ -1067,6 +1238,9 @@ impl HubScreen {
         self.settings.cancel();
         if let Some(d) = &mut self.detail {
             d.cancel();
+        }
+        if let Some((_, p)) = &mut self.picker {
+            p.cancel();
         }
     }
 
@@ -1103,6 +1277,9 @@ impl HubScreen {
         self.settings.update(dt);
         if let Some(d) = &mut self.detail {
             d.update(dt);
+        }
+        if let Some((_, p)) = &mut self.picker {
+            p.update(dt);
         }
     }
 
@@ -1153,6 +1330,7 @@ impl HubScreen {
         logo: Option<u32>,
         symbols: Option<u32>,
     ) {
+        let from = text.quads().len();
         let s = &self.scale;
         shapes.glass_rect(s, self.window, WINDOW_RADIUS, WINDOW_TINT, 0.6);
         if let Some(logo) = logo {
@@ -1210,6 +1388,16 @@ impl HubScreen {
                     }
                 }
                 detail.draw(shapes, text, atlas);
+                if let Some((_, picker)) = &self.picker {
+                    // Over the window, veiled, as a card of its own.
+                    shapes.set_clip(Clip::NONE);
+                    text.set_clip(Clip::NONE);
+                    shapes.rounded(s, self.window, WINDOW_RADIUS, PICKER_VEIL);
+                    let p = picker.panel();
+                    let cover = [p.x, p.y, p.x + p.w, p.y + p.h].map(|v| v * s.px);
+                    text.colour_cover(from, 1.0 - PICKER_VEIL[3], cover);
+                    picker.draw(shapes, text, atlas);
+                }
             }
             (HubTab::Modules, None) => self.draw_lanes(shapes, text, atlas, symbols),
             (HubTab::Settings, _) => self.settings.draw(shapes, text, atlas),
@@ -1370,7 +1558,7 @@ impl HubScreen {
 /// A button of the window: a glass slab with its label, lit, pressed and focused as
 /// `look` says; a disabled one is dim and still.
 #[allow(clippy::too_many_arguments)]
-fn draw_slab_button(
+pub(super) fn draw_slab_button(
     shapes: &mut ShapeList,
     text: &mut TextList,
     atlas: Option<&GlyphAtlas>,
@@ -1401,6 +1589,7 @@ fn draw_slab_button(
 
 #[cfg(test)]
 mod tests {
+    use super::super::colour_picker::Part;
     use super::super::{Shape, WEIGHTS};
     use super::*;
 
@@ -1443,6 +1632,12 @@ mod tests {
                 }],
             }],
             info: vec![("About".into(), "A paragraph. ".repeat(30))],
+            colour_presets: vec![
+                ("Crimson".into(), 0xFFCF_2846),
+                ("White".into(), 0xFFFF_FFFF),
+                ("Gold".into(), 0xFFFF_AA00),
+            ],
+            recent_colours: Vec::new(),
         }
     }
 
@@ -1761,5 +1956,143 @@ mod tests {
             shapes.shapes().iter().filter(|s| s.image.is_some()).count(),
             1
         );
+    }
+    /// A window of two modules, the first with a colour after its switch.
+    fn with_colour() -> (HubScreen, Fonts) {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut spec = spec(&[2]);
+        spec.modules[0].settings.push(SettingSpec {
+            label: "Text Colour".into(),
+            detail: String::new(),
+            control: ControlSpec::Colour,
+            value: 0xFFFF_FFFF,
+        });
+        (HubScreen::new(UiScale::new(1600, 900), &fonts, spec), fonts)
+    }
+
+    #[test]
+    fn a_colour_row_opens_the_picker_which_has_the_keys_until_it_closes() {
+        let (mut hub, fonts) = with_colour();
+        hub.open_module(Some(0), &fonts);
+        // Show, Background, then the colour's row: Enter opens the picker, its focus
+        // showing on the square.
+        for _ in 0..3 {
+            hub.key(HubKey::Down, true, &fonts);
+        }
+        assert_eq!(hub.key(HubKey::Activate, true, &fonts), None);
+        assert_eq!(
+            hub.key(HubKey::Activate, false, &fonts),
+            Some(HubEvent::Turned)
+        );
+        let picker = hub.picker().unwrap();
+        assert_eq!(
+            (picker.focus(), picker.colour()),
+            ((Part::Square, true), 0xFFFF_FFFF)
+        );
+        assert!(inside(hub.window(), picker.panel()));
+        // The keys are the picker's: the tabs stay; an arrow changes the colour at once.
+        hub.key(HubKey::TabRight, true, &fonts);
+        assert_eq!(hub.tab(), HubTab::Modules);
+        let e = hub.key(HubKey::Down, true, &fonts);
+        let darker = hub.picker().unwrap().colour();
+        assert_ne!(darker, 0xFFFF_FFFF);
+        let set = HubEvent::ModuleSetting {
+            module: 0,
+            setting: 1,
+            value: darker as usize,
+        };
+        assert_eq!(e, Some(set));
+        assert_eq!(hub.spec.modules[0].settings[1].value, darker as usize);
+        assert_eq!(hub.detail.as_ref().unwrap().value(2), Some(darker as usize));
+        // Escape closes it, not the module's page: the colour is the first of those
+        // picked last, the focus back on its row.
+        assert_eq!(
+            hub.key(HubKey::Back, true, &fonts),
+            Some(HubEvent::ColourUsed(darker))
+        );
+        hub.key(HubKey::Back, false, &fonts);
+        assert!(hub.picker().is_none() && hub.open() == Some(0));
+        assert_eq!(hub.spec.recent_colours, [darker]);
+        let rows = hub.detail.as_ref().unwrap();
+        assert_eq!(
+            (rows.focused(), rows.states.focus_visible()),
+            (Some(2), true)
+        );
+        // Opened by the pointer on the row; a click outside it closes it, and the
+        // window's own buttons under that click take nothing. Unchanged, nothing is
+        // picked.
+        let f = hub.module_frame;
+        let row = (f.x + 40.0, f.y + 2.0 * 68.0 + 30.0);
+        assert_eq!(
+            click(&mut hub, &fonts, row.0, row.1),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.picker().unwrap().focus(), (Part::Square, false));
+        let done = hub.done_rect();
+        hub.pointer(Some((done.x + 4.0, done.y + 4.0)));
+        assert_eq!(
+            hub.mouse_down(done.x + 4.0, done.y + 4.0),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.mouse_up(done.x + 4.0, done.y + 4.0, &fonts), None);
+        assert!(hub.picker().is_none() && hub.open() == Some(0));
+        assert_eq!(hub.spec.recent_colours, [darker]);
+        // Opened by the pointer and left by the keys: the row's focus shows.
+        click(&mut hub, &fonts, row.0, row.1);
+        for key in [HubKey::Next, HubKey::Back] {
+            hub.key(key, true, &fonts);
+            hub.key(key, false, &fonts);
+        }
+        let rows = hub.detail.as_ref().unwrap();
+        assert!(hub.picker().is_none());
+        assert_eq!(
+            (rows.focused(), rows.states.focus_visible()),
+            (Some(2), true)
+        );
+        // A drag on the square is the setting's as it goes.
+        click(&mut hub, &fonts, row.0, row.1);
+        let sq = hub.picker().unwrap().square_rect();
+        // (Dragged past its corner: held at it.)
+        let (x, y) = (sq.x + sq.w + 5.0, sq.y - 5.0);
+        hub.pointer(Some((sq.x + 1.0, sq.y + 1.0)));
+        let e = hub.mouse_down(sq.x + 1.0, sq.y + 1.0);
+        assert!(matches!(
+            e,
+            Some(HubEvent::ModuleSetting { setting: 1, .. })
+        ));
+        assert!(hub.dragging());
+        let e = hub.pointer(Some((x, y)));
+        let red = HubEvent::ModuleSetting {
+            module: 0,
+            setting: 1,
+            value: 0xFFFF_0000,
+        };
+        assert_eq!(e, Some(red));
+        hub.wheel(1.0, 0.0, false);
+        assert_eq!(hub.mouse_up(x, y, &fonts), None);
+        assert!(!hub.dragging() && hub.picker().is_some());
+        // It is drawn over the rows, the window veiled under it.
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        hub.draw(&mut shapes, &mut text, None, Some(3), None);
+        let all = shapes.shapes();
+        let px = |r: Rect| super::super::px_rect(&hub.scale, r);
+        let veil = all
+            .iter()
+            .position(|s| s.rect == px(hub.window()) && s.fill == PICKER_VEIL);
+        let panel = all
+            .iter()
+            .position(|s| s.glass && s.rect == px(hub.picker().unwrap().panel()));
+        assert!(veil.unwrap() < panel.unwrap(), "{veil:?} {panel:?}");
+        // Going back to the slabs puts it away; so does the window closing (the client
+        // asks it first what was picked).
+        hub.open_module(None, &fonts);
+        assert!(hub.picker().is_none());
+        assert_eq!(hub.close_picker(), None);
+        hub.open_module(Some(0), &fonts);
+        click(&mut hub, &fonts, row.0, row.1);
+        assert_eq!(hub.close_picker(), Some(HubEvent::Turned));
+        // Rows of other kinds open nothing.
+        click(&mut hub, &fonts, row.0, f.y + 68.0 + 30.0);
+        assert!(hub.picker().is_none());
     }
 }

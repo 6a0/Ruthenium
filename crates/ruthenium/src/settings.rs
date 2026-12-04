@@ -16,6 +16,7 @@ use ruthenium_render::weather;
 use ruthenium_sim::input::MouseOptions;
 use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
+use ruthenium_ui::modern::colour_picker::RECENT;
 use ruthenium_ui::modern::{ControlSpec, SectionSpec, SettingSpec};
 
 use crate::vanilla_options::VanillaOptions;
@@ -262,6 +263,10 @@ pub struct Settings {
     pub allow_server_listing: bool,
     /// How the chat is drawn: its opacities, size, spacing, width and heights.
     pub chat: ChatOptions,
+    /// The colours picked last in Ruthenium Options' colour picker, newest first (at
+    /// most [`RECENT`]). Kept here, not in a HUD profile: they are the player's, whatever
+    /// profile is in use.
+    pub recent_colours: Vec<u32>,
 }
 
 /// Skin Customization: the parts of the skin shown (`PlayerModelPart`'s bits: cape,
@@ -388,6 +393,7 @@ impl Default for Settings {
             skin: SkinOptions::default(),
             allow_server_listing: true,
             chat: ChatOptions::default(),
+            recent_colours: Vec::new(),
         }
     }
 }
@@ -854,6 +860,23 @@ impl Settings {
                     height_focused: unit("height_focused", c.height_focused),
                     height_unfocused: unit("height_unfocused", c.height_unfocused),
                 }
+            },
+            recent_colours: {
+                let listed = section("colour_picker")
+                    .and_then(|t| t.get("recent"))
+                    .and_then(toml::Value::as_array);
+                let mut recent = Vec::new();
+                for c in listed
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .filter_map(ruthenium_mods::colour::parse)
+                {
+                    if !recent.contains(&c) && recent.len() < RECENT {
+                        recent.push(c);
+                    }
+                }
+                recent
             },
         })
     }
@@ -1638,6 +1661,22 @@ impl Settings {
             chat_look = self.chat_toml(),
         ) + &self.sound.toml_section()
             + &self.skin_toml()
+            + &self.colour_picker_toml()
+    }
+
+    /// The `[colour_picker]` section: the colours picked last.
+    fn colour_picker_toml(&self) -> String {
+        let listed: Vec<String> = self
+            .recent_colours
+            .iter()
+            .map(|&c| toml::Value::String(ruthenium_mods::colour::format(c)).to_string())
+            .collect();
+        format!(
+            "\n[colour_picker]\n\
+             # The colours picked last in Ruthenium Options, newest first (at most {RECENT}).\n\
+             recent = [{}]\n",
+            listed.join(", ")
+        )
     }
 
     /// What the server is told of the options (`Options.buildPlayerInformation`): the
@@ -2359,6 +2398,7 @@ mod tests {
                 height_focused: 0.5,
                 height_unfocused: 0.0,
             },
+            recent_colours: vec![0xFFFF_AA00, 0x4000_FF00],
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -2496,6 +2536,7 @@ vsync = true
                 ControlSpec::Switch => 2,
                 ControlSpec::Slider(l) | ControlSpec::Choice(l) => l.len(),
                 ControlSpec::Key { .. } | ControlSpec::Heading | ControlSpec::Button { .. } => 1,
+                ControlSpec::Colour => u32::MAX as usize + 1,
             };
             assert!(spec.value < steps && !spec.label.is_empty(), "{row:?}");
         }
@@ -2825,6 +2866,28 @@ vsync = true
         assert_eq!(rate("[display]\nmax_fps = -5"), None);
         assert_eq!(rate(""), None);
         assert!(Settings::parse("[display\n").is_err());
+    }
+
+    #[test]
+    fn the_colours_picked_last_are_kept_newest_first() {
+        let mut s = Settings::default();
+        assert!(s.to_toml().contains("[colour_picker]\n"));
+        s.recent_colours = vec![0xFFCF_2846, 0x80FF_FFFF, 0xFF00_00AA];
+        let text = s.to_toml();
+        assert!(
+            text.contains("recent = [\"#CF2846\", \"#80FFFFFF\", \"#0000AA\"]\n"),
+            "{text}"
+        );
+        assert_eq!(Settings::parse(&text), Ok(s));
+        // What is no colour, a colour twice, more than are kept: left out.
+        let listed = (0..12).map(|k| format!("\"#0000{k:02X}\""));
+        let text = format!(
+            "[colour_picker]\nrecent = [\"red\", 3, \"#FFFFFF\", \"#ffffff\", {}]\n",
+            listed.collect::<Vec<_>>().join(", ")
+        );
+        let read = Settings::parse(&text).unwrap().recent_colours;
+        assert_eq!(read.len(), RECENT);
+        assert_eq!(&read[..3], [0xFFFF_FFFF, 0xFF00_0000, 0xFF00_0001]);
     }
 
     #[test]
