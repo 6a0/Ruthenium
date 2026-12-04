@@ -438,6 +438,15 @@ pub struct HudCtx<'a> {
     pub hud_parts: PartsShown,
     /// The local time's offset from UTC, in seconds.
     pub utc_offset: i32,
+    /// The client's memory, read now and then while the Memory module is on (`None`:
+    /// not read).
+    pub memory: Option<crate::modules::readouts::MemoryUse>,
+    /// The server's ticks a second as measured from its time packets (`None`: not in a
+    /// world); its target is [`Self::tick_rate`].
+    pub tps: Option<ruthenium_sim::tps::TpsReading>,
+    /// The server's resource packs in use, lowest first, each by its description's
+    /// first line (empty: none) (`None`: not on a server).
+    pub packs: Option<&'a [String]>,
 }
 
 impl<'a> HudCtx<'a> {
@@ -470,6 +479,9 @@ impl<'a> HudCtx<'a> {
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
+            memory: None,
+            tps: None,
+            packs: None,
         }
     }
 }

@@ -16,6 +16,7 @@ pub(crate) mod info;
 pub(crate) mod interface;
 pub(crate) mod interface_extra;
 pub(crate) mod overlays;
+pub(crate) mod readouts;
 pub(crate) mod saturation;
 mod status;
 pub(crate) mod toggle;

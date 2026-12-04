@@ -1330,6 +1330,9 @@ impl Menu {
             preview: view.editing,
             hud_parts,
             utc_offset,
+            memory: None,
+            tps: frame.as_ref().map(|f| f.hud.tps),
+            packs: None,
         };
         let gate = Gate {
             hud_hidden,
