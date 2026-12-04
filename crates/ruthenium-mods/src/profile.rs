@@ -364,7 +364,7 @@ mod tests {
         let armour = by_id("armour_status").unwrap();
         let text = p.to_toml();
         assert!(
-            text.contains("layout = \"vertical\"\nicon = true\nname = true\ntime = true\nsort = \"game\"\nblink = true\nhidden = false\nhide_vanilla = false\ntime_color = \"#808080\"\n"),
+            text.contains("layout = \"vertical\"\nicon = true\nname = true\ntime = true\nsort = \"game\"\nblink = true\nhidden = false\ntime_color = \"#808080\"\n"),
             "{text}"
         );
         assert!(
@@ -372,7 +372,7 @@ mod tests {
             "{text}"
         );
         p.state_mut(effects).enabled = true;
-        p.state_mut(effects).values = vec![0, 1, 3, 1, 0, 1, 0, 2, 0, 1, 1, 0x80AB_CDEF];
+        p.state_mut(effects).values = vec![0, 1, 3, 1, 0, 1, 0, 2, 0, 1, 0x80AB_CDEF];
         p.state_mut(armour).values = vec![1, 0, 0, 1, 1, 0, 1, 2, 1, 10, 0xFF12_3456];
         let text = p.to_toml();
         assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");

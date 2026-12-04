@@ -262,12 +262,6 @@ mod tests {
             scale: 2.0,
         };
         let effects_module = by_id("potion_effects").unwrap();
-        let hide = MODULES[effects_module]
-            .settings()
-            .iter()
-            .position(|s| s.key == "hide_vanilla")
-            .unwrap();
-        p.state_mut(effects_module).values[hide] = 1;
         let server = ServerPolicy::default();
         let gate = |hud_hidden| Gate {
             hud_hidden,

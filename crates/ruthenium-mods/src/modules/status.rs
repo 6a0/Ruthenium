@@ -54,8 +54,7 @@ const EFFECTS_TIME: usize = LINE_SETTINGS + 3;
 const EFFECTS_SORT: usize = LINE_SETTINGS + 4;
 const EFFECTS_BLINK: usize = LINE_SETTINGS + 5;
 const EFFECTS_HIDDEN: usize = LINE_SETTINGS + 6;
-const EFFECTS_HIDE_VANILLA: usize = LINE_SETTINGS + 7;
-const EFFECTS_TIME_COLOUR: usize = LINE_SETTINGS + 8;
+const EFFECTS_TIME_COLOUR: usize = LINE_SETTINGS + 7;
 
 /// The colour the inventory writes an effect's time left in (`EffectsInInventory.java:118`).
 const TIME_GREY: u32 = 0xFF80_8080;
@@ -135,7 +134,7 @@ impl HudModule for PotionEffects {
         Placement::new(Anchor::Left, 4.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 9] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 8] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -171,12 +170,6 @@ impl HudModule for PotionEffects {
                 "Effects whose icon the server hides (the game's corner leaves them out)",
                 false,
             ),
-            SettingDef::switch(
-                "hide_vanilla",
-                "Hide the Game's Icons",
-                "The effect icons in the top right corner, while this shows",
-                false,
-            ),
             SettingDef::colour("time_color", "Time Colour", "", TIME_GREY),
         ];
         &SETTINGS
@@ -202,9 +195,8 @@ impl HudModule for PotionEffects {
         }
         let sort = value(EFFECTS_SORT);
         shown.sort_by(|a, b| effects_cmp(sort, a, b));
-        if value(EFFECTS_HIDE_VANILLA) != 0 {
-            p.hide_vanilla_effects();
-        }
+        // While it shows them, the game's own icons in the corner would only repeat them.
+        p.hide_vanilla_effects();
         let (name, time) = (value(EFFECTS_NAME) != 0, value(EFFECTS_TIME) != 0);
         // With nothing else chosen, the icon.
         let icon = value(EFFECTS_ICON) != 0 || !(name || time);
@@ -667,13 +659,11 @@ mod tests {
                 ("\u{221E}", 25.0, 51.0, TIME_GREY),
             ]
         );
-        assert!(!out.effects_hide_vanilla);
-        // Without blinking, with the hidden one, the game's icons hidden, by name, in
-        // a row, names alone.
+        assert!(out.effects_hide_vanilla);
+        // Without blinking, with the hidden one, by name, in a row, names alone.
         let mut v = values.clone();
         v[EFFECTS_BLINK] = 0;
         v[EFFECTS_HIDDEN] = 1;
-        v[EFFECTS_HIDE_VANILLA] = 1;
         v[EFFECTS_SORT] = 2;
         v[EFFECTS_LAYOUT] = 1;
         v[EFFECTS_TIME] = 0;
