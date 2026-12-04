@@ -55,6 +55,8 @@ pub struct HudState {
     last_highlight: Stack,
     /// `ItemStack.popTime` of the stacks in the hotbar, by slot.
     pop: [i32; SLOTS],
+    /// The player's own hits the server took, and its hurts, by this count's ticks.
+    pub hits: crate::hits::HitLog,
 }
 
 /// `Hud.tickCount` is the client's, not a connection's: `Minecraft.gui` outlives
@@ -337,6 +339,8 @@ pub struct HudRecord {
     /// Counts of the modern PvP kit consumables across the entire inventory.
     pub kit: [KitCount; KIT_COUNT],
     pub texts: HudTexts,
+    /// The player's own hits the server took, and its hurts, by [`Self::ticks`].
+    pub hits: crate::hits::HitLog,
 }
 
 impl Default for HudRecord {
@@ -380,6 +384,7 @@ impl Default for HudRecord {
             active_cooldowns: Vec::new(),
             kit: std::array::from_fn(|_| KitCount::default()),
             texts: HudTexts::default(),
+            hits: crate::hits::HitLog::default(),
         }
     }
 }
@@ -411,6 +416,7 @@ impl HudRecord {
         let p = player;
         let mode = p.game_type();
         self.ticks = state.ticks;
+        self.hits = state.hits;
         self.survival = mode == play::SURVIVAL || mode == play::ADVENTURE;
         self.spectator = mode == play::SPECTATOR;
         self.hardcore = hardcore;

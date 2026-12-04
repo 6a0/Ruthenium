@@ -2285,6 +2285,17 @@ impl Game {
         crate::sound::damage_effects(&entry.id, data).to_owned()
     }
 
+    /// Whether the damage type of network id `id` is `minecraft:thorns`: what armour
+    /// does to its wearer's attacker, no hit of the wearer's.
+    fn hits_thorns(&self, id: i32) -> bool {
+        self.configured
+            .registries
+            .iter()
+            .find(|(r, _)| r == "minecraft:damage_type")
+            .and_then(|(_, e)| e.get(usize::try_from(id).ok()?))
+            .is_some_and(|entry| entry.id == "minecraft:thorns")
+    }
+
     /// The player entity type's network id.
     fn player_type(&self) -> i32 {
         ruthenium_data::v26_3::registries::EntityType::Player as i32
@@ -3283,6 +3294,12 @@ impl Game {
             } => {
                 // `hurtTo` and the food data.
                 if let Some(w) = &mut self.world {
+                    // Less health than the server set before is a hurt to the Combo
+                    // Counter (one with no damage event: a stronger hit within the
+                    // invulnerable ticks).
+                    if w.player.first_person.health_was_set() && health < w.player.health {
+                        self.hud.hits.hurt(self.hud.ticks());
+                    }
                     w.player.hurt_to(health);
                     w.player.food = food;
                     w.player.saturation = saturation;
@@ -3490,6 +3507,9 @@ impl Game {
             }
             play::Clientbound::EntityEvent { entity_id, event } => {
                 self.particle_entity_event(entity_id, event);
+                if event == crate::sound::ENTITY_EVENT_DEATH {
+                    self.hud.hits.died(entity_id, self.hud.ticks());
+                }
                 // The totem's sound is the packet listener's, for any entity.
                 if let Some(w) = &self.world {
                     if event == crate::sound::ENTITY_EVENT_TOTEM {
@@ -3636,9 +3656,15 @@ impl Game {
             play::Clientbound::DamageEvent {
                 entity_id,
                 source_type,
+                cause,
+                direct,
             } => {
                 let effects = self.damage_effects(source_type);
+                let thorns = self.hits_thorns(source_type);
                 if let Some(w) = &mut self.world {
+                    let tick = self.hud.ticks();
+                    let own = w.player.entity_id;
+                    (self.hud.hits).damage_event(own, tick, entity_id, cause, direct, thorns);
                     if entity_id == w.player.entity_id {
                         w.player.handle_damage_event();
                         self.sounds.hurt(&w.player, &effects);
@@ -4743,8 +4769,58 @@ mod tests {
         r.packet(play::Clientbound::DamageEvent {
             entity_id: f.player.entity_id,
             source_type: 0,
+            cause: -1,
+            direct: -1,
         });
         assert_eq!(r.frame(1).hud.damage_cooldown, 20);
+    }
+
+    /// The player's own hits as the damage events say them, and its kills and hurts,
+    /// reach the HUD's record by the HUD's ticks.
+    #[test]
+    fn the_players_hits_are_the_servers_damage_events() {
+        let mut r = start(None);
+        let f = r.frame(10);
+        let me = f.player.entity_id;
+        let zombie = me + 100;
+        let hit = |entity_id, cause, direct| play::Clientbound::DamageEvent {
+            entity_id,
+            source_type: 0,
+            cause,
+            direct,
+        };
+        r.packet(hit(zombie, me, me));
+        let f = r.frame(1);
+        let landed = f.hud.hits.last.expect("a hit");
+        assert_eq!((landed.target, landed.killed), (zombie, false));
+        assert!(landed.tick <= f.hud.ticks && landed.tick >= f.hud.ticks - 1);
+        assert_eq!(f.hud.hits.last_melee, Some(landed));
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 1);
+        // Its death right after: a kill.
+        r.packet(play::Clientbound::EntityEvent {
+            entity_id: zombie,
+            event: 3,
+        });
+        assert!(r.frame(1).hud.hits.last.unwrap().killed);
+        // Another's hit is none of the player's.
+        r.packet(hit(zombie + 1, zombie, zombie));
+        r.packet(hit(zombie, me, me));
+        let f = r.frame(1);
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 2);
+        // Less health than the server set before is a hurt; the first health is not.
+        let health = |health| play::Clientbound::SetHealth {
+            health,
+            food: 20,
+            saturation: 5.0,
+        };
+        r.packet(health(20.0));
+        let f = r.frame(1);
+        assert_eq!(f.hud.hits.last_hurt, None);
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 2);
+        r.packet(health(15.0));
+        let f = r.frame(1);
+        assert!(f.hud.hits.last_hurt.is_some());
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 0);
     }
 
     #[test]

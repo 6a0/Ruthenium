@@ -50,6 +50,7 @@ pub mod first_person;
 pub mod fluid;
 pub mod fov;
 pub mod handoff;
+pub mod hits;
 pub mod hud;
 pub mod hud_text;
 pub mod input;

@@ -1313,6 +1313,10 @@ impl Menu {
                     food: f.hud.food,
                     saturation: f.hud.saturation,
                 }),
+            hits: frame.as_ref().map(|f| ruthenium_mods::Hits {
+                log: f.hud.hits,
+                ticks: f.hud.ticks,
+            }),
             preview: view.editing,
             hud_parts,
             utc_offset,

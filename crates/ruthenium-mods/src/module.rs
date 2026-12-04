@@ -376,6 +376,14 @@ pub struct Nourishment {
     pub saturation: f32,
 }
 
+/// The player's own hits the server took, as the frame's last tick left them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hits {
+    pub log: ruthenium_sim::hits::HitLog,
+    /// The HUD's tick count then, which the log's ticks are counted by.
+    pub ticks: i32,
+}
+
 /// What the modules may read. A value that is not known is `None`: its module shows
 /// nothing then, except in the editor ([`HudCtx::preview`]).
 #[derive(Debug, Clone, Copy)]
@@ -422,6 +430,8 @@ pub struct HudCtx<'a> {
     /// The food and the saturation, where the game draws the food row (`None`: not in a
     /// world, out of survival and adventure, riding something alive).
     pub nourishment: Option<Nourishment>,
+    /// The player's own hits and hurts (`None`: not in a world).
+    pub hits: Option<Hits>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -456,6 +466,7 @@ impl<'a> HudCtx<'a> {
             kit: None,
             toggles: None,
             nourishment: None,
+            hits: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,

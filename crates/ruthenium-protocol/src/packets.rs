@@ -1769,10 +1769,15 @@ pub mod play {
             y_head_rot: i8,
         },
         /// `ClientboundDamageEventPacket`: an entity was hurt, with the kind of damage (its
-        /// id in the `damage_type` registry; who and what caused it are not read).
+        /// id in the `damage_type` registry), who caused it (`DamageSource.getEntity`:
+        /// the attacker, a projectile's owner) and what dealt it (`getDirectEntity`: the
+        /// attacker, the projectile), each -1 for none (the packet sends them one
+        /// higher, `readOptionalEntityId`). Where it came from is not read.
         DamageEvent {
             entity_id: i32,
             source_type: i32,
+            cause: i32,
+            direct: i32,
         },
         /// `ClientboundHurtAnimationPacket`: an entity flinches; `yaw` is where what
         /// hurt it came from, in degrees from the way it faces.
@@ -2510,15 +2515,16 @@ pub mod play {
                 C::DamageEvent => {
                     let entity_id = r.varint()?;
                     let source_type = r.varint()?;
-                    // Who and what caused it (one above their ids), and where it came
-                    // from.
-                    for _ in 0..2 {
-                        r.varint()?;
-                    }
+                    // Who and what caused it, one above their ids
+                    // (ClientboundDamageEventPacket.java:47), and where it came from.
+                    let cause = r.varint()?.wrapping_sub(1);
+                    let direct = r.varint()?.wrapping_sub(1);
                     optional(&mut r, vec3)?;
                     Clientbound::DamageEvent {
                         entity_id,
                         source_type,
+                        cause,
+                        direct,
                     }
                 }
                 C::HurtAnimation => Clientbound::HurtAnimation {
@@ -4322,16 +4328,27 @@ mod tests {
                 duration: 13
             }
         );
+        // Hurt by entity 7 through entity 8 (each sent one higher); then by nothing.
         let hurt = play::Clientbound::DamageEvent {
             entity_id: 5,
             source_type: 1,
+            cause: 7,
+            direct: 8,
         };
-        assert_eq!(decode(pl::Clientbound::DamageEvent, &[5, 1, 8, 0, 0]), hurt);
+        assert_eq!(decode(pl::Clientbound::DamageEvent, &[5, 1, 8, 9, 0]), hurt);
         let mut from = vec![5, 1, 0, 0, 1];
         for c in [1.0, 2.0, 3.0] {
             wire::write_f64(&mut from, c);
         }
-        assert_eq!(decode(pl::Clientbound::DamageEvent, &from), hurt);
+        assert_eq!(
+            decode(pl::Clientbound::DamageEvent, &from),
+            play::Clientbound::DamageEvent {
+                entity_id: 5,
+                source_type: 1,
+                cause: -1,
+                direct: -1,
+            }
+        );
         let mut b = vec![5];
         wire::write_f32(&mut b, 90.0);
         assert_eq!(

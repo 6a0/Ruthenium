@@ -29,6 +29,7 @@ pub mod snap;
 
 pub use editor::Editor;
 pub use layout::{Layout, Placed, View, lay_out};
+pub use module::Hits;
 pub use module::{
     Category, DataReq, Equipment, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind,
     MODULES, Measure, Nourishment, Painter, Policy, ServerPolicy, SettingDef, StatusEffect,
