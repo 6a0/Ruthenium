@@ -256,6 +256,24 @@ uint line_colour(uint at) {
     return frame_words[at + 7u];
 }
 
+// One box of the outline's shape, its faces filled: record number gl_InstanceIndex from the offset in push constants.
+#define OUTLINE_BOX_WORDS 7u
+
+// Its lowest corner, in blocks relative to the camera.
+vec3 outline_box_min(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]));
+}
+
+// Its faces' colour: red in the low byte, then green, blue and alpha.
+uint outline_box_colour(uint at) {
+    return frame_words[at + 3u];
+}
+
+// Its highest corner.
+vec3 outline_box_max(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]), uintBitsToFloat(frame_words[at + 6u]));
+}
+
 // One quad of the cracks in a block being broken: record number gl_InstanceIndex from the offset in push constants.
 #define CRACK_WORDS 20u
 

@@ -34,7 +34,7 @@ mod weather_golden;
 pub use atmosphere::{AtmosphereOptions, Fog, FogInputs, Medium, fog, rain_fog_target};
 pub use backdrop::Veil;
 pub use block_entity::renderer::ViewOptions;
-pub use block_marks::{MarkStats, STAGES as CRACK_STAGES};
+pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hud::{HudParams, HudStats};
@@ -676,6 +676,8 @@ pub struct Renderer {
     block_outline: bool,
     /// High Contrast Block Outlines.
     high_contrast_outline: bool,
+    /// The Block Overlay module's outline, while it is on.
+    block_overlay: Option<BlockOverlay>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
     view_options: ViewOptions,
@@ -819,6 +821,7 @@ impl Renderer {
             marks: None,
             block_outline: true,
             high_contrast_outline: false,
+            block_overlay: None,
             show_hand: true,
             view_options: ViewOptions::default(),
             hud: None,
@@ -1037,6 +1040,7 @@ impl Renderer {
         let mut marks = BlockMarks::new(fresh.cracks);
         marks.set_outline(self.block_outline);
         marks.set_high_contrast(self.high_contrast_outline);
+        marks.set_overlay(self.block_overlay);
         self.marks = Some(marks);
         // Without its picture, water is in front of nothing.
         self.underwater = fresh.underwater;
@@ -1321,6 +1325,14 @@ impl Renderer {
         self.high_contrast_outline = on;
         if let Some(m) = &mut self.marks {
             m.set_high_contrast(on);
+        }
+    }
+
+    /// The Block Overlay module's outline in place of the game's (`None`: the game's).
+    pub fn set_block_overlay(&mut self, overlay: Option<BlockOverlay>) {
+        self.block_overlay = overlay;
+        if let Some(m) = &mut self.marks {
+            m.set_overlay(overlay);
         }
     }
 

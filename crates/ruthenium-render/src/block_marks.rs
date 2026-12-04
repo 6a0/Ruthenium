@@ -8,7 +8,7 @@ use ruthenium_assets::model::Layer;
 use ruthenium_assets::model::{BakedQuad, ModelPart};
 use ruthenium_gpu::{FrameData, Pass, TextureId, TextureTable, UploadRing};
 use ruthenium_prepare::exporters::ModelFace;
-use ruthenium_shaders::interface::{CRACK, LINE};
+use ruthenium_shaders::interface::{CRACK, LINE, OUTLINE_BOX};
 use ruthenium_sim::blocks::{offset as block_offset, seed};
 use ruthenium_sim::scene::{Frame, Terrain};
 
@@ -34,23 +34,56 @@ const OUTLINE_HIGH_CONTRAST: u32 = 0xFFE1_FF57;
 const OUTLINE_UNDER: u32 = 0xFF00_0000;
 const UNDER_WIDTH: f32 = 7.0;
 
-/// What is drawn of the outline's edges, in order: each edge's width and colour (with
-/// High Contrast Block Outlines, the wide black edges first, then the cyan ones).
-fn outline_strokes(
-    lines: &[[[f32; 3]; 2]],
+/// The Block Overlay module's outline, in place of the game's while it is on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockOverlay {
+    /// The edges' colour (`0xAARRGGBB`); `None`: no edges.
+    pub outline: Option<u32>,
+    /// The edges' width, as a share of the game's.
+    pub width: f32,
+    /// The colour the faces of the block's shape are tinted (`0xAARRGGBB`), if they are.
+    pub fill: Option<u32>,
+    /// Drawn over what is in front of it, after everything of the world.
+    pub through: bool,
+}
+
+/// `0xAARRGGBB` as the shaders read a colour: red in the low byte.
+fn abgr(argb: u32) -> u32 {
+    (argb & 0xFF00_FF00) | ((argb >> 16) & 0xFF) | ((argb & 0xFF) << 16)
+}
+
+/// How the outline's edges are drawn, in order: a width and a colour for each time they
+/// are (with High Contrast Block Outlines, wide and black, then cyan; with the Block
+/// Overlay module, as it says, once or not at all).
+fn stroke_styles(
     width: f32,
     high_contrast: bool,
-) -> impl Iterator<Item = (&[[f32; 3]; 2], f32, u32)> {
-    let under = lines
-        .iter()
-        .filter(move |_| high_contrast)
-        .map(|l| (l, UNDER_WIDTH, OUTLINE_UNDER));
+    overlay: Option<&BlockOverlay>,
+) -> [Option<(f32, u32)>; 2] {
+    if let Some(o) = overlay {
+        return [None, o.outline.map(|c| (width * o.width, abgr(c)))];
+    }
     let colour = if high_contrast {
         OUTLINE_HIGH_CONTRAST
     } else {
         OUTLINE
     };
-    under.chain(lines.iter().map(move |l| (l, width, colour)))
+    [
+        high_contrast.then_some((UNDER_WIDTH, OUTLINE_UNDER)),
+        Some((width, colour)),
+    ]
+}
+
+/// What is drawn of the outline's edges, in order: each edge's width and colour, all of
+/// the edges in the first style, then in the second.
+fn outline_strokes(
+    lines: &[[[f32; 3]; 2]],
+    styles: [Option<(f32, u32)>; 2],
+) -> impl Iterator<Item = (&[[f32; 3]; 2], f32, u32)> {
+    styles
+        .into_iter()
+        .flatten()
+        .flat_map(move |(width, colour)| lines.iter().map(move |l| (l, width, colour)))
 }
 /// A block's cracks are drawn as far as this from the camera, in blocks, squared.
 const CRACKS_WITHIN: f64 = 1024.0;
@@ -116,8 +149,12 @@ pub(crate) struct BlockMarks {
     show_outline: bool,
     /// High Contrast Block Outlines.
     high_contrast: bool,
+    overlay: Option<BlockOverlay>,
     /// The outline's edges, each from the camera, and whether its block is seen through.
     lines: Vec<[[f32; 3]; 2]>,
+    /// The boxes of its shape, each its two corners from the camera, while they are
+    /// filled.
+    boxes: Vec<[[f32; 3]; 2]>,
     outline_translucent: bool,
     width: f32,
     /// The cracks in blocks that are not seen through, and in those that are.
@@ -150,7 +187,9 @@ impl BlockMarks {
             stages,
             show_outline: true,
             high_contrast: false,
+            overlay: None,
             lines: Vec::new(),
+            boxes: Vec::new(),
             outline_translucent: false,
             width: 2.5,
             cracks: [Vec::new(), Vec::new()],
@@ -166,6 +205,11 @@ impl BlockMarks {
     /// High Contrast Block Outlines (`highContrastBlockOutline`).
     pub fn set_high_contrast(&mut self, on: bool) {
         self.high_contrast = on;
+    }
+
+    /// The Block Overlay module's outline (`None`: the game's).
+    pub fn set_overlay(&mut self, overlay: Option<BlockOverlay>) {
+        self.overlay = overlay;
     }
 
     /// Takes a resource reload's pictures of the stages in place of the ones it has
@@ -190,6 +234,7 @@ impl BlockMarks {
     /// A frame with nothing to draw.
     pub fn gather_nothing(&mut self) {
         self.lines.clear();
+        self.boxes.clear();
         self.cracks.iter_mut().for_each(Vec::clear);
         self.records = None;
         self.stats = MarkStats::default();
@@ -218,6 +263,14 @@ impl BlockMarks {
                     .iter()
                     .map(|ends| ends.map(|p| std::array::from_fn(|i| from[i] + p[i]))),
             );
+            if self.overlay.is_some_and(|o| o.fill.is_some()) {
+                self.boxes.extend(target.boxes.iter().map(|b| {
+                    [
+                        std::array::from_fn(|i| from[i] + b[i]),
+                        std::array::from_fn(|i| from[i] + b[3 + i]),
+                    ]
+                }));
+            }
             parts_of(table, target.state, target.pos, &mut parts);
             self.outline_translucent = is_translucent(&parts);
         }
@@ -292,6 +345,12 @@ impl BlockMarks {
         self.stats.cracked += u32::from(count > 0);
     }
 
+    /// Whether the outline is drawn after the terrain that is seen through: its block is
+    /// seen through, or it is drawn over what is in front of it (after everything).
+    fn outline_late(&self) -> bool {
+        self.outline_translucent || self.overlay.is_some_and(|o| o.through)
+    }
+
     /// Draws what of the gathered is drawn `when`, into `pass`, in `fog`; `size` is the
     /// target's, in pixels.
     ///
@@ -309,13 +368,14 @@ impl BlockMarks {
         size: [f32; 2],
         when: When,
     ) {
+        let late = self.outline_late();
         let (cracks, outline) = match when {
             When::Solid => (Some(0), false),
-            When::BeforeTranslucent => (Some(1), !self.outline_translucent),
-            When::AfterTranslucent => (None, self.outline_translucent),
+            When::BeforeTranslucent => (Some(1), !late),
+            When::AfterTranslucent => (None, late),
         };
         let cracks = cracks.filter(|&of| !self.cracks[of].is_empty());
-        let outline = outline && !self.lines.is_empty();
+        let outline = outline && !(self.lines.is_empty() && self.boxes.is_empty());
         if cracks.is_none() && !outline {
             return;
         }
@@ -377,25 +437,55 @@ impl BlockMarks {
             }
         }
         if outline {
-            let strokes = self.lines.len() * if self.high_contrast { 2 } else { 1 };
-            let count = strokes.min(room(frame_data, LINE.bytes()));
-            if let Some((first, bytes)) = frame_data
-                .alloc(count as u32 * LINE.words(), 4)
-                .filter(|_| count > 0)
-            {
-                let drawn = outline_strokes(&self.lines, self.width, self.high_contrast);
-                for ((line, width, colour), record) in drawn.zip(bytes.as_chunks_mut::<32>().0) {
-                    write_line(record, line, width, colour);
-                }
+            let through = self.overlay.is_some_and(|o| o.through);
+            let push = |first: u32| {
                 let mut push = [0u8; MODEL_PUSH_BYTES + 8];
                 push[..MODEL_PUSH_BYTES]
                     .copy_from_slice(&model_push([records.0, records.1, first, 1], fog));
                 push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4]
                     .copy_from_slice(&size[0].to_ne_bytes());
                 push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
+                push
+            };
+            // The Block Overlay's faces first, under the edges.
+            let fill = self.overlay.and_then(|o| o.fill).map(abgr);
+            let count = self.boxes.len().min(room(frame_data, OUTLINE_BOX.bytes()));
+            if let Some(colour) = fill
+                && let Some((first, bytes)) = frame_data
+                    .alloc(count as u32 * OUTLINE_BOX.words(), 4)
+                    .filter(|_| count > 0)
+            {
+                for (b, record) in self.boxes.iter().zip(bytes.as_chunks_mut::<28>().0) {
+                    write_box(record, b, colour);
+                }
+                let pipeline = if through {
+                    PipelineId::OutlineFillThrough
+                } else {
+                    PipelineId::OutlineFill
+                };
+                // SAFETY: the push constants are outline_fill.vert's (outline.vert's) and
+                // the records they point at were written just above.
+                unsafe { pass.draw(pipeline.index(), &push(first), 36, count as u32) };
+            }
+            let styles = stroke_styles(self.width, self.high_contrast, self.overlay.as_ref());
+            let strokes = self.lines.len() * styles.iter().flatten().count();
+            let count = strokes.min(room(frame_data, LINE.bytes()));
+            if let Some((first, bytes)) = frame_data
+                .alloc(count as u32 * LINE.words(), 4)
+                .filter(|_| count > 0)
+            {
+                let drawn = outline_strokes(&self.lines, styles);
+                for ((line, width, colour), record) in drawn.zip(bytes.as_chunks_mut::<32>().0) {
+                    write_line(record, line, width, colour);
+                }
+                let pipeline = if through {
+                    PipelineId::OutlineThrough
+                } else {
+                    PipelineId::Outline
+                };
                 // SAFETY: the push constants are outline.vert's and the records they
                 // point at were written just above.
-                unsafe { pass.draw(PipelineId::Outline.index(), &push, 6, count as u32) };
+                unsafe { pass.draw(pipeline.index(), &push(first), 6, count as u32) };
             }
         }
     }
@@ -463,6 +553,22 @@ fn model_crack(
     words
 }
 
+/// A box's record: its two corners and its faces' colour (red in the low byte).
+fn write_box(bytes: &mut [u8; 28], [low, high]: &[[f32; 3]; 2], colour: u32) {
+    let mut put = |word: u32, value: [u8; 4]| {
+        let at = word as usize * 4;
+        bytes[at..at + 4].copy_from_slice(&value);
+    };
+    for i in 0..3 {
+        put(OUTLINE_BOX.offset("min") + i, low[i as usize].to_ne_bytes());
+        put(
+            OUTLINE_BOX.offset("max") + i,
+            high[i as usize].to_ne_bytes(),
+        );
+    }
+    put(OUTLINE_BOX.offset("colour"), colour.to_ne_bytes());
+}
+
 /// A line's record.
 fn write_line(bytes: &mut [u8; 32], [from, to]: &[[f32; 3]; 2], width: f32, colour: u32) {
     let mut put = |word: u32, value: [u8; 4]| {
@@ -511,13 +617,14 @@ mod tests {
     #[test]
     fn high_contrast_outlines_are_cyan_over_wide_black() {
         let lines = [[[0.0; 3], [1.0, 0.0, 0.0]], [[0.0; 3], [0.0, 1.0, 0.0]]];
-        let plain: Vec<(f32, u32)> = outline_strokes(&lines, 2.5, false)
+        let plain: Vec<(f32, u32)> = outline_strokes(&lines, stroke_styles(2.5, false, None))
             .map(|s| (s.1, s.2))
             .collect();
         assert_eq!(plain, [(2.5, 102 << 24); 2]);
-        let strokes: Vec<(usize, f32, u32)> = outline_strokes(&lines, 2.5, true)
-            .map(|(l, w, c)| (lines.iter().position(|x| x == l).unwrap(), w, c))
-            .collect();
+        let strokes: Vec<(usize, f32, u32)> =
+            outline_strokes(&lines, stroke_styles(2.5, true, None))
+                .map(|(l, w, c)| (lines.iter().position(|x| x == l).unwrap(), w, c))
+                .collect();
         // Black under first, then the cyan of vanilla's -11010079 (0xFF57FFE1 ARGB).
         assert_eq!(
             strokes,
@@ -529,6 +636,60 @@ mod tests {
             ]
         );
         assert_eq!(-11010079i32 as u32, 0xFF57_FFE1);
+    }
+
+    #[test]
+    fn the_overlay_takes_the_outlines_place() {
+        let lines = [[[0.0; 3], [1.0, 0.0, 0.0]], [[0.0; 3], [0.0, 1.0, 0.0]]];
+        let overlay = BlockOverlay {
+            outline: Some(0x80FF_A05A),
+            width: 2.0,
+            fill: Some(0x33FF_FFFF),
+            through: false,
+        };
+        // In its colour (red in the low byte), as wide as it says, once: not over High
+        // Contrast's black.
+        let strokes: Vec<(f32, u32)> =
+            outline_strokes(&lines, stroke_styles(2.5, true, Some(&overlay)))
+                .map(|s| (s.1, s.2))
+                .collect();
+        assert_eq!(strokes, [(5.0, 0x805A_A0FF); 2]);
+        let bare = BlockOverlay {
+            outline: None,
+            ..overlay
+        };
+        assert_eq!(
+            outline_strokes(&lines, stroke_styles(2.5, false, Some(&bare))).count(),
+            0
+        );
+        // Over what is in front of it, it comes after the terrain seen through.
+        let mut marks = BlockMarks::new([None; STAGES]);
+        assert!(!marks.outline_late());
+        marks.set_overlay(Some(overlay));
+        assert!(!marks.outline_late());
+        marks.set_overlay(Some(BlockOverlay {
+            through: true,
+            ..overlay
+        }));
+        assert!(marks.outline_late());
+        marks.set_overlay(None);
+        marks.outline_translucent = true;
+        assert!(marks.outline_late());
+    }
+
+    #[test]
+    fn a_box_is_written_where_the_shader_reads_it() {
+        let mut bytes = [0u8; 28];
+        write_box(
+            &mut bytes,
+            &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            abgr(0x33FF_8000),
+        );
+        let word = |i: usize| f32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!([word(0), word(1), word(2)], [1.0, 2.0, 3.0]);
+        assert_eq!([word(4), word(5), word(6)], [4.0, 5.0, 6.0]);
+        assert_eq!(bytes[12..16], [0xFF, 0x80, 0x00, 0x33]);
+        assert_eq!(OUTLINE_BOX.bytes(), 28);
     }
 
     #[test]

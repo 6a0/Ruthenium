@@ -408,6 +408,29 @@ pub const LINE: Record = Record {
     ],
 };
 
+/// One box of the shape of the block the crosshair is on, its faces tinted.
+pub const OUTLINE_BOX: Record = Record {
+    name: "outline_box",
+    doc: "One box of the outline's shape, its faces filled: record number gl_InstanceIndex from the offset in push constants.",
+    fields: &[
+        Field {
+            name: "min",
+            ty: Ty::Vec3,
+            doc: "Its lowest corner, in blocks relative to the camera.",
+        },
+        Field {
+            name: "colour",
+            ty: Ty::Uint,
+            doc: "Its faces' colour: red in the low byte, then green, blue and alpha.",
+        },
+        Field {
+            name: "max",
+            ty: Ty::Vec3,
+            doc: "Its highest corner.",
+        },
+    ],
+};
+
 /// One face of a block that is being broken, with the cracks laid over it.
 pub const CRACK: Record = Record {
     name: "crack",
@@ -637,7 +660,7 @@ pub const PARTICLE: Record = Record {
 };
 
 /// Every record `world.glsl` has accessors for.
-pub const RECORDS: [&Record; 14] = [
+pub const RECORDS: [&Record; 15] = [
     &WORLD,
     &WORLD_MATRIX,
     &SECTION,
@@ -648,6 +671,7 @@ pub const RECORDS: [&Record; 14] = [
     &SHADOW,
     &GLINT,
     &LINE,
+    &OUTLINE_BOX,
     &CRACK,
     &WEATHER,
     &LIT_QUAD,

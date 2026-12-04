@@ -681,6 +681,9 @@ pub struct Target {
     pub state: u32,
     /// The edges of its outline, each as its two ends in blocks from the block's corner.
     pub edges: Arc<[[[f32; 3]; 2]]>,
+    /// The boxes its outline's shape is made of, each its lowest and highest corner
+    /// (`min_x, min_y, min_z, max_x, max_y, max_z`) in blocks from the block's corner.
+    pub boxes: Arc<[[f32; 6]]>,
 }
 
 /// A world clock as of the frame (`ClockNetworkState`, counted on by the ticks).

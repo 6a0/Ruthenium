@@ -1641,7 +1641,22 @@ impl Game {
                 .into_iter()
                 .map(|ends| ends.map(|p| std::array::from_fn(|i| (p[i] + offset[i]) as f32)))
                 .collect();
-            let target = Target { pos, state, edges };
+            let boxes = placed
+                .shape
+                .aabbs()
+                .into_iter()
+                .map(|b| {
+                    let low = std::array::from_fn::<f32, 3, _>(|i| (b.min[i] + offset[i]) as f32);
+                    let high = std::array::from_fn::<f32, 3, _>(|i| (b.max[i] + offset[i]) as f32);
+                    [low[0], low[1], low[2], high[0], high[1], high[2]]
+                })
+                .collect();
+            let target = Target {
+                pos,
+                state,
+                edges,
+                boxes,
+            };
             self.outline = Some((target.clone(), filled));
             Some(target)
         });

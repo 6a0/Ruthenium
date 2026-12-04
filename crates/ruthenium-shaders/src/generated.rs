@@ -52,6 +52,9 @@ pub static OUTLINE_FRAG: Spirv = crate::spirv!("outline.frag");
 /// `glsl/outline.vert`
 pub static OUTLINE_VERT: Spirv = crate::spirv!("outline.vert");
 
+/// `glsl/outline_fill.vert`
+pub static OUTLINE_FILL_VERT: Spirv = crate::spirv!("outline_fill.vert");
+
 /// `glsl/overlay.frag`
 pub static OVERLAY_FRAG: Spirv = crate::spirv!("overlay.frag");
 
@@ -160,6 +163,7 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_SOLID_FRAG,
     &OUTLINE_FRAG,
     &OUTLINE_VERT,
+    &OUTLINE_FILL_VERT,
     &OVERLAY_FRAG,
     &OVERLAY_VERT,
     &PARTICLE_FRAG,

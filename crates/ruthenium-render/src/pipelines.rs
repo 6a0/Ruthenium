@@ -73,6 +73,11 @@ pub enum PipelineId {
     /// on; and the outline of the block the crosshair is on.
     Crack,
     Outline,
+    /// The Block Overlay module's: the outline drawn over what is in front of it, and the
+    /// faces of the block's shape tinted, in their planes or over what is in front.
+    OutlineThrough,
+    OutlineFill,
+    OutlineFillThrough,
     /// The sky drawn before the world, over the cleared target: what covers what is
     /// there (the dome), what is blended over it (a sunrise's glow, the End's sky) and
     /// what adds light to it (the sun, the moon, the stars).
@@ -110,7 +115,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 56] = [
+    pub const ALL: [PipelineId; 59] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -149,6 +154,9 @@ impl PipelineId {
         PipelineId::Shadow,
         PipelineId::Crack,
         PipelineId::Outline,
+        PipelineId::OutlineThrough,
+        PipelineId::OutlineFill,
+        PipelineId::OutlineFillThrough,
         PipelineId::SkyFlat,
         PipelineId::SkyBlend,
         PipelineId::SkyGlow,
@@ -492,6 +500,21 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: false,
             },
+            PipelineId::OutlineThrough => over_world("outline_through", PipelineId::Outline),
+            // Seen from outside only, so that each point of a box is tinted once.
+            PipelineId::OutlineFill => GraphicsDesc {
+                name: "outline_fill",
+                vertex: shaders::OUTLINE_FILL_VERT.words(),
+                fragment: shaders::OUTLINE_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Alpha,
+                vertex_input: None,
+                depth: Depth::TestDecal,
+                cull_back: true,
+            },
+            PipelineId::OutlineFillThrough => {
+                over_world("outline_fill_through", PipelineId::OutlineFill)
+            }
             PipelineId::SkyFlat => sky("sky_flat", Blend::Opaque, Depth::Ignore),
             PipelineId::SkyBlend => sky("sky_blend", Blend::Alpha, Depth::Ignore),
             PipelineId::SkyGlow => sky("sky_glow", Blend::Glow, Depth::Ignore),
