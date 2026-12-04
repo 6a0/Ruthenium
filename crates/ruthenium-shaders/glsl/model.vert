@@ -40,8 +40,6 @@ invariant gl_Position;
 
 const float AMBIENT = 0.4;
 const float POWER = 0.6;
-// How much of its own colour something hurt keeps; the rest is red.
-const float HURT_KEEPS = 178.0 / 255.0;
 // How much primed TNT keeps while it flashes; the rest is white.
 const float FLASH_KEEPS = 63.0 / 255.0;
 // A part's light says more than its two levels: that it flashes white, that its faces
@@ -145,8 +143,10 @@ void main() {
         v_glint_strength = 0.0;
     }
     bool flash = (packed_light & LIGHT_FLASH) != 0u;
-    color.rgb *= hurt ? HURT_KEEPS : flash ? FLASH_KEEPS : 1.0;
-    v_added = hurt ? vec3(1.0 - HURT_KEEPS, 0.0, 0.0) * lit.rgb
+    vec4 hurt_tint = unpackUnorm4x8(world_hurt_colour(pc.world));
+    float hurt_keeps = 1.0 - hurt_tint.a;
+    color.rgb *= hurt ? hurt_keeps : flash ? FLASH_KEEPS : 1.0;
+    v_added = hurt ? hurt_tint.rgb * hurt_tint.a * lit.rgb
         : flash ? vec3(1.0 - FLASH_KEEPS) * lit.rgb : vec3(0.0);
     bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
     bool unshaded = (packed_light & LIGHT_UNSHADED) != 0u;

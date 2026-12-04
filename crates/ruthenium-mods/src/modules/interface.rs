@@ -670,6 +670,7 @@ mod tests {
             bosses: Some([182.0, 14.0]),
             list: Some([120.0, 28.0]),
             sidebar: Some([400.0, 98.0, 50.0, 28.0]),
+            ..PartsShown::default()
         };
         // On from the start, where they start: the game's place, the module as large as
         // the part.

@@ -12,7 +12,7 @@
 //! where the player is hides when the server reduces the debug information, as the
 //! game's own debug screen does).
 
-use ruthenium_sim::hud::HudEffect;
+use ruthenium_sim::hud::{ActiveCooldown, HudEffect, KitCount};
 use ruthenium_sim::item::Stack;
 use ruthenium_ui::hud::{HudExtras, HudParts, HudSprite, PartPlace, PartsShown};
 use ruthenium_ui::modern::Symbol;
@@ -354,6 +354,25 @@ pub struct Equipment<'a> {
     pub held_counts: [i32; 2],
 }
 
+/// The player's movement toggle and live states, for Toggle Status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToggleState {
+    /// Whether sprint is configured as toggle mode in Controls.
+    pub sprint_toggle: bool,
+    /// Whether sneak is configured as toggle mode in Controls.
+    pub sneak_toggle: bool,
+    /// Sprint key is currently toggled/held down.
+    pub sprint_active: bool,
+    /// Sneak key is currently toggled/held down.
+    pub sneak_active: bool,
+    /// The player is actually sprinting in the world.
+    pub sprinting: bool,
+    /// The player is actually crouching in the world.
+    pub sneaking: bool,
+    /// The player is flying (creative / spectator).
+    pub flying: bool,
+}
+
 /// What the modules may read. A value that is not known is `None`: its module shows
 /// nothing then, except in the editor ([`HudCtx::preview`]).
 #[derive(Debug, Clone, Copy)]
@@ -387,8 +406,16 @@ pub struct HudCtx<'a> {
     /// The server's ticks a second (`TickRateManager.tickrate`): what an effect's
     /// time left is counted in.
     pub tick_rate: f32,
+    /// Partial tick (0..1) for smooth cooldown countdowns.
+    pub partial_tick: f32,
     /// What the player wears and holds (`None`: not in a world).
     pub equipment: Option<Equipment<'a>>,
+    /// Active item cooldowns on the local player.
+    pub cooldowns: &'a [ActiveCooldown],
+    /// Counts of the modern PvP kit consumables across the player's inventory.
+    pub kit: Option<&'a [KitCount]>,
+    /// Sprint/sneak toggle and active movement states (`None`: not in a world).
+    pub toggles: Option<ToggleState>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
     /// How large the game's own parts that modules move were last drawn.
@@ -417,7 +444,11 @@ impl<'a> HudCtx<'a> {
             trackpad: None,
             effects: &[],
             tick_rate: 20.0,
+            partial_tick: 0.0,
             equipment: None,
+            cooldowns: &[],
+            kit: None,
+            toggles: None,
             preview: false,
             hud_parts: PartsShown::default(),
             utc_offset: 0,
@@ -586,14 +617,20 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::FpsCounter,
     &crate::modules::Ping,
     &crate::modules::Keystrokes,
+    &crate::modules::toggle::ToggleStatus,
     &crate::modules::Coordinates,
     &crate::modules::view::FovChanger,
     &crate::modules::view::Zoom,
     &crate::modules::view::ItemPhysics,
+    &crate::modules::overlays::Overlays,
+    &crate::modules::overlays::HitColour,
+    &crate::modules::hitboxes::Hitboxes,
     &crate::modules::interface::Chat,
     &crate::modules::interface::BossBar,
     &crate::modules::interface::PlayerList,
     &crate::modules::interface::Scoreboard,
+    &crate::modules::interface_extra::ActionBar,
+    &crate::modules::interface_extra::Titles,
     &crate::modules::info::ServerAddress,
     &crate::modules::info::Clock,
     &crate::modules::info::Date,
@@ -601,6 +638,8 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::trackpad::MouseMovement,
     &crate::modules::PotionEffects,
     &crate::modules::ArmourStatus,
+    &crate::modules::combat::ItemCooldowns,
+    &crate::modules::combat::KitCounter,
     &crate::modules::Crosshair,
     &crate::modules::BlockOverlay,
 ];

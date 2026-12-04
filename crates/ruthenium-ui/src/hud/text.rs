@@ -778,9 +778,14 @@ impl HudLayout {
         }
     }
 
-    /// `extractOverlayMessage`.
+    /// `extractOverlayMessage`, where its module puts it and as its settings say, unless
+    /// it is off.
     pub(super) fn overlay_message(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        if parts.off.action_bar {
+            return;
+        }
         let Some(overlay) = &v.hud.texts.overlay else {
             return;
         };
@@ -795,14 +800,45 @@ impl HudLayout {
             0xFF_FFFF
         };
         let line = w.line(&overlay.text);
+        if line.chars.is_empty() {
+            return;
+        }
+        let part = parts.action_bar;
+        let shadow = part.is_none_or(|p| p.shadow);
+        let mark = self.part_mark();
         let origin = [v.width / 2, v.height - 68];
         let color = (alpha as u32) << 24 | colour;
-        self.styled(&line, origin, 1, -line.width / 2, -4, color, true);
+        let (tx, ty, tw) = (
+            (origin[0] - line.width / 2) as f32,
+            (origin[1] - 4) as f32,
+            line.width as f32,
+        );
+        let from = if let Some(bg) = part.and_then(|p| p.background).filter(|&b| b > 0.0) {
+            let (x0, y0, bw, bh) = (tx - 3.0, ty - 2.0, tw + 6.0, 8.0 + 4.0);
+            let bg_alpha =
+                mth::floor_f32((alpha as f32 * bg.clamp(0.0, 1.0)).clamp(0.0, 255.0)) as u32;
+            if bg_alpha > 0 {
+                self.over.fill_f32(x0, y0, x0 + bw, y0 + bh, bg_alpha << 24);
+            }
+            [x0, y0, bw, bh]
+        } else {
+            [tx, ty, tw, LINE as f32]
+        };
+        self.styled(&line, origin, 1, -line.width / 2, -4, color, shadow);
+        self.parts_shown.action_bar = Some([from[2], from[3]]);
+        if let Some(place) = part.and_then(|p| p.place) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
+        }
     }
 
-    /// `extractTitle`.
+    /// `extractTitle`, where its module puts it and as its settings say, unless it is off.
     pub(super) fn title(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        if parts.off.title {
+            return;
+        }
         let Some(title) = &v.hud.texts.title else {
             return;
         };
@@ -819,13 +855,43 @@ impl HudLayout {
         if alpha == 0 {
             return;
         }
+        let part = parts.title;
+        let show_subtitle = part.is_none_or(|p| p.subtitle);
+        let shadow = part.is_none_or(|p| p.shadow);
+        let mark = self.part_mark();
         let color = (alpha as u32) << 24 | 0xFF_FFFF;
         let origin = [v.width / 2, v.height / 2];
+        let mut bounds: Option<[f32; 4]> = None;
+        let mut include = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            bounds = Some(match bounds {
+                Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+                None => [x0, y0, x1, y1],
+            });
+        };
         let line = w.line(&title.title);
-        self.styled(&line, origin, 4, -line.width / 2, -10, color, true);
-        if let Some(subtitle) = &title.subtitle {
-            let line = w.line(subtitle);
-            self.styled(&line, origin, 2, -line.width / 2, 5, color, true);
+        self.styled(&line, origin, 4, -line.width / 2, -10, color, shadow);
+        if !line.chars.is_empty() {
+            let x0 = (origin[0] + (-line.width / 2) * 4) as f32;
+            let y0 = (origin[1] - 40) as f32;
+            include(x0, y0, x0 + (line.width * 4) as f32, y0 + (LINE * 4) as f32);
+        }
+        if show_subtitle && let Some(subtitle) = &title.subtitle {
+            let sub = w.line(subtitle);
+            self.styled(&sub, origin, 2, -sub.width / 2, 5, color, shadow);
+            if !sub.chars.is_empty() {
+                let x0 = (origin[0] + (-sub.width / 2) * 2) as f32;
+                let y0 = (origin[1] + 10) as f32;
+                include(x0, y0, x0 + (sub.width * 2) as f32, y0 + (LINE * 2) as f32);
+            }
+        }
+        let Some([min_x, min_y, max_x, max_y]) = bounds else {
+            return;
+        };
+        let from = [min_x, min_y, max_x - min_x, max_y - min_y];
+        self.parts_shown.title = Some([from[2], from[3]]);
+        if let Some(place) = part.and_then(|p| p.place) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
         }
     }
 
@@ -3116,6 +3182,7 @@ mod tests {
                 bosses: true,
                 list: true,
                 sidebar: true,
+                ..PartsOff::default()
             },
             ..HudParts::default()
         };
@@ -3350,5 +3417,190 @@ mod tests {
         let first = 213 - (2 * slot + 5) / 2;
         let at: Vec<[i32; 2]> = l.texts().into_iter().map(|t| t.1).collect();
         assert_eq!(at, [[first, 10], [first, 19], [first + slot + 5, 10]]);
+    }
+
+    #[test]
+    fn action_bar_part_matches_vanilla_hides_styles_and_moves() {
+        use crate::hud::{ActionBarPart, HudParts, PartPlace, PartsOff};
+        let mut hud = HudRecord::default();
+        hud.texts.overlay = Some(Overlay {
+            text: text("abc"),
+            time: 60,
+            animated: false,
+        });
+        // Default part is pixel-identical to vanilla (no extras/None part).
+        let game = lay_parts(&hud, HudParts::default(), None);
+        let unmoved = HudParts {
+            action_bar: Some(ActionBarPart {
+                place: None,
+                background: None,
+                shadow: true,
+            }),
+            px: 2.0,
+            ..HudParts::default()
+        };
+        let modules = lay_parts(&hud, unmoved, None);
+        assert_eq!(placed_texts(&game), placed_texts(&modules));
+        assert_eq!(game.over(), modules.over());
+        assert_eq!(game.layout.parts_shown.action_bar, Some([18.0, 9.0]));
+        assert_eq!(modules.layout.parts_shown.action_bar, Some([18.0, 9.0]));
+        assert!(modules.layout.texts()[0].shadow);
+        // Hidden via parts.off.action_bar.
+        let hidden = lay_parts(
+            &hud,
+            HudParts {
+                off: PartsOff {
+                    action_bar: true,
+                    ..PartsOff::default()
+                },
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert!(placed_texts(&hidden).is_empty());
+        assert!(hidden.over().is_empty());
+        assert_eq!(hidden.layout.parts_shown.action_bar, None);
+        // Background + no shadow + faded alpha scales backdrop alpha.
+        let mut fading = hud.clone();
+        fading.texts.overlay = Some(Overlay {
+            text: text("abc"),
+            time: 10,
+            animated: false,
+        });
+        let styled = lay_parts(
+            &fading,
+            HudParts {
+                action_bar: Some(ActionBarPart {
+                    place: None,
+                    background: Some(0.5),
+                    shadow: false,
+                }),
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert!(!styled.layout.texts()[0].shadow);
+        assert_eq!(styled.layout.parts_shown.action_bar, Some([24.0, 12.0]));
+        let q = styled.layout.over.quads()[0];
+        assert_eq!(q.rect, [201.0, 166.0, 225.0, 178.0]);
+        // time=10, partial=0 -> alpha=127, 127 * 0.5 -> floor(63.5) = 63.
+        assert_eq!(q.color, 63 << 24);
+        assert_eq!(styled.layout.texts()[0].at, 1, "backdrop drawn under text");
+        // Moved and scaled with background.
+        let moved = lay_parts(
+            &hud,
+            HudParts {
+                action_bar: Some(ActionBarPart {
+                    place: Some(PartPlace {
+                        unit: [0.0, 0.0],
+                        offset: [10.0, 20.0],
+                        scale: 2.0,
+                    }),
+                    background: Some(0.5),
+                    shadow: true,
+                }),
+                px: 1.0,
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert_eq!(
+            moved.layout.over.quads()[0].rect,
+            [10.0, 20.0, 10.0 + 48.0, 20.0 + 24.0]
+        );
+        assert_eq!(
+            placed_texts(&moved),
+            [("abc".into(), [10.0 + 6.0, 20.0 + 4.0], 2.0)]
+        );
+    }
+
+    #[test]
+    fn title_part_matches_vanilla_hides_subtitle_shadow_and_moves() {
+        use crate::hud::{HudParts, PartPlace, PartsOff, TitlePart};
+        let mut hud = HudRecord::default();
+        hud.texts.title = Some(Title {
+            title: text("Hello"),
+            subtitle: Some(text("abc")),
+            time: 50,
+            fade_in: 10,
+            stay: 70,
+            fade_out: 20,
+        });
+        // Default part is pixel-identical to vanilla.
+        let game = lay_parts(&hud, HudParts::default(), None);
+        let unmoved = HudParts {
+            title: Some(TitlePart {
+                place: None,
+                subtitle: true,
+                shadow: true,
+            }),
+            px: 2.0,
+            ..HudParts::default()
+        };
+        let modules = lay_parts(&hud, unmoved, None);
+        assert_eq!(placed_texts(&game), placed_texts(&modules));
+        // "Hello" width 30 * 4 = 120, y = 80..116; "abc" width 18 * 2 = 36, y = 130..148 -> 120 x 68.
+        assert_eq!(game.layout.parts_shown.title, Some([120.0, 68.0]));
+        assert_eq!(modules.layout.parts_shown.title, Some([120.0, 68.0]));
+        // Hidden via parts.off.title.
+        let hidden = lay_parts(
+            &hud,
+            HudParts {
+                off: PartsOff {
+                    title: true,
+                    ..PartsOff::default()
+                },
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert!(placed_texts(&hidden).is_empty());
+        assert_eq!(hidden.layout.parts_shown.title, None);
+        // Subtitle hidden and shadow disabled.
+        let no_sub = lay_parts(
+            &hud,
+            HudParts {
+                title: Some(TitlePart {
+                    place: None,
+                    subtitle: false,
+                    shadow: false,
+                }),
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert_eq!(placed_texts(&no_sub).len(), 1);
+        assert_eq!(placed_texts(&no_sub)[0].0, "Hello");
+        assert!(!no_sub.layout.texts()[0].shadow);
+        assert_eq!(no_sub.layout.parts_shown.title, Some([120.0, 36.0]));
+        // Moved and scaled down to half at (10, 20).
+        let moved = lay_parts(
+            &hud,
+            HudParts {
+                title: Some(TitlePart {
+                    place: Some(PartPlace {
+                        unit: [0.0, 0.0],
+                        offset: [10.0, 20.0],
+                        scale: 0.5,
+                    }),
+                    subtitle: true,
+                    shadow: true,
+                }),
+                px: 1.0,
+                ..HudParts::default()
+            },
+            None,
+        );
+        assert_eq!(
+            placed_texts(&moved),
+            [
+                ("Hello".into(), [10.0, 20.0], 2.0),
+                (
+                    "abc".into(),
+                    [10.0 + (195.0 - 153.0) * 0.5, 20.0 + 25.0],
+                    1.0
+                ),
+            ]
+        );
     }
 }

@@ -33,8 +33,8 @@ pub use self::crosshair::{
 };
 pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
 pub use self::parts::{
-    BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace, PartsOff, PartsShown,
-    SidebarPart,
+    ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
+    PartsOff, PartsShown, SidebarPart, TitlePart,
 };
 use self::text::Words;
 pub use self::text::{HudFace, HudMemory, HudText, TextLine};

@@ -524,7 +524,17 @@ mod tests {
             .filter(|(i, _)| d.state(*i).enabled)
             .map(|(_, m)| m.id())
             .collect();
-        assert_eq!(on, ["chat", "boss_bar", "player_list", "scoreboard"]);
+        assert_eq!(
+            on,
+            [
+                "chat",
+                "boss_bar",
+                "player_list",
+                "scoreboard",
+                "action_bar",
+                "titles"
+            ]
+        );
         let (chat, bosses, list, board) = (
             by_id("chat").unwrap(),
             by_id("boss_bar").unwrap(),

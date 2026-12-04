@@ -9,7 +9,7 @@ layout(set = 1, binding = 0, std430) readonly buffer FrameWords {
 };
 
 // What every terrain vertex of a frame shares.
-#define WORLD_WORDS 6u
+#define WORLD_WORDS 7u
 
 // Minus the camera's place inside its block: positions are taken relative to the camera's block in whole numbers first.
 vec3 world_camera_offset(uint at) {
@@ -24,6 +24,11 @@ vec2 world_atlas_size(uint at) {
 // The 16 x 16 light map, an index into the texture table.
 uint world_lightmap(uint at) {
     return frame_words[at + 5u];
+}
+
+// Entity hurt overlay tint: red in the low byte, then green, blue and strength (alpha).
+uint world_hurt_colour(uint at) {
+    return frame_words[at + 6u];
 }
 
 // The camera's matrix.

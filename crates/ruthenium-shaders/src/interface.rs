@@ -142,6 +142,11 @@ pub const WORLD: Record = Record {
             ty: Ty::Uint,
             doc: "The 16 x 16 light map, an index into the texture table.",
         },
+        Field {
+            name: "hurt_colour",
+            ty: Ty::Uint,
+            doc: "Entity hurt overlay tint: red in the low byte, then green, blue and strength (alpha).",
+        },
     ],
 };
 
@@ -740,7 +745,7 @@ mod tests {
         assert_eq!(WORLD.offset("camera_offset"), 0);
         assert_eq!(WORLD.offset("atlas_size"), 3);
         assert_eq!(WORLD.offset("lightmap"), 5);
-        assert_eq!(WORLD.words(), 6);
+        assert_eq!(WORLD.words(), 7);
         assert_eq!(SKY.offset("transform"), 0);
         assert_eq!(SKY.bytes(), 64);
         assert_eq!(WORLD_MATRIX.bytes(), 64);

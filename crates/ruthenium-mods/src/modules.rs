@@ -9,9 +9,14 @@ use crate::module::{
 use crate::place::{Anchor, Placement};
 use ruthenium_ui::modern::Symbol;
 
+pub(crate) mod combat;
+pub(crate) mod hitboxes;
 pub(crate) mod info;
 pub(crate) mod interface;
+pub(crate) mod interface_extra;
+pub(crate) mod overlays;
 mod status;
+pub(crate) mod toggle;
 pub(crate) mod trackpad;
 pub mod view;
 pub(crate) use status::{ArmourStatus, PotionEffects};

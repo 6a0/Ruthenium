@@ -828,6 +828,8 @@ pub(crate) struct WorldRenderer {
     environment: Option<Arc<Environment>>,
     biomes: Arc<BiomeTints>,
     stats: WorldStats,
+    /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
+    hurt_colour: u32,
     warned_dropped: bool,
     warned_envelope: bool,
 }
@@ -862,9 +864,19 @@ impl std::fmt::Debug for WorldRenderer {
     }
 }
 
+/// Vanilla entity hurt flash tint as packed ABGR (`0xAABBGGRR`): R=255, G=0, B=0, A=77
+/// so `1 - 77/255 = 178/255` matches vanilla's `HURT_KEEPS`.
+pub const VANILLA_HURT_COLOUR: u32 = 0x4D00_00FF;
+
+/// Converts `0xAARRGGBB` (module / UI colour) to packed `0xAABBGGRR` for `unpackUnorm4x8`.
+pub const fn argb_to_abgr(argb: u32) -> u32 {
+    (argb & 0xFF00_FF00) | ((argb & 0x00FF_0000) >> 16) | ((argb & 0x0000_00FF) << 16)
+}
+
 const WORLD_CAMERA_OFFSET: usize = WORLD.offset("camera_offset") as usize * 4;
 const WORLD_ATLAS_SIZE: usize = WORLD.offset("atlas_size") as usize * 4;
 const WORLD_LIGHTMAP: usize = WORLD.offset("lightmap") as usize * 4;
+const WORLD_HURT_COLOUR: usize = WORLD.offset("hurt_colour") as usize * 4;
 const SECTION_ORIGIN: usize = SECTION.offset("origin") as usize * 4;
 const SECTION_VISIBILITY: usize = SECTION.offset("visibility") as usize * 4;
 /// Bytes of one section record.
@@ -946,12 +958,13 @@ pub(crate) fn terrain_push(
 }
 
 /// Writes a world record: what every terrain vertex of a frame reads but the camera's
-/// matrix.
-pub(crate) fn write_world_record(
+/// matrix, with the entity hurt flash tint in `hurt_colour` (packed ABGR).
+pub(crate) fn write_world_record_with_hurt(
     bytes: &mut [u8],
     camera_offset: [f32; 3],
     atlas_size: [f32; 2],
     lightmap: TextureId,
+    hurt_colour: u32,
 ) {
     for (i, c) in camera_offset.iter().enumerate() {
         put(bytes, WORLD_CAMERA_OFFSET + i * 4, c.to_ne_bytes());
@@ -959,23 +972,53 @@ pub(crate) fn write_world_record(
     put(bytes, WORLD_ATLAS_SIZE, atlas_size[0].to_ne_bytes());
     put(bytes, WORLD_ATLAS_SIZE + 4, atlas_size[1].to_ne_bytes());
     put(bytes, WORLD_LIGHTMAP, lightmap.index().to_ne_bytes());
+    put(bytes, WORLD_HURT_COLOUR, hurt_colour.to_ne_bytes());
 }
 
-/// Writes a frame's world record and its matrix into the frame's data: their word
-/// offsets, or `None` if it has no room.
+/// Writes a world record with the vanilla entity hurt tint.
+#[cfg(test)]
+pub(crate) fn write_world_record(
+    bytes: &mut [u8],
+    camera_offset: [f32; 3],
+    atlas_size: [f32; 2],
+    lightmap: TextureId,
+) {
+    write_world_record_with_hurt(
+        bytes,
+        camera_offset,
+        atlas_size,
+        lightmap,
+        VANILLA_HURT_COLOUR,
+    );
+}
+
+/// Writes a frame's world record (with `hurt_colour` in packed ABGR) and its matrix into
+/// the frame's data: their word offsets, or `None` if it has no room.
+pub(crate) fn write_world_with_hurt(
+    frame_data: &mut FrameData,
+    view: &View,
+    atlas_size: [f32; 2],
+    lightmap: TextureId,
+    hurt_colour: u32,
+) -> Option<(u32, u32)> {
+    let (world, bytes) = frame_data.alloc(WORLD.words(), 4)?;
+    write_world_record_with_hurt(bytes, view.offset, atlas_size, lightmap, hurt_colour);
+    let (matrix, bytes) = frame_data.alloc(WORLD_MATRIX.words(), 4)?;
+    for (i, c) in view.view_projection.iter().enumerate() {
+        put(bytes, i * 4, c.to_ne_bytes());
+    }
+    Some((world, matrix))
+}
+
+/// Writes a frame's world record (with the vanilla hurt tint) and its matrix into the
+/// frame's data: their word offsets, or `None` if it has no room.
 pub(crate) fn write_world(
     frame_data: &mut FrameData,
     view: &View,
     atlas_size: [f32; 2],
     lightmap: TextureId,
 ) -> Option<(u32, u32)> {
-    let (world, bytes) = frame_data.alloc(WORLD.words(), 4)?;
-    write_world_record(bytes, view.offset, atlas_size, lightmap);
-    let (matrix, bytes) = frame_data.alloc(WORLD_MATRIX.words(), 4)?;
-    for (i, c) in view.view_projection.iter().enumerate() {
-        put(bytes, i * 4, c.to_ne_bytes());
-    }
-    Some((world, matrix))
+    write_world_with_hurt(frame_data, view, atlas_size, lightmap, VANILLA_HURT_COLOUR)
 }
 
 /// Writes one section record: where the section's corner is from the camera's block,
@@ -1113,6 +1156,7 @@ impl WorldRenderer {
             environment: None,
             biomes: Arc::new(BiomeTints::default()),
             stats: WorldStats::default(),
+            hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
             warned_envelope: false,
         })
@@ -1278,6 +1322,11 @@ impl WorldRenderer {
         self.options.shades = environment.cardinal_light.shades();
         self.biomes = Arc::new(BiomeTints::new(&self.colour_maps, &environment.biomes));
         self.environment = Some(environment.clone());
+    }
+
+    /// Sets the entity hurt flash tint (packed ABGR) written into the world record.
+    pub fn set_hurt_colour_abgr(&mut self, abgr: u32) {
+        self.hurt_colour = abgr;
     }
 
     /// Whether the translucent layer is drawn. It applies from the next frame.
@@ -2033,8 +2082,11 @@ impl WorldRenderer {
         options: crate::block_entity::renderer::ViewOptions,
     ) {
         profiling::scope!("hand_gather");
+        let f = self.table.fluids.screen_fire;
+        let fire = [f.u0, f.v0, f.u1, f.v1];
+        let fire_uv = (fire[2] > fire[0] && fire[3] > fire[1]).then_some(fire);
         scene.with_terrain(|terrain| {
-            renderer.gather_hand(frame, terrain, seen, textures, self.atlas, options);
+            renderer.gather_hand(frame, terrain, seen, textures, self.atlas, fire_uv, options);
         });
     }
 
@@ -2230,7 +2282,13 @@ impl WorldRenderer {
         else {
             return;
         };
-        let Some((world, matrix)) = write_world(frame_data, view, self.atlas_size, lightmap) else {
+        let Some((world, matrix)) = write_world_with_hurt(
+            frame_data,
+            view,
+            self.atlas_size,
+            lightmap,
+            self.hurt_colour,
+        ) else {
             self.stats.overflowed += self.visible.len() as u64;
             return;
         };
@@ -2559,6 +2617,17 @@ mod tests {
         assert_eq!([float(0), float(1), float(2)], [0.5, 0.25, 0.125]);
         assert_eq!([float(3), float(4)], [1024.0, 512.0]);
         assert_eq!(world[20..24], TextureId::MISSING.index().to_ne_bytes());
+        assert_eq!(world[24..28], VANILLA_HURT_COLOUR.to_ne_bytes());
+        assert_eq!(argb_to_abgr(0x4DFF_0000), VANILLA_HURT_COLOUR);
+        assert_eq!(argb_to_abgr(0x8011_2233), 0x8033_2211);
+        write_world_record_with_hurt(
+            &mut world,
+            [0.5, 0.25, 0.125],
+            [1024.0, 512.0],
+            TextureId::MISSING,
+            0x8033_2211,
+        );
+        assert_eq!(world[24..28], 0x8033_2211u32.to_ne_bytes());
     }
 
     #[test]

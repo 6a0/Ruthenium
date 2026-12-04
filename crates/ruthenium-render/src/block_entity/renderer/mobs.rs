@@ -3187,6 +3187,7 @@ impl BlockEntityRenderer {
                 } else {
                     format!("minecraft:{prefix}#{slot_name}")
                 };
+                let armour_hurt = mob.hurt && self.hurt_armour;
                 self.add_worn_layer(
                     at,
                     &armor_layer,
@@ -3194,6 +3195,7 @@ impl BlockEntityRenderer {
                     place,
                     stack,
                     light,
+                    armour_hurt,
                     textures,
                 );
             }
@@ -3483,6 +3485,7 @@ impl BlockEntityRenderer {
         place: usize,
         stack: &Stack,
         light: u32,
+        hurt: bool,
         textures: &TextureTable,
     ) {
         const SLOTS: [EquipmentSlot; 4] = [
@@ -3555,7 +3558,7 @@ impl BlockEntityRenderer {
                         light,
                         colour,
                         texture,
-                        hurt: false,
+                        hurt,
                         glint,
                         source: 0,
                     });

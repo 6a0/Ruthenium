@@ -54,6 +54,22 @@ pub enum Symbol {
     Trackpad,
     /// A title over rows of a name and a short score on a faint ground: the sidebar.
     Scoreboard,
+    /// A partial ring with a tick mark: item cooldowns.
+    Cooldown,
+    /// Four item tiles in a grid: kit consumable counter.
+    Kit,
+    /// Layered frame with a lower shield and flame edge: first-person overlays.
+    Overlays,
+    /// Four-point impact burst: entity hit colour.
+    HitColour,
+    /// A wireframe box with an eye-height line: entity hitboxes.
+    Hitboxes,
+    /// A toggle switch pill: sprint and sneak toggle status.
+    Toggle,
+    /// A short caption bar above a wider hotbar strip: the action bar.
+    ActionBar,
+    /// A large title bar over a smaller subtitle bar: titles.
+    Titles,
 }
 
 /// The sheet is this many cells wide and high.
@@ -142,6 +158,14 @@ impl Symbol {
         Symbol::Hourglass,
         Symbol::Trackpad,
         Symbol::Scoreboard,
+        Symbol::Cooldown,
+        Symbol::Kit,
+        Symbol::Overlays,
+        Symbol::HitColour,
+        Symbol::Hitboxes,
+        Symbol::Toggle,
+        Symbol::ActionBar,
+        Symbol::Titles,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -349,6 +373,73 @@ impl Symbol {
                 }
                 v
             }
+            Symbol::Cooldown => {
+                // A timer ring: the elapsed quarter lighter, the remaining three quarters
+                // solid, with a tick hand pointing up-right.
+                let (c, r) = ([0.5, 0.52], 0.31);
+                let at = |k: usize| {
+                    let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::TAU / 16.0;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                };
+                let mut v: Vec<Piece> = (0..16)
+                    .map(|k| {
+                        let op = if k < 4 { 0.35 } else { 1.0 };
+                        (Shape::Line(at(k), at(k + 1), 0.1), op)
+                    })
+                    .collect();
+                v.push((Shape::Line(c, [0.5, 0.31], 0.09), 1.0));
+                v.push(bar(0.39, 0.11, 0.61, 0.19, leaf(0.04)));
+                v
+            }
+            Symbol::Kit => vec![
+                // Four consumable slots in a 2x2 pouch, the lower-right one lighter.
+                bar(0.16, 0.16, 0.46, 0.46, leaf(0.09)),
+                bar(0.54, 0.16, 0.84, 0.46, leaf(0.09)),
+                bar(0.16, 0.54, 0.46, 0.84, leaf(0.09)),
+                (Shape::Bar([0.54, 0.54, 0.84, 0.84], leaf(0.09)), 0.55),
+            ],
+            Symbol::Overlays => vec![
+                // A clear upper view frame with a lowered shield bar and subtle flame tabs.
+                (Shape::Bar([0.14, 0.14, 0.86, 0.5], leaf(0.08)), 0.35),
+                bar(0.14, 0.56, 0.52, 0.86, leaf(0.1)),
+                bar(0.58, 0.64, 0.7, 0.86, leaf(0.05)),
+                bar(0.74, 0.52, 0.86, 0.86, leaf(0.05)),
+            ],
+            Symbol::HitColour => vec![
+                // A central flash square with four diagonal impact rays.
+                bar(0.38, 0.38, 0.62, 0.62, leaf(0.07)),
+                (Shape::Line([0.16, 0.16], [0.33, 0.33], 0.11), 1.0),
+                (Shape::Line([0.84, 0.16], [0.67, 0.33], 0.11), 1.0),
+                (Shape::Line([0.16, 0.84], [0.33, 0.67], 0.11), 1.0),
+                (Shape::Line([0.84, 0.84], [0.67, 0.67], 0.11), 1.0),
+            ],
+            Symbol::Hitboxes => {
+                // A tall entity wireframe box with an eye-height line and look arrow.
+                let edge = |a: [f32; 2], b: [f32; 2]| (Shape::Line(a, b, 0.08), 1.0);
+                vec![
+                    edge([0.24, 0.14], [0.76, 0.14]),
+                    edge([0.76, 0.14], [0.76, 0.86]),
+                    edge([0.76, 0.86], [0.24, 0.86]),
+                    edge([0.24, 0.86], [0.24, 0.14]),
+                    (Shape::Line([0.26, 0.34], [0.74, 0.34], 0.07), 0.55),
+                    (Shape::Line([0.5, 0.34], [0.84, 0.44], 0.08), 1.0),
+                ]
+            }
+            Symbol::Toggle => vec![
+                // A toggle switch track (lighter) with its solid knob at the right.
+                (Shape::Bar([0.12, 0.24, 0.88, 0.76], [0.24; 4]), 0.42),
+                bar(0.44, 0.28, 0.84, 0.72, [0.18; 4]),
+            ],
+            Symbol::ActionBar => vec![
+                // The caption bar centred above a fainter hotbar strip.
+                bar(0.16, 0.24, 0.84, 0.5, leaf(0.08)),
+                (Shape::Bar([0.12, 0.62, 0.88, 0.78], leaf(0.06)), 0.45),
+            ],
+            Symbol::Titles => vec![
+                // A tall main title bar over a narrower, lighter subtitle bar.
+                bar(0.12, 0.24, 0.88, 0.5, leaf(0.09)),
+                (Shape::Bar([0.26, 0.6, 0.74, 0.74], leaf(0.06)), 0.65),
+            ],
         }
     }
 

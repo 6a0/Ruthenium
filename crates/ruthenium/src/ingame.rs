@@ -123,6 +123,11 @@ impl InGame {
         self.toggle_sprint = sprint;
     }
 
+    /// Whether sprint and sneak are configured to toggle (in that order).
+    pub fn toggle_modes(&self) -> (bool, bool) {
+        (self.toggle_sprint, self.toggle_sneak)
+    }
+
     /// Whether Attack and Use toggle from now on.
     pub fn options_set_toggles(&mut self, attack: bool, use_key: bool) {
         self.toggle_attack = attack;
@@ -952,12 +957,18 @@ mod tests {
     fn sneak_and_sprint_toggle_and_come_back_after_a_screen() {
         let mut g = InGame::default();
         // Held, as the keys are.
+        assert_eq!(g.toggle_modes(), (false, false));
         g.key(225, true, None);
         assert!(g.keys().shift);
         g.key(225, false, None);
         assert!(!g.keys().shift);
         // Toggled: a press flips it (a repeat too), a release does nothing.
+        g.set_toggles(true, false);
+        assert_eq!(g.toggle_modes(), (false, true));
+        g.set_toggles(false, true);
+        assert_eq!(g.toggle_modes(), (true, false));
         g.set_toggles(true, true);
+        assert_eq!(g.toggle_modes(), (true, true));
         g.key(225, true, None);
         g.key(225, false, None);
         assert!(g.keys().shift);

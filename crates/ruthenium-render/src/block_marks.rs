@@ -152,6 +152,8 @@ pub(crate) struct BlockMarks {
     overlay: Option<BlockOverlay>,
     /// The outline's edges, each from the camera, and whether its block is seen through.
     lines: Vec<[[f32; 3]; 2]>,
+    /// Extra depth-tested world lines drawn before translucent terrain (e.g. entity hitboxes).
+    extra_lines: Vec<crate::hitboxes::ExtraLine>,
     /// The boxes of its shape, each its two corners from the camera, while they are
     /// filled.
     boxes: Vec<[[f32; 3]; 2]>,
@@ -189,6 +191,7 @@ impl BlockMarks {
             high_contrast: false,
             overlay: None,
             lines: Vec::new(),
+            extra_lines: Vec::new(),
             boxes: Vec::new(),
             outline_translucent: false,
             width: 2.5,
@@ -210,6 +213,18 @@ impl BlockMarks {
     /// The Block Overlay module's outline (`None`: the game's).
     pub fn set_overlay(&mut self, overlay: Option<BlockOverlay>) {
         self.overlay = overlay;
+    }
+
+    /// Replaces the extra depth-tested world lines (such as entity hitboxes) for this frame.
+    pub fn set_extra_lines(&mut self, lines: impl FnOnce(&mut Vec<crate::hitboxes::ExtraLine>)) {
+        self.extra_lines.clear();
+        lines(&mut self.extra_lines);
+    }
+
+    /// Mutable access to the extra depth-tested world lines for this frame.
+    #[cfg(test)]
+    pub fn extra_lines_mut(&mut self) -> &mut Vec<crate::hitboxes::ExtraLine> {
+        &mut self.extra_lines
     }
 
     /// Takes a resource reload's pictures of the stages in place of the ones it has
@@ -234,6 +249,7 @@ impl BlockMarks {
     /// A frame with nothing to draw.
     pub fn gather_nothing(&mut self) {
         self.lines.clear();
+        self.extra_lines.clear();
         self.boxes.clear();
         self.cracks.iter_mut().for_each(Vec::clear);
         self.records = None;
@@ -351,6 +367,21 @@ impl BlockMarks {
         self.outline_translucent || self.overlay.is_some_and(|o| o.through)
     }
 
+    /// What needs to be drawn at `when`: the crack bucket (if non-empty), whether the block
+    /// outline draws, and whether depth-tested extra lines (entity hitboxes) draw.
+    fn plan(&self, when: When) -> (Option<usize>, bool, bool) {
+        let late = self.outline_late();
+        let (cracks, outline) = match when {
+            When::Solid => (Some(0), false),
+            When::BeforeTranslucent => (Some(1), !late),
+            When::AfterTranslucent => (None, late),
+        };
+        let cracks = cracks.filter(|&of| !self.cracks[of].is_empty());
+        let outline = outline && !(self.lines.is_empty() && self.boxes.is_empty());
+        let extra = when == When::BeforeTranslucent && !self.extra_lines.is_empty();
+        (cracks, outline, extra)
+    }
+
     /// Draws what of the gathered is drawn `when`, into `pass`, in `fog`; `size` is the
     /// target's, in pixels.
     ///
@@ -368,15 +399,8 @@ impl BlockMarks {
         size: [f32; 2],
         when: When,
     ) {
-        let late = self.outline_late();
-        let (cracks, outline) = match when {
-            When::Solid => (Some(0), false),
-            When::BeforeTranslucent => (Some(1), !late),
-            When::AfterTranslucent => (None, late),
-        };
-        let cracks = cracks.filter(|&of| !self.cracks[of].is_empty());
-        let outline = outline && !(self.lines.is_empty() && self.boxes.is_empty());
-        if cracks.is_none() && !outline {
+        let (cracks, outline, extra) = self.plan(when);
+        if cracks.is_none() && !outline && !extra {
             return;
         }
         let records = match self.records {
@@ -436,17 +460,16 @@ impl BlockMarks {
                 }
             }
         }
+        let push = |first: u32| {
+            let mut push = [0u8; MODEL_PUSH_BYTES + 8];
+            push[..MODEL_PUSH_BYTES]
+                .copy_from_slice(&model_push([records.0, records.1, first, 1], fog));
+            push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&size[0].to_ne_bytes());
+            push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
+            push
+        };
         if outline {
             let through = self.overlay.is_some_and(|o| o.through);
-            let push = |first: u32| {
-                let mut push = [0u8; MODEL_PUSH_BYTES + 8];
-                push[..MODEL_PUSH_BYTES]
-                    .copy_from_slice(&model_push([records.0, records.1, first, 1], fog));
-                push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4]
-                    .copy_from_slice(&size[0].to_ne_bytes());
-                push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
-                push
-            };
             // The Block Overlay's faces first, under the edges.
             let fill = self.overlay.and_then(|o| o.fill).map(abgr);
             let count = self.boxes.len().min(room(frame_data, OUTLINE_BOX.bytes()));
@@ -486,6 +509,20 @@ impl BlockMarks {
                 // SAFETY: the push constants are outline.vert's and the records they
                 // point at were written just above.
                 unsafe { pass.draw(pipeline.index(), &push(first), 6, count as u32) };
+            }
+        }
+        if extra {
+            let count = self.extra_lines.len().min(room(frame_data, LINE.bytes()));
+            if let Some((first, bytes)) = frame_data
+                .alloc(count as u32 * LINE.words(), 4)
+                .filter(|_| count > 0)
+            {
+                for (line, record) in self.extra_lines.iter().zip(bytes.as_chunks_mut::<32>().0) {
+                    write_line(record, &line.ends, line.width, line.abgr);
+                }
+                // SAFETY: the push constants are outline.vert's and the records they
+                // point at were written just above; PipelineId::Outline is always depth-tested.
+                unsafe { pass.draw(PipelineId::Outline.index(), &push(first), 6, count as u32) };
             }
         }
     }
@@ -755,5 +792,51 @@ mod tests {
         // Beyond what a section's vertices reach there is nothing.
         slanted.positions[0] = [40.0, 0.0, 0.0];
         assert!(crack_words(&slanted, [0.0; 3], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn extra_lines_are_stored_cleared_and_scheduled_only_before_translucent() {
+        let mut marks = BlockMarks::new([None; STAGES]);
+        assert!(marks.extra_lines.is_empty());
+        assert_eq!(marks.plan(When::Solid), (None, false, false));
+        assert_eq!(marks.plan(When::BeforeTranslucent), (None, false, false));
+        assert_eq!(marks.plan(When::AfterTranslucent), (None, false, false));
+
+        // Vanilla block outline works unchanged when extra_lines is empty.
+        marks.lines.push([[0.0; 3], [1.0, 0.0, 0.0]]);
+        assert_eq!(marks.plan(When::BeforeTranslucent), (None, true, false));
+        marks.lines.clear();
+
+        // Adding extra lines schedules BeforeTranslucent even with no targeted block.
+        let line = crate::hitboxes::ExtraLine {
+            ends: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            width: 2.5,
+            abgr: 0xFFFF_FFFF,
+        };
+        marks.set_extra_lines(|out| out.push(line));
+        assert_eq!(marks.extra_lines, [line]);
+        assert_eq!(marks.plan(When::Solid), (None, false, false));
+        assert_eq!(marks.plan(When::BeforeTranslucent), (None, false, true));
+        assert_eq!(marks.plan(When::AfterTranslucent), (None, false, false));
+
+        // Even with a "through" block overlay, extra lines stay in BeforeTranslucent.
+        marks.set_overlay(Some(BlockOverlay {
+            outline: Some(0xFFFF_FFFF),
+            width: 1.0,
+            fill: None,
+            through: true,
+        }));
+        marks.lines.push([[0.0; 3], [1.0, 0.0, 0.0]]);
+        assert_eq!(marks.plan(When::BeforeTranslucent), (None, false, true));
+        assert_eq!(marks.plan(When::AfterTranslucent), (None, true, false));
+
+        // Replacing extra lines clears previous ones; gather_nothing clears all of them.
+        marks.set_extra_lines(|_| {});
+        assert!(marks.extra_lines.is_empty());
+        marks.extra_lines_mut().push(line);
+        assert_eq!(marks.extra_lines.len(), 1);
+        marks.gather_nothing();
+        assert!(marks.extra_lines.is_empty());
+        assert_eq!(marks.plan(When::BeforeTranslucent), (None, false, false));
     }
 }

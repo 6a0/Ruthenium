@@ -45,7 +45,7 @@ use crate::atmosphere::Fog;
 use crate::pipelines::PipelineId;
 use crate::sky::SkyImage;
 use crate::terrain::table::BlockTable;
-use crate::terrain::world::write_world;
+use crate::terrain::world::{VANILLA_HURT_COLOUR, write_world, write_world_with_hurt};
 use crate::terrain::{CameraPose, View};
 
 mod entities;
@@ -857,6 +857,31 @@ struct ShadowRun {
     piece: Piece,
 }
 
+/// First-person overlay tweaks applied by [`BlockEntityRenderer`] (low fire, lowered
+/// shields, scaled totem pop). Default values match vanilla.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayTweaks {
+    /// First-person fire height (`1.0` = vanilla, `0.0` = lowest).
+    pub fire_height: f32,
+    /// First-person fire opacity (`0.9` = vanilla, `0.0` = hidden).
+    pub fire_opacity: f32,
+    /// First-person shield lowering fraction (`0.0` = vanilla, up to `0.5`).
+    pub shield_offset: f32,
+    /// Totem pop animation scale (`1.0` = vanilla, `0.0` = hidden).
+    pub totem_scale: f32,
+}
+
+impl Default for OverlayTweaks {
+    fn default() -> OverlayTweaks {
+        OverlayTweaks {
+            fire_height: 1.0,
+            fire_opacity: 0.9,
+            shield_offset: 0.0,
+            totem_scale: 1.0,
+        }
+    }
+}
+
 /// How the player's view moves with it (the game's View Bobbing and Damage Tilt options).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewOptions {
@@ -1243,6 +1268,14 @@ pub(crate) struct BlockEntityRenderer {
     /// what of them is drawn from back to front.
     hand: Vec<Instance>,
     hand_sorted: Vec<(f32, std::ops::Range<usize>)>,
+    /// First-person fire overlay quads drawn in eye space over the hands.
+    hand_fire: Vec<LitQuad>,
+    /// First-person overlay adjustments (low fire, low shield, totem pop scale).
+    overlay_tweaks: OverlayTweaks,
+    /// Entity hurt flash tint written into model `WORLD` records (packed ABGR).
+    hurt_colour: u32,
+    /// Whether worn armour flashes along with a hurt entity.
+    hurt_armour: bool,
     /// The item a totem's pop holds up, drawn over the hands in the eye's own space: its
     /// parts, what of them is drawn from back to front, and the view it is seen with.
     activation: Vec<Instance>,
@@ -1463,6 +1496,10 @@ impl BlockEntityRenderer {
             over_displays: None,
             hand: Vec::new(),
             hand_sorted: Vec::new(),
+            hand_fire: Vec::new(),
+            overlay_tweaks: OverlayTweaks::default(),
+            hurt_colour: VANILLA_HURT_COLOUR,
+            hurt_armour: false,
             activation: Vec::new(),
             activation_sorted: Vec::new(),
             activation_view: None,
@@ -1551,6 +1588,21 @@ impl BlockEntityRenderer {
     /// How strong the glint is, how fast it moves, and whether a GUI's items have it.
     pub fn set_gui_glint_options(&mut self, options: GlintOptions) {
         self.gui_glint_options = options;
+    }
+
+    /// Configures first-person overlay tweaks (low fire, low shield, totem pop scale).
+    pub fn set_overlay_tweaks(&mut self, t: OverlayTweaks) {
+        self.overlay_tweaks = t;
+    }
+
+    /// Sets the entity hurt flash tint as packed ABGR (`0xAABBGGRR`).
+    pub fn set_hurt_colour_abgr(&mut self, abgr: u32) {
+        self.hurt_colour = abgr;
+    }
+
+    /// Whether worn armour flashes when the entity wearing it is hurt.
+    pub fn set_hurt_armour(&mut self, on: bool) {
+        self.hurt_armour = on;
     }
 
     /// Takes a resource reload's assets (other packs) in place of the ones it has:
@@ -1844,6 +1896,7 @@ impl BlockEntityRenderer {
         self.sorted.clear();
         self.hand.clear();
         self.hand_sorted.clear();
+        self.hand_fire.clear();
         self.activation.clear();
         self.activation_sorted.clear();
         self.activation_view = None;
@@ -2144,8 +2197,17 @@ impl BlockEntityRenderer {
             }
             self.sort(first, layer);
             if !r.spectator {
+                let armour_hurt = r.hurt && self.hurt_armour;
                 for (place, stack) in r.worn.iter().enumerate() {
-                    self.add_armour(&figure, look.slim, place, stack, light, textures);
+                    self.add_armour(
+                        &figure,
+                        look.slim,
+                        place,
+                        stack,
+                        light,
+                        armour_hurt,
+                        textures,
+                    );
                 }
                 // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
                 // worn in the head slot.
@@ -2258,7 +2320,9 @@ impl BlockEntityRenderer {
 
     /// Gathers the player's own hands as its eyes see them, for [`Self::draw_hand`]
     /// (`GameRenderer.renderItemInHand`): the bare arm or what each hand holds, moved
-    /// with the view's bob and tilt as `options` say.
+    /// with the view's bob and tilt as `options` say, plus the first-person fire overlay
+    /// when the player is burning.
+    #[allow(clippy::too_many_arguments)]
     pub fn gather_hand(
         &mut self,
         frame: &Frame,
@@ -2266,6 +2330,7 @@ impl BlockEntityRenderer {
         seen: &PlayerView<'_>,
         textures: &TextureTable,
         block_atlas: TextureId,
+        fire_uv: Option<[f32; 4]>,
         options: ViewOptions,
     ) {
         /// `GameType.SPECTATOR`.
@@ -2273,6 +2338,23 @@ impl BlockEntityRenderer {
         let r = &frame.player.first_person;
         if r.sleeping || frame.player.game_type == SPECTATOR {
             return;
+        }
+        // From the view's own space (x to the right, y up, ahead at negative z) to
+        // blocks around the eyes.
+        let [forward, right, up] = seen.camera.axes();
+        let from_view = Affine(std::array::from_fn(|i| [right[i], up[i], -forward[i], 0.0]));
+        if r.on_fire
+            && self.overlay_tweaks.fire_opacity > 0.0
+            && let Some(uv) = fire_uv
+            && textures.is_ready(block_atlas)
+        {
+            self.hand_fire.extend(build_fire_quads(
+                from_view,
+                uv,
+                self.overlay_tweaks.fire_height,
+                self.overlay_tweaks.fire_opacity,
+                block_atlas,
+            ));
         }
         let Some(look) = self.skins.look(&r.skin, textures) else {
             return;
@@ -2287,10 +2369,6 @@ impl BlockEntityRenderer {
             .probe(eyes)
             .map_or((0, 15), |p| (p.block_light, p.sky_light));
         let light = record_light(if r.on_fire { 15 } else { block }, sky);
-        // From the view's own space (x to the right, y up, ahead at negative z) to
-        // blocks around the eyes.
-        let [forward, right, up] = seen.camera.axes();
-        let from_view = Affine(std::array::from_fn(|i| [right[i], up[i], -forward[i], 0.0]));
         let m = options.bob(from_view, r, seen.partial);
         let hands = Hands {
             r,
@@ -2299,6 +2377,7 @@ impl BlockEntityRenderer {
             y_rot: seen.camera.y_rot,
         };
         let m = hands.trailing(m);
+        let shield_offset = 0.7 * self.overlay_tweaks.shield_offset.clamp(0.0, 0.5);
         // The hands are gathered as everything else is, into a list of their own.
         std::mem::swap(&mut self.instances, &mut self.hand);
         std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
@@ -2316,7 +2395,7 @@ impl BlockEntityRenderer {
                 (Some(items), Some(id)) if !stack.is_empty() => items.swap_scale(id),
                 _ => 1.0,
             };
-            match hands.hand(m, off_hand, swap_scale) {
+            match hands.hand_with_shield_offset(m, off_hand, swap_scale, shield_offset) {
                 Shown::Nothing => {}
                 Shown::Arm(at) => {
                     self.add_arm(at, hands.is_right(off_hand), &look, r.parts, light);
@@ -2353,6 +2432,9 @@ impl BlockEntityRenderer {
         block_atlas: TextureId,
         textures: &TextureTable,
     ) {
+        if self.overlay_tweaks.totem_scale <= 0.0 {
+            return;
+        }
         let Some(a) = &frame.player.first_person.item_activation else {
             return;
         };
@@ -2360,7 +2442,13 @@ impl BlockEntityRenderer {
             items: self.item_atlas.filter(|t| textures.is_ready(*t)),
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
         };
-        let at = super::activation::pose(a.ticks, partial, a.off, size[0] / size[1].max(1.0));
+        let at = super::activation::pose_scaled(
+            a.ticks,
+            partial,
+            a.off,
+            size[0] / size[1].max(1.0),
+            self.overlay_tweaks.totem_scale,
+        );
         let how = HeldHow {
             left: false,
             first_person: false,
@@ -2760,6 +2848,7 @@ impl BlockEntityRenderer {
     /// Adds what a figure wears in one of its four places, if that is armour for the
     /// place and has a look (`HumanoidArmorLayer`, `EquipmentLayerRenderer`): its layers in
     /// their order, each in its colour, and its trim over them.
+    #[allow(clippy::too_many_arguments)]
     fn add_armour(
         &mut self,
         figure: &Figure,
@@ -2767,6 +2856,7 @@ impl BlockEntityRenderer {
         place: usize,
         stack: &Stack,
         light: u32,
+        hurt: bool,
         textures: &TextureTable,
     ) {
         let model = Model::Armour {
@@ -2774,12 +2864,13 @@ impl BlockEntityRenderer {
             piece: place as u8,
         };
         let wearer = (figure.transform, model);
-        self.add_worn(
+        self.add_worn_inner(
             wearer,
             &|name, m| figure.place_worn(name, m),
             place,
             stack,
             light,
+            hurt,
             textures,
         );
     }
@@ -2788,11 +2879,25 @@ impl BlockEntityRenderer {
     /// model is and the model of the piece, `moves` poses that model's parts.
     fn add_worn(
         &mut self,
+        wearer: (Affine, Model),
+        moves: &dyn Fn(&str, &mut Moved) -> bool,
+        place: usize,
+        stack: &Stack,
+        light: u32,
+        textures: &TextureTable,
+    ) {
+        self.add_worn_inner(wearer, moves, place, stack, light, false, textures);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_worn_inner(
+        &mut self,
         (transform, model): (Affine, Model),
         moves: &dyn Fn(&str, &mut Moved) -> bool,
         place: usize,
         stack: &Stack,
         light: u32,
+        hurt: bool,
         textures: &TextureTable,
     ) {
         const SLOTS: [EquipmentSlot; 4] = [
@@ -2893,8 +2998,7 @@ impl BlockEntityRenderer {
                     light,
                     colour,
                     texture,
-                    // What is worn does not redden.
-                    hurt: false,
+                    hurt,
                     glint,
                     source: 0,
                 });
@@ -3614,37 +3718,63 @@ impl BlockEntityRenderer {
         lightmap: TextureId,
         indices: (vk::Buffer, u64),
     ) {
-        if self.hand.is_empty() {
+        if self.hand.is_empty() && self.hand_fire.is_empty() {
             return;
         }
-        let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
-            return;
-        };
-        // Drawn as the world's models are, in their place; no shadow is among them.
-        std::mem::swap(&mut self.instances, &mut self.hand);
-        std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
-        let shadows = std::mem::take(&mut self.shadows);
-        let parts = self.stats.parts;
-        // SAFETY: the caller's.
-        unsafe {
-            self.draw_models(
-                pass,
-                frame_data,
-                view,
-                fog,
-                match cardinal {
-                    CardinalLight::Default => LIGHTS_USUAL,
-                    CardinalLight::Nether => LIGHTS_NETHER,
-                },
-                lightmap,
-                indices,
-                (range.buffer, range.offset),
-            )
-        };
-        self.stats.hand_parts = std::mem::replace(&mut self.stats.parts, parts);
-        self.shadows = shadows;
-        std::mem::swap(&mut self.instances, &mut self.hand);
-        std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
+        if !self.hand.is_empty()
+            && let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready)
+        {
+            // Drawn as the world's models are, in their place; no shadow is among them.
+            std::mem::swap(&mut self.instances, &mut self.hand);
+            std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
+            let shadows = std::mem::take(&mut self.shadows);
+            let parts = self.stats.parts;
+            // SAFETY: the caller's.
+            unsafe {
+                self.draw_models(
+                    pass,
+                    frame_data,
+                    view,
+                    fog,
+                    match cardinal {
+                        CardinalLight::Default => LIGHTS_USUAL,
+                        CardinalLight::Nether => LIGHTS_NETHER,
+                    },
+                    lightmap,
+                    indices,
+                    (range.buffer, range.offset),
+                )
+            };
+            self.stats.hand_parts = std::mem::replace(&mut self.stats.parts, parts);
+            self.shadows = shadows;
+            std::mem::swap(&mut self.instances, &mut self.hand);
+            std::mem::swap(&mut self.sorted, &mut self.hand_sorted);
+        }
+        if !self.hand_fire.is_empty()
+            && let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap)
+        {
+            let count = self.hand_fire.len();
+            if let Some((first, bytes)) = frame_data.alloc(count as u32 * LIT_QUAD.words(), 4) {
+                for (q, record) in self
+                    .hand_fire
+                    .iter()
+                    .zip(bytes.as_chunks_mut::<LIT_QUAD_BYTES>().0)
+                {
+                    write_lit_quad(record, q);
+                }
+                let push = model_push([world, matrix, first, 1], &Fog::NONE);
+                // SAFETY: push constants match lit_quad.vert and records were written above.
+                unsafe {
+                    pass.draw(
+                        PipelineId::LitQuadTranslucent.index(),
+                        &push,
+                        6,
+                        count as u32,
+                    )
+                };
+                self.stats.draws += 1;
+            }
+        }
     }
 
     /// Draws what [`Self::gather_item_activation`] gathered, with the depths the hands
@@ -3988,7 +4118,9 @@ impl BlockEntityRenderer {
         // Stable: the patterns of a banner stay in their order.
         self.instances
             .sort_by_key(|i| (i.batch.0, i.batch.1, i.source, i.batch.2));
-        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+        let Some((world, matrix)) =
+            write_world_with_hurt(frame_data, view, [1.0; 2], lightmap, self.hurt_colour)
+        else {
             self.stats.overflowed += self.instances.len() as u64;
             return;
         };
@@ -4555,6 +4687,48 @@ impl BlockEntityRenderer {
     fn side(&self, run: &SignRun) -> Option<&Side> {
         self.signs.get(&run.pos)?.sides[usize::from(run.back)].as_deref()
     }
+}
+
+/// Builds vanilla's two angled first-person fire overlay quads
+/// (`ScreenEffectRenderer.renderFire`) in camera-relative world space, scaled uniformly
+/// towards the eye so they project identically to `z = -0.5` while depth-testing in front
+/// of held items without clipping the near plane (`0.05`).
+fn build_fire_quads(
+    from_view: Affine,
+    [u0, v0, u1, v1]: [f32; 4],
+    fire_height: f32,
+    fire_opacity: f32,
+    texture: TextureId,
+) -> [LitQuad; 2] {
+    // Uniform scale around the eye preserves exact screen-space projection while keeping
+    // all four corners at z in [-0.232, -0.162] (in front of held items, well past 0.05).
+    const EYE_SCALE: f32 = 0.4;
+    // Vanilla's `translate(±0.24, -0.3, 0)` at full height; Low Fire lowers it.
+    let y = -0.3 - (1.0 - fire_height.clamp(0.0, 1.0)) * 0.45;
+    // Truncated, so that 0.9 is vanilla's colour `-436207617` (`0xE5FFFFFF`).
+    let alpha = (fire_opacity.clamp(0.0, 1.0) * 255.0) as u32;
+    let colour = (alpha << 24) | 0x00FF_FFFF;
+    let fullbright = record_light(15, 15) as u16;
+    let local = [
+        [-0.5, -0.5, -0.5],
+        [0.5, -0.5, -0.5],
+        [0.5, 0.5, -0.5],
+        [-0.5, 0.5, -0.5],
+    ];
+    let uvs = [[u1, v1], [u0, v1], [u0, v0], [u1, v0]];
+    [1.0f32, -1.0].map(|side| {
+        let m = from_view
+            .scale([EYE_SCALE; 3])
+            .translate([side * 0.24, y, 0.0])
+            .rotate_y((-side * 10.0).to_radians());
+        LitQuad {
+            corners: local.map(|p| m.point(p)),
+            uvs,
+            colours: [colour; 4],
+            lights: [fullbright; 4],
+            texture,
+        }
+    })
 }
 
 /// Whether a text with this transform is seen from its front, with the camera at the
@@ -5411,5 +5585,41 @@ mod tests {
         // the trident, and the other entities'.
         assert_eq!(paths.len(), 22 + 17 + 7 + 17 + 1 + entities::TEXTURES.len());
         assert!(paths.iter().any(|p| p == TRIDENT));
+    }
+
+    #[test]
+    fn first_person_fire_quads_lower_with_fire_height_and_apply_opacity() {
+        let uv = [0.25, 0.5, 0.5, 0.75];
+        let full = build_fire_quads(Affine::IDENTITY, uv, 1.0, 0.9, TextureId::MISSING);
+        let low = build_fire_quads(Affine::IDENTITY, uv, 0.0, 0.5, TextureId::MISSING);
+        // Opacity packs into the high alpha byte (0.9 -> 229, vanilla's 0xE5FFFFFF; 0.5 ->
+        // 127) with white RGB.
+        assert_eq!(full[0].colours, [0xE5FF_FFFF; 4]);
+        assert_eq!(low[0].colours, [0x7FFF_FFFF; 4]);
+        // Fullbright (15, 15) on every corner.
+        assert_eq!(full[0].lights, [0xF0F0; 4]);
+        // Every corner sits strictly in front of held items and well past NEAR_PLANE (0.05).
+        for q in full.iter().chain(&low) {
+            for c in q.corners {
+                assert!(c[2] < -0.1 && c[2] > -0.3, "{c:?}");
+            }
+        }
+        // Lower fire_height shifts every corner strictly downward by 0.45 * 0.4 = 0.18.
+        for (a, b) in full[0].corners.iter().zip(low[0].corners) {
+            assert!((a[0] - b[0]).abs() < 1e-6);
+            assert!(((a[1] - b[1]) - 0.18).abs() < 1e-5, "{a:?} vs {b:?}");
+            assert!((a[2] - b[2]).abs() < 1e-6);
+        }
+        // Vanilla defaults on OverlayTweaks.
+        let def = OverlayTweaks::default();
+        assert_eq!(
+            (
+                def.fire_height,
+                def.fire_opacity,
+                def.shield_offset,
+                def.totem_scale
+            ),
+            (1.0, 0.9, 0.0, 1.0)
+        );
     }
 }

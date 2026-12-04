@@ -221,6 +221,24 @@ impl Hands<'_> {
             }
         })
     }
+
+    /// Like [`Self::hand`], but lowers a held shield downward in view space by
+    /// `shield_offset` blocks (`0.0` = vanilla).
+    pub fn hand_with_shield_offset(
+        &self,
+        m: Affine,
+        off_hand: bool,
+        swap_scale: f32,
+        shield_offset: f32,
+    ) -> Shown {
+        let stack = &self.r.held[usize::from(off_hand)];
+        let m = if shield_offset > 0.0 && !stack.is_empty() && stack.c.is("ShieldItem") {
+            m.translate([0.0, -shield_offset, 0.0])
+        } else {
+            m
+        };
+        self.hand(m, off_hand, swap_scale)
+    }
 }
 
 /// `applyItemArmTransform`: where a hand's item rests, `lowered` out of sight.
@@ -737,6 +755,35 @@ mod tests {
         assert!(
             (ahead[1] - 2.0f32.to_radians().sin()).abs() < 1e-4,
             "{ahead:?}"
+        );
+    }
+
+    #[test]
+    fn shield_offset_lowers_only_shields() {
+        let mut r = record();
+        r.held[0] = test_stack(Class::Plain, |_| {});
+        r.held[1] = test_stack(Class::Plain, |c| {
+            c.blocks_attacks = true;
+            c.classes = std::sync::Arc::from(vec!["ShieldItem".to_owned()]);
+        });
+        let h = hands(&r);
+        // Zero offset is identical to vanilla `hand`.
+        assert_eq!(
+            h.hand_with_shield_offset(Affine::IDENTITY, true, 1.0, 0.0),
+            h.hand(Affine::IDENTITY, true, 1.0)
+        );
+        // Non-shield item is untouched even with an offset.
+        assert_eq!(
+            h.hand_with_shield_offset(Affine::IDENTITY, false, 1.0, 0.35),
+            h.hand(Affine::IDENTITY, false, 1.0)
+        );
+        // Shield is lowered by `shield_offset` along -Y.
+        let vanilla = item(h.hand(Affine::IDENTITY, true, 1.0)).point([0.0; 3]);
+        let lowered =
+            item(h.hand_with_shield_offset(Affine::IDENTITY, true, 1.0, 0.35)).point([0.0; 3]);
+        assert!(
+            close(lowered, [vanilla[0], vanilla[1] - 0.35, vanilla[2]]),
+            "{vanilla:?} -> {lowered:?}"
         );
     }
 }

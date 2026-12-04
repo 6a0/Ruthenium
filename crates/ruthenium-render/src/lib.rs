@@ -13,6 +13,7 @@ pub mod clouds;
 mod clouds_golden;
 mod colour_check;
 mod gui;
+pub mod hitboxes;
 mod hud;
 mod overlay;
 mod particles;
@@ -33,10 +34,11 @@ mod weather_golden;
 
 pub use atmosphere::{AtmosphereOptions, Fog, FogInputs, Medium, fog, rain_fog_target};
 pub use backdrop::Veil;
-pub use block_entity::renderer::ViewOptions;
+pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
+pub use hitboxes::HitboxStyle;
 pub use hud::{HudParams, HudStats};
 
 /// What a dialog's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
@@ -670,6 +672,11 @@ pub struct Renderer {
     /// strongly they tumble.
     item_physics: bool,
     item_physics_tumble: f32,
+    /// First-person overlay tweaks (low fire, low shield, small totem pop).
+    overlay_tweaks: OverlayTweaks,
+    /// Entity hurt tint colour (ABGR) and whether worn armour tints too.
+    hurt_colour_abgr: u32,
+    hurt_armour: bool,
     /// The glint's strength and speed, and whether a GUI's items glint.
     gui_glint_options: block_entity::renderer::GlintOptions,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
@@ -680,6 +687,8 @@ pub struct Renderer {
     high_contrast_outline: bool,
     /// The Block Overlay module's outline, while it is on.
     block_overlay: Option<BlockOverlay>,
+    /// The Hitboxes module's style, while it is on (and allowed by reducedDebugInfo).
+    hitbox_style: Option<HitboxStyle>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
     view_options: ViewOptions,
@@ -820,11 +829,15 @@ impl Renderer {
             entity_shadows: true,
             item_physics: false,
             item_physics_tumble: 1.0,
+            overlay_tweaks: OverlayTweaks::default(),
+            hurt_colour_abgr: terrain::world::VANILLA_HURT_COLOUR,
+            hurt_armour: false,
             gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
             high_contrast_outline: false,
             block_overlay: None,
+            hitbox_style: None,
             show_hand: true,
             view_options: ViewOptions::default(),
             hud: None,
@@ -1036,6 +1049,9 @@ impl Renderer {
             b.set_gui_glint_options(self.gui_glint_options);
             b.item_physics_set(self.item_physics);
             b.item_physics_tumble_set(self.item_physics_tumble);
+            b.set_overlay_tweaks(self.overlay_tweaks);
+            b.set_hurt_colour_abgr(self.hurt_colour_abgr);
+            b.set_hurt_armour(self.hurt_armour);
         }
         // Without the GUI's sprites there is no HUD.
         self.hud = rest
@@ -1058,6 +1074,7 @@ impl Renderer {
             w.set_translucent(self.translucent);
             w.set_face_culling(self.face_culling);
             w.set_animate(self.animate);
+            w.set_hurt_colour_abgr(self.hurt_colour_abgr);
         }
     }
 
@@ -1338,6 +1355,33 @@ impl Renderer {
         self.block_overlay = overlay;
         if let Some(m) = &mut self.marks {
             m.set_overlay(overlay);
+        }
+    }
+
+    /// The Hitboxes module's style (`None`: off or hidden by `reducedDebugInfo`).
+    pub fn set_hitbox_style(&mut self, style: Option<HitboxStyle>) {
+        self.hitbox_style = style;
+    }
+
+    /// First-person overlay tweaks (low fire, low shield, small totem pop).
+    pub fn set_overlay_tweaks(&mut self, tweaks: OverlayTweaks) {
+        self.overlay_tweaks = tweaks;
+        if let Some(b) = &mut self.block_entities {
+            b.set_overlay_tweaks(tweaks);
+        }
+    }
+
+    /// Custom entity hurt tint (`argb`, `0xAARRGGBB`) and whether worn armour flashes too.
+    pub fn set_hit_colour(&mut self, argb: u32, armour: bool) {
+        let abgr = terrain::world::argb_to_abgr(argb);
+        self.hurt_colour_abgr = abgr;
+        self.hurt_armour = armour;
+        if let Some(w) = &mut self.world {
+            w.set_hurt_colour_abgr(abgr);
+        }
+        if let Some(b) = &mut self.block_entities {
+            b.set_hurt_colour_abgr(abgr);
+            b.set_hurt_armour(armour);
         }
     }
 
@@ -2273,6 +2317,20 @@ impl Renderer {
                 &seen.view,
                 seen.size[0],
             );
+            if let Some(style) = &self.hitbox_style {
+                marks.set_extra_lines(|out| {
+                    hitboxes::gather(
+                        w.frame,
+                        w.partial_tick,
+                        w.camera.position,
+                        block_marks::line_width(seen.size[0]),
+                        style,
+                        out,
+                    );
+                });
+            } else {
+                marks.set_extra_lines(|_| {});
+            }
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
         }
         if let (Some(w), Some(seen), Some(renderer), Some(models)) =

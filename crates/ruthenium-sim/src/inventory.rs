@@ -291,6 +291,23 @@ impl Cooldowns {
     pub fn groups(&self) -> impl Iterator<Item = &str> {
         self.cooldowns.keys().map(String::as_str)
     }
+
+    /// Active cooldowns as of this tick (those whose end is still ahead).
+    pub fn iter(&self) -> impl Iterator<Item = (&str, crate::hud::Cooldown)> + '_ {
+        let now = self.tick_count;
+        self.cooldowns
+            .iter()
+            .filter(move |(_, (_, end))| *end > now)
+            .map(move |(group, &(start, end))| {
+                (
+                    group.as_str(),
+                    crate::hud::Cooldown {
+                        left: (end - now) as f32,
+                        of: (end - start) as f32,
+                    },
+                )
+            })
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +329,39 @@ mod tests {
         // A cooldown of no length is never on (0 / 0).
         c.add(&s.cooldown_group(), 0);
         assert!(!c.is_on_cooldown(&s));
+    }
+
+    #[test]
+    fn cooldowns_iter_yields_only_active_entries() {
+        let mut c = Cooldowns::default();
+        c.add("minecraft:ender_pearl", 20);
+        c.add("minecraft:shield", 100);
+        c.add("minecraft:zero", 0);
+        c.tick();
+        c.tick();
+        let mut active: Vec<(&str, crate::hud::Cooldown)> = c.iter().collect();
+        active.sort_by_key(|&(group, _)| group);
+        assert_eq!(
+            active,
+            vec![
+                (
+                    "minecraft:ender_pearl",
+                    crate::hud::Cooldown {
+                        left: 18.0,
+                        of: 20.0,
+                    },
+                ),
+                (
+                    "minecraft:shield",
+                    crate::hud::Cooldown {
+                        left: 98.0,
+                        of: 100.0,
+                    },
+                ),
+            ]
+        );
+        // Zero-length cooldowns added at the current tick are excluded too.
+        c.add("minecraft:zero_now", 0);
+        assert_eq!(c.iter().count(), 2);
     }
 }

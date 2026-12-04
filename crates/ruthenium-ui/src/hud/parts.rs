@@ -110,6 +110,26 @@ pub struct SidebarPart {
     pub shadow: bool,
 }
 
+/// The action bar (the server's overlay message over the hotbar) as its module has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActionBarPart {
+    pub place: Option<PartPlace>,
+    /// How strong its ground is (0 to 1); `None`: no ground (as vanilla).
+    pub background: Option<f32>,
+    /// Text shadow (vanilla: true).
+    pub shadow: bool,
+}
+
+/// The title and subtitle as their module has them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitlePart {
+    pub place: Option<PartPlace>,
+    /// Whether the subtitle under the title shows (vanilla: true).
+    pub subtitle: bool,
+    /// Text shadow (vanilla: true).
+    pub shadow: bool,
+}
+
 /// The game's parts whose modules are off: they are not drawn. (An open chat still
 /// shows its lines: the player reads and types there.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,11 +138,13 @@ pub struct PartsOff {
     pub bosses: bool,
     pub list: bool,
     pub sidebar: bool,
+    pub action_bar: bool,
+    pub title: bool,
 }
 
 impl PartsOff {
     fn any(&self) -> bool {
-        self.chat || self.bosses || self.list || self.sidebar
+        self.chat || self.bosses || self.list || self.sidebar || self.action_bar || self.title
     }
 }
 
@@ -134,6 +156,8 @@ pub struct HudParts {
     pub bosses: Option<BossPart>,
     pub list: Option<ListPart>,
     pub sidebar: Option<SidebarPart>,
+    pub action_bar: Option<ActionBarPart>,
+    pub title: Option<TitlePart>,
     pub off: PartsOff,
     /// Pixels to a GUI unit, which a moved part starts on.
     pub px: f32,
@@ -146,6 +170,8 @@ impl HudParts {
             || self.bosses.is_some()
             || self.list.is_some()
             || self.sidebar.is_some()
+            || self.action_bar.is_some()
+            || self.title.is_some()
             || self.off.any()
     }
 }
@@ -166,6 +192,10 @@ pub struct PartsShown {
     /// before a module moved it, and how large (`x, y, w, h`; vanilla's place depends
     /// on how many lines it has, so its module stands there until it is moved).
     pub sidebar: Option<[f32; 4]>,
+    /// The action bar's box.
+    pub action_bar: Option<[f32; 2]>,
+    /// The title (and subtitle, when shown) box.
+    pub title: Option<[f32; 2]>,
 }
 
 /// Where a part's drawing begins in the layout's lists.

@@ -1255,6 +1255,18 @@ impl Menu {
             yaw: f.player.y_rot,
             biome: biome.and(biome_named.as_ref().map(|(_, name)| name.as_str())),
         });
+        let toggles = frame.as_ref().map(|f| {
+            let (sprint_toggle, sneak_toggle) = self.game.toggle_modes();
+            ruthenium_mods::ToggleState {
+                sprint_toggle,
+                sneak_toggle,
+                sprint_active: keys.sprint,
+                sneak_active: keys.sneak,
+                sprinting: f.player.sprinting,
+                sneaking: f.player.pose == ruthenium_sim::player::Pose::Crouching,
+                flying: f.player.flying,
+            }
+        });
         let cx = HudCtx {
             fps: *fps,
             ping,
@@ -1270,7 +1282,13 @@ impl Menu {
             trackpad: frame.is_some().then_some(&*trackpad),
             effects: &effects,
             tick_rate: frame.as_ref().map_or(20.0, |f| f.hud.tick_rate),
+            partial_tick: frame.as_ref().map_or(0.0, |f| f.partial_tick(now)),
             equipment,
+            cooldowns: frame
+                .as_ref()
+                .map_or(&[][..], |f| f.hud.active_cooldowns.as_slice()),
+            kit: frame.as_ref().map(|f| f.hud.kit.as_slice()),
+            toggles,
             preview: view.editing,
             hud_parts,
             utc_offset,
@@ -1294,6 +1312,34 @@ impl Menu {
             }
         });
         renderer.set_block_overlay(overlay);
+        let fp_overlays = ruthenium_mods::overlay_tweaks(profile, &world_gate)
+            .map(|t| ruthenium_render::OverlayTweaks {
+                fire_height: t.fire_height,
+                fire_opacity: t.fire_opacity,
+                shield_offset: t.shield_offset,
+                totem_scale: t.totem_scale,
+            })
+            .unwrap_or_default();
+        renderer.set_overlay_tweaks(fp_overlays);
+        let hit_colour = ruthenium_mods::hit_colour_style(profile, &world_gate);
+        renderer.set_hit_colour(
+            hit_colour.map_or(ruthenium_mods::VANILLA_HIT_COLOUR, |h| h.colour),
+            hit_colour.is_some_and(|h| h.armour),
+        );
+        let hitbox_style = ruthenium_mods::hitbox_style(profile, &world_gate).map(|h| {
+            ruthenium_render::HitboxStyle {
+                colour: h.colour,
+                width: h.width,
+                eye_line: h.eye_line,
+                look_vector: h.look_vector,
+                category_colours: h.category_colours,
+                player_colour: h.player_colour,
+                projectile_colour: h.projectile_colour,
+                crystal_colour: h.crystal_colour,
+                item_colour: h.item_colour,
+            }
+        });
+        renderer.set_hitbox_style(hitbox_style);
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, extras, layout);
             if view.editing {
@@ -1813,7 +1859,17 @@ mod tests {
             .filter(|(_, shown)| shown.enabled)
             .map(|(m, _)| m.name())
             .collect();
-        assert_eq!(on, ["Chat", "Boss Bar", "Player List", "Scoreboard"]);
+        assert_eq!(
+            on,
+            [
+                "Chat",
+                "Boss Bar",
+                "Player List",
+                "Scoreboard",
+                "Action Bar",
+                "Titles"
+            ]
+        );
         let click = |m: &mut Menu, x: f32, y: f32| {
             m.hub_button(true, x, y);
             m.hub_button(false, x, y);

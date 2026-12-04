@@ -87,11 +87,15 @@ pub(crate) struct FluidModel {
     pub tinted: bool,
 }
 
-/// The two fluids' models (`FluidStateModelSet`).
+/// The two fluids' models (`FluidStateModelSet`), and the sprite of the fire seen over
+/// the eyes of a burning player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FluidModels {
     pub(crate) water: FluidModel,
     pub(crate) lava: FluidModel,
+    /// `ModelBakery.FIRE_1` (`block/fire_1`), which `ScreenEffectRenderer.submitFire`
+    /// draws, not the fire block's particle sprite.
+    pub(crate) screen_fire: SpriteUv,
     /// The atlas's size in texels.
     pub(crate) atlas: [f32; 2],
 }
@@ -144,6 +148,15 @@ impl FluidModels {
                 true,
             ),
             lava: model("block/lava_still", "block/lava_flow", None, false),
+            screen_fire: sprite("block/fire_1").map_or(
+                SpriteUv {
+                    u0: 0.0,
+                    u1: 0.0,
+                    v0: 0.0,
+                    v1: 0.0,
+                },
+                |s| SpriteUv::of(s, atlas.width, atlas.height),
+            ),
             atlas: [atlas.width as f32, atlas.height as f32],
         }
     }
@@ -685,6 +698,7 @@ mod golden {
                 overlay: None,
                 tinted: false,
             },
+            screen_fire: sprite(3),
             atlas: [1024.0, 512.0],
         };
         testing::bare_table(states, shapes, fluids)

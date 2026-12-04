@@ -198,6 +198,77 @@ impl Cooldown {
     }
 }
 
+/// One active item cooldown on the local player, with a representative stack to draw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveCooldown {
+    /// The cooldown group id (e.g. `minecraft:ender_pearl`, `minecraft:shield`).
+    pub group: String,
+    /// A stack from the player's inventory in this group (or a synthetic stack of the group's
+    /// item if it is not currently held/in inventory).
+    pub stack: Stack,
+    pub cooldown: Cooldown,
+}
+
+/// The modern PvP kit consumables counted across the full inventory.
+pub const KIT_COUNT: usize = 12;
+
+/// The 12 modern PvP kit consumables counted by [`HudRecord::kit`], in fixed index order:
+/// `(registry_id, short_label)`. Index 11 counts every `#minecraft:arrows` item.
+pub const KIT_ITEMS: [(&str, &str); KIT_COUNT] = [
+    ("minecraft:totem_of_undying", "Totem"),
+    ("minecraft:splash_potion", "Splash Pot"),
+    ("minecraft:golden_apple", "Gapple"),
+    ("minecraft:enchanted_golden_apple", "EGapple"),
+    ("minecraft:experience_bottle", "XP"),
+    ("minecraft:ender_pearl", "Pearl"),
+    ("minecraft:end_crystal", "Crystal"),
+    ("minecraft:respawn_anchor", "Anchor"),
+    ("minecraft:glowstone", "Glowstone"),
+    ("minecraft:obsidian", "Obsidian"),
+    ("minecraft:wind_charge", "Wind Charge"),
+    ("minecraft:arrow", "Arrows"),
+];
+
+/// A minimal stack for drawing an item by its registry name when none is in the inventory
+/// (e.g. an active cooldown after throwing the last pearl, or a HUD editor preview).
+pub fn icon_stack(name: &str) -> Stack {
+    use std::sync::Arc;
+
+    use ruthenium_data::v26_3::registries::Item;
+
+    use crate::item::Components;
+
+    let item = Item::from_name(name).or_else(|| {
+        (!name.contains(':'))
+            .then(|| Item::from_name(&format!("minecraft:{name}")))
+            .flatten()
+    });
+    let Some(item) = item.filter(|i| i.id() != 0) else {
+        return Stack::empty();
+    };
+    let canonical = item.name();
+    Stack {
+        identity: 0,
+        item: item.id() as i32,
+        count: 1,
+        c: Arc::new(Components {
+            name: canonical,
+            item_model: Some(Arc::from(canonical)),
+            ..Components::default()
+        }),
+        ..Stack::empty()
+    }
+}
+
+/// One counted kit consumable across the player's inventory.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KitCount {
+    /// Representative stack (from the inventory when present, else empty).
+    pub stack: Stack,
+    /// Total item count across hotbar, main inventory and off-hand.
+    pub count: i32,
+}
+
 /// The local player as the HUD shows it, as its last tick left it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudRecord {
@@ -256,6 +327,10 @@ pub struct HudRecord {
     /// The network id of the biome the player's feet are in (the environment's
     /// `biomes` name it); `None` where no chunk is.
     pub biome: Option<u16>,
+    /// All active item cooldowns on the player (including items off the hotbar).
+    pub active_cooldowns: Vec<ActiveCooldown>,
+    /// Counts of the modern PvP kit consumables across the entire inventory.
+    pub kit: [KitCount; KIT_COUNT],
     pub texts: HudTexts,
 }
 
@@ -295,6 +370,8 @@ impl Default for HudRecord {
             ping: None,
             reduced_debug_info: false,
             biome: None,
+            active_cooldowns: Vec::new(),
+            kit: std::array::from_fn(|_| KitCount::default()),
             texts: HudTexts::default(),
         }
     }
@@ -380,7 +457,60 @@ impl HudRecord {
         self.attack_strength = p.attack_strength_scale(0.0);
         self.attack_delay = p.attack_strength_delay();
         self.target_alive = target_alive;
+
+        self.active_cooldowns.clear();
+        for (group, cooldown) in p.cooldowns.iter() {
+            let stack = (0..crate::inventory::SIZE)
+                .map(|slot| p.inventory.get(slot))
+                .find(|s| !s.is_empty() && s.cooldown_group() == group)
+                .cloned()
+                .unwrap_or_else(|| icon_stack(group));
+            self.active_cooldowns.push(ActiveCooldown {
+                group: group.to_owned(),
+                stack,
+                cooldown,
+            });
+        }
+        self.active_cooldowns.sort_by(|a, b| {
+            a.cooldown
+                .left
+                .total_cmp(&b.cooldown.left)
+                .then_with(|| a.group.cmp(&b.group))
+        });
+
+        let mut kit_found = [false; KIT_COUNT];
+        for entry in &mut self.kit {
+            entry.count = 0;
+        }
+        for slot in 0..crate::inventory::SIZE {
+            let stack = p.inventory.get(slot);
+            if stack.is_empty() {
+                continue;
+            }
+            if let Some(i) = kit_index(stack.c.name) {
+                self.kit[i].count += stack.count;
+                if !kit_found[i] {
+                    kit_found[i] = true;
+                    if self.kit[i].stack != *stack {
+                        self.kit[i].stack = stack.clone();
+                    }
+                }
+            }
+        }
+        for (entry, found) in self.kit.iter_mut().zip(kit_found) {
+            if !found && !entry.stack.is_empty() {
+                entry.stack = Stack::empty();
+            }
+        }
     }
+}
+
+/// Which slot in [`KIT_ITEMS`] an item registry name belongs to, if any.
+fn kit_index(name: &str) -> Option<usize> {
+    if ARROWS.contains(&name) {
+        return Some(11);
+    }
+    KIT_ITEMS[..11].iter().position(|&(id, _)| id == name)
 }
 
 /// The item tag `#minecraft:arrows` (`data/minecraft/tags/item/arrows.json`).
@@ -615,5 +745,209 @@ mod tests {
             0.0
         );
         assert_eq!(Cooldown::default().percent(0.5), 0.0);
+    }
+
+    #[test]
+    fn fill_populates_and_sorts_active_cooldowns() {
+        use std::sync::Arc;
+
+        use crate::item::{Components, UseCooldown};
+
+        let mut p = LocalPlayer::new();
+        let hud = HudState::default();
+        let mut record = HudRecord::default();
+
+        // A shield in the off-hand and an item with a custom cooldown group in main inventory.
+        let shield = Stack {
+            identity: 10,
+            item: 1446,
+            count: 1,
+            c: Arc::new(Components {
+                name: "minecraft:shield",
+                ..Components::default()
+            }),
+            ..Stack::empty()
+        };
+        let custom = Stack {
+            identity: 11,
+            item: 50,
+            count: 1,
+            c: Arc::new(Components {
+                name: "minecraft:stick",
+                use_cooldown: Some(UseCooldown {
+                    seconds: 2.0,
+                    group: Some("custom:dash".to_owned()),
+                }),
+                ..Components::default()
+            }),
+            ..Stack::empty()
+        };
+        p.inventory
+            .set(crate::inventory::SLOT_OFFHAND, shield.clone());
+        p.inventory.set(22, custom.clone());
+
+        // Shield (100t), Ender Pearl not in inventory (20t), custom dash (20t), unknown group (40t).
+        p.cooldowns.add("minecraft:shield", 100);
+        p.cooldowns.add("minecraft:ender_pearl", 20);
+        p.cooldowns.add("custom:dash", 20);
+        p.cooldowns.add("custom:mystery", 40);
+        p.cooldowns.add("minecraft:wind_charge", 0);
+
+        record.fill(&hud, &p, false, false, false);
+
+        // Zero-length cooldown excluded; sorted by (left asc, group asc).
+        let summary: Vec<(&str, f32, f32)> = record
+            .active_cooldowns
+            .iter()
+            .map(|c| (c.group.as_str(), c.cooldown.left, c.cooldown.of))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("custom:dash", 20.0, 20.0),
+                ("minecraft:ender_pearl", 20.0, 20.0),
+                ("custom:mystery", 40.0, 40.0),
+                ("minecraft:shield", 100.0, 100.0),
+            ]
+        );
+        // Custom dash uses the real inventory stack (slot 22).
+        assert_eq!(record.active_cooldowns[0].stack, custom);
+        // Ender pearl isn't in inventory -> synthetic stack with item model.
+        assert!(!record.active_cooldowns[1].stack.is_empty());
+        assert_eq!(
+            record.active_cooldowns[1].stack.c.name,
+            "minecraft:ender_pearl"
+        );
+        assert_eq!(
+            record.active_cooldowns[1].stack.c.item_model.as_deref(),
+            Some("minecraft:ender_pearl")
+        );
+        // Unknown group -> Stack::empty().
+        assert!(record.active_cooldowns[2].stack.is_empty());
+        // Shield -> off-hand stack.
+        assert_eq!(record.active_cooldowns[3].stack, shield);
+
+        // After ticking past 20 ticks, the 20-tick cooldowns disappear.
+        for _ in 0..20 {
+            p.cooldowns.tick();
+        }
+        record.fill(&hud, &p, false, false, false);
+        let groups: Vec<&str> = record
+            .active_cooldowns
+            .iter()
+            .map(|c| c.group.as_str())
+            .collect();
+        assert_eq!(groups, vec!["custom:mystery", "minecraft:shield"]);
+        assert_eq!(record.active_cooldowns[0].cooldown.left, 20.0);
+        assert_eq!(record.active_cooldowns[1].cooldown.left, 80.0);
+    }
+
+    #[test]
+    fn fill_counts_all_twelve_pvp_kit_consumables() {
+        use std::sync::Arc;
+
+        use crate::item::Components;
+
+        let make = |identity, item, count, name: &'static str, potion_color: Option<u32>| Stack {
+            identity,
+            item,
+            count,
+            c: Arc::new(Components {
+                name,
+                potion_color,
+                ..Components::default()
+            }),
+            ..Stack::empty()
+        };
+
+        let mut p = LocalPlayer::new();
+        let hud = HudState::default();
+        let mut record = HudRecord::default();
+
+        // Off-hand totem + two more in main inventory.
+        p.inventory.set(
+            crate::inventory::SLOT_OFFHAND,
+            make(1, 1454, 1, "minecraft:totem_of_undying", None),
+        );
+        p.inventory
+            .set(10, make(2, 1454, 1, "minecraft:totem_of_undying", None));
+        p.inventory
+            .set(11, make(3, 1454, 1, "minecraft:totem_of_undying", None));
+        // Splash potions with distinct tints: first stack's tint is preserved.
+        p.inventory.set(
+            2,
+            make(4, 1442, 1, "minecraft:splash_potion", Some(0xF82423)),
+        );
+        p.inventory.set(
+            15,
+            make(5, 1442, 1, "minecraft:splash_potion", Some(0x385DC6)),
+        );
+        // Rest of the kit consumables.
+        p.inventory
+            .set(3, make(6, 1100, 32, "minecraft:golden_apple", None));
+        p.inventory.set(
+            4,
+            make(7, 1101, 2, "minecraft:enchanted_golden_apple", None),
+        );
+        p.inventory
+            .set(5, make(8, 1368, 64, "minecraft:experience_bottle", None));
+        p.inventory
+            .set(6, make(9, 1265, 16, "minecraft:ender_pearl", None));
+        p.inventory
+            .set(7, make(10, 1433, 64, "minecraft:end_crystal", None));
+        p.inventory
+            .set(8, make(11, 1549, 12, "minecraft:respawn_anchor", None));
+        p.inventory
+            .set(12, make(12, 441, 24, "minecraft:glowstone", None));
+        p.inventory
+            .set(13, make(13, 394, 48, "minecraft:obsidian", None));
+        p.inventory
+            .set(14, make(14, 1370, 16, "minecraft:wind_charge", None));
+        // All three arrow kinds sum into index 11.
+        p.inventory
+            .set(20, make(15, 1009, 10, "minecraft:arrow", None));
+        p.inventory
+            .set(21, make(16, 1444, 5, "minecraft:tipped_arrow", None));
+        p.inventory
+            .set(22, make(17, 1443, 3, "minecraft:spectral_arrow", None));
+        // Non-kit item is ignored.
+        p.inventory
+            .set(23, make(18, 1, 64, "minecraft:stone", None));
+
+        record.fill(&hud, &p, false, false, false);
+
+        let counts: [i32; KIT_COUNT] = record.kit.each_ref().map(|k| k.count);
+        assert_eq!(counts, [3, 2, 32, 2, 64, 16, 64, 12, 24, 48, 16, 18]);
+        // First matching stack is kept (slot 2 splash potion with healing red tint).
+        assert_eq!(record.kit[1].stack.identity, 4);
+        assert_eq!(record.kit[1].stack.c.potion_color, Some(0xF82423));
+        // First totem scanned is slot 10 (before off-hand slot 40).
+        assert_eq!(record.kit[0].stack.identity, 2);
+        // First arrow scanned is slot 20.
+        assert_eq!(record.kit[11].stack.identity, 15);
+
+        // Removing all splash potions clears count to 0 and stack to empty.
+        p.inventory.set(2, Stack::empty());
+        p.inventory.set(15, Stack::empty());
+        record.fill(&hud, &p, false, false, false);
+        assert_eq!(record.kit[1].count, 0);
+        assert!(record.kit[1].stack.is_empty());
+        // Other items remain intact.
+        assert_eq!(record.kit[5].count, 16);
+    }
+
+    #[test]
+    fn icon_stack_resolves_known_items_and_rejects_unknown_or_air() {
+        let pearl = icon_stack("minecraft:ender_pearl");
+        assert!(!pearl.is_empty());
+        assert_eq!(pearl.c.name, "minecraft:ender_pearl");
+        assert_eq!(pearl.c.item_model.as_deref(), Some("minecraft:ender_pearl"));
+
+        let bare = icon_stack("shield");
+        assert!(!bare.is_empty());
+        assert_eq!(bare.c.name, "minecraft:shield");
+
+        assert!(icon_stack("minecraft:air").is_empty());
+        assert!(icon_stack("custom:does_not_exist").is_empty());
     }
 }

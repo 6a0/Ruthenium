@@ -43,6 +43,18 @@ pub(crate) fn pose(ticks: i32, partial: f32, off: (f32, f32), aspect: f32) -> Af
         .rotate_z(tilt)
 }
 
+/// Like [`pose`], scaled about the item's centre by `scale` (`1.0` = vanilla).
+pub(crate) fn pose_scaled(
+    ticks: i32,
+    partial: f32,
+    off: (f32, f32),
+    aspect: f32,
+    scale: f32,
+) -> Affine {
+    let m = pose(ticks, partial, off, aspect);
+    if scale == 1.0 { m } else { m.scale([scale; 3]) }
+}
+
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
 #[path = "activation_golden.rs"]
@@ -100,5 +112,25 @@ mod tests {
         // At its end it is back where it began.
         let end = pose(1, 1.0, (1.0, 1.0), 1.0).point([0.0; 3]);
         assert!((end[2] + 10.0).abs() < 0.05, "{end:?}");
+    }
+
+    #[test]
+    fn pose_scaled_keeps_the_same_path_and_scales_the_item() {
+        let base = pose(25, 0.5, (0.4, -0.6), 16.0 / 9.0);
+        // Scale 1.0 is bit-for-bit identical to vanilla `pose`.
+        assert_eq!(pose_scaled(25, 0.5, (0.4, -0.6), 16.0 / 9.0, 1.0), base);
+        let half = pose_scaled(25, 0.5, (0.4, -0.6), 16.0 / 9.0, 0.5);
+        // Centre stays on the exact same path.
+        assert_eq!(half.point([0.0; 3]), base.point([0.0; 3]));
+        // Axis scale is halved (0.8 -> 0.4).
+        let length = |m: &Affine, axis: usize| {
+            (0..3)
+                .map(|r| m.0[r][axis] * m.0[r][axis])
+                .sum::<f32>()
+                .sqrt()
+        };
+        for axis in 0..3 {
+            assert!((length(&half, axis) - 0.4).abs() < 1e-5);
+        }
     }
 }
