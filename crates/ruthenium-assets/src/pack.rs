@@ -604,13 +604,20 @@ impl Pack {
                 }
             }
         }
-        // Don't permanently retain arbitrary unused JSON sections from untrusted pack.mcmeta.
+        // Don't permanently retain arbitrary unused JSON sections from untrusted pack.mcmeta:
+        // only its description (at most `mcmeta_bytes`), which names the pack in the
+        // Resource Packs readout.
+        let description = metadata
+            .get("pack")
+            .and_then(|p| p.get("description"))
+            .cloned()
+            .unwrap_or(Value::Null);
         Ok(Pack {
             name,
             layers,
             namespaces,
             filter,
-            metadata: Value::Null,
+            metadata: serde_json::json!({ "pack": { "description": description } }),
             limits: *limits,
             budget,
             untrusted: true,
@@ -685,9 +692,15 @@ impl Pack {
         self.filter = None;
     }
 
-    /// The pack's `pack.mcmeta`.
+    /// The pack's `pack.mcmeta` (of a server's pack, only its description).
     pub fn metadata(&self) -> &Value {
         &self.metadata
+    }
+
+    /// What the pack says of itself (`pack.description`: a text component), the line the
+    /// packs screen shows under its title.
+    pub fn description(&self) -> Option<&Value> {
+        self.metadata.get("pack")?.get("description")
     }
 
     pub(crate) fn find(&self, namespace: &str, path: &str) -> Option<Loc> {

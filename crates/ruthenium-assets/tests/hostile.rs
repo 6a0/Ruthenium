@@ -2250,3 +2250,17 @@ fn block_multipart_and_item_resolved_models_are_bounded() {
     im.resolve("minecraft:stone", &held, &mut out);
     assert!(out.len() <= 4, "resolved {} leaves", out.len());
 }
+
+#[test]
+fn of_a_server_packs_metadata_only_its_description_is_kept() {
+    let meta = br#"{"pack": {"description": {"text": "Siege", "color": "gold"}, "min_format": 97, "max_format": 97}, "big": [1, 2, 3]}"#;
+    let (p, _t) = open(&zip(&[("pack.mcmeta", meta)]), &Limits::untrusted()).unwrap();
+    assert_eq!(
+        p.description(),
+        Some(&serde_json::json!({"text": "Siege", "color": "gold"}))
+    );
+    assert_eq!(
+        p.metadata(),
+        &serde_json::json!({"pack": {"description": {"text": "Siege", "color": "gold"}}})
+    );
+}

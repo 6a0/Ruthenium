@@ -50,6 +50,8 @@ pub struct Reloaded {
     pub sounds: SoundFiles,
     /// How many server packs it has.
     pub packs: usize,
+    /// What each server pack says of itself (`pack.description`), lowest first.
+    pub descriptions: Vec<serde_json::Value>,
 }
 
 impl std::fmt::Debug for Reloaded {
@@ -203,6 +205,10 @@ pub fn build(
     };
     let started = Instant::now();
     let opened = open_server_packs(packs, cancel)?;
+    let descriptions = opened
+        .iter()
+        .map(|p| p.description().cloned().unwrap_or_default())
+        .collect();
     let resources = crate::game_files::with_server_packs(game, opened)?;
     let max_texture = atlas_limit(max_texture, packs.len());
     go_on()?;
@@ -230,6 +236,7 @@ pub fn build(
         lang,
         sounds,
         packs: packs.len(),
+        descriptions,
     })
 }
 
