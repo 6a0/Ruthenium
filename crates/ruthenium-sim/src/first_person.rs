@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ruthenium_javamath::random::JavaRandom;
 
-use crate::avatar::{SkinSource, Swing, SwingState};
+use crate::avatar::{ElytraAnim, SkinSource, Swing, SwingState, Walk};
 use crate::item::Stack;
 
 /// How far a hand's height moves in a tick at most.
@@ -92,6 +92,17 @@ pub struct FirstPerson {
     /// of sight below; 1: where it rests), as the last tick began and now.
     held: [Stack; 2],
     heights: [(f32, f32); 2],
+    /// The body as the inventory's picture of the player draws it (what an avatar
+    /// keeps): its walk, swim amount (as the last tick began and now), ticks fall
+    /// flying, elytra wings, movement and cape anchor (`ClientAvatarState`, at the
+    /// last tick and the one before) and turn (`yBodyRotO`, `yBodyRot`).
+    walk_anim: Walk,
+    swim: (f32, f32),
+    fall_fly_ticks: i32,
+    elytra: ElytraAnim,
+    movement: ([f64; 3], [f64; 3]),
+    cloak: ([f64; 3], [f64; 3]),
+    body_rot: (f32, f32),
 }
 
 impl Default for FirstPerson {
@@ -109,6 +120,13 @@ impl Default for FirstPerson {
             y_bob: (0.0, 0.0),
             held: [Stack::empty(), Stack::empty()],
             heights: [(0.0, 0.0); 2],
+            walk_anim: Walk::default(),
+            swim: (0.0, 0.0),
+            fall_fly_ticks: 0,
+            elytra: ElytraAnim::default(),
+            movement: ([0.0; 3], [0.0; 3]),
+            cloak: ([0.0; 3], [0.0; 3]),
+            body_rot: (0.0, 0.0),
         }
     }
 }
@@ -305,6 +323,69 @@ impl FirstPerson {
         }
     }
 
+    /// `AbstractClientPlayer.tick`'s first step (`ClientAvatarState.tick`), before the
+    /// player moves: the movement it had, and the cape's anchor following the position.
+    pub(crate) fn tick_avatar_state(&mut self, position: [f64; 3], delta: [f64; 3]) {
+        self.movement = (self.movement.1, delta);
+        let (mut old, mut now) = self.cloak;
+        crate::avatar::move_cloak(&mut now, &mut old, position);
+        self.cloak = (old, now);
+    }
+
+    /// What `LivingEntity.tick` keeps of the body for drawing it (the inventory's
+    /// picture of the player), after the player moved: the swim amount, the ticks
+    /// fall flying, the elytra's wings, the body's turn and the walking limbs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_body(
+        &mut self,
+        position: [f64; 3],
+        old_position: [f64; 3],
+        y_rot: f32,
+        delta: [f64; 3],
+        fall_flying: bool,
+        crouching: bool,
+        visually_swimming: bool,
+        walks: bool,
+    ) {
+        self.swim.0 = self.swim.1;
+        self.swim.1 = if visually_swimming {
+            (self.swim.1 + 0.09).min(1.0)
+        } else {
+            (self.swim.1 - 0.09).max(0.0)
+        };
+        self.walk_anim.update(position, old_position, walks);
+        let moved = (
+            position[0] - old_position[0],
+            position[2] - old_position[2],
+        );
+        let (_, body) = self.body_rot;
+        let mut old = body;
+        let body = crate::avatar::turn_body(body, moved, y_rot, self.swing.now > 0.0);
+        crate::avatar::unwrap(body, &mut old);
+        self.body_rot = (old, body);
+        self.fall_fly_ticks = if fall_flying {
+            self.fall_fly_ticks + 1
+        } else {
+            0
+        };
+        self.elytra.tick(fall_flying, crouching, delta);
+    }
+
+    /// Fills the animation fields of `r` this keeps.
+    pub(crate) fn fill_avatar_anim(&self, r: &mut crate::avatar::AvatarRecord) {
+        r.walk_speed = (self.walk_anim.speed_old, self.walk_anim.speed);
+        r.walk_position = self.walk_anim.position;
+        r.swing = self.swing.current;
+        r.swing_progress = (self.swing.old, self.swing.now);
+        r.swim = self.swim;
+        r.hurt = self.hurt_time > 0 || r.death_time > 0;
+        r.fall_fly_ticks = self.fall_fly_ticks;
+        r.movement = self.movement;
+        r.cloak = self.cloak;
+        r.body_rot = self.body_rot;
+        r.elytra = self.elytra;
+    }
+
     /// Fills the parts of `r` this keeps.
     pub(crate) fn record(&self, r: &mut FirstPersonRecord) {
         r.swing = self.swing.current;
@@ -465,6 +546,36 @@ impl Destruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cape's anchor and the movement are taken as the tick begins (before the
+    /// player moves), the body turns after it moved, as a remote player's does.
+    #[test]
+    fn the_body_state_ticks_as_an_avatars() {
+        let mut f = FirstPerson::default();
+        let start = [100.0, 64.0, 0.0];
+        f.tick_avatar_state(start, [0.0, -0.08, 0.0]);
+        assert_eq!(f.cloak, (start, start), "far off: it jumps there");
+        f.tick_avatar_state([101.0, 64.0, 0.0], [1.0, 0.0, 0.0]);
+        assert_eq!(f.cloak, (start, [100.25, 64.0, 0.0]));
+        assert_eq!(f.movement, ([0.0, -0.08, 0.0], [1.0, 0.0, 0.0]));
+        // Walking along +x while looking along +z turns the body 30% towards -90°.
+        f.tick_body(
+            [102.0, 64.0, 0.0],
+            [101.0, 64.0, 0.0],
+            0.0,
+            [1.0, 0.0, 0.0],
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!((f.body_rot.1 + 27.0).abs() < 1e-3, "{:?}", f.body_rot);
+        assert_eq!(f.body_rot.0, 0.0);
+        assert!((f.walk_anim.speed - 0.4).abs() < 1e-6);
+        // A passenger's limbs stop.
+        f.tick_body([102.0; 3], [101.0; 3], 0.0, [0.0; 3], false, false, false, false);
+        assert_eq!(f.walk_anim, Walk::default());
+    }
 
     fn stack(identity: u64, item: i32, count: i32) -> Stack {
         Stack {

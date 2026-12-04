@@ -38,7 +38,7 @@ use ruthenium_protocol::packets::Property;
 use ruthenium_protocol::packets::play::{self, DataValue, PositionPath, VecDelta};
 use ruthenium_protocol::profile::ResolvableProfile;
 
-use crate::avatar::{Avatar, AvatarFields, AvatarRecord, Chest, SkinSource, Swing, TickInput};
+use crate::avatar::{Avatar, AvatarFields, AvatarRecord, SkinSource, Swing, TickInput};
 use crate::item::{Items, Stack};
 use crate::player::{
     Attribute, DEG_TO_RAD_F, Env, LocalPlayer, Modifier, Riding, VehicleMove, rotate_y,
@@ -2798,12 +2798,7 @@ impl Entities {
                 play::EQUIPMENT_MAINHAND => a.set_held(false, stack),
                 play::EQUIPMENT_OFFHAND => a.set_held(true, stack),
                 play::EQUIPMENT_CHEST => {
-                    let name = u32::try_from(stack.item()).ok().and_then(Item::from_id);
-                    a.set_chest(match name.map_or("", |i| i.name()) {
-                        "minecraft:elytra" => Chest::Wings,
-                        n if n.ends_with("_chestplate") => Chest::Armour,
-                        _ => Chest::Bare,
-                    });
+                    a.set_chest(crate::avatar::chest_of(&stack));
                     a.set_worn(crate::avatar::WORN_CHEST, stack);
                 }
                 play::EQUIPMENT_HEAD => a.set_worn(crate::avatar::WORN_HEAD, stack),
@@ -4116,6 +4111,7 @@ fn decode_from(base: [f64; 3], v: [i16; 3]) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::avatar::Chest;
     use crate::blocks::{BlockTags, Blocks};
     use crate::world::Level;
     use ruthenium_prepare::exporters::{BlockPhysics, ShapeData, StatePhysics};

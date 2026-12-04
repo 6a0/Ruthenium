@@ -376,6 +376,51 @@ pub(super) fn position(e: &EntityRecord, partial: f32) -> [f64; 3] {
     std::array::from_fn(|i| mth::lerp_f64(f64::from(partial), e.old_position[i], e.position[i]))
 }
 
+/// Parameters of `InventoryScreen.renderEntityInInventoryFollowsMouse`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InventoryPreview {
+    /// Preview box `[x0, y0, x1, y1]` in GUI units (also the scissor bounds).
+    pub rect: [i32; 4],
+    /// Entity scale in GUI units per block (30 in survival, 20 in creative).
+    pub size: f32,
+    /// Vertical offset in unscaled blocks (`0.0625` in vanilla).
+    pub y_offset: f32,
+    /// Pointer position in GUI units.
+    pub mouse: (f32, f32),
+}
+
+/// Computes `(angle_x, angle_y, gui_transform)` for `InventoryScreen.renderEntityInInventoryFollowsMouse`:
+/// maps entity-local space (feet at origin, `+Y` up) into GUI pixel space (`+X` right, `+Y` down,
+/// `+Z` towards viewer) for [`crate::terrain::View::gui`].
+pub(super) fn inventory_transform(
+    preview: InventoryPreview,
+    entity_scale: f32,
+    bb_height: f32,
+    gui_scale: f32,
+) -> (f32, f32, Affine) {
+    let cx = (preview.rect[0] + preview.rect[2]) as f32 / 2.0;
+    let cy = (preview.rect[1] + preview.rect[3]) as f32 / 2.0;
+    let angle_x = ((cx - preview.mouse.0) / 40.0).atan();
+    let angle_y = ((cy - preview.mouse.1) / 40.0).atan();
+    let safe_scale = if entity_scale > 0.0 {
+        entity_scale
+    } else {
+        1.0
+    };
+    let scaled_size = preview.size / safe_scale;
+    let s = scaled_size * gui_scale;
+    let translation_y = bb_height / 2.0 + preview.y_offset * safe_scale;
+    let tilt = angle_y * 20.0 * DEGREE;
+    // Matches vanilla's `scale(s, s, -s) * rotateZ(PI) * rotateX(tilt)` algebraically
+    // (`scale(s, -s, s) * rotateX(-tilt) * rotateY(PI)`), preserving front-face winding.
+    let transform = Affine::IDENTITY
+        .translate([cx * gui_scale, cy * gui_scale + translation_y * s, 0.0])
+        .scale([s, -s, s])
+        .rotate_x(-tilt)
+        .rotate_y(PI);
+    (angle_x, angle_y, transform)
+}
+
 impl Figure {
     pub fn new(e: &EntityRecord, r: &AvatarRecord, at: Moment) -> Figure {
         let p = at.partial;
@@ -390,13 +435,82 @@ impl Figure {
             }
             None => body_rot,
         };
-        let mut y_rot = mth::wrap_degrees(head_rot - body);
-        let mut x_rot = mth::lerp(p, r.old_rot.1, e.x_rot);
+        let y_rot = mth::wrap_degrees(head_rot - body);
+        let x_rot = mth::lerp(p, r.old_rot.1, e.x_rot);
+        let here = position(e, p);
+        let from: [f32; 3] = std::array::from_fn(|i| (here[i] - at.camera[i]) as f32);
+        Figure::build(
+            e.pose,
+            e.vehicle.is_some(),
+            here,
+            from,
+            body,
+            body_rot,
+            y_rot,
+            x_rot,
+            r,
+            p,
+        )
+    }
+
+    /// A figure posed for the inventory preview
+    /// (`extractEntityInInventoryFollowsMouse`), in entity-local space (feet at the
+    /// origin): the body and the head turned after the pointer, the head pitched after
+    /// it (level for the fall flying pose). The cape still hangs from the body's real
+    /// turn, which its state was taken with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inventory(
+        r: &AvatarRecord,
+        pose_id: i32,
+        passenger: bool,
+        position: [f64; 3],
+        old_position: [f64; 3],
+        partial: f32,
+        angle_x: f32,
+        angle_y: f32,
+    ) -> Figure {
+        let body = 180.0 + angle_x * 20.0;
+        let head = 180.0 + angle_x * 40.0;
+        let y_rot = mth::wrap_degrees(head - body);
+        let x_rot = if pose_id == pose::FALL_FLYING {
+            0.0
+        } else {
+            -angle_y * 20.0
+        };
+        let here: [f64; 3] =
+            std::array::from_fn(|i| mth::lerp_f64(f64::from(partial), old_position[i], position[i]));
+        let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
+        Figure::build(
+            pose_id,
+            passenger,
+            here,
+            [0.0; 3],
+            body,
+            body_rot,
+            y_rot,
+            x_rot,
+            r,
+            partial,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        pose_id: i32,
+        passenger: bool,
+        here: [f64; 3],
+        from: [f32; 3],
+        body: f32,
+        body_rot: f32,
+        mut y_rot: f32,
+        mut x_rot: f32,
+        r: &AvatarRecord,
+        p: f32,
+    ) -> Figure {
         if r.upside_down {
             x_rot = -x_rot;
             y_rot = -y_rot;
         }
-        let passenger = e.vehicle.is_some();
         let walks = !passenger && r.alive;
         let (walk_position, walk_speed) = if walks {
             let (old, now) = r.walk_speed;
@@ -430,7 +544,7 @@ impl Figure {
             age,
             fall_flying: r.fall_flying,
             passenger,
-            crouching: e.pose == pose::CROUCHING,
+            crouching: pose_id == pose::CROUCHING,
             left_handed: r.left_handed,
             left_arm: r.left_arm,
             right_arm: r.right_arm,
@@ -446,10 +560,8 @@ impl Figure {
             },
             glide: glide(r, p),
         };
-        let here = position(e, p);
-        let from: [f32; 3] = std::array::from_fn(|i| (here[i] - at.camera[i]) as f32);
         Figure {
-            transform: stand(e, r, &anim, body, from, p),
+            transform: stand(pose_id, r, &anim, body, from, p),
             limbs: Limbs::new(&anim),
             cape: cape_pose(r, here, body_rot, p),
             chest: r.chest,
@@ -511,7 +623,7 @@ fn glide(r: &AvatarRecord, partial: f32) -> f32 {
 /// From a figure's model to blocks from the camera (`setupRotations` and what is around
 /// it).
 fn stand(
-    e: &EntityRecord,
+    pose_id: i32,
     r: &AvatarRecord,
     a: &Anim,
     body: f32,
@@ -522,7 +634,7 @@ fn stand(
     if a.crouching {
         from[1] += r.scale * -2.0 / 16.0;
     }
-    let sleeping = e.pose == pose::SLEEPING;
+    let sleeping = pose_id == pose::SLEEPING;
     let mut t = Affine::IDENTITY.translate(from);
     if sleeping && let Some(bed) = r.bed {
         let n = bed.normal();
@@ -573,7 +685,7 @@ fn stand(
     } else if a.swim > 0.0 {
         let to = if r.in_water { -90.0 - a.x_rot } else { -90.0 };
         t = t.rotate_x(degrees(mth::lerp(a.swim, 0.0, to)));
-        if visually_swimming(e, r) {
+        if visually_swimming(pose_id, r) {
             t = t.translate([0.0, -1.0, 0.3]);
         }
     }
@@ -582,8 +694,8 @@ fn stand(
         .translate([0.0, -1.501, 0.0])
 }
 
-fn visually_swimming(e: &EntityRecord, r: &AvatarRecord) -> bool {
-    e.pose == pose::SWIMMING || e.pose == pose::FALL_FLYING && !r.fall_flying
+fn visually_swimming(pose_id: i32, r: &AvatarRecord) -> bool {
+    pose_id == pose::SWIMMING || pose_id == pose::FALL_FLYING && !r.fall_flying
 }
 
 /// The turn between the way a gliding figure looks and the way it goes.
@@ -874,7 +986,7 @@ mod tests {
             r.size[1] = 1.8 * r.scale;
             a.crouching = e.pose == pose::CROUCHING;
             a.fall_flying = r.fall_flying;
-            let got = stand(&e, &r, &a, n[3], [0.0; 3], 0.0);
+            let got = stand(e.pose, &r, &a, n[3], [0.0; 3], 0.0);
             close(got, stands, 2e-5, &format!("stand {i}"));
             // The cape hangs from a body that may stoop.
             let f = Figure {
@@ -1108,5 +1220,120 @@ mod tests {
         f.chest = Chest::Bare;
         f.parts = 0x7E;
         assert!(!f.wears_cape());
+    }
+
+    #[test]
+    fn inventory_transform_matches_vanillas_pose_stack_and_centers_entity() {
+        let preview = InventoryPreview {
+            rect: [26, 8, 75, 78],
+            size: 30.0,
+            y_offset: 0.0625,
+            mouse: (50.5, 43.0), // exact center
+        };
+        let (ax, ay, t) = inventory_transform(preview, 1.0, 1.8, 2.0);
+        assert!(ax.abs() < 1e-6 && ay.abs() < 1e-6);
+        // Feet at origin land at center + (bbHeight/2 + yOffset) * scale * gui_scale.
+        let feet = t.point([0.0, 0.0, 0.0]);
+        assert!((feet[0] - 50.5 * 2.0).abs() < 1e-4);
+        assert!((feet[1] - (43.0 + (0.9 + 0.0625) * 30.0) * 2.0).abs() < 1e-4);
+        assert!(feet[2].abs() < 1e-4);
+        // Top of standing player (y = 1.8) is inside the box above the center.
+        let head = t.point([0.0, 1.8, 0.0]);
+        assert!(head[1] > 8.0 * 2.0 && head[1] < 43.0 * 2.0, "{head:?}");
+        // In entity-local space at body=180, face points along -Z -> +Z (nearer) in GUI space.
+        let face = t.point([0.0, 1.5, -0.25]);
+        let back = t.point([0.0, 1.5, 0.25]);
+        assert!(face[2] > back[2], "face should be nearer than back: {face:?} vs {back:?}");
+        // Verify algebraic equivalence with vanilla's `scale(s, s, -s) * rotateZ(PI) * rotateX(tilt)`
+        // for arbitrary non-centered mouse position.
+        let tilted = InventoryPreview {
+            mouse: (120.0, 10.0),
+            ..preview
+        };
+        let (_, ay_t, t_ours) = inventory_transform(tilted, 1.0, 1.8, 2.0);
+        let s = 30.0 * 2.0;
+        let tilt = ay_t * 20.0 * DEGREE;
+        let t_vanilla = Affine::IDENTITY
+            .translate([50.5 * 2.0, (43.0 + (0.9 + 0.0625) * 30.0) * 2.0, 0.0])
+            .scale([s, s, -s])
+            .rotate_z(PI)
+            .rotate_x(tilt);
+        for p in [[0.0, 1.8, 0.0], [0.5, 1.2, -0.3], [-0.4, 0.3, 0.7]] {
+            let a = t_ours.point(p);
+            let b = t_vanilla.point(p);
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() < 1e-3, "p={p:?}: {a:?} vs {b:?}");
+            }
+        }
+        // Custom scale attribute (2x) keeps the player the exact same visual size in the box.
+        let (_, _, t_big) = inventory_transform(preview, 2.0, 3.6, 2.0);
+        let feet_big = t_big.point([0.0, 0.0, 0.0]);
+        let head_big = t_big.point([0.0, 3.6, 0.0]);
+        assert!((feet_big[1] - feet[1]).abs() < 1e-3);
+        assert!((head_big[1] - head[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inventory_figure_ignores_the_pointers_height_when_fall_flying() {
+        let mut r = record();
+        r.fall_flying = true;
+        r.fall_fly_ticks = 40;
+        let at = |ay| {
+            Figure::inventory(&r, pose::FALL_FLYING, false, [0.0; 3], [0.0; 3], 1.0, 0.3, ay)
+                .transform
+        };
+        let (low, high) = (at(-0.5), at(0.5));
+        for p in [[0.0, 1.0, 0.0], [0.3, 0.2, -0.4]] {
+            let (a, b) = (low.point(p), high.point(p));
+            for i in 0..3 {
+                assert!((a[i] - b[i]).abs() < 1e-5, "{a:?} vs {b:?}");
+            }
+        }
+        // Standing, the pointer's height pitches the head.
+        r.fall_flying = false;
+        let standing = |ay| {
+            Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 1.0, 0.3, ay)
+        };
+        assert_ne!(standing(-0.5).limbs.head.turn, standing(0.5).limbs.head.turn);
+    }
+
+    #[test]
+    fn inventory_figure_tracks_mouse_direction() {
+        let r = record();
+        let preview_right = InventoryPreview {
+            rect: [26, 8, 75, 78],
+            size: 30.0,
+            y_offset: 0.0625,
+            mouse: (150.0, 43.0), // mouse to the right of box
+        };
+        let (ax_r, ay_r, t_r) = inventory_transform(preview_right, r.scale, r.size[1], 1.0);
+        assert!(ax_r < 0.0 && ay_r.abs() < 1e-6);
+        let fig_r = Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_r, ay_r);
+        // The nose in model space is at (0, 0, -4/16), neck at (0, 0, 0).
+        // When mouse is to the right, nose turns towards +X on screen.
+        let combined = t_r.then_inner(fig_r.transform);
+        let neck = combined.point([0.0, 0.0, 0.0]);
+        let nose = combined.point([0.0, 0.0, -0.25]);
+        assert!(nose[0] > neck[0], "body should turn right: nose={nose:?} neck={neck:?}");
+        assert!(nose[2] > neck[2], "face should still point towards viewer");
+        // Head yaw turns further right (negative model-space Y rotation).
+        assert!(fig_r.limbs.head.turn[1] < 0.0);
+
+        // Mouse above center: head pitches upward (negative X rotation).
+        let preview_up = InventoryPreview {
+            mouse: (50.5, 0.0),
+            ..preview_right
+        };
+        let (ax_u, ay_u, _) = inventory_transform(preview_up, r.scale, r.size[1], 1.0);
+        assert!(ay_u > 0.0);
+        let fig_u = Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_u, ay_u);
+        assert!(fig_u.limbs.head.turn[0] < 0.0);
+
+        // Dinnerbone / Grumm negates head pitch and yaw.
+        let mut flipped = r.clone();
+        flipped.upside_down = true;
+        let fig_flip = Figure::inventory(&flipped, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_r, ay_u);
+        assert!((fig_flip.limbs.head.turn[0] + fig_u.limbs.head.turn[0]).abs() < 1e-6);
+        assert!((fig_flip.limbs.head.turn[1] + fig_r.limbs.head.turn[1]).abs() < 1e-6);
     }
 }

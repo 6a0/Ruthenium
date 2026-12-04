@@ -21,7 +21,8 @@ use ruthenium_ui::hud::{
 };
 use ruthenium_ui::{GuiScale, Quad, Sprites};
 
-use crate::block_entity::renderer::{BlockEntityRenderer, GuiItems};
+use crate::block_entity::avatar::InventoryPreview;
+use crate::block_entity::renderer::{BlockEntityRenderer, GuiItems, GuiPlayer};
 use crate::gui;
 use crate::pipelines::PipelineId;
 use crate::sky::SkyImage;
@@ -219,6 +220,68 @@ mod tests {
         let light = w.scene.with_terrain(|t| EyeLight::at_eyes(t, &frame, 3));
         assert_eq!(light.level, 12);
     }
+
+    #[test]
+    fn inventory_preview_matches_survival_and_creative_boxes() {
+        use ruthenium_sim::menu::Kind;
+        use ruthenium_sim::menu::creative::CreativeView;
+        use ruthenium_sim::menu::screen;
+
+        let make = |kind, iw, ih, creative| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: iw,
+            image_height: ih,
+            slots: Vec::new(),
+            stacks: Vec::new(),
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative,
+            station: None,
+            tooltip: None,
+        };
+
+        // Survival inventory: 176x166 centered in 480x270 -> left=152, top=52.
+        let inv = make(Kind::Inventory, 176, 166, None);
+        let p = inventory_preview(&inv, 480, 270, (200.5, 90.25)).unwrap();
+        assert_eq!(p.rect, [152 + 26, 52 + 8, 152 + 75, 52 + 78]);
+        assert_eq!(p.size, 30.0);
+        assert_eq!(p.y_offset, 0.0625);
+        assert_eq!(p.mouse, (200.5, 90.25));
+
+        // Creative survival inventory tab: 195x136 centered in 480x270 -> left=142, top=67.
+        let tab = |inventory_tab| {
+            Arc::new(CreativeView {
+                tabs: Vec::new(),
+                selected: None,
+                background: String::new(),
+                title: None,
+                search: None,
+                scroller: None,
+                inventory_tab,
+            })
+        };
+        let creative_inv = make(Kind::Creative, 195, 136, Some(tab(true)));
+        let p = inventory_preview(&creative_inv, 480, 270, (220.0, 95.0)).unwrap();
+        assert_eq!(p.rect, [142 + 73, 67 + 6, 142 + 105, 67 + 49]);
+        assert_eq!(p.size, 20.0);
+        assert_eq!(p.y_offset, 0.0625);
+
+        // Other creative tabs and other container kinds have no player preview.
+        let creative_other = make(Kind::Creative, 195, 136, Some(tab(false)));
+        assert_eq!(inventory_preview(&creative_other, 480, 270, (0.0, 0.0)), None);
+        let chest = make(Kind::Chest(3), 176, 168, None);
+        assert_eq!(inventory_preview(&chest, 480, 270, (0.0, 0.0)), None);
+    }
 }
 
 /// See the module docs.
@@ -296,6 +359,7 @@ struct Screen {
     layout: HudLayout,
     memory: HudMemory,
     stacks: Vec<Stack>,
+    player: GuiPlayer,
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
@@ -306,6 +370,33 @@ struct Screen {
     front_over: Vec<Quad>,
     front_glyphs: u32,
     shown: bool,
+}
+
+/// The player preview box of a container screen (`InventoryScreen` and
+/// `CreativeModeInventoryScreen`'s survival inventory tab), if it has one.
+fn inventory_preview(
+    view: &ContainerView,
+    width: i32,
+    height: i32,
+    mouse: (f64, f64),
+) -> Option<InventoryPreview> {
+    let left = (width - view.image_width) / 2;
+    let top = (height - view.image_height) / 2;
+    let (rect, size) = match view.kind {
+        ruthenium_sim::menu::Kind::Inventory => ([left + 26, top + 8, left + 75, top + 78], 30.0),
+        ruthenium_sim::menu::Kind::Creative
+            if view.creative.as_ref().is_some_and(|c| c.inventory_tab) =>
+        {
+            ([left + 73, top + 6, left + 105, top + 49], 20.0)
+        }
+        _ => return None,
+    };
+    Some(InventoryPreview {
+        rect,
+        size,
+        y_offset: 0.0625,
+        mouse: (mouse.0 as f32, mouse.1 as f32),
+    })
 }
 
 impl Hud {
@@ -717,6 +808,16 @@ impl Hud {
                 &mut s.stacks,
                 &mut s.front,
             );
+            s.player = match inventory_preview(view, draw.width, draw.height, (mx, my)) {
+                Some(preview) => models.gather_gui_player(
+                    frame,
+                    preview,
+                    scale.scale as f32,
+                    block_atlas,
+                    textures,
+                ),
+                None => GuiPlayer::default(),
+            };
             models.gather_gui_items(
                 &s.layout.items,
                 &s.stacks,
@@ -850,6 +951,19 @@ impl Hud {
                 PipelineId::WorldGui,
                 s.layout.under.quads(),
             );
+            if let Some((lightmap, indices)) = shared.filter(|_| !s.player.is_empty()) {
+                // SAFETY: the caller's.
+                unsafe {
+                    models.draw_gui_player(
+                        pass,
+                        frame_data,
+                        size,
+                        lightmap,
+                        indices,
+                        &mut s.player,
+                    )
+                };
+            }
             if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {
                 pass.clear_depth();
                 models.put_gui_items(std::mem::take(&mut s.items));

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use ruthenium_data::v26_3::registries::Item;
 use ruthenium_javamath::mth;
 use ruthenium_protocol::packets::Property;
 use ruthenium_protocol::profile::ResolvableProfile;
@@ -214,10 +215,139 @@ impl ElytraAnim {
 
 /// `WalkAnimationState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Walk {
-    speed_old: f32,
-    speed: f32,
-    position: f32,
+pub(crate) struct Walk {
+    pub speed_old: f32,
+    pub speed: f32,
+    pub position: f32,
+}
+
+impl Walk {
+    /// `LivingEntity.calculateEntityAnimation` for a walker that is no passenger and
+    /// alive (else it stops): eases towards 4 times the ground it covered, at most 1.
+    pub(crate) fn update(&mut self, position: [f64; 3], old_position: [f64; 3], walks: bool) {
+        if !walks {
+            *self = Walk::default();
+            return;
+        }
+        let d = |i: usize| position[i] - old_position[i];
+        let distance = (d(0) * d(0) + d(2) * d(2)).sqrt() as f32;
+        self.speed_old = self.speed;
+        self.speed += ((distance * 4.0).min(1.0) - self.speed) * 0.4;
+        self.position += self.speed;
+    }
+}
+
+/// `ClientAvatarState.moveCloak`: the cape's anchor follows the position a quarter of
+/// the way each tick; on an axis more than 10 blocks off it jumps there, old place too.
+pub(crate) fn move_cloak(cloak: &mut [f64; 3], old: &mut [f64; 3], position: [f64; 3]) {
+    *old = *cloak;
+    for i in 0..3 {
+        let d = position[i] - cloak[i];
+        if d > 10.0 || d < -10.0 {
+            cloak[i] = position[i];
+            old[i] = position[i];
+        } else {
+            cloak[i] += d * 0.25;
+        }
+    }
+}
+
+/// The body's turn in `LivingEntity.tick` (`tickHeadTurn`): towards the way it went
+/// (`moved`, x and z; backwards when that is behind the view), to the view while it
+/// swings, and never more than 50° from the head.
+pub(crate) fn turn_body(body: f32, moved: (f64, f64), y_rot: f32, swinging: bool) -> f32 {
+    let (dx, dz) = moved;
+    let mut target = body;
+    if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
+        let way = mth::atan2(dz, dx) as f32 * 57.295776 - 90.0;
+        let away = (mth::wrap_degrees(y_rot) - way).abs();
+        target = if 95.0 < away && away < 265.0 {
+            way - 180.0
+        } else {
+            way
+        };
+    }
+    if swinging {
+        target = y_rot;
+    }
+    let mut body = body + mth::wrap_degrees(target - body) * 0.3;
+    let head = mth::wrap_degrees(y_rot - body);
+    if head.abs() > 50.0 {
+        body += head - head.signum() * 50.0;
+    }
+    body
+}
+
+/// What is worn on the chest, for cape placement and hiding (`CapeLayer`).
+pub(crate) fn chest_of(stack: &Stack) -> Chest {
+    let name = u32::try_from(stack.item()).ok().and_then(Item::from_id);
+    match name.map_or("", Item::name) {
+        "minecraft:elytra" => Chest::Wings,
+        n if n.ends_with("_chestplate") => Chest::Armour,
+        _ => Chest::Bare,
+    }
+}
+
+/// `AvatarRenderer.getArmPose` for one hand.
+fn hand_pose(
+    stack: &Stack,
+    off_hand: bool,
+    swing: Option<Swing>,
+    using: Option<bool>,
+    use_remaining: i32,
+) -> ArmPose {
+    if stack.is_empty() {
+        return ArmPose::Empty;
+    }
+    if swing.is_none() && stack.c.class == Class::Crossbow && stack.c.charged {
+        return ArmPose::CrossbowHold;
+    }
+    if using == Some(off_hand) && use_remaining > 0 {
+        match stack.c.use_animation() {
+            animation::BLOCK => return ArmPose::Block,
+            animation::BOW => return ArmPose::Bow,
+            animation::TRIDENT => return ArmPose::Trident,
+            animation::CROSSBOW => return ArmPose::CrossbowCharge,
+            animation::SPYGLASS => return ArmPose::Spyglass,
+            animation::TOOT_HORN => return ArmPose::TootHorn,
+            animation::BRUSH => return ArmPose::Brush,
+            animation::SPEAR => return ArmPose::Spear,
+            _ => {}
+        }
+    }
+    // `usesSpearPose`: a stab of this hand, or a spear in it. (The game goes by the
+    // `spears` tag, whose items are those named so.)
+    let stabs = swing.is_some_and(|s| s.off_hand == off_hand && s.kind == 2);
+    if stabs || stack.c.name.ends_with("_spear") {
+        ArmPose::Spear
+    } else {
+        ArmPose::Item
+    }
+}
+
+/// The left and the right arm's poses (`AvatarRenderer.getArmPose`).
+pub(crate) fn arm_poses(
+    main_hand: &Stack,
+    off_hand: &Stack,
+    left_handed: bool,
+    swing: Option<Swing>,
+    using: Option<bool>,
+    use_remaining: i32,
+) -> (ArmPose, ArmPose) {
+    let main = hand_pose(main_hand, false, swing, using, use_remaining);
+    let mut off = hand_pose(off_hand, true, swing, using, use_remaining);
+    if main.two_handed() {
+        off = if off_hand.is_empty() {
+            ArmPose::Empty
+        } else {
+            ArmPose::Item
+        };
+    }
+    if left_handed {
+        (main, off)
+    } else {
+        (off, main)
+    }
 }
 
 /// An avatar's state between ticks.
@@ -362,7 +492,7 @@ pub const WORN_LEGS: usize = 2;
 pub const WORN_FEET: usize = 3;
 
 /// Turns `old` by whole turns until `now` is within half of one of it.
-fn unwrap(now: f32, old: &mut f32) {
+pub(crate) fn unwrap(now: f32, old: &mut f32) {
     while now - *old < -180.0 {
         *old -= 360.0;
     }
@@ -537,16 +667,7 @@ impl Avatar {
     pub(crate) fn tick(&mut self, e: &TickInput) {
         // `ClientAvatarState.tick`.
         self.movement_old = self.movement;
-        self.cloak_old = self.cloak;
-        for i in 0..3 {
-            let d = e.position[i] - self.cloak[i];
-            if d > 10.0 || d < -10.0 {
-                self.cloak[i] = e.position[i];
-                self.cloak_old[i] = e.position[i];
-            } else {
-                self.cloak[i] += d * 0.25;
-            }
-        }
+        move_cloak(&mut self.cloak, &mut self.cloak_old, e.position);
         // `baseTick`.
         self.swing.tick();
         self.in_water = e.in_water;
@@ -599,28 +720,11 @@ impl Avatar {
             self.walk(e);
         }
         // The body turns the way it goes, or the way it strikes.
-        let (dx, dz) = (
+        let moved = (
             e.position[0] - e.old_position[0],
             e.position[2] - e.old_position[2],
         );
-        let mut target = self.body_rot;
-        if (dx * dx + dz * dz) as f32 > 0.002_500_000_2 {
-            let way = mth::atan2(dz, dx) as f32 * 57.295776 - 90.0;
-            let away = (mth::wrap_degrees(e.y_rot) - way).abs();
-            target = if 95.0 < away && away < 265.0 {
-                way - 180.0
-            } else {
-                way
-            };
-        }
-        if self.swing.now > 0.0 {
-            target = e.y_rot;
-        }
-        self.body_rot += mth::wrap_degrees(target - self.body_rot) * 0.3;
-        let head = mth::wrap_degrees(e.y_rot - self.body_rot);
-        if head.abs() > 50.0 {
-            self.body_rot += head - head.signum() * 50.0;
-        }
+        self.body_rot = turn_body(self.body_rot, moved, e.y_rot, self.swing.now > 0.0);
         unwrap(e.y_rot, &mut self.old_rot.0);
         unwrap(self.body_rot, &mut self.body_rot_old);
         unwrap(e.x_rot, &mut self.old_rot.1);
@@ -642,73 +746,24 @@ impl Avatar {
 
     /// `calculateEntityAnimation`.
     fn walk(&mut self, e: &TickInput) {
-        if e.passenger || e.health <= 0.0 {
-            self.walk = Walk::default();
-            return;
-        }
-        let d = |i: usize| e.position[i] - e.old_position[i];
-        let distance = (d(0) * d(0) + d(2) * d(2)).sqrt() as f32;
-        let w = &mut self.walk;
-        w.speed_old = w.speed;
-        w.speed += ((distance * 4.0).min(1.0) - w.speed) * 0.4;
-        w.position += w.speed;
+        self.walk
+            .update(e.position, e.old_position, !e.passenger && e.health > 0.0);
     }
 
     fn visually_swimming(&self, pose: i32) -> bool {
         pose == pose::SWIMMING || pose == pose::FALL_FLYING && self.flags & FLAG_FALL_FLYING == 0
     }
 
-    /// `AvatarRenderer.getArmPose` of one hand.
-    fn hand_pose(&self, off_hand: bool) -> ArmPose {
-        let stack = self.held(off_hand);
-        if stack.is_empty() {
-            return ArmPose::Empty;
-        }
-        if self.swing.current.is_none() && stack.c.class == Class::Crossbow && stack.c.charged {
-            return ArmPose::CrossbowHold;
-        }
-        if self.off_hand_used() == off_hand && self.use_remaining > 0 {
-            match stack.c.use_animation() {
-                animation::BLOCK => return ArmPose::Block,
-                animation::BOW => return ArmPose::Bow,
-                animation::TRIDENT => return ArmPose::Trident,
-                animation::CROSSBOW => return ArmPose::CrossbowCharge,
-                animation::SPYGLASS => return ArmPose::Spyglass,
-                animation::TOOT_HORN => return ArmPose::TootHorn,
-                animation::BRUSH => return ArmPose::Brush,
-                animation::SPEAR => return ArmPose::Spear,
-                _ => {}
-            }
-        }
-        // `usesSpearPose`: a stab of this hand, or a spear in it. (The game goes by the
-        // `spears` tag, whose items are those named so.)
-        let stabs = self
-            .swing
-            .current
-            .is_some_and(|s| s.off_hand == off_hand && s.kind == 2);
-        if stabs || stack.c.name.ends_with("_spear") {
-            ArmPose::Spear
-        } else {
-            ArmPose::Item
-        }
-    }
-
     /// The left and the right arm's poses.
     fn arm_poses(&self) -> (ArmPose, ArmPose) {
-        let main = self.hand_pose(false);
-        let mut off = self.hand_pose(true);
-        if main.two_handed() {
-            off = if self.off_hand.is_empty() {
-                ArmPose::Empty
-            } else {
-                ArmPose::Item
-            };
-        }
-        if self.left_handed {
-            (main, off)
-        } else {
-            (off, main)
-        }
+        arm_poses(
+            &self.main_hand,
+            &self.off_hand,
+            self.left_handed,
+            self.swing.current,
+            self.using().then(|| self.off_hand_used()),
+            self.use_remaining,
+        )
     }
 
     /// What drawing needs of it; what is the entity's own is filled in by the caller.

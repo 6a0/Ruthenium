@@ -1747,7 +1747,25 @@ impl Game {
                 }
                 r.parts = self.information.model_parts;
                 r.left_handed = self.information.main_hand == MainHand::Left;
-                f.hud.fill(hud, p, hardcore, r.left_handed, target_alive);
+                let left_handed = r.left_handed;
+                let parts = r.parts;
+                let sees_invisible = p.spectator
+                    || teams.team_of(own_name).is_some_and(|t| t.see_invisible);
+                match &mut s.avatar {
+                    Some(a) => {
+                        p.fill_avatar(own_skin, parts, left_handed, own_name, sees_invisible, a);
+                    }
+                    slot @ None => {
+                        *slot = Some(Box::new(p.avatar_record(
+                            own_skin,
+                            parts,
+                            left_handed,
+                            own_name,
+                            sees_invisible,
+                        )));
+                    }
+                }
+                f.hud.fill(hud, p, hardcore, left_handed, target_alive);
                 f.hud.ping = ping;
                 f.hud.tick_rate = w.tick_rate;
                 f.hud.reduced_debug_info = reduced_debug_info;

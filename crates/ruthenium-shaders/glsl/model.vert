@@ -17,7 +17,8 @@ layout(push_constant) uniform Push {
     uint matrix; // of its WORLD_MATRIX record
     uint parts;  // of the first MODEL_PART record
     uint lights; // 0: draw nothing (the start-up warm-up); 1: the usual lights; 2: the Nether's;
-                 // 3, 4: those of an item in a GUI, a flat one's and a block's
+                 // 3, 4: those of an item in a GUI, a flat one's and a block's;
+                 // 5: an entity in a GUI (`Lighting.Entry.ENTITY_IN_UI`)
 } pc;
 
 layout(location = 0) in vec3 a_position;
@@ -114,6 +115,10 @@ void main() {
     } else if (pc.lights == 4u) {
         first = vec3(-0.9334392, -0.26269472, -0.24430016);
         second = vec3(-0.10357137, -0.9766068, 0.18844642);
+    } else if (pc.lights == 5u) {
+        // `Lighting.Entry.ENTITY_IN_UI` (`INVENTORY_DIFFUSE_LIGHT_0` and `_1`), y down.
+        first = normalize(vec3(0.2, -1.0, 1.0));
+        second = normalize(vec3(-0.2, -1.0, 0.0));
     }
     vec2 facing = vec2(dot(first, n), dot(second, n));
 

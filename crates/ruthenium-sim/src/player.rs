@@ -1960,6 +1960,8 @@ impl LocalPlayer {
         self.tick_count += 1;
         // AbstractClientPlayer.tick: what is only drawn starts its tick too.
         self.first_person.begin_tick();
+        self.first_person
+            .tick_avatar_state(self.position, self.delta);
         // Player.tick: spectators go through everything and are never on the ground;
         // updateIsUnderwater, from the fluids as last updated.
         self.no_physics = self.spectator;
@@ -2009,6 +2011,147 @@ impl LocalPlayer {
         if self.riding.is_some() {
             self.first_person.reset_bob();
         }
+        let visually_swimming = self.pose == Pose::Swimming
+            || (self.pose == Pose::FallFlying && !self.fall_flying());
+        self.first_person.tick_body(
+            self.position,
+            self.old_position,
+            self.y_rot,
+            self.delta,
+            self.fall_flying(),
+            self.pose == Pose::Crouching,
+            visually_swimming,
+            self.riding.is_none() && !self.is_dead_or_dying(),
+        );
+    }
+
+    /// What drawing needs of the local player's avatar (the inventory preview).
+    pub fn fill_avatar(
+        &self,
+        skin: &std::sync::Arc<crate::avatar::SkinSource>,
+        parts: u8,
+        left_handed: bool,
+        name: &str,
+        sees_invisible: bool,
+        out: &mut crate::avatar::AvatarRecord,
+    ) {
+        let main = self.hand(Hand::Main);
+        let off = self.hand(Hand::Off);
+        // `Inventory.EQUIPMENT_SLOT_MAPPING`: feet(0), legs(1), chest(2), head(3).
+        let worn = [
+            &self.inventory.equipment[3],
+            &self.inventory.equipment[2],
+            &self.inventory.equipment[1],
+            &self.inventory.equipment[0],
+        ];
+        let using_hand = self.is_using_item().then(|| self.used_hand() == Hand::Off);
+        let using = using_hand.map(|off_hand| (self.use_item.c.use_duration - self.use_remaining, off_hand));
+        if !std::sync::Arc::ptr_eq(&out.skin, skin) {
+            out.skin = skin.clone();
+        }
+        out.parts = parts;
+        out.left_handed = left_handed;
+        out.on_fire = self.data.flags & flag::ON_FIRE != 0;
+        out.invisible = self.data.flags & flag::INVISIBLE != 0;
+        out.fall_flying = self.fall_flying();
+        out.spin_attack = self.is_auto_spin_attack();
+        out.shaking = self.data.ticks_frozen >= 140;
+        out.spectator = self.spectator;
+        out.in_water = self.in_water;
+        out.bed = None;
+        out.upside_down = parts & 1 != 0 && matches!(name, "Dinnerbone" | "Grumm");
+        // One invisible is not drawn, unless its team sees its invisible members:
+        // then it is see-through (`isInvisibleTo` the player itself).
+        out.hidden = out.invisible && !sees_invisible;
+        out.alive = !self.removed && !self.is_dead_or_dying();
+        out.old_rot = self.old_rot;
+        out.head_rot = (self.old_rot.0, self.head_y_rot);
+        out.death_time = self.death_time;
+        self.first_person.fill_avatar_anim(out);
+        out.chest = crate::avatar::chest_of(worn[crate::avatar::WORN_CHEST]);
+        let (left_arm, right_arm) = crate::avatar::arm_poses(
+            main,
+            off,
+            left_handed,
+            out.swing,
+            using_hand,
+            self.use_remaining,
+        );
+        out.left_arm = left_arm;
+        out.right_arm = right_arm;
+        out.using = using;
+        out.use_remaining = self.use_remaining;
+        out.age = self.tick_count;
+        out.scale = self.scale();
+        out.size = [self.dimensions.width, self.dimensions.height];
+        out.eye_height = self.dimensions.eye_height;
+        out.vehicle_body = None;
+        if out.held[0] != *main {
+            out.held[0] = main.clone();
+        }
+        if out.held[1] != *off {
+            out.held[1] = off.clone();
+        }
+        for (dst, src) in out.worn.iter_mut().zip(worn) {
+            if *dst != *src {
+                *dst = src.clone();
+            }
+        }
+    }
+
+    /// Creates a new [`crate::avatar::AvatarRecord`] from the local player's state.
+    pub fn avatar_record(
+        &self,
+        skin: &std::sync::Arc<crate::avatar::SkinSource>,
+        parts: u8,
+        left_handed: bool,
+        name: &str,
+        sees_invisible: bool,
+    ) -> crate::avatar::AvatarRecord {
+        let mut r = crate::avatar::AvatarRecord {
+            skin: skin.clone(),
+            parts: 0,
+            left_handed: false,
+            on_fire: false,
+            invisible: false,
+            fall_flying: false,
+            spin_attack: false,
+            shaking: false,
+            spectator: false,
+            in_water: false,
+            bed: None,
+            upside_down: false,
+            hidden: false,
+            alive: true,
+            old_rot: (0.0, 0.0),
+            body_rot: (0.0, 0.0),
+            head_rot: (0.0, 0.0),
+            walk_speed: (0.0, 0.0),
+            walk_position: 0.0,
+            swing: None,
+            swing_progress: (0.0, 0.0),
+            swim: (0.0, 0.0),
+            hurt: false,
+            death_time: 0,
+            fall_fly_ticks: 0,
+            movement: ([0.0; 3], [0.0; 3]),
+            cloak: ([0.0; 3], [0.0; 3]),
+            chest: crate::avatar::Chest::Bare,
+            left_arm: crate::avatar::ArmPose::Empty,
+            right_arm: crate::avatar::ArmPose::Empty,
+            using: None,
+            use_remaining: 0,
+            age: 0,
+            scale: 1.0,
+            size: [0.6, 1.8],
+            eye_height: 1.62,
+            vehicle_body: None,
+            held: [Stack::empty(), Stack::empty()],
+            worn: std::array::from_fn(|_| Stack::empty()),
+            elytra: crate::avatar::ElytraAnim::default(),
+        };
+        self.fill_avatar(skin, parts, left_handed, name, sees_invisible, &mut r);
+        r
     }
 
     /// `getItemSwapScale`: how far the main hand has recovered from its last attack or
@@ -5023,5 +5166,63 @@ mod tests {
         p.reset_attack_strength_ticker();
         assert_eq!(p.attack_strength_scale(0.0), 0.0);
         assert_eq!(p.attack_strength_scale(2.5), 0.5);
+    }
+
+    #[test]
+    fn local_player_avatar_record_maps_equipment_and_state() {
+        use crate::avatar::{
+            ArmPose, Chest, SkinSource, WORN_CHEST, WORN_FEET, WORN_HEAD, WORN_LEGS,
+        };
+        use std::sync::Arc;
+
+        let mut p = LocalPlayer::new();
+        let skin = Arc::new(SkinSource::Player {
+            id: 7,
+            textures: None,
+        });
+        let items = crate::item::Items::default();
+        let stack = |item: Item| {
+            items.stack(&ruthenium_protocol::item::ItemStack {
+                item: item.id() as i32,
+                count: 1,
+                patch: Default::default(),
+            })
+        };
+        p.inventory.set(39, stack(Item::DiamondHelmet));
+        p.inventory.set(38, stack(Item::DiamondChestplate));
+        p.inventory.set(37, stack(Item::DiamondLeggings));
+        p.inventory.set(36, stack(Item::DiamondBoots));
+        p.inventory.set(0, stack(Item::DiamondSword));
+        p.inventory.set(40, stack(Item::Shield));
+        p.inventory.selected = 0;
+        p.data.flags |= flag::INVISIBLE;
+
+        let r = p.avatar_record(&skin, 0x7F, false, "Steve", false);
+        assert_eq!(r.worn[WORN_HEAD].item(), Item::DiamondHelmet.id() as i32);
+        assert_eq!(r.worn[WORN_CHEST].item(), Item::DiamondChestplate.id() as i32);
+        assert_eq!(r.worn[WORN_LEGS].item(), Item::DiamondLeggings.id() as i32);
+        assert_eq!(r.worn[WORN_FEET].item(), Item::DiamondBoots.id() as i32);
+        assert_eq!(r.held[0].item(), Item::DiamondSword.id() as i32);
+        assert_eq!(r.held[1].item(), Item::Shield.id() as i32);
+        assert_eq!(r.chest, Chest::Armour);
+        assert_eq!(r.right_arm, ArmPose::Item);
+        assert_eq!(r.left_arm, ArmPose::Item);
+        assert!(r.invisible && r.hidden);
+        let seen = p.avatar_record(&skin, 0x7F, false, "Steve", true);
+        assert!(seen.invisible && !seen.hidden, "see-through for its own team");
+        assert!(!r.upside_down);
+
+        // Elytra switches chest kind to wings; Dinnerbone with cape flips upside down.
+        p.inventory.set(38, stack(Item::Elytra));
+        p.inventory.set(40, Stack::empty());
+        let r = p.avatar_record(&skin, 0x7F, true, "Dinnerbone", false);
+        assert_eq!(r.chest, Chest::Wings);
+        assert!(r.left_handed);
+        assert_eq!(r.left_arm, ArmPose::Item);
+        assert_eq!(r.right_arm, ArmPose::Empty);
+        assert!(r.upside_down);
+        // Without the cape bit, Dinnerbone stays upright.
+        let r_no_cape = p.avatar_record(&skin, 0x7E, true, "Dinnerbone", false);
+        assert!(!r_no_cape.upside_down);
     }
 }

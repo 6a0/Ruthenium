@@ -499,6 +499,42 @@ impl Pass<'_> {
         }
     }
 
+    /// Restricts drawing to the pixel rectangle `[x0, y0, x1, y1]`, clamped to the
+    /// target's bounds. Returns `false` if the clamped rectangle is empty.
+    pub fn set_scissor(&mut self, rect: [i32; 4]) -> bool {
+        let max_w = i32::try_from(self.extent.width).unwrap_or(i32::MAX);
+        let max_h = i32::try_from(self.extent.height).unwrap_or(i32::MAX);
+        let x0 = rect[0].clamp(0, max_w);
+        let y0 = rect[1].clamp(0, max_h);
+        let x1 = rect[2].clamp(x0, max_w);
+        let y1 = rect[3].clamp(y0, max_h);
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: x0, y: y0 },
+            extent: vk::Extent2D {
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            },
+        };
+        // SAFETY: inside the pass this value began; dynamic scissor state is enabled on
+        // every pipeline, and `scissor` has non-negative offset and lies within `extent`.
+        unsafe {
+            self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[scissor]);
+        }
+        x1 > x0 && y1 > y0
+    }
+
+    /// Restores the scissor to the whole target, as the pass's start set it.
+    pub fn reset_scissor(&mut self) {
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: self.extent,
+        };
+        // SAFETY: inside the pass this value began; `area` is the pass's whole target.
+        unsafe {
+            self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[area]);
+        }
+    }
+
     /// Draws `instances` instances of `vertices` vertices with pipeline `pipeline` (its
     /// index in the set) and `push` as its push constants.
     ///

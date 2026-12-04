@@ -665,6 +665,8 @@ pub struct PlayerState {
     pub placements: u64,
     /// What of the player its own eyes see: its hands, and how its view bobs and tilts.
     pub first_person: crate::first_person::FirstPersonRecord,
+    /// The local player as an avatar (for the inventory preview).
+    pub avatar: Option<Box<crate::avatar::AvatarRecord>>,
     /// The block the crosshair is on, if its outline is to be drawn.
     pub target: Option<Target>,
     /// The field of view's modifier, eased by the ticks (draw it at the partial tick).
@@ -789,6 +791,7 @@ impl Frame {
                 vehicle: None,
                 placements: 0,
                 first_person: crate::first_person::FirstPersonRecord::default(),
+                avatar: None,
                 target: None,
                 fov: crate::fov::FovEase::default(),
                 camera_eye: crate::fov::EyeEase::default(),

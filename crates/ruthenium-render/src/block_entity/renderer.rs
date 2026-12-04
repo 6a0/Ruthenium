@@ -29,7 +29,7 @@ use ruthenium_ui::Quad;
 use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
 
 use super::affine::Affine;
-use super::avatar::{self, Figure, Moment};
+use super::avatar::{self, Figure, InventoryPreview, Moment};
 use super::equipment::{self, EquipmentSet};
 use super::hand::{self, Hands, Shown};
 use super::model::{Model, ModelSet, Moved, PartDraw, Pose, Skull};
@@ -679,6 +679,33 @@ impl std::fmt::Debug for GuiItems {
     }
 }
 
+/// A player preview gathered for an inventory screen.
+#[derive(Default)]
+pub(crate) struct GuiPlayer {
+    instances: Vec<Instance>,
+    /// Its see-through parts' ranges, back to front by their depth in the GUI.
+    sorted: Vec<(f32, std::ops::Range<usize>)>,
+    /// Scissor rectangle `[x0, y0, x1, y1]` in physical pixels.
+    scissor: [i32; 4],
+}
+
+impl GuiPlayer {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+}
+
+impl std::fmt::Debug for GuiPlayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GuiPlayer({}, scissor={:?})",
+            self.instances.len(),
+            self.scissor
+        )
+    }
+}
+
 /// One part to draw: its record, and what it is sorted into draws by.
 struct Instance {
     /// The layer; its place in it, where that matters; then the part's first quad.
@@ -991,12 +1018,13 @@ struct HeldHow {
 }
 
 /// Which lights shade a model (`model.vert`'s `lights`): the level's usual two, the
-/// Nether's, and those of an item in a GUI, a flat one's and a block's (`ITEMS_FLAT` and
-/// `ITEMS_3D`, which a totem's pop is lit by too).
+/// Nether's, those of an item in a GUI (`ITEMS_FLAT` and `ITEMS_3D`, which a totem's pop
+/// is lit by too), and an entity in a GUI (`ENTITY_IN_UI`).
 const LIGHTS_USUAL: u32 = 1;
 const LIGHTS_NETHER: u32 = 2;
 const LIGHTS_GUI_FLAT: u32 = 3;
 const LIGHTS_GUI_SIDE: u32 = 4;
+const LIGHTS_GUI_ENTITY: u32 = 5;
 
 /// The light of what a GUI shows: the brightest of both kinds.
 const GUI_LIGHT: (u8, u8) = (15, 15);
@@ -2188,114 +2216,16 @@ impl BlockEntityRenderer {
             let levels = (if r.on_fire { 15 } else { light.0 }, light.1);
             let light = record_light(levels.0, levels.1);
             let figure = Figure::new(e, r, at);
-            let (layer, colour) = if r.invisible {
-                (SKIN_INVISIBLE, INVISIBLE)
-            } else {
-                (skin_layer(&look), WHITE)
-            };
-            let model = if look.slim {
-                Model::PlayerSlim
-            } else {
-                Model::Player
-            };
-            // One that is not seen is not drawn, but for what it wears and holds.
-            let first = self.instances.len();
-            self.parts.clear();
-            if !r.hidden {
-                self.models
-                    .draw_by(model, &mut self.parts, |name, m| figure.place(name, m));
-            }
-            for p in &self.parts {
-                self.instances.push(Instance {
-                    batch: (layer, u32::from(p.over), p.first_quad),
-                    quads: p.quads,
-                    transform: figure.transform.then_inner(p.transform),
-                    light,
-                    colour,
-                    texture: look.body,
-                    hurt: r.hurt,
-                    glint: Glint::None,
-                    source: 0,
-                });
-            }
-            self.sort(first, layer);
-            if !r.spectator {
-                let armour_hurt = r.hurt && self.hurt_armour;
-                for (place, stack) in r.worn.iter().enumerate() {
-                    self.add_armour(
-                        &figure,
-                        look.slim,
-                        place,
-                        stack,
-                        light,
-                        armour_hurt,
-                        textures,
-                    );
-                }
-                // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
-                // worn in the head slot.
-                if !r.worn[0].is_empty()
-                    && let Some(on_head) = self.models.part_transform(model, "head", |name, m| {
-                        figure.place_worn(name, m);
-                    })
-                {
-                    let anim_pos = if r.alive {
-                        r.walk_position - r.walk_speed.1 * (1.0 - partial)
-                    } else {
-                        0.0
-                    };
-                    self.add_head_item(
-                        figure.transform.then_inner(on_head),
-                        &r.worn[0],
-                        anim_pos,
-                        light,
-                        atlases,
-                        textures,
-                    );
-                }
-                // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
-                if !r.worn[1].is_empty() {
-                    let player_elytra = look.cape.filter(|_| r.parts & avatar::part::CAPE != 0);
-                    self.add_wings(
-                        figure.transform,
-                        &r.worn[1],
-                        false,
-                        e.pose == ruthenium_sim::entity::pose::CROUCHING,
-                        r.elytra.at(partial),
-                        player_elytra,
-                        light,
-                        textures,
-                    );
-                }
-                for off_hand in [false, true] {
-                    self.add_held(&figure, r, look.slim, off_hand, light, atlases, textures);
-                }
-            }
-            if let Some(cape) = look.cape
-                && !r.invisible
-                && figure.wears_cape()
-            {
-                self.parts.clear();
-                self.models
-                    .draw_by(Model::Cape, &mut self.parts, |name, m| {
-                        figure.place_cape(name, m)
-                    });
-                let place = figure.cape_transform();
-                for p in &self.parts {
-                    self.instances.push(Instance {
-                        batch: (SOLID, 0, p.first_quad),
-                        quads: p.quads,
-                        transform: place.then_inner(p.transform),
-                        light,
-                        colour: WHITE,
-                        texture: cape,
-                        // A cape does not redden.
-                        hurt: false,
-                        glint: Glint::None,
-                        source: 0,
-                    });
-                }
-            }
+            self.add_player_parts(
+                &figure,
+                r,
+                look,
+                e.pose == ruthenium_sim::entity::pose::CROUCHING,
+                partial,
+                light,
+                atlases,
+                textures,
+            );
             self.stats.players += 1;
             let from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
             // The invisible cast none, whoever sees them.
@@ -2339,6 +2269,246 @@ impl BlockEntityRenderer {
                 self.add_name(e.id, name, top, away, levels, axes);
             }
         }
+    }
+
+    /// Adds a player's body, armour, head item, wings, held items and cape to
+    /// `self.instances`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_player_parts(
+        &mut self,
+        figure: &Figure,
+        r: &AvatarRecord,
+        look: Look,
+        crouching: bool,
+        partial: f32,
+        light: u32,
+        atlases: Atlases,
+        textures: &TextureTable,
+    ) {
+        let (layer, colour) = if r.invisible {
+            (SKIN_INVISIBLE, INVISIBLE)
+        } else {
+            (skin_layer(&look), WHITE)
+        };
+        let model = if look.slim {
+            Model::PlayerSlim
+        } else {
+            Model::Player
+        };
+        // One that is not seen is not drawn, but for what it wears and holds.
+        let first = self.instances.len();
+        self.parts.clear();
+        if !r.hidden {
+            self.models
+                .draw_by(model, &mut self.parts, |name, m| figure.place(name, m));
+        }
+        for p in &self.parts {
+            self.instances.push(Instance {
+                batch: (layer, u32::from(p.over), p.first_quad),
+                quads: p.quads,
+                transform: figure.transform.then_inner(p.transform),
+                light,
+                colour,
+                texture: look.body,
+                hurt: r.hurt,
+                glint: Glint::None,
+                source: 0,
+            });
+        }
+        self.sort(first, layer);
+        if !r.spectator {
+            let armour_hurt = r.hurt && self.hurt_armour;
+            for (place, stack) in r.worn.iter().enumerate() {
+                self.add_armour(
+                    figure,
+                    look.slim,
+                    place,
+                    stack,
+                    light,
+                    armour_hurt,
+                    textures,
+                );
+            }
+            // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
+            // worn in the head slot.
+            if !r.worn[0].is_empty()
+                && let Some(on_head) = self.models.part_transform(model, "head", |name, m| {
+                    figure.place_worn(name, m);
+                })
+            {
+                let anim_pos = if r.alive {
+                    r.walk_position - r.walk_speed.1 * (1.0 - partial)
+                } else {
+                    0.0
+                };
+                self.add_head_item(
+                    figure.transform.then_inner(on_head),
+                    &r.worn[0],
+                    anim_pos,
+                    light,
+                    atlases,
+                    textures,
+                );
+            }
+            // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
+            if !r.worn[1].is_empty() {
+                let player_elytra = look.cape.filter(|_| r.parts & avatar::part::CAPE != 0);
+                self.add_wings(
+                    figure.transform,
+                    &r.worn[1],
+                    false,
+                    crouching,
+                    r.elytra.at(partial),
+                    player_elytra,
+                    light,
+                    textures,
+                );
+            }
+            for off_hand in [false, true] {
+                self.add_held(figure, r, look.slim, off_hand, light, atlases, textures);
+            }
+        }
+        if let Some(cape) = look.cape
+            && !r.invisible
+            && figure.wears_cape()
+        {
+            self.parts.clear();
+            self.models
+                .draw_by(Model::Cape, &mut self.parts, |name, m| {
+                    figure.place_cape(name, m)
+                });
+            let place = figure.cape_transform();
+            for p in &self.parts {
+                self.instances.push(Instance {
+                    batch: (SOLID, 0, p.first_quad),
+                    quads: p.quads,
+                    transform: place.then_inner(p.transform),
+                    light,
+                    colour: WHITE,
+                    texture: cape,
+                    // A cape does not redden.
+                    hurt: false,
+                    glint: Glint::None,
+                    source: 0,
+                });
+            }
+        }
+    }
+
+    /// Gathers the local player's preview for an inventory screen
+    /// (`InventoryScreen.extractEntityInInventoryFollowsMouse`). Its state is the last
+    /// tick's, as vanilla takes it (`createRenderState(entity, 1.0F)`): it moves by
+    /// ticks, not frames.
+    pub(crate) fn gather_gui_player(
+        &mut self,
+        frame: &Frame,
+        preview: InventoryPreview,
+        gui_scale: f32,
+        block_atlas: TextureId,
+        textures: &TextureTable,
+    ) -> GuiPlayer {
+        let Some(r) = frame.player.avatar.as_deref() else {
+            return GuiPlayer::default();
+        };
+        let Some(look) = self.skins.look(&r.skin, textures) else {
+            return GuiPlayer::default();
+        };
+        let atlases = Atlases {
+            items: self.item_atlas.filter(|t| textures.is_ready(*t)),
+            blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
+        };
+        let partial = 1.0;
+        let (angle_x, angle_y, gui_transform) =
+            avatar::inventory_transform(preview, r.scale, r.size[1], gui_scale);
+        let p = &frame.player;
+        let figure = Figure::inventory(
+            r,
+            p.pose.id(),
+            p.vehicle.is_some(),
+            p.position,
+            p.old_position,
+            partial,
+            angle_x,
+            angle_y,
+        );
+        let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
+        let world_sorted = std::mem::take(&mut self.sorted);
+        let mut world = std::mem::take(&mut self.instances);
+        self.add_player_parts(
+            &figure,
+            r,
+            look,
+            p.pose == ruthenium_sim::player::Pose::Crouching,
+            partial,
+            light,
+            atlases,
+            textures,
+        );
+        for inst in &mut self.instances {
+            inst.transform = gui_transform.then_inner(inst.transform);
+        }
+        // Back to front in the GUI is nearest last: the GUI's z grows towards the eye.
+        let mut sorted = std::mem::replace(&mut self.sorted, world_sorted);
+        for (away, range) in &mut sorted {
+            *away = -self.instances[range.start].transform.0[2][3];
+        }
+        std::mem::swap(&mut self.instances, &mut world);
+        let scissor = preview.rect.map(|c| (c as f32 * gui_scale).round() as i32);
+        GuiPlayer {
+            instances: world,
+            sorted,
+            scissor,
+        }
+    }
+
+    /// Draws the inventory player preview gathered by [`Self::gather_gui_player`] into
+    /// `pass`, clipped to its box with cleared depth and `ENTITY_IN_UI` lighting.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    pub(crate) unsafe fn draw_gui_player(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        size: [f32; 2],
+        lightmap: TextureId,
+        indices: (vk::Buffer, u64),
+        player: &mut GuiPlayer,
+    ) {
+        if player.instances.is_empty() {
+            return;
+        }
+        let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
+            return;
+        };
+        if !pass.set_scissor(player.scissor) {
+            pass.reset_scissor();
+            return;
+        }
+        pass.clear_depth();
+        let view = View::gui(size);
+        let sorted = std::mem::replace(&mut self.sorted, std::mem::take(&mut player.sorted));
+        let shadows = std::mem::take(&mut self.shadows);
+        let parts = self.stats.parts;
+        std::mem::swap(&mut self.instances, &mut player.instances);
+        // SAFETY: the caller's.
+        unsafe {
+            self.draw_models(
+                pass,
+                frame_data,
+                &view,
+                &Fog::NONE,
+                LIGHTS_GUI_ENTITY,
+                lightmap,
+                indices,
+                (range.buffer, range.offset),
+            )
+        };
+        self.stats.gui_parts += std::mem::replace(&mut self.stats.parts, parts);
+        std::mem::swap(&mut self.instances, &mut player.instances);
+        self.shadows = shadows;
+        self.sorted = sorted;
+        pass.reset_scissor();
     }
 
     /// Gathers the player's own hands as its eyes see them, for [`Self::draw_hand`]
