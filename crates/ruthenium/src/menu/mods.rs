@@ -1095,6 +1095,7 @@ impl Menu {
             },
         );
         renderer.item_physics_set(item_physics);
+        renderer.item_physics_tumble_set(view_mods::item_physics_tumble(&self.mods.profile));
         let frame = session.scene().frame();
         let (ping, reduced_debug_info) = frame
             .as_ref()

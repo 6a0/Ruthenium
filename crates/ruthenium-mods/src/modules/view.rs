@@ -1,10 +1,10 @@
 //! How the world is seen: the field of view and how much each of its causes changes it
-//! (FOV Changer), a zoom held on a key (Zoom), and dropped items lying flat on the ground
-//! (Item Physics).
+//! (FOV Changer), a zoom held on a key (Zoom), and dropped items that tumble as they fall
+//! and come to rest on a side (Item Physics).
 //!
 //! These change the camera or the drawing, not the HUD, so they act through the client
 //! rather than through [`HudModule::draw`]: it reads [`fov_change`], [`zoom_config`]
-//! with a [`ZoomState`], and [`item_physics_on`] every frame. None of it reaches the
+//! with a [`ZoomState`], and [`item_physics_on`] with [`item_physics_tumble`] every frame. None of it reaches the
 //! server: the rotation the server is sent is the camera's as it turns, and a dropped
 //! item's place is the server's. The FOV Changer and Item Physics have no part on the HUD
 //! (they draw nothing, the editor included: [`HudModule::on_hud`]); Zoom shows how far it zooms
@@ -390,7 +390,7 @@ impl HudModule for ItemPhysics {
         "Item Physics"
     }
     fn about(&self) -> &'static str {
-        "Dropped items lie flat and still on the ground"
+        "Dropped items tumble as they fall and settle flat on the ground"
     }
     fn category(&self) -> Category {
         Category::View
@@ -404,14 +404,45 @@ impl HudModule for ItemPhysics {
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 0.0, 0.0)
     }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; 1] = [SettingDef {
+            key: "tumble",
+            label: "Tumble",
+            detail: "How hard items spin and roll; none lays them flat",
+            kind: Kind::Slider {
+                min: 0,
+                max: 200,
+                step: 10,
+                suffix: "%",
+            },
+            // As made, 100%.
+            default: 10,
+        }];
+        &SETTINGS
+    }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
         None
     }
 }
 
-/// Whether dropped items are to lie flat now.
+/// Whether dropped items are to tumble and lie flat now.
 pub fn item_physics_on(profile: &Profile, gate: &Gate<'_>) -> bool {
     view_active("item_physics", profile, gate).is_some()
+}
+
+/// How strongly dropped items tumble with Item Physics on (1: as made, up to 2; 0: they
+/// lie flat and still), whether or not it is on.
+pub fn item_physics_tumble(profile: &Profile) -> f32 {
+    let Some(i) = by_id("item_physics") else {
+        return 1.0;
+    };
+    let value = profile
+        .state(i)
+        .values
+        .first()
+        .copied()
+        .unwrap_or(ItemPhysics.settings()[0].default);
+    (value * 10).min(200) as f32 / 100.0
 }
 
 #[cfg(test)]
@@ -675,8 +706,23 @@ mod tests {
     fn item_physics_and_the_fov_changer_have_no_part_on_the_hud() {
         let open = ServerPolicy::default();
         assert!(!item_physics_on(&Profile::default(), &gate(&open)));
-        let (p, _) = on("item_physics");
+        let (mut p, i) = on("item_physics");
         assert!(item_physics_on(&p, &gate(&open)));
+        // Tumbling as made at first; none to twice as hard, by the screen or the file.
+        assert_eq!(item_physics_tumble(&p), 1.0);
+        p.state_mut(i).values[0] = 0;
+        assert_eq!(item_physics_tumble(&p), 0.0);
+        p.state_mut(i).values[0] = 99;
+        assert_eq!(item_physics_tumble(&p), 2.0);
+        let read = Profile::parse(
+            "[hud.item_physics]
+enabled = true
+tumble = 150
+",
+        )
+        .unwrap();
+        assert_eq!(item_physics_tumble(&read), 1.5);
+        assert!(item_physics_on(&read, &gate(&open)));
         let names = KeyNames::default();
         let preview = HudCtx {
             preview: true,

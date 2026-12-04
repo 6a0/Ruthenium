@@ -191,23 +191,46 @@ fn item_lying(base: Affine, age: f32, bob: f32, lowest: f32) -> Affine {
 /// so that its underside does not flicker with the ground's top.
 const SETTLED_CLEAR: f32 = 1.0 / 64.0;
 
-/// Where an item lies on the ground with the Item Physics module on, drawn only (its
-/// place is the server's): still, turned by its own yaw (`bob`, which is random for each
-/// entity), its lowest point just clear of the ground. A flat one (a sprite) lies on its
-/// back, its front up and its copies (`amount`, [`scatter`]'s, `depth` apart and a half)
-/// piled up; a thick one (a block) stands as it is. `lowest` is its model's lowest
-/// corner in the item's own space.
-fn item_settled(base: Affine, bob: f32, lowest: [f32; 3], depth: f32, amount: usize) -> Affine {
-    if depth > FLAT {
-        return base
-            .translate([0.0, SETTLED_CLEAR - lowest[1], 0.0])
-            .rotate_y(bob);
+/// Where a stack on the ground is drawn with the Item Physics module on, drawn only (its
+/// place is the server's): turned by `turn` (where it takes the item's own x, y and z,
+/// [`tumble::columns`]) about the middle of its pile, all its copies as one (`places`,
+/// [`scatter`]'s), and its lowest point, of whichever copy, just clear of the ground at
+/// `base` (where the entity stands), as it rolls and as it lies. `bounds` is its model's
+/// lowest and highest corners in the item's own space. Each copy is drawn at this
+/// translated by its place.
+fn item_tumbled(
+    base: Affine,
+    turn: [[f32; 3]; 3],
+    (lowest, highest): ([f32; 3], [f32; 3]),
+    places: &[[f32; 3]],
+) -> Affine {
+    let mut pile = None;
+    for at in places {
+        include(&mut pile, std::array::from_fn(|i| lowest[i] + at[i]));
+        include(&mut pile, std::array::from_fn(|i| highest[i] + at[i]));
     }
-    // On its back, the item's own z is up: the first copy is the lowest.
-    let first = -(depth * 1.5 * amount.saturating_sub(1) as f32 / 2.0);
-    base.translate([0.0, SETTLED_CLEAR - lowest[2] - first, 0.0])
-        .rotate_y(bob)
-        .rotate_x(-90.0 * DEGREES)
+    let Some((low, high)) = pile else {
+        return base;
+    };
+    let middle: [f32; 3] = std::array::from_fn(|i| (low[i] + high[i]) / 2.0);
+    let turned = Affine::basis(turn[0], turn[1], turn[2]);
+    let mut bottom = f32::MAX;
+    for at in places {
+        for corner in 0..8 {
+            let p = std::array::from_fn(|i| {
+                let c = if corner >> i & 1 == 0 {
+                    lowest[i]
+                } else {
+                    highest[i]
+                };
+                c + at[i] - middle[i]
+            });
+            bottom = bottom.min(turned.point(p)[1]);
+        }
+    }
+    base.translate([0.0, SETTLED_CLEAR - bottom, 0.0])
+        .then_inner(turned)
+        .translate(middle.map(|c| -c))
 }
 
 /// Where a thrown item is drawn (`ThrownItemRenderer.submit`): so large, and turned
@@ -806,12 +829,23 @@ impl BlockEntityRenderer {
         // `Entity.getViewScale`.
         let view_scale = seen.view_scale();
         let axes = seen.camera.axes();
+        // Item Physics: the game's clock its tumbles go by (they stand while the game is
+        // frozen), and the mark of the tumbles of the items still there.
+        let clock = (!frame.frozen).then(|| frame.ticks as f64 + f64::from(seen.partial));
+        self.tumble_mark = self.tumble_mark.wrapping_add(1);
         for e in &frame.entities {
             // Avatars are the players' pass's; of the rest, mobs and entities with a look
             // are drawn, and any may have a name over it.
             let look = e.look.as_ref();
             if e.avatar.is_some() || look.is_none() && e.mob.is_none() && e.name.is_none() {
                 continue;
+            }
+            // An item out of sight keeps its tumble for when it is seen again.
+            if self.item_physics
+                && matches!(look, Some(Look::Item { .. }))
+                && let Some(t) = self.tumbles.get_mut(&e.id)
+            {
+                t.seen = self.tumble_mark;
             }
             // What is not a player stands still while the game is frozen.
             let partial = if frame.frozen { 1.0 } else { seen.partial };
@@ -952,11 +986,6 @@ impl BlockEntityRenderer {
                         continue;
                     };
                     let (amount, depth) = (rendered_amount(stack.count), highest[2] - lowest[2]);
-                    let lying = if self.item_physics && e.on_ground {
-                        item_settled(base, *bob, lowest, depth, amount)
-                    } else {
-                        item_lying(base, age, *bob, lowest[1])
-                    };
                     let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
                     let mut places = [[0.0; 3]; 5];
                     let mut count = 0;
@@ -964,7 +993,19 @@ impl BlockEntityRenderer {
                         places[count] = at;
                         count += 1;
                     });
-                    for at in &places[..count] {
+                    let places = &places[..count];
+                    let lying = if self.item_physics {
+                        let shape = if depth > FLAT {
+                            tumble::Shape::Thick
+                        } else {
+                            tumble::Shape::Flat
+                        };
+                        let turn = self.item_physics_turn(e, *bob, shape, clock);
+                        item_tumbled(base, turn, (lowest, highest), places)
+                    } else {
+                        item_lying(base, age, *bob, lowest[1])
+                    };
+                    for at in places {
                         let _ = self.add_stack_at(
                             stack,
                             lying.translate(*at),
@@ -1782,6 +1823,37 @@ impl BlockEntityRenderer {
                 );
             }
         }
+        // The tumbles of items that are gone go with them.
+        let mark = self.tumble_mark;
+        self.tumbles.retain(|_, t| t.seen == mark);
+    }
+
+    /// How a dropped item is turned now with the Item Physics module on (where it takes
+    /// the item's own x, y and z): its tumble brought to `clock` (none while the game is
+    /// frozen) by how it moved in its last tick, begun when it is first seen. `yaw` is
+    /// its own (`bobOffs`, random for each item), which one first seen lying keeps.
+    fn item_physics_turn(
+        &mut self,
+        e: &EntityRecord,
+        yaw: f32,
+        shape: tumble::Shape,
+        clock: Option<f64>,
+    ) -> [[f32; 3]; 3] {
+        let motion = tumble::Motion {
+            velocity: std::array::from_fn(|i| (e.position[i] - e.old_position[i]) as f32),
+            on_ground: e.on_ground,
+        };
+        let strength = self.item_physics_tumble;
+        let mark = self.tumble_mark;
+        let t = self.tumbles.entry(e.id).or_insert_with(|| {
+            let start = clock.unwrap_or(0.0);
+            tumble::Tumble::new(e.id, yaw, shape, motion, start, strength)
+        });
+        t.seen = mark;
+        if let Some(clock) = clock {
+            t.advance(clock, motion, shape, strength);
+        }
+        tumble::columns(t.turn())
     }
 
     /// Adds the block entity model a block display shows for `state` at `at` (the block's
@@ -2582,11 +2654,12 @@ mod tests {
         }
     }
 
-    /// Item Physics: the game's items (the golden stacks) on the ground, still: the lowest
-    /// point of a flat one's pile, and of a thick one's first item, just clear of the
-    /// ground; a flat one on its back, its front up; each turned by its own yaw.
+    /// Item Physics: the game's items (the golden stacks) on the ground: at rest, the
+    /// lowest point of the pile just clear of the ground, a flat one on its back, its
+    /// front up, a thick one standing, each turned by its own yaw; turned any way as they
+    /// tumble, still never in the ground, and about the middle of the pile.
     #[test]
-    fn settled_items_lie_flat_and_still_on_the_ground() {
+    fn tumbled_items_lie_on_the_ground_and_never_in_it() {
         let (mut flat, mut thick) = (0, 0);
         for (n, ([_, bob, count, seed], ground, corners, _)) in golden::ITEMS.iter().enumerate() {
             let ground = placing(ground);
@@ -2597,53 +2670,89 @@ mod tests {
             }
             let (low, high) = bounds.unwrap();
             let (depth, amount) = (high[2] - low[2], *count as usize);
-            let settled = item_settled(Affine::IDENTITY, *bob, low, depth, amount);
-            let mut lowest = Vec::new();
-            scatter(amount, *seed as i32, depth, |at| {
-                let m = place_item(settled.translate(at), ground, false);
-                let y = corners
-                    .iter()
-                    .map(|p| m.point(*p)[1])
-                    .fold(f32::MAX, f32::min);
-                lowest.push(y);
-            });
+            let mut places = Vec::new();
+            scatter(amount, *seed as i32, depth, |at| places.push(at));
+            let shape = if depth > FLAT {
+                tumble::Shape::Thick
+            } else {
+                tumble::Shape::Flat
+            };
+            // The lowest point of all its copies, drawn at \`pose\`.
+            let lowest = |pose: Affine| {
+                let mut y = f32::MAX;
+                for at in &places {
+                    let m = place_item(pose.translate(*at), ground, false);
+                    for p in *corners {
+                        y = y.min(m.point(*p)[1]);
+                    }
+                }
+                y
+            };
             let what = format!("item {n}");
+            let rest = tumble::columns(tumble::rest(*bob, shape));
+            let settled = item_tumbled(Affine::IDENTITY, rest, (low, high), &places);
+            let least = lowest(settled);
+            assert!((least - SETTLED_CLEAR).abs() < 1e-5, "{what}: {least}");
             if depth > FLAT {
                 thick += 1;
-                assert!(
-                    (lowest[0] - SETTLED_CLEAR).abs() < 1e-5,
-                    "{what}: {lowest:?}"
-                );
                 // Standing: up is up.
-                let up = settled.point([0.0, 1.0, 0.0]);
-                assert!(
-                    (up[1] - (1.0 + SETTLED_CLEAR - low[1])).abs() < 1e-5,
-                    "{what}"
-                );
+                let (o, up) = (settled.point([0.0; 3]), settled.point([0.0, 1.0, 0.0]));
+                assert!((up[1] - o[1] - 1.0).abs() < 1e-5, "{what}");
             } else {
                 flat += 1;
-                let least = lowest.iter().copied().fold(f32::MAX, f32::min);
-                assert!((least - SETTLED_CLEAR).abs() < 1e-5, "{what}: {lowest:?}");
-                assert!(
-                    (lowest[0] - least).abs() < 1e-5,
-                    "{what}: the first is lowest"
-                );
                 // On its back: its own z is up, and it is no thicker than its pile.
                 let (o, z) = (settled.point([0.0; 3]), settled.point([0.0, 0.0, 1.0]));
                 assert!((z[1] - o[1] - 1.0).abs() < 1e-5, "{what}");
-                let m = place_item(settled, ground, false);
-                let ys: Vec<f32> = corners.iter().map(|p| m.point(*p)[1]).collect();
-                let thickness = ys.iter().fold(f32::MIN, |a, b| a.max(*b))
-                    - ys.iter().fold(f32::MAX, |a, b| a.min(*b));
-                assert!(thickness <= depth + 1e-5, "{what}: {thickness}");
+                let step = depth * 1.5 * amount.saturating_sub(1) as f32;
+                let mut top = f32::MIN;
+                for at in &places {
+                    let m = place_item(settled.translate(*at), ground, false);
+                    for p in *corners {
+                        top = top.max(m.point(*p)[1]);
+                    }
+                }
+                assert!(
+                    top - least <= depth + step + 1e-5,
+                    "{what}: {}",
+                    top - least
+                );
             }
             // Its yaw is its own: another turns it, nothing else does.
-            let other = item_settled(Affine::IDENTITY, *bob + 1.0, low, depth, amount);
-            assert_ne!(other, settled, "{what}");
-            assert_eq!(
-                item_settled(Affine::IDENTITY, *bob, low, depth, amount),
-                settled
+            let other = tumble::columns(tumble::rest(*bob + 1.0, shape));
+            assert_ne!(
+                item_tumbled(Affine::IDENTITY, other, (low, high), &places),
+                settled,
+                "{what}"
             );
+            // Turned any way, it is not in the ground, and the middle of its pile stays
+            // over where the entity is.
+            let middle: [f32; 3] = std::array::from_fn(|i| {
+                let (a, b) = places.iter().fold((f32::MAX, f32::MIN), |(a, b), at| {
+                    (a.min(low[i] + at[i]), b.max(high[i] + at[i]))
+                });
+                (a + b) / 2.0
+            });
+            for k in 0..12 {
+                let a = k as f32 * 0.7;
+                let turn = Affine::IDENTITY
+                    .rotate_y(a)
+                    .rotate_x(a * 1.3)
+                    .rotate_z(a * 0.4);
+                let at = |v: [f32; 3]| turn.point(v);
+                let pose = item_tumbled(
+                    Affine::IDENTITY,
+                    [
+                        at([1.0, 0.0, 0.0]),
+                        at([0.0, 1.0, 0.0]),
+                        at([0.0, 0.0, 1.0]),
+                    ],
+                    (low, high),
+                    &places,
+                );
+                assert!(lowest(pose) >= SETTLED_CLEAR - 1e-5, "{what}, turn {k}");
+                let m = pose.point(middle);
+                assert!(m[0].abs() < 1e-5 && m[2].abs() < 1e-5, "{what}, turn {k}");
+            }
         }
         assert!(flat > 0 && thick > 0, "{flat} flat, {thick} thick");
     }

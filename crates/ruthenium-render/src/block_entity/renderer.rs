@@ -39,6 +39,7 @@ use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
 use super::skins::{LoadedSkin, Look, Skins, default_path};
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
+use super::tumble;
 use crate::Made;
 use crate::atmosphere::Fog;
 use crate::pipelines::PipelineId;
@@ -1215,8 +1216,13 @@ pub(crate) struct BlockEntityRenderer {
     block_mesh_ids: HashMap<u64, u32>,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
-    /// The Item Physics module: dropped items on the ground lie flat and still.
+    /// The Item Physics module: dropped items tumble and come to rest on a side.
     item_physics: bool,
+    /// How strongly they tumble (1: as made), each one's tumble by its entity, and the
+    /// mark of the last gathering, which the tumbles of entities still there carry.
+    item_physics_tumble: f32,
+    tumbles: HashMap<i32, tumble::Tumble>,
+    tumble_mark: u32,
     shadows: Vec<ShadowRun>,
     pieces: Vec<Piece>,
     /// What is drawn from back to front: how far it is, and where its instances are.
@@ -1442,6 +1448,9 @@ impl BlockEntityRenderer {
             shadow_picture,
             show_shadows: true,
             item_physics: false,
+            item_physics_tumble: 1.0,
+            tumbles: HashMap::new(),
+            tumble_mark: 0,
             shadows: Vec::new(),
             pieces: Vec::new(),
             sorted: Vec::new(),
@@ -1525,9 +1534,18 @@ impl BlockEntityRenderer {
         self.show_shadows = on;
     }
 
-    /// Whether dropped items on the ground lie flat and still (the Item Physics module).
+    /// Whether dropped items tumble and come to rest on a side (the Item Physics module).
     pub fn item_physics_set(&mut self, on: bool) {
         self.item_physics = on;
+        if !on {
+            self.tumbles.clear();
+        }
+    }
+
+    /// How strongly dropped items tumble with the Item Physics module on (1: as made, 0:
+    /// not at all, so that they lie flat and still).
+    pub fn item_physics_tumble_set(&mut self, strength: f32) {
+        self.item_physics_tumble = strength.max(0.0);
     }
 
     /// How strong the glint is, how fast it moves, and whether a GUI's items have it.

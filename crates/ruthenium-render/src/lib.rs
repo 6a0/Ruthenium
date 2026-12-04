@@ -666,8 +666,10 @@ pub struct Renderer {
     show_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
-    /// The Item Physics module: dropped items on the ground lie flat and still.
+    /// The Item Physics module: dropped items tumble and come to rest on a side; and how
+    /// strongly they tumble.
     item_physics: bool,
+    item_physics_tumble: f32,
     /// The glint's strength and speed, and whether a GUI's items glint.
     gui_glint_options: block_entity::renderer::GlintOptions,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
@@ -817,6 +819,7 @@ impl Renderer {
             show_entities: true,
             entity_shadows: true,
             item_physics: false,
+            item_physics_tumble: 1.0,
             gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
@@ -1032,6 +1035,7 @@ impl Renderer {
             b.set_shadows(self.entity_shadows);
             b.set_gui_glint_options(self.gui_glint_options);
             b.item_physics_set(self.item_physics);
+            b.item_physics_tumble_set(self.item_physics_tumble);
         }
         // Without the GUI's sprites there is no HUD.
         self.hud = rest
@@ -1131,6 +1135,7 @@ impl Renderer {
                     b.set_shadows(self.entity_shadows);
                     b.set_gui_glint_options(self.gui_glint_options);
                     b.item_physics_set(self.item_physics);
+                    b.item_physics_tumble_set(self.item_physics_tumble);
                 }
             }
             // (The block entities' models come from the game's exports, not a pack.)
@@ -1367,13 +1372,22 @@ impl Renderer {
         self.entity_shadows
     }
 
-    /// Whether dropped items on the ground lie flat and still, drawn only (the Item
-    /// Physics module; off unless said otherwise, and then they bob and turn as in the
-    /// game).
+    /// Whether dropped items tumble as they fly and come to rest on a side, drawn only
+    /// (the Item Physics module; off unless said otherwise, and then they bob and turn as
+    /// in the game).
     pub fn item_physics_set(&mut self, on: bool) {
         self.item_physics = on;
         if let Some(b) = &mut self.block_entities {
             b.item_physics_set(on);
+        }
+    }
+
+    /// How strongly dropped items tumble with the Item Physics module on (1: as made; 0:
+    /// not at all, they lie flat and still).
+    pub fn item_physics_tumble_set(&mut self, strength: f32) {
+        self.item_physics_tumble = strength;
+        if let Some(b) = &mut self.block_entities {
+            b.item_physics_tumble_set(strength);
         }
     }
 

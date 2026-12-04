@@ -15,6 +15,7 @@ pub(crate) mod shadow;
 pub(crate) mod sign;
 pub mod skins;
 pub(crate) mod trims;
+pub(crate) mod tumble;
 
 #[cfg(test)]
 mod golden;
