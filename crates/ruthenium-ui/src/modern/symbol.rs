@@ -70,8 +70,8 @@ pub enum Symbol {
     ActionBar,
     /// A large title bar over a smaller subtitle bar: titles.
     Titles,
-    /// Three strikes, each taller than the last: the combo counter. (A stand-in until
-    /// it is drawn.)
+    /// Three chevrons pointing on, each larger than the last: hits in a row, the combo
+    /// counter.
     Combo,
     /// Four short strokes about an empty middle, as an X: the hit indicator. (A
     /// stand-in until it is drawn.)
@@ -461,11 +461,19 @@ impl Symbol {
                 bar(0.12, 0.24, 0.88, 0.5, leaf(0.09)),
                 (Shape::Bar([0.26, 0.6, 0.74, 0.74], leaf(0.06)), 0.65),
             ],
-            Symbol::Combo => vec![
-                bar(0.14, 0.6, 0.3, 0.84, leaf(0.06)),
-                bar(0.42, 0.4, 0.58, 0.84, leaf(0.06)),
-                bar(0.7, 0.16, 0.86, 0.84, leaf(0.06)),
-            ],
+            Symbol::Combo => {
+                // Each chevron's back, how far it reaches on, and its half height.
+                [(0.14, 0.14, 0.15), (0.38, 0.16, 0.23), (0.62, 0.18, 0.31)]
+                    .into_iter()
+                    .flat_map(|(x, reach, half)| {
+                        let tip = [x + reach, 0.5];
+                        [
+                            (Shape::Line([x, 0.5 - half], tip, 0.12), 1.0),
+                            (Shape::Line([x, 0.5 + half], tip, 0.12), 1.0),
+                        ]
+                    })
+                    .collect()
+            }
             Symbol::HitMarker => vec![
                 (Shape::Line([0.18, 0.18], [0.38, 0.38], 0.13), 1.0),
                 (Shape::Line([0.82, 0.18], [0.62, 0.38], 0.13), 1.0),

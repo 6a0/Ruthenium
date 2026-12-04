@@ -662,6 +662,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::saturation::Saturation,
     &crate::modules::combat::ItemCooldowns,
     &crate::modules::combat::KitCounter,
+    &crate::modules::hits::ComboCounter,
     &crate::modules::Crosshair,
     &crate::modules::BlockOverlay,
 ];

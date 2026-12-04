@@ -11,6 +11,7 @@ use ruthenium_ui::modern::Symbol;
 
 pub(crate) mod combat;
 pub(crate) mod hitboxes;
+pub(crate) mod hits;
 pub(crate) mod info;
 pub(crate) mod interface;
 pub(crate) mod interface_extra;
