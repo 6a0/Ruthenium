@@ -9,6 +9,7 @@
 //! the quads over them, with the texts and the faces each between two of those quads.
 
 mod container;
+mod crosshair;
 pub mod dialog;
 mod extras;
 mod parts;
@@ -25,6 +26,10 @@ use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 
 pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
+};
+pub use self::crosshair::{
+    CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
+    CrosshairStyle, IndicatorStyle,
 };
 pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudSprite, SPRITE_QUAD};
 pub use self::parts::{
@@ -110,6 +115,8 @@ pub struct HudOptions {
     /// Whether the crosshair is drawn, and the attack indicator under it.
     pub crosshair: bool,
     pub chat: ChatOptions,
+    /// Ruthenium's Crosshair module, drawn in place of the game's crosshair while it is on.
+    pub crosshair_style: Option<CrosshairStyle>,
 }
 
 impl Default for HudOptions {
@@ -118,6 +125,7 @@ impl Default for HudOptions {
             attack_indicator: AttackIndicator::default(),
             crosshair: true,
             chat: ChatOptions::default(),
+            crosshair_style: None,
         }
     }
 }
@@ -649,15 +657,22 @@ impl HudLayout {
             return;
         }
         let (t, list) = (s.texture, &mut self.crosshair);
-        list.blit(
-            &s.crosshair,
-            t,
-            (v.width - 15) / 2,
-            (v.height - 15) / 2,
-            15,
-            15,
-            WHITE,
-        );
+        // Ruthenium's Crosshair module, in place of the game's picture.
+        if let Some(style) = &v.options.crosshair_style {
+            if !crosshair::draw(style, s, v, list, &mut self.under) {
+                return;
+            }
+        } else {
+            list.blit(
+                &s.crosshair,
+                t,
+                (v.width - 15) / 2,
+                (v.height - 15) / 2,
+                15,
+                15,
+                WHITE,
+            );
+        }
         if v.options.attack_indicator != AttackIndicator::Crosshair {
             return;
         }
