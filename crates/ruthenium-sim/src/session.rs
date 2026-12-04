@@ -295,6 +295,9 @@ struct FrameInput {
     turns: Vec<(f64, f64)>,
     /// The FOV Effects option, when it was set this frame.
     fov_effects: Option<f32>,
+    /// The FOV Changer module's shares of the causes (`None`: the module is off), when
+    /// they were set this frame.
+    fov_causes: Option<Option<fov::FovCauses>>,
     /// The Advanced Tooltips option and the tooltips' development switch, when they
     /// were set this frame; and the option as the debug key changed it.
     tooltip_options: Option<(bool, bool)>,
@@ -739,6 +742,12 @@ impl Session {
         lock(&self.input).fov_effects = Some(scale.clamp(0.0, 1.0));
     }
 
+    /// The FOV Changer module's shares of each cause of a change in the field of view
+    /// (`None`: the module is off, and the target is vanilla's), from the next tick on.
+    pub fn fov_set_causes(&self, causes: Option<fov::FovCauses>) {
+        lock(&self.input).fov_causes = Some(causes);
+    }
+
     /// The Particles option (All, Decreased, Minimal), and whether particles are made at
     /// all (a development switch), from the next tick on.
     pub fn set_particles(&self, status: ruthenium_protocol::packets::ParticleStatus, on: bool) {
@@ -966,6 +975,8 @@ struct Game {
     /// through respawns.
     camera_eye: EyeEase,
     fov_effects: f32,
+    /// The FOV Changer module's shares of the causes, while it is on.
+    fov_causes: Option<fov::FovCauses>,
     /// The tooltip options, and the tooltip last made.
     tooltips: tooltips::Tooltips,
     sounds: crate::sound::GameSounds,
@@ -1217,6 +1228,7 @@ impl Game {
             fov: FovEase::default(),
             camera_eye: EyeEase::default(),
             fov_effects: 1.0,
+            fov_causes: None,
             tooltips: tooltips::Tooltips::default(),
             sounds: crate::sound::GameSounds::default(),
             commands: CommandTree::default(),
@@ -1806,6 +1818,9 @@ impl Game {
         self.player_list = input.player_list;
         if let Some(scale) = input.fov_effects {
             self.fov_effects = scale;
+        }
+        if let Some(causes) = input.fov_causes {
+            self.fov_causes = causes;
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         if let Some((status, on)) = input.particles {
@@ -2472,7 +2487,11 @@ impl Game {
             others: None,
         };
         // `gameRenderer.tick`: the camera's field of view eases towards the player's.
-        let target = fov::modifier(&FovInputs::of(&w.player), true, self.fov_effects);
+        let inputs = FovInputs::of(&w.player);
+        let target = match &self.fov_causes {
+            None => fov::modifier(&inputs, true, self.fov_effects),
+            Some(causes) => fov::modifier_by_cause(&inputs, true, self.fov_effects, causes),
+        };
         self.fov.tick(target);
         // `Camera.tick`: the eye height eases towards the player's (the camera entity's).
         self.camera_eye

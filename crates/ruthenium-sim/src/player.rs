@@ -292,10 +292,18 @@ impl Attribute {
     fn remove(&mut self, id: &str) {
         self.modifiers.retain(|m| m.id != id);
     }
+
+    /// The value as if the modifier `id` were not there (the FOV Changer's split of the
+    /// sprint from the rest of the speed).
+    pub fn value_without(&self, id: &str) -> f64 {
+        let mut without = self.clone();
+        without.remove(id);
+        without.value()
+    }
 }
 
 /// The sprinting modifier's id (`LivingEntity.SPRINTING_MODIFIER_ID`).
-const SPRINTING: &str = "minecraft:sprinting";
+pub(crate) const SPRINTING: &str = "minecraft:sprinting";
 
 /// The player's movement attributes, with the player's defaults and vanilla's ranges.
 #[derive(Debug, Clone, PartialEq)]

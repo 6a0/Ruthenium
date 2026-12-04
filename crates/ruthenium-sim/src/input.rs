@@ -52,6 +52,55 @@ pub fn turn_amount(dx: f64, dy: f64, o: &MouseOptions) -> (f64, f64) {
     )
 }
 
+/// `SmoothDouble`: the cinematic camera's easing of one axis of the turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SmoothDouble {
+    target: f64,
+    remaining: f64,
+    last_amount: f64,
+}
+
+impl SmoothDouble {
+    /// `getNewDeltaValue`: `target_delta` more to turn by, over `time`.
+    pub fn next(&mut self, target_delta: f64, time: f64) -> f64 {
+        self.target += target_delta;
+        let mut delta = self.target - self.remaining;
+        let new_last_amount = self.last_amount + 0.5 * (delta - self.last_amount);
+        let sign = signum(delta);
+        if sign * delta > sign * self.last_amount {
+            delta = new_last_amount;
+        }
+        self.last_amount = new_last_amount;
+        self.remaining += delta * time;
+        delta * time
+    }
+
+    pub fn reset(&mut self) {
+        *self = SmoothDouble::default();
+    }
+}
+
+/// `MouseHandler.turnPlayer` with the smooth camera (`smoothCamera`): the amounts for
+/// the motion `(dx, dy)` gathered over a frame of `seconds`, eased by `smooth`, with the
+/// sensitivity times `scale` (1 is vanilla's; the Zoom module turns slower).
+pub fn smooth_turn_amount(
+    dx: f64,
+    dy: f64,
+    seconds: f64,
+    o: &MouseOptions,
+    scale: f64,
+    smooth: &mut [SmoothDouble; 2],
+) -> (f64, f64) {
+    let ss = o.sensitivity * 0.6000000238418579 + 0.20000000298023224;
+    let sens = ss * ss * ss * 8.0 * scale;
+    let xo = smooth[0].next(dx * sens, seconds * sens);
+    let yo = smooth[1].next(dy * sens, seconds * sens);
+    (
+        if o.invert_x { -xo } else { xo },
+        if o.invert_y { -yo } else { yo },
+    )
+}
+
 /// The mouse's relative motion summed over a frame while it's grabbed
 /// (`MouseHandler.onMove`): the first motion after a grab is dropped
 /// (`ignoreFirstMove`, it's the warp to the window's centre), and motion only counts
@@ -357,6 +406,46 @@ mod tests {
             let ss = 0.20000000298023224f64;
             ss * ss * ss * 8.0
         });
+    }
+
+    #[test]
+    fn the_smooth_camera_glides_to_the_whole_turn() {
+        // `SmoothDouble` by hand: half the way to what is left, a frame's time of it.
+        let mut s = SmoothDouble::default();
+        assert_eq!(s.next(10.0, 0.1), 0.5);
+        assert!((s.next(0.0, 0.1) - 0.725).abs() < 1e-12);
+        assert!((s.next(0.0, 0.1) - 0.80125).abs() < 1e-12);
+        // It goes on without motion, and comes to the whole of it.
+        let mut total = 0.5 + 0.725 + 0.80125;
+        for _ in 0..400 {
+            total += s.next(0.0, 0.1);
+        }
+        assert!((total - 10.0).abs() < 1e-6, "{total}");
+        s.reset();
+        assert_eq!(s, SmoothDouble::default());
+        // Through the sensitivity: the target and the time both scaled, as vanilla's
+        // `turnPlayer` hands them; a scale turns that much slower.
+        let o = MouseOptions::DEFAULT;
+        let ss = 0.5 * 0.6000000238418579 + 0.20000000298023224;
+        let sens = ss * ss * ss * 8.0;
+        let mut pair = [SmoothDouble::default(); 2];
+        let (xo, yo) = smooth_turn_amount(10.0, 0.0, 0.1, &o, 1.0, &mut pair);
+        let mut alone = SmoothDouble::default();
+        assert_eq!(xo, alone.next(10.0 * sens, 0.1 * sens));
+        assert_eq!(yo, 0.0);
+        let mut slow = [SmoothDouble::default(); 2];
+        let (half, _) = smooth_turn_amount(10.0, 0.0, 0.1, &o, 0.5, &mut slow);
+        let mut alone = SmoothDouble::default();
+        assert_eq!(half, alone.next(10.0 * sens * 0.5, 0.1 * sens * 0.5));
+        let inverted = MouseOptions {
+            invert_x: true,
+            ..o
+        };
+        let mut pair = [SmoothDouble::default(); 2];
+        assert_eq!(
+            smooth_turn_amount(10.0, 0.0, 0.1, &inverted, 1.0, &mut pair).0,
+            -xo
+        );
     }
 
     #[test]
