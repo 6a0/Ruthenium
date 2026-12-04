@@ -289,6 +289,13 @@ enum FormKind {
     Died,
     /// The death screen's Title Screen, confirmed (`DeathScreen.TitleConfirmScreen`).
     QuitConfirm,
+    /// A module's words (its setting `setting`), from Ruthenium Options, which comes
+    /// back when it closes (into the world when its key opened it there).
+    ModuleText {
+        module: usize,
+        setting: usize,
+        over_world: bool,
+    },
 }
 
 impl FormKind {
@@ -1290,7 +1297,7 @@ impl Menu {
     /// Whether the Game Menu or its options are open.
     fn game_menu_open(&self) -> bool {
         match self.screen {
-            Screen::Paused | Screen::Hub => true,
+            Screen::Paused | Screen::Hub | Screen::Form(FormKind::ModuleText { .. }, ..) => true,
             Screen::Settings => self.settings_of != SettingsOf::Title,
             _ => false,
         }
@@ -2034,7 +2041,8 @@ impl Menu {
             | FormKind::Playing
             | FormKind::Disconnected
             | FormKind::Died
-            | FormKind::QuitConfirm => return,
+            | FormKind::QuitConfirm
+            | FormKind::ModuleText { .. } => return,
         };
         let form = FormScreen::new(scale, &self.fonts, spec);
         self.screen = Screen::Form(kind, Box::new(form), pack);
@@ -2058,7 +2066,8 @@ impl Menu {
             | FormKind::Playing
             | FormKind::Disconnected
             | FormKind::Died
-            | FormKind::QuitConfirm => None,
+            | FormKind::QuitConfirm
+            | FormKind::ModuleText { .. } => None,
         };
         if let Some(f) = addr {
             let ok = valid_address(form.field(f).value());
@@ -2261,6 +2270,22 @@ impl Menu {
                 };
                 form.set_button_label(CYCLE, &self.fonts, &pack_label(*pack));
             }
+            (
+                Screen::Form(
+                    FormKind::ModuleText {
+                        module,
+                        setting,
+                        over_world,
+                    },
+                    form,
+                    _,
+                ),
+                Action::Confirm | Action::Cancel | Action::Back,
+            ) => {
+                let (module, setting, over_world) = (*module, *setting, *over_world);
+                let text = (action == Action::Confirm).then(|| form.field(0).value().to_owned());
+                self.mod_text_done(module, setting, over_world, text);
+            }
             (Screen::Form(kind, form, pack), Action::Confirm) => {
                 let (kind, pack) = (*kind, *pack);
                 let value = |i: usize| form.field(i).value().to_owned();
@@ -2312,7 +2337,8 @@ impl Menu {
                     | FormKind::Playing
                     | FormKind::Disconnected
                     | FormKind::Died
-                    | FormKind::QuitConfirm => {}
+                    | FormKind::QuitConfirm
+                    | FormKind::ModuleText { .. } => {}
                     // Try Again, the same way as before.
                     FormKind::SignIn => {
                         let device =

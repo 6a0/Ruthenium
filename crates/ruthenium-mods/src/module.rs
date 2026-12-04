@@ -169,6 +169,10 @@ pub enum Kind {
     },
     /// A colour: the value is the colour itself, `0xAARRGGBB` (see [`crate::colour`]).
     Colour,
+    /// Words of the player's own (a name), at most `max` characters, starting as
+    /// `default`. The value says nothing (it is 0): the words are the profile's
+    /// ([`crate::profile::ModuleState::text`]).
+    Text { default: &'static str, max: usize },
 }
 
 impl Kind {
@@ -179,6 +183,7 @@ impl Kind {
             Kind::Colour => u32::MAX as usize + 1,
             Kind::Choice(options) => options.len(),
             Kind::Slider { min, max, step, .. } => ((max - min) / step.max(1)) as usize + 1,
+            Kind::Text { .. } => 1,
         }
     }
 }
@@ -239,6 +244,23 @@ impl SettingDef {
             detail,
             kind: Kind::Colour,
             default: argb as usize,
+        }
+    }
+
+    /// Words of the player's own, starting as `default`, at most `max` characters.
+    pub const fn text(
+        key: &'static str,
+        label: &'static str,
+        detail: &'static str,
+        default: &'static str,
+        max: usize,
+    ) -> SettingDef {
+        SettingDef {
+            key,
+            label,
+            detail,
+            kind: Kind::Text { default, max },
+            default: 0,
         }
     }
 }

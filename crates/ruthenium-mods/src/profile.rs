@@ -67,6 +67,9 @@ pub struct ModuleState {
     pub placement: Placement,
     /// A value for each of the module's settings.
     pub values: Vec<usize>,
+    /// The words of each of its settings that are words ([`Kind::Text`]), and nothing
+    /// for the others.
+    pub texts: Vec<String>,
 }
 
 impl ModuleState {
@@ -76,8 +79,35 @@ impl ModuleState {
             enabled: module.default_enabled(),
             placement: module.default_placement(),
             values: module.settings().iter().map(|s| s.default).collect(),
+            texts: module.settings().iter().map(text_default).collect(),
         }
     }
+
+    /// The words of setting `i`, if it is words ([`Kind::Text`]); else nothing.
+    pub fn text(&self, i: usize) -> &str {
+        self.texts.get(i).map_or("", String::as_str)
+    }
+}
+
+/// What a setting's words start as: nothing, for one that is not words.
+fn text_default(def: &SettingDef) -> String {
+    match def.kind {
+        Kind::Text { default, .. } => default.to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Words for a [`Kind::Text`] setting as it keeps them: without control characters
+/// and the section sign (as the game's edit box takes typed text, `StringUtil.filterText`),
+/// at most `max` characters, without spaces at either end; `None` when nothing is left.
+pub fn text_clean(text: &str, max: usize) -> Option<String> {
+    let kept: String = text
+        .chars()
+        .filter(|&c| c != '\u{a7}' && !c.is_control())
+        .take(max)
+        .collect();
+    let kept = kept.trim();
+    (!kept.is_empty()).then(|| kept.to_owned())
 }
 
 /// See the module docs.
@@ -170,6 +200,16 @@ fn read_value(def: &SettingDef, v: &toml::Value) -> Option<usize> {
                 .or_else(|| crate::colour::named(s))
                 .map(|c| c as usize)
         }
+        // (The words are read with [`read_text`].)
+        Kind::Text { .. } => None,
+    }
+}
+
+/// A [`Kind::Text`] setting's words from a file's value.
+fn read_text(def: &SettingDef, v: &toml::Value) -> Option<String> {
+    match def.kind {
+        Kind::Text { max, .. } => text_clean(v.as_str()?, max),
+        _ => None,
     }
 }
 
@@ -183,6 +223,8 @@ fn write_value(def: &SettingDef, value: usize) -> String {
         }
         Kind::Slider { min, step, .. } => (min + value as i32 * step.max(1)).to_string(),
         Kind::Colour => toml::Value::String(crate::colour::format(value as u32)).to_string(),
+        // (Written by [`Profile::to_toml`] from the words.)
+        Kind::Text { .. } => String::new(),
     }
 }
 
@@ -250,8 +292,19 @@ impl Profile {
                 state.placement = read_placement(t.get("place"), state.placement);
                 t.remove("enabled");
                 t.remove("place");
-                for (def, value) in module.settings().iter().zip(&mut state.values) {
-                    if let Some(v) = t.remove(def.key).and_then(|v| read_value(def, &v)) {
+                for (def, (value, text)) in module
+                    .settings()
+                    .iter()
+                    .zip(state.values.iter_mut().zip(&mut state.texts))
+                {
+                    let Some(v) = t.remove(def.key) else {
+                        continue;
+                    };
+                    if let Kind::Text { .. } = def.kind {
+                        if let Some(v) = read_text(def, &v) {
+                            *text = v;
+                        }
+                    } else if let Some(v) = read_value(def, &v) {
                         *value = v;
                     }
                 }
@@ -310,8 +363,12 @@ impl Profile {
                 p.offset[1],
                 p.scale,
             ));
-            for (def, &value) in module.settings().iter().zip(&state.values) {
-                s.push_str(&format!("{} = {}\n", def.key, write_value(def, value)));
+            for (i, (def, &value)) in module.settings().iter().zip(&state.values).enumerate() {
+                let value = match def.kind {
+                    Kind::Text { .. } => toml::Value::String(state.text(i).to_owned()).to_string(),
+                    _ => write_value(def, value),
+                };
+                s.push_str(&format!("{} = {value}\n", def.key));
             }
             lines(&self.unknown[i], &mut s);
         }
@@ -375,6 +432,7 @@ mod tests {
                 scale: 1.35,
             },
             values: vec![0, 0, 0xFFFF_FF55, 1],
+            texts: vec![String::new(); 4],
         };
         let keys = by_id("keystrokes").unwrap();
         p.state_mut(keys).enabled = true;

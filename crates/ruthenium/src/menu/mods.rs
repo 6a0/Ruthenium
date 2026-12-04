@@ -330,8 +330,8 @@ impl HubView {
     }
 }
 
-/// A module's setting as a row shows it.
-fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize) -> SettingSpec {
+/// A module's setting as a row shows it (`text`: its words, for one that is words).
+fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize, text: &str) -> SettingSpec {
     let control = match def.kind {
         Kind::Switch => ControlSpec::Switch,
         Kind::Choice(options) => {
@@ -351,6 +351,11 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize) -> SettingSpec {
         ),
         // (A swatch: the colour picker sets it.)
         Kind::Colour => ControlSpec::Colour,
+        // (A button with the words on it: a form sets them.)
+        Kind::Text { .. } => ControlSpec::Button {
+            label: text.to_owned(),
+            enabled: true,
+        },
     };
     SettingSpec {
         label: def.label.into(),
@@ -621,7 +626,8 @@ impl Menu {
                         .settings()
                         .iter()
                         .zip(&state.values)
-                        .map(|(def, &value)| setting_spec(def, value))
+                        .enumerate()
+                        .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
                         .collect(),
                 }
             })
@@ -799,6 +805,7 @@ impl Menu {
             HubEvent::ColourUsed(c) => self.colour_used(c),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
+            HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
         }
     }
 
@@ -1415,6 +1422,77 @@ impl Menu {
         // The Chat module's history and stacking, or the game's.
         let (messages, stack) = ruthenium_mods::chat_keep(profile);
         session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
+    }
+}
+
+/// A module's words ([`Kind::Text`]: Nick Hider's name) are set in a small form over the
+/// veiled world; Ruthenium Options is put away while it shows, and comes back on the
+/// module's page when it closes.
+impl Menu {
+    /// Opens the form for setting `setting` of module `module`, if that is words.
+    pub(super) fn mod_text_open(&mut self, module: usize, setting: usize) {
+        let Some(scale) = self.scale else { return };
+        let Some(m) = MODULES.get(module) else { return };
+        let Some(def) = m.settings().get(setting) else {
+            return;
+        };
+        let Kind::Text { default, max } = def.kind else {
+            return;
+        };
+        let over_world = self.mods.hub_over_world;
+        let value = self.mods.profile.state(module).text(setting).to_owned();
+        self.hub_gone();
+        let spec = ruthenium_ui::modern::FormSpec {
+            title: m.name().into(),
+            message: vec![def.detail.into()],
+            code: None,
+            fields: vec![ruthenium_ui::modern::Field {
+                label: def.label.into(),
+                value,
+                max,
+                hint: default.into(),
+            }],
+            buttons: vec![
+                super::button("Done", ruthenium_ui::modern::Action::Confirm),
+                super::button("Cancel", ruthenium_ui::modern::Action::Cancel),
+            ],
+        };
+        let form = ruthenium_ui::modern::FormScreen::new(scale, &self.fonts, spec);
+        self.transition.change_screen();
+        self.screen = Screen::Form(
+            super::FormKind::ModuleText {
+                module,
+                setting,
+                over_world,
+            },
+            Box::new(form),
+            ruthenium_net::server_list::PackStatus::Prompt,
+        );
+    }
+
+    /// The form for a module's words closed, with them (`Some`) when Done was pressed:
+    /// nothing at all is the words it starts with. Ruthenium Options comes back on the
+    /// module's page.
+    pub(super) fn mod_text_done(
+        &mut self,
+        module: usize,
+        setting: usize,
+        over_world: bool,
+        text: Option<String>,
+    ) {
+        let def = MODULES.get(module).and_then(|m| m.settings().get(setting));
+        if let (Some(text), Some(Kind::Text { default, max })) = (text, def.map(|d| d.kind)) {
+            let text = ruthenium_mods::profile::text_clean(&text, max)
+                .unwrap_or_else(|| default.to_owned());
+            let state = self.mods.profile.state_mut(module);
+            if state.texts[setting] != text {
+                state.texts[setting] = text;
+                self.mods.changed = Some(Instant::now());
+            }
+        }
+        let Some(scale) = self.scale else { return };
+        self.open_hub(scale, HubView::Module(module));
+        self.mods.hub_over_world = over_world;
     }
 }
 

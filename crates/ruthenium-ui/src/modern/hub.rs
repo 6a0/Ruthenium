@@ -175,6 +175,11 @@ pub enum HubEvent {
     Turned,
     /// Done, or Escape.
     Done,
+    /// A module's setting that is a button (words to set in a form) was pressed.
+    ModulePressed {
+        module: usize,
+        setting: usize,
+    },
 }
 
 /// The keys the window understands.
@@ -843,7 +848,16 @@ impl HubScreen {
         keyboard: bool,
     ) -> Option<HubEvent> {
         match (self.tab, self.open, e) {
-            (HubTab::Modules, Some(_), SettingsEvent::Pressed { setting }) => {
+            (HubTab::Modules, Some(m), SettingsEvent::Pressed { setting }) => {
+                let k = setting.checked_sub(1)?;
+                if let Some(ControlSpec::Button { .. }) =
+                    self.spec.modules[m].settings.get(k).map(|s| &s.control)
+                {
+                    return Some(HubEvent::ModulePressed {
+                        module: m,
+                        setting: k,
+                    });
+                }
                 self.open_picker(setting, keyboard, fonts?);
                 self.picker.as_ref().map(|_| HubEvent::Turned)
             }
