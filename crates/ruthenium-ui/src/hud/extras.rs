@@ -111,6 +111,11 @@ impl HudExtras {
         self.quads.fill_f32(x0, y0, x1, y1, color);
     }
 
+    /// An untextured quad of any four corners: see [`crate::Quad::shape`].
+    pub fn shape(&mut self, corners: [[f32; 2]; 4], color: u32, alpha: [u8; 4]) {
+        self.quads.shape(corners, color, alpha);
+    }
+
     /// One of the game's sprites over a rectangle between two corners, tinted with
     /// `color` (white: as it is).
     pub fn sprite(&mut self, sprite: HudSprite, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {

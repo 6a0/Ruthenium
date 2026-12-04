@@ -21,5 +21,5 @@ pub mod text;
 pub mod widget;
 
 pub use clip::Clip;
-pub use draw::{DrawList, NO_TEXTURE, Quad, SpriteInfo, Sprites};
+pub use draw::{DrawList, NO_TEXTURE, Quad, SHAPE_QUAD, SpriteInfo, Sprites};
 pub use scale::GuiScale;

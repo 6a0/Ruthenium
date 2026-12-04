@@ -675,6 +675,15 @@ mod tests {
             "#define GUI_NO_TEXTURE {:#X}u",
             ruthenium_ui::NO_TEXTURE
         )));
+        let gui_vert = include_str!("../../ruthenium-shaders/glsl/gui.vert");
+        assert!(gui_vert.contains(&format!(
+            "#define GUI_NO_TEXTURE {:#X}u",
+            ruthenium_ui::NO_TEXTURE
+        )));
+        assert!(gui_vert.contains(&format!(
+            "#define GUI_SHAPE {:#X}u",
+            ruthenium_ui::SHAPE_QUAD
+        )));
         let frame = include_str!("../../ruthenium-shaders/glsl/include/frame.glsl");
         assert_eq!(
             define(frame, "FRAME_DATA_SET"),

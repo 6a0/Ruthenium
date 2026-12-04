@@ -94,8 +94,13 @@ pub fn write_quads(quads: &[Quad], out: &mut [u8]) {
         words[8] = q.color.to_ne_bytes();
         words[9] = q.texture.to_ne_bytes();
         words[10] = [0; 4];
-        let [top, bottom] = q.slant.map(|s| u32::from(half(s)));
-        words[11] = (top | bottom << 16).to_ne_bytes();
+        words[11] = if q.is_shape() {
+            q.shape_alpha()
+        } else {
+            let [top, bottom] = q.slant.map(|s| u32::from(half(s)));
+            top | bottom << 16
+        }
+        .to_ne_bytes();
     }
 }
 
@@ -161,6 +166,25 @@ mod tests {
         );
         let halves = [0.0, 0.25, 4.0, -1.25, 1e-6].map(half);
         assert_eq!(halves, [0, 0x3400, 0x4400, 0xBD00, 0]);
+        // A shape: its corners in rect and uv, its corners' alphas a byte each.
+        let shape = Quad::shape(
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+            0x80FF0000,
+            [0x00, 0x40, 0xC0, 0xFF],
+        );
+        write_quads(&[shape], &mut out);
+        let floats: Vec<f32> = (0..8)
+            .map(|i| f32::from_ne_bytes(out[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(floats, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(
+            u32::from_ne_bytes(out[36..40].try_into().unwrap()),
+            ruthenium_ui::SHAPE_QUAD
+        );
+        assert_eq!(
+            u32::from_ne_bytes(out[44..].try_into().unwrap()),
+            0xFFC0_4000
+        );
     }
 
     #[test]

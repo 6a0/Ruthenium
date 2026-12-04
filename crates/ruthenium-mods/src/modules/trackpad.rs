@@ -148,22 +148,244 @@ const MOUSE_DOT: usize = 1;
 const MOUSE_RETURN: usize = 2;
 const MOUSE_TRAIL: usize = 3;
 const MOUSE_SHAPE: usize = 4;
+const MOUSE_POINTER: usize = 5;
+const MOUSE_POINTER_SIZE: usize = 6;
+
+/// The Pointer Size setting: whole units from 2 to 10.
+const POINTER_SIZE: Kind = Kind::Slider {
+    min: 2,
+    max: 10,
+    step: 1,
+    suffix: "",
+};
+
+/// The pointer's size in units for the Pointer Size setting's value.
+fn pointer_size(value: usize) -> f32 {
+    match POINTER_SIZE {
+        Kind::Slider { min, max, step, .. } => {
+            (min + value.min(64) as i32 * step).clamp(min, max) as f32
+        }
+        _ => DOT,
+    }
+}
+
+/// The pointer's shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pointer {
+    Square,
+    Circle,
+}
 
 /// The pad's width over its height for each Shape: wide, square.
 fn aspect(shape: usize) -> f32 {
     if shape == 0 { 2.0 } else { 1.0 }
 }
 
-/// The dot's side, the room it keeps from the edge, and the middle's mark.
+/// The pointer's size (the Pointer Size setting's default), the room it keeps from the
+/// edge, and how wide the streak's sides and a round pointer's edge fade out (so they
+/// are not jagged).
 const DOT: f32 = 4.0;
 const INSET: f32 = 2.0;
-const MARK: f32 = 7.0;
-const MARK_COLOUR: u32 = 0x40FF_FFFF;
+const FEATHER: f32 = 0.75;
+/// A round pointer in pieces.
+const ROUND: usize = 16;
+/// The streak's path runs smoothly through the trail's places, each span between two in
+/// `SUB` straight pieces.
+const SUB: usize = 4;
+/// How near the path's points are kept to each other: a fifth of a pixel at the
+/// largest GUI scale.
+const MERGE: f32 = 0.05;
+const PATH: usize = TRAIL_LEN * SUB + 1;
+/// `v` at length 1, if it has a length.
+fn unit(v: [f32; 2]) -> Option<[f32; 2]> {
+    let r = v[0].hypot(v[1]);
+    (r > 1e-4).then(|| [v[0] / r, v[1] / r])
+}
 
-/// `argb` with its alpha times `k`.
-fn faded(argb: u32, k: f32) -> u32 {
-    let a = ((argb >> 24) as f32 * k.clamp(0.0, 1.0)).round() as u32;
-    a << 24 | argb & 0x00FF_FFFF
+/// The Catmull-Rom curve through `b` (at 0) and `c` (at 1), `a` before and `d` after,
+/// its pull at each end no longer than the span: a short span between long ones (the
+/// newest place and the dot, often all but in one spot) would otherwise overshoot
+/// into a hook that folds back over itself.
+fn curve(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], s: f32) -> [f32; 2] {
+    let span = (c[0] - b[0]).hypot(c[1] - b[1]);
+    let pull = |from: [f32; 2], to: [f32; 2]| {
+        let m = [0.5 * (to[0] - from[0]), 0.5 * (to[1] - from[1])];
+        let k = span / m[0].hypot(m[1]).max(span).max(f32::MIN_POSITIVE);
+        [m[0] * k, m[1] * k]
+    };
+    let (mb, mc) = (pull(a, c), pull(b, d));
+    let (s2, s3) = (s * s, s * s * s);
+    let (h00, h10, h01, h11) = (
+        2.0 * s3 - 3.0 * s2 + 1.0,
+        s3 - 2.0 * s2 + s,
+        -2.0 * s3 + 3.0 * s2,
+        s3 - s2,
+    );
+    std::array::from_fn(|i| h00 * b[i] + h10 * mb[i] + h01 * c[i] + h11 * mc[i])
+}
+
+/// The streak from the oldest of `places` to the newest (the head's), as a smooth path:
+/// its points and how far along it each is from the tail (0) to the head (1), as `ends`
+/// has the places, and how many there are. Points nearer than [`MERGE`] make one (the
+/// way from one to the other is no steady way for the streak to face).
+fn streak_path(places: &[[f32; 2]], ends: &[f32]) -> ([[f32; 2]; PATH], [f32; PATH], usize) {
+    let (mut at, mut along, mut n) = ([[0.0; 2]; PATH], [0.0; PATH], 0);
+    let last = places.len().saturating_sub(1);
+    let place = |i: isize| places[i.clamp(0, last as isize) as usize];
+    let mut push = |p: [f32; 2], k: f32| {
+        if n == 0 || (p[0] - at[n - 1][0]).hypot(p[1] - at[n - 1][1]) >= MERGE {
+            at[n] = p;
+            along[n] = k;
+            n += 1;
+        } else {
+            // (The newest of the points in that spot stands for them.)
+            at[n - 1] = p;
+            along[n - 1] = k;
+        }
+    };
+    if last == 0 {
+        if let Some(&p) = places.first() {
+            push(p, 1.0);
+        }
+        return (at, along, n);
+    }
+    for span in 0..last as isize {
+        let [a, b, c, d] = [span - 1, span, span + 1, span + 2].map(place);
+        for s in 0..SUB {
+            let s = s as f32 / SUB as f32;
+            let (from, to) = (ends[span as usize], ends[span as usize + 1]);
+            push(curve(a, b, c, d, s), from + (to - from) * s);
+        }
+    }
+    push(places[last], 1.0);
+    (at, along, n)
+}
+
+/// An alpha byte, `k` of the full one.
+fn byte(k: f32) -> u8 {
+    (255.0 * k.clamp(0.0, 1.0)).round() as u8
+}
+
+/// The streak behind the pointer (`size` across, `pointer` shaped): as wide as the
+/// pointer across the way it last went where it meets it (under it, from its middle)
+/// and narrowing to a point at the tail, fading as it goes, its sides fading out over
+/// [`FEATHER`]. `ends`: how far along it each of `places` is (see [`streak_path`]).
+fn streak(
+    p: &mut Painter<'_>,
+    places: &[[f32; 2]],
+    ends: &[f32],
+    (pointer, size): (Pointer, f32),
+    colour: u32,
+) {
+    let (at, along, n) = streak_path(places, ends);
+    if n < 2 {
+        return;
+    }
+    // Across the path at each point, and the streak's half width and alpha there.
+    let across = |i: usize| {
+        let (a, b) = (at[i.saturating_sub(1)], at[(i + 1).min(n - 1)]);
+        let [x, y] = unit([b[0] - a[0], b[1] - a[1]]).unwrap_or([1.0, 0.0]);
+        [-y, x]
+    };
+    // Half the pointer's width across its last way: from side to side through its
+    // middle, so the streak's end is all under it.
+    let [nx, ny] = across(n - 1);
+    let half = match pointer {
+        Pointer::Square => 0.5 * size / nx.abs().max(ny.abs()).max(0.5),
+        Pointer::Circle => 0.5 * size,
+    };
+    let side = |i: usize| {
+        let w = half * along[i].powf(0.6);
+        let f = FEATHER.min(w);
+        (w, w - f, byte(along[i].powf(1.2)))
+    };
+    // How far the streak may reach to each side (across, then the other way) of each
+    // point: on the inside of a turn, less than the turn's radius, or its pieces there
+    // would fold back over each other and the colour be blended twice where they lie
+    // (a brighter spot). Each point keeps its neighbours' limits too, as its corners
+    // are theirs.
+    let mut turn = [[f32::INFINITY; 2]; PATH];
+    for i in 1..n - 1 {
+        let (a, b, c) = (at[i - 1], at[i], at[i + 1]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let (cross, dot) = (u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]);
+        let angle = cross.atan2(dot).abs();
+        if angle > 1e-6 {
+            let radius = 0.5 * (u[0].hypot(u[1]) + v[0].hypot(v[1])) / angle;
+            // Turning towards `across` puts that side inside.
+            turn[i][usize::from(cross < 0.0)] = 0.9 * radius;
+        }
+    }
+    let reach: [[f32; 2]; PATH] = std::array::from_fn(|i| {
+        let near = [i.saturating_sub(1), i, (i + 1).min(n - 1)];
+        [0, 1].map(|side| {
+            near.iter()
+                .map(|&k| turn[k][side])
+                .fold(f32::INFINITY, f32::min)
+        })
+    });
+    let off = |i: usize, d: f32| {
+        let [nx, ny] = across(i);
+        [at[i][0] + nx * d, at[i][1] + ny * d]
+    };
+    // A side's reach and solid part at a point: within its limit, the fading edge
+    // narrowed with it (so a limited side stays soft rather than ending hard).
+    let limited = |i: usize, s: usize, (w, c, _): (f32, f32, u8)| {
+        let lw = w.min(reach[i][s]);
+        (lw, if w > 0.0 { c * lw / w } else { 0.0 })
+    };
+    for i in 0..n - 1 {
+        let j = i + 1;
+        let (si, sj) = (side(i), side(j));
+        let (ai, aj) = (si.2, sj.2);
+        let ((wi, ci), (wj, cj)) = (limited(i, 0, si), limited(j, 0, sj));
+        let ((vi, di), (vj, dj)) = (limited(i, 1, si), limited(j, 1, sj));
+        p.shape(
+            [off(i, wi), off(i, ci), off(j, wj), off(j, cj)],
+            colour,
+            [0, ai, 0, aj],
+        );
+        if ci > 0.0 || cj > 0.0 || di > 0.0 || dj > 0.0 {
+            p.shape(
+                [off(i, ci), off(i, -di), off(j, cj), off(j, -dj)],
+                colour,
+                [ai, ai, aj, aj],
+            );
+        }
+        p.shape(
+            [off(i, -di), off(i, -vi), off(j, -dj), off(j, -vj)],
+            colour,
+            [ai, 0, aj, 0],
+        );
+    }
+}
+
+/// A round pointer `size` across at `centre`, its edge fading out over [`FEATHER`] (or
+/// half its radius, if that is less).
+fn round(p: &mut Painter<'_>, centre: [f32; 2], size: f32, colour: u32) {
+    let r = 0.5 * size;
+    let core = r - FEATHER.min(0.5 * r);
+    let point = |k: usize, r: f32| {
+        let a = std::f32::consts::TAU * k as f32 / ROUND as f32;
+        [centre[0] + r * a.cos(), centre[1] + r * a.sin()]
+    };
+    for k in 0..ROUND {
+        p.shape(
+            [centre, centre, point(k, core), point(k + 1, core)],
+            colour,
+            [0xFF; 4],
+        );
+        p.shape(
+            [
+                point(k, core),
+                point(k + 1, core),
+                point(k, r),
+                point(k + 1, r),
+            ],
+            colour,
+            [0xFF, 0xFF, 0, 0],
+        );
+    }
 }
 
 impl HudModule for MouseMovement {
@@ -187,7 +409,7 @@ impl HudModule for MouseMovement {
         Placement::new(Anchor::BottomRight, -4.0, -74.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 5] = [
+        const SETTINGS: [SettingDef; 7] = [
             SettingDef {
                 // 58 units: as wide as the keystrokes.
                 default: 13,
@@ -221,6 +443,23 @@ impl HudModule for MouseMovement {
                 "Wide: half as high, for the side to side turns most are",
                 &[("wide", "Wide"), ("square", "Square")],
             ),
+            SettingDef::choice(
+                "pointer",
+                "Pointer",
+                "The dot's shape",
+                &[("square", "Square"), ("circle", "Circle")],
+            ),
+            SettingDef {
+                // 4 units.
+                default: 2,
+                ..SettingDef {
+                    key: "pointer_size",
+                    label: "Pointer Size",
+                    detail: "",
+                    kind: POINTER_SIZE,
+                    default: 0,
+                }
+            },
         ];
         &SETTINGS
     }
@@ -233,42 +472,39 @@ impl HudModule for MouseMovement {
         let h = 2.0 * (0.5 * w / aspect(value(MOUSE_SHAPE).unwrap_or(0))).round();
         let colour = value(MOUSE_DOT).map_or(0xFFFF_A05A, |c| c as u32);
         p.fill(0.0, 0.0, w, h, GROUND);
-        // The middle: a small cross.
         let mid = [0.5 * w, 0.5 * h];
-        p.fill(mid[0] - 0.5, mid[1] - 0.5 * MARK, 1.0, MARK, MARK_COLOUR);
-        p.fill(
-            mid[0] - 0.5 * MARK,
-            mid[1] - 0.5,
-            0.5 * (MARK - 1.0),
-            1.0,
-            MARK_COLOUR,
-        );
-        p.fill(
-            mid[0] + 0.5,
-            mid[1] - 0.5,
-            0.5 * (MARK - 1.0),
-            1.0,
-            MARK_COLOUR,
-        );
-        let reach = mid.map(|m| m - 0.5 * DOT - INSET);
-        let square = |p: &mut Painter<'_>, at: [f32; 2], d: f32, c: u32| {
-            p.fill(
-                mid[0] + at[0] * reach[0] - 0.5 * d,
-                mid[1] + at[1] * reach[1] - 0.5 * d,
-                d,
-                d,
-                c,
-            );
+        let pointer = match value(MOUSE_POINTER).unwrap_or(0) {
+            0 => Pointer::Square,
+            _ => Pointer::Circle,
         };
+        let size = pointer_size(value(MOUSE_POINTER_SIZE).unwrap_or(2));
+        let reach = mid.map(|m| (m - 0.5 * size - INSET).max(0.0));
+        let local = |at: [f32; 2]| [0, 1].map(|i| mid[i] + at[i].clamp(-1.0, 1.0) * reach[i]);
+        let dot = local(pad.dot());
         if value(MOUSE_TRAIL).unwrap_or(1) != 0 {
+            // The trail's places, then the dot's own: the streak ends at the head. How
+            // far along each is goes by its age, which grows with every frame (so the
+            // streak fades smoothly, not a place at a time): the oldest is always at 0,
+            // and the next has come to 0 when the oldest goes.
+            let (mut places, mut ends) = ([[0.0; 2]; TRAIL_LEN + 1], [1.0; TRAIL_LEN + 1]);
             let trail = pad.trail();
+            let span = (TRAIL_LEN - 1) as f32 * TRAIL_STEP;
             for (i, &at) in trail.iter().enumerate() {
-                // Smaller and fainter the older.
-                let k = (i + 1) as f32 / (trail.len() + 1) as f32;
-                square(p, at, DOT * (0.4 + 0.5 * k), faded(colour, 0.6 * k));
+                places[i] = local(at);
+                let age = (trail.len() - 1 - i) as f32 * TRAIL_STEP + pad.since;
+                ends[i] = (1.0 - age / span).clamp(0.0, 1.0);
             }
+            places[trail.len()] = dot;
+            let n = trail.len() + 1;
+            streak(p, &places[..n], &ends[..n], (pointer, size), colour);
         }
-        square(p, pad.dot(), DOT, colour);
+        // The pointer over the streak's end.
+        match pointer {
+            Pointer::Square => {
+                p.fill(dot[0] - 0.5 * size, dot[1] - 0.5 * size, size, size, colour);
+            }
+            Pointer::Circle => round(p, dot, size, colour),
+        }
         Some([w, h])
     }
 }
@@ -284,12 +520,11 @@ mod tests {
     use super::*;
     use crate::module::tests::Sixes;
     use crate::module::{KeyNames, MODULES};
+    use ruthenium_ui::Quad;
     use ruthenium_ui::hud::HudExtras;
 
-    /// Fills as `(x, y, w, h)` and their colours.
-    type Fills = Vec<([f32; 4], u32)>;
-
-    fn drawn(cx: &HudCtx<'_>, values: &[usize]) -> (Option<[f32; 2]>, Fills) {
+    /// The quads drawn, and the size.
+    fn drawn(cx: &HudCtx<'_>, values: &[usize]) -> (Option<[f32; 2]>, Vec<Quad>) {
         let mut out = HudExtras::new();
         let size = MODULES[index()].draw(
             cx,
@@ -299,15 +534,16 @@ mod tests {
                 out: &mut out,
             },
         );
-        let fills = out
-            .quads()
-            .iter()
-            .map(|q| {
-                let [x0, y0, x1, y1] = q.rect;
-                ([x0, y0, x1 - x0, y1 - y0], q.color)
-            })
-            .collect();
-        (size, fills)
+        (size, out.quads().to_vec())
+    }
+
+    /// A shape's corners' alphas.
+    fn alphas(q: &Quad) -> [u8; 4] {
+        q.shape_alpha().to_le_bytes()
+    }
+
+    fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
     }
 
     fn defaults() -> Vec<usize> {
@@ -444,11 +680,11 @@ mod tests {
         let mut p = Profile::default();
         let s = p.state_mut(index());
         s.enabled = true;
-        s.values = vec![20, 0x80CF_2846, 0, 0, 1];
+        s.values = vec![20, 0x80CF_2846, 0, 0, 1, 1, 6];
         let text = p.to_toml();
         assert!(
             text.contains(
-                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\ntrail = false\nshape = \"square\"\n"
+                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\ntrail = false\nshape = \"square\"\npointer = \"circle\"\npointer_size = 8\n"
             ),
             "{text}"
         );
@@ -465,48 +701,226 @@ mod tests {
             ..HudCtx::empty(&names)
         };
         let values = defaults();
-        let (size, fills) = drawn(&cx, &values);
-        // 58 units wide and 30 high on the ground, the middle's cross in three pieces,
-        // no trail yet, the dot last: as far right as the pad lets it, in the middle
-        // down.
+        let (size, quads) = drawn(&cx, &values);
+        // 58 units wide and 30 high on the ground, nothing in the middle, no trail yet:
+        // the dot, a square, as far right as the pad lets it, in the middle down.
         assert_eq!(size, Some([58.0, 30.0]));
-        assert_eq!(fills.len(), 5);
-        assert_eq!(fills[0], ([0.0, 0.0, 58.0, 30.0], GROUND));
-        let (rect, colour) = fills[4];
-        assert_eq!(colour, 0xFFFF_A05A);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[0].rect, [0.0, 0.0, 58.0, 30.0]);
+        assert_eq!((quads[0].color, quads[0].is_shape()), (GROUND, false));
+        let dot = quads[1];
+        assert_eq!((dot.color, dot.is_shape()), (0xFFFF_A05A, false));
+        let [x0, y0, x1, y1] = dot.rect;
         let right = 58.0 - INSET;
-        assert!((rect[0] + rect[2] - right).abs() < 0.01 && rect[0] + rect[2] <= right);
-        assert_eq!((rect[1], rect[2], rect[3]), (13.0, DOT, DOT));
-        // A larger pad, another colour, with the trail: older places smaller and fainter.
-        for _ in 0..3 {
-            pad.step([0.0, 0.0], TRAIL_STEP, 6.0);
+        assert!((x1 - right).abs() < 0.01 && x1 <= right);
+        assert_eq!((y0, x1 - x0, y1 - y0), (13.0, DOT, DOT));
+
+        // A larger pad, another colour, with the trail: a streak from the oldest place
+        // to the dot, under it.
+        let mut pad = Trackpad::new();
+        for _ in 0..TRAIL_LEN {
+            pad.step([16.0, -6.0], TRAIL_STEP, 6.0);
         }
+        assert_eq!(pad.trail().len(), TRAIL_LEN);
         let cx = HudCtx {
             trackpad: Some(&pad),
             ..HudCtx::empty(&names)
         };
-        let (size, fills) = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0]);
+        let (size, quads) = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0, 0, 2]);
         assert_eq!(size, Some([96.0, 48.0]));
         // Square, as it was.
         assert_eq!(
-            drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 1]).0,
+            drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 1, 0, 2]).0,
             Some([96.0, 96.0])
         );
-        assert_eq!(fills.len(), 4 + 3 + 1);
-        let trail = &fills[4..7];
-        assert!(trail[0].0[2] < trail[2].0[2]);
-        assert!(trail[0].1 >> 24 < trail[2].1 >> 24 && trail[2].1 >> 24 < 0xFF);
-        assert!(trail.iter().all(|f| f.1 & 0x00FF_FFFF == 0x0055_FF55));
-        assert_eq!(fills[7].1, 0xFF55_FF55);
-        // Without the trail: none of it.
-        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 0, 0]).1.len(), 5);
-        // Out of a world nothing, but in the editor.
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.color == GROUND || q.color == 0xFF55_FF55)
+        );
+        let (streak, head) = (&quads[1..quads.len() - 1], quads[quads.len() - 1]);
+        assert!(streak.iter().all(Quad::is_shape) && !head.is_shape());
+        assert!(streak.len() >= 3 * 2, "{}", streak.len());
+        // Its left side, piece by piece: each begins where the last ended, so the
+        // streak is one, not a row of dots.
+        let left: Vec<&Quad> = streak
+            .iter()
+            .filter(|q| {
+                let a = alphas(q);
+                a[0] == 0 && a[2] == 0 && a[3] > 0
+            })
+            .collect();
+        assert!(left.len() >= 2, "{}", left.len());
+        for pair in left.windows(2) {
+            let ([_, _, a2, a3], [b0, b1, _, _]) = (pair[0].corners(), pair[1].corners());
+            assert!(near(a2, b0) && near(a3, b1), "{pair:?}");
+        }
+        // A point at the tail, fully faded; whole at the head.
+        let [t0, t1, ..] = left[0].corners();
+        assert!(near(t0, t1));
+        let mid = [48.0, 24.0];
+        let reach = mid.map(|m| m - 0.5 * DOT - INSET);
+        let oldest = pad.trail()[0];
+        assert!(near(
+            t0,
+            [mid[0] + oldest[0] * reach[0], mid[1] + oldest[1] * reach[1]]
+        ));
+        assert_eq!(alphas(left[0])[1], 0);
+        let last = left.last().unwrap();
+        assert_eq!(alphas(last)[3], 0xFF);
+        // Fainter the older, and narrower.
+        let widths: Vec<f32> = left
+            .iter()
+            .map(|q| {
+                let [_, _, a, b] = q.corners();
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            })
+            .collect();
+        assert!(widths.windows(2).all(|w| w[0] <= w[1] + 1e-4), "{widths:?}");
+        let along: Vec<u8> = left.iter().map(|q| alphas(q)[3]).collect();
+        assert!(along.windows(2).all(|a| a[0] <= a[1]), "{along:?}");
+        // It meets the dot as wide as the dot, its end on the square's edge.
+        let [x0, y0, x1, y1] = head.rect;
+        let centre = [0.5 * (x0 + x1), 0.5 * (y0 + y1)];
+        let edge = last.corners()[2];
+        let out = (edge[0] - centre[0]).abs().max((edge[1] - centre[1]).abs());
+        assert!((out - 0.5 * DOT).abs() < 1e-3, "{out}");
+        // As time goes by between places, the tail fades a little every frame.
+        let tail = |pad: &Trackpad| {
+            let cx = HudCtx {
+                trackpad: Some(pad),
+                ..HudCtx::empty(&names)
+            };
+            // The alpha of all the streak's corners, summed.
+            let quads = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0, 0, 2]).1;
+            let streak = &quads[1..quads.len() - 1];
+            streak.iter().flat_map(alphas).map(u32::from).sum::<u32>()
+        };
+        let mut later = pad.clone();
+        // (No return either: only the time moves on, not the dot.)
+        later.step([0.0, 0.0], 0.25 * TRAIL_STEP, 0.0);
+        assert_eq!((later.trail(), later.dot()), (pad.trail(), pad.dot()));
+        assert!(tail(&later) < tail(&pad), "{} {}", tail(&later), tail(&pad));
+        // Without the trail: the square alone.
+        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 0, 0, 0, 2]).1.len(), 2);
+        // Out of a world nothing, but in the editor, its streak and all.
         let away = HudCtx::empty(&names);
         assert_eq!(drawn(&away, &values).0, None);
         let editing = HudCtx {
             preview: true,
             ..away
         };
-        assert_eq!(drawn(&editing, &values).1.len(), 4 + TRAIL_LEN + 1);
+        assert!(drawn(&editing, &values).1.len() > 2 + 2 * (PATH / 2));
+    }
+
+    #[test]
+    fn the_pointer_is_a_square_or_a_round_of_its_size() {
+        let names = KeyNames::default();
+        let mut pad = Trackpad::new();
+        pad.step([1e6, 0.0], 0.0, 6.0);
+        let cx = HudCtx {
+            trackpad: Some(&pad),
+            ..HudCtx::empty(&names)
+        };
+        let right = 58.0 - INSET;
+        // A larger square: 8 units, still as far right as the pad lets it.
+        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 1, 0, 0, 6]);
+        assert_eq!(quads.len(), 2);
+        let [x0, y0, x1, y1] = quads[1].rect;
+        assert_eq!((x1 - x0, y1 - y0), (8.0, 8.0));
+        assert!((x1 - right).abs() < 0.01);
+        // A round: 8 units across, solid inside, its edge fading out.
+        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 1, 0, 1, 6]);
+        assert_eq!(quads.len(), 1 + 2 * ROUND);
+        let dot = &quads[1..];
+        assert!(dot.iter().all(|q| q.is_shape() && q.color == 0xFFFF_A05A));
+        assert!(dot.iter().all(|q| {
+            let a = alphas(q);
+            a == [0xFF; 4] || a == [0xFF, 0xFF, 0, 0]
+        }));
+        let corners: Vec<[f32; 2]> = dot.iter().flat_map(|q| q.corners()).collect();
+        let max = |axis: usize| corners.iter().map(|c| c[axis]).fold(f32::MIN, f32::max);
+        let min = |axis: usize| corners.iter().map(|c| c[axis]).fold(f32::MAX, f32::min);
+        assert!((max(0) - right).abs() < 0.01 && max(0) <= right + 1e-4);
+        assert!((max(0) - min(0) - 8.0).abs() < 1e-3);
+        assert!((max(1) + min(1) - 30.0).abs() < 1e-3);
+        // With a streak, which meets it as wide as it is, under it.
+        let mut pad = Trackpad::new();
+        for _ in 0..TRAIL_LEN {
+            pad.step([16.0, -6.0], TRAIL_STEP, 6.0);
+        }
+        let cx = HudCtx {
+            trackpad: Some(&pad),
+            ..HudCtx::empty(&names)
+        };
+        let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 1, 0, 1, 6]);
+        let (streak, head) = quads[1..].split_at(quads.len() - 1 - 2 * ROUND);
+        let centre = head[0].corners()[0];
+        let last = streak
+            .iter()
+            .rfind(|q| {
+                let a = alphas(q);
+                a[0] == 0 && a[2] == 0 && a[3] > 0
+            })
+            .unwrap();
+        let edge = last.corners()[2];
+        assert!(((edge[0] - centre[0]).hypot(edge[1] - centre[1]) - 4.0).abs() < 1e-3);
+        // Sizes out of range are kept to it.
+        assert_eq!([0, 2, 8, 99].map(pointer_size), [2.0, 4.0, 10.0, 10.0]);
+    }
+
+    /// A pad whose trail is `places` (oldest first) and whose dot is at the last.
+    fn pad_through(places: &[[f32; 2]]) -> Trackpad {
+        let mut pad = Trackpad::new();
+        for (to, &at) in pad.trail.iter_mut().zip(places) {
+            *to = at;
+        }
+        pad.len = places.len();
+        let [x, y] = places[places.len() - 1];
+        let r = x.hypot(y);
+        let k = if r > 0.0 { r.atanh() * REACH / r } else { 0.0 };
+        pad.push = [x * k, y * k];
+        pad
+    }
+
+    #[test]
+    fn a_sharp_turn_does_not_fold_the_streak_over_itself() {
+        let names = KeyNames::default();
+        // Right, then sharply back: a turn far tighter than the streak is wide.
+        let pad = pad_through(&[
+            [-0.6, 0.0],
+            [-0.3, 0.0],
+            [0.0, 0.0],
+            [0.3, 0.0],
+            [0.45, 0.06],
+            [0.3, 0.12],
+            [0.0, 0.14],
+            [-0.3, 0.14],
+        ]);
+        let cx = HudCtx {
+            trackpad: Some(&pad),
+            ..HudCtx::empty(&names)
+        };
+        for pointer in [0, 1] {
+            let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 1, 0, pointer, 8]);
+            // (The pointer last: a square, or a round's pieces.)
+            let head = if pointer == 1 { 2 * ROUND } else { 1 };
+            let streak = &quads[1..quads.len() - head];
+            // Each of its triangles faces the way an unfolded piece's do (or is a
+            // line): one facing the other way lies over its neighbours, and where
+            // they overlap the colour is blended twice, brighter than the rest.
+            let mut folded = Vec::new();
+            for q in streak {
+                assert!(q.is_shape());
+                let [a, b, c, d] = q.corners();
+                for [p, s, u] in [[a, b, c], [c, b, d]] {
+                    let area = (s[0] - p[0]) * (u[1] - p[1]) - (s[1] - p[1]) * (u[0] - p[0]);
+                    if area < -1e-3 {
+                        folded.push(area);
+                    }
+                }
+            }
+            assert!(folded.is_empty(), "pointer {pointer}: {folded:?}");
+        }
     }
 }

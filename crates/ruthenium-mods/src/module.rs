@@ -537,6 +537,13 @@ impl Painter<'_> {
         self.out.fill(x, y, x + w, y + h, color);
     }
 
+    /// Any four corners, filled with `color` and each corner's alpha `alpha` times its,
+    /// blended between them: the triangles `0, 1, 2` and `2, 1, 3` (so `0, 1` is one
+    /// end and `2, 3` the other; two corners in one place make a triangle).
+    pub fn shape(&mut self, corners: [[f32; 2]; 4], color: u32, alpha: [u8; 4]) {
+        self.out.shape(corners, color, alpha);
+    }
+
     pub fn text(
         &mut self,
         text: std::fmt::Arguments<'_>,

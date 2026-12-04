@@ -518,6 +518,14 @@ fn quads_are_clipped_with_their_texture() {
     assert_eq!(c.rect, [5.0, 0.0, 10.0, 8.0]);
     assert_eq!(c.uv, [0.5, 0.0, 1.0, 0.8]);
     assert!(clip_quad(&q, [10, 0, 20, 20]).is_none());
+    // A shape partly inside is kept whole; one wholly outside, not at all.
+    let s = crate::Quad::shape(
+        [[0.0, 0.0], [10.0, 0.0], [5.0, 10.0], [5.0, 10.0]],
+        !0,
+        [0xFF; 4],
+    );
+    assert_eq!(clip_quad(&s, [5, 0, 20, 8]), Some(s));
+    assert!(clip_quad(&s, [10, 0, 20, 20]).is_none());
 }
 
 #[test]

@@ -232,9 +232,7 @@ impl HudLayout {
         let s = place.scale;
         let map = |v: f32, axis: usize| to[axis] + (v - [x, y][axis]) * s;
         for q in &mut self.over.quads_mut()[mark.over..] {
-            let [x0, y0, x1, y1] = q.rect;
-            q.rect = [map(x0, 0), map(y0, 1), map(x1, 0), map(y1, 1)];
-            q.slant = q.slant.map(|v| v * s);
+            q.place([x, y], to, s);
         }
         for t in &mut self.texts[mark.texts..self.texts_used] {
             (t.x, t.y) = (map(t.x, 0), map(t.y, 1));

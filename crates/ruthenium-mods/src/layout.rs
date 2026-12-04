@@ -100,13 +100,7 @@ pub fn lay_out(
         }
         let k = if why.is_some() { FAINT } else { 1.0 };
         for q in &mut out.quads_mut()[quads..] {
-            let [x0, y0, x1, y1] = q.rect;
-            q.rect = [
-                rect.x + x0 * scale,
-                rect.y + y0 * scale,
-                rect.x + x1 * scale,
-                rect.y + y1 * scale,
-            ];
+            q.place([0.0, 0.0], [rect.x, rect.y], scale);
             q.color = fade(q.color, k);
         }
         for t in &mut out.texts_mut()[texts..] {

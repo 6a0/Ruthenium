@@ -22,8 +22,65 @@ pub struct Quad {
     pub color: u32,
     /// The renderer's texture index, or [`NO_TEXTURE`].
     pub texture: u32,
-    /// How far the top and the bottom edge are moved to the right (slanted text).
+    /// How far the top and the bottom edge are moved to the right (slanted text). A
+    /// [`SHAPE_QUAD`]'s holds its corners' alphas instead ([`Quad::shape`]).
     pub slant: [f32; 2],
+}
+
+/// [`Quad::texture`] for an untextured quad of four free corners ([`Quad::shape`]).
+pub const SHAPE_QUAD: u32 = u32::MAX - 2;
+
+impl Quad {
+    /// An untextured quad of any four corners, drawn as the triangles `0, 1, 2` and
+    /// `2, 1, 3` (so `0, 1` is one end and `2, 3` the other; two corners in one place
+    /// make it a triangle), each corner's alpha `alpha` times `color`'s, blended
+    /// smoothly between them. The corners are in `rect` and `uv`, the alphas in
+    /// `slant` as two pairs of bytes.
+    pub fn shape(corners: [[f32; 2]; 4], color: u32, alpha: [u8; 4]) -> Quad {
+        let [a, b, c, d] = corners;
+        let pair = |lo: u8, hi: u8| f32::from(u16::from_le_bytes([lo, hi]));
+        Quad {
+            rect: [a[0], a[1], b[0], b[1]],
+            uv: [c[0], c[1], d[0], d[1]],
+            color,
+            texture: SHAPE_QUAD,
+            slant: [pair(alpha[0], alpha[1]), pair(alpha[2], alpha[3])],
+        }
+    }
+
+    pub fn is_shape(&self) -> bool {
+        self.texture == SHAPE_QUAD
+    }
+
+    /// A [`Quad::shape`]'s corners' alphas, lowest byte first as `gui.vert` reads them.
+    pub fn shape_alpha(&self) -> u32 {
+        let [lo, hi] = self.slant.map(|s| s as u32 & 0xFFFF);
+        lo | hi << 16
+    }
+
+    /// Its four corners as a [`Quad::shape`] has them (a rectangle's unslanted).
+    pub fn corners(&self) -> [[f32; 2]; 4] {
+        let [x0, y0, x1, y1] = self.rect;
+        if self.is_shape() {
+            let [x2, y2, x3, y3] = self.uv;
+            [[x0, y0], [x1, y1], [x2, y2], [x3, y3]]
+        } else {
+            [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]
+        }
+    }
+
+    /// Moved and scaled: every point to `to + (point - from) * scale`, a slant with it.
+    pub fn place(&mut self, from: [f32; 2], to: [f32; 2], scale: f32) {
+        let map = |v: f32, axis: usize| to[axis] + (v - from[axis]) * scale;
+        let [x0, y0, x1, y1] = self.rect;
+        self.rect = [map(x0, 0), map(y0, 1), map(x1, 0), map(y1, 1)];
+        if self.is_shape() {
+            let [x2, y2, x3, y3] = self.uv;
+            self.uv = [map(x2, 0), map(y2, 1), map(x3, 0), map(y3, 1)];
+        } else {
+            self.slant = self.slant.map(|v| v * scale);
+        }
+    }
 }
 
 /// Where one GUI sprite is and how it scales.
@@ -159,6 +216,11 @@ impl DrawList {
             texture: NO_TEXTURE,
             slant: [0.0; 2],
         });
+    }
+
+    /// An untextured quad of any four corners: see [`Quad::shape`].
+    pub fn shape(&mut self, corners: [[f32; 2]; 4], color: u32, alpha: [u8; 4]) {
+        self.quads.push(Quad::shape(corners, color, alpha));
     }
 
     /// A solid rectangle between two corners, in either order.
@@ -696,5 +758,42 @@ pub(crate) mod tests {
         dl.fill(10, 10, 0, 5, 0xFF00FF00);
         assert_eq!(rects(&dl), [[0, 5, 10, 10]]);
         assert_eq!(dl.quads()[0].texture, NO_TEXTURE);
+    }
+
+    #[test]
+    fn a_shape_keeps_its_corners_and_alphas_where_it_is_placed() {
+        let mut dl = DrawList::new();
+        dl.shape(
+            [[0.0, 0.0], [2.0, 0.0], [1.0, 3.0], [1.0, 3.0]],
+            0x80FF_0000,
+            [0xFF, 0x80, 0x00, 0x40],
+        );
+        let mut q = dl.quads()[0];
+        assert!(q.is_shape() && q.texture == SHAPE_QUAD);
+        assert_eq!(q.shape_alpha(), 0x4000_80FF);
+        assert_eq!(
+            q.corners(),
+            [[0.0, 0.0], [2.0, 0.0], [1.0, 3.0], [1.0, 3.0]]
+        );
+        // Every corner moves and scales; the alphas stay.
+        q.place([1.0, 1.0], [10.0, 20.0], 2.0);
+        assert_eq!(
+            q.corners(),
+            [[8.0, 18.0], [12.0, 18.0], [10.0, 24.0], [10.0, 24.0]]
+        );
+        assert_eq!(q.shape_alpha(), 0x4000_80FF);
+        // A rectangle's slant scales with it.
+        let mut r = Quad {
+            slant: [1.0, -0.5],
+            ..dl.quads()[0]
+        };
+        r.texture = NO_TEXTURE;
+        r.rect = [0.0, 0.0, 4.0, 2.0];
+        r.place([0.0, 0.0], [1.0, 1.0], 3.0);
+        assert_eq!((r.rect, r.slant), ([1.0, 1.0, 13.0, 7.0], [3.0, -1.5]));
+        assert_eq!(
+            r.corners(),
+            [[1.0, 1.0], [13.0, 1.0], [1.0, 7.0], [13.0, 7.0]]
+        );
     }
 }

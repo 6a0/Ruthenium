@@ -92,9 +92,18 @@ impl DialogLayers {
 }
 
 /// Clips a quad to `clip` (x0, y0, x1, y1), its texture coordinates with it; `None` if
-/// nothing of it is left. A slanted quad's slant is kept as it is.
+/// nothing of it is left. A slanted quad's slant is kept as it is, and a shape
+/// ([`crate::Quad::shape`]) that is partly inside is kept whole.
 pub fn clip_quad(q: &crate::Quad, clip: [i32; 4]) -> Option<crate::Quad> {
     let [cx0, cy0, cx1, cy1] = clip.map(|v| v as f32);
+    if q.is_shape() {
+        let c = q.corners();
+        let (lo, hi) = (
+            |axis: usize| c.iter().map(|p| p[axis]).fold(f32::MAX, f32::min),
+            |axis: usize| c.iter().map(|p| p[axis]).fold(f32::MIN, f32::max),
+        );
+        return (lo(0) < cx1 && hi(0) > cx0 && lo(1) < cy1 && hi(1) > cy0).then_some(*q);
+    }
     let [x0, y0, x1, y1] = q.rect;
     let (nx0, ny0, nx1, ny1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
     if nx0 >= nx1 || ny0 >= ny1 {
