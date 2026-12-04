@@ -379,10 +379,12 @@ pub enum Category {
     Creative,
     Spectator,
     Debug,
+    /// Ruthenium's own mappings (not the game's).
+    Ruthenium,
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [
+    pub const ALL: [Category; 9] = [
         Category::Movement,
         Category::Misc,
         Category::Multiplayer,
@@ -391,6 +393,7 @@ impl Category {
         Category::Creative,
         Category::Spectator,
         Category::Debug,
+        Category::Ruthenium,
     ];
 
     /// Its id's path (`minecraft:movement`).
@@ -404,12 +407,17 @@ impl Category {
             Category::Creative => "creative",
             Category::Spectator => "spectator",
             Category::Debug => "debug",
+            Category::Ruthenium => "ruthenium",
         }
     }
 
-    /// The language key of its heading.
+    /// The language key of its heading (Ruthenium's is in no language: its label
+    /// shows).
     pub fn lang_key(self) -> String {
-        format!("key.category.minecraft.{}", self.id())
+        match self {
+            Category::Ruthenium => "key.category.ruthenium.ruthenium".into(),
+            _ => format!("key.category.minecraft.{}", self.id()),
+        }
     }
 
     /// Ruthenium's own words for it, without the game's language.
@@ -423,6 +431,7 @@ impl Category {
             Category::Creative => "Creative Mode",
             Category::Spectator => "Spectator",
             Category::Debug => "Debug",
+            Category::Ruthenium => "Ruthenium",
         }
     }
 }
@@ -492,10 +501,15 @@ pub enum Action {
     DebugNetworkCharts,
     DebugLightmapTexture,
     DebugImprovedTransparency,
+    /// Ruthenium's own, after the game's: the Zoom module's key, held.
+    Zoom,
 }
 
 /// How many mappings there are.
-pub const COUNT: usize = 62;
+pub const COUNT: usize = 63;
+/// How many of them are the game's (the first ones, in `options.txt`'s order); the rest
+/// are Ruthenium's own, which vanilla's files and text know nothing of.
+pub const VANILLA_COUNT: usize = 62;
 
 /// One mapping: its name, heading, default key, place among its heading's (before the
 /// names' order), and Ruthenium's own words for it.
@@ -524,7 +538,7 @@ const fn ordered(mapping: Mapping, order: i32) -> Mapping {
 use Category as C;
 use Key::{Keyboard as K, Mouse as M};
 
-/// Indexed by [`Action`] (`Options`' mappings, `Options.java:660`).
+/// Indexed by [`Action`] (`Options`' mappings, `Options.java:660`), then Ruthenium's.
 const MAPPINGS: [Mapping; COUNT] = [
     m("key.attack", C::Gameplay, M(1), "Attack / Break"),
     m("key.use", C::Gameplay, M(3), "Use / Place"),
@@ -670,6 +684,8 @@ const MAPPINGS: [Mapping; COUNT] = [
         K(27),
         "Improved Transparency",
     ),
+    // C, as zoom mods have it (no vanilla binding is on it by default).
+    m("key.ruthenium.zoom", C::Ruthenium, K(6), "Zoom"),
 ];
 
 impl Action {
@@ -737,6 +753,7 @@ impl Action {
         Action::DebugNetworkCharts,
         Action::DebugLightmapTexture,
         Action::DebugImprovedTransparency,
+        Action::Zoom,
     ];
 
     /// The Controls list's order: by heading, then by `order`, then by the names
@@ -804,7 +821,13 @@ impl Action {
         Action::DebugFpsCharts,
         Action::DebugNetworkCharts,
         Action::DebugLightmapTexture,
+        Action::Zoom,
     ];
+
+    /// The game's mappings, in `options.txt`'s order.
+    pub fn vanilla() -> impl Iterator<Item = Action> {
+        Action::ALL.into_iter().take(VANILLA_COUNT)
+    }
 
     /// The hotbar's keys, slot by slot.
     pub const HOTBAR: [Action; 9] = [
@@ -951,10 +974,12 @@ impl KeyBinds {
     }
 
     /// The bindings for text that names them (`keybind` components), with what the
-    /// keyboard's layout calls each keyboard key (`system`, by scancode).
+    /// keyboard's layout calls each keyboard key (`system`, by scancode). Only the
+    /// game's: text naming one of Ruthenium's reads as it would in vanilla, so that no
+    /// server can tell Ruthenium by it.
     pub fn bound_keys(&self, system: &dyn Fn(i32) -> Option<String>) -> BoundKeys {
         let mut b = BoundKeys::default();
-        for a in Action::ALL {
+        for a in Action::vanilla() {
             let key = self.get(a);
             let (value, mouse) = match key {
                 Key::Keyboard(v) => (v, false),
@@ -1236,7 +1261,8 @@ mod tests {
 
     #[test]
     fn every_mapping_is_vanillas_with_its_heading_default_and_order() {
-        assert_eq!(MAPPINGS.len(), self::MAPPINGS.len());
+        // The game's first, Ruthenium's after them.
+        assert_eq!(MAPPINGS.len(), VANILLA_COUNT);
         for (i, &(name, category, default, order)) in self::MAPPINGS.iter().enumerate() {
             let a = Action::ALL[i];
             assert_eq!(a as usize, i);
@@ -1248,7 +1274,16 @@ mod tests {
             assert!(!a.label().is_empty());
         }
         let sorted: Vec<&str> = Action::SORTED.iter().map(|a| a.name()).collect();
-        assert_eq!(sorted, SORTED);
+        assert_eq!(sorted[..VANILLA_COUNT], SORTED[..]);
+        for (i, a) in Action::ALL.into_iter().enumerate().skip(VANILLA_COUNT) {
+            assert_eq!(a as usize, i);
+            assert_eq!(a.category(), Category::Ruthenium);
+            assert!(a.name().starts_with("key.ruthenium."));
+            assert_eq!(Action::by_name(a.name()), Some(a));
+            assert!(!Action::vanilla().any(|v| v == a));
+            assert!(Action::SORTED[VANILLA_COUNT..].contains(&a));
+        }
+        assert_eq!(Action::Zoom.default_key(), Key::Keyboard(6));
         // Headings come in their order, each once.
         let mut seen: Vec<Category> = Vec::new();
         for a in Action::SORTED {
@@ -1275,14 +1310,17 @@ mod tests {
         let jar = ruthenium_assets::zip::Zip::open(&jar).unwrap();
         let i = jar.find("assets/minecraft/lang/en_us.json").unwrap();
         let lang: HashMap<String, String> = serde_json::from_slice(&jar.read(i).unwrap()).unwrap();
-        let mut all = Action::ALL;
+        let mut all: Vec<Action> = Action::vanilla().collect();
         let heading = |a: &Action| Category::ALL.iter().position(|&c| c == a.category());
         // (Java compares strings by UTF-16 units; these are ASCII.)
         all.sort_by(|a, b| {
             (heading(a), a.order(), &lang[a.name()]).cmp(&(heading(b), b.order(), &lang[b.name()]))
         });
-        assert_eq!(all, Action::SORTED);
-        for c in Category::ALL {
+        assert_eq!(all, Action::SORTED[..VANILLA_COUNT]);
+        for c in Category::ALL
+            .into_iter()
+            .filter(|c| *c != Category::Ruthenium)
+        {
             assert!(lang.contains_key(&c.lang_key()), "{c:?}");
         }
     }
@@ -1525,5 +1563,7 @@ mod tests {
                 assert_eq!(defaults.get(a.name()).unwrap().name, name, "{a:?}");
             }
         }
+        // Ruthenium's own are not named: such text reads as in vanilla.
+        assert!(defaults.get(Action::Zoom.name()).is_none());
     }
 }
