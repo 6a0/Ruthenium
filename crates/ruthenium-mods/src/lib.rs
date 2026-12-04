@@ -36,6 +36,7 @@ pub use module::{
     Category, DataReq, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind, MODULES,
     Measure, Painter, Policy, ServerPolicy, SettingDef, Whereabouts,
 };
+pub use modules::interface::chat_keep;
 pub use modules::view;
 pub use place::{Anchor, Placement, Rect};
 pub use profile::{ModuleState, ParseError, Profile};

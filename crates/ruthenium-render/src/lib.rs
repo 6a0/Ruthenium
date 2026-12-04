@@ -1648,6 +1648,15 @@ impl Renderer {
         self.hud.as_ref()?.chat_shown().cloned()
     }
 
+    /// How large the game's parts that modules move (the chat, the boss bars, the player
+    /// list) were last laid out; all `None` before there is a HUD.
+    pub fn hud_parts_shown(&self) -> ruthenium_ui::hud::PartsShown {
+        self.hud
+            .as_ref()
+            .map(hud::Hud::parts_shown)
+            .unwrap_or_default()
+    }
+
     pub fn hud_stats(&self) -> Option<HudStats> {
         self.hud.as_ref().map(hud::Hud::stats)
     }

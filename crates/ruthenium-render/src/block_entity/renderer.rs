@@ -1017,11 +1017,11 @@ fn weave(layout: &HudLayout, out: &mut Vec<Quad>, mut put: impl FnMut(Woven<'_>,
 
 /// A player's face on its skin's picture, and what is worn over it.
 fn face_quads(face: &HudFace, texture: u32) -> impl Iterator<Item = Quad> {
-    let (x, y) = (face.x as f32, face.y as f32);
+    let (x, y, size) = (face.x, face.y, face.size);
     let quad = move |left: f32, flipped: bool| {
         let (top, bottom) = if flipped { (16.0, 8.0) } else { (8.0, 16.0) };
         Quad {
-            rect: [x, y, x + 8.0, y + 8.0],
+            rect: [x, y, x + size, y + size],
             uv: [left, top, left + 8.0, bottom].map(|c| c / 64.0),
             color: 0xFFFF_FFFF,
             texture,
@@ -4870,8 +4870,9 @@ mod tests {
                 id: 0,
                 textures: None,
             }),
-            x: 10,
-            y: 20,
+            x: 10.0,
+            y: 20.0,
+            size: 8.0,
             hat,
             flipped,
             at: 0,
@@ -4900,8 +4901,9 @@ mod tests {
                 id: 0,
                 textures: None,
             }),
-            x: 0,
-            y: 0,
+            x: 0.0,
+            y: 0.0,
+            size: 8.0,
             hat: false,
             flipped: false,
             at,

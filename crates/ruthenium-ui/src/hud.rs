@@ -11,6 +11,7 @@
 mod container;
 pub mod dialog;
 mod extras;
+mod parts;
 mod text;
 
 use std::sync::Arc;
@@ -26,6 +27,9 @@ pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
 pub use self::extras::{ExtraText, HudExtras};
+pub use self::parts::{
+    BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace, PartsShown,
+};
 use self::text::Words;
 pub use self::text::{HudFace, HudMemory, HudText, TextLine};
 use crate::draw::{DrawList, SpriteInfo, Sprites};
@@ -445,6 +449,8 @@ pub struct HudLayout {
     pub faces: Vec<HudFace>,
     /// The chat screen's chat, as last drawn.
     pub chat_shown: Option<ChatShown>,
+    /// How large the game's parts that modules can move were laid out.
+    pub parts_shown: PartsShown,
     sorted: Vec<HudEffect>,
 }
 
@@ -517,6 +523,7 @@ impl HudLayout {
         self.texts_used = 0;
         self.faces.clear();
         self.chat_shown = None;
+        self.parts_shown = PartsShown::default();
     }
 
     /// The frame's lines of text, each over so many of [`Self::over`] and under the rest.
@@ -555,7 +562,7 @@ impl HudLayout {
             self.selected_name(words);
         }
         self.effects(sprites, view);
-        self.bosses(words);
+        self.moved_bosses(words);
         if let Some(extras) = view.extras {
             self.extras(extras);
         }

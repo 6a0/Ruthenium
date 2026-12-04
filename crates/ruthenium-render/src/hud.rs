@@ -563,6 +563,11 @@ impl Hud {
         self.layout.chat_shown.as_ref()
     }
 
+    /// How large the game's parts that modules move were last laid out.
+    pub fn parts_shown(&self) -> ruthenium_ui::hud::PartsShown {
+        self.layout.parts_shown
+    }
+
     /// No HUD this frame, unless [`Self::gather`] says otherwise.
     pub fn begin(&mut self) {
         self.scale = 0;

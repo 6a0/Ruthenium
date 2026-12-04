@@ -3,6 +3,7 @@
 //! after the boss bars and before the sidebar, the chat and the player list, so the
 //! game's own words stay over them.
 
+use super::HudParts;
 use crate::draw::{DrawList, Quad};
 
 /// A line of text among the extras.
@@ -27,6 +28,8 @@ pub struct HudExtras {
     texts: Vec<ExtraText>,
     /// How many of `texts` this frame uses: the rest keep their room for later.
     used: usize,
+    /// The game's own parts that modules move and change.
+    pub parts: HudParts,
 }
 
 impl HudExtras {
@@ -37,10 +40,11 @@ impl HudExtras {
     pub fn clear(&mut self) {
         self.quads.clear();
         self.used = 0;
+        self.parts = HudParts::default();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.quads.quads().is_empty() && self.used == 0
+        self.quads.quads().is_empty() && self.used == 0 && !self.parts.any()
     }
 
     /// A solid rectangle between two corners, in either order.

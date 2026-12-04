@@ -1,6 +1,6 @@
 //! A frame's modules laid out into the HUD's lists.
 
-use ruthenium_ui::hud::HudExtras;
+use ruthenium_ui::hud::{HudExtras, PartPlace};
 
 use crate::module::{Gate, Hidden, HudCtx, MODULES, Measure, Painter, hidden};
 use crate::place::{Rect, on_pixel};
@@ -60,9 +60,20 @@ pub fn lay_out(
 ) {
     layout.screen = view.screen;
     layout.placed.clear();
+    out.parts.px = view.px;
     for (i, module) in MODULES.iter().enumerate() {
         let state = profile.state(i);
         let why = hidden(*module, state.enabled, gate);
+        if why.is_none() {
+            // (A part's module where it starts is the part where the game puts it.)
+            let p = state.placement;
+            let place = (p != module.default_placement()).then(|| PartPlace {
+                unit: p.anchor.unit(),
+                offset: p.offset,
+                scale: p.scale,
+            });
+            module.place_part(cx, &state.values, place, &mut out.parts);
+        }
         if why.is_some() && !view.editing {
             continue;
         }

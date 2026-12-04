@@ -12,7 +12,7 @@
 //! where the player is hides when the server reduces the debug information, as the
 //! game's own debug screen does).
 
-use ruthenium_ui::hud::HudExtras;
+use ruthenium_ui::hud::{HudExtras, HudParts, PartPlace, PartsShown};
 use ruthenium_ui::modern::Symbol;
 
 use crate::place::Placement;
@@ -323,6 +323,10 @@ pub struct HudCtx<'a> {
     pub zoom: Option<f32>,
     /// The HUD editor is open: a module with nothing to show shows what it could.
     pub preview: bool,
+    /// How large the game's own parts that modules move were last drawn.
+    pub hud_parts: PartsShown,
+    /// The local time's offset from UTC, in seconds.
+    pub utc_offset: i32,
 }
 
 impl<'a> HudCtx<'a> {
@@ -339,6 +343,8 @@ impl<'a> HudCtx<'a> {
             place: None,
             zoom: None,
             preview: false,
+            hud_parts: PartsShown::default(),
+            utc_offset: 0,
         }
     }
 }
@@ -412,6 +418,18 @@ pub trait HudModule: std::fmt::Debug + Sync {
     /// Draws itself with `values` (one for each of its settings) and says how large it
     /// is; `None` (having drawn nothing) while it has nothing to show.
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]>;
+    /// A module that is one of the game's own HUD parts says in `parts` how the game is
+    /// to draw that part, with `values`, at `place` (`None`: where the game puts it,
+    /// as large, the module being where it starts). Called each frame the module shows,
+    /// before [`Self::draw`]; other modules have nothing to say.
+    fn place_part(
+        &self,
+        _cx: &HudCtx<'_>,
+        _values: &[usize],
+        _place: Option<PartPlace>,
+        _parts: &mut HudParts,
+    ) {
+    }
 }
 
 /// Every module there is, in the order they are drawn and listed. A module's place here
@@ -425,6 +443,9 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::view::FovChanger,
     &crate::modules::view::Zoom,
     &crate::modules::view::ItemPhysics,
+    &crate::modules::interface::Chat,
+    &crate::modules::interface::BossBar,
+    &crate::modules::interface::PlayerList,
 ];
 
 /// The module with this id, by its place in [`MODULES`].

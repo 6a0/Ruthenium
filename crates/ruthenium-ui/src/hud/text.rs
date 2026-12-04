@@ -19,8 +19,8 @@ use ruthenium_sim::avatar::SkinSource;
 use ruthenium_sim::hud_text::{ChatMessage, ListScores, ListedPlayer};
 
 use super::{
-    BLACK, ChatInput, ChatShown, Heart, HudLayout, HudSprites, HudView, WHITE, hsv_to_rgb,
-    text_width, white,
+    BLACK, ChatInput, ChatPart, ChatShown, ChatStamps, Heart, HudLayout, HudSprites, HudView,
+    ListPing, WHITE, hsv_to_rgb, text_width, white,
 };
 
 /// Room between lines' tops.
@@ -47,6 +47,9 @@ const SUGGEST_OTHER: u32 = 0xFFAA_AAAA;
 const SUGGEST_GHOST: u32 = 0xFF80_8080;
 /// The room a changed message's icon takes.
 const CHAT_ICON: i32 = 9 + 4 + 2;
+/// What the Chat module adds to a message (its stamp, how many times it came) is in
+/// `ChatFormatting.GRAY`.
+const CHAT_NOTE: u32 = 0xAA_AAAA;
 /// What was laid out is forgotten after this many frames without it.
 const KEPT_FRAMES: u64 = 256;
 const LIST_GROUND: u32 = 0x8000_0000;
@@ -340,12 +343,15 @@ pub struct HudText {
     pub alt: bool,
 }
 
-/// A player's face (`PlayerFaceExtractor`), eight by eight units.
+/// A player's face (`PlayerFaceExtractor`): eight by eight units, unless its part was
+/// made larger or smaller ([`super::PartPlace`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudFace {
     pub skin: Arc<SkinSource>,
-    pub x: i32,
-    pub y: i32,
+    /// Its top left corner, and its side, in GUI units.
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
     pub hat: bool,
     pub flipped: bool,
     /// How many of the layout's `over` are under it.
@@ -420,6 +426,97 @@ impl ChatGeometry {
             entry: o.line_height(),
             to_text: o.bottom_to_text(),
         })
+    }
+}
+
+impl ChatGeometry {
+    /// The room for `page` lines (`x, y, w, h` in GUI units): from the left edge of
+    /// their ground to its right, from the top of the highest to the bottom of the lowest.
+    fn part_box(&self, page: i32) -> [f32; 4] {
+        let s = self.scale;
+        let height = (page.max(0) * self.entry) as f32 * s;
+        let width = (self.max_width + 12) as f32 * s;
+        [0.0, self.bottom as f32 * s - height, width, height]
+    }
+}
+
+/// A line of the chat as it shows: its message, how much of it still shows, the line,
+/// and whether it is its message's first and its last.
+type ChatEntry<'a> = (&'a ChatMessage, f32, Arc<TextLine>, (bool, bool));
+
+/// What the Chat module changes of the chat's lines.
+struct ChatDecor {
+    stamps: ChatStamps,
+    utc_offset: i32,
+    /// The room before every line of a message, for the stamp before its first.
+    stamp_width: i32,
+    background: Option<f32>,
+}
+
+impl ChatDecor {
+    fn of(part: Option<&ChatPart>, font: &Font) -> ChatDecor {
+        let stamps = part.map_or(ChatStamps::Off, |p| p.stamps);
+        let stamp_width = match stamps {
+            ChatStamps::Off => 0,
+            ChatStamps::Minutes => text_width(font, "[00:00] "),
+            ChatStamps::Seconds => text_width(font, "[00:00:00] "),
+        };
+        ChatDecor {
+            stamps,
+            utc_offset: part.map_or(0, |p| p.utc_offset),
+            stamp_width,
+            background: part.and_then(|p| p.background),
+        }
+    }
+
+    /// How wide `message`'s lines are broken in a chat that breaks them at `wrap`: less
+    /// the room for its icon, its stamp and its count.
+    fn wrap(&self, message: &ChatMessage, wrap: i32, font: &Font) -> i32 {
+        let icon = if message.tag.is_some_and(|t| t.icon) {
+            CHAT_ICON
+        } else {
+            0
+        };
+        let count = if message.repeats > 1 {
+            text_width(font, &format!(" (x{})", message.repeats))
+        } else {
+            0
+        };
+        wrap - icon - self.stamp_width - count
+    }
+}
+
+/// How many bars a latency shows in the player list (`PlayerTabOverlay.extractPingIcon`):
+/// none when it is not known.
+fn ping_bars(latency: i32) -> usize {
+    match latency {
+        ..0 => 0,
+        0..150 => 5,
+        150..300 => 4,
+        300..600 => 3,
+        600..1000 => 2,
+        _ => 1,
+    }
+}
+
+/// A latency as the Player List module writes it, by how many bars it shows: not known
+/// in red, then dark red, red, gold, yellow and green (`ChatFormatting`'s).
+const PING_COLOURS: [u32; 6] = [
+    0xFFFF_5555,
+    0xFFAA_0000,
+    0xFFFF_5555,
+    0xFFFF_AA00,
+    0xFFFF_FF55,
+    0xFF55_FF55,
+];
+
+/// A latency in milliseconds as the Player List module writes it (`?` where it is not
+/// known), written into `out`.
+fn ping_text(latency: i32, out: &mut [u8; 12]) -> &str {
+    if latency < 0 {
+        "?"
+    } else {
+        super::decimal(latency, out)
     }
 }
 
@@ -530,11 +627,30 @@ impl HudLayout {
         }
     }
 
-    /// `BossHealthOverlay.extractRenderState`.
-    pub(super) fn bosses(&mut self, w: &mut Words<'_, '_>) {
+    /// The boss bars where their module puts them (`Hud.extractBossOverlay`), unless it
+    /// hides them.
+    pub(super) fn moved_bosses(&mut self, w: &mut Words<'_, '_>) {
+        let v = w.view;
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        if parts.bosses.is_some_and(|b| b.hidden) {
+            return;
+        }
+        let mark = self.part_mark();
+        let drawn = self.bosses(w);
+        self.parts_shown.bosses = drawn.map(|[_, _, w, h]| [w, h]);
+        if let (Some(from), Some(place)) = (drawn, parts.bosses.and_then(|b| b.place)) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
+        }
+    }
+
+    /// `BossHealthOverlay.extractRenderState`; where the bars and their names went
+    /// (`x, y, w, h`), if there were any.
+    pub(super) fn bosses(&mut self, w: &mut Words<'_, '_>) -> Option<[f32; 4]> {
         let v = w.view;
         let s = w.sprites;
         let mut y = 12;
+        let (mut left, mut right, mut bottom) = (i32::MAX, i32::MIN, None);
         for bar in v.hud.texts.bosses.iter() {
             let x = v.width / 2 - 91;
             let (color, notches) = (usize::from(bar.color), usize::from(bar.overlay));
@@ -562,12 +678,19 @@ impl HudLayout {
                 }
             }
             let name = w.line(&bar.name);
-            self.plain(&name, v.width / 2 - name.width / 2, y - LINE, WHITE, true);
+            let name_x = v.width / 2 - name.width / 2;
+            self.plain(&name, name_x, y - LINE, WHITE, true);
+            left = left.min(x).min(name_x);
+            right = right.max(x + 182).max(name_x + name.width);
+            bottom = Some(y + 5);
             y += 10 + LINE;
             if y >= v.height / 3 {
                 break;
             }
         }
+        // (The first name's top is 12 less a line from the top.)
+        let top = 12 - LINE;
+        bottom.map(|b| [left, top, right - left, b - top].map(|v| v as f32))
     }
 
     /// `displayScoreboardSidebar`.
@@ -659,15 +782,68 @@ impl HudLayout {
 
     /// A chat line's words at `(x, y)` of the chat's own units, under its scale (the
     /// pose's `scale`, then `translate(4, 0)`).
-    fn chat_line(&mut self, line: &Arc<TextLine>, chat: &ChatGeometry, y: i32, color: u32) {
+    fn chat_line(&mut self, line: &Arc<TextLine>, chat: &ChatGeometry, x: i32, y: i32, color: u32) {
         if color >> 24 == 0 || line.chars.is_empty() {
             return;
         }
         let t = self.next_text();
         t.line = Some(line.clone());
         t.scale = chat.scale;
-        (t.x, t.y) = (4.0 * chat.scale, y as f32 * chat.scale);
+        (t.x, t.y) = ((4 + x) as f32 * chat.scale, y as f32 * chat.scale);
         (t.color, t.shadow) = (color, true);
+    }
+
+    /// Plain words in the chat, as [`Self::chat_line`] puts a line.
+    fn chat_note(
+        &mut self,
+        text: std::fmt::Arguments<'_>,
+        chat: &ChatGeometry,
+        x: i32,
+        y: i32,
+        color: u32,
+    ) {
+        if color >> 24 == 0 {
+            return;
+        }
+        use std::fmt::Write;
+        let t = self.next_text();
+        let _ = t.text.write_fmt(text);
+        t.scale = chat.scale;
+        (t.x, t.y) = ((4 + x) as f32 * chat.scale, y as f32 * chat.scale);
+        (t.color, t.shadow) = (color, true);
+    }
+
+    /// One of a message's lines in the chat, its words' top at `y`: after the room for
+    /// the stamp, which goes before the message's first line, and with the count of a
+    /// stacked message after its last ([`ChatDecor`]).
+    #[allow(clippy::too_many_arguments)]
+    fn chat_entry(
+        &mut self,
+        chat: &ChatGeometry,
+        decor: &ChatDecor,
+        message: &ChatMessage,
+        line: &Arc<TextLine>,
+        (first, last): (bool, bool),
+        y: i32,
+        color: u32,
+    ) {
+        self.chat_line(line, chat, decor.stamp_width, y, color);
+        let note = color & 0xFF00_0000 | CHAT_NOTE;
+        if first && decor.stamps != ChatStamps::Off {
+            let local = message.received + i64::from(decor.utc_offset);
+            let day = local.rem_euclid(86_400);
+            let (h, m, s) = (day / 3600, day % 3600 / 60, day % 60);
+            if decor.stamps == ChatStamps::Seconds {
+                self.chat_note(format_args!("[{h:02}:{m:02}:{s:02}]"), chat, 0, y, note);
+            } else {
+                self.chat_note(format_args!("[{h:02}:{m:02}]"), chat, 0, y, note);
+            }
+        }
+        if last && message.repeats > 1 {
+            let x = decor.stamp_width + line.width;
+            let n = message.repeats;
+            self.chat_note(format_args!(" (x{n})"), chat, x, y, note);
+        }
     }
 
     /// A fill in the chat's own units, under its scale.
@@ -689,42 +865,54 @@ impl HudLayout {
         let Some(chat) = ChatGeometry::of(o, v.height) else {
             return;
         };
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        let decor = ChatDecor::of(parts.chat.as_ref(), w.font);
         let page = o.lines_per_page(false).max(0) as usize;
-        // The lines that show, the newest first: the first of them is the lowest.
-        let mut shown: Vec<(&ChatMessage, f32, Arc<TextLine>)> = Vec::new();
+        let mark = self.part_mark();
+        // The lines that show, the newest first: the first of them is the lowest; and
+        // whether each is its message's first and last.
+        let mut shown: Vec<ChatEntry<'_>> = Vec::new();
         'messages: for message in v.hud.texts.chat.iter() {
             let alpha = chat_alpha(v.hud.ticks.wrapping_sub(message.added));
             // (The ones before it are older.)
             if alpha <= 1e-5 {
                 break;
             }
-            let icon = message.tag.is_some_and(|t| t.icon);
-            let width = chat.wrap - if icon { CHAT_ICON } else { 0 };
+            let width = decor.wrap(message, chat.wrap, w.font);
             let lines = w
                 .memory
                 .lines(&message.content, Wrap::Chat(width), w.font, w.lang);
-            for line in lines.iter().rev() {
+            for (k, line) in lines.iter().enumerate().rev() {
                 if shown.len() == page.min(CHAT_KEPT) {
                     break 'messages;
                 }
-                shown.push((message, alpha, line.clone()));
+                shown.push((message, alpha, line.clone(), (k == 0, k + 1 == lines.len())));
             }
         }
         // The highest first: the ground of all of them, and then what they say.
         let (entry, text) = (chat.entry, chat.to_text);
-        for (i, (_, alpha, _)) in shown.iter().enumerate().rev() {
+        let background = decor.background.unwrap_or(o.background as f32);
+        for (i, (_, alpha, ..)) in shown.iter().enumerate().rev() {
             let y = chat.bottom - i as i32 * entry;
-            let ground = black(alpha * o.background as f32);
+            let ground = black(alpha * background);
             self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
         }
         let strength = o.text_opacity();
-        for (i, (message, alpha, line)) in shown.iter().enumerate().rev() {
+        for (i, (message, alpha, line, ends)) in shown.iter().enumerate().rev() {
             let y = chat.bottom - i as i32 * entry;
-            self.chat_line(line, &chat, y - text, white(alpha * strength));
+            let color = white(alpha * strength);
+            self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
             if let Some(tag) = message.tag {
                 let colour = black(alpha * strength) | tag.colour;
                 self.chat_fill(&chat, -4, y - entry, -2, y, colour);
             }
+        }
+        let from = chat.part_box(page as i32);
+        self.parts_shown.chat = Some([from[2], from[3]]);
+        self.parts_shown.chat_lines = !shown.is_empty();
+        if let Some(place) = parts.chat.and_then(|c| c.place) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
         }
     }
 
@@ -736,6 +924,11 @@ impl HudLayout {
             w.memory.healths.clear();
             return;
         };
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        let part = parts.list;
+        let ping = part.map_or(ListPing::Bars, |p| p.ping);
+        let per_column = part.map_or(LIST_ROWS, |p| p.rows.max(1));
+        let mark = self.part_mark();
         let names: Vec<_> = list.players.iter().map(|p| w.line(&p.name)).collect();
         let spacer = text_width(w.font, " ");
         let name_width = names.iter().map(|n| n.width).max().unwrap_or(0);
@@ -762,13 +955,27 @@ impl HudLayout {
         healths.retain(|id, _| list.players.iter().any(|p| p.id == *id));
         let slots = list.players.len() as i32;
         let (mut rows, mut columns) = (slots, 1);
-        while rows > LIST_ROWS {
+        while rows > per_column {
             columns += 1;
             rows = (slots + columns - 1) / columns;
         }
-        let face = if list.faces { 9 } else { 0 };
+        let faces = list.faces && part.is_none_or(|p| p.heads);
+        let face = if faces { 9 } else { 0 };
+        // The latency's room: the bars' 13, or the widest number's with as much round it.
+        let mut digits = [0u8; 12];
+        let number_width = if ping == ListPing::Bars {
+            0
+        } else {
+            let width = |p: &ListedPlayer| text_width(w.font, ping_text(p.latency, &mut digits));
+            list.players.iter().map(width).max().unwrap_or(0)
+        };
+        let ping_width = match ping {
+            ListPing::Bars => 13,
+            ListPing::Number => number_width + 3,
+            ListPing::Both => number_width + 1 + 13,
+        };
         let slot_width =
-            (columns * (face + name_width + score_width + 13)).min(v.width - 50) / columns;
+            (columns * (face + name_width + score_width + ping_width)).min(v.width - 50) / columns;
         let middle = v.width / 2;
         let all = slot_width * columns + (columns - 1) * 5;
         let first = middle - all / 2;
@@ -803,11 +1010,12 @@ impl HudLayout {
             self.over
                 .fill(left, top, left + slot_width, top + 8, LIST_SLOT);
             let mut x = left;
-            if list.faces {
+            if faces {
                 self.faces.push(HudFace {
                     skin: p.skin.clone(),
-                    x,
-                    y: top,
+                    x: x as f32,
+                    y: top as f32,
+                    size: 8.0,
                     hat: p.show_hat,
                     flipped: p.flipped,
                     at: self.over.quads().len(),
@@ -825,27 +1033,40 @@ impl HudLayout {
                     self.plain(score, to - score.width, top, WHITE, true);
                 }
             }
-            let ping = match p.latency {
-                ..0 => 0,
-                0..150 => 5,
-                150..300 => 4,
-                300..600 => 3,
-                600..1000 => 2,
-                _ => 1,
-            };
-            self.over.blit(
-                &w.sprites.ping[ping],
-                w.sprites.texture,
-                left + slot_width - 11,
-                top,
-                10,
-                8,
-                WHITE,
-            );
+            let bars = ping_bars(p.latency);
+            if ping != ListPing::Number {
+                self.over.blit(
+                    &w.sprites.ping[bars],
+                    w.sprites.texture,
+                    left + slot_width - 11,
+                    top,
+                    10,
+                    8,
+                    WHITE,
+                );
+            }
+            if ping != ListPing::Bars {
+                let right = left + slot_width - if ping == ListPing::Both { 12 } else { 1 };
+                let text = ping_text(p.latency, &mut digits);
+                let x = right - text_width(w.font, text);
+                self.text(format_args!("{text}"), x, top, PING_COLOURS[bars], true);
+            }
         }
-        if let Some(lines) = &footer {
-            y += rows * LINE + 1;
-            around(self, lines, &mut y);
+        // (The list's ground begins a unit over its first line.)
+        let top = 10 - 1;
+        let bottom = match &footer {
+            Some(lines) => {
+                y += rows * LINE + 1;
+                around(self, lines, &mut y);
+                y
+            }
+            None => y + rows * LINE,
+        };
+        let from = [sides[0], top, sides[1] - sides[0], bottom - top].map(|v| v as f32);
+        self.parts_shown.list = Some([from[2], from[3]]);
+        if let Some(place) = part.and_then(|p| p.place) {
+            let screen = [v.width as f32, v.height as f32];
+            self.part_move(mark, from, &place, screen, parts.px);
         }
     }
 
@@ -941,8 +1162,14 @@ impl HudLayout {
         let chat_wrap = ChatGeometry::of(o, height).map_or(i32::MAX, |g| g.wrap);
         self.over
             .fill(2, height - 14, width - 2, height - 2, CHAT_INPUT_GROUND);
-        // Every line kept, the newest first (`trimmedMessages`).
-        let mut lines: Vec<(&ChatMessage, Arc<TextLine>)> = Vec::new();
+        let parts = v.extras.map(|e| e.parts).unwrap_or_default();
+        let decor = ChatDecor::of(parts.chat.as_ref(), w.font);
+        // (The Chat module's longer history; never less than vanilla's.)
+        let kept = parts.chat.map_or(CHAT_KEPT, |c| c.lines.max(CHAT_KEPT));
+        let mark = self.part_mark();
+        // Every line kept, the newest first (`trimmedMessages`), and whether each is its
+        // message's first and last.
+        let mut lines: Vec<(&ChatMessage, Arc<TextLine>, (bool, bool))> = Vec::new();
         let mut newer = 0;
         let mut found = input.newest.is_none();
         'messages: for message in v.hud.texts.chat.iter() {
@@ -953,19 +1180,18 @@ impl HudLayout {
             {
                 found = true;
             }
-            let icon = message.tag.is_some_and(|t| t.icon);
-            let wrap = chat_wrap - if icon { CHAT_ICON } else { 0 };
+            let wrap = decor.wrap(message, chat_wrap, w.font);
             let split = w
                 .memory
                 .lines(&message.content, Wrap::Chat(wrap), w.font, w.lang);
-            for line in split.iter().rev() {
-                if lines.len() == CHAT_KEPT {
+            for (k, line) in split.iter().enumerate().rev() {
+                if lines.len() == kept {
                     break 'messages;
                 }
                 if !found {
                     newer += 1;
                 }
-                lines.push((message, line.clone()));
+                lines.push((message, line.clone(), (k == 0, k + 1 == split.len())));
             }
         }
         // `addMessageToDisplayQueue` while scrolled up: `scrollChat(1)` a new line.
@@ -990,18 +1216,20 @@ impl HudLayout {
             suggest_list: None,
         });
         if let Some(chat) = ChatGeometry::of(o, height) {
+            let from = chat.part_box(page);
             let page =
                 &lines[scroll as usize..lines.len().min(scroll as usize + page.max(0) as usize)];
             let (entry, text) = (chat.entry, chat.to_text);
-            let ground = black(o.background as f32);
+            let ground = black(decor.background.unwrap_or(o.background as f32));
             for i in (0..page.len()).rev() {
                 let y = chat.bottom - i as i32 * entry;
                 self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
             }
             let strength = o.text_opacity();
-            for (i, (message, line)) in page.iter().enumerate().rev() {
+            for (i, (message, line, ends)) in page.iter().enumerate().rev() {
                 let y = chat.bottom - i as i32 * entry;
-                self.chat_line(line, &chat, y - text, white(strength));
+                let color = white(strength);
+                self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
                 if let Some(tag) = message.tag {
                     let colour = black(strength) | tag.colour;
                     self.chat_fill(&chat, -4, y - entry, -2, y, colour);
@@ -1020,6 +1248,12 @@ impl HudLayout {
                 self.chat_fill(&chat, x, -y, x + 2, -y - bar, alpha << 24 | colour);
                 let light = alpha << 24 | 0xCC_CCCC;
                 self.chat_fill(&chat, x + 2, -y, x + 1, -y - bar, light);
+            }
+            self.parts_shown.chat = Some([from[2], from[3]]);
+            self.parts_shown.chat_lines = !page.is_empty();
+            if let Some(place) = parts.chat.and_then(|c| c.place) {
+                let screen = [width as f32, height as f32];
+                self.part_move(mark, from, &place, screen, parts.px);
             }
         }
         self.edit_box(w, input);
@@ -2379,8 +2613,8 @@ mod tests {
         let left = 213 - (9 + 12 + 13) / 2;
         let face = &l.layout.faces[0];
         assert_eq!(
-            (face.x, face.y, face.flipped, face.hat),
-            (left, 10, true, false)
+            (face.x, face.y, face.size, face.flipped, face.hat),
+            (left as f32, 10.0, 8.0, true, false)
         );
         // Over the ground and the row, under the bars.
         assert_eq!(face.at, 2);
@@ -2576,5 +2810,374 @@ mod tests {
                 ("o".into(), 3)
             ]
         );
+    }
+
+    /// The HUD of `hud` with modules placing the game's parts as `parts` says, and the
+    /// chat screen open over it when there is `input`.
+    fn lay_parts(hud: &HudRecord, parts: crate::hud::HudParts, input: Option<&ChatInput>) -> Laid {
+        let names = RefCell::new(Vec::new());
+        let sprites = HudSprites::with(7, |id| {
+            let mut names = names.borrow_mut();
+            names.push(id.path().to_owned());
+            let n = (names.len() - 1) as f32;
+            SpriteInfo {
+                uv: [n, 0.0, n + 1.0, 1.0],
+                width: 16,
+                height: 16,
+                scaling: GuiScaling::Stretch,
+            }
+        });
+        let mut extras = crate::hud::HudExtras::new();
+        extras.parts = parts;
+        let view = HudView {
+            hud,
+            partial: 0.0,
+            width: 427,
+            height: 240,
+            millis: 0,
+            now: Instant::now(),
+            options: HudOptions::default(),
+            chat: input,
+            extras: Some(&extras),
+        };
+        let mut layout = HudLayout::new();
+        let mut memory = HudMemory::default();
+        layout.build(
+            &sprites,
+            &font(),
+            &(),
+            &view,
+            &mut HudHealth::default(),
+            &mut memory,
+        );
+        Laid {
+            layout,
+            names: names.into_inner(),
+        }
+    }
+
+    /// Each text's words, place (unrounded) and scale.
+    fn placed_texts(l: &Laid) -> Vec<(String, [f32; 2], f32)> {
+        l.layout
+            .texts()
+            .iter()
+            .map(|t| {
+                let says = t.line.as_ref().map_or(t.text.clone(), |l| shown(&l.chars));
+                (says, [t.x, t.y], t.scale)
+            })
+            .collect()
+    }
+
+    /// A record of the chat's messages `says`, the newest last, all come at tick 0 and at
+    /// `received`, with repeats stacked.
+    fn chat_record(says: &[&str], received: i64) -> HudRecord {
+        use ruthenium_sim::hud_text::{ChatKeep, HudTextState};
+        let mut state = HudTextState::default();
+        state.chat_set_keep(ChatKeep {
+            messages: 1000,
+            stack: true,
+        });
+        for s in says {
+            state.system_message(0, Tag::String((*s).to_owned()));
+        }
+        let mut texts = HudTexts::default();
+        state.fill(
+            &mut texts,
+            0,
+            "",
+            false,
+            false,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let at = |m: &Arc<ChatMessage>| {
+            let mut m = ChatMessage::clone(m);
+            m.received = received;
+            Arc::new(m)
+        };
+        texts.chat = Arc::new(texts.chat.iter().map(at).collect());
+        HudRecord {
+            ticks: 10,
+            texts,
+            ..HudRecord::default()
+        }
+    }
+
+    fn chat_part(place: Option<crate::hud::PartPlace>) -> crate::hud::ChatPart {
+        crate::hud::ChatPart {
+            place,
+            stamps: ChatStamps::Off,
+            utc_offset: 0,
+            background: None,
+            lines: 100,
+        }
+    }
+
+    #[test]
+    fn a_part_its_module_leaves_where_it_starts_is_the_games_own() {
+        use crate::hud::{BossPart, HudParts, ListPart};
+        let mut hud = chat_record(&["first", "second"], 0);
+        hud.texts.bosses = Arc::new(vec![BossBar::new(1, text("abc"), 0.5, 2, 0)]);
+        hud.texts.players = Some(Arc::new(PlayerList {
+            faces: true,
+            ..list(vec![player(1, "aaaa", 20)], ListScores::None)
+        }));
+        let game = lay_parts(&hud, HudParts::default(), None);
+        let unmoved = HudParts {
+            chat: Some(chat_part(None)),
+            bosses: Some(BossPart {
+                place: None,
+                hidden: false,
+            }),
+            list: Some(ListPart {
+                place: None,
+                ping: ListPing::Bars,
+                heads: true,
+                rows: 20,
+            }),
+            px: 2.0,
+        };
+        let modules = lay_parts(&hud, unmoved, None);
+        assert_eq!(placed_texts(&game), placed_texts(&modules));
+        assert_eq!(game.over(), modules.over());
+        assert_eq!(game.layout.faces, modules.layout.faces);
+        // How large each was, for its module: the chat's room for ten lines, the bar
+        // with its name, the list from its ground's top.
+        let shown = game.layout.parts_shown;
+        assert_eq!(shown.chat, Some([332.0, 90.0]));
+        assert!(shown.chat_lines);
+        assert_eq!(shown.bosses, Some([182.0, 14.0]));
+        assert_eq!(shown.list, Some([9.0 + 24.0 + 13.0 + 2.0, 10.0]));
+        assert_eq!(modules.layout.parts_shown, shown);
+    }
+
+    #[test]
+    fn a_moved_part_is_the_games_part_where_and_as_large_as_its_module_says() {
+        use crate::hud::{BossPart, HudParts, ListPart, PartPlace};
+        let mut hud = chat_record(&["first", "second"], 0);
+        hud.texts.bosses = Arc::new(vec![BossBar::new(1, text("abc"), 0.5, 2, 0)]);
+        hud.texts.players = Some(Arc::new(PlayerList {
+            faces: true,
+            ..list(vec![player(1, "aaaa", 20)], ListScores::None)
+        }));
+        // The chat half as large ten units from the top left corner: its room (110 down,
+        // 90 high) begins there.
+        let chat = PartPlace {
+            unit: [0.0, 0.0],
+            offset: [10.0, 20.0],
+            scale: 0.5,
+        };
+        // The bars 30 over the bottom's middle; the list twice as large at the right.
+        let bosses = PartPlace {
+            unit: [0.5, 1.0],
+            offset: [0.0, -30.0],
+            scale: 1.0,
+        };
+        let list_place = PartPlace {
+            unit: [1.0, 0.0],
+            offset: [-2.0, 40.0],
+            scale: 2.0,
+        };
+        let parts = HudParts {
+            chat: Some(chat_part(Some(chat))),
+            bosses: Some(BossPart {
+                place: Some(bosses),
+                hidden: false,
+            }),
+            list: Some(ListPart {
+                place: Some(list_place),
+                ping: ListPing::Bars,
+                heads: true,
+                rows: 20,
+            }),
+            px: 1.0,
+        };
+        let l = lay_parts(&hud, parts, None);
+        let texts = placed_texts(&l);
+        // The name over the bar: (204, 3) of a box from (122, 3), 182 wide and 14 high,
+        // whose middle is now the screen's (213.5 on whole pixels: 214) and its bottom 30
+        // over the screen's.
+        let (bx, by) = (214.0 - 91.0, 240.0 - 30.0 - 14.0);
+        assert_eq!(texts[0], ("abc".into(), [bx + 82.0, by], 1.0));
+        assert_eq!(l.over()[0].1, [bx as i32, by as i32 + 9, 182, 5]);
+        // The chat's lines: (4, 183) and (4, 192) in a room from (0, 110).
+        assert_eq!(texts[1], ("first".into(), [12.0, 20.0 + 36.5], 0.5));
+        assert_eq!(texts[2], ("second".into(), [12.0, 20.0 + 41.0], 0.5));
+        let grounds: Vec<[f32; 4]> = l.layout.over.quads()[2..4].iter().map(|q| q.rect).collect();
+        assert_eq!(
+            grounds,
+            [[10.0, 56.0, 176.0, 60.5], [10.0, 60.5, 176.0, 65.0]]
+        );
+        // The list, twice as large, its right edge two units from the screen's.
+        let (lx, ly) = (427.0 - 2.0 - 2.0 * 48.0, 40.0);
+        let face = &l.layout.faces[0];
+        assert_eq!((face.x, face.y, face.size), (lx + 2.0, ly + 2.0, 16.0));
+        assert_eq!(texts[3], ("aaaa".into(), [lx + 2.0 + 18.0, ly + 2.0], 2.0));
+        // Hidden bars are not there, and say no size.
+        let hidden = HudParts {
+            bosses: Some(BossPart {
+                place: Some(bosses),
+                hidden: true,
+            }),
+            ..parts
+        };
+        let l = lay_parts(&hud, hidden, None);
+        assert!(!l.over().iter().any(|q| q.0.starts_with("boss_bar")));
+        assert!(!placed_texts(&l).iter().any(|t| t.0 == "abc"));
+        assert_eq!(l.layout.parts_shown.bosses, None);
+    }
+
+    #[test]
+    fn the_chat_module_stamps_and_stacks_its_messages_on_its_own_ground() {
+        use crate::hud::{ChatPart, HudParts};
+        let long = "x".repeat(60);
+        // 22:13:20 UTC, and an hour ahead.
+        let hud = chat_record(&[&long, "hi", "hi", "hi"], 1_700_000_000);
+        let parts = HudParts {
+            chat: Some(ChatPart {
+                stamps: ChatStamps::Seconds,
+                utc_offset: 3600,
+                background: Some(0.25),
+                ..chat_part(None)
+            }),
+            ..HudParts::default()
+        };
+        let l = lay_parts(&hud, parts, None);
+        // "[00:00:00] ": ten characters six wide and a space four.
+        let room = 64;
+        let texts = l.texts();
+        let grey = 0xFFAA_AAAA;
+        let want = [
+            ("x".repeat(42), [4 + room, 174], WHITE),
+            ("[23:13:20]".into(), [4, 174], grey),
+            (format!(" {}", "x".repeat(18)), [4 + room, 183], WHITE),
+            ("hi".into(), [4 + room, 192], WHITE),
+            ("[23:13:20]".into(), [4, 192], grey),
+            (" (x3)".into(), [4 + room + 12, 192], grey),
+        ];
+        let got: Vec<(String, [i32; 2], u32)> =
+            texts.into_iter().map(|t| (t.0, t.1, t.3)).collect();
+        assert_eq!(got, want.map(|(s, at, c)| (s, at, c)));
+        // A quarter's ground.
+        assert_eq!(l.over()[0], (String::new(), [0, 173, 332, 9], 63 << 24));
+        // Minutes alone.
+        let minutes = HudParts {
+            chat: Some(ChatPart {
+                stamps: ChatStamps::Minutes,
+                ..parts.chat.unwrap()
+            }),
+            ..parts
+        };
+        let l = lay_parts(&hud, minutes, None);
+        assert_eq!(l.texts()[1].0, "[23:13]");
+        assert_eq!(l.texts()[0].1[0], 4 + 7 * 6 + 4);
+    }
+
+    #[test]
+    fn the_typed_in_chat_moves_with_its_module_and_keeps_its_history() {
+        use crate::hud::{HudParts, PartPlace};
+        let says: Vec<String> = (0..150).map(|i| format!("m{i}")).collect();
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let hud = chat_record(&says, 0);
+        let input = ChatInput {
+            text: "hey".into(),
+            caret: 3,
+            anchor: 3,
+            ..ChatInput::default()
+        };
+        // The game keeps a hundred lines to scroll through; the module as many as it says.
+        let game = lay_parts(&hud, HudParts::default(), Some(&input));
+        assert_eq!(game.layout.chat_shown.as_ref().unwrap().lines, 100);
+        let place = PartPlace {
+            unit: [1.0, 0.0],
+            offset: [0.0, 0.0],
+            scale: 1.0,
+        };
+        let parts = HudParts {
+            chat: Some(crate::hud::ChatPart {
+                lines: 500,
+                ..chat_part(Some(place))
+            }),
+            px: 1.0,
+            ..HudParts::default()
+        };
+        let l = lay_parts(&hud, parts, Some(&input));
+        assert_eq!(l.layout.chat_shown.as_ref().unwrap().lines, 150);
+        // Twenty lines' room while typing, now against the top right corner: the newest
+        // line's words a line over its bottom.
+        assert_eq!(l.layout.parts_shown.chat, Some([332.0, 180.0]));
+        let texts = placed_texts(&l);
+        let newest = texts.iter().find(|t| t.0 == "m149").unwrap();
+        assert_eq!(newest.1, [427.0 - 332.0 + 4.0, 180.0 - 8.0]);
+        // The edit box stays at the bottom.
+        let typed = texts.iter().find(|t| t.0 == "hey").unwrap();
+        assert_eq!(typed.1, [4.0, 228.0]);
+    }
+
+    #[test]
+    fn the_list_module_writes_pings_and_breaks_columns_as_it_is_told() {
+        use crate::hud::{HudParts, ListPart};
+        let mut hud = HudRecord::default();
+        hud.texts.players = Some(Arc::new(PlayerList {
+            faces: true,
+            ..list(
+                vec![
+                    player(1, "aaaa", 20),
+                    player(2, "bb", 2000),
+                    player(3, "c", -1),
+                ],
+                ListScores::None,
+            )
+        }));
+        let with = |ping, heads, rows| {
+            let parts = HudParts {
+                list: Some(ListPart {
+                    place: None,
+                    ping,
+                    heads,
+                    rows,
+                }),
+                ..HudParts::default()
+            };
+            lay_parts(&hud, parts, None)
+        };
+        // In milliseconds, without the faces: the widest number's room and three more.
+        let l = with(ListPing::Number, false, 20);
+        assert!(l.layout.faces.is_empty());
+        assert!(!l.over().iter().any(|q| q.0.starts_with("icon/ping")));
+        let slot = 24 + 24 + 3;
+        let left = 213 - slot / 2;
+        let numbers: Vec<(String, [i32; 2], u32)> = l
+            .texts()
+            .into_iter()
+            .filter(|t| !t.0.chars().any(|c| c.is_ascii_lowercase()))
+            .map(|t| (t.0, t.1, t.3))
+            .collect();
+        assert_eq!(
+            numbers,
+            [
+                ("20".into(), [left + slot - 1 - 12, 10], 0xFF55_FF55),
+                ("2000".into(), [left + slot - 1 - 24, 19], 0xFFAA_0000),
+                ("?".into(), [left + slot - 1 - 6, 28], 0xFFFF_5555),
+            ]
+        );
+        // Both: the bars at the edge, the number before them.
+        let l = with(ListPing::Both, true, 20);
+        let slot = 9 + 24 + 24 + 14;
+        let left = 213 - slot / 2;
+        assert_eq!(
+            l.over()[2],
+            ("icon/ping_5".into(), [left + slot - 11, 10, 10, 8], WHITE)
+        );
+        let n20 = l.texts().into_iter().find(|t| t.0 == "20").unwrap();
+        assert_eq!(n20.1, [left + slot - 12 - 12, 10]);
+        assert_eq!(l.layout.faces.len(), 3);
+        // Two rows a column: two columns.
+        let l = with(ListPing::Bars, false, 2);
+        let slot = 24 + 13;
+        let first = 213 - (2 * slot + 5) / 2;
+        let at: Vec<[i32; 2]> = l.texts().into_iter().map(|t| t.1).collect();
+        assert_eq!(at, [[first, 10], [first, 19], [first + slot + 5, 10]]);
     }
 }

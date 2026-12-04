@@ -1,0 +1,219 @@
+//! The game's own HUD parts (the chat, the boss bars and the player list) as Ruthenium's
+//! modules move and change them.
+//!
+//! A part's module is placed by the HUD editor as any module is, but what it shows is
+//! the game's own part, laid out by [`super::HudLayout`] as vanilla lays it out and then
+//! moved, as a whole, to where the module stands and made as large as the module is
+//! ([`HudLayout::part_move`]). The client says where through [`HudParts`], in the
+//! frame's [`super::HudExtras`]; a part no module places is drawn exactly as vanilla
+//! draws it. The layout says back how large each part was ([`PartsShown`]): that is the
+//! size of its module.
+
+use super::HudLayout;
+
+/// Where a module puts one of the game's HUD parts: as a module's placement says (an
+/// anchor and an offset from it), worked out against the part's size in this frame, so
+/// a part that grows grows away from its anchor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartPlace {
+    /// How far across and down the screen the anchor is, and the part's own point that
+    /// stands there: 0, a half or 1 each.
+    pub unit: [f32; 2],
+    /// From the anchor to the part's point, in GUI units.
+    pub offset: [f32; 2],
+    /// How many times its size the part is drawn.
+    pub scale: f32,
+}
+
+impl PartPlace {
+    /// The top left corner of a part `size` large (at a scale of 1) on a screen of
+    /// `screen`: as the modules' layout places a module, kept on the screen and on whole
+    /// pixels at `px` pixels a unit.
+    pub fn origin(&self, size: [f32; 2], screen: [f32; 2], px: f32) -> [f32; 2] {
+        let pixel = |v: f32| if px > 0.0 { (v * px).round() / px } else { v };
+        std::array::from_fn(|i| {
+            let u = self.unit[i];
+            let length = size[i] * self.scale;
+            let at = screen[i] * u + self.offset[i] - u * length;
+            pixel(at.clamp(0.0, (screen[i] - length).max(0.0)))
+        })
+    }
+}
+
+/// Timestamps before the chat's messages, in local time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatStamps {
+    #[default]
+    Off,
+    /// `[HH:MM]`.
+    Minutes,
+    /// `[HH:MM:SS]`.
+    Seconds,
+}
+
+/// The chat as its module has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChatPart {
+    /// Where it stands; `None`: where the game puts it, as large.
+    pub place: Option<PartPlace>,
+    pub stamps: ChatStamps,
+    /// The local time's offset from UTC, in seconds, for the stamps.
+    pub utc_offset: i32,
+    /// How strong its ground is (0 to 1) instead of the Text Background Opacity option.
+    pub background: Option<f32>,
+    /// Lines kept to scroll back through (vanilla: 100).
+    pub lines: usize,
+}
+
+/// The boss bars as their module has them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossPart {
+    pub place: Option<PartPlace>,
+    /// None are drawn.
+    pub hidden: bool,
+}
+
+/// How the player list shows each player's latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListPing {
+    /// The game's bars.
+    #[default]
+    Bars,
+    /// In milliseconds, coloured by the bars' steps.
+    Number,
+    /// The number beside the bars.
+    Both,
+}
+
+/// The player list as its module has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListPart {
+    pub place: Option<PartPlace>,
+    pub ping: ListPing,
+    /// The players' faces show where the game shows them (the server checks accounts).
+    pub heads: bool,
+    /// Rows in a column before the next one begins (vanilla: 20).
+    pub rows: i32,
+}
+
+/// Which of the game's parts modules place, and how; a part that is `None` is the
+/// game's own.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HudParts {
+    pub chat: Option<ChatPart>,
+    pub bosses: Option<BossPart>,
+    pub list: Option<ListPart>,
+    /// Pixels to a GUI unit, which a moved part starts on.
+    pub px: f32,
+}
+
+impl HudParts {
+    /// Whether a module places any part.
+    pub fn any(&self) -> bool {
+        self.chat.is_some() || self.bosses.is_some() || self.list.is_some()
+    }
+}
+
+/// How large each of the game's parts was when last laid out, in GUI units, before a
+/// module made it larger or smaller (`None`: it was not drawn).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PartsShown {
+    /// The room for the chat's lines (ten unless it is typed in), whether or not any
+    /// show, and whether any did.
+    pub chat: Option<[f32; 2]>,
+    pub chat_lines: bool,
+    /// The boss bars with their names.
+    pub bosses: Option<[f32; 2]>,
+    /// The player list from its header's ground to its footer's.
+    pub list: Option<[f32; 2]>,
+}
+
+/// Where a part's drawing begins in the layout's lists.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PartMark {
+    over: usize,
+    texts: usize,
+    faces: usize,
+}
+
+impl HudLayout {
+    /// What is laid out from now on is a part's.
+    pub(super) fn part_mark(&self) -> PartMark {
+        PartMark {
+            over: self.over.quads().len(),
+            texts: self.texts_used,
+            faces: self.faces.len(),
+        }
+    }
+
+    /// Moves what was laid out since `mark`, a part whose box is `from` (`x, y, w, h`
+    /// where the game puts it), to where `place` puts a box that large on `screen`,
+    /// `place.scale` times as large.
+    pub(super) fn part_move(
+        &mut self,
+        mark: PartMark,
+        from: [f32; 4],
+        place: &PartPlace,
+        screen: [f32; 2],
+        px: f32,
+    ) {
+        let [x, y, w, h] = from;
+        let to = place.origin([w, h], screen, px);
+        let s = place.scale;
+        let map = |v: f32, axis: usize| to[axis] + (v - [x, y][axis]) * s;
+        for q in &mut self.over.quads_mut()[mark.over..] {
+            let [x0, y0, x1, y1] = q.rect;
+            q.rect = [map(x0, 0), map(y0, 1), map(x1, 0), map(y1, 1)];
+            q.slant = q.slant.map(|v| v * s);
+        }
+        for t in &mut self.texts[mark.texts..self.texts_used] {
+            (t.x, t.y) = (map(t.x, 0), map(t.y, 1));
+            t.scale *= s;
+        }
+        for f in &mut self.faces[mark.faces..] {
+            (f.x, f.y) = (map(f.x, 0), map(f.y, 1));
+            f.size *= s;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_grows_away_from_its_anchor_and_stays_on_the_screen() {
+        let screen = [480.0, 270.0];
+        // The top's middle, four units down: the middle of the part's top edge there.
+        let top = PartPlace {
+            unit: [0.5, 0.0],
+            offset: [0.0, 4.0],
+            scale: 1.0,
+        };
+        assert_eq!(top.origin([182.0, 14.0], screen, 2.0), [149.0, 4.0]);
+        assert_eq!(top.origin([200.0, 33.0], screen, 2.0), [140.0, 4.0]);
+        // Twice as large from the lower left corner: its lower left corner stays.
+        let corner = PartPlace {
+            unit: [0.0, 1.0],
+            offset: [2.0, -40.0],
+            scale: 2.0,
+        };
+        assert_eq!(corner.origin([100.0, 90.0], screen, 2.0), [2.0, 50.0]);
+        // Off the screen, it is moved onto it; on whole pixels (halves at two a unit).
+        let off = PartPlace {
+            unit: [0.0, 0.0],
+            offset: [470.3, -9.0],
+            scale: 1.0,
+        };
+        assert_eq!(off.origin([40.0, 12.0], screen, 2.0), [440.0, 0.0]);
+        let near = PartPlace {
+            offset: [10.3, 7.6],
+            ..off
+        };
+        assert_eq!(near.origin([40.0, 12.0], screen, 2.0), [10.5, 7.5]);
+        assert_eq!(
+            near.origin([40.0, 12.0], screen, 3.0),
+            [31.0 / 3.0, 23.0 / 3.0]
+        );
+    }
+}

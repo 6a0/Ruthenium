@@ -9,6 +9,7 @@ use crate::module::{
 use crate::place::{Anchor, Placement};
 use ruthenium_ui::modern::Symbol;
 
+pub(crate) mod interface;
 pub mod view;
 
 /// The colours text can be given: the game's chat colours that read on a dark ground.

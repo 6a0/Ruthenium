@@ -58,6 +58,8 @@ const NUDGE_FAR: f32 = 10.0;
 /// A choice of more options than this is set with a slider: its row has no room for
 /// them side by side.
 const SEGMENTS: usize = 4;
+/// How long the local time's offset from UTC is taken to stay what it was.
+const UTC_OFFSET_ASKED: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A biome's name in words: its translation (`biome.<namespace>.<path>`), else its
 /// path's last part with capitals (`dark_forest`: Dark Forest).
@@ -122,6 +124,8 @@ pub(super) struct Mods {
     /// The Zoom module's zoom, and when the last frame was.
     zoom: ZoomState,
     zoom_at: Option<Instant>,
+    /// The local time's offset from UTC (seconds), and when it was last asked.
+    utc_offset: Option<(Instant, i32)>,
 }
 
 impl Mods {
@@ -146,6 +150,7 @@ impl Mods {
             biome: None,
             zoom: ZoomState::default(),
             zoom_at: None,
+            utc_offset: None,
         }
     }
 
@@ -1010,6 +1015,16 @@ impl Menu {
             self.mods.biome = Some((id.to_owned(), name));
         }
         let (now, hud_hidden) = (Instant::now(), !self.hud);
+        // (Asked again now and then: a change of the clocks shows within a while.)
+        let utc_offset = match self.mods.utc_offset {
+            Some((at, offset)) if now.duration_since(at) < UTC_OFFSET_ASKED => offset,
+            _ => {
+                let offset = ruthenium_platform::utc_offset();
+                self.mods.utc_offset = Some((now, offset));
+                offset
+            }
+        };
+        let hud_parts = renderer.hud_parts_shown();
         let keys = self.game.mod_keys();
         let Mods {
             profile,
@@ -1037,6 +1052,8 @@ impl Menu {
             place,
             zoom: zoom.shown(),
             preview: view.editing,
+            hud_parts,
+            utc_offset,
         };
         let gate = Gate {
             hud_hidden,
@@ -1049,6 +1066,9 @@ impl Menu {
                 editor.draw(layout, view.px, font, extras);
             }
         });
+        // The Chat module's history and stacking, or the game's.
+        let (messages, stack) = ruthenium_mods::chat_keep(profile);
+        session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
     }
 }
 
