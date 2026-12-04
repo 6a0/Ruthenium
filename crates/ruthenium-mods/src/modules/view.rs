@@ -535,9 +535,7 @@ mod tests {
             ..gate(&open)
         };
         assert!(fov_change(&p, &f1).is_some());
-        let strict = ServerPolicy {
-            disabled: vec!["fov".into()],
-        };
+        let strict = ServerPolicy::disabling(&["fov"]);
         assert!(fov_change(&p, &gate(&strict)).is_some());
     }
 
@@ -574,9 +572,7 @@ mod tests {
         );
         assert_eq!(zoom_config(&Profile::default(), &gate(&open)), None);
         // A server that turns it off has it off; the HUD hidden does not.
-        let strict = ServerPolicy {
-            disabled: vec!["zoom".into()],
-        };
+        let strict = ServerPolicy::disabling(&["zoom"]);
         assert_eq!(zoom_config(&p, &gate(&strict)), None);
         assert_eq!(
             MODULES[i].policy(),

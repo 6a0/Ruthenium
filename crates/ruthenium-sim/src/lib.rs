@@ -69,6 +69,7 @@ pub mod pick;
 pub mod piston;
 pub mod place;
 pub mod player;
+pub mod policy;
 mod potion_colours;
 pub mod predict;
 pub mod scene;

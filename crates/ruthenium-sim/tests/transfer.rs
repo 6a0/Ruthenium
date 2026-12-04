@@ -195,6 +195,7 @@ fn options(to: ServerAddress, transfer: Option<TransferState>) -> SessionOptions
             },
             auth: Auth::Online(Arc::new(NoJoin)),
             brand: "ruthenium".into(),
+            channels: Vec::new(),
             information: ClientInformation::default(),
             local_only: false,
             transfer,

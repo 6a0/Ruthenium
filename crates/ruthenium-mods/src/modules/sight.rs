@@ -284,9 +284,7 @@ mod tests {
 
     #[test]
     fn the_crosshair_starts_as_the_games_and_takes_its_settings() {
-        let server = ServerPolicy {
-            disabled: vec!["crosshair".into()],
-        };
+        let server = ServerPolicy::disabling(&["crosshair"]);
         let mut p = Profile::default();
         // Off: the game's own.
         assert_eq!(crosshair_style(&p, &gate(&server)), None);
@@ -329,9 +327,7 @@ mod tests {
 
     #[test]
     fn the_overlay_starts_as_the_games_outline_with_its_faces_tinted() {
-        let server = ServerPolicy {
-            disabled: vec!["block_overlay".into()],
-        };
+        let server = ServerPolicy::disabling(&["block_overlay"]);
         let mut p = Profile::default();
         assert_eq!(block_overlay_style(&p, &gate(&server)), None);
         let i = by_id("block_overlay").unwrap();

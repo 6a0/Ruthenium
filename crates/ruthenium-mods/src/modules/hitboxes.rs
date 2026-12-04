@@ -269,9 +269,7 @@ mod tests {
 
     #[test]
     fn hitboxes_respects_reduced_debug_info_and_ignores_hud_hidden() {
-        let server = ServerPolicy {
-            disabled: vec!["hitboxes".into()],
-        };
+        let server = ServerPolicy::disabling(&["hitboxes"]);
         let open = Gate {
             hud_hidden: false,
             reduced_debug_info: false,

@@ -114,6 +114,12 @@ impl Server {
             ruthenium_protocol::packets::read_brand(r.rest()).unwrap(),
             "ruthenium"
         );
+        // The channels, after the brand.
+        let (id, body) = self.recv().await;
+        assert_eq!(id, 2);
+        let mut r = Reader::new(&body);
+        assert_eq!(r.identifier().unwrap(), "minecraft:register");
+        assert_eq!(r.rest(), b"ruthenium:policy");
         assert_eq!(self.recv().await.0, 0, "client_information");
     }
 }
@@ -127,6 +133,7 @@ fn options(port: u16, auth: Auth) -> ConnectOptions {
         },
         auth,
         brand: "ruthenium".into(),
+        channels: vec!["ruthenium:policy".into()],
         information: ClientInformation::default(),
         local_only: true,
         transfer: None,

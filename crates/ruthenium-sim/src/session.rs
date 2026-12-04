@@ -948,6 +948,9 @@ struct Game {
     /// The server reduces the debug information (the login's, then entity events 22
     /// and 23).
     reduced_debug_info: bool,
+    /// What the server says of Ruthenium's modules on `ruthenium:policy`: the last
+    /// message since the configuration phase began.
+    server_policy: Arc<crate::policy::ServerPolicy>,
     /// The HUD's own counters (`Hud.tick`), and what it says in words.
     hud: crate::hud::HudState,
     hud_text: HudTextState,
@@ -1218,6 +1221,7 @@ impl Game {
             held_keys: Keys::default(),
             hardcore: false,
             reduced_debug_info: false,
+            server_policy: Default::default(),
             hud: crate::hud::HudState::continuing(),
             hud_text: HudTextState::default(),
             chat_types: ChatTypes::default(),
@@ -1663,6 +1667,7 @@ impl Game {
         let own_skin = &self.own_skin;
         let (hud, hardcore) = (&self.hud, self.hardcore);
         let reduced_debug_info = self.reduced_debug_info;
+        let server_policy = &self.server_policy;
         let ping = self.players.get(self.uuid).map(|info| info.latency);
         let (hud_text, players) = (&mut self.hud_text, &self.players);
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
@@ -1733,6 +1738,7 @@ impl Game {
                 f.hud.ping = ping;
                 f.hud.tick_rate = w.tick_rate;
                 f.hud.reduced_debug_info = reduced_debug_info;
+                f.hud.server_policy = server_policy.clone();
                 f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
                 hud_text.fill(
                     &mut f.hud.texts,
@@ -2617,6 +2623,19 @@ impl Game {
                         Ok(b) => self.server_brand = Some(b),
                         Err(e) => eprintln!("[session] bad server brand: {e}"),
                     }
+                } else if channel == crate::policy::CHANNEL {
+                    match crate::policy::ServerPolicy::read(&data) {
+                        Ok(p) => {
+                            eprintln!(
+                                "[session] the server's policy: {} off{}, {} allowed",
+                                p.disabled.len(),
+                                if p.disable_all { " and all it may" } else { "" },
+                                p.allowed.len()
+                            );
+                            self.server_policy = Arc::new(p);
+                        }
+                        Err(e) => eprintln!("[session] ignored a {channel} message: {e}"),
+                    }
                 }
             }
             Common::ResourcePackPush(push) => self.handle_pack_push(push),
@@ -2729,6 +2748,8 @@ impl Game {
                 self.players = PlayerInfos::default();
                 self.teams = Teams::default();
                 self.scoreboard = Scoreboard::default();
+                // The server behind a proxy may be another now: it says anew.
+                self.server_policy = Default::default();
                 self.report(SessionEvent::Reconfiguring);
             }
             play::Clientbound::Login(login) => {
@@ -2742,6 +2763,10 @@ impl Game {
                     login.spawn.game_type
                 );
                 self.drop_screen(false);
+                // The channels again, now that the player is in a level: a plugin that
+                // only hears of them once the player has joined still does.
+                self.connection
+                    .send(play::register(&[crate::policy::CHANNEL]));
                 // Vanilla's `handleLogin` creates the level and holds its main thread
                 // for a while, so the packets behind it (the join's teleport first) are
                 // handled a frame later. Servers rely on that: vanilla's and Paper's
@@ -5011,6 +5036,39 @@ mod tests {
     }
 
     #[test]
+    fn a_servers_policy_reaches_the_hud_until_the_configuration_begins_again() {
+        use crate::policy::{CHANNEL, ServerPolicy};
+        let say = |r: &Rig, data: &[u8]| {
+            r.packet(play::Clientbound::Common(Common::CustomPayload {
+                channel: CHANNEL.into(),
+                data: data.to_vec(),
+            }));
+        };
+        let mut r = rig(None);
+        r.packet(login());
+        assert_eq!(*r.frame(1).hud.server_policy, ServerPolicy::default());
+        say(&r, br#"{"version":1,"disable":["zoom"]}"#);
+        assert!(!r.frame(1).hud.server_policy.allows("zoom"));
+        // What is not a policy changes nothing; the next one replaces the last.
+        say(&r, b"{");
+        say(&r, br#"{"disable":["overlays"]}"#);
+        assert_eq!(
+            *r.frame(1).hud.server_policy,
+            ServerPolicy::disabling(&["zoom"])
+        );
+        say(&r, br#"{"version":1,"disable":["overlays"]}"#);
+        assert_eq!(
+            *r.frame(1).hud.server_policy,
+            ServerPolicy::disabling(&["overlays"])
+        );
+        // Behind a proxy, another server may follow a reconfiguration: it says anew.
+        r.packet(play::Clientbound::StartConfiguration);
+        r.game.phase = Phase::Play;
+        r.packet(login());
+        assert_eq!(*r.frame(1).hud.server_policy, ServerPolicy::default());
+    }
+
+    #[test]
     fn getting_on_something_says_how_to_get_off() {
         use ruthenium_data::v26_3::registries::EntityType;
         // (With the prepared game: what can be got on is its.)
@@ -5647,9 +5705,14 @@ mod tests {
                     r.packet(p);
                 }
             }
-            // The frame counts a tick, then handles the login.
+            // The frame counts a tick, then handles the login: nothing is sent but the
+            // channels the client listens on.
             let sent = frame_at(&mut r, 60);
-            assert!(ids(&sent).is_empty(), "{bundled}: {sent:?}");
+            assert_eq!(
+                sent,
+                [Sent::Packet(play::register(&[crate::policy::CHANNEL]))],
+                "{bundled}"
+            );
             assert_eq!(r.game.ticks, 0);
             // Busy for a server tick (50 ms): no packets handled, no ticks.
             let sent = frame_at(&mut r, 109);

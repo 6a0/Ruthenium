@@ -278,6 +278,13 @@ impl Common {
     }
 }
 
+/// A `minecraft:register` payload: the channels' names, each ended by none but the next
+/// one's NUL (Bukkit's `StandardMessenger`, Velocity and Fabric read it so).
+fn write_register(o: &mut Vec<u8>, channels: &[&str]) {
+    wire::write_string(o, "minecraft:register");
+    o.extend_from_slice(channels.join("\0").as_bytes());
+}
+
 /// The brand in a `minecraft:brand` payload (`BrandPayload`).
 pub fn read_brand(data: &[u8]) -> Result<String, WireError> {
     let mut r = Reader::new(data);
@@ -576,6 +583,13 @@ pub mod configuration {
     pub fn cookie_response(key: &str, payload: Option<&[u8]>) -> Vec<u8> {
         wire::packet(cfg::Serverbound::CookieResponse.id(), |o| {
             write_cookie(o, key, payload)
+        })
+    }
+
+    /// The channels the client listens on (`minecraft:register`).
+    pub fn register(channels: &[&str]) -> Vec<u8> {
+        wire::packet(cfg::Serverbound::CustomPayload.id(), |o| {
+            write_register(o, channels)
         })
     }
 
@@ -2734,6 +2748,13 @@ pub mod play {
         wire::packet(pl::Serverbound::PlayerLoaded.id(), |_| {})
     }
 
+    /// The channels the client listens on (`minecraft:register`).
+    pub fn register(channels: &[&str]) -> Vec<u8> {
+        wire::packet(pl::Serverbound::CustomPayload.id(), |o| {
+            write_register(o, channels)
+        })
+    }
+
     /// How many signed chat messages were taken in since the last time
     /// (`ServerboundChatAckPacket`).
     pub fn chat_ack(offset: i32) -> Vec<u8> {
@@ -3681,6 +3702,20 @@ mod tests {
         let mut r = Reader::new(rest);
         assert_eq!(r.identifier().unwrap(), "minecraft:brand");
         assert_eq!(read_brand(r.rest()).unwrap(), "ruthenium");
+        // Channels as Bukkit's StandardMessenger splits them: by NUL, none at the end.
+        for (packet, want_id) in [
+            (configuration::register(&["ruthenium:policy", "a:b"]), 2),
+            (
+                play::register(&["ruthenium:policy", "a:b"]),
+                pl::Serverbound::CustomPayload.id(),
+            ),
+        ] {
+            let (id, rest) = body(&packet);
+            assert_eq!(id, want_id);
+            let mut r = Reader::new(rest);
+            assert_eq!(r.identifier().unwrap(), "minecraft:register");
+            assert_eq!(r.rest(), b"ruthenium:policy\0a:b");
+        }
         let packs = configuration::select_known_packs(&[KnownPack::vanilla("core", "26.3")]);
         assert_eq!(packs[..3], [7, 1, 9]);
     }

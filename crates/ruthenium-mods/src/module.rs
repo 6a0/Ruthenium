@@ -94,17 +94,8 @@ impl DataReq {
     }
 }
 
-/// The modules a server has turned off, by id.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ServerPolicy {
-    pub disabled: Vec<String>,
-}
-
-impl ServerPolicy {
-    pub fn allows(&self, id: &str) -> bool {
-        !self.disabled.iter().any(|d| d == id)
-    }
-}
+/// The modules a server has turned off or allowed, by id (`ruthenium:policy`).
+pub use ruthenium_sim::policy::ServerPolicy;
 
 /// What decides, besides the player, whether modules show.
 #[derive(Debug, Clone, Copy)]
@@ -145,9 +136,11 @@ pub fn hidden(module: &dyn HudModule, enabled: bool, gate: &Gate<'_>) -> Option<
     if !enabled {
         return Some(Hidden::Off);
     }
-    if matches!(module.policy(), Policy::ServerDependent { .. }) && !gate.server.allows(module.id())
-    {
-        return Some(Hidden::Server);
+    if let Policy::ServerDependent { default_on } = module.policy() {
+        let id = module.id();
+        if !gate.server.allows(id) || !(default_on || gate.server.opts_in(id)) {
+            return Some(Hidden::Server);
+        }
     }
     let needs = module.requires();
     if gate.reduced_debug_info
@@ -714,9 +707,7 @@ pub(crate) mod tests {
         assert_eq!(hidden(fps, true, &f1), Some(Hidden::HudHidden));
         // A server cannot turn a safe module off, and less debug information hides only
         // what shows where the player is.
-        let strict = ServerPolicy {
-            disabled: vec!["fps".into(), "stand_in".into(), "coordinates".into()],
-        };
+        let strict = ServerPolicy::disabling(&["fps", "stand_in", "coordinates"]);
         let forbidding = Gate {
             server: &strict,
             ..gate
@@ -741,6 +732,63 @@ pub(crate) mod tests {
             hidden(coordinates, true, &reduced),
             Some(Hidden::ReducedDebugInfo)
         );
+    }
+
+    /// A module that is off until a server allows it.
+    #[derive(Debug)]
+    struct OptIn;
+
+    impl HudModule for OptIn {
+        fn id(&self) -> &'static str {
+            "opt_in"
+        }
+        fn name(&self) -> &'static str {
+            "Opt-in"
+        }
+        fn about(&self) -> &'static str {
+            ""
+        }
+        fn category(&self) -> Category {
+            Category::Performance
+        }
+        fn symbol(&self) -> Symbol {
+            Symbol::Gauge
+        }
+        fn policy(&self) -> Policy {
+            Policy::ServerDependent { default_on: false }
+        }
+        fn default_placement(&self) -> Placement {
+            Placement::new(crate::Anchor::TopLeft, 0.0, 0.0)
+        }
+        fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_server_turns_off_all_it_may_or_allows_what_waits_for_it() {
+        let gate = |server| Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server,
+        };
+        let fps = MODULES[by_id("fps").unwrap()];
+        let open = ServerPolicy::default();
+        assert_eq!(hidden(&OptIn, true, &gate(&open)), Some(Hidden::Server));
+        assert_eq!(hidden(&StandIn, true, &gate(&open)), None);
+        let allowing = ServerPolicy::read(br#"{"version":1,"allow":["opt_in"]}"#).unwrap();
+        assert_eq!(hidden(&OptIn, true, &gate(&allowing)), None);
+        assert_eq!(hidden(&OptIn, false, &gate(&allowing)), Some(Hidden::Off));
+        // Turning off wins over allowing; "*" is every module a server may turn off,
+        // and no safe one.
+        let both = ServerPolicy::read(br#"{"version":1,"allow":["opt_in"],"disable":["opt_in"]}"#)
+            .unwrap();
+        assert_eq!(hidden(&OptIn, true, &gate(&both)), Some(Hidden::Server));
+        let all =
+            ServerPolicy::read(br#"{"version":1,"disable":["*"],"allow":["opt_in"]}"#).unwrap();
+        assert_eq!(hidden(&StandIn, true, &gate(&all)), Some(Hidden::Server));
+        assert_eq!(hidden(&OptIn, true, &gate(&all)), Some(Hidden::Server));
+        assert_eq!(hidden(fps, true, &gate(&all)), None);
     }
 
     #[test]

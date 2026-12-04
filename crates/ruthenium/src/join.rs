@@ -1000,6 +1000,7 @@ impl Joiner {
                 identity,
                 auth,
                 brand: BRAND.into(),
+                channels: vec![ruthenium_sim::policy::CHANNEL.into()],
                 information: self.information.clone(),
                 local_only,
                 transfer,

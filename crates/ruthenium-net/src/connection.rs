@@ -111,6 +111,9 @@ pub struct ConnectOptions {
     pub auth: Auth,
     /// Sent in `minecraft:brand` once the login is done.
     pub brand: String,
+    /// Registered (`minecraft:register`) after the brand, when there are any: the
+    /// channels a server's plugins may send to.
+    pub channels: Vec<String>,
     pub information: ClientInformation,
     /// Refuse servers that aren't on this machine or the local network.
     pub local_only: bool,
@@ -643,6 +646,10 @@ impl Net<'_> {
                 self.send(&login::login_acknowledged()).await?;
                 self.state = State::After(Protocol::Configuration);
                 self.send(&configuration::brand(&o.brand)).await?;
+                if !o.channels.is_empty() {
+                    let channels: Vec<&str> = o.channels.iter().map(String::as_str).collect();
+                    self.send(&configuration::register(&channels)).await?;
+                }
                 self.send(&configuration::client_information(&o.information))
                     .await?;
                 let peer = self.peer;
@@ -669,6 +676,7 @@ impl Net<'_> {
 /// What the login needs from the options.
 struct Opened {
     brand: String,
+    channels: Vec<String>,
     information: ClientInformation,
     /// `None`: an offline login.
     join: Option<std::sync::Arc<dyn SessionJoin>>,
@@ -687,6 +695,7 @@ async fn run(
         identity,
         auth,
         brand,
+        channels,
         information,
         local_only,
         transfer,
@@ -695,6 +704,7 @@ async fn run(
     let transfer_from = transfer.as_ref().map(|t| t.from);
     let opened = Opened {
         brand,
+        channels,
         information,
         join: match auth {
             #[cfg(any(test, feature = "dev-offline"))]

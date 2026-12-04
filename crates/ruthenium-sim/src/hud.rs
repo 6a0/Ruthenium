@@ -324,6 +324,8 @@ pub struct HudRecord {
     pub ping: Option<i32>,
     /// The server reduces the debug information (`Player.isReducedDebugInfo`).
     pub reduced_debug_info: bool,
+    /// What the server says of Ruthenium's modules (`ruthenium:policy`).
+    pub server_policy: std::sync::Arc<crate::policy::ServerPolicy>,
     /// The network id of the biome the player's feet are in (the environment's
     /// `biomes` name it); `None` where no chunk is.
     pub biome: Option<u16>,
@@ -369,6 +371,7 @@ impl Default for HudRecord {
             target_alive: false,
             ping: None,
             reduced_debug_info: false,
+            server_policy: Default::default(),
             biome: None,
             active_cooldowns: Vec::new(),
             kit: std::array::from_fn(|_| KitCount::default()),

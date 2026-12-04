@@ -153,8 +153,9 @@ pub(super) struct Mods {
     wheel: f32,
     fps: Option<Fps>,
     names: KeyNames,
-    /// What the server allows (nothing says otherwise yet).
-    server: ServerPolicy,
+    /// What the server says of the modules (`ruthenium:policy`), as the session's last
+    /// frame had it; nothing off away from a server.
+    server: std::sync::Arc<ServerPolicy>,
     /// The last biome the player stood in, by its id, and its name in words.
     biome: Option<(String, String)>,
     /// The Zoom module's zoom, and when the last frame was.
@@ -195,7 +196,7 @@ impl Mods {
             wheel: 0.0,
             fps: None,
             names: KeyNames::default(),
-            server: ServerPolicy::default(),
+            server: Default::default(),
             biome: None,
             zoom: ZoomState::default(),
             zoom_at: None,
@@ -1084,8 +1085,14 @@ impl Menu {
         let view = self.mods_before_frame(pixel_size, window_size);
         let Some(session) = &self.session else {
             self.mods.server_icon.forget(renderer);
+            self.mods.server = Default::default();
             return;
         };
+        if let Some(f) = session.scene().frame()
+            && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
+        {
+            self.mods.server = f.hud.server_policy.clone();
+        }
         let item_physics = view_mods::item_physics_on(
             &self.mods.profile,
             &Gate {
@@ -1545,7 +1552,7 @@ mod tests {
         m.key(6, false, false, false, false, &NoClipboard);
         m.game_frame(&|| None);
         // Not on a server that turns it off.
-        m.mods.server.disabled = vec!["zoom".into()];
+        m.mods.server = std::sync::Arc::new(ServerPolicy::disabling(&["zoom"]));
         m.key(6, true, false, false, false, &NoClipboard);
         m.game_frame(&|| None);
         assert_eq!(m.zoom_divisor(), 1.0);

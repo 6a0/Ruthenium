@@ -298,9 +298,7 @@ mod tests {
         );
 
         // Server policy can disable Overlays.
-        let strict = ServerPolicy {
-            disabled: vec!["overlays".into()],
-        };
+        let strict = ServerPolicy::disabling(&["overlays"]);
         let gate = Gate {
             hud_hidden: false,
             reduced_debug_info: true,
@@ -333,9 +331,7 @@ mod tests {
         );
 
         // Safe policy cannot be disabled by a server.
-        let strict = ServerPolicy {
-            disabled: vec!["hit_colour".into()],
-        };
+        let strict = ServerPolicy::disabling(&["hit_colour"]);
         let gate = Gate {
             hud_hidden: false,
             reduced_debug_info: true,
