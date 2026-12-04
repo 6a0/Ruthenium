@@ -187,6 +187,29 @@ fn item_lying(base: Affine, age: f32, bob: f32, lowest: f32) -> Affine {
         .rotate_y(age / 20.0 + bob)
 }
 
+/// How far above the ground an item that lies on it is drawn (the Item Physics module),
+/// so that its underside does not flicker with the ground's top.
+const SETTLED_CLEAR: f32 = 1.0 / 64.0;
+
+/// Where an item lies on the ground with the Item Physics module on, drawn only (its
+/// place is the server's): still, turned by its own yaw (`bob`, which is random for each
+/// entity), its lowest point just clear of the ground. A flat one (a sprite) lies on its
+/// back, its front up and its copies (`amount`, [`scatter`]'s, `depth` apart and a half)
+/// piled up; a thick one (a block) stands as it is. `lowest` is its model's lowest
+/// corner in the item's own space.
+fn item_settled(base: Affine, bob: f32, lowest: [f32; 3], depth: f32, amount: usize) -> Affine {
+    if depth > FLAT {
+        return base
+            .translate([0.0, SETTLED_CLEAR - lowest[1], 0.0])
+            .rotate_y(bob);
+    }
+    // On its back, the item's own z is up: the first copy is the lowest.
+    let first = -(depth * 1.5 * amount.saturating_sub(1) as f32 / 2.0);
+    base.translate([0.0, SETTLED_CLEAR - lowest[2] - first, 0.0])
+        .rotate_y(bob)
+        .rotate_x(-90.0 * DEGREES)
+}
+
 /// Where a thrown item is drawn (`ThrownItemRenderer.submit`): so large, and turned
 /// to the camera.
 fn thrown_at(base: Affine, scale: f32, facing: Affine) -> Affine {
@@ -928,19 +951,19 @@ impl BlockEntityRenderer {
                     let Some((lowest, highest)) = self.ground_bounds(stack) else {
                         continue;
                     };
-                    let lying = item_lying(base, age, *bob, lowest[1]);
+                    let (amount, depth) = (rendered_amount(stack.count), highest[2] - lowest[2]);
+                    let lying = if self.item_physics && e.on_ground {
+                        item_settled(base, *bob, lowest, depth, amount)
+                    } else {
+                        item_lying(base, age, *bob, lowest[1])
+                    };
                     let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
                     let mut places = [[0.0; 3]; 5];
                     let mut count = 0;
-                    scatter(
-                        rendered_amount(stack.count),
-                        seed,
-                        highest[2] - lowest[2],
-                        |at| {
-                            places[count] = at;
-                            count += 1;
-                        },
-                    );
+                    scatter(amount, seed, depth, |at| {
+                        places[count] = at;
+                        count += 1;
+                    });
                     for at in &places[..count] {
                         let _ = self.add_stack_at(
                             stack,
@@ -2557,6 +2580,72 @@ mod tests {
                 &format!("rocket {n}"),
             );
         }
+    }
+
+    /// Item Physics: the game's items (the golden stacks) on the ground, still: the lowest
+    /// point of a flat one's pile, and of a thick one's first item, just clear of the
+    /// ground; a flat one on its back, its front up; each turned by its own yaw.
+    #[test]
+    fn settled_items_lie_flat_and_still_on_the_ground() {
+        let (mut flat, mut thick) = (0, 0);
+        for (n, ([_, bob, count, seed], ground, corners, _)) in golden::ITEMS.iter().enumerate() {
+            let ground = placing(ground);
+            let placed = place_item(Affine::IDENTITY, ground, false);
+            let mut bounds = None;
+            for p in *corners {
+                include(&mut bounds, placed.point(*p));
+            }
+            let (low, high) = bounds.unwrap();
+            let (depth, amount) = (high[2] - low[2], *count as usize);
+            let settled = item_settled(Affine::IDENTITY, *bob, low, depth, amount);
+            let mut lowest = Vec::new();
+            scatter(amount, *seed as i32, depth, |at| {
+                let m = place_item(settled.translate(at), ground, false);
+                let y = corners
+                    .iter()
+                    .map(|p| m.point(*p)[1])
+                    .fold(f32::MAX, f32::min);
+                lowest.push(y);
+            });
+            let what = format!("item {n}");
+            if depth > FLAT {
+                thick += 1;
+                assert!(
+                    (lowest[0] - SETTLED_CLEAR).abs() < 1e-5,
+                    "{what}: {lowest:?}"
+                );
+                // Standing: up is up.
+                let up = settled.point([0.0, 1.0, 0.0]);
+                assert!(
+                    (up[1] - (1.0 + SETTLED_CLEAR - low[1])).abs() < 1e-5,
+                    "{what}"
+                );
+            } else {
+                flat += 1;
+                let least = lowest.iter().copied().fold(f32::MAX, f32::min);
+                assert!((least - SETTLED_CLEAR).abs() < 1e-5, "{what}: {lowest:?}");
+                assert!(
+                    (lowest[0] - least).abs() < 1e-5,
+                    "{what}: the first is lowest"
+                );
+                // On its back: its own z is up, and it is no thicker than its pile.
+                let (o, z) = (settled.point([0.0; 3]), settled.point([0.0, 0.0, 1.0]));
+                assert!((z[1] - o[1] - 1.0).abs() < 1e-5, "{what}");
+                let m = place_item(settled, ground, false);
+                let ys: Vec<f32> = corners.iter().map(|p| m.point(*p)[1]).collect();
+                let thickness = ys.iter().fold(f32::MIN, |a, b| a.max(*b))
+                    - ys.iter().fold(f32::MAX, |a, b| a.min(*b));
+                assert!(thickness <= depth + 1e-5, "{what}: {thickness}");
+            }
+            // Its yaw is its own: another turns it, nothing else does.
+            let other = item_settled(Affine::IDENTITY, *bob + 1.0, low, depth, amount);
+            assert_ne!(other, settled, "{what}");
+            assert_eq!(
+                item_settled(Affine::IDENTITY, *bob, low, depth, amount),
+                settled
+            );
+        }
+        assert!(flat > 0 && thick > 0, "{flat} flat, {thick} thick");
     }
 
     #[test]

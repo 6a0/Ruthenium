@@ -1215,6 +1215,8 @@ pub(crate) struct BlockEntityRenderer {
     block_mesh_ids: HashMap<u64, u32>,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
+    /// The Item Physics module: dropped items on the ground lie flat and still.
+    item_physics: bool,
     shadows: Vec<ShadowRun>,
     pieces: Vec<Piece>,
     /// What is drawn from back to front: how far it is, and where its instances are.
@@ -1439,6 +1441,7 @@ impl BlockEntityRenderer {
             block_mesh_ids: HashMap::new(),
             shadow_picture,
             show_shadows: true,
+            item_physics: false,
             shadows: Vec::new(),
             pieces: Vec::new(),
             sorted: Vec::new(),
@@ -1520,6 +1523,11 @@ impl BlockEntityRenderer {
     /// Whether entities cast shadows (the game's Entity Shadows option).
     pub fn set_shadows(&mut self, on: bool) {
         self.show_shadows = on;
+    }
+
+    /// Whether dropped items on the ground lie flat and still (the Item Physics module).
+    pub fn item_physics_set(&mut self, on: bool) {
+        self.item_physics = on;
     }
 
     /// How strong the glint is, how fast it moves, and whether a GUI's items have it.

@@ -666,6 +666,8 @@ pub struct Renderer {
     show_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
+    /// The Item Physics module: dropped items on the ground lie flat and still.
+    item_physics: bool,
     /// The glint's strength and speed, and whether a GUI's items glint.
     gui_glint_options: block_entity::renderer::GlintOptions,
     /// The outline of the block the crosshair is on and the cracks in the blocks being
@@ -812,6 +814,7 @@ impl Renderer {
             show_players: true,
             show_entities: true,
             entity_shadows: true,
+            item_physics: false,
             gui_glint_options: Default::default(),
             marks: None,
             block_outline: true,
@@ -1025,6 +1028,7 @@ impl Renderer {
         if let Some(b) = &mut self.block_entities {
             b.set_shadows(self.entity_shadows);
             b.set_gui_glint_options(self.gui_glint_options);
+            b.item_physics_set(self.item_physics);
         }
         // Without the GUI's sprites there is no HUD.
         self.hud = rest
@@ -1122,6 +1126,7 @@ impl Renderer {
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
                     b.set_gui_glint_options(self.gui_glint_options);
+                    b.item_physics_set(self.item_physics);
                 }
             }
             // (The block entities' models come from the game's exports, not a pack.)
@@ -1348,6 +1353,16 @@ impl Renderer {
 
     pub fn entity_shadows(&self) -> bool {
         self.entity_shadows
+    }
+
+    /// Whether dropped items on the ground lie flat and still, drawn only (the Item
+    /// Physics module; off unless said otherwise, and then they bob and turn as in the
+    /// game).
+    pub fn item_physics_set(&mut self, on: bool) {
+        self.item_physics = on;
+        if let Some(b) = &mut self.block_entities {
+            b.item_physics_set(on);
+        }
     }
 
     /// The game's Glint Strength and Glint Speed options, each 0 to 1 (0.75 and 0.5
