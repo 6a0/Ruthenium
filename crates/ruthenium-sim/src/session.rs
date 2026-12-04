@@ -2773,7 +2773,6 @@ impl Game {
                 self.scoreboard = Scoreboard::default();
                 // The server behind a proxy may be another now: it says anew.
                 self.server_policy = Default::default();
-                self.tps.reset();
                 self.report(SessionEvent::Reconfiguring);
             }
             play::Clientbound::Login(login) => {

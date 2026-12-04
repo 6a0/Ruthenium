@@ -154,6 +154,10 @@ mod tests {
         // Longer: no tick since the last packet, so the rate falls with the wait.
         let hung = m.reading(at + 5_000, 20.0, false).measured.unwrap();
         assert_eq!(hung, 100.0 * 1000.0 / 10_000.0);
+        // At `/tick rate 10` the packets are 2 s apart: 2.6 s of nothing is no hang yet.
+        let mut half = TpsMeter::default();
+        let (at, _) = feed(&mut half, (0, 0), 2_000, 20, 3);
+        assert_eq!(half.reading(at + 2_600, 10.0, false).measured, Some(10.0));
     }
 
     #[test]

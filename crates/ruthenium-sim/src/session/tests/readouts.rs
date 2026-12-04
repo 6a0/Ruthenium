@@ -41,9 +41,11 @@ fn the_servers_rate_is_measured_from_its_time_packets() {
     assert_eq!(ticking(&mut r, 10.0, false), TpsReading::default());
     assert_eq!(time(&mut r, 1_100, 0).measured, None);
     assert_eq!(time(&mut r, 1_120, 2_000).measured, Some(10.0));
-    // Another server behind a proxy: from nothing again.
+    // Another server behind a proxy: from nothing again, even where its game time is
+    // later than the last one's.
     r.packet(play::Clientbound::StartConfiguration);
     r.game.phase = Phase::Play;
     r.packet(login());
-    assert_eq!(time(&mut r, 50, 1_000).measured, None);
+    assert_eq!(time(&mut r, 50_000, 1_000).measured, None);
+    assert_eq!(time(&mut r, 50_020, 1_000).measured, Some(20.0));
 }

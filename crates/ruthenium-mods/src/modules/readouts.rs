@@ -539,6 +539,7 @@ mod tests {
         );
         // Jitter a hair over the target reads as the target; a sprint as it is.
         assert_eq!(said("tps", &at(20.3, 20.0), &[]).unwrap()[1], "20.0");
+        assert_eq!(said("tps", &at(21.5, 20.0), &[]).unwrap()[1], "21.5");
         assert_eq!(said("tps", &at(80.0, 20.0), &[]).unwrap()[1], "80.0");
         // Without the colours and the target.
         assert_eq!(

@@ -48,10 +48,11 @@ impl Readouts {
 }
 
 /// A server pack's name in the Resource Packs readout: the first line of its description
-/// (a text component, translated with the stack's `lang`) as plain text, without
-/// formatting codes, control characters or format characters (a pack's text could
-/// otherwise read in another order than it is, see [`super::packs::is_format_char`]),
-/// at most [`PACK_NAME_CHARS`] characters; empty where it says nothing.
+/// (a text component, translated with the stack's `lang`) as plain text (its `§`
+/// formatting codes read as style), without control characters or format characters
+/// (a pack's text could otherwise read in another order than it is, see
+/// [`super::packs::is_format_char`]), at most [`PACK_NAME_CHARS`] characters; empty
+/// where it says nothing.
 pub(super) fn pack_name(description: &serde_json::Value, lang: &dyn Lang) -> String {
     let text = StyledText::from_json_in(description, lang).plain();
     let first = text
@@ -59,14 +60,8 @@ pub(super) fn pack_name(description: &serde_json::Value, lang: &dyn Lang) -> Str
         .find(|l| !l.trim().is_empty())
         .unwrap_or("");
     let mut out = String::new();
-    let mut chars = first.chars();
     let mut kept = 0;
-    while let Some(c) = chars.next() {
-        if c == '\u{a7}' {
-            // A formatting code and its letter.
-            chars.next();
-            continue;
-        }
+    for c in first.chars() {
         if c.is_control() || super::packs::is_format_char(c) {
             continue;
         }
@@ -146,6 +141,10 @@ mod tests {
         );
         // Format characters and controls go; long ones are cut.
         assert_eq!(name(serde_json::json!("No\u{202e}seY\u{7}")), "NoseY");
+        assert_eq!(
+            name(serde_json::json!({"text": "\u{a7}6Gold", "extra": ["\u{a7}rLeaf"]})),
+            "GoldLeaf"
+        );
         assert_eq!(
             name(serde_json::json!("x".repeat(100))).len(),
             PACK_NAME_CHARS
