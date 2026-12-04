@@ -691,6 +691,16 @@ impl Menu {
         ruthenium_mods::saturation_style(&self.mods.profile, &gate)
     }
 
+    /// How the Hit Indicator module marks the player's hits (`None`: it is off).
+    pub(super) fn hit_marker_style(&self) -> Option<ruthenium_ui::hud::HitMarkerStyle> {
+        let gate = Gate {
+            hud_hidden: !self.hud,
+            reduced_debug_info: false,
+            server: &self.mods.server,
+        };
+        ruthenium_mods::hit_marker_style(&self.mods.profile, &gate)
+    }
+
     /// Opens Ruthenium Options over the world, from where its key was pressed: the keys
     /// are let go and the mouse is free, and it closes into the world again.
     pub(super) fn open_hub_over_world(&mut self, scale: UiScale) {

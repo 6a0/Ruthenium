@@ -12,6 +12,7 @@ mod container;
 mod crosshair;
 pub mod dialog;
 mod extras;
+mod hit_marker;
 mod parts;
 mod saturation;
 mod text;
@@ -33,6 +34,9 @@ pub use self::crosshair::{
     CrosshairStyle, IndicatorStyle,
 };
 pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
+pub use self::hit_marker::{
+    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
+};
 pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
     PartsOff, PartsShown, SidebarPart, TitlePart,
@@ -122,6 +126,8 @@ pub struct HudOptions {
     pub crosshair_style: Option<CrosshairStyle>,
     /// Ruthenium's Saturation module's marks on the food row, while it is on.
     pub saturation: Option<SaturationStyle>,
+    /// Ruthenium's Hit Indicator module, about the crosshair while it is on.
+    pub hit_marker: Option<HitMarkerStyle>,
 }
 
 impl Default for HudOptions {
@@ -132,6 +138,7 @@ impl Default for HudOptions {
             chat: ChatOptions::default(),
             crosshair_style: None,
             saturation: None,
+            hit_marker: None,
         }
     }
 }
@@ -669,6 +676,10 @@ impl HudLayout {
         let h = v.hud;
         if h.spectator || !v.options.crosshair {
             return;
+        }
+        // Ruthenium's Hit Indicator module, over the crosshair.
+        if let Some(style) = &v.options.hit_marker {
+            hit_marker::draw(style, v, &mut self.under);
         }
         let (t, list) = (s.texture, &mut self.crosshair);
         // Ruthenium's Crosshair module, in place of the game's picture.

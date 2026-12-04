@@ -73,8 +73,7 @@ pub enum Symbol {
     /// Three chevrons pointing on, each larger than the last: hits in a row, the combo
     /// counter.
     Combo,
-    /// Four short strokes about an empty middle, as an X: the hit indicator. (A
-    /// stand-in until it is drawn.)
+    /// Four short strokes about a faint crosshair, as an X: the hit indicator.
     HitMarker,
     /// A drumstick in a lighter rim, as the rim the module draws round the food icons:
     /// saturation.
@@ -475,10 +474,13 @@ impl Symbol {
                     .collect()
             }
             Symbol::HitMarker => vec![
-                (Shape::Line([0.18, 0.18], [0.38, 0.38], 0.13), 1.0),
-                (Shape::Line([0.82, 0.18], [0.62, 0.38], 0.13), 1.0),
-                (Shape::Line([0.18, 0.82], [0.38, 0.62], 0.13), 1.0),
-                (Shape::Line([0.82, 0.82], [0.62, 0.62], 0.13), 1.0),
+                (Shape::Line([0.16, 0.16], [0.36, 0.36], 0.13), 1.0),
+                (Shape::Line([0.84, 0.16], [0.64, 0.36], 0.13), 1.0),
+                (Shape::Line([0.16, 0.84], [0.36, 0.64], 0.13), 1.0),
+                (Shape::Line([0.84, 0.84], [0.64, 0.64], 0.13), 1.0),
+                // The crosshair under it, faintly.
+                (Shape::Bar([0.46, 0.38, 0.54, 0.62], [0.0; 4]), 0.4),
+                (Shape::Bar([0.38, 0.46, 0.62, 0.54], [0.0; 4]), 0.4),
             ],
             Symbol::Saturation => vec![
                 // The meat, round at the logo's corners, in its rim; the bone out of it to

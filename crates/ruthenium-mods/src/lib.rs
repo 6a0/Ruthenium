@@ -37,6 +37,7 @@ pub use module::{
 };
 pub use module::{JoinedServer, LocalTime};
 pub use modules::hitboxes::{HitboxStyle, hitbox_style};
+pub use modules::hits::hit_marker_style;
 pub use modules::info::server_icon_wanted;
 pub use modules::interface::chat_keep;
 pub use modules::overlays::{

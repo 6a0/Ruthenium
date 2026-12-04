@@ -1,13 +1,20 @@
 //! The modules that show the player's own hits the server took (its damage events, see
-//! `ruthenium_sim::hits`): how many in a row. Nothing here guesses a hit from the
-//! player's clicks, or does anything: it only shows what the server said.
+//! `ruthenium_sim::hits`): how many in a row, and a mark at the crosshair for each.
+//! Neither guesses a hit from the player's clicks, and neither does anything: they only
+//! show what the server said.
 
 use ruthenium_sim::hits::COMBO_TIMEOUTS;
+use ruthenium_ui::hud::{
+    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
+};
 use ruthenium_ui::modern::Symbol;
 
 use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
-use crate::module::{Category, HudCtx, HudModule, Kind, Painter, Policy, SettingDef};
+use crate::module::{
+    Category, Gate, HudCtx, HudModule, Kind, MODULES, Painter, Policy, SettingDef, hidden,
+};
 use crate::place::{Anchor, Placement};
+use crate::profile::Profile;
 
 #[derive(Debug)]
 pub(crate) struct ComboCounter;
@@ -101,13 +108,154 @@ impl HudModule for ComboCounter {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct HitIndicator;
+
+/// Its settings, in order.
+const MARKER_GAP: usize = 0;
+const MARKER_LENGTH: usize = 1;
+const MARKER_THICKNESS: usize = 2;
+const MARKER_COLOUR: usize = 3;
+const MARKER_KILLS: usize = 4;
+const MARKER_KILL_COLOUR: usize = 5;
+const MARKER_DURATION: usize = 6;
+const MARKER_FADE: usize = 7;
+const MARKER_RANGED: usize = 8;
+
+/// How long it shows, in milliseconds (a tick is 50).
+const MARKER_DURATIONS: Kind = Kind::Slider {
+    min: 100,
+    max: 1000,
+    step: 50,
+    suffix: " ms",
+};
+
+/// A whole number of GUI units from `min` to `max`.
+const fn marker_units(min: i32, max: i32) -> Kind {
+    Kind::Slider {
+        min,
+        max,
+        step: 1,
+        suffix: "",
+    }
+}
+
+impl HudModule for HitIndicator {
+    fn id(&self) -> &'static str {
+        "hit_indicator"
+    }
+    fn category(&self) -> Category {
+        Category::View
+    }
+    fn symbol(&self) -> Symbol {
+        Symbol::HitMarker
+    }
+    fn name(&self) -> &'static str {
+        "Hit Indicator"
+    }
+    fn about(&self) -> &'static str {
+        "A mark at the crosshair when the server took your hit"
+    }
+    fn policy(&self) -> Policy {
+        Policy::ServerDependent { default_on: true }
+    }
+    fn on_hud(&self) -> bool {
+        false
+    }
+    fn default_placement(&self) -> Placement {
+        Placement::new(Anchor::Centre, 0.0, 0.0)
+    }
+    fn settings(&self) -> &'static [SettingDef] {
+        const SETTINGS: [SettingDef; 9] = [
+            SettingDef {
+                key: "gap",
+                label: "Gap",
+                detail: "Units between the middle and each stroke",
+                kind: marker_units(0, HIT_MARKER_MAX_GAP),
+                default: 2,
+            },
+            SettingDef {
+                key: "length",
+                label: "Length",
+                detail: "How long each stroke is",
+                kind: marker_units(1, HIT_MARKER_MAX_LENGTH),
+                default: 3,
+            },
+            SettingDef {
+                key: "thickness",
+                label: "Thickness",
+                detail: "",
+                kind: marker_units(1, HIT_MARKER_MAX_THICKNESS),
+                default: 0,
+            },
+            SettingDef::colour("color", "Colour", "", 0xFFFF_FFFF),
+            SettingDef::switch(
+                "kills",
+                "Mark Kills",
+                "In another colour when the server says the target died of the hit",
+                true,
+            ),
+            SettingDef::colour("kill_color", "Kill Colour", "", 0xFFFF_3B3B),
+            SettingDef {
+                key: "duration",
+                label: "Duration",
+                detail: "How long it shows",
+                kind: MARKER_DURATIONS,
+                default: 4,
+            },
+            SettingDef::switch(
+                "fade",
+                "Fade",
+                "It fades out rather than going at once",
+                true,
+            ),
+            SettingDef::switch(
+                "ranged",
+                "Ranged Hits",
+                "Your arrows', tridents' and explosions' hits too, not only your attacks",
+                true,
+            ),
+        ];
+        &SETTINGS
+    }
+    fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
+        None
+    }
+}
+
+/// How the Hit Indicator marks hits while it is on; `None`: it is off (or hidden).
+pub fn hit_marker_style(profile: &Profile, gate: &Gate<'_>) -> Option<HitMarkerStyle> {
+    let i = MODULES.iter().position(|m| m.id() == HitIndicator.id())?;
+    let state = profile.state(i);
+    if hidden(&HitIndicator, state.enabled, gate).is_some() {
+        return None;
+    }
+    let value = |i: usize| state.values.get(i).copied().unwrap_or(0);
+    let at = |i: usize, min: i32| min + i32::try_from(value(i)).unwrap_or(0);
+    let colour = |i: usize| u32::try_from(value(i)).unwrap_or(u32::MAX);
+    let Kind::Slider { min, step, .. } = MARKER_DURATIONS else {
+        unreachable!("a slider")
+    };
+    let millis = min + step * i32::try_from(value(MARKER_DURATION)).unwrap_or(0);
+    Some(HitMarkerStyle {
+        gap: at(MARKER_GAP, 0),
+        length: at(MARKER_LENGTH, 1),
+        thickness: at(MARKER_THICKNESS, 1),
+        colour: colour(MARKER_COLOUR),
+        kill_colour: (value(MARKER_KILLS) != 0).then(|| colour(MARKER_KILL_COLOUR)),
+        duration: millis as f32 / 50.0,
+        fade: value(MARKER_FADE) != 0,
+        melee_only: value(MARKER_RANGED) == 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use ruthenium_sim::hits::HitLog;
     use ruthenium_ui::hud::HudExtras;
 
     use super::*;
-    use crate::module::{Hits, KeyNames};
+    use crate::module::{Hits, KeyNames, ServerPolicy, by_id};
 
     /// What the Combo Counter writes with `values`, or `None` for nothing.
     fn combo_text(cx: &HudCtx<'_>, values: &[usize]) -> Option<String> {
@@ -169,5 +317,69 @@ mod tests {
             ..first
         };
         assert_eq!(combo_text(&preview, &values).as_deref(), Some("3 Combo"));
+    }
+
+    #[test]
+    fn the_hit_indicator_starts_as_its_style_does_and_takes_its_settings() {
+        let open = ServerPolicy::default();
+        let gate = |server| Gate {
+            hud_hidden: false,
+            reduced_debug_info: true,
+            server,
+        };
+        let mut p = Profile::default();
+        assert_eq!(hit_marker_style(&p, &gate(&open)), None);
+        let i = by_id("hit_indicator").unwrap();
+        p.state_mut(i).enabled = true;
+        assert_eq!(
+            hit_marker_style(&p, &gate(&open)),
+            Some(HitMarkerStyle::default())
+        );
+        p.state_mut(i).values = vec![10, 9, 2, 0x8011_2233, 0, 0xFF00_FF00, 18, 0, 0];
+        assert_eq!(
+            hit_marker_style(&p, &gate(&open)),
+            Some(HitMarkerStyle {
+                gap: HIT_MARKER_MAX_GAP,
+                length: HIT_MARKER_MAX_LENGTH,
+                thickness: HIT_MARKER_MAX_THICKNESS,
+                colour: 0x8011_2233,
+                kill_colour: None,
+                duration: 20.0,
+                fade: false,
+                melee_only: true,
+            })
+        );
+        // A server may turn it off, and the Combo Counter; the HUD hidden hides it.
+        let strict = ServerPolicy::disabling(&["hit_indicator", "combo_counter"]);
+        assert_eq!(hit_marker_style(&p, &gate(&strict)), None);
+        let c = by_id("combo_counter").unwrap();
+        assert_eq!(
+            hidden(MODULES[c], true, &gate(&strict)),
+            Some(crate::module::Hidden::Server)
+        );
+        assert_eq!(hidden(MODULES[c], true, &gate(&open)), None);
+        let f1 = Gate {
+            hud_hidden: true,
+            ..gate(&open)
+        };
+        assert_eq!(hit_marker_style(&p, &f1), None);
+    }
+
+    #[test]
+    fn the_hit_indicator_draws_no_part_of_the_hud() {
+        let names = KeyNames::default();
+        let preview = HudCtx {
+            preview: true,
+            ..HudCtx::empty(&names)
+        };
+        assert!(!HitIndicator.on_hud());
+        let mut out = HudExtras::new();
+        let mut painter = Painter {
+            measure: &crate::module::tests::Sixes,
+            out: &mut out,
+        };
+        let values = defaults(&HitIndicator);
+        assert_eq!(HitIndicator.draw(&preview, &values, &mut painter), None);
+        assert!(out.is_empty());
     }
 }

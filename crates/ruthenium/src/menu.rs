@@ -988,6 +988,7 @@ impl Menu {
                 chat: self.settings.settings.chat,
                 crosshair_style: self.crosshair_style(),
                 saturation: self.saturation_style(),
+                hit_marker: self.hit_marker_style(),
             },
             millis: self.started.elapsed().as_millis() as i64,
             now: Instant::now(),
