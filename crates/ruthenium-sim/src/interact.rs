@@ -14,9 +14,9 @@
 //! [`crate::use_on`] runs the other items' `useOn` and the block transformers); what
 //! either changes is predicted, with the neighbours' shape updates.
 //!
-//! Not predicted yet (the server's answer still arrives): what entities do when used
-//! (beyond armor stands taking the click), placing fluids from buckets, the world
-//! border, riding.
+//! Buckets are [`crate::bucket`]'s. Not predicted yet (the server's answer still
+//! arrives): what entities do when used (beyond armor stands taking the click), the
+//! world border, riding.
 
 use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_protocol::packets::play;
@@ -149,6 +149,8 @@ pub struct World<'a> {
     pub set_log: Option<Vec<crate::block::level::SetCall>>,
     /// The block sounds the actions made, for the session to play.
     pub sounds: Vec<crate::sound::BlockSound>,
+    /// The dimension's environment (water doesn't evaporate without it).
+    pub environment: Option<&'a crate::environment::Environment>,
 }
 
 impl<'a> World<'a> {
@@ -178,7 +180,21 @@ impl<'a> World<'a> {
             recipe_sets: None,
             set_log: None,
             sounds: Vec::new(),
+            environment: None,
         }
+    }
+
+    /// The dimension's environment.
+    pub fn with_environment(mut self, e: &'a crate::environment::Environment) -> World<'a> {
+        self.environment = Some(e);
+        self
+    }
+
+    /// `gameplay/water_evaporates` at a block (the nether's): water poured there is
+    /// gone at once.
+    pub fn water_evaporates(&self, pos: [i32; 3]) -> bool {
+        self.environment
+            .is_some_and(|e| e.water_evaporates(self.level.biome_id(pos)))
     }
 
     /// The recipe property sets.
@@ -1021,11 +1037,10 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             let ctx = crate::place::UseOnContext::new(p, hand, above);
             (crate::place::block_item_use_on_as_placed(w, p, ctx), None)
         }
-        Class::Bucket | Class::Boat | Class::SpawnEgg | Class::Bottle => {
+        Class::Bucket => (crate::bucket::use_bucket(p, w, hand, &stack), None),
+        Class::Boat | Class::SpawnEgg | Class::Bottle => {
             let fluid = match stack.c.class {
                 Class::Boat => FluidMode::Any,
-                Class::Bucket if stack.c.name == "minecraft:bucket" => FluidMode::SourceOnly,
-                Class::Bucket => FluidMode::None,
                 _ => FluidMode::SourceOnly,
             };
             let hit = pov_hit(p, w, fluid);
@@ -1039,7 +1054,7 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
                     (Outcome::Pass, None)
                 }
             } else {
-                // Placing fluids, boats and mobs isn't predicted.
+                // Placing boats and mobs isn't predicted.
                 ok
             }
         }
@@ -1155,7 +1170,7 @@ fn is_arrow(s: &Stack) -> bool {
 
 /// `Item.getPlayerPOVHitResult`: from the eyes along the view, as far as the block
 /// interaction range reaches.
-fn pov_hit(p: &LocalPlayer, w: &World<'_>, fluid: FluidMode) -> BlockHit {
+pub(crate) fn pov_hit(p: &LocalPlayer, w: &World<'_>, fluid: FluidMode) -> BlockHit {
     let from = p.eye_position();
     let v = pick::view_vector(p.x_rot, p.y_rot);
     let r = p.attributes.block_interaction_range.value();

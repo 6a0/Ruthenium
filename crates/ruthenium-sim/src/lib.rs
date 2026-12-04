@@ -38,6 +38,7 @@ pub mod block;
 pub mod block_entity;
 pub mod blocks;
 pub mod border;
+pub mod bucket;
 pub mod chat;
 pub mod clock;
 pub mod command;

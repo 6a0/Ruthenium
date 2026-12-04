@@ -2525,7 +2525,8 @@ impl Game {
             .with_items(&physics.items)
             .with_item_tags(&self.item_tags)
             .with_transformers(&self.transformers)
-            .with_recipe_sets(&self.recipe_sets);
+            .with_recipe_sets(&self.recipe_sets)
+            .with_environment(&w.environment);
             w.game_mode.handle_keybinds(
                 &mut w.player,
                 &mut world,

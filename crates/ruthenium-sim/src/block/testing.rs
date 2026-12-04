@@ -105,6 +105,8 @@ pub(crate) struct Fixture {
     pub fluid_shapes: pick::FluidShapes,
     pub player: LocalPlayer,
     pub game_mode: GameMode,
+    /// The dimension's environment the clicks see (none: the overworld's defaults).
+    pub environment: Option<crate::environment::Environment>,
     game: &'static Game,
 }
 
@@ -128,6 +130,7 @@ impl Fixture {
             fluid_shapes: pick::FluidShapes::default(),
             player,
             game_mode: GameMode::default(),
+            environment: None,
             game,
         })
     }
@@ -221,6 +224,9 @@ impl Fixture {
         )
         .with_items(&game.items)
         .with_item_tags(&game.item_tags);
+        if let Some(e) = &self.environment {
+            w = w.with_environment(e);
+        }
         let mut keys = UseKeys {
             use_clicks: 1,
             ..UseKeys::default()

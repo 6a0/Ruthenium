@@ -1435,6 +1435,12 @@ impl LocalPlayer {
         self.keys.shift
     }
 
+    /// Holds sneak as if the last tick had read it (for clicks in tests).
+    #[cfg(test)]
+    pub(crate) fn set_shift(&mut self, shift: bool) {
+        self.keys.shift = shift;
+    }
+
     /// `Player.canEat`.
     pub fn can_eat(&self, can_always_eat: bool) -> bool {
         self.abilities.invulnerable || can_always_eat || self.food < 20

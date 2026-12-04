@@ -128,6 +128,28 @@ pub fn nbt_to_json(tag: &Tag) -> Value {
     }
 }
 
+/// A boolean attribute's entry applied to `subject`: a bare value overrides; else
+/// `{"modifier": name, "argument": b}` with `BooleanModifier`'s names (an entry
+/// that can't be read leaves the subject).
+fn boolean_entry(subject: bool, entry: &Value) -> bool {
+    if let Some(b) = truthy(entry) {
+        return b;
+    }
+    let Some(argument) = entry.get("argument").and_then(truthy) else {
+        return subject;
+    };
+    match entry.get("modifier").and_then(Value::as_str) {
+        Some("override") => argument,
+        Some("and") => argument && subject,
+        Some("nand") => !argument || !subject,
+        Some("or") => argument || subject,
+        Some("nor") => !argument && !subject,
+        Some("xor") => argument ^ subject,
+        Some("xnor") => argument == subject,
+        _ => subject,
+    }
+}
+
 /// A boolean from a file (true/false) or from the network (a byte).
 pub fn truthy(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))
@@ -142,6 +164,21 @@ fn definition(registry: &str, entry: &RegistryEntry, local: &LocalRegistries) ->
 }
 
 impl Environment {
+    /// `gameplay/water_evaporates` in the biome with network id `biome`: the dimension
+    /// type's value (false where it sets none), then the biome's entry on it. No
+    /// timeline of vanilla's data sets it; timelines aren't read.
+    pub fn water_evaporates(&self, biome: Option<u16>) -> bool {
+        const ID: &str = "minecraft:gameplay/water_evaporates";
+        let mut value = self.attributes.get(ID).is_some_and(|e| boolean_entry(false, e));
+        if let Some(e) = biome
+            .and_then(|b| self.biomes.get(usize::from(b)))
+            .and_then(|b| b.attributes.get(ID))
+        {
+            value = boolean_entry(value, e);
+        }
+        value
+    }
+
     /// The environment of the dimension type with network id `dimension_type`, from
     /// the configuration's registries and tags.
     pub fn resolve(
@@ -353,6 +390,36 @@ mod tests {
     use super::*;
     use ruthenium_protocol::nbt::Compound;
     use serde_json::json;
+
+    /// The dimension type's value, then the biome's entry on it; a byte from the
+    /// network reads as a boolean.
+    #[test]
+    fn water_evaporates_by_dimension_then_biome() {
+        let id = "minecraft:gameplay/water_evaporates";
+        let mut e = Environment::default();
+        assert!(!e.water_evaporates(None));
+        e.attributes.insert(id.into(), json!(1));
+        assert!(e.water_evaporates(None));
+        let biome = |attributes| BiomeLook {
+            attributes,
+            ..BiomeLook::default()
+        };
+        e.biomes = vec![
+            biome(Value::Null),
+            biome(json!({id: false})),
+            biome(json!({id: {"modifier": "and", "argument": false}})),
+            biome(json!({id: {"modifier": "xor", "argument": true}})),
+            biome(json!({id: {"modifier": "nor", "argument": false}})),
+        ];
+        let at = |e: &Environment, b| e.water_evaporates(Some(b));
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|b| at(&e, b)),
+            [true, false, false, false, false]
+        );
+        assert!(at(&e, 9), "an unknown biome keeps the dimension's");
+        e.attributes.clear();
+        assert_eq!([at(&e, 3), at(&e, 4)], [true, true]);
+    }
 
     fn entry(id: &str, data: Option<Tag>) -> RegistryEntry {
         RegistryEntry {

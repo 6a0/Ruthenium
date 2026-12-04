@@ -766,7 +766,7 @@ fn potion(w: &mut World<'_>, p: &mut LocalPlayer, hand: Hand, hit: &BlockHit) ->
 /// without materials keeps the stack and gets the new item unless they have one
 /// already; else one of the stack is used and the new item replaces it if it was the
 /// last, or goes into the inventory.
-fn filled_result(p: &mut LocalPlayer, hand: Hand, made: Stack) {
+pub(crate) fn filled_result(p: &mut LocalPlayer, hand: Hand, made: Stack) {
     if p.infinite_materials() {
         let has = (0..crate::inventory::SIZE).any(|i| {
             let s = p.inventory.get(i);
