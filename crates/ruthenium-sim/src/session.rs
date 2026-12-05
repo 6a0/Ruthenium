@@ -1573,6 +1573,7 @@ impl Game {
             &self.teams,
             &self.configured.registries,
             level,
+            self.sounds.handle(),
         );
         self.publisher.publish_level(&mut w.level);
         w.entities.refresh_names(&self.teams, &self.scoreboard);

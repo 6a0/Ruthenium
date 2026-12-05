@@ -10,6 +10,17 @@ use ruthenium_data::v26_3::registries as data;
 /// A registry's tags: each tag's id and its elements' ids.
 pub type RegistryTags = Vec<(String, Vec<u32>)>;
 
+/// The post effects there are (`ShaderManager.getAvailablePostEffects`, the post chains
+/// loaded): vanilla's five, which Ruthenium draws with its own shaders. A pack's
+/// `post_effect` files are never read (PLAN D5), so they add none and change none.
+pub const POST_EFFECTS: [&str; 5] = [
+    "minecraft:blur",
+    "minecraft:creeper",
+    "minecraft:entity_outline",
+    "minecraft:invert",
+    "minecraft:spider",
+];
+
 /// What the crosshair is on (`Minecraft.hitResult`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Target {

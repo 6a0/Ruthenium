@@ -50,6 +50,24 @@ pub(super) struct GameSuggest {
     dirty: bool,
     /// The player list's and the teams' revisions the data was made at.
     revs: (u64, u64),
+    /// The sound events' names (`getAvailableSounds`), of the sounds' generation (none:
+    /// not made yet).
+    sounds: Option<(u64, Arc<Vec<String>>)>,
+}
+
+/// `SoundManager.getAvailableSounds`: every event the packs' `sounds.json` files give
+/// (the registry of the sound manager, a pack's own namespaces included), sorted. Without
+/// sound (`--sound off`, no device) or before they have loaded, the game's own events.
+pub fn available_sounds(events: Option<&ruthenium_audio::events::SoundEvents>) -> Vec<String> {
+    let mut names: Vec<String> = match events {
+        Some(e) if !e.is_empty() => e.names().map(str::to_owned).collect(),
+        _ => ruthenium_data::v26_3::registries::SoundEvent::NAMES
+            .iter()
+            .map(|&s| s.to_owned())
+            .collect(),
+    };
+    names.sort_unstable();
+    names
 }
 
 fn lock(m: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -121,7 +139,16 @@ impl GameSuggest {
         teams: &crate::entity::Teams,
         registries: &[(String, Vec<RegistryEntry>)],
         permission_level: i32,
+        sound: &ruthenium_audio::SoundHandle,
     ) {
+        // The sounds in use change with a resource reload (a server's packs).
+        let events = sound.events();
+        let generation = events.as_ref().map_or(0, |(g, _)| *g);
+        if self.sounds.as_ref().is_none_or(|(g, _)| *g != generation) {
+            let names = available_sounds(events.as_ref().map(|(_, e)| &**e));
+            self.sounds = Some((generation, Arc::new(names)));
+            self.dirty = true;
+        }
         let revs = (players.rev(), teams.rev());
         let selectors = permission_level >= 2;
         let unchanged = !self.dirty
@@ -149,15 +176,16 @@ impl GameSuggest {
                     .collect(),
             ),
             tags: Arc::new(self.tags.clone()),
-            // (The sound events the game has, as the sound manager's are when no pack
-            // adds any.)
-            sounds: Arc::new(
-                ruthenium_data::v26_3::registries::SoundEvent::NAMES
-                    .iter()
-                    .map(|&s| s.to_owned())
-                    .collect(),
-            ),
-            post_effects: Vec::new(),
+            sounds: self
+                .sounds
+                .as_ref()
+                .map_or_else(Arc::default, |(_, names)| names.clone()),
+            // `getAvailablePostEffects`: the post effects Ruthenium draws, its own and
+            // never a pack's (PLAN D5).
+            post_effects: crate::command::source::POST_EFFECTS
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
             target: Target::None,
         };
         lock(&self.shared).data = Some(Arc::new(SuggestData {
@@ -174,5 +202,70 @@ impl GameSuggest {
         let mut s = lock(&self.shared);
         s.data = None;
         s.answers.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruthenium_assets::Limits;
+    use ruthenium_audio::events::{SoundEvents, SoundsJson};
+
+    /// `getAvailableSounds` is the sound manager's events: a pack's own namespace's with
+    /// vanilla's, sorted; without loaded sounds, the game's own.
+    #[test]
+    fn available_sounds_are_the_packs_events() {
+        let (events, _) = SoundEvents::load(
+            [
+                ("minecraft", r#"{"ui.button.click":{"sounds":["a"]}}"#),
+                (
+                    "custom",
+                    r#"{"test.beep":{"sounds":["custom:beep"]},"z":{}}"#,
+                ),
+            ]
+            .map(|(namespace, json)| SoundsJson {
+                namespace,
+                pack: "test",
+                bytes: json.as_bytes(),
+                limits: Limits::trusted(),
+            }),
+            |_| true,
+        );
+        assert_eq!(
+            available_sounds(Some(&events)),
+            ["custom:test.beep", "custom:z", "minecraft:ui.button.click"]
+        );
+        let own = available_sounds(None);
+        assert_eq!(
+            own.len(),
+            ruthenium_data::v26_3::registries::SoundEvent::NAMES.len()
+        );
+        assert!(own.is_sorted());
+        assert_eq!(available_sounds(Some(&SoundEvents::default())), own);
+    }
+
+    /// The data handed to the chat screen has the sounds and the five post effects.
+    #[test]
+    fn the_data_has_the_sounds_and_post_effects() {
+        let mut s = GameSuggest::default();
+        s.sync(
+            &crate::entity::PlayerInfos::default(),
+            &crate::entity::Teams::default(),
+            &[],
+            0,
+            &ruthenium_audio::SoundHandle::off(),
+        );
+        let data = lock(&s.shared).data.clone().unwrap();
+        assert_eq!(*data.source.sounds, available_sounds(None));
+        assert_eq!(
+            data.source.post_effects,
+            [
+                "minecraft:blur",
+                "minecraft:creeper",
+                "minecraft:entity_outline",
+                "minecraft:invert",
+                "minecraft:spider"
+            ]
+        );
     }
 }

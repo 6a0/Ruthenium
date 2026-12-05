@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::engine::{Engine, EntityState, InstanceId, PlayResult, SoundInstance};
+use crate::events::SoundEvents;
 use crate::files::SoundFiles;
 use crate::output::Output;
 use crate::source::{SoundSource, Volumes};
@@ -97,6 +98,13 @@ impl SoundHandle {
 
     pub fn is_active(&self, id: InstanceId) -> bool {
         self.lock().is_some_and(|e| e.is_active(id))
+    }
+
+    /// The events of the sounds in use, with their generation (each reload of the sounds
+    /// makes a new one): none without sound, or before the first sounds have loaded.
+    pub fn events(&self) -> Option<(u64, Arc<SoundEvents>)> {
+        let e = self.lock()?;
+        (e.generation() > 0).then(|| (e.generation(), e.shared_events()))
     }
 
     /// Where the listener is, for sounds delayed by their distance.

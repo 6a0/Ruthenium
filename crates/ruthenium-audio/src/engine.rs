@@ -273,6 +273,11 @@ impl Engine {
         &self.events
     }
 
+    /// The events in use, shared (for the names commands suggest).
+    pub fn shared_events(&self) -> Arc<SoundEvents> {
+        self.events.clone()
+    }
+
     /// A mixer's rings: the output is open. What played before is stopped (vanilla
     /// reloads its sound engine for a new device).
     pub fn attach(&mut self, link: MixerLink) {
