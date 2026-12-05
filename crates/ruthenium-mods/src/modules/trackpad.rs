@@ -11,8 +11,9 @@ use crate::profile::Profile;
 use ruthenium_ui::modern::Symbol;
 
 /// Counts of motion (pixels of the mouse's own) that take the dot three quarters of the
-/// way to the edge (`tanh(1)`): a quick turn, 36 degrees (a tenth of a full one) at the
-/// default sensitivity's 0.15 degrees a count.
+/// way to the edge (`tanh(1)`) at the Sensitivity setting's 100%: a quick turn, 36
+/// degrees (a tenth of a full one) at the game's default sensitivity's 0.15 degrees a
+/// count.
 const REACH: f32 = 240.0;
 /// The Return Speed setting's rates: the share of the push that goes each second is
 /// `1 - exp(-rate)`.
@@ -106,7 +107,14 @@ impl Trackpad {
         }
         let rate = RATES[state.values.get(MOUSE_RETURN).copied().unwrap_or(1).min(2)];
         self.aspect = aspect(state.values.get(MOUSE_SHAPE).copied().unwrap_or(0));
-        self.step(motion, dt, rate);
+        let gain = sensitivity(
+            state
+                .values
+                .get(MOUSE_SENSITIVITY)
+                .copied()
+                .unwrap_or(SENSITIVITY_DEFAULT),
+        );
+        self.step(motion.map(|m| m * f64::from(gain)), dt, rate);
     }
 
     /// Where the dot is: -1 to 1 across and down from the middle, never at the edge (of
@@ -147,10 +155,31 @@ pub(crate) struct MouseMovement;
 const MOUSE_SIZE: usize = 0;
 const MOUSE_DOT: usize = 1;
 const MOUSE_RETURN: usize = 2;
-const MOUSE_TRAIL: usize = 3;
-const MOUSE_SHAPE: usize = 4;
-const MOUSE_POINTER: usize = 5;
-const MOUSE_POINTER_SIZE: usize = 6;
+const MOUSE_SENSITIVITY: usize = 3;
+const MOUSE_TRAIL: usize = 4;
+const MOUSE_SHAPE: usize = 5;
+const MOUSE_POINTER: usize = 6;
+const MOUSE_POINTER_SIZE: usize = 7;
+
+/// The Sensitivity setting: how far the dot goes for the same motion, 25% to 400% of
+/// [`REACH`]'s; 100% by default.
+const SENSITIVITY: Kind = Kind::Slider {
+    min: 25,
+    max: 400,
+    step: 5,
+    suffix: "%",
+};
+const SENSITIVITY_DEFAULT: usize = (100 - 25) / 5;
+
+/// What the motion is multiplied by for the Sensitivity setting's value.
+fn sensitivity(value: usize) -> f32 {
+    match SENSITIVITY {
+        Kind::Slider { min, max, step, .. } => {
+            (min + value.min(1000) as i32 * step).clamp(min, max) as f32 / 100.0
+        }
+        _ => 1.0,
+    }
+}
 
 /// The Pointer Size setting: whole units from 2 to 10.
 const POINTER_SIZE: Kind = Kind::Slider {
@@ -410,7 +439,7 @@ impl HudModule for MouseMovement {
         Placement::new(Anchor::BottomRight, -4.0, -74.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 7] = [
+        const SETTINGS: [SettingDef; 8] = [
             SettingDef {
                 // 58 units: as wide as the keystrokes.
                 default: 13,
@@ -436,6 +465,13 @@ impl HudModule for MouseMovement {
                     "How fast the dot comes back to the middle",
                     &[("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")],
                 )
+            },
+            SettingDef {
+                key: "sensitivity",
+                label: "Sensitivity",
+                detail: "How far the dot moves for the same turn",
+                kind: SENSITIVITY,
+                default: SENSITIVITY_DEFAULT,
             },
             SettingDef::switch("trail", "Trail", "Where the dot was a moment ago", true),
             SettingDef::choice(
@@ -675,6 +711,21 @@ mod tests {
         fast.frame(&fast_profile, [0.0, 0.0], 0.2);
         pad.frame(&profile, [0.0, 0.0], 0.2);
         assert!(fast.dot()[0] < pad.dot()[0]);
+        // The sensitivity is the setting's: 100% by default, at 200% a count of motion
+        // goes as far as two at 100%.
+        let mut once = Trackpad::new();
+        once.frame(&profile, [20.0, 0.0], 0.0);
+        let mut plain = Trackpad::new();
+        plain.step([20.0, 0.0], 0.0, 6.0);
+        assert_eq!(once.dot(), plain.dot());
+        let mut doubled = profile.clone();
+        doubled.state_mut(index()).values[MOUSE_SENSITIVITY] = (200 - 25) / 5;
+        let (mut twice, mut double) = (Trackpad::new(), Trackpad::new());
+        twice.frame(&doubled, [20.0, 0.0], 0.0);
+        double.frame(&profile, [40.0, 0.0], 0.0);
+        assert_eq!(twice.dot(), double.dot());
+        assert!(twice.dot()[0] > once.dot()[0]);
+        assert_eq!([0, 15, 75, 999].map(sensitivity), [0.25, 1.0, 4.0, 4.0]);
         profile.state_mut(index()).enabled = false;
         pad.frame(&profile, [0.0, 0.0], 0.0);
         assert_eq!(pad, Trackpad::new());
@@ -682,11 +733,11 @@ mod tests {
         let mut p = Profile::default();
         let s = p.state_mut(index());
         s.enabled = true;
-        s.values = vec![20, 0x80CF_2846, 0, 0, 1, 1, 6];
+        s.values = vec![20, 0x80CF_2846, 0, 35, 0, 1, 1, 6];
         let text = p.to_toml();
         assert!(
             text.contains(
-                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\ntrail = false\nshape = \"square\"\npointer = \"circle\"\npointer_size = 8\n"
+                "[hud.mouse_movement]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-4.0, -74.0], scale = 1.0 }\nsize = 72\ndot_color = \"#80CF2846\"\nreturn = \"slow\"\nsensitivity = 200\ntrail = false\nshape = \"square\"\npointer = \"circle\"\npointer_size = 8\n"
             ),
             "{text}"
         );
@@ -728,11 +779,11 @@ mod tests {
             trackpad: Some(&pad),
             ..HudCtx::empty(&names)
         };
-        let (size, quads) = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0, 0, 2]);
+        let (size, quads) = drawn(&cx, &[32, 0xFF55_FF55, 1, 15, 1, 0, 0, 2]);
         assert_eq!(size, Some([96.0, 48.0]));
         // Square, as it was.
         assert_eq!(
-            drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 1, 0, 2]).0,
+            drawn(&cx, &[32, 0xFF55_FF55, 1, 15, 1, 1, 0, 2]).0,
             Some([96.0, 96.0])
         );
         assert!(
@@ -794,7 +845,7 @@ mod tests {
                 ..HudCtx::empty(&names)
             };
             // The alpha of all the streak's corners, summed.
-            let quads = drawn(&cx, &[32, 0xFF55_FF55, 1, 1, 0, 0, 2]).1;
+            let quads = drawn(&cx, &[32, 0xFF55_FF55, 1, 15, 1, 0, 0, 2]).1;
             let streak = &quads[1..quads.len() - 1];
             streak.iter().flat_map(alphas).map(u32::from).sum::<u32>()
         };
@@ -804,7 +855,7 @@ mod tests {
         assert_eq!((later.trail(), later.dot()), (pad.trail(), pad.dot()));
         assert!(tail(&later) < tail(&pad), "{} {}", tail(&later), tail(&pad));
         // Without the trail: the square alone.
-        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 0, 0, 0, 2]).1.len(), 2);
+        assert_eq!(drawn(&cx, &[32, 0xFF55_FF55, 1, 15, 0, 0, 0, 2]).1.len(), 2);
         // Out of a world nothing, but in the editor, its streak and all.
         let away = HudCtx::empty(&names);
         assert_eq!(drawn(&away, &values).0, None);
@@ -826,13 +877,13 @@ mod tests {
         };
         let right = 58.0 - INSET;
         // A larger square: 8 units, still as far right as the pad lets it.
-        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 1, 0, 0, 6]);
+        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 15, 1, 0, 0, 6]);
         assert_eq!(quads.len(), 2);
         let [x0, y0, x1, y1] = quads[1].rect;
         assert_eq!((x1 - x0, y1 - y0), (8.0, 8.0));
         assert!((x1 - right).abs() < 0.01);
         // A round: 8 units across, solid inside, its edge fading out.
-        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 1, 0, 1, 6]);
+        let (_, quads) = drawn(&cx, &[13, 0xFFFF_A05A, 1, 15, 1, 0, 1, 6]);
         assert_eq!(quads.len(), 1 + 2 * ROUND);
         let dot = &quads[1..];
         assert!(dot.iter().all(|q| q.is_shape() && q.color == 0xFFFF_A05A));
@@ -855,7 +906,7 @@ mod tests {
             trackpad: Some(&pad),
             ..HudCtx::empty(&names)
         };
-        let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 1, 0, 1, 6]);
+        let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 15, 1, 0, 1, 6]);
         let (streak, head) = quads[1..].split_at(quads.len() - 1 - 2 * ROUND);
         let centre = head[0].corners()[0];
         let last = streak
@@ -904,7 +955,7 @@ mod tests {
             ..HudCtx::empty(&names)
         };
         for pointer in [0, 1] {
-            let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 1, 0, pointer, 8]);
+            let (_, quads) = drawn(&cx, &[32, 0xFFFF_A05A, 1, 15, 1, 0, pointer, 8]);
             // (The pointer last: a square, or a round's pieces.)
             let head = if pointer == 1 { 2 * ROUND } else { 1 };
             let streak = &quads[1..quads.len() - head];
