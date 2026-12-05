@@ -879,11 +879,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     // The HUD's modules are off unless a profile says otherwise: none is read where
     // the settings are not.
     let kept_in = data_dir.as_ref().filter(|_| kept);
-    menu.set_hud_profile(
-        opts.hud_profile
-            .clone()
-            .or_else(|| kept_in.map(|d| crate::menu::hud_profile_path(d))),
-    );
+    match (&opts.hud_profile, kept_in) {
+        // (One file, named: the profiles beside it can be switched to.)
+        (Some(path), _) => menu.set_hud_profile(Some(path.clone())),
+        (None, Some(d)) => menu.set_hud_profiles(crate::menu::hud_profiles_dir(d)),
+        (None, None) => menu.set_hud_profile(None),
+    }
     menu.set_playtime_path(kept_in.map(|d| crate::menu::playtime_path(d)));
     ruthenium_sim::menu::creative::hotbars::set_path(
         data_dir.as_ref().map(|d| d.join("hotbar.nbt")),

@@ -5,7 +5,9 @@
 //! schema = 2
 //!
 //! [profile]
-//! name = "default"
+//! name = "PvP"
+//! icon = "minecraft:diamond_sword"
+//! servers = ["play.example.org", "*.example.net"]
 //!
 //! [hud.fps]
 //! enabled = true
@@ -25,6 +27,9 @@
 //! schema-1 file's module that was off is read as on, where it starts and with its
 //! settings as they start (what showed then), and a Boss Bar that was on with its old
 //! Hide setting as off.
+//!
+//! A profile's `icon` is an item's id, which its slab shows; `servers` are the addresses
+//! (see [`server_matches`]) on which it is used of itself.
 
 use crate::module::{HudModule, Kind, MODULES, SettingDef};
 use crate::place::{Anchor, Placement, clamp_scale};
@@ -32,8 +37,17 @@ use crate::place::{Anchor, Placement, clamp_scale};
 /// The file's layout version; a change that old versions would misread raises it.
 pub const SCHEMA: i64 = 2;
 
-/// The profile every installation starts with.
-pub const DEFAULT_NAME: &str = "default";
+/// The profile every installation starts with: its name, and its file's.
+pub const DEFAULT_NAME: &str = "Default";
+pub const DEFAULT_STEM: &str = "default";
+
+/// The longest a profile's name is, in characters.
+pub const NAME_MAX: usize = 32;
+/// How many servers a profile lists at most, and the longest a server's address is.
+pub const SERVERS_MAX: usize = 32;
+const SERVER_MAX: usize = 255;
+/// The port a server's address means when it names none.
+const DEFAULT_PORT: u16 = 25565;
 
 /// The furthest from its anchor a file can put a module, in GUI units.
 const MAX_OFFSET: f32 = 16_384.0;
@@ -114,6 +128,11 @@ pub fn text_clean(text: &str, max: usize) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
     pub name: String,
+    /// The item its slab shows (`minecraft:diamond_sword`), if one was chosen.
+    pub icon: Option<String>,
+    /// The servers it is used on of itself, as the player wrote them (see
+    /// [`server_matches`]).
+    pub servers: Vec<String>,
     /// By the modules' places in [`MODULES`].
     states: Vec<ModuleState>,
     /// What each module's table held besides.
@@ -129,6 +148,8 @@ impl Default for Profile {
     fn default() -> Profile {
         Profile {
             name: DEFAULT_NAME.into(),
+            icon: None,
+            servers: Vec::new(),
             states: MODULES
                 .iter()
                 .map(|m| ModuleState::default_of(*m))
@@ -270,8 +291,30 @@ impl Profile {
         let mut profile = Profile::default();
         if let Some(toml::Value::Table(p)) = rest.get_mut("profile") {
             match p.remove("name") {
-                Some(toml::Value::String(name)) if !name.is_empty() => profile.name = name,
+                // (Before profiles had names of their own, every file was "default".)
+                Some(toml::Value::String(name)) if name == DEFAULT_STEM => {}
+                Some(toml::Value::String(name)) => {
+                    if let Some(name) = text_clean(&name, NAME_MAX) {
+                        profile.name = name;
+                    }
+                }
                 _ => {}
+            }
+            match p.remove("icon") {
+                Some(toml::Value::String(icon)) => profile.icon = item_id_clean(&icon),
+                Some(other) => {
+                    p.insert("icon".into(), other);
+                }
+                None => {}
+            }
+            match p.remove("servers") {
+                Some(toml::Value::Array(listed)) => {
+                    profile.servers = servers_clean(listed.iter().filter_map(toml::Value::as_str));
+                }
+                Some(other) => {
+                    p.insert("servers".into(), other);
+                }
+                None => {}
             }
             if p.is_empty() {
                 rest.remove("profile");
@@ -345,6 +388,19 @@ impl Profile {
             "\n[profile]\nname = {}\n",
             toml::Value::String(self.name.clone())
         ));
+        if let Some(icon) = &self.icon {
+            s.push_str(&format!("icon = {}\n", toml::Value::String(icon.clone())));
+        }
+        let servers: Vec<String> = self
+            .servers
+            .iter()
+            .map(|a| toml::Value::String(a.clone()).to_string())
+            .collect();
+        s.push_str(&format!(
+            "# Used of itself on joining one of these (\"*.example.org\": it and its subdomains).\n\
+             servers = [{}]\n",
+            servers.join(", ")
+        ));
         if let Some(toml::Value::Table(p)) = self.rest.get("profile") {
             lines(p, &mut s);
         }
@@ -410,6 +466,158 @@ impl Profile {
     pub fn reset_placement(&mut self, module: usize) {
         self.states[module].placement = MODULES[module].default_placement();
     }
+
+    /// How many modules it has on.
+    pub fn modules_on(&self) -> usize {
+        self.states.iter().filter(|s| s.enabled).count()
+    }
+
+    /// Whether it is used of itself on the server at `address`.
+    pub fn used_on(&self, address: &str) -> bool {
+        self.servers.iter().any(|p| server_matches(p, address))
+    }
+}
+
+/// An item's id as a profile keeps it for its icon: `namespace:path` in lower case
+/// (`minecraft:` when none is written); `None` for what is no id.
+pub fn item_id_clean(id: &str) -> Option<String> {
+    let id = id.trim().to_ascii_lowercase();
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", &id));
+    let ok = |s: &str, extra: &[char]| {
+        !s.is_empty()
+            && s.chars().all(|c| {
+                c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || "_-.".contains(c)
+                    || extra.contains(&c)
+            })
+    };
+    (ok(namespace, &[]) && ok(path, &['/']) && id.len() <= 128)
+        .then(|| format!("{namespace}:{path}"))
+}
+
+/// A server's address split for matching: its host in lower case without a final dot,
+/// and its port (`None`: none written). An IPv6 host is in brackets, as typed.
+fn host_port(address: &str) -> (String, Option<u16>) {
+    let a = address.trim().to_ascii_lowercase();
+    let (host, port) = match a.rsplit_once(':') {
+        // (`::1` without brackets is all host.)
+        Some((h, p)) if !h.contains(':') || h.ends_with(']') => match p.parse::<u16>() {
+            Ok(p) => (h.to_owned(), Some(p)),
+            Err(_) => (a.clone(), None),
+        },
+        _ => (a.clone(), None),
+    };
+    (host.trim_end_matches('.').to_owned(), port)
+}
+
+/// Whether `pattern`, a server a profile lists, takes in the server at `address` (as the
+/// player typed it in the server list). Case and a final dot do not count; an address
+/// without a port is on 25565. A pattern without a port takes any port; one that starts
+/// with `*.` takes in its domain and every name under it (`*.example.org`: example.org
+/// and play.example.org).
+pub fn server_matches(pattern: &str, address: &str) -> bool {
+    let (host, port) = host_port(address);
+    let (want, want_port) = host_port(pattern);
+    if host.is_empty() || want.is_empty() {
+        return false;
+    }
+    if want_port.is_some_and(|p| p != port.unwrap_or(DEFAULT_PORT)) {
+        return false;
+    }
+    match want.strip_prefix("*.") {
+        Some(domain) if !domain.is_empty() => {
+            host == domain || host.strip_suffix(domain).is_some_and(|h| h.ends_with('.'))
+        }
+        _ => host == want,
+    }
+}
+
+/// Servers as a profile keeps them: without spaces, at most [`SERVERS_MAX`], each once
+/// (whatever its case), none empty or over 255 characters.
+pub fn servers_clean<'a>(listed: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for s in listed {
+        let s: String = s
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        if s.is_empty() || s.len() > SERVER_MAX {
+            continue;
+        }
+        if kept.iter().any(|k| k.eq_ignore_ascii_case(&s)) {
+            continue;
+        }
+        kept.push(s);
+        if kept.len() == SERVERS_MAX {
+            break;
+        }
+    }
+    kept
+}
+
+/// Servers as the player types them in one line: split at commas, semicolons and spaces.
+pub fn servers_from_line(line: &str) -> Vec<String> {
+    servers_clean(line.split([',', ';', ' ']))
+}
+
+/// The servers in one line, as [`servers_from_line`] reads them back.
+pub fn servers_line(servers: &[String]) -> String {
+    servers.join(", ")
+}
+
+/// A file's name (without `.toml`) for a profile called `name`: its letters and digits
+/// in lower case, other runs as one `_`, at most 32 characters; "profile" when nothing
+/// is left; with `_2`, `_3`... after it while `taken` says the name is in use. Never a
+/// name Windows keeps for itself.
+pub fn file_stem(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut stem = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if stem.len() >= 32 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            stem.push(c);
+        } else if !stem.is_empty() && !stem.ends_with('_') {
+            stem.push('_');
+        }
+    }
+    let mut stem = stem.trim_end_matches('_').to_owned();
+    const RESERVED: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if stem.is_empty() {
+        stem = "profile".into();
+    } else if RESERVED.contains(&stem.as_str()) {
+        stem = format!("{stem}_profile");
+    }
+    let mut candidate = stem.clone();
+    let mut n = 2;
+    while taken(&candidate) {
+        candidate = format!("{stem}_{n}");
+        n += 1;
+    }
+    candidate
+}
+
+/// A name for a profile that is none of `names` (whatever the case): `base`, else
+/// `base 2`, `base 3`..., at most [`NAME_MAX`] characters.
+pub fn unique_name<'a>(base: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
+    let free = |n: &str| !names.clone().any(|m| m.eq_ignore_ascii_case(n));
+    let base: String = base.chars().take(NAME_MAX).collect();
+    if free(&base) {
+        return base;
+    }
+    (2..)
+        .map(|k| {
+            let tail = format!(" {k}");
+            let room = NAME_MAX.saturating_sub(tail.chars().count());
+            let head: String = base.chars().take(room).collect();
+            format!("{}{tail}", head.trim_end())
+        })
+        .find(|n| free(n))
+        .unwrap_or(base)
 }
 
 #[cfg(test)]
@@ -561,6 +769,112 @@ mod tests {
         assert!(text.contains("color = \"#FFAA00\"\n"), "{text}");
         assert!(text.contains("color = \"#80FF0000\"\n"), "{text}");
         assert_eq!(Profile::parse(&text), Ok(p));
+    }
+
+    #[test]
+    fn a_profiles_name_icon_and_servers_come_back_from_its_file() {
+        let mut p = Profile::default();
+        assert_eq!(p.name, "Default");
+        p.name = "PvP".into();
+        p.icon = Some("minecraft:diamond_sword".into());
+        p.servers = vec!["play.example.org".into(), "*.example.net:25566".into()];
+        let text = p.to_toml();
+        assert!(
+            text.contains("[profile]\nname = \"PvP\"\nicon = \"minecraft:diamond_sword\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("servers = [\"play.example.org\", \"*.example.net:25566\"]\n"),
+            "{text}"
+        );
+        assert_eq!(Profile::parse(&text), Ok(p));
+        // The old files' name is the default's; what is no item or no server is left
+        // out, and what is no list kept as it was.
+        let p = Profile::parse(
+            "[profile]\nname = \"default\"\nicon = \"Diamond Sword\"\n\
+             servers = [\" a.org \", \"\", \"A.ORG\", 3, \"b.org\"]\n",
+        )
+        .unwrap();
+        assert_eq!((p.name.as_str(), &p.icon), ("Default", &None));
+        assert_eq!(p.servers, ["a.org", "b.org"]);
+        let p =
+            Profile::parse("[profile]\nicon = \"TOTEM_of_undying\"\nservers = \"x\"\n").unwrap();
+        assert_eq!(p.icon.as_deref(), Some("minecraft:totem_of_undying"));
+        assert!(p.servers.is_empty());
+        assert!(p.to_toml().contains("servers = []\n"));
+        // (The text that was no list, kept beside; written after the profile's own.)
+        let text = p.to_toml();
+        assert!(text.contains("servers = \"x\""), "{text}");
+    }
+
+    #[test]
+    fn servers_match_by_host_port_and_wildcard() {
+        let yes = [
+            ("play.example.org", "play.example.org"),
+            ("play.example.org", "PLAY.Example.org."),
+            ("play.example.org", "play.example.org:25570"),
+            ("play.example.org:25565", "play.example.org"),
+            ("*.example.org", "example.org"),
+            ("*.example.org", "eu.play.example.org:1234"),
+            ("127.0.0.1:25566", "127.0.0.1:25566"),
+            ("[::1]", "[::1]:25565"),
+        ];
+        let no = [
+            ("play.example.org", "example.org"),
+            ("play.example.org:25566", "play.example.org"),
+            ("*.example.org", "badexample.org"),
+            ("*.example.org", "example.org.evil.net"),
+            ("example.org", "play.example.org"),
+            ("", "example.org"),
+            ("*.", "example.org"),
+        ];
+        for (pattern, address) in yes {
+            assert!(server_matches(pattern, address), "{pattern} {address}");
+        }
+        for (pattern, address) in no {
+            assert!(!server_matches(pattern, address), "{pattern} {address}");
+        }
+        assert_eq!(
+            servers_from_line(" a.org, b.org;c.org  a.ORG ,,"),
+            ["a.org", "b.org", "c.org"]
+        );
+        assert_eq!(
+            servers_line(&servers_from_line("a.org b.org")),
+            "a.org, b.org"
+        );
+        let p = Profile {
+            servers: servers_from_line("*.hypixel.net"),
+            ..Profile::default()
+        };
+        assert!(p.used_on("mc.hypixel.net") && !p.used_on("localhost"));
+    }
+
+    #[test]
+    fn a_profiles_file_name_comes_from_its_name_and_is_free() {
+        let none = |_: &str| false;
+        assert_eq!(file_stem("PvP Ranked!", none), "pvp_ranked");
+        assert_eq!(file_stem("  ", none), "profile");
+        assert_eq!(file_stem("Ünïcode ☆", none), "n_code");
+        assert_eq!(file_stem("con", none), "con_profile");
+        assert_eq!(file_stem(&"x".repeat(50), none).len(), 32);
+        let taken = |s: &str| ["pvp", "pvp_2"].contains(&s);
+        assert_eq!(file_stem("PvP", taken), "pvp_3");
+        let names = ["PvP", "pvp 2", "Building"];
+        assert_eq!(unique_name("PvP", names.iter().copied()), "PvP 3");
+        assert_eq!(unique_name("New", names.iter().copied()), "New");
+        let long = "y".repeat(40);
+        let n = unique_name(&long, [&*"y".repeat(32)].into_iter());
+        assert_eq!((n.chars().count(), n.ends_with(" 2")), (32, true));
+        assert_eq!(
+            item_id_clean("minecraft:Stone"),
+            Some("minecraft:stone".into())
+        );
+        assert_eq!(
+            item_id_clean("my_pack:icons/star"),
+            Some("my_pack:icons/star".into())
+        );
+        assert_eq!(item_id_clean("a b"), None);
+        assert_eq!(item_id_clean(":x"), None);
     }
 
     #[test]

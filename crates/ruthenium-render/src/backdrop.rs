@@ -210,6 +210,50 @@ impl Layer {
     }
 }
 
+/// The items a menu shows over the world, drawn over nothing in a pass of their own
+/// (one with a depth attachment, which the window's pass lacks while the world is
+/// blurred behind a menu) and laid over the menu as its layer is.
+#[derive(Debug)]
+pub struct Icons {
+    target: Target,
+    format: vk::Format,
+}
+
+impl Icons {
+    pub fn new(
+        textures: &mut TextureTable,
+        format: vk::Format,
+        extent: vk::Extent2D,
+    ) -> Result<Icons, Error> {
+        Ok(Icons {
+            target: Target::new(textures, format, extent)?,
+            format,
+        })
+    }
+
+    pub fn destroy(self, textures: &mut TextureTable) {
+        textures.destroy(self.target.id);
+    }
+
+    pub fn matches(&self, format: vk::Format, extent: vk::Extent2D) -> bool {
+        self.format == format && self.target.extent == extent
+    }
+
+    /// What the items are drawn into, cleared to nothing first.
+    pub fn id(&self) -> TextureId {
+        self.target.id
+    }
+
+    /// The push constants that lay them over the window ([`PipelineId::Layer`]), opaque
+    /// and sharp.
+    pub fn push(&self) -> [u8; PUSH] {
+        let mut b = blur_push(&self.target, [1.0, 0.0], 4);
+        b[32..36].copy_from_slice(&self.target.id.index().to_ne_bytes());
+        b[36..40].copy_from_slice(&0f32.to_ne_bytes());
+        b
+    }
+}
+
 impl Backdrop {
     /// Creates the images. Call before the texture table's `begin_frame`, so this frame's
     /// set already holds them.

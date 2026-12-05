@@ -267,6 +267,9 @@ pub struct Settings {
     /// most [`RECENT`]). Kept here, not in a HUD profile: they are the player's, whatever
     /// profile is in use.
     pub recent_colours: Vec<u32>,
+    /// The HUD profile the player chose (its file's name under `config/profiles`,
+    /// without `.toml`): the one in use but where a profile is for the server joined.
+    pub hud_profile: String,
 }
 
 /// Skin Customization: the parts of the skin shown (`PlayerModelPart`'s bits: cape,
@@ -394,6 +397,7 @@ impl Default for Settings {
             allow_server_listing: true,
             chat: ChatOptions::default(),
             recent_colours: Vec::new(),
+            hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
         }
     }
 }
@@ -878,6 +882,12 @@ impl Settings {
                 }
                 recent
             },
+            hud_profile: section("profiles")
+                .and_then(|t| t.get("chosen"))
+                .and_then(toml::Value::as_str)
+                .filter(|s| crate::menu::profile_stem_ok(s))
+                .unwrap_or(ruthenium_mods::profile::DEFAULT_STEM)
+                .to_owned(),
         })
     }
 
@@ -1662,6 +1672,18 @@ impl Settings {
         ) + &self.sound.toml_section()
             + &self.skin_toml()
             + &self.colour_picker_toml()
+            + &self.profiles_toml()
+    }
+
+    /// The `[profiles]` section: the HUD profile chosen.
+    fn profiles_toml(&self) -> String {
+        format!(
+            "\n[profiles]\n\
+             # The HUD profile in use (config/profiles/<name>.toml), but where a profile\n\
+             # lists the server joined.\n\
+             chosen = {}\n",
+            toml::Value::String(self.hud_profile.clone())
+        )
     }
 
     /// The `[colour_picker]` section: the colours picked last.
@@ -2399,6 +2421,7 @@ mod tests {
                 height_unfocused: 0.0,
             },
             recent_colours: vec![0xFFFF_AA00, 0x4000_FF00],
+            hud_profile: "pvp_2".into(),
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));

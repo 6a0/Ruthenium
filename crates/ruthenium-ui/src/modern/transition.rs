@@ -94,6 +94,12 @@ impl MenuTransition {
         self.menu > 0.0
     }
 
+    /// Whether the buttons are there and still (neither coming nor going), or there is
+    /// no world for them to come over.
+    pub fn menu_still(&self) -> bool {
+        !self.shows() || self.menu >= 1.0
+    }
+
     /// How to draw it, with `px` pixels to a UI unit. `still` (reduced motion): the
     /// buttons fade without the blur.
     pub fn look(&self, px: f32, still: bool) -> MenuLook {

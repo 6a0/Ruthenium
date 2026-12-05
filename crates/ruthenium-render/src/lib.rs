@@ -42,7 +42,7 @@ pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
-pub use hud::{HudParams, HudStats};
+pub use hud::{HudParams, HudStats, MenuItem};
 
 /// What a dialog's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
 #[allow(missing_debug_implementations)]
@@ -737,6 +737,10 @@ pub struct Renderer {
     backdrop: Option<backdrop::Backdrop>,
     /// What a menu over the world is drawn into while it comes or goes.
     layer: Option<backdrop::Layer>,
+    /// What the items a menu shows over the world are drawn into, while it shows some
+    /// ([`Self::set_menu_items`]).
+    icons: Option<backdrop::Icons>,
+    menu_icons_wanted: bool,
     /// Frames that drew glass shapes into the window without a backdrop to sample.
     glass_fallbacks: u64,
     /// `--exercise-swapchain`: every so often a frame replaces its swapchain twice.
@@ -870,6 +874,8 @@ impl Renderer {
             screenshot_of: None,
             backdrop: None,
             layer: None,
+            icons: None,
+            menu_icons_wanted: false,
             glass_fallbacks: 0,
             exercise_recreation: false,
         })
@@ -2095,6 +2101,36 @@ impl Renderer {
         }
     }
 
+    /// The icons' image, while a menu over the world shows items.
+    fn update_icons(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
+        let keep = match (&self.icons, surface) {
+            _ if !wanted => false,
+            (Some(i), Some(s)) => i.matches(s.format, s.extent),
+            _ => true,
+        };
+        if !keep && let Some(old) = self.icons.take() {
+            old.destroy(&mut self.textures);
+        }
+        if wanted
+            && self.icons.is_none()
+            && let Some(s) = surface
+        {
+            // Without it the items are not drawn.
+            self.icons = backdrop::Icons::new(&mut self.textures, s.format, s.extent).ok();
+        }
+    }
+
+    /// Items a menu shows over the world, from the next frame on (none: no more), drawn
+    /// over its shapes and text: on the window's pass, or, while the world is blurred
+    /// behind the menu, into an image of their own laid over it. Not while the menu
+    /// comes or goes.
+    pub fn set_menu_items(&mut self, items: Vec<MenuItem>) {
+        self.menu_icons_wanted = !items.is_empty();
+        if let Some(hud) = &mut self.hud {
+            hud.set_menu_items(items);
+        }
+    }
+
     /// The layer's images, as [`Self::update_backdrop`]: there for as long as a menu is
     /// over the world, so that its going needs none made.
     fn update_layer(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
@@ -2166,6 +2202,7 @@ impl Renderer {
             veil.is_some() || gui.is_some_and(|g| g.shapes.iter().any(|s| s.glass));
         self.update_backdrop(wants_backdrop, surface);
         self.update_layer(veil.is_some(), surface);
+        self.update_icons(self.menu_icons_wanted && veil.is_some(), surface);
         // The world's work that stages uploads, before the frame's copies are recorded:
         // what changed in the level, finished meshes, new jobs.
         self.world_times = WorldTimes::default();
@@ -2584,6 +2621,43 @@ impl Renderer {
             }
             _ => None,
         };
+        // The items a menu shows, over nothing, when the window's pass has no depth.
+        let icons = match (&self.icons, surface, &self.depth, &self.world) {
+            (Some(icons), Some(s), Some(depth), Some(world))
+                if world_in_backdrop
+                    && layer.is_none()
+                    && depth.extent() == s.extent
+                    && icons.matches(s.format, s.extent)
+                    && self.hud.as_ref().is_some_and(hud::Hud::has_menu_items) =>
+            {
+                let zone = self.frames.zone_begin(&ctx, "menu items");
+                let size = [s.extent.width as f32, s.extent.height as f32];
+                let mut pass = encoder.texture_pass_with_depth(
+                    &self.pipelines,
+                    &self.textures,
+                    icons.id(),
+                    depth,
+                    [0.0; 4],
+                );
+                if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities) {
+                    // SAFETY: the world is ready (it was drawn into the backdrop this
+                    // frame), so are the items' textures and buffers it shares.
+                    unsafe {
+                        hud.draw_menu_items(
+                            &mut pass,
+                            &mut self.frame_data,
+                            size,
+                            models,
+                            world.shared(),
+                        );
+                    }
+                }
+                pass.finish();
+                self.frames.zone_end(&ctx, zone);
+                Some(icons.push())
+            }
+            _ => None,
+        };
         if let Some(c) = &mut self.colour_check {
             let zone = self.frames.zone_begin(&ctx, "colour check");
             c.step(
@@ -2763,6 +2837,28 @@ impl Renderer {
                                 backdrop,
                                 in_window.is_some(),
                             );
+                        }
+                        // A menu's items over it: drawn here where the pass has a
+                        // depth attachment, else laid over from their own image.
+                        let size = [t.extent.width as f32, t.extent.height as f32];
+                        match (&icons, in_window) {
+                            (Some(push), None) => {
+                                pass.draw(PipelineId::Layer.index(), push, 3, 1);
+                            }
+                            (_, Some(_)) => {
+                                if let (Some(hud), Some(models), Some(world)) =
+                                    (&mut self.hud, &mut self.block_entities, &self.world)
+                                {
+                                    hud.draw_menu_items(
+                                        &mut pass,
+                                        &mut self.frame_data,
+                                        size,
+                                        models,
+                                        world.shared(),
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }

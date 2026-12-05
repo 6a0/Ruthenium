@@ -1573,6 +1573,11 @@ impl Items {
         }
     }
 
+    /// How many items there are (ids run from 0, air, to one less).
+    pub fn count(&self) -> usize {
+        self.defaults.len()
+    }
+
     /// The item's default components.
     pub fn defaults(&self, item: i32) -> Arc<Components> {
         usize::try_from(item)

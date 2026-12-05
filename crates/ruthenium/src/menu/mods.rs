@@ -36,6 +36,9 @@ use ruthenium_ui::modern::{
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{GlyphAtlas, TextList};
 
+mod profiles;
+pub use profiles::profile_stem_ok;
+
 use super::{
     Menu, SAVE_AFTER, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
     SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_PAGE_DOWN,
@@ -119,12 +122,15 @@ fn effects_name(id: i32, amplifier: i32, lang: Option<&dyn Lang>) -> String {
     name
 }
 
-/// Where the HUD profile is kept under the data folder.
+/// Where the HUD profiles are kept under the data folder.
+pub fn hud_profiles_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("config").join("profiles")
+}
+
+/// Where the default HUD profile is kept under the data folder.
+#[cfg(test)]
 pub fn hud_profile_path(data_dir: &Path) -> PathBuf {
-    data_dir
-        .join("config")
-        .join("profiles")
-        .join("default.toml")
+    hud_profiles_dir(data_dir).join("default.toml")
 }
 
 /// See the module docs.
@@ -182,6 +188,20 @@ pub(super) struct Mods {
     /// The name the server knows the player by (its profile's, from the login), which
     /// Nick Hider shows as another.
     nick_own: String,
+    /// The folder the profiles are kept in; the one in use and the one the player chose
+    /// (their files' names); whether the choice is kept in the settings.
+    profiles: profiles::ProfileDir,
+    stem: String,
+    chosen: String,
+    remember: bool,
+    /// The server the profile in use was last chosen for (`Some(None)`: away from one).
+    server_for: Option<Option<String>>,
+    /// The profiles' files, in the order Ruthenium Options shows them.
+    listed: Vec<String>,
+    /// The items an icon can be, named, and stacks of them to draw.
+    items: Option<profiles::ItemList>,
+    /// Items were handed to the renderer to draw over the menu.
+    icons_sent: bool,
 }
 
 impl Mods {
@@ -215,6 +235,14 @@ impl Mods {
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
+            profiles: profiles::ProfileDir::default(),
+            stem: ruthenium_mods::profile::DEFAULT_STEM.into(),
+            chosen: ruthenium_mods::profile::DEFAULT_STEM.into(),
+            remember: false,
+            server_for: None,
+            listed: Vec::new(),
+            items: None,
+            icons_sent: false,
         }
     }
 
@@ -301,7 +329,7 @@ impl Mods {
         &mut self,
         pointer: Option<(f32, f32)>,
         dt: f32,
-        atlas: Option<&GlyphAtlas>,
+        (atlas, fonts): (Option<&GlyphAtlas>, &ruthenium_ui::text::Fonts),
         (logo, symbols): (Option<u32>, Option<u32>),
         shapes: &mut ShapeList,
         text: &mut TextList,
@@ -309,6 +337,7 @@ impl Mods {
         let hub = self.hub.as_mut()?;
         let e = hub.pointer(pointer);
         hub.update(dt);
+        hub.prepare(fonts);
         hub.draw(shapes, text, atlas, logo, symbols);
         e
     }
@@ -338,6 +367,8 @@ pub enum HubView {
     Info,
     /// A module's settings.
     Module(usize),
+    /// The Profiles tab.
+    Profiles,
     /// Development: the Modules tab as it would be with eighty modules in six
     /// categories (the ones there are, and stand-ins that do nothing).
     Crowd,
@@ -350,6 +381,7 @@ impl HubView {
             "modules" => Some(HubView::Modules),
             "settings" => Some(HubView::Settings),
             "info" => Some(HubView::Info),
+            "profiles" => Some(HubView::Profiles),
             "crowd" => Some(HubView::Crowd),
             id => by_id(id).map(HubView::Module),
         }
@@ -468,7 +500,24 @@ fn short_name(key: Key, system: Option<&str>) -> String {
 impl Menu {
     /// Keeps the HUD profile in `path` (`None`: nowhere), and has what it holds.
     pub fn set_hud_profile(&mut self, path: Option<PathBuf>) {
-        self.mods.load(path);
+        let m = &mut self.mods;
+        m.profiles = profiles::ProfileDir::new(
+            path.as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+        );
+        let stem = path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| profile_stem_ok(s))
+            .unwrap_or(ruthenium_mods::profile::DEFAULT_STEM)
+            .to_owned();
+        m.stem = stem.clone();
+        m.chosen = stem;
+        m.remember = false;
+        m.server_for = None;
+        m.load(path);
     }
 
     /// Keeps all the time on each server in `path` (`None`: in memory only).
@@ -658,10 +707,11 @@ impl Menu {
                 }
             })
             .collect();
-        let kept = match &self.mods.path {
-            Some(path) => path.display().to_string(),
-            None => "Not kept in a file: it lasts until Ruthenium closes".to_owned(),
+        let kept = match self.mods.profiles.dir() {
+            Some(dir) if self.mods.path.is_some() => dir.display().to_string(),
+            _ => "Not kept in files: they last until Ruthenium closes".to_owned(),
         };
+        let (profiles, _) = self.profile_specs();
         HubSpec {
             categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),
             modules,
@@ -670,6 +720,15 @@ impl Menu {
                 .map(|&(name, c)| (name.to_owned(), c))
                 .collect(),
             recent_colours: self.settings.settings.recent_colours.clone(),
+            profiles,
+            profiles_kept: self.mods.profiles.kept() && self.mods.path.is_some(),
+            items: self
+                .mods
+                .items
+                .as_ref()
+                .map(|i| i.list.clone())
+                .unwrap_or_default(),
+            held_item: self.held_item(),
             settings: vec![SectionSpec {
                 title: "HUD".into(),
                 settings: vec![SettingSpec {
@@ -700,7 +759,7 @@ impl Menu {
                      binding is on Right Shift."
                         .into(),
                 ),
-                ("HUD profile".into(), kept),
+                ("HUD profiles".into(), kept),
                 (String::new(), crate::DISCLAIMER.into()),
             ],
         }
@@ -750,6 +809,8 @@ impl Menu {
 
     /// Opens Ruthenium Options over the Game Menu.
     pub(super) fn open_hub(&mut self, scale: UiScale, view: HubView) {
+        self.ensure_items();
+        self.mods.listed = self.profile_specs().1;
         let mut spec = self.hub_spec();
         if view == HubView::Crowd {
             crowd(&mut spec);
@@ -761,6 +822,7 @@ impl Menu {
             HubView::Settings => hub.show_tab(HubTab::Settings),
             HubView::Info => hub.show_tab(HubTab::Info),
             HubView::Module(m) => hub.open_module(Some(m), &self.fonts),
+            HubView::Profiles => hub.show_tab(HubTab::Profiles),
         }
         self.transition.change_screen();
         self.mods.hub = Some(hub);
@@ -832,6 +894,7 @@ impl Menu {
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
+            HubEvent::Profile(a) => self.profile_action(a),
         }
     }
 
@@ -1101,6 +1164,7 @@ impl Menu {
     /// another screen took its place, the profile is saved a moment after it changed,
     /// and a module held follows the pointer. Returns the screen the modules stand on.
     fn mods_before_frame(&mut self, pixel_size: (u32, u32), window_size: (u32, u32)) -> View {
+        self.profile_for_server();
         self.mods.sizes = Some((pixel_size, window_size));
         let editing = matches!(self.screen, Screen::HudEditor);
         // (A container, the death screen, the session's end.)

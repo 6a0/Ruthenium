@@ -1,6 +1,7 @@
 //! Ruthenium Options: a glass window in the middle of the screen, over the veiled world.
 //!
-//! Its header has the logo, three tabs (Modules, Settings, Info), Edit HUD and Done.
+//! Its header has the logo, four tabs (Modules, Profiles, Settings, Info), Edit HUD and
+//! Done.
 //!
 //! **Modules** has a lane for each category, one under the other. A lane is a carousel
 //! of its modules, each a glass slab with the module's symbol (see [`Symbol`]) and its
@@ -9,6 +10,13 @@
 //! or a sideways wheel) turn it a windowful on. The wheel scrolls the lanes. A click on
 //! a slab's switch turns the module on or off; a click anywhere else on the slab opens
 //! its settings in the window, with a way back.
+//!
+//! **Profiles** has a slab for each HUD profile: its icon (an item, drawn by the
+//! renderer where [`HubScreen::icons`] says) or its initial, its name, and a dot that is
+//! full on the profile chosen; a click on the dot uses it, anywhere else on the slab opens
+//! its page (its name, icon and servers; Use, Duplicate and Delete, which asks for a
+//! second press). The last slab makes a new profile. The icon is chosen on an
+//! [`ItemPicker`] over the page.
 //!
 //! **Settings** has what is Ruthenium's own and not a module's; **Info** says what this
 //! is. The rows of both, and of a module's settings, are a [`SettingsScreen`]'s.
@@ -22,8 +30,11 @@
 //! window, which has the keys and the pointer until it closes (Done, Escape, a click
 //! outside it), the focus back on the row.
 
+use std::sync::Arc;
+
 use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
 use super::form::wrap_to;
+use super::item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
 use super::settings::{ACCENT, CONFLICT_TEXT, HAIRLINE, KNOB, SEGMENT_ON, TRACK_OFF, smooth};
 use super::symbol::Symbol;
 use super::{
@@ -76,6 +87,14 @@ const SWITCH_H: f32 = 26.0;
 const KNOB_INSET: f32 = 3.0;
 /// Around a slab's switch, a click is still the switch's.
 const SWITCH_GRAB: f32 = 8.0;
+/// A profile's dot (full on the one chosen), and its icon in its symbol's place.
+const DOT: f32 = 24.0;
+const DOT_INSET: f32 = 6.0;
+const ICON: f32 = 44.0;
+/// The icon beside the name over a profile's page.
+const TITLE_ICON: f32 = 28.0;
+/// The longest a button's words on a profile's page are, in characters.
+const ROW_WORDS: usize = 28;
 
 /// A module's settings: the rows' width, and the bar over them with the way back.
 const ROWS_W: f32 = 680.0;
@@ -121,6 +140,40 @@ pub struct ModuleSpec {
     pub settings: Vec<SettingSpec>,
 }
 
+/// A HUD profile on the Profiles tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileSpec {
+    pub name: String,
+    /// The item its slab shows (by its id in the game's registry), if it has one.
+    pub icon: Option<i32>,
+    /// That item's name in words, or "None".
+    pub icon_name: String,
+    /// Its servers in one line ("" for none).
+    pub servers: String,
+    /// The player chose it.
+    pub chosen: bool,
+    /// It is the one in use (the chosen one, or the server's).
+    pub in_use: bool,
+    pub modules_on: usize,
+}
+
+/// What a profile's slab or page asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileAction {
+    /// Use profile `p` from now on.
+    Use(usize),
+    /// Make a new profile.
+    New,
+    /// Set its name, or its servers, in a form.
+    Rename(usize),
+    Servers(usize),
+    /// Its icon is this item now (or none).
+    Icon(usize, Option<i32>),
+    Duplicate(usize),
+    /// Delete it (pressed twice).
+    Delete(usize),
+}
+
 /// What the window shows.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HubSpec {
@@ -135,17 +188,26 @@ pub struct HubSpec {
     pub colour_presets: Vec<(String, u32)>,
     /// The colours picked last, newest first.
     pub recent_colours: Vec<u32>,
+    /// The HUD profiles, in the order their slabs show.
+    pub profiles: Vec<ProfileSpec>,
+    /// Profiles are kept in files: they can be made, copied and deleted.
+    pub profiles_kept: bool,
+    /// The items an icon can be, and the one in the main hand.
+    pub items: Arc<Vec<PickerItem>>,
+    pub held_item: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubTab {
     Modules,
+    Profiles,
     Settings,
     Info,
 }
 
-const TABS: [(&str, HubTab); 3] = [
+const TABS: [(&str, HubTab); 4] = [
     ("Modules", HubTab::Modules),
+    ("Profiles", HubTab::Profiles),
     ("Settings", HubTab::Settings),
     ("Info", HubTab::Info),
 ];
@@ -180,6 +242,8 @@ pub enum HubEvent {
         module: usize,
         setting: usize,
     },
+    /// A profile's slab or page asked for something.
+    Profile(ProfileAction),
 }
 
 /// The keys the window understands.
@@ -207,11 +271,14 @@ pub enum HubKey {
 }
 
 /// The controls of the window, as its [`ButtonStates`] counts them: the tabs, these,
-/// then two buttons a lane, then the slabs.
-const DONE: usize = 3;
-const EDIT: usize = 4;
-const BACK: usize = 5;
-const FIXED: usize = 6;
+/// then two buttons a lane, then the modules' slabs, then the profiles' (and the new
+/// one's).
+const DONE: usize = 4;
+const EDIT: usize = 5;
+const BACK: usize = 6;
+const FIXED: usize = 7;
+/// The header's controls, left to right.
+const HEADER: [usize; 6] = [0, 1, 2, 3, EDIT, DONE];
 
 #[derive(Debug, Clone)]
 struct Lane {
@@ -234,6 +301,58 @@ struct Slab {
     place: usize,
     /// Where the switch's knob shows (eased towards on or off).
     knob: Ease,
+}
+
+/// A profile's slab.
+#[derive(Debug, Clone)]
+struct ProfileSlab {
+    name: Text,
+    hint: Text,
+    /// Its initial, where it has no icon.
+    initial: Text,
+    /// How full its dot shows (eased towards chosen or not).
+    dot: Ease,
+}
+
+/// The rows of a profile's page.
+const ROW_NAME: usize = 0;
+const ROW_ICON: usize = 1;
+const ROW_SERVERS: usize = 2;
+const ROW_USE: usize = 3;
+const ROW_DUPLICATE: usize = 4;
+const ROW_DELETE: usize = 5;
+
+/// `words` shaped, cut with an ellipsis where they are wider than `room` (UI units).
+fn fitted(fonts: &Fonts, words: &str, s: &UiScale, size: f32, weight: Weight, room: f32) -> Text {
+    let whole = Text::new(fonts, words, s, size, weight, 0.0);
+    if whole.width(s) <= room {
+        return whole;
+    }
+    let chars: Vec<char> = words.chars().collect();
+    for n in (1..chars.len()).rev() {
+        let head: String = chars[..n].iter().collect();
+        let t = Text::new(
+            fonts,
+            &format!("{}\u{2026}", head.trim_end()),
+            s,
+            size,
+            weight,
+            0.0,
+        );
+        if t.width(s) <= room {
+            return t;
+        }
+    }
+    Text::new(fonts, "\u{2026}", s, size, weight, 0.0)
+}
+
+/// Words cut to `ROW_WORDS` characters, with an ellipsis where they were cut.
+fn cut_words(s: &str) -> String {
+    if s.chars().count() <= ROW_WORDS {
+        return s.to_owned();
+    }
+    let head: String = s.chars().take(ROW_WORDS - 1).collect();
+    format!("{}\u{2026}", head.trim_end())
 }
 
 /// A paragraph of the Info tab.
@@ -261,7 +380,7 @@ pub struct HubScreen {
     states: ButtonStates,
     window: Rect,
     logo: Rect,
-    tabs: [Rect; 3],
+    tabs: [Rect; 4],
     done: Rect,
     edit: Rect,
     back: Rect,
@@ -274,6 +393,7 @@ pub struct HubScreen {
     done_label: Text,
     edit_label: Text,
     back_label: Text,
+    back_profiles: Text,
     chevrons: [Text; 2],
     /// Where the tabs' highlight is, in tabs.
     glide: f32,
@@ -290,6 +410,20 @@ pub struct HubScreen {
     info: Vec<Info>,
     /// The colour picker over the open module's rows, and the row it is for.
     picker: Option<(usize, ColourPicker)>,
+    /// The profile whose page shows, on the Profiles tab.
+    open_profile: Option<usize>,
+    profile_slabs: Vec<ProfileSlab>,
+    /// The new profile's slab: its name, its line, its mark.
+    new_slab: [Text; 3],
+    profiles_title: Text,
+    /// How far the profiles' slabs are scrolled, and are to be; how tall they are.
+    profile_scroll: f32,
+    profile_scroll_target: f32,
+    profiles_h: f32,
+    /// The item picker over the open profile's page.
+    item_picker: Option<ItemPicker>,
+    /// Delete was pressed once on the open profile's page.
+    delete_armed: bool,
     pointer: Option<(f32, f32)>,
     /// How far what is under the header has come, from 0 to 1.
     shown: f32,
@@ -308,7 +442,7 @@ impl HubScreen {
             states: ButtonStates::new(FIXED + 2 * lanes + spec.modules.len()),
             window: NO_RECT,
             logo: NO_RECT,
-            tabs: [NO_RECT; 3],
+            tabs: [NO_RECT; 4],
             done: NO_RECT,
             edit: NO_RECT,
             back: NO_RECT,
@@ -319,6 +453,7 @@ impl HubScreen {
             done_label: blank(),
             edit_label: blank(),
             back_label: blank(),
+            back_profiles: blank(),
             chevrons: [blank(), blank()],
             glide: 0.0,
             lanes: Vec::new(),
@@ -332,6 +467,15 @@ impl HubScreen {
             settings,
             info: Vec::new(),
             picker: None,
+            open_profile: None,
+            profile_slabs: Vec::new(),
+            new_slab: [blank(), blank(), blank()],
+            profiles_title: blank(),
+            profile_scroll: 0.0,
+            profile_scroll_target: 0.0,
+            profiles_h: 0.0,
+            item_picker: None,
+            delete_armed: false,
             pointer: None,
             shown: 1.0,
             still: false,
@@ -340,6 +484,9 @@ impl HubScreen {
         hub.layout(scale, fonts);
         for (slab, module) in hub.slabs.iter_mut().zip(&hub.spec.modules) {
             slab.knob.value = f32::from(u8::from(module.enabled));
+        }
+        for (slab, profile) in hub.profile_slabs.iter_mut().zip(&hub.spec.profiles) {
+            slab.dot.value = f32::from(u8::from(profile.chosen));
         }
         hub
     }
@@ -395,6 +542,7 @@ impl HubScreen {
         self.done_label = label("Done");
         self.edit_label = label("Edit HUD");
         self.back_label = label("\u{2039}  Modules");
+        self.back_profiles = label("\u{2039}  Profiles");
         self.chevrons = ["\u{2039}", "\u{203a}"]
             .map(|c| Text::new(fonts, c, s, 20.0, Weight::SEMIBOLD, 0.0).ink_centred(fonts));
         let body_y = window.y + HEADER_H;
@@ -434,12 +582,19 @@ impl HubScreen {
         if let Some(m) = self.open {
             self.name_detail(m, fonts);
         }
+        if let Some(p) = self.open_profile {
+            self.name_profile(p, fonts);
+        }
         let area = self.picker_area();
         if let (Some(m), Some((row, picker))) = (self.open, &mut self.picker) {
             let label = &self.spec.modules[m].settings[*row - 1].label;
             picker.layout(scale, fonts, area, label, &self.spec.colour_presets);
         }
+        if let Some(picker) = &mut self.item_picker {
+            picker.layout(scale, fonts, area, "Icon");
+        }
         self.lay_out_lanes(fonts);
+        self.lay_out_profiles(fonts);
         let column = rows_w * scale.px;
         let body = TextStyle {
             size: 15.0 * scale.px,
@@ -467,6 +622,112 @@ impl HubScreen {
             .collect();
         self.clamp_scroll();
         self.scroll = self.scroll_target;
+        self.clamp_profile_scroll();
+        self.profile_scroll = self.profile_scroll_target;
+        self.ensure_states();
+        self.enable();
+    }
+
+    /// The button states, as many as there are controls (the focus kept where it can be).
+    fn ensure_states(&mut self) {
+        let n = FIXED + 2 * self.lanes.len() + self.slabs.len() + self.spec.profiles.len() + 1;
+        if self.states.len() == n {
+            return;
+        }
+        let (focus, visible) = (self.states.focused(), self.states.focus_visible());
+        self.states = ButtonStates::new(n);
+        self.states.set_reduce_motion(self.still);
+        self.states.set_focus(focus.filter(|&f| f < n), visible);
+    }
+
+    /// The profiles' slabs, for the profiles as they are.
+    fn lay_out_profiles(&mut self, fonts: &Fonts) {
+        let s = &self.scale;
+        let old = std::mem::take(&mut self.profile_slabs);
+        for (p, profile) in self.spec.profiles.iter().enumerate() {
+            let hint = if profile.in_use && !profile.chosen {
+                "In use on this server".to_owned()
+            } else if !profile.servers.is_empty() {
+                cut_words(&format!("For {}", profile.servers))
+            } else {
+                match profile.modules_on {
+                    1 => "1 module on".to_owned(),
+                    n => format!("{n} modules on"),
+                }
+            };
+            let initial: String = profile
+                .name
+                .chars()
+                .next()
+                .map_or(String::new(), |c| c.to_uppercase().collect());
+            let room = SLAB_W - 2.0 * SLAB_PAD;
+            self.profile_slabs.push(ProfileSlab {
+                name: fitted(fonts, &profile.name, s, 17.0, Weight::SEMIBOLD, room),
+                hint: fitted(fonts, &hint, s, 12.5, Weight::MEDIUM, room),
+                initial: Text::new(fonts, &initial, s, 24.0, Weight::EXTRABOLD, 0.0)
+                    .ink_centred(fonts),
+                dot: old.get(p).map_or(
+                    Ease {
+                        value: f32::from(u8::from(profile.chosen)),
+                    },
+                    |o| o.dot,
+                ),
+            });
+        }
+        self.new_slab = [
+            Text::new(fonts, "New Profile", s, 17.0, Weight::SEMIBOLD, 0.0),
+            Text::new(
+                fonts,
+                "With the modules as they start",
+                s,
+                12.5,
+                Weight::MEDIUM,
+                0.0,
+            ),
+            Text::new(fonts, "+", s, 30.0, Weight::SEMIBOLD, 0.0).ink_centred(fonts),
+        ];
+        self.profiles_title = Text::new(fonts, "PROFILES", s, 12.0, Weight::EXTRABOLD, 0.08);
+        let rows = (self.spec.profiles.len() + 1).div_ceil(self.whole()) as f32;
+        self.profiles_h =
+            LIST_TOP + LANE_TITLE_H + rows * (SLAB_H + SLAB_GAP) - SLAB_GAP + LIST_BOTTOM;
+        self.clamp_profile_scroll();
+    }
+
+    /// The profiles are these now (one was made, changed, used or deleted), the one in
+    /// the main hand `held`: their slabs, and the open one's page, show them.
+    pub fn set_profiles(&mut self, profiles: Vec<ProfileSpec>, held: Option<i32>, fonts: &Fonts) {
+        self.spec.profiles = profiles;
+        self.spec.held_item = held;
+        self.open_profile = self.open_profile.filter(|&p| p < self.spec.profiles.len());
+        if self.open_profile.is_none() && self.tab == HubTab::Profiles {
+            self.detail = None;
+            self.item_picker = None;
+        }
+        self.lay_out_profiles(fonts);
+        if let (Some(p), Some(detail)) = (self.open_profile, &mut self.detail) {
+            for (i, row) in Self::profile_rows(&self.spec, p, self.delete_armed)
+                .iter()
+                .flat_map(|s| &s.settings)
+                .enumerate()
+            {
+                detail.set_spec(i, row, fonts);
+            }
+            self.name_profile(p, fonts);
+        }
+        self.ensure_states();
+        self.enable();
+    }
+
+    /// The modules are these now (another profile is in use): their slabs show them.
+    pub fn set_modules(&mut self, modules: Vec<ModuleSpec>, fonts: &Fonts) {
+        if modules.len() != self.spec.modules.len() {
+            return;
+        }
+        if self.open.is_some() {
+            self.open_module(None, fonts);
+        }
+        self.spec.modules = modules;
+        self.lay_out_lanes(fonts);
         self.enable();
     }
 
@@ -548,6 +809,229 @@ impl HubScreen {
             .note
             .as_ref()
             .map(|n| Text::new(fonts, n, s, 13.5, Weight::MEDIUM, 0.0));
+    }
+
+    /// The open profile's name over its rows.
+    fn name_profile(&mut self, p: usize, fonts: &Fonts) {
+        let name = &self.spec.profiles[p].name;
+        self.detail_name = Some(Text::new(
+            fonts,
+            name,
+            &self.scale,
+            21.0,
+            Weight::SEMIBOLD,
+            0.0,
+        ));
+        self.detail_note = None;
+    }
+
+    /// A profile's page: its rows.
+    fn profile_rows(spec: &HubSpec, p: usize, delete_armed: bool) -> Vec<SectionSpec> {
+        let profile = &spec.profiles[p];
+        let button = |label: &str, enabled: bool| ControlSpec::Button {
+            label: cut_words(label),
+            enabled,
+        };
+        let row = |label: &str, detail: &str, control: ControlSpec| SettingSpec {
+            label: label.into(),
+            detail: detail.into(),
+            control,
+            value: 0,
+        };
+        let servers = if profile.servers.is_empty() {
+            "None"
+        } else {
+            &profile.servers
+        };
+        let using = profile.chosen && profile.in_use;
+        let kept = spec.profiles_kept;
+        vec![
+            SectionSpec {
+                title: String::new(),
+                settings: vec![
+                    row("Name", "What its slab says", button(&profile.name, true)),
+                    row(
+                        "Icon",
+                        "The item its slab shows",
+                        button(&profile.icon_name, !spec.items.is_empty()),
+                    ),
+                    row(
+                        "Servers",
+                        "Used by itself on joining one of these (*.example.org: and its subdomains)",
+                        button(servers, true),
+                    ),
+                ],
+            },
+            SectionSpec {
+                title: "Profile".into(),
+                settings: vec![
+                    row(
+                        "Use",
+                        if using {
+                            "The profile in use"
+                        } else {
+                            "Use it from now on"
+                        },
+                        button(if using { "In Use" } else { "Use" }, !using),
+                    ),
+                    row(
+                        "Duplicate",
+                        "A new profile with its modules, places and settings",
+                        button("Duplicate", kept),
+                    ),
+                    row(
+                        "Delete",
+                        "Moved into the deleted folder beside the profiles' files",
+                        button(
+                            if delete_armed {
+                                "Press Again"
+                            } else {
+                                "Delete"
+                            },
+                            kept && spec.profiles.len() > 1,
+                        ),
+                    ),
+                ],
+            },
+        ]
+    }
+
+    /// The control that is profile `p`'s slab (the new profile's when `p` is their
+    /// number).
+    fn profile_slab(&self, p: usize) -> usize {
+        FIXED + 2 * self.lanes.len() + self.slabs.len() + p
+    }
+
+    /// The profile whose slab is control `i` (their number: the new profile's).
+    fn profile_of(&self, i: usize) -> Option<usize> {
+        i.checked_sub(FIXED + 2 * self.lanes.len() + self.slabs.len())
+            .filter(|&p| p <= self.spec.profiles.len())
+    }
+
+    /// Whether the profiles' slabs show.
+    fn profiling(&self) -> bool {
+        self.tab == HubTab::Profiles && self.open_profile.is_none()
+    }
+
+    /// Whether a page shows: a module's settings or a profile's.
+    fn paged(&self) -> bool {
+        match self.tab {
+            HubTab::Modules => self.open.is_some(),
+            HubTab::Profiles => self.open_profile.is_some(),
+            _ => false,
+        }
+    }
+
+    fn max_profile_scroll(&self) -> f32 {
+        (self.profiles_h - self.view.h).max(0.0)
+    }
+
+    fn clamp_profile_scroll(&mut self) {
+        self.profile_scroll_target = self
+            .profile_scroll_target
+            .clamp(0.0, self.max_profile_scroll());
+    }
+
+    /// Profile `p`'s slab as it shows now (the new profile's when `p` is their number).
+    pub fn profile_rect(&self, p: usize) -> Rect {
+        let columns = self.whole();
+        let (row, column) = (p / columns, p % columns);
+        Rect {
+            x: self.view.x + column as f32 * PITCH,
+            y: self.view.y + LIST_TOP + LANE_TITLE_H + row as f32 * (SLAB_H + SLAB_GAP)
+                - self.profile_scroll,
+            w: SLAB_W,
+            h: SLAB_H,
+        }
+    }
+
+    /// The dot on profile `p`'s slab.
+    pub fn dot_rect(&self, p: usize) -> Rect {
+        let r = self.profile_rect(p);
+        Rect {
+            x: r.x + r.w - SLAB_PAD - DOT,
+            y: r.y + SLAB_TOP + 0.5 * (SYMBOL - DOT),
+            w: DOT,
+            h: DOT,
+        }
+    }
+
+    /// Where profile `p`'s icon (or initial) shows on its slab.
+    fn icon_rect(&self, p: usize) -> Rect {
+        let r = self.profile_rect(p);
+        Rect {
+            x: r.x + SLAB_PAD,
+            y: r.y + SLAB_TOP,
+            w: SYMBOL,
+            h: SYMBOL,
+        }
+    }
+
+    /// The profile whose page shows.
+    pub fn open_profile_page(&self) -> Option<usize> {
+        self.open_profile
+    }
+
+    /// The item picker that shows, if one does.
+    pub fn item_picker(&self) -> Option<&ItemPicker> {
+        self.item_picker.as_ref()
+    }
+
+    /// Where the window wants items drawn: the profiles' icons, or the item picker's
+    /// items while it shows. Over a colour picker, none.
+    pub fn icons(&self) -> Vec<HubIcon> {
+        let mut out = Vec::new();
+        if let Some(picker) = &self.item_picker {
+            picker.icons(&mut out);
+            return out;
+        }
+        if self.picker.is_some() || self.tab != HubTab::Profiles {
+            return out;
+        }
+        match self.open_profile {
+            Some(p) => {
+                if let Some(item) = self.spec.profiles[p].icon {
+                    out.push(HubIcon {
+                        item,
+                        rect: self.title_icon_rect(),
+                        clip: self.window,
+                    });
+                }
+            }
+            None => {
+                let clip = self.view;
+                for (p, profile) in self.spec.profiles.iter().enumerate() {
+                    let (Some(item), r) = (profile.icon, self.icon_rect(p)) else {
+                        continue;
+                    };
+                    if r.y + r.h < clip.y || r.y > clip.y + clip.h {
+                        continue;
+                    }
+                    let inset = 0.5 * (SYMBOL - ICON);
+                    out.push(HubIcon {
+                        item,
+                        rect: Rect {
+                            x: r.x + inset,
+                            y: r.y + inset,
+                            w: ICON,
+                            h: ICON,
+                        },
+                        clip,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The icon beside the open profile's name.
+    fn title_icon_rect(&self) -> Rect {
+        Rect {
+            x: self.back.x + self.back.w + 18.0,
+            y: self.back.y + 0.5 * (self.back.h - TITLE_ICON),
+            w: TITLE_ICON,
+            h: TITLE_ICON,
+        }
     }
 
     fn chevron(l: usize, forwards: bool) -> usize {
@@ -701,8 +1185,16 @@ impl HubScreen {
         if self.edit.contains(x, y) {
             return Some(EDIT);
         }
-        if self.open.is_some() && self.tab == HubTab::Modules {
+        if self.paged() {
             return self.back.contains(x, y).then_some(BACK);
+        }
+        if self.profiling() {
+            if !self.view.contains(x, y) {
+                return None;
+            }
+            return (0..=self.spec.profiles.len())
+                .find(|&p| self.profile_rect(p).contains(x, y))
+                .map(|p| self.profile_slab(p));
         }
         if !self.listing() || !self.view.contains(x, y) {
             return None;
@@ -737,8 +1229,17 @@ impl HubScreen {
     /// button only while its lane has more that way).
     fn enable(&mut self) {
         let listing = self.listing();
-        let back = self.tab == HubTab::Modules && self.open.is_some();
+        let back = self.paged();
         self.states.set_enabled(BACK, back);
+        let profiling = self.profiling();
+        let n = self.spec.profiles.len();
+        for p in 0..=n {
+            let i = self.profile_slab(p);
+            let on = profiling && (p < n || self.spec.profiles_kept);
+            if i < self.states.len() {
+                self.states.set_enabled(i, on);
+            }
+        }
         for l in 0..self.lanes.len() {
             let (at, max) = (self.lane_target(l), self.lane_max(l));
             self.states
@@ -763,6 +1264,9 @@ impl HubScreen {
         if let Some((_, p)) = &mut self.picker {
             p.set_reduce_motion(on);
         }
+        if let Some(p) = &mut self.item_picker {
+            p.set_reduce_motion(on);
+        }
     }
 
     /// What is under the header comes anew.
@@ -776,13 +1280,16 @@ impl HubScreen {
 
     /// Turns to `tab`; a module's settings are put away.
     pub fn show_tab(&mut self, tab: HubTab) {
-        if tab == self.tab && self.open.is_none() {
+        if tab == self.tab && !self.paged() {
             return;
         }
         self.tab = tab;
         self.open = None;
+        self.open_profile = None;
         self.detail = None;
         self.picker = None;
+        self.item_picker = None;
+        self.delete_armed = false;
         self.settings.cancel();
         self.settings.focus(None);
         self.page_in();
@@ -796,7 +1303,9 @@ impl HubScreen {
         let was = self.open.filter(|_| self.tab == HubTab::Modules);
         self.tab = HubTab::Modules;
         self.open = m;
+        self.open_profile = None;
         self.picker = None;
+        self.item_picker = None;
         self.detail = m.map(|m| {
             let module = &self.spec.modules[m];
             let mut rows = vec![SettingSpec {
@@ -830,12 +1339,136 @@ impl HubScreen {
         }
     }
 
+    /// Opens profile `p`'s page on the Profiles tab, or goes back to the slabs
+    /// (`None`), where the profile that was open has the focus.
+    pub fn open_profile(&mut self, p: Option<usize>, fonts: &Fonts) {
+        let p = p.filter(|&p| p < self.spec.profiles.len());
+        let was = self.open_profile.filter(|_| self.tab == HubTab::Profiles);
+        self.tab = HubTab::Profiles;
+        self.open = None;
+        self.open_profile = p;
+        self.picker = None;
+        self.item_picker = None;
+        self.delete_armed = false;
+        self.detail = p.map(|p| {
+            let rows = Self::profile_rows(&self.spec, p, false);
+            let mut screen = SettingsScreen::framed(self.scale, fonts, self.module_frame, rows);
+            screen.set_reduce_motion(self.still);
+            screen
+        });
+        match p {
+            Some(p) => self.name_profile(p, fonts),
+            None => {
+                let visible = self.states.focus_visible();
+                let slab = was.map(|p| self.profile_slab(p));
+                self.states.set_focus(slab, visible && slab.is_some());
+            }
+        }
+        self.page_in();
+        self.enable();
+        if let (None, Some(was)) = (p, was) {
+            self.reveal_profile(was);
+        }
+    }
+
+    /// Scrolls so that profile `p`'s slab shows whole.
+    fn reveal_profile(&mut self, p: usize) {
+        let row = (p / self.whole()) as f32;
+        let top = row * (SLAB_H + SLAB_GAP);
+        let bottom = LIST_TOP + LANE_TITLE_H + top + SLAB_H + LIST_BOTTOM;
+        if top < self.profile_scroll_target {
+            self.profile_scroll_target = top;
+        } else if bottom > self.profile_scroll_target + self.view.h {
+            self.profile_scroll_target = bottom - self.view.h;
+        }
+        self.clamp_profile_scroll();
+    }
+
     /// The rows that show, if rows do.
     fn rows(&mut self) -> Option<&mut SettingsScreen> {
         match self.tab {
-            HubTab::Modules => self.detail.as_mut(),
+            HubTab::Modules | HubTab::Profiles => self.detail.as_mut(),
             HubTab::Settings => Some(&mut self.settings),
             HubTab::Info => None,
+        }
+    }
+
+    /// What an event of a profile's page means.
+    fn profile_event(&mut self, e: SettingsEvent, fonts: Option<&Fonts>) -> Option<HubEvent> {
+        let p = self.open_profile?;
+        let SettingsEvent::Pressed { setting } = e else {
+            return None;
+        };
+        let action = match setting {
+            ROW_NAME => ProfileAction::Rename(p),
+            ROW_SERVERS => ProfileAction::Servers(p),
+            ROW_USE => ProfileAction::Use(p),
+            ROW_DUPLICATE => ProfileAction::Duplicate(p),
+            ROW_DELETE if self.delete_armed => ProfileAction::Delete(p),
+            ROW_DELETE => {
+                self.delete_armed = true;
+                let rows = Self::profile_rows(&self.spec, p, true);
+                let row = &rows[1].settings[ROW_DELETE - rows[0].settings.len()];
+                if let (Some(d), Some(fonts)) = (&mut self.detail, fonts) {
+                    d.set_spec(ROW_DELETE, row, fonts);
+                }
+                return Some(HubEvent::Turned);
+            }
+            ROW_ICON => {
+                self.open_item_picker(fonts?);
+                return Some(HubEvent::Turned);
+            }
+            _ => return None,
+        };
+        Some(HubEvent::Profile(action))
+    }
+
+    /// Opens the item picker for the open profile's icon.
+    fn open_item_picker(&mut self, fonts: &Fonts) {
+        let Some(p) = self.open_profile else { return };
+        let keyboard = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.states.focus_visible());
+        let mut picker = ItemPicker::new(
+            self.scale,
+            fonts,
+            "Icon",
+            self.spec.items.clone(),
+            self.spec.profiles[p].icon,
+            self.spec.held_item,
+            self.picker_area(),
+        );
+        picker.set_reduce_motion(self.still);
+        picker.set_focus(super::item_picker::ItemPart::Search, keyboard);
+        self.states.hover(None);
+        if let Some(d) = &mut self.detail {
+            d.cancel();
+            d.pointer(None);
+        }
+        self.item_picker = Some(picker);
+    }
+
+    /// Closes the item picker, the focus back on the icon's row.
+    fn close_item_picker(&mut self) {
+        if let Some(picker) = self.item_picker.take()
+            && let Some(d) = &mut self.detail
+        {
+            d.states.set_focus(Some(ROW_ICON), picker.focus().1);
+        }
+    }
+
+    /// What the item picker's event means: the open profile's icon changed, or the
+    /// picker closed.
+    fn item_picker_event(&mut self, e: ItemPickerEvent) -> Option<HubEvent> {
+        self.close_item_picker();
+        match e {
+            ItemPickerEvent::Close => Some(HubEvent::Turned),
+            ItemPickerEvent::Picked(item) => {
+                let p = self.open_profile?;
+                self.spec.profiles[p].icon = item;
+                Some(HubEvent::Profile(ProfileAction::Icon(p, item)))
+            }
         }
     }
 
@@ -847,6 +1480,9 @@ impl HubScreen {
         fonts: Option<&Fonts>,
         keyboard: bool,
     ) -> Option<HubEvent> {
+        if self.tab == HubTab::Profiles {
+            return self.profile_event(e, fonts);
+        }
         match (self.tab, self.open, e) {
             (HubTab::Modules, Some(m), SettingsEvent::Pressed { setting }) => {
                 let k = setting.checked_sub(1)?;
@@ -911,6 +1547,11 @@ impl HubScreen {
     /// dragged follows it.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> Option<HubEvent> {
         self.pointer = at;
+        if let Some(picker) = &mut self.item_picker {
+            self.states.hover(None);
+            picker.pointer(at);
+            return None;
+        }
         if let Some((_, picker)) = &mut self.picker {
             self.states.hover(None);
             let e = picker.pointer(at)?;
@@ -923,6 +1564,10 @@ impl HubScreen {
 
     /// The left button went down at `(x, y)`.
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Option<HubEvent> {
+        if let Some(picker) = &mut self.item_picker {
+            let e = picker.mouse_down(x, y)?;
+            return self.item_picker_event(e);
+        }
         if let Some((_, picker)) = &mut self.picker {
             let e = picker.mouse_down(x, y)?;
             return self.picker_event(e);
@@ -935,6 +1580,10 @@ impl HubScreen {
 
     /// The left button went up at `(x, y)`.
     pub fn mouse_up(&mut self, x: f32, y: f32, fonts: &Fonts) -> Option<HubEvent> {
+        if let Some(picker) = &mut self.item_picker {
+            let e = picker.mouse_up(x, y)?;
+            return self.item_picker_event(e);
+        }
         if let Some((_, picker)) = &mut self.picker {
             let e = picker.mouse_up(x, y)?;
             return self.picker_event(e);
@@ -953,12 +1602,22 @@ impl HubScreen {
     /// Control `i` was pressed, with the pointer at `at` or by the keyboard.
     fn act(&mut self, i: usize, at: Option<(f32, f32)>, fonts: &Fonts) -> Option<HubEvent> {
         match i {
-            0..=2 => self.show_tab(TABS[i].1),
+            0..=3 => self.show_tab(TABS[i].1),
             DONE => return Some(HubEvent::Done),
             EDIT => return Some(HubEvent::EditHud),
+            BACK if self.tab == HubTab::Profiles => self.open_profile(None, fonts),
             BACK => self.open_module(None, fonts),
             _ => {
-                if let Some(m) = self.module_of(i) {
+                if let Some(p) = self.profile_of(i) {
+                    if p == self.spec.profiles.len() {
+                        return Some(HubEvent::Profile(ProfileAction::New));
+                    }
+                    let dot = self.dot_rect(p).outset(SWITCH_GRAB);
+                    if at.is_some_and(|(x, y)| dot.contains(x, y)) {
+                        return Some(HubEvent::Profile(ProfileAction::Use(p)));
+                    }
+                    self.open_profile(Some(p), fonts);
+                } else if let Some(m) = self.module_of(i) {
                     let switch = self.switch_rect(m).outset(SWITCH_GRAB);
                     if at.is_some_and(|(x, y)| switch.contains(x, y)) {
                         let on = !self.spec.modules[m].enabled;
@@ -986,11 +1645,20 @@ impl HubScreen {
     /// The wheel turned `notches` (positive scrolls up), or `sideways` (positive: to
     /// the right); with Shift held the wheel turns the lane under the pointer.
     pub fn wheel(&mut self, notches: f32, sideways: f32, shift: bool) {
+        if let Some(picker) = &mut self.item_picker {
+            picker.wheel(notches);
+            return;
+        }
         if self.picker.is_some() {
             return;
         }
         if let Some(rows) = self.rows() {
             rows.wheel(notches);
+            return;
+        }
+        if self.profiling() {
+            self.profile_scroll_target -= notches * WHEEL_STEP;
+            self.clamp_profile_scroll();
             return;
         }
         if !self.listing() {
@@ -1013,11 +1681,15 @@ impl HubScreen {
 
     /// What Tab goes through: the header, then the slabs lane by lane.
     fn order(&self) -> Vec<usize> {
-        let mut order = vec![0, 1, 2, EDIT, DONE];
+        let mut order = HEADER.to_vec();
         if self.listing() {
             for lane in &self.lanes {
                 order.extend(lane.modules.iter().map(|&m| self.slab(m)));
             }
+        }
+        if self.profiling() {
+            let n = self.spec.profiles.len() + usize::from(self.spec.profiles_kept);
+            order.extend((0..n).map(|p| self.profile_slab(p)));
         }
         order
     }
@@ -1025,7 +1697,9 @@ impl HubScreen {
     /// Moves the focus to control `i`, its ring showing.
     fn focus(&mut self, i: usize) {
         self.states.set_focus(Some(i), true);
-        if let Some(m) = self.module_of(i) {
+        if let Some(p) = self.profile_of(i) {
+            self.reveal_profile(p);
+        } else if let Some(m) = self.module_of(i) {
             self.reveal(m);
         }
     }
@@ -1040,18 +1714,33 @@ impl HubScreen {
             self.focus(self.tab as usize);
             return;
         };
+        if let Some(p) = self.profile_of(at) {
+            let n = self.spec.profiles.len() + usize::from(self.spec.profiles_kept);
+            let columns = self.whole() as isize;
+            let to = p as isize + dx + dy * columns;
+            if to < 0 && dy < 0 {
+                self.focus(self.tab as usize);
+            } else if n > 0 {
+                let to = to.clamp(0, n as isize - 1) as usize;
+                self.focus(self.profile_slab(to));
+            }
+            return;
+        }
         let Some(m) = self.module_of(at) else {
             // The header: along it, or down to the first slab.
-            let header = [0, 1, 2, EDIT, DONE];
-            let k = header.iter().position(|&h| h == at).unwrap_or(0) as isize;
+            let k = HEADER.iter().position(|&h| h == at).unwrap_or(0) as isize;
             if dy > 0 {
                 if let Some(&m) = self.lanes.first().and_then(|l| l.modules.first())
                     && self.listing()
                 {
                     self.focus(self.slab(m));
+                } else if self.profiling()
+                    && (!self.spec.profiles.is_empty() || self.spec.profiles_kept)
+                {
+                    self.focus(self.profile_slab(0));
                 }
             } else if dx != 0 {
-                self.focus(header[(k + dx).clamp(0, 4) as usize]);
+                self.focus(HEADER[(k + dx).clamp(0, HEADER.len() as isize - 1) as usize]);
             }
             return;
         };
@@ -1070,6 +1759,10 @@ impl HubScreen {
 
     /// A key went down or up.
     pub fn key(&mut self, key: HubKey, down: bool, fonts: &Fonts) -> Option<HubEvent> {
+        if let Some(picker) = &mut self.item_picker {
+            let e = picker.key(key, down)?;
+            return self.item_picker_event(e);
+        }
         if let Some((_, picker)) = &mut self.picker {
             let key = match key {
                 HubKey::Next => PickerKey::Next,
@@ -1095,11 +1788,15 @@ impl HubScreen {
                     self.open_module(None, fonts);
                     return None;
                 }
+                if self.tab == HubTab::Profiles && self.open_profile.is_some() {
+                    self.open_profile(None, fonts);
+                    return None;
+                }
                 return Some(HubEvent::Done);
             }
             HubKey::TabLeft | HubKey::TabRight if down => {
                 let by = if key == HubKey::TabLeft { -1 } else { 1 };
-                let to = (self.tab as isize + by).clamp(0, 2) as usize;
+                let to = (self.tab as isize + by).clamp(0, TABS.len() as isize - 1) as usize;
                 self.show_tab(TABS[to].1);
                 return None;
             }
@@ -1237,13 +1934,26 @@ impl HubScreen {
 
     /// Typed text, for the colour picker's hex field.
     pub fn text_input(&mut self, text: &str) -> Option<HubEvent> {
+        if let Some(picker) = &mut self.item_picker {
+            picker.text(text);
+            return None;
+        }
         let e = self.picker.as_mut()?.1.text(text)?;
         self.picker_event(e)
     }
 
-    /// Whether typed text is wanted: the colour picker's hex field has the focus.
+    /// Whether typed text is wanted: the colour picker's hex field has the focus, or an
+    /// item picker shows (typing searches it).
     pub fn wants_text(&self) -> bool {
-        self.picker.as_ref().is_some_and(|p| p.1.wants_text())
+        self.item_picker.is_some() || self.picker.as_ref().is_some_and(|p| p.1.wants_text())
+    }
+
+    /// Shapes what the item picker shows anew (its search, the name under its grid):
+    /// before each frame's [`Self::draw`].
+    pub fn prepare(&mut self, fonts: &Fonts) {
+        if let Some(picker) = &mut self.item_picker {
+            picker.prepare(fonts);
+        }
     }
 
     /// Drops a press or a drag (the window lost focus).
@@ -1254,6 +1964,9 @@ impl HubScreen {
             d.cancel();
         }
         if let Some((_, p)) = &mut self.picker {
+            p.cancel();
+        }
+        if let Some(p) = &mut self.item_picker {
             p.cancel();
         }
     }
@@ -1268,6 +1981,20 @@ impl HubScreen {
             }
         };
         towards(&mut self.scroll, self.scroll_target, SCROLL_TAU, self.still);
+        towards(
+            &mut self.profile_scroll,
+            self.profile_scroll_target,
+            SCROLL_TAU,
+            self.still,
+        );
+        for (slab, profile) in self.profile_slabs.iter_mut().zip(&self.spec.profiles) {
+            let target = f32::from(u8::from(profile.chosen));
+            if self.still {
+                slab.dot.value = target;
+            } else {
+                slab.dot.step(target, dt, SLIDE_TAU, SLIDE_TAU);
+            }
+        }
         for l in 0..self.lanes.len() {
             let target = self.lane_target(l);
             towards(&mut self.lanes[l].scroll, target, LANE_TAU, self.still);
@@ -1293,6 +2020,9 @@ impl HubScreen {
             d.update(dt);
         }
         if let Some((_, p)) = &mut self.picker {
+            p.update(dt);
+        }
+        if let Some(p) = &mut self.item_picker {
             p.update(dt);
         }
     }
@@ -1379,17 +2109,28 @@ impl HubScreen {
         };
         shapes.rounded(s, line, 0.0, HAIRLINE);
         match (self.tab, &self.detail) {
-            (HubTab::Modules, Some(detail)) => {
+            (HubTab::Modules | HubTab::Profiles, Some(detail)) => {
                 let page = Clip {
                     opacity: smooth(self.shown),
                     ..Clip::NONE
                 };
                 shapes.set_clip(page);
                 text.set_clip(page);
-                button(shapes, text, BACK, self.back, &self.back_label);
+                let profile = self.open_profile.filter(|_| self.tab == HubTab::Profiles);
+                let back = if profile.is_some() {
+                    &self.back_profiles
+                } else {
+                    &self.back_label
+                };
+                button(shapes, text, BACK, self.back, back);
+                // (A profile's icon shows before its name.)
+                let iconed = profile.is_some_and(|p| self.spec.profiles[p].icon.is_some());
                 if let (Some(atlas), Some(name)) = (atlas, &self.detail_name) {
                     let r = Rect {
-                        x: self.back.x + self.back.w + 18.0,
+                        x: self.back.x
+                            + self.back.w
+                            + 18.0
+                            + if iconed { TITLE_ICON + 12.0 } else { 0.0 },
                         ..self.back
                     };
                     name.left_in(text, atlas, s, r, WHITE_TEXT);
@@ -1412,8 +2153,18 @@ impl HubScreen {
                     text.colour_cover(from, 1.0 - PICKER_VEIL[3], cover);
                     picker.draw(shapes, text, atlas);
                 }
+                if let Some(picker) = &self.item_picker {
+                    shapes.set_clip(Clip::NONE);
+                    text.set_clip(Clip::NONE);
+                    shapes.rounded(s, self.window, WINDOW_RADIUS, PICKER_VEIL);
+                    let p = picker.panel();
+                    let cover = [p.x, p.y, p.x + p.w, p.y + p.h].map(|v| v * s.px);
+                    text.colour_cover(from, 1.0 - PICKER_VEIL[3], cover);
+                    picker.draw(shapes, text, atlas);
+                }
             }
             (HubTab::Modules, None) => self.draw_lanes(shapes, text, atlas, symbols),
+            (HubTab::Profiles, None) => self.draw_profiles(shapes, text, atlas),
             (HubTab::Settings, _) => self.settings.draw(shapes, text, atlas),
             (HubTab::Info, _) => self.draw_info(text, atlas),
         }
@@ -1543,6 +2294,134 @@ impl HubScreen {
         slab.hint.left_in(text, atlas, s, hint, colour);
     }
 
+    /// The profiles' slabs, row by row, and the new profile's last.
+    fn draw_profiles(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+    ) {
+        let s = &self.scale;
+        let max = self.max_profile_scroll();
+        let mut rect = px_rect(s, self.view);
+        rect[0] -= 8.0 * s.px;
+        rect[2] += 8.0 * s.px;
+        let clip = Clip {
+            rect,
+            fade_top: self.profile_scroll.min(FADE) * s.px,
+            fade_bottom: (max - self.profile_scroll).clamp(0.0, FADE) * s.px,
+            opacity: smooth(self.shown),
+            ..Clip::NONE
+        };
+        shapes.set_clip(clip);
+        text.set_clip(clip);
+        if let Some(atlas) = atlas {
+            let y = self.view.y + LIST_TOP + LANE_TITLE_H - 14.0 - self.profile_scroll;
+            self.profiles_title
+                .draw_at(text, atlas, s, self.view.x + 2.0, y, FAINT);
+        }
+        let (top, bottom) = (self.view.y - 8.0, self.view.y + self.view.h + 8.0);
+        let n = self.spec.profiles.len();
+        for p in 0..=n {
+            let r = self.profile_rect(p);
+            if r.y + r.h < top || r.y > bottom {
+                continue;
+            }
+            let i = self.profile_slab(p);
+            let (look, enabled) = (self.states.look(i), self.states.enabled(i));
+            let lit = look.hover.max(0.5 * look.focus);
+            let icon = self.icon_rect(p);
+            if p == n {
+                // The new profile's slab: fainter, its mark where an icon would be.
+                if !enabled {
+                    continue;
+                }
+                let mut tint = mix(SLAB_TINT, SLAB_HOVER, lit);
+                tint[3] *= 0.8;
+                tint[3] += 0.05 * look.press;
+                shapes.glass_rect(s, r, CORNER, tint, 0.4 + 0.3 * lit);
+                draw_focus_ring(shapes, s, r, CORNER, look.focus);
+                shapes.ring(s, icon, CORNER, 1.5, mix(FAINT, SOFT, lit));
+                let Some(atlas) = atlas else { continue };
+                let [name, hint, plus] = &self.new_slab;
+                plus.centred(text, atlas, s, icon, mix(SOFT, WHITE_TEXT, lit));
+                self.slab_words(text, atlas, r, name, hint, mix(FAINT, SOFT, lit));
+                continue;
+            }
+            let (slab, profile) = (&self.profile_slabs[p], &self.spec.profiles[p]);
+            let on = if profile.in_use { 1.0 } else { 0.0 };
+            let mut tint = mix(
+                mix(SLAB_TINT, SLAB_HOVER, lit),
+                mix(SLAB_ON, SLAB_ON_HOVER, lit),
+                on,
+            );
+            tint[3] += 0.05 * look.press;
+            shapes.glass_rect(s, r, CORNER, tint, 0.5 + 0.3 * lit);
+            draw_focus_ring(shapes, s, r, CORNER, look.focus);
+            // The dot: a ring, filled as the profile is chosen.
+            let dot = self.dot_rect(p);
+            let full = slab.dot.value;
+            shapes.ring(
+                s,
+                dot,
+                0.5 * DOT,
+                2.0,
+                mix(mix(TRACK_OFF, SOFT, lit), ACCENT, full),
+            );
+            if full > 0.0 {
+                let d = (DOT - 2.0 * DOT_INSET) * (0.4 + 0.6 * full);
+                let inner = Rect {
+                    x: dot.x + 0.5 * (DOT - d),
+                    y: dot.y + 0.5 * (DOT - d),
+                    w: d,
+                    h: d,
+                };
+                let mut colour = ACCENT;
+                colour[3] *= full;
+                shapes.rounded(s, inner, 0.5 * d, colour);
+            }
+            // Its icon is the renderer's to draw; without one, its initial.
+            shapes.rounded(s, icon, CORNER, mix(SLAB_TINT, SLAB_HOVER, 0.5 + 0.5 * lit));
+            let Some(atlas) = atlas else { continue };
+            if profile.icon.is_none() {
+                slab.initial
+                    .centred(text, atlas, s, icon, mix(SOFT, WHITE_TEXT, on.max(lit)));
+            }
+            let hint_colour = if profile.in_use && !profile.chosen {
+                ACCENT
+            } else {
+                mix(FAINT, SOFT, lit)
+            };
+            self.slab_words(text, atlas, r, &slab.name, &slab.hint, hint_colour);
+        }
+    }
+
+    /// A slab's name and the line under it.
+    fn slab_words(
+        &self,
+        text: &mut TextList,
+        atlas: &GlyphAtlas,
+        r: Rect,
+        name: &Text,
+        hint: &Text,
+        hint_colour: [f32; 4],
+    ) {
+        let s = &self.scale;
+        let at = Rect {
+            x: r.x + SLAB_PAD,
+            y: r.y + NAME_Y,
+            w: r.w - 2.0 * SLAB_PAD,
+            h: 26.0,
+        };
+        name.left_in(text, atlas, s, at, WHITE_TEXT);
+        let under = Rect {
+            y: r.y + HINT_Y,
+            h: 20.0,
+            ..at
+        };
+        hint.left_in(text, atlas, s, under, hint_colour);
+    }
+
     /// The Info tab's paragraphs, one under the other.
     fn draw_info(&self, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
         let Some(atlas) = atlas else { return };
@@ -1652,6 +2531,37 @@ mod tests {
                 ("Gold".into(), 0xFFFF_AA00),
             ],
             recent_colours: Vec::new(),
+            profiles: vec![
+                ProfileSpec {
+                    name: "Default".into(),
+                    icon: None,
+                    icon_name: "None".into(),
+                    servers: String::new(),
+                    chosen: true,
+                    in_use: true,
+                    modules_on: 6,
+                },
+                ProfileSpec {
+                    name: "PvP".into(),
+                    icon: Some(7),
+                    icon_name: "Diamond Sword".into(),
+                    servers: "*.example.org".into(),
+                    chosen: false,
+                    in_use: false,
+                    modules_on: 9,
+                },
+            ],
+            profiles_kept: true,
+            items: Arc::new(
+                (1..=30)
+                    .map(|id| PickerItem {
+                        id,
+                        key: format!("item_{id}"),
+                        name: format!("Item {id}"),
+                    })
+                    .collect(),
+            ),
+            held_item: Some(3),
         }
     }
 
@@ -1911,6 +2821,8 @@ mod tests {
         let (mut hub, fonts) = hub(&[2]);
         hub.open_module(Some(0), &fonts);
         hub.key(HubKey::TabRight, true, &fonts);
+        assert_eq!((hub.tab(), hub.open()), (HubTab::Profiles, None));
+        hub.key(HubKey::TabRight, true, &fonts);
         assert_eq!((hub.tab(), hub.open()), (HubTab::Settings, None));
         // The row's button.
         let f = hub.settings_frame;
@@ -1931,9 +2843,9 @@ mod tests {
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|l| l.width(&hub.scale) <= f.w + 1e-3));
         // Page Up at the first tab stays there; Escape closes from any tab.
-        hub.key(HubKey::TabLeft, true, &fonts);
-        hub.key(HubKey::TabLeft, true, &fonts);
-        hub.key(HubKey::TabLeft, true, &fonts);
+        for _ in 0..4 {
+            hub.key(HubKey::TabLeft, true, &fonts);
+        }
         assert_eq!(hub.tab(), HubTab::Modules);
         hub.show_tab(HubTab::Info);
         assert_eq!(hub.key(HubKey::Back, true, &fonts), Some(HubEvent::Done));
@@ -1971,6 +2883,170 @@ mod tests {
             1
         );
     }
+    /// Presses row `row` of the page that shows, by the keys.
+    fn press_row(hub: &mut HubScreen, fonts: &Fonts, row: usize) -> Option<HubEvent> {
+        if let Some(d) = &mut hub.detail {
+            d.focus(None);
+        }
+        for _ in 0..=row {
+            hub.key(HubKey::Down, true, fonts);
+        }
+        hub.key(HubKey::Activate, true, fonts);
+        hub.key(HubKey::Activate, false, fonts)
+    }
+
+    #[test]
+    fn the_profiles_tab_has_a_slab_each_and_their_pages_ask_for_what_was_pressed() {
+        let (mut hub, fonts) = hub(&[2]);
+        let tab = hub.tab_rect(HubTab::Profiles);
+        click(&mut hub, &fonts, tab.x + 4.0, tab.y + 4.0);
+        assert_eq!(hub.tab(), HubTab::Profiles);
+        hub.update(1.0);
+        // Two slabs and the new one's, in a row; only the PvP profile has an icon, in
+        // its slab's corner.
+        let view = hub.view;
+        for p in 0..3 {
+            assert!(inside(view, hub.profile_rect(p)), "{p}");
+        }
+        assert!(hub.profile_rect(1).x > hub.profile_rect(0).x + SLAB_W);
+        let icons = hub.icons();
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].item, 7);
+        assert!(inside(hub.profile_rect(1), icons[0].rect) && icons[0].clip == view);
+        // The dot uses a profile; the new slab makes one.
+        let dot = hub.dot_rect(1);
+        let c = |r: Rect| (r.x + 0.5 * r.w, r.y + 0.5 * r.h);
+        let (x, y) = c(dot);
+        assert_eq!(
+            click(&mut hub, &fonts, x, y),
+            Some(HubEvent::Profile(ProfileAction::Use(1)))
+        );
+        let (x, y) = c(hub.profile_rect(2));
+        assert_eq!(
+            click(&mut hub, &fonts, x, y),
+            Some(HubEvent::Profile(ProfileAction::New))
+        );
+        // Anywhere else on a slab opens its page.
+        let r = hub.profile_rect(1);
+        assert_eq!(
+            click(&mut hub, &fonts, r.x + 20.0, r.y + r.h - 10.0),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.open_profile_page(), Some(1));
+        assert_eq!(hub.detail.as_ref().map(SettingsScreen::len), Some(6));
+        // The page's icon stands before its name.
+        let icons = hub.icons();
+        assert_eq!((icons.len(), icons[0].item), (1, 7));
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_NAME),
+            Some(HubEvent::Profile(ProfileAction::Rename(1)))
+        );
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_SERVERS),
+            Some(HubEvent::Profile(ProfileAction::Servers(1)))
+        );
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_USE),
+            Some(HubEvent::Profile(ProfileAction::Use(1)))
+        );
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_DUPLICATE),
+            Some(HubEvent::Profile(ProfileAction::Duplicate(1)))
+        );
+        // Delete asks twice.
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_DELETE),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_DELETE),
+            Some(HubEvent::Profile(ProfileAction::Delete(1)))
+        );
+        // The icon's row opens the item picker, which has the keys and the typing.
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_ICON),
+            Some(HubEvent::Turned)
+        );
+        assert!(hub.item_picker().is_some() && hub.wants_text());
+        assert!(
+            hub.icons().len() >= 25,
+            "the picker's items, not the page's icon"
+        );
+        hub.text_input("item 2");
+        hub.prepare(&fonts);
+        assert_eq!(hub.item_picker().unwrap().found()[0], 2);
+        assert_eq!(
+            hub.key(HubKey::Activate, true, &fonts),
+            Some(HubEvent::Profile(ProfileAction::Icon(1, Some(2))))
+        );
+        assert!(hub.item_picker().is_none());
+        // Escape: back to the slabs, then closed.
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert_eq!(
+            (hub.tab(), hub.open_profile_page()),
+            (HubTab::Profiles, None)
+        );
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), Some(HubEvent::Done));
+    }
+
+    #[test]
+    fn profiles_coming_and_going_keep_the_controls_counted() {
+        let (mut hub, fonts) = hub(&[3]);
+        hub.show_tab(HubTab::Profiles);
+        let mut more = hub.spec.profiles.clone();
+        for k in 0..17 {
+            more.push(ProfileSpec {
+                name: format!("A profile with a very long name {k}"),
+                icon_name: "None".into(),
+                ..ProfileSpec::default()
+            });
+        }
+        hub.set_profiles(more, None, &fonts);
+        let n = hub.spec.profiles.len();
+        assert_eq!(hub.states.len(), FIXED + 2 + 3 + n + 1);
+        // Long names are cut to their slab.
+        let room = SLAB_W - 2.0 * SLAB_PAD;
+        assert!(
+            hub.profile_slabs
+                .iter()
+                .all(|s| s.name.width(&hub.scale) <= room + 1e-3)
+        );
+        // The keys reach the last slab, scrolling to it, and Up from the first row the
+        // header.
+        hub.key(HubKey::Down, true, &fonts);
+        hub.key(HubKey::Down, true, &fonts);
+        for _ in 0..12 {
+            hub.key(HubKey::Down, true, &fonts);
+        }
+        for _ in 0..4 {
+            hub.key(HubKey::Right, true, &fonts);
+        }
+        assert_eq!(hub.states.focused(), Some(hub.profile_slab(n)));
+        hub.update(10.0);
+        assert!(hub.profile_scroll > 0.0);
+        let last = hub.profile_rect(n);
+        assert!(last.y + last.h <= hub.view.y + hub.view.h + 1e-3);
+        for _ in 0..12 {
+            hub.key(HubKey::Up, true, &fonts);
+        }
+        assert!(hub.states.focused().is_some_and(|f| f < 4));
+        hub.update(10.0);
+        assert_eq!(hub.profile_scroll, 0.0);
+        // Kept nowhere: no new profile's slab.
+        let mut spec = hub.spec.clone();
+        spec.profiles_kept = false;
+        let mut hub = HubScreen::new(hub.scale, &fonts, spec);
+        hub.show_tab(HubTab::Profiles);
+        let new = hub.profile_slab(n);
+        assert!(!hub.states.enabled(new));
+        // Fewer again, with a page open past their number: back to the slabs.
+        hub.open_profile(Some(n - 1), &fonts);
+        let fewer = hub.spec.profiles[..2].to_vec();
+        hub.set_profiles(fewer, None, &fonts);
+        assert_eq!(hub.open_profile_page(), None);
+        assert_eq!(hub.states.len(), FIXED + 2 + 3 + 3);
+    }
+
     /// A window of two modules, the first with a colour after its switch.
     fn with_colour() -> (HubScreen, Fonts) {
         let fonts = Fonts::new(&WEIGHTS);

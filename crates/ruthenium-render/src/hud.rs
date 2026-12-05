@@ -332,6 +332,21 @@ pub(crate) struct Hud {
     extras: HudExtras,
     /// This frame's extras have items, gathered with the hotbar's.
     extra_items: bool,
+    /// The items a menu shows over the world ([`crate::Renderer::set_menu_items`]), and
+    /// this frame's, gathered by the rectangles they are cut to.
+    menu: Vec<MenuItem>,
+    menu_drawn: Vec<([i32; 4], GuiItems)>,
+}
+
+/// An item a menu shows over the world: the stack, the square it fills (pixels from the
+/// window's top left: its corner and side) and the pixels it is cut to (`x0, y0, x1, y1`).
+#[derive(Debug, Clone)]
+pub struct MenuItem {
+    pub stack: Stack,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub clip: [i32; 4],
 }
 
 /// One layer of a dialog's screen, made ready to draw: the quads under its items, its
@@ -437,7 +452,81 @@ impl Hud {
             dialog_alone: false,
             extras: HudExtras::new(),
             extra_items: false,
+            menu: Vec::new(),
+            menu_drawn: Vec::new(),
         }
+    }
+
+    /// The items a menu shows over the world from the next frame on.
+    pub fn set_menu_items(&mut self, items: Vec<MenuItem>) {
+        self.menu = items;
+    }
+
+    /// Whether this frame gathered items a menu shows.
+    pub fn has_menu_items(&self) -> bool {
+        !self.menu_drawn.is_empty()
+    }
+
+    /// Gathers the items a menu shows (`menu`) into `drawn`, by the rectangles they are
+    /// cut to.
+    fn gather_menu(
+        menu: &[MenuItem],
+        drawn: &mut Vec<([i32; 4], GuiItems)>,
+        models: &mut BlockEntityRenderer,
+        block_atlas: TextureId,
+        textures: &TextureTable,
+    ) {
+        drawn.clear();
+        let mut from = 0;
+        while from < menu.len() {
+            let clip = menu[from].clip;
+            let to = menu[from..]
+                .iter()
+                .position(|m| m.clip != clip)
+                .map_or(menu.len(), |k| from + k);
+            let items: Vec<ruthenium_ui::hud::ExtraItem> = menu[from..to]
+                .iter()
+                .map(|m| ruthenium_ui::hud::ExtraItem {
+                    stack: m.stack.clone(),
+                    x: m.x,
+                    y: m.y,
+                    scale: m.size / 16.0,
+                    at: 0,
+                })
+                .collect();
+            models.gather_extra_items(&items, 1.0, block_atlas, textures);
+            drawn.push((clip, models.take_gui_items()));
+            from = to;
+        }
+    }
+
+    /// Draws the items a menu shows, as this frame gathered them, into `pass` (which has
+    /// a depth attachment), each cut to its rectangle.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    pub unsafe fn draw_menu_items(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        size: [f32; 2],
+        models: &mut BlockEntityRenderer,
+        shared: Option<(TextureId, (vk::Buffer, u64))>,
+    ) {
+        let Some((lightmap, indices)) = shared else {
+            return;
+        };
+        for (clip, items) in std::mem::take(&mut self.menu_drawn) {
+            if !pass.set_scissor(clip) {
+                continue;
+            }
+            // Among themselves the items' faces hide each other; nothing else does.
+            pass.clear_depth();
+            models.put_gui_items(items);
+            // SAFETY: the caller's.
+            unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+        }
+        pass.reset_scissor();
     }
 
     /// The next frame's extras, to fill.
@@ -677,6 +766,7 @@ impl Hud {
 
     /// No HUD this frame, unless [`Self::gather`] says otherwise.
     pub fn begin(&mut self) {
+        self.menu_drawn.clear();
         self.scale = 0;
         self.vignette_quad = None;
         self.stats = HudStats::default();
@@ -773,6 +863,15 @@ impl Hud {
         // (Laid out for this frame alone.)
         self.extras.clear();
         self.items = models.take_gui_items();
+        if !self.menu.is_empty() {
+            Self::gather_menu(
+                &self.menu,
+                &mut self.menu_drawn,
+                models,
+                block_atlas,
+                textures,
+            );
+        }
         self.over.clear();
         self.glyphs = models.gui_over(&self.layout, textures, &mut self.over);
         if let Some((view, (mx, my))) = container {

@@ -64,7 +64,7 @@ mod playtime;
 mod readouts;
 mod server_icon;
 pub use dialog::dialog_summary;
-pub use mods::hud_profile_path;
+pub use mods::{hud_profiles_dir, profile_stem_ok};
 pub use packs::{prompt_lines, toast_lines};
 pub use playtime::{playtime_path, server_key};
 
@@ -297,6 +297,20 @@ enum FormKind {
         setting: usize,
         over_world: bool,
     },
+    /// A HUD profile's name or servers (the profile by its place on Ruthenium Options'
+    /// Profiles tab), which comes back as `ModuleText`'s does.
+    ProfileText {
+        profile: usize,
+        field: ProfileField,
+        over_world: bool,
+    },
+}
+
+/// What of a HUD profile a form sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileField {
+    Name,
+    Servers,
 }
 
 impl FormKind {
@@ -1315,7 +1329,9 @@ impl Menu {
     /// Whether the Game Menu or its options are open.
     fn game_menu_open(&self) -> bool {
         match self.screen {
-            Screen::Paused | Screen::Hub | Screen::Form(FormKind::ModuleText { .. }, ..) => true,
+            Screen::Paused
+            | Screen::Hub
+            | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => true,
             Screen::Settings => self.settings_of != SettingsOf::Title,
             _ => false,
         }
@@ -2066,7 +2082,8 @@ impl Menu {
             | FormKind::Disconnected
             | FormKind::Died
             | FormKind::QuitConfirm
-            | FormKind::ModuleText { .. } => return,
+            | FormKind::ModuleText { .. }
+            | FormKind::ProfileText { .. } => return,
         };
         let form = FormScreen::new(scale, &self.fonts, spec);
         self.screen = Screen::Form(kind, Box::new(form), pack);
@@ -2091,7 +2108,8 @@ impl Menu {
             | FormKind::Disconnected
             | FormKind::Died
             | FormKind::QuitConfirm
-            | FormKind::ModuleText { .. } => None,
+            | FormKind::ModuleText { .. }
+            | FormKind::ProfileText { .. } => None,
         };
         if let Some(f) = addr {
             let ok = valid_address(form.field(f).value());
@@ -2310,6 +2328,22 @@ impl Menu {
                 let text = (action == Action::Confirm).then(|| form.field(0).value().to_owned());
                 self.mod_text_done(module, setting, over_world, text);
             }
+            (
+                Screen::Form(
+                    FormKind::ProfileText {
+                        profile,
+                        field,
+                        over_world,
+                    },
+                    form,
+                    _,
+                ),
+                Action::Confirm | Action::Cancel | Action::Back,
+            ) => {
+                let (profile, field, over_world) = (*profile, *field, *over_world);
+                let text = (action == Action::Confirm).then(|| form.field(0).value().to_owned());
+                self.profile_text_done(profile, field, over_world, text);
+            }
             (Screen::Form(kind, form, pack), Action::Confirm) => {
                 let (kind, pack) = (*kind, *pack);
                 let value = |i: usize| form.field(i).value().to_owned();
@@ -2362,7 +2396,8 @@ impl Menu {
                     | FormKind::Disconnected
                     | FormKind::Died
                     | FormKind::QuitConfirm
-                    | FormKind::ModuleText { .. } => {}
+                    | FormKind::ModuleText { .. }
+                    | FormKind::ProfileText { .. } => {}
                     // Try Again, the same way as before.
                     FormKind::SignIn => {
                         let device =
@@ -3257,7 +3292,7 @@ impl Menu {
                 hub_ev = self.mods.draw_hub(
                     pointer,
                     dt,
-                    atlas,
+                    (atlas, &self.fonts),
                     (logo, symbols),
                     &mut self.shapes,
                     &mut self.text,
@@ -3360,6 +3395,7 @@ impl Menu {
         if let Some(e) = hub_ev {
             self.hub_event(e);
         }
+        self.hub_icons(renderer);
         let missing = self.text.take_missing();
         self.take_in_glyphs(missing);
         if self.appear.value < 1.0 {
