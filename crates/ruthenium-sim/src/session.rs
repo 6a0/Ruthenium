@@ -357,9 +357,10 @@ pub struct PlayerView {
     /// The block being broken and how far (`destroyProgress`, 0 to 1).
     pub breaking: Option<([i32; 3], f32)>,
     pub chunks: usize,
-    /// The frames and the client ticks the game thread has run since the session began,
-    /// for tools that key input by tick. The view is set last in a frame: when it shows
-    /// a frame count, what that frame published ([`Session::scene`]) is there too.
+    /// The frames the game thread has taken (each frame handed over, also those a login
+    /// held up) and the client ticks it has run since the session began, for tools that
+    /// key input by tick. The view is set last in a frame: when it shows a frame count,
+    /// what that frame published ([`Session::scene`]) is there too.
     pub frames: u64,
     pub ticks: u64,
     /// Other entities the client tracks.
@@ -1462,6 +1463,9 @@ impl Game {
     /// that has arrived, the frame's input, the ticks, and the camera's turn. False once
     /// the session has ended.
     fn frame(&mut self, input: FrameInput) -> bool {
+        // Every frame taken counts, also those a login holds up or a transfer has no
+        // level for: tools match the count against the frames they handed over.
+        self.frames += 1;
         let ticks = match self.busy_until {
             // Still creating the level: nothing happens.
             Some(until) if self.millis() < until => return true,
@@ -1524,7 +1528,6 @@ impl Game {
                 self.sounds.tick(&w.player, &w.entities);
             }
         }
-        self.frames += 1;
         self.ticks += u64::from(ticks);
         // `handleAccumulatedMovement`, without a player nothing turns.
         if let Some(w) = &mut self.world {
@@ -6023,6 +6026,9 @@ mod tests {
             // Then the held-up frame goes on: the teleport answered, the ping, then its
             // one tick.
             let sent = frame_at(&mut r, 110);
+            // All four frames count, the two the login held up too, as the main
+            // thread counts what it handed over.
+            assert_eq!(r.game.frames, 4, "{bundled}");
             assert_eq!(
                 ids(&sent)[..3],
                 [accept, pong, tick_end],
