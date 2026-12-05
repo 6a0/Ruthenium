@@ -4,9 +4,11 @@
 
 use crate::module::{
     Category, DataReq, GLYPH_HEIGHT, HudCtx, HudModule, LINE_HEIGHT, Painter, SettingDef,
-    Whereabouts,
+    Whereabouts, by_id,
 };
 use crate::place::{Anchor, Placement};
+use crate::profile::Profile;
+use ruthenium_sim::precise_ping::PingReading;
 use ruthenium_ui::modern::Symbol;
 
 pub(crate) mod combat;
@@ -125,6 +127,43 @@ impl HudModule for FpsCounter {
 #[derive(Debug)]
 pub(crate) struct Ping;
 
+/// Its settings after the line's three, in order.
+const PING_MODE: usize = LINE_SETTINGS;
+const PING_SHOW: usize = LINE_SETTINGS + 1;
+const PING_JITTER: usize = LINE_SETTINGS + 2;
+
+const PREVIEW_PRECISE: PingReading = PingReading {
+    latest: 23.6,
+    average: 24.1,
+    jitter: 1.3,
+};
+
+/// Whether Ping is on in its Precise mode: the session then sends vanilla's ping request
+/// every tick, where the server allows it (`precise_ping` in its policy; see
+/// [`ruthenium_sim::precise_ping`]).
+pub fn precise_ping_on(profile: &Profile) -> bool {
+    by_id(Ping.id()).is_some_and(|i| {
+        let state = profile.state(i);
+        state.enabled && state.values.get(PING_MODE) == Some(&1)
+    })
+}
+
+/// The Precise mode's words: the second's average or the last round trip, to a tenth of
+/// a millisecond, with the jitter after it if asked.
+fn precise_text(r: PingReading, values: &[usize]) -> String {
+    let value = |i: usize| values.get(i).copied().unwrap_or(0);
+    let shown = if value(PING_SHOW) == 1 {
+        r.latest
+    } else {
+        r.average
+    };
+    if value(PING_JITTER) != 0 {
+        format!("{shown:.1} ms \u{b1} {:.1}", r.jitter)
+    } else {
+        format!("{shown:.1} ms")
+    }
+}
+
 impl HudModule for Ping {
     fn id(&self) -> &'static str {
         "ping"
@@ -139,16 +178,45 @@ impl HudModule for Ping {
         "Ping"
     }
     fn about(&self) -> &'static str {
-        "Your latency as the server's player list has it"
+        "Your latency, as the server's player list has it or timed every tick"
     }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopLeft, 4.0, 18.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS] = [BACKGROUND, SHADOW, COLOUR];
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+            BACKGROUND,
+            SHADOW,
+            COLOUR,
+            SettingDef::choice(
+                "mode",
+                "Mode",
+                "Precise: timed every tick; a server may turn it off",
+                &[("list", "Player List"), ("precise", "Precise")],
+            ),
+            SettingDef::choice(
+                "show",
+                "Show",
+                "Precise: the mean of the last second, or the last round trip",
+                &[("average", "Average"), ("latest", "Latest")],
+            ),
+            SettingDef::switch(
+                "jitter",
+                "Jitter",
+                "Precise: how much one round trip differs from the next",
+                false,
+            ),
+        ];
         &SETTINGS
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
+        // Precise, once its first echo is back; until then, and where the server turns
+        // it off, the player list's.
+        if values.get(PING_MODE) == Some(&1)
+            && let Some(r) = cx.precise_ping.or(cx.preview.then_some(PREVIEW_PRECISE))
+        {
+            return Some(line(p, &precise_text(r, values), values));
+        }
         let ping = cx.ping.or(cx.preview.then_some(20))?;
         Some(line(p, &format!("{} ms", ping.max(0)), values))
     }
@@ -465,6 +533,65 @@ mod tests {
             [("144 FPS | 1% 97".into(), 3.0, 2.0, 0xFFFF_AA00, false)]
         );
         assert_eq!(drawn("ping", &known, &[1, 1, 0]).2[0].0, "37 ms");
+    }
+
+    #[test]
+    fn ping_has_a_precise_mode_that_falls_back_to_the_player_lists() {
+        use crate::module::{Gate, ServerPolicy, hidden};
+        let names = KeyNames::default();
+        let reading = PingReading {
+            latest: 31.26,
+            average: 28.04,
+            jitter: 2.55,
+        };
+        let known = HudCtx {
+            ping: Some(37),
+            precise_ping: Some(reading),
+            ..cx(&names)
+        };
+        // The player list's by default; Precise: the second's average, to a tenth.
+        assert_eq!(drawn("ping", &known, &[1, 1, 0, 0, 0, 0]).2[0].0, "37 ms");
+        let (size, _, texts) = drawn("ping", &known, &[1, 1, 0, 1, 0, 0]);
+        assert_eq!(texts[0].0, "28.0 ms");
+        assert_eq!(size, Some([6.0 * 7.0 + 6.0, 12.0]));
+        // The latest, with the jitter.
+        assert_eq!(
+            drawn("ping", &known, &[1, 1, 0, 1, 1, 1]).2[0].0,
+            "31.3 ms \u{b1} 2.5"
+        );
+        // No echo yet, or the server turned it off (the session then reads none): the
+        // player list's.
+        let waiting = HudCtx {
+            precise_ping: None,
+            ..known
+        };
+        assert_eq!(drawn("ping", &waiting, &[1, 1, 0, 1, 0, 0]).2[0].0, "37 ms");
+        // In the editor, Precise's stand-in.
+        let preview = HudCtx {
+            preview: true,
+            ..cx(&names)
+        };
+        assert_eq!(
+            drawn("ping", &preview, &[1, 1, 0, 1, 0, 0]).2[0].0,
+            "24.1 ms"
+        );
+        // The session sends only while Ping is on in Precise mode.
+        let mut p = Profile::default();
+        let i = by_id("ping").unwrap();
+        p.state_mut(i).enabled = true;
+        assert!(!precise_ping_on(&p));
+        p.state_mut(i).values[PING_MODE] = 1;
+        assert!(precise_ping_on(&p));
+        p.state_mut(i).enabled = false;
+        assert!(!precise_ping_on(&p));
+        // Ping itself stays: a server turns off only the mode.
+        let off = ServerPolicy::disabling(&["precise_ping", "ping"]);
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &off,
+        };
+        assert_eq!(hidden(MODULES[i], true, &gate), None);
     }
 
     #[test]

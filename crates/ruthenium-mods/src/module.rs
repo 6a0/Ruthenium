@@ -466,6 +466,9 @@ pub struct HudCtx<'a> {
     /// The server's ticks a second as measured from its time packets (`None`: not in a
     /// world); its target is [`Self::tick_rate`].
     pub tps: Option<ruthenium_sim::tps::TpsReading>,
+    /// The round trips the Precise Ping module's requests measured (`None`: not sent,
+    /// or no echo yet).
+    pub precise_ping: Option<ruthenium_sim::precise_ping::PingReading>,
     /// The server's resource packs in use, lowest first, each by its description's
     /// first line (empty: none) (`None`: not on a server).
     pub packs: Option<&'a [String]>,
@@ -503,6 +506,7 @@ impl<'a> HudCtx<'a> {
             utc_offset: 0,
             memory: None,
             tps: None,
+            precise_ping: None,
             packs: None,
         }
     }

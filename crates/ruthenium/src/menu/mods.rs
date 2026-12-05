@@ -1381,6 +1381,7 @@ impl Menu {
             utc_offset,
             memory,
             tps: frame.as_ref().map(|f| f.hud.tps),
+            precise_ping: frame.as_ref().and_then(|f| f.hud.precise_ping),
             packs: (!self.leaving).then_some(self.packs.readout_names.as_slice()),
         };
         let gate = Gate {
@@ -1462,6 +1463,9 @@ impl Menu {
         let nick = ruthenium_mods::nick_hider(profile, &world_gate);
         renderer.nick_set(nick.map(|n| (nick_own.as_str(), n.name)));
         session.nick_set_default_skin(nick.is_some_and(|n| n.default_skin));
+        // Precise Ping: the session sends its requests while it is on (and the server
+        // allows it, which the session knows first).
+        session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));
     }
 }
 

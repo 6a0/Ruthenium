@@ -313,6 +313,8 @@ struct FrameInput {
     /// Whether Nick Hider shows the player's own skin as the default skin for its id,
     /// when it was set this frame.
     nick_default_skin: Option<bool>,
+    /// Whether the Precise Ping module is on, when it was set this frame.
+    precise_ping: Option<bool>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -783,6 +785,13 @@ impl Session {
         lock(&self.input).nick_default_skin = Some(on);
     }
 
+    /// Whether the Precise Ping module is on: from the next tick on, each tick sends
+    /// vanilla's ping request (as the debug screen's network charts do) unless the
+    /// server's policy turns the module off, and the frames carry the round trips.
+    pub fn precise_ping_set(&self, on: bool) {
+        lock(&self.input).precise_ping = Some(on);
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -1024,6 +1033,9 @@ struct Game {
     suggest: suggest::GameSuggest,
     /// The server's ticks a second, measured from its time packets (the TPS module).
     tps: crate::tps::TpsMeter,
+    /// The Precise Ping module is on, and the round trips its requests measured.
+    precise_ping: bool,
+    ping_meter: crate::precise_ping::PingMeter,
 }
 
 /// The feature flag that switches minecarts to their new movement, which doesn't
@@ -1268,6 +1280,8 @@ impl Game {
             particles: particles::Particles::new(),
             suggest: suggest::GameSuggest::default(),
             tps: crate::tps::TpsMeter::default(),
+            precise_ping: false,
+            ping_meter: crate::precise_ping::PingMeter::default(),
         }
     }
 
@@ -1534,6 +1548,7 @@ impl Game {
     /// the game thread: the cost follows what changed and how many entities there are).
     fn publish(&mut self) {
         let now_ms = self.millis();
+        let now_us = self.micros();
         let Some(w) = &mut self.world else {
             return;
         };
@@ -1681,6 +1696,11 @@ impl Game {
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
         let tps = self.tps.reading(now_ms, w.tick_rate, w.frozen);
+        // (Only while its requests go: the module is on and the server allows it.)
+        let precise_ping = (self.precise_ping
+            && self.server_policy.allows(crate::precise_ping::ID))
+        .then(|| self.ping_meter.reading(now_us))
+        .flatten();
         let ping = self.players.get(self.uuid).map(|info| info.latency);
         let (hud_text, players) = (&mut self.hud_text, &self.players);
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
@@ -1749,8 +1769,8 @@ impl Game {
                 r.left_handed = self.information.main_hand == MainHand::Left;
                 let left_handed = r.left_handed;
                 let parts = r.parts;
-                let sees_invisible = p.spectator
-                    || teams.team_of(own_name).is_some_and(|t| t.see_invisible);
+                let sees_invisible =
+                    p.spectator || teams.team_of(own_name).is_some_and(|t| t.see_invisible);
                 match &mut s.avatar {
                     Some(a) => {
                         p.fill_avatar(own_skin, parts, left_handed, own_name, sees_invisible, a);
@@ -1778,6 +1798,7 @@ impl Game {
                     .as_ref()
                     .is_some_and(|r| w.entities.get(r.vehicle).is_some_and(|e| e.info.living));
                 f.hud.tps = tps;
+                f.hud.precise_ping = precise_ping;
                 hud_text.fill(
                     &mut f.hud.texts,
                     hud.highlight(),
@@ -1903,6 +1924,13 @@ impl Game {
         if let Some(keep) = input.chat_keep {
             self.hud_text.chat_set_keep(keep);
         }
+        if let Some(on) = input.precise_ping {
+            // Turned on again, it measures anew.
+            if on != self.precise_ping {
+                self.ping_meter.reset();
+            }
+            self.precise_ping = on;
+        }
         if let Some(on) = input.nick_default_skin {
             self.nick_default_skin = on;
             self.hud_text.nick_set_default_skin(on.then_some(self.uuid));
@@ -2011,6 +2039,12 @@ impl Game {
     fn millis(&self) -> i64 {
         self.manual_ms
             .unwrap_or_else(|| self.started.elapsed().as_millis() as i64)
+    }
+
+    /// [`Self::millis`]'s clock in microseconds.
+    fn micros(&self) -> i64 {
+        self.manual_ms
+            .map_or_else(|| self.started.elapsed().as_micros() as i64, |ms| ms * 1000)
     }
 
     fn ms_per_tick(&self) -> f32 {
@@ -2379,6 +2413,7 @@ impl Game {
     /// One client tick (`Minecraft.tick`), for the parts there are so far.
     fn tick(&mut self) {
         let now = self.millis();
+        let now_us = self.micros();
         if self.world.is_some() {
             self.tick_chat_keys();
         }
@@ -2403,6 +2438,12 @@ impl Game {
         w.game_mode.ensure_carried(&w.player.inventory, &mut out);
         for p in out.drain(..) {
             self.connection.send(p);
+        }
+        // `ClientPacketListener.tick`: `pingDebugMonitor.tick`, which vanilla runs while
+        // the network charts show, for the Precise Ping module where the server allows it.
+        if self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
+            self.ping_meter.sent(now, now_us);
+            self.connection.send(play::ping_request(now));
         }
         // `LocalPlayer.tick` once loaded: the drop throttle.
         if w.loaded {
@@ -2804,6 +2845,7 @@ impl Game {
                 self.scoreboard = Scoreboard::default();
                 // The server behind a proxy may be another now: it says anew.
                 self.server_policy = Default::default();
+                self.ping_meter.reset();
                 self.report(SessionEvent::Reconfiguring);
             }
             play::Clientbound::Login(login) => {
@@ -3133,6 +3175,10 @@ impl Game {
                 {
                     w.player.inventory.selected = slot;
                 }
+            }
+            play::Clientbound::PongResponse { time } => {
+                let at = self.micros();
+                self.ping_meter.pong(time, at);
             }
             play::Clientbound::TickingState { tick_rate, frozen } => {
                 if let Some(w) = &mut self.world {
@@ -5228,6 +5274,67 @@ mod tests {
         };
         assert_eq!(arm(&r.frame_with(1, off)), (Some(7), vec![skin], None));
         assert_eq!(r.game.hud_text.nick_skin, None);
+    }
+
+    #[test]
+    fn precise_ping_sends_vanillas_ping_each_tick_where_the_server_allows_it() {
+        use crate::policy::CHANNEL;
+        use ruthenium_data::v26_3::packets::play as pl;
+        let pings = |sent: Vec<Sent>| -> Vec<Vec<u8>> {
+            sent.into_iter()
+                .filter_map(|s| match s {
+                    Sent::Packet(p) if p[0] == pl::Serverbound::PingRequest.id() as u8 => Some(p),
+                    _ => None,
+                })
+                .collect()
+        };
+        let set = |on| FrameInput {
+            precise_ping: Some(on),
+            ..FrameInput::default()
+        };
+        let mut r = rig(None);
+        r.packet(login());
+        // Off: nothing is sent and nothing read.
+        let f = r.frame(100);
+        assert!(pings(r.remote.sent()).is_empty());
+        assert_eq!(f.hud.precise_ping, None);
+        // On: a request each tick, carrying the clock's milliseconds.
+        r.frame_with(50, set(true));
+        assert_eq!(pings(r.remote.sent()), [play::ping_request(r.ms)]);
+        let sent_at = r.ms;
+        r.frame(50);
+        assert_eq!(pings(r.remote.sent()).len(), 1);
+        // The first echo, 62 ms after its request (12 ms into this frame's wait).
+        r.packet(play::Clientbound::PongResponse { time: sent_at });
+        let f = r.frame(12);
+        let reading = f.hud.precise_ping.expect("a round trip");
+        assert_eq!(reading.latest, 62.0);
+        // An echo of nothing sent is no round trip.
+        r.packet(play::Clientbound::PongResponse { time: -5 });
+        assert_eq!(r.frame(1).hud.precise_ping, Some(reading));
+        // The server turns it off: nothing more is sent, and nothing shows.
+        r.packet(play::Clientbound::Common(Common::CustomPayload {
+            channel: CHANNEL.into(),
+            data: br#"{"version":1,"disable":["precise_ping"]}"#.to_vec(),
+        }));
+        r.remote.sent();
+        let f = r.frame(200);
+        assert!(pings(r.remote.sent()).is_empty());
+        assert_eq!(f.hud.precise_ping, None);
+        // Allowed again and turned off by the player: nothing either.
+        r.packet(play::Clientbound::Common(Common::CustomPayload {
+            channel: CHANNEL.into(),
+            data: br#"{"version":1}"#.to_vec(),
+        }));
+        r.frame(50);
+        assert_eq!(pings(r.remote.sent()).len(), 1);
+        let f = r.frame_with(200, set(false));
+        assert!(pings(r.remote.sent()).is_empty());
+        assert_eq!(f.hud.precise_ping, None);
+        // On again, it measures anew: what it measured before is gone.
+        let f = r.frame_with(50, set(true));
+        assert_eq!(pings(r.remote.sent()).len(), 1);
+        assert_eq!(f.hud.precise_ping, None);
     }
 
     #[test]

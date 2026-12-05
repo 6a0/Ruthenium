@@ -343,6 +343,9 @@ pub struct HudRecord {
     pub hits: crate::hits::HitLog,
     /// The server's ticks a second as measured from its time packets.
     pub tps: crate::tps::TpsReading,
+    /// The round trips the Precise Ping module's requests measured (`None`: it is off,
+    /// the server turned it off, or no echo has come yet).
+    pub precise_ping: Option<crate::precise_ping::PingReading>,
 }
 
 impl Default for HudRecord {
@@ -388,6 +391,7 @@ impl Default for HudRecord {
             texts: HudTexts::default(),
             hits: crate::hits::HitLog::default(),
             tps: crate::tps::TpsReading::default(),
+            precise_ping: None,
         }
     }
 }

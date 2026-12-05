@@ -16,6 +16,7 @@ A server can turn off only the modules that are the server's to decide. Modules 
 | `fullbright` | Fullbright | Lights the world beyond the game's brightest setting |
 | `time_changer` | Time Changer | Shows the sky at a time of day of the player's choosing |
 | `weather_changer` | Weather Changer | Shows clear skies, rain or a storm whatever the weather is |
+| `precise_ping` | Ping's Precise mode | Times the round trip to the server every tick with the game's own `ping_request` (vanilla sends it every tick while its network charts are open). Turned off, Ping shows the player list's latency instead |
 
 The list grows as modules are added. Use `"*"` to turn off every module a server may turn off, including ones added later.
 

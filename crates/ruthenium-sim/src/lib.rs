@@ -73,6 +73,7 @@ pub mod place;
 pub mod player;
 pub mod policy;
 mod potion_colours;
+pub mod precise_ping;
 pub mod predict;
 pub mod scene;
 pub mod scoreboard;

@@ -13,7 +13,10 @@
 //!   undo and redo.
 //!
 //! Modules read; they never act. Nothing here reaches the network, the input or the
-//! game's state, so a module cannot automate anything. What a module may show is its
+//! game's state, so a module cannot automate anything. (One mode has something sent:
+//! while Ping is in its Precise mode, the client tells the session, which sends the
+//! game's own ping request each tick, as vanilla does while its network charts show;
+//! see `ruthenium_sim::precise_ping`.) What a module may show is its
 //! [`Policy`] and its [`DataReq`]: see [`module::hidden`].
 
 #![forbid(unsafe_code)]
@@ -44,6 +47,7 @@ pub use modules::nametags::{NametagStyle, NickHide, nametag_style, nick_hider};
 pub use modules::overlays::{
     HitColourStyle, OverlayTweaks, VANILLA_HIT_COLOUR, hit_colour_style, overlay_tweaks,
 };
+pub use modules::precise_ping_on;
 pub use modules::readouts::{MemoryUse, MemoryWanted, readout_memory_wanted};
 pub use modules::saturation::saturation_style;
 pub use modules::trackpad::Trackpad;

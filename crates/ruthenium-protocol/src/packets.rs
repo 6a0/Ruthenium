@@ -1543,6 +1543,10 @@ pub mod play {
             tick_rate: f32,
             frozen: bool,
         },
+        /// `ClientboundPongResponsePacket`: the number a `ping_request` carried, echoed.
+        PongResponse {
+            time: i64,
+        },
         /// An entity's new velocity (knockback, for the local player).
         SetEntityMotion {
             entity_id: i32,
@@ -2182,6 +2186,7 @@ pub mod play {
                     tick_rate: r.f32()?,
                     frozen: r.bool()?,
                 },
+                C::PongResponse => Clientbound::PongResponse { time: r.i64()? },
                 C::SetEntityMotion => Clientbound::SetEntityMotion {
                     entity_id: r.varint()?,
                     movement: r.lp_vec3()?,
@@ -2712,6 +2717,14 @@ pub mod play {
 
     pub fn pong(id: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::Pong.id(), |o| wire::write_i32(o, id))
+    }
+
+    /// `ServerboundPingRequestPacket`: a number for the server to echo
+    /// (`PingDebugMonitor.tick` sends its millisecond clock).
+    pub fn ping_request(time: i64) -> Vec<u8> {
+        wire::packet(pl::Serverbound::PingRequest.id(), |o| {
+            wire::write_i64(o, time)
+        })
     }
 
     /// `ServerboundCustomClickActionPacket` (`None`: the payload is too large to send).
@@ -3932,6 +3945,22 @@ mod tests {
                 )],
             }
         );
+    }
+
+    #[test]
+    fn a_ping_request_and_its_echo() {
+        // `ServerboundPingRequestPacket` and `ClientboundPongResponsePacket`: the number
+        // alone, a long.
+        let time = 0x0102_0304_0506_0708_i64;
+        let mut want = vec![pl::Serverbound::PingRequest.id() as u8];
+        want.extend(time.to_be_bytes());
+        assert_eq!(play::ping_request(time), want);
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::PongResponse.id(), &time.to_be_bytes())
+                .unwrap(),
+            play::Clientbound::PongResponse { time }
+        );
+        assert!(play::Clientbound::decode(pl::Clientbound::PongResponse.id(), &[0; 7]).is_err());
     }
 
     #[test]
