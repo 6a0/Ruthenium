@@ -1437,6 +1437,7 @@ impl Menu {
             s.set_screen_open(!in_world);
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
             s.set_particles(self.settings.settings.game.particles, self.particles_on);
+            s.ambient_set_weather_radius(self.settings.settings.game.weather_radius as i32);
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
             s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
             s.tooltip_set_options(

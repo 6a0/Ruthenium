@@ -327,6 +327,8 @@ struct FrameInput {
     drag: bool,
     /// What the creative inventory reads of the window.
     creative: creative::CreativeInput,
+    /// The Weather Radius option (3 to 10), when it was set this frame.
+    ambient_weather_radius: Option<i32>,
 }
 
 /// The local player as of the last tick, for the screen.
@@ -760,6 +762,12 @@ impl Session {
     /// all (a development switch), from the next tick on.
     pub fn set_particles(&self, status: ruthenium_protocol::packets::ParticleStatus, on: bool) {
         lock(&self.input).particles = Some((status, on));
+    }
+
+    /// The Weather Radius option (3 to 10): the square around the camera where rain
+    /// splashes, from the next tick on.
+    pub fn ambient_set_weather_radius(&self, radius: i32) {
+        lock(&self.input).ambient_weather_radius = Some(radius);
     }
 
     /// The options were saved (`Options.save`, `broadcastOptions`): the first-person
@@ -1919,6 +1927,9 @@ impl Game {
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         if let Some((status, on)) = input.particles {
             self.particle_options(status, on);
+        }
+        if let Some(radius) = input.ambient_weather_radius {
+            self.ambient_weather_radius(radius);
         }
         if let Some(information) = &input.information {
             self.options_information(information.clone());

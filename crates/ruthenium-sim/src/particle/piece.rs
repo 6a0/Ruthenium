@@ -571,7 +571,7 @@ impl Particle {
 
 /// `VoxelShape.max(Axis.Y, x, z)` of a block's collision shape: how high it reaches in
 /// the column of the block that `x` and `z` (from the block's corner) are in.
-fn top_at(env: &Env<'_>, state: u32, block: [i32; 3], x: f64, z: f64) -> f64 {
+pub(crate) fn top_at(env: &Env<'_>, state: u32, block: [i32; 3], x: f64, z: f64) -> f64 {
     let Some(placed) = env.blocks.collision(state, block) else {
         return f64::NEG_INFINITY;
     };

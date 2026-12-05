@@ -12,16 +12,27 @@
 //! Particles are only seen. Nothing here writes to the level, the player or the
 //! connection; kinds the engine has no provider for are read off the wire and dropped.
 
+pub mod ambient;
+mod ambient_blocks;
+mod ambient_entities;
 pub mod engine;
 pub mod piece;
 pub mod record;
 pub mod sources;
 
 #[cfg(test)]
+mod ambient_tests;
+#[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod golden_ambient;
+#[cfg(test)]
+mod golden_entities;
 #[cfg(test)]
 mod tests;
 
+pub use ambient::{Ambient, Around};
+pub use ambient_entities::{EntityTick, PlayerAt};
 pub use engine::{EntitySpot, FireworkBurst, MAX_PARTICLES, ParticleEngine};
 pub use piece::{NearPlayer, World as ParticleWorld};
 pub use record::{

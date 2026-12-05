@@ -11,7 +11,9 @@ use ruthenium_protocol::packets::play::{DataValue, ExplosionEffects};
 use ruthenium_protocol::particle::{LevelParticles, Particle as Options};
 
 use super::*;
+use crate::attributes::{Attribute, AttributeSystem, Sample};
 use crate::direction::Direction;
+use crate::particle::{Around, EntityTick, PlayerAt};
 use crate::particle::{EntitySpot, NearPlayer, ParticleEngine, ParticleWorld};
 use crate::sound::BlockSound;
 
@@ -64,6 +66,21 @@ pub(super) struct Particles {
     followed: HashMap<i32, Followed>,
     /// Blocks the player's own hands hit or broke this tick, with the face hit.
     block_effects: Vec<(BlockSound, Option<Direction>)>,
+    /// What the level's own particle ticks keep (blocks, block entities, rain).
+    ambient: AmbientTicks,
+}
+
+/// The level's own particle ticks' state, and the dimension's attributes for the sky's
+/// darkness.
+#[derive(Debug, Default)]
+struct AmbientTicks {
+    ambient: crate::particle::Ambient,
+    attributes: Option<(
+        std::sync::Arc<crate::environment::Environment>,
+        bool,
+        AttributeSystem,
+    )>,
+    clocks: Vec<crate::scene::ClockSample>,
 }
 
 impl Particles {
@@ -75,6 +92,10 @@ impl Particles {
             engine: ParticleEngine::new(seed),
             followed: HashMap::new(),
             block_effects: Vec::new(),
+            ambient: AmbientTicks {
+                ambient: crate::particle::Ambient::new(),
+                ..AmbientTicks::default()
+            },
         }
     }
 
@@ -192,6 +213,15 @@ impl Game {
         self.particles.engine.clear();
         self.particles.followed.clear();
         self.particles.block_effects.clear();
+        // A new `ClientLevel`: its rain's sound time and its block entities start anew.
+        let radius = self.particles.ambient.ambient.weather_radius;
+        self.particles.ambient.ambient = crate::particle::Ambient::new();
+        self.particles.ambient.ambient.weather_radius = radius;
+    }
+
+    /// The Weather Radius option, kept to vanilla's 3 to 10.
+    pub(super) fn ambient_weather_radius(&mut self, radius: i32) {
+        self.particles.ambient.ambient.weather_radius = radius.clamp(3, 10);
     }
 
     /// `handleParticleEvent`.
@@ -403,11 +433,13 @@ impl Game {
         for id in eaters {
             self.particle_item_pieces(id, None, 5);
         }
+        let uuid = self.uuid;
         self.particle_with(|p, world, w| {
             let Particles {
                 engine,
                 followed,
                 block_effects,
+                ambient,
             } = p;
             // The player's own hands: a block broken throws its pieces (level event
             // 2001 on the client itself); one hit for the first time, one piece off
@@ -479,10 +511,157 @@ impl Game {
                 }
                 engine.effect_tick(world, spot, &f.effects, f.ambient, invisible);
             }
+            // The level's own: block entities' ticks and rain's splashes come before
+            // the explosions' (the level's tick), its blocks' after.
+            let level_ticks = (!w.frozen && engine.enabled())
+                .then_some(world.env)
+                .flatten();
+            if let Some(env) = level_ticks {
+                ambient_level_tick(engine, ambient, world, w, env, uuid, player_type);
+            }
             engine.tick_explosions(world);
+            if let Some(env) = level_ticks {
+                ambient_animate(engine, ambient, world, w, env);
+            }
             if !w.frozen {
                 engine.tick(world, &|id| spot_of(w, id));
             }
         });
     }
+}
+
+/// The sky's darkness, `getSkyDarken`: 15 less the dimension's sky light level now.
+fn ambient_sky_darken(ambient: &mut AmbientTicks, w: &World) -> i32 {
+    let possible = w.level.weather.possible;
+    let fresh = ambient
+        .attributes
+        .as_ref()
+        .is_some_and(|(e, p, _)| std::sync::Arc::ptr_eq(e, &w.environment) && *p == possible);
+    if !fresh {
+        let system = AttributeSystem::new(&w.environment, possible);
+        ambient.attributes = Some((w.environment.clone(), possible, system));
+    }
+    w.clocks.samples(&mut ambient.clocks);
+    let Some((_, _, system)) = &ambient.attributes else {
+        return 0;
+    };
+    let weather = w.level.weather;
+    let sample = Sample {
+        clocks: &ambient.clocks,
+        rain: weather.rain,
+        thunder: weather.thunder * weather.rain,
+        biomes: None,
+        biome: None,
+    };
+    (15.0 - system.value(Attribute::SkyLightLevel, &sample).float()) as i32
+}
+
+/// `getClientLeafTintColor` as the particles read it: the foliage colour the biome
+/// names, else vanilla's default (the colour maps belong to the renderer).
+fn ambient_foliage(w: &World, pos: [i32; 3]) -> i32 {
+    /// `FoliageColor.FOLIAGE_DEFAULT`.
+    const FOLIAGE_DEFAULT: i32 = -12_012_264;
+    let biome = w.level.noise_biome_id(pos.map(|v| v >> 2));
+    let colour = biome
+        .and_then(|b| w.environment.biomes.get(usize::from(b)))
+        .and_then(|b| b.effects.get("foliage_color"))
+        .and_then(|c| match c {
+            serde_json::Value::Number(n) => n.as_i64(),
+            serde_json::Value::String(s) => i64::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+            _ => None,
+        });
+    colour.map_or(FOLIAGE_DEFAULT, |c| {
+        (0xFF00_0000_u32 | (c as u32 & 0xFF_FFFF)) as i32
+    })
+}
+
+/// The level's ticks with particles before the explosions': block entities' client
+/// ticks (with the game time before this tick's) and the rain's splashes.
+fn ambient_level_tick(
+    engine: &mut ParticleEngine,
+    ambient: &mut AmbientTicks,
+    world: &ParticleWorld<'_>,
+    w: &World,
+    env: crate::player::Env<'_>,
+    uuid: u128,
+    player_type: i32,
+) {
+    let player = &w.player;
+    let mut players = vec![PlayerAt {
+        uuid,
+        position: player.position,
+        height: player.dimensions().height,
+        counts: player.is_alive() && !player.spectator,
+    }];
+    players.extend(
+        w.entities
+            .iter()
+            .filter(|e| e.entity_type == player_type && !e.removed)
+            .map(|e| PlayerAt {
+                uuid: e.uuid,
+                position: e.position,
+                height: e.size.height,
+                counts: e.health > 0.0,
+            }),
+    );
+    let tick = EntityTick {
+        env,
+        game_time: w.game_time - 1,
+        players: &players,
+    };
+    engine.tick_block_entities(world, &mut ambient.ambient, &tick);
+    let sky_darken = ambient_sky_darken(ambient, w);
+    let foliage = |pos: [i32; 3]| ambient_foliage(w, pos);
+    let around = Around {
+        sky: crate::weather::Sky {
+            level: env.level,
+            blocks: env.blocks,
+            tags: env.tags,
+        },
+        game_time: w.game_time,
+        sky_darken,
+        environment: &w.environment,
+        foliage: &foliage,
+    };
+    engine.tick_rain(world, &mut ambient.ambient, &around);
+}
+
+/// `ClientLevel.animateTick` around the player's block, with the markers of a barrier or
+/// light block held in creative (`getMarkerParticleTarget`).
+fn ambient_animate(
+    engine: &mut ParticleEngine,
+    ambient: &mut AmbientTicks,
+    world: &ParticleWorld<'_>,
+    w: &World,
+    env: crate::player::Env<'_>,
+) {
+    use ruthenium_data::v26_3::registries::{Block, Item};
+    let player = &w.player;
+    let marker = if player.game_type() == ruthenium_protocol::packets::play::CREATIVE {
+        let held = player.hand(crate::inventory::Hand::Main).item;
+        if held == Item::Barrier as i32 {
+            Some(Block::Barrier as u32)
+        } else if held == Item::Light as i32 {
+            Some(Block::Light as u32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let sky_darken = ambient_sky_darken(ambient, w);
+    let foliage = |pos: [i32; 3]| ambient_foliage(w, pos);
+    let around = Around {
+        sky: crate::weather::Sky {
+            level: env.level,
+            blocks: env.blocks,
+            tags: env.tags,
+        },
+        game_time: w.game_time,
+        sky_darken,
+        environment: &w.environment,
+        foliage: &foliage,
+    };
+    let centre = player.position.map(ruthenium_javamath::mth::floor);
+    engine.animate_tick(world, &mut ambient.ambient, &around, centre, marker);
 }

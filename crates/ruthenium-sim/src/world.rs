@@ -883,7 +883,7 @@ impl Level {
 
     /// The network id of a quarter-chunk cell's biome (its y clamped into the level);
     /// `None` where no chunk is.
-    fn noise_biome_id(&self, cell: [i32; 3]) -> Option<u16> {
+    pub(crate) fn noise_biome_id(&self, cell: [i32; 3]) -> Option<u16> {
         let c = self.chunks.get(&(cell[0] >> 2, cell[2] >> 2))?;
         let min_q = self.min_y >> 2;
         let qy = cell[1].clamp(min_q, min_q + (self.height >> 2) - 1);
