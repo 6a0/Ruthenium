@@ -117,7 +117,7 @@ impl Particles {
 }
 
 /// An entity for the emitters that follow one: the local player or another.
-fn spot_of(w: &World, id: i32) -> Option<EntitySpot> {
+pub(super) fn spot_of(w: &World, id: i32) -> Option<EntitySpot> {
     if id == w.player.entity_id {
         let d = w.player.dimensions();
         return Some(EntitySpot {
@@ -185,7 +185,10 @@ fn eats_now(c: &crate::item::Components, remaining: i32) -> bool {
 
 impl Game {
     /// Runs `f` with the engine and the level as particles read it.
-    fn particle_with(&mut self, f: impl FnOnce(&mut Particles, &ParticleWorld<'_>, &World)) {
+    pub(super) fn particle_with(
+        &mut self,
+        f: impl FnOnce(&mut Particles, &ParticleWorld<'_>, &World),
+    ) {
         let player_type = self.player_type();
         let Some(w) = &self.world else {
             return;
@@ -243,11 +246,6 @@ impl Game {
     /// `handleExplosion`'s particles.
     pub(super) fn particle_explosion(&mut self, effects: &ExplosionEffects) {
         self.particle_with(|p, world, _| p.engine.explosion(world, effects));
-    }
-
-    /// `LevelEventHandler.levelEvent`'s particles.
-    pub(super) fn particle_level_event(&mut self, event: i32, pos: [i32; 3], data: i32) {
-        self.particle_with(|p, world, _| p.engine.level_event(world, event, pos, data));
     }
 
     /// `handleAnimate`: a critical or an enchanted hit on an entity throws its stars

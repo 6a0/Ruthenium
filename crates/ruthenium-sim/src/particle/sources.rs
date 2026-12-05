@@ -260,14 +260,27 @@ impl ParticleEngine {
         self.add_quad(p);
     }
 
-    /// `LevelEventHandler.levelEvent`'s particles, for the events whose kinds are drawn.
+    /// `LevelEventHandler.levelEvent`'s particles.
     pub fn level_event(&mut self, world: &World<'_>, event: i32, pos: [i32; 3], data: i32) {
+        self.level_event_in(world, event, pos, data, super::events::Drip::default());
+    }
+
+    /// The same with what a dripstone drips where the event is (`drip`).
+    pub fn level_event_in(
+        &mut self,
+        world: &World<'_>,
+        event: i32,
+        pos: [i32; 3],
+        data: i32,
+        drip: super::events::Drip,
+    ) {
         use ParticleType as T;
         let corner = pos.map(f64::from);
         let simple = Options::simple;
         match event {
-            // Lava put out: large smoke over the block.
+            // Lava put out: large smoke over the block (after the sound's pitch).
             1501 => {
+                self.local_sound(2);
                 for _ in 0..8 {
                     let r = &mut self.level_random;
                     let at = [
@@ -280,14 +293,16 @@ impl ParticleEngine {
             }
             // A redstone torch burnt out: smoke in the block's middle.
             1502 => {
+                self.local_sound(2);
                 for _ in 0..5 {
                     let r = &mut self.level_random;
                     let at = corner.map(|c| c + r.next_double() * 0.6 + 0.2);
                     self.add(world, &simple(T::Smoke), at, [0.0; 3]);
                 }
             }
-            // An eye set into a portal frame.
+            // An eye set into a portal frame (after its sound).
             1503 => {
+                self.local_sound(0);
                 for _ in 0..16 {
                     let r = &mut self.level_random;
                     let x = corner[0] + (5.0 + r.next_double() * 6.0) / 16.0;
@@ -298,26 +313,43 @@ impl ParticleEngine {
             }
             // A dispenser's smoke, out of the face it shoots from.
             2000 => self.shoot(world, pos, data, T::Smoke),
-            // A block broken (2001), or brushed away (2014).
+            // A block broken (2001, after its sound), or brushed away (2014).
             2001 | 2014 => {
                 if let Ok(state) = u32::try_from(data) {
+                    let air = world
+                        .env
+                        .as_ref()
+                        .map_or(state == 0, |env| env.blocks.is_air(state));
+                    if event == 2001 && !air {
+                        self.local_sound(0);
+                    }
                     self.destroy_block(world, pos, state);
                 }
             }
             2002 => self.potion_splash(world, T::Effect, pos, data),
             2007 => self.potion_splash(world, T::InstantEffect, pos, data),
-            // An eye of ender breaks: its pieces (the ring of portal particles isn't
-            // drawn yet).
+            // An eye of ender breaks: its pieces, and two rings of portal particles
+            // five blocks out drawn in to it.
             2003 => {
                 let at = [corner[0] + 0.5, corner[1], corner[2] + 0.5];
                 self.item_burst(world, Item::EnderEye, at);
+                let portal = simple(T::Portal);
+                let mut angle = 0.0_f64;
+                while angle < std::f64::consts::TAU {
+                    let (cos, sin) = (mth::java_cos(angle), mth::java_sin(angle));
+                    let from = [at[0] + cos * 5.0, at[1] - 0.4, at[2] + sin * 5.0];
+                    self.add(world, &portal, from, [cos * -5.0, 0.0, sin * -5.0]);
+                    self.add(world, &portal, from, [cos * -7.0, 0.0, sin * -7.0]);
+                    angle += std::f64::consts::PI / 20.0;
+                }
             }
-            // A spawner spawns: smoke (its flames aren't drawn yet).
+            // A spawner spawns: smoke and flames.
             2004 => {
                 for _ in 0..20 {
                     let r = &mut self.level_random;
                     let at = corner.map(|c| c + 0.5 + (r.next_double() - 0.5) * 2.0);
                     self.add(world, &simple(T::Smoke), at, [0.0; 3]);
+                    self.add(world, &simple(T::Flame), at, [0.0; 3]);
                 }
             }
             2008 => {
@@ -346,13 +378,20 @@ impl ParticleEngine {
                 let at = corner.map(|c| c + 0.5);
                 let emitter = simple(T::ExplosionEmitter);
                 self.add_with(world, &emitter, true, true, at, [0.0; 3]);
+                self.local_sound(2);
             }
-            _ => {}
+            _ => self.more_level_event(world, event, pos, data, drip),
         }
     }
 
     /// `shootParticles`: ten out of the middle of a block's face (`data`: the face).
-    fn shoot(&mut self, world: &World<'_>, pos: [i32; 3], data: i32, kind: ParticleType) {
+    pub(super) fn shoot(
+        &mut self,
+        world: &World<'_>,
+        pos: [i32; 3],
+        data: i32,
+        kind: ParticleType,
+    ) {
         let face = Direction::ALL[data.rem_euclid(6) as usize];
         let normal = face.normal().map(f64::from);
         let corner = pos.map(f64::from);
@@ -580,7 +619,7 @@ fn local_bounds(placed: &crate::shape::Placed<'_>) -> Option<([f64; 3], [f64; 3]
 }
 
 /// `Vec3.xRot` and `yRot`: turned about the x and the y axis, by the sine table.
-fn x_rotated(v: [f64; 3], radians: f32) -> [f64; 3] {
+pub(super) fn x_rotated(v: [f64; 3], radians: f32) -> [f64; 3] {
     let (cos, sin) = (
         f64::from(mth::cos(f64::from(radians))),
         f64::from(mth::sin(f64::from(radians))),
@@ -588,7 +627,7 @@ fn x_rotated(v: [f64; 3], radians: f32) -> [f64; 3] {
     [v[0], v[1] * cos + v[2] * sin, v[2] * cos - v[1] * sin]
 }
 
-fn y_rotated(v: [f64; 3], radians: f32) -> [f64; 3] {
+pub(super) fn y_rotated(v: [f64; 3], radians: f32) -> [f64; 3] {
     let (cos, sin) = (
         f64::from(mth::cos(f64::from(radians))),
         f64::from(mth::sin(f64::from(radians))),

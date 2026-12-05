@@ -535,12 +535,13 @@ fn the_particles_option_and_the_distance_decide_what_is_made() {
 }
 
 #[test]
-fn kinds_without_a_provider_and_blocks_without_pieces_make_nothing() {
+fn kinds_without_their_data_and_blocks_without_pieces_make_nothing() {
     let (blocks, tags, level) = (blocks(), BlockTags::new(), level(true));
     let world = world(&level, &blocks, &tags);
     let at = [8.0, 67.0, 8.0];
     let mut e = engine();
-    for kind in [ParticleType::Vibration, ParticleType::ElderGuardian] {
+    // Every kind has a provider now; one without the data its provider reads has none.
+    for kind in [ParticleType::Vibration, ParticleType::Trail] {
         e.add_with(&world, &simple(kind), true, true, at, [0.0; 3]);
     }
     let block = |state: u32| Options {
@@ -1009,9 +1010,20 @@ fn level_events_make_their_particles() {
     assert_eq!(count(1501, 0).0.len(), 8);
     assert_eq!(count(1502, 0).0.len(), 5);
     assert_eq!(count(2009, 0).0.len(), 8);
-    assert_eq!(count(2004, 0).0.len(), 20);
+    // Asked for, whether made or not.
+    let heard = |event: i32| {
+        let mut e = engine();
+        e.listen_only();
+        e.level_event(&world, event, [8, 70, 8], 0);
+        e.heard().len()
+    };
+    assert_eq!(heard(2004), 40, "smoke and a flame, twenty times");
     assert_eq!(count(2008, 0).0.len(), 1);
-    assert_eq!(count(2003, 0).0.len(), 8);
+    assert_eq!(
+        heard(2003),
+        8 + 80,
+        "the eye's pieces and two rings of portals"
+    );
     assert_eq!(count(3000, 0), (Vec::new(), 1));
     // Events that are only heard make none.
     assert_eq!(count(1000, 0).0.len(), 0);

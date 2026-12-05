@@ -342,6 +342,8 @@ pub struct TypeInfo {
     shared_flags_field: Option<u8>,
     /// What it throws off in its own ticks, and the fields that reads.
     pub(crate) creature: crate::particle::creatures::Kind,
+    /// Which classes with particles of their own take its entity events.
+    pub(crate) events: crate::particle::EventClass,
 }
 
 /// When a saddle counts (`canUseSlot(SADDLE)`).
@@ -613,6 +615,7 @@ impl EntityTypes {
                 loose: crate::vehicle::Loose::of(d),
                 shared_flags_field: d.field("Entity.DATA_SHARED_FLAGS_ID"),
                 creature: crate::particle::creatures::Kind::of(d),
+                events: crate::particle::EventClass::of(d),
             };
             let i = d.id as usize;
             if types.len() <= i {
@@ -2322,6 +2325,29 @@ impl Entities {
         for p in e.passengers {
             self.set_vehicle(p, None);
         }
+    }
+
+    /// The end of `handleTakeItemEntity`: `amount` of a dropped item is taken, and it
+    /// leaves the level once none is left; an orb stays (the server takes it away);
+    /// anything else (an arrow) leaves at once. Whether it left.
+    pub fn picked_up(&mut self, id: i32, amount: i32) -> bool {
+        let Some(e) = self.entities.get_mut(&id) else {
+            return false;
+        };
+        let gone = match &mut e.look {
+            Some(look::Look::Item { stack, .. }) => {
+                if !stack.is_empty() {
+                    stack.count -= amount;
+                }
+                stack.count <= 0
+            }
+            Some(look::Look::Orb { .. }) => false,
+            _ => true,
+        };
+        if gone {
+            self.remove(id);
+        }
+        gone
     }
 
     fn set_vehicle(&mut self, id: i32, vehicle: Option<i32>) {

@@ -182,6 +182,24 @@ impl Environment {
         value
     }
 
+    /// Whether `visual/default_dripstone_particle` in the biome with network id `biome`
+    /// is lava (the nether's): the dimension type's value, then the biome's entry on
+    /// it (a value, or one that overrides).
+    pub fn dripstone_drips_lava(&self, biome: Option<u16>) -> bool {
+        const ID: &str = "minecraft:visual/default_dripstone_particle";
+        let lava = |v: &Value| {
+            let v = v.get("argument").unwrap_or(v);
+            v.get("type").and_then(Value::as_str) == Some("minecraft:dripping_dripstone_lava")
+        };
+        let biome = biome
+            .and_then(|b| self.biomes.get(usize::from(b)))
+            .and_then(|b| b.attributes.get(ID));
+        match biome.or_else(|| self.attributes.get(ID)) {
+            Some(v) => lava(v),
+            None => false,
+        }
+    }
+
     /// The environment of the dimension type with network id `dimension_type`, from
     /// the configuration's registries and tags.
     pub fn resolve(

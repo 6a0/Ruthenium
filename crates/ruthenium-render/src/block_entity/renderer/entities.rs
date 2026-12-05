@@ -833,7 +833,23 @@ impl BlockEntityRenderer {
         // frozen), and the mark of the tumbles of the items still there.
         let clock = (!frame.frozen).then(|| frame.ticks as f64 + f64::from(seen.partial));
         self.tumble_mark = self.tumble_mark.wrapping_add(1);
-        for e in &frame.entities {
+        // An elder guardian's curse: its face before the camera.
+        self.add_elder_guardian_faces(frame, seen.partial, facing, textures);
+        // `ItemPickupParticle`: what was picked up, drawn where it flies into its picker.
+        let flying: Vec<EntityRecord> = frame
+            .particles
+            .pickups
+            .iter()
+            .map(|p| {
+                let at = p.position(seen.partial);
+                EntityRecord {
+                    position: at,
+                    old_position: at,
+                    ..p.entity.clone()
+                }
+            })
+            .collect();
+        for e in frame.entities.iter().chain(&flying) {
             // Avatars are the players' pass's; of the rest, mobs and entities with a look
             // are drawn, and any may have a name over it.
             let look = e.look.as_ref();

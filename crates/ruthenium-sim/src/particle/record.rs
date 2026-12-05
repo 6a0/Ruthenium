@@ -187,6 +187,10 @@ pub struct ParticleSnapshot {
     pub records: Vec<ParticleRecord>,
     /// Particles the engine holds that are not drawn (emitters).
     pub unseen: u32,
+    /// Elder guardians' faces before the camera, and things flying to who picked them up
+    /// ([`super::event_groups`]).
+    pub guardians: Vec<super::event_groups::GuardianRecord>,
+    pub pickups: Vec<super::event_groups::PickupRecord>,
 }
 
 impl ParticleSnapshot {

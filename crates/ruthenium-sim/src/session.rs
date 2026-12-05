@@ -89,6 +89,7 @@ mod dialogs;
 mod options;
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 mod packs;
+mod particle_events;
 mod particles;
 mod stations;
 mod suggest;
@@ -1038,6 +1039,8 @@ struct Game {
     handover: packs::KeptPacks,
     /// The level's particles.
     particles: particles::Particles,
+    /// What the event particles keep between ticks.
+    event_particles: particle_events::EventParticles,
     /// What the command suggestions read.
     suggest: suggest::GameSuggest,
     /// The server's ticks a second, measured from its time packets (the TPS module).
@@ -1287,6 +1290,7 @@ impl Game {
             transfer: None,
             handover: packs::KeptPacks::default(),
             particles: particles::Particles::new(),
+            event_particles: particle_events::EventParticles::default(),
             suggest: suggest::GameSuggest::default(),
             tps: crate::tps::TpsMeter::default(),
             precise_ping: false,
@@ -2583,6 +2587,7 @@ impl Game {
                 ..UseKeys::default()
             };
             w.tick_time();
+            self.event_tick();
             self.particle_tick();
             self.connection.send(play::client_tick_end());
             return;
@@ -2711,6 +2716,7 @@ impl Game {
         // `level.tick`: the world border, then the game time.
         w.tick_time();
         // Then the particles, as `Minecraft.tick` has them after the level's tick.
+        self.event_tick();
         self.particle_tick();
         self.connection.send(play::client_tick_end());
     }
@@ -2901,6 +2907,7 @@ impl Game {
                 let environment = self.environment(login.spawn.dimension_type);
                 self.publisher.begin_level(Dims::of(&level));
                 self.particle_level_changed();
+                self.event_level_changed();
                 let mut world =
                     World::new(&login.spawn, now, level, biome_bits, entities, environment);
                 world.player.entity_id = login.player_id;
@@ -2927,6 +2934,7 @@ impl Game {
                 // `handleRespawn`: another menu open is closed first.
                 self.drop_screen(true);
                 self.particle_level_changed();
+                self.event_level_changed();
                 let (level, biome_bits) = self.new_level(&spawn);
                 let id = self
                     .world
@@ -3021,6 +3029,7 @@ impl Game {
                         }
                     }
                 }
+                self.event_game_event(event);
             }
             // `handleLevelChunkWithLight`. Vanilla queues the chunk's light and applies
             // it with a later frame; here it comes with the chunk, so the chunk is never
@@ -3226,6 +3235,7 @@ impl Game {
             // leave the picture behind the death screen, in vanilla's client too.
             play::Clientbound::RemoveEntities { ids } => {
                 self.particle_entities_removed(&ids);
+                self.event_entities_removed(&ids);
                 if let Some(w) = &mut self.world {
                     for id in ids {
                         w.entities.remove(id);
@@ -3278,6 +3288,7 @@ impl Game {
                 entity_id, values, ..
             } => {
                 self.particle_entity_data(entity_id, &values);
+                self.event_entity_data(entity_id, &values);
                 if let Some(w) = &mut self.world
                     && let Some(physics) = &self.physics
                 {
@@ -3617,6 +3628,7 @@ impl Game {
             }
             play::Clientbound::EntityEvent { entity_id, event } => {
                 self.particle_entity_event(entity_id, event);
+                self.event_entity_event(entity_id, event);
                 if event == crate::sound::ENTITY_EVENT_DEATH {
                     self.hud.hits.died(entity_id, self.hud.ticks());
                 }
@@ -3927,7 +3939,7 @@ impl Game {
                     });
                 }
                 if !global {
-                    self.particle_level_event(event, pos, data);
+                    self.event_level_event(event, pos, data);
                 }
                 // A record starts to play: what it is called shows.
                 if event == LEVEL_EVENT_RECORD_STARTS
@@ -3970,13 +3982,18 @@ impl Game {
             play::Clientbound::StopSound { source, name } => {
                 self.sounds.stop(source, name.as_deref());
             }
-            play::Clientbound::TakeItemEntity { item_id, .. } => {
+            play::Clientbound::TakeItemEntity {
+                item_id,
+                player_id,
+                amount,
+            } => {
                 if let Some(e) = self.world.as_ref().and_then(|w| w.entities.get(item_id)) {
                     let orb = e.entity_type
                         == ruthenium_data::v26_3::registries::EntityType::ExperienceOrb as i32;
                     let at = e.position;
                     self.sounds.pickup(at, orb);
                 }
+                self.event_take_item(item_id, player_id, amount);
             }
             // The connection groups bundles; it never hands a delimiter on.
             play::Clientbound::BundleDelimiter => {}

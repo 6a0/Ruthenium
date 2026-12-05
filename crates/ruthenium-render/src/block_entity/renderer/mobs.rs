@@ -3579,6 +3579,49 @@ fn carved_pumpkin_state() -> Option<u32> {
     })
 }
 
+/// `ModelLayers.ELDER_GUARDIAN`, which `ElderGuardianParticle` draws at rest.
+const ELDER_GUARDIAN: &str = "minecraft:elder_guardian#main";
+
+impl BlockEntityRenderer {
+    /// `ElderGuardianParticleGroup`: each elder guardian's face among the frame's
+    /// particles, before the camera (`facing`: the camera's turn), turned by its age,
+    /// see-through by it, full bright and unmoving.
+    pub(super) fn add_elder_guardian_faces(
+        &mut self,
+        frame: &Frame,
+        partial: f32,
+        facing: Affine,
+        textures: &TextureTable,
+    ) {
+        let faces = &frame.particles.guardians;
+        if faces.is_empty() || !self.models.has_layer(ELDER_GUARDIAN) {
+            return;
+        }
+        let Some(texture) = self.mob_texture("guardian/guardian_elder", textures) else {
+            return;
+        };
+        let s = ruthenium_sim::particle::GUARDIAN_SCALE;
+        for face in faces {
+            let (alpha, angle) = face.at(partial);
+            // `ARGB.colorFromFloat(alpha, 1, 1, 1)`.
+            let colour = ((alpha * 255.0).floor() as u32 & 0xFF) << 24 | 0x00FF_FFFF;
+            let at = facing
+                .rotate_x(angle * DEGREES)
+                .scale([s, -s, -s])
+                .translate(ruthenium_sim::particle::GUARDIAN_OFFSET);
+            self.add_layer(
+                ELDER_GUARDIAN,
+                at,
+                (SKIN_SORTED, texture, colour, Glint::None),
+                record_light(15, 15),
+                false,
+                0.0,
+                |_, _, _| true,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;

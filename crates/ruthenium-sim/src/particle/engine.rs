@@ -13,6 +13,7 @@ use ruthenium_javamath::random::LegacyRandom;
 use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::particle::{Particle as Options, ParticleData};
 
+use super::event_groups::{ElderGuardian, Pickup};
 use super::piece::kinds_special::{self, FireworkSound, SpecialSeed, Starter};
 use super::piece::{Particle, Spawned, World, channel};
 use super::record::{ParticleSnapshot, Pick, Sprite};
@@ -169,6 +170,9 @@ pub(crate) type Heard = (Options, [f64; 3], [f64; 3]);
 pub(super) enum Pending {
     Quad(Box<Particle>),
     NoRender(NoRender),
+    /// `ElderGuardianParticle` and `ItemPickupParticle`, each in a group of its own.
+    Guardian(ElderGuardian),
+    Pickup(Box<Pickup>),
 }
 
 /// Where the seeds of the particles' own generators come from (`RandomSupport`'s unique
@@ -242,6 +246,10 @@ pub struct ParticleEngine {
     /// What particles' ticks asked to be heard, for the session to play: the sound,
     /// its volume and where.
     world_sounds: Vec<(SoundEvent, f32, [f64; 3])>,
+    /// The elder guardians' faces and the items flying to their pickers
+    /// ([`super::event_groups`]).
+    pub(crate) guardians: Vec<ElderGuardian>,
+    pub(crate) pickups: Vec<Pickup>,
 }
 
 impl ParticleEngine {
@@ -271,6 +279,8 @@ impl ParticleEngine {
             limited: 0,
             world_sounds: Vec::new(),
             sounds: Vec::new(),
+            guardians: Vec::new(),
+            pickups: Vec::new(),
         }
     }
 
@@ -320,8 +330,13 @@ impl ParticleEngine {
 
     /// `clearParticles`: a new level, or new resources.
     pub fn clear(&mut self) {
-        let had = !self.snapshot.records.is_empty() || self.snapshot.unseen != 0;
+        let had = !self.snapshot.records.is_empty()
+            || self.snapshot.unseen != 0
+            || !self.snapshot.guardians.is_empty()
+            || !self.snapshot.pickups.is_empty();
         self.quads.clear();
+        self.guardians.clear();
+        self.pickups.clear();
         self.seeds.clear();
         self.emitters.clear();
         self.pending.clear();
@@ -333,8 +348,7 @@ impl ParticleEngine {
             self.sequence += 1;
             self.snapshot = Arc::new(ParticleSnapshot {
                 sequence: self.sequence,
-                records: Vec::new(),
-                unseen: 0,
+                ..ParticleSnapshot::default()
             });
         }
     }
@@ -376,6 +390,7 @@ impl ParticleEngine {
             match made {
                 Pending::Quad(p) => quads.push(*p),
                 Pending::NoRender(s) => seeds.push(s),
+                Pending::Guardian(_) | Pending::Pickup(_) => {}
             }
         }
         (quads, seeds)
@@ -466,6 +481,21 @@ impl ParticleEngine {
     pub(crate) fn add_quad(&mut self, particle: Particle) {
         if self.enabled {
             self.queue(Pending::Quad(Box::new(particle)));
+        }
+    }
+
+    /// `ParticleEngine.add` of an `ItemPickupParticle`: `entity` flying into `target`
+    /// (at `feet`, its eyes `eye_height` up) over the next three ticks.
+    pub fn pickup(
+        &mut self,
+        entity: crate::scene::EntityRecord,
+        target: i32,
+        feet: [f64; 3],
+        eye_height: f32,
+    ) {
+        if self.enabled {
+            let p = Pickup::new(entity, target, feet, eye_height);
+            self.queue(Pending::Pickup(Box::new(p)));
         }
     }
 
@@ -655,6 +685,7 @@ impl ParticleEngine {
             (T::ItemSlime, _) => self.item_piece(pos, Item::SlimeBall),
             (T::ItemSnowball, _) => self.item_piece(pos, Item::Snowball),
             (T::ItemCobweb, _) => self.item_piece(pos, Item::Cobweb),
+            (T::ElderGuardian, _) => Some(Pending::Guardian(ElderGuardian::new())),
             (kind, _) if kinds_special::provides(kind) => {
                 self.make_special(world, particle, pos, vel)
             }
@@ -768,10 +799,20 @@ impl ParticleEngine {
         }
         emitters.retain(|e| e.life < e.lifetime);
         self.emitters = emitters;
+        for g in &mut self.guardians {
+            g.tick();
+        }
+        self.guardians.retain(|g| !g.removed);
+        for p in &mut self.pickups {
+            p.tick(entity);
+        }
+        self.pickups.retain(|p| !p.removed);
         for made in std::mem::take(&mut self.pending) {
             let size = match &made {
                 Pending::Quad(_) => self.quads.len(),
                 Pending::NoRender(_) => self.seeds.len(),
+                Pending::Guardian(_) => self.guardians.len(),
+                Pending::Pickup(_) => self.pickups.len(),
             };
             if !self.admit(size) {
                 self.dropped += 1;
@@ -781,6 +822,8 @@ impl ParticleEngine {
             match made {
                 Pending::Quad(p) => self.quads.push(*p),
                 Pending::NoRender(s) => self.seeds.push(s),
+                Pending::Guardian(g) => self.guardians.push(g),
+                Pending::Pickup(p) => self.pickups.push(*p),
             }
         }
         self.publish(world);
@@ -825,7 +868,13 @@ impl ParticleEngine {
 
     fn publish(&mut self, world: &World<'_>) {
         let unseen = (self.seeds.len() + self.emitters.len()) as u32;
-        if self.quads.is_empty() && self.snapshot.records.is_empty() {
+        let others = |s: &ParticleSnapshot| !s.guardians.is_empty() || !s.pickups.is_empty();
+        if self.quads.is_empty()
+            && self.snapshot.records.is_empty()
+            && self.guardians.is_empty()
+            && self.pickups.is_empty()
+            && !others(&self.snapshot)
+        {
             return;
         }
         self.sequence += 1;
@@ -837,6 +886,8 @@ impl ParticleEngine {
             sequence: self.sequence,
             records,
             unseen,
+            guardians: self.guardians.iter().map(ElderGuardian::record).collect(),
+            pickups: self.pickups.iter().map(Pickup::record).collect(),
         });
     }
 }
