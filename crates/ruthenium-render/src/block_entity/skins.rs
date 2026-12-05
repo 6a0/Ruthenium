@@ -117,7 +117,10 @@ impl Skins {
     /// for again, read from the new packs (vanilla reads a `ClientAsset.ResourceTexture`
     /// through the resource manager, so a reload shows the new packs' picture).
     pub fn forget_patched(&mut self) {
-        let patched = |s: &SkinSource| matches!(s, SkinSource::Profile(p) if p.patch.body.is_some() || p.patch.cape.is_some());
+        let patched = |s: &SkinSource| match s {
+            SkinSource::Profile(p) => p.patch.body.is_some() || p.patch.cape.is_some(),
+            SkinSource::Player { .. } => false,
+        };
         let old = &mut self.old;
         self.entries.retain(|source, e| {
             if !patched(source) {

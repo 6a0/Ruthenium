@@ -132,6 +132,18 @@ impl GameSuggest {
         }
     }
 
+    /// The sounds' names again when the sounds in use (`events`, with their generation)
+    /// are not the ones they were made of: a resource reload (a server's packs) changed
+    /// them.
+    fn refresh_sounds(&mut self, events: Option<(u64, Arc<ruthenium_audio::events::SoundEvents>)>) {
+        let generation = events.as_ref().map_or(0, |(g, _)| *g);
+        if self.sounds.as_ref().is_none_or(|(g, _)| *g != generation) {
+            let names = available_sounds(events.as_ref().map(|(_, e)| &**e));
+            self.sounds = Some((generation, Arc::new(names)));
+            self.dirty = true;
+        }
+    }
+
     /// Makes the data again if anything it is made from changed.
     pub fn sync(
         &mut self,
@@ -141,14 +153,7 @@ impl GameSuggest {
         permission_level: i32,
         sound: &ruthenium_audio::SoundHandle,
     ) {
-        // The sounds in use change with a resource reload (a server's packs).
-        let events = sound.events();
-        let generation = events.as_ref().map_or(0, |(g, _)| *g);
-        if self.sounds.as_ref().is_none_or(|(g, _)| *g != generation) {
-            let names = available_sounds(events.as_ref().map(|(_, e)| &**e));
-            self.sounds = Some((generation, Arc::new(names)));
-            self.dirty = true;
-        }
+        self.refresh_sounds(sound.events());
         let revs = (players.rev(), teams.rev());
         let selectors = permission_level >= 2;
         let unchanged = !self.dirty
@@ -242,6 +247,35 @@ mod tests {
         );
         assert!(own.is_sorted());
         assert_eq!(available_sounds(Some(&SoundEvents::default())), own);
+    }
+
+    /// A reload's new sounds (a new generation) are suggested from then on; the same
+    /// generation again changes nothing.
+    #[test]
+    fn a_reloads_sounds_replace_the_names() {
+        let events = |json: &str| {
+            Arc::new(
+                SoundEvents::load(
+                    [SoundsJson {
+                        namespace: "custom",
+                        pack: "test",
+                        bytes: json.as_bytes(),
+                        limits: Limits::trusted(),
+                    }],
+                    |_| true,
+                )
+                .0,
+            )
+        };
+        let mut s = GameSuggest::default();
+        s.refresh_sounds(Some((1, events(r#"{"a":{}}"#))));
+        assert!(std::mem::take(&mut s.dirty));
+        s.refresh_sounds(Some((1, events(r#"{"b":{}}"#))));
+        assert!(!s.dirty, "the same sounds");
+        assert_eq!(*s.sounds.as_ref().unwrap().1, ["custom:a"]);
+        s.refresh_sounds(Some((2, events(r#"{"b":{}}"#))));
+        assert!(s.dirty);
+        assert_eq!(*s.sounds.as_ref().unwrap().1, ["custom:b"]);
     }
 
     /// The data handed to the chat screen has the sounds and the five post effects.
