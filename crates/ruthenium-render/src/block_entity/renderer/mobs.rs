@@ -3295,7 +3295,7 @@ impl BlockEntityRenderer {
                 .iter()
                 .map(|l| {
                     (
-                        format!("equipment/{equipment_kind}/{}", l.texture),
+                        equipment::under(&format!("equipment/{equipment_kind}"), &l.texture),
                         l.colour(stack.c.dyed_color),
                     )
                 })
@@ -3517,7 +3517,11 @@ impl BlockEntityRenderer {
         if !pictures.contains_key(asset) {
             let found = layers
                 .iter()
-                .map(|l| self.textures.get(&format!("{dir}/{}", l.texture)).copied())
+                .map(|l| {
+                    self.textures
+                        .get(&equipment::under(dir, &l.texture))
+                        .copied()
+                })
                 .collect();
             pictures.insert(asset.to_owned(), found);
         }

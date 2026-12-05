@@ -3186,7 +3186,11 @@ impl BlockEntityRenderer {
         if !pictures.contains_key(asset) {
             let found = layers
                 .iter()
-                .map(|l| self.textures.get(&format!("{dir}/{}", l.texture)).copied())
+                .map(|l| {
+                    self.textures
+                        .get(&equipment::under(dir, &l.texture))
+                        .copied()
+                })
                 .collect();
             pictures.insert(asset.to_owned(), found);
         }
@@ -3406,13 +3410,13 @@ impl BlockEntityRenderer {
             let texture = if layer.use_player_texture {
                 player_texture.or_else(|| {
                     self.textures
-                        .get(&format!("{}/{}", equipment::WINGS_DIR, layer.texture))
+                        .get(&equipment::under(equipment::WINGS_DIR, &layer.texture))
                         .copied()
                         .filter(|t| textures.is_ready(*t))
                 })
             } else {
                 self.textures
-                    .get(&format!("{}/{}", equipment::WINGS_DIR, layer.texture))
+                    .get(&equipment::under(equipment::WINGS_DIR, &layer.texture))
                     .copied()
                     .filter(|t| textures.is_ready(*t))
             };

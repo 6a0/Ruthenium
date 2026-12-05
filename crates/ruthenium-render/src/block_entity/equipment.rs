@@ -61,12 +61,27 @@ fn full(id: &str) -> String {
     }
 }
 
-/// An id's path, if it is the game's own.
-fn own_path(id: &str) -> Option<&str> {
+/// An id as the pictures of what is worn are keyed: its path when it is the game's own
+/// (`diamond`), else whole (`custom:ruby`, a server pack's armour in its own namespace,
+/// which vanilla draws as it draws its own: `EquipmentClientInfo.Layer.getTextureLocation`
+/// keeps the id's namespace). Nothing for one that is not an id (vanilla's codec refuses
+/// the file).
+pub fn short_id(id: &str) -> Option<&str> {
+    let parsed = ruthenium_assets::Id::parse(id)?;
+    Some(if parsed.namespace() == "minecraft" {
+        id.split_once(':').map_or(id, |(_, path)| path)
+    } else {
+        id
+    })
+}
+
+/// `Identifier.withPath(path -> dir + "/" + path)` of a short id ([`short_id`]), short
+/// too: `dir/path` for the game's own, `namespace:dir/path` for another's.
+pub fn under(dir: &str, id: &str) -> String {
     match id.split_once(':') {
-        Some(("minecraft", path)) => Some(path),
-        Some(_) => None,
-        None => Some(id),
+        Some((ns, path)) if !ns.is_empty() && ns != "minecraft" => format!("{ns}:{dir}/{path}"),
+        Some((_, path)) => format!("{dir}/{path}"),
+        None => format!("{dir}/{id}"),
     }
 }
 
@@ -87,7 +102,7 @@ impl Equipment {
                 .iter()
                 .take(MAX_EQUIPMENT_LAYERS)
                 .filter_map(|l| {
-                    let texture = own_path(l.get("texture")?.as_str()?)?.to_owned();
+                    let texture = short_id(l.get("texture")?.as_str()?)?.to_owned();
                     let dyeable = l.get("dyeable").map(|d| {
                         d.get("color_when_undyed")
                             .and_then(Value::as_i64)
@@ -250,20 +265,23 @@ pub fn apply_palette(texels: &mut [u8], mapping: &PaletteMapping) {
     }
 }
 
-/// The path of a trim's picture below `textures` without its suffix, for a pattern's
-/// asset on what is worn on the legs or elsewhere; nothing for one that is not the game's.
+/// The path of a trim's picture below `textures` without its suffix (short, as
+/// [`under`] makes it), for a pattern's asset on what is worn on the legs or elsewhere
+/// (`TrimTextureKey.getOrPrepareTexture`: the asset's namespace is kept); nothing for one
+/// that is not an id.
 pub fn trim_path(asset: &str, leggings: bool) -> Option<String> {
     let kind = if leggings {
         "humanoid_leggings"
     } else {
         "humanoid"
     };
-    Some(format!("trims/entity/{kind}/{}", own_path(asset)?))
+    Some(under(&format!("trims/entity/{kind}"), short_id(asset)?))
 }
 
-/// The path of a palette below `textures/palettes` without its suffix.
+/// The path of a palette below `textures/palettes` without its suffix (short, as
+/// [`short_id`] makes it).
 pub fn palette_path(id: &str) -> Option<&str> {
-    own_path(id)
+    short_id(id)
 }
 
 #[cfg(test)]
@@ -305,9 +323,13 @@ mod tests {
         assert_eq!(leather.leggings[0].colour(Some(1)), Some(1));
         assert!(leather.wings.is_empty());
         assert_eq!(Equipment::parse(&json!({"layer": {}})), None);
-        // Another pack's pictures are not looked for.
-        let other = Equipment::parse(&json!({"layers": {"humanoid": [{"texture": "x:y"}]}}));
-        assert!(other.unwrap().humanoid.is_empty());
+        // A pack's own namespace keeps its name; what is no id is left out.
+        let other = Equipment::parse(&json!({"layers": {"humanoid": [
+            {"texture": "x:y"}, {"texture": "Not An Id"}, {"texture": "minecraft:z"}
+        ]}}))
+        .unwrap();
+        let textures: Vec<&str> = other.humanoid.iter().map(|l| l.texture.as_str()).collect();
+        assert_eq!(textures, ["x:y", "z"]);
     }
 
     #[test]
@@ -347,8 +369,41 @@ mod tests {
             trim_path("bolt", true).unwrap(),
             "trims/entity/humanoid_leggings/bolt"
         );
-        assert_eq!(trim_path("other:bolt", true), None);
+        assert_eq!(
+            trim_path("other:bolt", true).unwrap(),
+            "other:trims/entity/humanoid_leggings/bolt"
+        );
+        assert_eq!(trim_path("Bad Id", true), None);
         assert_eq!(palette_path("minecraft:trim/gold"), Some("trim/gold"));
+        assert_eq!(palette_path("other:trim/gold"), Some("other:trim/gold"));
+    }
+
+    /// A layer's picture is looked for where vanilla's `getTextureLocation` puts it: in
+    /// the layer's own namespace, below the layer kind's folder.
+    #[test]
+    fn pictures_are_keyed_in_their_own_namespace() {
+        assert_eq!(under(HUMANOID_DIR, "diamond"), "equipment/humanoid/diamond");
+        assert_eq!(
+            under(HUMANOID_DIR, "minecraft:diamond"),
+            "equipment/humanoid/diamond"
+        );
+        assert_eq!(
+            under(WINGS_DIR, "custom:ruby"),
+            "custom:equipment/wings/ruby"
+        );
+        assert_eq!(
+            under(LEGGINGS_DIR, ":ruby"),
+            "equipment/humanoid_leggings/ruby"
+        );
+        let set = EquipmentSet::new([(
+            "custom:ruby",
+            &json!({"layers": {"humanoid": [{"texture": "custom:ruby"}]}}),
+        )]);
+        let ruby = set.get("custom:ruby").unwrap();
+        assert_eq!(
+            under(HUMANOID_DIR, &ruby.humanoid[0].texture),
+            "custom:equipment/humanoid/ruby"
+        );
     }
 
     #[test]

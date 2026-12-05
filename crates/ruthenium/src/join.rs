@@ -414,9 +414,10 @@ pub fn load_world_assets_from(
     // The pixel the game reads for a temperature of 0.5 and a downfall of 1
     // (`GrassColor.getDefaultColor`); its own stand-in where the map is missing.
     // Each picture as large as the GPU takes at most (and as its pack's limits allow).
+    // (A file in another namespace is named `namespace:path`.)
     let colour_map = |file: &str| {
         resources
-            .get(&Id::minecraft(file).expect("a valid id"))
+            .get(&Id::parse(file)?)
             .and_then(|r| r.image(max_texture).ok())
     };
     let grass_map = colour_map(GRASS_MAP);
@@ -669,18 +670,15 @@ fn block_entity_assets(
         })
         .collect();
     // What is worn: every equipment asset, the pictures of its layers, and the trims with
-    // their palettes.
+    // their palettes, in every namespace (`FileToIdConverter.json("equipment")` lists
+    // them all: a server's own armour is in its own).
     let listed = |dir: &str, suffix: &str| -> Vec<(Id, String)> {
-        resources
-            .list(dir, |p| p.ends_with(suffix))
-            .keys()
-            .filter(|id| id.namespace() == "minecraft")
-            .filter_map(|id| {
-                let below = id.path().strip_prefix(dir)?.strip_prefix('/')?;
-                Some((id.clone(), below.strip_suffix(suffix)?.to_owned()))
-            })
-            .take(MAX_EXTRA_TEXTURES_PER_DIR)
-            .collect()
+        listed_short(
+            resources.list(dir, |p| p.ends_with(suffix)).keys(),
+            dir,
+            suffix,
+            MAX_EXTRA_TEXTURES_PER_DIR,
+        )
     };
     let json = |id: &Id| -> Option<serde_json::Value> { resources.get(id)?.json().ok() };
     let equipment_files: Vec<(String, serde_json::Value)> = listed("equipment", ".json")
@@ -698,8 +696,8 @@ fn block_entity_assets(
             if resources.cancelled() {
                 return Err("the load was cancelled".into());
             }
-            let path = format!("{dir}/{name}");
-            if let Some(picture) = image(&format!("textures/entity/{path}.png")) {
+            let path = equipment::under(dir, &name);
+            if let Some(picture) = image(&entity_file(&path)) {
                 textures.push((path, picture));
             }
         }
@@ -711,7 +709,7 @@ fn block_entity_assets(
             if resources.cancelled() {
                 return Err("the load was cancelled".into());
             }
-            let Some(picture) = image(id.path()) else {
+            let Some(picture) = image(&id.to_string()) else {
                 continue;
             };
             if !take_trim_texels(&mut trim_texels_left, picture.width, picture.height) {
@@ -732,9 +730,13 @@ fn block_entity_assets(
                         .get("base_palette")?
                         .as_str()?
                         .to_owned();
-                    Some(id.strip_prefix("minecraft:").unwrap_or(&id).to_owned())
+                    Some(equipment::short_id(&id)?.to_owned())
                 });
-            trims.push((format!("trims/entity/{kind}/{name}"), picture, palette));
+            trims.push((
+                equipment::under(&format!("trims/entity/{kind}"), &name),
+                picture,
+                palette,
+            ));
         }
     }
     let palettes = listed("textures/palettes", ".png")
@@ -743,7 +745,7 @@ fn block_entity_assets(
             if resources.cancelled() {
                 return None;
             }
-            let picture = image(id.path())?;
+            let picture = image(&id.to_string())?;
             if u64::from(picture.width) * u64::from(picture.height) > MAX_PALETTE_COLOURS {
                 return None;
             }
@@ -764,8 +766,8 @@ fn block_entity_assets(
             if resources.cancelled() {
                 return Err("the load was cancelled".into());
             }
-            let path = format!("{dir}/{name}");
-            if let Some(picture) = image(&format!("textures/entity/{path}.png")) {
+            let path = equipment::under(dir, &name);
+            if let Some(picture) = image(&entity_file(&path)) {
                 mob_textures.push((path, picture));
             }
         }
@@ -819,6 +821,40 @@ fn gui_glint_shield_place(resources: &Resources) -> Option<[f32; 4]> {
     let atlas = ruthenium_assets::atlas::build(resources, def, &AtlasOptions::default()).ok()?;
     let sprite = atlas.sprite(&Id::minecraft("entity/shield/shield_base_nopattern")?)?;
     Some(sprite.uv(atlas.width, atlas.height))
+}
+
+/// The files of `listed` (below `dir`, ending in `suffix`), each with its name below
+/// `dir` without the suffix, short (`diamond`, `custom:ruby`: see
+/// `equipment::short_id`): the game's own namespace first, then the others in order, at
+/// most `most` together, so a pack's many files in other namespaces can't crowd out the
+/// game's own.
+fn listed_short<'a>(
+    listed: impl Iterator<Item = &'a Id> + Clone,
+    dir: &str,
+    suffix: &str,
+    most: usize,
+) -> Vec<(Id, String)> {
+    let own = listed.clone().filter(|id| id.namespace() == "minecraft");
+    let others = listed.filter(|id| id.namespace() != "minecraft");
+    own.chain(others)
+        .filter_map(|id| {
+            let below = id.path().strip_prefix(dir)?.strip_prefix('/')?;
+            let below = below.strip_suffix(suffix)?;
+            let name = if id.namespace() == "minecraft" {
+                below.to_owned()
+            } else {
+                format!("{}:{below}", id.namespace())
+            };
+            Some((id.clone(), name))
+        })
+        .take(most)
+        .collect()
+}
+
+/// The file of an entity's picture keyed `path` (below `textures/entity`, short:
+/// `equipment/humanoid/diamond`, `custom:equipment/humanoid/ruby`).
+fn entity_file(path: &str) -> String {
+    format!("{}.png", equipment::under("textures/entity", path))
 }
 
 /// Takes a trim picture of `width` by `height` from what the trims' pictures have left
@@ -1218,6 +1254,43 @@ mod tests {
     /// atlas, of any size it takes), and together no more than the trims' room: of a pack
     /// listing as many 4096 x 4096 trims as it may, four are drawn, and small ones still
     /// fit beside them until the room is used up.
+    /// What is worn is found in every namespace, named short (`diamond`,
+    /// `custom:ruby`), the game's own first: a pack's many files elsewhere can't push
+    /// them past the cap.
+    #[test]
+    fn worn_things_are_listed_in_every_namespace_the_games_first() {
+        let ids: Vec<Id> = [
+            "a:equipment/flood_1.json",
+            "a:equipment/flood_2.json",
+            "custom:equipment/ruby.json",
+            "minecraft:equipment/diamond.json",
+            "minecraft:equipment/gold.json",
+            "minecraft:equipment/other.txt",
+        ]
+        .iter()
+        .map(|s| Id::parse(s).unwrap())
+        .collect();
+        let names = |most| -> Vec<String> {
+            listed_short(ids.iter(), "equipment", ".json", most)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect()
+        };
+        assert_eq!(
+            names(10),
+            ["diamond", "gold", "a:flood_1", "a:flood_2", "custom:ruby"]
+        );
+        assert_eq!(names(3), ["diamond", "gold", "a:flood_1"]);
+        assert_eq!(
+            entity_file("custom:equipment/humanoid/ruby"),
+            "custom:textures/entity/equipment/humanoid/ruby.png"
+        );
+        assert_eq!(
+            entity_file("equipment/humanoid/diamond"),
+            "textures/entity/equipment/humanoid/diamond.png"
+        );
+    }
+
     #[test]
     fn trims_take_an_atlas_worth_of_texels() {
         let limits = ruthenium_assets::Limits::untrusted();
