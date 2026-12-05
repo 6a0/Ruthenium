@@ -522,6 +522,9 @@ fn a_picked_up_item_flies_into_its_picker() {
     assert_eq!(p.target_old, [3.0, 64.75, 0.0]);
     // Where it lay at the start, a ninth of the way at the end of the first tick.
     assert_eq!(p.position(0.0), [0.0, 64.0, 0.0]);
+    let ninth = p.position(1.0);
+    assert!((ninth[0] - 3.0 / 9.0).abs() < 1e-6, "{ninth:?}");
+    assert!((ninth[1] - (64.0 + 0.75 / 9.0)).abs() < 1e-6, "{ninth:?}");
     let mut seen = 1;
     for _ in 0..5 {
         e.tick(&world, &walking);
