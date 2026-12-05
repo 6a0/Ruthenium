@@ -277,6 +277,9 @@ pub struct Settings {
     /// The HUD editor's grid and panel. Kept here, not in a HUD profile: they are how
     /// the player likes to edit, whatever profile is in use.
     pub hud_editor: HudEditorOptions,
+    /// The resource packs chosen on the packs screen (vanilla's `resourcePacks` and
+    /// `incompatibleResourcePacks`; never imported from the launcher's `options.txt`).
+    pub resource_packs: crate::local_packs::Selection,
 }
 
 /// The HUD editor's grid (on or off, and how far apart its lines are, in GUI pixels) and
@@ -464,6 +467,7 @@ impl Default for Settings {
             recent_colours: Vec::new(),
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
             hud_editor: HudEditorOptions::default(),
+            resource_packs: crate::local_packs::Selection::default(),
         }
     }
 }
@@ -958,6 +962,7 @@ impl Settings {
                 .unwrap_or(ruthenium_mods::profile::DEFAULT_STEM)
                 .to_owned(),
             hud_editor: HudEditorOptions::parse(section("hud_editor")),
+            resource_packs: crate::local_packs::Selection::parse(section("resource_packs")),
         })
     }
 
@@ -1753,6 +1758,7 @@ impl Settings {
             + &self.colour_picker_toml()
             + &self.profiles_toml()
             + &self.hud_editor.toml_section()
+            + &self.resource_packs.toml_section()
     }
 
     /// The `[profiles]` section: the HUD profile chosen.
@@ -2512,6 +2518,10 @@ mod tests {
                 grid_size: 16,
                 panel: false,
             },
+            resource_packs: crate::local_packs::Selection {
+                packs: vec!["file/Old \"quoted\" \u{e9}.zip".into(), "vanilla".into()],
+                incompatible: vec!["file/Old \"quoted\" \u{e9}.zip".into()],
+            },
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -2979,6 +2989,25 @@ vsync = true
         assert_eq!(rate("[display]\nmax_fps = -5"), None);
         assert_eq!(rate(""), None);
         assert!(Settings::parse("[display\n").is_err());
+    }
+
+    /// The packs chosen are this client's own: nothing of the launcher's `resourcePacks`
+    /// or `incompatibleResourcePacks` is taken, and a file without them has none.
+    #[test]
+    fn resource_packs_are_never_imported() {
+        assert!(
+            IMPORTS
+                .iter()
+                .all(|(section, key, _)| *section != "resource_packs" && !key.contains("pack")),
+        );
+        let s = Settings::parse("").unwrap();
+        assert_eq!(s.resource_packs, crate::local_packs::Selection::default());
+        let read = |t: &str| Settings::parse(t).unwrap().resource_packs;
+        let r = read(
+            "[resource_packs]\nselected = [\"vanilla\", 5, \"file/x\"]\nincompatible = \"x\"\n",
+        );
+        assert_eq!(r.packs, ["vanilla", "file/x"]);
+        assert!(r.incompatible.is_empty());
     }
 
     #[test]
