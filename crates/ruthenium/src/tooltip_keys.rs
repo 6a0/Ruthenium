@@ -1,23 +1,50 @@
-//! The debug key for advanced tooltips (`KeyboardHandler.handleDebugKeys`: the debug
-//! modifier held, F3, and the key bound to Advanced Tooltips, H).
+//! The debug keys for advanced tooltips and for reloading the resource packs
+//! (`KeyboardHandler.handleDebugKeys`: the debug modifier held, F3, and the key bound to
+//! Advanced Tooltips, H, or to Reload Resource Packs, T).
 
 use ruthenium_sim::keybinds::{Action, Key, KeyBinds};
 
-/// Whether the debug modifier is held.
+/// Which of the debug keys was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugKey {
+    #[default]
+    AdvancedTooltips,
+    ReloadResourcePacks,
+}
+
+/// Whether the debug modifier is held, and the debug key last pressed.
 #[derive(Debug, Default)]
 pub struct TooltipKeys {
     modifier: bool,
+    pressed: DebugKey,
 }
 
 impl TooltipKeys {
-    /// A key went down or up. Whether it flips Advanced Tooltips: its key pressed while
-    /// the debug modifier is held (and no key is being bound).
+    /// A key went down or up. Whether it is one of the debug keys ([`Self::pressed`]
+    /// says which): its key pressed while the debug modifier is held (and no key is being
+    /// bound).
     pub fn key(&mut self, binds: &KeyBinds, capturing: bool, key: Key, down: bool) -> bool {
         if binds.matches(Action::DebugModifier, key) {
             self.modifier = down;
             return false;
         }
-        down && self.modifier && !capturing && binds.matches(Action::DebugShowAdvancedTooltips, key)
+        if !down || !self.modifier || capturing {
+            return false;
+        }
+        // (In `handleDebugKeys`' order: Advanced Tooltips is looked at first.)
+        self.pressed = if binds.matches(Action::DebugShowAdvancedTooltips, key) {
+            DebugKey::AdvancedTooltips
+        } else if binds.matches(Action::DebugReloadResourcePacks, key) {
+            DebugKey::ReloadResourcePacks
+        } else {
+            return false;
+        };
+        true
+    }
+
+    /// The debug key [`Self::key`] last said was pressed.
+    pub fn pressed(&self) -> DebugKey {
+        self.pressed
     }
 }
 
@@ -50,5 +77,21 @@ mod tests {
         unbound.set(Action::DebugShowAdvancedTooltips, Key::UNBOUND);
         assert!(!keys.key(&unbound, false, modifier, true));
         assert!(!keys.key(&unbound, false, Key::UNBOUND, true));
+    }
+
+    #[test]
+    fn the_reload_key_counts_with_the_modifier_held() {
+        let binds = KeyBinds::DEFAULT;
+        let modifier = binds.get(Action::DebugModifier);
+        let reload = binds.get(Action::DebugReloadResourcePacks);
+        let tooltips = binds.get(Action::DebugShowAdvancedTooltips);
+        let mut keys = TooltipKeys::default();
+        assert!(!keys.key(&binds, false, reload, true));
+        assert!(!keys.key(&binds, false, modifier, true));
+        assert!(keys.key(&binds, false, reload, true));
+        assert_eq!(keys.pressed(), DebugKey::ReloadResourcePacks);
+        assert!(keys.key(&binds, false, tooltips, true));
+        assert_eq!(keys.pressed(), DebugKey::AdvancedTooltips);
+        assert!(!keys.key(&binds, true, reload, true));
     }
 }

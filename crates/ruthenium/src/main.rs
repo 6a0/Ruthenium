@@ -232,6 +232,10 @@ With no command, opens the game window. Options:
                          the cursor's stack) have the glint of enchanted things (on,
                          the default), to measure its cost against
   --particles <on|off>   whether particles are made and drawn (on, the default)
+  --local-packs <on|off> whether the packs in the data folder's resourcepacks folder
+                         are listed and used (on, the default); off, the resources are
+                         vanilla's and a server's
+  --packs-screen         open the Resource Packs screen at start-up (screenshots)
   --light-flicker <on|off>
                          whether block light flickers (on, the default); off, two
                          frames of one place and time are the same picture

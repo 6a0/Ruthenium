@@ -472,6 +472,9 @@ pub struct HudCtx<'a> {
     /// The server's resource packs in use, lowest first, each by its description's
     /// first line (empty: none) (`None`: not on a server).
     pub packs: Option<&'a [String]>,
+    /// The player's packs in use, lowest first, each by its title (`None`: the game's
+    /// own pack, where they put it) (empty: the game's own alone).
+    pub local_packs: &'a [Option<String>],
 }
 
 impl<'a> HudCtx<'a> {
@@ -508,6 +511,7 @@ impl<'a> HudCtx<'a> {
             tps: None,
             precise_ping: None,
             packs: None,
+            local_packs: &[],
         }
     }
 }

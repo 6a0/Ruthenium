@@ -291,15 +291,45 @@ fn pack_name(description: &str, titles: bool) -> String {
     }
 }
 
+/// A pack of the player's by its title, cut as a server pack's description is.
+fn local_name(title: &str) -> String {
+    let t = title.trim();
+    if t.chars().count() > PACK_NAME_CHARS {
+        let cut: String = t.chars().take(PACK_NAME_CHARS - 3).collect();
+        format!("{}...", cut.trim_end())
+    } else {
+        t.to_owned()
+    }
+}
+
 /// The Resource Packs module's lines for the server's packs `server` (their
-/// descriptions, lowest first): the packs screen's order, the one on top first and
-/// vanilla's at the bottom.
-fn pack_lines(server: &[&str], values: &[usize]) -> Vec<String> {
+/// descriptions, lowest first) over the player's `local` (their titles, lowest
+/// first; `None` the game's own, which is at the bottom where there are none): the
+/// packs screen's order, the one on top first.
+fn pack_lines(server: &[&str], local: &[Option<String>], values: &[usize]) -> Vec<String> {
     let server_only = value(values, PACKS_SHOW) == 1;
     let default = !server_only && value(values, PACKS_DEFAULT) != 0;
     let titles = value(values, PACKS_NAMES) == 1;
     let label = value(values, PACKS_LABEL) != 0;
-    let count = server.len() + usize::from(default);
+    // The player's, the top one first (the game's own where it is).
+    let below: Vec<String> = if server_only {
+        Vec::new()
+    } else if local.is_empty() {
+        default
+            .then(|| DEFAULT_PACK.to_owned())
+            .into_iter()
+            .collect()
+    } else {
+        local
+            .iter()
+            .rev()
+            .filter_map(|p| match p {
+                Some(t) => Some(local_name(t)),
+                None => default.then(|| DEFAULT_PACK.to_owned()),
+            })
+            .collect()
+    };
+    let count = server.len() + below.len();
     if value(values, PACKS_LAYOUT) == 1 {
         let what = if server_only {
             "Server Packs"
@@ -317,9 +347,7 @@ fn pack_lines(server: &[&str], values: &[usize]) -> Vec<String> {
         out.push("Resource Packs:".into());
     }
     out.extend(server.iter().rev().map(|d| pack_name(d, titles)));
-    if default {
-        out.push(DEFAULT_PACK.into());
-    }
+    out.extend(below);
     if count == 0 {
         match out.first_mut() {
             Some(header) => header.push_str(" None"),
@@ -343,7 +371,7 @@ impl HudModule for ResourcePacks {
         "Resource Packs"
     }
     fn about(&self) -> &'static str {
-        "The resource packs in use, the server's over the game's own"
+        "The resource packs in use, the server's over the player's and the game's own"
     }
     fn default_placement(&self) -> Placement {
         Placement::new(Anchor::TopRight, -4.0, 98.0)
@@ -387,7 +415,7 @@ impl HudModule for ResourcePacks {
             None if cx.preview => vec![PREVIEW_PACK],
             None => return None,
         };
-        let texts = pack_lines(&server, values);
+        let texts = pack_lines(&server, cx.local_packs, values);
         Some(if let [one] = texts.as_slice() {
             line(p, one, values)
         } else {
@@ -630,6 +658,38 @@ mod tests {
             )
             .unwrap(),
             ["3"]
+        );
+        // The player's packs under the server's, the game's own where they put it.
+        let local = [
+            Some("Siege Font".to_owned()),
+            None,
+            Some("Crisp Stone".to_owned()),
+        ];
+        let with_local = HudCtx {
+            local_packs: &local,
+            ..cx
+        };
+        assert_eq!(
+            said("resource_packs", &with_local, &[(PACKS_LABEL, 0)]).unwrap()[3..],
+            ["Crisp Stone", "Default", "Siege Font"]
+        );
+        assert_eq!(
+            said(
+                "resource_packs",
+                &with_local,
+                &[(PACKS_LAYOUT, 1), (PACKS_DEFAULT, 0)]
+            )
+            .unwrap(),
+            ["Resource Packs: 5"]
+        );
+        assert_eq!(
+            said(
+                "resource_packs",
+                &with_local,
+                &[(PACKS_SHOW, 1), (PACKS_LAYOUT, 1)]
+            )
+            .unwrap(),
+            ["Server Packs: 3"]
         );
         // No server packs: the game's own alone, or none.
         let none: Vec<String> = Vec::new();

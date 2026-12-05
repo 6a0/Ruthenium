@@ -507,6 +507,8 @@ pub enum Row {
     KeyHeading(Category),
     /// Reset Keys: every binding back to its default.
     ResetKeys,
+    /// Resource Packs...: the Resource Packs screen (`OptionsScreen`'s button).
+    ResourcePacks,
     /// A category's volume.
     Volume(SoundSource),
     SaveChatDrafts,
@@ -661,7 +663,7 @@ pub const GAME: [Group; 9] = [
     ),
     ("Controls", &CONTROLS),
     ("Online", &[Row::AllowServerListing]),
-    ("Resources", &[]),
+    ("Resources", &[Row::ResourcePacks]),
     (
         "Accessibility",
         &[
@@ -1058,6 +1060,28 @@ impl Settings {
                 };
                 ("Key Binds".to_owned(), detail, control)
             }
+            Row::ResourcePacks => {
+                // The player's packs in use, the highest first (the game's own is
+                // left out).
+                let packs: Vec<&str> = self
+                    .resource_packs
+                    .packs
+                    .iter()
+                    .rev()
+                    .filter(|id| id.as_str() != crate::local_packs::VANILLA)
+                    .map(|id| id.strip_prefix("file/").unwrap_or(id))
+                    .collect();
+                let detail = if packs.is_empty() {
+                    "Only the game's own".to_owned()
+                } else {
+                    format!("In use: {}", packs.join(", "))
+                };
+                let control = ControlSpec::Button {
+                    label: "Resource Packs...".into(),
+                    enabled: true,
+                };
+                ("Resource Packs".to_owned(), detail, control)
+            }
             _ => return None,
         };
         Some(SettingSpec {
@@ -1422,7 +1446,9 @@ impl Settings {
             // (Vanilla's words; it has no tooltip.)
             Row::AutoSuggestions => ("Command Suggestions", "", Switch),
             // Above.
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys => ("", "", Switch),
+            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {
+                ("", "", Switch)
+            }
             Row::Volume(s) => {
                 let (label, detail) = volume_label(s);
                 // `percentValueOrOffLabel`.
@@ -1491,7 +1517,7 @@ impl Settings {
                 .clamp(weather::MIN_RADIUS, weather::MAX_RADIUS)
                 .abs_diff(weather::MIN_RADIUS) as usize,
             // Not values: they act (see `SettingsEvent::Pressed`).
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys => 0,
+            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => 0,
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Volume(s) => (self.sound.volumes[s.index()] * 100.0).round() as usize,
             Row::SaveChatDrafts => self.save_chat_drafts.into(),
@@ -1587,7 +1613,7 @@ impl Settings {
             Row::WeatherRadius => {
                 g.weather_radius = (weather::MIN_RADIUS + value as u32).min(weather::MAX_RADIUS);
             }
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys => {}
+            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {}
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
             Row::SaveChatDrafts => self.save_chat_drafts = value != 0,
             Row::Brightness => g.brightness = f64::from(percent) / 100.0,
@@ -2570,7 +2596,10 @@ vsync = true
         // (A row shown in two sections is one setting.)
         let mut rows: Vec<Row> = Vec::new();
         for r in rows_of(&GAME) {
-            if !matches!(r, Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys) && !rows.contains(&r)
+            if !matches!(
+                r,
+                Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks
+            ) && !rows.contains(&r)
             {
                 rows.push(r);
             }

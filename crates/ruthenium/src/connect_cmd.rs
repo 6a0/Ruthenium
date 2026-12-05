@@ -878,10 +878,11 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                         if r.recovery { " (recovery)" } else { "" }
                     );
                     reloader.request(
-                        crate::resource_reload::Request {
-                            packs: r.packs.clone(),
-                            session: session_number,
-                        },
+                        crate::resource_reload::Request::new(
+                            r.packs.clone(),
+                            session_number,
+                            crate::local_packs::vanilla_stack(),
+                        ),
                         HEADLESS_MAX_TEXTURE,
                     );
                 }

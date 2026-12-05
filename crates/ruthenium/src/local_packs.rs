@@ -232,11 +232,6 @@ impl Repository {
         self.available = sorted;
     }
 
-    /// The packs listed, in id order.
-    pub fn available(&self) -> &[PackInfo] {
-        &self.available
-    }
-
     pub fn get(&self, id: &str) -> Option<&PackInfo> {
         self.available
             .binary_search_by(|p| java_order(&p.id, id))
@@ -245,6 +240,7 @@ impl Repository {
     }
 
     /// The selected packs' ids, lowest first.
+    #[cfg(test)]
     pub fn selected(&self) -> &[String] {
         &self.selected
     }
@@ -334,6 +330,7 @@ impl Model {
             .find(|p| p.id == id)
     }
 
+    #[cfg(test)]
     pub fn repository(&self) -> &Repository {
         &self.repository
     }
@@ -595,18 +592,19 @@ pub struct StackEntry {
 /// them (a server's go on top of them all).
 pub type LocalStack = Arc<[StackEntry]>;
 
-/// The game's own pack alone.
+/// The game's own pack alone: written as no stack at all.
 pub fn vanilla_stack() -> LocalStack {
-    Arc::from(vec![StackEntry {
-        id: VANILLA.into(),
-        title: "Default".into(),
-        path: None,
-    }])
+    Arc::from(Vec::new())
 }
 
 /// Whether a stack is the game's own pack alone.
 pub fn is_vanilla(stack: &[StackEntry]) -> bool {
-    matches!(stack, [only] if only.path.is_none())
+    stack.iter().all(|e| e.id == VANILLA)
+}
+
+/// Whether two stacks make the same resources.
+pub fn same_stack(a: &[StackEntry], b: &[StackEntry]) -> bool {
+    (is_vanilla(a) && is_vanilla(b)) || a == b
 }
 
 /// The stack of a repository's selection: its packs lowest first, but a server's.
@@ -620,7 +618,7 @@ pub fn stack_of(repository: &Repository) -> LocalStack {
             path: p.path.clone(),
         })
         .collect();
-    if entries.is_empty() {
+    if is_vanilla(&entries) {
         vanilla_stack()
     } else {
         Arc::from(entries)
@@ -941,6 +939,24 @@ pub fn scaled_icon(img: &Image) -> Vec<u8> {
         }
     }
     out
+}
+
+/// vanilla's icon for a pack without one (`PackSelectionScreen.DEFAULT_ICON`).
+pub const UNKNOWN_ICON: &str = "assets/minecraft/textures/misc/unknown_pack.png";
+
+/// An icon from the game's client jar (its own pack's `pack.png`, or [`UNKNOWN_ICON`]),
+/// as [`icon`] gives one.
+pub fn jar_icon(game: &Path, entry: &str) -> Option<Vec<u8>> {
+    let version = ruthenium_prepare::supported_version();
+    let imported = ruthenium_prepare::import::open(version, game)?;
+    let limits = Limits {
+        entry_bytes: MAX_ICON_BYTES,
+        ..Limits::local()
+    };
+    let bytes = Zip::read_one_untrusted(&imported.client_jar, entry, &limits).ok()??;
+    let texels = u64::from(MAX_ICON_SIDE).pow(2);
+    let img = Image::decode_png_with(&bytes, MAX_ICON_SIDE, texels, &mut |_| true).ok()?;
+    Some(scaled_icon(&img))
 }
 
 /// Copies dropped packs into the folder (`PackSelectionScreen.copyPacks`: each walked,

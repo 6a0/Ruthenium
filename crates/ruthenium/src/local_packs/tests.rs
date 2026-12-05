@@ -207,6 +207,10 @@ fn the_selection_is_saved_as_vanilla_saves_it() {
     let ids: Vec<&str> = stack.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, ["file/old", "vanilla", "file/a"]);
     assert!(!is_vanilla(&stack) && is_vanilla(&vanilla_stack()));
+    assert!(same_stack(
+        &vanilla_stack(),
+        &stack_of(&Repository::new(packs("vanilla:V:c")))
+    ));
     assert_eq!(stack[1].path, None);
     assert_eq!(PackInfo::vanilla().title_text(), "Default");
 }

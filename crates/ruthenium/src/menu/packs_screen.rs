@@ -1,0 +1,958 @@
+//! The Resource Packs screen's client side (`PackSelectionScreen` and its
+//! `PackSelectionModel`): the model of the packs listed and chosen, the lists the
+//! screen shows of it (filtered by the search), the packs' icons, the watch on the packs
+//! folder (the lists are made again a second after it changes, as vanilla's 20 ticks),
+//! files dropped on the window, and vanilla's questions on the way (`ConfirmScreen`,
+//! `AlertScreen`, the symlink warning). Done or Escape commits the model; the settings
+//! keep the choice, and the resources are made again if it changed
+//! (`Options.updateResourcePacks`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ruthenium_gpu::{Arrival, TextureDesc, TextureId};
+use ruthenium_protocol::text::{Lang, StyledText};
+use ruthenium_render::Renderer;
+use ruthenium_ui::modern::{
+    Action, FormScreen, FormSpec, Key, Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Side,
+    UiScale,
+};
+
+use super::{
+    Clipboard, Menu, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
+    SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_RETURN,
+    SCANCODE_RIGHT, SCANCODE_SPACE, SCANCODE_TAB, SCANCODE_UP, SCANCODE_V, Screen, SettingsOf,
+    button,
+};
+use crate::local_packs::{self, Detected, Model, PackInfo, Watch};
+
+/// How often the packs folder is looked at, and how long after a change the lists are
+/// made again (`RELOAD_COOLDOWN`, 20 ticks).
+const WATCH_EVERY: Duration = Duration::from_millis(500);
+const RELOAD_AFTER: Duration = Duration::from_secs(1);
+/// Icons read and uploaded in a frame, at most.
+const ICONS_A_FRAME: usize = 3;
+/// vanilla's link for the symlink warning (`CommonLinks.SYMLINK_HELP`).
+const SYMLINK_HELP: &str = "https://aka.ms/MinecraftSymLinks";
+
+/// A pack's icon on its way to the GPU.
+#[derive(Debug)]
+enum Icon {
+    /// Read, waiting for room in the upload ring.
+    Read(Vec<Vec<u8>>),
+    Ready(TextureId),
+    /// It has none (the screen's own stands in).
+    None,
+}
+
+/// What a question on the way is about.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Question {
+    /// Taking an incompatible pack into use (`pack.incompatible.confirm.title`).
+    Incompatible(String),
+    /// Copying dropped files into the packs folder (`pack.dropConfirm`).
+    Drop(Vec<PathBuf>),
+    /// A notice with only a way back (the rejected entries, the symlink warning).
+    Notice,
+}
+
+/// See the module docs.
+#[derive(Debug)]
+pub(super) struct PacksView {
+    pub(super) ui: PacksScreen,
+    model: Model,
+    /// The ids each list shows (after the search), in its order.
+    shown: [Vec<String>; 2],
+    /// What the folder held when last looked at, and when to look again.
+    watch: Option<(Watch, Instant)>,
+    reload_at: Option<Instant>,
+    icons: HashMap<String, Icon>,
+    /// The lists are to be handed to the screen again; the pack to keep selected.
+    stale: bool,
+    keep: Option<String>,
+    pub(super) question: Option<(Question, Box<FormScreen>)>,
+    /// vanilla's icon for a pack without one, once read.
+    unknown_icon: Option<Option<Vec<u8>>>,
+}
+
+/// Vanilla's English for the components the packs screen's lists show, for while the
+/// game's own language isn't read yet.
+const ENGLISH: [(&str, &str); 11] = [
+    ("resourcePack.vanilla.name", "Default"),
+    (
+        "resourcePack.vanilla.description",
+        "The default look and feel of Minecraft",
+    ),
+    ("resourcePack.programmer_art.name", "Programmer Art"),
+    ("resourcePack.high_contrast.name", "High Contrast"),
+    ("resourcePack.server.name", "World Specific Resources"),
+    ("pack.nameAndSource", "%s (%s)"),
+    ("pack.source.builtin", "built-in"),
+    ("pack.source.server", "server"),
+    (
+        "pack.incompatible.new",
+        "(Made for a newer version of Minecraft)",
+    ),
+    (
+        "pack.incompatible.old",
+        "(Made for an older version of Minecraft)",
+    ),
+    ("pack.incompatible.unknown", "(Broken or incompatible)"),
+];
+
+/// What a row of a pack says: its title, its description (`getExtendedDescription`,
+/// gray where it says nothing of its colour), and an incompatible one's warning.
+fn row_texts(
+    p: &PackInfo,
+    lang: &dyn Lang,
+) -> (StyledText, StyledText, Option<(StyledText, StyledText)>) {
+    let title = StyledText::from_json_in(&p.title, lang);
+    let description = StyledText::from_json_in(&p.extended_description(), lang);
+    let warning = (!p.compatibility.is_compatible()).then(|| {
+        let style = ruthenium_protocol::text::Style::default();
+        (
+            StyledText::literal("Incompatible", style),
+            StyledText::literal(p.compatibility.description(), style),
+        )
+    });
+    (title, description, warning)
+}
+
+/// Whether a pack matches the search (`filterEntries`: its id, title or description
+/// holds the words, case aside).
+fn matches_search(p: &PackInfo, words: &str, lang: &dyn Lang) -> bool {
+    if words.trim().is_empty() {
+        return true;
+    }
+    let words = words.to_lowercase();
+    p.id.to_lowercase().contains(&words)
+        || StyledText::from_json_in(&p.title, lang)
+            .plain()
+            .to_lowercase()
+            .contains(&words)
+        || StyledText::from_json_in(&p.description, lang)
+            .plain()
+            .to_lowercase()
+            .contains(&words)
+}
+
+impl PacksView {
+    fn new(ui: PacksScreen, model: Model, folder: Option<&std::path::Path>) -> PacksView {
+        PacksView {
+            ui,
+            model,
+            shown: [Vec::new(), Vec::new()],
+            watch: folder.map(|f| (Watch::look(f), Instant::now() + WATCH_EVERY)),
+            reload_at: None,
+            icons: HashMap::new(),
+            stale: true,
+            keep: None,
+            question: None,
+            unknown_icon: None,
+        }
+    }
+
+    /// Hands the lists to the screen again (the search applied, the icons as they are).
+    fn refresh(
+        &mut self,
+        fonts: &ruthenium_ui::text::Fonts,
+        lang: &dyn Lang,
+        ready: impl Fn(&Icon) -> Option<u32>,
+    ) {
+        let words = self.ui.search().to_owned();
+        let keep = self.keep.take();
+        for side in [Side::Available, Side::Selected] {
+            let packs = match side {
+                Side::Available => self.model.unselected(),
+                Side::Selected => self.model.selected(),
+            };
+            let packs: Vec<&PackInfo> = packs
+                .iter()
+                .filter(|p| matches_search(p, &words, lang))
+                .collect();
+            let texts: Vec<_> = packs.iter().map(|p| row_texts(p, lang)).collect();
+            let views: Vec<PackRowView> = packs
+                .iter()
+                .zip(&texts)
+                .map(|(p, (title, description, warning))| PackRowView {
+                    title,
+                    description,
+                    hover: warning.as_ref().map(|(t, d)| (t, d)),
+                    icon: self.icons.get(&p.id).and_then(&ready),
+                    incompatible: !p.compatibility.is_compatible(),
+                    moves: Moves {
+                        overlay: self.model.shows_overlay(&p.id),
+                        select: self.model.can_select(&p.id),
+                        unselect: self.model.can_unselect(&p.id),
+                        up: self.model.can_move_up(&p.id),
+                        down: self.model.can_move_down(&p.id),
+                    },
+                })
+                .collect();
+            let at = keep
+                .as_ref()
+                .and_then(|k| packs.iter().position(|p| &p.id == k));
+            self.ui.set_rows(fonts, side, &views, at);
+            self.shown[side as usize] = packs.iter().map(|p| p.id.clone()).collect();
+        }
+        self.stale = false;
+    }
+
+    /// The pack of row `i` of a list.
+    fn id(&self, side: Side, i: usize) -> Option<String> {
+        self.shown[side as usize].get(i).cloned()
+    }
+
+    /// Lets the icons go.
+    fn forget_icons(&mut self, renderer: &mut Renderer) {
+        for (_, icon) in self.icons.drain() {
+            if let Icon::Ready(t) = icon {
+                renderer.destroy_texture(t);
+            }
+        }
+    }
+}
+
+/// Draws the screen, or the question over it.
+pub(super) fn draw(
+    view: Option<&PacksView>,
+    shapes: &mut ruthenium_ui::modern::ShapeList,
+    text: &mut ruthenium_ui::text::TextList,
+    atlas: Option<&ruthenium_ui::text::GlyphAtlas>,
+) {
+    let Some(view) = view else { return };
+    match &view.question {
+        Some((_, form)) => form.draw(shapes, text, atlas),
+        None => view.ui.draw(shapes, text, atlas),
+    }
+}
+
+/// A question's form: its title, message lines and buttons (`Yes`/`No`, or one way
+/// back).
+fn question_form(
+    scale: UiScale,
+    fonts: &ruthenium_ui::text::Fonts,
+    title: &str,
+    message: Vec<String>,
+    notice: bool,
+) -> Box<FormScreen> {
+    let buttons = if notice {
+        vec![button("Back", Action::Cancel)]
+    } else {
+        vec![button("Yes", Action::Confirm), button("No", Action::Cancel)]
+    };
+    Box::new(FormScreen::new(
+        scale,
+        fonts,
+        FormSpec {
+            title: title.into(),
+            message,
+            centre: Default::default(),
+            code: None,
+            fields: Vec::new(),
+            buttons,
+        },
+    ))
+}
+
+impl Menu {
+    /// Development: opens the Resource Packs screen (over MC Options on the title
+    /// screen) for a screenshot.
+    pub fn open_packs_screen(&mut self, pixel_size: (u32, u32)) {
+        let scale = self.layout(pixel_size);
+        if !matches!(self.screen, Screen::Settings) {
+            self.open_settings(scale, SettingsOf::Title);
+        }
+        self.open_packs(scale);
+    }
+
+    /// Opens the Resource Packs screen over MC Options: the packs are listed again
+    /// (`PackSelectionScreen.reload`, `findNewPacks`).
+    pub(super) fn open_packs(&mut self, scale: UiScale) {
+        let available = self.discover_packs();
+        let repository = match &mut self.packs.repository {
+            Some(r) => {
+                r.reload(available);
+                r.clone()
+            }
+            None => {
+                let mut r = local_packs::Repository::new(available);
+                if self.packs.folder.is_some() {
+                    self.settings.settings.resource_packs.load_into(&mut r);
+                }
+                self.packs.repository = Some(r.clone());
+                r
+            }
+        };
+        let mut ui = PacksScreen::new(scale, &self.fonts);
+        ui.states
+            .set_reduce_motion(self.settings.settings.reduce_motion);
+        if let Some(f) = &self.packs.folder {
+            // (`FolderRepositorySource` makes it as it lists it; Open Pack Folder opens it.)
+            let _ = std::fs::create_dir_all(f);
+        }
+        let view = PacksView::new(ui, Model::new(repository), self.packs.folder.as_deref());
+        self.packs.view = Some(Box::new(view));
+        self.transition.change_screen();
+        self.screen = Screen::Packs;
+    }
+
+    /// Done or Escape (`onClose`): the model is committed, the choice saved, and the
+    /// resources made again if it changed; MC Options shows again.
+    fn close_packs(&mut self) {
+        let Some(mut view) = self.packs.view.take() else {
+            return;
+        };
+        let committed = view.model.commit().clone();
+        self.packs
+            .icons_to_free
+            .extend(view.icons.drain().filter_map(|(_, i)| match i {
+                Icon::Ready(t) => Some(t),
+                _ => None,
+            }));
+        let changed = self
+            .settings
+            .settings
+            .resource_packs
+            .update_from(&committed);
+        self.packs.repository = Some(committed);
+        // (`updateResourcePacks` saves either way.)
+        if self.packs.folder.is_some() {
+            self.save_settings();
+        }
+        if changed {
+            self.reload_resource_packs();
+        }
+        self.transition.change_screen();
+        self.screen = Screen::Settings;
+    }
+
+    /// The text the lists are in: the game's language once it is read (with the packs'
+    /// in use), else vanilla's English for the packs' own few.
+    fn packs_lang(&mut self) -> HashMap<String, String> {
+        let mut lang: HashMap<String, String> = ENGLISH
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        if let Some(j) = &mut self.joiner
+            && j.data_if_ready().is_some()
+        {
+            lang.extend(j.server_lang().iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        lang
+    }
+
+    /// The screen's frame: the folder watched, the lists made again when due, icons
+    /// read and uploaded, the pointer and the motion.
+    pub(super) fn packs_frame(
+        &mut self,
+        renderer: &mut Renderer,
+        pointer: Option<(f32, f32)>,
+        dt: f32,
+    ) {
+        for t in self.packs.icons_to_free.drain(..) {
+            renderer.destroy_texture(t);
+        }
+        if !matches!(self.screen, Screen::Packs) {
+            if let Some(mut v) = self.packs.view.take() {
+                v.forget_icons(renderer);
+            }
+            return;
+        }
+        let now = Instant::now();
+        let folder = self.packs.folder.clone();
+        let Some(view) = self.packs.view.as_mut() else {
+            return;
+        };
+        if let (Some((seen, next)), Some(folder)) = (&mut view.watch, &folder)
+            && now >= *next
+        {
+            *next = now + WATCH_EVERY;
+            let look = Watch::look(folder);
+            if look != *seen {
+                *seen = look;
+                view.reload_at = Some(now + RELOAD_AFTER);
+            }
+        }
+        if view.reload_at.is_some_and(|t| now >= t) {
+            view.reload_at = None;
+            self.packs_reload_lists();
+        }
+        let lang = self.packs_lang();
+        let Some(view) = self.packs.view.as_mut() else {
+            return;
+        };
+        // Icons: read a few a frame, then uploaded with their levels.
+        let wanted: Vec<PackInfo> = view
+            .shown
+            .iter()
+            .flatten()
+            .filter(|id| !view.icons.contains_key(*id))
+            .filter_map(|id| view.model.pack(id).cloned())
+            .take(ICONS_A_FRAME)
+            .collect();
+        let game = self.joiner.as_ref().and_then(|j| j.game());
+        for p in wanted {
+            let rgba = match p.source {
+                local_packs::Source::Vanilla => game
+                    .as_deref()
+                    .and_then(|g| local_packs::jar_icon(g, "pack.png")),
+                _ => local_packs::icon(&p),
+            }
+            .or_else(|| {
+                view.unknown_icon
+                    .get_or_insert_with(|| {
+                        game.as_deref()
+                            .and_then(|g| local_packs::jar_icon(g, local_packs::UNKNOWN_ICON))
+                    })
+                    .clone()
+            });
+            let icon = rgba.map_or(Icon::None, |rgba| {
+                Icon::Read(super::server_icon::mip_levels(rgba, local_packs::ICON_SIZE))
+            });
+            view.icons.insert(p.id.clone(), icon);
+        }
+        for icon in view.icons.values_mut() {
+            let Icon::Read(levels) = icon else { continue };
+            let mips: Vec<&[u8]> = levels.iter().map(Vec::as_slice).collect();
+            let desc = TextureDesc {
+                mip_levels: mips.len() as u32,
+                ..TextureDesc::rgba8(local_packs::ICON_SIZE, local_packs::ICON_SIZE)
+            };
+            match renderer.create_texture(desc, &mips, Arrival::NextFrame) {
+                Ok(t) => *icon = Icon::Ready(t),
+                Err(e) if e.try_again() => break,
+                Err(e) => {
+                    eprintln!("[ruthenium] pack icon upload: {e}");
+                    *icon = Icon::None;
+                }
+            }
+        }
+        let ready = |i: &Icon| match i {
+            Icon::Ready(t) if renderer.texture_ready(*t) => Some(t.index()),
+            _ => None,
+        };
+        if view.stale {
+            view.refresh(&self.fonts, &lang, ready);
+        } else {
+            for side in [Side::Available, Side::Selected] {
+                let icons: Vec<Option<u32>> = view.shown[side as usize]
+                    .iter()
+                    .map(|id| view.icons.get(id).and_then(ready))
+                    .collect();
+                view.ui.set_icons(side, icons);
+            }
+        }
+        match &mut view.question {
+            Some((_, form)) => {
+                let hit = pointer.and_then(|(x, y)| form.hit(x, y));
+                form.states.hover(hit);
+                form.update(dt);
+            }
+            None => {
+                view.ui.pointer(pointer);
+                view.ui.update(dt);
+            }
+        }
+    }
+
+    /// Lists the packs again, keeping what was chosen on the screen
+    /// (`PackSelectionScreen.reload`).
+    fn packs_reload_lists(&mut self) {
+        let available = self.discover_packs();
+        if let Some(view) = &mut self.packs.view {
+            view.model.find_new_packs(available);
+            view.stale = true;
+            // (`packIcons.clear()`: they are read again.)
+            let old: Vec<TextureId> = view
+                .icons
+                .drain()
+                .filter_map(|(_, i)| match i {
+                    Icon::Ready(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            self.packs.icons_to_free.extend(old);
+        }
+    }
+
+    /// Lays the screen (and its question) out again.
+    pub(super) fn packs_layout(&mut self, scale: UiScale) {
+        if let Some(view) = &mut self.packs.view {
+            view.ui.layout(scale, &self.fonts);
+            view.stale = true;
+            if let Some((_, form)) = &mut view.question {
+                form.layout(scale, &self.fonts);
+            }
+        }
+    }
+
+    /// What the screen asked for.
+    fn packs_event(&mut self, e: PacksEvent) {
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        let scale = view.ui.scale;
+        match e {
+            PacksEvent::Select(i) => {
+                let Some(id) = view.id(Side::Available, i) else {
+                    return;
+                };
+                let Some(p) = view.model.pack(&id) else {
+                    return;
+                };
+                if p.compatibility.is_compatible() {
+                    view.model.select(&id);
+                    view.keep = Some(id);
+                    view.stale = true;
+                } else {
+                    // (`handlePackSelection`: asked first.)
+                    let reason = p.compatibility.confirmation().to_owned();
+                    let form = question_form(
+                        scale,
+                        &self.fonts,
+                        "Are you sure you want to load this pack?",
+                        vec![reason],
+                        false,
+                    );
+                    view.question = Some((Question::Incompatible(id), form));
+                }
+            }
+            PacksEvent::Unselect(i) => {
+                let Some(id) = view.id(Side::Selected, i) else {
+                    return;
+                };
+                if view.model.can_unselect(&id) {
+                    view.model.unselect(&id);
+                    view.keep = Some(id);
+                    view.stale = true;
+                }
+            }
+            PacksEvent::MoveUp(i) | PacksEvent::MoveDown(i) => {
+                let Some(id) = view.id(Side::Selected, i) else {
+                    return;
+                };
+                match e {
+                    PacksEvent::MoveUp(_) if view.model.can_move_up(&id) => view.model.move_up(&id),
+                    PacksEvent::MoveDown(_) if view.model.can_move_down(&id) => {
+                        view.model.move_down(&id)
+                    }
+                    _ => return,
+                }
+                view.keep = Some(id);
+                view.stale = true;
+            }
+            PacksEvent::Search => view.stale = true,
+            PacksEvent::OpenFolder => {
+                if let Some(f) = &self.packs.folder {
+                    let _ = std::fs::create_dir_all(f);
+                    if let Err(e) = ruthenium_platform::open_folder(f) {
+                        eprintln!("[ruthenium] can't open {}: {e}", f.display());
+                    }
+                }
+            }
+            PacksEvent::Done => self.close_packs(),
+        }
+    }
+
+    /// A question's answer (`yes`, or No, Back or Escape).
+    fn packs_answer(&mut self, yes: bool) {
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        let Some((question, _)) = view.question.take() else {
+            return;
+        };
+        match question {
+            Question::Incompatible(id) if yes => {
+                view.model.select(&id);
+                view.keep = Some(id);
+                view.stale = true;
+            }
+            Question::Drop(paths) if yes => self.packs_add(paths),
+            _ => {}
+        }
+    }
+
+    /// The dropped files were to be added (`onFilesDrop`'s yes): packs are copied into
+    /// the folder and the lists made again; a link anywhere gets the symlink warning
+    /// instead, and the entries that are no packs are listed.
+    fn packs_add(&mut self, paths: Vec<PathBuf>) {
+        let Some(folder) = self.packs.folder.clone() else {
+            return;
+        };
+        let mut packs = Vec::new();
+        let mut rejected = Vec::new();
+        let mut links = false;
+        for p in paths {
+            match local_packs::detect(&p) {
+                Detected::Pack { .. } => packs.push(p),
+                Detected::Link => links = true,
+                Detected::NotPack => {
+                    eprintln!("[ruthenium] {}: not a pack", p.display());
+                    rejected.push(p);
+                }
+            }
+        }
+        let scale = match &self.packs.view {
+            Some(v) => v.ui.scale,
+            None => return,
+        };
+        if links {
+            let form = question_form(
+                scale,
+                &self.fonts,
+                "Added pack(s) contain(s) symbolic links",
+                vec![format!(
+                    "Loading packs with symbolic links can be unsafe if you don't know exactly what you are doing. Please visit {SYMLINK_HELP} to learn more."
+                )],
+                true,
+            );
+            if let Some(v) = &mut self.packs.view {
+                v.question = Some((Question::Notice, form));
+            }
+            return;
+        }
+        if !packs.is_empty() {
+            let _ = std::fs::create_dir_all(&folder);
+            if !local_packs::copy_packs(&packs, &folder) {
+                // (`SystemToast.onPackCopyFailure`.)
+                self.packs.copy_failed = Some((Instant::now(), folder.display().to_string()));
+            }
+            self.packs_reload_lists();
+        }
+        if !rejected.is_empty() {
+            let form = question_form(
+                scale,
+                &self.fonts,
+                "Non-pack entries",
+                vec![
+                    "The following entries were not valid packs and were not copied:".into(),
+                    format!(" {}", local_packs::names(&rejected)),
+                ],
+                true,
+            );
+            if let Some(v) = &mut self.packs.view {
+                v.question = Some((Question::Notice, form));
+            }
+        }
+    }
+
+    /// Files were dropped on the window: only the Resource Packs screen takes them
+    /// (`Screen.onFilesDrop`), asking first.
+    pub fn files_dropped(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() || !matches!(self.screen, Screen::Packs) || self.packs.folder.is_none()
+        {
+            return;
+        }
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        let names = local_packs::names(&paths);
+        let form = question_form(
+            view.ui.scale,
+            &self.fonts,
+            "Do you want to add the following packs to Minecraft?",
+            vec![names],
+            false,
+        );
+        view.question = Some((Question::Drop(paths), form));
+    }
+
+    /// A key on the screen (or its question).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn packs_key(
+        &mut self,
+        scancode: u32,
+        down: bool,
+        repeat: bool,
+        shift: bool,
+        shortcut: bool,
+        nav: Option<Key>,
+        clipboard: &dyn Clipboard,
+    ) {
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        if let Some((_, form)) = &mut view.question {
+            let answer = match scancode {
+                SCANCODE_ESCAPE if down && !repeat => Some(false),
+                _ if nav.is_some() || matches!(scancode, SCANCODE_LEFT | SCANCODE_RIGHT) => {
+                    let key = nav.unwrap_or(if scancode == SCANCODE_LEFT {
+                        Key::Previous
+                    } else {
+                        Key::Next
+                    });
+                    form.states
+                        .key(key, down)
+                        .map(|i| form.buttons[i].action == Action::Confirm)
+                }
+                SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE if !repeat => form
+                    .states
+                    .key(Key::Activate, down)
+                    .map(|i| form.buttons[i].action == Action::Confirm),
+                _ => None,
+            };
+            if let Some(yes) = answer {
+                self.clicks += 1;
+                self.packs_answer(yes);
+            }
+            return;
+        }
+        let ui = &mut view.ui;
+        // The search's editing keys while it has them.
+        if ui.searching() && down {
+            let fonts = &self.fonts;
+            let e = match scancode {
+                SCANCODE_BACKSPACE => ui.edit_search(fonts, |f| f.backspace(shortcut)),
+                SCANCODE_DELETE => ui.edit_search(fonts, |f| f.delete(shortcut)),
+                SCANCODE_LEFT => ui.edit_search(fonts, |f| f.step(false, shortcut, shift)),
+                SCANCODE_RIGHT => ui.edit_search(fonts, |f| f.step(true, shortcut, shift)),
+                SCANCODE_HOME => ui.edit_search(fonts, |f| f.home(shift)),
+                SCANCODE_END => ui.edit_search(fonts, |f| f.end(shift)),
+                super::SCANCODE_A if shortcut => ui.edit_search(fonts, |f| f.select_all()),
+                SCANCODE_V if shortcut => {
+                    let line = clipboard.get().unwrap_or_default();
+                    let line = line.lines().next().unwrap_or_default().to_owned();
+                    ui.edit_search(fonts, |f| f.insert(&line))
+                }
+                _ => None,
+            };
+            if matches!(
+                scancode,
+                SCANCODE_BACKSPACE
+                    | SCANCODE_DELETE
+                    | SCANCODE_LEFT
+                    | SCANCODE_RIGHT
+                    | SCANCODE_HOME
+                    | SCANCODE_END
+            ) || (shortcut && matches!(scancode, super::SCANCODE_A | SCANCODE_V))
+            {
+                if let Some(e) = e {
+                    self.packs_event(e);
+                }
+                return;
+            }
+            // (Space types a space: its text comes on its own.)
+            if scancode == SCANCODE_SPACE {
+                return;
+            }
+        }
+        let key = match scancode {
+            SCANCODE_ESCAPE if !repeat => PacksKey::Back,
+            SCANCODE_TAB if shift => PacksKey::Previous,
+            SCANCODE_TAB => PacksKey::Next,
+            SCANCODE_UP => PacksKey::Up,
+            SCANCODE_DOWN => PacksKey::Down,
+            SCANCODE_LEFT => PacksKey::Left,
+            SCANCODE_RIGHT => PacksKey::Right,
+            SCANCODE_RETURN | SCANCODE_KP_ENTER | SCANCODE_SPACE if !repeat => PacksKey::Activate,
+            _ => return,
+        };
+        if let Some(e) = ui.key(key, down, shift) {
+            if matches!(e, PacksEvent::OpenFolder | PacksEvent::Done) {
+                self.clicks += 1;
+            }
+            self.packs_event(e);
+        }
+    }
+
+    /// The left button went down or up at `(ux, uy)` (UI units).
+    pub(super) fn packs_button(&mut self, down: bool, ux: f32, uy: f32) {
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        if let Some((_, form)) = &mut view.question {
+            if down {
+                form.mouse_down(ux, uy, false);
+            } else if let Some(a) = form.mouse_up(ux, uy) {
+                self.clicks += 1;
+                self.packs_answer(a == Action::Confirm);
+            }
+            return;
+        }
+        if let Some(e) = view.ui.mouse(down, ux, uy) {
+            self.clicks += 1;
+            self.packs_event(e);
+        }
+    }
+
+    pub(super) fn packs_wheel(&mut self, notches: f32) {
+        if let Some(view) = &mut self.packs.view
+            && view.question.is_none()
+        {
+            view.ui.wheel(notches);
+        }
+    }
+
+    /// Typed text, for the search.
+    pub(super) fn packs_text(&mut self, text: &str) {
+        let Some(view) = &mut self.packs.view else {
+            return;
+        };
+        if view.question.is_none()
+            && let Some(e) = view.ui.text_input(text, &self.fonts)
+        {
+            self.packs_event(e);
+        }
+    }
+
+    /// Whether the screen takes typed text (its search has the keys).
+    pub(super) fn packs_wants_text(&self) -> bool {
+        matches!(self.screen, Screen::Packs)
+            && self
+                .packs
+                .view
+                .as_ref()
+                .is_some_and(|v| v.question.is_none() && v.ui.searching())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::Accounts;
+    use crate::settings::SettingsFile;
+
+    fn pack(dir: &std::path::Path, name: &str, format: i32) {
+        let p = dir.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(
+            p.join("pack.mcmeta"),
+            if format > ruthenium_assets::pack_meta::LAST_PRE_MINOR {
+                format!(
+                    r#"{{"pack":{{"description":"{name} here","min_format":{format},"max_format":{format}}}}}"#
+                )
+            } else {
+                format!(r#"{{"pack":{{"description":"{name} here","pack_format":{format}}}}}"#)
+            },
+        )
+        .unwrap();
+    }
+
+    fn menu(folder: &std::path::Path) -> Menu {
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.set_pack_folder(Some(folder.to_owned()));
+        m.open_packs_screen((1600, 900));
+        assert!(matches!(m.screen, Screen::Packs));
+        m
+    }
+
+    fn lists(m: &Menu) -> [Vec<String>; 2] {
+        m.packs.view.as_ref().unwrap().shown.clone()
+    }
+
+    fn refresh(m: &mut Menu) {
+        let lang = m.packs_lang();
+        let v = m.packs.view.as_mut().unwrap();
+        v.refresh(&m.fonts, &lang, |_| None);
+    }
+
+    /// Taking packs in and out and moving them changes nothing until Done; Done keeps the
+    /// choice in the settings and asks for the resources with it; Done again, with
+    /// nothing changed, asks for nothing.
+    #[test]
+    fn done_keeps_the_choice_and_reloads_only_if_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        pack(dir.path(), "a", format);
+        pack(dir.path(), "b", format);
+        let mut m = menu(dir.path());
+        refresh(&mut m);
+        assert_eq!(
+            lists(&m),
+            [
+                vec!["file/a".to_owned(), "file/b".into()],
+                vec!["vanilla".into()]
+            ]
+        );
+        m.packs_event(PacksEvent::Select(1));
+        m.packs_event(PacksEvent::Select(0));
+        refresh(&mut m);
+        assert_eq!(lists(&m)[1], ["file/a", "file/b", "vanilla"]);
+        m.packs_event(PacksEvent::MoveDown(0));
+        refresh(&mut m);
+        assert_eq!(lists(&m)[1], ["file/b", "file/a", "vanilla"]);
+        assert!(m.settings.settings.resource_packs.packs.is_empty());
+        assert!(m.packs.wanted.is_empty());
+        m.packs_event(PacksEvent::Done);
+        assert!(matches!(m.screen, Screen::Settings));
+        assert_eq!(
+            m.settings.settings.resource_packs.packs,
+            ["vanilla", "file/a", "file/b"]
+        );
+        let r = m.packs.wanted.last().expect("a reload");
+        assert!(r.force && r.session == 0);
+        let ids: Vec<&str> = r.local.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["vanilla", "file/a", "file/b"]);
+        m.packs.wanted.clear();
+        m.open_packs(m.scale.unwrap());
+        m.packs_event(PacksEvent::Done);
+        assert!(m.packs.wanted.is_empty(), "nothing changed");
+    }
+
+    /// An incompatible pack is asked about first; No leaves it, Yes takes it in; the
+    /// search narrows both lists.
+    #[test]
+    fn an_incompatible_pack_is_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path(), "old", 4);
+        pack(
+            dir.path(),
+            "other",
+            ruthenium_assets::pack_meta::Format::game().major,
+        );
+        let mut m = menu(dir.path());
+        refresh(&mut m);
+        m.packs_event(PacksEvent::Select(0));
+        let q = &m.packs.view.as_ref().unwrap().question;
+        assert!(matches!(q, Some((Question::Incompatible(id), _)) if id == "file/old"));
+        m.packs_answer(false);
+        refresh(&mut m);
+        assert_eq!(lists(&m)[1], ["vanilla"]);
+        m.packs_event(PacksEvent::Select(0));
+        m.packs_answer(true);
+        refresh(&mut m);
+        assert_eq!(lists(&m)[1], ["file/old", "vanilla"]);
+        m.packs.view.as_mut().unwrap().ui.focus_search();
+        m.packs_text("oth");
+        refresh(&mut m);
+        assert_eq!(lists(&m), [vec!["file/other".to_owned()], vec![]]);
+    }
+
+    /// Dropped files are asked about, then packs are copied in and listed, and what is
+    /// no pack is listed in a notice.
+    #[test]
+    fn dropped_packs_are_asked_about_and_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("resourcepacks");
+        let from = dir.path().join("from");
+        pack(
+            &from,
+            "dropped",
+            ruthenium_assets::pack_meta::Format::game().major,
+        );
+        std::fs::write(from.join("notes.txt"), "no pack").unwrap();
+        let mut m = menu(&folder);
+        m.files_dropped(vec![from.join("dropped"), from.join("notes.txt")]);
+        assert!(matches!(
+            m.packs.view.as_ref().unwrap().question,
+            Some((Question::Drop(_), _))
+        ));
+        m.packs_answer(true);
+        assert!(folder.join("dropped/pack.mcmeta").is_file());
+        assert!(!folder.join("notes.txt").exists());
+        assert!(matches!(
+            m.packs.view.as_ref().unwrap().question,
+            Some((Question::Notice, _))
+        ));
+        refresh(&mut m);
+        assert_eq!(lists(&m)[0], ["file/dropped"]);
+        // Not on another screen.
+        m.packs_answer(false);
+        m.packs_event(PacksEvent::Done);
+        m.files_dropped(vec![from.join("dropped")]);
+        assert!(m.packs.view.is_none());
+    }
+}

@@ -21,6 +21,7 @@ use ruthenium_ui::modern::{Action, Rect};
 use ruthenium_ui::text::{TextStyle, Weight};
 
 use super::{FormKind, Menu, Screen, button};
+use crate::local_packs::{LocalStack, Repository, is_vanilla, same_stack, stack_of};
 use crate::resource_reload::{InstallRetry, Reloaded, Reloader, Request, in_order};
 
 /// Characters of the server's own prompt shown (the rest is cut): a server's text
@@ -70,6 +71,30 @@ pub(super) struct PackState {
     /// The server packs in use (`given`), lowest first, as the Resource Packs readout
     /// names them.
     pub readout_names: Vec<String>,
+    /// The player's packs folder (none: no packs of the player's, for this run).
+    pub folder: Option<PathBuf>,
+    /// The packs listed and those chosen (`Minecraft.resourcePackRepository`), once read.
+    pub repository: Option<Repository>,
+    /// The player's packs the resources are to be made of now, lowest first.
+    pub local: LocalStack,
+    /// The player's packs of the resources in use (`given`'s), and of the sound's files.
+    pub given_local: LocalStack,
+    pub sounds_local: LocalStack,
+    /// The player's packs in use, lowest first, as the Resource Packs readout names them
+    /// (`None`: the game's own).
+    pub readout_local: Vec<Option<String>>,
+    /// What each server pack in use says of itself and how compatible it is, lowest
+    /// first (the packs screen lists them).
+    pub server_listing: Vec<(
+        serde_json::Value,
+        ruthenium_assets::pack_meta::Compatibility,
+    )>,
+    /// The Resource Packs screen, while it shows.
+    pub view: Option<Box<super::packs_screen::PacksView>>,
+    /// Its icons, to be let go next frame.
+    pub icons_to_free: Vec<ruthenium_gpu::TextureId>,
+    /// When dropped packs failed to be copied, and into where (`pack.copyFailure`).
+    pub copy_failed: Option<(Instant, String)>,
 }
 
 /// A reload as built, waiting its turn to be put in place.
@@ -393,9 +418,15 @@ impl Menu {
             reloader.cancel_session(number, max);
         }
         if let Some(j) = &mut self.joiner {
-            j.set_server_lang(None);
+            // (Without a server's packs, the language and sounds are the player's packs'
+            // and stay.)
+            if !self.packs.given.is_empty() {
+                j.set_server_lang(None);
+            }
             if !self.packs.sounds_of.is_empty() {
                 self.packs.sounds_of.clear();
+                // Vanilla's for now: the player's packs' come back with the reload.
+                self.packs.sounds_local = crate::local_packs::vanilla_stack();
                 let (sound, game) = (j.sound().clone(), j.game());
                 let swaps = self.packs.sound_swaps.clone();
                 let n = swaps.begin();
@@ -434,10 +465,9 @@ impl Menu {
                 .is_some_and(Reloader::vanilla_pending);
         if (!self.packs.given.is_empty() || self.packs.stale) && !vanilla_pending {
             self.packs.stale = true;
-            self.packs.wanted.push(Request {
-                packs: Vec::new(),
-                session: 0,
-            });
+            self.packs
+                .wanted
+                .push(Request::new(Vec::new(), 0, self.packs.local.clone()));
         }
     }
 
@@ -460,10 +490,11 @@ impl Menu {
 
     /// The session asks for its resources again.
     pub(super) fn reload_asked(&mut self, r: ResourceReload) {
-        self.packs.wanted.push(Request {
-            packs: r.packs,
-            session: self.packs.session_number,
-        });
+        self.packs.wanted.push(Request::new(
+            r.packs,
+            self.packs.session_number,
+            self.packs.local.clone(),
+        ));
     }
 
     /// Starts the reloads asked for, and hands what a finished one built to the
@@ -474,6 +505,7 @@ impl Menu {
         if self.packs.reloader.is_none() {
             let game = self.joiner.as_ref().and_then(|j| j.game());
             self.packs.reloader = Some(Reloader::new(game, true));
+            self.local_packs_start();
         }
         let wanted = std::mem::take(&mut self.packs.wanted);
         let Some(reloader) = &mut self.packs.reloader else {
@@ -484,11 +516,14 @@ impl Menu {
             // here they stay, and the world isn't meshed again for nothing). Never take
             // this fast path while assets are stale or sounds differ.
             if !self.packs.stale
+                && !r.force
                 && !reloader.busy()
                 && self.packs.reload_installs.is_empty()
-                && renderer.has_world()
+                && (renderer.has_world() || self.session.is_none())
                 && r.packs == self.packs.given
                 && self.packs.sounds_of == self.packs.given
+                && same_stack(&r.local, &self.packs.given_local)
+                && same_stack(&self.packs.sounds_local, &self.packs.given_local)
             {
                 eprintln!("[ruthenium] the resources in use are of these packs already");
                 if r.session == self.packs.session_number
@@ -511,13 +546,7 @@ impl Menu {
         if want {
             self.packs.world_requested = true;
             if !reloader.busy() {
-                reloader.request(
-                    Request {
-                        packs: Vec::new(),
-                        session: 0,
-                    },
-                    max,
-                );
+                reloader.request(Request::new(Vec::new(), 0, self.packs.local.clone()), max);
             }
         }
         while let Some((request, result)) = reloader.poll(max) {
@@ -566,6 +595,15 @@ impl Menu {
                 (false, crate::resource_reload::superseded(&e))
             }
         };
+        if !ok && !superseded && !is_vanilla(&request.local) {
+            // The player's packs go (`clearResourcePacksOnError`); a session that asked
+            // hears of it and recovers with vanilla's under its packs, the client's own
+            // reload is made again with vanilla's.
+            self.local_packs_failed(request.session == 0);
+            if request.session == 0 {
+                return None;
+            }
+        }
         if !ok && request.session == 0 {
             // The first world's assets didn't build: ask again with the next session.
             self.packs.world_requested = false;
@@ -633,23 +671,49 @@ impl Menu {
             }
         }
         if let Some(j) = &mut self.joiner {
-            j.set_server_lang((r.packs > 0).then(|| r.lang.clone()));
+            j.set_server_lang((r.packs > 0 || r.local).then(|| r.lang.clone()));
             j.set_skin_resources(r.resources.clone());
-            if self.packs.sounds_of != request.packs {
+            if self.packs.sounds_of != request.packs
+                || !same_stack(&self.packs.sounds_local, &request.local)
+            {
                 let sound = j.sound();
                 self.packs.sound_swaps.now(|| sound.replace_files(r.sounds));
                 self.packs.sounds_of = request.packs.clone();
+                self.packs.sounds_local = request.local.clone();
             }
         }
         self.packs.stale = false;
         self.packs.given = request.packs.clone();
+        self.packs.given_local = request.local.clone();
+        self.packs.readout_local = request
+            .local
+            .iter()
+            .map(|e| e.path.as_ref().map(|_| e.title.clone()))
+            .collect();
+        self.packs.server_listing = r
+            .descriptions
+            .iter()
+            .cloned()
+            .zip(r.compatibility.iter().copied())
+            .collect();
         self.packs.readout_names = r
             .descriptions
             .iter()
             .map(|d| super::readouts::pack_name(d, &*r.lang))
             .collect();
+        let local: Vec<&str> = request
+            .local
+            .iter()
+            .filter(|e| e.path.is_some())
+            .map(|e| e.id.as_str())
+            .collect();
         eprintln!(
-            "[ruthenium] resources in use: vanilla's{}",
+            "[ruthenium] resources in use: vanilla's{}{}",
+            if local.is_empty() {
+                String::new()
+            } else {
+                format!(" with {}", local.join(", "))
+            },
             if r.packs > 0 {
                 format!(" with {} server pack(s)", r.packs)
             } else {
@@ -657,6 +721,114 @@ impl Menu {
             }
         );
         Applied::Done(true)
+    }
+
+    /// Development and tests: the player's packs folder (none: no packs of the
+    /// player's this run, `--local-packs off`).
+    pub fn set_pack_folder(&mut self, folder: Option<PathBuf>) {
+        self.packs.folder = folder;
+    }
+
+    /// Every pack vanilla lists now: its own, the built-ins, the server's in use, the
+    /// folder's (none of the latter two without a folder).
+    pub(super) fn discover_packs(&self) -> Vec<crate::local_packs::PackInfo> {
+        let Some(folder) = &self.packs.folder else {
+            return vec![crate::local_packs::PackInfo::vanilla()];
+        };
+        let game = self.joiner.as_ref().and_then(|j| j.game());
+        let servers = self
+            .packs
+            .given
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| {
+                let (d, c) = self.packs.server_listing.get(i).cloned().unwrap_or((
+                    serde_json::Value::String(String::new()),
+                    ruthenium_assets::pack_meta::Compatibility::Compatible,
+                ));
+                crate::local_packs::server_pack(i, *id, d, c)
+            })
+            .collect();
+        crate::local_packs::discover(folder, game.as_deref(), servers)
+    }
+
+    /// The packs listed and chosen at start-up (`Options.loadSelectedResourcePacks`): the
+    /// resources are made with them if there are any but vanilla's.
+    fn local_packs_start(&mut self) {
+        if self.packs.repository.is_some() {
+            return;
+        }
+        let mut repository = Repository::new(self.discover_packs());
+        if self.packs.folder.is_some() {
+            self.settings
+                .settings
+                .resource_packs
+                .load_into(&mut repository);
+        }
+        self.packs.local = stack_of(&repository);
+        self.packs.repository = Some(repository);
+        if !is_vanilla(&self.packs.local) {
+            self.local_packs_changed(false);
+        }
+    }
+
+    /// The player's packs chosen changed (the packs screen's Done), or are to be read
+    /// again (`force`: F3+T, `Minecraft.reloadResourcePacks`): the resources are made
+    /// again with them under the server's in use.
+    pub(super) fn local_packs_changed(&mut self, force: bool) {
+        if let Some(repository) = &self.packs.repository {
+            self.packs.local = stack_of(repository);
+        }
+        let mut request = Request::new(self.packs.given.clone(), 0, self.packs.local.clone());
+        request.force = force;
+        // (One asked for meanwhile is overtaken by this one.)
+        self.packs
+            .wanted
+            .retain(|r| !(r.session == 0 && r.packs == request.packs));
+        self.packs.wanted.push(request);
+    }
+
+    /// F3+T (`Minecraft.reloadResourcePacks`): the packs listed again, those chosen that
+    /// are still there kept, and the resources made again.
+    pub fn reload_resource_packs(&mut self) {
+        let available = self.discover_packs();
+        match &mut self.packs.repository {
+            Some(r) => r.reload(available),
+            None => self.packs.repository = Some(Repository::new(available)),
+        }
+        self.local_packs_changed(true);
+    }
+
+    /// The debug key's F3 + T: the packs read again and the resources made again. The
+    /// frame stats the modifier's press flipped (`undo`) go back, as for F3 + H.
+    pub fn reload_resource_packs_key(&mut self, undo: bool) {
+        eprintln!("[ruthenium] reloading resource packs (F3 + T)");
+        self.reload_resource_packs();
+        use ruthenium_sim::keybinds::Action;
+        let binds = self.binds();
+        if undo && binds.get(Action::DebugOverlay) == binds.get(Action::DebugModifier) {
+            self.toggle_frame_stats();
+        }
+    }
+
+    /// A reload with the player's packs failed (`clearResourcePacksOnError`,
+    /// Minecraft.java:842-852): none of them is chosen any more (saved so), the
+    /// `resourcePack.load_fail` toast shows, and the client's own reload (`again`) is
+    /// made again without them.
+    fn local_packs_failed(&mut self, again: bool) {
+        eprintln!("[ruthenium] the reload with the player's packs failed: they are all deselected");
+        self.settings.settings.resource_packs = crate::local_packs::Selection::default();
+        self.settings.save();
+        if let Some(r) = &mut self.packs.repository {
+            r.set_selected(&[]);
+        }
+        self.packs.local = crate::local_packs::vanilla_stack();
+        self.packs.load_failed = Some(Instant::now());
+        if again {
+            let mut request = Request::new(self.packs.given.clone(), 0, self.packs.local.clone());
+            request.force = true;
+            self.packs.wanted.push(request);
+        }
     }
 
     /// Vanilla's own resources didn't build (a cleanup after a session, or the first
@@ -687,6 +859,9 @@ impl Menu {
         if self.packs.load_failed.is_some() {
             return Some(("Resource reload failed".into(), None));
         }
+        if let Some((_, folder)) = &self.packs.copy_failed {
+            return Some(("Failed to copy packs".into(), Some(folder.clone())));
+        }
         self.packs.toast.as_ref().and_then(|(t, _)| toast_lines(t))
     }
 
@@ -706,6 +881,14 @@ impl Menu {
             .is_some_and(|at| at.elapsed().as_millis() > TOAST_MS)
         {
             self.packs.load_failed = None;
+        }
+        if self
+            .packs
+            .copy_failed
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed().as_millis() > TOAST_MS)
+        {
+            self.packs.copy_failed = None;
         }
     }
 }
@@ -792,10 +975,11 @@ mod tests {
         }
         m.packs.session_number = 4;
         m.packs.given = vec![(1, PathBuf::from("/p.zip"))];
-        m.packs.wanted.push(Request {
-            packs: vec![(1, PathBuf::from("/p.zip"))],
-            session: 4,
-        });
+        m.packs.wanted.push(Request::new(
+            vec![(1, PathBuf::from("/p.zip"))],
+            4,
+            crate::local_packs::vanilla_stack(),
+        ));
         m.packs_session_over();
         // Leaving ends it here and again when its Closed event comes: one request.
         m.packs_session_over();
@@ -805,10 +989,11 @@ mod tests {
         assert!(m.world_view().is_none());
         assert_eq!(
             m.packs.wanted,
-            [Request {
-                packs: Vec::new(),
-                session: 0,
-            }]
+            [Request::new(
+                Vec::new(),
+                0,
+                crate::local_packs::vanilla_stack()
+            )]
         );
         // Without packs in use there is nothing to go back from.
         let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
@@ -850,18 +1035,20 @@ mod tests {
         let given = vec![(1, PathBuf::from("/p.zip"))];
         let number = m.packs.session_number;
         m.packs.given = given.clone();
-        m.packs.wanted.push(Request {
-            packs: given.clone(),
-            session: number,
-        });
+        m.packs.wanted.push(Request::new(
+            given.clone(),
+            number,
+            crate::local_packs::vanilla_stack(),
+        ));
         m.start_transfer(to(KeptPacks::handed_for_tests()));
         assert!(m.session.is_some());
         assert_eq!(
             m.packs.wanted,
-            [Request {
-                packs: given.clone(),
-                session: number + 1,
-            }]
+            [Request::new(
+                given.clone(),
+                number + 1,
+                crate::local_packs::vanilla_stack()
+            )]
         );
         assert!(!m.packs.stale);
         assert!(has_pack_lang(&mut m));
@@ -871,10 +1058,11 @@ mod tests {
         assert!(!has_pack_lang(&mut m));
         assert_eq!(
             m.packs.wanted,
-            [Request {
-                packs: Vec::new(),
-                session: 0,
-            }]
+            [Request::new(
+                Vec::new(),
+                0,
+                crate::local_packs::vanilla_stack()
+            )]
         );
         // Kept, but the next session can't start: dropped too.
         let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());

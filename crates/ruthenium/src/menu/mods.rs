@@ -1977,6 +1977,11 @@ impl Menu {
             tps: frame.as_ref().map(|f| f.hud.tps),
             precise_ping: frame.as_ref().and_then(|f| f.hud.precise_ping),
             packs: (!self.leaving).then_some(self.packs.readout_names.as_slice()),
+            local_packs: if self.leaving {
+                &[]
+            } else {
+                self.packs.readout_local.as_slice()
+            },
         };
         let gate = Gate {
             hud_hidden,

@@ -60,6 +60,7 @@ mod dialog;
 mod keys;
 mod mods;
 mod packs;
+mod packs_screen;
 mod playtime;
 mod readouts;
 mod server_icon;
@@ -359,6 +360,8 @@ enum Screen {
     HudEditor,
     /// Ruthenium Options over the Game Menu's veil ([`mods`]).
     Hub,
+    /// The Resource Packs screen, from MC Options ([`packs_screen`]).
+    Packs,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
@@ -1333,7 +1336,7 @@ impl Menu {
             Screen::Paused
             | Screen::Hub
             | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => true,
-            Screen::Settings => self.settings_of != SettingsOf::Title,
+            Screen::Settings | Screen::Packs => self.settings_of != SettingsOf::Title,
             _ => false,
         }
     }
@@ -1829,6 +1832,7 @@ impl Menu {
             || self.container_wants_text()
             || self.hub_wants_text()
             || self.hud_editor_wants_text()
+            || self.packs_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -1863,6 +1867,7 @@ impl Menu {
             b.layout(scale, &self.fonts, None);
         }
         self.mods_layout();
+        self.packs_layout(scale);
         self.accounts_seen = None;
         self.sync_accounts();
         if let Screen::Form(_, form, _) = &mut self.screen {
@@ -2510,6 +2515,10 @@ impl Menu {
                 self.hub_key(scancode, down, repeat, nav, shift, shortcut, clipboard);
                 return None;
             }
+            Screen::Packs => {
+                self.packs_key(scancode, down, repeat, shift, shortcut, nav, clipboard);
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             _ => {}
         }
@@ -2521,6 +2530,7 @@ impl Menu {
             | Screen::Dialog
             | Screen::HudEditor
             | Screen::Hub
+            | Screen::Packs
             | Screen::Respawning => None,
             Screen::Paused => {
                 let screen = self.pause.as_mut()?;
@@ -2713,6 +2723,9 @@ impl Menu {
         if matches!(self.screen, Screen::Hub) {
             self.hub_text(text);
         }
+        if matches!(self.screen, Screen::Packs) {
+            self.packs_text(text);
+        }
         if matches!(self.screen, Screen::HudEditor) {
             self.hud_editor_text(text);
         }
@@ -2758,6 +2771,7 @@ impl Menu {
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
+            (Screen::Packs, ..) => self.packs_wheel(notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -2838,6 +2852,10 @@ impl Menu {
             }
             Screen::Hub => {
                 self.hub_button(down, ux, uy);
+                None
+            }
+            Screen::Packs => {
+                self.packs_button(down, ux, uy);
                 None
             }
             Screen::Dialog => None,
@@ -3193,6 +3211,7 @@ impl Menu {
         let pointer = self
             .mouse
             .map(|(x, y)| scale.from_window(x, y, window_size, pixel_size));
+        self.packs_frame(renderer, pointer, dt);
         // Leaving the server list (Escape) has no renderer at hand: free its icons now.
         if matches!(self.screen, Screen::Title)
             && let Some(s) = self.servers.take()
@@ -3255,7 +3274,7 @@ impl Menu {
         if self.session.is_none() {
             self.transition.end();
         }
-        let options = matches!(self.screen, Screen::Settings | Screen::Hub);
+        let options = matches!(self.screen, Screen::Settings | Screen::Hub | Screen::Packs);
         self.transition
             .step(self.game_menu_open() || self.death_veiled(), options, dt);
         if let Some(ShownMenu::Coming(share)) = self.shown_menu {
@@ -3297,6 +3316,14 @@ impl Menu {
                     symbols,
                     &mut self.shapes,
                     &mut self.text,
+                );
+            }
+            Screen::Packs => {
+                packs_screen::draw(
+                    self.packs.view.as_deref(),
+                    &mut self.shapes,
+                    &mut self.text,
+                    atlas,
                 );
             }
             Screen::Hub => {

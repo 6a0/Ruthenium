@@ -40,7 +40,7 @@ pub(super) struct ServerIcon {
 
 /// The levels of a premultiplied RGBA square `size` texels wide: itself, then each half
 /// as large as the one before (the mean of each 2 x 2 texels), down to one texel.
-fn mip_levels(rgba: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
+pub(super) fn mip_levels(rgba: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
     let mut levels = vec![rgba];
     let mut w = size as usize;
     while w > 1 {

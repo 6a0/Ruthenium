@@ -253,6 +253,10 @@ pub struct Options {
     pub weather_time: Option<i64>,
     /// Whether particles are made and drawn (the default) or left out.
     pub particles: Option<bool>,
+    /// --local-packs: whether the player's packs folder is read (on, the default).
+    pub local_packs: Option<bool>,
+    /// --packs-screen: the Resource Packs screen opens at start-up.
+    pub packs_screen: bool,
 }
 
 impl Options {
@@ -348,6 +352,8 @@ impl Options {
             weather: None,
             weather_time: None,
             particles: None,
+            local_packs: None,
+            packs_screen: false,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -603,7 +609,8 @@ impl Options {
                 | "--fov-effects" | "--block-entities" | "--players" | "--entities"
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
-                | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles" => {
+                | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
+                | "--local-packs" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -629,6 +636,7 @@ impl Options {
                         "--player-list" => o.player_list = Some(on),
                         "--weather" => o.weather = Some(on),
                         "--particles" => o.particles = Some(on),
+                        "--local-packs" => o.local_packs = Some(on),
                         "--face-culling" => o.face_culling = Some(on),
                         _ => o.translucent = Some(on),
                     }
@@ -701,6 +709,7 @@ impl Options {
                     ))?);
                 }
                 "--screen" => o.screen = Some(value("a screen name")?),
+                "--packs-screen" => o.packs_screen = true,
                 "--capture" => o.capture = true,
                 "--input" => {
                     o.input = Some(crate::input_script::InputScript::parse(&value("steps")?)?)
@@ -901,6 +910,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         (None, None) => menu.set_hud_profile(None),
     }
     menu.set_playtime_path(kept_in.map(|d| crate::menu::playtime_path(d)));
+    // The player's packs are where the settings are (none for benchmarks).
+    menu.set_pack_folder(
+        kept_in
+            .filter(|_| opts.local_packs != Some(false))
+            .map(|d| d.join(crate::local_packs::FOLDER)),
+    );
     ruthenium_sim::menu::creative::hotbars::set_path(
         data_dir.as_ref().map(|d| d.join("hotbar.nbt")),
     );
@@ -1201,8 +1216,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut toggle_vsync = false;
     let mut toggle_overlay = false;
     let mut tooltip_keys = crate::tooltip_keys::TooltipKeys::default();
-    // (F3 + H; with whether the modifier's press flipped the frame stats.)
-    let mut tooltip_toggle: Option<bool> = None;
+    // (F3 + H or F3 + T; with whether the modifier's press flipped the frame stats.)
+    let mut tooltip_toggle: Option<(crate::tooltip_keys::DebugKey, bool)> = None;
     let mut toggle_fullscreen = false;
     let mut fullscreen_event: Option<bool> = None;
     // Left mouse button changes (down, x, y, shift) and keys (scancode, down, repeat,
@@ -1220,6 +1235,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut screenshot_requested = false;
     let mut text_shown: Option<Instant> = None;
     let mut start_screen = opts.screen.clone();
+    let mut packs_screen = opts.packs_screen;
     let mut start_join = opts.join.clone();
     // --rejoin-after: when to leave and join again next, and how many times are left.
     let mut rejoin_at = opts.rejoin_after.map(|a| started + a);
@@ -1270,8 +1286,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Event::FocusLost if input.is_none() => menu.focus(false),
             Event::FocusLost => {}
             Event::Fullscreen(on) => fullscreen_event = Some(on),
-            // The debug modifier and the key for advanced tooltips (F3 + H): the
-            // modifier itself goes on to what else it does.
+            Event::FilesDropped => menu.files_dropped(ruthenium_platform::take_dropped_files()),
+            // The debug modifier and the keys for advanced tooltips (F3 + H) and for
+            // reloading the resource packs (F3 + T): the modifier itself goes on to what
+            // else it does.
             Event::Key {
                 scancode,
                 down,
@@ -1284,7 +1302,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 down,
             ) =>
             {
-                tooltip_toggle = Some(true)
+                tooltip_toggle = Some((tooltip_keys.pressed(), true))
             }
             // The fullscreen key works everywhere (`handleGlobalKeyPress`), the debug
             // screen's (the frame stats) except while a key is being bound.
@@ -1361,7 +1379,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                             down,
                         ) =>
                     {
-                        tooltip_toggle = Some(false)
+                        tooltip_toggle = Some((tooltip_keys.pressed(), false))
                     }
                     Step::Key(code, down) => keys.push((code, down, false, false, false)),
                     Step::Button(1, down) => {
@@ -1483,8 +1501,14 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         if std::mem::take(&mut toggle_overlay) {
             menu.toggle_frame_stats();
         }
-        if let Some(undo) = tooltip_toggle.take() {
-            menu.tooltip_toggle_advanced(undo);
+        match tooltip_toggle.take() {
+            Some((crate::tooltip_keys::DebugKey::AdvancedTooltips, undo)) => {
+                menu.tooltip_toggle_advanced(undo);
+            }
+            Some((crate::tooltip_keys::DebugKey::ReloadResourcePacks, undo)) => {
+                menu.reload_resource_packs_key(undo);
+            }
+            None => {}
         }
         if std::mem::take(&mut toggle_fullscreen) {
             menu.toggle_fullscreen();
@@ -1596,6 +1620,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         // 3. Simulation: nothing yet.
 
         // 4. Render.
+        if std::mem::take(&mut packs_screen) {
+            menu.open_packs_screen(window.pixel_size());
+        }
         if let Some(name) = start_screen.take() {
             if name == "settings" {
                 menu.open_settings_named(window.pixel_size(), opts.select);

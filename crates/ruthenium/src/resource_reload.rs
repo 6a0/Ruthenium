@@ -1,6 +1,6 @@
-//! The game's resources made again with a server's packs over vanilla's
-//! (`Minecraft.reloadResourcePacks` with `DownloadedPackSource`'s packs at the top), on a
-//! thread: everything drawn or heard that a pack can change (the world's assets: block,
+//! The game's resources made again with the player's own packs and a server's over them
+//! (`Minecraft.reloadResourcePacks`: the repository's selection, `DownloadedPackSource`'s
+//! packs at the top), on a thread: everything drawn or heard that a pack can change (the world's assets: block,
 //! item and GUI atlases, models, block entities, the HUD's font, the sky's, clouds' and
 //! weather's pictures; the language; the sound events and files), handed over whole once
 //! it is built.
@@ -11,10 +11,12 @@
 //! fit, a builder that panics) changes nothing: the resources in use stay, and the
 //! session is told, which recovers as vanilla does.
 //!
-//! What is never read from a server's pack: the menus' own fonts, Unifont and pictures
-//! (they read vanilla's pack, `game_files::vanilla`), and shaders or post effects of any
-//! pack (PLAN D5: nothing reads them). The default skins and the profiles' own pictures
-//! (a mannequin's `texture`) are read through the stack, as vanilla reads them.
+//! What is never read from a server's pack or the player's: the menus' own fonts, Unifont
+//! and pictures (they read vanilla's pack, `game_files::vanilla`), and shaders or post
+//! effects of any pack (PLAN D5: nothing reads them). The default skins and the profiles'
+//! own pictures (a mannequin's `texture`) are read through the stack, as vanilla reads
+//! them. The player's packs are read as a server's are (`Pack::open_local`), with the
+//! room of the largest real packs, and their atlases may be as large as the GPU takes.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -24,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ruthenium_assets::pack_meta::Compatibility;
 use ruthenium_assets::{Id, Limits, Pack, Resources};
 use ruthenium_audio::SoundFiles;
 use ruthenium_render::WorldAssets;
@@ -55,6 +58,10 @@ pub struct Reloaded {
     pub descriptions: Vec<serde_json::Value>,
     /// The stack itself, for what reads it later (profiles' own pictures).
     pub resources: Arc<Resources>,
+    /// How compatible each server pack is, lowest first (the packs screen lists them).
+    pub compatibility: Vec<Compatibility>,
+    /// Whether the player's own packs are in it (more than the game's own pack alone).
+    pub local: bool,
 }
 
 impl std::fmt::Debug for Reloaded {
@@ -186,6 +193,43 @@ fn open_server_packs(
     Ok(opened)
 }
 
+/// The player's packs of a stack, opened (`None`: the game's own), lowest first: each
+/// with a budget of its own for the load and the load's cancel flag.
+fn open_local_packs(
+    local: &[crate::local_packs::StackEntry],
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<Option<Pack>>, String> {
+    let mut opened = Vec::with_capacity(local.len());
+    for entry in local {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
+        let Some(path) = &entry.path else {
+            opened.push(None);
+            continue;
+        };
+        let budget = Arc::new(ruthenium_assets::limits::Budget::default());
+        budget.cancel_with(cancel.clone());
+        let pack = Pack::open_local(path, &Limits::local(), budget)
+            .map_err(|e| format!("pack {}: {e}", entry.id))?;
+        opened.push(Some(pack));
+    }
+    Ok(opened)
+}
+
+/// How compatible a server's downloaded pack is (its `pack.mcmeta` read again, small).
+fn server_compatibility(path: &Path) -> Compatibility {
+    let limits = Limits {
+        entry_bytes: Limits::untrusted().mcmeta_bytes,
+        ..Limits::untrusted()
+    };
+    ruthenium_assets::zip::Zip::read_one_untrusted(path, "pack.mcmeta", &limits)
+        .ok()
+        .flatten()
+        .and_then(|b| ruthenium_assets::pack_meta::read_listing(&b).ok())
+        .map_or(Compatibility::Unknown, |l| l.compatibility)
+}
+
 /// Builds the resources of `game` with `packs` (lowest first) over vanilla's.
 /// `max_texture`: the largest texture the GPU takes; `world`: whether to build the
 /// world's assets too.
@@ -199,6 +243,19 @@ pub fn build(
     world: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Reloaded, String> {
+    build_stack(game, &[], packs, max_texture, world, cancel)
+}
+
+/// [`build`] with the player's packs `local` (lowest first, the game's own among them; empty:
+/// the game's own alone) under the server's.
+pub fn build_stack(
+    game: &Path,
+    local: &[crate::local_packs::StackEntry],
+    packs: &[(u128, PathBuf)],
+    max_texture: u32,
+    world: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Reloaded, String> {
     let go_on = || {
         if cancel.load(Ordering::Relaxed) {
             Err("cancelled".to_owned())
@@ -207,12 +264,15 @@ pub fn build(
         }
     };
     let started = Instant::now();
+    let local_opened = open_local_packs(local, cancel)?;
     let opened = open_server_packs(packs, cancel)?;
     let descriptions = opened
         .iter()
         .map(|p| p.description().cloned().unwrap_or_default())
         .collect();
-    let resources = crate::game_files::with_server_packs(game, opened)?;
+    let compatibility = packs.iter().map(|(_, p)| server_compatibility(p)).collect();
+    let has_local = local_opened.iter().any(Option::is_some);
+    let resources = crate::game_files::with_packs(game, local_opened, opened)?;
     let max_texture = atlas_limit(max_texture, packs.len());
     go_on()?;
     let lang = Arc::new(language(&resources, packs.len()));
@@ -230,7 +290,8 @@ pub fn build(
         None
     };
     eprintln!(
-        "[ruthenium] resources with {} server pack(s) built in {:.0?}",
+        "[ruthenium] resources with {} pack(s) of the player's and {} server pack(s) built in {:.0?}",
+        local.iter().filter(|e| e.path.is_some()).count(),
         packs.len(),
         started.elapsed()
     );
@@ -241,6 +302,8 @@ pub fn build(
         packs: packs.len(),
         descriptions,
         resources,
+        compatibility,
+        local: has_local,
     })
 }
 
@@ -321,8 +384,30 @@ fn language(resources: &Resources, server: usize) -> HashMap<String, String> {
 /// A reload asked for, and who asked (the session's number, for its answer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// The server's packs, lowest first.
     pub packs: Vec<(u128, PathBuf)>,
     pub session: u64,
+    /// The player's packs under them, lowest first (the game's own among them).
+    pub local: crate::local_packs::LocalStack,
+    /// Made again even where the resources in use are of these packs (F3+T, a change in
+    /// the packs folder): vanilla makes them again whenever asked.
+    pub force: bool,
+}
+
+impl Request {
+    /// The packs `packs` of session `session` over the player's `local`.
+    pub fn new(
+        packs: Vec<(u128, PathBuf)>,
+        session: u64,
+        local: crate::local_packs::LocalStack,
+    ) -> Request {
+        Request {
+            packs,
+            session,
+            local,
+            force: false,
+        }
+    }
 }
 
 /// The least time between two reloads a server asks for (vanilla: none): pushes and
@@ -346,9 +431,7 @@ pub fn superseded(error: &str) -> bool {
 
 /// What builds a reload ([`build`], or a stand-in in tests).
 type Build = Arc<
-    dyn Fn(&Path, &[(u128, PathBuf)], u32, bool, &Arc<AtomicBool>) -> Result<Reloaded, String>
-        + Send
-        + Sync,
+    dyn Fn(&Path, &Request, u32, bool, &Arc<AtomicBool>) -> Result<Reloaded, String> + Send + Sync,
 >;
 
 /// The reload under way.
@@ -408,7 +491,9 @@ impl Reloader {
         Reloader {
             game,
             world,
-            build: Arc::new(build),
+            build: Arc::new(|game, r: &Request, max, world, cancel| {
+                build_stack(game, &r.local, &r.packs, max, world, cancel)
+            }),
             running: None,
             abandoned: None,
             next: None,
@@ -451,12 +536,12 @@ impl Reloader {
         if request.session != 0 {
             self.last_server_start = Some(Instant::now());
         }
-        let (packs, world, build) = (request.packs.clone(), self.world, self.build.clone());
+        let (asked, world, build) = (request.clone(), self.world, self.build.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         match std::thread::Builder::new()
             .name("resource-reload".into())
-            .spawn(move || build(&game, &packs, max_texture, world, &flag))
+            .spawn(move || build(&game, &asked, max_texture, world, &flag))
         {
             Ok(handle) => {
                 self.running = Some(Running {
@@ -474,8 +559,8 @@ impl Reloader {
         }
     }
 
-    /// Whether vanilla's own resources (the client's request, no server packs) are being
-    /// built or wait to be.
+    /// Whether the client's own resources (its request, no server packs: the player's
+    /// packs over vanilla's) are being built or wait to be.
     pub fn vanilla_pending(&self) -> bool {
         let vanilla = |r: &Request| r.session == 0 && r.packs.is_empty();
         self.running.as_ref().is_some_and(|r| vanilla(&r.request))
@@ -655,10 +740,7 @@ mod tests {
     }
 
     fn request(session: u64) -> Request {
-        Request {
-            packs: Vec::new(),
-            session,
-        }
+        Request::new(Vec::new(), session, crate::local_packs::vanilla_stack())
     }
 
     /// Waits for the next answer (at most a few seconds).
@@ -679,14 +761,12 @@ mod tests {
 
     /// A build that runs until it is cancelled, stage by stage.
     fn endless() -> Build {
-        Arc::new(
-            |_: &Path, _: &[(u128, PathBuf)], _, _, cancel: &Arc<AtomicBool>| {
-                while !cancel.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err("cancelled".into())
-            },
-        )
+        Arc::new(|_: &Path, _: &Request, _, _, cancel: &Arc<AtomicBool>| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err("cancelled".into())
+        })
     }
 
     /// A transfer in play keeps the packs: the reloads of the session left, under way and
@@ -713,7 +793,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let seen = flag.clone();
         let build: Build = Arc::new(
-            move |_: &Path, _: &[(u128, PathBuf)], _, _, cancel: &Arc<AtomicBool>| {
+            move |_: &Path, _: &Request, _, _, cancel: &Arc<AtomicBool>| {
                 while !cancel.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -750,7 +830,7 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let (s, rel) = (starts.clone(), release.clone());
         let build: Build = Arc::new(
-            move |_: &Path, _: &[(u128, PathBuf)], _, _, cancel: &Arc<AtomicBool>| {
+            move |_: &Path, _: &Request, _, _, cancel: &Arc<AtomicBool>| {
                 s.fetch_add(1, Ordering::SeqCst);
                 // A stage that takes its time to see the flag.
                 while !(cancel.load(Ordering::Relaxed) && rel.load(Ordering::Relaxed)) {
@@ -800,7 +880,7 @@ mod tests {
     /// Runs until cancelled and let go.
     fn endless_until(release: Arc<AtomicBool>) -> Build {
         Arc::new(
-            move |_: &Path, _: &[(u128, PathBuf)], _, _, cancel: &Arc<AtomicBool>| {
+            move |_: &Path, _: &Request, _, _, cancel: &Arc<AtomicBool>| {
                 while !(cancel.load(Ordering::Relaxed) && release.load(Ordering::Relaxed)) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -822,9 +902,8 @@ mod tests {
     /// those asked for meanwhile; the client's own don't wait.
     #[test]
     fn reloads_a_server_asks_for_are_spaced_and_coalesced() {
-        let quick: Build = Arc::new(
-            |_: &Path, _: &[(u128, PathBuf)], _, _, _: &Arc<AtomicBool>| Err("built".into()),
-        );
+        let quick: Build =
+            Arc::new(|_: &Path, _: &Request, _, _, _: &Arc<AtomicBool>| Err("built".into()));
         let mut r = Reloader::with_build(
             quick.clone(),
             Duration::from_millis(300),
@@ -1300,7 +1379,7 @@ mod tests {
     #[test]
     fn cancel_session_purges_queued_completed_answer() {
         let build: Build =
-            Arc::new(|_: &Path, _: &[(u128, PathBuf)], _, _, _| Err("simulated result".into()));
+            Arc::new(|_: &Path, _: &Request, _, _, _| Err("simulated result".into()));
         let mut r = Reloader::with_build(build, Duration::ZERO, Duration::from_secs(60));
         r.answers.push_back((request(9), Err("finished".into())));
         r.answers.push_back((request(5), Err("other".into())));

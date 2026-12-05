@@ -39,6 +39,28 @@ pub fn with_server_packs(game: &Path, server: Vec<Pack>) -> Result<Arc<Resources
     Ok(Arc::new(Resources::new(packs)))
 }
 
+/// A stack of the player's packs `local` (lowest first; `None`: vanilla's) with the
+/// server's `server` over them: the shared stack when it is vanilla's alone, else one
+/// opened anew (vanilla's pack too, as in [`with_server_packs`]).
+pub fn with_packs(
+    game: &Path,
+    local: Vec<Option<Pack>>,
+    server: Vec<Pack>,
+) -> Result<Arc<Resources>, String> {
+    if local.iter().all(Option::is_none) && local.len() <= 1 {
+        return with_server_packs(game, server);
+    }
+    let mut packs = Vec::with_capacity(local.len() + server.len());
+    for p in local {
+        packs.push(match p {
+            Some(p) => p,
+            None => pack(game)?,
+        });
+    }
+    packs.extend(server);
+    Ok(Arc::new(Resources::new(packs)))
+}
+
 /// The vanilla pack of the game imported in `game`, opened anew.
 fn pack(game: &Path) -> Result<Pack, String> {
     let version = ruthenium_prepare::supported_version();
