@@ -990,6 +990,297 @@ mod tests {
         assert_eq!(language(&r, 1).len(), MAX_LANG_ENTRIES);
     }
 
+    /// A solid picture of `width` by `height` in `argb`, as PNG bytes (made here, no
+    /// game file in it).
+    fn solid_png(width: u32, height: u32, argb: u32) -> Vec<u8> {
+        ruthenium_assets::Image {
+            width,
+            height,
+            pixels: vec![argb; (width * height) as usize],
+        }
+        .encode_png()
+    }
+
+    /// The top left texel of a picture as RGBA bytes.
+    fn first_texel(rgba: &[u8]) -> [u8; 4] {
+        rgba[..4].try_into().unwrap()
+    }
+
+    /// RGBA bytes of an ARGB colour.
+    fn rgba(argb: u32) -> [u8; 4] {
+        [
+            (argb >> 16) as u8,
+            (argb >> 8) as u8,
+            argb as u8,
+            (argb >> 24) as u8,
+        ]
+    }
+
+    /// Every consumer of the world's pictures and of the sounds reads the reload's stack:
+    /// a server pack's file wins over vanilla's for the particles, a mob, armour (the
+    /// game's own and a pack's in its own namespace), the default skins, the overlays
+    /// (vignette, underwater), the sky, the colour maps, the shadow, the glint, the
+    /// cracks, the paintings, the HUD's sprites and effect icons, and the sound events
+    /// (`Minecraft.reloadResourcePacks` hands every reload listener the same stack).
+    /// Needs the imported game (`RUTHENIUM_GAME_DIR`) and its exports.
+    #[test]
+    fn a_server_packs_files_win_over_vanillas_everywhere() {
+        let Some(game) = std::env::var_os("RUTHENIUM_GAME_DIR").map(PathBuf::from) else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        if crate::game_files::vanilla(&game).is_err() {
+            eprintln!("no imported game in {}; skipped", game.display());
+            return;
+        }
+        // Each file its own colour, none of them vanilla's.
+        let pictures: &[(&str, u32, u32, u32)] = &[
+            ("minecraft:textures/particle/flame.png", 8, 8, 0xFF10_2030),
+            (
+                "minecraft:textures/entity/zombie/zombie.png",
+                64,
+                64,
+                0xFF11_2131,
+            ),
+            (
+                "minecraft:textures/entity/equipment/humanoid/diamond.png",
+                64,
+                32,
+                0xFF12_2232,
+            ),
+            (
+                "custom:textures/entity/equipment/humanoid/ruby.png",
+                64,
+                32,
+                0xFF13_2333,
+            ),
+            (
+                "minecraft:textures/entity/player/wide/steve.png",
+                64,
+                64,
+                0xFF14_2434,
+            ),
+            (
+                "minecraft:textures/misc/vignette.png",
+                256,
+                256,
+                0xFF15_2535,
+            ),
+            (
+                "minecraft:textures/misc/underwater.png",
+                64,
+                64,
+                0xFF16_2636,
+            ),
+            (
+                "minecraft:textures/environment/celestial/sun.png",
+                32,
+                32,
+                0xFF17_2737,
+            ),
+            (
+                "minecraft:textures/colormap/grass.png",
+                256,
+                256,
+                0xFF18_2838,
+            ),
+            ("minecraft:textures/misc/shadow.png", 16, 16, 0xFF19_2939),
+            (
+                "minecraft:textures/misc/enchanted_glint_item.png",
+                64,
+                64,
+                0xFF1A_2A3A,
+            ),
+            (
+                "minecraft:textures/block/destroy_stage_0.png",
+                16,
+                16,
+                0xFF1B_2B3B,
+            ),
+            ("minecraft:textures/painting/kebab.png", 16, 16, 0xFF1C_2C3C),
+            (
+                "minecraft:textures/gui/sprites/hud/heart/full.png",
+                9,
+                9,
+                0xFF1D_2D3D,
+            ),
+            (
+                "minecraft:textures/mob_effect/speed.png",
+                18,
+                18,
+                0xFF1E_2E3E,
+            ),
+            (
+                "minecraft:textures/entity/equipment/horse_body/diamond.png",
+                64,
+                64,
+                0xFF1F_2F3F,
+            ),
+        ];
+        let mut files: Vec<(String, Vec<u8>)> = vec![("pack.mcmeta".into(), MCMETA.to_vec())];
+        for (id, w, h, c) in pictures {
+            let (ns, path) = id.split_once(':').unwrap();
+            files.push((format!("assets/{ns}/{path}"), solid_png(*w, *h, *c)));
+        }
+        files.push((
+            "assets/custom/equipment/ruby.json".into(),
+            br#"{"layers":{"humanoid":[{"texture":"custom:ruby"}]}}"#.to_vec(),
+        ));
+        // Sounds: a new event in the pack's own namespace, and one of vanilla's replaced.
+        files.push((
+            "assets/custom/sounds.json".into(),
+            br#"{"test.beep":{"sounds":["custom:beep"]}}"#.to_vec(),
+        ));
+        files.push((
+            "assets/minecraft/sounds.json".into(),
+            br#"{"ui.button.click":{"replace":true,"sounds":["custom:beep"]}}"#.to_vec(),
+        ));
+        files.push((
+            "assets/custom/sounds/beep.ogg".into(),
+            b"not decoded here".to_vec(),
+        ));
+        let named: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let (_tmp, dir) = temp("everywhere");
+        let path = dir.join("pack.zip");
+        std::fs::write(&path, zip_bytes(&named)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let r = match build(&game, &[(1, path)], 16384, true, &cancel) {
+            Ok(r) => r,
+            Err(e) if e.contains("prepare") => {
+                eprintln!("the game's exports are missing ({e}); skipped");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let colour = |id: &str| pictures.iter().find(|p| p.0 == id).unwrap().3;
+        let world = r.world.expect("the world's assets");
+        // The particle atlas.
+        let p = world.particles.as_ref().expect("particles");
+        let flame = p.atlas.sprite(&Id::minecraft("flame").unwrap()).unwrap();
+        assert_eq!(
+            p.atlas.levels[0].get(flame.x + flame.padding, flame.y + flame.padding),
+            colour("minecraft:textures/particle/flame.png"),
+            "particle"
+        );
+        // Entities and what they wear.
+        let b = world.block_entities.as_ref().expect("block entities");
+        let picture = |list: &[(String, ruthenium_render::SkyImage)], key: &str| {
+            let (_, i) = list
+                .iter()
+                .find(|(k, _)| k == key)
+                .unwrap_or_else(|| panic!("no {key}"));
+            first_texel(&i.rgba)
+        };
+        assert_eq!(
+            picture(&b.mob_textures, "zombie/zombie"),
+            rgba(colour("minecraft:textures/entity/zombie/zombie.png"))
+        );
+        assert_eq!(
+            picture(&b.mob_textures, "equipment/horse_body/diamond"),
+            rgba(colour(
+                "minecraft:textures/entity/equipment/horse_body/diamond.png"
+            ))
+        );
+        assert_eq!(
+            picture(&b.textures, "equipment/humanoid/diamond"),
+            rgba(colour(
+                "minecraft:textures/entity/equipment/humanoid/diamond.png"
+            ))
+        );
+        assert_eq!(
+            picture(&b.textures, "custom:equipment/humanoid/ruby"),
+            rgba(colour("custom:textures/entity/equipment/humanoid/ruby.png"))
+        );
+        assert_eq!(
+            b.equipment.get("custom:ruby").unwrap().humanoid[0].texture,
+            "custom:ruby"
+        );
+        assert!(
+            b.equipment.get("minecraft:diamond").is_some(),
+            "vanilla's stay"
+        );
+        assert_eq!(
+            picture(&b.textures, "player/wide/steve"),
+            rgba(colour("minecraft:textures/entity/player/wide/steve.png"))
+        );
+        let one = |i: &Option<ruthenium_render::SkyImage>| first_texel(&i.as_ref().unwrap().rgba);
+        assert_eq!(
+            one(&b.shadow),
+            rgba(colour("minecraft:textures/misc/shadow.png"))
+        );
+        assert_eq!(
+            one(&b.glint[1]),
+            rgba(colour("minecraft:textures/misc/enchanted_glint_item.png"))
+        );
+        let paintings = b.paintings.as_ref().expect("paintings");
+        let kebab = paintings.sprites["minecraft:kebab"];
+        let at = |a: &ruthenium_render::SkyImage, uv: [f32; 4]| {
+            let (x, y) = (
+                (uv[0] * a.width as f32) as usize,
+                (uv[1] * a.height as f32) as usize,
+            );
+            let i = (y * a.width as usize + x) * 4;
+            first_texel(&a.rgba[i..])
+        };
+        assert_eq!(
+            at(&paintings.atlas, kebab),
+            rgba(colour("minecraft:textures/painting/kebab.png"))
+        );
+        // Overlays, sky, colour maps, cracks.
+        assert_eq!(
+            one(&world.vignette),
+            rgba(colour("minecraft:textures/misc/vignette.png"))
+        );
+        assert_eq!(
+            one(&world.underwater),
+            rgba(colour("minecraft:textures/misc/underwater.png"))
+        );
+        assert_eq!(
+            one(&world.sky.sun),
+            rgba(colour("minecraft:textures/environment/celestial/sun.png"))
+        );
+        assert_eq!(
+            world.colour_maps.grass[0],
+            colour("minecraft:textures/colormap/grass.png")
+        );
+        assert_eq!(
+            first_texel(&world.cracks[0].rgba),
+            rgba(colour("minecraft:textures/block/destroy_stage_0.png"))
+        );
+        // The HUD's sprites and the effects' icons.
+        let gui = world.gui.as_ref().expect("the GUI atlas");
+        for (sprite, file) in [
+            (
+                "hud/heart/full",
+                "minecraft:textures/gui/sprites/hud/heart/full.png",
+            ),
+            (
+                "mob_effect/speed",
+                "minecraft:textures/mob_effect/speed.png",
+            ),
+        ] {
+            let s = gui.sprite(&Id::minecraft(sprite).unwrap()).unwrap();
+            assert_eq!(
+                gui.levels[0].get(s.x + s.padding, s.y + s.padding),
+                colour(file),
+                "{sprite}"
+            );
+        }
+        // Sounds: the pack's event is there, and vanilla's click plays the pack's file.
+        let (events, _) = r.sounds.events();
+        assert!(events.get("custom:test.beep").is_some());
+        let click = events.get("minecraft:ui.button.click").unwrap();
+        let files: Vec<String> = click
+            .sounds
+            .iter()
+            .map(|s| s.file_id().to_string())
+            .collect();
+        assert_eq!(files, ["custom:sounds/beep.ogg"]);
+    }
+
     /// A finished reload's answer still queued when its session ends is dropped by
     /// `cancel_session`, so it can never be applied afterwards; other sessions' stay.
     #[test]
