@@ -112,10 +112,22 @@ pub enum PipelineId {
     /// what is behind them. Both test and write the depth, as vanilla's.
     ParticleOpaque,
     ParticleTranslucent,
+    /// The passes of the post effects' chains (`crate::post`), from one target into
+    /// another; the picture they made copied into a pass with a depth attachment (the
+    /// window's, or the backdrop's, under the HUD); and the Glowing outline laid over
+    /// the world (`RenderPipelines.ENTITY_OUTLINE_BLIT`'s blend, on colour).
+    Post,
+    PostOverWorld,
+    OutlineComposite,
+    /// Glowing entities' shapes, flat in their outline's colour, into the outline's
+    /// target (no depth: they show through everything): parts seen from the front, and
+    /// those seen from both sides.
+    ModelOutline,
+    ModelOutlineFaces,
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 59] = [
+    pub const ALL: [PipelineId; 64] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -175,6 +187,11 @@ impl PipelineId {
         PipelineId::Layer,
         PipelineId::ParticleOpaque,
         PipelineId::ParticleTranslucent,
+        PipelineId::Post,
+        PipelineId::PostOverWorld,
+        PipelineId::OutlineComposite,
+        PipelineId::ModelOutline,
+        PipelineId::ModelOutlineFaces,
     ];
 
     /// The pipeline that draws the same in a pass with a depth attachment, for the
@@ -268,7 +285,7 @@ impl PipelineId {
         })
     }
 
-    fn desc(self) -> GraphicsDesc {
+    pub(crate) fn desc(self) -> GraphicsDesc {
         // The translucent layer is blended over what is there and writes its depth, as
         // vanilla's translucent terrain pipeline does.
         let terrain =
@@ -348,7 +365,32 @@ impl PipelineId {
             depth: Depth::TestAndWrite,
             cull_back: false,
         };
+        // The shapes of what glows: no depth attachment, nothing blended.
+        let glow_shape = |name, cull_back| GraphicsDesc {
+            name,
+            vertex: shaders::MODEL_OUTLINE_VERT.words(),
+            fragment: shaders::MODEL_OUTLINE_FRAG.words(),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            blend: Blend::Opaque,
+            vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
+            depth: Depth::None,
+            cull_back,
+        };
         match self {
+            PipelineId::ModelOutline => glow_shape("model_outline", true),
+            PipelineId::ModelOutlineFaces => glow_shape("model_outline_faces", false),
+            PipelineId::Post => GraphicsDesc::flat(
+                "post",
+                shaders::BACKGROUND_VERT.words(),
+                shaders::POST_FRAG.words(),
+                Blend::Opaque,
+            ),
+            PipelineId::PostOverWorld => over_world("post_over_world", PipelineId::Post),
+            // (The target's alpha takes the blend too; nothing reads it.)
+            PipelineId::OutlineComposite => GraphicsDesc {
+                blend: Blend::Alpha,
+                ..over_world("outline_composite", PipelineId::Post)
+            },
             PipelineId::ParticleOpaque => particle("particle_opaque", Blend::Opaque),
             PipelineId::ParticleTranslucent => particle("particle_translucent", Blend::Alpha),
             PipelineId::ModelSolid => model(

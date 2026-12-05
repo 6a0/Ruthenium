@@ -18,6 +18,8 @@ mod hud;
 mod overlay;
 mod particles;
 mod pipelines;
+mod post;
+mod post_check;
 #[cfg(test)]
 mod reflect;
 mod sky;
@@ -57,6 +59,7 @@ pub struct DialogFrame<'a> {
 pub use overlay::{LINES as OVERLAY_LINES, Overlay, OverlayStats};
 pub use particles::ParticleStats;
 pub use pipelines::PipelineId;
+pub use post_check::PostCheckReport;
 pub use sky::{MOON_PHASES, SkyImage, SkyImages, SkyOrder};
 pub use sky_check::SkyCheckReport;
 pub use stats::{FrameTimes, Summary};
@@ -270,6 +273,7 @@ unsafe fn draw_world(
     hand: Option<&View>,
     size: [f32; 2],
     overhead: Overhead<'_>,
+    outline: Option<&[u8; post::PUSH]>,
 ) {
     let mut sky = sky.filter(|_| order != SkyOrder::Off && look.sky != Sky::None);
     let mut draw_sky = |pass: &mut ruthenium_gpu::Pass<'_>, frame_data: &mut FrameData, behind| {
@@ -414,6 +418,13 @@ unsafe fn draw_world(
         // constants are laid out as gui.vert declares them, and its one quad was just
         // written; the texture is the renderer's own.
         unsafe { pass.draw(PipelineId::Gui.over_world().index(), &push, 6, 1) };
+    }
+    // Glowing: the outline's picture over everything drawn of the world, the hands too
+    // (`GameRenderer.render`: `blitEntityOutline` after `renderLevel`).
+    if let Some(push) = outline {
+        // SAFETY: post.frag's push constants, copying the outline's target, drawn and
+        // put through its chain this frame, the size of the target drawn into.
+        unsafe { pass.draw(PipelineId::OutlineComposite.index(), push, 3, 1) };
     }
 }
 
@@ -725,6 +736,8 @@ pub struct Renderer {
     terrain_check: Option<terrain_check::TerrainCheck>,
     /// `--exercise-sky`.
     sky_check: Option<sky_check::SkyCheck>,
+    /// `--exercise-post-effects`.
+    post_check: Option<post_check::PostCheck>,
     /// The backdrop could not be made in the last frame that wanted it.
     backdrop_failed: bool,
     /// The next presented frame is copied for a screenshot.
@@ -743,6 +756,14 @@ pub struct Renderer {
     menu_icons_wanted: bool,
     /// Frames that drew glass shapes into the window without a backdrop to sample.
     glass_fallbacks: u64,
+    /// Whether post effects and Glowing outlines are drawn (`--post-effects off`); the
+    /// targets they draw into while a frame needs them; the ids asked for that have no
+    /// native effect, said once.
+    post_effects: bool,
+    post: Option<post::Targets>,
+    post_requests: post::Requests,
+    /// A target could not be made: said once until one is.
+    post_failed: bool,
     /// `--exercise-swapchain`: every so often a frame replaces its swapchain twice.
     exercise_recreation: bool,
 }
@@ -868,6 +889,7 @@ impl Renderer {
             colour_check: None,
             terrain_check: None,
             sky_check: None,
+            post_check: None,
             backdrop_failed: false,
             screenshot_requested: false,
             screenshot: None,
@@ -877,6 +899,10 @@ impl Renderer {
             icons: None,
             menu_icons_wanted: false,
             glass_fallbacks: 0,
+            post_effects: true,
+            post: None,
+            post_requests: post::Requests::default(),
+            post_failed: false,
             exercise_recreation: false,
         })
     }
@@ -1916,6 +1942,25 @@ impl Renderer {
         self.sky_check.as_ref().map(sky_check::SkyCheck::report)
     }
 
+    /// Starts drawing and reading back the post effects' passes, one a frame (see
+    /// [`PostCheckReport`]).
+    pub fn enable_post_check(&mut self) -> Result<(), ruthenium_gpu::Error> {
+        if self.post_check.is_none() {
+            self.post_check = Some(post_check::PostCheck::new(
+                self.frames.gpu().clone(),
+                self.pipelines.format(),
+                &mut self.textures,
+                &mut self.uploads,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// What the post effects' check has seen, if it is on.
+    pub fn post_check(&self) -> Option<PostCheckReport> {
+        self.post_check.as_ref().map(post_check::PostCheck::report)
+    }
+
     /// What the terrain check has seen, if it is on.
     pub fn terrain_check(&self) -> Option<TerrainCheckReport> {
         self.terrain_check
@@ -2101,6 +2146,45 @@ impl Renderer {
         }
     }
 
+    /// The post effects' targets, made or let go for what this frame draws: before the
+    /// texture table's `begin_frame`.
+    fn update_post(&mut self, wanted: &[post::Slot], surface: Option<SwapchainInfo>) {
+        if wanted.is_empty() {
+            if let Some(old) = self.post.take() {
+                old.destroy(&mut self.textures);
+            }
+            return;
+        }
+        let Some(s) = surface else {
+            return;
+        };
+        if self
+            .post
+            .as_ref()
+            .is_some_and(|p| !p.matches(s.format, s.extent))
+            && let Some(old) = self.post.take()
+        {
+            old.destroy(&mut self.textures);
+        }
+        let targets = self
+            .post
+            .get_or_insert_with(|| post::Targets::new(s.format, s.extent));
+        match targets.keep_only(&mut self.textures, wanted) {
+            Ok(()) => self.post_failed = false,
+            // Drawn without them, and tried again the next frame: said once.
+            Err(e) => {
+                if !std::mem::replace(&mut self.post_failed, true) {
+                    eprintln!("[render] no post effect target: {e}");
+                }
+            }
+        }
+    }
+
+    /// Whether post effects and Glowing outlines are drawn (`--post-effects off`).
+    pub fn set_post_effects(&mut self, on: bool) {
+        self.post_effects = on;
+    }
+
     /// The icons' image, while a menu over the world shows items.
     fn update_icons(&mut self, wanted: bool, surface: Option<SwapchainInfo>) {
         let keep = match (&self.icons, surface) {
@@ -2203,6 +2287,17 @@ impl Renderer {
         self.update_backdrop(wants_backdrop, surface);
         self.update_layer(veil.is_some(), surface);
         self.update_icons(self.menu_icons_wanted && veil.is_some(), surface);
+        // The post effects asked for and whether anything glows, for which their targets
+        // are made (vanilla draws neither without a level).
+        let (effects, glowing) = match &world {
+            Some(w) if self.post_effects => (
+                self.post_requests
+                    .resolve(w.frame.post_effects.iter().map(String::as_str)),
+                w.frame.entities.iter().any(|e| e.outline.is_some()),
+            ),
+            _ => (Vec::new(), false),
+        };
+        self.update_post(&post::wanted(glowing, &effects), surface);
         // The world's work that stages uploads, before the frame's copies are recorded:
         // what changed in the level, finished meshes, new jobs.
         self.world_times = WorldTimes::default();
@@ -2512,6 +2607,25 @@ impl Renderer {
             // A dialog during the configuration, with no world to draw it over.
             hud.gather_dialog_alone(models, &self.textures);
         }
+        // The Glowing outline, if what glows was gathered; the post effects' chains, if
+        // the world is drawn and their targets are there.
+        let outline = match (&view, &self.post, &self.block_entities) {
+            (Some(_), Some(p), Some(m))
+                if glowing && p.has(&post::OUTLINE_CHAIN) && m.has_outlines() =>
+            {
+                p.get(post::Slot::Outline)
+            }
+            _ => None,
+        };
+        let chains: Vec<Vec<post::Step>> = effects.iter().map(|e| post::chain(*e)).collect();
+        let post_main = match (&view, &self.post) {
+            (Some(_), Some(p)) if !chains.is_empty() && chains.iter().all(|c| p.has(c)) => {
+                p.get(post::Slot::Main)
+            }
+            _ => None,
+        };
+        let post_size = self.post.as_ref().map_or([1.0; 2], post::Targets::size);
+        let outline_push = outline.map(|t| post::copy_push(t, post_size));
         self.frame_data.begin_frame(ctx.slot());
         let gpu = self.frames.gpu().clone();
         // SAFETY: the layout was made of the texture table's and the frame data's set
@@ -2523,6 +2637,87 @@ impl Renderer {
         if !self.pipelines.warmed_up() {
             let zone = self.frames.zone_begin(&ctx, "warm-up");
             encoder.warm_up(&mut self.pipelines)?;
+            self.frames.zone_end(&ctx, zone);
+        }
+        // The shapes of what glows and the outline's chain, then the world into the post
+        // effects' picture and their chains, in the order asked for: before the passes
+        // that lay them over the world, or show them.
+        if let (Some(target), Some(seen), Some(world), Some(models), Some(p)) = (
+            outline,
+            &view,
+            &self.world,
+            &mut self.block_entities,
+            &self.post,
+        ) && let Some((lightmap, indices)) = world.shared()
+        {
+            let zone = self.frames.zone_begin(&ctx, "outline");
+            let mut pass =
+                encoder.texture_pass_cleared(&self.pipelines, &self.textures, target, [0.0; 4]);
+            // SAFETY: the world is ready (`view`), and with it what it shares; this
+            // frame's uploads are recorded.
+            unsafe {
+                models.draw_outlines(
+                    &mut pass,
+                    &mut self.frame_data,
+                    &seen.view,
+                    lightmap,
+                    indices,
+                )
+            };
+            pass.finish();
+            p.record(
+                &mut encoder,
+                &self.pipelines,
+                &self.textures,
+                &post::OUTLINE_CHAIN,
+            );
+            self.frames.zone_end(&ctx, zone);
+        }
+        let mut post_copy = None;
+        if let (Some(main), Some(seen), Some(renderer), Some(depth)) =
+            (post_main, &view, &mut self.world, &self.depth)
+        {
+            let zone = self.frames.zone_begin(&ctx, "post effects");
+            let mut pass = encoder.texture_pass_with_depth(
+                &self.pipelines,
+                &self.textures,
+                main,
+                depth,
+                clear_colour(&seen.look),
+            );
+            // SAFETY: as the world's other passes below.
+            unsafe {
+                draw_world(
+                    renderer,
+                    self.sky.as_mut(),
+                    self.sky_order,
+                    &mut pass,
+                    &mut self.frame_data,
+                    &self.textures,
+                    &seen.view,
+                    &seen.look,
+                    seen.front,
+                    self.block_entities.as_mut().map(|m| (m, cardinal)),
+                    self.marks.as_mut(),
+                    self.show_hand.then_some(&seen.hand),
+                    seen.size,
+                    Overhead {
+                        clouds: self.clouds.as_mut(),
+                        cloud_fog_end: seen.look.cloud_fog_end,
+                        frame: number,
+                        weather: self.weather.as_mut(),
+                        particles: self.particles.as_mut().map(|p| (p, seen.particles)),
+                    },
+                    outline_push.as_ref(),
+                );
+            }
+            pass.finish();
+            if let Some(p) = &self.post {
+                for chain in &chains {
+                    p.record(&mut encoder, &self.pipelines, &self.textures, chain);
+                }
+            }
+            post_copy = Some(post::copy_push(main, post_size));
             self.frames.zone_end(&ctx, zone);
         }
         // Off-screen passes, before the late acquire: the backdrop for this swapchain's
@@ -2547,28 +2742,37 @@ impl Renderer {
                         // SAFETY: `view` is only kept once the world is ready, and this
                         // frame's uploads are recorded and its meshes installed.
                         unsafe {
-                            draw_world(
-                                renderer,
-                                self.sky.as_mut(),
-                                self.sky_order,
-                                &mut pass,
-                                &mut self.frame_data,
-                                &self.textures,
-                                &seen.view,
-                                &seen.look,
-                                seen.front,
-                                self.block_entities.as_mut().map(|m| (m, cardinal)),
-                                self.marks.as_mut(),
-                                self.show_hand.then_some(&seen.hand),
-                                seen.size,
-                                Overhead {
-                                    clouds: self.clouds.as_mut(),
-                                    cloud_fog_end: seen.look.cloud_fog_end,
-                                    frame: number,
-                                    weather: self.weather.as_mut(),
-                                    particles: self.particles.as_mut().map(|p| (p, seen.particles)),
-                                },
-                            );
+                            // The world, or the picture of it the post effects made.
+                            if let Some(push) = &post_copy {
+                                pass.draw(PipelineId::PostOverWorld.index(), push, 3, 1);
+                            } else {
+                                draw_world(
+                                    renderer,
+                                    self.sky.as_mut(),
+                                    self.sky_order,
+                                    &mut pass,
+                                    &mut self.frame_data,
+                                    &self.textures,
+                                    &seen.view,
+                                    &seen.look,
+                                    seen.front,
+                                    self.block_entities.as_mut().map(|m| (m, cardinal)),
+                                    self.marks.as_mut(),
+                                    self.show_hand.then_some(&seen.hand),
+                                    seen.size,
+                                    Overhead {
+                                        clouds: self.clouds.as_mut(),
+                                        cloud_fog_end: seen.look.cloud_fog_end,
+                                        frame: number,
+                                        weather: self.weather.as_mut(),
+                                        particles: self
+                                            .particles
+                                            .as_mut()
+                                            .map(|p| (p, seen.particles)),
+                                    },
+                                    outline_push.as_ref(),
+                                );
+                            }
                             // The HUD stays under a menu, and is blurred with the world.
                             if let (Some(hud), Some(models)) =
                                 (&mut self.hud, &mut self.block_entities)
@@ -2700,6 +2904,17 @@ impl Renderer {
             )?;
             self.frames.zone_end(&ctx, zone);
         }
+        if let Some(c) = &mut self.post_check {
+            let zone = self.frames.zone_begin(&ctx, "post check");
+            c.step(
+                &mut encoder,
+                completed,
+                ctx.number,
+                &self.textures,
+                &self.pipelines,
+            )?;
+            self.frames.zone_end(&ctx, zone);
+        }
         if let Some(c) = &mut self.table_check {
             let zone = self.frames.zone_begin(&ctx, "table check");
             c.step(
@@ -2766,28 +2981,34 @@ impl Renderer {
                 match (in_window, &mut self.world, backdrop) {
                     (Some((seen, _)), Some(renderer), _) => {
                         let started = std::time::Instant::now();
-                        draw_world(
-                            renderer,
-                            self.sky.as_mut(),
-                            self.sky_order,
-                            &mut pass,
-                            &mut self.frame_data,
-                            &self.textures,
-                            &seen.view,
-                            &seen.look,
-                            seen.front,
-                            self.block_entities.as_mut().map(|m| (m, cardinal)),
-                            self.marks.as_mut(),
-                            self.show_hand.then_some(&seen.hand),
-                            seen.size,
-                            Overhead {
-                                clouds: self.clouds.as_mut(),
-                                cloud_fog_end: seen.look.cloud_fog_end,
-                                frame: number,
-                                weather: self.weather.as_mut(),
-                                particles: self.particles.as_mut().map(|p| (p, seen.particles)),
-                            },
-                        );
+                        // The world, or the picture of it the post effects made.
+                        if let Some(push) = &post_copy {
+                            pass.draw(PipelineId::PostOverWorld.index(), push, 3, 1);
+                        } else {
+                            draw_world(
+                                renderer,
+                                self.sky.as_mut(),
+                                self.sky_order,
+                                &mut pass,
+                                &mut self.frame_data,
+                                &self.textures,
+                                &seen.view,
+                                &seen.look,
+                                seen.front,
+                                self.block_entities.as_mut().map(|m| (m, cardinal)),
+                                self.marks.as_mut(),
+                                self.show_hand.then_some(&seen.hand),
+                                seen.size,
+                                Overhead {
+                                    clouds: self.clouds.as_mut(),
+                                    cloud_fog_end: seen.look.cloud_fog_end,
+                                    frame: number,
+                                    weather: self.weather.as_mut(),
+                                    particles: self.particles.as_mut().map(|p| (p, seen.particles)),
+                                },
+                                outline_push.as_ref(),
+                            );
+                        }
                         // The HUD, over the world and the hands.
                         if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities)
                         {

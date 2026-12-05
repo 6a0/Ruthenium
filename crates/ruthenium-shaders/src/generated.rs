@@ -40,6 +40,12 @@ pub static MODEL_CUTOUT_FRAG: Spirv = crate::spirv!("model_cutout.frag");
 /// `glsl/model_cutout_faces.frag`
 pub static MODEL_CUTOUT_FACES_FRAG: Spirv = crate::spirv!("model_cutout_faces.frag");
 
+/// `glsl/model_outline.frag`
+pub static MODEL_OUTLINE_FRAG: Spirv = crate::spirv!("model_outline.frag");
+
+/// `glsl/model_outline.vert`
+pub static MODEL_OUTLINE_VERT: Spirv = crate::spirv!("model_outline.vert");
+
 /// `glsl/model_repeat.frag`
 pub static MODEL_REPEAT_FRAG: Spirv = crate::spirv!("model_repeat.frag");
 
@@ -66,6 +72,9 @@ pub static PARTICLE_FRAG: Spirv = crate::spirv!("particle.frag");
 
 /// `glsl/particle.vert`
 pub static PARTICLE_VERT: Spirv = crate::spirv!("particle.vert");
+
+/// `glsl/post.frag`
+pub static POST_FRAG: Spirv = crate::spirv!("post.frag");
 
 /// `glsl/shadow.vert`
 pub static SHADOW_VERT: Spirv = crate::spirv!("shadow.vert");
@@ -159,6 +168,8 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_VERT,
     &MODEL_CUTOUT_FRAG,
     &MODEL_CUTOUT_FACES_FRAG,
+    &MODEL_OUTLINE_FRAG,
+    &MODEL_OUTLINE_VERT,
     &MODEL_REPEAT_FRAG,
     &MODEL_SOLID_FRAG,
     &OUTLINE_FRAG,
@@ -168,6 +179,7 @@ pub static ALL: &[&Spirv] = &[
     &OVERLAY_VERT,
     &PARTICLE_FRAG,
     &PARTICLE_VERT,
+    &POST_FRAG,
     &SHADOW_VERT,
     &SHAPE_FRAG,
     &SHAPE_VERT,

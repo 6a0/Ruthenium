@@ -943,6 +943,7 @@ mod tests {
             mob: None,
             avatar: None,
             name: None,
+            outline: None,
         }
     }
 

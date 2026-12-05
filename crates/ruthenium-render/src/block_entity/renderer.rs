@@ -53,6 +53,7 @@ use crate::terrain::{CameraPose, View};
 mod entities;
 mod mob_anims;
 mod mobs;
+mod outline;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
@@ -1339,6 +1340,9 @@ pub(crate) struct BlockEntityRenderer {
     /// State of the numbers obfuscated text is picked by.
     random: u64,
     instances: Vec<Instance>,
+    /// Where the parts of entities with an outline begin and end: from each mark's
+    /// instance on, the outline's colour (`0xRRGGBB`), or none.
+    outline_marks: Vec<(usize, Option<u32>)>,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
     lit_quads: [Vec<LitQuad>; 4],
     /// World-space screen-width lines (fishing hook lines).
@@ -1578,6 +1582,7 @@ impl BlockEntityRenderer {
             runs: Vec::new(),
             random: 0x9E37_79B9_7F4A_7C15,
             instances: Vec::new(),
+            outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             world_lines: Vec::new(),
             display_texts: Vec::new(),
@@ -1998,6 +2003,7 @@ impl BlockEntityRenderer {
     /// Starts a frame's gathering.
     pub fn begin(&mut self) {
         self.instances.clear();
+        self.outline_marks.clear();
         self.lit_quads.iter_mut().for_each(Vec::clear);
         self.world_lines.clear();
         self.display_texts.clear();
@@ -2233,6 +2239,13 @@ impl BlockEntityRenderer {
         // `Entity.getViewScale`.
         let scale = seen.view_scale();
         for e in &frame.entities {
+            // The camera's own entity is not seen from inside (a spectated one,
+            // `LevelRenderer.extractVisibleEntities`); the parts of one that glows are
+            // marked with its outline's colour.
+            if frame.camera_entity == Some(e.id) {
+                continue;
+            }
+            self.outline_from(e.outline);
             let Some(r) = e.avatar.as_deref() else {
                 continue;
             };
@@ -2327,6 +2340,7 @@ impl BlockEntityRenderer {
                 self.add_name(e.id, name, top, away, levels, axes);
             }
         }
+        self.outline_from(None);
     }
 
     /// Adds a player's body, armour, head item, wings, held items and cape to

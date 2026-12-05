@@ -850,6 +850,13 @@ impl BlockEntityRenderer {
             })
             .collect();
         for e in frame.entities.iter().chain(&flying) {
+            // The camera's own entity is not seen from inside (a spectated one,
+            // `LevelRenderer.extractVisibleEntities`); the parts of one that glows are
+            // marked with its outline's colour.
+            if frame.camera_entity == Some(e.id) {
+                continue;
+            }
+            self.outline_from(e.outline);
             // Avatars are the players' pass's; of the rest, mobs and entities with a look
             // are drawn, and any may have a name over it.
             let look = e.look.as_ref();
@@ -1843,6 +1850,7 @@ impl BlockEntityRenderer {
                 );
             }
         }
+        self.outline_from(None);
         // The tumbles of items that are gone go with them.
         let mark = self.tumble_mark;
         self.tumbles.retain(|_, t| t.seen == mark);
@@ -2208,6 +2216,7 @@ mod tests {
             mob: None,
             avatar: None,
             name: None,
+            outline: None,
         }
     }
 
