@@ -124,6 +124,9 @@ With no command, opens the game window. Options:
   --rejoin-after <s>     with --join: leave after this long and join again (development)
   --rejoin-address <address>
                          with --rejoin-after: join this server the second time (development)
+  --rejoins <n>          with --rejoin-after: leave and join again n times, that long
+                         apart, logging the resident memory (development; default 1)
+  --malloc-defaults      leave glibc's allocator untuned (development, for comparisons)
   --terrain-draws <direct|paged|mdi>
                          how the world's sections are drawn: one draw each, nearest
                          first (default); one draw each, a buffer page at a time; or
@@ -289,6 +292,10 @@ commands:
 
 fn main() -> ExitCode {
     let started = Instant::now();
+    // Before any thread starts (`--malloc-defaults` is the client's development option).
+    if !std::env::args().any(|a| a == "--malloc-defaults") {
+        ruthenium_platform::tune_allocator();
+    }
     // Servers on Mojang's list of blocked servers don't resolve, as in the game.
     ruthenium_net::resolve::check_blocked_servers(true);
     let args: Vec<String> = std::env::args().skip(1).collect();

@@ -170,6 +170,9 @@ pub struct Options {
     /// Development: with `--join`, leave the server this long after the start and join
     /// it again at once, in the same run.
     pub rejoin_after: Option<Duration>,
+    /// Development: with `rejoin_after`, leave and join again this many times, that
+    /// long apart (default 1), logging the resident memory each time.
+    pub rejoins: u32,
     /// Benchmarks: with `--join`, play this route file once in the world
     /// ([`crate::route`]), measure the frames of its capture and quit when it ends.
     pub route: Option<std::path::PathBuf>,
@@ -305,6 +308,7 @@ impl Options {
             adapter_report: None,
             mesh_workers: None,
             rejoin_after: None,
+            rejoins: 1,
             route: None,
             route_out: None,
             expected: Expected::default(),
@@ -534,6 +538,16 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--rejoin-after: not a number: {v}"))?;
                     o.rejoin_after = Some(Duration::from_secs_f64(s.max(0.0)));
+                }
+                // Read in `main`, before the options: glibc's allocator left untuned.
+                "--malloc-defaults" => {}
+                "--rejoins" => {
+                    let v = value("a number of rejoins")?;
+                    o.rejoins = v
+                        .parse()
+                        .ok()
+                        .filter(|n| *n >= 1)
+                        .ok_or(format!("--rejoins: not a whole number from 1: {v}"))?;
                 }
                 "--mesh-workers" => {
                     let v = value("a number of threads")?;
@@ -1206,7 +1220,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut text_shown: Option<Instant> = None;
     let mut start_screen = opts.screen.clone();
     let mut start_join = opts.join.clone();
-    let mut rejoin_after = opts.rejoin_after;
+    // --rejoin-after: when to leave and join again next, and how many times are left.
+    let mut rejoin_at = opts.rejoin_after.map(|a| started + a);
+    let mut rejoins_left = opts.rejoins;
     let mut frames: u64 = 0;
     // --exercise-minimize: whether the window was last asked to minimise.
     let mut minimize_asked = false;
@@ -1605,13 +1621,18 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             menu.open_servers(window.pixel_size());
             menu.join_now(&address, window.pixel_size());
         }
-        if let (Some(after), Some(address)) = (rejoin_after, &opts.join)
-            && started.elapsed() >= after
+        if let (Some(at), Some(address)) = (rejoin_at, &opts.join)
+            && Instant::now() >= at
         {
             // Joining again drops the session there is, which disconnects it.
-            rejoin_after = None;
+            rejoins_left -= 1;
+            rejoin_at = opts
+                .rejoin_after
+                .filter(|_| rejoins_left > 0)
+                .map(|a| Instant::now() + a);
             let address = opts.rejoin_address.as_ref().unwrap_or(address);
-            eprintln!("[ruthenium] leaving and joining {address}");
+            let resident = ruthenium_platform::resident_bytes().unwrap_or(0) >> 20;
+            eprintln!("[ruthenium] leaving and joining {address} ({resident} MiB resident)");
             menu.join_now(address, window.pixel_size());
         }
         let t_gui = Instant::now();

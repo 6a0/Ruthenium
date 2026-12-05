@@ -10,6 +10,26 @@ pub fn resident_bytes() -> Option<u64> {
     resident()
 }
 
+/// Tunes glibc's allocator so that what a session frees goes back to the system. Left
+/// as it is, glibc raises its mmap threshold each time a large block is freed, so a
+/// join's big passing buffers (reloads, chunk data) land in up to 8 arenas a core and
+/// stay there fragmented: six leave-and-join cycles with a server pack took the resident
+/// set from 584 to 1291 MiB while the memory in use stayed at 115-130 MiB. With a fixed
+/// 256 KiB mmap threshold, a 128 KiB trim threshold and 4 arenas, twelve cycles stayed
+/// within 368-588 MiB (as jemalloc did; the threshold alone only slowed the growth).
+/// Call it first in `main`, before any thread starts. Elsewhere (Windows, macOS, musl)
+/// it does nothing.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets the allocator's parameters; it is called before any
+    // other thread exists.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 << 10);
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
+}
+
 /// The RAM the machine has, in bytes (SDL's count, in whole MiB); `None` where unknown.
 pub fn system_ram_bytes() -> Option<u64> {
     // SAFETY: SDL_GetSystemRAM only asks the system; it needs no subsystem started.
