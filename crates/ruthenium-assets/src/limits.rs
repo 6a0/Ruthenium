@@ -8,9 +8,10 @@
 //! (the file is skipped with a warning, the sprite or model is the missing one, the atlas
 //! or the whole load fails), within a bounded time and memory.
 //!
-//! The vanilla pack and local packs the player chose are read under [`Limits::trusted`],
-//! which only keeps the arithmetic from overflowing; a server's pack under
-//! [`Limits::untrusted`]. A limit that bounds something built from every pack (an atlas,
+//! The vanilla pack is read under [`Limits::trusted`], which only keeps the arithmetic from
+//! overflowing; a pack from the player's own pack folder under [`Limits::local`] (a file
+//! someone shared is no safer than a server's, but the player chose it: the room is that of
+//! the largest real packs); a server's pack under [`Limits::untrusted`]. A limit that bounds something built from every pack (an atlas,
 //! the baked models, a font) is the strictest of the packs' ([`Resources::limits`]).
 //!
 //! [`Resources::limits`]: crate::Resources::limits
@@ -268,6 +269,60 @@ impl Limits {
         }
     }
 
+    /// For a pack in the player's pack folder: [`Self::untrusted`]'s checks with the room
+    /// of the largest real packs (512x ones, packs of many 3D models, packs of a few GiB).
+    /// The atlas is held to the device's own limit alone ([`Self::atlas_side`] is past any
+    /// device's).
+    pub const fn local() -> Limits {
+        let u = Limits::untrusted();
+        Limits {
+            pack_bytes: 8 << 30,
+            zip_entries: 1 << 20,
+            zip_name_bytes: 4096,
+            entry_bytes: 512 << 20,
+            load_bytes: 16 << 30,
+            pack_overlays: 256,
+            pack_namespaces: 4096,
+            stack_namespaces: 16384,
+            pack_filters: 64,
+            stack_filters: 256,
+            json_bytes: 64 << 20,
+            mcmeta_bytes: 4 << 20,
+            image_side: 1 << 16,
+            image_texels: 1 << 28,
+            load_texels: 1 << 31,
+            atlas_side: 1 << 16,
+            atlas_sources: 1 << 16,
+            atlas_sprites: 1 << 20,
+            animation_frames: 1 << 16,
+            model_parents: 256,
+            model_elements: 1 << 16,
+            model_textures: 4096,
+            baked_quads: 1 << 24,
+            baked_parts: 1 << 20,
+            baked_variants: 1 << 21,
+            blockstate_cases: 1 << 16,
+            condition_terms: 1 << 18,
+            multipart_parts: 1 << 24,
+            state_quads: 1 << 14,
+            state_multipart_parts: 1024,
+            item_model_depth: 256,
+            item_model_nodes: 1 << 22,
+            item_mesh_quads: 1 << 16,
+            item_resolved_models: 256,
+            font_providers: 1 << 16,
+            font_references: 64,
+            font_glyphs: 1 << 21,
+            font_bitmap_texels: 1 << 28,
+            trim_texels: 1 << 28,
+            lang_entries: 1 << 20,
+            sound_events: 1 << 18,
+            sounds_per_event: 1 << 14,
+            sample_rate: u.sample_rate,
+            sound_samples: 1 << 26,
+        }
+    }
+
     /// The stricter of two, field by field.
     pub fn min(&self, o: &Limits) -> Limits {
         Limits {
@@ -421,6 +476,15 @@ mod tests {
         let l = Limits::untrusted();
         assert_eq!(l.trim_texels, u64::from(l.atlas_side).pow(2));
         assert!(l.trim_texels >= l.image_texels);
+    }
+
+    /// A local pack gets at least a server pack's room, and the device's atlas.
+    #[test]
+    fn local_packs_have_more_room() {
+        let (l, u) = (Limits::local(), Limits::untrusted());
+        assert_eq!(l.min(&u), u);
+        assert!(l.atlas_side >= 1 << 15 && l.trim_texels >= l.image_texels);
+        assert_ne!(l, Limits::trusted());
     }
 
     #[test]

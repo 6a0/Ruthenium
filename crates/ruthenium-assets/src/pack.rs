@@ -624,6 +624,146 @@ impl Pack {
         })
     }
 
+    /// A pack from the player's own pack folder, a zip file or a folder, read under
+    /// `limits` ([`Limits::local`]) and `budget` as a server's pack is: what it could run is
+    /// hidden ([`HIDDEN`]), and a folder's files are read only as plain files inside it (no
+    /// symbolic links, as `PackDetector` refuses them, PackDetector.java:22-43) no larger
+    /// than a file may be. Fails when vanilla would not list the pack
+    /// ([`crate::pack_meta::read_listing`]); a listed pack, compatible or not, opens with
+    /// the overlays that apply to 26.3.
+    pub fn open_local(
+        path: &Path,
+        limits: &Limits,
+        budget: Arc<Budget>,
+    ) -> Result<Pack, PackError> {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let kind = std::fs::symlink_metadata(path).map_err(io_err(path))?;
+        let (meta_bytes, root) = if kind.is_dir() {
+            let file = path.join("pack.mcmeta");
+            let bytes = read_plain(&file, limits.json_bytes).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => PackError::NoMetadata(path.to_owned()),
+                _ => PackError::Io(file.clone(), e),
+            })?;
+            (bytes, Root::Dir(path.to_owned()))
+        } else if kind.is_file() {
+            let zip =
+                Arc::new(Zip::open_untrusted(path, limits, budget.clone()).map_err(io_err(path))?);
+            let i = zip
+                .find("pack.mcmeta")
+                .ok_or_else(|| PackError::NoMetadata(path.to_owned()))?;
+            let bytes = zip.read(i).map_err(io_err(path))?.into_owned();
+            if bytes.len() as u64 > limits.json_bytes {
+                let why = format!("{} bytes is too large", bytes.len());
+                return Err(PackError::BadMetadata(path.to_owned(), why));
+            }
+            (bytes, Root::Zip(zip))
+        } else {
+            return Err(PackError::Io(
+                path.to_owned(),
+                io::Error::new(io::ErrorKind::InvalidInput, "neither a folder nor a file"),
+            ));
+        };
+        let bad = |why: String| PackError::BadMetadata(path.to_owned(), why);
+        let listing = crate::pack_meta::read_listing(&meta_bytes).map_err(bad)?;
+        if listing.overlays.len() > limits.pack_overlays {
+            return Err(bad(format!("more than {} overlays", limits.pack_overlays)));
+        }
+        // The filter: of the first JSON value, as the listing was read.
+        let metadata: Value = serde_json::Deserializer::from_slice(
+            meta_bytes
+                .strip_prefix(b"\xEF\xBB\xBF")
+                .unwrap_or(&meta_bytes),
+        )
+        .into_iter::<Value>()
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or(Value::Null);
+        let filter = filter_or_none(path, &metadata, limits.pack_filters);
+        // Applicable overlays, the last of a directory listed twice keeping its place.
+        let mut overlays: Vec<String> = Vec::new();
+        for dir in listing.overlays {
+            overlays.retain(|d| *d != dir);
+            overlays.push(dir);
+        }
+        let mut layers = Vec::new();
+        for dir in overlays
+            .iter()
+            .rev()
+            .map(|d| format!("{d}/"))
+            .chain([String::new()])
+        {
+            layers.push(match &root {
+                Root::Dir(p) => Layer::Dir(p.join(&dir).join("assets")),
+                Root::Zip(z) => Layer::Zip {
+                    zip: z.clone(),
+                    prefix: format!("{dir}assets/"),
+                },
+            });
+        }
+        let mut namespaces = BTreeSet::new();
+        let mut add = |ns: &str| -> Result<(), PackError> {
+            if valid_namespace(ns) && ns != "." && ns != ".." && !namespaces.contains(ns) {
+                if namespaces.len() >= limits.pack_namespaces {
+                    return Err(PackError::BadMetadata(
+                        path.to_owned(),
+                        format!(
+                            "more than {} namespaces in one pack",
+                            limits.pack_namespaces
+                        ),
+                    ));
+                }
+                namespaces.insert(ns.to_owned());
+            }
+            Ok(())
+        };
+        for layer in &layers {
+            match layer {
+                Layer::Dir(p) => {
+                    if !plain_entry(p, "", true) {
+                        continue;
+                    }
+                    for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+                        if e.file_type().is_ok_and(|t| t.is_dir())
+                            && let Some(n) = e.file_name().to_str()
+                        {
+                            add(n)?;
+                        }
+                    }
+                }
+                Layer::Zip { zip, prefix } => {
+                    for (step, i) in zip.with_prefix(prefix).enumerate() {
+                        if step & 255 == 0 && budget.cancelled() {
+                            return Err(PackError::Io(
+                                path.to_owned(),
+                                io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "the load was cancelled",
+                                ),
+                            ));
+                        }
+                        if let Some((ns, _)) = zip.name(i)[prefix.len()..].split_once('/') {
+                            add(ns)?;
+                        }
+                    }
+                }
+                Layer::Index { .. } => {}
+            }
+        }
+        Ok(Pack {
+            name,
+            layers,
+            namespaces,
+            filter,
+            metadata: serde_json::json!({ "pack": { "description": listing.description } }),
+            limits: *limits,
+            budget,
+            untrusted: true,
+        })
+    }
+
     /// Whether a server's downloaded pack can be loaded, as cheaply as can be: what
     /// vanilla's `Pack.readPackMetadata` checks (a `pack.mcmeta` with a `pack` section
     /// and a `description`, and readable overlays), read under `limits`. Only
@@ -719,7 +859,12 @@ impl Pack {
                 }
                 Layer::Dir(root) => {
                     let p = root.join(namespace).join(path);
-                    if p.is_file() {
+                    let found = if self.untrusted {
+                        plain_entry(root, &format!("{namespace}/{path}"), false)
+                    } else {
+                        p.is_file()
+                    };
+                    if found {
                         return Some(Loc::File(p));
                     }
                 }
@@ -757,6 +902,9 @@ impl Pack {
                 }
                 Layer::Dir(root) => {
                     let base = root.join(namespace);
+                    if self.untrusted && !plain_entry(root, &format!("{namespace}/{dir}"), true) {
+                        continue;
+                    }
                     walk(&base.join(dir), &mut |p| {
                         let Ok(rel) = p.strip_prefix(&base) else {
                             return;
@@ -806,9 +954,85 @@ impl Pack {
                 Some(Layer::Zip { zip, .. }) => zip.read_on_demand(*e),
                 _ => Err(io::Error::other("zip location in a non-zip layer")),
             },
+            // A local folder pack's file: a plain file, no larger than a file may be,
+            // taken from the load's budget.
+            Loc::File(p) if self.untrusted => {
+                if budgeted && self.budget.cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "the load was cancelled",
+                    ));
+                }
+                let bytes = read_plain(p, self.limits.entry_bytes)?;
+                if budgeted && !self.budget.take_bytes(bytes.len() as u64, &self.limits) {
+                    return Err(io::Error::other(format!(
+                        "{}: the pack has read more than a load may ({} bytes)",
+                        p.display(),
+                        self.limits.load_bytes
+                    )));
+                }
+                Ok(Cow::Owned(bytes))
+            }
             Loc::File(p) => std::fs::read(p).map(Cow::Owned),
         }
     }
+}
+
+/// Whether `layer/<rel>` is a plain file (`dir`: folder) reached through plain folders
+/// only, from the folder above `layer` (the pack's root or overlay) down: a local folder
+/// pack's files are its own, not what a symbolic link points at.
+fn plain_entry(layer: &Path, rel: &str, dir: bool) -> bool {
+    let plain_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !layer.parent().is_some_and(plain_dir) || !plain_dir(layer) {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut p = layer.to_path_buf();
+    for (i, s) in parts.iter().enumerate() {
+        p.push(s);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return false;
+        };
+        let plain = if i + 1 == parts.len() && !dir {
+            m.is_file()
+        } else {
+            m.is_dir()
+        };
+        if !plain {
+            return false;
+        }
+    }
+    true
+}
+
+/// A plain file's bytes (not through a symbolic link), at most `limit` of them.
+fn read_plain(file: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let m = std::fs::symlink_metadata(file)?;
+    if !m.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain file", file.display()),
+        ));
+    }
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than a file may be ({limit} bytes)",
+                file.display()
+            ),
+        )
+    };
+    if m.len() > limit {
+        return Err(too_large());
+    }
+    let f = std::fs::File::open(file)?;
+    let mut out = Vec::with_capacity(m.len() as usize);
+    io::Read::read_to_end(&mut io::Read::take(f, limit.saturating_add(1)), &mut out)?;
+    if out.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(out)
 }
 
 enum Root {

@@ -380,6 +380,7 @@ impl Resources {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     struct TempDir(PathBuf);
 
@@ -497,6 +498,83 @@ mod tests {
         assert!(res.get(&Id::parse("textures/keep.png").unwrap()).is_some());
         let listed = res.list("textures", |_| true);
         assert_eq!(listed.len(), 1);
+    }
+
+    /// A pack from the player's folder: a folder or a zip, its overlays as vanilla picks
+    /// them, its shaders and post effects hidden, links and files over the limit refused,
+    /// and nothing vanilla would not list.
+    #[test]
+    fn local_packs_are_read_as_a_servers() {
+        let tmp = TempDir::new("local");
+        let dir = tmp.0.join("folder");
+        let meta = r#"{"pack": {"description": "mine", "min_format": 97, "max_format": 98},
+            "overlays": {"entries": [
+                {"directory": "now", "min_format": [97, 1], "max_format": 97},
+                {"directory": "later", "min_format": [97, 2], "max_format": 98}
+            ]}}"#;
+        file(&dir, "pack.mcmeta", meta);
+        file(&dir, "assets/minecraft/x.txt", "root");
+        file(&dir, "now/assets/minecraft/x.txt", "now");
+        file(&dir, "later/assets/minecraft/y.txt", "later");
+        file(&dir, "assets/minecraft/shaders/core/a.vsh", "code");
+        file(&dir, "assets/minecraft/post_effect/a.json", "{}");
+        file(&dir, "assets/minecraft/big.txt", &"b".repeat(100));
+        let limits = Limits {
+            entry_bytes: 64,
+            ..Limits::local()
+        };
+        let p = Pack::open_local(&dir, &limits, Arc::default()).unwrap();
+        assert_eq!(p.description(), Some(&Value::from("mine")));
+        let res = Resources::new(vec![p]);
+        let get = |id: &str| res.get(&Id::parse(id).unwrap());
+        assert_eq!(text(&get("x.txt").unwrap()), "now");
+        assert!(get("y.txt").is_none(), "97.2 and on only");
+        assert!(get("shaders/core/a.vsh").is_none());
+        assert!(get("post_effect/a.json").is_none());
+        assert!(res.list("shaders", |_| true).is_empty());
+        assert!(
+            get("big.txt").unwrap().read().is_err(),
+            "over a file's limit"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.0.join("outside.txt");
+            std::fs::write(&outside, "outside").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("assets/minecraft/link.txt")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.0.join("folder/assets/minecraft"),
+                dir.join("assets/linked"),
+            )
+            .unwrap();
+            let res = Resources::new(vec![
+                Pack::open_local(&dir, &limits, Arc::default()).unwrap(),
+            ]);
+            assert!(res.get(&Id::parse("link.txt").unwrap()).is_none());
+            assert!(res.get(&Id::parse("linked:x.txt").unwrap()).is_none());
+            assert!(
+                res.list("", |_| true)
+                    .keys()
+                    .all(|id| id.namespace() != "linked")
+            );
+            // A link to a pack is no pack.
+            std::os::unix::fs::symlink(&dir, tmp.0.join("linked_pack")).unwrap();
+            assert!(Pack::open_local(&tmp.0.join("linked_pack"), &limits, Arc::default()).is_err());
+        }
+
+        // Not listed by vanilla: not opened.
+        let none = tmp.0.join("none");
+        file(&none, "pack.mcmeta", r#"{"pack": {"pack_format": 97}}"#);
+        assert!(Pack::open_local(&none, &limits, Arc::default()).is_err());
+        file(&none, "pack.mcmeta", "{}");
+        assert!(Pack::open_local(&none, &limits, Arc::default()).is_err());
+        // Listed though too old: opened.
+        file(
+            &none,
+            "pack.mcmeta",
+            r#"{"pack": {"description": "", "pack_format": 34}}"#,
+        );
+        assert!(Pack::open_local(&none, &limits, Arc::default()).is_ok());
     }
 
     #[test]
