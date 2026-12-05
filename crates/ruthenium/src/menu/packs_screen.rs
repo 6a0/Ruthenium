@@ -270,21 +270,14 @@ impl Menu {
     /// Opens the Resource Packs screen over MC Options: the packs are listed again
     /// (`PackSelectionScreen.reload`, `findNewPacks`).
     pub(super) fn open_packs(&mut self, scale: UiScale) {
+        // (Before the first frame, from `--packs-screen`: what was chosen is read first.)
+        self.local_packs_start();
         let available = self.discover_packs();
-        let repository = match &mut self.packs.repository {
-            Some(r) => {
-                r.reload(available);
-                r.clone()
-            }
-            None => {
-                let mut r = local_packs::Repository::new(available);
-                if self.packs.folder.is_some() {
-                    self.settings.settings.resource_packs.load_into(&mut r);
-                }
-                self.packs.repository = Some(r.clone());
-                r
-            }
+        let Some(r) = &mut self.packs.repository else {
+            return;
         };
+        r.reload(available);
+        let repository = r.clone();
         let mut ui = PacksScreen::new(scale, &self.fonts);
         ui.states
             .set_reduce_motion(self.settings.settings.reduce_motion);

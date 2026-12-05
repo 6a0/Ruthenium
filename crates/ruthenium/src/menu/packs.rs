@@ -754,7 +754,7 @@ impl Menu {
 
     /// The packs listed and chosen at start-up (`Options.loadSelectedResourcePacks`): the
     /// resources are made with them if there are any but vanilla's.
-    fn local_packs_start(&mut self) {
+    pub(super) fn local_packs_start(&mut self) {
         if self.packs.repository.is_some() {
             return;
         }
