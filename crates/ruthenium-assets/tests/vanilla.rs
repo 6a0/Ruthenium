@@ -481,7 +481,7 @@ fn block_models_bake_from_the_game() {
 
 #[test]
 fn item_models_bake_from_the_game() {
-    use ruthenium_assets::item::{Drawn, Held, ItemModels, Special, Tint};
+    use ruthenium_assets::item::{ChestHalf, Drawn, HeadKind, Held, ItemModels, Special, Tint};
     let Some(res) = vanilla() else {
         eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
         return;
@@ -633,6 +633,42 @@ fn item_models_bake_from_the_game() {
     };
     assert_eq!(special, Special::Trident);
     assert_eq!(transformation[1], [0.0, -1.0, 0.0, 0.0]);
+    // Chests, shulker boxes, banners and heads are the block entities' models too.
+    let special = |id: &str| resolve(id, &held)[0].2.unwrap();
+    let Special::Chest {
+        texture,
+        half: ChestHalf::Single,
+        openness: 0.0,
+    } = special("minecraft:chest")
+    else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "chest/normal");
+    let Special::Chest { texture, .. } = special("minecraft:waxed_oxidized_copper_chest") else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "chest/copper_oxidized");
+    let Special::ShulkerBox { texture, .. } = special("minecraft:red_shulker_box") else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "shulker/shulker_red");
+    assert_eq!(
+        special("minecraft:black_banner"),
+        Special::Banner {
+            colour: 15,
+            wall: false
+        }
+    );
+    assert_eq!(
+        special("minecraft:zombie_head"),
+        Special::Head {
+            kind: HeadKind::Zombie,
+            texture: None,
+            animation: 0.0
+        }
+    );
+    assert_eq!(special("minecraft:player_head"), Special::PlayerHead);
+    assert_eq!(special("minecraft:conduit"), Special::Other);
     assert_eq!(transformation[2], [0.0, 0.0, -1.0, 0.0]);
     // On the ground it is a flat one.
     let dropped = Held {

@@ -245,13 +245,86 @@ pub enum Tint {
 }
 
 /// A model the game draws by code of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Special {
     Shield,
     Trident,
-    /// One that is not drawn yet.
+    /// A chest (`ChestSpecialRenderer`): the model of a chest or of one of a double
+    /// chest's halves, with its picture, its lid as open as `openness` (0 shut, 1 open).
+    Chest {
+        texture: Name,
+        half: ChestHalf,
+        openness: f32,
+    },
+    /// A shulker box (`ShulkerBoxSpecialRenderer`), its lid as open as `openness`.
+    ShulkerBox {
+        texture: Name,
+        openness: f32,
+    },
+    /// A banner (`BannerSpecialRenderer`) with its ground of the dye `colour` (0 to 15, in
+    /// `DyeColor`'s order) and the stack's patterns, standing or on a wall.
+    Banner {
+        colour: u8,
+        wall: bool,
+    },
+    /// A mob's head (`SkullSpecialRenderer`), with another picture than its kind's if it
+    /// says, its jaw or ears moved as at `animation` ticks.
+    Head {
+        kind: HeadKind,
+        texture: Option<Name>,
+        animation: f32,
+    },
+    /// A player's head with the skin of the stack's profile (`PlayerHeadSpecialRenderer`).
+    PlayerHead,
+    /// One that is not drawn yet (a conduit, a decorated pot, a copper golem statue, a
+    /// bell, a book, the end's cube), or one the game would not read.
     Other,
 }
+
+/// A picture a special model names, as its path below `textures/entity` (`chest/normal`;
+/// another namespace's with it in front, `ns:chest/x`): read with [`ItemModels::name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Name(pub u32);
+
+/// Which chest's model a chest is drawn with (`ChestType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChestHalf {
+    Single,
+    Left,
+    Right,
+}
+
+/// The kinds of heads (`SkullBlock.Types`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadKind {
+    Skeleton,
+    WitherSkeleton,
+    Player,
+    Zombie,
+    Creeper,
+    Piglin,
+    Dragon,
+}
+
+/// The dyes' names, in `DyeColor`'s order.
+const DYE_NAMES: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "light_blue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "light_gray",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
 
 /// A question with two answers (`ConditionalItemModelProperty`).
 #[derive(Debug, Clone, PartialEq)]
@@ -535,6 +608,8 @@ pub struct ItemModels {
     max_resolved: usize,
     /// What went wrong on the way, for the log.
     pub warnings: Vec<String>,
+    /// The pictures special models name ([`Name`]).
+    names: Vec<String>,
 }
 
 /// The parent of the models the game makes of an item's pictures.
@@ -566,6 +641,9 @@ struct Baker<'a> {
     /// through once, however many models show it. `None`: more quads than may be baked.
     flat: HashMap<(usize, usize, i32), FlatQuads>,
     transparency: TransparencyCache,
+    /// The pictures special models name, each once ([`Name`]).
+    names: Vec<String>,
+    named: HashMap<String, u32>,
 }
 
 fn colour(v: Option<&Value>, default: u32) -> u32 {
@@ -605,6 +683,8 @@ impl<'a> Baker<'a> {
             depth: 0,
             flat: HashMap::new(),
             transparency: TransparencyCache::default(),
+            names: Vec::new(),
+            named: HashMap::new(),
         }
     }
 
@@ -898,6 +978,94 @@ impl<'a> Baker<'a> {
         mesh
     }
 
+    /// A special model (`SpecialModelRenderers`' codecs): what one says that the game
+    /// would not read is [`Special::Other`], as is one not drawn yet.
+    fn special(&mut self, m: &Value) -> Special {
+        let number = |key: &str| match m.get(key) {
+            None => Some(0.0),
+            Some(n) => n.as_f64().map(|n| n as f32),
+        };
+        let picture = |b: &mut Self, key: &str, folder: &str| {
+            let id = Id::parse(m.get(key)?.as_str()?)?;
+            let path = if id.namespace() == "minecraft" {
+                format!("{folder}{}", id.path())
+            } else {
+                format!("{}:{folder}{}", id.namespace(), id.path())
+            };
+            Some(b.name(path))
+        };
+        let special = match kind(m, "type").as_str() {
+            "shield" => Some(Special::Shield),
+            "trident" => Some(Special::Trident),
+            "chest" => (|| {
+                let half = match m.get("chest_type").map(Value::as_str) {
+                    None | Some(Some("single")) => ChestHalf::Single,
+                    Some(Some("left")) => ChestHalf::Left,
+                    Some(Some("right")) => ChestHalf::Right,
+                    _ => return None,
+                };
+                Some(Special::Chest {
+                    texture: picture(self, "texture", "chest/")?,
+                    half,
+                    openness: number("openness")?,
+                })
+            })(),
+            "shulker_box" => (|| {
+                Some(Special::ShulkerBox {
+                    texture: picture(self, "texture", "shulker/")?,
+                    openness: number("openness")?,
+                })
+            })(),
+            "banner" => (|| {
+                let colour = m.get("color")?.as_str()?;
+                let wall = match m.get("attachment").map(Value::as_str) {
+                    None | Some(Some("ground")) => false,
+                    Some(Some("wall")) => true,
+                    _ => return None,
+                };
+                Some(Special::Banner {
+                    colour: DYE_NAMES.iter().position(|d| *d == colour)? as u8,
+                    wall,
+                })
+            })(),
+            "head" => (|| {
+                let kind = match m.get("kind")?.as_str()? {
+                    "skeleton" => HeadKind::Skeleton,
+                    "wither_skeleton" => HeadKind::WitherSkeleton,
+                    "player" => HeadKind::Player,
+                    "zombie" => HeadKind::Zombie,
+                    "creeper" => HeadKind::Creeper,
+                    "piglin" => HeadKind::Piglin,
+                    "dragon" => HeadKind::Dragon,
+                    _ => return None,
+                };
+                let texture = match m.get("texture") {
+                    None => None,
+                    Some(_) => Some(picture(self, "texture", "")?),
+                };
+                Some(Special::Head {
+                    kind,
+                    texture,
+                    animation: number("animation")?,
+                })
+            })(),
+            "player_head" => Some(Special::PlayerHead),
+            _ => None,
+        };
+        special.unwrap_or(Special::Other)
+    }
+
+    /// The picture `path` as a [`Name`], kept once.
+    fn name(&mut self, path: String) -> Name {
+        if let Some(&i) = self.named.get(&path) {
+            return Name(i);
+        }
+        let i = self.names.len() as u32;
+        self.names.push(path.clone());
+        self.named.insert(path, i);
+        Name(i)
+    }
+
     fn tint(&self, v: &Value) -> Tint {
         let default = colour(v.get("default"), 0xFF_FFFF);
         match kind(v, "type").as_str() {
@@ -969,11 +1137,7 @@ impl<'a> Baker<'a> {
             },
             "special" => match model(self, "base") {
                 Some(base) => Node::Special {
-                    special: match v.get("model").map(|m| kind(m, "type")).as_deref() {
-                        Some("shield") => Special::Shield,
-                        Some("trident") => Special::Trident,
-                        _ => Special::Other,
-                    },
+                    special: v.get("model").map_or(Special::Other, |m| self.special(m)),
                     base,
                     transformation,
                 },
@@ -1323,6 +1487,7 @@ impl ItemModels {
             frame_meshes,
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
+            names: baker.names,
         }
     }
 
@@ -1352,6 +1517,7 @@ impl ItemModels {
             frame_meshes,
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
+            names: baker.names,
         }
     }
 
@@ -1374,6 +1540,11 @@ impl ItemModels {
 
     pub fn mesh(&self, index: u32) -> Option<&ItemMesh> {
         self.meshes.get(index as usize)
+    }
+
+    /// The picture a special model names: its path below `textures/entity`.
+    pub fn name(&self, name: Name) -> &str {
+        self.names.get(name.0 as usize).map_or("", String::as_str)
     }
 
     /// `swapAnimationScale` of the definition `id`: 1 unless it says otherwise.
@@ -1834,6 +2005,108 @@ mod tests {
         assert_eq!(model(&models, "a:both", &none), [dot, cube]);
         // What is not a definition, or has none, draws nothing.
         assert_eq!(model(&models, "a:none", &none), [0u32; 0]);
+    }
+
+    #[test]
+    fn special_models_are_read_as_the_game_reads_them() {
+        let special = |model: &str| {
+            let definition = format!(
+                r#"{{"model": {{"type": "special", "base": "item/dot", "model": {model}}}}}"#
+            );
+            let models = bake(&[("a:it", &definition)]);
+            let mut out = Vec::new();
+            models.resolve("a:it", &held(NONE), &mut out);
+            let Some(Drawn::Special { special, .. }) = out.first().copied() else {
+                panic!("{out:?}")
+            };
+            let named = move |name: Name| models.name(name).to_owned();
+            (special, named)
+        };
+        let (chest, name) =
+            special(r#"{"type": "minecraft:chest", "texture": "minecraft:normal"}"#);
+        let Special::Chest {
+            texture,
+            half: ChestHalf::Single,
+            openness: 0.0,
+        } = chest
+        else {
+            panic!("{chest:?}")
+        };
+        assert_eq!(name(texture), "chest/normal");
+        let (chest, name) = special(
+            r#"{"type": "chest", "texture": "other:gold", "chest_type": "left", "openness": 0.5}"#,
+        );
+        let Special::Chest {
+            texture,
+            half: ChestHalf::Left,
+            openness: 0.5,
+        } = chest
+        else {
+            panic!("{chest:?}")
+        };
+        assert_eq!(name(texture), "other:chest/gold");
+        let (shulker, name) =
+            special(r#"{"type": "shulker_box", "texture": "shulker_red", "openness": 1}"#);
+        let Special::ShulkerBox {
+            texture,
+            openness: 1.0,
+        } = shulker
+        else {
+            panic!("{shulker:?}")
+        };
+        assert_eq!(name(texture), "shulker/shulker_red");
+        assert_eq!(
+            special(r#"{"type": "banner", "color": "red"}"#).0,
+            Special::Banner {
+                colour: 14,
+                wall: false
+            }
+        );
+        assert_eq!(
+            special(r#"{"type": "banner", "color": "black", "attachment": "wall"}"#).0,
+            Special::Banner {
+                colour: 15,
+                wall: true
+            }
+        );
+        let (head, name) = special(
+            r#"{"type": "head", "kind": "dragon", "texture": "dragon/odd", "animation": 2.5}"#,
+        );
+        let Special::Head {
+            kind: HeadKind::Dragon,
+            texture: Some(texture),
+            animation: 2.5,
+        } = head
+        else {
+            panic!("{head:?}")
+        };
+        assert_eq!(name(texture), "dragon/odd");
+        assert_eq!(
+            special(r#"{"type": "head", "kind": "wither_skeleton"}"#).0,
+            Special::Head {
+                kind: HeadKind::WitherSkeleton,
+                texture: None,
+                animation: 0.0
+            }
+        );
+        assert_eq!(special(r#"{"type": "player_head"}"#).0, Special::PlayerHead);
+        // What the game would not read, and what is not drawn yet.
+        for other in [
+            r#"{"type": "chest"}"#,
+            r#"{"type": "chest", "texture": "normal", "chest_type": "middle"}"#,
+            r#"{"type": "chest", "texture": "normal", "openness": "half"}"#,
+            r#"{"type": "shulker_box"}"#,
+            r#"{"type": "banner"}"#,
+            r#"{"type": "banner", "color": "mauve"}"#,
+            r#"{"type": "banner", "color": "red", "attachment": "ceiling"}"#,
+            r#"{"type": "head", "kind": "goat"}"#,
+            r#"{"type": "head", "kind": "zombie", "texture": 3}"#,
+            r#"{"type": "conduit"}"#,
+            r#"{"type": "decorated_pot"}"#,
+            r#"{"type": "copper_golem_statue", "pose": "star", "texture": "x"}"#,
+        ] {
+            assert_eq!(special(other).0, Special::Other, "{other}");
+        }
     }
 
     #[test]

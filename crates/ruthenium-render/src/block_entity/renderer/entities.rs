@@ -2096,13 +2096,10 @@ impl BlockEntityRenderer {
                 }
                 // The game's own model of it, as [`Self::add_special`] places it.
                 Some(special) => {
-                    let model = match special {
-                        Special::Shield => Model::Shield,
-                        Special::Trident => Model::Trident,
-                        Special::Other => return,
-                    };
                     parts.clear();
-                    models.draw(model, Pose::Rest, parts);
+                    for (model, pose) in super::special_parts(special).into_iter().flatten() {
+                        models.draw(model, pose, parts);
+                    }
                     for part in parts.iter() {
                         let to = placed.then_inner(part.transform);
                         let quads =

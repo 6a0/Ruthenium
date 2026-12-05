@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
-use ruthenium_assets::item::{Drawn, Held, ItemMesh, ItemModels, ItemTransform, Special, Tint};
+use ruthenium_assets::item::{
+    ChestHalf, Drawn, HeadKind, Held, ItemMesh, ItemModels, ItemTransform, Special, Tint,
+};
 use ruthenium_data::v26_3::registries::DataComponentType;
 use ruthenium_gpu::{
     Arrival, BufferPool, Error, FrameData, Gpu, Pass, PoolConfig, RangeHandle, TextureDesc,
@@ -587,6 +589,59 @@ fn skull_texture(skull: Skull) -> &'static str {
         Skull::Creeper => "creeper/creeper",
         Skull::Piglin => "piglin/piglin",
         Skull::Dragon => "enderdragon/dragon",
+    }
+}
+
+/// The models of the game's own an item's special model draws, posed as it poses them;
+/// none for one not drawn yet.
+fn special_parts(special: Special) -> [Option<(Model, Pose)>; 2] {
+    let one = |model, pose| [Some((model, pose)), None];
+    match special {
+        Special::Shield => one(Model::Shield, Pose::Rest),
+        Special::Trident => one(Model::Trident, Pose::Rest),
+        Special::Chest { half, openness, .. } => {
+            let model = match half {
+                ChestHalf::Single => Model::Chest,
+                ChestHalf::Left => Model::ChestLeft,
+                ChestHalf::Right => Model::ChestRight,
+            };
+            // `ChestModel.setupAnim` turns the lid by the openness as it is, where a
+            // chest in the world eases it first (`ChestRenderer.submit`), as
+            // [`Pose::Chest`] does: so it is given what eases to it.
+            let pose = if openness == 0.0 {
+                Pose::Rest
+            } else {
+                Pose::Chest(1.0 - (1.0 - openness).cbrt())
+            };
+            one(model, pose)
+        }
+        Special::ShulkerBox { openness, .. } => one(Model::Shulker, Pose::Shulker(openness)),
+        Special::Banner { wall: false, .. } => [
+            Some((Model::StandingBanner, Pose::Rest)),
+            Some((Model::StandingFlag, Pose::Flag(0.0))),
+        ],
+        Special::Banner { wall: true, .. } => [
+            Some((Model::WallBanner, Pose::Rest)),
+            Some((Model::WallFlag, Pose::Flag(0.0))),
+        ],
+        Special::Head {
+            kind, animation, ..
+        } => one(Model::Skull(skull_of(kind)), Pose::Skull(animation)),
+        Special::PlayerHead => one(Model::Skull(Skull::Player), Pose::Skull(0.0)),
+        Special::Other => [None, None],
+    }
+}
+
+/// The skull model of a kind of head.
+fn skull_of(kind: HeadKind) -> Skull {
+    match kind {
+        HeadKind::Skeleton => Skull::Skeleton,
+        HeadKind::WitherSkeleton => Skull::WitherSkeleton,
+        HeadKind::Player => Skull::Player,
+        HeadKind::Zombie => Skull::Zombie,
+        HeadKind::Creeper => Skull::Creeper,
+        HeadKind::Piglin => Skull::Piglin,
+        HeadKind::Dragon => Skull::Dragon,
     }
 }
 
@@ -3568,7 +3623,9 @@ impl BlockEntityRenderer {
                         textures,
                     ),
                     Drawn::Special { special, .. } => {
-                        self.add_special(special, placed, c, light, glints, textures);
+                        self.add_special(
+                            &items, special, placed, c, light, glints, how.gui, textures,
+                        );
                     }
                 }
             });
@@ -3638,9 +3695,154 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// Adds what the game draws by code of its own for an item where `placed` puts it
+    /// (the special model renderers). `gui`: in a GUI's slot, where nothing is drawn
+    /// nearer to the eyes than it is.
+    #[allow(clippy::too_many_arguments)]
+    fn add_special(
+        &mut self,
+        items: &ItemModels,
+        special: Special,
+        placed: Affine,
+        c: &Components,
+        light: u32,
+        glints: bool,
+        gui: bool,
+        textures: &TextureTable,
+    ) {
+        let usable = |r: &Self, path: &str| {
+            r.textures
+                .get(path)
+                .copied()
+                .filter(|t| textures.is_ready(*t))
+        };
+        let parts = special_parts(special);
+        let plain = |layer, texture| (layer, texture, WHITE, Glint::None);
+        match special {
+            Special::Shield | Special::Trident => {
+                self.add_shield_or_trident(special, placed, c, light, glints, textures);
+            }
+            // (`ChestSpecialRenderer`, `ShulkerBoxSpecialRenderer`: never a glint.)
+            Special::Chest { texture, .. } | Special::ShulkerBox { texture, .. } => {
+                let Some(t) = usable(self, items.name(texture)) else {
+                    return;
+                };
+                let layer = if matches!(special, Special::Chest { .. }) {
+                    CUTOUT
+                } else {
+                    CUTOUT_FACES
+                };
+                for (model, pose) in parts.into_iter().flatten() {
+                    self.add_model_layers(model, pose, placed, light, &[plain(layer, t)], false);
+                }
+            }
+            // `BannerRenderer.submitSpecial`: the pole and the cloth, the cloth's ground
+            // dyed, then its patterns in their order.
+            Special::Banner { colour, .. } => {
+                let Some(cloth) = usable(self, "banner/banner_base") else {
+                    return;
+                };
+                let [Some(pole), Some(flag)] = parts else {
+                    return;
+                };
+                self.add_model_layers(pole.0, pole.1, placed, light, &[plain(SOLID, cloth)], false);
+                let dyed = |dye: u8| record_colour(DYE_COLOURS[usize::from(dye.min(15))]);
+                let mut layers = [plain(SOLID, cloth); 2 + MAX_PATTERNS];
+                let mut count = 1;
+                if let Some(ground) = usable(self, "banner/base") {
+                    layers[count] = (PATTERN, ground, dyed(colour), Glint::None);
+                    count += 1;
+                }
+                let patterns = c.banner_patterns.as_deref().unwrap_or(&[]);
+                for (asset, dye) in patterns.iter().take(MAX_PATTERNS) {
+                    let path = asset.strip_prefix("minecraft:").unwrap_or(asset);
+                    if let Some(pattern) = usable(self, &format!("{BANNER_DIR}/{path}")) {
+                        layers[count] = (PATTERN, pattern, dyed(*dye), Glint::None);
+                        count += 1;
+                    }
+                }
+                self.add_model_layers(flag.0, flag.1, placed, light, &layers[..count], false);
+            }
+            // `SkullSpecialRenderer`: `entityCutoutZOffset`, so nearer than it is.
+            Special::Head { kind, texture, .. } => {
+                let t = match texture {
+                    Some(name) => usable(self, items.name(name)),
+                    None => self.skulls[skull_of(kind) as usize].filter(|t| textures.is_ready(*t)),
+                };
+                let Some(t) = t else {
+                    return;
+                };
+                for (model, pose) in parts.into_iter().flatten() {
+                    let layers = [plain(CUTOUT_FACES, t)];
+                    self.add_model_layers(model, pose, placed, light, &layers, !gui);
+                }
+            }
+            // `PlayerHeadSpecialRenderer`: the profile's skin, else the default one, both
+            // `entityTranslucent` (`PlayerSkinRenderCache.DEFAULT_PLAYER_SKIN_RENDER_TYPE`).
+            Special::PlayerHead => {
+                let (layer, t) = if let Some(profile) = &c.profile {
+                    let source = Arc::new(SkinSource::Profile((**profile).clone()));
+                    let Some(look) = self.skins.look(&source, textures) else {
+                        return;
+                    };
+                    (skin_layer(&look), look.body)
+                } else {
+                    let skull = self.skulls[Skull::Player as usize];
+                    let Some(t) = skull.filter(|t| textures.is_ready(*t)) else {
+                        return;
+                    };
+                    (SKIN, t)
+                };
+                for (model, pose) in parts.into_iter().flatten() {
+                    self.add_model_layers(model, pose, placed, light, &[plain(layer, t)], false);
+                }
+            }
+            Special::Other => {}
+        }
+    }
+
+    /// Adds a block entity's model posed so where `placed` puts it, once in each of
+    /// `layers` (its layer, picture, colour and glint), in order; `nearer`: drawn
+    /// nearer to the eyes than it is, as skulls are.
+    fn add_model_layers(
+        &mut self,
+        model: Model,
+        pose: Pose,
+        placed: Affine,
+        light: u32,
+        layers: &[(u8, TextureId, u32, Glint)],
+        nearer: bool,
+    ) {
+        self.parts.clear();
+        self.models.draw(model, pose, &mut self.parts);
+        for &(layer, texture, colour, glint) in layers {
+            let first = self.instances.len();
+            for p in &self.parts {
+                let mut transform = placed.then_inner(p.transform);
+                if nearer {
+                    for row in &mut transform.0 {
+                        *row = row.map(|c| c * TOWARDS_CAMERA);
+                    }
+                }
+                self.instances.push(Instance {
+                    batch: (layer, u32::from(p.over), p.first_quad),
+                    quads: p.quads,
+                    transform,
+                    light,
+                    colour,
+                    texture,
+                    hurt: false,
+                    glint,
+                    source: 0,
+                });
+            }
+            self.sort(first, layer);
+        }
+    }
+
     /// Adds a shield or a trident where `placed` puts it, from the game's own model of
     /// it (`ShieldSpecialRenderer`, `TridentSpecialRenderer`).
-    fn add_special(
+    fn add_shield_or_trident(
         &mut self,
         special: Special,
         placed: Affine,
@@ -3655,7 +3857,7 @@ impl BlockEntityRenderer {
             Special::Shield if patterned => (Model::Shield, "shield/shield_base"),
             Special::Shield => (Model::Shield, "shield/shield_base_nopattern"),
             Special::Trident => (Model::Trident, TRIDENT),
-            Special::Other => return,
+            _ => return,
         };
         let usable = |r: &Self, path: &str| {
             r.textures
@@ -5766,6 +5968,88 @@ mod tests {
         );
         assert!(day(20_081) && !day(20_080));
         assert!(!day(0));
+    }
+
+    #[test]
+    fn special_items_are_drawn_with_the_block_entities_models() {
+        let name = ruthenium_assets::item::Name(0);
+        let parts = |special| {
+            special_parts(special)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let chest = |half, openness| Special::Chest {
+            texture: name,
+            half,
+            openness,
+        };
+        assert_eq!(
+            parts(chest(ChestHalf::Single, 0.0)),
+            [(Model::Chest, Pose::Rest)]
+        );
+        assert_eq!(parts(chest(ChestHalf::Right, 0.0))[0].0, Model::ChestRight);
+        // An item's lid turns by its openness as it is (`ChestModel.setupAnim`).
+        let [(Model::ChestLeft, Pose::Chest(eased))] = parts(chest(ChestHalf::Left, 0.5))[..]
+        else {
+            panic!()
+        };
+        let shut = 1.0 - eased;
+        assert!((1.0 - shut * shut * shut - 0.5).abs() < 1e-6, "{eased}");
+        assert_eq!(
+            parts(Special::ShulkerBox {
+                texture: name,
+                openness: 0.25
+            }),
+            [(Model::Shulker, Pose::Shulker(0.25))]
+        );
+        assert_eq!(
+            parts(Special::Banner {
+                colour: 3,
+                wall: false
+            }),
+            [
+                (Model::StandingBanner, Pose::Rest),
+                (Model::StandingFlag, Pose::Flag(0.0))
+            ]
+        );
+        assert_eq!(
+            parts(Special::Banner {
+                colour: 3,
+                wall: true
+            }),
+            [
+                (Model::WallBanner, Pose::Rest),
+                (Model::WallFlag, Pose::Flag(0.0))
+            ]
+        );
+        assert_eq!(
+            parts(Special::Head {
+                kind: HeadKind::Piglin,
+                texture: None,
+                animation: 3.0
+            }),
+            [(Model::Skull(Skull::Piglin), Pose::Skull(3.0))]
+        );
+        assert_eq!(
+            parts(Special::PlayerHead),
+            [(Model::Skull(Skull::Player), Pose::Skull(0.0))]
+        );
+        assert_eq!(parts(Special::Shield), [(Model::Shield, Pose::Rest)]);
+        assert!(parts(Special::Other).is_empty());
+        // Each kind of head is its own skull, with its picture where the skulls' are.
+        for (kind, skull) in [
+            (HeadKind::Skeleton, Skull::Skeleton),
+            (HeadKind::WitherSkeleton, Skull::WitherSkeleton),
+            (HeadKind::Player, Skull::Player),
+            (HeadKind::Zombie, Skull::Zombie),
+            (HeadKind::Creeper, Skull::Creeper),
+            (HeadKind::Piglin, Skull::Piglin),
+            (HeadKind::Dragon, Skull::Dragon),
+        ] {
+            assert_eq!(skull_of(kind), skull);
+            assert_eq!(SKULLS[skull as usize], skull);
+        }
     }
 
     #[test]
