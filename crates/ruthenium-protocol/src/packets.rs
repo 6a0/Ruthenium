@@ -467,7 +467,9 @@ pub mod configuration {
             registry: String,
             entries: Vec<RegistryEntry>,
         },
-        PostEffects,
+        /// `ClientboundPostEffectsPacket` (`ClientCommonPacketListenerImpl.handlePostEffects`
+        /// refuses it in this phase: there is no player yet).
+        PostEffects(Vec<String>),
         UpdateEnabledFeatures {
             features: Vec<String>,
         },
@@ -480,6 +482,17 @@ pub mod configuration {
         /// `ClientboundShowDialogPacket` (the dialog alone in this phase).
         ShowDialog(crate::dialog::Shown),
         CodeOfConduct(String),
+    }
+
+    /// The ids of `ClientboundPostEffectsPacket` (`Identifier.STREAM_CODEC` listed),
+    /// shared with play.
+    pub(crate) fn read_post_effects(r: &mut Reader<'_>) -> Result<Vec<String>, WireError> {
+        let n = r.count(r.remaining())?;
+        let mut out = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            out.push(r.identifier()?);
+        }
+        Ok(out)
     }
 
     /// The tags of every registry (`ClientboundUpdateTagsPacket`), shared with play.
@@ -535,10 +548,7 @@ pub mod configuration {
                     id: optional(&mut r, |r| r.uuid())?,
                 }),
                 C::ResourcePackPush => Clientbound::Common(Common::read_pack_push(&mut r)?),
-                C::PostEffects => {
-                    r.rest();
-                    Clientbound::PostEffects
-                }
+                C::PostEffects => Clientbound::PostEffects(read_post_effects(&mut r)?),
                 C::StoreCookie => Clientbound::Common(Common::read_store_cookie(&mut r)?),
                 C::Transfer => Clientbound::Common(Common::read_transfer(&mut r)?),
                 C::UpdateEnabledFeatures => {
@@ -1950,6 +1960,12 @@ pub mod play {
         ClearDialog,
         /// `ClientboundShowDialogPacket`: a registry entry, or the dialog itself.
         ShowDialog(crate::dialog::Shown),
+        /// `ClientboundPostEffectsPacket`: the post effects the player is to see.
+        PostEffects(Vec<String>),
+        /// `ClientboundSetCameraPacket`: the entity the camera follows.
+        SetCamera {
+            camera_id: i32,
+        },
         /// Any other packet, not read yet.
         Other(pl::Clientbound),
     }
@@ -2697,6 +2713,12 @@ pub mod play {
                 }
                 C::ClearDialog => Clientbound::ClearDialog,
                 C::ShowDialog => Clientbound::ShowDialog(crate::dialog::read_holder(&mut r)?),
+                C::PostEffects => {
+                    Clientbound::PostEffects(configuration::read_post_effects(&mut r)?)
+                }
+                C::SetCamera => Clientbound::SetCamera {
+                    camera_id: r.varint()?,
+                },
                 other => {
                     r.rest();
                     Clientbound::Other(other)
@@ -3269,6 +3291,40 @@ mod tests {
         let mut r = Reader::new(p);
         let id = r.varint().unwrap() as u32;
         (id, r.rest())
+    }
+
+    /// The post effects' list (in both phases, read alike) and the camera's entity.
+    #[test]
+    fn post_effects_and_the_camera_are_read() {
+        let mut b = Vec::new();
+        wire::write_varint(&mut b, 2);
+        wire::write_string(&mut b, "creeper");
+        wire::write_string(&mut b, "pack:glow");
+        let ids = vec!["minecraft:creeper".to_owned(), "pack:glow".to_owned()];
+        assert_eq!(
+            configuration::Clientbound::decode(10, &b).unwrap(),
+            configuration::Clientbound::PostEffects(ids.clone())
+        );
+        assert_eq!(
+            play::Clientbound::decode(83, &b).unwrap(),
+            play::Clientbound::PostEffects(ids)
+        );
+        // None: the effects are cleared.
+        assert_eq!(
+            play::Clientbound::decode(83, &[0]).unwrap(),
+            play::Clientbound::PostEffects(Vec::new())
+        );
+        // What is not an identifier is refused.
+        let mut bad = Vec::new();
+        wire::write_varint(&mut bad, 1);
+        wire::write_string(&mut bad, "Not An Id");
+        assert!(play::Clientbound::decode(83, &bad).is_err());
+        let mut b = Vec::new();
+        wire::write_varint(&mut b, 300);
+        assert_eq!(
+            play::Clientbound::decode(95, &b).unwrap(),
+            play::Clientbound::SetCamera { camera_id: 300 }
+        );
     }
 
     #[test]
