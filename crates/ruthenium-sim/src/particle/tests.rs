@@ -10,7 +10,7 @@ use ruthenium_protocol::particle::{
     ExplosionParticle, LevelParticles, Particle as Options, ParticleData, Randomization,
 };
 
-use super::engine::{EntitySpot, ExplosionSeed, MAX_PARTICLES, ParticleEngine, overrides_limiter};
+use super::engine::{EntitySpot, MAX_PARTICLES, NoRender, ParticleEngine, overrides_limiter};
 use super::golden;
 use super::piece::{NearPlayer, Particle, World};
 use super::record::{FULL_BRIGHT, FULL_SKY, Pick, Sprite};
@@ -296,7 +296,9 @@ fn seeded_particles_go_as_vanillas() {
         let mut alive = 0;
         if kind == 17 {
             engine.create(&world, &options.unwrap(), pos, vel);
-            let mut emitter: ExplosionSeed = engine.take_made().1.pop().unwrap();
+            let Some(NoRender::Explosion(mut emitter)) = engine.take_made().1.pop() else {
+                panic!("an explosion emitter");
+            };
             for tick in 0..=golden::TICKS {
                 let mut made = 0;
                 if tick > 0 {
@@ -332,7 +334,7 @@ fn seeded_particles_go_as_vanillas() {
             };
             for tick in 0..=golden::TICKS {
                 if tick > 0 {
-                    p.tick(&world);
+                    p.tick(&world, &mut Vec::new());
                 }
                 for v in p.pos.into_iter().chain(p.old).chain(p.vel) {
                     h.double(v);
@@ -381,6 +383,38 @@ fn seeded_particles_go_as_vanillas() {
         &wrong[..wrong.len().min(12)]
     );
     assert!(landed > 50, "only {landed} particles met the floor");
+}
+
+/// A test of what makes particles hears every particle asked for, made or not.
+#[test]
+fn a_listening_engine_hears_what_is_asked() {
+    let (blocks, tags, level) = (blocks(), BlockTags::new(), level(true));
+    let world = world(&level, &blocks, &tags);
+    let mut e = engine();
+    e.listen();
+    e.add(
+        &world,
+        &simple(ParticleType::Crit),
+        [8.0, 66.0, 8.0],
+        [0.0, 0.5, 0.0],
+    );
+    e.add(
+        &world,
+        &simple(ParticleType::Crit),
+        [800.0, 66.0, 8.0],
+        [0.0; 3],
+    );
+    let heard = e.heard();
+    assert_eq!(heard.len(), 2, "made or not");
+    assert_eq!(
+        heard[0],
+        (
+            simple(ParticleType::Crit),
+            [8.0, 66.0, 8.0],
+            [0.0, 0.5, 0.0]
+        )
+    );
+    assert!(e.heard().is_empty(), "taken");
 }
 
 /// `TerrainParticle.DustPillarProvider`: a block's piece thrown up by the speed asked
@@ -1080,10 +1114,10 @@ fn effect_particles_fade_in_and_hide_from_a_spyglass() {
     // Within three blocks of eyes behind a spyglass it is hidden from its first tick
     // on, and fades in again once they are away.
     world.scoping_eye = Some([8.0, 66.0, 8.0]);
-    seen.tick(&world);
+    seen.tick(&world, &mut Vec::new());
     assert_eq!(seen.alpha, 0.0);
     world.scoping_eye = Some([8.0, 60.0, 8.0]);
-    seen.tick(&world);
+    seen.tick(&world, &mut Vec::new());
     assert_eq!(seen.alpha, 0.05 * (128.0 / 255.0));
     // A potion's own particles made that near stay hidden: they have nothing to fade
     // in to (as vanilla's).
@@ -1099,7 +1133,7 @@ fn effect_particles_fade_in_and_hide_from_a_spyglass() {
     let mut hidden = e.take_made().0.pop().unwrap();
     assert_eq!(hidden.alpha, 0.0);
     world.scoping_eye = None;
-    hidden.tick(&world);
+    hidden.tick(&world, &mut Vec::new());
     assert_eq!(hidden.alpha, 0.0);
 }
 
@@ -1109,7 +1143,7 @@ fn a_cloud_sinks_to_a_player_below_it() {
     let mut world = world(&level, &blocks, &tags);
     let mut free = Particle::cloud(5, [8.0, 68.0, 8.0], [0.0; 3], ParticleType::Cloud);
     let mut drawn = free.clone();
-    free.tick(&world);
+    free.tick(&world, &mut Vec::new());
     let player = |at: [f64; 3]| {
         (at[1] > 60.0).then_some(NearPlayer {
             y: 66.0,
@@ -1117,7 +1151,7 @@ fn a_cloud_sinks_to_a_player_below_it() {
         })
     };
     world.nearest_player = &player;
-    drawn.tick(&world);
+    drawn.tick(&world, &mut Vec::new());
     // A fifth of the way down to the player's feet, and its fall towards the player's.
     assert_eq!(drawn.pos[1], free.pos[1] + (66.0 - free.pos[1]) * 0.2);
     assert_eq!(drawn.vel[1], free.vel[1] + (-0.5 - free.vel[1]) * 0.2);

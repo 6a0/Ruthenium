@@ -439,7 +439,7 @@ uint lit_quad_texture(uint at) {
 }
 
 // One particle: record number gl_InstanceIndex from the offset in push constants.
-#define PARTICLE_WORDS 16u
+#define PARTICLE_WORDS 28u
 
 // Where its middle was a tick ago, in blocks from the records' origin.
 vec3 particle_old(uint at) {
@@ -484,4 +484,34 @@ float particle_lifetime(uint at) {
 // The sheet its picture is in, an index into the texture table.
 uint particle_texture(uint at) {
     return frame_words[at + 15u];
+}
+
+// Half its side a tick on: the size goes from size to this through the tick.
+float particle_size_end(uint at) {
+    return uintBitsToFloat(frame_words[at + 16u]);
+}
+
+// Its colour a tick on.
+uint particle_colour_end(uint at) {
+    return frame_words[at + 17u];
+}
+
+// Its light a tick on.
+uint particle_light_end(uint at) {
+    return frame_words[at + 18u];
+}
+
+// 0: the camera, turned by turn.x; 1: upright, turned only about the vertical as the camera is, and by turn.x; 2: turned by the quaternion turn (x, y, z, w).
+uint particle_facing(uint at) {
+    return frame_words[at + 19u];
+}
+
+// The roll (x) or the quaternion at the tick's start.
+vec4 particle_turn(uint at) {
+    return vec4(uintBitsToFloat(frame_words[at + 20u]), uintBitsToFloat(frame_words[at + 21u]), uintBitsToFloat(frame_words[at + 22u]), uintBitsToFloat(frame_words[at + 23u]));
+}
+
+// The same a tick on.
+vec4 particle_turn_end(uint at) {
+    return vec4(uintBitsToFloat(frame_words[at + 24u]), uintBitsToFloat(frame_words[at + 25u]), uintBitsToFloat(frame_words[at + 26u]), uintBitsToFloat(frame_words[at + 27u]));
 }

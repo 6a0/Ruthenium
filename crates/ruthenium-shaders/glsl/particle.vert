@@ -49,26 +49,58 @@ void main() {
         vec2(-1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, -1.0));
     vec2 corner = corners[gl_VertexIndex];
     float partial = pc.right_partial.w;
+    // The size, colour and light go from the tick's start to its end in a straight line.
+    float size = mix(particle_size(at), particle_size_end(at), partial);
     // A kind that grows reaches its size a thirty-second into its life.
-    float size = particle_size(at);
     float lifetime = particle_lifetime(at);
     if (lifetime > 0.0) {
         size *= clamp((particle_age(at) + partial) / lifetime * 32.0, 0.0, 1.0);
     }
     vec3 middle = mix(particle_old(at), particle_position(at), partial) + pc.origin.xyz;
-    vec3 position = middle + (pc.right_partial.xyz * corner.x + pc.up.xyz * corner.y) * size;
+    uint facing = particle_facing(at);
+    vec4 turn = particle_turn(at);
+    vec4 turn_end = particle_turn_end(at);
+    vec3 offset;
+    if (facing == 2u) {
+        // A rotation of its own (vanilla's quaternion transform, which divides by the
+        // norm): the corner turned by it.
+        vec4 q = mix(turn, dot(turn, turn_end) < 0.0 ? -turn_end : turn_end, partial);
+        q /= max(length(q), 1e-6);
+        vec3 v = vec3(corner, 0.0);
+        offset = v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+    } else {
+        // Turned about the line of sight first (`rotateZ(roll)`), then as the camera
+        // faces; upright, only as it turns about the vertical.
+        float roll = mix(turn.x, turn_end.x, partial);
+        float s = sin(roll);
+        float c = cos(roll);
+        vec2 l = vec2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+        vec3 right = pc.right_partial.xyz;
+        vec3 up = pc.up.xyz;
+        if (facing == 1u) {
+            vec3 level = vec3(right.x, 0.0, right.z);
+            right = dot(level, level) > 1e-12 ? normalize(level) : vec3(1.0, 0.0, 0.0);
+            up = vec3(0.0, 1.0, 0.0);
+        }
+        offset = right * l.x + up * l.y;
+    }
+    vec3 position = middle + offset * size;
     vec4 uv = particle_uv(at);
     v_uv = vec2(corner.x > 0.0 ? uv.z : uv.x, corner.y > 0.0 ? uv.y : uv.w);
     gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
 
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
     uint packed = particle_light(at);
-    vec2 light = vec2(packed & 0xFFFFu, packed >> 16u);
+    uint packed_end = particle_light_end(at);
+    vec2 light = mix(
+        vec2(packed & 0xFFFFu, packed >> 16u),
+        vec2(packed_end & 0xFFFFu, packed_end >> 16u),
+        partial);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
     vec4 lit = textureLod(
         sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
-    v_color = unpackUnorm4x8(particle_colour(at)) * lit;
+    v_color = mix(unpackUnorm4x8(particle_colour(at)), unpackUnorm4x8(particle_colour_end(at)), partial) * lit;
     v_spherical = length(position);
     v_cylindrical = max(length(position.xz), abs(position.y));
     v_texture = particle_texture(at);

@@ -22,8 +22,8 @@ mod golden;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{EntitySpot, MAX_PARTICLES, ParticleEngine};
+pub use engine::{EntitySpot, FireworkBurst, MAX_PARTICLES, ParticleEngine};
 pub use piece::{NearPlayer, World as ParticleWorld};
 pub use record::{
-    FULL_BRIGHT, FULL_SKY, ParticleRecord, ParticleSnapshot, Pick, Sprite, pack_colour,
+    FULL_BRIGHT, FULL_SKY, Facing, ParticleRecord, ParticleSnapshot, Pick, Sprite, pack_colour,
 };

@@ -661,6 +661,36 @@ pub const PARTICLE: Record = Record {
             ty: Ty::Uint,
             doc: "The sheet its picture is in, an index into the texture table.",
         },
+        Field {
+            name: "size_end",
+            ty: Ty::Float,
+            doc: "Half its side a tick on: the size goes from size to this through the tick.",
+        },
+        Field {
+            name: "colour_end",
+            ty: Ty::Uint,
+            doc: "Its colour a tick on.",
+        },
+        Field {
+            name: "light_end",
+            ty: Ty::Uint,
+            doc: "Its light a tick on.",
+        },
+        Field {
+            name: "facing",
+            ty: Ty::Uint,
+            doc: "0: the camera, turned by turn.x; 1: upright, turned only about the vertical as the camera is, and by turn.x; 2: turned by the quaternion turn (x, y, z, w).",
+        },
+        Field {
+            name: "turn",
+            ty: Ty::Vec4,
+            doc: "The roll (x) or the quaternion at the tick's start.",
+        },
+        Field {
+            name: "turn_end",
+            ty: Ty::Vec4,
+            doc: "The same a tick on.",
+        },
     ],
 };
 

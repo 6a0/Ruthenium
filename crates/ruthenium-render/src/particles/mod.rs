@@ -21,7 +21,7 @@ use ruthenium_assets::particle::{ParticleSprites, PieceSheet};
 use ruthenium_data::v26_3::registries::Block;
 use ruthenium_gpu::{FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing};
 use ruthenium_shaders::interface::PARTICLE;
-use ruthenium_sim::particle::{ParticleRecord, ParticleSnapshot, Sprite};
+use ruthenium_sim::particle::{Facing, ParticleRecord, ParticleSnapshot, Sprite};
 use ruthenium_sim::scene::{Frame, Scene};
 
 use crate::atmosphere::Fog;
@@ -224,7 +224,6 @@ impl ParticleRenderer {
         sources: &Sources<'_>,
         items: Option<TextureId>,
     ) -> Option<Look> {
-        let [red, green, blue, alpha] = r.colour;
         match r.sprite {
             Sprite::Sheet { set, pick } => {
                 let set = self.sets.get(set as usize)?;
@@ -233,6 +232,7 @@ impl ParticleRenderer {
                     texture: self.sheet,
                     uv,
                     colour: r.colour,
+                    colour_end: r.colour_end,
                     translucent: r.translucent,
                 })
             }
@@ -244,10 +244,14 @@ impl ParticleRenderer {
                 let sprite = sources.table.models.particle(state);
                 let tint = self.block_tint(scene, sources, state, tint_at);
                 let scale = |c: f32, shift: u32| c * (((tint >> shift) & 0xFF) as f32 / 255.0);
+                let tinted = |[red, green, blue, alpha]: [f32; 4]| {
+                    [scale(red, 16), scale(green, 8), scale(blue, 0), alpha]
+                };
                 Some(Look {
                     texture: sources.block_atlas,
                     uv: piece_uv(sprite.uv, piece),
-                    colour: [scale(red, 16), scale(green, 8), scale(blue, 0), alpha],
+                    colour: tinted(r.colour),
+                    colour_end: tinted(r.colour_end),
                     translucent: sprite.translucent,
                 })
             }
@@ -261,6 +265,7 @@ impl ParticleRenderer {
                     texture,
                     uv: piece_uv(sprite.uv, piece),
                     colour: r.colour,
+                    colour_end: r.colour_end,
                     translucent: sprite.translucent,
                 })
             }
@@ -377,6 +382,7 @@ struct Look {
     /// Left, top, right, bottom.
     uv: [f32; 4],
     colour: [f32; 4],
+    colour_end: [f32; 4],
     translucent: bool,
 }
 
@@ -401,8 +407,15 @@ fn write_record(out: &mut [u8; RECORD_BYTES], r: &ParticleRecord, look: &Look, o
         .grow
         .map_or((0.0, 0.0), |(age, lifetime)| (age as f32, lifetime as f32));
     // `ARGB.colorFromFloat`'s whole 255ths, red in the low byte.
-    let packed = ruthenium_sim::particle::pack_colour(look.colour);
-    let colour = (packed & 0xFF00_FF00) | (packed >> 16 & 0xFF) | (packed & 0xFF) << 16;
+    let colour = |c: [f32; 4]| {
+        let packed = ruthenium_sim::particle::pack_colour(c);
+        (packed & 0xFF00_FF00) | (packed >> 16 & 0xFF) | (packed & 0xFF) << 16
+    };
+    let (facing, turn, turn_end) = match r.facing {
+        Facing::Camera { roll } => (0, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
+        Facing::Upright { roll } => (1, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
+        Facing::Fixed { rotation } => (2, rotation[0], rotation[1]),
+    };
     let words = [
         old[0].to_bits(),
         old[1].to_bits(),
@@ -416,10 +429,22 @@ fn write_record(out: &mut [u8; RECORD_BYTES], r: &ParticleRecord, look: &Look, o
         look.uv[1].to_bits(),
         look.uv[2].to_bits(),
         look.uv[3].to_bits(),
-        colour,
+        colour(look.colour),
         r.light,
         lifetime.to_bits(),
         look.texture.index(),
+        r.size_end.to_bits(),
+        colour(look.colour_end),
+        r.light_end,
+        facing,
+        turn[0].to_bits(),
+        turn[1].to_bits(),
+        turn[2].to_bits(),
+        turn[3].to_bits(),
+        turn_end[0].to_bits(),
+        turn_end[1].to_bits(),
+        turn_end[2].to_bits(),
+        turn_end[3].to_bits(),
     ];
     let (out, _) = out.as_chunks_mut::<4>();
     for (w, o) in words.iter().zip(out) {
@@ -472,9 +497,15 @@ mod tests {
             old: [10.25, 64.0, -3.5],
             position: [10.5, 64.5, -3.0],
             size: 0.15,
+            size_end: 0.25,
             grow: Some((3, 12)),
             colour: [1.0, 0.6, 0.0, 0.5],
+            colour_end: [0.0, 0.0, 1.0, 1.0],
             light: 7 << 4 | 15 << 20,
+            light_end: 200 | 16 << 16,
+            facing: Facing::Fixed {
+                rotation: [[0.0, 0.5, 0.0, 0.75], [1.0, 0.0, 0.0, 0.0]],
+            },
             sprite: Sprite::Sheet {
                 set: ParticleType::Crit,
                 pick: Pick::First,
@@ -494,11 +525,19 @@ mod tests {
             texture: TextureId::MISSING,
             uv: [0.25, 0.5, 0.75, 1.0],
             colour: [1.0, 0.6, 0.0, 0.5],
+            colour_end: [0.0, 0.0, 1.0, 1.0],
             translucent: false,
         };
         let mut out = [0u8; RECORD_BYTES];
         write_record(&mut out, &record(), &look, [10, 64, -4]);
-        assert_eq!(RECORD_BYTES, 64);
+        assert_eq!(RECORD_BYTES, 112);
+        assert_eq!(f32::from_bits(word(&out, "size_end")), 0.25);
+        assert_eq!(word(&out, "colour_end"), 0xFFFF_0000);
+        assert_eq!(word(&out, "light_end"), 200 | 16 << 16);
+        assert_eq!(word(&out, "facing"), 2);
+        assert_eq!(f32::from_bits(word(&out[4..], "turn")), 0.5);
+        assert_eq!(f32::from_bits(word(&out[12..], "turn")), 0.75);
+        assert_eq!(f32::from_bits(word(&out, "turn_end")), 1.0);
         assert_eq!(f32::from_bits(word(&out, "old")), 0.25);
         assert_eq!(f32::from_bits(word(&out, "size")), 0.15);
         assert_eq!(f32::from_bits(word(&out, "position")), 0.5);

@@ -13,7 +13,7 @@ use ruthenium_javamath::random::LegacyRandom;
 use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::particle::{Particle as Options, ParticleData};
 
-use super::piece::{Particle, World, channel};
+use super::piece::{Particle, Spawned, World, channel};
 use super::record::{ParticleSnapshot, Pick, Sprite};
 
 /// `ParticleGroup.MAX_PARTICLES`: how many particles of one render type are kept.
@@ -111,11 +111,57 @@ pub(crate) struct TrackingEmitter {
     lifetime: i32,
 }
 
+/// A particle that is not drawn (`NoRenderParticle`): it makes others while it lives.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NoRender {
+    /// `HugeExplosionSeedParticle`.
+    Explosion(ExplosionSeed),
+}
+
+impl NoRender {
+    /// Its tick: what it makes goes to `spawn`.
+    fn tick(&mut self, spawn: &mut Vec<Spawned>) {
+        match self {
+            NoRender::Explosion(seed) => {
+                for (pos, size) in seed.tick() {
+                    spawn.push(Spawned::Add {
+                        particle: Options::simple(ParticleType::Explosion),
+                        pos,
+                        vel: [size, 0.0, 0.0],
+                    });
+                }
+            }
+        }
+    }
+
+    fn removed(&self) -> bool {
+        match self {
+            NoRender::Explosion(seed) => seed.removed,
+        }
+    }
+}
+
+/// One explosion of a firework (`FireworkExplosion`), as a rocket's item says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FireworkBurst {
+    /// `FireworkExplosion.Shape`'s id: small ball, large ball, star, creeper, burst.
+    pub shape: i32,
+    /// 0xRRGGBB.
+    pub colours: Vec<i32>,
+    pub fade_colours: Vec<i32>,
+    pub trail: bool,
+    pub twinkle: bool,
+}
+
+/// A particle asked for: kind and data, place, speed (tests).
+#[cfg(test)]
+pub(crate) type Heard = (Options, [f64; 3], [f64; 3]);
+
 /// What waits for the engine's tick to be taken in.
 #[derive(Debug, Clone, PartialEq)]
 enum Pending {
     Quad(Box<Particle>),
-    Seed(ExplosionSeed),
+    NoRender(NoRender),
 }
 
 /// Where the seeds of the particles' own generators come from (`RandomSupport`'s unique
@@ -153,7 +199,7 @@ pub(crate) struct TrackedExplosion {
 #[derive(Debug)]
 pub struct ParticleEngine {
     quads: Vec<Particle>,
-    seeds: Vec<ExplosionSeed>,
+    seeds: Vec<NoRender>,
     emitters: Vec<TrackingEmitter>,
     pending: Vec<Pending>,
     /// `ParticleEngine.random`: the providers' choices and who gets in when it is full.
@@ -173,6 +219,11 @@ pub struct ParticleEngine {
     sequence: u64,
     /// Particles dropped because the engine or its queue was full.
     dropped: u64,
+    /// What particles' ticks asked for, kept from tick to tick.
+    spawned: Vec<Spawned>,
+    /// What was asked of `add_with`, while a test listens.
+    #[cfg(test)]
+    requests: Option<Vec<Heard>>,
 }
 
 impl ParticleEngine {
@@ -194,7 +245,26 @@ impl ParticleEngine {
             snapshot: ParticleSnapshot::empty(),
             sequence: 0,
             dropped: 0,
+            spawned: Vec::new(),
+            #[cfg(test)]
+            requests: None,
         }
+    }
+
+    /// From now on, remembers every particle asked of `add_with` (whether made or not),
+    /// for a test of what makes particles.
+    #[cfg(test)]
+    pub(crate) fn listen(&mut self) {
+        self.requests = Some(Vec::new());
+    }
+
+    /// What was asked since `listen` or the last call: kind and data, place, speed.
+    #[cfg(test)]
+    pub(crate) fn heard(&mut self) -> Vec<Heard> {
+        self.requests
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// The Particles option (All, Decreased, Minimal).
@@ -267,12 +337,12 @@ impl ParticleEngine {
 
     /// What waits for the next tick, taken out of the queue (tests).
     #[cfg(test)]
-    pub(crate) fn take_made(&mut self) -> (Vec<Particle>, Vec<ExplosionSeed>) {
+    pub(crate) fn take_made(&mut self) -> (Vec<Particle>, Vec<NoRender>) {
         let (mut quads, mut seeds) = (Vec::new(), Vec::new());
         for made in self.pending.drain(..) {
             match made {
                 Pending::Quad(p) => quads.push(*p),
-                Pending::Seed(s) => seeds.push(s),
+                Pending::NoRender(s) => seeds.push(s),
             }
         }
         (quads, seeds)
@@ -328,6 +398,10 @@ impl ParticleEngine {
         if !self.enabled {
             return;
         }
+        #[cfg(test)]
+        if let Some(heard) = &mut self.requests {
+            heard.push((particle.clone(), pos, vel));
+        }
         let override_limiter = override_limiter || overrides_limiter(particle.kind);
         let level = self.particle_level(always_show);
         let d = [
@@ -357,6 +431,19 @@ impl ParticleEngine {
         if self.enabled {
             self.queue(Pending::Quad(Box::new(particle)));
         }
+    }
+
+    /// `ClientLevel.createFireworks`: a rocket's explosions, as `FireworkParticles.Starter`
+    /// makes them (`vel`: the rocket's speed). Bursts with no colours make nothing.
+    pub fn create_fireworks(
+        &mut self,
+        world: &World<'_>,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        bursts: &[FireworkBurst],
+    ) {
+        // Not made yet.
+        let _ = (world, pos, vel, bursts);
     }
 
     fn queue(&mut self, made: Pending) {
@@ -413,9 +500,9 @@ impl ParticleEngine {
             }
             (T::SweepAttack, _) => quad(Particle::sweep(self.next_seed(), pos, vel[0], kind)),
             (T::Explosion, _) => quad(Particle::explosion(self.next_seed(), pos, vel[0], kind)),
-            (T::ExplosionEmitter, _) => {
-                Some(Pending::Seed(ExplosionSeed::new(self.next_seed(), pos)))
-            }
+            (T::ExplosionEmitter, _) => Some(Pending::NoRender(NoRender::Explosion(
+                ExplosionSeed::new(self.next_seed(), pos),
+            ))),
             (T::Poof, _) => quad(Particle::poof(self.next_seed(), pos, vel, kind)),
             (T::Smoke, _) => quad(Particle::smoke(self.next_seed(), pos, vel, 1.0, kind)),
             (T::LargeSmoke, _) => quad(Particle::smoke(self.next_seed(), pos, vel, 2.5, kind)),
@@ -562,19 +649,18 @@ impl ParticleEngine {
         if !self.enabled {
             return;
         }
+        let mut spawned = std::mem::take(&mut self.spawned);
         for p in &mut self.quads {
-            p.tick(world);
+            p.tick(world, &mut spawned);
         }
         self.quads.retain(|p| !p.removed);
-        let mut seeds = std::mem::take(&mut self.seeds);
-        let explosion = Options::simple(ParticleType::Explosion);
-        for s in &mut seeds {
-            for (pos, size) in s.tick() {
-                self.add(world, &explosion, pos, [size, 0.0, 0.0]);
-            }
+        self.take_spawned(world, &mut spawned);
+        for s in &mut self.seeds {
+            s.tick(&mut spawned);
         }
-        seeds.retain(|s| !s.removed);
-        self.seeds = seeds;
+        self.seeds.retain(|s| !s.removed());
+        self.take_spawned(world, &mut spawned);
+        self.spawned = spawned;
         let mut emitters = std::mem::take(&mut self.emitters);
         for e in &mut emitters {
             if let Some(spot) = entity(e.entity) {
@@ -587,7 +673,7 @@ impl ParticleEngine {
         for made in std::mem::take(&mut self.pending) {
             let size = match &made {
                 Pending::Quad(_) => self.quads.len(),
-                Pending::Seed(_) => self.seeds.len(),
+                Pending::NoRender(_) => self.seeds.len(),
             };
             if !self.admit(size) {
                 self.dropped += 1;
@@ -595,10 +681,23 @@ impl ParticleEngine {
             }
             match made {
                 Pending::Quad(p) => self.quads.push(*p),
-                Pending::Seed(s) => self.seeds.push(s),
+                Pending::NoRender(s) => self.seeds.push(s),
             }
         }
         self.publish(world);
+    }
+
+    /// What particles' ticks asked for, in order.
+    fn take_spawned(&mut self, world: &World<'_>, spawned: &mut Vec<Spawned>) {
+        for s in spawned.drain(..) {
+            match s {
+                Spawned::Add { particle, pos, vel } => self.add(world, &particle, pos, vel),
+                Spawned::Create { particle, pos, vel } => {
+                    self.create(world, &particle, pos, vel);
+                }
+                Spawned::Quad(p) => self.add_quad(*p),
+            }
+        }
     }
 
     /// `ParticleGroup.add`: none past the most; in the last quarter, by the square of the
@@ -623,7 +722,9 @@ impl ParticleEngine {
         }
         self.sequence += 1;
         let mut records = Vec::with_capacity(self.quads.len());
-        records.extend(self.quads.iter().map(|p| p.record(world)));
+        for p in &self.quads {
+            p.records(world, &mut records);
+        }
         self.snapshot = Arc::new(ParticleSnapshot {
             sequence: self.sequence,
             records,

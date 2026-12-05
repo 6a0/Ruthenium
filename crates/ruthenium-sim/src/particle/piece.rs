@@ -13,7 +13,9 @@ use ruthenium_data::v26_3::registries::ParticleType;
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::LegacyRandom;
 
-use super::record::{FULL_BRIGHT, FULL_SKY, ParticleRecord, Pick, Sprite};
+use ruthenium_protocol::particle::Particle as Options;
+
+use super::record::{FULL_BRIGHT, FULL_SKY, Facing, ParticleRecord, Pick, Sprite};
 use crate::blocks::Who;
 use crate::player::Env;
 use crate::shape::{Aabb, Axis};
@@ -48,6 +50,29 @@ impl std::fmt::Debug for World<'_> {
             .field("scoping_eye", &self.scoping_eye)
             .finish_non_exhaustive()
     }
+}
+
+/// What a particle's tick asks for, taken in the order asked once every particle has
+/// ticked (vanilla puts them in the engine's queue at once; nothing between draws from
+/// the generators they draw from, so the order is the same).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Spawned {
+    /// `level.addParticle`: the Particles option and the distance decide.
+    Add {
+        particle: Options,
+        pos: [f64; 3],
+        vel: [f64; 3],
+    },
+    /// `engine.createParticle`: made whatever the option says.
+    #[allow(dead_code)] // Asked for by kinds still to come.
+    Create {
+        particle: Options,
+        pos: [f64; 3],
+        vel: [f64; 3],
+    },
+    /// `engine.add`: a particle made by the tick itself.
+    #[allow(dead_code)] // Made by kinds still to come.
+    Quad(Box<Particle>),
 }
 
 /// What a kind does in its tick beyond moving, and how it is drawn.
@@ -124,6 +149,10 @@ pub struct Particle {
     pub(crate) quad_size: f32,
     pub(crate) colour: [f32; 3],
     pub(crate) alpha: f32,
+    /// `roll` and `oRoll`: how far it is turned about the line of sight, now and a
+    /// tick ago, in radians.
+    pub(crate) roll: f32,
+    pub(crate) o_roll: f32,
     pub(crate) sprite: Sprite,
     pub(crate) behaviour: Behaviour,
 }
@@ -172,6 +201,8 @@ impl Particle {
             quad_size: 0.0,
             colour: [1.0; 3],
             alpha: 1.0,
+            roll: 0.0,
+            o_roll: 0.0,
             sprite,
             behaviour,
         };
@@ -366,8 +397,9 @@ impl Particle {
         })
     }
 
-    /// One tick of the particle, as its kind ticks.
-    pub(crate) fn tick(&mut self, world: &World<'_>) {
+    /// One tick of the particle, as its kind ticks; what it makes goes to `spawn`.
+    pub(crate) fn tick(&mut self, world: &World<'_>, spawn: &mut Vec<Spawned>) {
+        let _ = &spawn;
         let env = world.env.as_ref();
         match self.behaviour {
             Behaviour::Piece => self.base_tick(env),
@@ -465,12 +497,9 @@ impl Particle {
         }
     }
 
-    /// `getLightCoords`: the level's light in the block it is in (block light no less
-    /// than what that block gives off itself), the open sky's where no chunk is.
-    fn light(&self, world: &World<'_>) -> u32 {
-        if self.behaviour.full_bright() {
-            return FULL_BRIGHT;
-        }
+    /// `Particle.getLightCoords`: the level's light in the block it is in (block light no
+    /// less than what that block gives off itself), the open sky's where no chunk is.
+    pub(crate) fn level_light(&self, world: &World<'_>) -> u32 {
         let level = world.level;
         let [x, y, z] = self.pos.map(mth::floor);
         if !level.has_chunk(x >> 4, z >> 4) {
@@ -483,15 +512,57 @@ impl Particle {
         u32::from(block) << 4 | u32::from(level.sky_light(x, y, z)) << 20
     }
 
-    /// What is drawn of it until the next tick.
+    /// The kind's `getLightCoords(partial)`, from the level's light where it is
+    /// (`level`, [`Self::level_light`]).
+    fn light_at(&self, level: u32, partial: f32) -> u32 {
+        let _ = partial;
+        if self.behaviour.full_bright() {
+            return FULL_BRIGHT;
+        }
+        level
+    }
+
+    /// The kind's `getQuadSize(partial)`, but for the growth of the kinds that grow
+    /// into their size ([`Behaviour::grows`], which the renderer works out itself).
+    fn size_at(&self, partial: f32) -> f32 {
+        let _ = partial;
+        self.quad_size
+    }
+
+    /// Red, green, blue and alpha as the kind's `extract` leaves them `partial` of the
+    /// way into the tick.
+    fn colour_at(&self, partial: f32) -> [f32; 4] {
+        let _ = partial;
+        [self.colour[0], self.colour[1], self.colour[2], self.alpha]
+    }
+
+    /// How the kind's square faces (`getFacingCameraMode` and the roll).
+    fn facing(&self) -> Facing {
+        Facing::Camera {
+            roll: [self.o_roll, self.roll],
+        }
+    }
+
+    /// What is drawn of it until the next tick: one square, or for the kinds with an
+    /// `extract` of their own as many as that draws (none, or two sides).
+    pub(crate) fn records(&self, world: &World<'_>, out: &mut Vec<ParticleRecord>) {
+        out.push(self.record(world));
+    }
+
+    /// The square `SingleQuadParticle.extract` draws of it.
     pub(crate) fn record(&self, world: &World<'_>) -> ParticleRecord {
+        let level = self.level_light(world);
         ParticleRecord {
             old: self.old,
             position: self.pos,
-            size: self.quad_size,
+            size: self.size_at(0.0),
+            size_end: self.size_at(1.0),
             grow: self.behaviour.grows().then_some((self.age, self.lifetime)),
-            colour: [self.colour[0], self.colour[1], self.colour[2], self.alpha],
-            light: self.light(world),
+            colour: self.colour_at(0.0),
+            colour_end: self.colour_at(1.0),
+            light: self.light_at(level, 0.0),
+            light_end: self.light_at(level, 1.0),
+            facing: self.facing(),
             sprite: self.sprite,
             translucent: self.behaviour.translucent(),
         }

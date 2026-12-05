@@ -62,22 +62,52 @@ pub enum Sprite {
     Item { item: i32, piece: [f32; 2] },
 }
 
-/// A particle as a frame draws it: a square facing the camera.
+/// Which way a particle's square faces (`SingleQuadParticle.FacingCameraMode`, or the
+/// rotation a kind gives its quads itself).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Facing {
+    /// `LOOKAT_XYZ`: the camera, turned `roll` radians about the line of sight (at the
+    /// tick's start and end: `oRoll` and `roll`).
+    Camera { roll: [f32; 2] },
+    /// `LOOKAT_Y`: only the camera's turn about the vertical, standing upright.
+    Upright { roll: [f32; 2] },
+    /// A rotation of its own, as a quaternion (x, y, z, w) at the tick's start and end:
+    /// the square's x and y axes turned by it. One side shows: a kind seen from both
+    /// sides gives two records.
+    Fixed { rotation: [[f32; 4]; 2] },
+}
+
+impl Facing {
+    /// Facing the camera, not turned.
+    pub const CAMERA: Facing = Facing::Camera { roll: [0.0; 2] };
+}
+
+/// A particle as a frame draws it: a square, drawn between how the last tick left it and
+/// how the next one will (its size, colour and light at the tick's start and end; a
+/// frame takes the straight line between them).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleRecord {
     /// Where it was a tick ago and where it is: drawn between the two.
     pub old: [f64; 3],
     pub position: [f64; 3],
-    /// Half its side, in blocks.
+    /// Half its side, in blocks (`getQuadSize(0)` but for the growth below).
     pub size: f32,
+    /// The same a tick on (`getQuadSize(1)`).
+    pub size_end: f32,
     /// For the kinds that grow into their size: age and lifetime, the size being
     /// `size * clamp((age + partial) / lifetime * 32, 0, 1)`.
     pub grow: Option<(i32, i32)>,
     /// Red, green, blue and alpha its picture is multiplied by, each 0 to 1.
     pub colour: [f32; 4],
+    /// The same a tick on.
+    pub colour_end: [f32; 4],
     /// Packed light as vanilla's (`LightCoordsUtil.pack`): block light in bits 4 to 7,
-    /// sky light in bits 20 to 23.
+    /// sky light in bits 20 to 23; in sixteenths of a level (`smoothPack`), block
+    /// light in bits 0 to 7 and sky light in bits 16 to 23.
     pub light: u32,
+    /// The same a tick on.
+    pub light_end: u32,
+    pub facing: Facing,
     pub sprite: Sprite,
     /// Blended over what is behind it (a kind's own choice; for a block's or an item's
     /// picture the picture decides, and this is unset).
@@ -91,9 +121,43 @@ impl ParticleRecord {
         match self.grow {
             Some((age, lifetime)) => {
                 let grown = (age as f32 + partial) / lifetime as f32 * 32.0;
-                self.size * grown.clamp(0.0, 1.0)
+                self.base_size_at(partial) * grown.clamp(0.0, 1.0)
             }
-            None => self.size,
+            None => self.base_size_at(partial),
+        }
+    }
+
+    fn base_size_at(&self, partial: f32) -> f32 {
+        if self.size == self.size_end {
+            self.size
+        } else {
+            self.size + (self.size_end - self.size) * partial
+        }
+    }
+
+    /// A record of a square facing the camera whose look stays the same through the
+    /// tick.
+    pub fn still(
+        old: [f64; 3],
+        position: [f64; 3],
+        size: f32,
+        colour: [f32; 4],
+        light: u32,
+        sprite: Sprite,
+    ) -> ParticleRecord {
+        ParticleRecord {
+            old,
+            position,
+            size,
+            size_end: size,
+            grow: None,
+            colour,
+            colour_end: colour,
+            light,
+            light_end: light,
+            facing: Facing::CAMERA,
+            sprite,
+            translucent: false,
         }
     }
 }
