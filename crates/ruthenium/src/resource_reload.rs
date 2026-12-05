@@ -1059,7 +1059,13 @@ mod tests {
             ]),
         )
         .unwrap();
-        let r = Resources::new(vec![local, open_server_pack(&server).unwrap()]);
+        // (As the reload stacks them: vanilla's would be under, from the game files.)
+        let r = crate::game_files::with_packs(
+            Path::new("/nowhere"),
+            vec![Some(local)],
+            vec![open_server_pack(&server).unwrap()],
+        )
+        .unwrap();
         let lang = language(&r, 1);
         assert_eq!(lang.get("a").map(String::as_str), Some("local"));
         assert_eq!(lang.get("b").map(String::as_str), Some("server"));
