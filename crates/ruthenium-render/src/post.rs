@@ -460,6 +460,25 @@ mod tests {
         assert_eq!(Effect::from_id("pack:creeper"), None);
     }
 
+    /// The names chat suggests (`ruthenium_sim::command::source::POST_EFFECTS`) are the
+    /// effects drawn here, and the outline's (drawn on its own target).
+    #[test]
+    fn the_suggested_names_are_the_native_effects() {
+        for id in ruthenium_sim::command::source::POST_EFFECTS {
+            assert!(
+                Effect::from_id(id).is_some() || id == "minecraft:entity_outline",
+                "{id} is suggested but has no native chain"
+            );
+        }
+        let suggested = ruthenium_sim::command::source::POST_EFFECTS;
+        for e in ["blur", "creeper", "spider", "invert"] {
+            assert!(
+                suggested.contains(&format!("minecraft:{e}").as_str()),
+                "{e} is not suggested"
+            );
+        }
+    }
+
     #[test]
     fn requests_keep_their_order_and_leave_out_what_has_no_chain() {
         let mut r = Requests::default();
