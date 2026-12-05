@@ -354,10 +354,7 @@ impl FirstPerson {
             (self.swim.1 - 0.09).max(0.0)
         };
         self.walk_anim.update(position, old_position, walks);
-        let moved = (
-            position[0] - old_position[0],
-            position[2] - old_position[2],
-        );
+        let moved = (position[0] - old_position[0], position[2] - old_position[2]);
         let (_, body) = self.body_rot;
         let mut old = body;
         let body = crate::avatar::turn_body(body, moved, y_rot, self.swing.now > 0.0);
@@ -573,7 +570,9 @@ mod tests {
         assert_eq!(f.body_rot.0, 0.0);
         assert!((f.walk_anim.speed - 0.4).abs() < 1e-6);
         // A passenger's limbs stop.
-        f.tick_body([102.0; 3], [101.0; 3], 0.0, [0.0; 3], false, false, false, false);
+        f.tick_body(
+            [102.0; 3], [101.0; 3], 0.0, [0.0; 3], false, false, false, false,
+        );
         assert_eq!(f.walk_anim, Walk::default());
     }
 

@@ -477,20 +477,12 @@ impl Figure {
         } else {
             -angle_y * 20.0
         };
-        let here: [f64; 3] =
-            std::array::from_fn(|i| mth::lerp_f64(f64::from(partial), old_position[i], position[i]));
+        let here: [f64; 3] = std::array::from_fn(|i| {
+            mth::lerp_f64(f64::from(partial), old_position[i], position[i])
+        });
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         Figure::build(
-            pose_id,
-            passenger,
-            here,
-            [0.0; 3],
-            body,
-            body_rot,
-            y_rot,
-            x_rot,
-            r,
-            partial,
+            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial,
         )
     }
 
@@ -1243,7 +1235,10 @@ mod tests {
         // In entity-local space at body=180, face points along -Z -> +Z (nearer) in GUI space.
         let face = t.point([0.0, 1.5, -0.25]);
         let back = t.point([0.0, 1.5, 0.25]);
-        assert!(face[2] > back[2], "face should be nearer than back: {face:?} vs {back:?}");
+        assert!(
+            face[2] > back[2],
+            "face should be nearer than back: {face:?} vs {back:?}"
+        );
         // Verify algebraic equivalence with vanilla's `scale(s, s, -s) * rotateZ(PI) * rotateX(tilt)`
         // for arbitrary non-centered mouse position.
         let tilted = InventoryPreview {
@@ -1279,8 +1274,17 @@ mod tests {
         r.fall_flying = true;
         r.fall_fly_ticks = 40;
         let at = |ay| {
-            Figure::inventory(&r, pose::FALL_FLYING, false, [0.0; 3], [0.0; 3], 1.0, 0.3, ay)
-                .transform
+            Figure::inventory(
+                &r,
+                pose::FALL_FLYING,
+                false,
+                [0.0; 3],
+                [0.0; 3],
+                1.0,
+                0.3,
+                ay,
+            )
+            .transform
         };
         let (low, high) = (at(-0.5), at(0.5));
         for p in [[0.0, 1.0, 0.0], [0.3, 0.2, -0.4]] {
@@ -1291,10 +1295,12 @@ mod tests {
         }
         // Standing, the pointer's height pitches the head.
         r.fall_flying = false;
-        let standing = |ay| {
-            Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 1.0, 0.3, ay)
-        };
-        assert_ne!(standing(-0.5).limbs.head.turn, standing(0.5).limbs.head.turn);
+        let standing =
+            |ay| Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 1.0, 0.3, ay);
+        assert_ne!(
+            standing(-0.5).limbs.head.turn,
+            standing(0.5).limbs.head.turn
+        );
     }
 
     #[test]
@@ -1308,13 +1314,25 @@ mod tests {
         };
         let (ax_r, ay_r, t_r) = inventory_transform(preview_right, r.scale, r.size[1], 1.0);
         assert!(ax_r < 0.0 && ay_r.abs() < 1e-6);
-        let fig_r = Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_r, ay_r);
+        let fig_r = Figure::inventory(
+            &r,
+            pose::STANDING,
+            false,
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+            ax_r,
+            ay_r,
+        );
         // The nose in model space is at (0, 0, -4/16), neck at (0, 0, 0).
         // When mouse is to the right, nose turns towards +X on screen.
         let combined = t_r.then_inner(fig_r.transform);
         let neck = combined.point([0.0, 0.0, 0.0]);
         let nose = combined.point([0.0, 0.0, -0.25]);
-        assert!(nose[0] > neck[0], "body should turn right: nose={nose:?} neck={neck:?}");
+        assert!(
+            nose[0] > neck[0],
+            "body should turn right: nose={nose:?} neck={neck:?}"
+        );
         assert!(nose[2] > neck[2], "face should still point towards viewer");
         // Head yaw turns further right (negative model-space Y rotation).
         assert!(fig_r.limbs.head.turn[1] < 0.0);
@@ -1326,13 +1344,31 @@ mod tests {
         };
         let (ax_u, ay_u, _) = inventory_transform(preview_up, r.scale, r.size[1], 1.0);
         assert!(ay_u > 0.0);
-        let fig_u = Figure::inventory(&r, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_u, ay_u);
+        let fig_u = Figure::inventory(
+            &r,
+            pose::STANDING,
+            false,
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+            ax_u,
+            ay_u,
+        );
         assert!(fig_u.limbs.head.turn[0] < 0.0);
 
         // Dinnerbone / Grumm negates head pitch and yaw.
         let mut flipped = r.clone();
         flipped.upside_down = true;
-        let fig_flip = Figure::inventory(&flipped, pose::STANDING, false, [0.0; 3], [0.0; 3], 0.0, ax_r, ay_u);
+        let fig_flip = Figure::inventory(
+            &flipped,
+            pose::STANDING,
+            false,
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+            ax_r,
+            ay_u,
+        );
         assert!((fig_flip.limbs.head.turn[0] + fig_u.limbs.head.turn[0]).abs() < 1e-6);
         assert!((fig_flip.limbs.head.turn[1] + fig_r.limbs.head.turn[1]).abs() < 1e-6);
     }

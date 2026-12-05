@@ -165,7 +165,11 @@ fn place_water(w: &mut World<'_>, pos: Pos, s: u32) {
     } else if kind.is(BlockClass::CandleBlock) {
         if state::get_bool(s, "lit") {
             // `AbstractCandleBlock.extinguish`.
-            w.set_block(pos, state::set_bool(wet, "lit", false), flags::ALL_IMMEDIATE);
+            w.set_block(
+                pos,
+                state::set_bool(wet, "lit", false),
+                flags::ALL_IMMEDIATE,
+            );
         } else {
             w.set_block_and_update(pos, wet);
         }
@@ -343,7 +347,10 @@ mod tests {
         let Some(mut f) = looking_down("minecraft:bucket") else {
             return;
         };
-        f.set([0, -61, 0], "minecraft:oak_slab[type=bottom,waterlogged=true]");
+        f.set(
+            [0, -61, 0],
+            "minecraft:oak_slab[type=bottom,waterlogged=true]",
+        );
         f.click_face([0, -61, 0], Direction::Up);
         assert!(f.get([0, -61, 0]).contains("waterlogged=false"));
         assert_eq!(f.player.hand(Hand::Main).c.name, "minecraft:water_bucket");

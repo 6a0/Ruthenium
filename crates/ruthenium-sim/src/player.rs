@@ -2011,8 +2011,8 @@ impl LocalPlayer {
         if self.riding.is_some() {
             self.first_person.reset_bob();
         }
-        let visually_swimming = self.pose == Pose::Swimming
-            || (self.pose == Pose::FallFlying && !self.fall_flying());
+        let visually_swimming =
+            self.pose == Pose::Swimming || (self.pose == Pose::FallFlying && !self.fall_flying());
         self.first_person.tick_body(
             self.position,
             self.old_position,
@@ -2045,7 +2045,8 @@ impl LocalPlayer {
             &self.inventory.equipment[0],
         ];
         let using_hand = self.is_using_item().then(|| self.used_hand() == Hand::Off);
-        let using = using_hand.map(|off_hand| (self.use_item.c.use_duration - self.use_remaining, off_hand));
+        let using = using_hand
+            .map(|off_hand| (self.use_item.c.use_duration - self.use_remaining, off_hand));
         if !std::sync::Arc::ptr_eq(&out.skin, skin) {
             out.skin = skin.clone();
         }
@@ -5199,7 +5200,10 @@ mod tests {
 
         let r = p.avatar_record(&skin, 0x7F, false, "Steve", false);
         assert_eq!(r.worn[WORN_HEAD].item(), Item::DiamondHelmet.id() as i32);
-        assert_eq!(r.worn[WORN_CHEST].item(), Item::DiamondChestplate.id() as i32);
+        assert_eq!(
+            r.worn[WORN_CHEST].item(),
+            Item::DiamondChestplate.id() as i32
+        );
         assert_eq!(r.worn[WORN_LEGS].item(), Item::DiamondLeggings.id() as i32);
         assert_eq!(r.worn[WORN_FEET].item(), Item::DiamondBoots.id() as i32);
         assert_eq!(r.held[0].item(), Item::DiamondSword.id() as i32);
@@ -5209,7 +5213,10 @@ mod tests {
         assert_eq!(r.left_arm, ArmPose::Item);
         assert!(r.invisible && r.hidden);
         let seen = p.avatar_record(&skin, 0x7F, false, "Steve", true);
-        assert!(seen.invisible && !seen.hidden, "see-through for its own team");
+        assert!(
+            seen.invisible && !seen.hidden,
+            "see-through for its own team"
+        );
         assert!(!r.upside_down);
 
         // Elytra switches chest kind to wings; Dinnerbone with cape flips upside down.

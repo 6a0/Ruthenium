@@ -169,7 +169,10 @@ impl Environment {
     /// timeline of vanilla's data sets it; timelines aren't read.
     pub fn water_evaporates(&self, biome: Option<u16>) -> bool {
         const ID: &str = "minecraft:gameplay/water_evaporates";
-        let mut value = self.attributes.get(ID).is_some_and(|e| boolean_entry(false, e));
+        let mut value = self
+            .attributes
+            .get(ID)
+            .is_some_and(|e| boolean_entry(false, e));
         if let Some(e) = biome
             .and_then(|b| self.biomes.get(usize::from(b)))
             .and_then(|b| b.attributes.get(ID))

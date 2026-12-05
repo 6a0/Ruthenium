@@ -278,7 +278,10 @@ mod tests {
 
         // Other creative tabs and other container kinds have no player preview.
         let creative_other = make(Kind::Creative, 195, 136, Some(tab(false)));
-        assert_eq!(inventory_preview(&creative_other, 480, 270, (0.0, 0.0)), None);
+        assert_eq!(
+            inventory_preview(&creative_other, 480, 270, (0.0, 0.0)),
+            None
+        );
         let chest = make(Kind::Chest(3), 176, 168, None);
         assert_eq!(inventory_preview(&chest, 480, 270, (0.0, 0.0)), None);
     }
@@ -954,14 +957,7 @@ impl Hud {
             if let Some((lightmap, indices)) = shared.filter(|_| !s.player.is_empty()) {
                 // SAFETY: the caller's.
                 unsafe {
-                    models.draw_gui_player(
-                        pass,
-                        frame_data,
-                        size,
-                        lightmap,
-                        indices,
-                        &mut s.player,
-                    )
+                    models.draw_gui_player(pass, frame_data, size, lightmap, indices, &mut s.player)
                 };
             }
             if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {
