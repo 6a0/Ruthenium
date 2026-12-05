@@ -163,6 +163,7 @@ const NOTHING: &str = "Nothing here yet";
 const SLIDE_TAU: f32 = 0.08;
 
 pub(super) const CARD_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.035];
+const CARD_FLAT: [f32; 4] = [0.85, 0.88, 1.0, 0.05];
 const ROW_HOVER: [f32; 4] = [0.92, 0.94, 1.0, 0.05];
 const TAB_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.04];
 const TAB_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.12];
@@ -278,6 +279,11 @@ struct Row {
     /// The card's first and last row.
     first: bool,
     last: bool,
+    /// Its control stands under its words (a narrow screen).
+    stacked: bool,
+    /// The detail's lines after the first, where it is too long for its row (a narrow
+    /// screen).
+    more: Vec<Text>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +291,19 @@ struct Header {
     text: Text,
     y: f32,
 }
+
+/// In a narrow screen ([`SettingsScreen::set_narrow`]), a slider, and a choice whose
+/// row has no room for the words beside it, stand under the label on a band of their
+/// own (this high, this far over the row's bottom), the row that much taller; and a
+/// detail line too long for its row goes on over more lines (at most `DETAIL_LINES`),
+/// this far apart.
+const BAND_H: f32 = 42.0;
+const BAND_BOTTOM: f32 = 8.0;
+const STACK_H: f32 = 40.0;
+const DETAIL_LINE: f32 = 18.0;
+const DETAIL_LINES: usize = 3;
+/// How far a narrow screen's words fade out where a control cuts them short.
+const WORDS_FADE: f32 = 20.0;
 
 /// Rows that show together: one section's, or all of them.
 #[derive(Debug, Clone, Copy, Default)]
@@ -400,6 +419,8 @@ pub struct SettingsScreen {
     /// Where the rows show when the screen is a part of another ([`Self::framed`]):
     /// it has no title and no Done then.
     frame: Option<Rect>,
+    /// Laid out for a narrow frame: see [`Self::set_narrow`].
+    narrow: bool,
 }
 
 impl SettingsScreen {
@@ -422,6 +443,16 @@ impl SettingsScreen {
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
         SettingsScreen::with(scale, fonts, "", sections, false, Some(frame))
+    }
+
+    /// Lays the rows out for a narrow frame (a side panel's): a slider, and a choice
+    /// with no room beside its words, stands on a band under them, as wide as the row;
+    /// words a control cuts short fade out.
+    pub fn set_narrow(&mut self, on: bool, fonts: &Fonts) {
+        if self.narrow != on {
+            self.narrow = on;
+            self.layout(self.scale, fonts);
+        }
     }
 
     /// Where a framed screen's rows show from the next [`Self::layout`] on.
@@ -508,6 +539,7 @@ impl SettingsScreen {
             pointer: None,
             still: false,
             frame,
+            narrow: false,
             sections,
         };
         screen.pages[0].shown = 1.0;
@@ -517,6 +549,11 @@ impl SettingsScreen {
             r.shown.value = r.value as f32;
         }
         screen
+    }
+
+    /// How tall the rows of the page that shows are, all of them (UI units).
+    pub fn content_height(&self) -> f32 {
+        self.pages[self.page].content_h
     }
 
     /// How many settings it shows (Done is control number `len()`).
@@ -590,7 +627,8 @@ impl SettingsScreen {
         let old = std::mem::take(&mut self.rows);
         self.headers.clear();
         let mut y = 0.0;
-        for (k, section) in self.sections.iter().enumerate() {
+        let sections = std::mem::take(&mut self.sections);
+        for (k, section) in sections.iter().enumerate() {
             let page = if self.tabs.is_some() { k } else { 0 };
             if self.tabs.is_some() {
                 y = 0.0;
@@ -637,10 +675,29 @@ impl SettingsScreen {
                     .settings
                     .get(j + 1)
                     .is_some_and(|n| n.control == ControlSpec::Heading);
-                let h = control.height();
+                let detail = Text::new(fonts, &spec.detail, s, 13.5, Weight::REGULAR, 0.0);
+                let words = label.width(s).max(detail.width(s));
+                let stacked = self.narrow
+                    && match &control {
+                        Control::Slider(_) => true,
+                        Control::Choice(l) => {
+                            let wide = Rect {
+                                w: self.area.w,
+                                ..self.area
+                            };
+                            let left = self.segments(wide, l).first().map_or(0.0, |g| g.x);
+                            words > left - CONTROL_GAP - (wide.x + PAD)
+                        }
+                        _ => false,
+                    };
+                let h = if stacked {
+                    ROW_H + STACK_H
+                } else {
+                    control.height()
+                };
                 self.rows.push(Row {
                     label,
-                    detail: Text::new(fonts, &spec.detail, s, 13.5, Weight::REGULAR, 0.0),
+                    detail,
                     value: value.min(control.steps() - 1),
                     control,
                     shown,
@@ -649,15 +706,59 @@ impl SettingsScreen {
                     h,
                     first: !heading && (j == 0 || after_heading),
                     last: !heading && (j + 1 == count || before_heading),
+                    stacked,
+                    more: Vec::new(),
                 });
-                y += h;
+                self.wrap_detail(i, &spec.detail, fonts);
+                y += self.rows[i].h;
             }
             self.pages[page].content_h = y;
         }
+        self.sections = sections;
         for page in 0..self.pages.len() {
             self.clamp_scroll(page);
             self.pages[page].scroll = self.pages[page].scroll_target;
         }
+    }
+
+    /// In a narrow screen, row `i`'s detail goes on over more lines where it is too long
+    /// for the room beside the control (or the whole row, over a band), and the row
+    /// grows by them.
+    fn wrap_detail(&mut self, i: usize, detail: &str, fonts: &Fonts) {
+        let row = &self.rows[i];
+        if !self.narrow || matches!(row.control, Control::Heading | Control::Key { .. }) {
+            return;
+        }
+        let s = &self.scale;
+        let r = Rect {
+            h: row.h,
+            ..self.area
+        };
+        let room = self.control_left(i, r) - CONTROL_GAP - (r.x + PAD);
+        if row.detail.width(s) <= room {
+            return;
+        }
+        let line = |t: &str| Text::new(fonts, t, s, 13.5, Weight::REGULAR, 0.0);
+        let mut lines: Vec<String> = vec![String::new()];
+        for word in detail.split_whitespace() {
+            let full = lines.len() == DETAIL_LINES;
+            let last = lines.last_mut().expect("a line");
+            let longer = if last.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{last} {word}")
+            };
+            if last.is_empty() || full || line(&longer).width(s) <= room {
+                *last = longer;
+            } else {
+                lines.push(word.to_owned());
+            }
+        }
+        let mut lines = lines.iter().map(|l| line(l));
+        let row = &mut self.rows[i];
+        row.detail = lines.next().unwrap_or_else(|| line(""));
+        row.more = lines.collect();
+        row.h += DETAIL_LINE * row.more.len() as f32;
     }
 
     /// Only the rows of the page that shows take the pointer and the focus, and of those
@@ -677,7 +778,10 @@ impl SettingsScreen {
             return;
         };
         let control = Control::new(&spec.control, fonts, &s);
-        if control.height() != r.h {
+        // (A narrow screen's row keeps its height: its detail is not wrapped again.)
+        let narrow =
+            self.narrow && std::mem::discriminant(&control) == std::mem::discriminant(&r.control);
+        if control.height() != r.h && !narrow {
             return;
         }
         if matches!(control, Control::Heading) {
@@ -686,7 +790,9 @@ impl SettingsScreen {
             return;
         }
         r.label = Text::new(fonts, &spec.label, &s, 17.0, Weight::SEMIBOLD, 0.0);
-        r.detail = Text::new(fonts, &spec.detail, &s, 13.5, Weight::REGULAR, 0.0);
+        if !narrow {
+            r.detail = Text::new(fonts, &spec.detail, &s, 13.5, Weight::REGULAR, 0.0);
+        }
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
         self.enable_rows();
@@ -791,7 +897,7 @@ impl SettingsScreen {
     }
 
     /// Row `i` where it shows now (UI units).
-    fn row_rect(&self, i: usize) -> Rect {
+    pub fn row_rect(&self, i: usize) -> Rect {
         Rect {
             x: self.area.x,
             y: self.area.y + self.rows[i].y - self.pages[self.rows[i].page].scroll,
@@ -894,13 +1000,54 @@ impl SettingsScreen {
         }
     }
 
-    fn track_rect(r: Rect) -> Rect {
+    /// Row `i`'s slider track, the row being at `r`: on the right of the row, or across
+    /// its band.
+    fn track_rect(&self, i: usize, r: Rect) -> Rect {
+        if self.rows[i].stacked {
+            let b = self.band(i, r);
+            let x = b.x + PAD + 0.5 * SLIDER_KNOB;
+            return Rect {
+                x,
+                y: b.y + 0.5 * (b.h - TRACK_H),
+                w: (b.x + b.w - PAD - VALUE_W - 16.0 - x).max(1.0),
+                h: TRACK_H,
+            };
+        }
         Rect {
             x: r.x + r.w - PAD - VALUE_W - 16.0 - TRACK_W,
             y: r.y + 0.5 * (r.h - TRACK_H),
             w: TRACK_W,
             h: TRACK_H,
         }
+    }
+
+    /// Where row `i`'s control stands, the row being at `r`: the row, or its band
+    /// under the words.
+    fn band(&self, i: usize, r: Rect) -> Rect {
+        if !self.rows[i].stacked {
+            return r;
+        }
+        Rect {
+            x: r.x,
+            y: r.y + r.h - BAND_BOTTOM - BAND_H,
+            w: r.w,
+            h: BAND_H,
+        }
+    }
+
+    /// The segments of row `i`'s choice, the row being at `r`: on its band they share
+    /// its width.
+    fn row_segments(&self, i: usize, r: Rect, labels: &[Text]) -> Vec<Rect> {
+        let mut segs = self.segments(self.band(i, r), labels);
+        if self.rows[i].stacked && !labels.is_empty() {
+            let b = self.band(i, r);
+            let w = ((b.w - 2.0 * PAD) / labels.len() as f32).max(segs[0].w);
+            for (k, g) in segs.iter_mut().enumerate() {
+                g.x = b.x + PAD + k as f32 * w;
+                g.w = w;
+            }
+        }
+        segs
     }
 
     /// The segments of a choice in row `r`.
@@ -926,8 +1073,13 @@ impl SettingsScreen {
     fn control_left(&self, i: usize, r: Rect) -> f32 {
         match &self.rows[i].control {
             Control::Switch => Self::switch_rect(r).x,
-            Control::Slider(_) => Self::track_rect(r).x - 0.5 * SLIDER_KNOB,
-            Control::Choice(l) => self.segments(r, l).first().map_or(r.x + r.w, |s| s.x),
+            // (Under the words: they have the row.)
+            _ if self.rows[i].stacked => r.x + r.w - PAD + CONTROL_GAP,
+            Control::Slider(_) => self.track_rect(i, r).x - 0.5 * SLIDER_KNOB,
+            Control::Choice(l) => self
+                .row_segments(i, r, l)
+                .first()
+                .map_or(r.x + r.w, |s| s.x),
             Control::Key { .. } => Self::key_rect(r).x,
             Control::Button { .. } => Self::action_rect(r).x,
             Control::Colour => Self::swatch_rect(r).x,
@@ -942,7 +1094,8 @@ impl SettingsScreen {
         let rows = self.rows.iter().enumerate().filter(|(i, row)| {
             let r = self.row_rect(*i);
             let room = self.control_left(*i, r) - CONTROL_GAP - (r.x + PAD);
-            row.label.width(s).max(row.detail.width(s)) > room
+            let more = row.more.iter().map(|t| t.width(s));
+            more.fold(row.label.width(s).max(row.detail.width(s)), f32::max) > room
         });
         let names = self.sections.iter().flat_map(|t| &t.settings);
         let names: Vec<&str> = names.map(|t| t.label.as_str()).collect();
@@ -956,7 +1109,7 @@ impl SettingsScreen {
     /// The slider step nearest `x` on row `i`'s track.
     fn step_at(&self, i: usize, x: f32) -> usize {
         let n = self.rows[i].control.steps();
-        let t = Self::track_rect(self.row_rect(i));
+        let t = self.track_rect(i, self.row_rect(i));
         let f = ((x - t.x) / t.w).clamp(0.0, 1.0);
         ((f * (n - 1) as f32).round() as usize).min(n - 1)
     }
@@ -999,7 +1152,7 @@ impl SettingsScreen {
         if !matches!(self.rows[i].control, Control::Slider(_)) {
             return None;
         }
-        let t = Self::track_rect(self.row_rect(i));
+        let t = self.track_rect(i, self.row_rect(i));
         if x < t.x - GRAB || x > t.x + t.w + GRAB {
             return None;
         }
@@ -1035,7 +1188,10 @@ impl SettingsScreen {
                 self.change(i, v)
             }
             Control::Choice(l) => {
-                let k = self.segments(r, l).iter().position(|s| s.contains(x, y))?;
+                let k = self
+                    .row_segments(i, r, l)
+                    .iter()
+                    .position(|s| s.contains(x, y))?;
                 self.change(i, k)
             }
             Control::Slider(_) | Control::Heading => None,
@@ -1315,7 +1471,11 @@ impl SettingsScreen {
                     w: self.area.w,
                     h: row.y + row.h - self.rows[start].y,
                 };
-                if visible(card.y, card.h) {
+                // (In a narrow screen the card stands on a panel's glass of its own: it is
+                // flat there, glass on glass showing the bright world through again.)
+                if visible(card.y, card.h) && self.narrow {
+                    shapes.rounded(s, card, CARD_RADIUS, CARD_FLAT);
+                } else if visible(card.y, card.h) {
                     shapes.glass_rect(s, card, CARD_RADIUS, CARD_TINT, 0.55);
                 }
             }
@@ -1391,7 +1551,7 @@ impl SettingsScreen {
                 shapes.rounded(s, knob, 0.5 * d, KNOB);
             }
             Control::Slider(labels) => {
-                let t = Self::track_rect(r);
+                let t = self.track_rect(i, r);
                 let f = shown / (labels.len().max(2) - 1) as f32;
                 shapes.rounded(s, t, 0.5 * t.h, TRACK_OFF);
                 shapes.rounded(s, Rect { w: t.w * f, ..t }, 0.5 * t.h, ACCENT);
@@ -1414,7 +1574,7 @@ impl SettingsScreen {
                     let right = r.x + r.w - PAD;
                     let line = Rect {
                         x: right - v.width(s),
-                        ..r
+                        ..self.band(i, r)
                     };
                     v.left_in(text, atlas, s, line, SOFT);
                 }
@@ -1443,7 +1603,7 @@ impl SettingsScreen {
                 super::colour_picker::swatch(shapes, s, r, SWATCH_RADIUS, colour);
             }
             Control::Choice(labels) => {
-                let segs = self.segments(r, labels);
+                let segs = self.row_segments(i, r, labels);
                 if let (Some(a), Some(b)) = (segs.first(), segs.last()) {
                     let all = Rect {
                         w: b.x + b.w - a.x,
@@ -1480,6 +1640,11 @@ impl SettingsScreen {
         let right = self.control_left(i, r) - CONTROL_GAP;
         text.set_clip(Clip {
             rect: [clip.rect[0], clip.rect[1], right * s.px, clip.rect[3]],
+            fade_right: if self.narrow {
+                WORDS_FADE * s.px
+            } else {
+                clip.fade_right
+            },
             ..clip
         });
         let x = r.x + PAD;
@@ -1508,6 +1673,10 @@ impl SettingsScreen {
         } else {
             row.label.draw_at(text, atlas, s, x, r.y + 30.0, WHITE_TEXT);
             row.detail.draw_at(text, atlas, s, x, r.y + 51.0, SOFT);
+            for (k, more) in row.more.iter().enumerate() {
+                let y = r.y + 51.0 + DETAIL_LINE * (k + 1) as f32;
+                more.draw_at(text, atlas, s, x, y, SOFT);
+            }
         }
         text.set_clip(clip);
     }
@@ -1649,7 +1818,7 @@ mod tests {
             })
         );
         // The slider follows the pointer from its track; the left end is step 0.
-        let t = SettingsScreen::track_rect(sc.row_rect(1));
+        let t = sc.track_rect(1, sc.row_rect(1));
         let ty = t.y + 1.0;
         assert_eq!(
             sc.mouse_down(t.x + t.w, ty),

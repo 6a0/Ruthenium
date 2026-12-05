@@ -1,27 +1,37 @@
 //! The HUD editor: what is selected, a drag under way, and what was done, to undo.
 //!
 //! The pointer picks a module up where it shows (the topmost one), and it follows the
-//! pointer, snapping to the screen and to the other modules ([`crate::snap`]) unless it
-//! is told not to, and never leaving the screen. Let go, it is placed from the anchor of
-//! the ninth of the screen its centre is in. The wheel makes the module under the
-//! pointer (or the selected one) larger or smaller about its anchor; the arrow keys nudge
-//! the selected one. Every change can be undone and redone: a drag is one step, and so
-//! are nudges on end and turns of the wheel on end.
+//! pointer, snapping to the screen and to the other modules ([`crate::snap`]), and to
+//! the grid while it is on, unless it is told not to, and never leaving the screen. Let
+//! go, it is placed from the anchor of the ninth of the screen its centre is in.
+//!
+//! Several modules can be selected together: a drag from empty space draws a marquee
+//! and selects what it touches, Shift and a click adds a module or takes it away again,
+//! and [`Editor::select_all`] takes every module shown. A drag of one of them moves them
+//! all, snapping by the box round them; each is then placed from its own ninth. The
+//! wheel makes the module under the pointer (or the selected ones) larger or smaller
+//! about its anchor; the arrow keys nudge the selected ones (from one line of the grid
+//! to the next while it is on); they can be lined up by an edge or a middle
+//! ([`Align`]) and spread out with equal gaps between them ([`Editor::distribute`]).
+//!
+//! Every change can be undone and redone. A drag is one step, an action on the whole
+//! selection is one, and so are nudges on end, turns of the wheel on end and changes of
+//! one setting on end (a slider dragged), until something else is done
+//! ([`Editor::seal`]).
 //!
 //! The editor reads where the modules are from the last frame's [`Layout`] and writes
-//! the [`Profile`]; it draws its marks (outlines, guides, the selected module's name
-//! and size) into the HUD's lists after the modules.
+//! the [`Profile`]; it draws its marks (the grid, outlines, guides, the marquee, the
+//! selected module's name and size) into the HUD's lists after the modules.
 
 use ruthenium_ui::hud::HudExtras;
 
-use crate::layout::Layout;
+use crate::layout::{Layout, Placed};
 use crate::module::{MODULES, Measure};
 use crate::place::{Placement, Rect};
 use crate::profile::{ModuleState, Profile};
 use crate::snap::{Guide, snap};
 
-/// What an undo step was made by: steps of the same kind on the same module on end are
-/// one.
+/// What an undo step was made by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Drag,
@@ -29,33 +39,121 @@ enum Kind {
     Nudge,
     Toggle,
     Reset,
+    Align,
+    /// A setting of the module, by its place among its settings.
+    Setting(usize),
+}
+
+impl Kind {
+    /// Steps of this kind on the same modules on end are one.
+    fn joins(self) -> bool {
+        matches!(self, Kind::Scale | Kind::Nudge | Kind::Setting(_))
+    }
+}
+
+/// One module's state before a step and after it.
+#[derive(Debug, Clone, PartialEq)]
+struct Change {
+    module: usize,
+    before: ModuleState,
+    after: ModuleState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Edit {
-    module: usize,
     kind: Kind,
+    /// The modules it acted on (whether they changed or not), to tell whether the next
+    /// step joins it.
+    on: Vec<usize>,
+    changes: Vec<Change>,
+    /// What was selected when it was made: selected again when it is taken back or done
+    /// again, to show what it was done to.
+    selected: Vec<usize>,
+}
+
+/// A module moving with a drag.
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    module: usize,
+    /// From the corner of the box round everything held to the module's corner.
+    offset: [f32; 2],
     before: ModuleState,
-    after: ModuleState,
-    /// Taken back and done again together with the step before it (Reset All).
-    with_previous: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Drag {
-    module: usize,
-    /// From the module's corner to where it is held.
+    held: Vec<Held>,
+    /// From the corner of the box round everything held to where it is held.
     grab: [f32; 2],
-    before: ModuleState,
+    /// Where the button went down, and whether the pointer has left it since.
+    start: [f32; 2],
+    moved: bool,
+    /// The module the button went down on, without Shift: a click on it (no drag) leaves
+    /// it selected alone.
+    clicked: Option<usize>,
+}
+
+/// A marquee being drawn: from where the button went down to where the pointer is,
+/// over what was selected before it (kept with Shift).
+#[derive(Debug, Clone, PartialEq)]
+struct Marquee {
+    from: [f32; 2],
+    to: [f32; 2],
+    base: Vec<usize>,
+}
+
+impl Marquee {
+    fn rect(&self) -> Rect {
+        let (x0, x1) = (self.from[0].min(self.to[0]), self.from[0].max(self.to[0]));
+        let (y0, y1) = (self.from[1].min(self.to[1]), self.from[1].max(self.to[1]));
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+}
+
+/// How selected modules are lined up: by their left edges, their middles across or
+/// their right edges, or by their tops, their middles down or their bottoms, at those of
+/// the box round them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Centre,
+    Right,
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl Align {
+    pub const ALL: [Align; 6] = [
+        Align::Left,
+        Align::Centre,
+        Align::Right,
+        Align::Top,
+        Align::Middle,
+        Align::Bottom,
+    ];
 }
 
 /// As many steps back as are kept.
 const UNDO_STEPS: usize = 200;
+/// The arrow keys' step in GUI units, and with Shift; with the grid on, Shift moves
+/// this many of its lines.
+const NUDGE: f32 = 1.0;
+const NUDGE_FAR: f32 = 10.0;
+const GRID_FAR: f32 = 4.0;
 
 const OUTLINE: u32 = 0x66FF_FFFF;
 const OUTLINE_HOVERED: u32 = 0xCCFF_FFFF;
 const OUTLINE_SELECTED: u32 = 0xFFD1_DEFF;
 const GUIDE: u32 = 0xFFFF_55FF;
+const GRID: u32 = 0x1CFF_FFFF;
+const MARQUEE: u32 = 0xCCD1_DEFF;
+const MARQUEE_FILL: u32 = 0x1CD1_DEFF;
 const LABEL: u32 = 0xFFFF_FFFF;
 const LABEL_FAINT: u32 = 0xFFAA_AAAA;
 const LABEL_GROUND: u32 = 0xC000_0000;
@@ -63,14 +161,18 @@ const LABEL_GROUND: u32 = 0xC000_0000;
 /// See the module docs.
 #[derive(Debug, Clone, Default)]
 pub struct Editor {
-    selected: Option<usize>,
+    /// In the order they were selected.
+    selected: Vec<usize>,
     hovered: Option<usize>,
     drag: Option<Drag>,
+    marquee: Option<Marquee>,
     guides: Vec<Guide>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     /// The last step can still take more of its kind.
     open: bool,
+    /// The grid's lines are so many GUI units apart, while it is on.
+    grid: Option<f32>,
 }
 
 /// The topmost module at a point: the last laid out.
@@ -83,17 +185,83 @@ fn at(layout: &Layout, point: [f32; 2]) -> Option<usize> {
         .map(|p| p.module)
 }
 
+/// The box round these rectangles (none: `None`).
+fn bounds(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+    rects.into_iter().reduce(|a, b| {
+        let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect {
+            x,
+            y,
+            w: a.right().max(b.right()) - x,
+            h: a.bottom().max(b.bottom()) - y,
+        }
+    })
+}
+
+/// Whether two rectangles overlap or meet.
+fn touches(a: Rect, b: Rect) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+
 impl Editor {
     pub fn new() -> Editor {
         Editor::default()
     }
 
+    /// The module selected, when it is the only one.
     pub fn selected(&self) -> Option<usize> {
-        self.selected
+        match self.selected[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Every module selected, in the order they were.
+    pub fn selection(&self) -> &[usize] {
+        &self.selected
+    }
+
+    /// Selects these modules (none: nothing), ending a marquee.
+    pub fn select(&mut self, modules: &[usize]) {
+        self.marquee = None;
+        self.open = false;
+        self.selected.clear();
+        for &m in modules {
+            if !self.selected.contains(&m) {
+                self.selected.push(m);
+            }
+        }
+    }
+
+    /// Selects every module laid out.
+    pub fn select_all(&mut self, layout: &Layout) {
+        if self.drag.is_none() {
+            let all: Vec<usize> = layout.placed.iter().map(|p| p.module).collect();
+            self.select(&all);
+        }
     }
 
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// A marquee is being drawn.
+    pub fn selecting(&self) -> bool {
+        self.marquee.is_some()
+    }
+
+    /// The marquee being drawn, if one is.
+    pub fn marquee(&self) -> Option<Rect> {
+        self.marquee.as_ref().map(Marquee::rect)
+    }
+
+    /// The grid's lines `size` GUI units apart (`None`: no grid).
+    pub fn set_grid(&mut self, size: Option<f32>) {
+        self.grid = size.filter(|s| *s > 0.0);
+    }
+
+    pub fn grid(&self) -> Option<f32> {
+        self.grid
     }
 
     pub fn can_undo(&self) -> bool {
@@ -104,63 +272,148 @@ impl Editor {
         !self.redo.is_empty()
     }
 
-    /// Notes a change of `module` from `before` to what the profile has now; whether
-    /// there was one.
+    /// The last step takes no more of its kind: what comes next is a step of its own.
+    pub fn seal(&mut self) {
+        self.open = false;
+    }
+
+    /// Notes a change of the modules in `befores` from how they were there to what the
+    /// profile has now; whether there was one.
     fn record(
         &mut self,
         kind: Kind,
-        module: usize,
-        before: ModuleState,
+        befores: Vec<(usize, ModuleState)>,
         profile: &Profile,
     ) -> bool {
-        let after = profile.state(module).clone();
-        if after == before {
-            return false;
-        }
-        self.redo.clear();
-        let joins = self.open && matches!(kind, Kind::Scale | Kind::Nudge);
+        let on: Vec<usize> = befores.iter().map(|b| b.0).collect();
+        let joins = self.open && kind.joins();
+        let mut any = false;
         match self.undo.last_mut() {
-            Some(last) if joins && last.kind == kind && last.module == module => {
-                last.after = after;
+            Some(last) if joins && last.kind == kind && last.on == on => {
+                for (module, before) in befores {
+                    let after = profile.state(module);
+                    match last.changes.iter_mut().find(|c| c.module == module) {
+                        Some(c) if c.after != *after => {
+                            c.after = after.clone();
+                            any = true;
+                        }
+                        None if *after != before => {
+                            last.changes.push(Change {
+                                module,
+                                before,
+                                after: after.clone(),
+                            });
+                            any = true;
+                        }
+                        _ => {}
+                    }
+                }
                 // (Back where it began: no step at all.)
-                if last.after == last.before {
+                last.changes.retain(|c| c.before != c.after);
+                if last.changes.is_empty() {
                     self.undo.pop();
                 }
             }
             _ => {
+                let changes: Vec<Change> = befores
+                    .into_iter()
+                    .filter_map(|(module, before)| {
+                        let after = profile.state(module).clone();
+                        (after != before).then_some(Change {
+                            module,
+                            before,
+                            after,
+                        })
+                    })
+                    .collect();
+                if changes.is_empty() {
+                    return false;
+                }
                 if self.undo.len() == UNDO_STEPS {
                     self.undo.remove(0);
                 }
                 self.undo.push(Edit {
-                    module,
                     kind,
-                    before,
-                    after,
-                    with_previous: false,
+                    on,
+                    changes,
+                    selected: self.selected.clone(),
                 });
+                any = true;
             }
         }
-        self.open = true;
-        true
+        if any {
+            self.redo.clear();
+            self.open = true;
+        }
+        any
     }
 
-    /// The button went down at `point`: the module there is selected and picked up.
-    pub fn pointer_down(&mut self, point: [f32; 2], profile: &Profile, layout: &Layout) {
-        self.open = false;
-        self.selected = at(layout, point);
-        self.drag = layout
+    /// How these modules are now, to note a step by.
+    fn befores(modules: &[usize], profile: &Profile) -> Vec<(usize, ModuleState)> {
+        modules
+            .iter()
+            .map(|&m| (m, profile.state(m).clone()))
+            .collect()
+    }
+
+    /// The selected modules as the layout has them.
+    fn placed<'a>(&self, layout: &'a Layout) -> Vec<&'a Placed> {
+        layout
             .placed
             .iter()
-            .find(|p| Some(p.module) == self.selected)
-            .map(|p| Drag {
-                module: p.module,
-                grab: [point[0] - p.rect.x, point[1] - p.rect.y],
-                before: profile.state(p.module).clone(),
-            });
+            .filter(|p| self.selected.contains(&p.module))
+            .collect()
     }
 
-    /// The pointer is at `point` (`None`: off the window): a module held follows it,
-    /// lining up with what is within `reach` units unless `free`.
+    /// The button went down at `point` (`add`: with Shift). On a module, it is selected
+    /// (Shift: added, or taken away if it was) and what is selected is picked up; on
+    /// nothing, a marquee starts, and without Shift nothing is selected any more.
+    pub fn pointer_down(&mut self, point: [f32; 2], add: bool, profile: &Profile, layout: &Layout) {
+        self.open = false;
+        self.marquee = None;
+        let Some(module) = at(layout, point) else {
+            if !add {
+                self.selected.clear();
+            }
+            self.marquee = Some(Marquee {
+                from: point,
+                to: point,
+                base: self.selected.clone(),
+            });
+            return;
+        };
+        if add {
+            if let Some(k) = self.selected.iter().position(|&m| m == module) {
+                self.selected.remove(k);
+                return;
+            }
+            self.selected.push(module);
+        } else if !self.selected.contains(&module) {
+            self.selected = vec![module];
+        }
+        let held = self.placed(layout);
+        let Some(b) = bounds(held.iter().map(|p| p.rect)) else {
+            return;
+        };
+        self.drag = Some(Drag {
+            held: held
+                .iter()
+                .map(|p| Held {
+                    module: p.module,
+                    offset: [p.rect.x - b.x, p.rect.y - b.y],
+                    before: profile.state(p.module).clone(),
+                })
+                .collect(),
+            grab: [point[0] - b.x, point[1] - b.y],
+            start: point,
+            moved: false,
+            clicked: (!add).then_some(module),
+        });
+    }
+
+    /// The pointer is at `point` (`None`: off the window): a marquee takes in what it
+    /// touches, and what is held follows the pointer, lining up with what is within
+    /// `reach` units (or the grid) unless `free`.
     pub fn pointer_moved(
         &mut self,
         point: Option<[f32; 2]>,
@@ -171,31 +424,51 @@ impl Editor {
     ) {
         self.guides.clear();
         self.hovered = point.and_then(|p| at(layout, p));
-        let (Some(drag), Some(point)) = (&self.drag, point) else {
+        if let (Some(m), Some(point)) = (&mut self.marquee, point) {
+            m.to = point;
+            let area = m.rect();
+            let mut selected = m.base.clone();
+            for p in &layout.placed {
+                if touches(area, p.rect) && !selected.contains(&p.module) {
+                    selected.push(p.module);
+                }
+            }
+            self.selected = selected;
+            return;
+        }
+        let (Some(drag), Some(point)) = (&mut self.drag, point) else {
             return;
         };
-        let Some(placed) = layout.placed.iter().find(|p| p.module == drag.module) else {
+        // Not before it has moved at all: a click selects and leaves it where it is.
+        if !drag.moved && point == drag.start {
             return;
-        };
-        self.hovered = Some(drag.module);
+        }
+        drag.moved = true;
+        let now = |m: usize| layout.placed.iter().find(|p| p.module == m);
+        // The box round them as they are drawn now (a module's size may change as it
+        // goes).
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        for held in &drag.held {
+            if let Some(p) = now(held.module) {
+                w = w.max(held.offset[0] + p.rect.w);
+                h = h.max(held.offset[1] + p.rect.h);
+            }
+        }
         let held = Rect {
             x: point[0] - drag.grab[0],
             y: point[1] - drag.grab[1],
-            ..placed.rect
+            w,
+            h,
         };
-        // Not before it has moved at all: a click selects and leaves it where it is.
-        if profile.state(drag.module) == &drag.before && held == placed.rect {
-            return;
-        }
         let mut to = held;
         if !free {
             let others: Vec<Rect> = layout
                 .placed
                 .iter()
-                .filter(|p| p.module != drag.module)
+                .filter(|p| !drag.held.iter().any(|h| h.module == p.module))
                 .map(|p| p.rect)
                 .collect();
-            let snapped = snap(held, &others, layout.screen, reach);
+            let snapped = snap(held, &others, layout.screen, reach, self.grid);
             (to.x, to.y) = (snapped.x, snapped.y);
             self.guides = snapped.guides;
         }
@@ -207,35 +480,65 @@ impl Editor {
                 Guide::Horizontal { .. } => on.y == to.y,
             });
         }
-        let scale = profile.state(drag.module).placement.scale;
-        profile.state_mut(drag.module).placement =
-            Placement::at([on.x, on.y], placed.size, scale, layout.screen);
+        for held in &drag.held {
+            let Some(p) = now(held.module) else {
+                continue;
+            };
+            let scale = profile.state(held.module).placement.scale;
+            let corner = [on.x + held.offset[0], on.y + held.offset[1]];
+            profile.state_mut(held.module).placement =
+                Placement::at(corner, p.size, scale, layout.screen);
+        }
     }
 
-    /// The button went up: a module held is let go where it is.
+    /// The button went up: what is held is let go where it is, a marquee ends.
     pub fn pointer_up(&mut self, profile: &Profile) {
         self.guides.clear();
+        self.marquee = None;
         if let Some(drag) = self.drag.take() {
-            self.record(Kind::Drag, drag.module, drag.before, profile);
+            if !drag.moved
+                && let Some(m) = drag.clicked
+            {
+                self.selected = vec![m];
+            }
+            let befores = drag
+                .held
+                .into_iter()
+                .map(|h| (h.module, h.before))
+                .collect();
+            self.record(Kind::Drag, befores, profile);
             self.open = false;
         }
     }
 
-    /// Lets go of a module held, back where it was picked up (the window lost the focus).
+    /// Lets go of what is held, back where it was picked up, and of a marquee, with
+    /// what was selected before it (the window lost the focus).
     pub fn cancel(&mut self, profile: &mut Profile) {
         self.guides.clear();
+        if let Some(m) = self.marquee.take() {
+            self.selected = m.base;
+        }
         if let Some(drag) = self.drag.take() {
-            *profile.state_mut(drag.module) = drag.before;
+            for held in drag.held {
+                *profile.state_mut(held.module) = held.before;
+            }
         }
     }
 
-    /// The module the wheel and the keys act on: the one under the pointer, else the
-    /// selected one.
-    fn target(&self, point: Option<[f32; 2]>, layout: &Layout) -> Option<usize> {
-        point.and_then(|p| at(layout, p)).or(self.selected)
+    /// The modules the wheel and the right button act on: the selected ones when the
+    /// pointer is over one of them or over none, else the one under it, selected alone.
+    fn targets(&mut self, point: Option<[f32; 2]>, layout: &Layout) -> Vec<usize> {
+        match point.and_then(|p| at(layout, p)) {
+            Some(m) if !self.selected.contains(&m) => {
+                self.selected = vec![m];
+                vec![m]
+            }
+            _ => self.selected.clone(),
+        }
     }
 
-    /// Makes the module at `point` (else the selected one) larger or smaller by `by`.
+    /// Makes the module at `point` larger or smaller by `by`, or every one selected
+    /// (each about its own anchor) when it is one of them or there is none.
     pub fn scale(
         &mut self,
         point: Option<[f32; 2]>,
@@ -243,71 +546,127 @@ impl Editor {
         layout: &Layout,
         profile: &mut Profile,
     ) {
-        let Some(module) = self.target(point, layout).filter(|_| self.drag.is_none()) else {
+        if self.drag.is_some() {
             return;
-        };
-        self.selected = Some(module);
-        let before = profile.state(module).clone();
-        let state = profile.state_mut(module);
-        state.placement = state.placement.scaled_to(state.placement.scale + by);
-        self.record(Kind::Scale, module, before, profile);
+        }
+        let modules = self.targets(point, layout);
+        let befores = Self::befores(&modules, profile);
+        for &m in &modules {
+            let state = profile.state_mut(m);
+            state.placement = state.placement.scaled_to(state.placement.scale + by);
+        }
+        self.record(Kind::Scale, befores, profile);
     }
 
-    /// Moves the selected module by so many units, as far as the screen goes.
+    /// The selected modules' places (each with its size at a scale of 1) as the profile
+    /// has them, not as the whole pixels they are drawn on: nudges add up exactly. (A
+    /// part that stands where the game drew it is there.)
+    fn places(&self, layout: &Layout, profile: &Profile) -> Vec<(usize, Rect, [f32; 2])> {
+        self.placed(layout)
+            .into_iter()
+            .map(|p| {
+                let placement = profile.state(p.module).placement;
+                let rect = if placement == MODULES[p.module].default_placement() {
+                    p.rect
+                } else {
+                    placement.rect(p.size, layout.screen).kept_on(layout.screen)
+                };
+                (p.module, rect, p.size)
+            })
+            .collect()
+    }
+
+    /// Moves the selected modules by so many units together, as far as the screen goes.
     pub fn nudge(&mut self, dx: f32, dy: f32, layout: &Layout, profile: &mut Profile) {
-        let Some(placed) = layout
-            .placed
-            .iter()
-            .find(|p| Some(p.module) == self.selected && self.drag.is_none())
-        else {
+        if self.drag.is_some() {
             return;
-        };
-        let before = profile.state(placed.module).clone();
-        // From where the profile has it, not from the whole pixels it is drawn on:
-        // steps add up exactly. (A part that stands where the game drew it is there.)
-        let from = if before.placement == MODULES[placed.module].default_placement() {
-            placed.rect
-        } else {
-            before
-                .placement
-                .rect(placed.size, layout.screen)
-                .kept_on(layout.screen)
+        }
+        let places = self.places(layout, profile);
+        let Some(b) = bounds(places.iter().map(|p| p.1)) else {
+            return;
         };
         let to = Rect {
-            x: from.x + dx,
-            y: from.y + dy,
-            ..from
+            x: b.x + dx,
+            y: b.y + dy,
+            ..b
         }
         .kept_on(layout.screen);
-        profile.state_mut(placed.module).placement = Placement::at(
-            [to.x, to.y],
-            placed.size,
-            before.placement.scale,
-            layout.screen,
-        );
-        self.record(Kind::Nudge, placed.module, before, profile);
+        let modules: Vec<usize> = places.iter().map(|p| p.0).collect();
+        let befores = Self::befores(&modules, profile);
+        for (m, r, size) in places {
+            let scale = profile.state(m).placement.scale;
+            let corner = [r.x + to.x - b.x, r.y + to.y - b.y];
+            profile.state_mut(m).placement = Placement::at(corner, size, scale, layout.screen);
+        }
+        self.record(Kind::Nudge, befores, profile);
     }
 
-    /// Turns the module at `point` (else the selected one) on or off.
-    pub fn toggle(&mut self, point: Option<[f32; 2]>, layout: &Layout, profile: &mut Profile) {
-        let Some(module) = self.target(point, layout).filter(|_| self.drag.is_none()) else {
+    /// An arrow key: the selected modules move one unit that way (`far`: ten), or with
+    /// the grid on, the box round them to the next line of the grid (`far`: the fourth).
+    pub fn nudge_toward(
+        &mut self,
+        way: [f32; 2],
+        far: bool,
+        layout: &Layout,
+        profile: &mut Profile,
+    ) {
+        let Some(g) = self.grid else {
+            let by = if far { NUDGE_FAR } else { NUDGE };
+            self.nudge(way[0] * by, way[1] * by, layout, profile);
             return;
         };
-        self.selected = Some(module);
-        let before = profile.state(module).clone();
-        profile.state_mut(module).enabled = !before.enabled;
-        self.record(Kind::Toggle, module, before, profile);
+        let places = self.places(layout, profile);
+        let Some(b) = bounds(places.iter().map(|p| p.1)) else {
+            return;
+        };
+        let lines = if far { GRID_FAR } else { 1.0 };
+        // (A hair off a line counts as on it.)
+        let next = |v: f32, way: f32| {
+            if way > 0.0 {
+                ((v / g + 1e-3).floor() + lines) * g - v
+            } else if way < 0.0 {
+                ((v / g - 1e-3).ceil() - lines) * g - v
+            } else {
+                0.0
+            }
+        };
+        self.nudge(next(b.x, way[0]), next(b.y, way[1]), layout, profile);
+    }
+
+    /// Turns the module at `point` on or off, or every one selected when it is one of
+    /// them or there is none: all as the first is not.
+    pub fn toggle(&mut self, point: Option<[f32; 2]>, layout: &Layout, profile: &mut Profile) {
+        if self.drag.is_some() {
+            return;
+        }
+        let modules = self.targets(point, layout);
+        let first = point
+            .and_then(|p| at(layout, p))
+            .filter(|m| modules.contains(m))
+            .or(modules.first().copied());
+        let Some(first) = first else {
+            return;
+        };
+        let on = !profile.state(first).enabled;
+        let befores = Self::befores(&modules, profile);
+        for &m in &modules {
+            profile.state_mut(m).enabled = on;
+        }
+        self.record(Kind::Toggle, befores, profile);
         self.open = false;
     }
 
-    /// Puts the selected module back where it stands by default, at its own size.
+    /// Puts the selected modules back where they stand by default, at their own size.
     pub fn reset(&mut self, profile: &mut Profile) {
-        let Some(module) = self.selected.filter(|_| self.drag.is_none()) else {
+        if self.drag.is_some() {
             return;
-        };
-        let before = profile.state(module).clone();
-        profile.reset_placement(module);
-        self.record(Kind::Reset, module, before, profile);
+        }
+        let modules = self.selected.clone();
+        let befores = Self::befores(&modules, profile);
+        for &m in &modules {
+            profile.reset_placement(m);
+        }
+        self.record(Kind::Reset, befores, profile);
         self.open = false;
     }
 
@@ -316,64 +675,146 @@ impl Editor {
         if self.drag.is_some() {
             return;
         }
-        let mut first = true;
-        for module in 0..MODULES.len() {
-            let before = profile.state(module).clone();
-            profile.reset_placement(module);
-            if self.record(Kind::Reset, module, before, profile) {
-                if let Some(last) = self.undo.last_mut().filter(|_| !first) {
-                    last.with_previous = true;
-                }
-                first = false;
-            }
+        let modules: Vec<usize> = (0..MODULES.len()).collect();
+        let befores = Self::befores(&modules, profile);
+        for m in modules {
+            profile.reset_placement(m);
         }
+        self.record(Kind::Reset, befores, profile);
         self.open = false;
     }
 
-    /// Takes the last step back; whether there was one.
+    /// Lines the selected modules up `how` says, at the box round them; at least two.
+    pub fn align(&mut self, how: Align, layout: &Layout, profile: &mut Profile) {
+        let placed = self.placed(layout);
+        let Some(b) = bounds(placed.iter().map(|p| p.rect)).filter(|_| placed.len() >= 2) else {
+            return;
+        };
+        if self.drag.is_some() {
+            return;
+        }
+        let modules: Vec<usize> = placed.iter().map(|p| p.module).collect();
+        let befores = Self::befores(&modules, profile);
+        for p in placed {
+            let r = p.rect;
+            let corner = match how {
+                Align::Left => [b.x, r.y],
+                Align::Centre => [b.x + 0.5 * (b.w - r.w), r.y],
+                Align::Right => [b.right() - r.w, r.y],
+                Align::Top => [r.x, b.y],
+                Align::Middle => [r.x, b.y + 0.5 * (b.h - r.h)],
+                Align::Bottom => [r.x, b.bottom() - r.h],
+            };
+            let scale = profile.state(p.module).placement.scale;
+            profile.state_mut(p.module).placement =
+                Placement::at(corner, p.size, scale, layout.screen);
+        }
+        self.record(Kind::Align, befores, profile);
+        self.open = false;
+    }
+
+    /// Whether the selected modules can be spread out: three or more are laid out.
+    pub fn can_distribute(&self, layout: &Layout) -> bool {
+        self.placed(layout).len() >= 3
+    }
+
+    /// Spreads the selected modules out across (`across`) or down with gaps as large
+    /// between each and the next, in the order their middles stand: the first and the
+    /// last stay where they are. Three or more.
+    pub fn distribute(&mut self, across: bool, layout: &Layout, profile: &mut Profile) {
+        let mut placed = self.placed(layout);
+        if placed.len() < 3 || self.drag.is_some() {
+            return;
+        }
+        let along = |r: &Rect| if across { (r.x, r.w) } else { (r.y, r.h) };
+        placed.sort_by(|a, b| {
+            let (a, b) = (along(&a.rect), along(&b.rect));
+            (a.0 + 0.5 * a.1).total_cmp(&(b.0 + 0.5 * b.1))
+        });
+        let start = placed
+            .iter()
+            .map(|p| along(&p.rect).0)
+            .fold(f32::MAX, f32::min);
+        let end = placed
+            .iter()
+            .map(|p| {
+                let (at, size) = along(&p.rect);
+                at + size
+            })
+            .fold(f32::MIN, f32::max);
+        let sizes: f32 = placed.iter().map(|p| along(&p.rect).1).sum();
+        let gap = (end - start - sizes) / (placed.len() - 1) as f32;
+        let modules: Vec<usize> = placed.iter().map(|p| p.module).collect();
+        let befores = Self::befores(&modules, profile);
+        let mut next = start;
+        for p in placed {
+            let r = p.rect;
+            let corner = if across { [next, r.y] } else { [r.x, next] };
+            next += along(&r).1 + gap;
+            let scale = profile.state(p.module).placement.scale;
+            profile.state_mut(p.module).placement =
+                Placement::at(corner, p.size, scale, layout.screen);
+        }
+        self.record(Kind::Align, befores, profile);
+        self.open = false;
+    }
+
+    /// Module `module` was changed outside the editor's own ways (its settings, its
+    /// switch, on the editor's panel) from `before` to what the profile has now: a step,
+    /// which further changes of the same setting join until [`Self::seal`]
+    /// (`setting`: `None` for the switch, a step of its own). Whether it changed.
+    pub fn changed(
+        &mut self,
+        module: usize,
+        setting: Option<usize>,
+        before: ModuleState,
+        profile: &Profile,
+    ) -> bool {
+        let kind = setting.map_or(Kind::Toggle, Kind::Setting);
+        self.record(kind, vec![(module, before)], profile)
+    }
+
+    /// Takes the last step back, selecting what was selected when it was taken; whether
+    /// there was one.
     pub fn undo(&mut self, profile: &mut Profile) -> bool {
         if self.drag.is_some() {
             return false;
         }
         self.open = false;
-        let mut any = false;
-        while let Some(edit) = self.undo.pop() {
-            *profile.state_mut(edit.module) = edit.before.clone();
-            self.selected = Some(edit.module);
-            let more = edit.with_previous;
-            self.redo.push(edit);
-            any = true;
-            if !more {
-                break;
-            }
+        let Some(edit) = self.undo.pop() else {
+            return false;
+        };
+        for c in &edit.changes {
+            *profile.state_mut(c.module) = c.before.clone();
         }
-        any
+        self.selected.clone_from(&edit.selected);
+        self.redo.push(edit);
+        true
     }
 
-    /// Does the step last taken back again; whether there was one.
+    /// Does the step last taken back again, selecting what was selected when it was
+    /// taken; whether there was one.
     pub fn redo(&mut self, profile: &mut Profile) -> bool {
         if self.drag.is_some() {
             return false;
         }
         self.open = false;
-        let mut any = false;
-        while let Some(edit) = self.redo.pop() {
-            *profile.state_mut(edit.module) = edit.after.clone();
-            self.selected = Some(edit.module);
-            self.undo.push(edit);
-            any = true;
-            // (The steps that go with it follow it.)
-            if !self.redo.last().is_some_and(|next| next.with_previous) {
-                break;
-            }
+        let Some(edit) = self.redo.pop() else {
+            return false;
+        };
+        for c in &edit.changes {
+            *profile.state_mut(c.module) = c.after.clone();
         }
-        any
+        self.selected.clone_from(&edit.selected);
+        self.undo.push(edit);
+        true
     }
 
-    /// The editor's marks over the modules laid out: an outline around each (brighter
-    /// under the pointer and around the selected one), the lines a dragged one lines up
-    /// with, and the selected one's name and size (and why it does not show, if so).
-    /// `px` is the GUI scale: lines are a pixel or two wide.
+    /// The editor's marks over the modules laid out: the grid while it is on, an outline
+    /// around each module (brighter under the pointer and around the selected ones), the
+    /// lines a dragged one lines up with, the marquee, and the selected module's name and
+    /// size (and why it does not show, if so) when it is the only one. `px` is the GUI
+    /// scale: lines are a pixel or two wide.
     pub fn draw(&self, layout: &Layout, px: f32, measure: &dyn Measure, out: &mut HudExtras) {
         let line = if px >= 3.0 {
             2.0 / px
@@ -387,8 +828,23 @@ impl Editor {
             out.fill(x0, r.y, r.x, r.bottom(), color);
             out.fill(r.right(), r.y, x1, r.bottom(), color);
         };
+        if let Some(g) = self.grid {
+            // (A pixel wide whatever the scale: the grid stays faint.)
+            let thin = 1.0 / px.max(1.0);
+            let [w, h] = layout.screen;
+            let mut x = g;
+            while x < w {
+                out.fill(x - 0.5 * thin, 0.0, x + 0.5 * thin, h, GRID);
+                x += g;
+            }
+            let mut y = g;
+            while y < h {
+                out.fill(0.0, y - 0.5 * thin, w, y + 0.5 * thin, GRID);
+                y += g;
+            }
+        }
         for p in &layout.placed {
-            if Some(p.module) != self.selected {
+            if !self.selected.contains(&p.module) {
                 let hovered = Some(p.module) == self.hovered;
                 outline(out, p.rect, if hovered { OUTLINE_HOVERED } else { OUTLINE });
             }
@@ -403,14 +859,29 @@ impl Editor {
                 }
             }
         }
-        let Some(p) = layout
-            .placed
-            .iter()
-            .find(|p| Some(p.module) == self.selected)
+        for p in self.placed(layout) {
+            outline(out, p.rect, OUTLINE_SELECTED);
+        }
+        if let Some(r) = self.marquee() {
+            out.fill(r.x, r.y, r.right(), r.bottom(), MARQUEE_FILL);
+            let thin = 1.0 / px.max(1.0);
+            let inner = Rect {
+                x: r.x + thin,
+                y: r.y + thin,
+                w: (r.w - 2.0 * thin).max(0.0),
+                h: (r.h - 2.0 * thin).max(0.0),
+            };
+            out.fill(r.x, r.y, r.right(), inner.y, MARQUEE);
+            out.fill(r.x, inner.bottom(), r.right(), r.bottom(), MARQUEE);
+            out.fill(r.x, inner.y, inner.x, inner.bottom(), MARQUEE);
+            out.fill(inner.right(), inner.y, r.right(), inner.bottom(), MARQUEE);
+        }
+        let Some(p) = self
+            .selected()
+            .and_then(|m| layout.placed.iter().find(|p| p.module == m))
         else {
             return;
         };
-        outline(out, p.rect, OUTLINE_SELECTED);
         // Its name and size over it, or under it where there is no room above.
         let scale = if p.size[0] > 0.0 {
             p.rect.w / p.size[0]
@@ -460,9 +931,14 @@ mod tests {
     /// Two modules of 40 by 12 where the profile places them, as a frame would lay
     /// them out.
     fn layout(profile: &Profile) -> Layout {
+        laid(profile, 2)
+    }
+
+    /// The first `n` modules, 40 by 12 each, where the profile places them.
+    fn laid(profile: &Profile, n: usize) -> Layout {
         Layout {
             screen: SCREEN,
-            placed: (0..2)
+            placed: (0..n)
                 .map(|module| Placed {
                     module,
                     rect: profile
@@ -484,9 +960,16 @@ mod tests {
         p
     }
 
+    /// The two, and a third above between them: at (160, 40).
+    fn three() -> Profile {
+        let mut p = profile();
+        p.state_mut(2).placement = Placement::new(Anchor::TopLeft, 160.0, 40.0);
+        p
+    }
+
     /// Drags from one point to another, a frame laid out after each move.
     fn drag(e: &mut Editor, p: &mut Profile, from: [f32; 2], to: [f32; 2], free: bool) {
-        e.pointer_down(from, p, &layout(p));
+        e.pointer_down(from, false, p, &layout(p));
         e.pointer_moved(Some(to), free, 3.0, &layout(p), p);
         e.pointer_up(p);
     }
@@ -515,7 +998,7 @@ mod tests {
         let before = p.clone();
         drag(&mut e, &mut p, [20.0, 20.0], [50.0, 50.0], true);
         assert_eq!((e.selected(), &p), (None, &before));
-        e.pointer_down([310.0, 205.0], &p, &layout(&p));
+        e.pointer_down([310.0, 205.0], false, &p, &layout(&p));
         e.pointer_moved(Some([310.0, 205.0]), false, 3.0, &layout(&p), &mut p);
         e.pointer_up(&p);
         assert_eq!((e.selected(), &p), (Some(1), &before));
@@ -528,7 +1011,7 @@ mod tests {
     fn a_dragged_module_lines_up_unless_it_is_free_and_stays_on_the_screen() {
         let (mut e, mut p) = (Editor::new(), profile());
         // Under the other module, two units off its left edge, a unit under its bottom.
-        e.pointer_down([100.0, 100.0], &p, &layout(&p));
+        e.pointer_down([100.0, 100.0], false, &p, &layout(&p));
         e.pointer_moved(Some([302.0, 213.0]), false, 3.0, &layout(&p), &mut p);
         let r = rect(&p, 0);
         assert_eq!((r.x, r.y), (300.0, 212.0));
@@ -589,7 +1072,7 @@ mod tests {
         e.nudge(5.0, 0.0, &layout(&p), &mut p);
         assert!(!e.can_redo());
         // A click between two nudges makes them two steps.
-        e.pointer_down([310.0, 205.0], &p, &layout(&p));
+        e.pointer_down([310.0, 205.0], false, &p, &layout(&p));
         e.pointer_up(&p);
         e.nudge(5.0, 0.0, &layout(&p), &mut p);
         assert!(e.undo(&mut p));
@@ -621,7 +1104,7 @@ mod tests {
         assert_eq!(p.state(0).placement.scale, 1.5);
         // Losing the focus in a drag puts the module back, with no step.
         let before = p.clone();
-        e.pointer_down([105.0, 105.0], &p, &layout(&p));
+        e.pointer_down([105.0, 105.0], false, &p, &layout(&p));
         e.pointer_moved(Some([200.0, 200.0]), true, 3.0, &layout(&p), &mut p);
         e.cancel(&mut p);
         assert_eq!(p, before);
@@ -637,7 +1120,7 @@ mod tests {
         };
         let mut l = layout(&p);
         l.placed[0].hidden = Some(crate::Hidden::Off);
-        e.pointer_down([105.0, 8.0], &p, &l);
+        e.pointer_down([105.0, 8.0], false, &p, &l);
         e.pointer_up(&p);
         let mut marks = HudExtras::new();
         e.draw(&l, 2.0, &Sixes, &mut marks);
@@ -676,5 +1159,280 @@ mod tests {
         let (mut e, mut p) = (Editor::new(), Profile::default());
         e.reset_all(&mut p);
         assert!(!e.can_undo() && p == Profile::default());
+    }
+
+    #[test]
+    fn a_marquee_selects_what_it_touches_and_shift_adds_or_takes_away() {
+        let (mut e, mut p) = (Editor::new(), three());
+        let l = laid(&p, 3);
+        // From empty space over the first and the third: both, as the layout has them.
+        e.pointer_down([90.0, 30.0], false, &p, &l);
+        e.pointer_moved(Some([170.0, 105.0]), false, 3.0, &l, &mut p);
+        assert!(e.selecting());
+        assert_eq!(e.selection(), [0, 2]);
+        assert_eq!(
+            e.marquee(),
+            Some(Rect {
+                x: 90.0,
+                y: 30.0,
+                w: 80.0,
+                h: 75.0
+            })
+        );
+        // Drawn back smaller: only what it touches now.
+        e.pointer_moved(Some([120.0, 105.0]), false, 3.0, &l, &mut p);
+        assert_eq!(e.selection(), [0]);
+        e.pointer_up(&p);
+        assert!(!e.selecting() && e.marquee().is_none());
+        assert_eq!(e.selected(), Some(0));
+        // With Shift, a marquee over the second adds it.
+        e.pointer_down([290.0, 190.0], true, &p, &l);
+        e.pointer_moved(Some([310.0, 205.0]), false, 3.0, &l, &mut p);
+        e.pointer_up(&p);
+        assert_eq!(e.selection(), [0, 1]);
+        assert_eq!(e.selected(), None, "not one alone");
+        // Shift and a click takes one away; another adds it again, last.
+        e.pointer_down([105.0, 105.0], true, &p, &l);
+        e.pointer_up(&p);
+        assert_eq!(e.selection(), [1]);
+        e.pointer_down([105.0, 105.0], true, &p, &l);
+        e.pointer_up(&p);
+        assert_eq!(e.selection(), [1, 0]);
+        // A click on empty space selects nothing; the keys select every one shown.
+        e.pointer_down([20.0, 250.0], false, &p, &l);
+        e.pointer_up(&p);
+        assert!(e.selection().is_empty());
+        e.select_all(&l);
+        assert_eq!(e.selection(), [0, 1, 2]);
+        // Losing the focus in a marquee leaves what was selected before it.
+        e.select(&[1]);
+        e.pointer_down([20.0, 250.0], true, &p, &l);
+        e.pointer_moved(Some([170.0, 30.0]), false, 3.0, &l, &mut p);
+        assert_eq!(e.selection(), [1, 0, 2]);
+        e.cancel(&mut p);
+        assert_eq!(e.selection(), [1]);
+        // Nothing moved, and there is nothing to take back.
+        assert_eq!(p, three());
+        assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn a_selection_moves_together_snapping_by_the_box_round_it_as_one_step() {
+        let (mut e, mut p) = (Editor::new(), three());
+        e.select(&[0, 2]);
+        // Picked up by the first, five units into it: the box round both is from
+        // (100, 40) to (200, 112), held 5 by 65 units into it.
+        e.pointer_down([105.0, 105.0], false, &p, &laid(&p, 3));
+        assert_eq!(e.selection(), [0, 2], "still both");
+        // The box's right edge comes 1.5 units from the second module's left edge: it
+        // meets it, and both go along.
+        e.pointer_moved(Some([206.5, 150.0]), false, 3.0, &laid(&p, 3), &mut p);
+        let l = laid(&p, 3);
+        assert_eq!((l.placed[0].rect.x, l.placed[0].rect.y), (200.0, 145.0));
+        assert_eq!((l.placed[2].rect.x, l.placed[2].rect.y), (260.0, 85.0));
+        assert_eq!(
+            e.guides,
+            [Guide::Vertical {
+                x: 300.0,
+                y0: 85.0,
+                y1: 212.0
+            }]
+        );
+        // Past the screen's edge the box stops at it, both on the screen.
+        e.pointer_moved(Some([600.0, 150.0]), true, 3.0, &laid(&p, 3), &mut p);
+        let l = laid(&p, 3);
+        assert_eq!(
+            (l.placed[0].rect.x, l.placed[2].rect.right()),
+            (380.0, 480.0)
+        );
+        e.pointer_up(&p);
+        // Each from its own ninth.
+        assert_eq!(p.state(0).placement.anchor, Anchor::Right);
+        assert_eq!(p.state(2).placement.anchor, Anchor::Right);
+        // One step back puts both where they were, selected.
+        assert!(e.undo(&mut p));
+        assert_eq!(p, three());
+        assert_eq!(e.selection(), [0, 2]);
+        assert!(!e.can_undo());
+        // A click (no drag) on one of several leaves it selected alone.
+        e.pointer_down([105.0, 105.0], false, &p, &laid(&p, 3));
+        e.pointer_up(&p);
+        assert_eq!(e.selection(), [0]);
+        assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn the_wheel_the_arrows_the_right_button_and_r_act_on_the_whole_selection() {
+        let (mut e, mut p) = (Editor::new(), three());
+        e.select(&[0, 1]);
+        // The wheel over one of them: both larger, each about its own anchor.
+        e.scale(Some([105.0, 105.0]), 0.5, &laid(&p, 3), &mut p);
+        let scales = [0, 1, 2].map(|m| p.state(m).placement.scale);
+        assert_eq!(scales, [1.5, 1.5, 1.0]);
+        assert_eq!(p.state(0).placement.offset, [100.0, 100.0]);
+        // Nudged together (Shift: ten units); against the screen's edge the box
+        // stops, the two as far apart as they were.
+        e.nudge_toward([1.0, 0.0], true, &laid(&p, 3), &mut p);
+        let l = laid(&p, 3);
+        assert_eq!((l.placed[0].rect.x, l.placed[1].rect.x), (110.0, 310.0));
+        e.nudge(0.0, 100.0, &laid(&p, 3), &mut p);
+        let l = laid(&p, 3);
+        assert_eq!(
+            (l.placed[0].rect.y, l.placed[1].rect.bottom()),
+            (152.0, 270.0)
+        );
+        // The right button over one of them: both on, as the first was not.
+        e.toggle(Some([115.0, 160.0]), &laid(&p, 3), &mut p);
+        assert!(p.state(0).enabled && p.state(1).enabled && !p.state(2).enabled);
+        // Over one not selected: that one, alone.
+        e.toggle(Some([165.0, 45.0]), &laid(&p, 3), &mut p);
+        assert_eq!(e.selection(), [2]);
+        assert!(p.state(2).enabled);
+        // R: the selected ones back where they stand by default.
+        e.select(&[0, 1]);
+        e.reset(&mut p);
+        for m in [0, 1] {
+            assert_eq!(p.state(m).placement, MODULES[m].default_placement());
+        }
+        // Each a step: R, the two right clicks, the nudges on end, the wheel.
+        for _ in 0..4 {
+            assert!(e.undo(&mut p));
+        }
+        let mut sized = three();
+        sized.state_mut(0).placement.scale = 1.5;
+        sized.state_mut(1).placement.scale = 1.5;
+        assert_eq!(p, sized);
+        assert!(e.undo(&mut p) && !e.can_undo());
+        assert_eq!(p, three());
+    }
+
+    #[test]
+    fn selected_modules_line_up_and_spread_out_with_equal_gaps() {
+        let (mut e, mut p) = (Editor::new(), three());
+        let x = |p: &Profile, m: usize| laid(p, 3).placed[m].rect.x;
+        let y = |p: &Profile, m: usize| laid(p, 3).placed[m].rect.y;
+        // Two: lined up, but not spread out.
+        e.select(&[0, 1]);
+        assert!(!e.can_distribute(&laid(&p, 3)));
+        e.distribute(true, &laid(&p, 3), &mut p);
+        assert!(!e.can_undo(), "three or more");
+        e.align(Align::Right, &laid(&p, 3), &mut p);
+        assert_eq!((x(&p, 0), x(&p, 1), y(&p, 0)), (300.0, 300.0, 100.0));
+        // The box from 100 to 212 down: both in its middle.
+        e.align(Align::Middle, &laid(&p, 3), &mut p);
+        assert_eq!((y(&p, 0), y(&p, 1)), (150.0, 150.0));
+        assert!(e.undo(&mut p));
+        assert!(e.undo(&mut p) && !e.can_undo());
+        assert_eq!(p, three());
+        // Three across: the first (from 100) and the last (to 340) stay, the one between
+        // goes where the gaps are equal.
+        e.select_all(&laid(&p, 3));
+        assert!(e.can_distribute(&laid(&p, 3)));
+        e.distribute(true, &laid(&p, 3), &mut p);
+        assert_eq!((x(&p, 0), x(&p, 2), x(&p, 1)), (100.0, 200.0, 300.0));
+        // Down, in the order of their middles: the third, the first, the second.
+        e.distribute(false, &laid(&p, 3), &mut p);
+        assert_eq!((y(&p, 2), y(&p, 0), y(&p, 1)), (40.0, 120.0, 200.0));
+        // The other ways of lining up.
+        e.align(Align::Bottom, &laid(&p, 3), &mut p);
+        assert_eq!([0, 1, 2].map(|m| y(&p, m)), [200.0; 3]);
+        e.align(Align::Left, &laid(&p, 3), &mut p);
+        assert_eq!([0, 1, 2].map(|m| x(&p, m)), [100.0; 3]);
+        assert!(e.undo(&mut p) && e.undo(&mut p));
+        e.align(Align::Top, &laid(&p, 3), &mut p);
+        assert_eq!([0, 1, 2].map(|m| y(&p, m)), [40.0; 3]);
+        e.align(Align::Centre, &laid(&p, 3), &mut p);
+        assert_eq!([0, 1, 2].map(|m| x(&p, m)), [200.0; 3]);
+        // Every one a step of its own.
+        let mut steps = 0;
+        while e.undo(&mut p) {
+            steps += 1;
+        }
+        assert_eq!((steps, &p), (4, &three()));
+    }
+
+    #[test]
+    fn with_the_grid_on_drags_and_nudges_go_by_its_lines() {
+        let (mut e, mut p) = (Editor::new(), profile());
+        e.set_grid(Some(8.0));
+        assert_eq!(e.grid(), Some(8.0));
+        // Held at (117, 113), far from any other line: the left edge goes 3 units onto
+        // a line (the right is as far from one, but second), the top 1.
+        drag(&mut e, &mut p, [105.0, 105.0], [122.0, 118.0], false);
+        assert_eq!((rect(&p, 0).x, rect(&p, 0).y), (120.0, 112.0));
+        // The other module's left edge within reach wins across; down, the bottom edge
+        // is nearer a line than the top.
+        drag(&mut e, &mut p, [125.0, 115.0], [307.0, 150.0], false);
+        assert_eq!((rect(&p, 0).x, rect(&p, 0).y), (300.0, 148.0));
+        // Free: where it is held.
+        drag(&mut e, &mut p, [305.0, 150.0], [306.0, 153.0], true);
+        assert_eq!((rect(&p, 0).x, rect(&p, 0).y), (301.0, 151.0));
+        // The arrows: to the next line (its left edge), Shift the fourth.
+        e.nudge_toward([1.0, 0.0], false, &layout(&p), &mut p);
+        assert_eq!(rect(&p, 0).x, 304.0);
+        e.nudge_toward([1.0, 0.0], false, &layout(&p), &mut p);
+        e.nudge_toward([0.0, -1.0], true, &layout(&p), &mut p);
+        assert_eq!((rect(&p, 0).x, rect(&p, 0).y), (312.0, 120.0));
+        // The grid off: a unit.
+        e.set_grid(None);
+        e.nudge_toward([-1.0, 0.0], false, &layout(&p), &mut p);
+        assert_eq!(rect(&p, 0).x, 311.0);
+        // It is drawn while it is on: a line every 8 units, 59 across and 33 down.
+        let count = |e: &Editor, p: &Profile, color| {
+            let mut marks = HudExtras::new();
+            e.draw(&layout(p), 2.0, &Sixes, &mut marks);
+            marks.quads().iter().filter(|q| q.color == color).count()
+        };
+        assert_eq!(count(&e, &p, GRID), 0);
+        e.set_grid(Some(8.0));
+        assert_eq!(count(&e, &p, GRID), 92);
+        e.set_grid(Some(0.0));
+        assert_eq!(e.grid(), None);
+        // A marquee: its ground and four sides.
+        e.pointer_down([10.0, 10.0], false, &p, &layout(&p));
+        e.pointer_moved(Some([50.0, 40.0]), false, 3.0, &layout(&p), &mut p);
+        let marquee = (count(&e, &p, MARQUEE_FILL), count(&e, &p, MARQUEE));
+        assert_eq!(marquee, (1, 4));
+        e.pointer_up(&p);
+        assert_eq!(count(&e, &p, MARQUEE), 0);
+    }
+
+    #[test]
+    fn a_setting_changed_on_end_is_one_step_until_sealed() {
+        let (mut e, mut p) = (Editor::new(), profile());
+        assert!(!MODULES[0].settings().is_empty());
+        e.select(&[0]);
+        let set = |p: &mut Profile, v: usize| {
+            let before = p.state(0).clone();
+            p.state_mut(0).values[0] = v;
+            before
+        };
+        // A slider dragged: one step.
+        for v in [3, 4, 5] {
+            let before = set(&mut p, v);
+            assert!(e.changed(0, Some(0), before, &p));
+        }
+        e.seal();
+        let before = set(&mut p, 6);
+        e.changed(0, Some(0), before, &p);
+        // The switch, on and off: a step each.
+        for on in [true, false] {
+            let before = p.state(0).clone();
+            p.state_mut(0).enabled = on;
+            e.changed(0, None, before, &p);
+        }
+        // Taken back, each selects what was selected then.
+        e.select(&[]);
+        assert!(e.undo(&mut p) && p.state(0).enabled);
+        assert_eq!(e.selection(), [0]);
+        assert!(e.undo(&mut p) && !p.state(0).enabled);
+        assert!(e.undo(&mut p));
+        assert_eq!(p.state(0).values[0], 5);
+        assert!(e.undo(&mut p) && !e.can_undo());
+        assert_eq!(p, profile());
+        // Nothing changed: no step.
+        let before = p.state(0).clone();
+        assert!(!e.changed(0, Some(0), before, &p));
+        assert!(!e.can_undo() && e.can_redo());
     }
 }

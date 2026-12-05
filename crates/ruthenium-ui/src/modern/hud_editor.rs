@@ -1,7 +1,8 @@
-//! The HUD editor's card: two glass pills (Reset All, Done) over two lines saying what
+//! The HUD editor's card: two glass pills (Reset All, Done) over three lines saying what
 //! the pointer and the keys do, in the middle of the window, where modules are least
-//! likely to stand. Nothing else of the editor is Ruthenium's menus': the modules, their
-//! outlines and the guides are drawn with the HUD, which stays as sharp as in the world.
+//! likely to stand (beside the editor's panel, [`super::HudPanel`], when the middle is
+//! under it). The modules, their outlines, the guides and the grid are drawn with the
+//! HUD, which stays as sharp as in the world.
 
 use super::{ButtonStates, Rect, SOFT, ShapeList, Text, UiScale, draw_button};
 use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
@@ -18,9 +19,10 @@ const LINE: f32 = 20.0;
 /// Darker than the menus' cards: the world behind it is not veiled.
 const TINT: [f32; 4] = [0.04, 0.05, 0.10, 0.5];
 
-const HINTS: [&str; 2] = [
-    "Drag to move    Scroll to resize    Right-click to show or hide",
-    "Arrows nudge    R resets    Ctrl+Z undoes    Alt drags freely    Esc is done",
+const HINTS: [&str; 3] = [
+    "Drag to move    Drag on empty space or Shift+click to select more",
+    "Scroll resizes    Right-click shows or hides    Arrows nudge    R resets",
+    "G grid    H panel    Ctrl+F search    Ctrl+Z undoes    Esc is done",
 ];
 
 /// The card's pills, in their order.
@@ -45,6 +47,8 @@ pub struct HudEditorBar {
     buttons: [Rect; 2],
     labels: Vec<Text>,
     hints: Vec<Text>,
+    /// What the card keeps clear of, if it can: the panel.
+    avoid: Option<Rect>,
 }
 
 impl HudEditorBar {
@@ -66,6 +70,7 @@ impl HudEditorBar {
             }; 2],
             labels: Vec::new(),
             hints: Vec::new(),
+            avoid: None,
         };
         bar.layout(scale, fonts);
         bar
@@ -98,10 +103,31 @@ impl HudEditorBar {
             w,
             h,
         };
-        let left = 0.5 * (scale.width - pills);
+        // Over the panel, it stands in the middle of the room beside it instead.
+        if let Some(a) = self.avoid
+            && self.card.x < a.x + a.w
+            && a.x < self.card.x + w
+        {
+            let (left, right) = if a.x + 0.5 * a.w < 0.5 * scale.width {
+                (a.x + a.w, scale.width)
+            } else {
+                (0.0, a.x)
+            };
+            self.card.x = (0.5 * (left + right - w)).clamp(0.0, (scale.width - w).max(0.0));
+        }
+        let left = self.card.x + 0.5 * (w - pills);
         for (i, r) in self.buttons.iter_mut().enumerate() {
             r.x = left + i as f32 * (BUTTON_W + GAP);
             r.y = self.card.y + PAD;
+        }
+    }
+
+    /// Keeps the card clear of `avoid` (the panel; `None`: hidden), if the window has
+    /// room beside it.
+    pub fn avoid(&mut self, avoid: Option<Rect>, fonts: &Fonts) {
+        if self.avoid != avoid {
+            self.avoid = avoid;
+            self.layout(self.scale, fonts);
         }
     }
 
@@ -174,6 +200,30 @@ mod tests {
         assert_eq!(bar.button(0), Some(HudEditorButton::ResetAll));
         assert_eq!(bar.button(1), Some(HudEditorButton::Done));
         assert_eq!(bar.button(2), None);
+        // A panel under the middle: the card stands in the room beside it, pills and all.
+        let panel = Rect {
+            x: scale.width - 16.0 - 400.0,
+            y: 16.0,
+            w: 400.0,
+            h: scale.height - 32.0,
+        };
+        let wide = UiScale::new(1280, 1024);
+        bar.layout(wide, &fonts);
+        let panel = Rect {
+            x: wide.width - 16.0 - 400.0,
+            ..panel
+        };
+        bar.avoid(Some(panel), &fonts);
+        let c = bar.card;
+        assert!(c.x + c.w <= panel.x + 1e-3, "{c:?} {panel:?}");
+        assert!(c.contains(bar.buttons[0].x, bar.buttons[0].y));
+        assert!(c.contains(bar.buttons[1].x + bar.buttons[1].w - 1.0, bar.buttons[1].y));
+        // On the left, it goes right; on a wide window it stays in the middle.
+        bar.avoid(Some(Rect { x: 16.0, ..panel }), &fonts);
+        assert!(bar.card.x >= 416.0 - 1e-3, "{:?}", bar.card);
+        bar.layout(scale, &fonts);
+        assert!((bar.card.x + 0.5 * bar.card.w - 0.5 * scale.width).abs() < 1e-3);
+        bar.avoid(None, &fonts);
         // A window lower than the card: it starts at the top.
         bar.layout(UiScale::new(1280, 64), &fonts);
         assert_eq!(bar.card.y, 0.0);

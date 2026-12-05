@@ -1827,6 +1827,7 @@ impl Menu {
             || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
             || self.hub_wants_text()
+            || self.hud_editor_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -2501,9 +2502,7 @@ impl Menu {
                 return None;
             }
             Screen::HudEditor => {
-                if down {
-                    self.hud_editor_key(scancode, repeat, shift, shortcut);
-                }
+                self.hud_editor_key(scancode, down, repeat, shift, shortcut);
                 return None;
             }
             Screen::Hub => {
@@ -2712,6 +2711,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Hub) {
             self.hub_text(text);
+        }
+        if matches!(self.screen, Screen::HudEditor) {
+            self.hud_editor_text(text);
         }
         self.validate_form();
     }
@@ -3263,6 +3265,7 @@ impl Menu {
         }
         let mut settings_ev = None;
         let mut hub_ev = None;
+        let mut hud_editor_ev = None;
         // The bed screen's Leave Bed, over the chat, where vanilla's is at the HUD's scale.
         let bed = matches!(&self.screen, Screen::Chat(c) if c.in_bed());
         if bed {
@@ -3286,8 +3289,14 @@ impl Menu {
             // Only the veil, going.
             Screen::Respawning => {}
             Screen::HudEditor => {
-                self.mods
-                    .draw_bar(pointer, dt, atlas, &mut self.shapes, &mut self.text);
+                hud_editor_ev = self.mods.draw_hud_editor(
+                    pointer,
+                    dt,
+                    (atlas, &self.fonts),
+                    symbols,
+                    &mut self.shapes,
+                    &mut self.text,
+                );
             }
             Screen::Hub => {
                 hub_ev = self.mods.draw_hub(
@@ -3395,6 +3404,9 @@ impl Menu {
         }
         if let Some(e) = hub_ev {
             self.hub_event(e);
+        }
+        if let Some(e) = hud_editor_ev {
+            self.hud_editor_panel_event(e);
         }
         self.hub_icons(renderer);
         let missing = self.text.take_missing();

@@ -869,7 +869,12 @@ impl TextList {
 
     /// Multiplies the opacity of every glyph so far by `k`.
     pub fn fade_all(&mut self, k: f32) {
-        for q in &mut self.quads {
+        self.fade_from(0, k);
+    }
+
+    /// Multiplies the opacity of the glyphs from the `from`-th on by `k`.
+    pub fn fade_from(&mut self, from: usize, k: f32) {
+        for q in self.quads.iter_mut().skip(from) {
             q.clip.opacity *= k;
         }
     }

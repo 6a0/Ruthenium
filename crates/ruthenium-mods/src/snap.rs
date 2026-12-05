@@ -1,6 +1,7 @@
 //! Snapping for the HUD editor: a module being dragged takes the place nearest to where
 //! it is held at which one of its edges or its middle lines up with an edge or the
-//! middle of the screen or of another module.
+//! middle of the screen or of another module. While the editor's grid is on, a module
+//! with nothing of that within reach puts its nearer edge on a line of the grid instead.
 
 use crate::place::Rect;
 
@@ -49,9 +50,26 @@ fn nearest(
     best
 }
 
+/// How far a module with these two edges moves for the nearer one to lie on a line of a
+/// grid `size` units apart (the lines start at the screen's top left corner).
+fn to_grid(edges: [f32; 2], size: f32) -> f32 {
+    edges
+        .into_iter()
+        .map(|e| (e / size).round() * size - e)
+        .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0)
+}
+
 /// Where `moving` goes among `others` on a screen of `screen`: within `reach` units of a
-/// line-up it takes it, each way on its own.
-pub fn snap(moving: Rect, others: &[Rect], screen: [f32; 2], reach: f32) -> Snapped {
+/// line-up it takes it, each way on its own; else, with a `grid` of so many units, its
+/// nearer edge goes onto the grid's nearest line.
+pub fn snap(
+    moving: Rect,
+    others: &[Rect],
+    screen: [f32; 2],
+    reach: f32,
+    grid: Option<f32>,
+) -> Snapped {
     let across = |r: &Rect| [r.x, r.x + 0.5 * r.w, r.right()];
     let down = |r: &Rect| [r.y, r.y + 0.5 * r.h, r.bottom()];
     let mut out = Snapped {
@@ -71,11 +89,16 @@ pub fn snap(moving: Rect, others: &[Rect], screen: [f32; 2], reach: f32) -> Snap
         others.iter().map(|o| (down(o), [o.x, o.right()])),
         reach,
     );
-    if let Some((d, _, _)) = x {
-        out.x += d;
+    let grid = grid.filter(|g| *g > 0.0);
+    match (x, grid) {
+        (Some((d, _, _)), _) => out.x += d,
+        (None, Some(g)) => out.x += to_grid([moving.x, moving.right()], g),
+        (None, None) => {}
     }
-    if let Some((d, _, _)) = y {
-        out.y += d;
+    match (y, grid) {
+        (Some((d, _, _)), _) => out.y += d,
+        (None, Some(g)) => out.y += to_grid([moving.y, moving.bottom()], g),
+        (None, None) => {}
     }
     // The lines reach from the module, where it now is, to what it lined up with.
     if let Some((_, line, with)) = x {
@@ -113,7 +136,7 @@ mod tests {
     #[test]
     fn edges_and_the_middle_of_the_screen_take_a_module_near_them() {
         // Two units from the left edge, far from anything up and down.
-        let s = snap(rect(2.0, 100.0), &[], SCREEN, 3.0);
+        let s = snap(rect(2.0, 100.0), &[], SCREEN, 3.0, None);
         assert_eq!((s.x, s.y), (0.0, 100.0));
         assert_eq!(
             s.guides,
@@ -124,7 +147,7 @@ mod tests {
             }]
         );
         // Its middle near the screen's, its bottom near the screen's.
-        let s = snap(rect(221.5, 256.0), &[], SCREEN, 3.0);
+        let s = snap(rect(221.5, 256.0), &[], SCREEN, 3.0, None);
         assert_eq!((s.x, s.y), (220.0, 258.0));
         assert_eq!(s.guides.len(), 2);
         assert_eq!(
@@ -136,7 +159,7 @@ mod tests {
             }
         );
         // Out of reach: where it is held.
-        let s = snap(rect(4.0, 100.0), &[], SCREEN, 3.0);
+        let s = snap(rect(4.0, 100.0), &[], SCREEN, 3.0, None);
         assert_eq!((s.x, s.y, s.guides.len()), (4.0, 100.0, 0));
     }
 
@@ -145,7 +168,7 @@ mod tests {
         let other = rect(100.0, 50.0);
         // Under the other, a unit to the right of its left edge: left edges line up, and
         // its top takes the other's bottom.
-        let s = snap(rect(101.0, 63.5), &[other], SCREEN, 3.0);
+        let s = snap(rect(101.0, 63.5), &[other], SCREEN, 3.0, None);
         assert_eq!((s.x, s.y), (100.0, 62.0));
         assert_eq!(
             s.guides,
@@ -163,12 +186,35 @@ mod tests {
             ]
         );
         // Beside it: its left edge on the other's right, the middles level.
-        let s = snap(rect(141.0, 51.0), &[other], SCREEN, 3.0);
+        let s = snap(rect(141.0, 51.0), &[other], SCREEN, 3.0, None);
         assert_eq!((s.x, s.y), (140.0, 50.0));
         // The nearest wins: half a unit from the other's left edge, two from the
         // screen's third... there is no such line; one and a half from the screen's edge.
         let near_edge = rect(1.0, 50.0);
-        let s = snap(rect(1.5, 80.0), &[near_edge], SCREEN, 3.0);
+        let s = snap(rect(1.5, 80.0), &[near_edge], SCREEN, 3.0, None);
         assert_eq!(s.x, 1.0);
+    }
+
+    #[test]
+    fn the_grid_takes_the_nearer_edge_where_nothing_else_is_near() {
+        // Far from the screen's lines and from the other: the left edge is 2 from a
+        // line of 8 (at 104), and so is the right edge (from 144): the left goes, the
+        // first of the two; down, the top is 1 past 96, nearer than the bottom.
+        let other = rect(300.0, 200.0);
+        let s = snap(rect(102.0, 97.0), &[other], SCREEN, 3.0, Some(8.0));
+        assert_eq!((s.x, s.y, s.guides.len()), (104.0, 96.0, 0));
+        // The right edge nearer a line than the left: it goes onto it.
+        let s = snap(rect(103.0, 98.0), &[other], SCREEN, 3.0, Some(16.0));
+        assert_eq!((s.x + 40.0, s.y), (144.0, 96.0));
+        // Within reach of the other's left edge, that wins across; down, the grid takes
+        // the bottom edge (2.5 from 160).
+        let s = snap(rect(301.5, 150.5), &[other], SCREEN, 3.0, Some(32.0));
+        assert_eq!((s.x, s.y), (300.0, 148.0));
+        assert_eq!(s.guides.len(), 1);
+        // No grid (or none of any size): where it is held.
+        for grid in [None, Some(0.0)] {
+            let s = snap(rect(102.0, 97.0), &[other], SCREEN, 3.0, grid);
+            assert_eq!((s.x, s.y), (102.0, 97.0));
+        }
     }
 }

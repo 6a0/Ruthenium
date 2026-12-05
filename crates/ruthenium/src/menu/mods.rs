@@ -9,6 +9,12 @@
 //! Escape closes it; the profile is saved a moment after a change, when the editor
 //! closes and when the client ends.
 //!
+//! The editor has a panel at one side ([`HudPanel`]): with nothing selected, every
+//! module under a search; with one, its switch and settings, as Ruthenium Options has
+//! them; with several, buttons that line them up and spread them out. What is changed
+//! there is a step of the editor's undo. Its grid and whether the panel shows are the
+//! player's, kept in the settings ([`crate::settings::HudEditorOptions`]).
+//!
 //! Right Shift, while no binding is on that key, opens Ruthenium Options from the world
 //! (as its button on the Game Menu does from there) and closes it again, and closes the
 //! editor too.
@@ -20,8 +26,9 @@ use ruthenium_mods::module::{by_id, hidden};
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
 use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
-    Category, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES, ParseError,
-    Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
+    Align, Category, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES,
+    ModuleState, ParseError, Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
+    module_matches,
 };
 use ruthenium_mods::{JoinedServer, LocalTime, Trackpad};
 use ruthenium_protocol::text::Lang;
@@ -29,9 +36,9 @@ use ruthenium_render::Renderer;
 use ruthenium_sim::input::Key;
 use ruthenium_sim::keybinds::{Action, key_display};
 use ruthenium_ui::modern::{
-    ControlSpec, HubEvent, HubKey, HubScreen, HubSpec, HubTab, HudEditorBar, HudEditorButton,
-    Key as MenuKey, ModuleSpec, SectionSpec, SettingSpec, SettingsEvent, ShapeList, Symbol,
-    UiScale,
+    Arrange, ControlSpec, Ease, GRID_SIZES, HubEvent, HubKey, HubScreen, HubSpec, HubTab,
+    HudEditorBar, HudEditorButton, HudPanel, HudPanelEvent, HudPanelSpec, Key as MenuKey,
+    ModuleSpec, PanelModule, SectionSpec, SettingSpec, SettingsEvent, ShapeList, Symbol, UiScale,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{GlyphAtlas, TextList};
@@ -40,17 +47,22 @@ mod profiles;
 pub use profiles::profile_stem_ok;
 
 use super::{
-    Menu, SAVE_AFTER, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
+    Menu, SAVE_AFTER, SCANCODE_A, SCANCODE_BACKSPACE, SCANCODE_DELETE, SCANCODE_DOWN, SCANCODE_END,
     SCANCODE_ESCAPE, SCANCODE_HOME, SCANCODE_KP_ENTER, SCANCODE_LEFT, SCANCODE_PAGE_DOWN,
-    SCANCODE_PAGE_UP, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_SPACE, SCANCODE_UP, Screen,
+    SCANCODE_PAGE_UP, SCANCODE_RETURN, SCANCODE_RIGHT, SCANCODE_SPACE, SCANCODE_TAB, SCANCODE_UP,
+    Screen,
 };
 
-/// SDL scancodes: the editor's own key, undo and redo, reset; Alt and Control.
+/// SDL scancodes: the editor's own key, undo and redo, reset, search, the grid and the
+/// panel; Alt and Control.
 pub(super) const SCANCODE_RIGHT_SHIFT: u32 = 229;
 const SCANCODE_R: u32 = 21;
-/// Ruthenium Options' search: Ctrl+F finds it, Ctrl+A selects its words, Ctrl+V pastes.
-const SCANCODE_A: u32 = 4;
+/// Ruthenium Options' search: Ctrl+F finds it, Ctrl+A (`SCANCODE_A`, the menu's) selects
+/// its words, Ctrl+V pastes. In the HUD editor Ctrl+A selects every module, Ctrl+F the
+/// panel's search, G the grid and H the panel.
 const SCANCODE_F: u32 = 9;
+const SCANCODE_G: u32 = 10;
+const SCANCODE_H: u32 = 11;
 const SCANCODE_V: u32 = 25;
 const SCANCODE_Y: u32 = 28;
 const SCANCODE_Z: u32 = 29;
@@ -60,9 +72,9 @@ const SHIFT: [u32; 2] = [225, 229];
 
 /// How near, in pixels, a dragged module's lines come to another's before they meet.
 const SNAP_PIXELS: f32 = 8.0;
-/// The arrow keys' step in GUI units, and with Shift.
-const NUDGE: f32 = 1.0;
-const NUDGE_FAR: f32 = 10.0;
+/// How much of the editor's card shows while modules are dragged, and how fast it fades.
+const BAR_DRAGGED: f32 = 0.2;
+const BAR_FADE_TAU: f32 = 0.06;
 /// A choice of more options than this is set with a slider: its row has no room for
 /// them side by side.
 const SEGMENTS: usize = 4;
@@ -150,8 +162,27 @@ pub(super) struct Mods {
     editor: Editor,
     /// Where the last frame laid the modules out.
     layout: Layout,
-    /// The editor's card, while the editor is open.
+    /// The editor's card and panel, while the editor is open.
     bar: Option<HudEditorBar>,
+    panel: Option<HudPanel>,
+    /// What the panel shows of each module (its switch, settings and words): what
+    /// changes elsewhere (an undo, the right button) is shown anew. And the selection it
+    /// shows.
+    panel_seen: Vec<ModuleState>,
+    panel_selection: Vec<usize>,
+    /// The panel is to pick its side again (the selection changed, or a drag ended),
+    /// once nothing is being dragged; modules were dragged or selected last frame.
+    panel_follow: bool,
+    panel_busy: bool,
+    /// The left button went down on the panel: it goes up there too.
+    panel_pressed: bool,
+    /// How much of the card shows: it fades while modules are dragged.
+    bar_fade: Ease,
+    /// The GUI's size in its units, as the last frame had it.
+    gui: [f32; 2],
+    /// A module's words being set on a form from the editor, the module as it was: the
+    /// editor comes back when the form closes, and the change is a step of its own.
+    editor_text: Option<ModuleState>,
     /// Ruthenium Options, while it is open.
     hub: Option<HubScreen>,
     /// Its key opened it from the world (not its button on the Game Menu): it closes
@@ -221,6 +252,15 @@ impl Mods {
             editor: Editor::new(),
             layout: Layout::default(),
             bar: None,
+            panel: None,
+            panel_seen: Vec::new(),
+            panel_selection: Vec::new(),
+            panel_follow: false,
+            panel_busy: false,
+            panel_pressed: false,
+            bar_fade: Ease { value: 1.0 },
+            gui: [1.0, 1.0],
+            editor_text: None,
             hub: None,
             hub_over_world: false,
             hub_query: String::new(),
@@ -312,22 +352,42 @@ impl Mods {
         self.changed = None;
     }
 
-    /// Draws the editor's card, lit where the pointer (UI units) is.
-    pub(super) fn draw_bar(
+    /// Draws the editor's card and panel, lit where the pointer (UI units) is, with the
+    /// modules' symbols' texture; both fade while modules are dragged, and the card waits
+    /// while a colour picker shows. What a slider dragged on the panel changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_hud_editor(
         &mut self,
         pointer: Option<(f32, f32)>,
         dt: f32,
-        atlas: Option<&GlyphAtlas>,
+        (atlas, fonts): (Option<&GlyphAtlas>, &ruthenium_ui::text::Fonts),
+        symbols: Option<u32>,
         shapes: &mut ShapeList,
         text: &mut TextList,
-    ) {
-        let Some(bar) = &mut self.bar else {
-            return;
+    ) -> Option<HudPanelEvent> {
+        let (Some(bar), Some(panel)) = (&mut self.bar, &mut self.panel) else {
+            return None;
         };
-        let hit = pointer.and_then(|(x, y)| bar.hit(x, y));
-        bar.states.hover(hit.filter(|_| !self.editor.dragging()));
+        let busy = self.editor.dragging() || self.editor.selecting();
+        let e = panel.pointer(pointer.filter(|_| !busy));
+        panel.update(dt, busy, fonts);
+        let faded = if busy { BAR_DRAGGED } else { 1.0 };
+        self.bar_fade.step(faded, dt, BAR_FADE_TAU, BAR_FADE_TAU);
+        bar.avoid((!panel.hidden()).then(|| panel.rect()), fonts);
+        let hit = pointer
+            .filter(|&(x, y)| !busy && !panel.covers(x, y))
+            .and_then(|(x, y)| bar.hit(x, y));
+        bar.states.hover(hit);
         bar.states.update(dt);
-        bar.draw(shapes, text, atlas);
+        // (Under a colour picker the card would only show through: it waits.)
+        if panel.picker().is_none() {
+            let from = (shapes.shapes().len(), text.quads().len());
+            bar.draw(shapes, text, atlas);
+            shapes.fade_from(from.0, self.bar_fade.value);
+            text.fade_from(from.1, self.bar_fade.value);
+        }
+        panel.draw(shapes, text, atlas, symbols);
+        e
     }
 
     /// Draws Ruthenium Options, the pointer (UI units) followed, with the logo's and the
@@ -428,6 +488,12 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize, text: &str) -> S
         control,
         value,
     }
+}
+
+/// The place of the grid's size `size` (GUI pixels) in [`GRID_SIZES`] (8's, for one
+/// it cannot have).
+fn grid_place(size: u32) -> usize {
+    GRID_SIZES.iter().position(|&s| s == size).unwrap_or(1)
 }
 
 /// Development: fills `spec` up to eighty modules in six categories with stand-ins.
@@ -626,6 +692,10 @@ impl Menu {
         if let Some(bar) = &mut m.bar {
             bar.states.cancel();
         }
+        if let Some(panel) = &mut m.panel {
+            panel.cancel();
+        }
+        m.panel_pressed = false;
         if let Some(hub) = &mut m.hub {
             hub.cancel();
         }
@@ -638,6 +708,10 @@ impl Menu {
         if let Some(bar) = &mut self.mods.bar {
             bar.layout(scale, &self.fonts);
         }
+        if let Some(panel) = &mut self.mods.panel {
+            panel.layout(scale, &self.fonts);
+            self.mods.panel_follow = true;
+        }
         if let Some(hub) = &mut self.mods.hub {
             hub.layout(scale, &self.fonts);
         }
@@ -647,6 +721,9 @@ impl Menu {
     pub(super) fn mods_motion(&mut self, still: bool) {
         if let Some(bar) = &mut self.mods.bar {
             bar.states.set_reduce_motion(still);
+        }
+        if let Some(panel) = &mut self.mods.panel {
+            panel.set_reduce_motion(still);
         }
         if let Some(hub) = &mut self.mods.hub {
             hub.set_reduce_motion(still);
@@ -1056,13 +1133,80 @@ impl Menu {
         self.hub_gone();
         self.pause = None;
         self.game.release(self.session.as_ref());
+        let still = self.settings.settings.reduce_motion;
         let mut bar = HudEditorBar::new(scale, &self.fonts);
-        bar.states
-            .set_reduce_motion(self.settings.settings.reduce_motion);
+        bar.states.set_reduce_motion(still);
         self.mods.bar = Some(bar);
         self.mods.editor = Editor::new();
-        self.mods.wheel = 0.0;
+        let options = self.settings.settings.hud_editor;
+        self.mods
+            .editor
+            .set_grid(options.grid.then_some(options.grid_size as f32));
+        let spec = HudPanelSpec {
+            modules: (0..MODULES.len())
+                .map(|i| self.hud_editor_module(i))
+                .collect(),
+            colour_presets: ruthenium_mods::colour::PRESETS
+                .iter()
+                .map(|&(name, c)| (name.to_owned(), c))
+                .collect(),
+            recent_colours: self.settings.settings.recent_colours.clone(),
+            grid: options.grid,
+            grid_size: grid_place(options.grid_size),
+        };
+        let mut panel = HudPanel::new(scale, &self.fonts, spec, !options.panel);
+        panel.set_reduce_motion(still);
+        let m = &mut self.mods;
+        m.panel = Some(panel);
+        m.panel_seen = (0..MODULES.len())
+            .map(|i| m.profile.state(i).clone())
+            .collect();
+        m.panel_selection.clear();
+        m.panel_follow = true;
+        m.panel_busy = false;
+        m.panel_pressed = false;
+        m.bar_fade = Ease { value: 1.0 };
+        m.editor_text = None;
+        m.wheel = 0.0;
         self.screen = Screen::HudEditor;
+    }
+
+    /// Back in the editor as it was, from the form that set a module's words.
+    fn hud_editor_back(&mut self) {
+        self.pause = None;
+        self.game.release(self.session.as_ref());
+        self.screen = Screen::HudEditor;
+    }
+
+    /// Module `i` as the editor's panel shows it: as the profile has it, and what keeps
+    /// it hidden on this server.
+    fn hud_editor_module(&self, i: usize) -> PanelModule {
+        let reduced_debug_info = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.scene().frame().is_some_and(|f| f.hud.reduced_debug_info));
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info,
+            server: &self.mods.server,
+        };
+        let module = MODULES[i];
+        let state = self.mods.profile.state(i);
+        PanelModule {
+            name: module.name().into(),
+            symbol: module.symbol(),
+            category: module.category().name().into(),
+            about: module.about().into(),
+            enabled: state.enabled,
+            note: hidden(module, true, &gate).map(|h| h.reason().to_owned()),
+            settings: module
+                .settings()
+                .iter()
+                .zip(&state.values)
+                .enumerate()
+                .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
+                .collect(),
+        }
     }
 
     /// Closes the editor and saves the profile; a module held goes back where it was
@@ -1072,11 +1216,19 @@ impl Menu {
         self.enter_game();
     }
 
-    /// The editor's state is put away (it closed, or another screen took its place).
+    /// The editor's state is put away (it closed, or another screen took its place). A
+    /// colour picker open as it goes counts as picked.
     fn hud_editor_gone(&mut self) {
+        let used = self.mods.panel.as_mut().and_then(HudPanel::close_picker);
+        if let Some(HudPanelEvent::ColourUsed(c)) = used {
+            self.colour_used(c);
+        }
         let m = &mut self.mods;
         m.editor.cancel(&mut m.profile);
         m.bar = None;
+        m.panel = None;
+        m.panel_pressed = false;
+        m.editor_text = None;
         m.save();
     }
 
@@ -1086,16 +1238,17 @@ impl Menu {
     }
 
     /// Where the pointer is for the editor, in GUI units: nowhere while it is off the
-    /// window or over the card (unless a module is held: it follows the pointer there
-    /// too).
+    /// window or over the card or the panel (unless modules are held or a marquee
+    /// drawn: they follow the pointer there too).
     fn hud_editor_point(&self) -> Option<[f32; 2]> {
         let (x, y) = self.mouse?;
         let (pixel, window) = self.mods.sizes?;
-        if !self.mods.editor.dragging()
-            && let (Some(scale), Some(bar)) = (self.scale, &self.mods.bar)
-        {
+        let busy = self.mods.editor.dragging() || self.mods.editor.selecting();
+        if !busy && let Some(scale) = self.scale {
             let (ux, uy) = scale.from_window(x, y, window, pixel);
-            if bar.covers(ux, uy) {
+            let card = self.mods.bar.as_ref().is_some_and(|b| b.covers(ux, uy));
+            let panel = self.mods.panel.as_ref().is_some_and(|p| p.covers(ux, uy));
+            if card || panel {
                 return None;
             }
         }
@@ -1109,49 +1262,240 @@ impl Menu {
         Some([gx as f32, gy as f32])
     }
 
-    /// A key went down in the editor: Escape or Ruthenium Options' key closes it, the arrows nudge
-    /// the selected module (further with Shift), Ctrl+Z takes a step back and Ctrl+Y or
-    /// Ctrl+Shift+Z does it again, R puts the selected module back where it stands by
-    /// default.
+    /// A key went down or up in the editor. While the panel's search has the focus, or
+    /// a colour picker shows, the keys are theirs (Escape leaves the search, or closes
+    /// the picker). Else, as it goes down: Escape or Ruthenium Options' key closes the
+    /// editor, the arrows nudge the selected modules (further with Shift; by the grid's
+    /// lines while it is on), Ctrl+Z takes a step back and Ctrl+Y or Ctrl+Shift+Z does it
+    /// again, R puts the selected modules back where they stand by default, Ctrl+A
+    /// selects every module shown, Ctrl+F goes to the search, G turns the grid on or
+    /// off and H shows or hides the panel.
     pub(super) fn hud_editor_key(
         &mut self,
         scancode: u32,
+        down: bool,
         repeat: bool,
         shift: bool,
         shortcut: bool,
     ) {
-        let closes = !repeat
-            && (scancode == SCANCODE_ESCAPE
-                || scancode == SCANCODE_RIGHT_SHIFT && self.options_key_free());
-        if closes {
+        let own_key = scancode == SCANCODE_RIGHT_SHIFT && self.options_key_free();
+        if let Some(panel) = self.mods.panel.as_mut().filter(|p| p.wants_keys())
+            && !own_key
+        {
+            let key = match scancode {
+                SCANCODE_ESCAPE if !repeat => HubKey::Back,
+                SCANCODE_LEFT => HubKey::Left,
+                SCANCODE_RIGHT => HubKey::Right,
+                SCANCODE_UP => HubKey::Up,
+                SCANCODE_DOWN => HubKey::Down,
+                SCANCODE_RETURN | SCANCODE_KP_ENTER if !repeat => HubKey::Activate,
+                // (Typing a space in the search is a space.)
+                SCANCODE_SPACE if !repeat && !panel.searching() => HubKey::Activate,
+                SCANCODE_BACKSPACE => HubKey::Erase,
+                SCANCODE_DELETE => HubKey::Delete,
+                SCANCODE_HOME => HubKey::Home,
+                SCANCODE_END => HubKey::End,
+                SCANCODE_TAB if shift => HubKey::Previous,
+                SCANCODE_TAB => HubKey::Next,
+                _ => return,
+            };
+            if let Some(e) = panel.key(key, down, &self.fonts) {
+                self.hud_editor_panel_event(e);
+            }
+            return;
+        }
+        if !down {
+            return;
+        }
+        if !repeat && (scancode == SCANCODE_ESCAPE || own_key) {
             self.close_hud_editor();
             return;
         }
-        let m = &mut self.mods;
-        let step = if shift { NUDGE_FAR } else { NUDGE };
         match scancode {
+            SCANCODE_F if shortcut && !repeat => return self.hud_editor_search(),
+            SCANCODE_A if shortcut && !repeat => {
+                let m = &mut self.mods;
+                m.editor.select_all(&m.layout);
+                return;
+            }
+            SCANCODE_G if !shortcut && !repeat => {
+                let on = !self.settings.settings.hud_editor.grid;
+                return self.hud_editor_grid(Some(on), None);
+            }
+            SCANCODE_H if !shortcut && !repeat => {
+                let Some(panel) = &mut self.mods.panel else {
+                    return;
+                };
+                let shown = panel.hidden();
+                panel.set_hidden(!shown);
+                return self.hud_editor_panel_event(HudPanelEvent::Shown(shown));
+            }
+            _ => {}
+        }
+        let m = &mut self.mods;
+        let way = match scancode {
             SCANCODE_Z if shortcut && shift => {
                 m.editor.redo(&mut m.profile);
+                None
             }
             SCANCODE_Z if shortcut => {
                 m.editor.undo(&mut m.profile);
+                None
             }
             SCANCODE_Y if shortcut => {
                 m.editor.redo(&mut m.profile);
+                None
             }
-            SCANCODE_R if !repeat && !shortcut => m.editor.reset(&mut m.profile),
-            SCANCODE_LEFT => m.editor.nudge(-step, 0.0, &m.layout, &mut m.profile),
-            SCANCODE_RIGHT => m.editor.nudge(step, 0.0, &m.layout, &mut m.profile),
-            SCANCODE_UP => m.editor.nudge(0.0, -step, &m.layout, &mut m.profile),
-            SCANCODE_DOWN => m.editor.nudge(0.0, step, &m.layout, &mut m.profile),
+            SCANCODE_R if !repeat && !shortcut => {
+                m.editor.reset(&mut m.profile);
+                None
+            }
+            SCANCODE_LEFT => Some([-1.0, 0.0]),
+            SCANCODE_RIGHT => Some([1.0, 0.0]),
+            SCANCODE_UP => Some([0.0, -1.0]),
+            SCANCODE_DOWN => Some([0.0, 1.0]),
             _ => return,
+        };
+        if let Some(way) = way {
+            m.editor.nudge_toward(way, shift, &m.layout, &mut m.profile);
         }
         m.changed = Some(Instant::now());
     }
 
-    /// The wheel in the editor: the module under the pointer (else the selected one)
-    /// grows or shrinks a step a notch, a finer one with Control.
+    /// Ctrl+F: nothing selected, and the panel (shown) lists the modules under its
+    /// search, which has the focus.
+    fn hud_editor_search(&mut self) {
+        let m = &mut self.mods;
+        let Some(panel) = &mut m.panel else { return };
+        m.editor.select(&[]);
+        m.panel_selection.clear();
+        panel.show_list(&self.fonts);
+        let shown = panel.hidden();
+        panel.focus_search();
+        if shown {
+            self.hud_editor_panel_event(HudPanelEvent::Shown(true));
+        }
+    }
+
+    /// The grid turned on or off, or its lines set so far apart (by the place in
+    /// [`GRID_SIZES`]): kept in the settings, and the editor's drags and the panel follow.
+    fn hud_editor_grid(&mut self, on: Option<bool>, size: Option<usize>) {
+        let options = &mut self.settings.settings.hud_editor;
+        if let Some(on) = on {
+            options.grid = on;
+        }
+        if let Some(k) = size {
+            options.grid_size = GRID_SIZES[k.min(GRID_SIZES.len() - 1)];
+        }
+        let options = *options;
+        self.settings.save();
+        self.mods
+            .editor
+            .set_grid(options.grid.then_some(options.grid_size as f32));
+        if let Some(panel) = &mut self.mods.panel {
+            panel.set_grid(options.grid, grid_place(options.grid_size));
+        }
+    }
+
+    /// What the player did on the editor's panel.
+    pub(super) fn hud_editor_panel_event(&mut self, e: HudPanelEvent) {
+        let m = &mut self.mods;
+        match e {
+            HudPanelEvent::Search => {
+                let Some(panel) = &mut m.panel else { return };
+                let query = panel.query();
+                let found = (0..MODULES.len())
+                    .filter(|&i| module_matches(query, MODULES[i]))
+                    .collect();
+                panel.set_found(found);
+            }
+            HudPanelEvent::Select(module) => m.editor.select(&[module]),
+            HudPanelEvent::Back => m.editor.select(&[]),
+            HudPanelEvent::Enabled { module, on } => {
+                if module >= MODULES.len() {
+                    return;
+                }
+                let before = m.profile.state(module).clone();
+                m.profile.state_mut(module).enabled = on;
+                m.editor.changed(module, None, before, &m.profile);
+                m.changed = Some(Instant::now());
+            }
+            HudPanelEvent::Setting {
+                module,
+                setting,
+                value,
+            } => {
+                let Some(def) = MODULES.get(module).and_then(|d| d.settings().get(setting)) else {
+                    return;
+                };
+                let value = value.min(def.kind.values().saturating_sub(1));
+                let before = m.profile.state(module).clone();
+                m.profile.state_mut(module).values[setting] = value;
+                m.editor.changed(module, Some(setting), before, &m.profile);
+                m.changed = Some(Instant::now());
+            }
+            HudPanelEvent::Pressed { module, setting } => self.hud_editor_words(module, setting),
+            HudPanelEvent::Arrange(a) => {
+                let (editor, layout, profile) = (&mut m.editor, &m.layout, &mut m.profile);
+                match a {
+                    Arrange::Left => editor.align(Align::Left, layout, profile),
+                    Arrange::Centre => editor.align(Align::Centre, layout, profile),
+                    Arrange::Right => editor.align(Align::Right, layout, profile),
+                    Arrange::Top => editor.align(Align::Top, layout, profile),
+                    Arrange::Middle => editor.align(Align::Middle, layout, profile),
+                    Arrange::Bottom => editor.align(Align::Bottom, layout, profile),
+                    Arrange::Across => editor.distribute(true, layout, profile),
+                    Arrange::Down => editor.distribute(false, layout, profile),
+                }
+                m.changed = Some(Instant::now());
+            }
+            HudPanelEvent::Grid(on) => self.hud_editor_grid(Some(on), None),
+            HudPanelEvent::GridSize(k) => self.hud_editor_grid(None, Some(k)),
+            HudPanelEvent::Shown(on) => {
+                self.settings.settings.hud_editor.panel = on;
+                self.settings.save();
+            }
+            HudPanelEvent::ColourUsed(c) => {
+                m.editor.seal();
+                self.colour_used(c);
+                if let Some(panel) = &mut self.mods.panel {
+                    panel.set_recent_colours(&self.settings.settings.recent_colours);
+                }
+            }
+            HudPanelEvent::Turned => m.editor.seal(),
+        }
+    }
+
+    /// A module's words, from the editor's panel: set on the form Ruthenium Options
+    /// sets them on, which comes back to the editor.
+    fn hud_editor_words(&mut self, module: usize, setting: usize) {
+        if module >= MODULES.len() {
+            return;
+        }
+        let before = self.mods.profile.state(module).clone();
+        self.mod_text_open(module, setting);
+        if matches!(
+            self.screen,
+            Screen::Form(super::FormKind::ModuleText { .. }, ..)
+        ) {
+            self.mods.editor_text = Some(before);
+        }
+    }
+
+    /// The wheel in the editor: over the panel, it scrolls it; else the module under the
+    /// pointer (else the selected ones) grows or shrinks a step a notch, a finer one with
+    /// Control.
     pub(super) fn hud_editor_wheel(&mut self, notches: f32) {
+        let over_panel = self.hud_editor_pointer().is_some_and(|(x, y)| {
+            let busy = self.mods.editor.dragging() || self.mods.editor.selecting();
+            !busy && self.mods.panel.as_ref().is_some_and(|p| p.covers(x, y))
+        });
+        if over_panel {
+            if let Some(panel) = &mut self.mods.panel {
+                panel.wheel(notches);
+            }
+            return;
+        }
         let point = self.hud_editor_point();
         let step = if self.held_any(&CTRL) {
             SCALE_FINE_STEP
@@ -1171,22 +1515,49 @@ impl Menu {
     }
 
     /// A mouse button (SDL's numbering) went down or up in the editor, the pointer at
-    /// `(ux, uy)` in UI units: the left one presses the card's pills and picks modules
-    /// up, the right one turns the module under the pointer on or off.
+    /// `(ux, uy)` in UI units: the left one presses the panel's controls and the card's
+    /// pills, picks modules up (Shift: adds them to the selection or takes them away)
+    /// and draws a marquee from empty space; the right one turns the module under the
+    /// pointer on or off.
     pub(super) fn hud_editor_button(&mut self, button: u8, down: bool, ux: f32, uy: f32) {
         let point = self.hud_editor_point();
+        let add = self.held_any(&SHIFT);
         let m = &mut self.mods;
+        let busy = m.editor.dragging() || m.editor.selecting();
         let hit = m.bar.as_ref().and_then(|b| b.hit(ux, uy));
         match (button, down) {
             (1, true) => {
+                if let Some(panel) = m.panel.as_mut().filter(|p| !busy && p.covers(ux, uy)) {
+                    m.panel_pressed = true;
+                    if let Some(e) = panel.mouse_down(ux, uy) {
+                        self.hud_editor_panel_event(e);
+                    }
+                    return;
+                }
+                if let Some(panel) = &mut m.panel {
+                    panel.blur();
+                }
                 if let Some(bar) = &mut m.bar {
                     bar.states.mouse_down(hit);
                 }
                 if let Some(point) = point {
-                    m.editor.pointer_down(point, &m.profile, &m.layout);
+                    m.editor.pointer_down(point, add, &m.profile, &m.layout);
                 }
             }
             (1, false) => {
+                if std::mem::take(&mut m.panel_pressed) {
+                    let e = m
+                        .panel
+                        .as_mut()
+                        .and_then(|p| p.mouse_up(ux, uy, &self.fonts));
+                    if let Some(e) = e {
+                        self.clicks += 1;
+                        self.hud_editor_panel_event(e);
+                    }
+                    // (A slider dragged is one step.)
+                    self.mods.editor.seal();
+                    return;
+                }
                 m.editor.pointer_up(&m.profile);
                 m.changed = Some(Instant::now());
                 let pressed = m
@@ -1213,12 +1584,105 @@ impl Menu {
         }
     }
 
+    /// Typed text in the editor: for the panel's search or a colour picker's hex field.
+    pub(super) fn hud_editor_text(&mut self, text: &str) {
+        let e = self
+            .mods
+            .panel
+            .as_mut()
+            .and_then(|p| p.text(text, &self.fonts));
+        if let Some(e) = e {
+            self.hud_editor_panel_event(e);
+        }
+    }
+
+    /// Whether the editor wants typed text (the panel's search has the focus, or a
+    /// colour picker's hex field).
+    pub(super) fn hud_editor_wants_text(&self) -> bool {
+        matches!(self.screen, Screen::HudEditor)
+            && self.mods.panel.as_ref().is_some_and(HudPanel::wants_text)
+    }
+
     /// The pointer in UI units as the last frame's sizes have it, for a button that
     /// comes without them.
     pub(super) fn hud_editor_pointer(&self) -> Option<(f32, f32)> {
         let (x, y) = self.mouse?;
         let (pixel, window) = self.mods.sizes?;
         Some(self.scale?.from_window(x, y, window, pixel))
+    }
+
+    /// The panel shows what changed elsewhere (an undo, the right button) and what is
+    /// selected, and stands away from it.
+    fn hud_editor_sync(&mut self) {
+        if self.mods.panel.is_none() {
+            return;
+        }
+        for i in 0..MODULES.len().min(self.mods.panel_seen.len()) {
+            let (now, seen) = (self.mods.profile.state(i), &self.mods.panel_seen[i]);
+            if now.enabled == seen.enabled && now.values == seen.values && now.texts == seen.texts {
+                continue;
+            }
+            let module = self.hud_editor_module(i);
+            self.mods.panel_seen[i] = self.mods.profile.state(i).clone();
+            if let Some(panel) = &mut self.mods.panel {
+                panel.sync_module(i, module, &self.fonts);
+            }
+        }
+        let m = &mut self.mods;
+        let Some(panel) = &mut m.panel else { return };
+        if m.editor.selection() != m.panel_selection.as_slice() {
+            m.panel_selection = m.editor.selection().to_vec();
+            match *m.panel_selection.as_slice() {
+                [] => panel.show_list(&self.fonts),
+                [one] => panel.show_module(one, &self.fonts),
+                ref many => {
+                    let spread = m.editor.can_distribute(&m.layout);
+                    panel.show_group(many.len(), spread, &self.fonts);
+                }
+            }
+            m.panel_follow = true;
+        }
+        // (The side is picked again once a drag ends, never in the middle of one.)
+        let busy = m.editor.dragging() || m.editor.selecting();
+        if m.panel_busy && !busy {
+            m.panel_follow = true;
+        }
+        m.panel_busy = busy;
+        if !m.panel_follow || busy {
+            return;
+        }
+        m.panel_follow = false;
+        let Some(scale) = self.scale else { return };
+        let (kx, ky) = (scale.width / m.gui[0], scale.height / m.gui[1]);
+        if m.panel_selection.is_empty() {
+            // Nothing selected: the side where it hides fewer modules.
+            let r = panel.rect();
+            let under = |x0: f32| {
+                let (x0, x1) = (x0 / kx, (x0 + r.w) / kx);
+                let p = m.layout.placed.iter().filter(|p| p.hidden.is_none());
+                p.filter(|p| p.rect.x < x1 && p.rect.x + p.rect.w > x0)
+                    .count()
+            };
+            let (left, right) = (under(r.y), under(scale.width - r.y - r.w));
+            let at = if right > left { scale.width } else { 0.0 };
+            panel.follow(Some((at, 0.5 * scale.height)));
+            return;
+        }
+        let mut bounds: Option<[f32; 4]> = None;
+        for p in &m.layout.placed {
+            if !m.panel_selection.contains(&p.module) {
+                continue;
+            }
+            let r = p.rect;
+            let [x0, y0, x1, y1] = bounds.get_or_insert([r.x, r.y, r.x + r.w, r.y + r.h]);
+            *x0 = x0.min(r.x);
+            *y0 = y0.min(r.y);
+            *x1 = x1.max(r.x + r.w);
+            *y1 = y1.max(r.y + r.h);
+        }
+        if let Some([x0, y0, x1, y1]) = bounds {
+            panel.follow(Some((0.5 * (x0 + x1) * kx, 0.5 * (y0 + y1) * ky)));
+        }
     }
 
     /// Before the frame's modules are laid out: the editor's state is put away if
@@ -1228,8 +1692,14 @@ impl Menu {
         self.profile_for_server();
         self.mods.sizes = Some((pixel_size, window_size));
         let editing = matches!(self.screen, Screen::HudEditor);
-        // (A container, the death screen, the session's end.)
-        if !editing && self.mods.bar.is_some() {
+        // (A container, the death screen, the session's end; not the form for a
+        // module's words, which comes back to the editor.)
+        let words = self.mods.editor_text.is_some()
+            && matches!(
+                self.screen,
+                Screen::Form(super::FormKind::ModuleText { .. }, ..)
+            );
+        if !editing && !words && self.mods.bar.is_some() {
             self.hud_editor_gone();
         }
         if !self.mods.editor.dragging()
@@ -1240,6 +1710,7 @@ impl Menu {
         let gui_scale = self.settings.settings.game.gui_scale;
         let gui = GuiScale::new(pixel_size.0, pixel_size.1, gui_scale, false);
         let px = gui.scale.max(1) as f32;
+        self.mods.gui = [gui.width.max(1) as f32, gui.height.max(1) as f32];
         if editing {
             let point = self.hud_editor_point();
             let free = self.held_any(&ALT);
@@ -1247,6 +1718,7 @@ impl Menu {
             let m = &mut self.mods;
             m.editor
                 .pointer_moved(point, free, reach, &m.layout, &mut m.profile);
+            self.hud_editor_sync();
         }
         View {
             screen: [gui.width as f32, gui.height as f32],
@@ -1608,6 +2080,7 @@ impl Menu {
         let Kind::Text { default, max } = def.kind else {
             return;
         };
+        self.mods.editor_text = None;
         let over_world = self.mods.hub_over_world;
         let value = self.mods.profile.state(module).text(setting).to_owned();
         self.hub_keep_query();
@@ -1643,7 +2116,8 @@ impl Menu {
 
     /// The form for a module's words closed, with them (`Some`) when Done was pressed:
     /// nothing at all is the words it starts with. Ruthenium Options comes back on the
-    /// module's page.
+    /// module's page, or the editor if the form was opened from there (the change a step
+    /// of its undo).
     pub(super) fn mod_text_done(
         &mut self,
         module: usize,
@@ -1660,6 +2134,13 @@ impl Menu {
                 state.texts[setting] = text;
                 self.mods.changed = Some(Instant::now());
             }
+        }
+        if let Some(before) = self.mods.editor_text.take() {
+            let m = &mut self.mods;
+            m.editor.changed(module, Some(setting), before, &m.profile);
+            m.editor.seal();
+            self.hud_editor_back();
+            return;
         }
         let Some(scale) = self.scale else { return };
         self.open_hub(scale, HubView::Module(module));
@@ -1846,6 +2327,323 @@ mod tests {
     fn key(m: &mut Menu, code: u32, shift: bool, shortcut: bool) {
         m.key(code, true, false, shift, shortcut, &NoClipboard);
         m.key(code, false, false, shift, shortcut, &NoClipboard);
+    }
+
+    /// The editor's card and panel drawn, a second on, nothing to draw them with.
+    fn draw(m: &mut Menu) -> Option<HudPanelEvent> {
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        let pointer = m.hud_editor_pointer();
+        m.mods
+            .draw_hud_editor(pointer, 1.0, (None, &m.fonts), None, &mut shapes, &mut text)
+    }
+
+    /// A click at `r`'s middle (UI units).
+    fn click_ui(m: &mut Menu, r: ruthenium_ui::modern::Rect) {
+        let (x, y) = (r.x + 0.5 * r.w, r.y + 0.5 * r.h);
+        m.hud_editor_button(1, true, x, y);
+        m.hud_editor_button(1, false, x, y);
+    }
+
+    fn panel(m: &Menu) -> &HudPanel {
+        m.mods.panel.as_ref().unwrap()
+    }
+
+    #[test]
+    fn the_panel_searches_the_modules_and_has_the_typing_until_escape() {
+        let mut m = menu();
+        let fps = by_id("fps").unwrap();
+        m.open_hud_editor();
+        frame(&mut m);
+        assert!(!panel(&m).hidden() && panel(&m).module().is_none());
+        assert_eq!(
+            panel(&m).found().len(),
+            MODULES.len(),
+            "every module, on and off"
+        );
+        // Ctrl+F: the search has the focus and the typing.
+        key(&mut m, SCANCODE_F, false, true);
+        assert!(panel(&m).searching() && m.wants_text_input());
+        m.text_input("fps");
+        let found = panel(&m).found().to_vec();
+        assert!(found.contains(&fps) && found.len() < MODULES.len());
+        assert!(found.iter().all(|&i| module_matches("fps", MODULES[i])));
+        // The editor's letters type: no grid, nothing reset.
+        key(&mut m, SCANCODE_G, false, false);
+        assert!(!m.settings.settings.hud_editor.grid && m.mods.editor.grid().is_none());
+        // Enter selects the first found, and the panel shows it.
+        let first = found[0];
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert_eq!(m.mods.editor.selected(), Some(first));
+        frame(&mut m);
+        assert_eq!(panel(&m).module(), Some(first));
+        assert!(!m.wants_text_input());
+        // Ctrl+F again: nothing selected, the list; the first Escape leaves the search,
+        // the second closes the editor.
+        key(&mut m, SCANCODE_F, false, true);
+        assert!(m.mods.editor.selection().is_empty() && panel(&m).searching());
+        frame(&mut m);
+        assert!(panel(&m).module().is_none());
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::HudEditor) && !panel(&m).searching());
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Game));
+        // A click on a row of the list selects its module; one on its switch turns it on.
+        m.open_hud_editor();
+        frame(&mut m);
+        let k = panel(&m).found().iter().position(|&i| i == fps).unwrap();
+        let switch = panel(&m).row_switch_rect(k);
+        click_ui(&mut m, switch);
+        assert!(m.mods.profile.state(fps).enabled);
+        assert!(m.mods.editor.selection().is_empty());
+        let row = panel(&m).row_rect(k);
+        click_ui(&mut m, row);
+        assert_eq!(m.mods.editor.selected(), Some(fps));
+        assert_eq!(m.take_clicks(), 2);
+        // A step back turns it off again.
+        key(&mut m, SCANCODE_Z, false, true);
+        assert!(!m.mods.profile.state(fps).enabled);
+    }
+
+    #[test]
+    fn a_module_s_rows_on_the_panel_change_it_as_steps_of_the_undo() {
+        let mut m = menu();
+        // A module with a setting of a few values.
+        let few = |d: &ruthenium_mods::SettingDef| {
+            !matches!(d.kind, Kind::Colour) && (3..100).contains(&d.kind.values())
+        };
+        let fps = MODULES
+            .iter()
+            .position(|d| d.settings().iter().any(few))
+            .unwrap();
+        m.open_hud_editor();
+        frame(&mut m);
+        m.hud_editor_panel_event(HudPanelEvent::Select(fps));
+        frame(&mut m);
+        assert_eq!(panel(&m).module(), Some(fps));
+        // Its Show switch.
+        let show = panel(&m).rows().unwrap().row_rect(0);
+        click_ui(&mut m, show);
+        assert!(m.mods.profile.state(fps).enabled);
+        // A setting changed twice before the button goes up is one step.
+        let (k, def) = MODULES[fps]
+            .settings()
+            .iter()
+            .enumerate()
+            .find(|(_, d)| few(d))
+            .unwrap();
+        let was = m.mods.profile.state(fps).values[k];
+        let other = |v: usize| (v + 1) % def.kind.values();
+        let (a, b) = (other(was), other(other(was)));
+        for value in [a, b] {
+            m.hud_editor_panel_event(HudPanelEvent::Setting {
+                module: fps,
+                setting: k,
+                value,
+            });
+        }
+        m.mods.panel_pressed = true;
+        m.hud_editor_button(1, false, 0.0, 0.0);
+        assert_eq!(m.mods.profile.state(fps).values[k], b);
+        key(&mut m, SCANCODE_Z, false, true);
+        assert_eq!(m.mods.profile.state(fps).values[k], was);
+        assert!(m.mods.profile.state(fps).enabled);
+        // The panel shows what the steps back did, and the right button's switch.
+        frame(&mut m);
+        let rows = panel(&m).rows().unwrap();
+        assert_eq!(rows.value(k + 1), Some(was));
+        key(&mut m, SCANCODE_Z, false, true);
+        frame(&mut m);
+        assert_eq!(panel(&m).rows().unwrap().value(0), Some(0));
+        // Values past the end are kept in range.
+        m.hud_editor_panel_event(HudPanelEvent::Setting {
+            module: fps,
+            setting: k,
+            value: 999,
+        });
+        assert_eq!(m.mods.profile.state(fps).values[k], def.kind.values() - 1);
+        // Back to the list: nothing selected.
+        m.hud_editor_panel_event(HudPanelEvent::Back);
+        frame(&mut m);
+        assert!(m.mods.editor.selection().is_empty() && panel(&m).module().is_none());
+    }
+
+    #[test]
+    fn several_selected_line_up_from_the_panel_and_it_keeps_away_from_them() {
+        let mut m = menu();
+        m.open_hud_editor();
+        frame(&mut m);
+        let ids: Vec<usize> = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .take(3)
+            .map(|p| p.module)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        // The others off, and out of the way.
+        for i in 0..MODULES.len() {
+            let state = m.mods.profile.state_mut(i);
+            state.enabled = false;
+            state.placement = Placement::new(Anchor::BottomLeft, 0.0, 0.0);
+        }
+        for (k, &i) in ids.iter().enumerate() {
+            let state = m.mods.profile.state_mut(i);
+            state.enabled = true;
+            state.placement = Placement::new(
+                Anchor::TopRight,
+                -10.0 - 30.0 * k as f32,
+                100.0 + 30.0 * k as f32,
+            );
+        }
+        // (A frame in the world first, as the editor opens after one.)
+        frame(&mut m);
+        m.open_hud_editor();
+        frame(&mut m);
+        // They stand at the right: the panel goes left, where it hides fewer.
+        draw(&mut m);
+        assert_eq!(
+            panel(&m).side(),
+            ruthenium_ui::modern::hud_panel::Side::Left
+        );
+        // Shift+click adds to what is selected.
+        let rect = |m: &Menu, i: usize| {
+            let p = m.mods.layout.placed.iter().find(|p| p.module == i).unwrap();
+            p.rect
+        };
+        let r0 = rect(&m, ids[0]);
+        point(&mut m, r0.x + 2.0, r0.y + 2.0);
+        left(&mut m, true);
+        left(&mut m, false);
+        m.key(SHIFT[0], true, false, true, false, &NoClipboard);
+        let r1 = rect(&m, ids[1]);
+        point(&mut m, r1.x + 2.0, r1.y + 2.0);
+        left(&mut m, true);
+        left(&mut m, false);
+        m.key(SHIFT[0], false, false, false, false, &NoClipboard);
+        assert_eq!(m.mods.editor.selection(), &ids[..2]);
+        // The panel lines them up, and on the left: they stand on the right.
+        frame(&mut m);
+        for _ in 0..3 {
+            draw(&mut m);
+        }
+        assert_eq!(
+            panel(&m).side(),
+            ruthenium_ui::modern::hud_panel::Side::Left
+        );
+        m.hud_editor_panel_event(HudPanelEvent::Arrange(Arrange::Right));
+        frame(&mut m);
+        let (a, b) = (rect(&m, ids[0]), rect(&m, ids[1]));
+        assert!((a.x + a.w - (b.x + b.w)).abs() < 1e-3, "{a:?} {b:?}");
+        // Ctrl+A: every module shown; three can spread out.
+        key(&mut m, SCANCODE_A, false, true);
+        assert_eq!(m.mods.editor.selection().len(), m.mods.layout.placed.len());
+        frame(&mut m);
+        assert!(panel(&m).module().is_none());
+        // Each is one step back.
+        key(&mut m, SCANCODE_Z, false, true);
+        frame(&mut m);
+        let (a, b) = (rect(&m, ids[0]), rect(&m, ids[1]));
+        assert!((a.x + a.w - (b.x + b.w)).abs() > 1.0);
+    }
+
+    #[test]
+    fn every_module_s_rows_fit_the_panel() {
+        let mut m = menu();
+        m.open_hud_editor();
+        let mut cut = Vec::new();
+        for (i, module) in MODULES.iter().enumerate() {
+            let fonts = &m.fonts;
+            let panel = m.mods.panel.as_mut().unwrap();
+            panel.show_module(i, fonts);
+            let rows = panel.rows().unwrap();
+            cut.extend(
+                rows.cut_off()
+                    .iter()
+                    .map(|l| format!("{}: {l}", module.name())),
+            );
+        }
+        assert_eq!(cut, Vec::<String>::new());
+    }
+
+    #[test]
+    fn g_turns_the_grid_on_and_h_hides_the_panel_both_kept_for_the_next_time() {
+        let mut m = menu();
+        let fps = by_id("fps").unwrap();
+        m.mods.profile.state_mut(fps).enabled = true;
+        m.open_hud_editor();
+        frame(&mut m);
+        key(&mut m, SCANCODE_G, false, false);
+        assert!(m.settings.settings.hud_editor.grid);
+        assert_eq!(m.mods.editor.grid(), Some(8.0));
+        assert_eq!(panel(&m).grid_rows().value(0), Some(1));
+        // The panel's size row: 16 apart.
+        m.hud_editor_panel_event(HudPanelEvent::GridSize(2));
+        assert_eq!(m.settings.settings.hud_editor.grid_size, 16);
+        assert_eq!(m.mods.editor.grid(), Some(16.0));
+        // Arrows go by the grid's lines.
+        m.mods.editor.select(&[fps]);
+        frame(&mut m);
+        key(&mut m, SCANCODE_RIGHT, false, false);
+        frame(&mut m);
+        let p = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap();
+        assert_eq!(p.rect.x % 16.0, 0.0, "{:?}", p.rect);
+        key(&mut m, SCANCODE_H, false, false);
+        assert!(panel(&m).hidden() && !m.settings.settings.hud_editor.panel);
+        // Closed and opened again: as they were left.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        m.open_hud_editor();
+        assert!(panel(&m).hidden() && m.mods.editor.grid() == Some(16.0));
+        // Ctrl+F shows it again.
+        key(&mut m, SCANCODE_F, false, true);
+        assert!(!panel(&m).hidden() && m.settings.settings.hud_editor.panel);
+    }
+
+    #[test]
+    fn words_set_from_the_panel_come_back_to_the_editor_as_a_step() {
+        let mut m = menu();
+        let (module, setting) = MODULES
+            .iter()
+            .enumerate()
+            .find_map(|(i, d)| {
+                let k = d
+                    .settings()
+                    .iter()
+                    .position(|s| matches!(s.kind, Kind::Text { .. }))?;
+                Some((i, k))
+            })
+            .unwrap();
+        m.open_hud_editor();
+        frame(&mut m);
+        m.hud_editor_panel_event(HudPanelEvent::Select(module));
+        frame(&mut m);
+        m.hud_editor_panel_event(HudPanelEvent::Pressed { module, setting });
+        assert!(matches!(
+            m.screen,
+            Screen::Form(super::super::FormKind::ModuleText { .. }, ..)
+        ));
+        // The editor waits behind the form.
+        frame(&mut m);
+        assert!(m.mods.bar.is_some() && m.mods.panel.is_some());
+        let was = m.mods.profile.state(module).text(setting).to_owned();
+        m.mod_text_done(module, setting, false, Some("Someone".into()));
+        assert!(matches!(m.screen, Screen::HudEditor) && m.mods.hub.is_none());
+        assert_eq!(m.mods.profile.state(module).text(setting), "Someone");
+        assert_eq!(m.mods.editor.selected(), Some(module));
+        key(&mut m, SCANCODE_Z, false, true);
+        assert_eq!(m.mods.profile.state(module).text(setting), was);
+        // From Ruthenium Options, the form goes back there.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        m.mod_text_open(module, setting);
+        m.mod_text_done(module, setting, false, None);
+        assert!(matches!(m.screen, Screen::Hub));
     }
 
     #[test]

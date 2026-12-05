@@ -30,7 +30,7 @@ pub mod place;
 pub mod profile;
 pub mod snap;
 
-pub use editor::Editor;
+pub use editor::{Align, Editor};
 pub use layout::{Layout, Placed, View, lay_out};
 pub use module::Hits;
 pub use module::{
@@ -38,7 +38,7 @@ pub use module::{
     MODULES, Measure, Nourishment, Painter, Policy, ServerPolicy, SettingDef, StatusEffect,
     ToggleState, Whereabouts,
 };
-pub use module::{JoinedServer, LocalTime};
+pub use module::{JoinedServer, LocalTime, module_matches};
 pub use modules::container_preview::container_preview_style;
 pub use modules::hitboxes::{HitboxStyle, hitbox_style};
 pub use modules::hits::hit_marker_style;

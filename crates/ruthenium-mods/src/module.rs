@@ -724,6 +724,24 @@ pub fn by_id(id: &str) -> Option<usize> {
     MODULES.iter().position(|m| m.id() == id)
 }
 
+/// Whether `module` is one a search for `query` finds: every word of it is, in any case,
+/// a part of the module's name, its id, its category's name or the name of one of its
+/// settings. Nothing typed finds every module. (The HUD editor's search; Ruthenium
+/// Options' may use it too.)
+pub fn module_matches(query: &str, module: &dyn HudModule) -> bool {
+    let mut words = query.split_whitespace().map(str::to_lowercase).peekable();
+    if words.peek().is_none() {
+        return true;
+    }
+    let mut known = vec![
+        module.name().to_lowercase(),
+        module.id().to_owned(),
+        module.category().name().to_lowercase(),
+    ];
+    known.extend(module.settings().iter().map(|s| s.label.to_lowercase()));
+    words.all(|w| known.iter().any(|k| k.contains(w.as_str())))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -769,6 +787,32 @@ pub(crate) mod tests {
         fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
             None
         }
+    }
+
+    #[test]
+    fn a_search_finds_modules_by_name_id_category_and_settings() {
+        let found = |q: &str| -> Vec<&str> {
+            MODULES
+                .iter()
+                .filter(|m| module_matches(q, **m))
+                .map(|m| m.id())
+                .collect()
+        };
+        assert_eq!(found("").len(), MODULES.len());
+        assert_eq!(found("  ").len(), MODULES.len());
+        // A part of the name, in any case; every word has to be found.
+        assert!(found("NICK").contains(&"nick_hider"));
+        assert!(found("nick  hid").contains(&"nick_hider"));
+        assert!(!found("nick qq").contains(&"nick_hider"));
+        // The id.
+        assert_eq!(found("nick_hider"), ["nick_hider"]);
+        // The category's name, and a setting's.
+        let c = MODULES[by_id("coordinates").unwrap()];
+        assert!(found(c.category().name()).contains(&"coordinates"));
+        let setting = c.settings().last().unwrap().label;
+        assert!(found(&setting.to_uppercase()).contains(&"coordinates"));
+        // Nothing has this.
+        assert!(found("qqqq").is_empty());
     }
 
     #[test]

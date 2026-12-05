@@ -11,6 +11,7 @@ pub mod colour_picker;
 pub mod form;
 pub mod hub;
 pub mod hud_editor;
+pub mod hud_panel;
 pub mod item_picker;
 pub mod list;
 pub mod pause;
@@ -26,6 +27,7 @@ pub use colour_picker::{ColourPicker, PickerEvent, PickerKey};
 pub use form::{Centre, Field, FormButton, FormScreen, FormSpec, TextField};
 pub use hub::{HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec};
 pub use hud_editor::{HudEditorBar, HudEditorButton};
+pub use hud_panel::{Arrange, GRID_SIZES, HudPanel, HudPanelEvent, HudPanelSpec, PanelModule};
 pub use item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
 pub use list::ScrollList;
 pub use pause::PauseScreen;
@@ -195,7 +197,12 @@ impl ShapeList {
 
     /// Multiplies the opacity of every shape so far by `k`.
     pub fn fade_all(&mut self, k: f32) {
-        for s in &mut self.shapes {
+        self.fade_from(0, k);
+    }
+
+    /// Multiplies the opacity of the shapes from the `from`-th on by `k`.
+    pub fn fade_from(&mut self, from: usize, k: f32) {
+        for s in self.shapes.iter_mut().skip(from) {
             s.clip.opacity *= k;
         }
     }

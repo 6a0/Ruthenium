@@ -270,6 +270,67 @@ pub struct Settings {
     /// The HUD profile the player chose (its file's name under `config/profiles`,
     /// without `.toml`): the one in use but where a profile is for the server joined.
     pub hud_profile: String,
+    /// The HUD editor's grid and panel. Kept here, not in a HUD profile: they are how
+    /// the player likes to edit, whatever profile is in use.
+    pub hud_editor: HudEditorOptions,
+}
+
+/// The HUD editor's grid (on or off, and how far apart its lines are, in GUI pixels) and
+/// whether its panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudEditorOptions {
+    pub grid: bool,
+    pub grid_size: u32,
+    pub panel: bool,
+}
+
+impl Default for HudEditorOptions {
+    fn default() -> HudEditorOptions {
+        HudEditorOptions {
+            grid: false,
+            grid_size: 8,
+            panel: true,
+        }
+    }
+}
+
+impl HudEditorOptions {
+    /// The sizes the grid can have.
+    pub const GRID_SIZES: [u32; 4] = ruthenium_ui::modern::GRID_SIZES;
+
+    fn parse(t: Option<&toml::Table>) -> HudEditorOptions {
+        let d = HudEditorOptions::default();
+        let flag = |key: &str, d: bool| {
+            t.and_then(|t| t.get(key))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(d)
+        };
+        HudEditorOptions {
+            grid: flag("grid", d.grid),
+            grid_size: t
+                .and_then(|t| t.get("grid_size"))
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| Self::GRID_SIZES.contains(v))
+                .unwrap_or(d.grid_size),
+            panel: flag("panel", d.panel),
+        }
+    }
+
+    fn toml_section(&self) -> String {
+        format!(
+            "\n[hud_editor]\n\
+             # The grid drags snap to (G), its lines {sizes:?} GUI pixels apart, and the\n\
+             # editor's panel shown (H).\n\
+             grid = {}\n\
+             grid_size = {}\n\
+             panel = {}\n",
+            self.grid,
+            self.grid_size,
+            self.panel,
+            sizes = Self::GRID_SIZES,
+        )
+    }
 }
 
 /// Skin Customization: the parts of the skin shown (`PlayerModelPart`'s bits: cape,
@@ -398,6 +459,7 @@ impl Default for Settings {
             chat: ChatOptions::default(),
             recent_colours: Vec::new(),
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
+            hud_editor: HudEditorOptions::default(),
         }
     }
 }
@@ -888,6 +950,7 @@ impl Settings {
                 .filter(|s| crate::menu::profile_stem_ok(s))
                 .unwrap_or(ruthenium_mods::profile::DEFAULT_STEM)
                 .to_owned(),
+            hud_editor: HudEditorOptions::parse(section("hud_editor")),
         })
     }
 
@@ -1673,6 +1736,7 @@ impl Settings {
             + &self.skin_toml()
             + &self.colour_picker_toml()
             + &self.profiles_toml()
+            + &self.hud_editor.toml_section()
     }
 
     /// The `[profiles]` section: the HUD profile chosen.
@@ -2422,6 +2486,11 @@ mod tests {
             },
             recent_colours: vec![0xFFFF_AA00, 0x4000_FF00],
             hud_profile: "pvp_2".into(),
+            hud_editor: HudEditorOptions {
+                grid: true,
+                grid_size: 16,
+                panel: false,
+            },
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -2889,6 +2958,22 @@ vsync = true
         assert_eq!(rate("[display]\nmax_fps = -5"), None);
         assert_eq!(rate(""), None);
         assert!(Settings::parse("[display\n").is_err());
+    }
+
+    #[test]
+    fn the_hud_editor_s_grid_and_panel_are_kept_and_odd_sizes_left_out() {
+        let s = Settings::default();
+        assert_eq!(s.hud_editor, HudEditorOptions::default());
+        assert!(s.to_toml().contains("[hud_editor]\n"));
+        assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
+        let read = |t: &str| Settings::parse(t).unwrap().hud_editor;
+        let o = read("[hud_editor]\ngrid = true\ngrid_size = 32\npanel = false\n");
+        assert_eq!((o.grid, o.grid_size, o.panel), (true, 32, false));
+        // A size the grid cannot have, or of the wrong type: the default.
+        for size in ["7", "-8", "\"8\"", "1e9"] {
+            let o = read(&format!("[hud_editor]\ngrid_size = {size}\n"));
+            assert_eq!(o.grid_size, 8, "{size}");
+        }
     }
 
     #[test]
