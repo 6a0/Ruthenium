@@ -2042,7 +2042,8 @@ pub struct Local<'a> {
     /// Its scoreboard name: the profile's name.
     pub name: &'a str,
     pub spectator: bool,
-    /// `isAlive`: still in the level (a dying player is, for 20 ticks).
+    /// Still in the level (a dying player is, for 20 ticks). Vanilla's `isAlive` asks
+    /// for health left as well: see `LocalPlayer::is_dead_or_dying`.
     pub alive: bool,
 }
 
@@ -3571,6 +3572,7 @@ impl Entities {
             && let Some(local) = self.local_id
             && self.root_vehicle(local) != root
             && player.is_alive()
+            && !player.is_dead_or_dying()
             && !player.spectator
         {
             out.push(player.bounding_box());
@@ -4014,10 +4016,13 @@ impl Entities {
         }
     }
 
-    /// `LivingEntity.isPushable` for the local player: alive (still in the level, even
-    /// while dying), not a spectator, not climbing.
+    /// `LivingEntity.isPushable` for the local player: alive (`LivingEntity.isAlive`:
+    /// in the level with health left, so not while dying), not a spectator, not climbing.
     fn player_pushable(&self, cx: &TickContext<'_, '_>, player: &LocalPlayer) -> bool {
-        cx.local.alive && !cx.local.spectator && !player.on_climbable(cx.env)
+        cx.local.alive
+            && !player.is_dead_or_dying()
+            && !cx.local.spectator
+            && !player.on_climbable(cx.env)
     }
 
     /// `Entity.push(Entity)` between the local player and `other`: `sign` -1 when
@@ -4333,9 +4338,14 @@ mod tests {
         let mut p = player_at([2.0, -60.0, 0.5]);
         tick(&mut e, &Teams::default(), &mut p);
         assert_eq!(p.delta, [0.0; 3]);
-        // A dying player is still pushed; once out of the level it isn't.
+        // A dying player isn't pushed (`isAlive` wants health left), nor once out of
+        // the level; healed again, it is.
         let mut p = player_at([0.5, -60.0, 0.5]);
         p.health = 0.0;
+        tick(&mut e, &Teams::default(), &mut p);
+        assert_eq!(p.delta, [0.0; 3]);
+        let mut p = player_at([0.5, -60.0, 0.5]);
+        p.health = 0.5;
         tick(&mut e, &Teams::default(), &mut p);
         assert_eq!(p.delta, [x, 0.0, z]);
         let mut p = player_at([0.5, -60.0, 0.5]);

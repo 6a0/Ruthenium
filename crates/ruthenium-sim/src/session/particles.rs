@@ -446,6 +446,7 @@ impl Game {
             // no spectator; the local player not while it flies.
             if player.sprinting
                 && player.is_alive()
+                && !player.is_dead_or_dying()
                 && !player.spectator
                 && !player.abilities.flying
                 && player.pose != crate::player::Pose::Crouching

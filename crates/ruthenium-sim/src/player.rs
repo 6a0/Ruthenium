@@ -1122,7 +1122,8 @@ impl LocalPlayer {
         self.health <= 0.0
     }
 
-    /// `isAlive`: not taken out of the level.
+    /// Not taken out of the level. Vanilla's `LivingEntity.isAlive` also wants health
+    /// left: where it is asked (`isPushable`), add `!is_dead_or_dying()`.
     pub fn is_alive(&self) -> bool {
         !self.removed
     }
