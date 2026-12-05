@@ -653,6 +653,41 @@ fn a_drop_hangs_falls_and_lands_through_the_engine() {
     assert_eq!(e.counts(), (0, 0, 0));
 }
 
+/// `FireflyParticle`: at the end of its life a firefly fades out, its picture over the
+/// last three tenths and its glow over the last tenth. (It lives longer than the golden
+/// cases run.)
+#[test]
+fn a_firefly_fades_out_at_the_end_of_its_life() {
+    let (blocks, tags, level) = (blocks(), BlockTags::new(), level(true));
+    let world = world(&level, &blocks, &tags);
+    let mut e = ParticleEngine::new(6);
+    e.create(
+        &world,
+        &simple(ParticleType::Firefly),
+        [8.5, 75.0, 8.5],
+        [0.0; 3],
+    );
+    let mut p = e.take_made().0.pop().unwrap();
+    let lifetime = p.lifetime;
+    assert!((200..=300).contains(&lifetime));
+    p.age = lifetime - 12;
+    p.tick(&world, &mut Vec::new());
+    assert!(!p.removed);
+    let progress = (lifetime - 11) as f32 / lifetime as f32;
+    assert_eq!(p.alpha, (1.0 - progress) / 0.3);
+    let record = p.record(&world);
+    assert_eq!(
+        record.light,
+        (255.0 * ((1.0 - progress) / 0.1)) as i32 as u32
+    );
+    assert!(record.light < 255 && record.light > 0);
+    // Midway it is whole, and its glow too.
+    p.age = lifetime / 2;
+    p.tick(&world, &mut Vec::new());
+    assert_eq!(p.alpha, 1.0);
+    assert_eq!(p.record(&world).light, 255);
+}
+
 /// Lava sparks smoke as they fall, less as they age: the smoke is the engine's own kind.
 #[test]
 fn lava_smokes() {
