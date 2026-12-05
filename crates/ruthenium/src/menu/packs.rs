@@ -1123,6 +1123,74 @@ mod tests {
         assert!(!crate::resource_reload::superseded("no game files"));
     }
 
+    /// The player's packs chosen are read at start-up and the resources asked for with
+    /// them; F3 + T lists the folder again (a pack gone from it is dropped) and asks
+    /// again even for the same packs; a failed reload with them deselects them all
+    /// (saved so), shows the toast and asks again without them.
+    #[test]
+    fn the_players_packs_are_used_from_start_up_until_they_fail() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let dir = tempfile::tempdir().unwrap();
+        let format = ruthenium_assets::pack_meta::Format::game().major;
+        for name in ["a", "b"] {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("pack.mcmeta"),
+                format!(
+                    r#"{{"pack":{{"description":"","min_format":{format},"max_format":{format}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.set_pack_folder(Some(dir.path().to_owned()));
+        m.settings.settings.resource_packs.packs = vec![
+            "vanilla".into(),
+            "file/a".into(),
+            "b".into(),
+            "file/gone".into(),
+        ];
+        m.local_packs_start();
+        let ids = |r: &Request| -> Vec<String> { r.local.iter().map(|e| e.id.clone()).collect() };
+        let [r] = m.packs.wanted.as_slice() else {
+            panic!("{:?}", m.packs.wanted)
+        };
+        assert_eq!(ids(r), ["vanilla", "file/a", "file/b"]);
+        assert!(r.session == 0 && !r.force && r.packs.is_empty());
+        // Started once only.
+        m.local_packs_start();
+        assert_eq!(m.packs.wanted.len(), 1);
+        m.packs.wanted.clear();
+        std::fs::remove_dir_all(dir.path().join("b")).unwrap();
+        m.reload_resource_packs();
+        let [r] = m.packs.wanted.as_slice() else {
+            panic!("{:?}", m.packs.wanted)
+        };
+        assert_eq!(ids(r), ["vanilla", "file/a"]);
+        assert!(r.force);
+        m.packs.wanted.clear();
+        m.reload_resource_packs();
+        assert!(m.packs.wanted[0].force, "the same packs, made again");
+        m.packs.wanted.clear();
+        m.local_packs_failed(true);
+        assert!(m.settings.settings.resource_packs.packs.is_empty());
+        assert_eq!(
+            m.toast_text(),
+            Some(("Resource reload failed".to_owned(), None))
+        );
+        let [r] = m.packs.wanted.as_slice() else {
+            panic!("{:?}", m.packs.wanted)
+        };
+        assert!(crate::local_packs::is_vanilla(&r.local) && r.force);
+        // Without a folder (`--local-packs off`): vanilla's alone, whatever was chosen.
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.settings.settings.resource_packs.packs = vec!["file/a".into()];
+        m.local_packs_start();
+        assert!(m.packs.wanted.is_empty());
+    }
+
     /// The swap back to vanilla's sounds, made late, doesn't undo the next server's.
     #[test]
     fn a_late_sound_swap_is_dropped() {

@@ -1028,6 +1028,44 @@ mod tests {
         assert!(!lang.contains_key("c"), "only strings");
     }
 
+    /// The player's packs' language goes over vanilla's and under the server's, and what
+    /// they add is not bounded as a server's is.
+    #[test]
+    fn the_players_language_is_under_the_servers() {
+        let (_tmp, dir) = temp("local-lang");
+        let local = dir.join("local");
+        std::fs::create_dir_all(local.join("assets/minecraft/lang")).unwrap();
+        std::fs::write(local.join("pack.mcmeta"), MCMETA).unwrap();
+        let mut big = String::from("{");
+        for i in 0..MAX_LANG_ENTRIES + 5 {
+            big += &format!("\"k{i}\":\"v\",");
+        }
+        big += "\"a\":\"local\",\"b\":\"local\"}";
+        std::fs::write(local.join("assets/minecraft/lang/en_us.json"), big).unwrap();
+        let entry = crate::local_packs::StackEntry {
+            id: "file/local".into(),
+            title: "local".into(),
+            path: Some(local),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut opened = open_local_packs(&[entry], &cancel).unwrap();
+        let local = opened.pop().flatten().expect("opened");
+        let server = dir.join("server.zip");
+        std::fs::write(
+            &server,
+            zip_bytes(&[
+                ("pack.mcmeta", MCMETA),
+                ("assets/minecraft/lang/en_us.json", br#"{"b":"server"}"#),
+            ]),
+        )
+        .unwrap();
+        let r = Resources::new(vec![local, open_server_pack(&server).unwrap()]);
+        let lang = language(&r, 1);
+        assert_eq!(lang.get("a").map(String::as_str), Some("local"));
+        assert_eq!(lang.get("b").map(String::as_str), Some("server"));
+        assert_eq!(lang.len(), MAX_LANG_ENTRIES + 7);
+    }
+
     /// Past the cap, a server pack's language is left out.
     #[test]
     fn a_huge_server_language_is_left_out() {
