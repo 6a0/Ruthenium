@@ -2672,6 +2672,10 @@ impl Game {
                 }
             });
         for s in w.player.sounds.drain(..) {
+            // `doWaterSplashEffect`'s particles come with its sound.
+            if matches!(s, crate::sound::PlayerSound::Splash { .. }) {
+                self.particles.local_splash = true;
+            }
             self.sounds.player_sound(s);
         }
         // `tickBlockEntities`: moving pistons and shulker boxes' lids, which push the
@@ -3213,6 +3217,7 @@ impl Game {
                 {
                     w.entities.add(&add, &physics.entity_types, &self.players);
                     w.entities.look_added(add.entity_id, &physics.items);
+                    self.creature_added(add.entity_id);
                 }
             }
             // `handleRemoveEntities` (ClientPacketListener.java:770): gone at once. Twenty

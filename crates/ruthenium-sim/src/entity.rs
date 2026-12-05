@@ -340,6 +340,8 @@ pub struct TypeInfo {
     pub(crate) loose: Option<crate::vehicle::Loose>,
     /// `Entity.DATA_SHARED_FLAGS_ID`.
     shared_flags_field: Option<u8>,
+    /// What it throws off in its own ticks, and the fields that reads.
+    pub(crate) creature: crate::particle::creatures::Kind,
 }
 
 /// When a saddle counts (`canUseSlot(SADDLE)`).
@@ -610,6 +612,7 @@ impl EntityTypes {
                 look: look::Kind::of(d),
                 loose: crate::vehicle::Loose::of(d),
                 shared_flags_field: d.field("Entity.DATA_SHARED_FLAGS_ID"),
+                creature: crate::particle::creatures::Kind::of(d),
             };
             let i = d.id as usize;
             if types.len() <= i {
@@ -1786,7 +1789,7 @@ impl Entity {
 }
 
 /// Whether there is water in a box (`isInWater`, as far as its drawing shows it).
-fn touches_water(env: &Env<'_>, b: &Aabb) -> bool {
+pub(crate) fn touches_water(env: &Env<'_>, b: &Aabb) -> bool {
     let b = b.inflate([-0.001; 3]);
     let range = |i: usize| mth::floor(b.min[i])..mth::ceil(b.max[i]);
     range(0).any(|x| {

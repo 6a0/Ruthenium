@@ -22,7 +22,7 @@ const MAX_TRACKED_EXPLOSIONS: usize = 256;
 
 /// Blocks that are not drawn (`RenderShape.INVISIBLE`): breaking and running on them
 /// throws nothing off.
-fn invisible(name: &str) -> bool {
+pub(super) fn invisible(name: &str) -> bool {
     matches!(
         name,
         "minecraft:air"

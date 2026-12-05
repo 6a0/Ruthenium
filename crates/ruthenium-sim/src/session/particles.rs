@@ -13,6 +13,7 @@ use ruthenium_protocol::particle::{LevelParticles, Particle as Options};
 use super::*;
 use crate::attributes::{Attribute, AttributeSystem, Sample};
 use crate::direction::Direction;
+use crate::particle::creatures::{Creatures, LocalSplash, TickView};
 use crate::particle::{Around, EntityTick, PlayerAt};
 use crate::particle::{EntitySpot, NearPlayer, ParticleEngine, ParticleWorld};
 use crate::sound::BlockSound;
@@ -68,6 +69,10 @@ pub(super) struct Particles {
     block_effects: Vec<(BlockSound, Option<Direction>)>,
     /// What the level's own particle ticks keep (blocks, block entities, rain).
     ambient: AmbientTicks,
+    /// What the entities' own ticks throw off.
+    pub(super) creatures: Creatures,
+    /// The local player fell into water this tick.
+    pub(super) local_splash: bool,
 }
 
 /// The level's own particle ticks' state, and the dimension's attributes for the sky's
@@ -96,6 +101,8 @@ impl Particles {
                 ambient: crate::particle::Ambient::new(),
                 ..AmbientTicks::default()
             },
+            creatures: Creatures::default(),
+            local_splash: false,
         }
     }
 
@@ -219,6 +226,8 @@ impl Game {
         let radius = self.particles.ambient.ambient.weather_radius;
         self.particles.ambient.ambient = crate::particle::Ambient::new();
         self.particles.ambient.ambient.weather_radius = radius;
+        self.particles.creatures.clear();
+        self.particles.local_splash = false;
     }
 
     /// The Weather Radius option, kept to vanilla's 3 to 10.
@@ -263,6 +272,7 @@ impl Game {
     /// `handleEntityEvent`'s particles: a totem's glitter for a second and a half, the
     /// poof of a death, the pieces of an item that broke.
     pub(super) fn particle_entity_event(&mut self, entity_id: i32, event: u8) {
+        self.creature_entity_event(entity_id, event);
         match event {
             crate::sound::ENTITY_EVENT_TOTEM => {
                 self.particle_track(entity_id, ParticleType::TotemOfUndying, 30);
@@ -373,6 +383,7 @@ impl Game {
 
     /// What an entity's synched data says of its particles: its flags and its effects.
     pub(super) fn particle_entity_data(&mut self, entity_id: i32, values: &[(u8, DataValue)]) {
+        self.creature_entity_data(entity_id, values);
         let relevant = |field: u8| {
             matches!(
                 field,
@@ -406,6 +417,62 @@ impl Game {
         for id in ids {
             self.particles.followed.remove(id);
         }
+        self.particles.creatures.removed(ids);
+    }
+
+    /// What of an entity's synched data its own ticks' particles read.
+    fn creature_entity_data(&mut self, entity_id: i32, values: &[(u8, DataValue)]) {
+        let Some(e) = self.world.as_ref().and_then(|w| w.entities.get(entity_id)) else {
+            return;
+        };
+        let kind = e.info.creature;
+        self.particles
+            .creatures
+            .entity_data(entity_id, &kind, values);
+    }
+
+    /// Entity events that start what an entity's ticks then throw off.
+    fn creature_entity_event(&mut self, entity_id: i32, event: u8) {
+        let Some(e) = self.world.as_ref().and_then(|w| w.entities.get(entity_id)) else {
+            return;
+        };
+        let kind = e.info.creature;
+        self.particles
+            .creatures
+            .entity_event(entity_id, &kind, event);
+    }
+
+    /// An entity was added: what it throws off as it comes (llama spit).
+    pub(super) fn creature_added(&mut self, entity_id: i32) {
+        self.particle_with(|p, world, w| {
+            if let Some(e) = w.entities.get(entity_id) {
+                Creatures::added(&mut p.engine, world, e);
+            }
+        });
+    }
+
+    /// The entities' own ticks' particles, and the local player's splash into water.
+    fn creature_tick(&mut self) {
+        let splashed = std::mem::take(&mut self.particles.local_splash);
+        self.particle_with(|p, world, w| {
+            let Some(local) = spot_of(w, w.player.entity_id) else {
+                return;
+            };
+            if splashed {
+                Creatures::local_splash(&mut p.engine, world, LocalSplash { spot: local });
+            }
+            if w.frozen {
+                return;
+            }
+            let view = TickView {
+                entities: &w.entities,
+                local_id: w.player.entity_id,
+                local,
+                // The time the entities' ticks saw: the level's tick came after them.
+                game_time: w.game_time - 1,
+            };
+            p.creatures.tick(&mut p.engine, world, &view);
+        });
     }
 
     /// The end of a client tick, where vanilla's `Minecraft.tick` has the level's tick
@@ -435,6 +502,7 @@ impl Game {
         for id in eaters {
             self.particle_item_pieces(id, None, 5);
         }
+        self.creature_tick();
         let uuid = self.uuid;
         self.particle_with(|p, world, w| {
             let Particles {
@@ -442,6 +510,7 @@ impl Game {
                 followed,
                 block_effects,
                 ambient,
+                ..
             } = p;
             // The player's own hands: a block broken throws its pieces (level event
             // 2001 on the client itself); one hit for the first time, one piece off

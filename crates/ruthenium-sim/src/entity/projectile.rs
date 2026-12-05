@@ -103,6 +103,19 @@ pub(crate) struct ProjectileState {
     /// An arrow's `isNoPhysics` (a trident coming back to its thrower): it goes
     /// through everything.
     pub(crate) no_physics: bool,
+    /// How its last tick began, for what that tick threw off (bubbles, an arrow's
+    /// crits).
+    pub(crate) start: TickStart,
+}
+
+/// Where a projectile's tick began: its place, its motion, whether it was in water
+/// (`isInWater` before the tick's fluids) and stuck in the ground.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TickStart {
+    pub(crate) position: [f64; 3],
+    pub(crate) delta: [f64; 3],
+    pub(crate) in_water: bool,
+    pub(crate) in_ground: bool,
 }
 
 /// `Projectile.lerpRotation`: a fifth of the way to where it should point, the short
@@ -168,7 +181,26 @@ impl Entities {
         let (Some(flight), Some(st)) = (e.info.flight, e.projectile.as_deref()) else {
             return;
         };
+        let start = TickStart {
+            position: e.position,
+            delta: e.delta,
+            in_water: st.in_water,
+            in_ground: e.in_ground,
+        };
         let mut delta = e.delta;
+        if let Some(st) = self
+            .entities
+            .get_mut(&id)
+            .and_then(|e| e.projectile.as_deref_mut())
+        {
+            st.start = start;
+        }
+        let Some(e) = self.entities.get(&id) else {
+            return;
+        };
+        let Some(st) = e.projectile.as_deref() else {
+            return;
+        };
         match flight {
             Flight::Arrow {
                 water_inertia,

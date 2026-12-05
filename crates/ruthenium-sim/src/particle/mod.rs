@@ -17,6 +17,7 @@
 pub mod ambient;
 mod ambient_blocks;
 mod ambient_entities;
+pub mod creatures;
 pub mod engine;
 pub(crate) mod kinds_world;
 pub mod piece;
@@ -26,9 +27,13 @@ pub mod sources;
 #[cfg(test)]
 mod ambient_tests;
 #[cfg(test)]
+mod creature_tests;
+#[cfg(test)]
 mod golden;
 #[cfg(test)]
 mod golden_ambient;
+#[cfg(test)]
+mod golden_creatures;
 #[cfg(test)]
 mod golden_entities;
 #[cfg(test)]
