@@ -1,4 +1,6 @@
 use std::ffi::CStr;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 use sdl3_sys::events::*;
 use sdl3_sys::keycode::{SDL_KMOD_CTRL, SDL_KMOD_GUI, SDL_KMOD_SHIFT};
@@ -78,6 +80,41 @@ pub enum Event {
         bytes: [u8; TEXT_INPUT_BYTES],
         len: u8,
     },
+    /// Files were dropped on the window (all of one drop, as GLFW's drop callback hands
+    /// vanilla them): [`take_dropped_files`] has their paths.
+    FilesDropped,
+}
+
+/// The files of the drop under way, and of those that ended and were not taken yet.
+static DROPPED: Mutex<(Vec<PathBuf>, Vec<PathBuf>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// The paths of the files dropped on the window since last asked (in the order they
+/// came), after an [`Event::FilesDropped`].
+pub fn take_dropped_files() -> Vec<PathBuf> {
+    let mut d = DROPPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::take(&mut d.1)
+}
+
+/// A file of a drop came (`Some`), or the drop ended (`None`): whether that ended one
+/// with files in it.
+fn drop_event(path: Option<PathBuf>) -> bool {
+    let mut d = DROPPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match path {
+        Some(p) => {
+            d.0.push(p);
+            false
+        }
+        None if d.0.is_empty() => false,
+        None => {
+            let files = std::mem::take(&mut d.0);
+            d.1.extend(files);
+            true
+        }
+    }
 }
 
 impl Event {
@@ -102,7 +139,22 @@ impl Event {
                 None
             }
         };
-        if let Some(text) = text {
+        // SAFETY: as above; a drop event's file name is a NUL-terminated string (or null)
+        // that lives until the next event poll.
+        let ty = unsafe { SDL_EventType(e.r#type) };
+        if ty == SDL_EVENT_DROP_FILE {
+            // SAFETY: see above.
+            let data = unsafe { e.drop.data };
+            if !data.is_null() {
+                // SAFETY: see above.
+                let name = unsafe { CStr::from_ptr(data) };
+                drop_event(Some(path_of(name)));
+            }
+        } else if ty == SDL_EVENT_DROP_COMPLETE {
+            if drop_event(None) {
+                handle(Event::FilesDropped);
+            }
+        } else if let Some(text) = text {
             for piece in text_pieces(&text.to_string_lossy()) {
                 handle(piece);
             }
@@ -176,6 +228,19 @@ impl Event {
     }
 }
 
+/// A dropped file's path from SDL's name for it (UTF-8).
+fn path_of(name: &CStr) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(name.to_string_lossy().into_owned())
+    }
+}
+
 /// Splits typed text into events of at most [`TEXT_INPUT_BYTES`] bytes, at character
 /// boundaries.
 fn text_pieces(text: &str) -> impl Iterator<Item = Event> + '_ {
@@ -202,6 +267,18 @@ fn text_pieces(text: &str) -> impl Iterator<Item = Event> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drop's files come as one event, at its end; an empty drop is none.
+    #[test]
+    fn a_drops_files_come_together() {
+        assert!(!drop_event(None));
+        assert!(!drop_event(Some("/a.zip".into())));
+        assert!(!drop_event(Some("/b".into())));
+        assert!(drop_event(None));
+        assert!(!drop_event(None));
+        assert_eq!(take_dropped_files(), [PathBuf::from("/a.zip"), "/b".into()]);
+        assert!(take_dropped_files().is_empty());
+    }
 
     #[test]
     fn long_text_arrives_in_whole_characters() {

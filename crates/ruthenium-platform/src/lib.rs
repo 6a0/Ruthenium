@@ -13,15 +13,52 @@ mod utc_offset;
 mod window;
 
 pub use clock::{LocalDateTime, local_now};
-pub use event::Event;
+pub use event::{Event, take_dropped_files};
 pub use keyboard::key_name;
 pub use memory::{resident_bytes, system_ram_bytes, tune_allocator};
 pub use sleep::{Sleeper, next_deadline};
 pub use utc_offset::utc_offset;
 pub use window::{DEFAULT_SIZE, Platform, Window};
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fmt;
+use std::path::Path;
+
+/// Opens a folder in the system's file manager (`Util.getPlatform().openPath`), through
+/// SDL's URL opener with its `file://` URL.
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let url = CString::new(file_url(&path)).map_err(|e| e.to_string())?;
+    // SAFETY: SDL_OpenURL takes a NUL-terminated string, and may be called before the
+    // video subsystem starts.
+    if unsafe { sdl3_sys::misc::SDL_OpenURL(url.as_ptr()) } {
+        Ok(())
+    } else {
+        Err(Error::sdl("SDL_OpenURL").to_string())
+    }
+}
+
+/// The `file://` URL of an absolute path: every byte but the unreserved ones and `/`
+/// percent-encoded (on Windows, `\\` as `/` and the drive after a third slash).
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) {
+        format!("/{}", text.replace('\\', "/"))
+    } else {
+        text.into_owned()
+    };
+    let mut url = String::from("file://");
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                url.push(char::from(b));
+            }
+            b':' if cfg!(windows) => url.push(':'),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
 
 /// An SDL call failed.
 #[derive(Debug)]
@@ -52,3 +89,18 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_urls_are_percent_encoded() {
+        assert_eq!(
+            file_url(Path::new("/home/a b/.minecraft/resourcepacks")),
+            "file:///home/a%20b/.minecraft/resourcepacks"
+        );
+        assert_eq!(file_url(Path::new("/x/é#?")), "file:///x/%C3%A9%23%3F");
+    }
+}
