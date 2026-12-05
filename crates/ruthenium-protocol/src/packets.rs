@@ -4868,3 +4868,100 @@ mod creative_slot_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod sound_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// `ClientboundSoundPacket` with its event written out (`ByteBufCodecs.holder`'s 0):
+    /// the bytes a vanilla 26.3 server sent for `/playsound custom:test.beep master
+    /// Developer 0.5 -59 0.5 1 1`, an event only a server pack has (read through a proxy,
+    /// uncompressed, 2026-12-05).
+    #[test]
+    fn a_live_sound_packet_with_its_event_written_out() {
+        let live = unhex(concat!(
+            "0010637573746f6d3a746573742e62656570000000000004fffffe2800000004",
+            "3f8000003f800000a50fcfde30ba0d65"
+        ));
+        let p = play::Clientbound::decode(0x77, &live).unwrap();
+        assert_eq!(
+            p,
+            play::Clientbound::Sound {
+                event: play::SoundEventRef::Direct {
+                    id: "custom:test.beep".into(),
+                    range: None,
+                },
+                source: 0,
+                position: [4, -472, 4],
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 0xa50f_cfde_30ba_0d65_u64 as i64,
+            }
+        );
+        // The same command for a registered event sends its id + 1.
+        let registered = unhex("96090000000004fffffe28000000043f8000003f80000031e9b8610a1b6f0c");
+        let play::Clientbound::Sound { event, .. } =
+            play::Clientbound::decode(0x77, &registered).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(event, play::SoundEventRef::Registry(1173));
+    }
+
+    /// `ClientboundSoundEntityPacket` as 26.3's `write` makes it (its fields encoded by
+    /// vanilla's own codecs, run headless): an event written out with a fixed range, one
+    /// without (a bare path), and a registered one (`block.note_block.pling`, 1173).
+    #[test]
+    fn sound_entity_packets_as_vanilla_writes_them() {
+        let decode = |hex: &str| play::Clientbound::decode(0x76, &unhex(hex)).unwrap();
+        assert_eq!(
+            decode(concat!(
+                "0010637573746f6d3a746573742e62656570014202000007ac023f00000040000000",
+                "fffffee08e04fb35"
+            )),
+            play::Clientbound::SoundEntity {
+                event: play::SoundEventRef::Direct {
+                    id: "custom:test.beep".into(),
+                    range: Some(32.5),
+                },
+                source: 7,
+                entity_id: 300,
+                volume: 0.5,
+                pitch: 2.0,
+                seed: -1_234_567_890_123,
+            }
+        );
+        assert_eq!(
+            decode("000e6d696e6563726166743a626565700005073f8000003f800000000000000000002a"),
+            play::Clientbound::SoundEntity {
+                event: play::SoundEventRef::Direct {
+                    id: "minecraft:beep".into(),
+                    range: None,
+                },
+                source: 5,
+                entity_id: 7,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 42,
+            }
+        );
+        assert_eq!(
+            decode("96090201404000003f0000000000000000000000"),
+            play::Clientbound::SoundEntity {
+                event: play::SoundEventRef::Registry(1173),
+                source: 2,
+                entity_id: 1,
+                volume: 3.0,
+                pitch: 0.5,
+                seed: 0,
+            }
+        );
+    }
+}
