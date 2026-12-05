@@ -12,6 +12,7 @@ use ruthenium_sim::precise_ping::PingReading;
 use ruthenium_ui::modern::Symbol;
 
 pub(crate) mod combat;
+pub(crate) mod container_preview;
 pub(crate) mod hitboxes;
 pub(crate) mod hits;
 pub(crate) mod info;

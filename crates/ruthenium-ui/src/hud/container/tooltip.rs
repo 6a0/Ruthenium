@@ -1,10 +1,16 @@
 //! An item's tooltip (`GuiGraphicsExtractor.tooltip` as `setTooltipForNextFrame` asks
 //! for a stack's: a line each, a gap under the first, `DefaultTooltipPositioner`,
 //! `TooltipRenderUtil`), in the sprites of the stack's `tooltip_style` if it names any.
+//!
+//! With Ruthenium's Container Preview on, a container item's tooltip shows its slots
+//! under its name, where the game puts a tooltip's picture (a bundle's), in place of the
+//! lines that list what it holds.
 
 use ruthenium_assets::Font;
 use ruthenium_protocol::text::Lang;
+use ruthenium_sim::item::Stack;
 use ruthenium_sim::session::ItemTooltip;
+use std::sync::Arc;
 
 use super::super::text::{HudMemory, Wrap};
 use super::super::{HudLayout, HudSprites, WHITE};
@@ -78,6 +84,39 @@ fn line_y(i: usize) -> i32 {
     LINE * i as i32 + if i > 0 { GAP } else { 0 }
 }
 
+/// A slot of Container Preview's picture: as large as a window's.
+const SLOT: i32 = 18;
+
+/// A part of a tooltip with a picture: a line, or Container Preview's slots.
+enum Part {
+    Line(Arc<super::super::TextLine>),
+    Slots,
+}
+
+/// How large a tooltip of parts so large is, and where each begins below its top
+/// (`GuiGraphicsExtractor.tooltip` with `extraSpaceAfterFirstLine`: the gap under the
+/// first part is not counted, the two units under the last line make up for it).
+fn arrange(sizes: &[(i32, i32)]) -> ((i32, i32), Vec<i32>) {
+    let (mut w, mut h) = (0, 0);
+    let mut tops = Vec::with_capacity(sizes.len());
+    for (i, &(width, height)) in sizes.iter().enumerate() {
+        tops.push(h + if i > 0 { GAP } else { 0 });
+        w = w.max(width);
+        h += height;
+    }
+    if sizes.len() == 1 {
+        h -= GAP;
+    }
+    ((w, h), tops)
+}
+
+/// How large Container Preview's slots are in a tooltip: a row of `columns` each
+/// slot's height, and two units under them, as under a line.
+fn slots_size(slots: usize, columns: usize) -> (i32, i32) {
+    let rows = slots.div_ceil(columns.max(1)) as i32;
+    (columns as i32 * SLOT, rows * SLOT + GAP)
+}
+
 impl HudLayout {
     /// A tooltip's ground and frame around text of `w` x `h` at `(x, y)`
     /// (`TooltipRenderUtil.extractTooltipBackground`), in the sprites of `style` if the
@@ -104,6 +143,7 @@ impl HudLayout {
     }
 
     /// The tooltip of the stack under the pointer.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tooltip_item(
         &mut self,
         sprites: &HudSprites,
@@ -111,9 +151,16 @@ impl HudLayout {
         lang: &dyn Lang,
         memory: &mut HudMemory,
         d: &ContainerDraw<'_>,
+        stacks: &mut Vec<Stack>,
         tooltip: &ItemTooltip,
     ) {
         if tooltip.lines.is_empty() {
+            return;
+        }
+        if let (Some(preview), Some(contents)) = (d.preview, tooltip.contents.as_deref()) {
+            self.tooltip_contents(
+                sprites, font, lang, memory, d, stacks, tooltip, preview, contents,
+            );
             return;
         }
         // (Laid out once and kept: asking again costs nothing.)
@@ -138,6 +185,76 @@ impl HudLayout {
             self.styled(&line(i), [0, 0], 1, x, y + line_y(i), WHITE, true);
         }
     }
+
+    /// A container item's tooltip with Container Preview: its name, its slots with what
+    /// they hold under it, then the rest of its lines. The ground and the slots go under
+    /// the items, their counts and the text over them.
+    #[allow(clippy::too_many_arguments)]
+    fn tooltip_contents(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        lang: &dyn Lang,
+        memory: &mut HudMemory,
+        d: &ContainerDraw<'_>,
+        stacks: &mut Vec<Stack>,
+        tooltip: &ItemTooltip,
+        preview: super::super::ContainerPreviewStyle,
+        contents: &ruthenium_sim::tooltip::Contents,
+    ) {
+        let mut line = |l: &Arc<ruthenium_protocol::nbt::Tag>| {
+            memory.lines(l, Wrap::Single, font, lang)[0].clone()
+        };
+        let mut parts: Vec<Part> = (tooltip.lines.iter().enumerate())
+            .filter(|(i, _)| preview.lines || !contents.lines.contains(i))
+            .map(|(_, l)| Part::Line(line(l)))
+            .collect();
+        // (`setTooltipForNextFrame` puts a tooltip's picture second, under the name.)
+        let at = parts.len().min(1);
+        parts.insert(at, Part::Slots);
+        if let Some(more) = &contents.more {
+            parts.insert(at + 1, Part::Line(line(more)));
+        }
+        let slots = slots_size(contents.slots.len(), contents.columns);
+        let sizes: Vec<(i32, i32)> = (parts.iter())
+            .map(|p| match p {
+                Part::Line(l) => (l.width, LINE),
+                Part::Slots => slots,
+            })
+            .collect();
+        let ((w, h), tops) = arrange(&sizes);
+        let (x, y) = place(d.mouse, (d.width, d.height), (w, h));
+        let s = &sprites.container;
+        let (background, frame) = tooltip
+            .style
+            .as_deref()
+            .and_then(|style| s.tooltip_styles.get(style))
+            .unwrap_or((&s.tooltip_background, &s.tooltip_frame));
+        let (x0, y0) = (x - AROUND, y - AROUND);
+        let (pw, ph) = (w + 2 * AROUND, h + 2 * AROUND);
+        self.under
+            .blit(background, sprites.texture, x0, y0, pw, ph, WHITE);
+        self.under
+            .blit(frame, sprites.texture, x0, y0, pw, ph, WHITE);
+        for (part, top) in parts.iter().zip(tops) {
+            match part {
+                Part::Line(l) => self.styled(l, [0, 0], 1, x, y + top, WHITE, true),
+                Part::Slots => {
+                    for (i, stack) in contents.slots.iter().enumerate() {
+                        let column = (i % contents.columns.max(1)) as i32;
+                        let row = (i / contents.columns.max(1)) as i32;
+                        let (sx, sy) = (x + column * SLOT, y + top + row * SLOT);
+                        self.under
+                            .blit(&s.slot, sprites.texture, sx, sy, SLOT, SLOT, WHITE);
+                        if !stack.is_empty() {
+                            self.decorations(font, stack, sx + 1, sy + 1, None, 0.0);
+                            self.item(stacks, stack.clone(), sx + 1, sy + 1, 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +268,29 @@ mod tests {
         assert_eq!(size([40, 90].into_iter()), (90, 20));
         assert_eq!(size([40, 90, 12, 0].into_iter()), (90, 40));
         assert_eq!([0, 1, 2, 3].map(line_y), [0, 12, 22, 32]);
+    }
+
+    #[test]
+    fn a_tooltip_with_slots_is_laid_out_as_the_games_with_a_picture() {
+        // Lines alone: as `size` and `line_y` have them.
+        assert_eq!(arrange(&[(40, LINE)]), ((40, 8), vec![0]));
+        assert_eq!(
+            arrange(&[(40, LINE), (90, LINE), (12, LINE)]),
+            ((90, 30), vec![0, 12, 22])
+        );
+        // A shulker box's slots under its name, then a line: the gap under the name.
+        let slots = slots_size(27, 9);
+        assert_eq!(slots, (162, 56));
+        assert_eq!(
+            arrange(&[(70, LINE), slots, (100, LINE)]),
+            ((162, 76), vec![0, 12, 68])
+        );
+        // A hopper's row, the last part: all of its height counts.
+        assert_eq!(slots_size(5, 5), (90, 20));
+        assert_eq!(
+            arrange(&[(30, LINE), slots_size(5, 5)]),
+            ((90, 30), vec![0, 12])
+        );
     }
 
     #[test]

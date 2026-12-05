@@ -16,6 +16,7 @@ A server can turn off only the modules that are the server's to decide. Modules 
 | `fullbright` | Fullbright | Lights the world beyond the game's brightest setting |
 | `time_changer` | Time Changer | Shows the sky at a time of day of the player's choosing |
 | `weather_changer` | Weather Changer | Shows clear skies, rain or a storm whatever the weather is |
+| `container_preview` | Container Preview | Shows a shulker box's or other container item's slots, with what they hold, in its tooltip (the game lists the first five stacks by name) |
 | `precise_ping` | Ping's Precise mode | Times the round trip to the server every tick with the game's own `ping_request` (vanilla sends it every tick while its network charts are open). Turned off, Ping shows the player list's latency instead |
 
 The list grows as modules are added. Use `"*"` to turn off every module a server may turn off, including ones added later.

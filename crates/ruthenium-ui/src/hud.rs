@@ -128,6 +128,17 @@ pub struct HudOptions {
     pub saturation: Option<SaturationStyle>,
     /// Ruthenium's Hit Indicator module, about the crosshair while it is on.
     pub hit_marker: Option<HitMarkerStyle>,
+    /// Ruthenium's Container Preview module: a container item's tooltip shows its
+    /// slots, while it is on.
+    pub container_preview: Option<ContainerPreviewStyle>,
+}
+
+/// How Ruthenium's Container Preview draws what a container item holds in its tooltip:
+/// its slots as its block's window has them, under its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerPreviewStyle {
+    /// The game's lines that list what it holds stay under the slots.
+    pub lines: bool,
 }
 
 impl Default for HudOptions {
@@ -139,6 +150,7 @@ impl Default for HudOptions {
             crosshair_style: None,
             saturation: None,
             hit_marker: None,
+            container_preview: None,
         }
     }
 }

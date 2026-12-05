@@ -26,6 +26,9 @@ pub struct ItemTooltip {
     pub lines: Vec<Arc<Tag>>,
     /// The sprites it is drawn with, if the stack names any (`tooltip_style`).
     pub style: Option<String>,
+    /// What the stack holds, if it is a container whose lines list anything: for
+    /// Ruthenium's Container Preview to draw in their place.
+    pub contents: Option<Arc<tooltip::Contents>>,
 }
 
 /// What a tooltip was made of: the same again is the same tooltip.
@@ -67,9 +70,11 @@ impl Default for Tooltips {
 /// (`CreativeModeInventoryScreen.getTooltipFromContainerItem`): nothing for a tab's own
 /// stack (`own`) in a tab of one category; else the titles of the tabs that have the
 /// stack, in blue, and under them, for the search tab's own stacks, the searched tags
-/// the stack is in (`tags`), the last first, in dark purple.
+/// the stack is in (`tags`), the last first, in dark purple. All of them go under the
+/// name, so the lines that list a container's `contents` come after them.
 fn creative_lines<'a>(
     lines: &mut Vec<Tag>,
+    contents: Option<&mut tooltip::Contents>,
     selected: TabType,
     own: bool,
     tags: impl Iterator<Item = &'a str>,
@@ -78,6 +83,7 @@ fn creative_lines<'a>(
     if lines.is_empty() || (selected == TabType::Category && own) {
         return;
     }
+    let before = lines.len();
     if selected == TabType::Search && own {
         for tag in tags {
             let line = Tag::String(format!("#{tag}"));
@@ -86,6 +92,10 @@ fn creative_lines<'a>(
     }
     for (i, title) in tabs.enumerate() {
         lines.insert(1 + i, tooltip::coloured(title.clone(), "blue"));
+    }
+    if let Some(c) = contents {
+        let added = lines.len() - before;
+        c.lines = c.lines.start + added..c.lines.end + added;
     }
 }
 
@@ -212,10 +222,10 @@ impl Game {
             player: Some((1.0, attack_speed)),
             tick_rate: w.tick_rate,
         };
-        let mut lines = if made.details {
-            tooltip::lines(stack, &cx)
+        let (mut lines, mut contents) = if made.details {
+            tooltip::lines_and_contents(stack, &cx)
         } else {
-            vec![styled_name(stack)]
+            (vec![styled_name(stack)], None)
         };
         if lines.is_empty() {
             *last = None;
@@ -232,12 +242,14 @@ impl Game {
             let tabs = (state.tabs.shown())
                 .filter(|(_, tab)| tab.kind != TabType::Search && tab.contains(stack))
                 .map(|(_, tab)| &*tab.title);
-            creative_lines(&mut lines, state.selected_type(), own, tags, tabs);
+            let selected = state.selected_type();
+            creative_lines(&mut lines, contents.as_mut(), selected, own, tags, tabs);
         }
         let tooltip = Arc::new(ItemTooltip {
             slot,
             lines: lines.into_iter().map(Arc::new).collect(),
             style: tooltip::style(stack),
+            contents: contents.map(Arc::new),
         });
         *last = Some((made, tooltip.clone()));
         Some(tooltip)
@@ -270,7 +282,16 @@ mod tests {
         let tags = ["c:first", "c:second"];
         let made = |selected, own| {
             let mut lines = name();
-            creative_lines(&mut lines, selected, own, tags.into_iter(), titles.iter());
+            // (As if "more" listed what a container holds: it still does after.)
+            let mut contents = tooltip::Contents {
+                slots: Vec::new(),
+                columns: 9,
+                lines: 1..2,
+                more: None,
+            };
+            let (tags, tabs) = (tags.into_iter(), titles.iter());
+            creative_lines(&mut lines, Some(&mut contents), selected, own, tags, tabs);
+            assert_eq!(contents.lines, lines.len() - 1..lines.len());
             text(&lines)
         };
         // A category's own stacks: as they are.
@@ -297,6 +318,7 @@ mod tests {
         let mut none = Vec::new();
         creative_lines(
             &mut none,
+            None,
             TabType::Search,
             true,
             tags.into_iter(),

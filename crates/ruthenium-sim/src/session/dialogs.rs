@@ -201,6 +201,8 @@ impl Session {
                         slot: 0,
                         lines: lines.into_iter().map(Arc::new).collect(),
                         style: crate::tooltip::style(&stack),
+                        // (A dialog's item has no components to hold anything.)
+                        contents: None,
                     })
                 });
                 (stack, tooltip)

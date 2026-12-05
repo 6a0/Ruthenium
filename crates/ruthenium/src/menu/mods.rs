@@ -785,6 +785,19 @@ impl Menu {
         ruthenium_mods::saturation_style(&self.mods.profile, &gate)
     }
 
+    /// How the Container Preview module shows what container items hold in their
+    /// tooltips (`None`: as the game does).
+    pub(super) fn container_preview_style(
+        &self,
+    ) -> Option<ruthenium_ui::hud::ContainerPreviewStyle> {
+        let gate = Gate {
+            hud_hidden: !self.hud,
+            reduced_debug_info: false,
+            server: &self.mods.server,
+        };
+        ruthenium_mods::container_preview_style(&self.mods.profile, &gate)
+    }
+
     /// How the Hit Indicator module marks the player's hits (`None`: it is off).
     pub(super) fn hit_marker_style(&self) -> Option<ruthenium_ui::hud::HitMarkerStyle> {
         let gate = Gate {

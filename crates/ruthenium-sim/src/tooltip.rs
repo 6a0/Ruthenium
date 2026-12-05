@@ -217,17 +217,99 @@ fn sentiment_colour(sentiment: u8, more: bool) -> &'static str {
 
 /// The tooltip of `stack`, a line each; nothing for one that hides its tooltip.
 pub fn lines(stack: &Stack, cx: &Context<'_>) -> Vec<Tag> {
+    lines_and_contents(stack, cx).0
+}
+
+/// The most rows of slots a container's picture shows (a large chest's).
+pub const CONTENTS_ROWS: usize = 6;
+
+/// What a container item holds, for a picture of it in its tooltip (Ruthenium's
+/// Container Preview): its slots, a row of `columns` after another, empty ones
+/// included, as the block's window has them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contents {
+    pub slots: Vec<Stack>,
+    pub columns: usize,
+    /// The tooltip's lines that list what it holds
+    /// (`ItemContainerContents.addToTooltip`): the ones the picture stands for.
+    pub lines: std::ops::Range<usize>,
+    /// For more slots than [`CONTENTS_ROWS`] rows hold: a line saying how many of the
+    /// stacks left out (`item.container.more_items`, as the game's list ends).
+    pub more: Option<std::sync::Arc<Tag>>,
+}
+
+/// How many slots a container item's block has, and in how many columns its window shows
+/// them; for one the game has no window of its own for, rows of nine as long as it holds.
+fn contents_grid(name: &str, held: usize) -> (usize, usize) {
+    let path = name.strip_prefix("minecraft:").unwrap_or(name);
+    let (columns, size) = match path {
+        p if p.ends_with("shulker_box") || p.ends_with("chest") || p == "barrel" => (9, 27),
+        "dispenser" | "dropper" | "crafter" => (3, 9),
+        "hopper" | "brewing_stand" => (5, 5),
+        "furnace" | "smoker" | "blast_furnace" => (3, 3),
+        "chiseled_bookshelf" => (3, 6),
+        p if p.ends_with("_shelf") => (3, 3),
+        "decorated_pot" => (1, 1),
+        _ => (9, 0),
+    };
+    (columns, size.max(held).div_ceil(columns) * columns)
+}
+
+/// The tooltip of `stack`, a line each, and what it holds if it is a container that
+/// holds anything and its tooltip lists it.
+pub fn lines_and_contents(stack: &Stack, cx: &Context<'_>) -> (Vec<Tag>, Option<Contents>) {
     let src = Src {
         stack,
         defaults: cx.items.tooltip.defaults_of(stack.item),
     };
     let display = parts::display(src);
     if !cx.creative && display.hide {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let mut out = vec![styled_name(stack)];
-    details(src, &display, cx, &mut |line| out.push(line));
-    out
+    let out = std::cell::RefCell::new(vec![styled_name(stack)]);
+    let mut listed = None;
+    let mut start = 0;
+    details(
+        src,
+        &display,
+        cx,
+        &mut |line| out.borrow_mut().push(line),
+        &mut |begins| {
+            let at = out.borrow().len();
+            if begins {
+                start = at;
+            } else if at > start {
+                listed = Some(start..at);
+            }
+        },
+    );
+    let out = out.into_inner();
+    let contents = listed.and_then(|lines| {
+        let Some(Component::Container(slots)) = src.added(Kind::Container) else {
+            return None;
+        };
+        let (columns, size) = contents_grid(stack.c.name, slots.len());
+        let shown = size.min(CONTENTS_ROWS * columns);
+        let left_out = slots.iter().skip(shown).filter(|s| !s.is_empty()).count();
+        let more = (left_out > 0).then(|| {
+            let line = tr("item.container.more_items", vec![number(left_out)]);
+            std::sync::Arc::new(flagged(line, "italic"))
+        });
+        let slots = (0..shown)
+            .map(|i| {
+                slots
+                    .get(i)
+                    .map_or_else(Stack::empty, |s| cx.items.stack(s))
+            })
+            .collect();
+        Some(Contents {
+            slots,
+            columns,
+            lines,
+            more,
+        })
+    });
+    (out, contents)
 }
 
 /// The sprites `stack`'s tooltip is drawn with (`tooltip_style`), if it names any.
@@ -238,8 +320,15 @@ pub fn style(stack: &Stack) -> Option<String> {
     })
 }
 
-/// `addDetailsToTooltip`.
-fn details(src: Src<'_>, display: &Display, cx: &Context<'_>, out: &mut dyn FnMut(Tag)) {
+/// `addDetailsToTooltip`. `container` is told when the lines that list a container's
+/// contents begin (`true`) and end.
+fn details(
+    src: Src<'_>,
+    display: &Display,
+    cx: &Context<'_>,
+    out: &mut dyn FnMut(Tag),
+    container: &mut dyn FnMut(bool),
+) {
     let data = &cx.items.tooltip;
     let (fixed, registries) = (&*data.fixed, &*data.registries);
     let c = &src.stack.c;
@@ -311,6 +400,7 @@ fn details(src: Src<'_>, display: &Display, cx: &Context<'_>, out: &mut dyn FnMu
     if shown(Kind::Container)
         && let Some(Component::Container(slots)) = src.added(Kind::Container)
     {
+        container(true);
         let (mut listed, mut filled) = (0, 0);
         for item in slots.iter().filter(|s| !s.is_empty()) {
             filled += 1;
@@ -324,6 +414,7 @@ fn details(src: Src<'_>, display: &Display, cx: &Context<'_>, out: &mut dyn FnMu
             let more = tr("item.container.more_items", vec![number(filled - listed)]);
             out(flagged(more, "italic"));
         }
+        container(false);
     }
     if shown(Kind::BannerPatterns)
         && let Some(layers) = parts::banner_patterns(src)
@@ -860,9 +951,13 @@ fn charged(items: &[ItemStack], cx: &Context<'_>, out: &mut dyn FnMut(Tag)) {
             ..*cx
         };
         let display = parts::display(src);
-        details(src, &display, &plain, &mut |line| {
-            out(coloured(appended(literal("  "), line), "gray"));
-        });
+        details(
+            src,
+            &display,
+            &plain,
+            &mut |line| out(coloured(appended(literal("  "), line), "gray")),
+            &mut |_| {},
+        );
         at += count;
     }
 }

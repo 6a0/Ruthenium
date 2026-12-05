@@ -46,6 +46,8 @@ pub(super) struct ContainerSprites {
     burn: [SpriteInfo; 3],
     tooltip_background: SpriteInfo,
     tooltip_frame: SpriteInfo,
+    /// A slot, as a window's picture has them: Container Preview's.
+    slot: SpriteInfo,
     /// The sprites of the tooltip styles the packs have.
     tooltip_styles: tooltip::TooltipStyles,
     creative: creative::CreativeSprites,
@@ -65,6 +67,7 @@ impl ContainerSprites {
             burn: kinds.map(|k| s(&format!("container/{k}/burn_progress"))),
             tooltip_background: s("tooltip/background"),
             tooltip_frame: s("tooltip/frame"),
+            slot: s("container/slot"),
             tooltip_styles: tooltip::TooltipStyles::default(),
             creative: creative::CreativeSprites::with(s),
             station: stations::StationSprites::with(s),
@@ -93,6 +96,8 @@ pub struct ContainerDraw<'a> {
     pub partial: f32,
     /// The `minecraft:alt` font (an enchanting table's words), if there is one.
     pub alt_font: Option<&'a Font>,
+    /// Ruthenium's Container Preview, while it is on.
+    pub preview: Option<super::ContainerPreviewStyle>,
 }
 
 /// The picture a kind's window is drawn from (`textures/gui/container/<name>.png`).
@@ -632,7 +637,7 @@ impl HudLayout {
             && !v.stacks[h].is_empty()
             && let Some(tooltip) = v.tooltip.as_deref().filter(|t| t.slot == h)
         {
-            self.tooltip_item(sprites, font, lang, memory, d, tooltip);
+            self.tooltip_item(sprites, font, lang, memory, d, stacks, tooltip);
         }
         if let Some(cv) = &v.creative {
             self.creative_tooltips(sprites, font, lang, memory, d, cv, left, top);

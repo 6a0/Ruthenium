@@ -1014,6 +1014,7 @@ impl Menu {
                 crosshair_style: self.crosshair_style(),
                 saturation: self.saturation_style(),
                 hit_marker: self.hit_marker_style(),
+                container_preview: self.container_preview_style(),
             },
             millis: self.started.elapsed().as_millis() as i64,
             now: Instant::now(),

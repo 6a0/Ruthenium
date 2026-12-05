@@ -218,6 +218,74 @@ fn tooltips_are_the_games_own() {
     assert_eq!(wrong, 0, "of {} cases", CASES.len());
 }
 
+#[test]
+fn a_containers_contents_are_its_slots_and_the_lines_that_list_them() {
+    let Some(items) = game() else {
+        eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
+        return;
+    };
+    let case = |name: &str| {
+        let case = CASES.iter().find(|c| c.name == name).unwrap();
+        let bytes = hex(case.stack);
+        let stack = ItemStack::read_optional(&mut Reader::new(&bytes)).unwrap();
+        items.stack(&stack)
+    };
+    let cx = Context::new(&items);
+    // Seven stacks: the five lines that name stacks and the one that counts the rest.
+    let seven = case("a shulker box of seven stacks");
+    let (lines, contents) = lines_and_contents(&seven, &cx);
+    assert_eq!(lines, super::lines(&seven, &cx));
+    let c = contents.unwrap();
+    assert_eq!((c.lines.clone(), c.columns, c.slots.len()), (1..7, 9, 27));
+    assert_eq!(c.more, None);
+    let held: Vec<i32> = c
+        .slots
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.count)
+        .collect();
+    assert_eq!(held.len(), 7);
+    assert_eq!(
+        held[..5],
+        [64, 3, 1, 16, 2],
+        "in the order the lines name them"
+    );
+    // Advanced: the lines after them are not theirs.
+    let advanced = Context {
+        advanced: true,
+        ..cx
+    };
+    let (lines, contents) = lines_and_contents(&seven, &advanced);
+    assert_eq!((lines.len(), contents.unwrap().lines), (9, 1..7));
+    let four = case("a shulker box of four stacks");
+    let c = lines_and_contents(&four, &cx).1.unwrap();
+    assert_eq!((c.lines, c.slots.len()), (1..5, 27));
+    // Nothing held, or no container: nothing to show.
+    assert_eq!(lines_and_contents(&Stack::empty(), &cx).1, None);
+}
+
+#[test]
+fn a_containers_slots_are_as_its_window_has_them() {
+    // Its block's slots, however few it holds; more if it holds more.
+    assert_eq!(contents_grid("minecraft:shulker_box", 3), (9, 27));
+    assert_eq!(contents_grid("minecraft:lime_shulker_box", 27), (9, 27));
+    assert_eq!(
+        contents_grid("minecraft:waxed_oxidized_copper_chest", 0),
+        (9, 27)
+    );
+    assert_eq!(contents_grid("minecraft:barrel", 40), (9, 45));
+    assert_eq!(contents_grid("minecraft:dispenser", 2), (3, 9));
+    assert_eq!(contents_grid("minecraft:crafter", 9), (3, 9));
+    assert_eq!(contents_grid("minecraft:hopper", 1), (5, 5));
+    assert_eq!(contents_grid("minecraft:blast_furnace", 3), (3, 3));
+    assert_eq!(contents_grid("minecraft:chiseled_bookshelf", 1), (3, 6));
+    assert_eq!(contents_grid("minecraft:oak_shelf", 1), (3, 3));
+    assert_eq!(contents_grid("minecraft:decorated_pot", 1), (1, 1));
+    // Anything else: rows of nine, as long as it holds.
+    assert_eq!(contents_grid("minecraft:stick", 10), (9, 18));
+    assert_eq!(contents_grid("other:crate", 9), (9, 9));
+}
+
 // --- Each rule by itself, with made-up items, attributes, effects and registries. ---
 
 use ruthenium_data::v26_3::registries::Item;
@@ -384,6 +452,46 @@ fn varints(values: &[i32]) -> Vec<u8> {
         write_varint(&mut b, *v);
     }
     b
+}
+
+#[test]
+fn a_containers_contents_beyond_six_rows_are_counted_and_an_empty_one_has_none() {
+    let items = made_up();
+    let cx = Context::new(&items);
+    let stick = |count| ItemStack {
+        item: Item::from_name("minecraft:stick").unwrap().id() as i32,
+        count,
+        patch: ComponentPatch::default(),
+    };
+    let holding = |slots| {
+        with(
+            &items,
+            "minecraft:stick",
+            vec![(Kind::Container, Component::Container(slots))],
+        )
+    };
+    // Sixty slots in rows of nine: six rows shown, the two stacks past them counted.
+    let mut slots = vec![ItemStack::EMPTY; 60];
+    (slots[0], slots[53], slots[54], slots[59]) = (stick(5), stick(2), stick(1), stick(9));
+    let (lines, contents) = lines_and_contents(&holding(slots), &cx);
+    let c = contents.unwrap();
+    assert_eq!(lines.len(), 5, "the name and four stacks");
+    assert_eq!((c.lines, c.columns, c.slots.len()), (1..5, 9, 54));
+    assert_eq!((c.slots[0].count, c.slots[53].count), (5, 2));
+    assert!(c.slots[1..53].iter().all(Stack::is_empty));
+    let more = c.more.as_deref().map(flat);
+    assert_eq!(
+        more.as_deref(),
+        Some("<-:i>[item.container.more_items (2)]")
+    );
+    // All of it shown: nothing more to say.
+    let c = lines_and_contents(&holding(vec![stick(1); 54]), &cx)
+        .1
+        .unwrap();
+    assert_eq!((c.slots.len(), c.more), (54, None));
+    // Slots with nothing in them: no lines, nothing to show.
+    let (lines, contents) = lines_and_contents(&holding(vec![ItemStack::EMPTY; 3]), &cx);
+    assert_eq!((lines.len(), contents), (1, None));
 }
 
 #[test]

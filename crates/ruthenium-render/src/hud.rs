@@ -896,6 +896,7 @@ impl Hud {
                 background,
                 partial,
                 alt_font: Some(models.alt_font()),
+                preview: params.options.container_preview,
             };
             let lang = WithKeys {
                 lang: models.lang(),

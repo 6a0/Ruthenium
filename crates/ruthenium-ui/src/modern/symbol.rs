@@ -95,6 +95,9 @@ pub enum Symbol {
     /// Three sheets stacked, each over the last: resource packs. (A stand-in until it is
     /// drawn.)
     Packs,
+    /// A box's lid over a grid of its slots, one of them holding something: a
+    /// container's contents.
+    ContainerPreview,
 }
 
 /// The sheet is this many cells wide and high.
@@ -202,6 +205,7 @@ impl Symbol {
         Symbol::Memory,
         Symbol::Tps,
         Symbol::Packs,
+        Symbol::ContainerPreview,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -553,6 +557,18 @@ impl Symbol {
                 (Shape::Bar([0.21, 0.31, 0.79, 0.69], leaf(0.08)), 0.65),
                 bar(0.12, 0.5, 0.7, 0.88, leaf(0.08)),
             ],
+            Symbol::ContainerPreview => {
+                // The lid; under it three slots by two, faint, the first one full.
+                let mut v = vec![bar(0.12, 0.12, 0.88, 0.3, leaf(0.07))];
+                for (row, y) in [0.38, 0.63].into_iter().enumerate() {
+                    for (column, x) in [0.12, 0.395, 0.67].into_iter().enumerate() {
+                        let full = row == 0 && column == 0;
+                        let slot = Shape::Bar([x, y, x + 0.21, y + 0.21], leaf(0.05));
+                        v.push((slot, if full { 1.0 } else { 0.4 }));
+                    }
+                }
+                v
+            }
         }
     }
 

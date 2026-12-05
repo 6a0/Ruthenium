@@ -697,6 +697,7 @@ pub static MODULES: &[&dyn HudModule] = &[
     &crate::modules::interface::Scoreboard,
     &crate::modules::interface_extra::ActionBar,
     &crate::modules::interface_extra::Titles,
+    &crate::modules::container_preview::ContainerPreview,
     &crate::modules::info::ServerAddress,
     &crate::modules::info::Clock,
     &crate::modules::info::Date,

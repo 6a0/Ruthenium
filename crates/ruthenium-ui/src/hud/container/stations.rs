@@ -929,6 +929,17 @@ mod tests {
         v: &ContainerView,
         mouse: (i32, i32),
     ) -> (HudLayout, HudLayout, (i32, i32)) {
+        draw_preview(names, v, mouse, None)
+    }
+
+    /// As [`draw_layers`], with Container Preview's `preview`; the stacks the
+    /// window's and the front's items show, one after the other.
+    fn draw_preview(
+        names: &Names,
+        v: &ContainerView,
+        mouse: (i32, i32),
+        preview: Option<crate::hud::ContainerPreviewStyle>,
+    ) -> (HudLayout, HudLayout, (i32, i32)) {
         let sprites = names.sprites();
         let (font, alt) = (font(), font());
         let mut layout = HudLayout::default();
@@ -941,6 +952,7 @@ mod tests {
             background: Some(3),
             partial: 0.0,
             alt_font: Some(&alt),
+            preview,
         };
         layout.container(
             &sprites,
@@ -970,6 +982,108 @@ mod tests {
                 (s, t.x as i32, t.y as i32, t.color, t.alt)
             })
             .collect()
+    }
+
+    #[test]
+    fn container_preview_draws_a_containers_slots_in_its_tooltip() {
+        use crate::hud::ContainerPreviewStyle;
+        use ruthenium_sim::session::ItemTooltip;
+        let names = Names(RefCell::new(Vec::new()));
+        let held = |count| Stack {
+            identity: 1,
+            item: 1,
+            count,
+            ..Stack::empty()
+        };
+        // A shulker box in the first slot, three of its 27 slots full.
+        let mut slots = vec![Stack::empty(); 27];
+        (slots[0], slots[4], slots[26]) = (held(64), held(1), held(7));
+        let line = |s: &str| Arc::new(Tag::String(s.into()));
+        let mut v = view(Kind::Inventory, Vec::new(), None);
+        v.stacks[9] = held(1);
+        v.tooltip = Some(Arc::new(ItemTooltip {
+            slot: 9,
+            lines: vec![
+                line("Box"),
+                line("64 x Stone"),
+                line("1 x Stick"),
+                line("7 x Dirt"),
+                line("Lore"),
+            ],
+            style: None,
+            contents: Some(Arc::new(ruthenium_sim::tooltip::Contents {
+                slots,
+                columns: 9,
+                lines: 1..4,
+                more: None,
+            })),
+        }));
+        // The pointer on that slot.
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        let mouse = (corner.0 + v.slots[9].0 + 1, corner.1 + v.slots[9].1 + 1);
+        let said = |l: &HudLayout| -> Vec<(String, i32, i32)> {
+            texts(l).into_iter().map(|t| (t.0, t.1, t.2)).collect()
+        };
+        // Off: the game's tooltip, its ground over the window's items.
+        let (_, front, _) = draw_preview(&names, &v, mouse, None);
+        assert!(names.of(&front.under, "container/slot").is_empty());
+        assert_eq!(names.of(&front.over, "tooltip/background").len(), 1);
+        assert_eq!(said(&front).len(), 5);
+        // On: the name, the slots under it (its gap, then 18 a row), then the rest.
+        let on = ContainerPreviewStyle { lines: false };
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(on));
+        let (x, y) = (mouse.0 + 12, mouse.1 - 12);
+        // 162 wide; 10 + 3 rows and 2 + 10 high: 12 around it.
+        assert_eq!(
+            names.of(&front.under, "tooltip/background"),
+            [[x - 12, y - 12, 162 + 24, 76 + 24]]
+        );
+        assert!(names.of(&front.over, "tooltip/background").is_empty());
+        let drawn = names.of(&front.under, "container/slot");
+        assert_eq!(drawn.len(), 27);
+        assert_eq!(drawn[0], [x, y + 12, 18, 18]);
+        assert_eq!(drawn[10], [x + 18, y + 12 + 18, 18, 18]);
+        assert_eq!(drawn[26], [x + 8 * 18, y + 12 + 36, 18, 18]);
+        // The held stacks over them, each a unit in; their counts over those.
+        let items: Vec<(i32, i32)> = front.items.iter().map(|i| (i.x, i.y)).collect();
+        assert_eq!(
+            items,
+            [
+                (x + 1, y + 13),
+                (x + 4 * 18 + 1, y + 13),
+                (x + 8 * 18 + 1, y + 13 + 36)
+            ]
+        );
+        let lines = said(&front);
+        assert_eq!(lines[0], ("Box".into(), x, y));
+        assert!(lines.contains(&("Lore".into(), x, y + 68)), "{lines:?}");
+        assert!(
+            lines.contains(&("64".into(), x + 1 + 19 - 2 - 12, y + 13 + 9)),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.0.contains(" x ")), "{lines:?}");
+        // With the game's list kept: under the slots, before the rest.
+        let kept = ContainerPreviewStyle { lines: true };
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(kept));
+        let lines = said(&front);
+        assert!(
+            lines.contains(&("64 x Stone".into(), x, y + 68)),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&("Lore".into(), x, y + 98)), "{lines:?}");
+        // Past six rows: the line that counts the rest right under the slots.
+        let mut tooltip = (**v.tooltip.as_ref().unwrap()).clone();
+        let mut contents = (**tooltip.contents.as_ref().unwrap()).clone();
+        contents.more = Some(line("and 2 more"));
+        tooltip.contents = Some(Arc::new(contents));
+        v.tooltip = Some(Arc::new(tooltip));
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(on));
+        let lines = said(&front);
+        assert!(
+            lines.contains(&("and 2 more".into(), x, y + 68)),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&("Lore".into(), x, y + 78)), "{lines:?}");
     }
 
     #[test]
