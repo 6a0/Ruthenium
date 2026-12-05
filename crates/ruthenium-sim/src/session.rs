@@ -83,6 +83,7 @@ use crate::scoreboard::Scoreboard;
 use crate::weather::Weather;
 use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 
+mod camera;
 mod containers;
 mod creative;
 mod dialogs;
@@ -288,6 +289,10 @@ struct FrameInput {
     screen_open: bool,
     /// The player list's key is held.
     player_list: bool,
+    /// Presses of Toggle Spectator Shader Effects, and whether Highlight Players is
+    /// held.
+    spectator_effect_toggles: u32,
+    spectator_outlines: bool,
     /// The game was paused this frame (`pauseGame`): breaking stops.
     paused: bool,
     /// Scroll-wheel notches, in order.
@@ -608,6 +613,7 @@ impl Session {
             input.screen_open,
             input.player_list,
         );
+        let spectator_outlines = input.spectator_outlines;
         let held = (input.creative.save_down, input.creative.load_down);
         let frame = std::mem::take(&mut *input);
         input.keys = keys;
@@ -615,6 +621,7 @@ impl Session {
         input.attack_down = attack_down;
         input.screen_open = screen_open;
         input.player_list = player_list;
+        input.spectator_outlines = spectator_outlines;
         (input.creative.save_down, input.creative.load_down) = held;
         drop(input);
         let events = frame.scrolls.len() + frame.turns.len();
@@ -740,6 +747,16 @@ impl Session {
     /// The Operator Items Tab option (`operatorItemsTab`).
     pub fn set_operator_items_tab(&self, on: bool) {
         lock(&self.input).creative.operator_tab = Some(on);
+    }
+
+    /// A press of Toggle Spectator Shader Effects (F4), read by the next tick.
+    pub fn toggle_spectator_effect(&self) {
+        lock(&self.input).spectator_effect_toggles += 1;
+    }
+
+    /// Whether Highlight Players (`key.spectatorOutlines`) is held from now on.
+    pub fn set_spectator_outlines(&self, down: bool) {
+        lock(&self.input).spectator_outlines = down;
     }
 
     /// Whether the player list's key is held: the frames then carry the list.
@@ -986,6 +1003,8 @@ struct Game {
     chat_types: ChatTypes,
     /// The player list's key is held; the list shows faces (the server checks accounts).
     player_list: bool,
+    /// The entity the camera follows and the post effects asked for.
+    camera_state: camera::CameraState,
     online_mode: bool,
     /// The profile name the server knows the player by (its scoreboard name), and its
     /// UUID (its player list entry).
@@ -1263,6 +1282,7 @@ impl Game {
             hud_text: HudTextState::default(),
             chat_types: ChatTypes::default(),
             player_list: false,
+            camera_state: camera::CameraState::default(),
             online_mode: false,
             name: String::new(),
             uuid: 0,
@@ -1722,6 +1742,9 @@ impl Game {
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
         let (own_name, list, faces) = (&self.name, self.player_list, self.online_mode);
         let (fov, camera_eye) = (self.fov, self.camera_eye);
+        let camera_state = &self.camera_state;
+        // Highlight Players: a spectator's outlines of every player.
+        let highlight_players = w.player.spectator && camera_state.outlines_down;
         self.publisher.publish_frame(
             || Frame::new(now, w.environment.clone(), w.dimension_name.clone()),
             |f| {
@@ -1743,6 +1766,13 @@ impl Game {
                     f.environment = w.environment.clone();
                 }
                 f.terrain_stamp = w.level.stamp();
+                f.post_effects.clear();
+                f.post_effects
+                    .extend(camera_state.requested().map(str::to_owned));
+                // (One gone from the level leaves the camera with the player.)
+                f.camera_entity = camera_state
+                    .entity
+                    .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed));
                 let p = &w.player;
                 let s = &mut f.player;
                 s.entity_id = p.entity_id;
@@ -1891,6 +1921,7 @@ impl Game {
                         name: w
                             .entities
                             .name_record(e, &self.teams, p.spectator, &self.name),
+                        outline: e.outline_colour(&self.teams, highlight_players),
                     });
                 }
             },
@@ -1913,6 +1944,7 @@ impl Game {
         let under_screen = self.containers.screen.is_some();
         if !under_screen {
             self.containers.inventory_clicks += input.inventory_clicks;
+            self.camera_state.toggles += input.spectator_effect_toggles;
             self.use_keys.use_clicks += input.use_clicks;
             self.use_keys.swap_clicks += input.swap_clicks;
             self.use_keys.attack_clicks += input.attack_clicks;
@@ -1923,6 +1955,7 @@ impl Game {
         self.use_keys.attack_down = input.attack_down;
         self.screen_open = input.screen_open;
         self.player_list = input.player_list;
+        self.camera_state.outlines_down = input.spectator_outlines;
         if let Some(scale) = input.fov_effects {
             self.fov_effects = scale;
         }
@@ -2555,6 +2588,8 @@ impl Game {
                 others: None,
             };
             hit = Some(pick_target(&env, &w.entities, &self.players, &w.player));
+            // (`gui.handleKeybinds`, then Toggle Spectator Shader Effects.)
+            self.camera_state.take_toggles();
             let mut saved_hotbars = Vec::new();
             for (slot, pending) in self.hotbar_clicks.iter_mut().enumerate() {
                 if *pending > 0 {
@@ -2643,9 +2678,13 @@ impl Game {
             Some(causes) => fov::modifier_by_cause(&inputs, true, self.fov_effects, causes),
         };
         self.fov.tick(target);
-        // `Camera.tick`: the eye height eases towards the player's (the camera entity's).
-        self.camera_eye
-            .tick((w.player.eye_position()[1] - w.player.position[1]) as f32);
+        // `Camera.tick`: the eye height eases towards the camera entity's: the player's,
+        // or the spectated one's.
+        let spectated = self.camera_state.entity.and_then(|id| w.entities.get(id));
+        self.camera_eye.tick(match spectated {
+            Some(e) => e.eye_height(),
+            None => (w.player.eye_position()[1] - w.player.position[1]) as f32,
+        });
         // `level.tickEntities`: the entities in order, the player among them, which
         // ticks and sends its changes (`sendPosition`) only once it has loaded.
         let cx = TickContext {
@@ -2830,7 +2869,12 @@ impl Game {
                 self.play_packets = 0;
                 self.report(SessionEvent::Playing);
             }
-            cfg::Clientbound::ResetChat | cfg::Clientbound::PostEffects => {}
+            cfg::Clientbound::ResetChat => {}
+            // `handlePostEffects` (ClientCommonPacketListenerImpl.java:198) throws with no
+            // player, and there is none while configuring: the connection ends.
+            cfg::Clientbound::PostEffects(_) => {
+                return Err("Cannot set player post effects before the player is created.".into());
+            }
             cfg::Clientbound::ServerLinks(links) => self.dialog_links(links),
             cfg::Clientbound::ShowDialog(shown) => self.dialog_show(shown),
             cfg::Clientbound::ClearDialog => self.report(SessionEvent::ClearDialog),
@@ -2870,6 +2914,7 @@ impl Game {
                 self.players = PlayerInfos::default();
                 self.teams = Teams::default();
                 self.scoreboard = Scoreboard::default();
+                self.camera_state.level_gone();
                 // The server behind a proxy may be another now: it says anew.
                 self.server_policy = Default::default();
                 self.ping_meter.reset();
@@ -2913,6 +2958,10 @@ impl Game {
                     World::new(&login.spawn, now, level, biome_bits, entities, environment);
                 world.player.entity_id = login.player_id;
                 world.player.show_death_screen = login.show_death_screen;
+                // A new player, with no effects of its own, is the camera's
+                // (ClientPacketListener.java:538).
+                self.camera_state.post_effects.clear();
+                self.camera_state.set_entity(None);
                 self.hardcore = login.hardcore;
                 self.reduced_debug_info = login.reduced_debug_info;
                 self.online_mode = login.online_mode;
@@ -2967,6 +3016,10 @@ impl Game {
                 // the new game mode; not loaded until the level is ready.
                 w.player = w.player.respawned(data_to_keep);
                 w.player.set_game_type(spawn.game_type);
+                // The new player, with no effects of its own, is the camera's
+                // (ClientPacketListener.java:1284, 1308).
+                self.camera_state.post_effects.clear();
+                self.camera_state.set_entity(None);
                 w.loaded = false;
                 w.load = Some(LevelLoad::start(now));
                 w.level_started = now;
@@ -2975,6 +3028,30 @@ impl Game {
                 self.bed_screen = false;
                 self.release_keys();
                 self.report(SessionEvent::Respawned);
+            }
+            play::Clientbound::PostEffects(ids) => {
+                // `handlePostEffects`: the player's, which there is from the login on.
+                if self.world.is_none() {
+                    return Err(
+                        "Cannot set player post effects before the player is created.".into(),
+                    );
+                }
+                eprintln!("[session] post effects: {ids:?}");
+                self.camera_state.post_effects = ids;
+            }
+            play::Clientbound::SetCamera { camera_id } => {
+                // `handleSetCamera`: only an entity there is (the player among them).
+                let w = self.world.as_ref().ok_or("a camera before the login")?;
+                if camera_id == w.player.entity_id {
+                    self.camera_state.set_entity(None);
+                } else if let Some(e) = w.entities.get(camera_id) {
+                    self.camera_state
+                        .set_entity(Some((camera_id, &e.info().key)));
+                }
+                eprintln!(
+                    "[session] the camera follows {} ({:?})",
+                    camera_id, self.camera_state.spectated
+                );
             }
             play::Clientbound::PlayerPosition(t) => {
                 let w = self.world.as_mut().ok_or("a teleport before the login")?;
@@ -5407,6 +5484,167 @@ mod tests {
         r.game.phase = Phase::Play;
         r.packet(login());
         assert_eq!(*r.frame(1).hud.server_policy, ServerPolicy::default());
+    }
+
+    /// `ClientboundPostEffectsPacket` is the player's list, published in order; the
+    /// camera follows only an entity there is; a creeper seen from gives its effect,
+    /// which F4 turns off and on; a respawn makes a new player, with none; and a glowing
+    /// creeper's outline is its team's colour, or white.
+    #[test]
+    fn post_effects_the_camera_and_outlines_are_published() {
+        use ruthenium_data::v26_3::registries::EntityType;
+        let mut r = rig(None);
+        r.packet(login());
+        assert!(r.frame(50).post_effects.is_empty());
+        let ids = ["minecraft:invert", "pack:glow"].map(String::from).to_vec();
+        r.packet(play::Clientbound::PostEffects(ids.clone()));
+        assert_eq!(r.frame(50).post_effects, ids);
+        // Nothing there with that id: the camera stays the player's.
+        r.packet(play::Clientbound::SetCamera { camera_id: 900 });
+        let f = r.frame(50);
+        assert_eq!((f.camera_entity, f.post_effects.len()), (None, 2));
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(0, "minecraft:overworld")),
+            data_to_keep: 0,
+        });
+        assert!(r.frame(50).post_effects.is_empty());
+
+        // (With the prepared game: entities of a type.)
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.packet(play::Clientbound::PostEffects(vec![
+            "minecraft:blur".into(),
+        ]));
+        r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+            entity_id: 900,
+            uuid: 900,
+            entity_type: EntityType::from_name("minecraft:creeper").unwrap().id() as i32,
+            position: [8.5, 1.0, 10.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        })));
+        r.packet(play::Clientbound::SetCamera { camera_id: 900 });
+        let f = r.frame(50);
+        assert_eq!(f.camera_entity, Some(900));
+        assert_eq!(f.post_effects, ["minecraft:blur", "minecraft:creeper"]);
+        let creeper = f.entities.iter().find(|e| e.id == 900).unwrap();
+        assert_eq!(creeper.outline, None);
+        let toggle = FrameInput {
+            spectator_effect_toggles: 1,
+            ..FrameInput::default()
+        };
+        r.frame_with(50, toggle);
+        assert_eq!(r.frame(50).post_effects, ["minecraft:blur"]);
+        r.frame_with(
+            50,
+            FrameInput {
+                spectator_effect_toggles: 1,
+                ..FrameInput::default()
+            },
+        );
+        assert_eq!(
+            r.frame(50).post_effects.last().unwrap(),
+            "minecraft:creeper"
+        );
+        // Glowing: white without a team, then the team's gold (`ChatFormatting` 6).
+        r.packet(play::Clientbound::SetEntityData {
+            entity_id: 900,
+            values: vec![(0, play::DataValue::Byte(0x40))],
+            complete: false,
+        });
+        assert_eq!(
+            r.frame(50)
+                .entities
+                .iter()
+                .find(|e| e.id == 900)
+                .unwrap()
+                .outline,
+            Some(0xFF_FFFF)
+        );
+        // (Not a player: its UUID is its scoreboard name.)
+        let member = crate::entity::uuid_string(900);
+        let empty = || Tag::String(String::new());
+        let parameters = play::TeamParameters {
+            display_name: empty(),
+            prefix: empty(),
+            suffix: empty(),
+            name_tag_visibility: 0,
+            collision_rule: 0,
+            color: Some(6),
+            options: 0,
+        };
+        r.packet(play::Clientbound::SetPlayerTeam {
+            name: "gold".into(),
+            method: 0,
+            parameters: Some(parameters),
+            players: vec![member],
+        });
+        assert_eq!(
+            r.frame(50)
+                .entities
+                .iter()
+                .find(|e| e.id == 900)
+                .unwrap()
+                .outline,
+            Some(0xFFAA00)
+        );
+        // A spectator holding Highlight Players sees the other players outlined, white
+        // without a team (`Minecraft.shouldEntityAppearGlowing`); no one else does.
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD,
+            entries: vec![play::PlayerInfoEntry {
+                uuid: 901,
+                name: Some("Other".into()),
+                ..Default::default()
+            }],
+        });
+        r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+            entity_id: 901,
+            uuid: 901,
+            entity_type: EntityType::from_name("minecraft:player").unwrap().id() as i32,
+            position: [10.5, 1.0, 10.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        })));
+        let held = || FrameInput {
+            spectator_outlines: true,
+            ..FrameInput::default()
+        };
+        let outline = |f: &Frame| f.entities.iter().find(|e| e.id == 901).map(|e| e.outline);
+        assert_eq!(outline(&r.frame_with(50, held())), Some(None));
+        let uuid = r.game.uuid;
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD | play::PLAYER_INFO_GAME_MODE,
+            entries: vec![play::PlayerInfoEntry {
+                uuid,
+                name: Some("Me".into()),
+                game_mode: Some(play::SPECTATOR),
+                ..Default::default()
+            }],
+        });
+        assert_eq!(outline(&r.frame_with(50, held())), Some(Some(0xFF_FFFF)));
+        assert_eq!(outline(&r.frame(50)), Some(None));
+        // Back to the player: no camera entity, no creeper's effect.
+        r.packet(play::Clientbound::SetCamera { camera_id: 7 });
+        let f = r.frame(50);
+        assert_eq!((f.camera_entity, f.post_effects.len()), (None, 1));
+    }
+
+    /// The configuration phase has no player: post effects there end the connection, as
+    /// vanilla's listener throws.
+    #[test]
+    fn post_effects_while_configuring_end_the_connection() {
+        let mut r = rig(None);
+        let p = ruthenium_protocol::packets::configuration::Clientbound::PostEffects(Vec::new());
+        assert!(r.game.configuration(p).is_err());
     }
 
     #[test]

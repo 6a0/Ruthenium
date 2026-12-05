@@ -497,6 +497,7 @@ fn record(position: [f64; 3]) -> crate::scene::EntityRecord {
         mob: None,
         avatar: None,
         name: None,
+        outline: None,
     }
 }
 

@@ -1157,6 +1157,42 @@ impl Entity {
         &self.info
     }
 
+    /// `getEyeHeight`: an avatar's by its pose and scale, another's its type's.
+    pub(crate) fn eye_height(&self) -> f32 {
+        if self.avatar.is_none() {
+            return self.info.eye_height;
+        }
+        let scale = self.scale.value() as f32;
+        match self.pose {
+            pose::SLEEPING => 0.2,
+            pose::FALL_FLYING | pose::SWIMMING | pose::SPIN_ATTACK => 0.4 * scale,
+            pose::CROUCHING => 1.27 * scale,
+            pose::DYING => 1.62,
+            _ => 1.62 * scale,
+        }
+    }
+
+    /// The colour its outline is drawn in (`0xRRGGBB`), if it has one
+    /// (`EntityRenderer.extractRenderState`, EntityRenderer.java:240): when it glows
+    /// (`isCurrentlyGlowing`: the shared flag, on the client) or it is a player and the
+    /// viewer a spectator holding Highlight Players (`Minecraft.shouldEntityAppearGlowing`),
+    /// its team's colour, or white (`Entity.getTeamColor`, Entity.java:338; a team's
+    /// formatting that is no colour has none).
+    pub(crate) fn outline_colour(&self, teams: &Teams, highlight_players: bool) -> Option<u32> {
+        let glowing = match self.avatar.as_deref() {
+            Some(a) => a.is_glowing(),
+            None => self.shared_flags & look::shared::GLOWING != 0,
+        };
+        if !glowing && !(highlight_players && self.info.player) {
+            return None;
+        }
+        let team = teams.team_of(&self.scoreboard_name).and_then(|t| t.colour);
+        let named = team
+            .and_then(|c| usize::try_from(c).ok())
+            .and_then(|c| ruthenium_protocol::text::NAMED_COLORS.get(c));
+        Some(named.map_or(0xFF_FFFF, |c| c.1))
+    }
+
     /// Whether the client moves it between the server's updates (a projectile it runs).
     pub fn flies(&self) -> bool {
         self.info.flight.is_some()
@@ -2850,13 +2886,7 @@ impl Entities {
     ) -> Option<Box<AvatarRecord>> {
         let a = e.avatar.as_deref()?;
         let scale = e.scale.value() as f32;
-        let eyes = match e.pose {
-            pose::SLEEPING => 0.2,
-            pose::FALL_FLYING | pose::SWIMMING | pose::SPIN_ATTACK => 0.4 * scale,
-            pose::CROUCHING => 1.27 * scale,
-            pose::DYING => 1.62,
-            _ => 1.62 * scale,
-        };
+        let eyes = e.eye_height();
         let sees = spectator
             || teams.team_of(&e.scoreboard_name).is_some_and(|t| {
                 t.see_invisible && teams.team_of(viewer).is_some_and(|v| v.name == t.name)

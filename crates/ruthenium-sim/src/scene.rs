@@ -626,6 +626,8 @@ pub struct EntityRecord {
     pub avatar: Option<Box<crate::avatar::AvatarRecord>>,
     /// What is written over its head, if the player is shown it.
     pub name: Option<crate::scoreboard::NameRecord>,
+    /// The colour of its Glowing outline (`0xRRGGBB`), if it has one.
+    pub outline: Option<u32>,
 }
 
 /// The local player as drawing and the HUD need it.
@@ -741,6 +743,11 @@ pub struct Frame {
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
     pub entities: Vec<EntityRecord>,
+    /// The post effects asked for over the world, in order (`GameRenderer.update`'s
+    /// list, without the end of frame's): the player's, then a spectated entity's.
+    pub post_effects: Vec<String>,
+    /// The entity the camera follows when it is not the player (`/spectate`).
+    pub camera_entity: Option<i32>,
     /// The particles as the last tick left them (the same snapshot until the next).
     pub particles: Arc<crate::particle::ParticleSnapshot>,
     /// Entities left out because [`MAX_ENTITIES`] were already in.
@@ -806,6 +813,8 @@ impl Frame {
             lids: Vec::new(),
             breaking: Vec::new(),
             entities: Vec::new(),
+            post_effects: Vec::new(),
+            camera_entity: None,
             particles: crate::particle::ParticleSnapshot::empty(),
             entities_dropped: 0,
             terrain_stamp: 0,
@@ -1675,6 +1684,7 @@ mod tests {
                         mob: None,
                         avatar: None,
                         name: None,
+                        outline: None,
                     }));
                 },
             );

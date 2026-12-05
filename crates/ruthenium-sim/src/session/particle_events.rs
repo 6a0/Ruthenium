@@ -266,6 +266,7 @@ impl Game {
             mob: None,
             avatar: None,
             name: None,
+            outline: None,
         };
         if let Some((feet, eye_height)) = target {
             self.particles

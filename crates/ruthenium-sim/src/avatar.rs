@@ -19,6 +19,7 @@ use crate::item::{Class, Stack, animation};
 const FLAG_ON_FIRE: u8 = 1;
 const FLAG_SHIFT_KEY_DOWN: u8 = 1 << 1;
 const FLAG_INVISIBLE: u8 = 1 << 5;
+const FLAG_GLOWING: u8 = 1 << 6;
 const FLAG_FALL_FLYING: u8 = 1 << 7;
 /// Living flags: an item is used, by the off hand, a riptide spin.
 const LIVING_USING: u8 = 1;
@@ -829,6 +830,11 @@ impl Avatar {
 
     pub(crate) fn is_invisible(&self) -> bool {
         self.flags & FLAG_INVISIBLE != 0
+    }
+
+    /// `isCurrentlyGlowing` on the client: the shared flag.
+    pub(crate) fn is_glowing(&self) -> bool {
+        self.flags & FLAG_GLOWING != 0
     }
 
     /// `isDiscrete`: it sneaks.
