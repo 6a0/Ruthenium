@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ruthenium_assets::{Id, Image, Resources};
@@ -47,7 +47,9 @@ struct Shared {
     changed: Condvar,
     game: Option<PathBuf>,
     cache: Option<PathBuf>,
-    resources: OnceLock<Option<Arc<Resources>>>,
+    /// The packs profiles' own pictures are read from (`ClientAsset.ResourceTexture`):
+    /// the stack of the last resource reload, or vanilla's until there is one.
+    resources: Mutex<Option<Arc<Resources>>>,
     keys: Mutex<Option<PropertyKeys>>,
 }
 
@@ -69,7 +71,7 @@ impl SkinLoader {
             changed: Condvar::new(),
             game,
             cache,
-            resources: OnceLock::new(),
+            resources: Mutex::default(),
             keys: Mutex::default(),
         });
         let (to, answers) = channel();
@@ -94,6 +96,16 @@ impl SkinLoader {
             source,
         });
         self.shared.changed.notify_one();
+    }
+
+    /// The packs a resource reload put in use: profiles' own pictures are read from them
+    /// from now on (the renderer asks for those again: `Skins::forget_patched`).
+    pub fn set_resources(&self, resources: Arc<Resources>) {
+        *self
+            .shared
+            .resources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(resources);
     }
 
     /// A skin that has been loaded since.
@@ -292,10 +304,16 @@ fn decode(png: &[u8], most: u32) -> Option<Image> {
 
 /// A picture of the resource packs, by its id.
 fn picture(shared: &Shared, id: &str) -> Option<SkyImage> {
-    let resources = shared
-        .resources
-        .get_or_init(|| crate::game_files::vanilla(shared.game.as_deref()?).ok())
-        .as_ref()?;
+    let resources = {
+        let mut held = shared
+            .resources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = crate::game_files::vanilla(shared.game.as_deref()?).ok();
+        }
+        held.clone()?
+    };
     let id = Id::parse(id)?;
     let file = id.wrap("textures/", ".png");
     let png = resources.get(&file)?.read().ok()?;
@@ -375,7 +393,7 @@ mod tests {
             changed: Condvar::new(),
             game: None,
             cache: Some(dir.clone()),
-            resources: OnceLock::new(),
+            resources: Mutex::default(),
             keys: Mutex::default(),
         };
         (Dir(dir), s)
@@ -515,5 +533,35 @@ mod tests {
         assert_eq!(answer.0, source);
         assert!(answer.1.body.is_none());
         assert!(loader.take().is_none());
+    }
+    /// A profile's own picture is read from the packs the last reload put in use: a
+    /// server pack's, in its own namespace.
+    #[test]
+    fn a_profiles_own_picture_comes_from_the_packs_in_use() {
+        let (dir, s) = shared("patch");
+        let mut png = Image::new(64, 64);
+        png.set(0, 0, argb(255, 40, 50, 60));
+        let zip = dir.0.join("pack.zip");
+        std::fs::write(
+            &zip,
+            crate::test_zip::zip(&[
+                (
+                    "pack.mcmeta",
+                    br#"{"pack":{"description":"t","min_format":97,"max_format":97}}"#,
+                ),
+                ("assets/custom/textures/entity/npc.png", &png.encode_png()),
+            ]),
+        )
+        .unwrap();
+        let pack =
+            ruthenium_assets::Pack::open_untrusted(&zip, &ruthenium_assets::Limits::untrusted())
+                .unwrap();
+        // No game and no reload yet: nothing to read it from.
+        assert!(picture(&s, "custom:entity/npc").is_none());
+        *s.resources.lock().unwrap() = Some(Arc::new(Resources::new(vec![pack])));
+        let found = picture(&s, "custom:entity/npc").unwrap();
+        assert_eq!((found.width, found.height), (64, 64));
+        assert_eq!(found.rgba[..4], [40, 50, 60, 255]);
+        assert!(picture(&s, "custom:entity/other").is_none());
     }
 }

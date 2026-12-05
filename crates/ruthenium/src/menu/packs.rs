@@ -634,6 +634,7 @@ impl Menu {
         }
         if let Some(j) = &mut self.joiner {
             j.set_server_lang((r.packs > 0).then(|| r.lang.clone()));
+            j.set_skin_resources(r.resources.clone());
             if self.packs.sounds_of != request.packs {
                 let sound = j.sound();
                 self.packs.sound_swaps.now(|| sound.replace_files(r.sounds));

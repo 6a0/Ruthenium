@@ -1717,7 +1717,8 @@ impl BlockEntityRenderer {
     /// what was laid out with the old font, language or pictures (signs, names, banner
     /// patterns, trims, worn layers) is laid out again. The models' vertices stay: the
     /// models come from the game's exported layers, not from a pack. The players' skins
-    /// stay too.
+    /// stay too, except the profiles' own pictures from the packs, which are asked for
+    /// again (`Skins::forget_patched`); the default skins are among the pictures.
     ///
     /// The pictures' textures come made ([`make_pictures`]), and the items' vertex pool
     /// has a page if there are items ([`Self::reserve_items`]).
@@ -1763,6 +1764,7 @@ impl BlockEntityRenderer {
         self.skins.set_defaults(std::array::from_fn(|i| {
             p.ids.get(&default_path(i)).copied()
         }));
+        self.skins.forget_patched();
         self.textures = p.ids;
         self.mob_textures_waiting = assets.mob_textures.into_iter().collect();
         self.mob_textures_wanted.clear();

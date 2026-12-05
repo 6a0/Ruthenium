@@ -875,6 +875,8 @@ pub struct Joiner {
     data: Data,
     game: Option<PathBuf>,
     skins: Option<SkinLoader>,
+    /// The packs of the last resource reload, for the skins' loader (none: vanilla's).
+    skin_resources: Option<Arc<Resources>>,
     /// The language server messages are read in: the server packs' over vanilla's,
     /// once a reload has brought one (none: vanilla's).
     server_lang: Option<Arc<HashMap<String, String>>>,
@@ -915,6 +917,7 @@ impl Joiner {
             data,
             game,
             skins: None,
+            skin_resources: None,
             server_lang: None,
             vanilla_lang: None,
             cache_dir,
@@ -940,8 +943,23 @@ impl Joiner {
 
     /// What loads the skins of players, once a world is entered.
     pub fn skins(&mut self) -> &SkinLoader {
-        self.skins
-            .get_or_insert_with(|| SkinLoader::new(self.game.clone(), self.cache_dir.clone()))
+        self.skins.get_or_insert_with(|| {
+            let loader = SkinLoader::new(self.game.clone(), self.cache_dir.clone());
+            if let Some(r) = &self.skin_resources {
+                loader.set_resources(r.clone());
+            }
+            loader
+        })
+    }
+
+    /// The packs a resource reload put in use, which profiles' own pictures (a
+    /// mannequin's `texture`) are read from (`ClientAsset.ResourceTexture`, through the
+    /// resource manager).
+    pub fn set_skin_resources(&mut self, resources: Arc<Resources>) {
+        if let Some(s) = &self.skins {
+            s.set_resources(resources.clone());
+        }
+        self.skin_resources = Some(resources);
     }
 
     /// The imported game's folder.

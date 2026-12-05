@@ -12,8 +12,9 @@
 //! session is told, which recovers as vanilla does.
 //!
 //! What is never read from a server's pack: the menus' own fonts, Unifont and pictures
-//! (they read vanilla's pack, `game_files::vanilla`), the players' default skins, and
-//! shaders or post effects of any pack (PLAN D5: nothing reads them).
+//! (they read vanilla's pack, `game_files::vanilla`), and shaders or post effects of any
+//! pack (PLAN D5: nothing reads them). The default skins and the profiles' own pictures
+//! (a mannequin's `texture`) are read through the stack, as vanilla reads them.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -52,6 +53,8 @@ pub struct Reloaded {
     pub packs: usize,
     /// What each server pack says of itself (`pack.description`), lowest first.
     pub descriptions: Vec<serde_json::Value>,
+    /// The stack itself, for what reads it later (profiles' own pictures).
+    pub resources: Arc<Resources>,
 }
 
 impl std::fmt::Debug for Reloaded {
@@ -237,6 +240,7 @@ pub fn build(
         sounds,
         packs: packs.len(),
         descriptions,
+        resources,
     })
 }
 

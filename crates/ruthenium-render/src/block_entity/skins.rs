@@ -112,6 +112,24 @@ impl Skins {
         self.defaults = defaults;
     }
 
+    /// A resource reload changed the packs: the skins of profiles that name pictures of
+    /// their own in the packs (a mannequin's `texture`, `cape`) are let go of and asked
+    /// for again, read from the new packs (vanilla reads a `ClientAsset.ResourceTexture`
+    /// through the resource manager, so a reload shows the new packs' picture).
+    pub fn forget_patched(&mut self) {
+        let patched = |s: &SkinSource| matches!(s, SkinSource::Profile(p) if p.patch.body.is_some() || p.patch.cape.is_some());
+        let old = &mut self.old;
+        self.entries.retain(|source, e| {
+            if !patched(source) {
+                return true;
+            }
+            if let State::Kept { body, cape, .. } = &e.state {
+                old.extend(body.iter().map(|b| b.0).chain(*cape));
+            }
+            false
+        });
+    }
+
     /// The skins wanted since the last call that nobody has been asked for.
     pub fn take_requests(&mut self) -> Vec<Arc<SkinSource>> {
         std::mem::take(&mut self.requests)
@@ -319,6 +337,38 @@ mod tests {
         // An answer nobody waits for is dropped.
         s.found(&source(77), LoadedSkin::default());
         assert!(!s.found && !s.entries.contains_key(&source(77)));
+    }
+
+    /// After a reload, profiles with pictures of their own in the packs are asked for
+    /// again (their old textures destroyed); players' skins stay.
+    #[test]
+    fn a_reload_asks_again_for_the_packs_own_pictures() {
+        let patched = |body: Option<&str>, cape: Option<&str>| {
+            let mut p = ruthenium_protocol::profile::ResolvableProfile::default();
+            p.patch.body = body.map(str::to_owned);
+            p.patch.cape = cape.map(str::to_owned);
+            Arc::new(SkinSource::Profile(p))
+        };
+        let npc = patched(Some("custom:entity/npc"), None);
+        let caped = patched(None, Some("custom:entity/cape"));
+        let plain = patched(None, None);
+        let mut s = skins();
+        for src in [&source(1), &npc, &caped, &plain] {
+            s.look_by(src, &|_| true);
+            s.entries.get_mut(src).unwrap().state = State::Kept {
+                body: Some((TextureId::MISSING, false)),
+                cape: None,
+                slim: None,
+                default: 0,
+            };
+        }
+        s.take_requests();
+        s.forget_patched();
+        assert_eq!(s.old.len(), 2, "the patched ones' textures go");
+        assert!(s.entries.contains_key(&source(1)) && s.entries.contains_key(&plain));
+        assert!(!s.entries.contains_key(&npc) && !s.entries.contains_key(&caped));
+        s.look_by(&npc, &|_| true);
+        assert_eq!(s.take_requests(), [npc]);
     }
 
     #[test]

@@ -943,6 +943,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     );
                     joiner.set_server_lang((r.packs > 0).then(|| r.lang.clone()));
                     creative_options(&session, &mut joiner);
+                    joiner.set_skin_resources(r.resources.clone());
                     joiner.sound().replace_files(r.sounds);
                     if let Some(world) = &r.world {
                         println!(
