@@ -11,9 +11,9 @@ use crate::profile::Profile;
 use ruthenium_ui::modern::Symbol;
 
 /// Counts of motion (pixels of the mouse's own) that take the dot three quarters of the
-/// way to the edge (`tanh(1)`): a quick turn, about a twentieth of a full one at the
-/// default sensitivity.
-const REACH: f32 = 150.0;
+/// way to the edge (`tanh(1)`): a quick turn, 36 degrees (a tenth of a full one) at the
+/// default sensitivity's 0.15 degrees a count.
+const REACH: f32 = 240.0;
 /// The Return Speed setting's rates: the share of the push that goes each second is
 /// `1 - exp(-rate)`.
 const RATES: [f32; 3] = [3.0, 6.0, 12.0];
@@ -123,7 +123,8 @@ impl Trackpad {
 
 /// What the editor shows out of a world: the dot thrown up and to the right.
 static PREVIEW: Trackpad = Trackpad {
-    push: [120.0, -60.0],
+    // (The push puts the dot at the trail's newest place: 0.8 of `REACH` across.)
+    push: [192.0, -96.0],
     trail: [
         [-0.05, 0.02],
         [0.0, 0.0],
@@ -608,11 +609,12 @@ mod tests {
         let mut last = 0.0;
         // Ever larger pushes go ever further, more slowly the further out.
         let mut gains = Vec::new();
-        for push in [50.0, 150.0, 400.0, 2000.0, 1e7] {
+        for k in [1.0 / 3.0, 1.0, 8.0 / 3.0, 40.0 / 3.0, 1e5] {
+            let push = k * REACH;
             pad.push = [push, 0.0];
             let x = pad.dot()[0];
             // (At the very edge only once `tanh` rounds to 1.)
-            assert!(x > last || (x == 1.0 && push >= 2000.0), "{push}: {x}");
+            assert!(x > last || (x == 1.0 && k >= 40.0 / 3.0), "{push}: {x}");
             assert!(x <= 1.0, "{push}: {x}");
             gains.push(x - last);
             last = x;
