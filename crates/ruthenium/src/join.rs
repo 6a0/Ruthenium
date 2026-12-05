@@ -646,17 +646,17 @@ fn block_entity_assets(
         if resources.cancelled() {
             return Err("the load was cancelled".into());
         }
+        // In every namespace: a server's own patterns have their pictures in theirs.
         let dir = format!("textures/entity/{folder}");
         paths.extend(
-            resources
-                .list(&dir, |p| p.ends_with(".png"))
-                .keys()
-                .filter(|id| id.namespace() == "minecraft")
-                .filter_map(|id| {
-                    let path = id.path().strip_prefix("textures/entity/")?;
-                    Some(path.strip_suffix(".png")?.to_owned())
-                })
-                .take(MAX_EXTRA_TEXTURES_PER_DIR),
+            listed_short(
+                resources.list(&dir, |p| p.ends_with(".png")).keys(),
+                "textures/entity",
+                ".png",
+                MAX_EXTRA_TEXTURES_PER_DIR,
+            )
+            .into_iter()
+            .map(|(_, path)| path),
         );
     }
     let textures = paths
@@ -665,7 +665,7 @@ fn block_entity_assets(
             if resources.cancelled() {
                 return None;
             }
-            let picture = image(&format!("textures/entity/{path}.png"))?;
+            let picture = image(&entity_file(&path))?;
             Some((path, picture))
         })
         .collect();

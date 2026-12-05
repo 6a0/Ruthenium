@@ -1411,9 +1411,10 @@ fn listed_patterns(tag: &nbt::Tag) -> impl Iterator<Item = (&str, u8)> {
 }
 
 /// The picture of a pattern id, below `textures/entity`.
+/// Short, as [`equipment::under`] makes it: a pattern of a pack's own namespace has its
+/// picture there (`Sheets.getBannerSprite`: `assetId.withPrefix("entity/banner/")`).
 fn pattern_texture(id: &str) -> String {
-    let path = id.strip_prefix("minecraft:").unwrap_or(id);
-    format!("{BANNER_DIR}/{path}")
+    equipment::under(BANNER_DIR, id)
 }
 
 /// The pictures of a set of assets, on the GPU.
@@ -3761,8 +3762,7 @@ impl BlockEntityRenderer {
                 }
                 let patterns = c.banner_patterns.as_deref().unwrap_or(&[]);
                 for (asset, dye) in patterns.iter().take(MAX_PATTERNS) {
-                    let path = asset.strip_prefix("minecraft:").unwrap_or(asset);
-                    if let Some(pattern) = usable(self, &format!("{BANNER_DIR}/{path}")) {
+                    if let Some(pattern) = usable(self, &pattern_texture(asset)) {
                         layers[count] = (PATTERN, pattern, dyed(*dye), Glint::None);
                         count += 1;
                     }
@@ -3903,8 +3903,7 @@ impl BlockEntityRenderer {
                 ));
             }
             for (asset, dye) in patterns.iter().take(MAX_PATTERNS) {
-                let path = asset.strip_prefix("minecraft:").unwrap_or(asset);
-                if let Some(pattern) = usable(self, &format!("{SHIELD_DIR}/{path}")) {
+                if let Some(pattern) = usable(self, &equipment::under(SHIELD_DIR, asset)) {
                     push((PATTERN, pattern, dyed(*dye), Glint::None));
                 }
             }
@@ -5960,6 +5959,7 @@ mod tests {
         let read: Vec<_> = listed_patterns(&tag).collect();
         assert_eq!(read, [("minecraft:creeper", 14), ("minecraft:globe", 15)]);
         assert_eq!(pattern_texture("minecraft:creeper"), "banner/creeper");
+        assert_eq!(pattern_texture("custom:flag"), "custom:banner/flag");
     }
 
     #[test]

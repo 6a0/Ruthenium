@@ -1059,6 +1059,12 @@ mod tests {
                 0xFF13_2333,
             ),
             (
+                "custom:textures/entity/banner/flag.png",
+                64,
+                64,
+                0xFF20_3040,
+            ),
+            (
                 "minecraft:textures/entity/player/wide/steve.png",
                 64,
                 64,
@@ -1205,6 +1211,10 @@ mod tests {
         assert!(
             b.equipment.get("minecraft:diamond").is_some(),
             "vanilla's stay"
+        );
+        assert_eq!(
+            picture(&b.textures, "custom:banner/flag"),
+            rgba(colour("custom:textures/entity/banner/flag.png"))
         );
         assert_eq!(
             picture(&b.textures, "player/wide/steve"),
