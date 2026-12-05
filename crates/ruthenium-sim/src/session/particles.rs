@@ -191,6 +191,7 @@ impl Game {
             others: None,
         });
         let nearest = |at: [f64; 3]| nearest_player(w, player_type, at);
+        let entity_position = |id: i32| spot_of(w, id).map(|spot| spot.position);
         let eye = w.player.eye_position();
         let world = ParticleWorld {
             level: &w.level,
@@ -198,6 +199,7 @@ impl Game {
             camera: eye,
             scoping_eye: w.player.is_scoping().then_some(eye),
             nearest_player: &nearest,
+            entity_position: &entity_position,
         };
         f(&mut self.particles, &world, w);
     }
@@ -527,6 +529,12 @@ impl Game {
                 engine.tick(world, &|id| spot_of(w, id));
             }
         });
+        // What fireworks asked to be heard (`playLocalSound` at the starter).
+        for s in self.particles.engine.take_sounds() {
+            let source = ruthenium_audio::SoundSource::Ambient;
+            self.sounds
+                .local_at(s.event, source, 20.0, s.pitch, s.position, true);
+        }
     }
 }
 

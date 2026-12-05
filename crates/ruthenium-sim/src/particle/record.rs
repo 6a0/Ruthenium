@@ -60,6 +60,12 @@ pub enum Sprite {
     },
     /// The same of the picture an item's model names (`item` is its registry id).
     Item { item: i32, piece: [f32; 2] },
+    /// The whole of the picture a block's model names for its particles, untinted
+    /// (`BlockMarker`).
+    BlockWhole { state: u32 },
+    /// A piece of a kind's first picture, as `Block`'s of a block's
+    /// (`BreakingItemParticle` of a particle sprite: sulfur cube goo).
+    SheetPiece { set: ParticleType, piece: [f32; 2] },
 }
 
 /// Which way a particle's square faces (`SingleQuadParticle.FacingCameraMode`, or the

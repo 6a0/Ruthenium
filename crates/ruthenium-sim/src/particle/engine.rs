@@ -13,6 +13,7 @@ use ruthenium_javamath::random::LegacyRandom;
 use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::particle::{Particle as Options, ParticleData};
 
+use super::piece::kinds_special::{self, FireworkSound, SpecialSeed, Starter};
 use super::piece::{Particle, Spawned, World, channel};
 use super::record::{ParticleSnapshot, Pick, Sprite};
 
@@ -116,11 +117,14 @@ pub(crate) struct TrackingEmitter {
 pub(crate) enum NoRender {
     /// `HugeExplosionSeedParticle`.
     Explosion(ExplosionSeed),
+    /// The emitters of creatures, effects and special blocks ([`SpecialSeed`]).
+    Special(Box<SpecialSeed>),
 }
 
 impl NoRender {
-    /// Its tick: what it makes goes to `spawn`.
-    fn tick(&mut self, spawn: &mut Vec<Spawned>) {
+    /// Its tick: what it makes goes to `spawn`, or (`engine`) straight to the engine as
+    /// vanilla's do.
+    fn tick(&mut self, engine: &mut ParticleEngine, world: &World<'_>, spawn: &mut Vec<Spawned>) {
         match self {
             NoRender::Explosion(seed) => {
                 for (pos, size) in seed.tick() {
@@ -131,17 +135,20 @@ impl NoRender {
                     });
                 }
             }
+            NoRender::Special(seed) => seed.tick(engine, world),
         }
     }
 
     fn removed(&self) -> bool {
         match self {
             NoRender::Explosion(seed) => seed.removed,
+            NoRender::Special(seed) => seed.removed(),
         }
     }
 }
 
-/// One explosion of a firework (`FireworkExplosion`), as a rocket's item says it.
+/// One explosion of a firework (`FireworkExplosion`), as a rocket's item says it. With no
+/// colours it is black (`DyeColor.BLACK`'s firework colour).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FireworkBurst {
     /// `FireworkExplosion.Shape`'s id: small ball, large ball, star, creeper, burst.
@@ -159,7 +166,7 @@ pub(crate) type Heard = (Options, [f64; 3], [f64; 3]);
 
 /// What waits for the engine's tick to be taken in.
 #[derive(Debug, Clone, PartialEq)]
-enum Pending {
+pub(super) enum Pending {
     Quad(Box<Particle>),
     NoRender(NoRender),
 }
@@ -203,9 +210,9 @@ pub struct ParticleEngine {
     emitters: Vec<TrackingEmitter>,
     pending: Vec<Pending>,
     /// `ParticleEngine.random`: the providers' choices and who gets in when it is full.
-    random: LegacyRandom,
+    pub(super) random: LegacyRandom,
     /// `SpellParticle.RANDOM`: what all effect particles drift by.
-    spell_random: LegacyRandom,
+    pub(super) spell_random: LegacyRandom,
     /// The level's and the packet listener's generators, as far as particles draw on
     /// them: where a packet's particles land, what a level event throws.
     pub(crate) level_random: LegacyRandom,
@@ -224,6 +231,11 @@ pub struct ParticleEngine {
     /// What was asked of `add_with`, while a test listens.
     #[cfg(test)]
     requests: Option<Vec<Heard>>,
+    /// A test that listens only: what is asked is not made.
+    #[cfg(test)]
+    only_listening: bool,
+    /// The sounds fireworks asked for since the session last took them.
+    pub(crate) sounds: Vec<FireworkSound>,
 }
 
 impl ParticleEngine {
@@ -248,6 +260,9 @@ impl ParticleEngine {
             spawned: Vec::new(),
             #[cfg(test)]
             requests: None,
+            #[cfg(test)]
+            only_listening: false,
+            sounds: Vec::new(),
         }
     }
 
@@ -256,6 +271,13 @@ impl ParticleEngine {
     #[cfg(test)]
     pub(crate) fn listen(&mut self) {
         self.requests = Some(Vec::new());
+    }
+
+    /// As `listen`, but what is asked is not made (as the golden tools' levels do).
+    #[cfg(test)]
+    pub(crate) fn listen_only(&mut self) {
+        self.listen();
+        self.only_listening = true;
     }
 
     /// What was asked since `listen` or the last call: kind and data, place, speed.
@@ -401,6 +423,9 @@ impl ParticleEngine {
         #[cfg(test)]
         if let Some(heard) = &mut self.requests {
             heard.push((particle.clone(), pos, vel));
+            if self.only_listening {
+                return;
+            }
         }
         let override_limiter = override_limiter || overrides_limiter(particle.kind);
         let level = self.particle_level(always_show);
@@ -434,7 +459,8 @@ impl ParticleEngine {
     }
 
     /// `ClientLevel.createFireworks`: a rocket's explosions, as `FireworkParticles.Starter`
-    /// makes them (`vel`: the rocket's speed). Bursts with no colours make nothing.
+    /// makes them (`vel`: the rocket's speed), with their sounds. A rocket with none
+    /// puffs two to four poofs.
     pub fn create_fireworks(
         &mut self,
         world: &World<'_>,
@@ -442,8 +468,47 @@ impl ParticleEngine {
         vel: [f64; 3],
         bursts: &[FireworkBurst],
     ) {
-        // Not made yet.
-        let _ = (world, pos, vel, bursts);
+        self.create_fireworks_with(world, pos, vel, bursts, true);
+    }
+
+    /// `createFireworks` of a rocket that is silent (`play_sound` false) or not: a
+    /// silent one's starter plays nothing, and so draws no pitch.
+    pub fn create_fireworks_with(
+        &mut self,
+        world: &World<'_>,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        bursts: &[FireworkBurst],
+        play_sound: bool,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if bursts.is_empty() {
+            // The loop draws its bound anew every time round.
+            let mut i = 0;
+            while i < self.level_random.next_int(3) + 2 {
+                let x = self.level_random.next_gaussian() * 0.05;
+                let z = self.level_random.next_gaussian() * 0.05;
+                self.add(
+                    world,
+                    &Options::simple(ParticleType::Poof),
+                    pos,
+                    [x, 0.005, z],
+                );
+                i += 1;
+            }
+            return;
+        }
+        let starter = Starter::new(self.next_seed(), pos, vel, bursts.to_vec(), play_sound);
+        let seed = SpecialSeed::Fireworks(Box::new(starter));
+        self.queue(Pending::NoRender(NoRender::Special(Box::new(seed))));
+    }
+
+    /// The sounds fireworks asked for since the last call (`playLocalSound`'s blasts and
+    /// twinkles), oldest first.
+    pub fn take_sounds(&mut self) -> Vec<FireworkSound> {
+        std::mem::take(&mut self.sounds)
     }
 
     fn queue(&mut self, made: Pending) {
@@ -461,7 +526,7 @@ impl ParticleEngine {
     }
 
     /// A picture any of a kind's, by the engine's generator (`SpriteSet.get(random)`).
-    fn drawn(&mut self, set: ParticleType) -> Sprite {
+    pub(super) fn drawn(&mut self, set: ParticleType) -> Sprite {
         Sprite::Sheet {
             set,
             pick: Pick::Drawn(self.random.next(31)),
@@ -569,6 +634,9 @@ impl ParticleEngine {
             (T::ItemSlime, _) => self.item_piece(pos, Item::SlimeBall),
             (T::ItemSnowball, _) => self.item_piece(pos, Item::Snowball),
             (T::ItemCobweb, _) => self.item_piece(pos, Item::Cobweb),
+            (kind, _) if kinds_special::provides(kind) => {
+                self.make_special(world, particle, pos, vel)
+            }
             _ => None,
         }
     }
@@ -578,7 +646,7 @@ impl ParticleEngine {
         Some(Pending::Quad(Box::new(p)))
     }
 
-    fn spell(
+    pub(super) fn spell(
         &mut self,
         world: &World<'_>,
         pos: [f64; 3],
@@ -655,11 +723,15 @@ impl ParticleEngine {
         }
         self.quads.retain(|p| !p.removed);
         self.take_spawned(world, &mut spawned);
-        for s in &mut self.seeds {
-            s.tick(&mut spawned);
+        // Each one's own particles are made before the next one ticks, as vanilla
+        // makes them at once.
+        let mut seeds = std::mem::take(&mut self.seeds);
+        for s in &mut seeds {
+            s.tick(self, world, &mut spawned);
+            self.take_spawned(world, &mut spawned);
         }
-        self.seeds.retain(|s| !s.removed());
-        self.take_spawned(world, &mut spawned);
+        seeds.retain(|s| !s.removed());
+        self.seeds = seeds;
         self.spawned = spawned;
         let mut emitters = std::mem::take(&mut self.emitters);
         for e in &mut emitters {
@@ -696,6 +768,10 @@ impl ParticleEngine {
                     self.create(world, &particle, pos, vel);
                 }
                 Spawned::Quad(p) => self.add_quad(*p),
+                Spawned::Seeded(made) => {
+                    let seed = self.next_seed();
+                    self.add_quad(made.make(seed));
+                }
             }
         }
     }

@@ -269,6 +269,31 @@ impl ParticleRenderer {
                     translucent: sprite.translucent,
                 })
             }
+            // A block marker: the whole picture, untinted, blended as the picture says
+            // (`Layer.bySprite`).
+            Sprite::BlockWhole { state } => {
+                if state as usize >= sources.table.states.len() {
+                    return None;
+                }
+                let sprite = sources.table.models.particle(state);
+                Some(Look {
+                    texture: sources.block_atlas,
+                    uv: sprite.uv,
+                    colour: r.colour,
+                    colour_end: r.colour_end,
+                    translucent: sprite.translucent,
+                })
+            }
+            Sprite::SheetPiece { set, piece } => {
+                let uv = *self.sets.get(set as usize)?.first()?;
+                Some(Look {
+                    texture: self.sheet,
+                    uv: piece_uv(uv, piece),
+                    colour: r.colour,
+                    colour_end: r.colour_end,
+                    translucent: r.translucent,
+                })
+            }
         }
     }
 

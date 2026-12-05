@@ -21,6 +21,10 @@ use crate::player::Env;
 use crate::shape::{Aabb, Axis};
 use crate::world::Level;
 
+#[path = "kinds_special.rs"]
+pub(super) mod kinds_special;
+use kinds_special::{Seeded, Special};
+
 /// A player near a particle: how high it stands and how fast it rises.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NearPlayer {
@@ -42,6 +46,9 @@ pub struct World<'a> {
     pub scoping_eye: Option<[f64; 3]>,
     /// `getNearestPlayer(x, y, z, 2, false)`: the nearest player within two blocks.
     pub nearest_player: &'a dyn Fn([f64; 3]) -> Option<NearPlayer>,
+    /// `Level.getEntity(id).position()`: where an entity is, by its network id (what a
+    /// vibration flies to).
+    pub entity_position: &'a dyn Fn(i32) -> Option<[f64; 3]>,
 }
 
 impl std::fmt::Debug for World<'_> {
@@ -73,6 +80,9 @@ pub(crate) enum Spawned {
     /// `engine.add`: a particle made by the tick itself.
     #[allow(dead_code)] // Made by kinds still to come.
     Quad(Box<Particle>),
+    /// `engine.add` of a particle the tick makes itself, made once the engine has drawn
+    /// its generator's seed.
+    Seeded(Seeded),
 }
 
 /// What a kind does in its tick beyond moving, and how it is drawn.
@@ -100,6 +110,8 @@ pub(crate) enum Behaviour {
     Drop,
     /// `DustParticleBase`.
     Dust,
+    /// The kinds of creatures, effects and special blocks ([`Special`]).
+    Special(Special),
 }
 
 impl Behaviour {
@@ -109,12 +121,13 @@ impl Behaviour {
         matches!(
             self,
             Behaviour::Crit | Behaviour::Smoke | Behaviour::Cloud | Behaviour::Dust
-        )
+        ) || matches!(self, Behaviour::Special(s) if s.grows())
     }
 
     /// `getLightCoords` of the kinds that are lit by nothing.
     fn full_bright(self) -> bool {
         matches!(self, Behaviour::Still | Behaviour::Glitter)
+            || matches!(self, Behaviour::Special(s) if s.full_bright())
     }
 
     /// `getLayer` of the kinds with pictures of their own.
@@ -122,7 +135,7 @@ impl Behaviour {
         matches!(
             self,
             Behaviour::Spell { .. } | Behaviour::Cloud | Behaviour::Glitter
-        )
+        ) || matches!(self, Behaviour::Special(s) if s.translucent())
     }
 }
 
@@ -450,6 +463,7 @@ impl Particle {
                 }
             }
             Behaviour::Drop => self.tick_drop(env),
+            Behaviour::Special(s) => self.tick_special(s, world, spawn),
         }
     }
 
@@ -519,34 +533,49 @@ impl Particle {
         if self.behaviour.full_bright() {
             return FULL_BRIGHT;
         }
-        level
+        match self.behaviour {
+            Behaviour::Special(s) => self.special_light_at(s, level, partial),
+            _ => level,
+        }
     }
 
     /// The kind's `getQuadSize(partial)`, but for the growth of the kinds that grow
     /// into their size ([`Behaviour::grows`], which the renderer works out itself).
     fn size_at(&self, partial: f32) -> f32 {
         let _ = partial;
-        self.quad_size
+        match self.behaviour {
+            Behaviour::Special(s) => self.special_size_at(s, partial),
+            _ => self.quad_size,
+        }
     }
 
     /// Red, green, blue and alpha as the kind's `extract` leaves them `partial` of the
     /// way into the tick.
     fn colour_at(&self, partial: f32) -> [f32; 4] {
         let _ = partial;
-        [self.colour[0], self.colour[1], self.colour[2], self.alpha]
+        match self.behaviour {
+            Behaviour::Special(s) => self.special_colour_at(s, partial),
+            _ => [self.colour[0], self.colour[1], self.colour[2], self.alpha],
+        }
     }
 
     /// How the kind's square faces (`getFacingCameraMode` and the roll).
     fn facing(&self) -> Facing {
-        Facing::Camera {
-            roll: [self.o_roll, self.roll],
+        match self.behaviour {
+            Behaviour::Special(s) => self.special_facing(s),
+            _ => Facing::Camera {
+                roll: [self.o_roll, self.roll],
+            },
         }
     }
 
     /// What is drawn of it until the next tick: one square, or for the kinds with an
     /// `extract` of their own as many as that draws (none, or two sides).
     pub(crate) fn records(&self, world: &World<'_>, out: &mut Vec<ParticleRecord>) {
-        out.push(self.record(world));
+        match self.behaviour {
+            Behaviour::Special(s) => self.special_records(s, world, out),
+            _ => out.push(self.record(world)),
+        }
     }
 
     /// The square `SingleQuadParticle.extract` draws of it.

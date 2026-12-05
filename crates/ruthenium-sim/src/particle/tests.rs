@@ -166,6 +166,7 @@ fn world<'a>(level: &'a Level, blocks: &'a Blocks, tags: &'a BlockTags) -> World
         camera: [8.0, 66.0, 8.0],
         scoping_eye: None,
         nearest_player: &nobody,
+        entity_position: &|_| None,
     }
 }
 
@@ -358,6 +359,7 @@ fn seeded_particles_go_as_vanillas() {
                         h.float(vo / 4.0);
                         h.float((vo + 1.0) / 4.0);
                     }
+                    _ => unreachable!("not a kind of these cases"),
                 }
                 h.word(record.light);
                 h.word(u32::from(p.removed));
