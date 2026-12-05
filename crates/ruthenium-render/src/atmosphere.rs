@@ -9,8 +9,12 @@
 //! `terrain::medium`), and with the player's eyes in water the frame is tinted by a
 //! picture of it ([`WaterOverlay`]).
 //!
-//! Not here yet: the effects on the player (blindness, darkness, night vision, a
-//! conduit's) and a boss's fog change nothing.
+//! The effects on the player that change the view are here too ([`EffectSight`]):
+//! Blindness and Darkness draw the fog in, darken its colour and hide the sky; Darkness
+//! dims the light map and makes it pulse; Night Vision (or a conduit's power under
+//! water) lights it and lifts the fog's colour.
+//!
+//! Not here yet: a boss's fog changes nothing.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +23,7 @@ use ruthenium_data::v26_3::registries::MobEffect;
 use ruthenium_javamath::mth;
 use ruthenium_sim::attributes::{Attribute, AttributeSystem, BiomeWeights, Probe, Sample, Value};
 use ruthenium_sim::biome::zoomed_cell;
+use ruthenium_sim::effect::{INFINITE, Sight};
 use ruthenium_sim::environment::Environment;
 use ruthenium_sim::player::Pose;
 use ruthenium_sim::scene::{ClockSample, Frame, Scene};
@@ -176,6 +181,112 @@ pub struct FogInputs {
     pub fire_resistance: bool,
     /// How well the player sees under water, 0 to 1.
     pub water_vision: f32,
+    /// The effects on the player that change the fog.
+    pub effects: EffectSight,
+}
+
+/// The effects on the player that change the view, as of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EffectSight {
+    /// Blindness: its ticks left, or [`INFINITE`].
+    pub blindness: Option<i32>,
+    /// Darkness: how far it has eased in, 0 to 1.
+    pub darkness: Option<f32>,
+    /// Night Vision: how strong it is (`GameRenderer.nightVisionScale`), 0 to 1.
+    pub night_vision: Option<f32>,
+}
+
+impl EffectSight {
+    /// The player's effects `partial` of the way from the tick to the next.
+    pub fn of(sight: &Sight, partial: f32) -> EffectSight {
+        EffectSight {
+            blindness: sight.blindness,
+            darkness: sight.darkness.map(|b| b.at(partial)),
+            night_vision: sight
+                .night_vision
+                .map(|left| night_vision_scale(left, partial)),
+        }
+    }
+
+    /// `doesMobEffectBlockSky`: no sky is drawn while blind or in the dark
+    /// (`Camera.java:138`, `LevelRenderer.addSkyPass`).
+    pub fn hides_sky(&self) -> bool {
+        self.blindness.is_some() || self.darkness.is_some()
+    }
+}
+
+/// How strong Night Vision is with `left` ticks of it (`GameRenderer.nightVisionScale`):
+/// all of it, flickering in its last 10 seconds.
+pub fn night_vision_scale(left: i32, partial: f32) -> f32 {
+    if left == INFINITE || left > 200 {
+        1.0
+    } else {
+        0.7 + mth::sin(f64::from(
+            (left as f32 - partial) * std::f32::consts::PI * 0.2,
+        )) * 0.3
+    }
+}
+
+/// How far Darkness lowers the light map this frame (`calculateDarknessScale`, times
+/// the Darkness Pulsing option): `gamma` is its blend factor times the option, and it
+/// pulses with the player's age, once every 80 ticks.
+pub fn darkness_scale(gamma: f32, option: f32, tick_count: i32, partial: f32) -> f32 {
+    let darkness = 0.45 * gamma;
+    let pulse = mth::cos(f64::from(
+        (tick_count as f32 - partial) * std::f32::consts::PI * 0.025,
+    ));
+    (pulse * darkness).max(0.0) * option
+}
+
+/// What the light map's night vision is (`nightVisionEffectIntensity`): Night
+/// Vision's strength, else how well the player sees under water while a conduit
+/// powers them, else nothing.
+pub fn night_vision_factor(effects: &EffectSight, conduit_power: bool, water_vision: f32) -> f32 {
+    match effects.night_vision {
+        Some(scale) => scale,
+        None if water_vision > 0.0 && conduit_power => water_vision,
+        None => 0.0,
+    }
+}
+
+/// Where an effect on the player has the fog, if one does: its start, its end, where
+/// the sky's fog ends and where the clouds' does (`BlindnessFogEnvironment`,
+/// `DarknessFogEnvironment`). Lava's and powder snow's fogs come before them; they
+/// come before water's and the air's, Blindness before Darkness.
+pub fn effect_fog(medium: Medium, view_distance: i32, effects: &EffectSight) -> Option<[f32; 4]> {
+    if matches!(medium, Medium::Lava | Medium::PowderSnow) {
+        return None;
+    }
+    let reach = (view_distance * 16) as f32;
+    let lerp = |t: f32, a: f32, b: f32| a + t * (b - a);
+    if let Some(left) = effects.blindness {
+        let d = if left == INFINITE {
+            5.0
+        } else {
+            lerp((left as f32 / 20.0).min(1.0), reach, 5.0)
+        };
+        return Some([d * 0.25, d, d * 0.8, d * 0.8]);
+    }
+    let blend = effects.darkness?;
+    let d = lerp(blend, reach, 15.0);
+    Some([d * 0.75, d, d, d])
+}
+
+/// How dark an effect makes the fog's colour, given the void's darkness
+/// (`getModifiedDarkness`): Blindness all of it until its last second, Darkness as far
+/// as it has eased in.
+fn effect_darkness(effects: &EffectSight, darkness: f32) -> f32 {
+    if let Some(left) = effects.blindness {
+        if left != INFINITE && left <= 19 {
+            (left as f32 / 20.0).max(darkness)
+        } else {
+            1.0
+        }
+    } else if let Some(blend) = effects.darkness {
+        blend.max(darkness)
+    } else {
+        darkness
+    }
 }
 
 fn lerp3(t: f32, a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -271,19 +382,26 @@ pub fn fog(i: &FogInputs) -> Fog {
             (rgb24(0x9F_BBCC), start, end, end)
         }
     };
-    // Towards the level's floor the void darkens everything but lava and snow.
+    let (start, end, sky_end) = match effect_fog(i.medium, i.view_distance, &i.effects) {
+        Some([start, end, sky_end, _]) => (start, end, sky_end),
+        None => (start, end, sky_end),
+    };
+    // Towards the level's floor the void darkens everything but lava and snow, and so
+    // do Blindness and Darkness.
     let onset = if i.flat { 1.0_f32 } else { 32.0 };
     let darkness = ((onset + i.min_y as f32 - i.camera_y as f32) / onset).clamp(0.0, 1.0);
+    let darkness = effect_darkness(&i.effects, darkness);
     let mut colour = colour;
     if darkness > 0.0 && !matches!(i.medium, Medium::Lava | Medium::PowderSnow) {
         let brightness = (1.0 - darkness) * (1.0 - darkness);
         colour = colour.map(|c| c * brightness);
     }
-    // Under water the colour is lifted to full strength by how well the player sees.
-    let lift = if i.medium == Medium::Water {
-        i.water_vision
-    } else {
-        0.0
+    // Under water the colour is lifted to full strength by how well the player sees,
+    // elsewhere by Night Vision unless Darkness is there.
+    let lift = match i.effects.night_vision {
+        _ if i.medium == Medium::Water => i.water_vision,
+        Some(scale) if i.effects.darkness.is_none() => scale,
+        _ => 0.0,
     };
     if colour.iter().all(|c| *c != 0.0) {
         let scale = 1.0 / colour[0].max(colour[1]).max(colour[2]);
@@ -318,6 +436,9 @@ pub struct AtmosphereOptions {
     pub brightness: f32,
     /// The Cloud Distance option, in chunks: where the clouds' fog ends at the most.
     pub cloud_range: u32,
+    /// The Darkness Pulsing option (`darknessEffectScale`), 0 to 1: how much of the
+    /// Darkness effect's dimming and pulse the light map shows.
+    pub darkness_effects: f32,
     /// What modules change about the light, the time and the weather drawn (none unless
     /// said otherwise).
     pub overrides: LookOverrides,
@@ -330,6 +451,7 @@ impl Default for AtmosphereOptions {
             flicker: true,
             brightness: 0.5,
             cloud_range: 128,
+            darkness_effects: 1.0,
             overrides: LookOverrides::default(),
         }
     }
@@ -363,14 +485,9 @@ pub struct DrawnWeather {
     pub thunder: f32,
 }
 
-/// How much the Darkness effect takes from the light map's brightness
-/// (`getEffectBlendFactor(DARKNESS)` times the Darkness Effects option,
-/// `LightmapRenderStateExtractor.java:68-69`). Darkness is not drawn yet: when it is,
-/// its blend factor goes here (and its pulse into `darkness_scale`).
-const DARKNESS: f32 = 0.0;
-
 /// The light map's brightness factor (`LightmapRenderStateExtractor.java:67-70`): the
-/// Brightness option less what Darkness takes, `max(0, gamma - darkness)`. Fullbright's
+/// Brightness option less what Darkness takes (its blend factor times the Darkness
+/// Pulsing option), `max(0, gamma - darkness)`. Fullbright's
 /// strength stands in for the option, and gives way to Darkness as it sets in: with
 /// Darkness all there the factor is vanilla's, so the effect is never lifted.
 pub fn lightmap_brightness(option: f32, fullbright: Option<f32>, darkness: f32) -> f32 {
@@ -601,7 +718,12 @@ impl Atmosphere {
             self.tick = Some(frame.ticks);
         }
         let read = |a: Attribute| self.probe.value(a, partial);
+        let player = &frame.player;
+        let effects = EffectSight::of(&player.sight, partial);
         if ticked {
+            // `LightmapRenderStateExtractor.extract`, at the frame that follows a tick.
+            let darkness =
+                player.sight.darkness.map_or(0.0, |b| b.at(partial)) * options.darkness_effects;
             self.lightmap = LightmapInputs {
                 sky_factor: float(read(Attribute::SkyLightFactor)),
                 block_factor: 1.4 + if options.flicker { self.flicker } else { 0.0 },
@@ -609,10 +731,19 @@ impl Atmosphere {
                 sky_light_color: rgb(read(Attribute::SkyLightColor)),
                 ambient_color: rgb(read(Attribute::AmbientLightColor)),
                 night_vision_color: rgb(read(Attribute::NightVisionColor)),
-                night_vision_factor: 0.0,
-                darkness_scale: 0.0,
+                night_vision_factor: night_vision_factor(
+                    &effects,
+                    player.sight.conduit_power,
+                    player.water_vision,
+                ),
+                darkness_scale: darkness_scale(
+                    darkness,
+                    options.darkness_effects,
+                    player.tick_count,
+                    partial,
+                ),
                 boss_overlay_darkening: 0.0,
-                brightness: lightmap_brightness(options.brightness, overrides.fullbright, DARKNESS),
+                brightness: lightmap_brightness(options.brightness, overrides.fullbright, darkness),
             };
         }
         // The rain draws the fog in over a few ticks, by the frame's share of a tick.
@@ -666,19 +797,23 @@ impl Atmosphere {
                 .iter()
                 .any(|e| e.0 == MobEffect::FireResistance.id() as i32),
             water_vision: frame.player.water_vision,
+            effects,
         });
-        let cloud_fog_end = cloud_fog_end(
-            medium,
-            options.cloud_range,
-            float(read(Attribute::CloudFogEndDistance)),
-            fog.environmental[1],
-        );
+        let cloud_fog_end = match effect_fog(medium, view_distance, &effects) {
+            Some([.., clouds]) => clouds,
+            None => cloud_fog_end(
+                medium,
+                options.cloud_range,
+                float(read(Attribute::CloudFogEndDistance)),
+                fog.environmental[1],
+            ),
+        };
         if !options.fog {
             fog.environmental = Fog::NONE.environmental;
             fog.render_distance = Fog::NONE.render_distance;
         }
         let sky = match environment.skybox.trim_start_matches("minecraft:") {
-            _ if medium.hides_sky() => Sky::None,
+            _ if medium.hides_sky() || effects.hides_sky() => Sky::None,
             "none" => Sky::None,
             "end" => Sky::End,
             _ => {
@@ -773,6 +908,7 @@ mod tests {
             spectator: false,
             fire_resistance: false,
             water_vision: 1.0,
+            effects: EffectSight::default(),
         }
     }
 
@@ -1066,6 +1202,16 @@ mod tests {
     /// A frame's look in `medium` above a level lit by full sky light, as `change` has
     /// the frame.
     fn look(medium: Medium, rain_fog: f32, change: impl Fn(&mut Frame)) -> (Look, f32) {
+        look_with(medium, rain_fog, AtmosphereOptions::default(), change)
+    }
+
+    /// [`look`] with `options`.
+    fn look_with(
+        medium: Medium,
+        rain_fog: f32,
+        options: AtmosphereOptions,
+        change: impl Fn(&mut Frame),
+    ) -> (Look, f32) {
         let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
         world.publish();
         let mut frame = Frame::new(
@@ -1088,7 +1234,6 @@ mod tests {
         };
         let mut air = Atmosphere::new();
         let now = Instant::now();
-        let options = AtmosphereOptions::default();
         let step = |air: &mut Atmosphere, at: Instant| {
             air.update(&frame, 1.0, &camera, medium, &world.scene, 12, at, &options)
         };
@@ -1445,6 +1590,230 @@ mod tests {
         // by what is left of fullbright.
         let some = lightmap_brightness(0.5, Some(10.0), 0.4);
         assert!(some > lightmap_brightness(0.5, None, 0.4) && some < 10.0);
+    }
+
+    /// Blindness for `left` ticks, as of a frame.
+    fn blind(left: i32) -> EffectSight {
+        EffectSight {
+            blindness: Some(left),
+            ..EffectSight::default()
+        }
+    }
+
+    /// Darkness eased in this far, as of a frame.
+    fn dark(blend: f32) -> EffectSight {
+        EffectSight {
+            darkness: Some(blend),
+            ..EffectSight::default()
+        }
+    }
+
+    #[test]
+    fn blindness_and_darkness_draw_the_fog_in_and_darken_it() {
+        let with = |medium, effects| {
+            fog(&FogInputs {
+                medium,
+                effects,
+                ..noon()
+            })
+        };
+        let clear = fog(&noon());
+        // Blindness: 5 blocks, all black, the sky's fog at four fifths.
+        let f = with(Medium::Air, blind(INFINITE));
+        assert_eq!((f.environmental, f.sky_end), ([1.25, 5.0], 4.0));
+        assert_eq!(f.colour, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(with(Medium::Air, blind(20)).environmental, [1.25, 5.0]);
+        // In its last second it lets go: half way out at 10 ticks left (192 blocks at
+        // render distance 12), the colour a quarter as bright.
+        let f = with(Medium::Air, blind(10));
+        assert_eq!(f.environmental, [24.625, 98.5]);
+        assert_eq!(f.sky_end, 98.5 * 0.8);
+        for c in 0..3 {
+            assert_eq!(f.colour[c], clear.colour[c] * 0.25);
+        }
+        // Darkness: 15 blocks when all there, its fog starting at three quarters.
+        let f = with(Medium::Air, dark(1.0));
+        assert_eq!((f.environmental, f.sky_end), ([11.25, 15.0], 15.0));
+        assert_eq!(f.colour, [0.0, 0.0, 0.0, 1.0]);
+        let f = with(Medium::Air, dark(0.5));
+        assert_eq!((f.environmental, f.sky_end), ([77.625, 103.5], 103.5));
+        for c in 0..3 {
+            assert_eq!(f.colour[c], clear.colour[c] * 0.25);
+        }
+        // Present but not yet eased in, it still holds the fog to the render distance.
+        let f = with(Medium::Air, dark(0.0));
+        assert_eq!((f.environmental, f.colour), ([144.0, 192.0], clear.colour));
+        // Blindness comes before Darkness, and before water's fog; lava's and powder
+        // snow's come before both.
+        let both = EffectSight {
+            blindness: Some(INFINITE),
+            darkness: Some(0.5),
+            night_vision: None,
+        };
+        assert_eq!(with(Medium::Air, both).environmental, [1.25, 5.0]);
+        assert_eq!(
+            with(Medium::Water, blind(INFINITE)).environmental,
+            [1.25, 5.0]
+        );
+        assert_eq!(with(Medium::Water, dark(1.0)).environmental, [11.25, 15.0]);
+        assert_eq!(
+            with(Medium::Lava, blind(INFINITE)).environmental,
+            [0.25, 1.0]
+        );
+        assert_eq!(
+            with(Medium::PowderSnow, dark(1.0)).environmental,
+            [0.0, 2.0]
+        );
+        // And the clouds: where the effect's sky fog ends, lava's own inside lava.
+        assert_eq!(
+            effect_fog(Medium::Air, 12, &blind(INFINITE)),
+            Some([1.25, 5.0, 4.0, 4.0])
+        );
+        assert_eq!(
+            effect_fog(Medium::Air, 12, &dark(1.0)),
+            Some([11.25, 15.0, 15.0, 15.0])
+        );
+        assert_eq!(effect_fog(Medium::Lava, 12, &dark(1.0)), None);
+        assert_eq!(effect_fog(Medium::Air, 12, &EffectSight::default()), None);
+        assert!(blind(0).hides_sky() && dark(0.0).hides_sky());
+        assert!(!EffectSight::default().hides_sky());
+    }
+
+    #[test]
+    fn night_vision_lifts_the_fog_unless_darkness_is_there() {
+        let nv = |darkness| EffectSight {
+            night_vision: Some(1.0),
+            darkness,
+            blindness: None,
+        };
+        // A dim evening fog, nothing of it at full strength.
+        let dusk = FogInputs {
+            fog_colour: rgb24(0x30_4060),
+            sky_colour: rgb24(0x20_3050),
+            ..noon()
+        };
+        let clear = fog(&dusk);
+        let lit = fog(&FogInputs {
+            effects: nv(None),
+            ..dusk
+        });
+        // Lifted until its strongest channel is full.
+        let top = clear.colour[0].max(clear.colour[1]).max(clear.colour[2]);
+        assert!(top < 1.0);
+        assert_eq!(lit.colour[0].max(lit.colour[1]).max(lit.colour[2]), 1.0);
+        // Not with Darkness, even before it has eased in.
+        let dim = fog(&FogInputs {
+            effects: nv(Some(0.0)),
+            ..dusk
+        });
+        assert_eq!(dim.colour, clear.colour);
+        // Under water how well the player sees lifts it instead.
+        let water = |effects| {
+            fog(&FogInputs {
+                medium: Medium::Water,
+                water_vision: 0.0,
+                effects,
+                ..noon()
+            })
+        };
+        assert_eq!(water(nv(None)), water(EffectSight::default()));
+    }
+
+    #[test]
+    fn night_vision_flickers_in_its_last_ten_seconds() {
+        assert_eq!(night_vision_scale(INFINITE, 0.5), 1.0);
+        assert_eq!(night_vision_scale(201, 1.0), 1.0);
+        let last: Vec<f32> = (0..=200).map(|t| night_vision_scale(t, 0.0)).collect();
+        assert!(last.iter().all(|s| (0.4..=1.0).contains(s)), "{last:?}");
+        // `0.7 + sin(t * pi / 5) * 0.3`: a full swing every 10 ticks.
+        assert!((last[200] - 0.7).abs() < 1e-3);
+        assert!((night_vision_scale(193, 0.5) - 1.0).abs() < 1e-3);
+        assert!((night_vision_scale(198, 0.5) - 0.4).abs() < 1e-3);
+        // The light map takes it, else a conduit's power under water, else nothing.
+        let on = EffectSight {
+            night_vision: Some(0.55),
+            ..EffectSight::default()
+        };
+        assert_eq!(night_vision_factor(&on, true, 0.9), 0.55);
+        let none = EffectSight::default();
+        assert_eq!(night_vision_factor(&none, true, 0.9), 0.9);
+        assert_eq!(night_vision_factor(&none, true, 0.0), 0.0);
+        assert_eq!(night_vision_factor(&none, false, 0.9), 0.0);
+    }
+
+    #[test]
+    fn darkness_pulses_the_light_map_every_80_ticks() {
+        // At its deepest 0.45, gone half the time.
+        assert_eq!(darkness_scale(1.0, 1.0, 0, 0.0), 0.45);
+        assert_eq!(darkness_scale(1.0, 1.0, 80, 0.0), 0.45);
+        assert_eq!(darkness_scale(1.0, 1.0, 40, 0.0), 0.0);
+        assert!(darkness_scale(1.0, 1.0, 20, 0.0).abs() < 1e-3);
+        // The partial tick goes back in time (`tickCount - partialTick`).
+        assert_eq!(darkness_scale(1.0, 1.0, 1, 1.0), 0.45);
+        // Eased in half way, and the option at 40% (the blend times it, then it again).
+        assert_eq!(
+            darkness_scale(0.5 * 0.4, 0.4, 0, 0.0),
+            0.45 * (0.5 * 0.4) * 0.4
+        );
+        assert_eq!(darkness_scale(0.0, 1.0, 0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_frame_takes_the_effects_on_the_player() {
+        use ruthenium_sim::effect::Blend;
+        let all_there = Some(Blend {
+            previous: 1.0,
+            factor: 1.0,
+        });
+        let dark = |f: &mut Frame| {
+            f.player.sight.darkness = all_there;
+            f.player.tick_count = 1;
+        };
+        let (l, _) = look(Medium::Air, 0.0, dark);
+        assert_eq!(l.sky, Sky::None);
+        assert_eq!(
+            (l.fog.environmental, l.cloud_fog_end),
+            ([11.25, 15.0], 15.0)
+        );
+        // Drawn at the tick's end (partial 1.0), one tick in: the pulse at its deepest.
+        assert_eq!(l.lightmap.darkness_scale, 0.45);
+        assert_eq!(l.lightmap.brightness, 0.0);
+        // Darkness Pulsing off: the light as without it; the fog stays.
+        let off = AtmosphereOptions {
+            darkness_effects: 0.0,
+            ..AtmosphereOptions::default()
+        };
+        let (l, _) = look_with(Medium::Air, 0.0, off, dark);
+        assert_eq!(
+            (l.lightmap.darkness_scale, l.lightmap.brightness),
+            (0.0, 0.5)
+        );
+        assert_eq!(l.fog.environmental, [11.25, 15.0]);
+        // Blindness.
+        let (l, _) = look(Medium::Air, 0.0, |f| {
+            f.player.sight.blindness = Some(INFINITE)
+        });
+        assert_eq!(l.sky, Sky::None);
+        assert_eq!((l.fog.environmental, l.cloud_fog_end), ([1.25, 5.0], 4.0));
+        assert_eq!(l.lightmap.darkness_scale, 0.0);
+        // Night Vision lights the light map; the sky stays.
+        let (l, _) = look(Medium::Air, 0.0, |f| {
+            f.player.sight.night_vision = Some(INFINITE)
+        });
+        assert!(matches!(l.sky, Sky::Overworld(_)));
+        assert_eq!(l.lightmap.night_vision_factor, 1.0);
+        // A conduit's power, by how well the player sees under water.
+        let conduit = |f: &mut Frame| {
+            f.player.sight.conduit_power = true;
+            f.player.water_vision = 0.75;
+        };
+        let (l, _) = look(Medium::Water, 0.0, conduit);
+        assert_eq!(l.lightmap.night_vision_factor, 0.75);
+        let (l, _) = look(Medium::Air, 0.0, |_| {});
+        assert_eq!(
+            (l.lightmap.night_vision_factor, l.lightmap.darkness_scale),
+            (0.0, 0.0)
+        );
     }
 
     #[test]

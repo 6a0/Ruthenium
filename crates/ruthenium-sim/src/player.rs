@@ -1189,6 +1189,11 @@ impl LocalPlayer {
         soon * 0.6 + later * 0.399_999_98
     }
 
+    /// The ticks the player has been in the level for (`tickCount`).
+    pub fn tick_count(&self) -> i32 {
+        self.tick_count
+    }
+
     /// `handleUpdateMobEffect`.
     pub fn update_effect(&mut self, e: Effect) {
         self.effects.update(e);

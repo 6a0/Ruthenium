@@ -1757,6 +1757,8 @@ impl Game {
                 s.effects.clear();
                 s.effects
                     .extend(p.effects.iter().map(|e| (e.id, e.amplifier, e.duration)));
+                s.sight = p.effects.sight();
+                s.tick_count = p.tick_count();
                 s.vehicle = p.riding.as_ref().map(|r| r.vehicle);
                 s.placements = w.placements;
                 s.target = target;

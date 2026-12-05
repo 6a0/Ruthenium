@@ -721,6 +721,19 @@ impl VanillaOptions {
         })
     }
 
+    /// `darknessEffectScale`: 0 to 1, read through `UnitDouble.xmap(Mth::square,
+    /// Math::sqrt)` with the unit's own codec, so the file holds its slider's place and the
+    /// value is the square of it (checked again as the square of its root).
+    pub(crate) fn darkness_effects(&self) -> Option<f64> {
+        let place = self.unit("darknessEffectScale")?;
+        let root = (place * place).sqrt();
+        Some(if (0.0..=1.0).contains(&root) {
+            root * root
+        } else {
+            1.0
+        })
+    }
+
     /// `fov`: a double, (v - 70) / 40, turned into degrees, 30 to 110 (else 70).
     pub(crate) fn fov(&self) -> Option<i32> {
         let v = self.double("fov")?;

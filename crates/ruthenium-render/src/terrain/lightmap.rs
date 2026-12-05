@@ -1,9 +1,9 @@
 //! The light map: the 16 x 16 texture that turns a vertex's block light and sky light
 //! into the colour it is lit with, computed as 26.3's `lightmap.fsh` computes it.
 //!
-//! Until the environment is evaluated per frame (the world's clocks and timelines, the
-//! camera's biome, effects on the player), the inputs are the dimension's own values:
-//! no night, no flicker, no night vision, the default brightness.
+//! What it is made from each tick (the environment's attributes, the flicker, the
+//! effects on the player and the Brightness option) is worked out in `atmosphere`;
+//! [`LightmapInputs::of`] is a dimension's own values alone.
 
 use ruthenium_sim::environment::Environment;
 

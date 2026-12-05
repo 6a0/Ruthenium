@@ -657,6 +657,10 @@ pub struct PlayerState {
     pub breaking: Option<([i32; 3], f32)>,
     /// The effects on the player: (registry id, amplifier, ticks left or -1).
     pub effects: Vec<(i32, i32, i32)>,
+    /// The effects on the player that change how the world looks.
+    pub sight: crate::effect::Sight,
+    /// The ticks the player has been in the level for (`tickCount`).
+    pub tick_count: i32,
     /// The entity the player rides.
     pub vehicle: Option<i32>,
     /// Counts the times the player was put somewhere instead of moving there (a
@@ -788,6 +792,8 @@ impl Frame {
                 attack_strength: 0.0,
                 breaking: None,
                 effects: Vec::new(),
+                sight: crate::effect::Sight::default(),
+                tick_count: 0,
                 vehicle: None,
                 placements: 0,
                 first_person: crate::first_person::FirstPersonRecord::default(),
