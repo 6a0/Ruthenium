@@ -38,7 +38,7 @@ pub use module::{
     MODULES, Measure, Nourishment, Painter, Policy, ServerPolicy, SettingDef, StatusEffect,
     ToggleState, Whereabouts,
 };
-pub use module::{JoinedServer, LocalTime, module_matches};
+pub use module::{JoinedServer, LocalTime, search_modules};
 pub use modules::container_preview::container_preview_style;
 pub use modules::hitboxes::{HitboxStyle, hitbox_style};
 pub use modules::hits::hit_marker_style;

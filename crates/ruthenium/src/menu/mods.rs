@@ -28,7 +28,7 @@ use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
     Align, Category, Editor, Equipment, Fps, Gate, HudCtx, KeyNames, Kind, Layout, MODULES,
     ModuleState, ParseError, Profile, ServerPolicy, StatusEffect, View, Whereabouts, lay_out,
-    module_matches,
+    search_modules,
 };
 use ruthenium_mods::{JoinedServer, LocalTime, Trackpad};
 use ruthenium_protocol::text::Lang;
@@ -1404,10 +1404,7 @@ impl Menu {
             HudPanelEvent::Search => {
                 let Some(panel) = &mut m.panel else { return };
                 let query = panel.query();
-                let found = (0..MODULES.len())
-                    .filter(|&i| module_matches(query, MODULES[i]))
-                    .collect();
-                panel.set_found(found);
+                panel.set_found(search_modules(query));
             }
             HudPanelEvent::Select(module) => m.editor.select(&[module]),
             HudPanelEvent::Back => m.editor.select(&[]),
@@ -2366,7 +2363,7 @@ mod tests {
         m.text_input("fps");
         let found = panel(&m).found().to_vec();
         assert!(found.contains(&fps) && found.len() < MODULES.len());
-        assert!(found.iter().all(|&i| module_matches("fps", MODULES[i])));
+        assert_eq!(found, search_modules("fps"));
         // The editor's letters type: no grid, nothing reset.
         key(&mut m, SCANCODE_G, false, false);
         assert!(!m.settings.settings.hud_editor.grid && m.mods.editor.grid().is_none());

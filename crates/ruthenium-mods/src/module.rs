@@ -15,7 +15,7 @@
 use ruthenium_sim::hud::{ActiveCooldown, HudEffect, KitCount};
 use ruthenium_sim::item::Stack;
 use ruthenium_ui::hud::{HudExtras, HudParts, HudSprite, PartPlace, PartsShown};
-use ruthenium_ui::modern::Symbol;
+use ruthenium_ui::modern::{Query, Searched, Symbol};
 
 use crate::place::Placement;
 
@@ -724,22 +724,31 @@ pub fn by_id(id: &str) -> Option<usize> {
     MODULES.iter().position(|m| m.id() == id)
 }
 
-/// Whether `module` is one a search for `query` finds: every word of it is, in any case,
-/// a part of the module's name, its id, its category's name or the name of one of its
-/// settings. Nothing typed finds every module. (The HUD editor's search; Ruthenium
-/// Options' may use it too.)
-pub fn module_matches(query: &str, module: &dyn HudModule) -> bool {
-    let mut words = query.split_whitespace().map(str::to_lowercase).peekable();
-    if words.peek().is_none() {
-        return true;
-    }
-    let mut known = vec![
-        module.name().to_lowercase(),
-        module.id().to_owned(),
-        module.category().name().to_lowercase(),
-    ];
-    known.extend(module.settings().iter().map(|s| s.label.to_lowercase()));
-    words.all(|w| known.iter().any(|k| k.contains(w.as_str())))
+/// The modules a search finds, by their places in [`MODULES`], the best matches first
+/// and otherwise in that order; every module when nothing is typed. Matched and ranked
+/// as Ruthenium Options' search ranks them ([`Query`]): by the name, the id, the
+/// category's name, the settings' labels and the line about the module. (The HUD
+/// editor's search.)
+pub fn search_modules(typed: &str) -> Vec<usize> {
+    let Some(query) = Query::new(typed) else {
+        return (0..MODULES.len()).collect();
+    };
+    let mut found: Vec<(u8, usize)> = MODULES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let searched = Searched {
+                name: m.name(),
+                id: m.id(),
+                category: m.category().name(),
+                about: m.about(),
+            };
+            let labels = m.settings().iter().map(|s| s.label);
+            query.rank(searched, labels).map(|r| (r.tier(), i))
+        })
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -791,26 +800,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_search_finds_modules_by_name_id_category_and_settings() {
-        let found = |q: &str| -> Vec<&str> {
-            MODULES
-                .iter()
-                .filter(|m| module_matches(q, **m))
-                .map(|m| m.id())
-                .collect()
-        };
-        assert_eq!(found("").len(), MODULES.len());
+        let found =
+            |q: &str| -> Vec<&str> { search_modules(q).iter().map(|&i| MODULES[i].id()).collect() };
+        assert_eq!(
+            found(""),
+            MODULES.iter().map(|m| m.id()).collect::<Vec<_>>()
+        );
         assert_eq!(found("  ").len(), MODULES.len());
         // A part of the name, in any case; every word has to be found.
         assert!(found("NICK").contains(&"nick_hider"));
         assert!(found("nick  hid").contains(&"nick_hider"));
         assert!(!found("nick qq").contains(&"nick_hider"));
-        // The id.
+        // The id, spaces and underscores aside.
         assert_eq!(found("nick_hider"), ["nick_hider"]);
+        assert_eq!(found("nickhider"), ["nick_hider"]);
         // The category's name, and a setting's.
         let c = MODULES[by_id("coordinates").unwrap()];
         assert!(found(c.category().name()).contains(&"coordinates"));
         let setting = c.settings().last().unwrap().label;
         assert!(found(&setting.to_uppercase()).contains(&"coordinates"));
+        // Names before settings: "colour" finds Hit Colour first, though modules with a
+        // Text Colour setting come before it in the list.
+        let colour = found("colour");
+        assert_eq!(colour[0], "hit_colour", "{colour:?}");
+        assert!(colour.len() > 2, "{colour:?}");
         // Nothing has this.
         assert!(found("qqqq").is_empty());
     }
