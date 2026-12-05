@@ -11,6 +11,19 @@
 //! a slab's switch turns the module on or off; a click anywhere else on the slab opens
 //! its settings in the window, with a way back.
 //!
+//! A search field stands in the header between the tabs and Edit HUD (where the header
+//! has no room for it, over the lanes instead). What is typed into it filters the lanes
+//! to the modules it finds by their names, ids, categories, settings' labels and the
+//! lines about them (see [`super::search`]): each lane keeps its category, sorted best
+//! first, the lane with the best first; a line over them says how many were found, or
+//! that none were. A slab found only by a setting says which on its last line, and its
+//! page opens with that setting's row in focus. Ctrl+F goes to the field from anywhere
+//! in the window (turning to the lanes), and typing over the lanes starts a search.
+//! Enter in the field opens the first module found, Down goes to the lanes and Up from
+//! the first lane comes back; Escape clears the search (and leaves the field) before it
+//! goes back or closes. The search lasts while the window is open; it is new each time
+//! the window opens.
+//!
 //! **Profiles** has a slab for each HUD profile: its icon (an item, drawn by the
 //! renderer where [`HubScreen::icons`] says) or its initial, its name, and a dot that is
 //! full on the profile chosen; a click on the dot uses it, anywhere else on the slab opens
@@ -22,9 +35,10 @@
 //! is. The rows of both, and of a module's settings, are a [`SettingsScreen`]'s.
 //!
 //! The arrows move over the slabs as they stand (Left and Right along a lane, Up and
-//! Down between lanes and up to the header), Tab goes through everything, Enter opens
-//! the focused slab; Page Up and Page Down turn the tabs; Escape goes back from a
-//! module's settings, and closes the window otherwise.
+//! Down between lanes, and up from the first to the search field), Tab goes through
+//! everything, Enter opens the focused slab; Page Up and Page Down turn the tabs; Escape
+//! clears the search, goes back from a module's settings, and closes the window
+//! otherwise.
 //!
 //! A colour setting's row shows a swatch; pressing it opens a [`ColourPicker`] over the
 //! window, which has the keys and the pointer until it closes (Done, Escape, a click
@@ -33,8 +47,10 @@
 use std::sync::Arc;
 
 use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
+use super::form::TextField;
 use super::form::wrap_to;
 use super::item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
+use super::search::{Query, Rank, SearchField, Searched};
 use super::settings::{ACCENT, CONFLICT_TEXT, HAIRLINE, KNOB, SEGMENT_ON, TRACK_OFF, smooth};
 use super::symbol::Symbol;
 use super::{
@@ -62,6 +78,16 @@ const EDIT_W: f32 = 112.0;
 const DONE_W: f32 = 88.0;
 /// The corners of slabs and of the window's buttons: a slab's, not a pill's.
 const CORNER: f32 = 8.0;
+/// The search field: its width at most, the least it may be in the header, and its gap
+/// to the tabs and to Edit HUD there; where the header has no room for it, the bar it
+/// stands in over the lanes.
+const SEARCH_W: f32 = 236.0;
+const SEARCH_MIN: f32 = 168.0;
+const SEARCH_GAP: f32 = 14.0;
+const SEARCH_BAR_H: f32 = 56.0;
+const SEARCH_HINT: &str = "Search modules";
+/// Over the lanes a search found: the line saying how many.
+const FOUND_H: f32 = 30.0;
 
 const SLAB_W: f32 = 204.0;
 const SLAB_H: f32 = 132.0;
@@ -128,6 +154,8 @@ const PICKER_VEIL: [f32; 4] = [0.02, 0.025, 0.06, 0.55];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleSpec {
     pub name: String,
+    /// Its id (in the profile's files): searched as its name is.
+    pub id: String,
     /// What its slab shows for it.
     pub symbol: Symbol,
     /// A line saying what it shows: under Show, among its settings.
@@ -271,18 +299,20 @@ pub enum HubKey {
 }
 
 /// The controls of the window, as its [`ButtonStates`] counts them: the tabs, these,
-/// then two buttons a lane, then the modules' slabs, then the profiles' (and the new
-/// one's).
+/// then two buttons for each category's lane, then the modules' slabs, then the
+/// profiles' (and the new one's). The search field has the keys while it has the
+/// focus; the button that clears it takes only the pointer.
 const DONE: usize = 4;
 const EDIT: usize = 5;
 const BACK: usize = 6;
-const FIXED: usize = 7;
-/// The header's controls, left to right.
-const HEADER: [usize; 6] = [0, 1, 2, 3, EDIT, DONE];
+const SEARCH: usize = 7;
+const CLEAR: usize = 8;
+const FIXED: usize = 9;
 
 #[derive(Debug, Clone)]
 struct Lane {
-    title: Text,
+    /// Its category, in [`HubSpec::categories`].
+    category: usize,
     /// Its top in the list (UI units, before scrolling).
     y: f32,
     modules: Vec<usize>,
@@ -294,11 +324,15 @@ struct Lane {
 #[derive(Debug, Clone)]
 struct Slab {
     name: Text,
-    /// How many settings it has; or why it does not show though it is on.
+    /// How many settings it has; or why it does not show though it is on; or, found by
+    /// the search through one of its settings, which (`why`).
     hint: Text,
+    why: Option<usize>,
     lane: usize,
     /// Its place in the lane.
     place: usize,
+    /// The search did not find it: it is in no lane.
+    hidden: bool,
     /// Where the switch's knob shows (eased towards on or off).
     knob: Ease,
 }
@@ -384,8 +418,10 @@ pub struct HubScreen {
     done: Rect,
     edit: Rect,
     back: Rect,
-    /// Where the lanes show.
+    /// Where the lanes show; where the profiles' slabs do (lower than the lanes where
+    /// the search field stands over them).
     view: Rect,
+    profiles_view: Rect,
     /// Where a module's rows show, and the Settings tab's.
     module_frame: Rect,
     settings_frame: Rect,
@@ -398,7 +434,20 @@ pub struct HubScreen {
     /// Where the tabs' highlight is, in tabs.
     glide: f32,
     lanes: Vec<Lane>,
+    /// Each category's lane's title.
+    titles: Vec<Text>,
     slabs: Vec<Slab>,
+    /// The search field, and whether it stands in the header (else over the lanes).
+    search: SearchField,
+    search_in_header: bool,
+    /// What the search looks for, and how each module ranks by it (`None`: not found).
+    query: Option<Query>,
+    ranks: Vec<Option<Rank>>,
+    /// Where the list and each category's lane stood before the search began.
+    browse: Option<(f32, Vec<(usize, f32)>)>,
+    /// How many were found, or that none were, and what clears the search.
+    found_line: Text,
+    nothing: [Text; 2],
     content_h: f32,
     scroll: f32,
     scroll_target: f32,
@@ -447,6 +496,7 @@ impl HubScreen {
             edit: NO_RECT,
             back: NO_RECT,
             view: NO_RECT,
+            profiles_view: NO_RECT,
             module_frame: NO_RECT,
             settings_frame: NO_RECT,
             tab_labels: Vec::new(),
@@ -457,7 +507,15 @@ impl HubScreen {
             chevrons: [blank(), blank()],
             glide: 0.0,
             lanes: Vec::new(),
+            titles: Vec::new(),
             slabs: Vec::new(),
+            search: SearchField::new(scale, fonts, SEARCH_HINT),
+            search_in_header: true,
+            query: None,
+            ranks: Vec::new(),
+            browse: None,
+            found_line: blank(),
+            nothing: [blank(), blank()],
             content_h: 0.0,
             scroll: 0.0,
             scroll_target: 0.0,
@@ -553,6 +611,31 @@ impl HubScreen {
             w: (w - 2.0 * PAD).max(1.0),
             h: (body_h - 14.0).max(1.0),
         };
+        self.profiles_view = self.view;
+        // The search field: in the header between the tabs and Edit HUD where it has the
+        // room, else in a bar over the lanes.
+        let tabs_end = self.tabs[3].x + TAB_W;
+        let room = self.edit.x - tabs_end - 2.0 * SEARCH_GAP;
+        self.search_in_header = room >= SEARCH_MIN;
+        let field = if self.search_in_header {
+            let w = SEARCH_W.min(room);
+            Rect {
+                x: self.edit.x - SEARCH_GAP - w,
+                y: button_y,
+                w,
+                h: BUTTON_H,
+            }
+        } else {
+            self.view.y += SEARCH_BAR_H;
+            self.view.h = (self.view.h - SEARCH_BAR_H).max(1.0);
+            Rect {
+                x: self.view.x,
+                y: body_y + 0.5 * (SEARCH_BAR_H - BUTTON_H) + 4.0,
+                w: SEARCH_W.min(self.view.w),
+                h: BUTTON_H,
+            }
+        };
+        self.search.layout(scale, fonts, field, SEARCH_HINT);
         let rows_w = ROWS_W.min(self.view.w);
         let rows_x = window.x + 0.5 * (w - rows_w);
         self.back = Rect {
@@ -594,6 +677,7 @@ impl HubScreen {
             picker.layout(scale, fonts, area, "Icon");
         }
         self.lay_out_lanes(fonts);
+        self.shape_found(fonts);
         self.lay_out_profiles(fonts);
         let column = rows_w * scale.px;
         let body = TextStyle {
@@ -630,7 +714,7 @@ impl HubScreen {
 
     /// The button states, as many as there are controls (the focus kept where it can be).
     fn ensure_states(&mut self) {
-        let n = FIXED + 2 * self.lanes.len() + self.slabs.len() + self.spec.profiles.len() + 1;
+        let n = FIXED + 2 * self.lane_slots() + self.slabs.len() + self.spec.profiles.len() + 1;
         if self.states.len() == n {
             return;
         }
@@ -731,37 +815,140 @@ impl HubScreen {
         self.enable();
     }
 
-    /// The lanes and their slabs, for the modules as they are.
+    /// The lanes and their slabs, for the modules as they are (and the search).
     fn lay_out_lanes(&mut self, fonts: &Fonts) {
-        let s = &self.scale;
-        let old_lanes = std::mem::take(&mut self.lanes);
-        let old_slabs = std::mem::take(&mut self.slabs);
-        let mut place = vec![(0, 0); self.spec.modules.len()];
-        let mut y = 0.0;
-        for (c, title) in self.spec.categories.iter().enumerate() {
-            let modules: Vec<usize> = (0..self.spec.modules.len())
-                .filter(|&m| self.spec.modules[m].category == c)
-                .collect();
-            if modules.is_empty() {
-                continue;
-            }
-            let l = self.lanes.len();
-            if l > 0 {
-                y += LANE_GAP;
-            }
-            for (k, &m) in modules.iter().enumerate() {
-                place[m] = (l, k);
-            }
-            let (scroll, wish) = old_lanes.get(l).map_or((0.0, 0.0), |o| (o.scroll, o.wish));
-            self.lanes.push(Lane {
-                title: Text::new(
+        let scale = self.scale;
+        let s = &scale;
+        self.titles = self
+            .spec
+            .categories
+            .iter()
+            .map(|title| {
+                Text::new(
                     fonts,
                     &title.to_uppercase(),
                     s,
                     12.0,
                     Weight::EXTRABOLD,
                     0.08,
-                ),
+                )
+            })
+            .collect();
+        self.rank_all();
+        let old_slabs = std::mem::take(&mut self.slabs);
+        for (m, module) in self.spec.modules.iter().enumerate() {
+            self.slabs.push(Slab {
+                name: Text::new(fonts, &module.name, s, 17.0, Weight::SEMIBOLD, 0.0),
+                hint: Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
+                why: None,
+                lane: 0,
+                place: 0,
+                hidden: false,
+                knob: old_slabs.get(m).map_or(Ease::default(), |o| o.knob),
+            });
+        }
+        for m in 0..self.slabs.len() {
+            self.shape_hint(m, fonts);
+        }
+        self.place_lanes();
+    }
+
+    /// Module `m`'s slab's last line: what keeps it hidden, else the setting the search
+    /// found it by, else how many settings it has.
+    fn shape_hint(&mut self, m: usize, fonts: &Fonts) {
+        let module = &self.spec.modules[m];
+        let why = match (&module.note, self.ranks.get(m).copied().flatten()) {
+            (None, Some(Rank::Setting(k))) if k < module.settings.len() => Some(k),
+            _ => None,
+        };
+        let s = &self.scale;
+        let hint = match (&module.note, why, module.settings.len()) {
+            (Some(note), ..) => Text::new(fonts, note, s, 12.5, Weight::MEDIUM, 0.0),
+            (None, Some(k), _) => fitted(
+                fonts,
+                &format!("Setting: {}", module.settings[k].label),
+                s,
+                12.5,
+                Weight::MEDIUM,
+                SLAB_W - 2.0 * SLAB_PAD,
+            ),
+            (None, None, 0) => Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
+            (None, None, 1) => Text::new(fonts, "1 setting", s, 12.5, Weight::MEDIUM, 0.0),
+            (None, None, n) => Text::new(
+                fonts,
+                &format!("{n} settings"),
+                s,
+                12.5,
+                Weight::MEDIUM,
+                0.0,
+            ),
+        };
+        let slab = &mut self.slabs[m];
+        slab.hint = hint;
+        slab.why = why;
+    }
+
+    /// How each module ranks by the search (none without one).
+    fn rank_all(&mut self) {
+        let spec = &self.spec;
+        self.ranks = spec
+            .modules
+            .iter()
+            .map(|module| {
+                let searched = Searched {
+                    name: &module.name,
+                    id: &module.id,
+                    category: spec
+                        .categories
+                        .get(module.category)
+                        .map_or("", String::as_str),
+                    about: &module.about,
+                };
+                let labels = module.settings.iter().map(|s| s.label.as_str());
+                self.query.as_ref()?.rank(searched, labels)
+            })
+            .collect();
+    }
+
+    /// The lanes for the modules and the search: every module under its category, in
+    /// the categories' order; or only those found, best first in each lane and the lane
+    /// with the best first, under the line saying how many.
+    fn place_lanes(&mut self) {
+        let old = std::mem::take(&mut self.lanes);
+        let n = self.spec.modules.len();
+        let searching = self.query.is_some();
+        let mut lanes: Vec<(Option<u8>, usize, Vec<usize>)> = Vec::new();
+        for c in 0..self.spec.categories.len() {
+            let mut modules: Vec<usize> = (0..n)
+                .filter(|&m| self.spec.modules[m].category == c)
+                .filter(|&m| !searching || self.ranks[m].is_some())
+                .collect();
+            if modules.is_empty() {
+                continue;
+            }
+            // (Sorting is stable: among equals, the modules' and categories' order.)
+            modules.sort_by_key(|&m| self.ranks[m].map(Rank::tier));
+            lanes.push((self.ranks[modules[0]].map(Rank::tier), c, modules));
+        }
+        lanes.sort_by_key(|l| l.0);
+        for slab in &mut self.slabs {
+            slab.hidden = true;
+        }
+        let mut y = if searching { FOUND_H } else { 0.0 };
+        for (l, (_, category, modules)) in lanes.into_iter().enumerate() {
+            if l > 0 {
+                y += LANE_GAP;
+            }
+            for (k, &m) in modules.iter().enumerate() {
+                let slab = &mut self.slabs[m];
+                (slab.lane, slab.place, slab.hidden) = (l, k, false);
+            }
+            let (scroll, wish) = old
+                .get(l)
+                .filter(|o| o.category == category)
+                .map_or((0.0, 0.0), |o| (o.scroll, o.wish));
+            self.lanes.push(Lane {
+                category,
                 y,
                 modules,
                 scroll,
@@ -770,27 +957,264 @@ impl HubScreen {
             y += LANE_TITLE_H + SLAB_H;
         }
         self.content_h = LIST_TOP + y + LIST_BOTTOM;
-        for (m, module) in self.spec.modules.iter().enumerate() {
-            let hint = match (&module.note, module.settings.len()) {
-                (Some(note), _) => note.clone(),
-                (None, 0) => String::new(),
-                (None, 1) => "1 setting".to_owned(),
-                (None, n) => format!("{n} settings"),
-            };
-            self.slabs.push(Slab {
-                name: Text::new(fonts, &module.name, s, 17.0, Weight::SEMIBOLD, 0.0),
-                hint: Text::new(fonts, &hint, s, 12.5, Weight::MEDIUM, 0.0),
-                lane: place[m].0,
-                place: place[m].1,
-                knob: old_slabs.get(m).map_or(Ease::default(), |o| o.knob),
-            });
-        }
         for l in 0..self.lanes.len() {
             let max = self.lane_max(l);
             let lane = &mut self.lanes[l];
             lane.wish = lane.wish.clamp(0.0, max);
             lane.scroll = lane.scroll.clamp(0.0, max);
         }
+        self.clamp_scroll();
+    }
+
+    /// The line over what the search found, and the words for when it found nothing.
+    fn shape_found(&mut self, fonts: &Fonts) {
+        let s = &self.scale;
+        let found = self.lanes.iter().map(|l| l.modules.len()).sum::<usize>();
+        let line = match found {
+            1 => "1 module".to_owned(),
+            n => format!("{n} modules"),
+        };
+        self.found_line = Text::new(fonts, &line, s, 13.5, Weight::SEMIBOLD, 0.01);
+        let typed = self.search.value().trim();
+        self.nothing = [
+            fitted(
+                fonts,
+                &format!("No modules match \u{201c}{typed}\u{201d}"),
+                s,
+                18.0,
+                Weight::SEMIBOLD,
+                self.view.w - 40.0,
+            ),
+            Text::new(
+                fonts,
+                "Escape clears the search",
+                s,
+                14.0,
+                Weight::MEDIUM,
+                0.0,
+            ),
+        ];
+    }
+
+    /// The search's words changed: the modules it finds, and the lanes they stand in
+    /// (from their starts while it looks for something; as they stood before it began
+    /// once it is cleared).
+    fn search_changed(&mut self, fonts: &Fonts) {
+        let query = Query::new(self.search.value());
+        if query == self.query {
+            self.shape_found(fonts);
+            return;
+        }
+        if self.query.is_none() {
+            let lanes = self.lanes.iter().map(|l| (l.category, l.wish)).collect();
+            self.browse = Some((self.scroll_target, lanes));
+        }
+        self.query = query;
+        self.rank_all();
+        for m in 0..self.slabs.len() {
+            let module = &self.spec.modules[m];
+            let why = match self.ranks[m] {
+                Some(Rank::Setting(k)) if module.note.is_none() => Some(k),
+                _ => None,
+            };
+            if why != self.slabs[m].why {
+                self.shape_hint(m, fonts);
+            }
+        }
+        self.place_lanes();
+        let back = if self.query.is_none() {
+            self.browse.take()
+        } else {
+            None
+        };
+        let (scroll, lanes) = back.unwrap_or_default();
+        for lane in &mut self.lanes {
+            let at = lanes.iter().find(|(c, _)| *c == lane.category);
+            lane.wish = at.map_or(0.0, |(_, w)| *w);
+            lane.scroll = lane.wish;
+        }
+        for l in 0..self.lanes.len() {
+            let to = self.lane_target(l);
+            self.lanes[l].scroll = to;
+        }
+        self.scroll_target = scroll;
+        self.clamp_scroll();
+        self.scroll = self.scroll_target;
+        self.shape_found(fonts);
+        self.enable();
+    }
+
+    /// Edits the search's words with `edit`; the lanes follow when they changed.
+    fn search_edit(&mut self, fonts: &Fonts, edit: impl FnOnce(&mut TextField)) {
+        let changed = self.search.edit(edit);
+        self.search.prepare(fonts);
+        if changed {
+            self.search_changed(fonts);
+        }
+    }
+
+    /// Clears the search: every module shows again.
+    fn clear_search(&mut self, fonts: &Fonts) {
+        self.search_edit(fonts, |f| {
+            f.select_all();
+            f.insert("");
+        });
+    }
+
+    /// The search's words, as typed.
+    pub fn query(&self) -> &str {
+        self.search.value()
+    }
+
+    /// Sets the search's words (the window opened again where it was).
+    pub fn set_query(&mut self, words: &str, fonts: &Fonts) {
+        self.search_edit(fonts, |f| {
+            f.select_all();
+            f.insert(words);
+        });
+    }
+
+    /// The modules in the lanes, lane by lane: all of them, or those the search found.
+    pub fn shown_modules(&self) -> Vec<usize> {
+        self.lanes
+            .iter()
+            .flat_map(|l| l.modules.iter().copied())
+            .collect()
+    }
+
+    /// Where the search field is.
+    pub fn search_rect(&self) -> Rect {
+        self.search.rect()
+    }
+
+    /// Where the button that clears the search is (it shows while there are words).
+    pub fn search_clear_rect(&self) -> Rect {
+        self.search.clear_rect()
+    }
+
+    /// Whether the search field shows: always in the header, over the lanes only.
+    fn search_shown(&self) -> bool {
+        self.search_in_header || self.listing()
+    }
+
+    /// Whether the search field has the keys.
+    pub fn searching(&self) -> bool {
+        self.states.focused() == Some(SEARCH) && self.search_shown()
+    }
+
+    /// The field takes the keys, its caret at the end of its words (`visible`: the
+    /// focus came by the keys).
+    fn enter_search(&mut self, visible: bool) {
+        self.states.set_focus(Some(SEARCH), visible);
+        self.search.edit(|f| f.end(false));
+    }
+
+    /// Turns to the lanes: from another tab, or from a module's settings.
+    fn show_lanes(&mut self, fonts: &Fonts) {
+        if self.tab != HubTab::Modules {
+            self.show_tab(HubTab::Modules);
+        } else if self.open.is_some() {
+            self.open_module(None, fonts);
+        }
+    }
+
+    /// Ctrl+F: the search field from anywhere in the window (turning to the lanes), its
+    /// words selected; nothing while a picker shows.
+    pub fn find(&mut self, fonts: &Fonts) {
+        if self.picker.is_some() || self.item_picker.is_some() {
+            return;
+        }
+        self.show_lanes(fonts);
+        self.states.set_focus(Some(SEARCH), true);
+        self.search_edit(fonts, TextField::select_all);
+    }
+
+    /// Opens module `m`'s settings; found by one of them, that one's row has the focus.
+    fn open_found(&mut self, m: usize, fonts: &Fonts) {
+        self.open_module(Some(m), fonts);
+        if let (Some(Some(Rank::Setting(k))), Some(d)) = (self.ranks.get(m), &mut self.detail) {
+            d.focus(Some(k + 1));
+        }
+    }
+
+    /// A key while the search field has the keys (`shift` extends the selection,
+    /// `word` steps by words): `None` for a key it leaves to the window.
+    fn search_key(
+        &mut self,
+        key: HubKey,
+        down: bool,
+        (shift, word): (bool, bool),
+        fonts: &Fonts,
+    ) -> Option<Option<HubEvent>> {
+        let header = self.header();
+        let k = header.iter().position(|&h| h == SEARCH);
+        match key {
+            HubKey::Back | HubKey::Next | HubKey::Previous | HubKey::TabLeft | HubKey::TabRight => {
+                return None;
+            }
+            _ if !down => {}
+            // Enter: the first module found.
+            HubKey::Activate => {
+                let first = self
+                    .query
+                    .as_ref()
+                    .and_then(|_| self.shown_modules().first().copied());
+                if let Some(m) = first {
+                    self.open_found(m, fonts);
+                    return Some(Some(HubEvent::Turned));
+                }
+            }
+            HubKey::Down => {
+                if let Some(&m) = self.lanes.first().and_then(|l| l.modules.first()) {
+                    self.focus(self.slab(m));
+                }
+            }
+            // (Over the lanes, Up goes to the tab; in the header there is nothing over it.)
+            HubKey::Up if !self.search_in_header => self.focus(self.tab as usize),
+            HubKey::Up => {}
+            // Past either end of its words, along the header.
+            HubKey::Left | HubKey::Right
+                if !shift && k.is_some() && self.search.at_edge(key == HubKey::Right) =>
+            {
+                let by = if key == HubKey::Right { 1 } else { -1 };
+                let to = k.map_or(0, |k| k as isize + by);
+                self.focus(header[to.clamp(0, header.len() as isize - 1) as usize]);
+            }
+            HubKey::Left | HubKey::Right => {
+                self.search_edit(fonts, |f| f.step(key == HubKey::Right, word, shift));
+            }
+            HubKey::Home => self.search_edit(fonts, |f| f.home(shift)),
+            HubKey::End => self.search_edit(fonts, |f| f.end(shift)),
+            HubKey::Erase => self.search_edit(fonts, |f| f.backspace(word)),
+            HubKey::Delete => self.search_edit(fonts, |f| f.delete(word)),
+        }
+        Some(None)
+    }
+
+    /// Typed text into the search, turning to the lanes if a module's settings show.
+    fn type_search(&mut self, text: &str, fonts: &Fonts) {
+        if self.tab != HubTab::Modules || self.open.is_some() {
+            let visible = self.states.focus_visible();
+            self.show_lanes(fonts);
+            self.states.set_focus(Some(SEARCH), visible);
+        }
+        self.search_edit(fonts, |f| f.insert(text));
+    }
+
+    /// The header's controls, left to right: the search field among them while it stands
+    /// there and the lanes' tab shows.
+    fn header(&self) -> Vec<usize> {
+        let mut header = vec![0, 1, 2, 3];
+        if self.search_in_header && self.tab == HubTab::Modules {
+            header.push(SEARCH);
+        }
+        header.extend([EDIT, DONE]);
+        header
+    }
+
+    /// How many lanes there can be: one a category (their buttons are counted so).
+    fn lane_slots(&self) -> usize {
+        self.spec.categories.len()
     }
 
     /// The open module's name over its rows, and what keeps it hidden.
@@ -899,12 +1323,12 @@ impl HubScreen {
     /// The control that is profile `p`'s slab (the new profile's when `p` is their
     /// number).
     fn profile_slab(&self, p: usize) -> usize {
-        FIXED + 2 * self.lanes.len() + self.slabs.len() + p
+        FIXED + 2 * self.lane_slots() + self.slabs.len() + p
     }
 
     /// The profile whose slab is control `i` (their number: the new profile's).
     fn profile_of(&self, i: usize) -> Option<usize> {
-        i.checked_sub(FIXED + 2 * self.lanes.len() + self.slabs.len())
+        i.checked_sub(FIXED + 2 * self.lane_slots() + self.slabs.len())
             .filter(|&p| p <= self.spec.profiles.len())
     }
 
@@ -923,7 +1347,7 @@ impl HubScreen {
     }
 
     fn max_profile_scroll(&self) -> f32 {
-        (self.profiles_h - self.view.h).max(0.0)
+        (self.profiles_h - self.profiles_view.h).max(0.0)
     }
 
     fn clamp_profile_scroll(&mut self) {
@@ -936,9 +1360,10 @@ impl HubScreen {
     pub fn profile_rect(&self, p: usize) -> Rect {
         let columns = self.whole();
         let (row, column) = (p / columns, p % columns);
+        let view = self.profiles_view;
         Rect {
-            x: self.view.x + column as f32 * PITCH,
-            y: self.view.y + LIST_TOP + LANE_TITLE_H + row as f32 * (SLAB_H + SLAB_GAP)
+            x: view.x + column as f32 * PITCH,
+            y: view.y + LIST_TOP + LANE_TITLE_H + row as f32 * (SLAB_H + SLAB_GAP)
                 - self.profile_scroll,
             w: SLAB_W,
             h: SLAB_H,
@@ -999,7 +1424,7 @@ impl HubScreen {
                 }
             }
             None => {
-                let clip = self.view;
+                let clip = self.profiles_view;
                 for (p, profile) in self.spec.profiles.iter().enumerate() {
                     let (Some(item), r) = (profile.icon, self.icon_rect(p)) else {
                         continue;
@@ -1039,13 +1464,13 @@ impl HubScreen {
     }
 
     fn slab(&self, m: usize) -> usize {
-        FIXED + 2 * self.lanes.len() + m
+        FIXED + 2 * self.lane_slots() + m
     }
 
     /// The module whose slab is control `i`.
     fn module_of(&self, i: usize) -> Option<usize> {
-        i.checked_sub(FIXED + 2 * self.lanes.len())
-            .filter(|&m| m < self.slabs.len())
+        i.checked_sub(FIXED + 2 * self.lane_slots())
+            .filter(|&m| m < self.slabs.len() && !self.slabs[m].hidden)
     }
 
     /// Whether the lanes show (not a module's settings, nor another tab).
@@ -1185,11 +1610,19 @@ impl HubScreen {
         if self.edit.contains(x, y) {
             return Some(EDIT);
         }
+        if self.search_shown() {
+            if self.search.clear_rect().contains(x, y) && !self.search.value().is_empty() {
+                return Some(CLEAR);
+            }
+            if self.search.rect().contains(x, y) {
+                return Some(SEARCH);
+            }
+        }
         if self.paged() {
             return self.back.contains(x, y).then_some(BACK);
         }
         if self.profiling() {
-            if !self.view.contains(x, y) {
+            if !self.profiles_view.contains(x, y) {
                 return None;
             }
             return (0..=self.spec.profiles.len())
@@ -1209,6 +1642,7 @@ impl HubScreen {
             }
         }
         (0..self.slabs.len())
+            .filter(|&m| !self.slabs[m].hidden)
             .find(|&m| self.slab_rect(m).contains(x, y))
             .map(|m| self.slab(m))
     }
@@ -1249,8 +1683,12 @@ impl HubScreen {
         }
         for m in 0..self.slabs.len() {
             let i = self.slab(m);
-            self.states.set_enabled(i, listing);
+            self.states.set_enabled(i, listing && !self.slabs[m].hidden);
         }
+        let shown = self.search_shown();
+        self.states.set_enabled(SEARCH, shown);
+        self.states
+            .set_enabled(CLEAR, shown && !self.search.value().is_empty());
     }
 
     /// Reduced motion: knobs, highlights and scrolling jump instead of sliding.
@@ -1284,6 +1722,9 @@ impl HubScreen {
             return;
         }
         self.tab = tab;
+        if tab != HubTab::Modules && self.states.focused() == Some(SEARCH) {
+            self.states.set_focus(None, false);
+        }
         self.open = None;
         self.open_profile = None;
         self.detail = None;
@@ -1301,6 +1742,10 @@ impl HubScreen {
     pub fn open_module(&mut self, m: Option<usize>, fonts: &Fonts) {
         let m = m.filter(|&m| m < self.spec.modules.len());
         let was = self.open.filter(|_| self.tab == HubTab::Modules);
+        if m.is_some() && self.states.focused() == Some(SEARCH) {
+            let visible = self.states.focus_visible();
+            self.states.set_focus(None, visible);
+        }
         self.tab = HubTab::Modules;
         self.open = m;
         self.open_profile = None;
@@ -1378,8 +1823,8 @@ impl HubScreen {
         let bottom = LIST_TOP + LANE_TITLE_H + top + SLAB_H + LIST_BOTTOM;
         if top < self.profile_scroll_target {
             self.profile_scroll_target = top;
-        } else if bottom > self.profile_scroll_target + self.view.h {
-            self.profile_scroll_target = bottom - self.view.h;
+        } else if bottom > self.profile_scroll_target + self.profiles_view.h {
+            self.profile_scroll_target = bottom - self.profiles_view.h;
         }
         self.clamp_profile_scroll();
     }
@@ -1523,8 +1968,9 @@ impl HubScreen {
             return;
         };
         let (l, place) = (slab.lane, slab.place as f32);
+        // (The first lane's: the line over it too.)
         let (top, bottom) = (
-            self.lanes[l].y,
+            if l == 0 { 0.0 } else { self.lanes[l].y },
             LIST_TOP + self.lanes[l].y + LANE_TITLE_H + SLAB_H + LIST_BOTTOM,
         );
         if top < self.scroll_target {
@@ -1574,6 +2020,9 @@ impl HubScreen {
         }
         let hit = self.hit(x, y);
         self.states.mouse_down(hit);
+        if hit == Some(SEARCH) {
+            self.search.place_caret(x, false);
+        }
         let e = self.rows()?.mouse_down(x, y)?;
         self.rows_event(e, None, false)
     }
@@ -1605,6 +2054,16 @@ impl HubScreen {
             0..=3 => self.show_tab(TABS[i].1),
             DONE => return Some(HubEvent::Done),
             EDIT => return Some(HubEvent::EditHud),
+            SEARCH => {
+                let visible = at.is_none();
+                self.show_lanes(fonts);
+                self.states.set_focus(Some(SEARCH), visible);
+            }
+            CLEAR => {
+                self.clear_search(fonts);
+                self.show_lanes(fonts);
+                self.states.set_focus(Some(SEARCH), false);
+            }
             BACK if self.tab == HubTab::Profiles => self.open_profile(None, fonts),
             BACK => self.open_module(None, fonts),
             _ => {
@@ -1624,7 +2083,7 @@ impl HubScreen {
                         self.spec.modules[m].enabled = on;
                         return Some(HubEvent::Enabled { module: m, on });
                     }
-                    self.open_module(Some(m), fonts);
+                    self.open_found(m, fonts);
                 } else {
                     let (l, forwards) = ((i - FIXED) / 2, (i - FIXED) % 2 == 1);
                     self.turn_lane(l, if forwards { 1.0 } else { -1.0 });
@@ -1679,10 +2138,15 @@ impl HubScreen {
         }
     }
 
-    /// What Tab goes through: the header, then the slabs lane by lane.
+    /// What Tab goes through: the header (with the search field where it stands
+    /// there), then the slabs lane by lane (after the search field where it stands over
+    /// them).
     fn order(&self) -> Vec<usize> {
-        let mut order = HEADER.to_vec();
+        let mut order = self.header();
         if self.listing() {
+            if !self.search_in_header {
+                order.push(SEARCH);
+            }
             for lane in &self.lanes {
                 order.extend(lane.modules.iter().map(|&m| self.slab(m)));
             }
@@ -1696,6 +2160,10 @@ impl HubScreen {
 
     /// Moves the focus to control `i`, its ring showing.
     fn focus(&mut self, i: usize) {
+        if i == SEARCH {
+            self.enter_search(true);
+            return;
+        }
         self.states.set_focus(Some(i), true);
         if let Some(p) = self.profile_of(i) {
             self.reveal_profile(p);
@@ -1727,10 +2195,14 @@ impl HubScreen {
             return;
         }
         let Some(m) = self.module_of(at) else {
-            // The header: along it, or down to the first slab.
-            let k = HEADER.iter().position(|&h| h == at).unwrap_or(0) as isize;
+            // The header: along it, or down to the search field over the lanes, or the
+            // first slab.
+            let header = self.header();
+            let k = header.iter().position(|&h| h == at).unwrap_or(0) as isize;
             if dy > 0 {
-                if let Some(&m) = self.lanes.first().and_then(|l| l.modules.first())
+                if self.listing() && !self.search_in_header {
+                    self.focus(SEARCH);
+                } else if let Some(&m) = self.lanes.first().and_then(|l| l.modules.first())
                     && self.listing()
                 {
                     self.focus(self.slab(m));
@@ -1740,14 +2212,15 @@ impl HubScreen {
                     self.focus(self.profile_slab(0));
                 }
             } else if dx != 0 {
-                self.focus(HEADER[(k + dx).clamp(0, HEADER.len() as isize - 1) as usize]);
+                self.focus(header[(k + dx).clamp(0, header.len() as isize - 1) as usize]);
             }
             return;
         };
         let (l, place) = (self.slabs[m].lane as isize, self.slabs[m].place as isize);
         let to = l + dy;
         if to < 0 {
-            self.focus(self.tab as usize);
+            // Up from the first lane: the search field.
+            self.focus(SEARCH);
             return;
         }
         let Some(lane) = self.lanes.get(to as usize) else {
@@ -1759,6 +2232,19 @@ impl HubScreen {
 
     /// A key went down or up.
     pub fn key(&mut self, key: HubKey, down: bool, fonts: &Fonts) -> Option<HubEvent> {
+        self.key_with(key, down, (false, false), fonts)
+    }
+
+    /// A key went down or up, with Shift (`shift`) or the shortcut key (`word`) held:
+    /// in the search field, Shift extends the selection and the shortcut key steps and
+    /// erases by words.
+    pub fn key_with(
+        &mut self,
+        key: HubKey,
+        down: bool,
+        (shift, word): (bool, bool),
+        fonts: &Fonts,
+    ) -> Option<HubEvent> {
         if let Some(picker) = &mut self.item_picker {
             let e = picker.key(key, down)?;
             return self.item_picker_event(e);
@@ -1782,7 +2268,25 @@ impl HubScreen {
             let e = picker.key(key, down)?;
             return self.picker_event(e);
         }
+        if self.searching()
+            && let Some(e) = self.search_key(key, down, (shift, word), fonts)
+        {
+            return e;
+        }
         match key {
+            // Escape: the search's words first (leaving the field), then as before.
+            HubKey::Back if down && self.searching() => {
+                self.clear_search(fonts);
+                self.states.set_focus(None, false);
+                return None;
+            }
+            HubKey::Back if down && self.listing() && !self.search.value().is_empty() => {
+                self.clear_search(fonts);
+                if let Some(m) = self.focused_module() {
+                    self.reveal(m);
+                }
+                return None;
+            }
             HubKey::Back if down => {
                 if self.tab == HubTab::Modules && self.open.is_some() {
                     self.open_module(None, fonts);
@@ -1932,25 +2436,40 @@ impl HubScreen {
         }
     }
 
-    /// Typed text, for the colour picker's hex field.
-    pub fn text_input(&mut self, text: &str) -> Option<HubEvent> {
+    /// Typed text: for a picker's field, the search field, or over the lanes the
+    /// start of a search.
+    pub fn text_input(&mut self, text: &str, fonts: &Fonts) -> Option<HubEvent> {
         if let Some(picker) = &mut self.item_picker {
             picker.text(text);
             return None;
         }
-        let e = self.picker.as_mut()?.1.text(text)?;
-        self.picker_event(e)
+        if let Some((_, picker)) = &mut self.picker {
+            let e = picker.text(text)?;
+            return self.picker_event(e);
+        }
+        if self.searching() {
+            self.type_search(text, fonts);
+        } else if self.listing() && text.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
+            self.enter_search(self.states.focus_visible());
+            self.type_search(text, fonts);
+        }
+        None
     }
 
-    /// Whether typed text is wanted: the colour picker's hex field has the focus, or an
-    /// item picker shows (typing searches it).
+    /// Whether typed text is wanted: the colour picker's hex field has the focus, an
+    /// item picker shows (typing searches it), the search field has the keys, or the
+    /// lanes show (typing starts a search).
     pub fn wants_text(&self) -> bool {
-        self.item_picker.is_some() || self.picker.as_ref().is_some_and(|p| p.1.wants_text())
+        self.item_picker.is_some()
+            || self.picker.as_ref().is_some_and(|p| p.1.wants_text())
+            || self.searching()
+            || self.listing()
     }
 
     /// Shapes what the item picker shows anew (its search, the name under its grid):
     /// before each frame's [`Self::draw`].
     pub fn prepare(&mut self, fonts: &Fonts) {
+        self.search.prepare(fonts);
         if let Some(picker) = &mut self.item_picker {
             picker.prepare(fonts);
         }
@@ -2013,6 +2532,7 @@ impl HubScreen {
             }
         }
         self.shown = (self.shown + dt / PAGE_IN).min(1.0);
+        self.search.update(dt);
         self.enable();
         self.states.update(dt);
         self.settings.update(dt);
@@ -2040,6 +2560,9 @@ impl HubScreen {
             if let Some(note) = module.note.as_deref().filter(|_| slab.hint.width(s) > room) {
                 cut.push(note);
             }
+        }
+        if !self.search.hint_fits() {
+            cut.push(SEARCH_HINT);
         }
         cut.extend(self.settings.cut_off());
         if let Some(d) = &self.detail {
@@ -2101,6 +2624,9 @@ impl HubScreen {
         };
         button(shapes, text, EDIT, self.edit, &self.edit_label);
         button(shapes, text, DONE, self.done, &self.done_label);
+        if self.search_in_header {
+            self.draw_search(shapes, text, atlas);
+        }
         let line = Rect {
             x: self.window.x + PAD,
             y: self.window.y + HEADER_H - 1.0,
@@ -2184,6 +2710,44 @@ impl HubScreen {
         let s = &self.scale;
         let list = self.list_clip();
         let (top, bottom) = (self.view.y, self.view.y + self.view.h);
+        if !self.search_in_header {
+            let page = Clip {
+                opacity: smooth(self.shown),
+                ..Clip::NONE
+            };
+            shapes.set_clip(page);
+            text.set_clip(page);
+            self.draw_search(shapes, text, atlas);
+        }
+        // What the search found: how many, or that it found nothing.
+        if let (Some(atlas), Some(_)) = (atlas, &self.query) {
+            shapes.set_clip(list);
+            text.set_clip(list);
+            if self.lanes.is_empty() {
+                let r = Rect {
+                    y: self.view.y + 40.0,
+                    h: 120.0,
+                    ..self.view
+                };
+                let [first, second] = &self.nothing;
+                first.centred(text, atlas, s, Rect { h: 70.0, ..r }, SOFT);
+                second.centred(
+                    text,
+                    atlas,
+                    s,
+                    Rect {
+                        y: r.y + 52.0,
+                        h: 40.0,
+                        ..r
+                    },
+                    FAINT,
+                );
+            } else {
+                let y = self.view.y + LIST_TOP + FOUND_H - 12.0 - self.scroll;
+                self.found_line
+                    .draw_at(text, atlas, s, self.view.x + 2.0, y, SOFT);
+            }
+        }
         for (l, lane) in self.lanes.iter().enumerate() {
             let y = self.lane_top(l);
             if y + LANE_TITLE_H + SLAB_H < top - 8.0 || y > bottom + 8.0 {
@@ -2192,7 +2756,7 @@ impl HubScreen {
             shapes.set_clip(list);
             text.set_clip(list);
             if let Some(atlas) = atlas {
-                lane.title.draw_at(
+                self.titles[lane.category].draw_at(
                     text,
                     atlas,
                     s,
@@ -2288,10 +2852,20 @@ impl HubScreen {
         // (What keeps it hidden stands where the count of its settings does.)
         let colour = if module.note.is_some() {
             CONFLICT_TEXT
+        } else if slab.why.is_some() {
+            mix(SOFT, WHITE_TEXT, lit)
         } else {
             mix(FAINT, SOFT, lit)
         };
         slab.hint.left_in(text, atlas, s, hint, colour);
+    }
+
+    /// The search field, lit while it has the keys or the pointer.
+    fn draw_search(&self, shapes: &mut ShapeList, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
+        let (hover, clear) = (self.states.look(SEARCH), self.states.look(CLEAR));
+        let editing = self.searching();
+        self.search
+            .draw(shapes, text, atlas, editing, hover.hover, clear.hover);
     }
 
     /// The profiles' slabs, row by row, and the new profile's last.
@@ -2303,7 +2877,7 @@ impl HubScreen {
     ) {
         let s = &self.scale;
         let max = self.max_profile_scroll();
-        let mut rect = px_rect(s, self.view);
+        let mut rect = px_rect(s, self.profiles_view);
         rect[0] -= 8.0 * s.px;
         rect[2] += 8.0 * s.px;
         let clip = Clip {
@@ -2316,11 +2890,14 @@ impl HubScreen {
         shapes.set_clip(clip);
         text.set_clip(clip);
         if let Some(atlas) = atlas {
-            let y = self.view.y + LIST_TOP + LANE_TITLE_H - 14.0 - self.profile_scroll;
+            let y = self.profiles_view.y + LIST_TOP + LANE_TITLE_H - 14.0 - self.profile_scroll;
             self.profiles_title
-                .draw_at(text, atlas, s, self.view.x + 2.0, y, FAINT);
+                .draw_at(text, atlas, s, self.profiles_view.x + 2.0, y, FAINT);
         }
-        let (top, bottom) = (self.view.y - 8.0, self.view.y + self.view.h + 8.0);
+        let (top, bottom) = (
+            self.profiles_view.y - 8.0,
+            self.profiles_view.y + self.profiles_view.h + 8.0,
+        );
         let n = self.spec.profiles.len();
         for p in 0..=n {
             let r = self.profile_rect(p);
@@ -2493,6 +3070,7 @@ mod tests {
             for k in 0..n {
                 modules.push(ModuleSpec {
                     name: format!("Module {c}.{k}"),
+                    id: format!("module_{c}_{k}"),
                     symbol: Symbol::ALL[k % Symbol::ALL.len()],
                     about: "What it shows".into(),
                     category: c,
@@ -2785,8 +3363,15 @@ mod tests {
         assert_eq!(hub.focused_module(), Some(3));
         press(&mut hub, HubKey::Up);
         assert_eq!(hub.focused_module(), Some(0));
-        // Up from the first lane: the header, and along it.
+        // Up from the first lane: the search field in the header; past its words' start,
+        // along the header.
         press(&mut hub, HubKey::Up);
+        assert!(hub.searching() && hub.wants_text());
+        press(&mut hub, HubKey::Up);
+        assert!(hub.searching());
+        for _ in 0..4 {
+            press(&mut hub, HubKey::Left);
+        }
         assert_eq!(hub.states.focused(), Some(0));
         for _ in 0..9 {
             press(&mut hub, HubKey::Right);
@@ -2854,8 +3439,8 @@ mod tests {
         let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
         hub.draw(&mut shapes, &mut text, None, Some(3), Some(4));
         let glass = shapes.shapes().iter().filter(|s| s.glass).count();
-        // (The window, Edit HUD, Done, two slabs.)
-        assert_eq!(glass, 5);
+        // (The window, Edit HUD, Done, the search field, two slabs.)
+        assert_eq!(glass, 6);
         assert!(shapes.shapes()[0].glass && shapes.shapes()[1].image.is_some());
         // Each slab has its module's symbol out of the sheet, dimmed while it is off.
         let symbols: Vec<&Shape> = shapes
@@ -2972,7 +3557,7 @@ mod tests {
             hub.icons().len() >= 25,
             "the picker's items, not the page's icon"
         );
-        hub.text_input("item 2");
+        hub.text_input("item 2", &fonts);
         hub.prepare(&fonts);
         assert_eq!(hub.item_picker().unwrap().found()[0], 2);
         assert_eq!(
@@ -3184,5 +3769,269 @@ mod tests {
         // Rows of other kinds open nothing.
         click(&mut hub, &fonts, row.0, f.y + 68.0 + 30.0);
         assert!(hub.picker().is_none());
+    }
+
+    /// A window of a few modules with names, settings and lines as the real ones have.
+    fn named() -> (HubScreen, Fonts) {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut spec = spec(&[]);
+        spec.categories = ["Performance", "Input", "View", "World"]
+            .map(String::from)
+            .to_vec();
+        let modules: [(&str, usize, &str, &[&str]); 6] = [
+            ("FPS", 0, "Frames a second", &["Background", "Text Colour"]),
+            ("Ping", 0, "Your latency", &["Dot Colour", "Mode"]),
+            ("Keystrokes", 1, "The movement keys", &["Background"]),
+            (
+                "Crosshair",
+                2,
+                "The mark in the middle",
+                &["Gap", "Colour", "Full Size"],
+            ),
+            ("Full Bright", 2, "Lights the world up", &[]),
+            ("Coordinates", 3, "Where you stand", &["Biome"]),
+        ];
+        spec.modules = modules
+            .iter()
+            .map(|&(name, category, about, settings)| ModuleSpec {
+                name: name.into(),
+                id: name.to_lowercase().replace(' ', ""),
+                symbol: Symbol::Gauge,
+                about: about.into(),
+                category,
+                enabled: false,
+                note: None,
+                settings: settings
+                    .iter()
+                    .map(|&label| SettingSpec {
+                        label: label.into(),
+                        detail: String::new(),
+                        control: ControlSpec::Switch,
+                        value: 0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        (HubScreen::new(UiScale::new(1600, 900), &fonts, spec), fonts)
+    }
+
+    #[test]
+    fn typing_over_the_lanes_finds_modules_best_first_and_escape_clears_it() {
+        let (mut hub, fonts) = named();
+        assert!(hub.wants_text() && !hub.searching());
+        // Blanks start nothing.
+        hub.text_input(" ", &fonts);
+        assert!(!hub.searching() && hub.query().is_empty());
+        // "co": Coordinates by its name; FPS, Ping and Crosshair by a colour setting. The
+        // lane with the best first, the rest in the categories' order.
+        hub.text_input("co", &fonts);
+        assert!(hub.searching() && hub.query() == "co");
+        assert_eq!(hub.shown_modules(), [5, 0, 1, 3]);
+        assert_eq!(
+            hub.lanes.iter().map(|l| l.category).collect::<Vec<_>>(),
+            [3, 0, 2]
+        );
+        assert_eq!(hub.lanes[0].y, FOUND_H);
+        // Those found by a setting say which; the rest are in no lane and take nothing.
+        assert_eq!(
+            hub.slabs.iter().map(|s| s.why).collect::<Vec<_>>(),
+            [Some(1), Some(0), None, Some(1), None, None]
+        );
+        assert!(hub.slabs[2].hidden && hub.slabs[4].hidden && !hub.slabs[5].hidden);
+        hub.update(0.0);
+        assert!(!hub.states.enabled(hub.slab(2)) && hub.states.enabled(hub.slab(1)));
+        let r = hub.slab_rect(5);
+        assert_eq!(
+            (r.x, r.y),
+            (hub.view.x, hub.view.y + LIST_TOP + FOUND_H + LANE_TITLE_H)
+        );
+        // A slab found by a setting opens on that setting's row.
+        let r = hub.slab_rect(1);
+        assert_eq!(
+            click(&mut hub, &fonts, r.x + 10.0, r.y + 10.0),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.open(), Some(1));
+        let rows = hub.detail.as_ref().unwrap();
+        assert_eq!((rows.focused(), hub.searching()), (Some(1), false));
+        // Back: the search as it was, the slab that was open with the focus.
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert_eq!((hub.open(), hub.query()), (None, "co"));
+        assert_eq!(hub.shown_modules(), [5, 0, 1, 3]);
+        assert_eq!(hub.focused_module(), Some(1));
+        // A found slab's switch works.
+        let sw = hub.switch_rect(3);
+        assert_eq!(
+            click(&mut hub, &fonts, sw.x + 4.0, sw.y + 4.0),
+            Some(HubEvent::Enabled {
+                module: 3,
+                on: true
+            })
+        );
+        // Escape clears the search, then closes.
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert_eq!(hub.query(), "");
+        assert_eq!(hub.shown_modules(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(hub.lanes.len(), 4);
+        assert!(hub.slabs.iter().all(|s| !s.hidden && s.why.is_none()));
+        assert_eq!(hub.lanes[0].y, 0.0);
+        // In a lane too the best come first: Full Bright by its name before Crosshair by
+        // a setting, though it stands after it.
+        hub.set_query("full", &fonts);
+        assert_eq!(hub.shown_modules(), [4, 3]);
+        hub.set_query("", &fonts);
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), Some(HubEvent::Done));
+    }
+
+    #[test]
+    fn the_search_field_has_the_keys_enter_opens_the_first_found_and_down_reaches_the_lanes() {
+        let (mut hub, fonts) = named();
+        // Ctrl+F from another tab: the lanes, the field with the keys.
+        hub.show_tab(HubTab::Info);
+        assert!(!hub.wants_text());
+        hub.find(&fonts);
+        assert!(hub.tab() == HubTab::Modules && hub.searching());
+        hub.text_input("fullbright", &fonts);
+        assert_eq!(hub.shown_modules(), [4]);
+        // Enter opens the first found; the field lets go of the keys.
+        assert_eq!(
+            hub.key(HubKey::Activate, true, &fonts),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.key(HubKey::Activate, false, &fonts), None);
+        assert_eq!((hub.open(), hub.searching()), (Some(4), false));
+        // Typing on a module's page is not a search.
+        hub.text_input("x", &fonts);
+        assert_eq!((hub.open(), hub.query()), (Some(4), "fullbright"));
+        hub.key(HubKey::Back, true, &fonts);
+        // Up from the first lane: the field; Down: the first slab again.
+        hub.key(HubKey::Up, true, &fonts);
+        assert!(hub.searching());
+        hub.key(HubKey::Down, true, &fonts);
+        assert_eq!(hub.focused_module(), Some(4));
+        hub.key(HubKey::Up, true, &fonts);
+        // The words are edited: Home, a character, a word back from the end.
+        hub.key(HubKey::Home, true, &fonts);
+        hub.key_with(HubKey::Delete, true, (false, false), &fonts);
+        assert_eq!(hub.query(), "ullbright");
+        hub.key(HubKey::End, true, &fonts);
+        hub.key_with(HubKey::Erase, true, (false, true), &fonts);
+        assert_eq!(hub.query(), "");
+        assert_eq!(hub.shown_modules().len(), 6);
+        // Shift and the arrows select; typing replaces what is selected.
+        hub.text_input("ping", &fonts);
+        hub.key_with(HubKey::Left, true, (true, false), &fonts);
+        hub.text_input("g", &fonts);
+        assert_eq!(hub.query(), "ping");
+        hub.key_with(HubKey::Home, true, (true, false), &fonts);
+        hub.text_input("zzz", &fonts);
+        assert_eq!(hub.query(), "zzz");
+        // Nothing found: no lanes; Enter and Down do nothing.
+        assert!(hub.shown_modules().is_empty() && hub.lanes.is_empty());
+        assert_eq!(hub.key(HubKey::Activate, true, &fonts), None);
+        hub.key(HubKey::Down, true, &fonts);
+        assert!(hub.searching() && hub.open().is_none());
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        hub.draw(&mut shapes, &mut text, None, Some(3), Some(4));
+        // The clear button clears it, the field keeping the keys.
+        hub.update(0.0);
+        let c = hub.search_clear_rect();
+        assert_eq!(
+            click(&mut hub, &fonts, c.x + 0.5 * c.w, c.y + 0.5 * c.h),
+            Some(HubEvent::Turned)
+        );
+        assert!(hub.query().is_empty() && hub.searching());
+        hub.update(0.0);
+        assert!(!hub.states.enabled(CLEAR));
+        // Escape with words clears them and leaves the field; without, leaves it.
+        hub.text_input("crosshair colour", &fonts);
+        assert_eq!(hub.shown_modules(), [3]);
+        assert_eq!(hub.slabs[3].why, Some(1));
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert!(hub.query().is_empty() && !hub.searching());
+        hub.find(&fonts);
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert!(!hub.searching());
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), Some(HubEvent::Done));
+        // A click on the field from another tab turns to the lanes with the keys there.
+        hub.show_tab(HubTab::Profiles);
+        let f = hub.search_rect();
+        assert_eq!(
+            click(&mut hub, &fonts, f.x + 30.0, f.y + 10.0),
+            Some(HubEvent::Turned)
+        );
+        assert!(hub.tab() == HubTab::Modules && hub.searching());
+        // Leaving for another tab leaves the field.
+        hub.key(HubKey::TabRight, true, &fonts);
+        assert!(!hub.searching() && !hub.wants_text());
+    }
+
+    #[test]
+    fn the_lanes_come_back_as_they_stood_once_the_search_is_cleared() {
+        let (mut hub, fonts) = hub(&[9, 1, 1, 1, 1]);
+        hub.turn_lane(0, 1.0);
+        hub.scroll_target = 40.0;
+        hub.update(10.0);
+        let (wish, scroll) = (hub.lanes[0].wish, hub.scroll_target);
+        assert!(wish > 0.0 && scroll > 0.0);
+        // A search starts from the lanes' starts; the slab found is where it shows.
+        hub.text_input("module 0.8", &fonts);
+        assert_eq!(hub.shown_modules(), [8]);
+        assert_eq!((hub.lanes[0].wish, hub.scroll_target), (0.0, 0.0));
+        assert_eq!(hub.slab_rect(8).x, hub.view.x);
+        // Its words changed but not what they find (a space more): nothing moves.
+        hub.lanes[0].wish = 1.0;
+        hub.text_input(" ", &fonts);
+        assert_eq!(hub.lanes[0].wish, 1.0);
+        hub.key(HubKey::Back, true, &fonts);
+        assert_eq!(hub.shown_modules().len(), 13);
+        assert_eq!((hub.lanes[0].wish, hub.scroll_target), (wish, scroll));
+        // The modules changing (another profile) keep the search.
+        hub.set_query("module 1.0", &fonts);
+        let modules = hub.spec.modules.clone();
+        hub.set_modules(modules, &fonts);
+        assert_eq!(hub.shown_modules(), [9]);
+    }
+
+    #[test]
+    fn the_search_field_stands_in_the_header_or_over_the_lanes_where_it_has_no_room() {
+        let (mut hub, fonts) = hub(&[3, 2]);
+        // In the header: between the tabs and Edit HUD, the profiles where the lanes are.
+        let f = hub.search_rect();
+        let w = hub.window();
+        let tabs = hub.tab_rect(HubTab::Info);
+        assert!(hub.search_in_header && inside(Rect { h: HEADER_H, ..w }, f));
+        assert!(tabs.x + tabs.w + SEARCH_GAP <= f.x && f.x + f.w + SEARCH_GAP <= hub.edit.x);
+        assert_eq!(hub.view, hub.profiles_view);
+        // In a narrow window with large menus, under the header over the lanes.
+        hub.layout(UiScale::sized(1024, 768, 1.3), &fonts);
+        let (f, w) = (hub.search_rect(), hub.window());
+        assert!(!hub.search_in_header && inside(w, f), "{f:?} {w:?}");
+        assert!(f.y >= w.y + HEADER_H && f.y + f.h <= hub.view.y);
+        assert!(hub.profiles_view.y < hub.view.y);
+        assert!(hub.cut_off().is_empty(), "{:?}", hub.cut_off());
+        assert!(inside(w, hub.slab_rect(4)));
+        // There, Down from the tabs comes to it and Up from it goes back; Tab goes from
+        // the header to it, then to the slabs.
+        hub.key(HubKey::Down, true, &fonts);
+        hub.key(HubKey::Down, true, &fonts);
+        assert!(hub.searching());
+        hub.key(HubKey::Up, true, &fonts);
+        assert_eq!(hub.states.focused(), Some(0));
+        let order = hub.order();
+        assert_eq!(order[..8], [0, 1, 2, 3, EDIT, DONE, SEARCH, hub.slab(0)]);
+        // Over another tab it does not show and takes nothing.
+        hub.show_tab(HubTab::Profiles);
+        hub.states.set_focus(Some(SEARCH), false);
+        assert!(!hub.searching() && hub.hit(f.x + 4.0, f.y + 4.0).is_none());
+        // In the header, the field is in the header's order while the lanes' tab shows.
+        hub.layout(UiScale::new(1600, 900), &fonts);
+        hub.show_tab(HubTab::Modules);
+        assert_eq!(
+            hub.order()[..8],
+            [0, 1, 2, 3, SEARCH, EDIT, DONE, hub.slab(0)]
+        );
+        hub.show_tab(HubTab::Profiles);
+        assert_eq!(hub.header(), [0, 1, 2, 3, EDIT, DONE]);
     }
 }

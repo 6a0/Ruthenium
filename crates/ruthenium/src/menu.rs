@@ -2507,7 +2507,7 @@ impl Menu {
                 return None;
             }
             Screen::Hub => {
-                self.hub_key(scancode, down, repeat, nav);
+                self.hub_key(scancode, down, repeat, nav, shift, shortcut, clipboard);
                 return None;
             }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),

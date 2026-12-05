@@ -559,6 +559,7 @@ impl Menu {
                  with commas; *.example.org takes in example.org and every name under it.",
             ),
         };
+        self.hub_keep_query();
         self.hub_gone();
         let spec = ruthenium_ui::modern::FormSpec {
             title: profile.name.clone(),
@@ -620,6 +621,7 @@ impl Menu {
         let Some(scale) = self.scale else { return };
         self.open_hub(scale, HubView::Profiles);
         self.mods.hub_over_world = over_world;
+        self.hub_restore_query();
         // (Renamed, it may stand elsewhere among the others.)
         let at = stem.and_then(|s| self.mods.listed.iter().position(|l| *l == s));
         if let (Some(p), Some(hub)) = (at, &mut self.mods.hub) {

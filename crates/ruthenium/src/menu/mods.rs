@@ -48,6 +48,10 @@ use super::{
 /// SDL scancodes: the editor's own key, undo and redo, reset; Alt and Control.
 pub(super) const SCANCODE_RIGHT_SHIFT: u32 = 229;
 const SCANCODE_R: u32 = 21;
+/// Ruthenium Options' search: Ctrl+F finds it, Ctrl+A selects its words, Ctrl+V pastes.
+const SCANCODE_A: u32 = 4;
+const SCANCODE_F: u32 = 9;
+const SCANCODE_V: u32 = 25;
 const SCANCODE_Y: u32 = 28;
 const SCANCODE_Z: u32 = 29;
 const ALT: [u32; 2] = [226, 230];
@@ -153,6 +157,8 @@ pub(super) struct Mods {
     /// Its key opened it from the world (not its button on the Game Menu): it closes
     /// into the world.
     hub_over_world: bool,
+    /// Its search's words while a form over it has the screen (it comes back with them).
+    hub_query: String,
     /// The window's pixel and window sizes, as the last frame had them.
     sizes: Option<((u32, u32), (u32, u32))>,
     /// Wheel notches not yet made a step of.
@@ -217,6 +223,7 @@ impl Mods {
             bar: None,
             hub: None,
             hub_over_world: false,
+            hub_query: String::new(),
             sizes: None,
             wheel: 0.0,
             fps: None,
@@ -432,6 +439,7 @@ fn crowd(spec: &mut HubSpec) {
     for k in spec.modules.len()..80 {
         spec.modules.push(ModuleSpec {
             name: format!("Module {}", k + 1),
+            id: format!("stand_in_{}", k + 1),
             symbol: Symbol::ALL[k % Symbol::ALL.len()],
             about: "A stand-in to see the window full".into(),
             category: k % categories,
@@ -689,6 +697,7 @@ impl Menu {
                 let category = module.category();
                 ModuleSpec {
                     name: module.name().into(),
+                    id: module.id().into(),
                     symbol: module.symbol(),
                     about: module.about().into(),
                     category: Category::ALL
@@ -911,13 +920,18 @@ impl Menu {
         }
     }
 
-    /// A key went down or up on Ruthenium Options (`nav`: what Tab makes of it).
+    /// A key went down or up on Ruthenium Options (`nav`: what Tab makes of it; `shift`
+    /// and `shortcut`: those keys are held, for the search field).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn hub_key(
         &mut self,
         scancode: u32,
         down: bool,
         repeat: bool,
         nav: Option<MenuKey>,
+        shift: bool,
+        shortcut: bool,
+        clipboard: &dyn super::Clipboard,
     ) {
         // Its own key closes it, whatever shows in it.
         if scancode == SCANCODE_RIGHT_SHIFT && self.options_key_free() {
@@ -925,6 +939,35 @@ impl Menu {
                 self.close_hub();
             }
             return;
+        }
+        // (A script's keys come without the shortcut flag: Control held counts too.)
+        let shortcut = shortcut || self.held_any(&CTRL);
+        let Some(hub) = &mut self.mods.hub else {
+            return;
+        };
+        match scancode {
+            SCANCODE_F if shortcut => {
+                if down {
+                    hub.find(&self.fonts);
+                }
+                return;
+            }
+            SCANCODE_A if shortcut && hub.searching() => {
+                if down {
+                    hub.find(&self.fonts);
+                }
+                return;
+            }
+            SCANCODE_V if shortcut && hub.searching() => {
+                if down && let Some(text) = clipboard.get() {
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    hub.text_input(&line, &self.fonts);
+                }
+                return;
+            }
+            // (Space types a space into the search: its text comes on its own.)
+            SCANCODE_SPACE if hub.searching() => return,
+            _ => {}
         }
         let key = match scancode {
             SCANCODE_ESCAPE if !repeat => HubKey::Back,
@@ -948,7 +991,7 @@ impl Menu {
         let Some(hub) = &mut self.mods.hub else {
             return;
         };
-        if let Some(e) = hub.key(key, down, &self.fonts) {
+        if let Some(e) = hub.key_with(key, down, (shift, shortcut), &self.fonts) {
             self.hub_event(e);
         }
     }
@@ -972,15 +1015,20 @@ impl Menu {
         }
     }
 
-    /// Typed text on Ruthenium Options: for a colour picker's hex field.
+    /// Typed text on Ruthenium Options: for a picker's field or the search.
     pub(super) fn hub_text(&mut self, text: &str) {
-        let e = self.mods.hub.as_mut().and_then(|h| h.text_input(text));
+        let e = self
+            .mods
+            .hub
+            .as_mut()
+            .and_then(|h| h.text_input(text, &self.fonts));
         if let Some(e) = e {
             self.hub_event(e);
         }
     }
 
-    /// Whether Ruthenium Options wants typed text (a colour picker's hex field).
+    /// Whether Ruthenium Options wants typed text (a picker's field, the search, or the
+    /// lanes, where typing starts a search).
     pub(super) fn hub_wants_text(&self) -> bool {
         matches!(self.screen, Screen::Hub)
             && self.mods.hub.as_ref().is_some_and(HubScreen::wants_text)
@@ -1562,6 +1610,7 @@ impl Menu {
         };
         let over_world = self.mods.hub_over_world;
         let value = self.mods.profile.state(module).text(setting).to_owned();
+        self.hub_keep_query();
         self.hub_gone();
         let spec = ruthenium_ui::modern::FormSpec {
             title: m.name().into(),
@@ -1615,6 +1664,27 @@ impl Menu {
         let Some(scale) = self.scale else { return };
         self.open_hub(scale, HubView::Module(module));
         self.mods.hub_over_world = over_world;
+        self.hub_restore_query();
+    }
+
+    /// Ruthenium Options' search is kept while a form takes the window's place.
+    pub(super) fn hub_keep_query(&mut self) {
+        self.mods.hub_query = self
+            .mods
+            .hub
+            .as_ref()
+            .map(|h| h.query().to_owned())
+            .unwrap_or_default();
+    }
+
+    /// Ruthenium Options came back after a form: its search as it was.
+    pub(super) fn hub_restore_query(&mut self) {
+        let words = std::mem::take(&mut self.mods.hub_query);
+        if let Some(hub) = &mut self.mods.hub
+            && !words.is_empty()
+        {
+            hub.set_query(&words, &self.fonts);
+        }
     }
 }
 
@@ -2351,5 +2421,110 @@ mod tests {
         assert_eq!(m.settings.settings.recent_colours, [grey]);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(Profile::parse(&text).as_ref(), Ok(&m.mods.profile));
+    }
+
+    #[test]
+    fn ruthenium_options_searches_its_modules_through_the_menus_keys_and_typing() {
+        let mut m = menu();
+        m.screen = Screen::Paused;
+        m.act(Button::Settings, None, &NoClipboard);
+        fn hub(m: &Menu) -> &HubScreen {
+            m.mods.hub.as_ref().unwrap()
+        }
+        // Over the lanes the window wants typed text: typing starts a search.
+        assert!(matches!(m.screen, Screen::Hub) && m.wants_text_input());
+        let ping = by_id("ping").unwrap();
+        m.text_input("pin");
+        assert!(hub(&m).searching() && hub(&m).query() == "pin");
+        assert_eq!(hub(&m).shown_modules().first(), Some(&ping));
+        // Space types a space; it does not press what has the focus.
+        key(&mut m, SCANCODE_SPACE, false, false);
+        m.text_input(" ");
+        assert_eq!((hub(&m).query(), hub(&m).open()), ("pin ", None));
+        // Return opens the first found; Escape comes back to the search as it was.
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert_eq!(hub(&m).open(), Some(ping));
+        assert!(!m.wants_text_input());
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert_eq!((hub(&m).open(), hub(&m).query()), (None, "pin "));
+        // Ctrl+F: the field, its words selected (typing replaces them); Ctrl+A too.
+        key(&mut m, SCANCODE_F, false, true);
+        m.text_input("nick");
+        assert_eq!(hub(&m).query(), "nick");
+        key(&mut m, SCANCODE_A, false, true);
+        key(&mut m, SCANCODE_BACKSPACE, false, false);
+        assert!(hub(&m).query().is_empty() && hub(&m).searching());
+        assert_eq!(hub(&m).shown_modules().len(), MODULES.len());
+        // Escape leaves the empty field, then closes the window.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Hub) && !hub(&m).searching());
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Paused) && m.mods.hub.is_none());
+        // Opened again: a new search. Control held (as a script holds it) and F find it;
+        // Right Shift still closes the window while the field has the keys.
+        m.act(Button::Settings, None, &NoClipboard);
+        assert!(hub(&m).query().is_empty());
+        m.key(224, true, false, false, false, &NoClipboard);
+        key(&mut m, SCANCODE_F, false, false);
+        m.key(224, false, false, false, false, &NoClipboard);
+        assert!(hub(&m).searching());
+        // A module's words set in a form: the window comes back with the search.
+        let nick = by_id("nick_hider").unwrap();
+        m.text_input("nick hider");
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert_eq!(hub(&m).open(), Some(nick));
+        for _ in 0..2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(matches!(m.screen, Screen::Form(..)));
+        m.act(Button::Cancel, None, &NoClipboard);
+        assert_eq!(
+            (hub(&m).open(), hub(&m).query()),
+            (Some(nick), "nick hider")
+        );
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert_eq!(hub(&m).shown_modules(), [nick]);
+        key(&mut m, SCANCODE_F, false, true);
+        key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
+        assert!(m.mods.hub.is_none());
+    }
+
+    #[test]
+    fn the_search_finds_among_eighty_modules_and_fits_at_every_menu_size() {
+        let m = menu();
+        let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let mut spec = m.hub_spec();
+        crowd(&mut spec);
+        let with = |label: &str| {
+            spec.modules
+                .iter()
+                .enumerate()
+                .filter(|(_, module)| module.settings.iter().any(|s| s.label == label))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let named: Vec<usize> = (0..spec.modules.len())
+            .filter(|&i| spec.modules[i].name.starts_with("Module 7"))
+            .collect();
+        assert!(with("Setting 3").len() > 3 && named.len() > 5);
+        for factor in [0.9, 1.0, 1.15, 1.3] {
+            for (w, h) in [(1600, 900), (1024, 768)] {
+                let scale = UiScale::sized(w, h, factor);
+                let mut hub = HubScreen::new(scale, &fonts, spec.clone());
+                hub.set_query("setting 3", &fonts);
+                let mut found = hub.shown_modules();
+                found.sort_unstable();
+                assert_eq!(found, with("Setting 3"));
+                assert!(hub.cut_off().is_empty(), "{:?}", hub.cut_off());
+                // Names before settings: the stand-ins named so, in their order.
+                hub.set_query("module 7", &fonts);
+                let mut found = hub.shown_modules();
+                found.sort_unstable();
+                assert_eq!(found, named);
+                hub.set_query("", &fonts);
+                assert_eq!(hub.shown_modules().len(), 80);
+            }
+        }
     }
 }
