@@ -159,6 +159,9 @@ pub struct Options {
     /// Development: draw pieces of fogged sky and cloud faces every frame, off screen,
     /// and read them back; a wrong pixel fails the run.
     pub exercise_sky: bool,
+    /// Development: draw each pass of the post effects' chains over a made-up picture
+    /// every frame, off screen, and read it back; a wrong pixel fails the run.
+    pub exercise_post_effects: bool,
     /// Development: load a world and reload it with vanilla's assets, some spoiled so
     /// that the load fails; a texture or vertex range left behind fails the run.
     pub exercise_reloads: bool,
@@ -257,6 +260,8 @@ pub struct Options {
     pub local_packs: Option<bool>,
     /// --packs-screen: the Resource Packs screen opens at start-up.
     pub packs_screen: bool,
+    /// Whether post effects and Glowing outlines are drawn (the default) or left out.
+    pub post_effects: Option<bool>,
 }
 
 impl Options {
@@ -308,6 +313,7 @@ impl Options {
             exercise_colour: false,
             exercise_terrain: false,
             exercise_sky: false,
+            exercise_post_effects: false,
             exercise_reloads: false,
             adapter_report: None,
             mesh_workers: None,
@@ -354,6 +360,7 @@ impl Options {
             particles: None,
             local_packs: None,
             packs_screen: false,
+            post_effects: None,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -520,6 +527,7 @@ impl Options {
                 "--exercise-colour" => o.exercise_colour = true,
                 "--exercise-terrain" => o.exercise_terrain = true,
                 "--exercise-sky" => o.exercise_sky = true,
+                "--exercise-post-effects" => o.exercise_post_effects = true,
                 "--exercise-reloads" => o.exercise_reloads = true,
                 "--adapter-report" => o.adapter_report = Some(value("a file")?.into()),
                 "--data-dir" => o.data_dir = Some(value("a folder")?.into()),
@@ -610,7 +618,7 @@ impl Options {
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
-                | "--local-packs" => {
+                | "--local-packs" | "--post-effects" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -637,6 +645,7 @@ impl Options {
                         "--weather" => o.weather = Some(on),
                         "--particles" => o.particles = Some(on),
                         "--local-packs" => o.local_packs = Some(on),
+                        "--post-effects" => o.post_effects = Some(on),
                         "--face-culling" => o.face_culling = Some(on),
                         _ => o.translucent = Some(on),
                     }
@@ -1108,6 +1117,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         menu.set_particles_on(on);
     }
     renderer.set_weather_time(opts.weather_time);
+    if let Some(on) = opts.post_effects {
+        renderer.set_post_effects(on);
+    }
     if let Some(on) = opts.translucent {
         renderer.set_translucent(on);
     }
@@ -1157,6 +1169,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if opts.exercise_sky {
         renderer.enable_sky_check()?;
+    }
+    if opts.exercise_post_effects {
+        renderer.enable_post_check()?;
     }
     if opts.exercise_textures {
         renderer.enable_table_check()?;
@@ -2111,6 +2126,13 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         eprintln!(
             "[ruthenium] sky check: {} frames of {} squares compared, {} wrong",
             c.compared, c.probes, c.mismatches
+        );
+        failed |= !c.passed();
+    }
+    if let Some(c) = renderer.post_check() {
+        eprintln!(
+            "[ruthenium] post effects check: {} passes compared ({} kinds), {} wrong",
+            c.compared, c.passes, c.mismatches
         );
         failed |= !c.passed();
     }

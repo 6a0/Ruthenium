@@ -104,6 +104,10 @@ With no command, opens the game window. Options:
                          run)
   --exercise-sky         draw fogged pieces of sky and cloud faces, off screen, and
                          read every pixel back (development; a wrong one fails the run)
+  --exercise-post-effects
+                         draw each pass of the post effects' chains over a made-up
+                         picture, off screen, and read every pixel back (development;
+                         a wrong one fails the run)
   --exercise-reloads     load a world and reload it with vanilla's assets, spoiled so
                          that some loads fail, and back to back on a full upload
                          ring, then quit (development; a texture or vertex range left
@@ -236,6 +240,10 @@ With no command, opens the game window. Options:
                          are listed and used (on, the default); off, the resources are
                          vanilla's and a server's
   --packs-screen         open the Resource Packs screen at start-up (screenshots)
+  --post-effects <on|off>
+                         whether post effects (/posteffect, a spectated creeper's,
+                         spider's or enderman's view) and Glowing outlines are drawn
+                         (on, the default)
   --light-flicker <on|off>
                          whether block light flickers (on, the default); off, two
                          frames of one place and time are the same picture

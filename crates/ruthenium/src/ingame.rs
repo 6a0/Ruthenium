@@ -205,6 +205,7 @@ impl InGame {
         if let Some(s) = session.filter(|_| !self.scripted) {
             s.set_keys(Default::default());
             s.set_player_list(false);
+            s.set_spectator_outlines(false);
             s.set_use(false);
             s.set_attack(false);
             s.set_hotbar_activators(false, false);
@@ -285,6 +286,7 @@ impl InGame {
                     Click::SwapHands => s.swap_hands_key(),
                     Click::Inventory => s.inventory_key(),
                     Click::Hotbar(slot) => s.hotbar_key(slot),
+                    Click::SpectatorEffect => s.toggle_spectator_effect(),
                 }
             }
         }
@@ -301,6 +303,7 @@ impl InGame {
         s.set_attack(self.attack_down());
         s.set_use(self.use_down());
         s.set_player_list(held.action_down(binds, Action::PlayerList));
+        s.set_spectator_outlines(held.action_down(binds, Action::SpectatorOutlines));
         s.set_hotbar_activators(
             held.action_down(binds, Action::SaveToolbarActivator),
             held.action_down(binds, Action::LoadToolbarActivator),
@@ -450,6 +453,8 @@ enum Click {
     SwapHands,
     Inventory,
     Hotbar(u8),
+    /// Toggle Spectator Shader Effects.
+    SpectatorEffect,
 }
 
 /// What a press of `key` clicks: every binding on it that the game acts on so far.
@@ -459,6 +464,7 @@ fn clicks(binds: &KeyBinds, key: Key) -> impl Iterator<Item = Click> + '_ {
         Action::Use => Some(Click::Use),
         Action::SwapOffhand => Some(Click::SwapHands),
         Action::Inventory => Some(Click::Inventory),
+        Action::ToggleSpectatorShaderEffects => Some(Click::SpectatorEffect),
         a => a.hotbar_slot().map(Click::Hotbar),
     })
 }
@@ -491,14 +497,39 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
     let p = &f.player;
     let mut position: [f64; 3] =
         std::array::from_fn(|i| p.old_position[i] + (p.position[i] - p.old_position[i]) * t);
-    // `Camera.alignWithEntity`: the camera's own eased eye height, not the player's.
-    position[1] += f64::from(p.camera_eye.at(partial_tick).unwrap_or(p.eye_height));
+    let (mut y_rot, mut x_rot) = (camera.y_rot, camera.x_rot);
+    let mut eye_height = p.eye_height;
+    // A spectated entity's eyes instead (`Camera.alignWithEntity`, Camera.java:250): its
+    // place between its ticks (still while the game is frozen), its head's turn if it
+    // lives (`LivingEntity.getViewYRot`), else its body's, and its pitch.
+    if let Some(e) = f
+        .camera_entity
+        .and_then(|id| f.entities.iter().find(|e| e.id == id))
+    {
+        let t = if f.frozen { 1.0 } else { t };
+        position =
+            std::array::from_fn(|i| e.old_position[i] + (e.position[i] - e.old_position[i]) * t);
+        let head = e
+            .mob
+            .as_ref()
+            .map(|m| m.head_rot)
+            .or_else(|| e.avatar.as_ref().map(|a| a.head_rot));
+        let a = t as f32;
+        y_rot = match head {
+            Some((old, new)) => rot_lerp(a, old, new),
+            None => rot_lerp(a, e.old_rot.0, e.y_rot),
+        };
+        x_rot = e.old_rot.1 + (e.x_rot - e.old_rot.1) * a;
+        eye_height = e.eye_height;
+    }
+    // `Camera.alignWithEntity`: the camera's own eased eye height, not the entity's.
+    position[1] += f64::from(p.camera_eye.at(partial_tick).unwrap_or(eye_height));
     Some(WorldView {
         scene: session.scene().clone(),
         camera: CameraPose {
             position,
-            y_rot: camera.y_rot,
-            x_rot: camera.x_rot,
+            y_rot,
+            x_rot,
             // The option's degrees times the eased modifier (`Camera.calculateFov`).
             fov: p.fov.field_of_view(fov, partial_tick),
         },
@@ -508,6 +539,18 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
         frame: camera.frame.clone(),
         partial_tick,
     })
+}
+
+/// `Mth.rotLerp`: from `from` to `to` the short way round.
+fn rot_lerp(a: f32, from: f32, to: f32) -> f32 {
+    let mut d = (to - from) % 360.0;
+    if d >= 180.0 {
+        d -= 360.0;
+    }
+    if d < -180.0 {
+        d += 360.0;
+    }
+    from + d * a
 }
 
 /// What the terrain is doing, as lines for the readout.
