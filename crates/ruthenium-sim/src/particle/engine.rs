@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use ruthenium_data::v26_3::registries::{Item, ParticleType};
+use ruthenium_data::v26_3::registries::{Item, ParticleType, SoundEvent};
 use ruthenium_javamath::random::LegacyRandom;
 use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::particle::{Particle as Options, ParticleData};
@@ -236,6 +236,12 @@ pub struct ParticleEngine {
     only_listening: bool,
     /// The sounds fireworks asked for since the session last took them.
     pub(crate) sounds: Vec<FireworkSound>,
+    /// `trackedParticleCounts`: the particles kept or waiting that count against
+    /// `ParticleLimit.SPORE_BLOSSOM`.
+    limited: usize,
+    /// What particles' ticks asked to be heard, for the session to play: the sound,
+    /// its volume and where.
+    world_sounds: Vec<(SoundEvent, f32, [f64; 3])>,
 }
 
 impl ParticleEngine {
@@ -262,6 +268,8 @@ impl ParticleEngine {
             requests: None,
             #[cfg(test)]
             only_listening: false,
+            limited: 0,
+            world_sounds: Vec::new(),
             sounds: Vec::new(),
         }
     }
@@ -318,6 +326,9 @@ impl ParticleEngine {
         self.emitters.clear();
         self.pending.clear();
         self.explosions.clear();
+        self.limited = 0;
+        self.sounds.clear();
+        self.world_sounds.clear();
         if had {
             self.sequence += 1;
             self.snapshot = Arc::new(ParticleSnapshot {
@@ -512,9 +523,19 @@ impl ParticleEngine {
     }
 
     fn queue(&mut self, made: Pending) {
+        // `ParticleEngine.add`: a kind with a limit is not made past it.
+        if let Pending::Quad(p) = &made
+            && p.limited()
+        {
+            if self.limited >= SPORE_BLOSSOM_LIMIT {
+                return;
+            }
+            self.limited += 1;
+        }
         // What the engine could never take in is not kept either.
         if self.pending.len() >= MAX_PARTICLES {
             self.dropped += 1;
+            self.forget_limited(&made);
         } else {
             self.pending.push(made);
         }
@@ -637,6 +658,9 @@ impl ParticleEngine {
             (kind, _) if kinds_special::provides(kind) => {
                 self.make_special(world, particle, pos, vel)
             }
+            (kind, _) if super::kinds_world::is_world_kind(kind) => self
+                .make_world(particle, pos, vel)
+                .map(|p| Pending::Quad(Box::new(p))),
             _ => None,
         }
     }
@@ -721,6 +745,8 @@ impl ParticleEngine {
         for p in &mut self.quads {
             p.tick(world, &mut spawned);
         }
+        let gone = self.quads.iter().filter(|p| p.removed && p.limited());
+        self.limited -= gone.count();
         self.quads.retain(|p| !p.removed);
         self.take_spawned(world, &mut spawned);
         // Each one's own particles are made before the next one ticks, as vanilla
@@ -749,6 +775,7 @@ impl ParticleEngine {
             };
             if !self.admit(size) {
                 self.dropped += 1;
+                self.forget_limited(&made);
                 continue;
             }
             match made {
@@ -771,6 +798,11 @@ impl ParticleEngine {
                 Spawned::Seeded(made) => {
                     let seed = self.next_seed();
                     self.add_quad(made.make(seed));
+                }
+                Spawned::Sound { event, volume, pos } => {
+                    if self.world_sounds.len() < MAX_SOUNDS {
+                        self.world_sounds.push((event, volume, pos));
+                    }
                 }
             }
         }
@@ -812,6 +844,29 @@ impl ParticleEngine {
 /// The emitters kept at once: more than a fight makes, few enough that a server that
 /// asks for one every packet costs nothing.
 const MAX_EMITTERS: usize = 1024;
+
+/// `ParticleLimit.SPORE_BLOSSOM`: how many of a spore blossom's floating spores are kept.
+const SPORE_BLOSSOM_LIMIT: usize = 1000;
+
+/// The particles' sounds kept for the session between two of its reads.
+const MAX_SOUNDS: usize = 64;
+
+impl ParticleEngine {
+    /// A particle dropped on its way in no longer counts against its limit.
+    fn forget_limited(&mut self, made: &Pending) {
+        if let Pending::Quad(p) = made
+            && p.limited()
+        {
+            self.limited -= 1;
+        }
+    }
+
+    /// What particles' ticks asked to be heard since the last call: the sound, its
+    /// volume and where (`ClientLevel.playLocalSound` among the blocks).
+    pub fn take_world_sounds(&mut self) -> Vec<(SoundEvent, f32, [f64; 3])> {
+        std::mem::take(&mut self.world_sounds)
+    }
+}
 
 /// The kinds registered to override the limiter (`ParticleTypes`): made at any
 /// distance, whatever the Particles option says.

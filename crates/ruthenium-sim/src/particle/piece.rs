@@ -9,12 +9,13 @@
 //! Each particle has a random generator of its own (`RandomSource.create()`), so a
 //! particle made from a known seed goes the same way here as in vanilla.
 
-use ruthenium_data::v26_3::registries::ParticleType;
+use ruthenium_data::v26_3::registries::{ParticleType, SoundEvent};
 use ruthenium_javamath::mth;
 use ruthenium_javamath::random::LegacyRandom;
 
 use ruthenium_protocol::particle::Particle as Options;
 
+use super::kinds_world::WorldKind;
 use super::record::{FULL_BRIGHT, FULL_SKY, Facing, ParticleRecord, Pick, Sprite};
 use crate::blocks::Who;
 use crate::player::Env;
@@ -83,6 +84,13 @@ pub(crate) enum Spawned {
     /// `engine.add` of a particle the tick makes itself, made once the engine has drawn
     /// its generator's seed.
     Seeded(Seeded),
+    /// `level.playLocalSound` among the blocks, at the normal pitch: a drop that
+    /// lands.
+    Sound {
+        event: SoundEvent,
+        volume: f32,
+        pos: [f64; 3],
+    },
 }
 
 /// What a kind does in its tick beyond moving, and how it is drawn.
@@ -112,16 +120,20 @@ pub(crate) enum Behaviour {
     Dust,
     /// The kinds of creatures, effects and special blocks ([`Special`]).
     Special(Special),
+    /// The ambient and world kinds ([`super::kinds_world`]).
+    World(WorldKind),
 }
 
 impl Behaviour {
     /// `getQuadSize`: the kinds that grow to their size over a thirty-second of
     /// their life.
     fn grows(self) -> bool {
-        matches!(
-            self,
-            Behaviour::Crit | Behaviour::Smoke | Behaviour::Cloud | Behaviour::Dust
-        ) || matches!(self, Behaviour::Special(s) if s.grows())
+        match self {
+            Behaviour::Crit | Behaviour::Smoke | Behaviour::Cloud | Behaviour::Dust => true,
+            Behaviour::World(kind) => kind.grows(),
+            Behaviour::Special(s) => s.grows(),
+            _ => false,
+        }
     }
 
     /// `getLightCoords` of the kinds that are lit by nothing.
@@ -132,10 +144,12 @@ impl Behaviour {
 
     /// `getLayer` of the kinds with pictures of their own.
     fn translucent(self) -> bool {
-        matches!(
-            self,
-            Behaviour::Spell { .. } | Behaviour::Cloud | Behaviour::Glitter
-        ) || matches!(self, Behaviour::Special(s) if s.translucent())
+        match self {
+            Behaviour::Spell { .. } | Behaviour::Cloud | Behaviour::Glitter => true,
+            Behaviour::World(kind) => kind.translucent(),
+            Behaviour::Special(s) => s.translucent(),
+            _ => false,
+        }
     }
 }
 
@@ -146,19 +160,19 @@ pub struct Particle {
     pub(crate) pos: [f64; 3],
     pub(crate) vel: [f64; 3],
     /// Its box, which is what moves: the position follows from it.
-    bb: Aabb,
-    on_ground: bool,
-    has_physics: bool,
+    pub(super) bb: Aabb,
+    pub(super) on_ground: bool,
+    pub(super) has_physics: bool,
     stopped_by_collision: bool,
     pub(crate) removed: bool,
     bb_width: f32,
     bb_height: f32,
-    random: LegacyRandom,
+    pub(super) random: LegacyRandom,
     pub(crate) age: i32,
     pub(crate) lifetime: i32,
-    gravity: f32,
-    friction: f32,
-    speed_up_when_y_motion_is_blocked: bool,
+    pub(super) gravity: f32,
+    pub(super) friction: f32,
+    pub(super) speed_up_when_y_motion_is_blocked: bool,
     pub(crate) quad_size: f32,
     pub(crate) colour: [f32; 3],
     pub(crate) alpha: f32,
@@ -190,7 +204,7 @@ pub(crate) fn channel(colour: i32, shift: u32) -> f32 {
 impl Particle {
     /// `Particle(level, x, y, z)`: a fifth of a block wide and high, living 4 to 40
     /// ticks.
-    fn base(seed: i64, pos: [f64; 3], sprite: Sprite, behaviour: Behaviour) -> Particle {
+    pub(super) fn base(seed: i64, pos: [f64; 3], sprite: Sprite, behaviour: Behaviour) -> Particle {
         let mut p = Particle {
             old: pos,
             pos,
@@ -232,7 +246,12 @@ impl Particle {
     }
 
     /// A particle left where it is made.
-    fn placed(seed: i64, pos: [f64; 3], sprite: Sprite, behaviour: Behaviour) -> Particle {
+    pub(super) fn placed(
+        seed: i64,
+        pos: [f64; 3],
+        sprite: Sprite,
+        behaviour: Behaviour,
+    ) -> Particle {
         let mut p = Particle::base(seed, pos, sprite, behaviour);
         p.draw_quad_size();
         p
@@ -241,7 +260,7 @@ impl Particle {
     /// `Particle(level, x, y, z, xa, ya, za)`: thrown the way it is asked plus up to
     /// 0.4 any way, at a speed of 0.06 to 0.18 a tick, and a tenth of a block a tick
     /// upwards on top.
-    fn thrown(
+    pub(super) fn thrown(
         seed: i64,
         pos: [f64; 3],
         vel: [f64; 3],
@@ -267,7 +286,7 @@ impl Particle {
 
     /// `setSize`: the box takes the new width around its middle and the new height
     /// from its bottom.
-    fn set_size(&mut self, w: f32, h: f32) {
+    pub(super) fn set_size(&mut self, w: f32, h: f32) {
         if w != self.bb_width || h != self.bb_height {
             self.bb_width = w;
             self.bb_height = h;
@@ -319,7 +338,7 @@ impl Particle {
     }
 
     /// `setSpriteFromAge`: the picture its age has reached, unless it is gone.
-    fn age_sprite(&mut self) {
+    pub(super) fn age_sprite(&mut self) {
         if !self.removed
             && let Sprite::Sheet { pick, .. } = &mut self.sprite
         {
@@ -332,7 +351,12 @@ impl Particle {
 
     /// `move`: by as much of the movement as the level's blocks let through. Once
     /// its fall or rise has been stopped it never moves again.
-    fn move_by(&mut self, env: Option<&Env<'_>>, movement: [f64; 3]) {
+    pub(super) fn move_by(&mut self, env: Option<&Env<'_>>, movement: [f64; 3]) {
+        if let Behaviour::World(kind) = self.behaviour
+            && self.world_move(kind, movement)
+        {
+            return;
+        }
         if self.stopped_by_collision {
             return;
         }
@@ -378,7 +402,7 @@ impl Particle {
 
     /// `Particle.tick`: older by one, gone past its lifetime; else gravity, the move,
     /// friction, and more friction on the ground.
-    fn base_tick(&mut self, env: Option<&Env<'_>>) {
+    pub(super) fn base_tick(&mut self, env: Option<&Env<'_>>) {
         self.old = self.pos;
         let age = self.age;
         self.age += 1;
@@ -412,7 +436,6 @@ impl Particle {
 
     /// One tick of the particle, as its kind ticks; what it makes goes to `spawn`.
     pub(crate) fn tick(&mut self, world: &World<'_>, spawn: &mut Vec<Spawned>) {
-        let _ = &spawn;
         let env = world.env.as_ref();
         match self.behaviour {
             Behaviour::Piece => self.base_tick(env),
@@ -464,6 +487,7 @@ impl Particle {
             }
             Behaviour::Drop => self.tick_drop(env),
             Behaviour::Special(s) => self.tick_special(s, world, spawn),
+            Behaviour::World(kind) => self.tick_world(kind, world, spawn),
         }
     }
 
@@ -529,11 +553,9 @@ impl Particle {
     /// The kind's `getLightCoords(partial)`, from the level's light where it is
     /// (`level`, [`Self::level_light`]).
     fn light_at(&self, level: u32, partial: f32) -> u32 {
-        let _ = partial;
-        if self.behaviour.full_bright() {
-            return FULL_BRIGHT;
-        }
         match self.behaviour {
+            _ if self.behaviour.full_bright() => FULL_BRIGHT,
+            Behaviour::World(kind) => self.world_light_at(kind, level, partial),
             Behaviour::Special(s) => self.special_light_at(s, level, partial),
             _ => level,
         }
@@ -541,10 +563,10 @@ impl Particle {
 
     /// The kind's `getQuadSize(partial)`, but for the growth of the kinds that grow
     /// into their size ([`Behaviour::grows`], which the renderer works out itself).
-    fn size_at(&self, partial: f32) -> f32 {
-        let _ = partial;
+    pub(super) fn size_at(&self, partial: f32) -> f32 {
         match self.behaviour {
             Behaviour::Special(s) => self.special_size_at(s, partial),
+            Behaviour::World(kind) => self.world_size_at(kind, partial),
             _ => self.quad_size,
         }
     }
@@ -552,9 +574,9 @@ impl Particle {
     /// Red, green, blue and alpha as the kind's `extract` leaves them `partial` of the
     /// way into the tick.
     fn colour_at(&self, partial: f32) -> [f32; 4] {
-        let _ = partial;
         match self.behaviour {
             Behaviour::Special(s) => self.special_colour_at(s, partial),
+            Behaviour::World(kind) => self.world_colour_at(kind, partial),
             _ => [self.colour[0], self.colour[1], self.colour[2], self.alpha],
         }
     }

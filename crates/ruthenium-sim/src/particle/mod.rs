@@ -3,6 +3,8 @@
 //! particle classes of the kinds a fight shows, and the places they come from.
 //!
 //! - [`piece`]: one particle and how each kind is made and ticks.
+//! - [`kinds_world`]: the kinds of the world's own life: flames, drips, spores, portals,
+//!   leaves, smoke and the like.
 //! - [`engine`]: the particles of a level: the queue, the tick, the limits, and the
 //!   Particles option's rule.
 //! - [`sources`]: what makes them: the `level_particles` packet, level events,
@@ -16,6 +18,7 @@ pub mod ambient;
 mod ambient_blocks;
 mod ambient_entities;
 pub mod engine;
+pub(crate) mod kinds_world;
 pub mod piece;
 pub mod record;
 pub mod sources;
@@ -29,7 +32,11 @@ mod golden_ambient;
 #[cfg(test)]
 mod golden_entities;
 #[cfg(test)]
+mod golden_world;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_world;
 
 pub use ambient::{Ambient, Around};
 pub use ambient_entities::{EntityTick, PlayerAt};

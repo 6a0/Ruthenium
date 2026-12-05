@@ -540,11 +540,7 @@ fn kinds_without_a_provider_and_blocks_without_pieces_make_nothing() {
     let world = world(&level, &blocks, &tags);
     let at = [8.0, 67.0, 8.0];
     let mut e = engine();
-    for kind in [
-        ParticleType::Flame,
-        ParticleType::Portal,
-        ParticleType::Vibration,
-    ] {
+    for kind in [ParticleType::Vibration, ParticleType::ElderGuardian] {
         e.add_with(&world, &simple(kind), true, true, at, [0.0; 3]);
     }
     let block = |state: u32| Options {

@@ -535,6 +535,12 @@ impl Game {
             self.sounds
                 .local_at(s.event, source, 20.0, s.pitch, s.position, true);
         }
+        // What the particles' ticks made heard (drops landing).
+        for (event, volume, pos) in self.particles.engine.take_world_sounds() {
+            let source = ruthenium_audio::SoundSource::Blocks;
+            self.sounds
+                .local_at(event.name(), source, volume, 1.0, pos, false);
+        }
     }
 }
 

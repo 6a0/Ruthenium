@@ -258,6 +258,7 @@ fn animate_ticks_ask_for_what_vanillas_do() {
             camera: [0.5, 64.5, 0.5],
             scoping_eye: None,
             nearest_player: &nobody,
+            entity_position: &|_| None,
         };
         let around = Around {
             sky: Sky {
@@ -501,6 +502,7 @@ fn block_entities_tick_as_vanillas_do() {
             camera: [0.5, 64.5, 0.5],
             scoping_eye: None,
             nearest_player: &nobody,
+            entity_position: &|_| None,
         };
         let players: Vec<PlayerAt> = anyone
             .then_some(PlayerAt {
@@ -617,6 +619,7 @@ fn ambient_particles_fill_the_air_but_not_the_stone() {
             camera: [0.5, 64.5, 0.5],
             scoping_eye: None,
             nearest_player: &nobody,
+            entity_position: &|_| None,
         };
         let around = Around {
             sky: Sky {
@@ -687,6 +690,7 @@ fn rain_splashes_on_the_tops_around_the_camera() {
         camera: [0.5, -58.4, 0.5],
         scoping_eye: None,
         nearest_player: &nobody,
+        entity_position: &|_| None,
     };
     let around = Around {
         sky: Sky {
