@@ -1075,7 +1075,7 @@ pub fn plain_item_use(p: &mut LocalPlayer, hand: Hand) -> Outcome {
 /// `Item.use` itself: a consumable, an equippable that swaps, a blocking item or a
 /// kinetic weapon.
 fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option<Stack>) {
-    if let Some(c) = stack.c.consumable {
+    if let Some(c) = &stack.c.consumable {
         // `Consumable.startConsuming`.
         let can = stack.c.food.is_none_or(|f| p.can_eat(f.can_always_eat));
         if !can {

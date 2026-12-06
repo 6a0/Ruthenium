@@ -188,10 +188,12 @@ impl Class {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Consumable {
     pub consume_seconds: f32,
     pub animation: i32,
+    /// What is heard while it is eaten or drunk.
+    pub sound: crate::sound::ItemSound,
     /// Pieces of it fly off while it is eaten.
     pub has_consume_particles: bool,
 }
@@ -478,6 +480,8 @@ pub struct Components {
     pub damage: Option<i32>,
     pub unbreakable: bool,
     pub consumable: Option<Consumable>,
+    /// `break_sound`: what is heard when it breaks.
+    pub break_sound: Option<crate::sound::ItemSound>,
     pub food: Option<Food>,
     pub use_effects: Option<UseEffects>,
     pub use_cooldown: Option<UseCooldown>,
@@ -647,7 +651,7 @@ impl Components {
                 .as_ref()
                 .and_then(instrument_seconds)
                 .map_or(0, |s| (s * 20.0).floor() as i32),
-            _ => match self.consumable {
+            _ => match &self.consumable {
                 Some(c) => c.ticks(),
                 None if self.blocks_attacks || self.spear.is_some() => 72000,
                 None => 0,
@@ -688,7 +692,7 @@ impl Components {
             Class::Instrument => animation::TOOT_HORN,
             Class::Bundle => animation::BUNDLE,
             _ if self.is("BrushItem") => animation::BRUSH,
-            _ => match self.consumable {
+            _ => match &self.consumable {
                 Some(c) => c.animation,
                 None if self.blocks_attacks => animation::BLOCK,
                 None if self.spear.is_some() => animation::SPEAR,
@@ -711,6 +715,7 @@ impl Components {
                 Some(Kind::Damage) => self.damage = None,
                 Some(Kind::Unbreakable) => self.unbreakable = false,
                 Some(Kind::Consumable) => self.consumable = None,
+                Some(Kind::BreakSound) => self.break_sound = None,
                 Some(Kind::Food) => self.food = None,
                 Some(Kind::UseEffects) => self.use_effects = None,
                 Some(Kind::UseCooldown) => self.use_cooldown = None,
@@ -781,13 +786,19 @@ impl Components {
                 Component::Consumable {
                     consume_seconds,
                     animation,
+                    sound,
                     has_consume_particles,
                 } => {
                     self.consumable = Some(Consumable {
                         consume_seconds: *consume_seconds,
                         animation: *animation,
+                        sound: crate::sound::ItemSound::from_wire(sound)
+                            .unwrap_or_else(crate::sound::ItemSound::eat),
                         has_consume_particles: *has_consume_particles,
                     })
+                }
+                Component::BreakSound(sound) => {
+                    self.break_sound = crate::sound::ItemSound::from_wire(sound);
                 }
                 Component::Food {
                     nutrition,
@@ -1684,12 +1695,19 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
             animation: animation::from_name(
                 o.get("animation").and_then(|a| a.as_str()).unwrap_or("eat"),
             ),
+            sound: o
+                .get("sound")
+                .and_then(crate::sound::ItemSound::from_json)
+                .unwrap_or_else(crate::sound::ItemSound::eat),
             has_consume_particles: o
                 .get("has_consume_particles")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(true),
         });
     }
+    c.break_sound = v
+        .get("minecraft:break_sound")
+        .and_then(crate::sound::ItemSound::from_json);
     if let Some(o) = v.get("minecraft:food") {
         c.food = Some(Food {
             nutrition: o.get("nutrition").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
@@ -1951,7 +1969,7 @@ mod tests {
         let items = items();
         let apple = Item::from_name("minecraft:golden_apple").unwrap().id() as i32;
         let s = items.new_stack(apple, 3);
-        assert_eq!(s.c.consumable.unwrap().ticks(), 32);
+        assert_eq!(s.c.consumable.as_ref().unwrap().ticks(), 32);
         assert!(s.c.food.unwrap().can_always_eat);
         assert_eq!(s.c.use_effects(), UseEffects::DEFAULT);
         assert_eq!(items.use_duration(&s), 32);
@@ -1966,6 +1984,7 @@ mod tests {
                         Component::Consumable {
                             consume_seconds: 0.5,
                             animation: animation::DRINK,
+                            sound: ruthenium_protocol::packets::play::SoundEventRef::Registry(3),
                             has_consume_particles: false,
                         },
                     ),

@@ -24,6 +24,7 @@
 
 use ruthenium_data::v26_3::registries::DataComponentType as Kind;
 
+use crate::packets::play::{SoundEventRef, read_sound_event};
 use crate::profile::ResolvableProfile;
 use crate::wire::{self, MAX_STRING, Reader, WireError};
 
@@ -331,10 +332,12 @@ pub enum Component {
         saturation: f32,
         can_always_eat: bool,
     },
-    /// The sound and the effects are skipped; `animation` is the `ItemUseAnimation` id.
+    /// The effects are skipped; `animation` is the `ItemUseAnimation` id.
     Consumable {
         consume_seconds: f32,
         animation: i32,
+        /// What is heard while it is eaten or drunk.
+        sound: SoundEventRef,
         has_consume_particles: bool,
     },
     UseRemainder(Box<ItemStack>),
@@ -409,6 +412,8 @@ pub enum Component {
     BannerPatterns(Vec<(TrimPart, i32)>),
     Profile(Box<ResolvableProfile>),
     Instrument(Holder),
+    /// What is heard when the item breaks (`minecraft:break_sound`).
+    BreakSound(SoundEventRef),
     /// The block transformer (`minecraft:block_transformer` registry id).
     BlockTransformer(i32),
     /// A container's slots in order; an empty slot is the empty stack.
@@ -465,12 +470,13 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
         Kind::Consumable => {
             let consume_seconds = r.f32()?;
             let animation = r.varint()?;
-            sound(r)?;
+            let sound = read_sound_event(r)?;
             let has_consume_particles = r.bool()?;
             skip_list(r, usize::MAX, |r| consume_effect(r, depth))?;
             Component::Consumable {
                 consume_seconds,
                 animation,
+                sound,
                 has_consume_particles,
             }
         }
@@ -645,6 +651,7 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
         })?),
         Kind::Profile => Component::Profile(Box::new(ResolvableProfile::read(r)?)),
         Kind::BlockTransformer => Component::BlockTransformer(r.varint()?),
+        Kind::BreakSound => Component::BreakSound(read_sound_event(r)?),
         Kind::Instrument => Component::Instrument(holder(r, |r| {
             // Sound, use duration, range, durability damage, description.
             sound(r)?;
@@ -672,6 +679,19 @@ pub(crate) fn write_value(c: &Component) -> Result<Vec<u8>, &'static str> {
     let mut o = Vec::new();
     write_into(c, &mut o)?;
     Ok(o)
+}
+
+/// `SoundEvent.STREAM_CODEC` (`ByteBufCodecs.holder`): the registry id + 1, or 0 and
+/// the event written out.
+fn write_sound_event(o: &mut Vec<u8>, sound: &SoundEventRef) {
+    match sound {
+        SoundEventRef::Registry(id) => wire::write_varint(o, id + 1),
+        SoundEventRef::Direct { id, range } => {
+            wire::write_varint(o, 0);
+            wire::write_string(o, id);
+            write_opt(o, range, |o, r| wire::write_f32(o, *r));
+        }
+    }
 }
 
 fn sound_id(name: &str) -> i32 {
@@ -820,14 +840,16 @@ fn write_into(c: &Component, o: &mut Vec<u8>) -> Result<(), &'static str> {
         Component::Consumable {
             consume_seconds,
             animation,
+            sound,
             has_consume_particles,
         } => {
             write_f32(o, *consume_seconds);
             write_varint(o, *animation);
-            write_varint(o, sound_id("minecraft:entity.generic.eat") + 1);
+            write_sound_event(o, sound);
             write_bool(o, *has_consume_particles);
             write_varint(o, 0);
         }
+        Component::BreakSound(sound) => write_sound_event(o, sound),
         Component::UseRemainder(s) => write_template(o, s)?,
         Component::UseCooldown {
             seconds,
@@ -1200,7 +1222,6 @@ fn skip_value(r: &mut Reader<'_>, k: Kind, depth: u32) -> Result<(), WireError> 
         Kind::SulfurCubeContent => {
             read_template(r, depth)?;
         }
-        Kind::BreakSound => sound(r)?,
         Kind::Compostable => resolvable_int(r)?,
         Kind::CookingFuel | Kind::BrewingFuel => {
             resolvable_int(r)?;
@@ -1265,6 +1286,7 @@ fn skip_value(r: &mut Reader<'_>, k: Kind, depth: u32) -> Result<(), WireError> 
         | Kind::Profile
         | Kind::Instrument
         | Kind::BlockTransformer
+        | Kind::BreakSound
         | Kind::Tool
         | Kind::CanBreak
         | Kind::CanPlaceOn
@@ -1772,6 +1794,10 @@ mod tests {
             Some(&Component::Consumable {
                 consume_seconds: 1.6,
                 animation: 1,
+                sound: SoundEventRef::Direct {
+                    id: "minecraft:entity.generic.eat".into(),
+                    range: None
+                },
                 has_consume_particles: true
             })
         );
@@ -1929,6 +1955,25 @@ mod tests {
             s.get(Kind::Instrument),
             Some(&Component::Instrument(Holder::Id(3)))
         );
+        // A break sound written out, with its range; and one by id. Both are written
+        // back as they came.
+        let inline = Component::BreakSound(SoundEventRef::Direct {
+            id: "minecraft:entity.item.break".into(),
+            range: Some(8.0),
+        });
+        assert_eq!(s.get(Kind::BreakSound), Some(&inline));
+        let s = stack(with(1, W::default().kind(Kind::BreakSound).v(41)));
+        let by_id = Component::BreakSound(SoundEventRef::Registry(40));
+        assert_eq!(s.get(Kind::BreakSound), Some(&by_id));
+        for c in [inline, by_id] {
+            let bytes = write_value(&c).unwrap();
+            let mut r = Reader::new(&bytes);
+            assert_eq!(
+                read_component(&mut r, Kind::BreakSound.id() as i32, 0).unwrap(),
+                c
+            );
+            assert_eq!(r.remaining(), 0);
+        }
         // Enchantments are registry holders: plain ids, no offset.
         let s = stack(with(
             1,

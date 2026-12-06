@@ -23,6 +23,10 @@ use crate::blocks::Blocks;
 use crate::entity::Entities;
 use crate::player::LocalPlayer;
 
+pub mod living;
+
+pub use living::ItemSound;
+
 /// A block's `SoundType`, its events kept for the whole run (there are a few hundred).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoundType {

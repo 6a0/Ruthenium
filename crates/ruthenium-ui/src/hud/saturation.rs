@@ -430,6 +430,7 @@ mod tests {
             consumable: Some(Consumable {
                 consume_seconds: 1.6,
                 animation: 1,
+                sound: ruthenium_sim::sound::ItemSound::eat(),
                 has_consume_particles: true,
             }),
             food: Some(Food {

@@ -1594,7 +1594,7 @@ impl LocalPlayer {
     fn finish_using_item(&mut self, hand: Hand) {
         let infinite = self.infinite_materials();
         let before = self.hand(hand).clone();
-        if let Some(c) = before.c.consumable {
+        if let Some(c) = &before.c.consumable {
             let _ = c;
             if let Some(food) = before.c.food {
                 self.eat(food);
