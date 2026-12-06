@@ -462,5 +462,15 @@ mod tests {
         n.frame(400, heard(MusicToast::PauseAndToast, (3, 2)));
         let s = n.sliding(400, heard(MusicToast::PauseAndToast, (3, 2)));
         assert_eq!(s, Some(0.25));
+        // Not with the music silent.
+        let silent = |option| Heard {
+            music_on: false,
+            ..heard(option, (3, 2))
+        };
+        let mut n = NowPlaying::default();
+        n.frame(0, silent(MusicToast::Never));
+        n.frame(50, silent(MusicToast::PauseAndToast));
+        n.frame(400, silent(MusicToast::PauseAndToast));
+        assert_eq!(n.sliding(400, silent(MusicToast::PauseAndToast)), None);
     }
 }

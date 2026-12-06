@@ -4411,6 +4411,20 @@ mod tests {
         }
     }
 
+    /// Under water for the music is `wasEyeInWater && isInWater`: in water, with the eyes
+    /// under at the last tick.
+    #[test]
+    fn under_water_for_the_music_is_eyes_and_body() {
+        let mut p = LocalPlayer::new();
+        assert!(!p.is_under_water());
+        p.in_water = true;
+        assert!(!p.is_under_water());
+        p.was_underwater = true;
+        assert!(p.is_under_water());
+        p.in_water = false;
+        assert!(!p.is_under_water());
+    }
+
     #[test]
     fn absolute_and_relative_teleports() {
         let mut p = LocalPlayer::new();
