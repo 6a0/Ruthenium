@@ -54,6 +54,7 @@ mod entities;
 mod mob_anims;
 mod mobs;
 mod outline;
+mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
 #[cfg(test)]
@@ -62,6 +63,9 @@ mod entity_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod mob_anim_golden;
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::type_complexity)]
+mod vehicle_golden;
 
 /// Bytes of a vertex: position (blocks) and texture coordinate as floats, and the normal.
 pub const VERTEX_BYTES: usize = 24;
@@ -552,6 +556,7 @@ pub fn texture_paths() -> Vec<String> {
     out.extend(SKULLS.map(|s| skull_texture(s).to_owned()));
     out.push(TRIDENT.to_owned());
     out.extend(entities::TEXTURES.map(str::to_owned));
+    out.extend(vehicles::texture_paths());
     for i in 0..DEFAULT_SKINS {
         let path = default_path(i);
         if !out.contains(&path) {
@@ -6158,8 +6163,13 @@ mod tests {
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
         // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
-        // the trident, and the other entities'.
-        assert_eq!(paths.len(), 22 + 17 + 7 + 17 + 1 + entities::TEXTURES.len());
+        // the trident, the other entities', and the boats' and minecarts'.
+        let vehicles = vehicles::texture_paths().count();
+        assert_eq!(
+            paths.len(),
+            22 + 17 + 7 + 17 + 1 + entities::TEXTURES.len() + vehicles
+        );
+        assert!(paths.iter().any(|p| p == "chest_boat/pale_oak"));
         assert!(paths.iter().any(|p| p == TRIDENT));
     }
 

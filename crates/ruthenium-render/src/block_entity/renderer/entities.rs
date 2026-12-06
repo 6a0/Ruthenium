@@ -2,8 +2,8 @@
 //! `ThrownItemRenderer`, `FireworkEntityRenderer`, `ArrowRenderer`, `ThrownTridentRenderer`,
 //! `ExperienceOrbRenderer`, `EndCrystalRenderer`, `WindChargeRenderer`,
 //! `FishingHookRenderer`, `ItemFrameRenderer`, `PaintingRenderer`, `DisplayRenderer`,
-//! `ArmorStandRenderer`, `TntRenderer`, `FallingBlockRenderer`) and living mobs (via
-//! [`super::mobs`]).
+//! `ArmorStandRenderer`, `TntRenderer`, `FallingBlockRenderer`), boats and minecarts (via
+//! [`super::vehicles`]) and living mobs (via [`super::mobs`]).
 
 use ruthenium_assets::item::{ItemQuad, Run};
 use ruthenium_assets::model::{BakedQuad, Layer};
@@ -74,14 +74,14 @@ const KEPT_BLOCK_MESHES: usize = 1024;
 const MODEL_SEED: i64 = 42;
 
 /// How much larger primed TNT is in its last ten ticks (`TntRenderer.getSwellAmount`).
-fn swell(fuse: f32) -> f32 {
+pub(super) fn swell(fuse: f32) -> f32 {
     let g = (1.0 - fuse / 10.0).clamp(0.0, 1.0);
     let g = g * g;
     g * g * 0.3
 }
 
 /// Whether primed TNT is white now (`TntRenderer.isLit`): five ticks in ten.
-fn flashes(fuse: f32) -> bool {
+pub(super) fn flashes(fuse: f32) -> bool {
     fuse >= 0.0 && (fuse / 5.0) as i32 % 2 == 0
 }
 
@@ -921,6 +921,27 @@ impl BlockEntityRenderer {
                         false,
                     )
                 }
+                // (`AbstractMinecartRenderer.getBoundingBoxForCulling`: up as far as what
+                // it carries.)
+                Some(Look::Minecart(m)) => {
+                    let [w, h] = e.size.map(f64::from);
+                    let carries =
+                        ruthenium_data::v26_3::blocks::BlockState::from_id(m.display_block())
+                            .is_some_and(|s| {
+                                use ruthenium_data::v26_3::registries::Block;
+                                !matches!(s.block(), Block::Air | Block::CaveAir | Block::VoidAir)
+                            });
+                    let up = if carries {
+                        f64::from(m.offset as f32 * 0.75 / 16.0)
+                    } else {
+                        0.0
+                    };
+                    (
+                        [here[0] - w / 2.0, here[1] + up.min(0.0), here[2] - w / 2.0],
+                        [w, h + up.abs(), w],
+                        w + h == 0.0,
+                    )
+                }
                 Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
                     let (w, h) = (f64::from(d.width), f64::from(d.height));
                     (
@@ -1224,6 +1245,16 @@ impl BlockEntityRenderer {
                         let hand = hand_at(at, on_arm, left);
                         let _ = self.add_held_at(stack, hand, how, light, atlases, textures);
                     }
+                }
+                Look::Boat(b) => {
+                    self.add_boat(e, b, base, partial, light, textures);
+                    shadow = Some(super::vehicles::BOAT_SHADOW);
+                }
+                Look::Minecart(m) => {
+                    self.add_minecart(
+                        e, m, here, base, partial, light, table, atlases, atlas_size, textures,
+                    );
+                    shadow = Some(super::vehicles::MINECART_SHADOW);
                 }
                 Look::Tnt { fuse, state } => {
                     let Some((id, mesh)) = self.block_mesh(*state, MODEL_SEED, table, atlas_size)
@@ -1887,7 +1918,7 @@ impl BlockEntityRenderer {
     /// Adds the block entity model a block display shows for `state` at `at` (the block's
     /// corner), if it has one (`BlockDisplayRenderer`, `SpecialBlockModelWrapper`): drawn in
     /// `light`, without the lid's opening, a banner's patterns or a skull's owner.
-    fn add_display_block_entity(
+    pub(super) fn add_display_block_entity(
         &mut self,
         state: u32,
         at: Affine,
@@ -1981,6 +2012,40 @@ impl BlockEntityRenderer {
             at,
             |tint| block_tint(table, tints, tint),
             light | AS_BLOCK,
+            Glint::None,
+            atlases,
+            textures,
+        );
+    }
+
+    /// Draws one block state at `at` as primed TNT's is drawn and what a minecart carries
+    /// (`BlockModelRenderState.submit` from their renderers): its faces shaded as an
+    /// entity's are, not as the level's blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_entity_block(
+        &mut self,
+        state: u32,
+        at: Affine,
+        light: u32,
+        table: &BlockTable,
+        atlases: Atlases,
+        atlas_size: [f32; 2],
+        textures: &TextureTable,
+    ) {
+        let info = table.state(state);
+        if info.flags & StateInfo::DRAWN == 0 {
+            return;
+        }
+        let Some((id, mesh)) = self.block_mesh(state, MODEL_SEED, table, atlas_size) else {
+            return;
+        };
+        let tints = info.tints;
+        self.add_item(
+            id,
+            &mesh,
+            at,
+            |tint| block_tint(table, tints, tint),
+            light,
             Glint::None,
             atlases,
             textures,

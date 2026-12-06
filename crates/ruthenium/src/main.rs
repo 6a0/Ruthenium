@@ -171,7 +171,8 @@ With no command, opens the game window. Options:
   --players <on|off>     whether other players and mannequins are drawn (on, the
                          default); off, to measure it against
   --entities <on|off>    whether dropped and thrown items, arrows, experience orbs,
-                         end crystals and the like are drawn (on, the default); off,
+                         end crystals, boats, minecarts and the like are drawn (on,
+                         the default); off,
                          to measure it against
   --entity-shadows <on|off>
                          whether players cast shadows (on, the default)

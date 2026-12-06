@@ -1964,7 +1964,7 @@ impl Game {
                         eye_height: e.info().eye_height,
                         flags: e.shared_flags,
                         vehicle: e.vehicle,
-                        look: e.look.clone(),
+                        look: e.look_for_frame(|[x, y, z]| w.level.block(x, y, z)),
                         mob: w
                             .entities
                             .mob_record(e, &self.teams, p.spectator, &self.name),

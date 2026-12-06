@@ -54,6 +54,7 @@ pub mod rail;
 #[cfg(test)]
 #[allow(clippy::approx_constant)]
 mod rail_golden;
+pub mod vehicle_look;
 use projectile::{Flight, ProjectileState};
 
 /// `Pose` ordinals.
@@ -1040,7 +1041,13 @@ impl Entity {
             pose: pose::STANDING,
             baby: false,
             shared_flags: 0,
-            look: info.look.as_ref().map(|k| look::Look::new(k, p)),
+            look: info.look.as_ref().map(|k| {
+                let mut look = look::Look::new(k, p);
+                if let look::Look::Minecart(m) = &mut look {
+                    m.new_behaviour = minecart_improvements;
+                }
+                look
+            }),
             health: 1.0,
             cube_size: 1,
             // `Attributes.SCALE`'s default and range.
@@ -1174,6 +1181,18 @@ impl Entity {
             pose::DYING => 1.62,
             _ => 1.62 * scale,
         }
+    }
+
+    /// What it looks like for a frame: a minecart moved the old way takes the rails about
+    /// it, which turn it as it is drawn along them.
+    pub(crate) fn look_for_frame(&self, state_at: impl Fn([i32; 3]) -> u32) -> Option<look::Look> {
+        let mut look = self.look.clone()?;
+        if let look::Look::Minecart(m) = &mut look
+            && !m.new_behaviour
+        {
+            m.rails = rail::RailPatch::around(self.old_position, self.position, state_at);
+        }
+        Some(look)
     }
 
     /// The colour its outline is drawn in (`0xRRGGBB`), if it has one
@@ -2640,6 +2659,9 @@ impl Entities {
         if let Some(m) = &mut e.mob {
             m.entity_event(event, e.tick_count);
         }
+        if let Some(l) = &mut e.look {
+            l.minecart_event(event);
+        }
     }
 
     /// `handleSetEquipment`: what the saddle and body slots hold (`isSaddled`,
@@ -2806,6 +2828,8 @@ impl Entities {
                 a.hurt();
             } else if let Some(m) = &mut e.mob {
                 m.hurt();
+            } else if let Some(l) = &mut e.look {
+                l.vehicle_hurt();
             }
         }
     }
@@ -3862,6 +3886,35 @@ impl Entities {
     }
 
     /// `Entity.tick`, for what it does to the local player.
+    /// The end of `AbstractBoat.tick` that drawing needs: with its status known, the hurt
+    /// counted down, the bubbles' wobble and the paddles turned (the local player's
+    /// paddles as it steers, `setPaddleState`).
+    fn boat_look_tick(&mut self, id: i32) {
+        let local = self.controlled_by_local(id);
+        let Some(e) = self.entities.get(&id) else {
+            return;
+        };
+        if !matches!(e.look, Some(look::Look::Boat(_))) {
+            return;
+        }
+        // `getControllingPassenger`: the first passenger, if a player.
+        let controlled = e.passengers.first().is_some_and(|p| {
+            Some(*p) == self.local_id || self.entities.get(p).is_some_and(|p| p.info.player)
+        });
+        let Some(e) = self.entities.get_mut(&id) else {
+            return;
+        };
+        let under_water = e.body.as_ref().is_some_and(|b| b.is_under_water());
+        let paddles = e.body.as_ref().map(|b| b.paddles);
+        let tick_count = e.tick_count;
+        if let Some(look::Look::Boat(b)) = &mut e.look {
+            if local && let Some((left, right)) = paddles {
+                b.paddles = [left, right];
+            }
+            b.tick(controlled, under_water, tick_count);
+        }
+    }
+
     fn entity_tick(&mut self, id: i32, cx: &TickContext<'_, '_>, player: &mut LocalPlayer) {
         let Some(e) = self.entities.get_mut(&id) else {
             return;
@@ -3990,6 +4043,7 @@ impl Entities {
             }
             self.moved(id);
         }
+        self.boat_look_tick(id);
         let e = &self.entities[&id];
         // `FireworkRocketEntity.tick`: a rocket attached to the local player boosts it
         // while it glides (the rocket finds the player while it is in the level).

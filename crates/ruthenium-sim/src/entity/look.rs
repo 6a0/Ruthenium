@@ -14,6 +14,7 @@ use ruthenium_protocol::packets::play::{AddEntity, DataValue};
 
 use std::sync::Arc;
 
+use super::vehicle_look::{BoatLook, CartKind, MinecartLook, Wood};
 use crate::avatar::ElytraAnim;
 use crate::item::{Items, Stack};
 
@@ -100,6 +101,54 @@ pub(crate) enum Kind {
         fields: DisplayFields,
         sub: DisplaySubKind,
     },
+    /// `BoatRenderer` and `RaftRenderer`: the wood, whether it carries a chest, the hurt
+    /// fields, `DATA_ID_PADDLE_LEFT` and `_RIGHT`, and `DATA_ID_BUBBLE_TIME`.
+    Boat {
+        wood: Wood,
+        chest: bool,
+        hurt: HurtFields,
+        paddles: [Option<u8>; 2],
+        bubble: Option<u8>,
+    },
+    /// `MinecartRenderer` and `TntMinecartRenderer`: which one, the hurt fields,
+    /// `DATA_ID_CUSTOM_DISPLAY_BLOCK`, `DATA_ID_DISPLAY_OFFSET` and a furnace's
+    /// `DATA_ID_FUEL`.
+    Minecart {
+        cart: CartKind,
+        hurt: HurtFields,
+        block: Option<u8>,
+        offset: Option<u8>,
+        fuel: Option<u8>,
+    },
+}
+
+/// `VehicleEntity`'s `DATA_ID_HURT`, `DATA_ID_HURTDIR` and `DATA_ID_DAMAGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HurtFields {
+    pub time: Option<u8>,
+    pub dir: Option<u8>,
+    pub damage: Option<u8>,
+}
+
+impl HurtFields {
+    fn of(d: &EntityTypeData) -> HurtFields {
+        HurtFields {
+            time: d.field("VehicleEntity.DATA_ID_HURT"),
+            dir: d.field("VehicleEntity.DATA_ID_HURTDIR"),
+            damage: d.field("VehicleEntity.DATA_ID_DAMAGE"),
+        }
+    }
+
+    /// One field, if it is one of these.
+    fn set(&self, hurt: &mut super::vehicle_look::Hurt, field: u8, value: &DataValue) {
+        let is = |f: Option<u8>| f == Some(field);
+        match value {
+            DataValue::Int(v) if is(self.time) => hurt.time = *v,
+            DataValue::Int(v) if is(self.dir) => hurt.dir = *v,
+            DataValue::Float(v) if is(self.damage) => hurt.damage = *v,
+            _ => {}
+        }
+    }
 }
 
 /// Synched-data field ids of `Display` (`Display.java:46-66`).
@@ -625,6 +674,26 @@ impl Kind {
                 };
                 Some(Kind::Display { fields, sub })
             }
+            _ if d.is("AbstractBoat") => {
+                let (wood, chest) = Wood::of(&d.key)?;
+                Some(Kind::Boat {
+                    wood,
+                    chest,
+                    hurt: HurtFields::of(d),
+                    paddles: [
+                        d.field("AbstractBoat.DATA_ID_PADDLE_LEFT"),
+                        d.field("AbstractBoat.DATA_ID_PADDLE_RIGHT"),
+                    ],
+                    bubble: d.field("AbstractBoat.DATA_ID_BUBBLE_TIME"),
+                })
+            }
+            _ if d.is("AbstractMinecart") => Some(Kind::Minecart {
+                cart: CartKind::of(&d.key)?,
+                hurt: HurtFields::of(d),
+                block: d.field("AbstractMinecart.DATA_ID_CUSTOM_DISPLAY_BLOCK"),
+                offset: d.field("AbstractMinecart.DATA_ID_DISPLAY_OFFSET"),
+                fuel: d.field("MinecartFurnace.DATA_ID_FUEL"),
+            }),
             _ => None,
         }
     }
@@ -711,6 +780,10 @@ pub enum Look {
     },
     /// A block, item, or text display entity.
     Display(Arc<DisplayState>),
+    /// A boat, chest boat, raft or chest raft.
+    Boat(BoatLook),
+    /// A minecart of any kind. (Boxed: it carries the rails around it.)
+    Minecart(Box<MinecartLook>),
 }
 
 /// `PrimedTnt.DEFAULT_FUSE_TIME`.
@@ -811,6 +884,8 @@ impl Look {
                 };
                 Look::Display(Arc::new(DisplayState::new(sub)))
             }
+            Kind::Boat { wood, chest, .. } => Look::Boat(BoatLook::new(wood, chest)),
+            Kind::Minecart { cart, .. } => Look::Minecart(Box::new(MinecartLook::new(cart))),
         }
     }
 
@@ -854,6 +929,40 @@ impl Look {
     pub(crate) fn set_data(&mut self, kind: &Kind, field: u8, value: &DataValue, items: &Items) {
         let is = |f: &Option<u8>| *f == Some(field);
         match (self, kind, value) {
+            (
+                Look::Boat(b),
+                Kind::Boat {
+                    hurt,
+                    paddles,
+                    bubble,
+                    ..
+                },
+                _,
+            ) => match value {
+                DataValue::Boolean(on) if is(&paddles[0]) => b.paddles[0] = *on,
+                DataValue::Boolean(on) if is(&paddles[1]) => b.paddles[1] = *on,
+                DataValue::Int(t) if is(bubble) => b.bubble_time = *t,
+                _ => hurt.set(&mut b.hurt, field, value),
+            },
+            (
+                Look::Minecart(m),
+                Kind::Minecart {
+                    hurt,
+                    block,
+                    offset,
+                    fuel,
+                    ..
+                },
+                _,
+            ) => match value {
+                // (`OPTIONAL_BLOCK_STATE` writes none as 0, air's id.)
+                DataValue::BlockState(s) if is(block) => {
+                    m.custom_block = u32::try_from(*s).ok().filter(|s| *s != 0);
+                }
+                DataValue::Int(o) if is(offset) => m.offset = *o,
+                DataValue::Boolean(f) if is(fuel) => m.fuel = *f,
+                _ => hurt.set(&mut m.hurt, field, value),
+            },
             (Look::Item { stack, .. }, Kind::Item { stack: f }, DataValue::Item(s))
             | (Look::Thrown { stack, .. }, Kind::Thrown { stack: f, .. }, DataValue::Item(s))
             | (Look::Firework { stack, .. }, Kind::Firework { stack: f, .. }, DataValue::Item(s))
@@ -1142,6 +1251,22 @@ impl Look {
         }
     }
 
+    /// `handleEntityEvent` for a minecart: a TNT minecart's fuse is lit (70).
+    pub(crate) fn minecart_event(&mut self, event: u8) {
+        if let Look::Minecart(m) = self {
+            m.entity_event(event);
+        }
+    }
+
+    /// `animateHurt` for a boat or minecart (`handleHurtAnimation`).
+    pub(crate) fn vehicle_hurt(&mut self) {
+        match self {
+            Look::Boat(b) => b.animate_hurt(),
+            Look::Minecart(m) => m.animate_hurt(),
+            _ => {}
+        }
+    }
+
     /// `ArmorStand.handleEntityEvent` 32: it was struck now.
     pub(crate) fn struck(&mut self, game_time: i64) {
         if let Look::ArmorStand(stand) = self {
@@ -1156,6 +1281,8 @@ impl Look {
             Look::EndCrystal { time, .. } => *time = time.wrapping_add(1),
             Look::Tnt { fuse, .. } => *fuse = fuse.wrapping_sub(1),
             Look::Arrow { shake, .. } if *shake > 0 => *shake -= 1,
+            // (A boat's tick waits for its status: [`BoatLook::tick`].)
+            Look::Minecart(m) => m.tick(),
             Look::ArmorStand(stand) => {
                 if !stand.worn[1].is_empty() || stand.elytra.rot != stand.elytra.old {
                     Arc::make_mut(stand).elytra.tick(false, false, [0.0; 3]);
@@ -1223,6 +1350,91 @@ mod tests {
             y_head_rot: 0,
             data,
         }
+    }
+
+    #[test]
+    fn boats_and_minecarts_take_their_data() {
+        let vehicle = |key: &str, class: &str, extra: &[(&str, u8)]| {
+            let mut d = data(
+                key,
+                &[
+                    ("VehicleEntity.DATA_ID_HURT", 8),
+                    ("VehicleEntity.DATA_ID_HURTDIR", 9),
+                    ("VehicleEntity.DATA_ID_DAMAGE", 10),
+                ],
+            );
+            d.fields
+                .extend(extra.iter().map(|(n, id)| ((*n).to_owned(), *id, 0)));
+            d.classes = vec![class.to_owned(), "VehicleEntity".to_owned()];
+            d
+        };
+        let boat = vehicle(
+            "minecraft:cherry_chest_boat",
+            "AbstractBoat",
+            &[
+                ("AbstractBoat.DATA_ID_PADDLE_LEFT", 11),
+                ("AbstractBoat.DATA_ID_PADDLE_RIGHT", 12),
+                ("AbstractBoat.DATA_ID_BUBBLE_TIME", 13),
+            ],
+        );
+        let (_, look) = after(
+            &boat,
+            &added(0, [0.0; 3]),
+            &[
+                (8, DataValue::Int(7)),
+                (9, DataValue::Int(-1)),
+                (10, DataValue::Float(12.5)),
+                (12, DataValue::Boolean(true)),
+                (13, DataValue::Int(40)),
+            ],
+        );
+        let Look::Boat(b) = look else {
+            panic!("{look:?}")
+        };
+        assert_eq!((b.wood, b.chest), (Wood::Cherry, true));
+        assert_eq!((b.hurt.time, b.hurt.dir, b.hurt.damage), (7, -1, 12.5));
+        assert_eq!((b.paddles, b.bubble_time), ([false, true], 40));
+
+        let furnace = vehicle(
+            "minecraft:furnace_minecart",
+            "AbstractMinecart",
+            &[
+                ("AbstractMinecart.DATA_ID_CUSTOM_DISPLAY_BLOCK", 11),
+                ("AbstractMinecart.DATA_ID_DISPLAY_OFFSET", 12),
+                ("MinecartFurnace.DATA_ID_FUEL", 13),
+            ],
+        );
+        let stone = Block::Stone.default_state().id();
+        let (new, look) = after(
+            &furnace,
+            &added(0, [0.0; 3]),
+            &[
+                (13, DataValue::Boolean(true)),
+                (12, DataValue::Int(-3)),
+                (11, DataValue::BlockState(stone as i32)),
+                (8, DataValue::Int(10)),
+            ],
+        );
+        let (Look::Minecart(new), Look::Minecart(m)) = (new, look) else {
+            panic!()
+        };
+        assert_eq!(
+            (new.kind, new.offset, new.custom_block),
+            (CartKind::Furnace, 6, None)
+        );
+        assert_eq!((m.fuel, m.offset, m.custom_block), (true, -3, Some(stone)));
+        assert_eq!(m.hurt.time, 10);
+        // Told none (air), it shows its own block again.
+        let mut m = *m;
+        m.custom_block = Some(stone);
+        let items = Items::new(&[], &std::collections::HashMap::new());
+        let kind = Kind::of(&furnace).unwrap();
+        let mut look = Look::Minecart(Box::new(m));
+        look.set_data(&kind, 11, &DataValue::BlockState(0), &items);
+        let Look::Minecart(m) = look else { panic!() };
+        assert_eq!(m.custom_block, None);
+        // Not every minecart-like type has a look: one the renderers don't know.
+        assert!(Kind::of(&vehicle("minecraft:boat", "AbstractBoat", &[])).is_none());
     }
 
     /// A kind, a look new from its add packet, and that look after the data.

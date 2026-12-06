@@ -118,7 +118,7 @@ pub(crate) struct Body {
     water_level: f64,
     land_friction: f32,
     last_yd: f64,
-    paddles: (bool, bool),
+    pub(crate) paddles: (bool, bool),
     // AbstractHorse.
     jump_pending_scale: f32,
     allow_stand_sliding: bool,
