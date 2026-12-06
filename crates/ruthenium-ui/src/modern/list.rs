@@ -140,8 +140,24 @@ impl ScrollList {
 
     /// The wheel turned `notches` (positive scrolls up).
     pub fn wheel(&mut self, notches: f32) {
-        self.scroll_target -= notches * WHEEL_STEP;
+        self.scroll_by(-notches * WHEEL_STEP);
+    }
+
+    /// Scrolls `by` units further down (up if negative), within the ends; an infinite
+    /// `by` goes to an end.
+    pub fn scroll_by(&mut self, by: f32) {
+        self.scroll_target += by;
         self.clamp_scroll();
+    }
+
+    /// Where scrolling is going (units from the top).
+    pub fn scroll_target(&self) -> f32 {
+        self.scroll_target
+    }
+
+    /// Where it has scrolled to now, on the way there.
+    pub fn offset(&self) -> f32 {
+        self.scroll
     }
 
     /// Row `i` where it shows now (UI units), scrolled.

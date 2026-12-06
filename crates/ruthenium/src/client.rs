@@ -1695,6 +1695,14 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 if opts.capture {
                     menu.capture_focused();
                 }
+            } else if let Some(file) = name.strip_prefix("conduct") {
+                // `conduct`: a long sample; `conduct=<file>`: that file's text.
+                let text = match file.strip_prefix('=') {
+                    Some(path) => std::fs::read_to_string(path)
+                        .map_err(|e| format!("--screen conduct: can't read {path}: {e}"))?,
+                    None => crate::menu::sample_conduct(),
+                };
+                menu.open_conduct_named(&text, window.pixel_size());
             } else if matches!(
                 name.as_str(),
                 "accounts" | "sign-in" | "code" | "sign-in-failed" | "sign-out"

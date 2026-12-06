@@ -29,6 +29,7 @@ impl Clipboard for Window {
 }
 use ruthenium_render::{GuiFrame, Renderer};
 use ruthenium_ui::logo::Logo;
+use ruthenium_ui::modern::form::ScrollKey;
 use ruthenium_ui::modern::servers::IconHit;
 use ruthenium_ui::modern::{
     AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, Field, FormButton,
@@ -1925,7 +1926,7 @@ impl Menu {
         }
         self.mods_motion(still);
         if let Screen::Form(_, form, _) = &mut self.screen {
-            form.states.set_reduce_motion(still);
+            form.set_reduce_motion(still);
         }
     }
 
@@ -2762,11 +2763,41 @@ impl Menu {
                     _ => None,
                 }
             }
-            Screen::Form(_, form, _) => {
+            Screen::Form(kind, form, _) => {
                 let nf = form.field_count();
                 let in_field = form.focused_field().is_some();
                 match scancode {
-                    SCANCODE_ESCAPE if down && !repeat => Some(Action::Cancel),
+                    // (`CodeOfConductScreen.shouldCloseOnEsc` is false.)
+                    SCANCODE_ESCAPE
+                        if down && !repeat && !matches!(kind, FormKind::CodeOfConduct) =>
+                    {
+                        Some(Action::Cancel)
+                    }
+                    // A message too long for the window scrolls; an arrow at the end it
+                    // goes to moves the focus instead.
+                    SCANCODE_UP | SCANCODE_DOWN | SCANCODE_PAGE_UP | SCANCODE_PAGE_DOWN
+                    | SCANCODE_HOME | SCANCODE_END
+                        if down && !in_field && form.message_scrolls() =>
+                    {
+                        let key = match scancode {
+                            SCANCODE_UP => ScrollKey::Up,
+                            SCANCODE_DOWN => ScrollKey::Down,
+                            SCANCODE_PAGE_UP => ScrollKey::PageUp,
+                            SCANCODE_PAGE_DOWN => ScrollKey::PageDown,
+                            SCANCODE_HOME => ScrollKey::Home,
+                            _ => ScrollKey::End,
+                        };
+                        if form.scroll_key(key) || !matches!(key, ScrollKey::Up | ScrollKey::Down) {
+                            return None;
+                        }
+                        let step = if key == ScrollKey::Up {
+                            Key::Previous
+                        } else {
+                            Key::Next
+                        };
+                        let i = form.states.key(step, down)?;
+                        Some(form.buttons[i.checked_sub(nf)?].action)
+                    }
                     _ if nav.is_some()
                         || (matches!(scancode, SCANCODE_UP | SCANCODE_DOWN) && down) =>
                     {
@@ -3669,6 +3700,13 @@ impl Menu {
         self.open_form(kind, scale);
     }
 
+    /// Development: shows a server's code of conduct with `text`, as if one had sent it
+    /// (for screenshots).
+    pub fn open_conduct_named(&mut self, text: &str, pixel_size: (u32, u32)) {
+        self.layout(pixel_size);
+        self.code_of_conduct_arrived(text);
+    }
+
     /// Development: opens the Accounts screen, or one of its forms without signing in
     /// (for screenshots): "accounts", "sign-in", "code", "sign-in-failed", "sign-out".
     pub fn open_accounts_named(&mut self, name: &str, pixel_size: (u32, u32)) {
@@ -3722,6 +3760,21 @@ impl Menu {
             s.screen.select(Some(i));
         }
     }
+}
+
+/// Development: a code of conduct too long for a window (`--screen conduct`).
+pub fn sample_conduct() -> String {
+    let rules = (1..=30).map(|i| {
+        format!(
+            "{i}. Rule {i}: be kind to the other players, keep the chat friendly, and leave \
+             what others built as you found it."
+        )
+    });
+    std::iter::once("Welcome! Please read the rules below.".to_owned())
+        .chain(rules)
+        .chain(std::iter::once("The end of the rules.".to_owned()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// How many threads mesh the world unless told otherwise: half of what the machine has
@@ -4910,6 +4963,47 @@ mod tests {
         s.swap(0, 1);
         assert_eq!(names(&m), ["C", "B", "A"]);
         assert_eq!(ServerList::load(&path).servers[0].name, "C");
+    }
+
+    /// A long code of conduct scrolls with the keys, an arrow at its end goes on to the
+    /// buttons, and Escape doesn't answer it (`CodeOfConductScreen.shouldCloseOnEsc`).
+    #[test]
+    fn a_long_code_of_conduct_scrolls_and_escape_does_not_decline_it() {
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1280, 720));
+        m.code_of_conduct_arrived(&sample_conduct());
+        let offset = |m: &Menu| match &m.screen {
+            Screen::Form(FormKind::CodeOfConduct, f, _) => {
+                assert!(f.message_scrolls());
+                f.message_offset()
+            }
+            _ => panic!("no code of conduct"),
+        };
+        assert_eq!(offset(&m).0, 0.0);
+        press(&mut m, SCANCODE_PAGE_DOWN, false, false, &clip);
+        assert!(offset(&m).0 > 0.0);
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        press(&mut m, SCANCODE_END, false, false, &clip);
+        let (at, most) = offset(&m);
+        assert_eq!(at, most);
+        let Screen::Form(_, f, _) = &m.screen else {
+            unreachable!()
+        };
+        assert_eq!(f.states.focused(), None);
+        assert_eq!(press(&mut m, SCANCODE_DOWN, false, false, &clip), None);
+        let Screen::Form(_, f, _) = &m.screen else {
+            unreachable!()
+        };
+        assert!(f.states.focused().is_some(), "on to the buttons");
+        press(&mut m, SCANCODE_HOME, false, false, &clip);
+        assert_eq!(offset(&m).0, 0.0);
+        // A short one doesn't scroll.
+        m.code_of_conduct_arrived("Be kind.");
+        let Screen::Form(FormKind::CodeOfConduct, f, _) = &m.screen else {
+            panic!("no code of conduct")
+        };
+        assert!(!f.message_scrolls());
     }
 
     #[test]

@@ -2,9 +2,15 @@
 //! shown large, text fields with their labels, and buttons. Used for Add Server, Edit
 //! Server, Direct Connect, signing in and confirmations.
 //!
+//! A message taller than the window has room for (a server's long code of conduct)
+//! scrolls in the room there is, so the buttons stay on screen: the wheel glides it as
+//! it does the lists, the arrows step it a line, Page Up and Page Down a view, Home
+//! and End to its ends, and it fades at an edge while there is more beyond it.
+//!
 //! Controls take focus in order, fields first. A focused field shows its ring however it
 //! got focus and takes typed text; buttons show theirs only after keyboard use.
 
+use super::list::ScrollList;
 use super::{
     Action, Button, ButtonStates, FAINT, Rect, SOFT, ShapeList, Text, UiScale, WHITE_TEXT,
     draw_button, draw_focus_ring, mix,
@@ -30,6 +36,26 @@ const BLINK_ON: f32 = 0.6;
 const SELECTION: [f32; 4] = [0.45, 0.62, 1.0, 0.38];
 const FIELD_TINT: [f32; 4] = [0.6, 0.66, 0.85, 0.10];
 const FIELD_HOVER: [f32; 4] = [0.7, 0.76, 0.95, 0.16];
+/// The least room kept round a form at the window's top and bottom.
+const EDGE: f32 = 24.0;
+/// A message that scrolls shows at least this many lines, however short the window.
+const LEAST_LINES: f32 = 3.0;
+/// The bar beside a scrolling message.
+const BAR: [f32; 4] = [0.85, 0.87, 1.0, 0.35];
+
+/// Keys that scroll a message too long for the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    /// A line up or down (vanilla's arrows in `AbstractTextAreaWidget.keyPressed`).
+    Up,
+    Down,
+    /// A view up or down, less a line.
+    PageUp,
+    PageDown,
+    /// To its start or end.
+    Home,
+    End,
+}
 
 /// A field as a form starts with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +314,9 @@ pub struct FormScreen {
     scroll: usize,
     /// Where the shown lines are, while they are windowed.
     message_view: Option<Rect>,
+    /// A message taller than the window has room for: its lines scroll in this view.
+    flow: ScrollList,
+    flowing: bool,
 }
 
 /// The message lines' size.
@@ -478,6 +507,8 @@ impl FormScreen {
             window: None,
             scroll: 0,
             message_view: None,
+            flow: ScrollList::new(MESSAGE_LINE_H, 0.0),
+            flowing: false,
             spec,
         };
         if !form.fields.is_empty() {
@@ -547,23 +578,38 @@ impl FormScreen {
             .collect();
         let shown = self.window.map_or(lines.len(), |w| lines.len().min(w));
         self.scroll = self.scroll.min(lines.len() - shown);
-        let msg_h = shown as f32 * MESSAGE_LINE_H;
+        let mut msg_h = shown as f32 * MESSAGE_LINE_H;
         let code_h = if self.spec.code.is_some() {
             CODE_H
         } else {
             0.0
         };
-        let height = 44.0
+        let mut height = 44.0
             + if msg_h > 0.0 { 18.0 + msg_h } else { 0.0 }
             + code_h
             + 30.0
             + self.fields.len() as f32 * (LABEL_GAP + FIELD_H + FIELD_GAP)
             + 10.0
             + rows as f32 * (BUTTON_H + BUTTON_GAP);
+        // A message the window has no room for scrolls in the room there is, the rest of
+        // the form on screen (vanilla's `WarningScreen` sets it in a
+        // `FittingMultiLineTextWidget` at most the screen's height less 100, which
+        // scrolls what it can't show).
+        let cut = if self.window.is_none() {
+            let over = height - (scale.height - 2.0 * EDGE);
+            over.min(msg_h - LEAST_LINES * MESSAGE_LINE_H).max(0.0)
+        } else {
+            0.0
+        };
+        self.flowing = cut > 0.0;
+        msg_h -= cut;
+        height -= cut;
         let x = 0.5 * scale.width - 0.5 * WIDTH;
         // (How far down the form the middle of what it centres is.)
         let anchor = match self.spec.centre {
-            Centre::Message if msg_h > 0.0 => Some(44.0 + 18.0 + 0.5 * MESSAGE_LINE_H),
+            Centre::Message if msg_h > 0.0 && !self.flowing => {
+                Some(44.0 + 18.0 + 0.5 * MESSAGE_LINE_H)
+            }
             Centre::Field if !self.fields.is_empty() => Some(
                 44.0 + if msg_h > 0.0 { 18.0 + msg_h } else { 0.0 }
                     + code_h
@@ -597,6 +643,14 @@ impl FormScreen {
             y += 18.0;
         }
         self.message_view = (shown < lines.len()).then_some(Rect {
+            x,
+            y,
+            w: WIDTH,
+            h: msg_h,
+        });
+        self.flow
+            .set_len(if self.flowing { lines.len() } else { 0 });
+        self.flow.set_area(Rect {
             x,
             y,
             w: WIDTH,
@@ -690,8 +744,12 @@ impl FormScreen {
     }
 
     /// The wheel turned `notches` (positive: up) over the form: a windowed message
-    /// scrolls a line a notch.
+    /// scrolls a line a notch, one too long for the window glides as a list does.
     pub fn wheel(&mut self, notches: f32) {
+        if self.flowing {
+            self.flow.wheel(notches);
+            return;
+        }
         let Some(shown) = self.window else { return };
         let most = self.message.len().saturating_sub(shown);
         let by = notches.round() as i64;
@@ -701,6 +759,48 @@ impl FormScreen {
     /// The first message line shown, and how many there are.
     pub fn message_scroll(&self) -> (usize, usize) {
         (self.scroll, self.message.len())
+    }
+
+    /// Whether the message is too long for the window and scrolls.
+    pub fn message_scrolls(&self) -> bool {
+        self.flowing
+    }
+
+    /// How far a message too long for the window is scrolled to (UI units), and
+    /// how far it can be.
+    pub fn message_offset(&self) -> (f32, f32) {
+        (self.flow.scroll_target(), self.flow.max_scroll())
+    }
+
+    /// Where a message too long for the window shows (UI units).
+    pub fn message_area(&self) -> Option<Rect> {
+        self.flowing.then_some(self.flow.area)
+    }
+
+    /// A key that scrolls a message too long for the window: true if it scrolled. At
+    /// the end it is going to, it doesn't (an arrow then moves the focus, as vanilla's
+    /// `AbstractTextAreaWidget.keyPressed` passes on a key that didn't scroll).
+    pub fn scroll_key(&mut self, key: ScrollKey) -> bool {
+        if !self.flowing {
+            return false;
+        }
+        let before = self.flow.scroll_target();
+        let page = (self.flow.area.h - MESSAGE_LINE_H).max(MESSAGE_LINE_H);
+        self.flow.scroll_by(match key {
+            ScrollKey::Up => -MESSAGE_LINE_H,
+            ScrollKey::Down => MESSAGE_LINE_H,
+            ScrollKey::PageUp => -page,
+            ScrollKey::PageDown => page,
+            ScrollKey::Home => f32::NEG_INFINITY,
+            ScrollKey::End => f32::INFINITY,
+        });
+        self.flow.scroll_target() != before
+    }
+
+    /// Reduced motion: buttons keep their size, a long message jumps where it scrolls.
+    pub fn set_reduce_motion(&mut self, on: bool) {
+        self.states.set_reduce_motion(on);
+        self.flow.set_reduce_motion(on);
     }
 
     pub fn field_count(&self) -> usize {
@@ -800,6 +900,7 @@ impl FormScreen {
     pub fn update(&mut self, dt: f32) {
         self.blink = (self.blink + dt.max(0.0)) % 1.0;
         self.states.update(dt);
+        self.flow.update(dt);
     }
 
     pub fn draw(&self, shapes: &mut ShapeList, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
@@ -809,6 +910,21 @@ impl FormScreen {
             self.title
                 .centred(text, atlas, s, self.title_rect, WHITE_TEXT);
             match self.message_view {
+                // The lines where they have scrolled to, fading at an edge while there is
+                // more beyond it (a little room at the sides for overhanging glyphs).
+                _ if self.flowing => {
+                    let mut clip = self.flow.clip(s, 0.0);
+                    clip.rect[0] -= 8.0 * s.px;
+                    clip.rect[2] += 8.0 * s.px;
+                    text.set_clip(clip);
+                    for (i, (t, _)) in self.message.iter().enumerate() {
+                        let r = self.flow.row_rect(i);
+                        if self.flow.shows(r, 0.0) {
+                            t.centred(text, atlas, s, r, SOFT);
+                        }
+                    }
+                    text.set_clip(Clip::NONE);
+                }
                 None => {
                     // Always clip the message area so tall combining marks or overhanging
                     // glyphs cannot paint over the title or buttons.
@@ -855,7 +971,24 @@ impl FormScreen {
                 w: 3.0,
                 h: (view.h * shown / total).max(8.0),
             };
-            shapes.rounded(s, bar, 1.5, [0.85, 0.87, 1.0, 0.35]);
+            shapes.rounded(s, bar, 1.5, BAR);
+        }
+        if self.flowing {
+            let view = self.flow.area;
+            let most = self.flow.max_scroll();
+            let h = (view.h * view.h / (view.h + most)).max(8.0);
+            let at = if most > 0.0 {
+                self.flow.offset() / most
+            } else {
+                0.0
+            };
+            let bar = Rect {
+                x: view.x + view.w + 8.0,
+                y: view.y + (view.h - h) * at,
+                w: 3.0,
+                h,
+            };
+            shapes.rounded(s, bar, 1.5, BAR);
         }
         for (i, f) in self.fields.iter().enumerate() {
             let focused = self.states.focused() == Some(i);
@@ -1141,6 +1274,119 @@ mod tests {
         );
         let lines = wrap_to(&fonts, "一二三四五。六", style, w("一二三四五"));
         assert_eq!(lines, ["一二三四五。", "六"]);
+    }
+
+    fn conduct(lines: usize) -> FormSpec {
+        FormSpec {
+            title: "Code of Conduct".into(),
+            message: (0..lines).map(|i| format!("Rule {i}: be kind.")).collect(),
+            code: None,
+            fields: vec![],
+            buttons: ["Don't Ask Again", "Accept", "Decline"]
+                .into_iter()
+                .zip([Action::Cycle, Action::Confirm, Action::Cancel])
+                .map(|(label, action)| FormButton {
+                    label: label.into(),
+                    action,
+                })
+                .collect(),
+            centre: Centre::Form,
+        }
+    }
+
+    /// The message lines' clips, as drawn.
+    fn message_clips(form: &FormScreen, fonts: &Fonts) -> Vec<Clip> {
+        let mut atlas = GlyphAtlas::new(1024);
+        let mut shapes = ShapeList::new();
+        let mut text = TextList::new();
+        form.draw(&mut shapes, &mut text, Some(&atlas));
+        atlas.add_many(fonts, &text.take_missing());
+        text.clear();
+        form.draw(&mut shapes, &mut text, Some(&atlas));
+        let area = form.message_area().unwrap();
+        let s = form.scale;
+        text.quads()
+            .iter()
+            .filter(|q| {
+                q.rect[1] / s.px > area.y - 20.0 && q.rect[3] / s.px < area.y + area.h + 20.0
+            })
+            .map(|q| q.clip)
+            .collect()
+    }
+
+    /// A message taller than the window has room for scrolls in the room there is, the
+    /// buttons on screen: the wheel glides it, the keys step it within its ends, and it
+    /// fades at an edge only while there is more beyond it. One that fits doesn't.
+    #[test]
+    fn a_message_too_long_for_the_window_scrolls_and_the_buttons_stay() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let s = UiScale::new(1280, 720);
+        let mut long = FormScreen::new(s, &fonts, conduct(80));
+        assert!(long.message_scrolls());
+        for b in &long.buttons {
+            assert!(b.rect.y >= EDGE && b.rect.y + b.rect.h <= s.height - EDGE + 0.01);
+        }
+        let area = long.message_area().unwrap();
+        assert!(area.y > long.title_rect.y && area.h >= LEAST_LINES * MESSAGE_LINE_H);
+        let most = 80.0 * MESSAGE_LINE_H - area.h;
+        assert_eq!(long.message_offset(), (0.0, most));
+        assert!(!long.scroll_key(ScrollKey::Up), "at the start already");
+        assert!(long.scroll_key(ScrollKey::Down));
+        assert_eq!(long.message_offset().0, MESSAGE_LINE_H);
+        assert!(long.scroll_key(ScrollKey::PageDown));
+        assert_eq!(long.message_offset().0, area.h);
+        assert!(long.scroll_key(ScrollKey::End));
+        assert_eq!(long.message_offset().0, most);
+        assert!(!long.scroll_key(ScrollKey::Down) && !long.scroll_key(ScrollKey::End));
+        assert!(long.scroll_key(ScrollKey::PageUp));
+        assert_eq!(long.message_offset().0, most - area.h + MESSAGE_LINE_H);
+        assert!(long.scroll_key(ScrollKey::Home));
+        long.update(1.0);
+        assert_eq!(long.message_offset().0, 0.0);
+        // At the start only the lower edge fades.
+        let clips = message_clips(&long, &fonts);
+        assert!(!clips.is_empty());
+        assert!(
+            clips
+                .iter()
+                .all(|c| c.fade_top == 0.0 && c.fade_bottom > 0.0)
+        );
+        // The wheel glides, as the lists do.
+        long.wheel(-1.0);
+        let target = long.message_offset().0;
+        assert!(target > 0.0);
+        long.update(0.02);
+        assert!(long.flow.offset() > 0.0 && long.flow.offset() < target);
+        long.update(1.0);
+        assert_eq!(long.flow.offset(), target);
+        // At the end only the upper edge does.
+        long.scroll_key(ScrollKey::End);
+        long.update(1.0);
+        let clips = message_clips(&long, &fonts);
+        assert!(
+            clips
+                .iter()
+                .all(|c| c.fade_top > 0.0 && c.fade_bottom == 0.0)
+        );
+        // Larger menus (less room) keep the place.
+        long.layout(UiScale::sized(1280, 720, 1.3), &fonts);
+        let (at, most) = long.message_offset();
+        assert!(
+            at == 80.0 * MESSAGE_LINE_H - area.h && most > at,
+            "{at} {most}"
+        );
+        assert!(long.message_area().unwrap().h < area.h);
+        // Reduced motion: it jumps.
+        long.set_reduce_motion(true);
+        long.scroll_key(ScrollKey::Home);
+        long.update(0.001);
+        assert_eq!(long.flow.offset(), 0.0);
+        // A message that fits shows as it did, all of it.
+        let short = FormScreen::new(s, &fonts, conduct(4));
+        assert!(!short.message_scrolls() && short.message_area().is_none());
+        assert_eq!(short.message.len(), 4);
+        let mut short = short;
+        assert!(!short.scroll_key(ScrollKey::End));
     }
 
     /// A long message shows a window of its lines, scrolled by the wheel, within its
