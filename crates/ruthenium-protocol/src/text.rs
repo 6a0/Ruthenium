@@ -23,7 +23,12 @@ use serde_json::Value;
 
 use crate::nbt::Tag;
 
+pub mod active;
+#[cfg(test)]
+mod active_golden;
 pub mod nick;
+
+pub use active::{Active, HoverEvent};
 
 const MAX_DEPTH: usize = 16;
 
@@ -262,6 +267,9 @@ pub struct Style {
     pub underlined: bool,
     pub strikethrough: bool,
     pub obfuscated: bool,
+    /// What the text does (its click and hover events and insertion): a row of its
+    /// text's [`StyledText::actives`], when it was read with them.
+    pub active: Option<u32>,
 }
 
 /// A style as a component states it: unset fields inherit.
@@ -332,6 +340,7 @@ impl Partial {
             underlined: self.underlined.unwrap_or(parent.underlined),
             strikethrough: self.strikethrough.unwrap_or(parent.strikethrough),
             obfuscated: self.obfuscated.unwrap_or(parent.obfuscated),
+            active: parent.active,
         }
     }
 }
@@ -577,6 +586,9 @@ pub struct Span {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyledText {
     pub spans: Vec<Span>,
+    /// What the spans do, by their `Style::active`; kept only when asked for
+    /// ([`StyledText::from_nbt_active`]).
+    actives: Option<Vec<Active>>,
 }
 
 impl StyledText {
@@ -683,6 +695,7 @@ impl StyledText {
                 c @ ('0'..='9' | 'a'..='f') => Style {
                     color: Some(NAMED_COLORS[c.to_digit(16).unwrap() as usize].1),
                     shadow: style.shadow,
+                    active: style.active,
                     ..Style::default()
                 },
                 'k' => Style {
@@ -816,7 +829,9 @@ impl StyledText {
                     return;
                 };
                 let style = match first {
-                    Tag::Compound(c) => Partial::from_nbt(c).over(parent),
+                    Tag::Compound(c) => {
+                        self.active_over(c, Partial::from_nbt(c).over(parent), parent.active)
+                    }
                     _ => parent,
                 };
                 self.component_nbt(first, parent, depth + 1, lang, b);
@@ -852,7 +867,7 @@ impl StyledText {
                 }
             }
             Tag::Compound(c) => {
-                let style = Partial::from_nbt(c).over(parent);
+                let style = self.active_over(c, Partial::from_nbt(c).over(parent), parent.active);
                 if let Some(text) = c.get("text") {
                     match text {
                         Tag::String(s) => self.push_formatted(s, style, b),

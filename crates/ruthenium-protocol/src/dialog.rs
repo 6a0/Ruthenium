@@ -687,19 +687,26 @@ fn read_body(tag: &Tag) -> Res<Body> {
 
 /// `ItemStackTemplate.CODEC`: `{id, count, components}`, or the item's id alone.
 fn read_item(tag: &Tag) -> Res<ItemTemplate> {
-    let (id, count, components) = match tag {
-        Tag::String(s) => (s.clone(), 1, None),
-        Tag::Compound(c) => {
-            let count = int_in(c, "count", 1, 1, 99)?;
-            let components = match c.get("components") {
-                None => None,
-                Some(Tag::Compound(p)) => Some(Arc::new(p.clone())),
-                Some(_) => return err("components: not a map"),
-            };
-            (string(c, "id")?, count, components)
-        }
-        _ => return err("Not an item"),
+    match tag {
+        Tag::String(s) => item_template(s.clone(), 1, None),
+        Tag::Compound(c) => read_item_fields(c),
+        _ => err("Not an item"),
+    }
+}
+
+/// `ItemStackTemplate.MAP_CODEC`: `{id, count, components}` (a `show_item` hover
+/// event's fields).
+pub fn read_item_fields(c: &Compound) -> Res<ItemTemplate> {
+    let count = int_in(c, "count", 1, 1, 99)?;
+    let components = match c.get("components") {
+        None => None,
+        Some(Tag::Compound(p)) => Some(Arc::new(p.clone())),
+        Some(_) => return err("components: not a map"),
     };
+    item_template(string(c, "id")?, count, components)
+}
+
+fn item_template(id: String, count: i32, components: Option<Arc<Compound>>) -> Res<ItemTemplate> {
     if !wire::valid_identifier(&id) {
         return err(format!("Not a valid resource location: {id}"));
     }
