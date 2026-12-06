@@ -246,6 +246,8 @@ pub struct Options {
     pub animations: Option<bool>,
     /// Whether the field of view narrows in water and lava (the default).
     pub fov_effects: Option<bool>,
+    /// Whether the chat screen looks through its text for the pointer (the default).
+    pub chat_hover: Option<bool>,
     /// The Clouds option for the run, and a game time to draw the clouds at.
     pub clouds: Option<ruthenium_render::clouds::CloudMode>,
     pub cloud_time: Option<i64>,
@@ -352,6 +354,7 @@ impl Options {
             chat: None,
             animations: None,
             fov_effects: None,
+            chat_hover: None,
             clouds: None,
             cloud_time: None,
             cloud_distance: None,
@@ -618,7 +621,7 @@ impl Options {
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
-                | "--local-packs" | "--post-effects" => {
+                | "--local-packs" | "--post-effects" | "--chat-hover" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -646,6 +649,7 @@ impl Options {
                         "--particles" => o.particles = Some(on),
                         "--local-packs" => o.local_packs = Some(on),
                         "--post-effects" => o.post_effects = Some(on),
+                        "--chat-hover" => o.chat_hover = Some(on),
                         "--face-culling" => o.face_culling = Some(on),
                         _ => o.translucent = Some(on),
                     }
@@ -959,6 +963,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.player_list {
         menu.set_player_list(on);
+    }
+    if let Some(on) = opts.chat_hover {
+        menu.set_chat_hover(on);
     }
     if let Some(path) = &opts.route {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;

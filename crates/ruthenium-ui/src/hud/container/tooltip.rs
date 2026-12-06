@@ -142,6 +142,37 @@ impl HudLayout {
             .blit(frame, sprites.texture, x0, y0, pw, ph, WHITE);
     }
 
+    /// `setTooltipForNextFrame` of these lines at the pointer `mouse` on a screen so large:
+    /// with `gap`, two units under the first (an item's, `extraSpaceAfterFirstLine`), in
+    /// the sprites of `style` if the packs have them.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::hud) fn tooltip_text(
+        &mut self,
+        sprites: &HudSprites,
+        lines: &[Arc<super::super::TextLine>],
+        gap: bool,
+        style: Option<&str>,
+        mouse: (i32, i32),
+        screen: (i32, i32),
+    ) {
+        if lines.is_empty() {
+            return;
+        }
+        let w = lines.iter().map(|l| l.width).max().unwrap_or(0);
+        let n = lines.len() as i32;
+        let h = if gap && n != 1 {
+            LINE * n
+        } else {
+            LINE * n - GAP
+        };
+        let (x, y) = place(mouse, screen, (w, h));
+        self.tooltip_box(sprites, style, x, y, w, h);
+        for (i, line) in lines.iter().enumerate() {
+            let top = if gap { line_y(i) } else { LINE * i as i32 };
+            self.styled(line, [0, 0], 1, x, y + top, WHITE, true);
+        }
+    }
+
     /// The tooltip of the stack under the pointer.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tooltip_item(

@@ -4,9 +4,12 @@
 //! over them (`ChatScreen`, its `EditBox`): the chat in the foreground, scrolled, and what
 //! is being typed.
 //!
+//! The chat screen keeps where its lines that do anything were drawn ([`super::ChatHits`])
+//! and draws the tooltip of what the pointer is over ([`super::ChatTooltip`]).
+//!
 //! Not yet: text that runs from right to left, fonts other than the game's usual one, and
 //! pictures within text; the selection drawn inverted (it is see-through blue), and the
-//! tooltips and the cursor over the chat's text.
+//! pointing hand over the chat's text that can be clicked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,8 +22,8 @@ use ruthenium_sim::avatar::SkinSource;
 use ruthenium_sim::hud_text::{ChatMessage, ListScores, ListedPlayer};
 
 use super::{
-    BLACK, ChatInput, ChatPart, ChatShown, ChatStamps, Heart, HudLayout, HudSprites, HudView,
-    ListPing, WHITE, hsv_to_rgb, text_width, white,
+    BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTooltip, EditShown,
+    Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, hsv_to_rgb, text_width, white,
 };
 
 /// Room between lines' tops.
@@ -63,6 +66,8 @@ pub struct TextLine {
     pub chars: Vec<(char, Style)>,
     /// `Font.width`.
     pub width: i32,
+    /// What the characters' [`Style::active`] are (a chat line's; empty for the rest).
+    pub actives: Arc<[ruthenium_protocol::text::Active]>,
 }
 
 impl TextLine {
@@ -74,6 +79,7 @@ impl TextLine {
         TextLine {
             chars,
             width: width.ceil() as i32,
+            actives: Arc::default(),
         }
     }
 }
@@ -109,6 +115,20 @@ fn characters(tag: &Tag, lang: &dyn Lang) -> Vec<(char, Style)> {
         .iter()
         .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
         .collect()
+}
+
+/// A component's characters and what they do (a chat message's).
+fn characters_active(
+    tag: &Tag,
+    lang: &dyn Lang,
+) -> (Vec<(char, Style)>, Arc<[ruthenium_protocol::text::Active]>) {
+    let mut text = StyledText::from_nbt_active(tag, lang);
+    let chars = text
+        .spans
+        .iter()
+        .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
+        .collect();
+    (chars, text.take_actives().into())
 }
 
 /// `StringSplitter.splitLines`: lines at most `width` wide, broken at spaces where there
@@ -306,11 +326,19 @@ impl HudMemory {
             .lines
             .entry((Arc::as_ptr(text) as usize, wrap))
             .or_insert_with(|| {
-                let mut chars = characters(text, lang);
+                // (A chat message's characters with what they do, for the pointer.)
+                let (mut chars, actives) = match wrap {
+                    Wrap::Chat(_) => characters_active(text, lang),
+                    _ => (characters(text, lang), Arc::default()),
+                };
                 if let Some(nick) = nick {
                     nick.apply(&mut chars);
                 }
-                let line = |chars| Arc::new(TextLine::new(chars, font));
+                let line = |chars| {
+                    let mut line = TextLine::new(chars, font);
+                    line.actives = actives.clone();
+                    Arc::new(line)
+                };
                 let lines = match wrap {
                     Wrap::Single => vec![line(chars)],
                     Wrap::Split(width) => split(&chars, width, font)
@@ -1353,7 +1381,11 @@ impl HudLayout {
             added: if found { newer } else { 0 },
             newest: v.hud.texts.chat.first().cloned(),
             suggest_list: None,
+            hits: ChatHits::default(),
+            edit: EditShown::default(),
         });
+        // The lines that do anything, for the pointer.
+        let mut hits = ChatHits::default();
         if let Some(chat) = ChatGeometry::of(o, height) {
             let from = chat.part_box(page);
             let page =
@@ -1369,6 +1401,14 @@ impl HudLayout {
                 let y = chat.bottom - i as i32 * entry;
                 let color = white(strength);
                 self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
+                // (Not without the pointer: `--chat-hover off`.)
+                let at = (decor.stamp_width, y - text);
+                let pose = ChatPose::chat(chat.scale);
+                if input.pointer.is_some()
+                    && let Some(h) = HitLine::of(line, w.font, pose, at, strength)
+                {
+                    hits.lines.push(h);
+                }
                 if let Some(tag) = message.tag {
                     let colour = black(strength) | tag.colour;
                     self.chat_fill(&chat, -4, y - entry, -2, y, colour);
@@ -1393,13 +1433,47 @@ impl HudLayout {
             if let Some(place) = parts.chat.and_then(|c| c.place) {
                 let screen = [width as f32, height as f32];
                 self.part_move(mark, from, &place, screen, parts.px);
+                let to = place.origin([from[2], from[3]], screen, parts.px);
+                hits.moved([from[0], from[1]], to, place.scale);
             }
         }
-        self.edit_box(w, input);
+        let edit = self.edit_box(w, input);
         let list = self.command_suggestions(w, input);
+        let suggest_tip = list.is_some()
+            && input
+                .suggest
+                .list
+                .as_ref()
+                .is_some_and(|l| l.tooltip.is_some());
+        self.chat_tooltip(w, input, suggest_tip);
         if let Some(shown) = &mut self.chat_shown {
             shown.suggest_list = list;
+            shown.hits = hits;
+            shown.edit = edit;
         }
+    }
+
+    /// What shows over the pointer (`setTooltipForNextFrame`: the first asked for wins):
+    /// a message tag's text before the suggestions' tooltip, the text's hover after it.
+    fn chat_tooltip(&mut self, w: &mut Words<'_, '_>, input: &ChatInput, suggest_tip: bool) {
+        let (Some(tip), Some(mouse)) = (&input.tooltip, input.pointer) else {
+            return;
+        };
+        if suggest_tip && !matches!(tip, ChatTooltip::Tag(_)) {
+            return;
+        }
+        let v = w.view;
+        let (lines, gap, style): (Vec<Arc<TextLine>>, bool, Option<&str>) = match tip {
+            ChatTooltip::Tag(t) => (w.split(t, 210).to_vec(), false, None),
+            ChatTooltip::Text(t) => (w.split(t, (v.width / 2).max(200)).to_vec(), false, None),
+            ChatTooltip::Lines(l) => (l.iter().map(|t| w.line(t)).collect(), false, None),
+            ChatTooltip::Item(item) => (
+                item.lines.iter().map(|t| w.line(t)).collect(),
+                true,
+                item.style.as_deref(),
+            ),
+        };
+        self.tooltip_text(w.sprites, &lines, gap, style, mouse, (v.width, v.height));
     }
 
     /// `CommandSuggestions.extractRenderState`: the list if it is up, else the usage
@@ -1459,7 +1533,10 @@ impl HudLayout {
                     self.text(format_args!("{t}"), rx + 1, top + 2, colour, true);
                 }
             }
-            if let Some((tip, mx, my)) = &l.tooltip {
+            // (A message tag's tooltip was asked for first.)
+            if let Some((tip, mx, my)) = &l.tooltip
+                && !matches!(input.tooltip, Some(ChatTooltip::Tag(_)))
+            {
                 let line = w.line(tip);
                 self.suggest_tooltip(w.sprites, &line, (*mx, *my), (v.width, v.height));
             }
@@ -1504,12 +1581,22 @@ impl HudLayout {
     /// The chat screen's `EditBox` (`extractWidgetRenderState`): no border, at 4 and
     /// 12 above the bottom, as wide as the screen less 4, the text from where it is
     /// scrolled to, the caret (a bar inside the text, `_` at its end) and the selection.
-    fn edit_box(&mut self, w: &mut Words<'_, '_>, input: &ChatInput) {
+    fn edit_box(&mut self, w: &mut Words<'_, '_>, input: &ChatInput) -> EditShown {
         let v = w.view;
         let font = w.font;
         let (x, text_y, box_width) = (4, v.height - 12, v.width - 4);
         let value = input.text.as_str();
         let display = w.memory.edit_display(value, input.caret, font, box_width);
+        let edit = EditShown {
+            from: display,
+            advances: value[display..]
+                .chars()
+                .map(|c| font.glyph(c).advance(false))
+                .collect(),
+            x,
+            width: box_width,
+            top: text_y,
+        };
         let shown = head_by_width(&value[display..], box_width, font);
         let shown_end = display + shown.len();
         let on_screen = (display..=shown_end).contains(&input.caret);
@@ -1578,6 +1665,7 @@ impl HudLayout {
                 self.text(format_args!("_"), cursor_x, text_y, CHAT_INPUT_TEXT, true);
             }
         }
+        edit
     }
 
     /// Part of the edit box's text, from byte `start` of it: a draft's grey and slanted
@@ -3647,5 +3735,118 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A chat message whose text copies "x" when clicked and says "tip" when pointed at.
+    fn clickable(text: &str) -> HudRecord {
+        use ruthenium_protocol::nbt::Compound;
+        use ruthenium_sim::hud_text::HudTextState;
+        let mut click = Compound::new();
+        click.put("action", Tag::String("copy_to_clipboard".into()));
+        click.put("value", Tag::String("x".into()));
+        let mut hover = Compound::new();
+        hover.put("action", Tag::String("show_text".into()));
+        hover.put("value", Tag::String("tip".into()));
+        let mut c = Compound::new();
+        c.put("text", Tag::String(text.into()));
+        c.put("click_event", Tag::Compound(click));
+        c.put("hover_event", Tag::Compound(hover));
+        let mut state = HudTextState::default();
+        state.system_message(0, Tag::Compound(c));
+        let mut texts = HudTexts::default();
+        state.fill(
+            &mut texts,
+            0,
+            "",
+            false,
+            false,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        HudRecord {
+            ticks: 1000,
+            texts,
+            ..HudRecord::default()
+        }
+    }
+
+    #[test]
+    fn the_chats_text_that_does_anything_is_kept_for_the_pointer() {
+        use super::super::{ChatFind, ChatHover};
+        use ruthenium_protocol::dialog::ClickEvent;
+        let hud = clickable("ab cd");
+        let input = ChatInput {
+            pointer: Some((0, 0)),
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        let shown = l.layout.chat_shown.as_ref().unwrap();
+        assert_eq!(shown.hits.lines.len(), 1);
+        // Where its text is drawn: from 4 units in (the pose's translate), its top 9
+        // above the chat's bottom (`(240 - 40) / 1`, `entryBottomToMessageY`).
+        let line = l.layout.texts().iter().find(|t| t.line.is_some()).unwrap();
+        let (x, y) = (line.x as i32, line.y as i32);
+        assert_eq!((x, y), (4, 200 - 9 + 1));
+        let click = ChatFind::Click { insertions: false };
+        let found = shown.hits.find((x + 1, y + 4), click).unwrap();
+        assert_eq!(found.click, Some(ClickEvent::CopyToClipboard("x".into())));
+        assert!(matches!(
+            shown.hits.hover((x + 1, y + 4)),
+            Some(ChatHover::Text(_))
+        ));
+        // Five characters of six and four wide: 28 units, the last of them active.
+        assert!(shown.hits.find((x + 27, y + 4), click).is_some());
+        assert!(shown.hits.find((x + 28, y + 4), click).is_none());
+        assert!(shown.hits.find((x - 1, y + 4), click).is_none());
+        // The edit box: from 4, as wide as the screen less 4, 12 above the bottom.
+        assert_eq!(
+            (shown.edit.x, shown.edit.width, shown.edit.top),
+            (4, 423, 228)
+        );
+        // Without the pointer (`--chat-hover off`), nothing is kept.
+        let l = lay_typing(&hud, &ChatInput::default(), &mut HudMemory::default());
+        assert!(l.layout.chat_shown.as_ref().unwrap().hits.lines.is_empty());
+    }
+
+    #[test]
+    fn a_tooltip_shows_at_the_pointer_after_a_tags_and_the_suggestions() {
+        use super::super::{ChatTooltip, SuggestDraw, SuggestListDraw};
+        let hud = many(0);
+        let words = |l: &Laid| -> Vec<String> {
+            l.layout
+                .texts()
+                .iter()
+                .filter_map(|t| t.line.as_ref().map(|l| shown(&l.chars)))
+                .collect()
+        };
+        let mut input = ChatInput {
+            pointer: Some((100, 100)),
+            tooltip: Some(ChatTooltip::Text(text("hello there"))),
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert_eq!(words(&l), ["hello there"]);
+        // Right of the pointer and above it (`DefaultTooltipPositioner`).
+        let t = l.layout.texts().iter().find(|t| t.line.is_some()).unwrap();
+        assert_eq!((t.x, t.y), (112.0, 88.0));
+        // The suggestions' tooltip was asked for first: the text's waits.
+        input.suggest = SuggestDraw {
+            list: Some(SuggestListDraw {
+                texts: vec!["tick".into()],
+                offset: 0,
+                current: 0,
+                range_start: 1,
+                tooltip: Some((text("usage"), 50, 50)),
+            }),
+            ..SuggestDraw::default()
+        };
+        input.text = "/t".into();
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert_eq!(words(&l), ["usage"]);
+        // A tag's comes before both.
+        input.tooltip = Some(ChatTooltip::Tag(text("tagged")));
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert_eq!(words(&l), ["tagged"]);
     }
 }

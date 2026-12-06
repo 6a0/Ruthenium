@@ -216,6 +216,18 @@ impl TextField {
             .map_or(at, |c| at + c.len_utf8())
     }
 
+    /// The word around `at` selected (`EditBox.selectWord`, a double click): from its
+    /// start to the start of the next, the caret there.
+    pub fn chat_click_select_word(&mut self, at: usize) {
+        let mut at = at.min(self.value.len());
+        while !self.value.is_char_boundary(at) {
+            at -= 1;
+        }
+        let (start, end) = (self.word_left(at), self.word_right(at));
+        self.move_to(start, false);
+        self.move_to(end, true);
+    }
+
     fn word_left(&self, at: usize) -> usize {
         let b = self.value.as_bytes();
         let mut i = at;

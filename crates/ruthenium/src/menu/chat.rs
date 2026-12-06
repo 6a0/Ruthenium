@@ -31,17 +31,26 @@
 //! colours and the grey rest of the selected suggestion in the box. Plain chat
 //! completes names on Tab.
 //!
-//! Not yet: clicking in the edit box or on the chat's links and hovering its text, and
-//! the chat restrictions.
+//! The mouse ([`super::chat_click`]): a click on the chat's text runs its click event (a
+//! link asks first, as Web Links and Prompt on Links say), Shift+click puts its insertion
+//! in the edit box; a click in the edit box moves the caret (Shift: the selection), a
+//! double click selects a word, dragging selects; the text under the pointer shows its
+//! hover event's tooltip.
+//!
+//! Not yet: the chat restrictions, and the pointing hand over text that can be clicked.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ruthenium_protocol::text::Active;
 use ruthenium_sim::command::suggest::{CommandSuggestions, Ctx, Input, Key, ListRect};
 use ruthenium_sim::hud_text::ChatMessage;
-use ruthenium_ui::hud::{ChatInput, ChatShown, SuggestDraw, SuggestListDraw};
+use ruthenium_ui::hud::{
+    ChatFind, ChatHits, ChatHover, ChatInput, ChatShown, ChatTooltip, EditShown, SuggestDraw,
+    SuggestListDraw,
+};
 use ruthenium_ui::modern::TextField;
 
 use super::{
@@ -62,6 +71,8 @@ const RECENT: usize = 100;
 const PERSISTED: usize = 50;
 /// Lines a notch of the wheel scrolls (`ChatScreen.MOUSE_SCROLL_SPEED`).
 const SCROLL_SPEED: i32 = 7;
+/// The edit box's height (`new EditBox(..., 4, height - 12, width - 4, 12, ...)`).
+const EDIT_HEIGHT: i32 = 12;
 /// Lines the chat shows while it is typed in.
 const LINES_PER_PAGE: i32 = 20;
 /// How long the caret is on and then off (`TextCursorUtils`).
@@ -286,7 +297,19 @@ pub struct ChatScreen {
     suggest_ready: bool,
     list_rect: Option<ListRect>,
     hovered: Option<(i32, i32)>,
+    /// The chat and the edit box as the HUD last drew them, for the pointer; the last
+    /// click the screen took (for a double click), and whether the edit box is dragged.
+    hits: ChatHits,
+    edit: EditShown,
+    last_click: Option<Instant>,
+    dragging: bool,
+    /// The pointer, and what shows over it (the menu works it out each frame).
+    pointer: Option<(i32, i32)>,
+    tooltip: Option<ChatTooltip>,
 }
+
+/// How soon a second click is a double click (`MouseHandler`).
+const DOUBLE_CLICK_MS: u128 = 250;
 
 /// The edit box as the suggestions see it (places in characters).
 struct Edit<'a> {
@@ -349,6 +372,12 @@ impl ChatScreen {
             suggest_ready: false,
             list_rect: None,
             hovered: None,
+            hits: ChatHits::default(),
+            edit: EditShown::default(),
+            last_click: None,
+            dragging: false,
+            pointer: None,
+            tooltip: None,
         }
     }
 
@@ -678,8 +707,10 @@ impl ChatScreen {
 
     /// How the HUD drew the chat: its lines, and those that came since (each scrolls it
     /// up one more while it is up). Taken in once.
-    pub fn shown(&mut self, shown: ChatShown) {
+    pub fn shown(&mut self, mut shown: ChatShown) {
         self.lines = shown.lines;
+        self.hits = std::mem::take(&mut shown.hits);
+        self.edit = std::mem::take(&mut shown.edit);
         let same = match (&self.newest, &shown.newest) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -721,7 +752,111 @@ impl ChatScreen {
             }),
             suggestion: self.ghost.clone(),
             suggest: self.suggest_draw(),
+            pointer: self.pointer,
+            tooltip: self.tooltip.clone(),
         }
+    }
+
+    /// What a click at `pointer` (GUI units) on the chat's text takes
+    /// (`ClickableStyleFinder`): text with a click event, or with `shift` with an
+    /// insertion.
+    pub fn chat_click_find(&self, pointer: (i32, i32), shift: bool) -> Option<Active> {
+        self.hits
+            .find(pointer, ChatFind::Click { insertions: shift })
+            .cloned()
+    }
+
+    /// What the pointer is over in the chat (a tip's text, or text with a hover event).
+    pub fn chat_click_hover(&self, pointer: (i32, i32)) -> Option<ChatHover<'_>> {
+        self.hits.hover(pointer)
+    }
+
+    /// The pointer and what shows over it, for the HUD.
+    pub fn chat_click_tooltip(
+        &mut self,
+        pointer: Option<(i32, i32)>,
+        tooltip: Option<ChatTooltip>,
+    ) {
+        self.pointer = pointer;
+        self.tooltip = tooltip;
+    }
+
+    /// A Shift+click's insertion (`EditBox.insertText`): in place of the selection, as far
+    /// as there is room; it tells the responder when there is any (`onEdited`).
+    pub fn chat_click_insert(&mut self, text: &str, ctx: Option<&mut Ctx<'_>>) {
+        let edits = self.insert_edits();
+        self.field.insert(text);
+        if edits {
+            self.draft = false;
+            self.suggest_edited(ctx);
+        }
+    }
+
+    /// `suggest_command` (`insertText(command, true)`, `setValue`): the text becomes the
+    /// command, the caret at its end; the responder is told.
+    pub fn chat_click_suggest(&mut self, command: &str, ctx: Option<&mut Ctx<'_>>) {
+        self.field = TextField::new(command, MAX_LENGTH);
+        self.draft = false;
+        self.suggest_edited(ctx);
+    }
+
+    /// `setScreen` of this screen again (after a command a click ran, or a screen a click
+    /// opened over it): `init` builds the edit box and the suggestions anew.
+    pub fn chat_click_reopen(&mut self, history: &ChatHistory) {
+        self.init(history);
+        self.suggest = CommandSuggestions::new();
+        self.suggest_ready = false;
+        self.ghost = None;
+        self.list_rect = None;
+        self.hovered = None;
+        self.dragging = false;
+    }
+
+    /// Whether a click now is a double click (`MouseHandler`: under 250 ms after the
+    /// last one this screen took).
+    pub fn chat_click_double(&self, now: Instant) -> bool {
+        self.last_click
+            .is_some_and(|t| now.saturating_duration_since(t).as_millis() < DOUBLE_CLICK_MS)
+    }
+
+    /// The screen took a click now.
+    pub fn chat_click_taken(&mut self, now: Instant) {
+        self.last_click = Some(now);
+    }
+
+    /// A click on the edit box (`EditBox.onClick`, at `x, y` GUI units): the caret where
+    /// it lands, the selection stretched to it with `shift`, the word under it selected on
+    /// a double click; dragging begins. Whether the click was on the box.
+    pub fn chat_click_edit(&mut self, (x, y): (f64, f64), shift: bool, double: bool) -> bool {
+        let e = &self.edit;
+        let inside = x >= f64::from(e.x)
+            && y >= f64::from(e.top)
+            && x < f64::from(e.x + e.width)
+            && y < f64::from(e.top + EDIT_HEIGHT);
+        if !inside {
+            return false;
+        }
+        let at = e.position(self.field.value(), x);
+        if double {
+            self.field.chat_click_select_word(at);
+        } else {
+            self.field.move_to(at, shift);
+        }
+        self.dragging = true;
+        true
+    }
+
+    /// The pointer moved with the button held (`EditBox.onDrag`): the selection runs to it.
+    pub fn chat_click_drag(&mut self, x: f64) {
+        if self.dragging {
+            let at = self.edit.position(self.field.value(), x);
+            self.field.move_to(at, true);
+        }
+    }
+
+    /// The button let go: dragging ends.
+    pub fn chat_click_release(&mut self) {
+        self.dragging = false;
     }
 
     /// What the HUD draws of the suggestions.
@@ -1145,6 +1280,7 @@ mod tests {
             added: 2,
             newest: new.clone(),
             suggest_list: None,
+            ..ChatShown::default()
         };
         s.shown(shown.clone());
         s.shown(shown);
@@ -1164,6 +1300,7 @@ mod tests {
             added: 1,
             newest: Some(message(2)),
             suggest_list: None,
+            ..ChatShown::default()
         });
         assert_eq!(s.input(Instant::now()).scroll, 0);
     }
@@ -1357,5 +1494,91 @@ mod tests {
         let mut s = ChatScreen::new("hi st", &h);
         s.key(SCANCODE_TAB, false, false, &h, &clip, None);
         assert_eq!(s.text(), "hi st");
+    }
+
+    /// The edit box as the HUD drew it: from the start, six units a character.
+    fn drawn(s: &mut ChatScreen) {
+        s.shown(ChatShown {
+            edit: EditShown {
+                from: 0,
+                advances: vec![6.0; s.field.value().chars().count()],
+                x: 4,
+                width: 300,
+                top: 100,
+            },
+            ..ChatShown::default()
+        });
+    }
+
+    #[test]
+    fn the_mouse_moves_the_caret_selects_and_drags_in_the_edit_box() {
+        let h = history(&[]);
+        let mut s = ChatScreen::new("one two three", &h);
+        drawn(&mut s);
+        // Outside the box (above it, or left of it): not taken.
+        assert!(!s.chat_click_edit((50.0, 99.0), false, false));
+        assert!(!s.chat_click_edit((3.9, 105.0), false, false));
+        assert!(!s.chat_click_edit((50.0, 112.0), false, false));
+        // In the "w" of "two": before it, as far as fits up to the click.
+        assert!(s.chat_click_edit((4.0 + 6.0 * 5.0 + 3.0, 105.0), false, false));
+        assert_eq!((s.field.caret(), s.field.selection()), (5, 5..5));
+        // Shift: the selection runs from where the caret was.
+        assert!(s.chat_click_edit((4.0 + 6.0 * 9.0, 111.9), true, false));
+        assert_eq!((s.field.caret(), s.field.selection()), (9, 5..9));
+        s.chat_click_release();
+        // A double click: the word and the spaces after it.
+        assert!(s.chat_click_edit((4.0 + 6.0 * 5.0, 105.0), false, true));
+        assert_eq!(s.field.selected_text(), "two ");
+        // Dragging from a click stretches the selection; after the release it does not.
+        assert!(s.chat_click_edit((4.0, 105.0), false, false));
+        s.chat_click_drag(4.0 + 6.0 * 3.0);
+        assert_eq!(s.field.selected_text(), "one");
+        s.chat_click_release();
+        s.chat_click_drag(4.0 + 6.0 * 7.0);
+        assert_eq!(s.field.selected_text(), "one");
+        // Past the end: the end.
+        assert!(s.chat_click_edit((290.0, 105.0), false, false));
+        assert_eq!(s.field.caret(), 13);
+    }
+
+    #[test]
+    fn a_double_click_is_a_second_click_on_the_screen_within_250_ms() {
+        let h = history(&[]);
+        let mut s = ChatScreen::new("", &h);
+        let t = Instant::now();
+        assert!(!s.chat_click_double(t));
+        s.chat_click_taken(t);
+        assert!(s.chat_click_double(t + std::time::Duration::from_millis(249)));
+        assert!(!s.chat_click_double(t + std::time::Duration::from_millis(250)));
+        // A new screen remembers no click.
+        assert!(!ChatScreen::new("", &h).chat_click_double(t));
+    }
+
+    #[test]
+    fn a_suggested_command_and_an_insertion_go_in_the_edit_box() {
+        let h = history(&[]);
+        let d = Drafts {
+            latest: Some(Draft {
+                text: "draft".into(),
+                method: ChatMethod::Message,
+            }),
+            ..Drafts::default()
+        };
+        let mut s = d.open(ChatMethod::Message, &h);
+        assert!(s.is_draft());
+        // `setValue`: the command, the caret at its end, no longer a draft.
+        s.chat_click_suggest("/say hi", None);
+        assert_eq!(
+            (s.text(), s.field.caret(), s.is_draft()),
+            ("/say hi", 7, false)
+        );
+        // `insertText`: in place of the selection.
+        s.field.move_to(1, false);
+        s.field.move_to(4, true);
+        s.chat_click_insert("tell", None);
+        assert_eq!(s.text(), "/tell hi");
+        // Opened again: the caret at the end, nothing selected.
+        s.chat_click_reopen(&h);
+        assert_eq!((s.field.caret(), s.field.selection()), (8, 8..8));
     }
 }

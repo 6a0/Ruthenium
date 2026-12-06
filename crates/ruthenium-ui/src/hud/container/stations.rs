@@ -474,6 +474,7 @@ impl HudLayout {
         let line = Arc::new(TextLine {
             chars,
             width: width.ceil() as i32,
+            actives: Arc::default(),
         });
         self.styled(&line, [0, 0], 1, x, y, colour, false);
         self.mark_alt();

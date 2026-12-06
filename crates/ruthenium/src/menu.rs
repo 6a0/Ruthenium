@@ -55,6 +55,7 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 pub use mods::HubView;
 
 mod chat;
+mod chat_click;
 mod container;
 mod dialog;
 mod keys;
@@ -508,6 +509,9 @@ pub struct Menu {
     chat_history: ChatHistory,
     /// The chat's draft, and a chat screen put away while a level loads.
     chat_drafts: Drafts,
+    /// Development (`--chat-hover off`): the chat's text is not looked through for the
+    /// pointer (no hover tooltips, no clicks on it).
+    chat_hover_off: bool,
     /// The fallback fonts' revision the text was shaped with: text is shaped again when a
     /// font arrives (Unifont, read meanwhile).
     fonts_revision: u32,
@@ -719,6 +723,7 @@ impl Menu {
             keys,
             chat_history: ChatHistory::default(),
             chat_drafts: Drafts::default(),
+            chat_hover_off: false,
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
             dialogs: dialog::Dialogs::default(),
@@ -1004,6 +1009,11 @@ impl Menu {
     /// otherwise).
     pub fn set_player_list(&mut self, on: bool) {
         self.game.set_player_list(on);
+    }
+
+    /// Development: whether the chat's text is looked through for the pointer.
+    pub fn set_chat_hover(&mut self, on: bool) {
+        self.chat_hover_off = !on;
     }
 
     /// How this frame's HUD is to be drawn: over the world, and under a screen that is
@@ -1716,6 +1726,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_moved();
+        }
+        if matches!(self.screen, Screen::Chat(_)) {
+            self.chat_click_dragged();
         }
     }
 
@@ -2887,15 +2900,24 @@ impl Menu {
             self.dialog_button(1, down, shift);
             return None;
         }
-        // `ChatScreen.mouseClicked`: the suggestions' list first.
+        // `ChatScreen.mouseClicked`: the suggestions' list first, then the chat's text and
+        // the edit box.
         if down
             && matches!(self.screen, Screen::Chat(_))
             && let Some(p) = self.gui_pointer()
         {
-            let p = (p.x.floor() as i32, p.y.floor() as i32);
-            if self.chat_suggest(|chat, ctx, _| chat.click(p, ctx)) == Some(true) {
+            let now = Instant::now();
+            let at = (p.x.floor() as i32, p.y.floor() as i32);
+            if self.chat_suggest(|chat, ctx, _| chat.click(at, ctx)) == Some(true) {
+                self.chat_click_taken(now);
                 return None;
             }
+            if self.chat_click((p.x, p.y), shift, now) {
+                return None;
+            }
+        }
+        if !down && let Screen::Chat(chat) = &mut self.screen {
+            chat.chat_click_release();
         }
         let scale = self.layout(pixel_size);
         let (ux, uy) = scale.from_window(x, y, window_size, pixel_size);
@@ -2918,8 +2940,7 @@ impl Menu {
                 None
             }
             Screen::Dialog => None,
-            // The bed screen's Leave Bed. (Clicks in the edit box and on the chat's links:
-            // not yet.)
+            // The bed screen's Leave Bed.
             Screen::Chat(chat) if chat.in_bed() => {
                 let b = self.bed_button.as_mut()?;
                 let hit = b.hit(ux, uy);
@@ -3233,13 +3254,12 @@ impl Menu {
         // The chat screen, as the HUD draws it.
         let shown = renderer.chat_shown();
         self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
-        let chat = match &mut self.screen {
-            Screen::Chat(chat) => {
-                if let Some(shown) = shown {
-                    chat.shown(shown);
-                }
-                Some(chat.input(now))
-            }
+        if let (Screen::Chat(chat), Some(shown)) = (&mut self.screen, shown) {
+            chat.shown(shown);
+        }
+        self.chat_click_frame();
+        let chat = match &self.screen {
+            Screen::Chat(chat) => Some(chat.input(now)),
             _ => None,
         };
         renderer.set_chat_input(chat);

@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex};
 
 use ruthenium_protocol::commands::CommandTree;
-use ruthenium_protocol::dialog::{self, Body, Dialog, DialogRef, DialogSet, ServerLink, Shown};
+use ruthenium_protocol::dialog::{
+    self, Body, Dialog, DialogRef, DialogSet, ItemTemplate, ServerLink, Shown,
+};
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::configuration::{RegistryEntry, RegistryTags};
 use ruthenium_protocol::packets::{configuration as cfg, play};
@@ -181,33 +183,18 @@ impl Session {
                 Body::Item { item, .. } => Some(item),
                 _ => None,
             })
-            .map(|t| {
-                let (Some(items), Some(id)) =
-                    (&shared.items, registry.and_then(|r| r.id_of(&t.id)))
-                else {
-                    return (Stack::empty(), None);
-                };
-                let stack = items.new_stack(id as i32, t.count);
-                let cx = crate::tooltip::Context {
-                    items,
-                    advanced: shared.advanced,
-                    creative: false,
-                    player: Some((1.0, shared.attack_speed)),
-                    tick_rate: shared.tick_rate,
-                };
-                let lines = crate::tooltip::lines(&stack, &cx);
-                let tooltip = (!lines.is_empty()).then(|| {
-                    Arc::new(ItemTooltip {
-                        slot: 0,
-                        lines: lines.into_iter().map(Arc::new).collect(),
-                        style: crate::tooltip::style(&stack),
-                        // (A dialog's item has no components to hold anything.)
-                        contents: None,
-                    })
-                });
-                (stack, tooltip)
-            })
+            .map(|t| template_tooltip(&shared, registry, t))
             .collect()
+    }
+
+    /// A `show_item` hover event's tooltip (`setTooltipForNextFrame` of
+    /// `ItemStackTemplate.create`): the item's own stack, as for a dialog's item.
+    pub fn chat_click_item_tooltip(&self, t: &ItemTemplate) -> Option<Arc<ItemTooltip>> {
+        let shared = lock(&self.dialogs).clone();
+        let registry = ruthenium_data::v26_3::registries::REGISTRIES
+            .iter()
+            .find(|r| r.name == "minecraft:item");
+        template_tooltip(&shared, registry, t).1
     }
 
     /// `verifyCommand` for a command (its slash taken off) a dialog runs.
@@ -319,3 +306,33 @@ impl Game {
 
 #[cfg(test)]
 mod tests;
+
+/// A template's stack (its components not read) and its tooltip, if it has lines.
+fn template_tooltip(
+    shared: &DialogShared,
+    registry: Option<&ruthenium_data::registry::Registry>,
+    t: &ItemTemplate,
+) -> (Stack, Option<Arc<ItemTooltip>>) {
+    let (Some(items), Some(id)) = (&shared.items, registry.and_then(|r| r.id_of(&t.id))) else {
+        return (Stack::empty(), None);
+    };
+    let stack = items.new_stack(id as i32, t.count);
+    let cx = crate::tooltip::Context {
+        items,
+        advanced: shared.advanced,
+        creative: false,
+        player: Some((1.0, shared.attack_speed)),
+        tick_rate: shared.tick_rate,
+    };
+    let lines = crate::tooltip::lines(&stack, &cx);
+    let tooltip = (!lines.is_empty()).then(|| {
+        Arc::new(ItemTooltip {
+            slot: 0,
+            lines: lines.into_iter().map(Arc::new).collect(),
+            style: crate::tooltip::style(&stack),
+            // (A template's item has no components to hold anything.)
+            contents: None,
+        })
+    });
+    (stack, tooltip)
+}

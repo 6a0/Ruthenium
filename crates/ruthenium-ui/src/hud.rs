@@ -8,6 +8,9 @@
 //! (which inverts what is behind it), the quads under the hotbar's items, the items, and
 //! the quads over them, with the texts and the faces each between two of those quads.
 
+mod chat_hits;
+#[cfg(test)]
+mod chat_hits_golden;
 mod container;
 mod crosshair;
 pub mod dialog;
@@ -26,6 +29,7 @@ use ruthenium_javamath::random::JavaRandom;
 use ruthenium_protocol::text::Lang;
 use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 
+pub use self::chat_hits::{ChatFind, ChatHits, ChatHover, ChatPose, ChatTip, EditShown, HitLine};
 pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
@@ -462,6 +466,24 @@ pub struct ChatInput {
     pub suggestion: Option<String>,
     /// The command suggestions' list, or the lines above the box.
     pub suggest: SuggestDraw,
+    /// The pointer (GUI units), and what shows over it ([`ChatTooltip`]).
+    pub pointer: Option<(i32, i32)>,
+    pub tooltip: Option<ChatTooltip>,
+}
+
+/// What shows over the pointer in the chat screen (`setTooltipForNextFrame`), at it
+/// (`DefaultTooltipPositioner`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatTooltip {
+    /// A message tag's text, broken into lines 210 wide (`ChatComponent`'s
+    /// `showTooltip`). Asked for while the chat is drawn, so before the suggestions'.
+    Tag(Arc<ruthenium_protocol::nbt::Tag>),
+    /// `show_text`: broken into lines half the screen wide, 200 at least.
+    Text(Arc<ruthenium_protocol::nbt::Tag>),
+    /// `show_entity`: these lines as they are.
+    Lines(Vec<Arc<ruthenium_protocol::nbt::Tag>>),
+    /// `show_item`: the item's tooltip.
+    Item(Arc<ruthenium_sim::session::ItemTooltip>),
 }
 
 /// What `CommandSuggestions.extractRenderState` draws: the list if it is up, else the
@@ -496,6 +518,10 @@ pub struct ChatShown {
     pub newest: Option<Arc<ruthenium_sim::hud_text::ChatMessage>>,
     /// Where the suggestions' list was drawn (`x`, `y`, width, height), for the mouse.
     pub suggest_list: Option<[i32; 4]>,
+    /// The lines that do anything and the areas with a text, for the pointer.
+    pub hits: ChatHits,
+    /// The edit box, for clicks in it.
+    pub edit: EditShown,
 }
 
 /// One frame's HUD.

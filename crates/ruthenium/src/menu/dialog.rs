@@ -9,6 +9,11 @@
 //! or a command's confirmation. A dialog's "previous screen" is the base: a dialog
 //! opened from another takes the other's (`showDialog`), so the stack never grows by
 //! dialogs. Input waits for the frame, which has the font to place it with.
+//!
+//! The same runner takes a click on the chat's text (`ChatScreen.handleComponentClicked`):
+//! the chat screen is then what the screens it opens go back to ([`Back::Chat`]), and a
+//! dialog shown over the chat (by a click or by the server) goes back to it too, opened
+//! again with what was typed.
 
 use std::sync::Arc;
 
@@ -18,20 +23,17 @@ use ruthenium_ui::hud::dialog::{
     DialogItem, DialogScreen, DrawContext, Outcome, ScreenKind, UiEvent, UiKey,
 };
 
-use super::chat::{ChatMethod, ExitReason};
+use super::chat::{ChatMethod, ChatScreen, ExitReason};
 use super::{Clipboard, Menu, Screen};
-
-/// The vanilla defaults of the Chat Links and Chat Links Prompt options (the options
-/// themselves are not in the MC Options yet).
-const CHAT_LINKS: bool = true;
-const CHAT_LINKS_PROMPT: bool = true;
 
 /// What was showing under the dialogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Back {
-    /// The world, no screen (or the chat, put away with its draft).
+    /// The world, no screen.
     #[default]
     World,
+    /// The chat screen (`Dialogs::chat` meanwhile), opened again (`setScreen`: `init`).
+    Chat,
     /// The Game Menu.
     GameMenu,
     /// A container screen, which the session keeps open meanwhile.
@@ -54,7 +56,7 @@ enum Role {
     Waiting,
     /// `DialogScreen.WarningScreen`: Disconnect, Back.
     Warning,
-    /// `ConfirmLinkScreen`: Open in Browser, Copy to Clipboard, Cancel; then `then`.
+    /// `ConfirmLinkScreen` (not trusted): Yes, Copy to Clipboard, No; then `then`.
     Link {
         url: String,
         then: Target,
@@ -65,6 +67,15 @@ enum Role {
         check: CommandCheck,
         then: Target,
     },
+}
+
+/// Where a click event runs from (`defaultHandleGameClickEvent`'s `activeScreen`): a
+/// dialog's action, which goes on to `Target` after; or the chat screen, which stays (the
+/// screens the event opens over it go back to it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickFrom {
+    Dialog(Target),
+    Chat,
 }
 
 /// What a dialog's action shows after (`runAction`'s `screenToActivate`).
@@ -89,6 +100,8 @@ pub(super) struct Dialogs {
     clipboard: Option<String>,
     /// The left button is held.
     held: bool,
+    /// The chat screen under them (`Back::Chat`).
+    chat: Option<Box<ChatScreen>>,
 }
 
 /// `Component.translatable(key, args)`.
@@ -155,6 +168,7 @@ impl Menu {
             Screen::Paused => Back::GameMenu,
             Screen::Container => Back::Container,
             Screen::Form(super::FormKind::Connecting, ..) => Back::Connecting,
+            Screen::Chat(_) => Back::Chat,
             _ => Back::World,
         }
     }
@@ -214,6 +228,12 @@ impl Menu {
     fn dialog_enter(&mut self) {
         if matches!(self.screen, Screen::Chat(_)) {
             self.chat_removed(ExitReason::Interrupted);
+            // (Kept for when the dialogs go, as their previous screen.)
+            if self.dialogs.base == Back::Chat
+                && let Screen::Chat(chat) = std::mem::replace(&mut self.screen, Screen::Dialog)
+            {
+                self.dialogs.chat = Some(chat);
+            }
         }
         if matches!(self.screen, Screen::Settings) {
             self.settings_screen = None;
@@ -315,6 +335,18 @@ impl Menu {
                 self.screen = Screen::Container;
             }
             Back::Connecting => self.connecting_form(ruthenium_net::connection::Stage::Joining),
+            Back::Chat => match self.dialogs.chat.take() {
+                Some(mut chat) => {
+                    chat.chat_click_reopen(&self.chat_history);
+                    let bed = chat.in_bed();
+                    self.screen = Screen::Chat(chat);
+                    // (`Gui.tick`: the bed screen of a player up since closes.)
+                    if bed && !self.bed {
+                        self.woke_up();
+                    }
+                }
+                None => self.enter_game(),
+            },
         }
     }
 
@@ -322,6 +354,7 @@ impl Menu {
     pub(super) fn dialog_session_over(&mut self) {
         self.dialogs.stack.clear();
         self.dialogs.queued.clear();
+        self.dialogs.chat = None;
     }
 
     /// `DialogScreen.runAction`.
@@ -331,13 +364,39 @@ impl Menu {
             AfterAction::Close => Target::Base,
             AfterAction::WaitForResponse => Target::Waiting,
         };
-        let Some(event) = event else {
-            self.dialog_activate(target);
-            return;
+        match event {
+            Some(event) => self.click_run(event, ClickFrom::Dialog(target)),
+            None => self.dialog_activate(target),
+        }
+    }
+
+    /// A click on the chat's text (`ChatScreen.handleComponentClicked`'s
+    /// `defaultHandleGameClickEvent(event, minecraft, this)`).
+    pub(super) fn chat_click_run(&mut self, event: ClickEvent) {
+        self.click_run(event, ClickFrom::Chat);
+    }
+
+    /// `Screen.defaultHandleGameClickEvent` and `defaultHandleClickEvent` from `from`.
+    fn click_run(&mut self, event: ClickEvent, from: ClickFrom) {
+        // (Where what the event opens goes back to.)
+        let then = match from {
+            ClickFrom::Dialog(target) => target,
+            ClickFrom::Chat => Target::Base,
+        };
+        // A dialog's action goes on to its target; the chat stays as it is
+        // (`screen() != activeScreen` only then).
+        let done = |menu: &mut Menu| {
+            if let ClickFrom::Dialog(target) = from {
+                menu.dialog_activate(target);
+            }
         };
         match event {
             ClickEvent::RunCommand(command) => {
-                self.dialog_command(d::trim_slash(&command).to_owned(), target)
+                if self.session.is_none() {
+                    return;
+                }
+                self.click_over_chat(from);
+                self.dialog_command(d::trim_slash(&command).to_owned(), then);
             }
             ClickEvent::ShowDialog(r) => {
                 let found = self
@@ -346,51 +405,70 @@ impl Menu {
                     .and_then(|s| s.dialog_context().resolve_ref(&r));
                 match found {
                     Some(dialog) => self.dialog_open(dialog),
-                    None => self.dialog_activate(target),
+                    None => done(self),
                 }
             }
             ClickEvent::Custom { id, payload } => {
                 if let Some(s) = &self.session {
                     s.dialog_custom_action(&id, payload);
                 }
-                self.dialog_activate(target);
+                done(self);
             }
-            // `clickUrlAction`: nothing without Chat Links; the confirmation first with its
-            // prompt; the screen stays either way.
+            // `clickUrlAction`: nothing without Web Links; the confirmation first with
+            // Prompt on Links (`ConfirmLinkScreen`, not trusted), which goes back after;
+            // the screen stays either way.
             ClickEvent::OpenUrl(url) => {
-                if !CHAT_LINKS {
+                let s = &self.settings.settings;
+                if !s.chat_links {
                     return;
                 }
-                if CHAT_LINKS_PROMPT {
-                    let screen = self.dialog_new_screen(ScreenKind::Confirm {
-                        title: d::translatable("chat.link.confirmTrusted"),
-                        message: d::literal(&url),
-                        warning: None,
-                        buttons: vec![
-                            (d::translatable("chat.link.open"), 100),
-                            (d::translatable("chat.copy"), 100),
-                            (d::translatable("gui.cancel"), 100),
-                        ],
-                    });
-                    self.dialogs.stack.push(Shown {
-                        screen,
-                        role: Role::Link { url, then: target },
-                    });
-                } else {
+                if !s.chat_links_prompt {
                     open_uri(&url);
+                    return;
                 }
+                self.click_over_chat(from);
+                let screen = self.dialog_new_screen(ScreenKind::Confirm {
+                    title: d::translatable("chat.link.confirm"),
+                    message: d::literal(&url),
+                    warning: Some(d::translatable("chat.link.warning")),
+                    buttons: vec![
+                        (d::translatable("gui.yes"), 100),
+                        (d::translatable("chat.copy"), 100),
+                        (d::translatable("gui.no"), 100),
+                    ],
+                });
+                self.dialogs.stack.push(Shown {
+                    screen,
+                    role: Role::Link { url, then },
+                });
             }
             ClickEvent::CopyToClipboard(value) => {
                 self.dialogs.clipboard = Some(value);
-                self.dialog_activate(target);
+                done(self);
             }
-            // `insertText` does nothing on these screens; a page is a book's.
-            ClickEvent::SuggestCommand(_) | ClickEvent::ChangePage(_) => {
-                if matches!(event, ClickEvent::ChangePage(_)) {
-                    eprintln!("[dialog] Don't know how to handle {event:?}");
+            // `insertText(command, true)`: the chat's edit box takes it; a dialog's screen
+            // does nothing with it.
+            ClickEvent::SuggestCommand(command) => {
+                if from == ClickFrom::Chat {
+                    self.chat_suggest(|chat, ctx, _| chat.chat_click_suggest(&command, ctx));
                 }
-                self.dialog_activate(target);
+                done(self);
             }
+            // (A page is a book's.)
+            ClickEvent::ChangePage(_) => {
+                eprintln!("[dialog] Don't know how to handle {event:?}");
+                done(self);
+            }
+        }
+    }
+
+    /// The chat screen, when a click on its text opens a screen over it: put away under
+    /// the dialogs' screens (`removed`), to come back after them.
+    fn click_over_chat(&mut self, from: ClickFrom) {
+        if from == ClickFrom::Chat && matches!(self.screen, Screen::Chat(_)) {
+            self.dialogs.stack.clear();
+            self.dialogs.base = Back::Chat;
+            self.dialog_enter();
         }
     }
 
@@ -521,9 +599,12 @@ impl Menu {
                     self.dialog_activate(then);
                 }
             },
-            // Back: to the screen it opened over.
+            // Back: to the screen it opened over (the chat, under none).
             (Outcome::Pressed(_) | Outcome::Escape, Role::Command { .. }) => {
                 self.dialogs.stack.pop();
+                if self.dialogs.stack.is_empty() {
+                    self.dialog_to_base();
+                }
             }
             (Outcome::Back, Role::Waiting) => self.dialog_to_base(),
             _ => {}
@@ -668,5 +749,171 @@ impl Menu {
             ruthenium_protocol::text::StyledText::from_nbt_in(d.common.external_title(), lang)
                 .plain();
         Some((d, label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use ruthenium_assets::font::{Glyph, Picture};
+    use ruthenium_protocol::dialog::ClickEvent;
+    use ruthenium_protocol::text::{Active, Style};
+    use ruthenium_ui::hud::dialog::Outcome;
+    use ruthenium_ui::hud::{ChatHits, ChatPose, ChatShown, HitLine};
+
+    use super::super::chat::ChatMethod;
+    use super::super::{Menu, Screen};
+    use super::Role;
+
+    /// A menu with the chat open, "hello" typed, and over the chat's bottom line a word
+    /// (24 units from x 4, y 191 to 200) that does `active`.
+    fn chat_with(active: Active) -> Menu {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.open_chat(ChatMethod::Message);
+        m.chat_suggest(|chat, ctx, _| chat.type_text("hello", ctx));
+        let glyph = Glyph {
+            advance: 6.0,
+            bold_offset: 1.0,
+            shadow_offset: 1.0,
+            picture: Some(Picture {
+                right: 5.0,
+                top: 0.0,
+                bottom: 8.0,
+                width: 5,
+                height: 8,
+            }),
+        };
+        let style = Style {
+            active: Some(0),
+            ..Style::default()
+        };
+        let hits = ChatHits {
+            lines: vec![HitLine {
+                pose: ChatPose::chat(1.0),
+                x: 0,
+                y: 191,
+                opacity: 1.0,
+                chars: vec![(glyph, style); 4],
+                actives: vec![active].into(),
+            }],
+            tips: Vec::new(),
+        };
+        if let Screen::Chat(chat) = &mut m.screen {
+            chat.shown(ChatShown {
+                hits,
+                ..ChatShown::default()
+            });
+        }
+        m
+    }
+
+    fn click(event: ClickEvent) -> Active {
+        Active {
+            click: Some(event),
+            ..Active::default()
+        }
+    }
+
+    fn chat_text(m: &Menu) -> Option<&str> {
+        match &m.screen {
+            Screen::Chat(chat) => Some(chat.text()),
+            _ => None,
+        }
+    }
+
+    const ON: (f64, f64) = (10.0, 195.0);
+
+    #[test]
+    fn a_link_asks_first_in_vanillas_words_and_goes_back_to_the_chat() {
+        let url = "https://example.com/a";
+        let mut m = chat_with(click(ClickEvent::OpenUrl(url.into())));
+        // Off the word: nothing.
+        assert!(!m.chat_click((40.0, 195.0), false, Instant::now()));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        assert!(m.dialog_showing());
+        let top = m.dialogs.stack.last().unwrap();
+        assert!(matches!(&top.role, Role::Link { url: u, .. } if u == url));
+        let shown = format!("{:?}", top.screen);
+        for key in [
+            "chat.link.confirm",
+            "chat.link.warning",
+            "gui.yes",
+            "chat.copy",
+            "gui.no",
+        ] {
+            assert!(shown.contains(key), "{key} in {shown}");
+        }
+        assert!(!shown.contains("confirmTrusted"));
+        // The chat was put away as something else took its place: the draft is kept.
+        assert_eq!(
+            m.chat_drafts.latest().map(|d| d.text.as_str()),
+            Some("hello")
+        );
+        // Copy to Clipboard: the link copied, and back to the chat as it was.
+        m.dialog_outcome(Outcome::Pressed(1));
+        assert_eq!(m.dialog_take_clipboard().as_deref(), Some(url));
+        assert_eq!(chat_text(&m), Some("hello"));
+        // No, and Escape: back to the chat too.
+        assert!(m.chat_click(ON, false, Instant::now()));
+        m.dialog_outcome(Outcome::Pressed(2));
+        assert_eq!(chat_text(&m), Some("hello"));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        m.dialog_outcome(Outcome::Escape);
+        assert_eq!(chat_text(&m), Some("hello"));
+        // Without Web Links, the click is taken and does nothing.
+        m.settings.settings.chat_links = false;
+        assert!(m.chat_click(ON, false, Instant::now()));
+        assert_eq!(chat_text(&m), Some("hello"));
+    }
+
+    #[test]
+    fn a_suggestion_a_copy_and_a_page_leave_the_chat_open() {
+        let mut m = chat_with(click(ClickEvent::SuggestCommand("/say hi".into())));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        assert_eq!(chat_text(&m), Some("/say hi"));
+        let mut m = chat_with(click(ClickEvent::CopyToClipboard("copied".into())));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        assert_eq!(m.dialog_take_clipboard().as_deref(), Some("copied"));
+        assert_eq!(chat_text(&m), Some("hello"));
+        let mut m = chat_with(click(ClickEvent::ChangePage(2)));
+        assert!(m.chat_click(ON, false, Instant::now()));
+        assert_eq!(chat_text(&m), Some("hello"));
+    }
+
+    #[test]
+    fn shift_puts_the_insertion_at_the_caret_and_passes_the_click_on() {
+        let mut m = chat_with(Active {
+            click: Some(ClickEvent::SuggestCommand("/no".into())),
+            insertion: Some(" world".into()),
+            ..Active::default()
+        });
+        assert!(!m.chat_click(ON, true, Instant::now()));
+        assert_eq!(chat_text(&m), Some("hello world"));
+        // Only a click event: Shift finds nothing.
+        let mut m = chat_with(click(ClickEvent::SuggestCommand("/no".into())));
+        assert!(!m.chat_click(ON, true, Instant::now()));
+        assert_eq!(chat_text(&m), Some("hello"));
+        // An insertion alone: no click without Shift.
+        let mut m = chat_with(Active {
+            insertion: Some("x".into()),
+            ..Active::default()
+        });
+        assert!(!m.chat_click(ON, false, Instant::now()));
+        assert_eq!(chat_text(&m), Some("hello"));
+    }
+
+    #[test]
+    fn the_chats_own_links_do_nothing_here() {
+        for id in ["minecraft:internal/expand_chat_queue", "minecraft:custom"] {
+            let mut m = chat_with(click(ClickEvent::Custom {
+                id: id.into(),
+                payload: None,
+            }));
+            assert!(m.chat_click(ON, false, Instant::now()));
+            assert_eq!(chat_text(&m), Some("hello"));
+        }
     }
 }
