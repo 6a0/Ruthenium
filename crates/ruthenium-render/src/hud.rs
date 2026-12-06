@@ -22,7 +22,7 @@ use ruthenium_ui::hud::{
 use ruthenium_ui::{GuiScale, Quad, Sprites};
 
 use crate::block_entity::avatar::InventoryPreview;
-use crate::block_entity::renderer::{BlockEntityRenderer, GuiItems, GuiPlayer};
+use crate::block_entity::renderer::{BlockEntityRenderer, GuiBanner, GuiItems, GuiPlayer};
 use crate::gui;
 use crate::pipelines::PipelineId;
 use crate::sky::SkyImage;
@@ -521,6 +521,8 @@ struct Screen {
     gui_book: GuiPlayer,
     /// The entity drawn beside the slots of a mount's or a smithing table's screen.
     gui_entity: GuiPlayer,
+    /// A loom's banner result.
+    gui_banner: GuiBanner,
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
@@ -550,6 +552,24 @@ fn gui_book(
     let top = (height - view.image_height) / 2;
     let [x0, y0, x1, y1] = crate::block_entity::book::GUI_BOX;
     Some(([left + x0, top + y0, left + x1, top + y1], book.at(partial)))
+}
+
+/// The renderer's banner patterns' pictures, for a loom's pattern buttons.
+struct GuiBannerPictures<'a> {
+    models: &'a BlockEntityRenderer,
+    textures: &'a TextureTable,
+}
+
+impl std::fmt::Debug for GuiBannerPictures<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuiBannerPictures")
+    }
+}
+
+impl ruthenium_ui::hud::GuiBannerPictures for GuiBannerPictures<'_> {
+    fn gui_banner_pattern(&self, asset: &str) -> Option<u32> {
+        self.models.gui_banner_pattern(asset, self.textures)
+    }
 }
 
 /// The player preview box of a container screen (`InventoryScreen` and
@@ -1188,6 +1208,7 @@ impl Hud {
                 let ready = self.map_textures.iter().filter(|m| textures.is_ready(m.1));
                 (self.map_ready).extend(ready.map(|(id, t, _)| (*id, t.index())));
             }
+            let pictures = GuiBannerPictures { models, textures };
             let draw = ContainerDraw {
                 view,
                 width: scale.width as i32,
@@ -1202,6 +1223,7 @@ impl Hud {
                     textures: &self.map_ready,
                     decorations: (self.map_decorations.as_ref()).filter(|_| self.map_pictures),
                 }),
+                gui_banner_pictures: Some(&pictures),
             };
             let lang = WithKeys {
                 lang: models.lang(),
@@ -1253,6 +1275,14 @@ impl Hud {
                     textures,
                 ),
                 None => GuiPlayer::default(),
+            };
+            let gui_size = (scale.width as i32, scale.height as i32);
+            s.gui_banner = match ruthenium_ui::hud::gui_banner_result(view, gui_size.0, gui_size.1)
+            {
+                Some((rect, stack)) => {
+                    models.gather_gui_banner(rect, stack, scale.scale as f32, textures)
+                }
+                None => GuiBanner::default(),
             };
             models.gather_gui_items(
                 &s.layout.items,
@@ -1417,6 +1447,14 @@ impl Hud {
                         indices,
                         &mut s.gui_entity,
                     )
+                };
+            }
+            // A loom's banner, over the window like the player (`GuiBannerResultRenderer`).
+            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_banner.is_empty()) {
+                // SAFETY: the caller's.
+                unsafe {
+                    let banner = &mut s.gui_banner;
+                    models.draw_gui_banner(pass, frame_data, size, lightmap, indices, banner)
                 };
             }
             if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {

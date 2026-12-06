@@ -64,6 +64,9 @@ pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_
 mod entity_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
+mod loom_golden;
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::type_complexity)]
 mod mob_anim_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
@@ -756,6 +759,139 @@ pub(crate) struct GuiPlayer {
 impl GuiPlayer {
     pub(crate) fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+}
+
+/// A loom's banner result gathered for its screen (`GuiBannerResultRenderer`).
+#[derive(Default)]
+pub(crate) struct GuiBanner {
+    instances: Vec<Instance>,
+    /// Its box `[x0, y0, x1, y1]` in physical pixels: the picture-in-picture's texture.
+    scissor: [i32; 4],
+}
+
+impl GuiBanner {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+}
+
+impl std::fmt::Debug for GuiBanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GuiBanner({}, scissor={:?})",
+            self.instances.len(),
+            self.scissor
+        )
+    }
+}
+
+/// Where the loom's banner is drawn from (`PictureInPictureRenderer.prepare` and
+/// `GuiBannerResultRenderer.renderToTexture`), its box `rect` in GUI units of
+/// `gui_scale` pixels: the middle of the box's bottom, sixteen units a block
+/// (`GuiBannerResultRenderState.scale`) with the depth turned towards the eye, then a
+/// quarter of a block down. The game draws into a texture as large as the box and lays
+/// that over the screen: the same pixels.
+pub(crate) fn gui_banner_transform(rect: [i32; 4], gui_scale: f32) -> Affine {
+    let width = (rect[2] - rect[0]) as f32 * gui_scale;
+    let height = (rect[3] - rect[1]) as f32 * gui_scale;
+    let s = gui_scale * 16.0;
+    Affine::IDENTITY
+        .translate([
+            rect[0] as f32 * gui_scale + width / 2.0,
+            rect[1] as f32 * gui_scale + height,
+            0.0,
+        ])
+        .scale([s, s, -s])
+        .translate([0.0, 0.25, 0.0])
+}
+
+/// The layers of a loom's banner of colour `dye` with `patterns` (asset id and dye), from
+/// the pictures `picture` finds by path (`BannerRenderer.submitPatterns`): the cloth,
+/// the ground in the banner's colour, then each pattern in its dye's, sixteen at most;
+/// none without the cloth's picture.
+fn gui_banner_layers<T>(
+    dye: u8,
+    patterns: &[(Arc<str>, u8)],
+    picture: impl Fn(&str) -> Option<T>,
+) -> Vec<(u8, T, u32)> {
+    let dyed = |dye: u8| record_colour(DYE_COLOURS[usize::from(dye.min(15))]);
+    let Some(cloth) = picture("banner/banner_base") else {
+        return Vec::new();
+    };
+    let mut layers = vec![(SOLID, cloth, WHITE)];
+    if let Some(ground) = picture("banner/base") {
+        layers.push((PATTERN, ground, dyed(dye)));
+    }
+    for (asset, colour) in patterns.iter().take(MAX_PATTERNS) {
+        if let Some(pattern) = picture(&pattern_texture(asset)) {
+            layers.push((PATTERN, pattern, dyed(*colour)));
+        }
+    }
+    layers
+}
+
+#[cfg(test)]
+mod gui_banner_tests {
+    use super::*;
+
+    #[test]
+    fn a_looms_banner_is_its_cloth_its_ground_then_its_patterns() {
+        let pictures = [
+            "banner/banner_base",
+            "banner/base",
+            "banner/creeper",
+            "custom:banner/flag",
+        ];
+        let picture = |path: &str| pictures.iter().position(|p| *p == path);
+        let patterns: Vec<(Arc<str>, u8)> = vec![
+            ("minecraft:creeper".into(), 14),
+            ("minecraft:missing".into(), 3),
+            ("custom:flag".into(), 15),
+        ];
+        // A red banner (14): the cloth white, the ground red, then each pattern found in
+        // its own dye, in order.
+        let dyed = |d: usize| record_colour(DYE_COLOURS[d]);
+        assert_eq!(
+            gui_banner_layers(14, &patterns, picture),
+            [
+                (SOLID, 0, WHITE),
+                (PATTERN, 1, dyed(14)),
+                (PATTERN, 2, dyed(14)),
+                (PATTERN, 3, dyed(15)),
+            ]
+        );
+        // Sixteen patterns at most.
+        let many = vec![("minecraft:creeper".into(), 0); 20];
+        assert_eq!(gui_banner_layers(0, &many, picture).len(), 2 + 16);
+        // No cloth, no banner.
+        assert!(gui_banner_layers(0, &patterns, |_: &str| None::<usize>).is_empty());
+    }
+
+    fn close(a: &Affine, b: &[f32; 12], within: f32) -> bool {
+        (0..12).all(|i| (a.0[i / 4][i % 4] - b[i]).abs() <= within)
+    }
+
+    #[test]
+    fn a_looms_banner_is_placed_as_the_games() {
+        for (scale, pose, flag) in &loom_golden::LOOM_RESULT {
+            let ours = gui_banner_transform([0, 0, 20, 40], *scale as f32);
+            assert!(close(&ours, pose, 1e-4), "{scale}: {ours:?}");
+            // The flag's part as the model set places it: `PartPose.offset(0, -44, 0)`,
+            // turned as `BannerFlagModel.setupAnim(0)` turns it (`Pose::Flag(0.0)`).
+            let x_rot = (-0.0125 + 0.01) * std::f32::consts::PI;
+            let part = Affine::IDENTITY
+                .translate([0.0, -44.0 / 16.0, 0.0])
+                .rotate_x(x_rot);
+            let ours = ours.then_inner(part);
+            assert!(close(&ours, flag, 1e-3), "{scale}: {ours:?}");
+        }
+        // Elsewhere on the screen: the same, moved by the box's corner in pixels.
+        let at = gui_banner_transform([141, 8, 161, 48], 3.0);
+        let origin = gui_banner_transform([0, 0, 20, 40], 3.0);
+        assert_eq!(at.0[0][3] - origin.0[0][3], 141.0 * 3.0);
+        assert_eq!(at.0[1][3] - origin.0[1][3], 8.0 * 3.0);
     }
 }
 
@@ -2655,6 +2791,109 @@ impl BlockEntityRenderer {
             sorted: Vec::new(),
             scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
         }
+    }
+
+    /// Gathers a loom's banner result (`GuiBannerResultRenderer`) in its box `rect` (GUI
+    /// units) from the result `stack`: the standing banner's flag at rest
+    /// (`setupAnim(0)`), its cloth, its ground in the banner's colour
+    /// (`BannerItem.getColor`) and its patterns over it (`BannerRenderer.submitPatterns`,
+    /// sixteen at most), at full light.
+    pub(crate) fn gather_gui_banner(
+        &mut self,
+        rect: [i32; 4],
+        stack: &Stack,
+        gui_scale: f32,
+        textures: &TextureTable,
+    ) -> GuiBanner {
+        let Some(Kind::Banner { dye, .. }) = Kind::of_block(stack.c.name) else {
+            return GuiBanner::default();
+        };
+        let usable = |r: &Self, path: &str| {
+            r.textures
+                .get(path)
+                .copied()
+                .filter(|t| textures.is_ready(*t))
+        };
+        let patterns = stack.c.banner_patterns.as_deref().unwrap_or(&[]);
+        let layers: Vec<_> = gui_banner_layers(dye, patterns, |path| usable(self, path))
+            .into_iter()
+            .map(|(layer, texture, colour)| (layer, texture, colour, Glint::None))
+            .collect();
+        if layers.is_empty() {
+            return GuiBanner::default();
+        }
+        let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
+        let placed = gui_banner_transform(rect, gui_scale);
+        let world_sorted = std::mem::take(&mut self.sorted);
+        let world = std::mem::take(&mut self.instances);
+        let (flag, pose) = (Model::StandingFlag, Pose::Flag(0.0));
+        self.add_model_layers(flag, pose, placed, light, &layers, false);
+        let instances = std::mem::replace(&mut self.instances, world);
+        self.sorted = world_sorted;
+        GuiBanner {
+            instances,
+            scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
+        }
+    }
+
+    /// Draws a loom's banner result gathered by [`Self::gather_gui_banner`] into `pass`,
+    /// clipped to its box with cleared depth and `ITEMS_FLAT` lighting.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    pub(crate) unsafe fn draw_gui_banner(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        size: [f32; 2],
+        lightmap: TextureId,
+        indices: (vk::Buffer, u64),
+        banner: &mut GuiBanner,
+    ) {
+        if banner.instances.is_empty() {
+            return;
+        }
+        let Some(range) = self.pool.resolve(self.range).filter(|_| self.ready) else {
+            return;
+        };
+        if !pass.set_scissor(banner.scissor) {
+            pass.reset_scissor();
+            return;
+        }
+        pass.clear_depth();
+        let view = View::gui(size);
+        let sorted = std::mem::take(&mut self.sorted);
+        let shadows = std::mem::take(&mut self.shadows);
+        let parts = self.stats.parts;
+        std::mem::swap(&mut self.instances, &mut banner.instances);
+        // SAFETY: the caller's.
+        unsafe {
+            self.draw_models(
+                pass,
+                frame_data,
+                &view,
+                &Fog::NONE,
+                LIGHTS_GUI_FLAT,
+                lightmap,
+                indices,
+                (range.buffer, range.offset),
+            )
+        };
+        self.stats.gui_parts += std::mem::replace(&mut self.stats.parts, parts);
+        std::mem::swap(&mut self.instances, &mut banner.instances);
+        self.shadows = shadows;
+        self.sorted = sorted;
+        pass.reset_scissor();
+    }
+
+    /// A banner pattern's picture by the pattern's asset id, as a texture index, once it
+    /// has arrived (a loom's pattern buttons).
+    pub(crate) fn gui_banner_pattern(&self, asset: &str, textures: &TextureTable) -> Option<u32> {
+        self.textures
+            .get(&pattern_texture(asset))
+            .copied()
+            .filter(|t| textures.is_ready(*t))
+            .map(TextureId::index)
     }
 
     /// Gathers the player's own hands as its eyes see them, for [`Self::draw_hand`]

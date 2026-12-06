@@ -2,9 +2,11 @@
 //! `LoomScreen`, `CartographyTableScreen`, `CrafterScreen`, `MerchantScreen`): what each
 //! draws over and beside the slots, laid out as vanilla lays it out.
 //!
-//! Left out until their renderers exist: the smithing table's armour stand, and the loom's
-//! banner and its patterns' pictures. The cartography table's maps are drawn by
-//! [`super::map`].
+//! The loom's banner is drawn by the renderer in the box [`gui_banner_result`] gives;
+//! its patterns' pictures come from the renderer's banner pictures
+//! ([`super::GuiBannerPictures`]). The cartography table's maps are drawn by
+//! [`super::map`]; the smithing table's armour stand is drawn by the renderer beside
+//! the slots, as the mount's and the player's previews are.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -30,6 +32,40 @@ const COST_BAD: u32 = 0xFFFF_6060;
 const COST_GROUND: u32 = 0x4F00_0000;
 /// `DyeColor.GRAY.getTextureDiffuseColor()`.
 const GRAY_DYE: u32 = 0xFF47_4F52;
+
+/// The part of a banner pattern's picture a loom's pattern button shows
+/// (`LoomScreen.extractBannerOnButton`, of a picture 64 wide and tall): from the left
+/// edge 21 across, from one down 40 down, the flag's front with a column of its edge.
+pub(super) const GUI_BANNER_BUTTON_UV: [f32; 4] = [0.0, 1.0 / 64.0, 21.0 / 64.0, 41.0 / 64.0];
+
+/// Where the loom's screen draws the banner it makes, and the stack it is drawn from
+/// (`LoomScreen.extractBackground`, `graphics.bannerPattern`): a box 20 by 40 at 141, 8
+/// of a screen `width` x `height` in GUI units, while the result slot holds a banner
+/// and the banner in the loom has room for another layer (`!hasMaxPatterns`).
+pub fn gui_banner_result(
+    view: &ContainerView,
+    width: i32,
+    height: i32,
+) -> Option<([i32; 4], &Stack)> {
+    let (Some(w), ruthenium_sim::menu::Kind::Station(Station::Loom)) =
+        (view.work.as_deref(), view.kind)
+    else {
+        return None;
+    };
+    let KindState::Loom(l) = &w.kind else {
+        return None;
+    };
+    let result = view.stacks.get(3).filter(|s| !s.is_empty())?;
+    if l.has_max_patterns || !work::loom::is_banner(result) {
+        return None;
+    }
+    let (left, top) = (
+        (width - view.image_width) / 2,
+        (height - view.image_height) / 2,
+    );
+    let (x0, y0) = (left + 141, top + 8);
+    Some(([x0, y0, x0 + 20, y0 + 40], result))
+}
 
 /// The workstations' sprites.
 #[derive(Debug, Clone)]
@@ -181,6 +217,8 @@ struct At<'a> {
     v: &'a ContainerView,
     w: &'a work::State,
     station: Station,
+    /// The banner patterns' pictures, where the renderer has them.
+    gui_banner_pictures: Option<&'a dyn super::GuiBannerPictures>,
 }
 
 impl At<'_> {
@@ -253,6 +291,7 @@ impl HudLayout {
             v,
             w,
             station,
+            gui_banner_pictures: d.gui_banner_pictures,
         };
         match (&w.kind, station) {
             (KindState::Anvil(an), _) => {
@@ -470,7 +509,7 @@ impl HudLayout {
         };
         self.sprite(sprites, scroller, left + 119, top + 13 + sy, 12, 15, WHITE);
         let _ = offscreen;
-        // (The banner it makes would be drawn at 141, 8: no banner renderer yet.)
+        // (The banner it makes is drawn by the renderer: `gui_banner_result`.)
         if l.has_max_patterns {
             let (x, y, _) = a.v.slots[3];
             self.sprite(
@@ -504,9 +543,24 @@ impl HudLayout {
                     "container/loom/pattern"
                 };
                 self.sprite(sprites, sprite, px, py, 14, 14, WHITE);
-                // `extractBannerOnButton`: the grey banner; its pattern's picture is left
-                // out (no banner pattern atlas yet).
+                // `extractBannerOnButton`: a grey banner five by ten, the pattern's
+                // picture over it as it is (white).
                 self.under.fill(px + 4, py + 2, px + 9, py + 12, GRAY_DYE);
+                let asset = (a.w.data.banner_patterns)
+                    .get(l.patterns[index as usize] as usize)
+                    .map(|p| p.asset.as_str());
+                if let Some(texture) =
+                    asset.and_then(|asset| a.gui_banner_pictures?.gui_banner_pattern(asset))
+                {
+                    let front = SpriteInfo {
+                        uv: GUI_BANNER_BUTTON_UV,
+                        width: 64,
+                        height: 64,
+                        scaling: ruthenium_assets::meta::GuiScaling::Stretch,
+                    };
+                    self.under
+                        .blit(&front, texture, px + 4, py + 2, 5, 10, WHITE);
+                }
             }
         }
     }
@@ -967,6 +1021,7 @@ impl HudLayout {
             v,
             w,
             station,
+            gui_banner_pictures: d.gui_banner_pictures,
         };
         let carried = !v.carried.is_empty();
         let (mx, my) = d.mouse;

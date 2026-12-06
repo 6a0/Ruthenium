@@ -957,6 +957,7 @@ mod tests {
             alt_font: Some(&alt),
             preview,
             map_pictures: None,
+            gui_banner_pictures: None,
         };
         layout.container(
             &sprites,
@@ -1564,6 +1565,7 @@ mod tests {
                 textures: &[(5, 9)],
                 decorations: Some(&decorations),
             }),
+            gui_banner_pictures: None,
         };
         layout.container(
             &sprites,

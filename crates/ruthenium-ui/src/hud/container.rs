@@ -30,6 +30,10 @@ mod tooltip;
 mod work;
 
 pub use self::map::{MapDecorationSprites, MapPictures, shown_map};
+#[cfg(test)]
+mod loom_tests;
+
+pub use work::gui_banner_result;
 
 /// The titles' colour (`-12566464`).
 const LABEL: u32 = 0xFF40_4040;
@@ -107,6 +111,17 @@ pub struct ContainerDraw<'a> {
     pub preview: Option<super::ContainerPreviewStyle>,
     /// The maps the screen can show (the cartography table's), if it is given them.
     pub map_pictures: Option<MapPictures<'a>>,
+    /// The banner patterns' pictures (a loom's pattern buttons), where the renderer has
+    /// them.
+    pub gui_banner_pictures: Option<&'a dyn GuiBannerPictures>,
+}
+
+/// Pictures a container screen draws that the renderer holds outside the GUI's atlas.
+pub trait GuiBannerPictures: std::fmt::Debug {
+    /// A banner pattern's picture by the pattern's asset id (`Sheets.getBannerSprite`:
+    /// `entity/banner/<path>` of the id's namespace), as a texture index, once it has
+    /// arrived.
+    fn gui_banner_pattern(&self, asset: &str) -> Option<u32>;
 }
 
 /// The picture a kind's window is drawn from (`textures/gui/container/<name>.png`).
