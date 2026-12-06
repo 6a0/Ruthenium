@@ -719,11 +719,13 @@ impl Game {
             .map(|p| p.items.tags.clone())
             .unwrap_or_default();
         let entity_type = e.entity_type;
-        let Some(mount) = crate::menu::mount::Mount::new(name, entity_type, columns, state, &tags)
+        let Some(mut mount) =
+            crate::menu::mount::Mount::new(name, entity_type, columns, state, &tags)
         else {
             self.open_placeholder(container_id, Placeholder::mount(columns), title);
             return;
         };
+        mount.entity_id = Some(entity_id);
         eprintln!(
             "[menu] entity {entity_id}'s inventory ({columns} columns, container {container_id}): {mount:?}"
         );

@@ -458,6 +458,8 @@ fn a_mounts_inventory_opens_with_its_slots() {
         panic!("{:?}", menu.kind);
     };
     assert_eq!((menu.id, menu.slots.len(), m.columns), (8, 2 + 9 + 36, 3));
+    // Its screen draws the llama it was opened for.
+    assert_eq!(m.entity_id, Some(900));
     // A llama wears a carpet, and has no saddle.
     assert!(!m.saddle_shown && m.body_shown && m.llama);
     // An untamed donkey shows neither.
@@ -507,6 +509,7 @@ fn a_mounts_inventory_opens_with_its_slots() {
         panic!();
     };
     assert!(m.saddle_shown && m.body_shown, "{m:?}");
+    assert_eq!(m.entity_id, Some(903));
     // A pig has no inventory screen: nothing opens.
     r.packet(play::Clientbound::MountScreenOpen {
         container_id: 10,

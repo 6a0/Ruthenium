@@ -28,6 +28,10 @@ pub struct Mount {
     /// `shouldRenderArmorSlot`): hidden slots are neither drawn nor hovered.
     pub saddle_shown: bool,
     pub body_shown: bool,
+    /// The mount's entity id (`ClientboundMountScreenOpenPacket`'s), which its screen
+    /// draws beside the slots (`AbstractMountInventoryScreen.mount`); set by the
+    /// session as the screen opens.
+    pub entity_id: Option<i32>,
 }
 
 /// What of a mount entity the menu reads.
@@ -80,6 +84,7 @@ impl Mount {
             body,
             saddle_shown,
             body_shown,
+            entity_id: None,
         })
     }
 
