@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use ruthenium_audio::music::MusicFrequency;
 use ruthenium_audio::{SoundSource, Volumes};
 use ruthenium_protocol::packets::ParticleStatus;
 use ruthenium_protocol::text::Lang;
@@ -381,16 +382,80 @@ const MODEL_PARTS: [(&str, &str); 7] = [
     ("hat", "Hat"),
 ];
 
-/// Vanilla's volume sliders (`soundCategory_*`): any value from 0 to 1, kept exactly.
+/// The Music Toast option (`MusicToastDisplayState`): where the song playing is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MusicToast {
+    #[default]
+    Never,
+    /// In the Game Menu while a song plays.
+    Pause,
+    /// There, and in a toast as a song starts.
+    PauseAndToast,
+}
+
+impl MusicToast {
+    pub const ALL: [MusicToast; 3] = [
+        MusicToast::Never,
+        MusicToast::Pause,
+        MusicToast::PauseAndToast,
+    ];
+
+    /// As `options.txt` writes it (`getSerializedName`).
+    pub fn name(self) -> &'static str {
+        match self {
+            MusicToast::Never => "never",
+            MusicToast::Pause => "pause",
+            MusicToast::PauseAndToast => "pause_and_toast",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<MusicToast> {
+        MusicToast::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            MusicToast::Never => "Never",
+            MusicToast::Pause => "Pause Menu",
+            MusicToast::PauseAndToast => "Pause Menu and Toast",
+        }
+    }
+
+    /// `renderInPauseScreen`.
+    pub fn in_pause_menu(self) -> bool {
+        self != MusicToast::Never
+    }
+
+    /// `renderToast`.
+    pub fn toasts(self) -> bool {
+        self == MusicToast::PauseAndToast
+    }
+}
+
+/// The Music Frequency option's choices, as the screen names them.
+fn frequency_label(f: MusicFrequency) -> &'static str {
+    match f {
+        MusicFrequency::Default => "Default",
+        MusicFrequency::Frequent => "Frequent",
+        MusicFrequency::Constant => "Constant",
+    }
+}
+
+/// Vanilla's volume sliders (`soundCategory_*`): any value from 0 to 1, kept exactly;
+/// and its music options (`musicFrequency`, `musicToast`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoundSettings {
     pub volumes: [f64; SoundSource::COUNT],
+    pub music_frequency: MusicFrequency,
+    pub music_toast: MusicToast,
 }
 
 impl Default for SoundSettings {
     fn default() -> SoundSettings {
         SoundSettings {
             volumes: [1.0; SoundSource::COUNT],
+            music_frequency: MusicFrequency::Default,
+            music_toast: MusicToast::Never,
         }
     }
 }
@@ -413,7 +478,19 @@ impl SoundSettings {
                 s.volumes[source.index()] = v;
             }
         }
+        let named = |key| t.and_then(|t| t.get(key)).and_then(toml::Value::as_str);
+        if let Some(f) = named("music_frequency").and_then(MusicFrequency::from_name) {
+            s.music_frequency = f;
+        }
+        if let Some(m) = named("music_toast").and_then(MusicToast::from_name) {
+            s.music_toast = m;
+        }
         s
+    }
+
+    /// `getFinalSoundSourceVolume(MUSIC)`: the music's slider times the master's.
+    pub fn final_music_volume(&self) -> f64 {
+        self.volumes[SoundSource::Music.index()] * self.volumes[SoundSource::Master.index()]
     }
 
     fn toml_section(&self) -> String {
@@ -427,6 +504,15 @@ impl SoundSettings {
                 self.volumes[source.index()]
             ));
         }
+        s.push_str(&format!(
+            "# How often music plays in a world (DEFAULT, FREQUENT or CONSTANT), and where the
+             # song playing is named (never, pause or pause_and_toast).
+             music_frequency = \"{}\"
+music_toast = \"{}\"
+",
+            self.music_frequency.name(),
+            self.music_toast.name()
+        ));
         s
     }
 }
@@ -529,6 +615,8 @@ pub enum Row {
     Volume(SoundSource),
     ChatLinks,
     ChatLinksPrompt,
+    MusicFrequency,
+    MusicToast,
     SaveChatDrafts,
     Brightness,
     RenderDistance,
@@ -715,6 +803,8 @@ pub const GAME: [Group; 9] = [
             Row::Volume(SoundSource::Ambient),
             Row::Volume(SoundSource::Voice),
             Row::Volume(SoundSource::Ui),
+            Row::MusicFrequency,
+            Row::MusicToast,
         ],
     ),
     (
@@ -1499,6 +1589,26 @@ impl Settings {
                     .collect();
                 (label, detail, Slider(steps))
             }
+            Row::MusicFrequency => (
+                "Music Frequency",
+                "How often music plays in a world",
+                Choice(
+                    MusicFrequency::ALL
+                        .iter()
+                        .map(|f| frequency_label(*f).to_owned())
+                        .collect(),
+                ),
+            ),
+            Row::MusicToast => (
+                "Music Toast",
+                "Where the song playing is named",
+                Choice(
+                    MusicToast::ALL
+                        .iter()
+                        .map(|t| t.label().to_owned())
+                        .collect(),
+                ),
+            ),
         };
         SettingSpec {
             label: label.into(),
@@ -1564,6 +1674,14 @@ impl Settings {
             Row::Volume(s) => (self.sound.volumes[s.index()] * 100.0).round() as usize,
             Row::ChatLinks => self.chat_links.into(),
             Row::ChatLinksPrompt => self.chat_links_prompt.into(),
+            Row::MusicFrequency => MusicFrequency::ALL
+                .iter()
+                .position(|f| *f == self.sound.music_frequency)
+                .unwrap_or(0),
+            Row::MusicToast => MusicToast::ALL
+                .iter()
+                .position(|t| *t == self.sound.music_toast)
+                .unwrap_or(0),
             Row::SaveChatDrafts => self.save_chat_drafts.into(),
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Brightness => (g.brightness * 100.0).round() as usize,
@@ -1663,6 +1781,16 @@ impl Settings {
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
             Row::ChatLinks => self.chat_links = value != 0,
             Row::ChatLinksPrompt => self.chat_links_prompt = value != 0,
+            Row::MusicFrequency => {
+                if let Some(f) = MusicFrequency::ALL.get(value) {
+                    self.sound.music_frequency = *f;
+                }
+            }
+            Row::MusicToast => {
+                if let Some(t) = MusicToast::ALL.get(value) {
+                    self.sound.music_toast = *t;
+                }
+            }
             Row::SaveChatDrafts => self.save_chat_drafts = value != 0,
             Row::Brightness => g.brightness = f64::from(percent) / 100.0,
             Row::RenderDistance => {
@@ -2593,6 +2721,8 @@ mod tests {
                     0.0,
                     0.6,
                 ],
+                music_frequency: MusicFrequency::Frequent,
+                music_toast: MusicToast::PauseAndToast,
             },
             chat_links: false,
             chat_links_prompt: false,

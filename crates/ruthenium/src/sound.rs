@@ -102,7 +102,8 @@ impl Preview {
 }
 
 /// Vanilla's volumes from `options.txt` (`soundCategory_<name>`, each a double from 0
-/// to 1); keys missing or unreadable keep vanilla's default of 1.
+/// to 1); keys missing or unreadable keep vanilla's default of 1. Its music options too
+/// (`musicFrequency`, `musicToast`, by name), as vanilla reads them.
 pub fn parse_options(text: &str) -> crate::settings::SoundSettings {
     let mut s = crate::settings::SoundSettings::default();
     for line in text.lines() {
@@ -121,6 +122,15 @@ pub fn parse_options(text: &str) -> crate::settings::SoundSettings {
             s.volumes[source.index()] = v;
         }
     }
+    let options = crate::vanilla_options::VanillaOptions::read(text);
+    let frequencies = ruthenium_audio::music::MusicFrequency::ALL;
+    if let Some(i) = options.named("musicFrequency", &frequencies.map(|f| f.name())) {
+        s.music_frequency = frequencies[i];
+    }
+    let toasts = crate::settings::MusicToast::ALL;
+    if let Some(i) = options.named("musicToast", &toasts.map(|t| t.name())) {
+        s.music_toast = toasts[i];
+    }
     s
 }
 
@@ -134,9 +144,55 @@ pub fn vanilla_volumes() -> Option<(crate::settings::SoundSettings, PathBuf)> {
     Some((parse_options(&text), newest))
 }
 
+/// The music's options changed: a new wait for another Music Frequency
+/// (`setMinutesBetweenSongs`); the Master or Music slider moved with music to hear
+/// (`showNowPlayingToastIfNeeded`, `Options.java:1347`).
+pub fn music_options_changed(
+    sound: &ruthenium_audio::SoundHandle,
+    wanted: &crate::settings::SoundSettings,
+    applied: &crate::settings::SoundSettings,
+) {
+    let Some(mut engine) = sound.lock() else {
+        return;
+    };
+    if wanted.music_frequency != applied.music_frequency {
+        engine.music_set_frequency(wanted.music_frequency);
+    }
+    let moved = |s: SoundSource| wanted.volumes[s.index()] != applied.volumes[s.index()];
+    if (moved(SoundSource::Master) || moved(SoundSource::Music))
+        && wanted.final_music_volume() > 0.0
+    {
+        engine.music_show_toast_if_needed();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("sound_music_golden.rs");
+
+    /// Music Frequency and Music Toast as vanilla's `Options.load` reads them from
+    /// made-up files (`MUSIC_OPTIONS_GOLDEN`): by name, the last line of a name, the
+    /// default where the value doesn't read or the reading stopped before it.
+    #[test]
+    fn music_options_read_as_vanilla_reads_them() {
+        let mut wrong = Vec::new();
+        for (text, want) in MUSIC_OPTIONS_GOLDEN {
+            let s = parse_options(text);
+            let vanilla =
+                |name, default| want.iter().find(|w| w.0 == name).map_or(default, |w| w.1);
+            let want = (
+                vanilla("musicFrequency", "DEFAULT"),
+                vanilla("musicToast", "never"),
+            );
+            let ours = (s.music_frequency.name(), s.music_toast.name());
+            if ours != want {
+                wrong.push(format!("{text:?}: {ours:?}, vanilla {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     #[test]
     fn reads_vanillas_volumes_exactly() {
@@ -153,6 +209,17 @@ mod tests {
         // Out of range or broken values keep the default.
         assert_eq!((v(SoundSource::Records), v(SoundSource::Ui)), (1.0, 1.0));
         assert_eq!(v(SoundSource::Music), 1.0);
+        use crate::settings::MusicToast;
+        use ruthenium_audio::music::MusicFrequency;
+        assert_eq!(
+            (s.music_frequency, s.music_toast),
+            (MusicFrequency::Default, MusicToast::Never)
+        );
+        let s = parse_options("musicToast:\"pause_and_toast\"\nmusicFrequency:\"CONSTANT\"\n");
+        assert_eq!(
+            (s.music_frequency, s.music_toast),
+            (MusicFrequency::Constant, MusicToast::PauseAndToast)
+        );
     }
 
     #[test]

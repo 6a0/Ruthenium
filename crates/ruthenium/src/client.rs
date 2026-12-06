@@ -988,6 +988,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     joiner.set_sound(audio.handle());
     joiner.start_services_keys();
     menu.set_joiner(joiner);
+    if let Some(mut engine) = audio.handle().lock() {
+        engine.music_start_with(menu.settings().sound.music_frequency);
+    }
     let mut applied: Settings = menu.settings().clone();
     let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))?;
     menu.set_key_names(Box::new(ruthenium_platform::key_name));
@@ -1476,10 +1479,15 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         for _ in 0..menu.take_clicks() {
             crate::sound::click(&audio.handle(), started.elapsed().as_nanos() as i64);
         }
-        // Outside a session nothing else ticks the sounds (`SoundManager.tick`).
+        // Outside a session nothing else ticks the music and the sounds
+        // (`Minecraft.tick`): the menus' music.
         if menu.session_stats().is_none() && sound_ticked.elapsed() >= Duration::from_millis(50) {
             sound_ticked = Instant::now();
-            audio.handle().tick(false, &|_| None);
+            let sound = audio.handle();
+            if let Some(mut engine) = sound.lock() {
+                engine.music_tick(Some(&ruthenium_audio::music::Music::MENU), 1.0, false);
+            }
+            sound.tick(false, &|_| None);
         }
         if !typed.is_empty() {
             menu.text_input(&typed);
@@ -1605,6 +1613,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             if wanted.sound != applied.sound {
                 let sound = audio.handle();
                 sound.set_volumes(wanted.sound.volumes());
+                crate::sound::music_options_changed(&sound, &wanted.sound, &applied.sound);
                 // Outside a world, the slider moved plays its category's sound.
                 let moved = SoundSource::ALL
                     .into_iter()

@@ -60,6 +60,7 @@ mod container;
 mod dialog;
 mod keys;
 mod mods;
+mod now_playing;
 mod packs;
 mod packs_screen;
 mod playtime;
@@ -465,6 +466,8 @@ pub struct Menu {
     appear: Ease,
     /// Starts sessions with servers (none: joining isn't possible, as in tests).
     joiner: Option<Joiner>,
+    /// The Now Playing toast.
+    now_playing: now_playing::NowPlaying,
     /// Whether sessions make particles at all (a development switch).
     particles_on: bool,
     /// The session with a server, while there is one.
@@ -703,6 +706,7 @@ impl Menu {
             last_frame: None,
             appear: Ease::default(),
             joiner: None,
+            now_playing: now_playing::NowPlaying::default(),
             particles_on: true,
             session: None,
             server_name: String::new(),
@@ -3256,6 +3260,7 @@ impl Menu {
         self.poll_session();
         self.check_pack_prompt();
         self.expire_pack_toast();
+        let now_playing = self.now_playing_frame();
         // The chat screen, as the HUD draws it.
         let shown = renderer.chat_shown();
         self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
@@ -3511,6 +3516,16 @@ impl Menu {
             &mut self.shapes,
             &mut self.text,
         );
+        if let (Some((title, portion, note)), Some(atlas)) = (&now_playing, atlas) {
+            now_playing::draw(
+                (title, *portion, *note),
+                &scale,
+                &self.fonts,
+                atlas,
+                &mut self.shapes,
+                &mut self.text,
+            );
+        }
         if let Some(e) = settings_ev {
             self.settings_event(e);
         }
