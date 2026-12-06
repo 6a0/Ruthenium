@@ -340,6 +340,76 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn mount_and_smithing_screens_draw_their_entities_in_vanillas_boxes() {
+        use ruthenium_sim::menu::Kind;
+        use ruthenium_sim::menu::mount::{Mount, MountState};
+        use ruthenium_sim::menu::screen;
+        use ruthenium_sim::menu::work::Station;
+
+        let make = |kind, stacks| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: 176,
+            image_height: 166,
+            slots: Vec::new(),
+            stacks,
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative: None,
+            station: None,
+            tooltip: None,
+        };
+        let state = MountState {
+            alive: true,
+            baby: false,
+            tamed: true,
+        };
+        let mut horse = Mount::new("minecraft:horse", 70, 0, state, &Default::default()).unwrap();
+        // 176x166 centred in 480x270: left 152, top 52. The pointer is taken whole.
+        let mount = make(Kind::Mount(horse), Vec::new());
+        assert_eq!(gui_entity_preview(&mount, 480, 270, (10.0, 10.0)), None);
+        horse.entity_id = Some(42);
+        let mount = make(Kind::Mount(horse), Vec::new());
+        assert_eq!(
+            gui_entity_preview(&mount, 480, 270, (200.75, 90.5)),
+            Some(GuiEntityPreview::Mount {
+                entity_id: 42,
+                preview: InventoryPreview {
+                    rect: [152 + 26, 52 + 18, 152 + 78, 52 + 70],
+                    size: 17.0,
+                    y_offset: 0.25,
+                    mouse: (200.0, 90.0),
+                },
+            })
+        );
+        // The result is the fourth slot's stack (marked by its count here).
+        let mut stacks = vec![Stack::empty(); 4];
+        stacks[3].count = 7;
+        let smithing = make(Kind::Station(Station::Smithing), stacks.clone());
+        assert_eq!(
+            gui_entity_preview(&smithing, 480, 270, (0.0, 0.0)),
+            Some(GuiEntityPreview::Stand {
+                rect: [152 + 121, 52 + 20, 152 + 161, 52 + 80],
+                result: &stacks[3],
+            })
+        );
+        // Other screens draw none.
+        let anvil = make(Kind::Station(Station::Anvil), stacks);
+        assert_eq!(gui_entity_preview(&anvil, 480, 270, (0.0, 0.0)), None);
+        let inventory = make(Kind::Inventory, Vec::new());
+        assert_eq!(gui_entity_preview(&inventory, 480, 270, (0.0, 0.0)), None);
+    }
 }
 
 /// See the module docs.
@@ -393,6 +463,9 @@ pub(crate) struct Hud {
     menu_drawn: Vec<([i32; 4], GuiItems)>,
     /// Whether the enchanting table screen's book is drawn (a development switch: it is).
     gui_book_shown: bool,
+    /// Container screens draw their entities beside the slots, the mount and the
+    /// smithing table's armour stand (a dev flag turns them off).
+    gui_entity_shown: bool,
 }
 
 /// An item a menu shows over the world: the stack, the square it fills (pixels from the
@@ -437,6 +510,8 @@ struct Screen {
     player: GuiPlayer,
     /// The enchanting table's book, drawn as the player preview is.
     gui_book: GuiPlayer,
+    /// The entity drawn beside the slots of a mount's or a smithing table's screen.
+    gui_entity: GuiPlayer,
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
@@ -495,6 +570,51 @@ fn inventory_preview(
     })
 }
 
+/// An entity a container screen draws beside its slots, other than the inventory's
+/// player (both through `GuiEntityRenderer`).
+#[derive(Debug, PartialEq)]
+enum GuiEntityPreview<'a> {
+    /// `AbstractMountInventoryScreen`: the mount, turned after the pointer
+    /// (`extractEntityInInventoryFollowsMouse` with size 17 and offset 0.25).
+    Mount {
+        entity_id: i32,
+        preview: InventoryPreview,
+    },
+    /// `SmithingScreen`: the armour stand in its box, with the result on it.
+    Stand { rect: [i32; 4], result: &'a Stack },
+}
+
+/// What a container screen draws of an entity other than the player beside its slots,
+/// if anything. `mouse` is the pointer in GUI units, which the screen takes whole
+/// (`Gui`'s `(int)getScaledXPos`).
+fn gui_entity_preview(
+    view: &ContainerView,
+    width: i32,
+    height: i32,
+    mouse: (f64, f64),
+) -> Option<GuiEntityPreview<'_>> {
+    use ruthenium_sim::menu::Kind;
+    use ruthenium_sim::menu::work::Station;
+    let left = (width - view.image_width) / 2;
+    let top = (height - view.image_height) / 2;
+    match view.kind {
+        Kind::Mount(m) => Some(GuiEntityPreview::Mount {
+            entity_id: m.entity_id?,
+            preview: InventoryPreview {
+                rect: [left + 26, top + 18, left + 78, top + 70],
+                size: 17.0,
+                y_offset: 0.25,
+                mouse: (mouse.0 as i32 as f32, mouse.1 as i32 as f32),
+            },
+        }),
+        Kind::Station(Station::Smithing) => Some(GuiEntityPreview::Stand {
+            rect: [left + 121, top + 20, left + 161, top + 80],
+            result: view.stacks.get(3)?,
+        }),
+        _ => None,
+    }
+}
+
 impl Hud {
     /// A HUD of the sprites of the GUI's atlas, which [`Self::stage`] sends to the GPU.
     pub fn new(
@@ -533,12 +653,19 @@ impl Hud {
             menu: Vec::new(),
             menu_drawn: Vec::new(),
             gui_book_shown: true,
+            gui_entity_shown: true,
         }
     }
 
     /// Whether the enchanting table screen's book is drawn (`--gui-book`).
     pub(crate) fn set_gui_book_shown(&mut self, on: bool) {
         self.gui_book_shown = on;
+    }
+
+    /// Whether container screens draw the mount and the smithing table's armour stand
+    /// beside their slots (they do unless said otherwise).
+    pub fn set_gui_entities(&mut self, on: bool) {
+        self.gui_entity_shown = on;
     }
 
     /// The items a menu shows over the world from the next frame on.
@@ -1012,6 +1139,27 @@ impl Hud {
                 Some((rect, at)) => models.gather_gui_book(rect, at, scale.scale as f32, textures),
                 None => GuiPlayer::default(),
             };
+            s.gui_entity = match gui_entity_preview(view, width, height, (mx, my))
+                .filter(|_| self.gui_entity_shown)
+            {
+                Some(GuiEntityPreview::Mount { entity_id, preview }) => models
+                    .gather_gui_entity_mount(
+                        frame,
+                        entity_id,
+                        preview,
+                        scale.scale as f32,
+                        block_atlas,
+                        textures,
+                    ),
+                Some(GuiEntityPreview::Stand { rect, result }) => models.gather_gui_entity_stand(
+                    result,
+                    rect,
+                    scale.scale as f32,
+                    block_atlas,
+                    textures,
+                ),
+                None => GuiPlayer::default(),
+            };
             models.gather_gui_items(
                 &s.layout.items,
                 &s.stacks,
@@ -1161,6 +1309,19 @@ impl Hud {
                         lightmap,
                         indices,
                         &mut s.gui_book,
+                    )
+                };
+            }
+            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_entity.is_empty()) {
+                // SAFETY: the caller's.
+                unsafe {
+                    models.draw_gui_player(
+                        pass,
+                        frame_data,
+                        size,
+                        lightmap,
+                        indices,
+                        &mut s.gui_entity,
                     )
                 };
             }

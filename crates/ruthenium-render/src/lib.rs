@@ -684,6 +684,8 @@ pub struct Renderer {
     show_players: bool,
     /// Whether the entities that are neither avatars nor mobs are drawn.
     show_entities: bool,
+    /// Whether container screens draw the mount and the smithing table's armour stand.
+    show_gui_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
     /// The Item Physics module: dropped items tumble and come to rest on a side; and how
@@ -864,6 +866,7 @@ impl Renderer {
             show_block_entities: true,
             show_players: true,
             show_entities: true,
+            show_gui_entities: true,
             entity_shadows: true,
             item_physics: false,
             item_physics_tumble: 1.0,
@@ -1375,6 +1378,13 @@ impl Renderer {
 
     pub fn entities(&self) -> bool {
         self.show_entities
+    }
+
+    /// Whether container screens draw the entities beside their slots, the mount and
+    /// the smithing table's armour stand (they do unless said otherwise; the
+    /// inventory's player is drawn either way).
+    pub fn set_gui_entities(&mut self, on: bool) {
+        self.show_gui_entities = on;
     }
 
     /// Whether the player's own hands and what they hold are drawn (they are unless
@@ -2606,6 +2616,7 @@ impl Renderer {
                 let light = w
                     .scene
                     .with_terrain(|t| hud::EyeLight::at_eyes(t, w.frame, look.sky_darken));
+                hud.set_gui_entities(self.show_gui_entities);
                 hud.gather(
                     w.frame,
                     w.partial_tick,

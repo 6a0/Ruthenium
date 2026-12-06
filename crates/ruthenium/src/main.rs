@@ -174,6 +174,10 @@ With no command, opens the game window. Options:
                          end crystals, boats, minecarts and the like are drawn (on,
                          the default); off,
                          to measure it against
+  --gui-entities <on|off>
+                         whether container screens draw the mount beside its
+                         inventory and the smithing table's armour stand (on, the
+                         default); off, to measure it against
   --entity-shadows <on|off>
                          whether players cast shadows (on, the default)
   --hand <on|off>        whether the player's own hands and what they hold are drawn

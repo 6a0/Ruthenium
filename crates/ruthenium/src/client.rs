@@ -215,6 +215,9 @@ pub struct Options {
     /// Whether dropped and thrown items, arrows, orbs and the like are drawn (the
     /// default).
     pub entities: Option<bool>,
+    /// Whether container screens draw the mount and the smithing table's armour stand
+    /// beside their slots (the default).
+    pub gui_entities: Option<bool>,
     /// Whether entities cast shadows (the default).
     pub entity_shadows: Option<bool>,
     /// Whether the player's own hands are drawn, the block the crosshair is on is
@@ -340,6 +343,7 @@ impl Options {
             block_entities: None,
             players: None,
             entities: None,
+            gui_entities: None,
             entity_shadows: None,
             hand: None,
             block_outline: None,
@@ -624,7 +628,8 @@ impl Options {
                 | "--entity-shadows" | "--hand" | "--block-outline" | "--view-bobbing"
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
-                | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book" => {
+                | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
+                | "--gui-entities" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -638,6 +643,7 @@ impl Options {
                         "--block-entities" => o.block_entities = Some(on),
                         "--players" => o.players = Some(on),
                         "--entities" => o.entities = Some(on),
+                        "--gui-entities" => o.gui_entities = Some(on),
                         "--entity-shadows" => o.entity_shadows = Some(on),
                         "--hand" => o.hand = Some(on),
                         "--block-outline" => o.block_outline = Some(on),
@@ -1160,6 +1166,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.entities {
         renderer.set_entities(on);
+    }
+    if let Some(on) = opts.gui_entities {
+        renderer.set_gui_entities(on);
     }
     apply_game_options(&mut renderer, &applied.game);
     if let Some(on) = opts.gui_glint {

@@ -52,6 +52,7 @@ use crate::terrain::world::{VANILLA_HURT_COLOUR, write_world, write_world_with_h
 use crate::terrain::{CameraPose, View};
 
 mod entities;
+mod gui_entity;
 mod mob_anims;
 mod mobs;
 mod outline;
