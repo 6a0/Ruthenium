@@ -29,6 +29,7 @@ impl Clipboard for Window {
 }
 use ruthenium_render::{GuiFrame, Renderer};
 use ruthenium_ui::logo::Logo;
+use ruthenium_ui::modern::servers::IconHit;
 use ruthenium_ui::modern::{
     AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, Field, FormButton,
     FormScreen, FormSpec, Key, MenuTransition, PauseScreen, Presence, SettingsEvent,
@@ -2723,6 +2724,15 @@ impl Menu {
             }
             Screen::Servers => {
                 let s = self.servers.as_mut()?;
+                // Shift with Up or Down moves the selected server, if it can.
+                if down
+                    && shift
+                    && matches!(scancode, SCANCODE_UP | SCANCODE_DOWN)
+                    && s.move_selected(scancode == SCANCODE_UP)
+                {
+                    s.screen.states.set_focus(None, false);
+                    return None;
+                }
                 let screen = &mut s.screen;
                 match scancode {
                     SCANCODE_ESCAPE if down && !repeat => Some(Action::Back),
@@ -3046,11 +3056,34 @@ impl Menu {
                 }
             }
             Screen::Servers => {
-                let screen = &mut self.servers.as_mut()?.screen;
+                let s = self.servers.as_mut()?;
+                let screen = &mut s.screen;
                 let hit = screen.hit_button(ux, uy);
                 if down {
                     screen.states.mouse_down(hit);
-                    (hit.is_none() && screen.click_row(ux, uy, time)).then_some(Action::Join)
+                    // A saved server's icon: join, or move it (on the press, as vanilla's
+                    // `mouseClicked`), selecting it.
+                    let icon = if hit.is_some() {
+                        None
+                    } else {
+                        screen.icon_hit(ux, uy)
+                    };
+                    match icon {
+                        Some(IconHit::Join(i)) => {
+                            screen.select(Some(i));
+                            Some(Action::Join)
+                        }
+                        Some(IconHit::Up(i)) => {
+                            s.swap(i, i - 1);
+                            None
+                        }
+                        Some(IconHit::Down(i)) => {
+                            s.swap(i, i + 1);
+                            None
+                        }
+                        None => (hit.is_none() && screen.click_row(ux, uy, time))
+                            .then_some(Action::Join),
+                    }
                 } else {
                     let i = screen.states.mouse_up(hit)?;
                     Some(screen.buttons[i].action)
@@ -4818,6 +4851,65 @@ mod tests {
             (m.server_name.as_str(), m.server_address.as_str()),
             ("§aA ᴡᴏʀʟᴅ", "192.168.1.5:25565")
         );
+    }
+
+    /// Shift with Up or Down moves the selected saved server (`OnlineServerEntry.keyPressed`)
+    /// and saves the list, the hidden servers kept; where it can't move, the key moves
+    /// the selection as it would without Shift.
+    #[test]
+    fn shift_with_up_and_down_moves_the_selected_server() {
+        let clip = FakeClipboard::default();
+        let (_tmp, dir) = temp("reorder");
+        let path = dir.join("servers.dat");
+        let mut list = ServerList::default();
+        for name in ["A", "B", "C"] {
+            list.add(ServerEntry::new(name, "127.0.0.1:25632"), false);
+        }
+        list.add(ServerEntry::new("Hidden", "127.0.0.1:25633"), true);
+        list.save(&path).unwrap();
+        let mut m = Menu::new(
+            Some(path.clone()),
+            Accounts::disabled(),
+            SettingsFile::transient(),
+        );
+        m.layout((1600, 900));
+        m.open_servers((1600, 900));
+        let names = |m: &Menu| -> Vec<String> {
+            let s = m.servers.as_ref().unwrap();
+            s.list.servers.iter().map(|e| e.name.clone()).collect()
+        };
+        let selected = |m: &Menu| m.servers.as_ref().unwrap().screen.selected();
+        m.select_server(0);
+        press(&mut m, SCANCODE_DOWN, true, false, &clip);
+        assert_eq!(names(&m), ["B", "A", "C"]);
+        assert_eq!(selected(&m), Some(1));
+        let saved = ServerList::load(&path);
+        let saved_names: Vec<&str> = saved.servers.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(saved_names, ["B", "A", "C"]);
+        assert_eq!(saved.hidden.len(), 1);
+        press(&mut m, SCANCODE_DOWN, true, false, &clip);
+        assert_eq!(
+            (names(&m), selected(&m)),
+            (vec!["B".into(), "C".into(), "A".into()], Some(2))
+        );
+        // The last can't go down: the selection goes on to the scanning line.
+        press(&mut m, SCANCODE_DOWN, true, false, &clip);
+        assert_eq!((names(&m)[2].as_str(), selected(&m)), ("A", Some(3)));
+        // Up from the first moves nothing.
+        m.select_server(0);
+        press(&mut m, SCANCODE_UP, true, false, &clip);
+        assert_eq!((names(&m)[0].as_str(), selected(&m)), ("B", Some(0)));
+        // Without Shift only the selection moves.
+        press(&mut m, SCANCODE_DOWN, false, false, &clip);
+        assert_eq!(
+            (names(&m), selected(&m)),
+            (vec!["B".into(), "C".into(), "A".into()], Some(1))
+        );
+        // The rows follow the list (the pings went with their servers).
+        let s = m.servers.as_mut().unwrap();
+        s.swap(0, 1);
+        assert_eq!(names(&m), ["C", "B", "A"]);
+        assert_eq!(ServerList::load(&path).servers[0].name, "C");
     }
 
     #[test]

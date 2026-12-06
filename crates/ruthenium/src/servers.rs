@@ -468,6 +468,40 @@ impl Servers {
         self.dirty = true;
     }
 
+    /// Swaps saved servers `a` and `b` (neighbours) and saves the list, the rows
+    /// sliding to their places and `b` selected (`OnlineServerEntry.swap`,
+    /// ServerSelectionList.java:485: `ServerList.swap`, which saves, then the list's own
+    /// `swap`). Hidden servers keep their place in the file.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        let n = self.list.servers.len();
+        if a >= n || b >= n || a == b || self.entries.len() != n {
+            return;
+        }
+        self.list.swap(a, b);
+        self.entries.swap(a, b);
+        self.save();
+        self.screen.move_row(a, b);
+        self.dirty = true;
+    }
+
+    /// Shift with Up (`up`) or Down: moves the selected saved server past its
+    /// neighbour that way, if it has one among the saved servers
+    /// (`OnlineServerEntry.keyPressed`, ServerSelectionList.java:464). False if it
+    /// didn't move: the key then moves the selection as it would without Shift.
+    pub fn move_selected(&mut self, up: bool) -> bool {
+        let Some((i, _)) = self.selected() else {
+            return false;
+        };
+        let to = if up {
+            i.checked_sub(1)
+        } else {
+            Some(i + 1).filter(|&j| j < self.list.servers.len())
+        };
+        let Some(to) = to else { return false };
+        self.swap(i, to);
+        true
+    }
+
     pub fn delete(&mut self, i: usize) {
         if i >= self.list.servers.len() {
             return;
@@ -657,6 +691,35 @@ mod tests {
             ..p
         };
         assert!(player_lines(&p).is_empty());
+    }
+
+    /// A swap moves the servers, their pings and their rows together, saved, and the
+    /// moved one selected.
+    #[test]
+    fn swapping_moves_the_servers_pings_and_rows_together() {
+        let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.dat");
+        // (An empty list, so the launcher's isn't copied in.)
+        ServerList::default().save(&path).unwrap();
+        let mut s = Servers::open(Some(path.clone()), UiScale::new(1600, 900), &fonts);
+        for name in ["A", "B", "C"] {
+            s.add(ServerEntry::new(name, "127.0.0.1:1"));
+        }
+        s.sync_rows(&fonts);
+        let ids: Vec<u64> = s.entries.iter().map(|e| e.id).collect();
+        s.swap(2, 1);
+        let names: Vec<&str> = s.list.servers.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["A", "C", "B"]);
+        assert_eq!(
+            s.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [ids[0], ids[2], ids[1]]
+        );
+        assert_eq!(s.screen.selected(), Some(1));
+        assert_eq!(ServerList::load(&path).servers[1].name, "C");
+        // Past the end: nothing.
+        s.swap(2, 3);
+        assert_eq!(s.list.servers[2].name, "B");
     }
 
     #[test]

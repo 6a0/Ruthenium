@@ -58,6 +58,11 @@ impl ScrollList {
         self.still = on;
     }
 
+    /// Whether motion is reduced.
+    pub fn reduce_motion(&self) -> bool {
+        self.still
+    }
+
     /// Moves the list to `area` (a new layout), keeping selection and scrolling.
     pub fn set_area(&mut self, area: Rect) {
         self.area = area;

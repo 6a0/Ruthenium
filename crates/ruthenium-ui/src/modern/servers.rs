@@ -3,9 +3,17 @@
 //! saying the local network is being scanned, and the games found there; the buttons
 //! below. Hovering a player count shows who is online, as the server tells.
 //!
+//! A message of the day is broken into lines by the width of its column, as vanilla's
+//! `font.split` does, and its first two show. The pointer on a saved server's row shows
+//! over its icon what a click there does (`OnlineServerEntry`): join on the right half,
+//! move the server up or down the list on the left quarters; Shift with Up or Down moves
+//! the selected one. A moved row slides to its new place.
+//!
 //! The screen keeps layout, shaped text, scrolling, selection and hover; the client keeps
 //! the servers and their ping results and hands them over as [`RowView`]s whenever they
 //! change.
+
+use std::collections::HashMap;
 
 use ruthenium_protocol::text::{Style, StyledText};
 
@@ -15,7 +23,8 @@ use super::{
     draw_button, draw_focus_ring, mix,
 };
 use crate::Clip;
-use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
+use crate::split::split_lines;
+use crate::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
 
 /// How a server's ping is going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +113,21 @@ const BAR_GOOD: [f32; 4] = [0.45, 0.95, 0.62, 0.95];
 const BAR_FAIR: [f32; 4] = [1.0, 0.84, 0.38, 0.95];
 const BAR_POOR: [f32; 4] = [1.0, 0.48, 0.42, 0.95];
 const BAR_FAILED: [f32; 4] = [1.0, 0.45, 0.45, 0.35];
+/// The message's size, and from its baseline to the next line's.
+const MOTD_SIZE: f32 = 14.5;
+const MOTD_LINE: f32 = 19.0;
+/// The most lines of a message that show (`OnlineServerEntry.extractContent`).
+const MOTD_LINES: usize = 2;
+/// Characters' widths kept for breaking messages into lines, at most.
+const MAX_WIDTHS: usize = 4096;
+/// The time constant of a moved row's slide to its new place (seconds).
+const SLIDE_TAU: f32 = 0.08;
+/// Over the icon while the pointer is on the row, and a mark at rest and lit (as the
+/// Resource Packs screen draws its arrows).
+const VEIL: [f32; 4] = [0.04, 0.05, 0.10, 0.55];
+const MARK: [f32; 4] = [0.9, 0.92, 1.0, 0.75];
+const MARK_LIT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+const MARK_GROUND: [f32; 4] = [0.85, 0.9, 1.0, 0.16];
 
 /// A run of message text in one style.
 #[derive(Debug, Clone)]
@@ -126,6 +150,53 @@ struct Row {
     icon: Option<u32>,
     hover: Ease,
     selected: Ease,
+    /// How far from its place the row is drawn (UI units), sliding there after a move.
+    slide: f32,
+}
+
+/// What a click on a saved server's icon does (`OnlineServerEntry.mouseClicked`), and on
+/// which server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconHit {
+    /// The right half: join it.
+    Join(usize),
+    /// The upper left quarter, on all but the first: swap it with the one above.
+    Up(usize),
+    /// The lower left quarter, on all but the last: swap it with the one below.
+    Down(usize),
+}
+
+/// The part of an icon at `icon` (UI units) that `(x, y)` is on, for saved server `k`
+/// of `n` (`SelectableEntry.mouseOverRightHalf`, `mouseOverTopLeftQuarter`,
+/// `mouseOverBottomLeftQuarter`).
+fn icon_part(icon: Rect, k: usize, n: usize, x: f32, y: f32) -> Option<IconHit> {
+    if !icon.contains(x, y) {
+        return None;
+    }
+    let half = 0.5 * icon.w;
+    if x - icon.x >= half {
+        Some(IconHit::Join(k))
+    } else if y - icon.y < 0.5 * icon.h {
+        (k > 0).then_some(IconHit::Up(k))
+    } else {
+        (k + 1 < n).then_some(IconHit::Down(k))
+    }
+}
+
+/// Where a row's icon is.
+fn icon_rect(r: Rect) -> Rect {
+    Rect {
+        x: r.x + PAD,
+        y: r.y + PAD,
+        w: ICON,
+        h: ICON,
+    }
+}
+
+/// The message column's width in a row `w` wide whose player count is `status_w` wide:
+/// it stops short of the right-hand column and of the player count.
+fn motd_width(w: f32, status_w: f32) -> f32 {
+    ((w - RIGHT).min(w - PAD - 6.0 - status_w - 12.0) - TEXT_X).max(40.0)
 }
 
 /// A game on the local network's row.
@@ -159,23 +230,48 @@ fn runs(fonts: &Fonts, scale: &UiScale, t: &StyledText, size: f32, default: [f32
         .iter()
         .filter(|s| !s.text.is_empty())
         .map(|s| Run {
-            text: Text::new(
-                fonts,
-                &s.text,
-                scale,
-                size,
-                if s.style.bold {
-                    Weight::EXTRABOLD
-                } else {
-                    Weight::REGULAR
-                },
-                0.0,
-            ),
+            text: Text::new(fonts, &s.text, scale, size, weight(&s.style), 0.0),
             color: span_color(&s.style, default),
             underline: s.style.underlined,
             strike: s.style.strikethrough,
         })
         .collect()
+}
+
+fn weight(style: &Style) -> Weight {
+    if style.bold {
+        Weight::EXTRABOLD
+    } else {
+        Weight::REGULAR
+    }
+}
+
+/// Characters in runs of one style each.
+fn char_runs(
+    fonts: &Fonts,
+    scale: &UiScale,
+    chars: &[(char, Style)],
+    size: f32,
+    default: [f32; 4],
+) -> Vec<Run> {
+    chars
+        .chunk_by(|a, b| a.1 == b.1)
+        .map(|run| {
+            let style = run[0].1;
+            let text: String = run.iter().map(|c| c.0).collect();
+            Run {
+                text: Text::new(fonts, &text, scale, size, weight(&style), 0.0),
+                color: span_color(&style, default),
+                underline: style.underlined,
+                strike: style.strikethrough,
+            }
+        })
+        .collect()
+}
+
+/// `color` with its alpha times `k`.
+fn fade(color: [f32; 4], k: f32) -> [f32; 4] {
+    [color[0], color[1], color[2], color[3] * k]
 }
 
 fn runs_width(runs: &[Run], scale: &UiScale) -> f32 {
@@ -247,6 +343,16 @@ pub struct ServerListScreen {
     lan_tile: Text,
     /// Where the pointer is (UI units).
     pointer: Option<(f32, f32)>,
+    /// The marks over a hovered icon: join, up, down.
+    marks: [Text; 3],
+    /// Characters' widths at one unit's size, by weight, for breaking messages.
+    widths: HashMap<(char, Weight), f32>,
+}
+
+/// The marks over a hovered icon: `›` (join), `ˆ` and `ˇ` (move up and down).
+fn marks(fonts: &Fonts, scale: &UiScale) -> [Text; 3] {
+    ["\u{203a}", "\u{02c6}", "\u{02c7}"]
+        .map(|m| Text::new(fonts, m, scale, 34.0, Weight::EXTRABOLD, 0.0).ink_centred(fonts))
 }
 
 impl ServerListScreen {
@@ -296,6 +402,8 @@ impl ServerListScreen {
             lan_title: Text::new(fonts, LAN_TITLE, &scale, 17.0, Weight::SEMIBOLD, 0.0),
             lan_tile: Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04),
             pointer: None,
+            marks: marks(fonts, &scale),
+            widths: HashMap::new(),
         };
         screen.layout(scale, fonts);
         screen
@@ -348,6 +456,7 @@ impl ServerListScreen {
         self.scanning = Text::new(fonts, SCANNING, &scale, 14.0, Weight::MEDIUM, 0.0);
         self.lan_title = Text::new(fonts, LAN_TITLE, &scale, 17.0, Weight::SEMIBOLD, 0.0);
         self.lan_tile = Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04);
+        self.marks = marks(fonts, &scale);
         self.empty = [
             Text::new(fonts, "No servers yet", &scale, 20.0, Weight::SEMIBOLD, 0.0),
             Text::new(
@@ -362,56 +471,99 @@ impl ServerListScreen {
     }
 
     /// Replaces the rows (same order as before, or the selection is the caller's to fix).
+    /// A message is broken into lines by the width of its column in this layout.
     pub fn set_rows(&mut self, fonts: &Fonts, views: &[RowView<'_>]) {
         let s = self.scale;
         let old = std::mem::take(&mut self.rows);
-        self.rows = views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let initial: String = v
-                    .name
-                    .chars()
-                    .find(|c| !c.is_whitespace())
-                    .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
-                let (hover, selected) = old
-                    .get(i)
-                    .map_or_else(Default::default, |r| (r.hover, r.selected));
-                Row {
-                    name: Text::new(fonts, v.name, &s, 17.0, Weight::SEMIBOLD, 0.0),
-                    initial: Text::new(fonts, &initial, &s, 26.0, Weight::EXTRABOLD, 0.0),
-                    motd: v
-                        .motd
-                        .lines()
-                        .iter()
-                        .take(2)
-                        .map(|l| runs(fonts, &s, l, 14.5, MOTD_DEFAULT))
-                        .collect(),
-                    status: runs(fonts, &s, v.status, 14.0, FAINT),
-                    players: v
-                        .players
-                        .iter()
-                        .map(|p| runs(fonts, &s, p, 14.0, SOFT))
-                        .collect(),
-                    latency: match v.ping {
-                        Ping::Latency(ms) => Some(Text::new(
-                            fonts,
-                            &format!("{ms} ms"),
-                            &s,
-                            12.5,
-                            Weight::MEDIUM,
-                            0.0,
-                        )),
-                        _ => None,
-                    },
-                    ping: v.ping,
-                    icon: v.icon,
-                    hover,
-                    selected,
-                }
-            })
-            .collect();
+        if self.widths.len() > MAX_WIDTHS {
+            self.widths.clear();
+        }
+        let mut rows = Vec::with_capacity(views.len());
+        for (i, v) in views.iter().enumerate() {
+            let initial: String = v
+                .name
+                .chars()
+                .find(|c| !c.is_whitespace())
+                .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+            let (hover, selected, slide) = old
+                .get(i)
+                .map_or((Ease::default(), Ease::default(), 0.0), |r| {
+                    (r.hover, r.selected, r.slide)
+                });
+            let status = runs(fonts, &s, v.status, 14.0, FAINT);
+            let column = motd_width(self.list.area.w, runs_width(&status, &s));
+            rows.push(Row {
+                name: Text::new(fonts, v.name, &s, 17.0, Weight::SEMIBOLD, 0.0),
+                initial: Text::new(fonts, &initial, &s, 26.0, Weight::EXTRABOLD, 0.0),
+                motd: self.motd_lines(fonts, v.motd, column),
+                status,
+                players: v
+                    .players
+                    .iter()
+                    .map(|p| runs(fonts, &s, p, 14.0, SOFT))
+                    .collect(),
+                latency: match v.ping {
+                    Ping::Latency(ms) => Some(Text::new(
+                        fonts,
+                        &format!("{ms} ms"),
+                        &s,
+                        12.5,
+                        Weight::MEDIUM,
+                        0.0,
+                    )),
+                    _ => None,
+                },
+                ping: v.ping,
+                icon: v.icon,
+                hover,
+                selected,
+                slide,
+            });
+        }
+        self.rows = rows;
         self.list.set_len(self.len());
+    }
+
+    /// The first lines of a message no wider than `max` (UI units) in the list's font:
+    /// vanilla's `font.split(motd, width)` (OnlineServerEntry, ServerSelectionList.java:307),
+    /// of which two show. Breaks keep each character's style, colours and all. Each
+    /// character is measured alone in the font that has it, so where a word is set in a
+    /// fallback font as a whole the line may come out a little wider or narrower than
+    /// measured; the column's clip still holds.
+    fn motd_lines(&mut self, fonts: &Fonts, motd: &StyledText, max: f32) -> Vec<Vec<Run>> {
+        self.motd_split(fonts, motd, max)
+            .iter()
+            .map(|line| char_runs(fonts, &self.scale, line, MOTD_SIZE, MOTD_DEFAULT))
+            .collect()
+    }
+
+    /// [`Self::motd_lines`]' characters.
+    fn motd_split(
+        &mut self,
+        fonts: &Fonts,
+        motd: &StyledText,
+        max: f32,
+    ) -> Vec<Vec<(char, Style)>> {
+        let chars: Vec<(char, Style)> = motd
+            .spans
+            .iter()
+            .flat_map(|sp| sp.text.chars().map(move |c| (c, sp.style)))
+            .collect();
+        let widths = &mut self.widths;
+        let lines = split_lines(&chars, max, MOTD_LINES, |c, style| {
+            let w = weight(style);
+            let unit = *widths.entry((c, w)).or_insert_with(|| {
+                let mut buf = [0; 4];
+                let style = TextStyle {
+                    size: 1.0,
+                    weight: w,
+                    tracking: 0.0,
+                };
+                fonts.shape(c.encode_utf8(&mut buf), style).width
+            });
+            MOTD_SIZE * unit
+        });
+        lines.into_iter().map(|(line, _)| line).collect()
     }
 
     /// Replaces the games found on the local network (in the order they were found).
@@ -430,7 +582,7 @@ impl ServerListScreen {
                         .motd
                         .lines()
                         .first()
-                        .map(|l| runs(fonts, &s, l, 14.5, MOTD_DEFAULT))
+                        .map(|l| runs(fonts, &s, l, MOTD_SIZE, MOTD_DEFAULT))
                         .unwrap_or_default(),
                     address: Text::new(fonts, v.address, &s, 13.5, Weight::REGULAR, 0.0),
                     hover,
@@ -500,10 +652,50 @@ impl ServerListScreen {
         self.list.click_row(x, y, time)
     }
 
+    /// What a click at `(x, y)` (UI units) on a saved server's icon does, if it is on
+    /// one (`OnlineServerEntry.mouseClicked`, ServerSelectionList.java:491).
+    pub fn icon_hit(&self, x: f32, y: f32) -> Option<IconHit> {
+        let i = self.list.hit_row(x, y)?;
+        let Entry::Saved(k) = self.entry(i)? else {
+            return None;
+        };
+        icon_part(icon_rect(self.list.row_rect(i)), k, self.rows.len(), x, y)
+    }
+
+    /// Saved server `from`'s row and its neighbour `to`'s change places
+    /// (`ServerSelectionList.swap`): each slides from where it was (it jumps with
+    /// reduced motion), and `to` is selected and scrolled into view, as vanilla's
+    /// `AbstractSelectionList.swap` scrolls to it and the moved entry keeps or takes the
+    /// focus. The caller swaps the servers themselves.
+    pub fn move_row(&mut self, from: usize, to: usize) {
+        let n = self.rows.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        self.rows.swap(from, to);
+        if self.list.reduce_motion() {
+            self.rows[from].slide = 0.0;
+            self.rows[to].slide = 0.0;
+        } else {
+            let step = (ROW_H + ROW_GAP) * (to as f32 - from as f32);
+            self.rows[to].slide -= step;
+            self.rows[from].slide += step;
+        }
+        self.list.select(Some(to));
+    }
+
     /// Advances scrolling and the rows' motion by `dt` seconds; enables the buttons that
     /// need a selection.
     pub fn update(&mut self, dt: f32) {
         self.list.update(dt);
+        let still = self.list.reduce_motion();
+        let k = (-dt.max(0.0) / SLIDE_TAU).exp();
+        for row in &mut self.rows {
+            row.slide *= k;
+            if still || row.slide.abs() < 0.05 {
+                row.slide = 0.0;
+            }
+        }
         let lan_start = self.rows.len() + 1;
         let motion = self
             .rows
@@ -575,19 +767,45 @@ impl ServerListScreen {
         let clip = self.list.clip(s, 8.0);
         shapes.set_clip(clip);
         text.set_clip(clip);
+        // A moved row still sliding goes over the rows it passes, which fade as it covers
+        // them (text is drawn over every shape, so they would show through).
+        let slid = |k: usize| {
+            let mut r = self.list.row_rect(k);
+            r.y += self.rows[k].slide;
+            r
+        };
+        let on_top = self
+            .selected()
+            .filter(|&k| k < self.rows.len() && self.rows[k].slide != 0.0)
+            .map(|k| (k, slid(k)));
         for i in 0..self.len() {
-            let r = self.list.row_rect(i);
+            let r = match self.entry(i) {
+                Some(Entry::Saved(k)) => slid(k),
+                _ => self.list.row_rect(i),
+            };
             if !self.list.shows(r, 8.0) {
                 continue;
             }
             match self.entry(i) {
+                Some(Entry::Saved(k)) if on_top.is_some_and(|(t, _)| t == k) => {}
                 Some(Entry::Saved(k)) => {
+                    let (from_shape, from_glyph) = (shapes.shapes().len(), text.quads().len());
                     self.draw_row(shapes, text, atlas, &self.rows[k], r, i, time, clip);
+                    if let Some((_, top)) = on_top {
+                        let covered = (1.0 - (r.y - top.y).abs() / ROW_H).clamp(0.0, 1.0);
+                        if covered > 0.0 {
+                            shapes.fade_from(from_shape, 1.0 - covered);
+                            text.fade_from(from_glyph, 1.0 - covered);
+                        }
+                    }
                 }
                 Some(Entry::Scanning) => self.draw_scanning(shapes, text, atlas, r, time),
                 Some(Entry::Lan(k)) => self.draw_lan(shapes, text, atlas, &self.lan[k], r),
                 None => {}
             }
+        }
+        if let Some((k, r)) = on_top {
+            self.draw_row(shapes, text, atlas, &self.rows[k], r, k, time, clip);
         }
         shapes.set_clip(Clip::NONE);
         text.set_clip(Clip::NONE);
@@ -779,15 +997,51 @@ impl ServerListScreen {
         );
         draw_focus_ring(shapes, s, r, ROW_RADIUS, row.selected.value);
         // Icon, or a tile with the name's first letter.
-        let icon = Rect {
-            x: r.x + PAD,
-            y: r.y + PAD,
-            w: ICON,
-            h: ICON,
-        };
+        let icon = icon_rect(r);
         match row.icon {
             Some(t) => shapes.image_rounded(s, icon, ICON_RADIUS, t),
             None => shapes.rounded(s, icon, ICON_RADIUS, [0.75, 0.8, 1.0, 0.10]),
+        }
+        // While the pointer is on the row, what a click on the icon does: join on its
+        // right half, move up and down on its left quarters (`OnlineServerEntry`, while
+        // `hovered`), the part under the pointer lit.
+        let shown = row.hover.value;
+        let n = self.rows.len();
+        let (hw, hh) = (0.5 * icon.w, 0.5 * icon.h);
+        let mut marks: Vec<(usize, Rect, bool)> = Vec::new();
+        if shown > 0.0 {
+            let under = self
+                .pointer
+                .and_then(|(x, y)| icon_part(icon, index, n, x, y));
+            shapes.rounded(s, icon, ICON_RADIUS, fade(VEIL, shown));
+            let join = Rect {
+                x: icon.x + hw,
+                w: hw,
+                ..icon
+            };
+            marks.push((0, join, under == Some(IconHit::Join(index))));
+            if index > 0 {
+                let q = Rect {
+                    w: hw,
+                    h: hh,
+                    ..icon
+                };
+                marks.push((1, q, under == Some(IconHit::Up(index))));
+            }
+            if index + 1 < n {
+                let q = Rect {
+                    y: icon.y + hh,
+                    w: hw,
+                    h: hh,
+                    ..icon
+                };
+                marks.push((2, q, under == Some(IconHit::Down(index))));
+            }
+            for &(_, area, on) in &marks {
+                if on {
+                    shapes.rounded(s, area.outset(-2.0), 8.0, fade(MARK_GROUND, shown));
+                }
+            }
         }
         // Signal bars, top right.
         let bars_right = r.x + r.w - PAD - 6.0;
@@ -829,9 +1083,19 @@ impl ServerListScreen {
             shapes.rounded(s, bar, 1.5, color);
         }
         let Some(atlas) = atlas else { return };
-        if row.icon.is_none() {
-            row.initial
-                .centred(text, atlas, s, icon, [0.9, 0.92, 1.0, 0.55]);
+        if row.icon.is_none() && shown < 1.0 {
+            row.initial.centred(
+                text,
+                atlas,
+                s,
+                icon,
+                fade([0.9, 0.92, 1.0, 0.55], 1.0 - shown),
+            );
+        }
+        for &(k, area, on) in &marks {
+            let size = if k == 0 { 0.9 } else { 0.75 };
+            let color = fade(if on { MARK_LIT } else { MARK }, shown);
+            self.marks[k].centred_scaled(text, atlas, s, area, size, color);
         }
         let x = r.x + TEXT_X;
         // The name and message stop short of the right-hand column.
@@ -849,7 +1113,7 @@ impl ServerListScreen {
         row.name.draw_at(text, atlas, s, x, base, WHITE_TEXT);
         let status_w = runs_width(&row.status, s);
         let status_x = r.x + r.w - PAD - 6.0 - status_w;
-        let motd_right = (r.x + r.w - RIGHT).min(status_x - 12.0).max(x + 40.0);
+        let motd_right = x + motd_width(r.w, status_w);
         text.set_clip(column(motd_right));
         shapes.set_clip(column(motd_right));
         for (k, line) in row.motd.iter().enumerate() {
@@ -860,7 +1124,7 @@ impl ServerListScreen {
                 s,
                 line,
                 x,
-                r.y + 54.0 + 19.0 * k as f32,
+                r.y + 54.0 + MOTD_LINE * k as f32,
             );
         }
         text.set_clip(clip);
@@ -879,6 +1143,211 @@ mod tests {
             .map(|i| StyledText::literal(&format!("§aServer {i}\n§7second line"), Style::default()))
             .collect();
         (motd, StyledText::literal("3 / 100", Style::default()))
+    }
+
+    fn row<'a>(motd: &'a StyledText, status: &'a StyledText) -> RowView<'a> {
+        RowView {
+            name: "x",
+            motd,
+            status,
+            players: &[],
+            ping: Ping::Latency(20),
+            icon: None,
+        }
+    }
+
+    fn plain(line: &[(char, Style)]) -> String {
+        line.iter().map(|c| c.0).collect()
+    }
+
+    /// A message is broken by its column's width in the list's font, at most two lines
+    /// show, a newline breaks a line, and the colours go on across a break.
+    #[test]
+    fn messages_break_into_two_lines_by_their_columns_width() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = ServerListScreen::new(UiScale::new(1600, 900), &fonts);
+        let s = screen.scale;
+        let text = format!("Hi §6{}", "golden words ".repeat(30));
+        let long = StyledText::literal(&text, Style::default());
+        let status = StyledText::literal("3 / 100", Style::default());
+        let wide_status = StyledText::literal("123456789012 / 123456789012", Style::default());
+        let lines = StyledText::literal("§afirst\n§bsecond\nthird", Style::default());
+        screen.set_rows(
+            &fonts,
+            &[
+                row(&long, &status),
+                row(&long, &wide_status),
+                row(&lines, &status),
+            ],
+        );
+        let area_w = screen.list.area.w;
+        for (k, r) in screen.rows.iter().take(2).enumerate() {
+            let column = motd_width(area_w, runs_width(&r.status, &s));
+            assert_eq!(r.motd.len(), 2, "{k}");
+            for line in &r.motd {
+                let w = runs_width(line, &s);
+                assert!(
+                    w <= column + 1.0 && w > 0.75 * column,
+                    "{k}: {w} in {column}"
+                );
+            }
+        }
+        let narrow = motd_width(area_w, runs_width(&screen.rows[1].status, &s));
+        let column = motd_width(area_w, runs_width(&screen.rows[0].status, &s));
+        assert!(narrow < column - 40.0);
+        let split = screen.motd_split(&fonts, &long, column);
+        let narrower = screen.motd_split(&fonts, &long, narrow);
+        assert!(plain(&narrower[0]).len() < plain(&split[0]).len());
+        // The lines are the message's start, the space at the break left out; the second
+        // is gold, as the words were before the break.
+        let joined = format!("{} {}", plain(&split[0]), plain(&split[1]));
+        assert!(text.replace("§6", "").starts_with(&joined), "{joined:?}");
+        assert!(split[1].iter().all(|c| c.1.color == Some(0xFFAA00)));
+        assert_eq!(split[0][0].1.color, None);
+        // Newlines: the first two lines, in their own colours.
+        let r = &screen.rows[2];
+        assert_eq!(r.motd.len(), 2);
+        let split = screen.motd_split(&fonts, &lines, column);
+        assert_eq!([plain(&split[0]), plain(&split[1])], ["first", "second"]);
+        assert_eq!(split[1][0].1.color, Some(0x55FFFF));
+        // A message that fits is one line.
+        let short = StyledText::literal("Hello", Style::default());
+        assert_eq!(screen.motd_split(&fonts, &short, column).len(), 1);
+    }
+
+    fn screen_with(n: usize, fonts: &Fonts) -> ServerListScreen {
+        let mut screen = ServerListScreen::new(UiScale::new(1600, 900), fonts);
+        let (motd, status) = rows(n);
+        let views: Vec<RowView> = motd.iter().map(|m| row(m, &status)).collect();
+        screen.set_rows(fonts, &views);
+        screen
+    }
+
+    /// A moved row and its neighbour slide from where they were to their new places
+    /// (at once with reduced motion); the moved one is selected and scrolled to, as
+    /// `AbstractSelectionList.swap` does.
+    #[test]
+    fn moved_rows_slide_to_their_places_and_the_selection_follows() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = screen_with(20, &fonts);
+        let step = ROW_H + ROW_GAP;
+        screen.select(Some(1));
+        screen.update(1.0);
+        screen.move_row(1, 2);
+        assert_eq!(screen.selected(), Some(2));
+        assert_eq!((screen.rows[2].slide, screen.rows[1].slide), (-step, step));
+        // The selection's look went with the row.
+        assert_eq!(screen.rows[2].selected.value, 1.0);
+        screen.update(0.02);
+        assert!(screen.rows[2].slide < 0.0 && screen.rows[2].slide > -step);
+        // The row it passes fades where it is covered; the moved one is drawn last.
+        let faded = |screen: &ServerListScreen| {
+            let mut shapes = ShapeList::new();
+            let mut text = TextList::new();
+            screen.draw(&mut shapes, &mut text, None, 0.0);
+            shapes
+                .shapes()
+                .iter()
+                .filter(|s| s.clip.opacity < 1.0)
+                .count()
+        };
+        assert!(faded(&screen) > 0);
+        screen.update(1.0);
+        assert_eq!(faded(&screen), 0);
+        assert_eq!((screen.rows[2].slide, screen.rows[1].slide), (0.0, 0.0));
+        // Out of the list's end: scrolled to.
+        screen.select(Some(18));
+        screen.update(1.0);
+        screen.wheel(100.0);
+        screen.update(1.0);
+        screen.move_row(18, 19);
+        screen.update(1.0);
+        let last = screen.list.row_rect(19);
+        let area = screen.list.area;
+        assert!(last.y + last.h <= area.y + area.h + 0.01 && last.y >= area.y);
+        // Rows that are set again keep their slide.
+        screen.move_row(19, 18);
+        let (motd, status) = rows(20);
+        let views: Vec<RowView> = motd.iter().map(|m| row(m, &status)).collect();
+        screen.set_rows(&fonts, &views);
+        assert_eq!(screen.rows[18].slide, step);
+        // Reduced motion: no slide.
+        screen.list.set_reduce_motion(true);
+        screen.move_row(3, 4);
+        assert_eq!((screen.rows[3].slide, screen.rows[4].slide), (0.0, 0.0));
+        // Nothing moves past the saved servers.
+        screen.move_row(19, 20);
+        assert_eq!(screen.selected(), Some(4));
+    }
+
+    /// The icon's parts act where vanilla's do: join over its right half, up over its
+    /// upper left quarter (not on the first server), down over its lower left (not on
+    /// the last); the scanning line and LAN games have none.
+    #[test]
+    fn the_icon_joins_on_its_right_half_and_moves_on_its_left_quarters() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = screen_with(3, &fonts);
+        let lan_motd = StyledText::literal("A world", Style::default());
+        screen.set_lan(
+            &fonts,
+            &[LanView {
+                motd: &lan_motd,
+                address: "192.168.1.5:25565",
+            }],
+        );
+        let at = |screen: &ServerListScreen, i: usize, fx: f32, fy: f32| {
+            let icon = icon_rect(screen.list.row_rect(i));
+            screen.icon_hit(icon.x + fx * icon.w, icon.y + fy * icon.h)
+        };
+        assert_eq!(at(&screen, 1, 0.75, 0.25), Some(IconHit::Join(1)));
+        assert_eq!(at(&screen, 1, 0.75, 0.9), Some(IconHit::Join(1)));
+        assert_eq!(at(&screen, 1, 0.25, 0.25), Some(IconHit::Up(1)));
+        assert_eq!(at(&screen, 1, 0.25, 0.75), Some(IconHit::Down(1)));
+        assert_eq!(at(&screen, 0, 0.25, 0.25), None);
+        assert_eq!(at(&screen, 0, 0.25, 0.75), Some(IconHit::Down(0)));
+        assert_eq!(at(&screen, 2, 0.25, 0.75), None);
+        assert_eq!(at(&screen, 2, 0.25, 0.25), Some(IconHit::Up(2)));
+        assert_eq!(at(&screen, 1, 1.2, 0.5), None, "beside the icon");
+        assert_eq!(at(&screen, 3, 0.75, 0.5), None, "the scanning line");
+        assert_eq!(at(&screen, 4, 0.75, 0.5), None, "a LAN game");
+    }
+
+    /// The marks show over the icon only while the pointer is on the row: a veil, and
+    /// on a middle row all three marks; the one under the pointer is lit.
+    #[test]
+    fn the_icons_marks_show_while_the_pointer_is_on_the_row() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = screen_with(3, &fonts);
+        let mut atlas = GlyphAtlas::new(2048);
+        let mut draw = |screen: &ServerListScreen| {
+            let mut shapes = ShapeList::new();
+            let mut text = TextList::new();
+            screen.draw(&mut shapes, &mut text, Some(&atlas), 0.0);
+            let missing = text.take_missing();
+            if !missing.is_empty() {
+                atlas.add_many(&fonts, &missing);
+                text.clear();
+                shapes.clear();
+                screen.draw(&mut shapes, &mut text, Some(&atlas), 0.0);
+            }
+            (shapes.shapes().len(), text.quads().len())
+        };
+        let r = screen.list.row_rect(1);
+        screen.pointer(Some((r.x + 0.5 * r.w, r.y + 0.5 * r.h)));
+        screen.update(1.0);
+        let on = draw(&screen);
+        let icon = icon_rect(r);
+        screen.pointer(Some((icon.x + 5.0, icon.y + 5.0)));
+        screen.update(1.0);
+        let lit = draw(&screen);
+        screen.pointer(None);
+        screen.update(1.0);
+        let off = draw(&screen);
+        // A veil; the marks in place of the initial.
+        assert_eq!(on.0, off.0 + 1);
+        assert_eq!(on.1, off.1 + 3 - 1);
+        // The up mark's ground.
+        assert_eq!(lit.0, on.0 + 1);
     }
 
     #[test]

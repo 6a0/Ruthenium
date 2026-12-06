@@ -1414,7 +1414,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         });
         if let Some(script) = &mut input {
             let started = script.started();
-            let steps = script.due(Instant::now(), menu.in_world());
+            // (Without --join, it plays on the menus once they show.)
+            let ready = menu.in_world() || (opts.join.is_none() && menu.text_ready());
+            let steps = script.due(Instant::now(), ready);
             if !started && script.started() {
                 eprintln!("[ruthenium] --input: in the world");
             }
@@ -1437,7 +1439,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                         if code == 225 || code == 229 {
                             script_shift = down;
                         }
-                        keys.push((code, down, false, false, false))
+                        keys.push((code, down, false, script_shift, false))
                     }
                     Step::Button(1, down) => {
                         let (x, y) = script_pointer;

@@ -1,5 +1,6 @@
 //! `--input`: keys and mouse buttons pressed in the window as if by hand, once the world
-//! shows with no screen over it, through the same path as the window's own events
+//! shows with no screen over it (without `--join`, once the menus show), through the
+//! same path as the window's own events
 //! (development: checks of the key bindings in the running game). The window losing
 //! focus meanwhile neither lets go of keys nor pauses.
 //!
