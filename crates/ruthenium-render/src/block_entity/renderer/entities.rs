@@ -318,7 +318,7 @@ fn tnt_at(base: Affine, fuse: f32) -> Affine {
 /// Where an armour stand turned so (its yaw) is drawn, so many ticks after it was last
 /// struck (`LivingEntityRenderer.submit` with `ArmorStandRenderer.setupRotations`):
 /// struck, it wobbles for five ticks.
-fn stand_at(base: Affine, y: f32, since_hit: f32) -> Affine {
+pub(super) fn stand_at(base: Affine, y: f32, since_hit: f32) -> Affine {
     let mut at = base.rotate_y((180.0 - y) * DEGREES);
     if since_hit < 5.0 {
         let wobble = mth::sin(f64::from(since_hit / 1.5 * std::f32::consts::PI)) * 3.0;
@@ -331,7 +331,7 @@ fn stand_at(base: Affine, y: f32, since_hit: f32) -> Affine {
 /// (`ArmorStandModel.setupAnim`, `ArmorStandArmorModel.setupAnim`); whether it is
 /// shown. `own`: of the stand itself, whose arms and plate are shown as its flags say,
 /// and which has no hat.
-fn stand_part(name: &str, m: &mut Moved, s: &Stand, y: f32, own: bool) -> bool {
+pub(super) fn stand_part(name: &str, m: &mut Moved, s: &Stand, y: f32, own: bool) -> bool {
     let turn = |m: &mut Moved, part: usize| m.rotation = s.poses[part].map(|d| d * DEGREES);
     match name {
         "head" => turn(m, stand::HEAD),
@@ -1010,7 +1010,16 @@ impl BlockEntityRenderer {
             }
             if let Some(mob) = e.mob.as_deref() {
                 let shadow = self.add_mob(
-                    e, mob, frame, partial, from, away, light, atlases, atlas_size, textures, table,
+                    e,
+                    mob,
+                    frame,
+                    partial,
+                    from,
+                    away,
+                    light,
+                    atlases,
+                    textures,
+                    Some((table, atlas_size)),
                 );
                 if let Some((radius, strength)) = shadow {
                     self.add_shadow(
@@ -1174,77 +1183,8 @@ impl BlockEntityRenderer {
                     let (y, _) = turned(e, partial);
                     let since_hit = frame.game_time.saturating_sub(s.last_hit) as f32 + partial;
                     let at = stand_at(base, y, since_hit);
-                    let model = Model::ArmorStand { small: s.small };
-                    // One that is not seen is not drawn, but for what it wears and holds.
-                    if e.flags & shared::INVISIBLE == 0
-                        && let Some(texture) = usable(self, ARMOR_STAND)
-                    {
-                        self.add_model(
-                            model,
-                            at,
-                            (CUTOUT_FACES, texture, WHITE, Glint::None),
-                            light,
-                            |name, m| stand_part(name, m, s, y, true),
-                        );
-                    }
-                    for place in [1, 2, 3, 0] {
-                        let piece = Model::StandArmour {
-                            small: s.small,
-                            piece: place as u8,
-                        };
-                        self.add_worn(
-                            (at, piece),
-                            &|name, m| stand_part(name, m, s, y, false),
-                            place,
-                            &s.worn[place],
-                            light,
-                            textures,
-                        );
-                    }
-                    // `CustomHeadLayer`: skulls and non-armour head items (pumpkins, etc.).
-                    if !s.worn[0].is_empty()
-                        && let Some(on_head) =
-                            self.models.part_transform(model, "head", |name, m| {
-                                stand_part(name, m, s, y, true);
-                            })
-                    {
-                        self.add_head_item(
-                            at.then_inner(on_head),
-                            &s.worn[0],
-                            0.0,
-                            light,
-                            atlases,
-                            textures,
-                        );
-                    }
-                    // `WingsLayer`: elytra on the armour stand's back.
-                    if !s.worn[1].is_empty() {
-                        self.add_wings(
-                            at,
-                            &s.worn[1],
-                            s.small,
-                            false,
-                            s.elytra.at(partial),
-                            None,
-                            light,
-                            textures,
-                        );
-                    }
-                    for (left, stack) in [(false, &s.held[0]), (true, &s.held[1])] {
-                        if stack.is_empty() {
-                            continue;
-                        }
-                        let arm = if left { "left_arm" } else { "right_arm" };
-                        let on_arm = self.models.part_transform(model, arm, |name, m| {
-                            stand_part(name, m, s, y, true);
-                        });
-                        let Some(on_arm) = on_arm else {
-                            continue;
-                        };
-                        let how = HeldHow { left, ..UNHELD };
-                        let hand = hand_at(at, on_arm, left);
-                        let _ = self.add_held_at(stack, hand, how, light, atlases, textures);
-                    }
+                    let seen = e.flags & shared::INVISIBLE == 0;
+                    self.add_armour_stand(s, at, y, seen, partial, light, atlases, textures);
                 }
                 Look::Boat(b) => {
                     self.add_boat(e, b, base, partial, light, textures);
@@ -1891,6 +1831,94 @@ impl BlockEntityRenderer {
     /// the item's own x, y and z): its tumble brought to `clock` (none while the game is
     /// frozen) by how it moved in its last tick, begun when it is first seen. `yaw` is
     /// its own (`bobOffs`, random for each item), which one first seen lying keeps.
+    /// Gathers an armour stand placed at `at` (from [`stand_at`]) with what it wears
+    /// and holds (`ArmorStandRenderer` with its layers); `y`: its yaw (`yRot`), which
+    /// its base plate is turned back by; `seen`: the stand itself is drawn (one that is
+    /// invisible is not, but for what it wears and holds).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_armour_stand(
+        &mut self,
+        s: &Stand,
+        at: Affine,
+        y: f32,
+        seen: bool,
+        partial: f32,
+        light: u32,
+        atlases: Atlases,
+        textures: &TextureTable,
+    ) {
+        let model = Model::ArmorStand { small: s.small };
+        if seen
+            && let Some(texture) =
+                (self.textures.get(ARMOR_STAND).copied()).filter(|t| textures.is_ready(*t))
+        {
+            self.add_model(
+                model,
+                at,
+                (CUTOUT_FACES, texture, WHITE, Glint::None),
+                light,
+                |name, m| stand_part(name, m, s, y, true),
+            );
+        }
+        for place in [1, 2, 3, 0] {
+            let piece = Model::StandArmour {
+                small: s.small,
+                piece: place as u8,
+            };
+            self.add_worn(
+                (at, piece),
+                &|name, m| stand_part(name, m, s, y, false),
+                place,
+                &s.worn[place],
+                light,
+                textures,
+            );
+        }
+        // `CustomHeadLayer`: skulls and non-armour head items (pumpkins, etc.).
+        if !s.worn[0].is_empty()
+            && let Some(on_head) = self.models.part_transform(model, "head", |name, m| {
+                stand_part(name, m, s, y, true);
+            })
+        {
+            self.add_head_item(
+                at.then_inner(on_head),
+                &s.worn[0],
+                0.0,
+                light,
+                atlases,
+                textures,
+            );
+        }
+        // `WingsLayer`: elytra on the armour stand's back.
+        if !s.worn[1].is_empty() {
+            self.add_wings(
+                at,
+                &s.worn[1],
+                s.small,
+                false,
+                s.elytra.at(partial),
+                None,
+                light,
+                textures,
+            );
+        }
+        for (left, stack) in [(false, &s.held[0]), (true, &s.held[1])] {
+            if stack.is_empty() {
+                continue;
+            }
+            let arm = if left { "left_arm" } else { "right_arm" };
+            let on_arm = self.models.part_transform(model, arm, |name, m| {
+                stand_part(name, m, s, y, true);
+            });
+            let Some(on_arm) = on_arm else {
+                continue;
+            };
+            let how = HeldHow { left, ..UNHELD };
+            let hand = hand_at(at, on_arm, left);
+            let _ = self.add_held_at(stack, hand, how, light, atlases, textures);
+        }
+    }
+
     fn item_physics_turn(
         &mut self,
         e: &EntityRecord,
@@ -2256,7 +2284,7 @@ impl BlockEntityRenderer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn record(size: [f32; 2], age: i32) -> EntityRecord {
@@ -2439,7 +2467,7 @@ mod tests {
     use crate::terrain::CameraPose;
 
     /// The models with the game's parts where they rest, and no faces.
-    fn models() -> ModelSet {
+    pub(crate) fn models() -> ModelSet {
         fn build(model: &str, path: &str) -> LayerPart {
             let rest = |p: &&(&str, &str, [f32; 9])| p.0 == model;
             let (_, _, n) = golden::REST
@@ -2489,7 +2517,7 @@ mod tests {
         ModelSet::new(&layers.into_iter().collect()).unwrap()
     }
 
-    fn close(got: Affine, want: &[f32; 12], what: &str) {
+    pub(crate) fn close(got: Affine, want: &[f32; 12], what: &str) {
         for (i, (g, w)) in got.0.as_flattened().iter().zip(want).enumerate() {
             assert!(
                 (g - w).abs() < 2e-4,
@@ -2499,7 +2527,7 @@ mod tests {
     }
 
     /// A posed model's parts against the game's, each found by the last name of its path.
-    fn parts_are(
+    pub(crate) fn parts_are(
         set: &ModelSet,
         model: Model,
         at: Affine,

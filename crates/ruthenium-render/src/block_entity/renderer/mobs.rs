@@ -2241,7 +2241,9 @@ impl BlockEntityRenderer {
     }
 
     /// Gathers one living mob into `instances`, overlays, equipment, and shadow; returns
-    /// `(shadow_radius, shadow_strength)` if the mob casts a shadow.
+    /// `(shadow_radius, shadow_strength)` if the mob casts a shadow. `blocks`: the block
+    /// table and the block atlas's size, for the blocks some mobs carry (an enderman's, a
+    /// snow golem's pumpkin), which are left out without them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_mob(
         &mut self,
@@ -2253,9 +2255,8 @@ impl BlockEntityRenderer {
         away: f64,
         base_light: u32,
         atlases: Atlases,
-        atlas_size: [f32; 2],
         textures: &TextureTable,
-        table: &BlockTable,
+        blocks: Option<(&BlockTable, [f32; 2])>,
     ) -> Option<(f32, f32)> {
         let spec = spec_of(e.entity_type)?;
         let age = e.age as f32 + partial;
@@ -2623,6 +2624,7 @@ impl BlockEntityRenderer {
                 // `CarriedBlockLayer`.
                 if let MobExtra::Enderman { carry, .. } = mob.extra
                     && carry != 0
+                    && let Some((table, atlas_size)) = blocks
                 {
                     let carry_at = at
                         .translate([0.0, 0.6875, -0.75])
@@ -2859,7 +2861,9 @@ impl BlockEntityRenderer {
                         .translate([-0.5, -0.5, -0.5]);
                     // Carved pumpkin default block state id via block name lookup in `table`
                     // (fallback: use `minecraft:carved_pumpkin` item stack in head context).
-                    if let Some(state) = carved_pumpkin_state() {
+                    if let Some(state) = carved_pumpkin_state()
+                        && let Some((table, atlas_size)) = blocks
+                    {
                         self.add_block_at(
                             state, pumpkin_at, light, table, atlases, atlas_size, textures,
                         );
