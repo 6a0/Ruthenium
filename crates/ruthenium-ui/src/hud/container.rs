@@ -23,9 +23,12 @@ use ruthenium_assets::meta::GuiScaling;
 use ruthenium_javamath::mth;
 
 mod creative;
+mod map;
 mod stations;
 mod tooltip;
 mod work;
+
+pub use self::map::{MapDecorationSprites, MapPictures, shown_map};
 
 /// The titles' colour (`-12566464`).
 const LABEL: u32 = 0xFF40_4040;
@@ -98,6 +101,8 @@ pub struct ContainerDraw<'a> {
     pub alt_font: Option<&'a Font>,
     /// Ruthenium's Container Preview, while it is on.
     pub preview: Option<super::ContainerPreviewStyle>,
+    /// The maps the screen can show (the cartography table's), if it is given them.
+    pub map_pictures: Option<MapPictures<'a>>,
 }
 
 /// The picture a kind's window is drawn from (`textures/gui/container/<name>.png`).

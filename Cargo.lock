@@ -2622,6 +2622,7 @@ dependencies = [
  "rayon",
  "rustybuzz",
  "ruthenium-assets",
+ "ruthenium-data",
  "ruthenium-javamath",
  "ruthenium-protocol",
  "ruthenium-sim",

@@ -702,6 +702,26 @@ impl HudLayout {
         (t.color, t.shadow) = (color, shadow);
     }
 
+    /// A styled line from `(x, y)`, `scale` times as large, both of any size (a map
+    /// decoration's name).
+    pub(super) fn map_text(
+        &mut self,
+        line: &Arc<TextLine>,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: u32,
+        shadow: bool,
+    ) {
+        if color >> 24 == 0 || line.chars.is_empty() {
+            return;
+        }
+        let t = self.next_text();
+        t.line = Some(line.clone());
+        (t.x, t.y, t.scale) = (x, y, scale);
+        (t.color, t.shadow) = (color, shadow);
+    }
+
     fn plain(&mut self, line: &Arc<TextLine>, x: i32, y: i32, color: u32, shadow: bool) {
         self.styled(line, [0, 0], 1, x, y, color, shadow);
     }

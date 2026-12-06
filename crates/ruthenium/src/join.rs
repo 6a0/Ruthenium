@@ -576,6 +576,13 @@ pub fn load_world_assets_from(
             .inspect_err(|e| eprintln!("[ruthenium] no GUI atlas, so no HUD: {e}"))
             .ok()
     });
+    // The marks on maps, drawn texel by texel (see ruthenium_ui's map module).
+    let map_decorations = ruthenium_assets::atlas::atlas_def("map_decorations").and_then(|def| {
+        ruthenium_assets::atlas::build(resources, def, &options)
+            .inspect_err(|e| eprintln!("[ruthenium] no map decorations: {e}"))
+            .ok()
+            .map(|a| ruthenium_ui::hud::MapDecorationSprites::from_atlas(&a))
+    });
     // The cracks in a block being broken, a picture for each stage.
     let cracks = (0..ruthenium_render::CRACK_STAGES)
         .map(|stage| {
@@ -613,6 +620,7 @@ pub fn load_world_assets_from(
             })
             .collect(),
         particles,
+        map_decorations,
     })
 }
 

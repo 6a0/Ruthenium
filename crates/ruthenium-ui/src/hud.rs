@@ -33,6 +33,7 @@ pub use self::chat_hits::{ChatFind, ChatHits, ChatHover, ChatPose, ChatTip, Edit
 pub use self::container::{
     BACKGROUNDS, ContainerDraw, MENU_BACKGROUND, background_name, background_path, view_background,
 };
+pub use self::container::{MapDecorationSprites, MapPictures, shown_map};
 pub use self::crosshair::{
     CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
     CrosshairStyle, IndicatorStyle,

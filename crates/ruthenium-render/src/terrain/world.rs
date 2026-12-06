@@ -330,6 +330,9 @@ pub struct WorldAssets {
     pub containers: Vec<(String, crate::sky::SkyImage)>,
     /// What particles are drawn from; without it they are not drawn.
     pub particles: Option<ruthenium_assets::particle::ParticleSprites>,
+    /// The map decorations' sprites (the `map_decorations` atlas); without them a map
+    /// in a GUI shows none.
+    pub map_decorations: Option<ruthenium_ui::hud::MapDecorationSprites>,
 }
 
 /// The indices of quads as two triangles each, sharing the diagonal from a quad's first

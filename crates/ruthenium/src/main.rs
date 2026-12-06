@@ -168,6 +168,9 @@ With no command, opens the game window. Options:
   --block-entities <on|off>
                          whether chests, shulker boxes, skulls and banners are drawn
                          (on, the default); off, to measure it against
+  --map-pictures <on|off>
+                         whether the maps a GUI shows (the cartography table's) are
+                         drawn (on, the default); off, to measure it against
   --players <on|off>     whether other players and mannequins are drawn (on, the
                          default); off, to measure it against
   --entities <on|off>    whether dropped and thrown items, arrows, experience orbs,

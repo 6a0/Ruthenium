@@ -23,4 +23,5 @@ ruthenium-protocol = { path = "../ruthenium-protocol" }
 ruthenium-sim = { path = "../ruthenium-sim" }
 
 [dev-dependencies]
+ruthenium-data = { path = "../ruthenium-data" }
 serde_json = "1.0.154"

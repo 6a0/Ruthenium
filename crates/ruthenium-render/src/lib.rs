@@ -603,6 +603,7 @@ struct Rest {
     gui: Option<ruthenium_assets::atlas::Atlas>,
     vignette: Option<SkyImage>,
     containers: Vec<(String, SkyImage)>,
+    map_decorations: Option<ruthenium_ui::hud::MapDecorationSprites>,
 }
 
 impl Rest {
@@ -614,6 +615,7 @@ impl Rest {
             gui: assets.gui.take(),
             vignette: assets.vignette.take(),
             containers: std::mem::take(&mut assets.containers),
+            map_decorations: assets.map_decorations.take(),
         }
     }
 }
@@ -680,6 +682,8 @@ pub struct Renderer {
     /// The block entities' models and pictures, with them; and whether they are drawn.
     block_entities: Option<BlockEntityRenderer>,
     show_block_entities: bool,
+    /// Whether the maps a GUI shows are drawn (`--map-pictures`).
+    map_pictures: bool,
     /// Whether players are drawn.
     show_players: bool,
     /// Whether the entities that are neither avatars nor mobs are drawn.
@@ -864,6 +868,7 @@ impl Renderer {
             weather_time: None,
             block_entities: None,
             show_block_entities: true,
+            map_pictures: true,
             show_players: true,
             show_entities: true,
             show_gui_entities: true,
@@ -1109,6 +1114,7 @@ impl Renderer {
         // Without the GUI's sprites there is no HUD.
         self.hud = rest.gui.map(|atlas| {
             let mut hud = hud::Hud::new(atlas, rest.vignette, rest.containers);
+            hud.map_decorations_set(rest.map_decorations);
             hud.nick_set(self.nick.as_ref());
             hud.set_gui_book_shown(self.gui_book_shown);
             hud
@@ -1216,9 +1222,11 @@ impl Renderer {
         }
         let vignette = assets.vignette.take();
         let containers = std::mem::take(&mut assets.containers);
+        let map_decorations = assets.map_decorations.take();
         let old = self.hud.take();
         self.hud = assets.gui.take().map(|atlas| {
             let mut hud = hud::Hud::new(atlas, vignette, containers);
+            hud.map_decorations_set(map_decorations);
             if let Some(old) = &old {
                 hud.continue_from(old);
             }
@@ -1359,6 +1367,12 @@ impl Renderer {
 
     pub fn block_entities(&self) -> bool {
         self.show_block_entities
+    }
+
+    /// Whether the maps a GUI shows (the cartography table's) are drawn: their pictures
+    /// made and their decorations laid out (they are unless said otherwise).
+    pub fn set_map_pictures(&mut self, on: bool) {
+        self.map_pictures = on;
     }
 
     /// Whether other players and mannequins are drawn (they are unless said otherwise).
@@ -2417,6 +2431,15 @@ impl Renderer {
                 }
                 if let Some(hud) = &mut self.hud {
                     hud.stage(&mut self.textures, &mut self.uploads);
+                    let shown = (self.container_screen.as_ref())
+                        .and_then(|(v, _)| ruthenium_ui::hud::shown_map(v));
+                    hud.map_stage(
+                        &w.frame.maps,
+                        shown,
+                        self.map_pictures,
+                        &mut self.textures,
+                        &mut self.uploads,
+                    );
                 }
                 self.world_times.stage_ns = started.elapsed().as_nanos() as u64;
                 let front = match (&look.water, self.underwater) {

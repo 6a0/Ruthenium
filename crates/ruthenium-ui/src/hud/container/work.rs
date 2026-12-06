@@ -2,8 +2,9 @@
 //! `LoomScreen`, `CartographyTableScreen`, `CrafterScreen`, `MerchantScreen`): what each
 //! draws over and beside the slots, laid out as vanilla lays it out.
 //!
-//! Left out until their renderers exist: the smithing table's armour stand, the loom's
-//! banner and its patterns' pictures, and the cartography table's maps.
+//! Left out until their renderers exist: the smithing table's armour stand, and the loom's
+//! banner and its patterns' pictures. The cartography table's maps are drawn by
+//! [`super::map`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -21,6 +22,8 @@ use super::super::{HudLayout, HudSprites, WHITE, text_width};
 use super::{ContainerDraw, LABEL};
 use crate::draw::SpriteInfo;
 
+/// `CartographyTableScreen.ERROR_SPRITE`.
+const CARTOGRAPHY_ERROR: &str = "container/cartography_table/error";
 /// `AnvilScreen`'s cost colours and the ground under it (`1325400064`).
 const COST_OK: u32 = 0xFF80_FF20;
 const COST_BAD: u32 = 0xFFFF_6060;
@@ -294,7 +297,7 @@ impl HudLayout {
             }
             (KindState::Stonecutter(st), _) => self.stonecutter(sprites, &a, st, stacks),
             (KindState::Loom(l), _) => self.loom(sprites, &a, l),
-            (KindState::Cartography, _) => self.cartography(sprites, &a),
+            (KindState::Cartography, _) => self.cartography(sprites, font, lang, memory, d, &a),
             (KindState::Merchant(t), _) => {
                 self.merchant(sprites, font, lang, memory, &a, t, stacks)
             }
@@ -508,7 +511,17 @@ impl HudLayout {
         }
     }
 
-    fn cartography(&mut self, sprites: &HudSprites, a: &At<'_>) {
+    /// `CartographyTableScreen.extractBackground` past the window's picture: the error
+    /// and the map the result would be (`extractResultingMap`).
+    fn cartography(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        lang: &dyn Lang,
+        memory: &mut HudMemory,
+        d: &ContainerDraw<'_>,
+        a: &At<'_>,
+    ) {
         let (xo, yo) = (a.left, a.top);
         let addition =
             a.v.stacks
@@ -517,9 +530,30 @@ impl HudLayout {
         let duplication = addition == "minecraft:map";
         let scaling = addition == "minecraft:paper";
         let locking = addition == "minecraft:glass_pane";
-        // (Without the map's data, as before the server sends it: not locked, no error,
-        // and no map drawn: there is no map renderer yet.)
-        let locked = false;
+        let map = a.v.stacks.first();
+        let id = map.and_then(ruthenium_sim::map::map_id);
+        // (`MapItem.getSavedData`: the level's, as the server last sent it.)
+        let data = id.zip(d.map_pictures).and_then(|(id, p)| p.maps.get(id));
+        let mut locked = false;
+        if let (Some(map), Some(data)) = (map, data) {
+            if data.locked {
+                locked = true;
+                if scaling || locking {
+                    self.sprite(sprites, CARTOGRAPHY_ERROR, xo + 35, yo + 31, 28, 21, WHITE);
+                }
+            }
+            let extendable = a.w.data.item_is(map, "minecraft:extendable_maps");
+            if scaling && (!extendable || data.scale >= ruthenium_sim::map::MAX_SCALE) {
+                locked = true;
+                self.sprite(sprites, CARTOGRAPHY_ERROR, xo + 35, yo + 31, 28, 21, WHITE);
+            }
+        }
+        // `extractMap`: only a map whose data is there.
+        let mut picture = |l: &mut HudLayout, place: (i32, i32, f32), later: bool| {
+            if let (Some(id), Some(data), Some(p)) = (id, data, d.map_pictures.as_ref()) {
+                l.map_picture(font, lang, memory, p, id, data, place, later);
+            }
+        };
         if scaling && !locked {
             self.sprite(
                 sprites,
@@ -530,6 +564,7 @@ impl HudLayout {
                 66,
                 WHITE,
             );
+            picture(self, (xo + 85, yo + 31, 0.226), false);
         } else if duplication {
             self.sprite(
                 sprites,
@@ -540,15 +575,14 @@ impl HudLayout {
                 66,
                 WHITE,
             );
-            self.sprite(
-                sprites,
-                "container/cartography_table/duplicated_map",
-                xo + 67,
-                yo + 13 + 16,
-                50,
-                66,
-                WHITE,
-            );
+            picture(self, (xo + 86, yo + 16, 0.34), false);
+            // `nextStratum`: over the first map's names.
+            let s = sprites
+                .container
+                .work
+                .get("container/cartography_table/duplicated_map");
+            (self.over).blit(s, sprites.texture, xo + 67, yo + 13 + 16, 50, 66, WHITE);
+            picture(self, (xo + 70, yo + 32, 0.34), true);
         } else if locking {
             self.sprite(
                 sprites,
@@ -559,6 +593,7 @@ impl HudLayout {
                 66,
                 WHITE,
             );
+            picture(self, (xo + 71, yo + 17, 0.45), false);
             self.sprite(
                 sprites,
                 "container/cartography_table/locked",
@@ -578,6 +613,7 @@ impl HudLayout {
                 66,
                 WHITE,
             );
+            picture(self, (xo + 71, yo + 17, 0.45), false);
         }
     }
 

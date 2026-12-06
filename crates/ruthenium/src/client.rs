@@ -211,6 +211,8 @@ pub struct Options {
     pub face_culling: Option<bool>,
     /// Whether block entities (chests, skulls, banners, the text of signs) are drawn (the default).
     pub block_entities: Option<bool>,
+    /// Whether the maps a GUI shows are drawn (the default).
+    pub map_pictures: Option<bool>,
     pub players: Option<bool>,
     /// Whether dropped and thrown items, arrows, orbs and the like are drawn (the
     /// default).
@@ -341,6 +343,7 @@ impl Options {
             translucent: None,
             face_culling: None,
             block_entities: None,
+            map_pictures: None,
             players: None,
             entities: None,
             gui_entities: None,
@@ -629,7 +632,7 @@ impl Options {
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
                 | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--gui-entities" => {
+                | "--gui-entities" | "--map-pictures" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -641,6 +644,7 @@ impl Options {
                         "--animations" => o.animations = Some(on),
                         "--fov-effects" => o.fov_effects = Some(on),
                         "--block-entities" => o.block_entities = Some(on),
+                        "--map-pictures" => o.map_pictures = Some(on),
                         "--players" => o.players = Some(on),
                         "--entities" => o.entities = Some(on),
                         "--gui-entities" => o.gui_entities = Some(on),
@@ -1160,6 +1164,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.block_entities {
         renderer.set_block_entities(on);
+    }
+    if let Some(on) = opts.map_pictures {
+        renderer.set_map_pictures(on);
     }
     if let Some(on) = opts.players {
         renderer.set_players(on);

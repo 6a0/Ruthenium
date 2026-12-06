@@ -466,6 +466,15 @@ pub(crate) struct Hud {
     /// Container screens draw their entities beside the slots, the mount and the
     /// smithing table's armour stand (a dev flag turns them off).
     gui_entity_shown: bool,
+    /// The maps' pictures on the GPU (`MapTextureManager`): each map's id, texture and
+    /// the version of its colours it shows, all of the level's maps of `map_store`.
+    map_textures: Vec<(i32, TextureId, u64)>,
+    map_store: u64,
+    /// This frame's pictures ready to draw: the map's id and the texture's index.
+    map_ready: Vec<(i32, u32)>,
+    /// The decorations' sprites, and whether maps are drawn at all (`--map-pictures`).
+    map_decorations: Option<ruthenium_ui::hud::MapDecorationSprites>,
+    map_pictures: bool,
 }
 
 /// An item a menu shows over the world: the stack, the square it fills (pixels from the
@@ -654,6 +663,80 @@ impl Hud {
             menu_drawn: Vec::new(),
             gui_book_shown: true,
             gui_entity_shown: true,
+            map_textures: Vec::new(),
+            map_store: 0,
+            map_ready: Vec::new(),
+            map_decorations: None,
+            map_pictures: true,
+        }
+    }
+
+    /// The map decorations' sprites a map in a GUI is drawn with.
+    pub fn map_decorations_set(
+        &mut self,
+        sprites: Option<ruthenium_ui::hud::MapDecorationSprites>,
+    ) {
+        self.map_decorations = sprites;
+    }
+
+    /// `MapTextureManager.prepareMapTexture` for the map a container screen shows
+    /// (`shown`): its picture is made the first time, and made again whole when its
+    /// colours changed (`MapInstance.updateTextureIfNeeded`); the pictures go with the
+    /// level's maps (`resetData`). `on`: whether maps are drawn at all. Before the
+    /// frame's `UploadRing::record`.
+    pub fn map_stage(
+        &mut self,
+        maps: &ruthenium_sim::map::MapsView,
+        shown: Option<i32>,
+        on: bool,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+    ) {
+        self.map_pictures = on;
+        if maps.store != self.map_store {
+            for (_, t, _) in self.map_textures.drain(..) {
+                textures.destroy(t);
+            }
+            self.map_store = maps.store;
+        }
+        let Some((id, data)) = shown
+            .filter(|_| on)
+            .and_then(|id| Some((id, maps.get(id)?)))
+        else {
+            return;
+        };
+        let side = ruthenium_sim::map::MAP_SIZE as u32;
+        match self.map_textures.iter_mut().find(|(m, ..)| *m == id) {
+            Some((_, t, version)) => {
+                if *version == data.version || !textures.is_ready(*t) {
+                    return;
+                }
+                let region = ruthenium_gpu::ImageRegion {
+                    mip: 0,
+                    x: 0,
+                    y: 0,
+                    width: side,
+                    height: side,
+                };
+                // (A full ring: next frame.)
+                if textures
+                    .update(uploads, *t, &[(region, &data.rgba())])
+                    .is_ok()
+                {
+                    *version = data.version;
+                }
+            }
+            None => {
+                let made = textures.create_with(
+                    uploads,
+                    TextureDesc::rgba8(side, side),
+                    &[&data.rgba()],
+                    Arrival::NextFrame,
+                );
+                if let Ok(t) = made {
+                    self.map_textures.push((id, t, data.version));
+                }
+            }
         }
     }
 
@@ -959,7 +1042,8 @@ impl Hud {
             .map(|(id, _)| id)
             .into_iter()
             .chain(self.vignette_picture)
-            .chain(self.containers.into_iter().map(|(_, id)| id));
+            .chain(self.containers.into_iter().map(|(_, id)| id))
+            .chain(self.map_textures.into_iter().map(|(_, id, _)| id));
         for id in ids {
             textures.destroy(id);
         }
@@ -1099,6 +1183,11 @@ impl Hud {
                 s.memory.nick_set(nick);
                 Box::new(s)
             });
+            self.map_ready.clear();
+            if self.map_pictures {
+                let ready = self.map_textures.iter().filter(|m| textures.is_ready(m.1));
+                (self.map_ready).extend(ready.map(|(id, t, _)| (*id, t.index())));
+            }
             let draw = ContainerDraw {
                 view,
                 width: scale.width as i32,
@@ -1108,6 +1197,11 @@ impl Hud {
                 partial,
                 alt_font: Some(models.alt_font()),
                 preview: params.options.container_preview,
+                map_pictures: Some(ruthenium_ui::hud::MapPictures {
+                    maps: &frame.maps,
+                    textures: &self.map_ready,
+                    decorations: (self.map_decorations.as_ref()).filter(|_| self.map_pictures),
+                }),
             };
             let lang = WithKeys {
                 lang: models.lang(),

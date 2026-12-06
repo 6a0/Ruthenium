@@ -956,6 +956,7 @@ mod tests {
             partial: 0.0,
             alt_font: Some(&alt),
             preview,
+            map_pictures: None,
         };
         layout.container(
             &sprites,
@@ -1414,5 +1415,305 @@ mod tests {
         let v = view(Kind::Mount(nautilus), Vec::new(), None);
         let (l, _) = draw(&names, &v, (0, 0));
         assert!(names.of(&l.under, "container/horse/chest_slots").is_empty());
+    }
+    /// A stack of the item named `name` (registry id `item`), with `map_id` `map`.
+    fn map_stack(name: &'static str, item: i32, map: Option<i32>) -> Stack {
+        use ruthenium_data::v26_3::registries::DataComponentType;
+        use ruthenium_protocol::item::{Component, ComponentPatch};
+        let kind = DataComponentType::MapId.id() as i32;
+        let added = map.map(|m| {
+            let mut data = Vec::new();
+            ruthenium_protocol::wire::write_varint(&mut data, m);
+            (kind, Component::Other { kind, data })
+        });
+        Stack {
+            identity: 1,
+            item,
+            count: 1,
+            patch: Arc::new(ComponentPatch {
+                added: added.into_iter().collect(),
+                ..ComponentPatch::default()
+            }),
+            c: Arc::new(ruthenium_sim::item::Components {
+                name,
+                ..Default::default()
+            }),
+        }
+    }
+
+    const FILLED_MAP: i32 = 1000;
+
+    /// A cartography table with map 5 (of scale `scale`, `locked`) in its first slot
+    /// and `addition` in its second; the map is extendable unless `fixed`.
+    fn cartography(addition: Option<&'static str>, fixed: bool) -> ContainerView {
+        use ruthenium_sim::menu::work::{self, Station};
+        let mut v = view(Kind::Station(Station::Cartography), Vec::new(), None);
+        v.stacks[0] = map_stack("minecraft:filled_map", FILLED_MAP, Some(5));
+        if let Some(name) = addition {
+            v.stacks[1] = map_stack(name, 2, None);
+        }
+        let mut w = work::State::new(Station::Cartography, 1);
+        let mut tags = std::collections::HashMap::new();
+        let extendable = if fixed { vec![] } else { vec![FILLED_MAP] };
+        tags.insert("minecraft:extendable_maps".to_owned(), extendable);
+        w.data = Arc::new(work::WorkData {
+            tags: [("minecraft:item".to_owned(), tags)].into(),
+            ..Default::default()
+        });
+        v.work = Some(Arc::new(w));
+        v
+    }
+
+    /// Map 5's data: a player's mark (not drawn in the GUI, as on a framed map) and a
+    /// frame's at the middle, and a banner named "Base" at (20, -40), turned a half.
+    fn maps(scale: i8, locked: bool) -> ruthenium_sim::map::MapsView {
+        use ruthenium_data::v26_3::registries::MapDecorationType as T;
+        use ruthenium_sim::map::{Decoration, MapData};
+        let mut data = MapData::for_client(scale, locked);
+        let mark = |kind, x, y, rot, name: Option<&str>| Decoration {
+            kind,
+            x,
+            y,
+            rot,
+            name: name.map(|n| Arc::new(Tag::String(n.into()))),
+        };
+        data.decorations = vec![
+            mark(T::Player, 0, 0, 0, None),
+            mark(T::Frame, 0, 0, 0, None),
+            mark(T::BannerRed, 20, -40, 8, Some("Base")),
+        ];
+        ruthenium_sim::map::MapsView {
+            store: 1,
+            maps: [(5, Arc::new(data))].into(),
+        }
+    }
+
+    /// Lays out a cartography table whose map's picture is texture 9, with one-texel
+    /// decoration sprites (the player's red, the banner's blue).
+    fn draw_cartography(
+        names: &Names,
+        v: &ContainerView,
+        maps: &ruthenium_sim::map::MapsView,
+    ) -> (HudLayout, (i32, i32)) {
+        let sprites = names.sprites();
+        let font = font();
+        let decorations = crate::hud::MapDecorationSprites::of(&[
+            ("player", 1, 1, vec![0xFFFF_0000]),
+            ("frame", 1, 1, vec![0xFF00_FF00]),
+            ("red_banner", 1, 1, vec![0xFF00_00FF]),
+        ]);
+        let mut layout = HudLayout::default();
+        let d = ContainerDraw {
+            view: v,
+            width: 400,
+            height: 300,
+            mouse: (0, 0),
+            background: Some(3),
+            partial: 0.0,
+            alt_font: None,
+            preview: None,
+            map_pictures: Some(crate::hud::MapPictures {
+                maps,
+                textures: &[(5, 9)],
+                decorations: Some(&decorations),
+            }),
+        };
+        layout.container(
+            &sprites,
+            &font,
+            &(),
+            &mut HudMemory::default(),
+            &d,
+            &mut Vec::new(),
+            &mut HudLayout::default(),
+        );
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        (layout, corner)
+    }
+
+    /// The map pictures' quads (texture 9) of a list: left, top, side.
+    fn map_quads(list: &DrawList) -> Vec<[f32; 3]> {
+        (list.quads().iter())
+            .filter(|q| q.texture == 9)
+            .map(|q| [q.rect[0], q.rect[1], q.rect[2] - q.rect[0]])
+            .collect()
+    }
+
+    /// `CartographyTableScreen.extractResultingMap`: each way the table can show its
+    /// result, with the map at its place and scale; the second copy of a duplicated map
+    /// is a stratum higher, over the first's names.
+    #[test]
+    fn the_cartography_table_shows_the_resulting_map() {
+        let maps = maps(0, false);
+        let near = |a: &[[f32; 3]], b: &[[f32; 3]]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3))
+        };
+        let names = Names(RefCell::new(Vec::new()));
+        let (l, (x, y)) = draw_cartography(&names, &cartography(None, false), &maps);
+        let (xf, yf) = (x as f32, y as f32);
+        assert_eq!(
+            names.of(&l.under, "container/cartography_table/map"),
+            [[x + 67, y + 13, 66, 66]]
+        );
+        assert!(near(
+            &map_quads(&l.under),
+            &[[xf + 71.0, yf + 17.0, 128.0 * 0.45]]
+        ));
+        assert!(
+            names
+                .of(&l.under, "container/cartography_table/error")
+                .is_empty()
+        );
+
+        let names = Names(RefCell::new(Vec::new()));
+        let (l, _) = draw_cartography(&names, &cartography(Some("minecraft:paper"), false), &maps);
+        assert_eq!(
+            names.of(&l.under, "container/cartography_table/scaled_map"),
+            [[x + 67, y + 13, 66, 66]]
+        );
+        assert!(near(
+            &map_quads(&l.under),
+            &[[xf + 85.0, yf + 31.0, 128.0 * 0.226]]
+        ));
+
+        let names = Names(RefCell::new(Vec::new()));
+        let (l, _) = draw_cartography(&names, &cartography(Some("minecraft:map"), false), &maps);
+        let dup = "container/cartography_table/duplicated_map";
+        assert_eq!(names.of(&l.under, dup), [[x + 83, y + 13, 50, 66]]);
+        assert_eq!(names.of(&l.over, dup), [[x + 67, y + 29, 50, 66]]);
+        assert!(near(
+            &map_quads(&l.under),
+            &[[xf + 86.0, yf + 16.0, 128.0 * 0.34]]
+        ));
+        assert!(near(
+            &map_quads(&l.over),
+            &[[xf + 70.0, yf + 32.0, 128.0 * 0.34]]
+        ));
+        // The first copy's name lies under the second copy's window.
+        let first_name = l.texts[..l.texts_used].iter().map(|t| t.at).min().unwrap();
+        let second_window = (l.over.quads().iter())
+            .position(|q| q.texture == 7)
+            .unwrap();
+        assert!(first_name <= second_window);
+
+        let names = Names(RefCell::new(Vec::new()));
+        let (l, _) = draw_cartography(
+            &names,
+            &cartography(Some("minecraft:glass_pane"), false),
+            &maps,
+        );
+        assert_eq!(
+            names.of(&l.under, "container/cartography_table/map"),
+            [[x + 67, y + 13, 66, 66]]
+        );
+        assert_eq!(
+            names.of(&l.under, "container/cartography_table/locked"),
+            [[x + 118, y + 60, 10, 14]]
+        );
+        assert!(near(
+            &map_quads(&l.under),
+            &[[xf + 71.0, yf + 17.0, 128.0 * 0.45]]
+        ));
+    }
+
+    /// The error, as `extractBackground` chooses it: a locked map can't be scaled or
+    /// locked again, nor a map at the largest scale or one not in `extendable_maps` be
+    /// scaled; the result is then the plain map (or the locked one). A map whose data the
+    /// server hasn't sent shows no error and no map.
+    #[test]
+    fn the_cartography_table_refuses_as_vanilla_does() {
+        let error = "container/cartography_table/error";
+        let cases = [
+            // (addition, locked, scale, fixed): errors, scaled window shown.
+            (Some("minecraft:paper"), true, 0, false, 1, false),
+            (Some("minecraft:glass_pane"), true, 0, false, 1, false),
+            (Some("minecraft:map"), true, 0, false, 0, false),
+            (None, true, 0, false, 0, false),
+            (Some("minecraft:paper"), false, 4, false, 1, false),
+            (Some("minecraft:paper"), false, 3, false, 0, true),
+            (Some("minecraft:paper"), false, 0, true, 1, false),
+            // Locked and at the largest scale: both blits.
+            (Some("minecraft:paper"), true, 4, false, 2, false),
+        ];
+        for (addition, locked, scale, fixed, errors, scaled) in cases {
+            let names = Names(RefCell::new(Vec::new()));
+            let maps = maps(scale, locked);
+            let (l, (x, y)) = draw_cartography(&names, &cartography(addition, fixed), &maps);
+            let case = format!("{addition:?} locked {locked} scale {scale} fixed {fixed}");
+            assert_eq!(
+                names.of(&l.under, error),
+                vec![[x + 35, y + 31, 28, 21]; errors],
+                "{case}"
+            );
+            let shown = !names
+                .of(&l.under, "container/cartography_table/scaled_map")
+                .is_empty();
+            assert_eq!(shown, scaled, "{case}");
+            assert_eq!(map_quads(&l.under).len(), 1, "{case}");
+        }
+        // No data: no error, no map, the scaled window all the same.
+        let names = Names(RefCell::new(Vec::new()));
+        let none = ruthenium_sim::map::MapsView::default();
+        let (l, _) = draw_cartography(&names, &cartography(Some("minecraft:paper"), true), &none);
+        assert!(names.of(&l.under, error).is_empty());
+        assert!(
+            !names
+                .of(&l.under, "container/cartography_table/scaled_map")
+                .is_empty()
+        );
+        assert!(map_quads(&l.under).is_empty());
+        assert!(l.texts[..l.texts_used].iter().all(|t| t.scale == 1.0));
+    }
+
+    /// `GuiGraphicsExtractor.map`'s decorations: those shown on a framed map only, at their
+    /// place; a banner's name under it, two thirds of the font's size at most (25 map
+    /// pixels wide), white without a shadow on a dark ground.
+    #[test]
+    fn a_maps_decorations_and_names_are_where_vanilla_draws_them() {
+        let names = Names(RefCell::new(Vec::new()));
+        let maps = maps(0, false);
+        let (l, (x, y)) = draw_cartography(&names, &cartography(None, false), &maps);
+        let (x, y, k) = (x as f32 + 71.0, y as f32 + 17.0, 0.45);
+        let shapes: Vec<_> = l.under.quads().iter().filter(|q| q.is_shape()).collect();
+        // The frame's and the banner's texels; the player's is left out.
+        assert_eq!(
+            shapes.iter().map(|q| q.color).collect::<Vec<_>>(),
+            [0xFF00_FF00, 0xFF00_00FF]
+        );
+        let centre = |q: &crate::draw::Quad| {
+            let c = q.corners();
+            [0, 1].map(|a| c.iter().map(|p| p[a]).sum::<f32>() / 4.0)
+        };
+        // A one-texel sprite fills its square, centred half a map pixel left of and below
+        // the mark (`translate(-0.125, 0.125)` at four times the size); the banner's is
+        // turned a half, so above and right.
+        let [px, py] = centre(shapes[0]);
+        assert!((px - (x + k * 63.5)).abs() < 1e-3 && (py - (y + k * 64.5)).abs() < 1e-3);
+        let [bx, by] = centre(shapes[1]);
+        assert!((bx - (x + k * 74.5)).abs() < 1e-3 && (by - (y + k * 43.5)).abs() < 1e-3);
+        // "Base": 24 wide, so at two thirds the size, its middle under the banner.
+        let t: Vec<_> = (l.texts[..l.texts_used].iter())
+            .filter(|t| t.line.as_ref().is_some_and(|l| l.width == 24))
+            .collect();
+        assert_eq!(t.len(), 1);
+        let s = 6.0 / 9.0;
+        let (tx, ty) = (x + k * (74.0 - 24.0 * s / 2.0), y + k * (44.0 + 4.0));
+        assert!((t[0].x - tx).abs() < 1e-3 && (t[0].y - ty).abs() < 1e-3);
+        assert!((t[0].scale - k * s).abs() < 1e-6);
+        assert_eq!((t[0].color, t[0].shadow), (0xFFFF_FFFF, false));
+        let ground = l.over.quads()[t[0].at - 1];
+        let gs = k * s;
+        let want = [tx - gs, ty - gs, tx + gs * 24.0, ty + gs * 9.0];
+        assert!(
+            ground
+                .rect
+                .iter()
+                .zip(want)
+                .all(|(a, b)| (a - b).abs() < 1e-3)
+        );
+        assert_eq!(ground.color, 0x8000_0000);
     }
 }
