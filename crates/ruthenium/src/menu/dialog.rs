@@ -417,7 +417,8 @@ impl Menu {
             {
                 "multiplayer.confirm_command.suggest_command"
             }
-            CommandCheck::SignatureRequired => "gui.copy_to_clipboard",
+            // (`CommonComponents.GUI_COPY_TO_CLIPBOARD`.)
+            CommandCheck::SignatureRequired => "chat.copy",
             _ => "multiplayer.confirm_command.run_command",
         };
         let mut yellow = ruthenium_protocol::nbt::Compound::new();
