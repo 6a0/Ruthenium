@@ -90,6 +90,24 @@ impl SoundHandle {
         }
     }
 
+    /// `tickInGameSound` with its tickable sounds: `f` ticks them (moves or stops them
+    /// through [`Engine::instance_set`] and [`Engine::instance_stop`]) under the same
+    /// lock as the engine's tick that sends their values on. While paused nothing ticks
+    /// them, as in vanilla.
+    pub fn instance_tick(
+        &self,
+        paused: bool,
+        entity: &dyn Fn(i32) -> Option<EntityState>,
+        f: impl FnOnce(&mut Engine),
+    ) {
+        if let Some(mut e) = self.lock() {
+            if !paused {
+                f(&mut e);
+            }
+            e.tick(paused, entity);
+        }
+    }
+
     pub fn set_volumes(&self, volumes: Volumes) {
         if let Some(mut e) = self.lock() {
             e.set_volumes(volumes);

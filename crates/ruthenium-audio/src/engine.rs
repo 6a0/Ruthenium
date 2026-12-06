@@ -36,7 +36,8 @@ pub enum Follow {
     None,
     /// An entity, by id (`EntityBoundSoundInstance`).
     Entity(i32),
-    /// Whoever played it moves it with [`Engine::update`] each tick.
+    /// Whoever played it moves it each tick with [`Engine::instance_set`] and stops it
+    /// with [`Engine::instance_stop`] (a `TickableSoundInstance`).
     Caller,
 }
 
@@ -123,6 +124,23 @@ impl SoundInstance {
             )
         }
     }
+
+    /// An `AbstractTickableSoundInstance`: whoever plays it moves it each tick
+    /// ([`Follow::Caller`]); it starts where it is put (vanilla's own start at the
+    /// origin until their first tick).
+    pub fn instance_ticking(
+        event: impl Into<Cow<'static, str>>,
+        source: SoundSource,
+        volume: f32,
+        pitch: f32,
+        seed: i64,
+        position: [f64; 3],
+    ) -> SoundInstance {
+        SoundInstance {
+            follow: Follow::Caller,
+            ..SoundInstance::at(event, source, volume, pitch, seed, position)
+        }
+    }
 }
 
 /// What a play came to (`SoundEngine.PlayResult`).
@@ -172,6 +190,9 @@ struct Instance {
     delete_time: i32,
     /// A followed entity is gone or the caller stopped it (`stop()` of a tickable).
     stopped: bool,
+    /// The linear range its voice was given as it started: fixed while it plays
+    /// (`SoundEngine.play` sets `linearAttenuation` once).
+    range: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +395,7 @@ impl Engine {
                 released: false,
                 delete_time: 0,
                 stopped: false,
+                range: None,
             },
         );
         id
@@ -449,6 +471,7 @@ impl Engine {
         let tickable = i.sound.follow != Follow::None;
         let i = self.instances.get_mut(&id).expect("present");
         i.slot = Some(slot);
+        i.range = params.place.max_distance;
         i.released = false;
         i.delete_time = self.tick_count + MIN_SOURCE_LIFETIME;
         self.slots[usize::from(slot)] = Slot::Waiting(id);
@@ -704,8 +727,10 @@ impl Engine {
             || self.queued.iter().any(|(q, _)| *q == id)
     }
 
-    /// Moves a [`Follow::Caller`] sound: its volume, pitch and place for this tick.
-    pub fn update(&mut self, id: InstanceId, volume: f32, pitch: f32, position: [f64; 3]) {
+    /// Moves a [`Follow::Caller`] sound: its volume, pitch and place for this tick,
+    /// sent to its voice by the next [`Engine::tick`] (as `tickInGameSound` does after
+    /// the instance's own `tick`). Its range stays the one it started with.
+    pub fn instance_set(&mut self, id: InstanceId, volume: f32, pitch: f32, position: [f64; 3]) {
         if let Some(i) = self.instances.get_mut(&id) {
             i.sound.volume = volume;
             i.sound.pitch = pitch;
@@ -714,7 +739,7 @@ impl Engine {
     }
 
     /// Stops a [`Follow::Caller`] sound at the next tick (`AbstractTickableSoundInstance.stop`).
-    pub fn finish(&mut self, id: InstanceId) {
+    pub fn instance_stop(&mut self, id: InstanceId) {
         if let Some(i) = self.instances.get_mut(&id) {
             i.stopped = true;
             i.sound.looping = false;
@@ -756,11 +781,7 @@ impl Engine {
                     place: Placement {
                         position: i.sound.position.map(|v| v as f32),
                         relative: i.sound.relative,
-                        max_distance: if i.sound.linear {
-                            i.chosen.as_ref().map(|c| c.attenuation(volume))
-                        } else {
-                            None
-                        },
+                        max_distance: i.range,
                     },
                 };
                 let _ = link.commands.push(Command::Set { slot, params });
@@ -1166,6 +1187,57 @@ mod tests {
         r.engine.pump();
         assert_eq!(r.mixer.playing(), 0);
         assert!(r.engine.is_active(id));
+    }
+
+    /// A tickable sound: its player moves it each tick, its range stays what it started
+    /// with, and it stops when told (`tickInGameSound`, `SoundEngine.play`).
+    #[test]
+    fn a_ticking_sound_takes_its_values_each_tick_and_stops_when_told() {
+        let mut r = rig();
+        r.engine
+            .decoded(&Id::minecraft("sounds/big.ogg").unwrap(), Ok(pcm(480_000)));
+        // Volume 2: a gain of 1 (clamped) and a range of 2 * 8 blocks.
+        let s = SoundInstance::instance_ticking(
+            "minecraft:big",
+            SoundSource::Players,
+            2.0,
+            1.0,
+            0,
+            [4.0, 0.0, 0.0],
+        );
+        assert_eq!(s.follow, Follow::Caller);
+        let id = r.engine.play(s).id().unwrap();
+        let out = render(&mut r.mixer, 256);
+        assert!(out[400].abs() < 1e-6 && (out[401] - 0.5 * 0.75).abs() < 1e-4);
+        // Moved before the tick: the values reach the voice with it, the range doesn't
+        // shrink with the volume.
+        r.engine.instance_set(id, 0.5, 1.0, [-6.0, 0.0, 0.0]);
+        let out = render(&mut r.mixer, 256);
+        assert!(out[400].abs() < 1e-6 && (out[401] - 0.5 * 0.75).abs() < 1e-4);
+        r.engine.tick(false, NONE);
+        let out = render(&mut r.mixer, 256);
+        let want = 0.5 * 0.5 * (1.0 - 6.0 / 16.0);
+        assert!(
+            (out[400] - want).abs() < 1e-4 && out[401].abs() < 1e-6,
+            "{}",
+            out[400]
+        );
+        // No entity to lose: it plays on until stopped.
+        for _ in 0..30 {
+            r.engine.tick(false, NONE);
+        }
+        render(&mut r.mixer, 256);
+        assert_eq!(r.mixer.playing(), 1);
+        r.engine.instance_stop(id);
+        r.engine.tick(false, NONE);
+        render(&mut r.mixer, 256);
+        r.engine.pump();
+        assert_eq!(r.mixer.playing(), 0);
+        assert!(r.engine.is_active(id));
+        for _ in 0..20 {
+            r.engine.tick(false, NONE);
+        }
+        assert!(!r.engine.is_active(id));
     }
 
     #[test]
