@@ -277,6 +277,38 @@ fn an_enchanting_tables_offers_are_sent_when_they_may_be_taken() {
     assert_eq!(sent(&mut r), [play::container_button_click(4, 2)]);
 }
 
+/// `EnchantmentScreen.tickBook` with the screen's ticks: the book opens while an offer
+/// has a cost, and a new stack in the item slot sends its pages on.
+#[test]
+fn an_enchanting_tables_book_ticks_with_its_screen() {
+    let mut r = start(None);
+    open(&mut r, 4, "minecraft:enchantment");
+    r.frame(150);
+    let book = r.game.station_view().unwrap().book;
+    assert_eq!((book.open, book.flip, book.flip_t), (0.0, 0.0, 0.0));
+    r.packet(play::Clientbound::ContainerSetData {
+        container_id: 4,
+        id: 1,
+        value: 5,
+    });
+    own(&mut r)[0] = stack("minecraft:diamond_sword", 1);
+    // One tick of 50 ms.
+    r.frame(50);
+    let book = r.game.station_view().unwrap().book;
+    assert!((book.open - 0.2).abs() < 1e-6, "{book:?}");
+    assert!(book.flip_t.abs() > 1.0 && book.flip != 0.0, "{book:?}");
+    // The same stack leaves the pages' place; the offers gone, the book shuts.
+    let target = book.flip_t;
+    r.packet(play::Clientbound::ContainerSetData {
+        container_id: 4,
+        id: 1,
+        value: 0,
+    });
+    r.frame(100);
+    let book = r.game.station_view().unwrap().book;
+    assert_eq!((book.open, book.flip_t), (0.0, target), "{book:?}");
+}
+
 /// A written book's component: its title, author, generation, these pages (string
 /// tags) and resolved.
 fn written_book(pages: &[&str]) -> crate::item::Stack {

@@ -1,7 +1,8 @@
 //! The parts of the beacon's, the enchanting table's and the lectern's screens that are
 //! not slots (`BeaconScreen`, `EnchantmentScreen`, `LecternScreen` and its
 //! `BookViewScreen`): their buttons, what pressing them sends, and the state the
-//! screens keep (the beacon's chosen effects, the lectern's page). The menus' slots are
+//! screens keep (the beacon's chosen effects, the lectern's page, the enchanting table's
+//! book: [`super::enchant_book`]). The menus' slots are
 //! [`crate::menu::stations`]; drawing reads [`StationView`].
 //!
 //! Each screen's listener on its menu (`ContainerListener`: the beacon's `dataChanged`,
@@ -17,6 +18,7 @@ use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::play;
 
 use super::Game;
+use super::enchant_book::{EnchantBook, ScreenBook};
 use crate::item::Stack;
 use crate::menu::{Kind, stations};
 
@@ -120,6 +122,8 @@ pub struct StationView {
     /// The pictures a beacon's window shows of what it may be paid with (netherite,
     /// emerald, diamond, gold, iron).
     pub items: Vec<Stack>,
+    /// An enchanting table's book, as its screen last ticked it.
+    pub book: EnchantBook,
 }
 
 /// The screens' state between events.
@@ -134,6 +138,8 @@ pub(super) struct StationState {
     book_seen: Stack,
     pages: Arc<[Arc<Tag>]>,
     page: i32,
+    /// An enchanting table's book (each new screen has its own random).
+    enchant_book: ScreenBook,
 }
 
 impl Game {
@@ -332,12 +338,31 @@ impl Game {
         }
     }
 
-    /// `BeaconScreen.updateButtons` (each tick, `containerTick`, and after a press).
+    /// The screens' `containerTick`: `BeaconScreen.updateButtons` (also after a
+    /// press), `EnchantmentScreen.tickBook`.
     pub(super) fn station_tick(&mut self) {
         self.station_sync();
-        if self.station_kind() == Some(Kind::Beacon) {
-            self.update_beacon_buttons();
+        match self.station_kind() {
+            Some(Kind::Beacon) => self.update_beacon_buttons(),
+            Some(Kind::Enchantment) => self.tick_enchant_book(),
+            _ => {}
         }
+    }
+
+    /// `EnchantmentScreen.tickBook`, with the item slot's stack and whether any offer
+    /// has a cost.
+    fn tick_enchant_book(&mut self) {
+        let Some(w) = &self.world else {
+            return;
+        };
+        let m = w.player.menus.container();
+        let slot = m.item(&w.player.inventory, 0);
+        let offered = (0..3).any(|i| {
+            m.data
+                .get(stations::ENCHANT_COSTS + i)
+                .is_some_and(|&cost| cost != 0)
+        });
+        self.containers.station.enchant_book.tick(slot, offered);
     }
 
     fn update_beacon_buttons(&mut self) {
@@ -584,6 +609,7 @@ impl Game {
             experience_level: p.experience_level,
             infinite_materials: p.creative,
             clues,
+            book: st.enchant_book.book,
         })
     }
 }
