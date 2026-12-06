@@ -28,6 +28,7 @@
 //! - [`pick`]: what the crosshair points at (block and entity raycasts).
 //! - [`packet_check`]: the packet-order checker over what the game thread sends.
 //! - [`particle`]: particles: what makes them, how they move, what is drawn of them.
+//! - [`map`]: the maps the server sent, and the colours they are drawn in.
 
 #![forbid(unsafe_code)]
 
@@ -64,6 +65,7 @@ pub mod item_name;
 pub mod keybinds;
 pub mod level_load;
 pub mod light;
+pub mod map;
 pub mod menu;
 pub mod mining;
 pub mod packet_check;

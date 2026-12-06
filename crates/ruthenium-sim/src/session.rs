@@ -1235,6 +1235,9 @@ struct World {
     /// The item a totem's pop holds up before the eyes: the level's, so it stays
     /// through a respawn.
     item_activation: first_person::ItemActivation,
+    /// The maps the server sent (`ClientLevel.mapData`): the level's, taken along into
+    /// another dimension by a respawn, gone with the next login.
+    maps: crate::map::Maps,
 }
 
 impl World {
@@ -1299,6 +1302,7 @@ impl World {
             destruction: Destruction::default(),
             forgotten_while_dead: Vec::new(),
             item_activation: first_person::ItemActivation::new(now ^ 0x5DEE_CE66),
+            maps: crate::map::Maps::default(),
         }
     }
 }
@@ -1987,6 +1991,10 @@ impl Game {
                 }
                 if !Arc::ptr_eq(&f.particles, self.particles.engine.snapshot()) {
                     f.particles = self.particles.engine.snapshot().clone();
+                }
+                let maps = w.maps.view();
+                if !Arc::ptr_eq(&f.maps, &maps) {
+                    f.maps = maps;
                 }
                 w.destruction.stages(&mut f.breaking);
                 w.level.block_entities.lids(&mut f.lids);
@@ -3838,6 +3846,27 @@ impl Game {
                 inventory_columns,
                 entity_id,
             } => self.mount_screen_open(container_id, inventory_columns, entity_id),
+            play::Clientbound::MapItemData(p) => {
+                // `handleMapItemData` (the level is there from the login on).
+                let w = self.world.as_mut().ok_or("map data before the login")?;
+                if crate::map::log_enabled() {
+                    eprintln!(
+                        "[map] {} scale {} locked {} decorations {:?} patch {:?}",
+                        p.map_id,
+                        p.scale,
+                        p.locked,
+                        p.decorations.as_ref().map(|d| {
+                            d.iter()
+                                .map(|d| (d.kind.name(), d.x, d.y, d.rot))
+                                .collect::<Vec<_>>()
+                        }),
+                        p.patch
+                            .as_ref()
+                            .map(|q| (q.start_x, q.start_y, q.width, q.height)),
+                    );
+                }
+                w.maps.handle(&p)?;
+            }
             play::Clientbound::MerchantOffers {
                 container_id,
                 offers,
@@ -4571,6 +4600,45 @@ mod tests {
             self.scene.drain_dirty(&mut out);
             out.into_iter().collect()
         }
+    }
+
+    /// `handleMapItemData`: the maps are the level's and go out with each frame; a respawn
+    /// into another dimension takes them along (`addMapData`), the next login's level
+    /// starts without them.
+    #[test]
+    fn maps_belong_to_the_level() {
+        use ruthenium_protocol::map::{MapItemData, MapPatch};
+        let map = |map_id, scale, colour| {
+            play::Clientbound::MapItemData(Box::new(MapItemData {
+                map_id,
+                scale,
+                locked: false,
+                decorations: None,
+                patch: Some(MapPatch {
+                    start_x: 1,
+                    start_y: 0,
+                    width: 1,
+                    height: 1,
+                    colours: vec![colour],
+                }),
+            }))
+        };
+        let mut r = start(None);
+        r.packet(map(5, 2, 34));
+        r.packet(map(5, 0, 35));
+        let f = r.frame(10);
+        let shown = |f: &Frame, id| f.maps.get(id).map(|m| (m.scale, m.colours[1]));
+        assert_eq!(shown(&f, 5), Some((2, 35)));
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(1, "minecraft:the_nether")),
+            data_to_keep: 0,
+        });
+        r.packet(map(6, 1, 8));
+        let f = r.frame(10);
+        assert_eq!((shown(&f, 5), shown(&f, 6)), (Some((2, 35)), Some((1, 8))));
+        r.packet(login());
+        let f = r.frame(10);
+        assert!(f.maps.maps.is_empty());
     }
 
     /// The configuration's end tells the connection thread how to read the play phase's

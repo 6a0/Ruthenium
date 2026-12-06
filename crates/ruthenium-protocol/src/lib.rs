@@ -13,6 +13,7 @@
 //! - [`chunk`]: a chunk packet's sections, read into one value per block.
 //! - [`commands`]: the server's command graph.
 //! - [`dialog`]: the dialogs servers show, server links, and the custom click action.
+//! - [`map`]: maps' colours and decorations as the server sends them.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +22,7 @@ pub mod commands;
 pub mod dialog;
 pub mod hashed;
 pub mod item;
+pub mod map;
 pub mod nbt;
 pub mod packets;
 pub mod particle;

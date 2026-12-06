@@ -750,6 +750,8 @@ pub struct Frame {
     pub camera_entity: Option<i32>,
     /// The particles as the last tick left them (the same snapshot until the next).
     pub particles: Arc<crate::particle::ParticleSnapshot>,
+    /// The level's maps as the last packets left them.
+    pub maps: Arc<crate::map::MapsView>,
     /// Entities left out because [`MAX_ENTITIES`] were already in.
     pub entities_dropped: u32,
     /// The level's stamp when the frame was made.
@@ -816,6 +818,7 @@ impl Frame {
             post_effects: Vec::new(),
             camera_entity: None,
             particles: crate::particle::ParticleSnapshot::empty(),
+            maps: Arc::default(),
             entities_dropped: 0,
             terrain_stamp: 0,
         }

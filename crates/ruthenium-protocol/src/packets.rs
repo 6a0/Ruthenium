@@ -1987,6 +1987,8 @@ pub mod play {
         SetCamera {
             camera_id: i32,
         },
+        /// `ClientboundMapItemDataPacket`: a map's data, its decorations and colours.
+        MapItemData(Box<crate::map::MapItemData>),
         /// Any other packet, not read yet.
         Other(pl::Clientbound),
     }
@@ -2740,6 +2742,9 @@ pub mod play {
                 C::SetCamera => Clientbound::SetCamera {
                     camera_id: r.varint()?,
                 },
+                C::MapItemData => {
+                    Clientbound::MapItemData(Box::new(crate::map::MapItemData::read(&mut r)?))
+                }
                 other => {
                     r.rest();
                     Clientbound::Other(other)
