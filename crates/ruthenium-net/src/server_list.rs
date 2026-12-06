@@ -200,6 +200,15 @@ impl ServerList {
         }
     }
 
+    /// Swaps shown servers `a` and `b` (`ServerList.swap`, ServerList.java:136, which
+    /// then saves); the hidden ones keep their place after them. Out of range does
+    /// nothing.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        if a < self.servers.len() && b < self.servers.len() {
+            self.servers.swap(a, b);
+        }
+    }
+
     /// Adds a server from the Add Server screen: an address already hidden is shown again
     /// with the new name and icon (`JoinMultiplayerScreen.addServerCallback`, which
     /// takes `ServerData.copyNameIconFrom`, ServerData.java:104: address, name and icon).
@@ -269,6 +278,52 @@ mod tests {
         assert_eq!(old.servers.len(), 1);
         std::fs::write(&path, b"junk").unwrap();
         assert_eq!(ServerList::load(&path), ServerList::default());
+    }
+
+    /// Swapping moves shown servers only, and the file keeps them in their new order,
+    /// with the hidden ones after them still hidden, as vanilla's `save` writes them.
+    #[test]
+    fn swapping_keeps_hidden_servers_where_they_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("servers.dat");
+        let mut list = ServerList::default();
+        for (name, ip) in [("A", "a"), ("B", "b"), ("C", "c")] {
+            list.add(ServerEntry::new(name, ip), false);
+        }
+        let mut b = ServerEntry::new("Direct", "h1");
+        b.accepted_code_of_conduct = 9;
+        list.add(b, true);
+        list.add(ServerEntry::new("Direct", "h2"), true);
+        list.swap(1, 2);
+        list.swap(0, 7);
+        list.swap(3, 0);
+        list.save(&path).unwrap();
+        let back = ServerList::load(&path);
+        let ips = |l: &[ServerEntry]| l.iter().map(|s| s.ip.clone()).collect::<Vec<_>>();
+        assert_eq!(ips(&back.servers), ["a", "c", "b"]);
+        assert_eq!(ips(&back.hidden), ["h2", "h1"]);
+        assert_eq!(back.hidden[1].accepted_code_of_conduct, 9);
+        // In the file: the shown servers, then the hidden ones, each with its flag.
+        let root = ruthenium_protocol::nbt::read(&std::fs::read(&path).unwrap()).unwrap();
+        let flags: Vec<(String, bool)> = root
+            .list("servers")
+            .iter()
+            .filter_map(|t| t.as_compound())
+            .map(|c| {
+                (
+                    c.string("ip").unwrap().to_owned(),
+                    c.boolean("hidden").unwrap(),
+                )
+            })
+            .collect();
+        let want = [
+            ("a", false),
+            ("c", false),
+            ("b", false),
+            ("h2", true),
+            ("h1", true),
+        ];
+        assert_eq!(flags, want.map(|(ip, h)| (ip.to_owned(), h)));
     }
 
     /// Vanilla's `addServerCallback`: an address already hidden is unhidden with the
