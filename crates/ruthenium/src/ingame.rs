@@ -52,8 +52,9 @@ pub struct InGame {
     sprint: ToggleKey,
     toggle_sneak: bool,
     toggle_sprint: bool,
-    /// Attack and Use, and whether each toggles (`toggleAttack`, `toggleUse`); only
-    /// toggled ones are read from these, held ones from the keys.
+    /// Attack and Use, and whether each toggles (`toggleAttack`, `toggleUse`): read from
+    /// these whether they toggle or are held, so a respawn lets go of a held one too
+    /// (`resetToggleKeys`) until its key is pressed again.
     attack: ToggleKey,
     use_key: ToggleKey,
     toggle_attack: bool,
@@ -178,14 +179,19 @@ impl InGame {
             let held = read_again.then(|| self.held.is_down(key));
             state.screen_closed(toggle, keyboard, held);
         }
-        // A toggled attack comes back (`shouldRestore`), a toggled use does not.
+        // A toggled attack comes back (`shouldRestore`), a toggled use does not; held,
+        // either is held as its key is.
         for (state, action, toggle, restores) in [
             (&mut self.attack, Action::Attack, self.toggle_attack, true),
             (&mut self.use_key, Action::Use, self.toggle_use, false),
         ] {
             let key = self.binds.get(action);
-            let keyboard = matches!(key, Key::Keyboard(_)) && !key.is_unbound() && restores;
-            state.screen_closed(toggle, keyboard, None);
+            let keyboard = matches!(key, Key::Keyboard(_)) && !key.is_unbound();
+            state.screen_closed(toggle, keyboard && restores, None);
+            // `setAll`, for a held one on a keyboard key.
+            if read_again && keyboard && !toggle {
+                state.set(self.held.is_down(key), toggle);
+            }
         }
         self.send_held(session);
     }
@@ -310,22 +316,14 @@ impl InGame {
         );
     }
 
-    /// Attack as the game reads it: toggled, or held.
+    /// Attack as the game reads it (`keyAttack.isDown`): toggled, or held.
     fn attack_down(&self) -> bool {
-        if self.toggle_attack {
-            self.attack.is_down()
-        } else {
-            self.held.action_down(&self.binds, Action::Attack)
-        }
+        self.attack.is_down()
     }
 
-    /// Use as the game reads it: toggled, or held.
+    /// Use as the game reads it (`keyUse.isDown`): toggled, or held.
     fn use_down(&self) -> bool {
-        if self.toggle_use {
-            self.use_key.is_down()
-        } else {
-            self.held.action_down(&self.binds, Action::Use)
-        }
+        self.use_key.is_down()
     }
 
     /// The movement keys as the game reads them: sneak and sprint as toggled or held.
@@ -1088,6 +1086,37 @@ mod tests {
         g.key(13, true, None);
         assert!(g.attack_down());
         g.key(13, false, None);
+        assert!(!g.attack_down());
+    }
+
+    /// `resetToggleKeys` sets every `ToggleKeyMapping` up, held ones too: a respawn with no
+    /// screen open (`immediate_respawn`) lets go of a held Attack or Use until its button
+    /// is pressed again. A held one on a keyboard key is held again as a screen closes
+    /// (`setAll`).
+    #[test]
+    fn a_respawn_lets_go_of_a_held_attack_until_it_is_pressed_again() {
+        let mut g = InGame::default();
+        g.mouse_button(1, true, None);
+        g.mouse_button(3, true, None);
+        assert!(g.attack_down() && g.use_down());
+        g.respawned(None);
+        assert!(!g.attack_down() && !g.use_down());
+        assert!(!g.mod_keys().attack);
+        g.mouse_button(1, false, None);
+        g.mouse_button(1, true, None);
+        assert!(g.attack_down() && !g.use_down());
+        let mut b = KeyBinds::DEFAULT;
+        b.set(Action::Use, Key::Keyboard(14));
+        g.set_binds(&b);
+        g.key(14, true, None);
+        assert!(g.use_down());
+        g.release(None);
+        assert!(!g.use_down());
+        g.enter(None, [Key::Keyboard(14)].into_iter());
+        assert_eq!(g.use_down(), !cfg!(target_os = "macos"));
+        // A button is not read again.
+        g.release(None);
+        g.enter(None, [Key::Mouse(1)].into_iter());
         assert!(!g.attack_down());
     }
 
