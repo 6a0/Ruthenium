@@ -164,49 +164,12 @@ fn characters_active(
     (chars, text.take_actives().into())
 }
 
-/// `StringSplitter.splitLines`: lines at most `width` wide, broken at spaces where there
-/// are any, and whether each goes on from the one before it.
+/// `StringSplitter.splitLines` in vanilla's font: lines at most `width` wide, broken at
+/// spaces where there are any, and whether each goes on from the one before it.
 fn split(chars: &[(char, Style)], width: i32, font: &Font) -> Vec<(Vec<(char, Style)>, bool)> {
-    let max = width.max(1) as f32;
-    let mut lines = Vec::new();
-    let mut rest = chars;
-    let (mut wrapped, mut new_line) = (false, false);
-    'lines: loop {
-        let (mut taken, mut wide) = (0.0f32, false);
-        let mut space = None;
-        for (i, (c, style)) in rest.iter().enumerate() {
-            let end = if *c == '\n' {
-                Some(i)
-            } else {
-                if *c == ' ' {
-                    space = Some(i);
-                }
-                let advance = font.glyph(*c).advance(style.bold);
-                taken += advance;
-                // What has no width never begins an overflow, and one character
-                // always fits.
-                let over = wide && taken > max;
-                wide |= advance != 0.0;
-                over.then(|| space.unwrap_or(i))
-            };
-            if let Some(end) = end {
-                let at = rest[end].0;
-                new_line = at == '\n';
-                let skipped = usize::from(new_line || at == ' ');
-                lines.push((rest[..end].to_vec(), wrapped));
-                wrapped = !new_line;
-                rest = &rest[end + skipped..];
-                continue 'lines;
-            }
-        }
-        break;
-    }
-    if !rest.is_empty() {
-        lines.push((rest.to_vec(), wrapped));
-    } else if new_line {
-        lines.push((Vec::new(), false));
-    }
-    lines
+    crate::split::split_lines(chars, width as f32, usize::MAX, |c, style| {
+        font.glyph(c).advance(style.bold)
+    })
 }
 
 /// How a text is made into lines.

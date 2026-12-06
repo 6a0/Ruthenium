@@ -17,6 +17,7 @@ pub mod hud;
 pub mod logo;
 pub mod modern;
 pub mod scale;
+mod split;
 pub mod text;
 pub mod widget;
 
