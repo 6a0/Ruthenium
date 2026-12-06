@@ -248,6 +248,10 @@ pub struct Settings {
     /// `autoSuggestions`, on by default); off, Tab shows them. Imported from vanilla's
     /// `options.txt` when the file doesn't set it.
     pub auto_suggestions: bool,
+    /// Other players' messages show only when they can be verified: signed by their
+    /// sender and not changed (vanilla's Only Show Secure Chat, `onlyShowSecureChat`, off
+    /// by default).
+    pub only_show_secure_chat: bool,
     /// The creative inventory shows the operator's tab to an operator (vanilla's
     /// Operator Items Tab, `operatorItemsTab`, off by default).
     pub operator_items_tab: bool,
@@ -464,6 +468,7 @@ impl Default for Settings {
             chat_links_prompt: true,
             save_chat_drafts: false,
             auto_suggestions: true,
+            only_show_secure_chat: false,
             operator_items_tab: false,
             advanced_tooltips: false,
             toggle_attack: false,
@@ -551,6 +556,7 @@ pub enum Row {
     ChatHeightFocused,
     ChatHeightUnfocused,
     AutoSuggestions,
+    OnlyShowSecureChat,
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
@@ -724,6 +730,7 @@ pub const GAME: [Group; 9] = [
             Row::ChatHeightFocused,
             Row::ChatHeightUnfocused,
             Row::AutoSuggestions,
+            Row::OnlyShowSecureChat,
             Row::SaveChatDrafts,
         ],
     ),
@@ -933,6 +940,7 @@ impl Settings {
             chat_links_prompt: flag(chat, "links_prompt", d.chat_links_prompt),
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
             auto_suggestions: flag(chat, "auto_suggestions", d.auto_suggestions),
+            only_show_secure_chat: flag(chat, "only_show_secure", d.only_show_secure_chat),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
@@ -1473,6 +1481,12 @@ impl Settings {
             ),
             // (Vanilla's words; it has no tooltip.)
             Row::AutoSuggestions => ("Command Suggestions", "", Switch),
+            // (Vanilla's words; its tooltip is longer than a row.)
+            Row::OnlyShowSecureChat => (
+                "Only Show Secure Chat",
+                "Only players' messages verified as theirs and unchanged",
+                Switch,
+            ),
             // Above.
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {
                 ("", "", Switch)
@@ -1585,6 +1599,7 @@ impl Settings {
             Row::ChatHeightFocused => percent_step(self.chat.height_focused),
             Row::ChatHeightUnfocused => percent_step(self.chat.height_unfocused),
             Row::AutoSuggestions => self.auto_suggestions.into(),
+            Row::OnlyShowSecureChat => self.only_show_secure_chat.into(),
         }
     }
 
@@ -1691,6 +1706,7 @@ impl Settings {
             Row::ChatHeightFocused => self.chat.height_focused = f64::from(percent) / 100.0,
             Row::ChatHeightUnfocused => self.chat.height_unfocused = f64::from(percent) / 100.0,
             Row::AutoSuggestions => self.auto_suggestions = value != 0,
+            Row::OnlyShowSecureChat => self.only_show_secure_chat = value != 0,
         }
     }
 
@@ -1773,6 +1789,9 @@ impl Settings {
              # Suggestions show as a command is typed (else on Tab), as vanilla's Command\n\
              # Suggestions.\n\
              auto_suggestions = {}\n\
+             # Only messages from other players that can be verified, as vanilla's Only Show\n\
+             # Secure Chat.\n\
+             only_show_secure = {}\n\
              \n\
              [keys]\n\
              # Each of vanilla's key bindings by its name, and its key as options.txt names\n\
@@ -1812,6 +1831,7 @@ impl Settings {
             PARTICLES[self.get(Row::Particles)].1,
             self.save_chat_drafts,
             self.auto_suggestions,
+            self.only_show_secure_chat,
             self.keys_toml(),
             allow_listing = self.allow_server_listing,
             more_controls = self.controls_toml(),
@@ -2051,6 +2071,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("multiplayer", "allow_server_listing", |v, s| {
         s.allow_server_listing = v.boolean("allowServerListing")?;
+        Some(())
+    }),
+    ("chat", "only_show_secure", |v, s| {
+        s.only_show_secure_chat = v.boolean("onlyShowSecureChat")?;
         Some(())
     }),
     ("controls", "operator_items_tab", |v, s| {
@@ -2574,6 +2598,7 @@ mod tests {
             chat_links_prompt: false,
             save_chat_drafts: true,
             auto_suggestions: false,
+            only_show_secure_chat: true,
             operator_items_tab: true,
             advanced_tooltips: true,
             toggle_attack: true,
@@ -3024,6 +3049,7 @@ vsync = true
             [
                 Row::ChatHeightUnfocused,
                 Row::AutoSuggestions,
+                Row::OnlyShowSecureChat,
                 Row::SaveChatDrafts
             ]
         );
@@ -3178,7 +3204,7 @@ vsync = true
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
             lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
             fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
-            operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\n";
+            operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
         let s = f.settings.clone();
         // What the file had stays.
@@ -3213,7 +3239,7 @@ vsync = true
         assert_eq!(s.sprint_window, 0);
         assert!(s.auto_jump);
         assert_eq!(s.wheel_sensitivity, crate::vanilla_options::log_mouse(30));
-        assert!(s.skin.left_handed && !s.allow_server_listing);
+        assert!(s.skin.left_handed && !s.allow_server_listing && s.only_show_secure_chat);
         assert_eq!((s.max_fps, s.vsync), (None, false));
         assert_eq!(s.last_server, "example.org");
         assert!(s.advanced_tooltips);

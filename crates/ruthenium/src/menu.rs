@@ -1506,6 +1506,7 @@ impl Menu {
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
             s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
             s.options_set_auto_jump(self.settings.settings.auto_jump);
+            s.secure_set_only_show(self.settings.settings.only_show_secure_chat);
             s.tooltip_set_options(
                 self.settings.settings.advanced_tooltips,
                 self.tooltip_details,
