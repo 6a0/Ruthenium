@@ -59,6 +59,9 @@
 //! fails if any of it differs from what the route says. `--route-out` gets the record
 //! as JSON, with the two checksums a vanilla client driven by the same file must
 //! reproduce.
+//!
+//! The Auto-Jump option comes from the settings file, as in the window; `--auto-jump
+//! on` or `off` overrides it for the run.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -639,6 +642,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut sound = crate::sound::SoundMode::Off;
     let mut server_packs = PackStatus::Prompt;
     let mut pack_answer = false;
+    let mut auto_jump = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -692,6 +696,13 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     Some("yes") => true,
                     Some("no") => false,
                     _ => return Err("--pack-answer needs yes or no".into()),
+                };
+            }
+            "--auto-jump" => {
+                auto_jump = match it.next().map(String::as_str) {
+                    Some("on") => Some(true),
+                    Some("off") => Some(false),
+                    _ => return Err("--auto-jump needs on or off".into()),
                 };
             }
             // A process-wide switch (`ruthenium_sim::packet_check`), set as it is read.
@@ -771,6 +782,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let creative_options = |s: &Session, j: &mut Joiner| {
         s.set_language(j.server_lang());
         s.set_operator_items_tab(settings.settings.operator_items_tab);
+        s.options_set_auto_jump(auto_jump.unwrap_or(settings.settings.auto_jump));
     };
     creative_options(&session, &mut joiner);
     let mut reloader = crate::resource_reload::Reloader::new(Some(data_dir.join("game")), true);
