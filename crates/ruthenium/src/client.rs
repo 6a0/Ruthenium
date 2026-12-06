@@ -1256,6 +1256,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     // Where `--input`'s pointer is (its `move=` steps), in window coordinates.
     let mut script_pointer = (0.0f32, 0.0f32);
     let mut script_moved = false;
+    // Whether `--input` holds a Shift key down (for its clicks).
+    let mut script_shift = false;
     let mut text_input = false;
     let mut mouse_grabbed = false;
     let mut screenshot_requested = false;
@@ -1419,9 +1421,16 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                     {
                         tooltip_toggle = Some((tooltip_keys.pressed(), false))
                     }
-                    Step::Key(code, down) => keys.push((code, down, false, false, false)),
+                    Step::Key(code, down) => {
+                        // (Left Shift and Right Shift's scancodes.)
+                        if code == 225 || code == 229 {
+                            script_shift = down;
+                        }
+                        keys.push((code, down, false, false, false))
+                    }
                     Step::Button(1, down) => {
-                        clicks.push((down, script_pointer.0, script_pointer.1, false));
+                        let (x, y) = script_pointer;
+                        clicks.push((down, x, y, script_shift));
                     }
                     Step::Move(x, y) => {
                         let (dx, dy) = (x - script_pointer.0, y - script_pointer.1);
