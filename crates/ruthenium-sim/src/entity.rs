@@ -50,6 +50,10 @@ use crate::vehicle::{Body, Controller, RideKind};
 pub mod look;
 pub mod mob;
 mod projectile;
+pub mod rail;
+#[cfg(test)]
+#[allow(clippy::approx_constant)]
+mod rail_golden;
 use projectile::{Flight, ProjectileState};
 
 /// `Pose` ordinals.
