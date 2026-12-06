@@ -3,9 +3,14 @@
 //! `KeyBindsScreen`), rows and the whole table reset; the bindings reach the world's
 //! input and the HUD's text at once. Also what the keyboard holds whatever shows, for
 //! `KeyMapping.setAll` when the world comes back.
+//!
+//! For 20 ms after a key is bound (by a key, not a mouse button), a key pressed doesn't
+//! do what it does whatever shows (`KeyboardHandler.keyPress` skips
+//! `handleGlobalKeyPress` while `KeyBindsScreen.lastKeySelection` is that recent): it
+//! goes to the screen instead ([`Menu::key_capture_grace`]).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ruthenium_protocol::text::{BoundKeys, Lang};
 use ruthenium_sim::input::{HeldKeys, Key};
@@ -18,6 +23,10 @@ use crate::settings::{GAME, KeyNaming, Row, rows_of};
 /// What the keyboard's layout calls a key, by scancode.
 pub type SystemNames = Box<dyn Fn(i32) -> Option<String>>;
 
+/// How long after a key is bound the keys that act whatever shows don't
+/// (`lastKeySelection > Util.getMillis() - 20`).
+const CAPTURE_GRACE: Duration = Duration::from_millis(20);
+
 /// See the module docs.
 pub(super) struct KeysState {
     /// Keyboard keys down now, whatever shows (key events, all of them).
@@ -26,6 +35,8 @@ pub(super) struct KeysState {
     capture: Option<(Action, usize)>,
     /// A mouse button whose press was bound: its release goes nowhere.
     swallow_up: Option<u8>,
+    /// When a key last bound a row (`KeyBindsScreen.lastKeySelection`).
+    last_key_selection: Option<Instant>,
     system: SystemNames,
     /// The bindings as text shows them, rebuilt when they change.
     bound: Arc<BoundKeys>,
@@ -40,6 +51,7 @@ impl KeysState {
             physical: HeldKeys::default(),
             capture: None,
             swallow_up: None,
+            last_key_selection: None,
             bound: Arc::new(binds.bound_keys(&system)),
             system,
             named_in_lang: false,
@@ -115,6 +127,23 @@ impl Menu {
         self.keys.capture.is_some()
     }
 
+    /// Whether a key pressed at `now` comes within 20 ms of a key bound on the Controls
+    /// page: the keys that act whatever shows (fullscreen) then go to the page instead.
+    pub fn key_capture_grace(&self, now: Instant) -> bool {
+        matches!(self.screen, Screen::Settings)
+            && self
+                .keys
+                .last_key_selection
+                .is_some_and(|t| Menu::within_capture_grace(now.saturating_duration_since(t)))
+    }
+
+    /// Whether a key pressed `after` a key was bound comes within the grace (for keys
+    /// in the same batch of events as the one a row takes, which reaches the menu after
+    /// them).
+    pub fn within_capture_grace(after: Duration) -> bool {
+        after < CAPTURE_GRACE
+    }
+
     /// A key event, whatever shows: what the keyboard holds is kept, and a row awaiting
     /// a key takes a press. True if it did (the event goes no further).
     pub(super) fn key_event(&mut self, scancode: u32, down: bool, repeat: bool) -> bool {
@@ -129,6 +158,7 @@ impl Menu {
                 Key::scancode(scancode)
             };
             self.bind_captured(key);
+            self.keys.last_key_selection = Some(Instant::now());
         }
         true
     }
@@ -412,6 +442,46 @@ mod tests {
         m.focus(false);
         assert!(!m.capturing() && m.keys.physical().is_empty());
         assert!(m.binds().is_default(Action::Jump));
+    }
+
+    /// `KeyboardHandler.keyPress` skips `handleGlobalKeyPress` while
+    /// `KeyBindsScreen.lastKeySelection > Util.getMillis() - 20`: set by a key bound or
+    /// unbound (`keyPressed`), not by a mouse button (`mouseClicked`).
+    #[test]
+    fn a_key_bound_holds_back_the_keys_that_act_whatever_shows_for_20_ms() {
+        let mut m = controls();
+        assert!(!m.key_capture_grace(Instant::now()));
+        let jump = row(Row::Key(Action::Jump));
+        m.settings_event(SettingsEvent::Pressed { setting: jump });
+        // Awaiting a key is not enough.
+        assert!(!m.key_capture_grace(Instant::now()));
+        let before = Instant::now();
+        key(&mut m, 4, true);
+        let at = m.keys.last_key_selection.expect("the bound key's time");
+        assert!(at >= before);
+        assert!(m.key_capture_grace(at));
+        assert!(m.key_capture_grace(at + Duration::from_millis(19)));
+        assert!(!m.key_capture_grace(at + Duration::from_millis(20)));
+        assert!(Menu::within_capture_grace(Duration::from_micros(19_999)));
+        assert!(!Menu::within_capture_grace(CAPTURE_GRACE));
+        // A mouse button bound doesn't start it.
+        m.keys.last_key_selection = None;
+        m.settings_event(SettingsEvent::Pressed {
+            setting: row(Row::Key(Action::Attack)),
+        });
+        assert!(m.button_event(4, true));
+        assert!(m.button_event(4, false));
+        assert!(m.keys.last_key_selection.is_none());
+        // Escape unbinding does.
+        m.settings_event(SettingsEvent::Pressed { setting: jump });
+        key(&mut m, SCANCODE_ESCAPE, true);
+        let at = m.keys.last_key_selection.expect("Escape unbinds");
+        assert!(m.key_capture_grace(at));
+        // Only on that screen (`screen instanceof KeyBindsScreen`).
+        key(&mut m, SCANCODE_ESCAPE, false);
+        key(&mut m, SCANCODE_ESCAPE, true);
+        assert!(matches!(m.screen, Screen::Paused));
+        assert!(!m.key_capture_grace(at));
     }
 
     #[test]

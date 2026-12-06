@@ -764,6 +764,17 @@ fn global(menu: &Menu, key: Key) -> Option<Binding> {
         .then_some(Binding::DebugOverlay)
 }
 
+/// Whether a keyboard key pressed at `now` toggles fullscreen: the fullscreen key, but
+/// not within 20 ms of a key bound on the Controls page (`KeyboardHandler.keyPress`),
+/// when it goes to the page. `after_bound`: how long after a key press earlier in the
+/// same batch of events that a row awaiting a key takes (handed to the menu after them).
+fn fullscreen_key(menu: &Menu, scancode: u32, now: Instant, after_bound: Option<Duration>) -> bool {
+    global(menu, Key::scancode(scancode)) == Some(Binding::Fullscreen)
+        && !after_bound.is_some_and(Menu::within_capture_grace)
+        && !menu.key_capture_grace(now)
+        && scancode != SCANCODE_ESCAPE
+}
+
 fn parse_size(v: &str) -> Option<(u32, u32)> {
     v.split_once('x')
         .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
@@ -1283,6 +1294,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let t_input = Instant::now();
         let event_gap = last_input.map(|prev| (t_input - prev).as_nanos() as u64);
         last_input = Some(t_input);
+        // When a key press this frame was taken by a row awaiting a key (SDL's clock).
+        let mut bound_at: Option<u64> = None;
         platform.poll_events(|e| match e {
             Event::Quit | Event::CloseRequested => quit = true,
             Event::PixelSizeChanged { width, height } => resized = Some((width, height)),
@@ -1319,15 +1332,21 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             {
                 tooltip_toggle = Some((tooltip_keys.pressed(), true))
             }
-            // The fullscreen key works everywhere (`handleGlobalKeyPress`), the debug
-            // screen's (the frame stats) except while a key is being bound.
+            // The fullscreen key works everywhere (`handleGlobalKeyPress`) but just after a
+            // key was bound, the debug screen's (the frame stats) except while a key is
+            // being bound.
             Event::Key {
                 scancode,
                 down: true,
                 repeat: false,
+                timestamp_ns,
                 ..
-            } if global(&menu, Key::scancode(scancode)) == Some(Binding::Fullscreen)
-                && scancode != SCANCODE_ESCAPE =>
+            } if fullscreen_key(
+                &menu,
+                scancode,
+                Instant::now(),
+                bound_at.map(|t| Duration::from_nanos(timestamp_ns.saturating_sub(t))),
+            ) =>
             {
                 toggle_fullscreen = true
             }
@@ -1356,9 +1375,13 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 repeat,
                 shift,
                 shortcut,
-                ..
+                timestamp_ns,
             } => {
                 shift_held = shift;
+                // A press a row awaiting a key will take: the grace after it starts.
+                if down && !repeat && menu.capturing() && bound_at.is_none() {
+                    bound_at = Some(timestamp_ns);
+                }
                 keys.push((scancode, down, repeat, shift, shortcut));
             }
             Event::TextInput { .. } => typed.push_str(e.text()),
@@ -2365,6 +2388,60 @@ mod tests {
         assert!(m.capturing());
         assert_eq!(global(&m, Key::Keyboard(66)), None);
         assert_eq!(global(&m, Key::Keyboard(68)), Some(Binding::Fullscreen));
+    }
+
+    /// The fullscreen key works everywhere but within 20 ms of a key bound on the
+    /// Controls page (`KeyboardHandler.keyPress`, `lastKeySelection`), whether that key
+    /// came in an earlier frame or earlier in the same batch of events.
+    #[test]
+    fn fullscreen_waits_20_ms_after_a_key_is_bound() {
+        struct NoClipboard;
+        impl crate::menu::Clipboard for NoClipboard {
+            fn get(&self) -> Option<String> {
+                None
+            }
+            fn set(&self, _: &str) {}
+        }
+        let mut m = Menu::new(
+            None,
+            crate::account::Accounts::disabled(),
+            SettingsFile::transient(),
+        );
+        let f11 = 68;
+        let now = Instant::now();
+        assert!(fullscreen_key(&m, f11, now, None));
+        assert!(!fullscreen_key(&m, 4, now, None));
+        // A key earlier in the batch that a row takes.
+        assert!(!fullscreen_key(
+            &m,
+            f11,
+            now,
+            Some(Duration::from_millis(19))
+        ));
+        assert!(fullscreen_key(
+            &m,
+            f11,
+            now,
+            Some(Duration::from_millis(20))
+        ));
+        let key_row = crate::settings::rows_of(&crate::settings::GAME)
+            .iter()
+            .position(|r| *r == crate::settings::Row::Key(Binding::Jump));
+        m.open_settings_named((1600, 900), key_row);
+        m.capture_focused();
+        // Awaiting a key, it still toggles fullscreen (the row never hears it).
+        assert!(fullscreen_key(&m, f11, Instant::now(), None));
+        m.key(4, true, false, false, false, &NoClipboard);
+        assert!(!m.capturing());
+        assert_eq!(m.binds().get(Binding::Jump), Key::Keyboard(4));
+        // Just after, it goes to the page; later it works again.
+        assert!(!fullscreen_key(&m, f11, Instant::now(), None));
+        assert!(fullscreen_key(
+            &m,
+            f11,
+            Instant::now() + Duration::from_millis(20),
+            None
+        ));
     }
 
     #[test]
