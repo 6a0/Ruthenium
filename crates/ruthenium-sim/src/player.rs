@@ -686,6 +686,8 @@ pub struct LocalPlayer {
     pub vertical_collision: bool,
     pub vertical_collision_below: bool,
     pub fall_distance: f64,
+    /// `wasFallFlying`: gliding as the last `aiStep` left its start (LocalPlayer.java:872).
+    was_fall_flying: bool,
     /// The shared flags' sprinting bit (`isSprinting`): set by the client, and by the
     /// server's echo, which leaves the sprint speed modifier as it is.
     pub sprinting: bool,
@@ -954,6 +956,7 @@ impl LocalPlayer {
             vertical_collision: false,
             vertical_collision_below: false,
             fall_distance: 0.0,
+            was_fall_flying: false,
             sprinting: false,
             swimming: false,
             pose: Pose::Standing,
@@ -1247,6 +1250,7 @@ impl LocalPlayer {
                     self.sprinting = b & flag::SPRINTING != 0;
                     self.swimming = b & flag::SWIMMING != 0;
                     self.data.flags = b & !(flag::SPRINTING | flag::SWIMMING);
+                    self.on_shared_flags();
                 }
                 DataValue::Boolean(b) if field == f.silent => self.data.silent = b,
                 DataValue::Int(n) if field == f.air_supply => self.data.air_supply = n,
@@ -1339,10 +1343,15 @@ impl LocalPlayer {
     }
 
     fn set_fall_flying(&mut self, on: bool) {
+        let was = self.fall_flying();
         if on {
             self.data.flags |= flag::FALL_FLYING;
         } else {
             self.data.flags &= !flag::FALL_FLYING;
+        }
+        // `setSharedFlag`: the data's callback runs on a change only.
+        if was != on {
+            self.on_shared_flags();
         }
     }
 
@@ -1784,8 +1793,12 @@ impl LocalPlayer {
     }
 
     fn set_sprinting(&mut self, on: bool) {
+        let was = self.sprinting;
         self.sprinting = on;
         self.attributes.set_sprinting(on);
+        if was != on {
+            self.on_shared_flags();
+        }
     }
 
     /// `getCurrentItemAttackStrengthDelay`: ticks from an attack to full strength.
@@ -2330,10 +2343,14 @@ impl LocalPlayer {
     /// tick began) in a water block.
     fn update_swimming(&mut self, env: &Env<'_>) {
         if self.abilities.flying {
-            self.swimming = false;
+            if self.swimming {
+                self.swimming = false;
+                self.on_shared_flags();
+            }
             return;
         }
         let riding = self.riding.is_some();
+        let was = self.swimming;
         self.swimming = if self.is_swimming() {
             self.sprinting && self.in_water && !riding
         } else {
@@ -2342,6 +2359,9 @@ impl LocalPlayer {
                 && !riding
                 && env.fluid(self.block_position()).fluid.is_water()
         };
+        if was != self.swimming {
+            self.on_shared_flags();
+        }
     }
 
     /// `Player.updatePlayerPose`: a spectator takes the pose it wants.
@@ -2496,6 +2516,7 @@ impl LocalPlayer {
             self.outbox
                 .push(self.player_command(PLAYER_COMMAND_START_FALL_FLYING));
         }
+        self.was_fall_flying = self.fall_flying();
         // goDownInWater.
         if self.in_water && keys.shift && self.affected_by_fluids() {
             self.delta[1] += -0.03999999910593033;
@@ -4452,7 +4473,7 @@ mod tests {
         p
     }
 
-    const JUMP: Keys = Keys {
+    pub(super) const JUMP: Keys = Keys {
         forward: false,
         backward: false,
         left: false,
@@ -4667,7 +4688,7 @@ mod tests {
     }
 
     /// An elytra, as the server sends it: a glider equipped on the chest.
-    fn elytra() -> Stack {
+    pub(super) fn elytra() -> Stack {
         use ruthenium_data::v26_3::registries::DataComponentType as K;
         use ruthenium_protocol::item::{Component, ComponentPatch, ItemStack};
         crate::item::Items::default().stack(&ItemStack {
@@ -4908,7 +4929,7 @@ mod tests {
         assert_eq!(p.water_vision_time, 90);
     }
 
-    fn player_types() -> EntityTypes {
+    pub(super) fn player_types() -> EntityTypes {
         use ruthenium_prepare::exporters::EntityTypeData;
         let fields = [
             ("Entity.DATA_SHARED_FLAGS_ID", 0),

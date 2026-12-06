@@ -28,6 +28,7 @@ pub mod living;
 #[allow(clippy::type_complexity)]
 #[rustfmt::skip]
 mod living_golden;
+pub mod ticking;
 
 pub use living::ItemSound;
 
@@ -132,6 +133,8 @@ pub enum PlayerSound {
         drink: bool,
         at: [f64; 3],
     },
+    /// A glide began: the elytra's loop starts (`LocalPlayer.onSyncedDataUpdated`).
+    ElytraStart,
 }
 
 /// A block sound's event, volume and pitch from the block's type: breaking's hit
@@ -530,6 +533,8 @@ pub struct GameSounds {
     blocks: Option<Arc<BlockSounds>>,
     /// `ClientLevel.random`, for the seeds of the client's own sounds.
     random: JavaRandom,
+    /// The sounds moved each tick ([`ticking`]).
+    ticking: Vec<ticking::Ticking>,
 }
 
 impl Default for GameSounds {
@@ -567,6 +572,7 @@ impl GameSounds {
             handle,
             blocks,
             random: JavaRandom::new(seed),
+            ticking: Vec::new(),
         }
     }
 
@@ -966,17 +972,28 @@ impl GameSounds {
         }
     }
 
-    /// `SoundManager.tick` for a client tick: sounds that follow entities move with
-    /// them, or stop once they are gone.
-    pub fn tick(&self, player: &LocalPlayer, entities: &Entities) {
+    /// `SoundManager.tick` for a client tick: the sounds the client moves each tick
+    /// are ticked, then sounds that follow entities move with them, or stop once they
+    /// are gone.
+    pub fn tick(&mut self, player: &LocalPlayer, entities: &Entities) {
         if self.handle.is_on() {
+            let view = ticking::PlayerView {
+                removed: player.removed,
+                fall_flying: player.fall_flying(),
+                position: player.position,
+                delta: player.delta,
+            };
+            let list = &mut self.ticking;
             self.handle
-                .tick(false, &|id| entity_state(id, player, entities));
+                .instance_tick(false, &|id| entity_state(id, player, entities), |engine| {
+                    ticking::tick_all(list, engine, &view)
+                });
         }
     }
 
-    pub fn stop_all(&self) {
+    pub fn stop_all(&mut self) {
         self.handle.stop_all();
+        self.ticking.clear();
     }
 }
 

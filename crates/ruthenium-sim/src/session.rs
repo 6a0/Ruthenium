@@ -3131,6 +3131,7 @@ impl Game {
                 // `handleRespawn`: a new player, with what the server says to keep, in
                 // the new game mode; not loaded until the level is ready.
                 w.player = w.player.respawned(data_to_keep);
+                self.sounds.instance_player_replaced();
                 w.player.set_game_type(spawn.game_type);
                 // The new player, with no effects of its own, is the camera's
                 // (ClientPacketListener.java:1284, 1308).

@@ -1,5 +1,5 @@
 //! The local player's own sounds that its state starts: a fall's, eating and
-//! drinking. They are kept as [`PlayerSound`]s for the session
+//! drinking, and the elytra's loop. They are kept as [`PlayerSound`]s for the session
 //! to play ([`crate::sound::living`] has vanilla's rules).
 
 use super::{Env, LocalPlayer};
@@ -8,6 +8,15 @@ use crate::sound::PlayerSound;
 use crate::sound::living::{FallBlock, FallSound, Faller, block_below, fall_on, should_emit};
 
 impl LocalPlayer {
+    /// `LocalPlayer.onSyncedDataUpdated(DATA_SHARED_FLAGS_ID)` (LocalPlayer.java:608):
+    /// a glide that began since the last `aiStep` starts the elytra's sound. Run on
+    /// every assignment of the flags from the server, and as the client changes one.
+    pub(super) fn on_shared_flags(&mut self) {
+        if self.fall_flying() && !self.was_fall_flying {
+            self.sound(PlayerSound::ElytraStart);
+        }
+    }
+
     /// `ItemStack.onUseTick`'s consumable (ItemStack.java:1116), with the ticks left
     /// before this tick's count goes down.
     pub(super) fn use_tick_sounds(&mut self) {
@@ -62,10 +71,10 @@ impl LocalPlayer {
 mod tests {
     use ruthenium_data::v26_3::registries::DataComponentType as K;
     use ruthenium_protocol::item::{Component, ComponentPatch, ItemStack};
-    use ruthenium_protocol::packets::play::{self, SoundEventRef};
+    use ruthenium_protocol::packets::play::{self, DataValue, SoundEventRef};
 
-    use super::super::Env;
-    use super::super::tests::{NONE, standing, world};
+    use super::super::tests::{JUMP, NONE, elytra, player_types, standing, world};
+    use super::super::{Env, flag};
     use super::*;
     use crate::inventory::Hand;
     use crate::sound::living::{BIG_FALL, SMALL_FALL};
@@ -119,6 +128,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The loop starts once as the glide begins, not again as the server confirms
+    /// it, and again for a new glide.
+    #[test]
+    fn a_glide_starts_the_elytras_loop_once() {
+        let (level, blocks, tags) = world();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        let starts = |p: &LocalPlayer| {
+            p.sounds
+                .iter()
+                .filter(|s| **s == PlayerSound::ElytraStart)
+                .count()
+        };
+        let mut p = standing(&env, play::SURVIVAL);
+        p.entity_id = 7;
+        p.inventory.set(38, elytra());
+        for keys in [JUMP, NONE, JUMP] {
+            p.tick(&env, keys);
+        }
+        assert!(p.fall_flying());
+        assert_eq!(starts(&p), 1);
+        let types = player_types();
+        let flags = types.player_fields().shared_flags.unwrap();
+        // The server's copy of the flags, gliding: already started.
+        p.set_data(&[(flags, DataValue::Byte(flag::FALL_FLYING as i8))], &types);
+        p.tick(&env, NONE);
+        assert_eq!(starts(&p), 1);
+        // The server ends it, then starts it again after a tick.
+        p.set_data(&[(flags, DataValue::Byte(0))], &types);
+        p.tick(&env, NONE);
+        assert_eq!(starts(&p), 1);
+        p.set_data(&[(flags, DataValue::Byte(flag::FALL_FLYING as i8))], &types);
+        assert_eq!(starts(&p), 2);
     }
 
     fn drink() -> Stack {

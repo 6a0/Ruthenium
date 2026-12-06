@@ -300,7 +300,7 @@ pub fn block_below(position: [f64; 3]) -> [i32; 3] {
 }
 
 impl super::GameSounds {
-    /// The local player's own sounds of this module.
+    /// The local player's own sounds of this module, and the elytra's start.
     pub(super) fn instance_living_sound(&mut self, sound: super::PlayerSound) {
         use super::PlayerSound;
         let players = SoundSource::Players;
@@ -317,7 +317,36 @@ impl super::GameSounds {
                     self.local_at(event, players, volume, pitch, at, false);
                 }
             }
+            PlayerSound::ElytraStart => self.instance_start_elytra(),
             _ => {}
+        }
+    }
+
+    /// `ElytraOnPlayerSoundInstance` is played (LocalPlayer.java:608); it ticks from the
+    /// next sound tick.
+    fn instance_start_elytra(&mut self) {
+        if !self.handle.is_on() {
+            return;
+        }
+        let seed = self.seed();
+        if let Some(id) = self
+            .handle
+            .play(super::ticking::ElytraSound::sound(seed))
+            .id()
+        {
+            self.ticking.push(super::ticking::Ticking {
+                id,
+                kind: super::ticking::Kind::Elytra(super::ticking::ElytraSound::default()),
+                orphaned: false,
+            });
+        }
+    }
+
+    /// The local player was replaced (a respawn): the sounds that followed the old one
+    /// see it removed, and stop.
+    pub fn instance_player_replaced(&mut self) {
+        for t in &mut self.ticking {
+            t.orphaned = true;
         }
     }
 
