@@ -250,6 +250,8 @@ pub struct ParticleEngine {
     /// ([`super::event_groups`]).
     pub(crate) guardians: Vec<ElderGuardian>,
     pub(crate) pickups: Vec<Pickup>,
+    /// The rain's sound the last weather tick asked for, for the session to play.
+    pub(crate) rain_sound: Option<super::ambient::RainSound>,
 }
 
 impl ParticleEngine {
@@ -281,6 +283,7 @@ impl ParticleEngine {
             sounds: Vec::new(),
             guardians: Vec::new(),
             pickups: Vec::new(),
+            rain_sound: None,
         }
     }
 
@@ -914,6 +917,11 @@ impl ParticleEngine {
 
     /// What particles' ticks asked to be heard since the last call: the sound, its
     /// volume and where (`ClientLevel.playLocalSound` among the blocks).
+    /// The rain's sound the weather asked for, taken.
+    pub fn take_rain_sound(&mut self) -> Option<super::ambient::RainSound> {
+        self.rain_sound.take()
+    }
+
     pub fn take_world_sounds(&mut self) -> Vec<(SoundEvent, f32, [f64; 3])> {
         std::mem::take(&mut self.world_sounds)
     }

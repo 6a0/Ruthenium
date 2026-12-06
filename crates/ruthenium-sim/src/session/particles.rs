@@ -612,6 +612,20 @@ impl Game {
             self.sounds
                 .local_at(s.event, source, 20.0, s.pitch, s.position, true);
         }
+        // The rain's (`ClientLevel.tickWeatherEffects`), with the level's seed.
+        if let Some(rain) = self.particles.engine.take_rain_sound() {
+            let (event, volume, pitch) = rain.sound();
+            let source = ruthenium_audio::SoundSource::Weather;
+            let sound = ruthenium_audio::SoundInstance::at(
+                event,
+                source,
+                volume,
+                pitch,
+                rain.seed,
+                rain.position,
+            );
+            self.sounds.handle().play(sound);
+        }
         // What the particles' ticks made heard (drops landing).
         for (event, volume, pos) in self.particles.engine.take_world_sounds() {
             let source = ruthenium_audio::SoundSource::Blocks;

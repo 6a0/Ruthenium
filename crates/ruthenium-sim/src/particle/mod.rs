@@ -48,7 +48,11 @@ mod golden_entities;
 #[cfg(test)]
 mod golden_events;
 #[cfg(test)]
+mod golden_rain;
+#[cfg(test)]
 mod golden_world;
+#[cfg(test)]
+mod rain_sound_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

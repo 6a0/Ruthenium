@@ -222,6 +222,33 @@ pub(crate) fn sound_seed(random: &mut LegacyRandom) {
     random.next(32);
 }
 
+/// `random.nextLong()`: the seed of a sound the level plays.
+pub(crate) fn sound_seed_long(random: &mut LegacyRandom) -> i64 {
+    let high = i64::from(random.next(32));
+    (high << 32).wrapping_add(i64::from(random.next(32)))
+}
+
+/// The rain's sound (`playLocalSound` at the block's centre, weather, no delay):
+/// `weather.rain.above` at volume 0.1 and pitch 0.5 from above, else `weather.rain` at
+/// 0.2 and 1; with the seed the level's generator gave it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RainSound {
+    pub above: bool,
+    pub position: [f64; 3],
+    pub seed: i64,
+}
+
+impl RainSound {
+    /// The event, volume and pitch.
+    pub fn sound(&self) -> (&'static str, f32, f32) {
+        if self.above {
+            ("minecraft:weather.rain.above", 0.1, 0.5)
+        } else {
+            ("minecraft:weather.rain", 0.2, 1.0)
+        }
+    }
+}
+
 /// `random.nextBoolean()`.
 pub(crate) fn next_boolean(random: &mut LegacyRandom) -> bool {
     random.next(1) != 0
@@ -595,13 +622,21 @@ impl ParticleEngine {
             ];
             self.add(world, &Options::simple(kind), at, [0.0; 3]);
         }
-        // The rain's sound: only its draws (the sound is not played here).
-        if found.is_some() {
+        // The rain's sound, one tick in three or so where rain was found: from above
+        // when the column is over the camera and something stands over the camera too
+        // (`ClientLevel.java:385-394`). The session plays it.
+        if let Some(pos) = found {
             let time = ambient.rain_sound_time;
             ambient.rain_sound_time += 1;
             if random.next_int(3) < time {
                 ambient.rain_sound_time = 0;
-                sound_seed(&mut self.level_random);
+                let above = pos[1] > camera[1] + 1
+                    && around.sky.motion_blocking_height(camera[0], camera[2]) > camera[1];
+                self.rain_sound = Some(RainSound {
+                    above,
+                    position: pos.map(|v| f64::from(v) + 0.5),
+                    seed: sound_seed_long(&mut self.level_random),
+                });
             }
         }
     }
