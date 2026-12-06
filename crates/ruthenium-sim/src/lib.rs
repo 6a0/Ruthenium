@@ -77,6 +77,7 @@ pub mod precise_ping;
 pub mod predict;
 pub mod scene;
 pub mod scoreboard;
+pub mod secure_chat;
 pub mod server_pack;
 pub mod session;
 pub mod shape;

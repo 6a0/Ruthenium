@@ -28,6 +28,8 @@ pub struct Endpoints {
     pub attributes: String,
     pub certificates: String,
     pub session_join: String,
+    /// The services' public keys (`authentication.getPublicKeys`).
+    pub public_keys: String,
 }
 
 impl Default for Endpoints {
@@ -37,6 +39,7 @@ impl Default for Endpoints {
             attributes: "https://api.minecraftservices.com/player/attributes".into(),
             certificates: "https://api.minecraftservices.com/player/certificates".into(),
             session_join: "https://sessionserver.mojang.com/session/minecraft/join".into(),
+            public_keys: "https://api.minecraftservices.com/publickeys".into(),
         }
     }
 }
@@ -58,6 +61,9 @@ impl Endpoints {
         }
         if let Some(u) = get(&format!("{d}/session/endpoints/join/uri")) {
             e.session_join = u;
+        }
+        if let Some(u) = get(&format!("{d}/authentication/endpoints/getPublicKeys/uri")) {
+            e.public_keys = u;
         }
         e
     }
@@ -482,6 +488,15 @@ mod tests {
         let e = Endpoints::from_discovery(&doc);
         assert_eq!(e.login_xbox, "https://x/login");
         assert_eq!(e.attributes, Endpoints::default().attributes);
+        assert_eq!(
+            e.public_keys,
+            "https://api.minecraftservices.com/publickeys"
+        );
+        let keys = json!({"discovery": {"authentication": {"endpoints": {"getPublicKeys": {"uri": "https://x/keys"}}}}});
+        assert_eq!(
+            Endpoints::from_discovery(&keys).public_keys,
+            "https://x/keys"
+        );
     }
 
     #[test]

@@ -31,6 +31,8 @@ pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const MAX_PROMPT_LINES: usize = 40;
 /// Message lines the prompt shows at once; the wheel scrolls the rest.
 const PROMPT_WINDOW: usize = 9;
+/// How long the warning that chat can't be verified stays (`UNSECURE_SERVER_WARNING`).
+const SECURE_TOAST_MS: u128 = 10_000;
 /// How long the toast stays after it last changed (`SystemToast`'s 5000 ms).
 const TOAST_MS: u128 = 5000;
 
@@ -862,7 +864,25 @@ impl Menu {
         if let Some((_, folder)) = &self.packs.copy_failed {
             return Some(("Failed to copy packs".into(), Some(folder.clone())));
         }
-        self.packs.toast.as_ref().and_then(|(t, _)| toast_lines(t))
+        self.packs
+            .toast
+            .as_ref()
+            .and_then(|(t, _)| toast_lines(t))
+            .or_else(|| {
+                // `SystemToast.SystemToastId.UNSECURE_SERVER_WARNING` (10 s), under the
+                // packs' (vanilla stacks them).
+                let shown = self.secure_toast?.elapsed().as_millis() < SECURE_TOAST_MS;
+                shown.then(|| {
+                    (
+                        "Chat messages can't be verified".into(),
+                        Some(
+                            "Messages sent on this server may be modified and might not \
+                             reflect the original message"
+                                .into(),
+                        ),
+                    )
+                })
+            })
     }
 
     /// Drops the toast once it has been up long enough.
@@ -1071,6 +1091,28 @@ mod tests {
         m.start_transfer(to(KeptPacks::handed_for_tests()));
         assert!(m.session.is_none());
         assert!(m.packs.stale);
+    }
+
+    /// The warning that the server's chat can't be verified shows for ten seconds, behind
+    /// the packs' toasts (vanilla's `UNSECURE_SERVER_WARNING`).
+    #[test]
+    fn the_unverified_chat_warning_shows_for_ten_seconds() {
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        use std::time::Duration;
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        assert_eq!(m.toast_text(), None);
+        m.secure_toast = Some(Instant::now() - Duration::from_millis(9_900));
+        let title = m.toast_text().map(|t| t.0);
+        assert_eq!(title.as_deref(), Some("Chat messages can't be verified"));
+        m.packs.load_failed = Some(Instant::now());
+        assert_eq!(
+            m.toast_text(),
+            Some(("Resource reload failed".to_owned(), None))
+        );
+        m.packs.load_failed = None;
+        m.secure_toast = Some(Instant::now() - Duration::from_millis(10_001));
+        assert_eq!(m.toast_text(), None);
     }
 
     /// Vanilla's own resources that fail to build are not asked for again every frame

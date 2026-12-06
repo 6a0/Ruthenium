@@ -124,6 +124,9 @@ pub struct SessionOptions {
     /// The signed-in player's chat key pair (none: chat goes unsigned, as without a
     /// Microsoft account).
     pub profile_keys: Option<Arc<dyn crate::chat::ProfileKeySource>>,
+    /// Mojang's services' keys, which other players' chat keys are checked against (none:
+    /// players' messages can't be verified, as without them).
+    pub services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
     /// The server list's setting for the server's resource packs, and where they go.
     pub server_packs: ServerPackSetup,
 }
@@ -186,6 +189,9 @@ pub enum SessionEvent {
     /// The server went back to configuration (a server switch behind a proxy, a data pack
     /// reload).
     Reconfiguring,
+    /// The server doesn't enforce secure chat (or the client can't check it): vanilla's
+    /// toast that messages may be modified (`UNSECURE_SERVER_WARNING`), once a connection.
+    UnsecureServer,
     /// The local player died and the death screen opened (`DeathScreen`): why (`None`
     /// when the client found the player dead with no screen open), whether the world is
     /// hardcore (Spectate World instead of Respawn) and the score. Its buttons wait for
@@ -341,6 +347,8 @@ struct FrameInput {
     auto_jump: Option<bool>,
     /// How the chat is kept (the Chat module), when it was set this frame.
     chat_keep: Option<crate::hud_text::ChatKeep>,
+    /// Only Show Secure Chat, when it was set this frame.
+    secure_only_show: Option<bool>,
     /// Whether Nick Hider shows the player's own skin as the default skin for its id,
     /// when it was set this frame.
     nick_default_skin: Option<bool>,
@@ -462,6 +470,7 @@ impl Session {
             identity,
             options.sound,
             options.profile_keys,
+            options.services_keys,
             options.server_packs,
             cookies,
         )
@@ -477,6 +486,7 @@ impl Session {
         identity: (String, u128),
         sound: crate::sound::GameSounds,
         profile_keys: Option<Arc<dyn crate::chat::ProfileKeySource>>,
+        services_keys: Option<Arc<dyn crate::secure_chat::ServicesKeys>>,
         server_packs: ServerPackSetup,
         cookies: HashMap<String, Vec<u8>>,
     ) -> std::io::Result<Session> {
@@ -508,6 +518,7 @@ impl Session {
                 game.container_view = game_container_view;
                 game.sounds = sound;
                 game.profile_keys = profile_keys;
+                game.secure_chat.services = services_keys;
                 game.packs = packs::Packs::for_session(server_packs);
                 game.handover = handover;
                 game.cookies = cookies;
@@ -851,6 +862,11 @@ impl Session {
         lock(&self.input).chat_keep = Some(keep);
     }
 
+    /// The Only Show Secure Chat option (`onlyShowSecureChat`), for messages from then on.
+    pub fn secure_set_only_show(&self, on: bool) {
+        lock(&self.input).secure_only_show = Some(on);
+    }
+
     /// Nick Hider: the player's own skin is shown (its arm, its face in the player list)
     /// as the game's default skin for its id, or as it is. Only what is drawn changes.
     pub fn nick_set_default_skin(&self, on: bool) {
@@ -1094,6 +1110,8 @@ struct Game {
     profile_keys: Option<Arc<dyn crate::chat::ProfileKeySource>>,
     keys_pending: bool,
     chat_session: Option<crate::chat::LocalChatSession>,
+    /// The players' chat sessions and how their messages are checked.
+    secure_chat: crate::secure_chat::SecureChat,
     /// The server's resource packs.
     packs: packs::Packs,
     /// What the session's end is put down to when the client closes it itself.
@@ -1353,6 +1371,7 @@ impl Game {
             profile_keys: None,
             keys_pending: false,
             chat_session: None,
+            secure_chat: Default::default(),
             packs: packs::Packs::default(),
             close_reason: None,
             transfer: None,
@@ -2043,6 +2062,9 @@ impl Game {
         }
         if let Some(keep) = input.chat_keep {
             self.hud_text.chat_set_keep(keep);
+        }
+        if let Some(on) = input.secure_only_show {
+            self.secure_chat.only_show = on;
         }
         if let Some(on) = input.precise_ping {
             // Turned on again, it measures anew.
@@ -3002,6 +3024,7 @@ impl Game {
                 self.publisher.end_level();
                 self.death_screen = None;
                 self.players = PlayerInfos::default();
+                self.secure_chat.secure_reconfigure();
                 self.teams = Teams::default();
                 self.scoreboard = Scoreboard::default();
                 self.camera_state.level_gone();
@@ -3060,6 +3083,9 @@ impl Game {
                 // A new chat session for every login, once its key pair is had.
                 self.chat_session = None;
                 self.keys_pending = false;
+                if self.secure_chat.secure_login(login.enforces_secure_chat) {
+                    self.report(SessionEvent::UnsecureServer);
+                }
                 if login.online_mode
                     && let Some(keys) = &self.profile_keys
                 {
@@ -3551,6 +3577,7 @@ impl Game {
                     w.player.on_game_mode_changed(mode);
                 }
                 self.players.update(actions, &entries);
+                self.secure_chat.secure_player_info(actions, &entries)?;
                 // `isSpectator` reads the player's entry (kept once found, so a removal
                 // leaves it as it was).
                 if let Some(w) = &mut self.world
@@ -3560,7 +3587,10 @@ impl Game {
                     w.player.creative = info.game_mode == play::CREATIVE;
                 }
             }
-            play::Clientbound::PlayerInfoRemove { ids } => self.players.remove(&ids),
+            play::Clientbound::PlayerInfoRemove { ids } => {
+                self.players.remove(&ids);
+                self.secure_chat.secure_remove(&ids);
+            }
             play::Clientbound::PlayerCombatKill { player_id, message } => {
                 // `handlePlayerCombatKill`: the local player's death opens the death
                 // screen, or asks to respawn at once.
@@ -4029,11 +4059,26 @@ impl Game {
                 let time = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |t| t.as_millis() as i64);
-                let known = self.players.get(chat.sender).is_some();
                 let ticks = self.hud.ticks();
-                let told =
-                    self.hud_text
-                        .player_chat(ticks, time, &chat, known, &self.chat_types)?;
+                let receive = crate::hud_text::ChatReceive {
+                    only_secure: self.secure_chat.only_show,
+                    lang: &*self.containers.work.language,
+                };
+                let sender = self.secure_chat.sender(chat.sender);
+                if sender.is_none() {
+                    eprintln!(
+                        "[chat] a message from {:032x}, who isn't listed",
+                        chat.sender
+                    );
+                }
+                let told = self.hud_text.player_chat(
+                    ticks,
+                    time,
+                    &chat,
+                    sender,
+                    &self.chat_types,
+                    &receive,
+                )?;
                 if let Some(offset) = told {
                     self.connection.send(play::chat_ack(offset));
                 }
@@ -5201,6 +5246,196 @@ mod tests {
             [SessionEvent::DeathScreenClosed]
         );
         assert!(ticks(&mut r, 5).is_empty());
+    }
+
+    #[test]
+    fn players_messages_are_checked_with_their_chat_sessions() {
+        use crate::secure_chat::tests as secure;
+        use play::{PLAYER_INFO_ADD, PLAYER_INFO_CHAT, PlayerInfoEntry};
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        let tags = |r: &mut Rig| {
+            let mut out = crate::hud_text::HudTexts::default();
+            r.game.hud_text.fill(
+                &mut out,
+                0,
+                "Dev",
+                false,
+                false,
+                &PlayerInfos::default(),
+                &Teams::default(),
+                &Scoreboard::default(),
+            );
+            out.chat.iter().map(|m| m.tag.clone()).collect::<Vec<_>>()
+        };
+        let unsecure = |r: &mut Rig| {
+            r.events
+                .try_iter()
+                .filter(|e| *e == SessionEvent::UnsecureServer)
+                .count()
+        };
+        let mut r = rig(None);
+        r.game.secure_chat.services = Some(Arc::new(secure::services(&[1])));
+        r.game.phase = Phase::Play;
+        r.game.configured.registries.push((
+            "minecraft:chat_type".into(),
+            vec![entry("minecraft:chat", None)],
+        ));
+        r.game.chat_types = r.game.configured_chat_types();
+        r.game.containers.work.language = Arc::new(secure::english());
+        let mut enforcing = login();
+        if let play::Clientbound::Login(l) = &mut enforcing {
+            l.enforces_secure_chat = true;
+        }
+        r.packet(enforcing.clone());
+        let listed = |uuid, name: &str, session| PlayerInfoEntry {
+            uuid,
+            name: Some(name.into()),
+            chat_session: Some(session),
+            ..Default::default()
+        };
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_ADD | PLAYER_INFO_CHAT,
+            entries: vec![
+                listed(secure::SENDER, "Bob", Some(secure::later_session())),
+                listed(5, "Kai", None),
+            ],
+        });
+        r.frame(50);
+        assert_eq!(unsecure(&mut r), 0);
+        let mut key = crate::chat::LocalChatSession::new(
+            secure::SESSION,
+            crate::chat::tests::keys(),
+            secure::SENDER,
+        )
+        .unwrap();
+        let chat = |global_index, sender, index, signature| play::PlayerChat {
+            global_index,
+            sender,
+            index,
+            signature,
+            content: "hi".into(),
+            time: now(),
+            salt: 3,
+            last_seen: Vec::new(),
+            unsigned_content: None,
+            filter: play::FilterMask::PassThrough,
+            kind: play::BoundChatType {
+                kind: play::ChatTypeRef::Id(0),
+                name: Tag::String("Bob".into()),
+                target: None,
+            },
+        };
+        let at = now();
+        let signed = key.sign("hi", at, 3, &[]);
+        r.packet(play::Clientbound::PlayerChat(Box::new(play::PlayerChat {
+            time: at,
+            ..chat(0, secure::SENDER, 0, signed)
+        })));
+        // Kai's, unsigned, is refused: the server enforces secure chat.
+        r.packet(play::Clientbound::PlayerChat(Box::new(chat(1, 5, 0, None))));
+        r.frame(50);
+        let error = Some(crate::hud_text::ChatTag::error());
+        assert_eq!(tags(&mut r), [error.clone(), None]);
+        // Bob's session taken away: his messages too, as he could have been anyone.
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_CHAT,
+            entries: vec![PlayerInfoEntry {
+                uuid: secure::SENDER,
+                chat_session: Some(None),
+                ..Default::default()
+            }],
+        });
+        let signed = key.sign("hi", at, 3, &[]);
+        r.packet(play::Clientbound::PlayerChat(Box::new(play::PlayerChat {
+            time: at,
+            ..chat(2, secure::SENDER, 1, signed)
+        })));
+        r.frame(50);
+        assert_eq!(tags(&mut r)[0], error);
+        // Given again: a new chain.
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_CHAT,
+            entries: vec![listed(secure::SENDER, "Bob", Some(secure::later_session()))],
+        });
+        let signed = key.sign("hi", at, 3, &[]);
+        r.packet(play::Clientbound::PlayerChat(Box::new(play::PlayerChat {
+            time: at,
+            ..chat(3, secure::SENDER, 2, signed)
+        })));
+        r.frame(50);
+        assert_eq!(tags(&mut r)[0], None);
+        // A session Mojang didn't sign is refused: none, and his messages are errors.
+        let mut forged = secure::later_session();
+        forged.expires_at += 1;
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_CHAT,
+            entries: vec![listed(secure::SENDER, "Bob", Some(forged))],
+        });
+        let signed = key.sign("hi", at, 3, &[]);
+        r.packet(play::Clientbound::PlayerChat(Box::new(play::PlayerChat {
+            time: at,
+            ..chat(4, secure::SENDER, 3, signed)
+        })));
+        r.frame(50);
+        assert_eq!(tags(&mut r)[0], error);
+        // Gone from the list: an error line too.
+        r.packet(play::Clientbound::PlayerInfoRemove { ids: vec![5] });
+        r.packet(play::Clientbound::PlayerChat(Box::new(chat(5, 5, 0, None))));
+        r.frame(50);
+        assert_eq!(tags(&mut r)[..2], [error.clone(), error.clone()]);
+
+        // A server that doesn't enforce it: unsigned messages are shown, marked, and
+        // the warning comes once a connection, a reconfiguration or not.
+        let mut r = rig(None);
+        r.game.secure_chat.services = Some(Arc::new(secure::services(&[1])));
+        r.game.phase = Phase::Play;
+        r.game.configured.registries.push((
+            "minecraft:chat_type".into(),
+            vec![entry("minecraft:chat", None)],
+        ));
+        r.game.chat_types = r.game.configured_chat_types();
+        r.game.containers.work.language = Arc::new(secure::english());
+        r.packet(login());
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_ADD,
+            entries: vec![listed(5, "Kai", None)],
+        });
+        r.packet(play::Clientbound::PlayerChat(Box::new(chat(0, 5, 0, None))));
+        r.frame(50);
+        assert_eq!(unsecure(&mut r), 1);
+        assert_eq!(tags(&mut r), [Some(crate::hud_text::ChatTag::not_secure())]);
+        // Gone from the list, Kai's are errors.
+        r.packet(play::Clientbound::PlayerInfoRemove { ids: vec![5] });
+        r.packet(play::Clientbound::PlayerChat(Box::new(chat(1, 5, 0, None))));
+        r.frame(50);
+        assert_eq!(tags(&mut r)[0], error);
+        r.game.secure_chat.secure_reconfigure();
+        r.packet(login());
+        r.frame(50);
+        assert_eq!(unsecure(&mut r), 0);
+        // Without the services' keys, enforced or not: the warning, nothing refused.
+        let mut r = rig(None);
+        r.game.phase = Phase::Play;
+        r.game.configured.registries.push((
+            "minecraft:chat_type".into(),
+            vec![entry("minecraft:chat", None)],
+        ));
+        r.game.chat_types = r.game.configured_chat_types();
+        r.game.containers.work.language = Arc::new(secure::english());
+        r.packet(enforcing);
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: PLAYER_INFO_ADD,
+            entries: vec![listed(5, "Kai", None)],
+        });
+        r.packet(play::Clientbound::PlayerChat(Box::new(chat(0, 5, 0, None))));
+        r.frame(50);
+        assert_eq!(unsecure(&mut r), 1);
+        assert_eq!(tags(&mut r), [Some(crate::hud_text::ChatTag::not_secure())]);
     }
 
     #[test]
@@ -6486,6 +6721,7 @@ mod tests {
             ClientInformation::default(),
             (String::from("Player"), 0),
             crate::sound::GameSounds::default(),
+            None,
             None,
             ServerPackSetup::default(),
             HashMap::new(),

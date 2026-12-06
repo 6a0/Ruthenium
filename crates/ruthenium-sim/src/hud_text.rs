@@ -8,8 +8,8 @@
 //! `Arc` stays the same one for as long as the text does, so that what was made of it can
 //! be kept.
 //!
-//! Not yet: the signatures of chat messages are not checked (a message with one counts as
-//! its sender's); blocked players; the chat options (its delay, hiding, only secure).
+//! Players' messages are checked as [`crate::secure_chat`] says, and marked as vanilla marks
+//! them (`GuiMessageTag`). Not yet: blocked players; the chat options (its delay, hiding).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,8 +36,6 @@ const DELETION_DELAY: i32 = 60;
 const SIGNATURES: usize = 128;
 /// Signed messages taken in before the server is told.
 const ACK_AFTER: i32 = 64;
-/// After this long a message's signature does not count, in milliseconds.
-const EXPIRES: i64 = 7 * 60 * 1000;
 /// How long a message shows over the hotbar, in ticks.
 const OVERLAY_TICKS: i32 = 60;
 /// The titles' usual times, in ticks: fading in, staying, fading out.
@@ -45,32 +43,86 @@ const TITLE_TIMES: [i32; 3] = [10, 70, 20];
 /// Players the list shows at most.
 const LISTED: usize = 80;
 
-/// What a chat message's edge is marked with (`GuiMessageTag`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a chat message's edge is marked with (`GuiMessageTag`): the bar's colour, the
+/// icon at the end of a changed message (`icon/chat_modified`, 9 by 9), and the text
+/// shown over either (`GuiMessageTag.text`, broken at 210 wide). See [`ChatMessage::tooltip`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatTag {
     /// 0xRRGGBB.
     pub colour: u32,
     /// The icon of a changed message takes room at the line's end.
     pub icon: bool,
+    pub text: Option<Arc<Tag>>,
 }
 
+/// `GuiMessageTag`'s colours: of system and unverified messages, of changed ones, and of
+/// errors.
+const TAG_SYSTEM: u32 = 0xD0_D0D0;
+const TAG_MODIFIED: u32 = 0x60_6060;
+const TAG_ERROR: u32 = 0xFF_5555;
+/// `GuiMessageTag.Icon.CHAT_MODIFIED`'s sprite and size.
+pub const CHAT_MODIFIED_ICON: &str = "icon/chat_modified";
+pub const CHAT_MODIFIED_ICON_SIZE: i32 = 9;
+
 impl ChatTag {
-    const SYSTEM: ChatTag = ChatTag {
-        colour: 0xD0_D0D0,
-        icon: false,
-    };
-    const NOT_SECURE: ChatTag = ChatTag::SYSTEM;
-    const MODIFIED: ChatTag = ChatTag {
-        colour: 0x60_6060,
-        icon: true,
-    };
-    const ERROR: ChatTag = ChatTag {
-        colour: 0xFF_5555,
-        icon: false,
-    };
+    fn plain(colour: u32, key: &str) -> ChatTag {
+        ChatTag {
+            colour,
+            icon: false,
+            text: Some(Arc::new(translation(key, Vec::new()))),
+        }
+    }
+
+    /// `GuiMessageTag.system` (a deleted message's marker, a disguised message).
+    pub fn system() -> ChatTag {
+        ChatTag::plain(TAG_SYSTEM, "chat.tag.system")
+    }
+
+    /// `GuiMessageTag.systemSinglePlayer` (26.3 gives it to every system message,
+    /// `ChatComponent.addServerSystemMessage`).
+    pub fn system_single_player() -> ChatTag {
+        ChatTag::plain(TAG_SYSTEM, "chat.tag.system_single_player")
+    }
+
+    /// `GuiMessageTag.chatNotSecure`.
+    pub fn not_secure() -> ChatTag {
+        ChatTag::plain(TAG_SYSTEM, "chat.tag.not_secure")
+    }
+
+    /// `GuiMessageTag.chatError`.
+    pub fn error() -> ChatTag {
+        ChatTag::plain(TAG_ERROR, "chat.tag.error")
+    }
+
+    /// `GuiMessageTag.chatModified`: what was signed, under a line saying so.
+    pub fn modified(original: &str) -> ChatTag {
+        let mut c = Compound::new();
+        c.put("text", Tag::String(original.to_owned()));
+        c.put("color", Tag::String("gray".into()));
+        let mut text = Compound::new();
+        text.put("text", Tag::String(String::new()));
+        text.put(
+            "extra",
+            Tag::List(vec![
+                translation("chat.tag.modified", Vec::new()),
+                Tag::String(
+                    "
+"
+                    .into(),
+                ),
+                Tag::Compound(c),
+            ]),
+        );
+        ChatTag {
+            colour: TAG_MODIFIED,
+            icon: true,
+            text: Some(Arc::new(Tag::Compound(text))),
+        }
+    }
 }
 
 use crate::chat::{LastSeenTracker, Signature};
+use crate::secure_chat::{SenderChat, TrustLevel};
 
 /// A message in the chat.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +137,30 @@ pub struct ChatMessage {
     /// How many times it came one right after another: more than once only where
     /// repeats are stacked ([`ChatKeep::stack`]).
     pub repeats: u32,
+}
+
+impl ChatMessage {
+    /// What shows over the message's mark and icon (`GuiMessageTag.text`), if anything.
+    /// The chat screen shows it as a tooltip at the pointer, broken at 210 wide, while the
+    /// pointer is over the bar left of a line of the message (2 wide, the line's height)
+    /// or over the changed-message icon after its last line
+    /// (`ChatComponent.DrawingFocusedGraphicsAccess.handleTag`, `handleTagIcon`).
+    pub fn tooltip(&self) -> Option<&Arc<Tag>> {
+        self.tag.as_ref()?.text.as_ref()
+    }
+
+    /// A message as the chat keeps it, with no signature (for what is drawn of it
+    /// elsewhere, and tests).
+    pub fn secure_tagged(added: i32, content: Arc<Tag>, tag: Option<ChatTag>) -> ChatMessage {
+        ChatMessage {
+            added,
+            content,
+            tag,
+            signature: None,
+            received: 0,
+            repeats: 1,
+        }
+    }
 }
 
 /// How much of the chat is kept, and whether a message that comes again right after
@@ -360,19 +436,6 @@ fn filtered(content: &str, mask: &[u8]) -> Tag {
     Tag::Compound(c)
 }
 
-/// Whether any part of a component is in a font of its own.
-fn has_font(tag: &Tag) -> bool {
-    match tag {
-        Tag::List(items) => items.iter().any(has_font),
-        Tag::Compound(c) => {
-            c.string("font").is_some_and(|f| f != "minecraft:default")
-                || c.list("extra").iter().any(has_font)
-                || c.list("with").iter().any(has_font)
-        }
-        _ => false,
-    }
-}
-
 /// What a play connection keeps of the chat (`ClientPacketListener`).
 #[derive(Debug, Clone, Default)]
 struct ChatSession {
@@ -380,6 +443,26 @@ struct ChatSession {
     signatures: Vec<Signature>,
     /// The signed messages seen, and how many the server has not been told of.
     seen: LastSeenTracker,
+    /// More than 64 have been seen since the server was last told.
+    acknowledge: bool,
+}
+
+/// How the player takes players' messages in: Only Show Secure Chat
+/// (`onlyShowSecureChat`), and the language the messages are judged in (what
+/// `Component.getString` makes of them).
+#[derive(Clone, Copy)]
+#[allow(missing_debug_implementations)]
+pub struct ChatReceive<'a> {
+    pub only_secure: bool,
+    pub lang: &'a dyn ruthenium_protocol::text::Lang,
+}
+
+impl ChatReceive<'static> {
+    /// Vanilla's default: every message, in no language.
+    pub const DEFAULT: ChatReceive<'static> = ChatReceive {
+        only_secure: false,
+        lang: &(),
+    };
 }
 
 impl ChatSession {
@@ -582,9 +665,9 @@ impl HudTextState {
         }
     }
 
-    /// `handleSystemMessage`.
+    /// `handleSystemMessage` (`addServerSystemMessage`).
     pub fn system_message(&mut self, ticks: i32, text: Tag) {
-        self.add(ticks, text, None, Some(ChatTag::SYSTEM));
+        self.add(ticks, text, None, Some(ChatTag::system_single_player()));
     }
 
     /// `handleDisguisedChatMessage`.
@@ -596,20 +679,22 @@ impl HudTextState {
         types: &ChatTypes,
     ) -> Result<(), String> {
         let text = types.decorate(kind, message)?;
-        self.add(ticks, text, None, Some(ChatTag::SYSTEM));
+        self.add(ticks, text, None, Some(ChatTag::system()));
         Ok(())
     }
 
     /// `handlePlayerChat` at `now` (milliseconds of the epoch), of a sender the player
-    /// list has or not. Returns how many signed messages to tell the server were taken
-    /// in, when it is time to; an error ends the connection.
+    /// list has (with what the client keeps of their chat) or not. Returns how many signed
+    /// messages to tell the server were taken in, when it is time to; an error ends the
+    /// connection.
     pub fn player_chat(
         &mut self,
         ticks: i32,
         now: i64,
         chat: &PlayerChat,
-        known: bool,
+        sender: Option<&mut SenderChat>,
         types: &ChatTypes,
+        receive: &ChatReceive<'_>,
     ) -> Result<Option<i32>, String> {
         let expected = self.session.next_index;
         self.session.next_index = expected.wrapping_add(1);
@@ -622,52 +707,75 @@ impl HudTextState {
             .map(|s| self.session.unpack(s))
             .collect::<Option<Vec<_>>>()
             .ok_or("a chat message refers to one that is not known")?;
-        self.session.push(seen, chat.signature.as_ref());
-        if known {
-            // `decoratedContent`, and how far it is to be trusted.
-            let written = Tag::String(chat.content.clone());
-            let shown = chat.unsigned_content.as_ref().unwrap_or(&written);
-            let changed = chat.unsigned_content.as_ref().is_some_and(|c| {
-                !StyledText::from_nbt_in(c, &())
-                    .plain()
-                    .contains(&chat.content)
-                    || has_font(c)
-            });
-            let tag = if chat.signature.is_none() || now > chat.time.saturating_add(EXPIRES) {
-                Some(ChatTag::NOT_SECURE)
-            } else if changed {
-                Some(ChatTag::MODIFIED)
-            } else {
-                None
-            };
-            let content = match &chat.filter {
-                FilterMask::PassThrough => Some(shown.clone()),
-                FilterMask::FullyFiltered => None,
-                FilterMask::Partly(mask) => Some(filtered(&chat.content, mask)),
-            };
-            if let Some(content) = content {
-                let text = types.decorate(&chat.kind, &content)?;
-                self.add(ticks, text, chat.signature.clone(), tag);
-            }
-        } else {
+        self.session.push(seen.clone(), chat.signature.as_ref());
+        let validated = sender.and_then(|sender| {
+            let message = sender.message(chat, seen);
+            sender.validator.update_and_validate(message, now)
+        });
+        let Some(message) = validated else {
+            // `handleChatMessageError`.
+            self.mark_processed(chat.signature.as_ref(), false);
             let mut error = Compound::new();
             error.put("translate", Tag::String("chat.validation_error".into()));
             error.put("color", Tag::String("red".into()));
             error.put("italic", Tag::Byte(1));
             let text = types.decorate(&chat.kind, &Tag::Compound(error))?;
-            self.add(ticks, text, None, Some(ChatTag::ERROR));
+            self.add(ticks, text, None, Some(ChatTag::error()));
+            return Ok(self.acknowledge_due());
+        };
+        // `ChatListener.handlePlayerChatMessage`: with Only Show Secure Chat, the words
+        // signed rather than the server's.
+        let displayed = if receive.only_secure {
+            message.without_unsigned_content()
+        } else {
+            message.clone()
+        };
+        let content = displayed
+            .unsigned_content
+            .clone()
+            .unwrap_or_else(|| Tag::String(displayed.content.clone()));
+        let decorated = types.decorate(&chat.kind, &content)?;
+        // `showMessageToPlayer`.
+        let plain = StyledText::from_nbt_in(&decorated, receive.lang).plain();
+        let trust = TrustLevel::evaluate(&message, &plain, now, receive.lang);
+        let shown = !(receive.only_secure && trust == TrustLevel::NotSecure)
+            && message.filter != FilterMask::FullyFiltered;
+        if shown {
+            let tag = match trust {
+                TrustLevel::Secure => None,
+                TrustLevel::Modified => Some(ChatTag::modified(&message.content)),
+                TrustLevel::NotSecure => Some(ChatTag::not_secure()),
+            };
+            let text = match &message.filter {
+                FilterMask::Partly(mask) => {
+                    types.decorate(&chat.kind, &filtered(&message.content, mask))?
+                }
+                _ => decorated,
+            };
+            self.add(ticks, text, message.signature.clone(), tag);
         }
-        // `markMessageAsProcessed`.
-        // (Shown: from a player on the list, not wholly filtered.)
-        let shown = known && chat.filter != FilterMask::FullyFiltered;
-        let seen = &mut self.session.seen;
-        if let Some(signature) = &chat.signature
-            && seen.add_pending(signature, shown)
-            && seen.offset() > ACK_AFTER
+        self.mark_processed(message.signature.as_ref(), shown);
+        Ok(self.acknowledge_due())
+    }
+
+    /// `markMessageAsProcessed` of a message with this signature (none: nothing to do),
+    /// shown or not.
+    fn mark_processed(&mut self, signature: Option<&Signature>, shown: bool) {
+        if let Some(signature) = signature
+            && self.session.seen.add_pending(signature, shown)
+            && self.session.seen.offset() > ACK_AFTER
         {
-            return Ok(self.take_acknowledgement());
+            self.session.acknowledge = true;
         }
-        Ok(None)
+    }
+
+    /// The acknowledgement `markMessageAsProcessed` found due, if any.
+    fn acknowledge_due(&mut self) -> Option<i32> {
+        if std::mem::take(&mut self.session.acknowledge) {
+            self.take_acknowledgement()
+        } else {
+            None
+        }
     }
 
     /// The signed messages the server is to be told of now, if any.
@@ -716,7 +824,7 @@ impl HudTextState {
         Arc::make_mut(&mut self.chat)[i] = Arc::new(ChatMessage {
             added,
             content: Arc::new(Tag::Compound(marker)),
-            tag: Some(ChatTag::SYSTEM),
+            tag: Some(ChatTag::system()),
             signature: None,
             received,
             repeats: 1,
@@ -1054,13 +1162,26 @@ mod tests {
         Box::new([n; play::SIGNATURE_BYTES])
     }
 
-    fn said(index: i32, content: &str, signed: Option<u8>) -> PlayerChat {
+    /// Messages taken in as they are by default, in the goldens' English.
+    fn english() -> &'static ChatReceive<'static> {
+        static R: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+            std::sync::OnceLock::new();
+        Box::leak(Box::new(ChatReceive {
+            only_secure: false,
+            lang: R.get_or_init(crate::secure_chat::tests::english),
+        }))
+    }
+
+    /// An unsigned message, from a player without a chat session.
+    fn said(index: i32, content: &str) -> PlayerChat {
         PlayerChat {
             global_index: index,
             sender: 1,
-            signature: signed.map(signature),
+            index: 0,
+            signature: None,
             content: content.to_owned(),
             time: 1000,
+            salt: 0,
             last_seen: Vec::new(),
             unsigned_content: None,
             filter: FilterMask::PassThrough,
@@ -1068,24 +1189,78 @@ mod tests {
         }
     }
 
+    /// A player who signs what he says with the secure chat goldens' key, and the
+    /// client's view of his chat session.
+    struct Bob {
+        key: crate::chat::LocalChatSession,
+        index: i32,
+        chat: SenderChat,
+    }
+
+    fn bob() -> Bob {
+        use crate::secure_chat::tests as secure;
+        Bob {
+            key: crate::chat::LocalChatSession::new(
+                secure::SESSION,
+                crate::chat::tests::keys(),
+                secure::SENDER,
+            )
+            .unwrap(),
+            index: 0,
+            chat: secure::sender(i64::MAX / 4),
+        }
+    }
+
+    impl Bob {
+        /// His next message, signed, having seen `seen`.
+        fn says(&mut self, global_index: i32, content: &str, seen: &[Signature]) -> PlayerChat {
+            let signature = self.key.sign(content, 1000, 7, seen).unwrap();
+            self.index += 1;
+            PlayerChat {
+                sender: crate::secure_chat::tests::SENDER,
+                index: self.index - 1,
+                signature: Some(signature),
+                salt: 7,
+                last_seen: seen.iter().cloned().map(PackedSignature::Full).collect(),
+                ..said(global_index, content)
+            }
+        }
+
+        fn chat(&mut self) -> Option<&mut SenderChat> {
+            Some(&mut self.chat)
+        }
+    }
+
+    /// A player listed without a chat session (`ACCEPT_UNSIGNED`).
+    fn kai() -> SenderChat {
+        SenderChat::new(false)
+    }
+
     #[test]
     fn only_messages_shown_and_not_taken_back_are_acknowledged() {
-        use ruthenium_protocol::packets::play::{FilterMask, PackedSignature};
         let t = types();
         let mut s = HudTextState::default();
-        let mut hidden = said(0, "hidden", Some(1));
+        let mut bob = bob();
+        let mut hidden = bob.says(0, "hidden", &[]);
         hidden.filter = FilterMask::FullyFiltered;
-        s.player_chat(0, 0, &hidden, true, &t).unwrap();
-        s.player_chat(0, 0, &said(1, "shown", Some(2)), true, &t)
+        s.player_chat(0, 0, &hidden, bob.chat(), &t, english())
             .unwrap();
-        s.player_chat(0, 0, &said(2, "unknown", Some(3)), false, &t)
+        let shown_ = bob.says(1, "shown", &[]);
+        s.player_chat(0, 0, &shown_, bob.chat(), &t, english())
             .unwrap();
-        s.player_chat(0, 0, &said(3, "taken back", Some(4)), true, &t)
+        // From someone not listed: an error line, its signature counted as not shown.
+        s.player_chat(0, 0, &bob.says(2, "unknown", &[]), None, &t, english())
             .unwrap();
-        s.delete_chat(0, &PackedSignature::Full(signature(4)))
+        let back = bob.says(3, "taken back", &[]);
+        s.player_chat(0, 0, &back, bob.chat(), &t, english())
+            .unwrap();
+        s.delete_chat(0, &PackedSignature::Full(back.signature.unwrap()))
+            .unwrap();
+        // Unsigned ones are not counted.
+        s.player_chat(0, 0, &said(4, "plain"), Some(&mut kai()), &t, english())
             .unwrap();
         let (seen, update) = s.last_seen_update();
-        assert_eq!(seen, [signature(2)]);
+        assert_eq!(seen, [shown_.signature.unwrap()]);
         assert_eq!(update.offset, 4);
     }
 
@@ -1133,43 +1308,51 @@ mod tests {
     fn messages_are_marked_by_how_far_they_can_be_trusted() {
         let mut s = HudTextState::default();
         let t = types();
-        let mut tag = |chat: &PlayerChat, now: i64, known: bool| {
+        let mut tag = |chat: &PlayerChat, now: i64, sender: Option<&mut SenderChat>| {
             s.session.next_index = chat.global_index;
-            s.player_chat(5, now, chat, known, &t).unwrap();
+            s.player_chat(5, now, chat, sender, &t, english()).unwrap();
             let m = shown(&mut s).chat[0].clone();
             assert_eq!(m.added, 5);
-            m.tag
+            m.tag.clone()
         };
-        assert_eq!(tag(&said(0, "hi", Some(1)), 1000, true), None);
+        let mut bob = bob();
+        assert_eq!(tag(&bob.says(0, "hi", &[]), 1000, bob.chat()), None);
         assert_eq!(
-            tag(&said(1, "hi", None), 1000, true),
-            Some(ChatTag::NOT_SECURE)
+            tag(&said(1, "hi"), 1000, Some(&mut kai())),
+            Some(ChatTag::not_secure())
         );
         // A signature counts for seven minutes.
-        assert_eq!(tag(&said(2, "hi", Some(2)), 421_000, true), None);
+        assert_eq!(tag(&bob.says(2, "hi", &[]), 421_000, bob.chat()), None);
         assert_eq!(
-            tag(&said(3, "hi", Some(3)), 421_001, true),
-            Some(ChatTag::NOT_SECURE)
+            tag(&bob.says(3, "hi", &[]), 421_001, bob.chat()),
+            Some(ChatTag::not_secure())
         );
-        let shows = |index, unsigned: Tag, n| PlayerChat {
+        // A signature the session's key didn't make: the chain is broken for good.
+        let mut forged = said(4, "hi");
+        forged.signature = Some(signature(1));
+        forged.sender = crate::secure_chat::tests::SENDER;
+        let mut broken = self::bob();
+        assert_eq!(tag(&forged, 1000, broken.chat()), Some(ChatTag::error()));
+        assert_eq!(
+            tag(&broken.says(5, "hi", &[]), 1000, broken.chat()),
+            Some(ChatTag::error())
+        );
+        let mut shows = |index, unsigned: Tag| PlayerChat {
             unsigned_content: Some(unsigned),
-            ..said(index, "hi", Some(n))
+            ..bob.says(index, "hi", &[])
         };
-        assert_eq!(tag(&shows(4, text("oh hi!"), 4), 1000, true), None);
-        assert_eq!(
-            tag(&shows(5, text("no"), 5), 1000, true),
-            Some(ChatTag::MODIFIED)
-        );
+        let oh_hi = shows(6, text("oh hi!"));
+        let no = shows(7, text("no"));
         let mut fancy = Compound::new();
         fancy.put("text", text("hi"));
         fancy.put("font", text("minecraft:alt"));
+        let fancy = shows(8, Tag::Compound(fancy));
+        assert_eq!(tag(&oh_hi, 1000, bob.chat()), None);
+        assert_eq!(tag(&no, 1000, bob.chat()), Some(ChatTag::modified("hi")));
+        assert_eq!(tag(&fancy, 1000, bob.chat()), Some(ChatTag::modified("hi")));
         assert_eq!(
-            tag(&shows(6, Tag::Compound(fancy), 6), 1000, true),
-            Some(ChatTag::MODIFIED)
-        );
-        assert_eq!(
-            tag(&said(7, "hi", Some(7)), 1000, false),
-            Some(ChatTag::ERROR)
+            tag(&bob.says(9, "hi", &[]), 1000, None),
+            Some(ChatTag::error())
         );
         let m = shown(&mut s).chat[0].clone();
         assert!(plain(&m.content).contains("chat.type.text"));
@@ -1180,18 +1363,55 @@ mod tests {
         s.disguised(9, &text("psst"), &kind(0), &t).unwrap();
         let chat = shown(&mut s).chat;
         assert_eq!(chat[1].content, Arc::new(text("Saved")));
-        assert_eq!([chat[0].tag, chat[1].tag], [Some(ChatTag::SYSTEM); 2]);
-        assert_eq!(chat.len(), 10);
+        assert_eq!(
+            [chat[0].tag.clone(), chat[1].tag.clone()],
+            [
+                Some(ChatTag::system()),
+                Some(ChatTag::system_single_player())
+            ]
+        );
+        assert_eq!(chat.len(), 12);
+    }
+
+    #[test]
+    fn only_show_secure_chat_shows_what_was_signed_or_nothing() {
+        let mut s = HudTextState::default();
+        let t = types();
+        let only = &ChatReceive {
+            only_secure: true,
+            ..*english()
+        };
+        let mut bob = bob();
+        let no = PlayerChat {
+            unsigned_content: Some(text("no")),
+            ..bob.says(0, "hi", &[])
+        };
+        s.player_chat(0, 1000, &no, bob.chat(), &t, only).unwrap();
+        let m = shown(&mut s).chat[0].clone();
+        assert_eq!(m.tag, None);
+        let with = m.content.as_compound().unwrap().list("with").to_vec();
+        assert_eq!(with[1], text("hi"));
+        // Not secure: not shown, but counted as seen.
+        let late = bob.says(1, "late", &[]);
+        s.player_chat(0, 421_001, &late, bob.chat(), &t, only)
+            .unwrap();
+        s.player_chat(0, 0, &said(2, "plain"), Some(&mut kai()), &t, only)
+            .unwrap();
+        assert_eq!(shown(&mut s).chat.len(), 1);
+        let (seen, update) = s.last_seen_update();
+        assert_eq!(update.offset, 2);
+        assert_eq!(seen, [no.signature.unwrap()]);
     }
 
     #[test]
     fn filters_hide_parts_of_a_message_or_all_of_it() {
         let mut s = HudTextState::default();
         let t = types();
-        let mut chat = said(0, "so bad 😀 x", None);
+        let mut chat = said(0, "so bad 😀 x");
         // Units 3, 4 and 5, and the second half of the face.
         chat.filter = FilterMask::Partly(vec![0b0011_1000, 0b0000_0001]);
-        s.player_chat(0, 0, &chat, true, &t).unwrap();
+        s.player_chat(0, 0, &chat, Some(&mut kai()), &t, english())
+            .unwrap();
         let with = |s: &mut HudTextState| {
             let m = shown(s).chat[0].clone();
             m.content.as_compound().unwrap().list("with")[1].clone()
@@ -1208,9 +1428,10 @@ mod tests {
         );
         assert!(plain(&parts[3]) == "#" && plain(&parts[4]) == " x");
         // Nothing of it: no message.
-        let mut chat = said(1, "bad", None);
+        let mut chat = said(1, "bad");
         chat.filter = FilterMask::FullyFiltered;
-        s.player_chat(0, 0, &chat, true, &t).unwrap();
+        s.player_chat(0, 0, &chat, Some(&mut kai()), &t, english())
+            .unwrap();
         assert_eq!(shown(&mut s).chat.len(), 1);
         assert_eq!(
             filtered("ab", &[0xFF, 0xFF])
@@ -1226,47 +1447,83 @@ mod tests {
     fn the_server_is_told_of_every_65_signed_messages() {
         let mut s = HudTextState::default();
         let t = types();
-        let mut index = 0;
-        let mut say = |s: &mut HudTextState, signed| {
-            index += 1;
-            s.player_chat(0, 0, &said(index - 1, "x", signed), true, &t)
-                .unwrap()
-        };
+        let mut bob = bob();
+        let mut kai = kai();
+        let mut last = None;
         for n in 0..64 {
-            assert_eq!(say(&mut s, Some(n)), None);
+            let chat = bob.says(n, "x", &[]);
+            assert_eq!(
+                s.player_chat(0, 0, &chat, bob.chat(), &t, english())
+                    .unwrap(),
+                None
+            );
+            last = Some(chat);
         }
         // Unsigned ones do not count, nor the same one again.
-        assert_eq!(say(&mut s, None), None);
-        assert_eq!(say(&mut s, Some(63)), None);
-        assert_eq!(say(&mut s, Some(64)), Some(65));
+        let unsigned = said(64, "x");
+        assert_eq!(
+            s.player_chat(0, 0, &unsigned, Some(&mut kai), &t, english())
+                .unwrap(),
+            None
+        );
+        let again = PlayerChat {
+            global_index: 65,
+            ..last.unwrap()
+        };
+        assert_eq!(
+            s.player_chat(0, 0, &again, bob.chat(), &t, english())
+                .unwrap(),
+            None
+        );
+        let next = bob.says(66, "x", &[]);
+        assert_eq!(
+            s.player_chat(0, 0, &next, bob.chat(), &t, english())
+                .unwrap(),
+            Some(65)
+        );
         assert_eq!(s.take_acknowledgement(), None);
-        assert_eq!(say(&mut s, Some(65)), None);
+        let next = bob.says(67, "x", &[]);
+        assert_eq!(
+            s.player_chat(0, 0, &next, bob.chat(), &t, english())
+                .unwrap(),
+            None
+        );
         assert_eq!(s.take_acknowledgement(), Some(1));
         // A message that does not follow the last ends the connection.
-        assert!(s.player_chat(0, 0, &said(3, "x", None), true, &t).is_err());
+        assert!(
+            s.player_chat(0, 0, &said(3, "x"), Some(&mut kai), &t, english())
+                .is_err()
+        );
     }
 
     #[test]
     fn signatures_are_kept_for_messages_to_refer_to() {
         let mut s = HudTextState::default();
         let t = types();
-        let mut a = said(0, "a", Some(1));
-        s.player_chat(0, 0, &a, true, &t).unwrap();
+        let mut bob = bob();
+        let a = bob.says(0, "a", &[]);
+        s.player_chat(0, 0, &a, bob.chat(), &t, english()).unwrap();
+        let a = a.signature.unwrap();
         // The second saw the first, and one that only it knows.
-        a = said(1, "b", Some(2));
-        a.last_seen = vec![
+        let mut b = bob.says(1, "b", &[signature(9), a.clone()]);
+        b.last_seen = vec![
             PackedSignature::Full(signature(9)),
             PackedSignature::Cached(0),
         ];
-        s.player_chat(0, 0, &a, true, &t).unwrap();
+        s.player_chat(0, 0, &b, bob.chat(), &t, english()).unwrap();
+        // Signed over what the packed signatures stand for.
+        assert_eq!(shown(&mut s).chat[0].tag, None);
         // The newest first: its own, then what it saw, the last seen first.
         assert_eq!(
             s.session.signatures,
-            [signature(2), signature(1), signature(9)]
+            [b.signature.unwrap(), a, signature(9)]
         );
-        a = said(2, "c", Some(3));
-        a.last_seen = vec![PackedSignature::Cached(3)];
-        assert!(s.player_chat(0, 0, &a, true, &t).is_err());
+        let mut c = said(2, "c");
+        c.last_seen = vec![PackedSignature::Cached(3)];
+        assert!(
+            s.player_chat(0, 0, &c, Some(&mut kai()), &t, english())
+                .is_err()
+        );
         for n in 10..150u8 {
             s.session.push(Vec::new(), Some(&signature(n)));
         }
@@ -1278,19 +1535,26 @@ mod tests {
     fn deleted_messages_show_for_three_seconds_first() {
         let mut s = HudTextState::default();
         let t = types();
-        s.player_chat(100, 0, &said(0, "bad", Some(1)), true, &t)
+        let mut bob = bob();
+        let bad = bob.says(0, "bad", &[]);
+        s.player_chat(100, 0, &bad, bob.chat(), &t, english())
             .unwrap();
-        s.player_chat(100, 0, &said(1, "worse", Some(2)), true, &t)
+        let worse = bob.says(1, "worse", &[]);
+        s.player_chat(100, 0, &worse, bob.chat(), &t, english())
             .unwrap();
         let cached = |i| PackedSignature::Cached(i);
         // The older one long after, at once.
         s.delete_chat(160, &cached(1)).unwrap();
         let chat = shown(&mut s).chat;
         assert_eq!(plain(&chat[1].content), "chat.deleted_marker");
-        assert_eq!((chat[1].added, chat[1].tag), (100, Some(ChatTag::SYSTEM)));
+        assert_eq!(
+            (chat[1].added, chat[1].tag.clone()),
+            (100, Some(ChatTag::system()))
+        );
         assert!(plain(&chat[0].content).contains("chat.type.text"));
         // A new one when it has been seen.
-        s.player_chat(200, 0, &said(2, "new", Some(3)), true, &t)
+        let new = bob.says(2, "new", &[]);
+        s.player_chat(200, 0, &new, bob.chat(), &t, english())
             .unwrap();
         s.delete_chat(210, &cached(0)).unwrap();
         s.tick(259);
@@ -1336,7 +1600,7 @@ mod tests {
             (1, 1, 3)
         );
         let t = types();
-        s.player_chat(704, 0, &said(0, "599", None), true, &t)
+        s.player_chat(704, 0, &said(0, "599"), Some(&mut kai()), &t, english())
             .unwrap();
         assert_eq!(shown(&mut s).chat[0].repeats, 1);
         // Kept through a reconfiguration; back to vanilla's, the oldest go at once and

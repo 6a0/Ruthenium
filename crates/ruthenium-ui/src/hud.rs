@@ -303,6 +303,8 @@ pub struct HudSprites {
     boss_notches: [[SpriteInfo; 2]; 4],
     /// Unknown, then one to five bars.
     ping: [SpriteInfo; 6],
+    /// The chat's mark of a message its server changed (`GuiMessageTag.Icon.CHAT_MODIFIED`).
+    chat_modified: SpriteInfo,
     /// The empty equipment slots' marks, as [`HudSprite::EmptySlot`] orders them.
     empty_slots: [SpriteInfo; 6],
     missing: SpriteInfo,
@@ -356,6 +358,7 @@ impl HudSprites {
                 ["background", "progress"].map(|part| s(&format!("boss_bar/notched_{n}_{part}")))
             }),
             ping: ["unknown", "1", "2", "3", "4", "5"].map(|n| s(&format!("icon/ping_{n}"))),
+            chat_modified: s(ruthenium_sim::hud_text::CHAT_MODIFIED_ICON),
             empty_slots: [
                 "helmet",
                 "chestplate",

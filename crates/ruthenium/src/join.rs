@@ -891,6 +891,9 @@ pub struct Joiner {
     /// (kept across sessions, as vanilla keeps it for the game's run).
     #[cfg(not(feature = "dev-offline"))]
     profile_keys: Option<(String, Arc<ProfileKeySource>)>,
+    /// Mojang's services' public keys, fetched from the start as the game fetches them
+    /// (none: other players' chat keys aren't checked, and their messages can't be).
+    services_keys: Option<Arc<dyn ruthenium_sim::secure_chat::ServicesKeys>>,
 }
 
 #[derive(Debug)]
@@ -925,7 +928,19 @@ impl Joiner {
             information: ClientInformation::default(),
             #[cfg(not(feature = "dev-offline"))]
             profile_keys: None,
+            services_keys: None,
         }
+    }
+
+    /// Starts fetching the services' public keys (the game's `Services`, made as it
+    /// starts), for the sessions it starts from then on.
+    pub fn start_services_keys(&mut self) {
+        let discovery = self.cache_dir.as_deref().map(|d| d.join("discovery.json"));
+        let keys = ruthenium_auth::services_keys::ServicesKeys::start(
+            Box::new(ruthenium_auth::UreqHttp::new()),
+            discovery,
+        );
+        self.services_keys = Some(Arc::new(ServicesKeys(keys)));
     }
 
     /// The game data, if it has loaded (without waiting for it).
@@ -1066,6 +1081,7 @@ impl Joiner {
                 data.block_sounds.clone(),
             ),
             profile_keys,
+            services_keys: self.services_keys.clone(),
             server_packs: ServerPackSetup {
                 status: packs,
                 cache_dir: self.cache_dir.as_deref().map(|d| d.join(SERVER_PACKS_DIR)),
@@ -1175,6 +1191,21 @@ fn valid_name(name: &str) -> bool {
 
 #[cfg(not(feature = "dev-offline"))]
 struct Join(ruthenium_auth::ServerJoin);
+
+/// The services' keys, as sessions check players' chat keys with them. Each look waits
+/// for the first fetch to be done, as the game's does.
+#[derive(Debug)]
+struct ServicesKeys(ruthenium_auth::services_keys::ServicesKeys);
+
+impl ruthenium_sim::secure_chat::ServicesKeys for ServicesKeys {
+    fn can_validate(&self) -> bool {
+        self.0.get().has_certificate_keys()
+    }
+
+    fn verify_profile_key(&self, payload: &[u8], signature: &[u8]) -> Option<bool> {
+        self.0.get().verify_certificate(payload, signature)
+    }
+}
 
 /// The account's key pairs, as sessions take them.
 #[cfg(not(feature = "dev-offline"))]

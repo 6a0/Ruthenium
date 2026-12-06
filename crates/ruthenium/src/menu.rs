@@ -517,6 +517,8 @@ pub struct Menu {
     fonts_revision: u32,
     /// The server's resource packs: the prompt, the toast, the reloads.
     packs: packs::PackState,
+    /// When the server's warning that chat can't be verified came (its toast's start).
+    secure_toast: Option<Instant>,
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
     /// The HUD modules: their profile, what they read, and the HUD editor.
@@ -726,6 +728,7 @@ impl Menu {
             chat_hover_off: false,
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
+            secure_toast: None,
             dialogs: dialog::Dialogs::default(),
             mods: mods::Mods::new(),
         };
@@ -1608,6 +1611,7 @@ impl Menu {
                     }
                 }
                 SessionEvent::PackStatus(s) => self.pack_status_changed(s),
+                SessionEvent::UnsecureServer => self.secure_toast = Some(Instant::now()),
                 SessionEvent::PackToast(t) => {
                     self.packs.toast = match t {
                         ruthenium_sim::session::PackToast::Hide => None,

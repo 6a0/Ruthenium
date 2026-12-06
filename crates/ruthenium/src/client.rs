@@ -986,6 +986,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         ruthenium_prepare::default_cache_dir(&env),
     );
     joiner.set_sound(audio.handle());
+    joiner.start_services_keys();
     menu.set_joiner(joiner);
     let mut applied: Settings = menu.settings().clone();
     let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))?;

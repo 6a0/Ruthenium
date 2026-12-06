@@ -1182,10 +1182,15 @@ pub mod play {
         /// How many of them the server had sent before this one.
         pub global_index: i32,
         pub sender: u128,
+        /// How many messages of the sender's chat session came before this one (its
+        /// `SignedMessageLink` index).
+        pub index: i32,
         pub signature: Option<Box<[u8; SIGNATURE_BYTES]>>,
-        /// What the player wrote, and when, in milliseconds of the epoch.
+        /// What the player wrote, and when, in milliseconds of the epoch, and the salt
+        /// signed with it.
         pub content: String,
         pub time: i64,
+        pub salt: i64,
         /// The messages the sender had last seen.
         pub last_seen: Vec<PackedSignature>,
         /// What the server shows in its place.
@@ -1197,13 +1202,11 @@ pub mod play {
     fn player_chat(r: &mut Reader<'_>) -> Result<PlayerChat, WireError> {
         let global_index = r.varint()?;
         let sender = r.uuid()?;
-        // How many messages of the sender's session came before.
-        r.varint()?;
+        let index = r.varint()?;
         let signature = optional(r, signature)?;
         let content = r.string(256)?.to_owned();
         let time = r.i64()?;
-        // The salt.
-        r.i64()?;
+        let salt = r.i64()?;
         let n = r.count(20)?;
         let mut last_seen = Vec::with_capacity(n);
         for _ in 0..n {
@@ -1218,9 +1221,11 @@ pub mod play {
         Ok(PlayerChat {
             global_index,
             sender,
+            index,
             signature,
             content,
             time,
+            salt,
             last_seen,
             unsigned_content,
             filter,
@@ -1297,10 +1302,25 @@ pub mod play {
         pub display_name: Option<Option<Tag>>,
         pub list_order: Option<i32>,
         pub show_hat: Option<bool>,
+        /// With `INITIALIZE_CHAT`: the player's chat session, or none (taken away).
+        pub chat_session: Option<Option<ChatSessionData>>,
+    }
+
+    /// A player's chat session as the server passes it on (`RemoteChatSession.Data`):
+    /// its id and the profile's public key (`ProfilePublicKey.Data`): when it expires
+    /// (milliseconds of the epoch), the key (X.509 DER, at most 512 bytes) and Mojang's
+    /// signature over it (at most 4096 bytes).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ChatSessionData {
+        pub id: u128,
+        pub expires_at: i64,
+        pub key: Vec<u8>,
+        pub key_signature: Vec<u8>,
     }
 
     /// `ClientboundPlayerInfoUpdatePacket.Action` bits.
     pub const PLAYER_INFO_ADD: u8 = 1;
+    pub const PLAYER_INFO_CHAT: u8 = 1 << 1;
     pub const PLAYER_INFO_GAME_MODE: u8 = 1 << 2;
 
     fn vec3(r: &mut Reader<'_>) -> Result<[f64; 3], WireError> {
@@ -1321,13 +1341,14 @@ pub mod play {
         }
         if has(1) {
             // The chat session: its id, the key's expiry, the key and its signature.
-            optional(r, |r| {
-                r.uuid()?;
-                r.i64()?;
-                r.byte_array(512)?;
-                r.byte_array(4096)?;
-                Ok(())
-            })?;
+            e.chat_session = Some(optional(r, |r| {
+                Ok(ChatSessionData {
+                    id: r.uuid()?,
+                    expires_at: r.i64()?,
+                    key: r.byte_array(512)?.to_vec(),
+                    key_signature: r.byte_array(4096)?.to_vec(),
+                })
+            })?);
         }
         if has(2) {
             e.game_mode = Some(r.varint()?);
@@ -3467,6 +3488,7 @@ mod tests {
             panic!()
         };
         assert_eq!((chat.global_index, chat.sender, chat.time), (5, 77, 1234));
+        assert_eq!((chat.index, chat.salt), (2, -1));
         assert_eq!(chat.signature, Some(Box::new([9; 256])));
         assert_eq!(chat.content, "hi there");
         assert_eq!(
@@ -3549,6 +3571,7 @@ mod tests {
             panic!()
         };
         assert_eq!((chat.global_index, chat.sender), (300, 1 << 64 | 2));
+        assert_eq!((chat.index, chat.salt), (4, 42));
         assert_eq!(chat.signature, Some(Box::new([9; 256])));
         assert_eq!(
             (chat.content.as_str(), chat.time),

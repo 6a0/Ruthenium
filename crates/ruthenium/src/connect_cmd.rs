@@ -775,6 +775,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut script_started = false;
     let mut joiner = Joiner::new(Some(data_dir.join("game")), cache_dir);
     joiner.set_sound(audio.handle());
+    joiner.start_services_keys();
     let data = joiner.data();
     joiner.information = settings.settings.client_information();
     let mut session = joiner.join(&address, &accounts, server_packs)?;
@@ -822,6 +823,9 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     println!("{t:7.3}s  playing");
                 }
                 SessionEvent::Reconfiguring => println!("{t:7.3}s  reconfiguring"),
+                SessionEvent::UnsecureServer => {
+                    println!("{t:7.3}s  the server doesn't enforce secure chat");
+                }
                 SessionEvent::Loaded => {
                     println!("{t:7.3}s  in the world");
                     if let Some(p) = &mut player
@@ -987,10 +991,12 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 .unwrap_or(chat.len());
             let t = started.elapsed().as_secs_f64();
             for m in chat[..new].iter().rev() {
-                println!(
-                    "{t:7.3}s  chat: {}",
-                    plain_text(&m.content, &joiner.server_lang())
-                );
+                let lang = joiner.server_lang();
+                // (The mark's words after it: unverified, changed, an error, the server's.)
+                let tag = m.tooltip().map_or_else(String::new, |t| {
+                    format!("  [{}]", plain_text(t, &lang).replace('\n', " / "))
+                });
+                println!("{t:7.3}s  chat: {}{tag}", plain_text(&m.content, &lang));
             }
             chat_seen = chat.first().cloned();
         }

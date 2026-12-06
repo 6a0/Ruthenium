@@ -18,6 +18,7 @@ pub mod minecraft;
 pub mod msa;
 pub mod pkce;
 pub mod profile_keys;
+pub mod services_keys;
 pub mod skin;
 pub mod store;
 pub mod textures;

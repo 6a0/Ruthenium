@@ -204,6 +204,7 @@ fn options(to: ServerAddress, transfer: Option<TransferState>) -> SessionOptions
         physics: None,
         sound: Default::default(),
         profile_keys: None,
+        services_keys: None,
         server_packs: ServerPackSetup::default(),
     }
 }

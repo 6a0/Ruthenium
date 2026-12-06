@@ -19,11 +19,12 @@ use ruthenium_javamath::mth;
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::text::{Lang, Style, StyledText};
 use ruthenium_sim::avatar::SkinSource;
-use ruthenium_sim::hud_text::{ChatMessage, ListScores, ListedPlayer};
+use ruthenium_sim::hud_text::{CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer};
 
 use super::{
-    BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTooltip, EditShown,
-    Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, hsv_to_rgb, text_width, white,
+    BLACK, ChatHits, ChatInput, ChatPart, ChatPose, ChatShown, ChatStamps, ChatTip, ChatTooltip,
+    EditShown, Heart, HitLine, HudLayout, HudSprites, HudView, ListPing, WHITE, hsv_to_rgb,
+    text_width, white,
 };
 
 /// Room between lines' tops.
@@ -519,7 +520,7 @@ impl ChatDecor {
     /// How wide `message`'s lines are broken in a chat that breaks them at `wrap`: less
     /// the room for its icon, its stamp and its count.
     fn wrap(&self, message: &ChatMessage, wrap: i32, font: &Font) -> i32 {
-        let icon = if message.tag.is_some_and(|t| t.icon) {
+        let icon = if message.tag.as_ref().is_some_and(|t| t.icon) {
             CHAT_ICON
         } else {
             0
@@ -1068,7 +1069,7 @@ impl HudLayout {
             let y = chat.bottom - i as i32 * entry;
             let color = white(alpha * strength);
             self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
-            if let Some(tag) = message.tag {
+            if let Some(tag) = &message.tag {
                 let colour = black(alpha * strength) | tag.colour;
                 self.chat_fill(&chat, -4, y - entry, -2, y, colour);
             }
@@ -1409,11 +1410,14 @@ impl HudLayout {
                 {
                     hits.lines.push(h);
                 }
-                if let Some(tag) = message.tag {
+                if let Some(tag) = &message.tag {
                     let colour = black(strength) | tag.colour;
                     self.chat_fill(&chat, -4, y - entry, -2, y, colour);
                 }
             }
+            // The tags' bars and icons: what shows over them is the screen's to ask.
+            let tips = self.chat_tags(w.sprites, w.font, &chat, &decor, page, input.pointer);
+            hits.tips.extend(tips);
             // The scroll bar (its `y` is mostly negative, so it is mostly faint).
             let count = page.len() as i32;
             if total > 0 && count != total {
@@ -1451,6 +1455,85 @@ impl HudLayout {
             shown.hits = hits;
             shown.edit = edit;
         }
+    }
+
+    /// The focused chat's tags under the pointer (`ChatComponent`'s line pass with
+    /// `DrawingFocusedGraphicsAccess`), its lines the lowest first: the changed-message
+    /// icon after a line, drawn while the pointer is on it, or after the last line of a
+    /// message while the pointer is on the words of it (or, as vanilla's pass goes, on
+    /// those of the message below's lines above its last). Returns the bars and icons
+    /// with their texts, for what shows over the pointer ([`ChatTip`]).
+    fn chat_tags(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        chat: &ChatGeometry,
+        decor: &ChatDecor,
+        page: &[(&ChatMessage, Arc<TextLine>, (bool, bool))],
+        pointer: Option<(i32, i32)>,
+    ) -> Vec<ChatTip> {
+        // The pointer in the chat's units (its scale, then 4 to the right).
+        let local = pointer.map(|(x, y)| (x as f32 / chat.scale - 4.0, y as f32 / chat.scale));
+        let over = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            local.is_some_and(|(x, y)| {
+                x >= x0 as f32 && x < x1 as f32 && y >= y0 as f32 && y < y1 as f32
+            })
+        };
+        let (entry, text) = (chat.entry, chat.to_text);
+        let mut hovered = false;
+        let pose = ChatPose::chat(chat.scale);
+        let mut tips = Vec::new();
+        for (i, (message, line, (_, last))) in page.iter().enumerate() {
+            let bottom = chat.bottom - i as i32 * entry;
+            let text_top = bottom - text;
+            let left = decor.stamp_width;
+            // A glyph of the line under the pointer (`findElementUnderCursor`: each
+            // glyph's advance, and the default font's 8 from the words' top).
+            hovered |= over(left, text_top, left + line.width, text_top + 8);
+            let force = if *last {
+                std::mem::take(&mut hovered)
+            } else {
+                false
+            };
+            let Some(tag) = &message.tag else { continue };
+            if let Some((rect, text)) = chat_tag_bar(message, bottom, entry) {
+                tips.push(ChatTip {
+                    pose,
+                    rect,
+                    text: text.clone(),
+                });
+            }
+            if !tag.icon {
+                continue;
+            }
+            // `getTagIconLeft`: 4 after the words (and the stack's count, here).
+            let mut x = left + line.width + 4;
+            if *last && message.repeats > 1 {
+                x += text_width(font, &format!(" (x{})", message.repeats));
+            }
+            let size = CHAT_MODIFIED_ICON_SIZE;
+            let (top, icon_bottom) = (text_top + 9 - size - 1, text_top + 9);
+            let on = over(x, top, x + size, icon_bottom);
+            if let Some(text) = &tag.text {
+                tips.push(ChatTip {
+                    pose,
+                    rect: [x, top, x + size, icon_bottom],
+                    text: text.clone(),
+                });
+            }
+            if force || on {
+                let s = chat.scale;
+                let at = |v: i32| v as f32 * s;
+                self.over.extend(&[crate::draw::Quad {
+                    rect: [at(x + 4), at(top), at(x + 4 + size), at(top + size)],
+                    uv: sprites.chat_modified.uv,
+                    color: WHITE,
+                    texture: sprites.texture,
+                    slant: [0.0; 2],
+                }]);
+            }
+        }
+        tips
     }
 
     /// What shows over the pointer (`setTooltipForNextFrame`: the first asked for wins):
@@ -1709,6 +1792,20 @@ impl HudLayout {
         }
     }
 }
+/// A chat line's tag mark as vanilla's chat draws it (`ChatComponent`'s `handleTag`), in
+/// the chat's own units: the bar left of the line (x -4 to -2, the line's entry from top
+/// to bottom, `entry_bottom` its bottom), and the text shown while the pointer is on it
+/// (`GuiMessageTag.text`, broken at 210 wide). `None` for a message with no tag or
+/// none to show.
+pub(super) fn chat_tag_bar(
+    message: &ChatMessage,
+    entry_bottom: i32,
+    entry: i32,
+) -> Option<([i32; 4], &Arc<Tag>)> {
+    let text = message.tooltip()?;
+    Some(([-4, entry_bottom - entry, -2, entry_bottom], text))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -2585,54 +2682,84 @@ mod tests {
 
     #[test]
     fn a_changed_message_leaves_room_for_its_icon() {
-        use ruthenium_protocol::packets::play::{
-            BoundChatType, ChatDecoration, ChatParameter, ChatTypeRef, FilterMask, PlayerChat,
-        };
-        use ruthenium_sim::hud_text::{ChatTypes, HudTextState};
-        let lines = |end: &str| {
-            let kind = ChatDecoration {
-                translation_key: "%s".into(),
-                parameters: vec![ChatParameter::Content],
-                style: None,
-            };
-            let says = "x".repeat(52);
-            let chat = PlayerChat {
-                global_index: 0,
-                sender: 1,
-                signature: Some(Box::new([1; 256])),
-                content: "y".into(),
-                time: 0,
-                last_seen: Vec::new(),
-                unsigned_content: Some(Tag::String(says + end)),
-                filter: FilterMask::PassThrough,
-                kind: BoundChatType {
-                    kind: ChatTypeRef::Direct(Box::new(kind)),
-                    name: Tag::String(String::new()),
-                    target: None,
+        use ruthenium_sim::hud_text::{ChatMessage, ChatTag};
+        let lines = |tag| {
+            let message = ChatMessage::secure_tagged(0, text(&"x".repeat(52)), tag);
+            let hud = HudRecord {
+                texts: HudTexts {
+                    chat: Arc::new(vec![Arc::new(message)]),
+                    ..HudTexts::default()
                 },
+                ..HudRecord::default()
             };
-            let mut state = HudTextState::default();
-            state
-                .player_chat(0, 0, &chat, true, &ChatTypes::default())
-                .unwrap();
-            let mut hud = HudRecord::default();
-            state.fill(
-                &mut hud.texts,
-                0,
-                "",
-                false,
-                false,
-                &Default::default(),
-                &Default::default(),
-                &Default::default(),
-            );
             let l = lay_with(&hud, 0.0, Instant::now(), &mut HudMemory::default());
             (l.texts().len(), l.over()[l.over().len() - 1].2)
         };
-        // What its sender wrote is in it: it fits, and nothing is beside it.
-        assert_eq!(lines("y"), (1, 127 << 24));
-        // It is not: less fits, and a dark bar is beside it.
-        assert_eq!(lines(""), (2, 0xFF60_6060));
+        // Secure: it fits, and nothing is beside it.
+        assert_eq!(lines(None), (1, 127 << 24));
+        // Changed: less fits, and a dark bar is beside it.
+        assert_eq!(lines(Some(ChatTag::modified("y"))), (2, 0xFF60_6060));
+    }
+
+    #[test]
+    fn a_changed_messages_icon_and_text_show_under_the_pointer() {
+        use ruthenium_sim::hud_text::{ChatMessage, ChatTag};
+        let message = ChatMessage::secure_tagged(0, text("hello"), Some(ChatTag::modified("hi")));
+        let hud = HudRecord {
+            ticks: 1000,
+            texts: HudTexts {
+                chat: Arc::new(vec![Arc::new(message)]),
+                ..HudTexts::default()
+            },
+            ..HudRecord::default()
+        };
+        let at = |pointer| {
+            let input = ChatInput {
+                pointer,
+                ..ChatInput::default()
+            };
+            lay_typing(&hud, &input, &mut HudMemory::default())
+        };
+        let icons = |l: &Laid| -> Vec<[i32; 4]> {
+            l.layout
+                .over
+                .quads()
+                .iter()
+                .filter(|q| q.texture == 7 && q.rect[2] - q.rect[0] == 9.0)
+                .map(|q| q.rect.map(|v| v as i32))
+                .collect()
+        };
+        // The tag's text is the screen's to show: it asks the chat as drawn what is under
+        // the pointer ([`ChatHits::hover`]), and the tag's areas come first.
+        let tip = |l: &Laid, pointer: Option<(i32, i32)>| {
+            let shown = l.layout.chat_shown.as_ref().unwrap();
+            match pointer.and_then(|p| shown.hits.hover(p)) {
+                Some(super::super::ChatHover::Tip(text)) => {
+                    assert_eq!(text, ChatTag::modified("hi").text.as_ref().unwrap());
+                    true
+                }
+                _ => false,
+            }
+        };
+        let away = at(None);
+        assert!(icons(&away).is_empty() && !tip(&away, None));
+        let [x, y] = away.texts().into_iter().find(|t| t.0 == "hello").unwrap().1;
+        // On its words: the icon, 4 after them (five glyphs of 6) and one above.
+        let icon = [x + 34, y - 1, x + 43, y + 8];
+        let p = Some((x + 2, y + 2));
+        let on_words = at(p);
+        assert_eq!((icons(&on_words), tip(&on_words, p)), (vec![icon], false));
+        // Past them, the icon's place: the icon and the tag's text.
+        let p = Some((x + 36, y + 7));
+        let on_icon = at(p);
+        assert_eq!((icons(&on_icon), tip(&on_icon, p)), (vec![icon], true));
+        // On the bar left of the line: the text alone.
+        let p = Some((x - 3, y));
+        let on_bar = at(p);
+        assert_eq!((icons(&on_bar), tip(&on_bar, p)), (vec![], true));
+        let p = Some((x + 32, y + 2));
+        let between = at(p);
+        assert_eq!((icons(&between), tip(&between, p)), (vec![], false));
     }
 
     #[test]

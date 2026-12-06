@@ -2592,6 +2592,7 @@ dependencies = [
  "rsa",
  "ruthenium-assets",
  "ruthenium-audio",
+ "ruthenium-auth",
  "ruthenium-data",
  "ruthenium-javamath",
  "ruthenium-net",
