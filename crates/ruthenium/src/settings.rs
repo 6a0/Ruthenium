@@ -256,6 +256,9 @@ pub struct Settings {
     /// Ticks within which a second tap of forward starts a sprint (`sprintWindow`; 0:
     /// never).
     pub sprint_window: u32,
+    /// Walking into a block a step too high jumps (vanilla's Auto-Jump, `autoJump`, off
+    /// by default).
+    pub auto_jump: bool,
     /// What the wheel's motion is multiplied by (`mouseWheelSensitivity`, 0.01 to 10,
     /// exactly as vanilla keeps it), and whether any motion counts as one notch
     /// (`discrete_mouse_scroll`).
@@ -459,6 +462,7 @@ impl Default for Settings {
             toggle_attack: false,
             toggle_use: false,
             sprint_window: SPRINT_WINDOW,
+            auto_jump: false,
             wheel_sensitivity: 1.0,
             discrete_scroll: false,
             skin: SkinOptions::default(),
@@ -521,6 +525,7 @@ pub enum Row {
     SmoothLighting,
     ToggleAttack,
     ToggleUse,
+    AutoJump,
     SprintWindow,
     WheelSensitivity,
     DiscreteScroll,
@@ -541,7 +546,7 @@ pub enum Row {
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
 /// then `ControlsScreen`'s, then Reset Keys.
-const CONTROLS_HEAD: [Row; 12] = [
+const CONTROLS_HEAD: [Row; 13] = [
     Row::Sensitivity,
     Row::WheelSensitivity,
     Row::DiscreteScroll,
@@ -551,13 +556,14 @@ const CONTROLS_HEAD: [Row; 12] = [
     Row::ToggleSprint,
     Row::ToggleAttack,
     Row::ToggleUse,
+    Row::AutoJump,
     Row::SprintWindow,
     Row::OperatorItemsTab,
     Row::ResetKeys,
 ];
 
-/// The Controls page: the mouse, Sneak, Sprint, Attack and Use (hold or toggle), the
-/// sprint window and the operator tab, Reset Keys, then every key binding under its
+/// The Controls page: the mouse, Sneak, Sprint, Attack and Use (hold or toggle),
+/// Auto-Jump, the sprint window and the operator tab, Reset Keys, then every key binding under its
 /// heading in the order vanilla lists them.
 const CONTROLS: [Row; CONTROLS_HEAD.len() + Category::ALL.len() + keybinds::COUNT] = {
     let mut rows = [Row::Sensitivity; CONTROLS_HEAD.len() + Category::ALL.len() + keybinds::COUNT];
@@ -919,6 +925,7 @@ impl Settings {
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
             toggle_use: flag(controls, "toggle_use", d.toggle_use),
             sprint_window,
+            auto_jump: flag(controls, "auto_jump", d.auto_jump),
             wheel_sensitivity,
             discrete_scroll: flag(controls, "discrete_scroll", d.discrete_scroll),
             skin,
@@ -1338,6 +1345,11 @@ impl Settings {
                 "Hold its key, or press it once to start and again to stop",
                 Choice(vec!["Hold".into(), "Toggle".into()]),
             ),
+            Row::AutoJump => (
+                "Auto-Jump",
+                "Walking into a block a step too high jumps onto it",
+                Switch,
+            ),
             Row::SprintWindow => (
                 "Sprint Window",
                 "Ticks to tap forward twice in to sprint",
@@ -1536,6 +1548,7 @@ impl Settings {
             Row::SmoothLighting => g.smooth_lighting.into(),
             Row::ToggleAttack => self.toggle_attack.into(),
             Row::ToggleUse => self.toggle_use.into(),
+            Row::AutoJump => self.auto_jump.into(),
             Row::SprintWindow => self.sprint_window.min(SPRINT_WINDOW_MAX) as usize,
             Row::WheelSensitivity => crate::vanilla_options::unlog_mouse(self.wheel_sensitivity)
                 .clamp(WHEEL_STEPS.0, WHEEL_STEPS.1)
@@ -1632,6 +1645,7 @@ impl Settings {
             Row::SmoothLighting => g.smooth_lighting = value != 0,
             Row::ToggleAttack => self.toggle_attack = value != 0,
             Row::ToggleUse => self.toggle_use = value != 0,
+            Row::AutoJump => self.auto_jump = value != 0,
             Row::SprintWindow => self.sprint_window = (value as u32).min(SPRINT_WINDOW_MAX),
             Row::WheelSensitivity => {
                 let i = (WHEEL_STEPS.0 + value.min(300) as i32).min(WHEEL_STEPS.1);
@@ -1832,12 +1846,15 @@ impl Settings {
         }
     }
 
-    /// The `[controls]` lines of Attack and Use, the sprint window and the wheel.
+    /// The `[controls]` lines of Attack and Use, Auto-Jump, the sprint window and the
+    /// wheel.
     fn controls_toml(&self) -> String {
         format!(
             "# Whether Attack and Use toggle instead of being held.\n\
              toggle_attack = {}\n\
              toggle_use = {}\n\
+             # Whether walking into a block a step too high jumps onto it (Auto-Jump).\n\
+             auto_jump = {}\n\
              # Ticks within which tapping forward twice sprints, 0 to {SPRINT_WINDOW_MAX} (0: never).\n\
              sprint_window = {}\n\
              # Vanilla's mouseWheelSensitivity (0.01 to 10), exactly; and whether any motion\n\
@@ -1846,6 +1863,7 @@ impl Settings {
              discrete_scroll = {}\n",
             self.toggle_attack,
             self.toggle_use,
+            self.auto_jump,
             self.sprint_window,
             self.wheel_sensitivity,
             self.discrete_scroll,
@@ -2023,6 +2041,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("controls", "toggle_use", |v, s| {
         s.toggle_use = v.boolean("toggleUse")?;
+        Some(())
+    }),
+    ("controls", "auto_jump", |v, s| {
+        s.auto_jump = v.boolean("autoJump")?;
         Some(())
     }),
     ("controls", "sprint_window", |v, s| {
@@ -2521,6 +2543,7 @@ mod tests {
             toggle_attack: true,
             toggle_use: true,
             sprint_window: 0,
+            auto_jump: true,
             wheel_sensitivity: crate::vanilla_options::log_mouse(-88),
             discrete_scroll: true,
             skin: SkinOptions {
@@ -3104,7 +3127,7 @@ vsync = true
         let mut f = SettingsFile::load(path.clone());
         let vanilla = "version:4671\nfov:0.5\nrenderDistance:20\ngamma:1.0\nbiomeBlendRadius:5\n\
             entityDistanceScaling:2.5\nchunkSectionFadeInTime:0.25\nhighContrastBlockOutline:true\n\
-            toggleAttack:true\ntoggleUse:true\nsprintWindow:0\nmouseWheelSensitivity:2.0\n\
+            toggleAttack:true\ntoggleUse:true\nsprintWindow:0\nautoJump:true\nmouseWheelSensitivity:2.0\n\
             discrete_mouse_scroll:true\nmodelPart_hat:false\nmodelPart_cape:false\n\
             mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
@@ -3143,6 +3166,7 @@ vsync = true
         assert_eq!(g.gui_scale, GUI_SCALE_MAX, "as large as Ruthenium goes");
         assert!(s.toggle_attack && s.toggle_use && s.discrete_scroll && s.operator_items_tab);
         assert_eq!(s.sprint_window, 0);
+        assert!(s.auto_jump);
         assert_eq!(s.wheel_sensitivity, crate::vanilla_options::log_mouse(30));
         assert!(s.skin.left_handed && !s.allow_server_listing);
         assert_eq!((s.max_fps, s.vsync), (None, false));

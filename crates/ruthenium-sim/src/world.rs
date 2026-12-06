@@ -1214,28 +1214,8 @@ impl Level {
                     if face == 2 && kind != Some(Kind::MovingPiston) {
                         continue;
                     }
-                    let at = [f64::from(x), f64::from(y), f64::from(z)];
-                    let placed = match kind.map(|k| {
-                        (
-                            k,
-                            self.block_entities
-                                .collision_shape([x, y, z], k, self.noclip),
-                        )
-                    }) {
-                        Some((_, BlockEntityShape::Shape(shape))) => Placed {
-                            shape,
-                            offset: None,
-                            pos: at,
-                        },
-                        Some((_, BlockEntityShape::Empty))
-                        | Some((Kind::MovingPiston, BlockEntityShape::Missing)) => continue,
-                        _ => match blocks
-                            .collision_for(state, [x, y, z], who)
-                            .or_else(|| self.lava_surface(blocks, state, [x, y, z], who))
-                        {
-                            Some(p) => p,
-                            None => continue,
-                        },
+                    let Some(placed) = self.placed_shape(blocks, state, [x, y, z], who) else {
+                        continue;
                     };
                     // `shape == Shapes.block()`: a block entity's full cube is that shape too.
                     let identity = if kind.is_some() {
@@ -1258,6 +1238,47 @@ impl Level {
             }
         }
         out
+    }
+
+    /// `BlockState.getCollisionShape(level, pos, context)` for an entity (`who`), or the
+    /// empty context: the shape of the block at `pos`, placed there (a block entity's
+    /// for moving pistons and shulker boxes); `None` when it is empty.
+    pub fn collision_shape_at<'a>(
+        &'a self,
+        blocks: &'a Blocks,
+        pos: [i32; 3],
+        who: Option<crate::blocks::Who>,
+    ) -> Option<Placed<'a>> {
+        let state = self.block(pos[0], pos[1], pos[2]);
+        if state == 0 {
+            return None;
+        }
+        self.placed_shape(blocks, state, pos, who)
+            .filter(|p| !p.shape.is_empty())
+    }
+
+    /// The collision shape of `state` at `pos` for `who`, placed there, if it has one.
+    fn placed_shape<'a>(
+        &'a self,
+        blocks: &'a Blocks,
+        state: u32,
+        pos: [i32; 3],
+        who: Option<crate::blocks::Who>,
+    ) -> Option<Placed<'a>> {
+        let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+        match kind_of(state).map(|k| (k, self.block_entities.collision_shape(pos, k, self.noclip)))
+        {
+            Some((_, BlockEntityShape::Shape(shape))) => Some(Placed {
+                shape,
+                offset: None,
+                pos: at,
+            }),
+            Some((_, BlockEntityShape::Empty))
+            | Some((Kind::MovingPiston, BlockEntityShape::Missing)) => None,
+            _ => blocks
+                .collision_for(state, pos, who)
+                .or_else(|| self.lava_surface(blocks, state, pos, who)),
+        }
     }
 
     /// `LiquidBlock.getCollisionShape` for an entity that stands on lava (a strider):

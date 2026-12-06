@@ -974,6 +974,7 @@ mod tests {
     use super::*;
 
     include!("vanilla_options_golden.rs");
+    include!("vanilla_options_auto_jump_golden.rs");
 
     /// The options Ruthenium imports, each as the golden prints it (`show`).
     fn shown(v: &VanillaOptions, name: &str) -> Option<String> {
@@ -1025,6 +1026,7 @@ mod tests {
             | "highContrastBlockOutline"
             | "toggleAttack"
             | "toggleUse"
+            | "autoJump"
             | "discrete_mouse_scroll"
             | "allowServerListing"
             | "backgroundForChatOnly"
@@ -1076,6 +1078,7 @@ mod tests {
         "highContrastBlockOutline",
         "toggleAttack",
         "toggleUse",
+        "autoJump",
         "discrete_mouse_scroll",
         "allowServerListing",
         "backgroundForChatOnly",
@@ -1106,7 +1109,7 @@ mod tests {
     #[test]
     fn options_read_as_vanilla_reads_them() {
         let mut wrong = Vec::new();
-        for (text, want) in OPTIONS_GOLDEN {
+        for (text, want) in OPTIONS_GOLDEN.iter().chain(AUTO_JUMP_OPTIONS_GOLDEN) {
             let v = VanillaOptions::read(text);
             let stop = want
                 .iter()

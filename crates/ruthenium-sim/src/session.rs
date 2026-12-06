@@ -337,6 +337,8 @@ struct FrameInput {
     information: Option<ClientInformation>,
     /// The Sprint Window option, when it was set this frame.
     sprint_window: Option<i32>,
+    /// The Auto-Jump option, when it was set this frame.
+    auto_jump: Option<bool>,
     /// How the chat is kept (the Chat module), when it was set this frame.
     chat_keep: Option<crate::hud_text::ChatKeep>,
     /// Whether Nick Hider shows the player's own skin as the default skin for its id,
@@ -838,6 +840,11 @@ impl Session {
         lock(&self.input).sprint_window = Some(ticks);
     }
 
+    /// The Auto-Jump option (`autoJump`), from the next tick on.
+    pub fn options_set_auto_jump(&self, on: bool) {
+        lock(&self.input).auto_jump = Some(on);
+    }
+
     /// How much of the chat is kept and whether repeats are stacked (the Chat module;
     /// vanilla's when it is off), from the next frame on.
     pub fn chat_set_keep(&self, keep: crate::hud_text::ChatKeep) {
@@ -947,6 +954,8 @@ struct Game {
     sent_information: Option<ClientInformation>,
     /// The Sprint Window option, which the player is given each frame.
     sprint_window: i32,
+    /// The Auto-Jump option, which the player is given each frame.
+    auto_jump: bool,
     /// What dialogs read of the game thread ([`Session::dialog_context`]).
     dialogs: dialogs::SharedDialogs,
     /// The connection, with the packet-order checker on what is sent
@@ -1269,6 +1278,7 @@ impl Game {
             information,
             sent_information: None,
             sprint_window: 7,
+            auto_jump: false,
             dialogs: dialogs::SharedDialogs::default(),
             connection: crate::packet_check::Outbound::new(connection),
             known_packs,
@@ -2028,6 +2038,9 @@ impl Game {
         if let Some(ticks) = input.sprint_window {
             self.sprint_window = ticks;
         }
+        if let Some(on) = input.auto_jump {
+            self.auto_jump = on;
+        }
         if let Some(keep) = input.chat_keep {
             self.hud_text.chat_set_keep(keep);
         }
@@ -2055,6 +2068,7 @@ impl Game {
             return;
         };
         w.player.sprint_window = self.sprint_window;
+        w.player.auto_jump = self.auto_jump;
         if input.paused {
             let mut out = Vec::new();
             w.game_mode.stop_destroy_block(&mut w.player, &mut out);

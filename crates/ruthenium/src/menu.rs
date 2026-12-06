@@ -1492,6 +1492,7 @@ impl Menu {
             s.ambient_set_weather_radius(self.settings.settings.game.weather_radius as i32);
             s.set_operator_items_tab(self.settings.settings.operator_items_tab);
             s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
+            s.options_set_auto_jump(self.settings.settings.auto_jump);
             s.tooltip_set_options(
                 self.settings.settings.advanced_tooltips,
                 self.tooltip_details,

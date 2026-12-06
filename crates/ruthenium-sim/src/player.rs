@@ -47,6 +47,8 @@ use crate::item::{EquipmentSlot, Food, Stack};
 use crate::shape::{Aabb, Axis, EPSILON, Placed, Shape, collide_all};
 use crate::world::Level;
 
+mod auto_jump;
+
 /// `Relative` bits.
 const X: u32 = 1 << 0;
 const Y: u32 = 1 << 1;
@@ -730,6 +732,12 @@ pub struct LocalPlayer {
     /// The Sprint Window option: ticks within which forward pressed again sprints
     /// (`Options.sprintWindow`, 7 unless set; 0: never).
     pub sprint_window: i32,
+    /// The Auto-Jump option (`Options.autoJump`, off unless set), which the player takes
+    /// as it sends its position (`autoJumpEnabled`: on for a new player until then), and
+    /// the jump it made for the next tick (`autoJumpTime`). See [`auto_jump`].
+    pub auto_jump: bool,
+    auto_jump_enabled: bool,
+    auto_jump_time: i32,
     supporting_block: Option<[i32; 3]>,
     on_ground_no_blocks: bool,
     /// The fluids the player's box is in, as last updated.
@@ -962,6 +970,9 @@ impl LocalPlayer {
             no_jump_delay: 0,
             sprint_trigger_time: 0,
             sprint_window: 7,
+            auto_jump: false,
+            auto_jump_enabled: true,
+            auto_jump_time: 0,
             supporting_block: None,
             on_ground_no_blocks: false,
             fluids: FluidInteraction::default(),
@@ -1114,6 +1125,9 @@ impl LocalPlayer {
         p.creative = self.creative;
         p.show_death_screen = self.show_death_screen;
         p.set_game_type(self.game_type);
+        // (An option, not the player's: the new player still has Auto-Jump on until it
+        // first sends its position.)
+        p.auto_jump = self.auto_jump;
         p
     }
 
@@ -2341,7 +2355,7 @@ impl LocalPlayer {
         }
     }
 
-    /// `LocalPlayer.aiStep` (no auto-jump).
+    /// `LocalPlayer.aiStep`.
     fn ai_step(&mut self, env: &Env<'_>, keys: Keys) {
         if self.sprint_trigger_time > 0 {
             self.sprint_trigger_time -= 1;
@@ -2375,6 +2389,9 @@ impl LocalPlayer {
         } else {
             (x / dist, y / dist)
         };
+        // A jump Auto-Jump made last tick: jump is held this tick (`makeJump`).
+        let was_auto_jump = self.auto_jump_take();
+        let keys = self.keys;
 
         // Push out of blocks the player is stuck in.
         if !self.no_physics && self.riding.is_none() {
@@ -2439,7 +2456,7 @@ impl LocalPlayer {
                     just_toggled_flight = true;
                     self.on_update_abilities();
                 }
-            } else if !was_jumping && keys.jump {
+            } else if !was_jumping && keys.jump && !was_auto_jump {
                 if self.jump_trigger_time == 0 {
                     self.jump_trigger_time = 7;
                 } else if !self.is_swimming() && self.riding.is_none_or(|r| r.jumpable) {
@@ -3297,6 +3314,7 @@ impl LocalPlayer {
         self.entity_move(env, kind, delta, game_time);
         // How far that went over the ground counts as walked.
         let (dx, dz) = ((self.position[0] - x) as f32, (self.position[2] - z) as f32);
+        self.update_auto_jump(env, dx, dz);
         self.first_person
             .walked(f64::from(dx * dx + dz * dz).sqrt() as f32 * 0.6);
     }
@@ -3918,6 +3936,7 @@ impl LocalPlayer {
         }
         self.last_on_ground = self.on_ground;
         self.last_horizontal_collision = self.horizontal_collision;
+        self.auto_jump_enabled = self.auto_jump;
         out
     }
 }
