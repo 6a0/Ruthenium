@@ -335,6 +335,10 @@ unsafe fn draw_world(
         draw_sky(pass, frame_data, true);
     }
     draw_marks(pass, frame_data, When::BeforeTranslucent);
+    if let Some(((models, _), _)) = &mut models {
+        // SAFETY: the caller's; `draw` has run for this frame just above.
+        unsafe { models.draw_water_mask(pass) };
+    }
     // What is seen through comes last: over the opaque world and the sky.
     // SAFETY: the caller's.
     unsafe { world.draw_translucent(pass, frame_data) };

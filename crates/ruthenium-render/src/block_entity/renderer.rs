@@ -798,7 +798,10 @@ const EYES: u8 = 9;
 /// Directionally shaded translucent emissive (`RenderTypes.entityTranslucentEmissive`:
 /// breeze eyes, warden bioluminescent layers), alpha-cutout and translucent without depth write.
 const EMISSIVE: u8 = 10;
-const LAYERS: [PipelineId; 11] = [
+/// What only leaves its depth (`RenderTypes.waterMask`: a boat's water patch), drawn
+/// apart, just before the translucent terrain ([`BlockEntityRenderer::draw_water_mask`]).
+const WATER_MASK: u8 = 11;
+const LAYERS: [PipelineId; 12] = [
     PipelineId::ModelSolid,
     PipelineId::ModelCutout,
     PipelineId::ModelCutoutFaces,
@@ -810,7 +813,18 @@ const LAYERS: [PipelineId; 11] = [
     PipelineId::ModelRepeatTranslucent,
     PipelineId::ModelEyes,
     PipelineId::ModelEmissive,
+    PipelineId::ModelWaterMask,
 ];
+
+/// A frame's water patches, as [`BlockEntityRenderer::draw_models`] left them for
+/// [`BlockEntityRenderer::draw_water_mask`]: the push constants and buffers their draws
+/// read, and each run's first quad, quads, first record and records.
+struct WaterMask {
+    push: [u8; MODEL_PUSH_BYTES],
+    indices: (vk::Buffer, u64),
+    vertices: (vk::Buffer, u64),
+    runs: Vec<(u32, u32, u32, u32)>,
+}
 
 /// Dynamic per-corner lit quad buckets, matching [`LIT_PIPELINES`].
 const LIT_SOLID: usize = 0;
@@ -1351,6 +1365,8 @@ pub(crate) struct BlockEntityRenderer {
     /// [`Self::draw_over`].
     display_texts: Vec<DisplayTextRun>,
     over_displays: Option<([u8; MODEL_PUSH_BYTES], u32)>,
+    /// The boats' water patches, drawn apart.
+    water_mask: Option<WaterMask>,
     /// The player's own hands, which are drawn over the whole world: their parts, and
     /// what of them is drawn from back to front.
     hand: Vec<Instance>,
@@ -1587,6 +1603,7 @@ impl BlockEntityRenderer {
             world_lines: Vec::new(),
             display_texts: Vec::new(),
             over_displays: None,
+            water_mask: None,
             hand: Vec::new(),
             hand_sorted: Vec::new(),
             hand_fire: Vec::new(),
@@ -2008,6 +2025,7 @@ impl BlockEntityRenderer {
         self.world_lines.clear();
         self.display_texts.clear();
         self.over_displays = None;
+        self.water_mask = None;
         self.sorted.clear();
         self.hand.clear();
         self.hand_sorted.clear();
@@ -4508,6 +4526,39 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// Draws the boats' water patches into `pass`, depth only: after the world's solid
+    /// things and before its translucent ones, so that no water is drawn in a boat
+    /// (`FeatureRenderDispatcher.executeTranslucent` has them last, before
+    /// `LevelRenderer` draws the translucent terrain).
+    ///
+    /// # Safety
+    /// As [`Self::draw`], which has run for this frame with the same `pass`.
+    pub unsafe fn draw_water_mask(&mut self, pass: &mut Pass<'_>) {
+        let Some(mask) = self.water_mask.take() else {
+            return;
+        };
+        // SAFETY: the push constants are model.vert's and point at the records
+        // `draw_models` wrote into this frame's data; the buffers are the ones it bound.
+        unsafe {
+            pass.bind_index_buffer(mask.indices.0, mask.indices.1);
+            pass.bind_vertex_buffer(mask.vertices.0, mask.vertices.1);
+            let mut pushed = false;
+            for (first_quad, quads, at, run) in mask.runs {
+                pass.draw_indexed_instances(
+                    PipelineId::ModelWaterMask.index(),
+                    if pushed { &[] } else { &mask.push },
+                    quads * 6,
+                    0,
+                    (first_quad * 4) as i32,
+                    at,
+                    run,
+                );
+                pushed = true;
+                self.stats.draws += 1;
+            }
+        }
+    }
+
     /// # Safety
     /// As [`Self::draw`].
     #[allow(clippy::too_many_arguments)]
@@ -4594,6 +4645,25 @@ impl BlockEntityRenderer {
         let shadows = self.write_shadows(frame_data, [world, matrix], fog);
         let before_skins = self.instances[..count].partition_point(|i| i.batch.0 < SKIN);
         let mut shadows_at = shadows.map(|s| (before_skins, s));
+        // The water patches come last, and wait for their own time.
+        let masks = self.instances[..count].partition_point(|i| i.batch.0 < WATER_MASK);
+        self.water_mask = (masks < count).then(|| {
+            let mut runs: Vec<(u32, u32, u32, u32)> = Vec::new();
+            for (n, i) in self.instances[masks..count].iter().enumerate() {
+                let n = (masks + n) as u32;
+                match runs.last_mut() {
+                    Some(r) if r.0 == i.batch.2 && r.2 + r.3 == n => r.3 += 1,
+                    _ => runs.push((i.batch.2, i.quads, n, 1)),
+                }
+            }
+            WaterMask {
+                push,
+                indices,
+                vertices,
+                runs,
+            }
+        });
+        let count = masks;
         let mut pushed = false;
         let mut at = 0;
         // SAFETY: the push constants are model.vert's and the records they point at were

@@ -6,8 +6,8 @@ use ruthenium_gpu::{FrameData, Pass, TextureId, vk};
 use ruthenium_shaders::interface::MODEL_PART;
 
 use super::{
-    BlockEntityRenderer, EYES, GLINTS, ItemRange, LAYERS, PART_BYTES, RESERVED, record_colour,
-    write_part,
+    BlockEntityRenderer, EYES, GLINTS, ItemRange, LAYERS, PART_BYTES, RESERVED, WATER_MASK,
+    record_colour, write_part,
 };
 use crate::pipelines::PipelineId;
 use crate::terrain::View;
@@ -36,7 +36,8 @@ impl BlockEntityRenderer {
             .zip(ends)
             .filter_map(|(&(from, colour), to)| Some((from..to, record_colour(colour?))))
             .flat_map(|(range, colour)| range.map(move |i| (i, colour)))
-            .filter(|&(i, _)| self.instances[i].batch.0 != EYES)
+            // (`RenderTypes.waterMask` has no outline.)
+            .filter(|&(i, _)| !matches!(self.instances[i].batch.0, EYES | WATER_MASK))
     }
 
     /// Whether this frame has the shape of anything glowing to draw.

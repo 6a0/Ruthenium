@@ -108,6 +108,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
                 Blend::Invert => 4,
                 Blend::Darken => 5,
                 Blend::Premultiplied => 6,
+                Blend::DepthOnly => 7,
             })
             .u32(match d.depth {
                 Depth::None => 0,
@@ -366,6 +367,9 @@ pub enum Blend {
     /// Alpha already multiplied in: `src + (1 - src.a) * dst` (a layer drawn over
     /// nothing, laid over a picture).
     Premultiplied,
+    /// Nothing written to the colour at all: what is drawn only leaves its depth
+    /// (vanilla's water mask, whose colour target writes nothing).
+    DepthOnly,
 }
 
 /// How much nearer a [`Depth::Decal`] is drawn: steps of the depth format, and times the
@@ -941,6 +945,8 @@ fn build_one(
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA),
+        Blend::DepthOnly => vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::empty()),
     };
     let attachments = [attachment];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);

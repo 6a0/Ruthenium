@@ -55,6 +55,9 @@ pub enum PipelineId {
     ModelRepeatTranslucent,
     ModelEyes,
     ModelEmissive,
+    /// What only leaves its depth (`RenderPipelines.WATER_MASK`: a boat's water patch,
+    /// which keeps the water out of the boat).
+    ModelWaterMask,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
     LitQuadSolid,
     LitQuadCutout,
@@ -127,7 +130,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 64] = [
+    pub const ALL: [PipelineId; 65] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -155,6 +158,7 @@ impl PipelineId {
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
+        PipelineId::ModelWaterMask,
         PipelineId::LitQuadSolid,
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
@@ -458,6 +462,15 @@ impl PipelineId {
                 Blend::Alpha,
                 Depth::Test,
                 false,
+            ),
+            // (Depth tested and written, the back culled: `DepthStencilState.DEFAULT` and
+            // the pipeline's own culling; its colour target's write mask is none.)
+            PipelineId::ModelWaterMask => model(
+                "model_water_mask",
+                &shaders::MODEL_SOLID_FRAG,
+                Blend::DepthOnly,
+                Depth::TestAndWrite,
+                true,
             ),
             PipelineId::LitQuadSolid => GraphicsDesc {
                 name: "lit_quad_solid",
