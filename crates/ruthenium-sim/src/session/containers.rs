@@ -758,16 +758,8 @@ impl Game {
             eprintln!("[menu] screen closed");
             self.report(SessionEvent::ContainerClosed);
         }
-        let Some(w) = &self.world else {
-            return;
-        };
-        if w.player.is_dead_or_dying() && self.death_screen.is_none() {
-            if w.player.show_death_screen {
-                self.open_death_screen(None);
-            } else {
-                self.connection
-                    .send(play::client_command(play::CLIENT_COMMAND_PERFORM_RESPAWN));
-            }
+        if self.death_screen.is_none() {
+            self.death_screen_on_close();
         }
     }
 

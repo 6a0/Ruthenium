@@ -197,6 +197,14 @@ pub enum SessionEvent {
     },
     /// The death screen's buttons work now, 20 ticks after it opened.
     RespawnReady,
+    /// The quit confirmation the death screen's Title Screen opened
+    /// ([`Session::ask_to_quit_after_death`]) has its buttons working now, 20 ticks
+    /// after it opened (`ConfirmScreen.setDelay`).
+    QuitConfirmReady,
+    /// The quit confirmation's Respawn closed it and found no death screen to open
+    /// (`gui.setScreen(null)` with the player alive, or asking to respawn at once):
+    /// the world shows.
+    DeathScreenClosed,
     /// The player lies in a bed and the bed screen opened (`InBedChatScreen`): Leave
     /// Bed is [`Session::leave_bed`].
     InBed,
@@ -242,6 +250,10 @@ enum Command {
     CodeOfConduct(bool),
     /// The death screen's Respawn (or Spectate World) button.
     Respawn,
+    /// The death screen's Title Screen, asking first.
+    AskToQuit,
+    /// The quit confirmation's Respawn.
+    RespawnFromQuitConfirm,
     /// The bed screen's Leave Bed button.
     LeaveBed,
     /// A chat message or, with its slash, a command, made tidy
@@ -258,6 +270,17 @@ enum Command {
     /// A question for the server about a command's suggestions
     /// (`ServerboundCommandSuggestionPacket`): its id and the command as typed.
     Suggest(i32, String),
+}
+
+/// The death screen as the session keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeathScreen {
+    /// `DeathScreen`: the ticks since it opened (`delayTicker`); its buttons work from
+    /// the 20th.
+    Open(u32),
+    /// `DeathScreen.TitleConfirmScreen` in its place: the ticks left before its buttons
+    /// (and Escape) work (`ConfirmScreen.setDelay(20)`).
+    QuitConfirm(u32),
 }
 
 /// The local camera for drawing: the latest frame, and where the player looks once
@@ -577,6 +600,21 @@ impl Session {
     /// screen's Respawn button); [`SessionEvent::Respawned`] follows.
     pub fn respawn(&self) {
         self.handoff.push_control(Command::Respawn);
+    }
+
+    /// The death screen's Title Screen, outside hardcore: the quit confirmation takes its
+    /// place (`DeathScreen.TitleConfirmScreen`, its buttons waiting 20 ticks);
+    /// [`SessionEvent::QuitConfirmReady`] follows.
+    pub fn ask_to_quit_after_death(&self) {
+        self.handoff.push_control(Command::AskToQuit);
+    }
+
+    /// The quit confirmation's Respawn (or Escape): asks the server to bring the player
+    /// back and closes it (`gui.setScreen(null)`), which opens a new death screen, with no
+    /// cause, while the player is still dead ([`SessionEvent::Died`]), or else
+    /// [`SessionEvent::DeathScreenClosed`].
+    pub fn respawn_from_quit_confirm(&self) {
+        self.handoff.push_control(Command::RespawnFromQuitConfirm);
     }
 
     /// Asks the server to wake the player (the bed screen's Leave Bed);
@@ -980,10 +1018,10 @@ struct Game {
     use_keys: UseKeys,
     /// A screen is open over the world.
     screen_open: bool,
-    /// The death screen, while it is open: the ticks since it opened (`delayTicker`).
-    /// The session opens it itself, as vanilla's packet listener and `Gui.tick` do,
-    /// so it counts as a screen from that tick on.
-    death_screen: Option<u32>,
+    /// The death screen or its quit confirmation, while open. The session opens the
+    /// death screen itself, as vanilla's packet listener and `Gui.tick` do, so it counts
+    /// as a screen from that tick on.
+    death_screen: Option<DeathScreen>,
     /// The bed screen is open (`InBedChatScreen`).
     bed_screen: bool,
     /// The movement keys the frame's input held, whatever screen took them.
@@ -1371,6 +1409,21 @@ impl Game {
                 if self.world.is_some() {
                     self.connection
                         .send(play::client_command(play::CLIENT_COMMAND_PERFORM_RESPAWN));
+                }
+            }
+            Command::AskToQuit => {
+                if matches!(self.death_screen, Some(DeathScreen::Open(_))) {
+                    self.death_screen = Some(DeathScreen::QuitConfirm(20));
+                }
+            }
+            // (Its buttons, and Escape, work once its delay is over.)
+            Command::RespawnFromQuitConfirm => {
+                if self.death_screen == Some(DeathScreen::QuitConfirm(0)) {
+                    self.control(Command::Respawn);
+                    self.death_screen = None;
+                    if !self.death_screen_on_close() {
+                        self.report(SessionEvent::DeathScreenClosed);
+                    }
                 }
             }
             // `InBedChatScreen.sendWakeUp`: only while the screen is open; it stays
@@ -2031,9 +2084,29 @@ impl Game {
         self.use_keys.attack_down = false;
     }
 
+    /// `gui.setScreen(null)` for a dead player: a new death screen (with no cause), or,
+    /// when the player respawns at once, the respawn asked for. Whether the death screen
+    /// opened (not for a living player, or none).
+    pub(super) fn death_screen_on_close(&mut self) -> bool {
+        let Some(w) = &self.world else {
+            return false;
+        };
+        if !w.player.is_dead_or_dying() {
+            return false;
+        }
+        if w.player.show_death_screen {
+            self.open_death_screen(None);
+            true
+        } else {
+            self.connection
+                .send(play::client_command(play::CLIENT_COMMAND_PERFORM_RESPAWN));
+            false
+        }
+    }
+
     /// Opens the death screen (`new DeathScreen`): the keys are let go.
     fn open_death_screen(&mut self, cause: Option<ruthenium_protocol::nbt::Tag>) {
-        self.death_screen = Some(0);
+        self.death_screen = Some(DeathScreen::Open(0));
         // It takes the bed screen's place.
         self.bed_screen = false;
         self.release_keys();
@@ -2531,7 +2604,6 @@ impl Game {
             && !self.bed_screen
             && self.containers.screen.is_none();
         let found_dead = no_screen && w.player.is_dead_or_dying();
-        let show_death_screen = w.player.show_death_screen;
         if self.bed_screen && !w.player.is_sleeping() {
             self.bed_screen = false;
             // Grabbing the mouse reads the keys physically held (`KeyMapping.setAll`,
@@ -2548,18 +2620,22 @@ impl Game {
             let _ = self.events.send(SessionEvent::InBed);
         }
         if found_dead {
-            if show_death_screen {
-                self.open_death_screen(None);
-            } else {
-                self.connection
-                    .send(play::client_command(play::CLIENT_COMMAND_PERFORM_RESPAWN));
-            }
+            self.death_screen_on_close();
         }
-        if let Some(t) = &mut self.death_screen {
-            *t += 1;
-            if *t == 20 {
-                let _ = self.events.send(SessionEvent::RespawnReady);
+        match &mut self.death_screen {
+            Some(DeathScreen::Open(t)) => {
+                *t += 1;
+                if *t == 20 {
+                    let _ = self.events.send(SessionEvent::RespawnReady);
+                }
             }
+            Some(DeathScreen::QuitConfirm(t)) if *t > 0 => {
+                *t -= 1;
+                if *t == 0 {
+                    let _ = self.events.send(SessionEvent::QuitConfirmReady);
+                }
+            }
+            _ => {}
         }
         self.container_tick();
         // `pick`, then `handleKeybinds` unless a screen is open (the level-loading screen
@@ -4327,7 +4403,7 @@ mod tests {
         game: Game,
         remote: Remote,
         scene: Scene,
-        _events: Receiver<SessionEvent>,
+        events: Receiver<SessionEvent>,
         ms: i64,
     }
 
@@ -4377,7 +4453,7 @@ mod tests {
             game,
             remote,
             scene,
-            _events: events,
+            events,
             ms: 0,
         }
     }
@@ -5050,6 +5126,67 @@ mod tests {
         let f = r.frame(1);
         assert!(f.hud.hits.last_hurt.is_some());
         assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 0);
+    }
+
+    /// The death screen's Title Screen puts the quit confirmation in its place, its
+    /// buttons waiting 20 ticks; its Respawn asks the server and, the player still dead,
+    /// opens a new death screen with no cause (`gui.setScreen(null)`), whose buttons wait
+    /// again. A living player gets the world.
+    #[test]
+    fn the_quit_confirmations_respawn_opens_a_new_death_screen() {
+        let mut r = start(None);
+        r.frame(10);
+        let ticks = |r: &mut Rig, n| {
+            for _ in 0..n {
+                r.frame(50);
+            }
+            r.events.try_iter().collect::<Vec<_>>()
+        };
+        let respawns = |r: &mut Rig| {
+            let ask = Sent::Packet(play::client_command(play::CLIENT_COMMAND_PERFORM_RESPAWN));
+            r.remote.sent().iter().filter(|s| **s == ask).count()
+        };
+        let health = |health| play::Clientbound::SetHealth {
+            health,
+            food: 20,
+            saturation: 5.0,
+        };
+        let died = SessionEvent::Died {
+            cause: None,
+            hardcore: false,
+            score: 0,
+        };
+        ticks(&mut r, 0);
+        r.packet(health(0.0));
+        // `Gui.tick` finds the player dead with no screen open.
+        assert!(ticks(&mut r, 1).contains(&died));
+        assert!(ticks(&mut r, 20).contains(&SessionEvent::RespawnReady));
+        r.remote.sent();
+        r.game.control(Command::AskToQuit);
+        assert!(!ticks(&mut r, 19).contains(&SessionEvent::QuitConfirmReady));
+        // Not before its buttons work.
+        r.game.control(Command::RespawnFromQuitConfirm);
+        assert_eq!(respawns(&mut r), 0);
+        assert_eq!(ticks(&mut r, 1), [SessionEvent::QuitConfirmReady]);
+        r.game.control(Command::RespawnFromQuitConfirm);
+        assert_eq!(respawns(&mut r), 1);
+        assert_eq!(r.events.try_iter().collect::<Vec<_>>(), [died]);
+        // A new death screen: its own 20 ticks, nothing asked meanwhile.
+        assert!(!ticks(&mut r, 19).contains(&SessionEvent::RespawnReady));
+        assert_eq!(ticks(&mut r, 1), [SessionEvent::RespawnReady]);
+        assert_eq!(respawns(&mut r), 0);
+        // Alive again by then: the world.
+        r.game.control(Command::AskToQuit);
+        ticks(&mut r, 20);
+        r.packet(health(20.0));
+        ticks(&mut r, 1);
+        r.game.control(Command::RespawnFromQuitConfirm);
+        assert_eq!(respawns(&mut r), 1);
+        assert_eq!(
+            r.events.try_iter().collect::<Vec<_>>(),
+            [SessionEvent::DeathScreenClosed]
+        );
+        assert!(ticks(&mut r, 5).is_empty());
     }
 
     #[test]
@@ -6783,7 +6920,7 @@ mod tests {
         r.packet(play::Clientbound::ClearDialog);
         r.frame(50);
         let seen: Vec<String> = r
-            ._events
+            .events
             .try_iter()
             .filter_map(|e| match e {
                 SessionEvent::ShowDialog(d) => Some(format!("{:?}", d.common.title)),

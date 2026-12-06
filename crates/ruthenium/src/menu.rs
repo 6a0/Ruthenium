@@ -324,16 +324,19 @@ impl FormKind {
     }
 }
 
-/// The death screen's state, kept to show it again after the quit confirmation.
+/// The death screen's state, and its quit confirmation's.
 #[derive(Debug, Clone)]
 struct DeathForm {
     title: &'static str,
+    /// The cause, if there is one, then the score.
     lines: Vec<String>,
     hardcore: bool,
     /// The buttons work (20 ticks after the screen opened).
     ready: bool,
     /// Respawn was pressed (`button.active = false`).
     respawn_pressed: bool,
+    /// The quit confirmation's buttons work (20 ticks after it opened).
+    quit_ready: bool,
 }
 
 /// Form button indices.
@@ -1388,6 +1391,52 @@ impl Menu {
         }
     }
 
+    /// The death screen's quit confirmation (`DeathScreen.TitleConfirmScreen`): its
+    /// buttons work 20 ticks after it opened (`setDelay(20)`).
+    fn quit_confirm_form(&mut self) {
+        let ready = self.death.as_ref().is_some_and(|d| d.quit_ready);
+        self.session_form(
+            FormKind::QuitConfirm,
+            "Are you sure you want to quit?",
+            &[],
+            vec![
+                button("Title Screen", Action::Confirm),
+                button("Respawn", Action::Cancel),
+            ],
+        );
+        if let Screen::Form(_, form, _) = &mut self.screen {
+            form.set_button_enabled(0, ready);
+            form.set_button_enabled(1, ready);
+        }
+    }
+
+    /// The quit confirmation's Respawn (`LocalPlayer.respawn`, then `setScreen(null)`):
+    /// the player still dead, a new death screen, without the cause, its buttons waiting
+    /// again (the session opens it too and says so; if it finds the player alive, the
+    /// world comes back on [`SessionEvent::DeathScreenClosed`]).
+    fn respawn_from_quit_confirm(&mut self) {
+        if let Some(s) = &self.session {
+            s.respawn_from_quit_confirm();
+        }
+        self.game.respawned(self.session.as_ref());
+        if let Some(d) = &mut self.death {
+            let score = d.lines.len().saturating_sub(1);
+            d.lines.drain(..score);
+            d.ready = false;
+            d.respawn_pressed = false;
+            d.quit_ready = false;
+        }
+        self.death_form();
+    }
+
+    /// The quit confirmation's Respawn found no death screen to open: the world.
+    fn death_screen_closed(&mut self) {
+        let shown = self.death_veiled();
+        if self.death.take().is_some() && shown {
+            self.enter_game();
+        }
+    }
+
     /// The server respawned the player (`handleRespawn`): the level loading screen until
     /// the player is back in the world. After the death screen that is the world under
     /// the veil as it goes, with nothing to click (the connecting form, titled with the
@@ -1538,6 +1587,7 @@ impl Menu {
                         hardcore,
                         ready: false,
                         respawn_pressed: false,
+                        quit_ready: false,
                     });
                     self.death_form();
                 }
@@ -1568,6 +1618,15 @@ impl Menu {
                         self.death_form();
                     }
                 }
+                SessionEvent::QuitConfirmReady => {
+                    if let Some(d) = &mut self.death {
+                        d.quit_ready = true;
+                    }
+                    if matches!(self.screen, Screen::Form(FormKind::QuitConfirm, ..)) {
+                        self.quit_confirm_form();
+                    }
+                }
+                SessionEvent::DeathScreenClosed => self.death_screen_closed(),
                 SessionEvent::Respawned if !self.leaving => self.respawned(),
                 SessionEvent::ShowDialog(d) if !self.leaving => self.dialog_open(d),
                 SessionEvent::ClearDialog => self.dialog_clear(),
@@ -2219,17 +2278,15 @@ impl Menu {
                 }
             }
             // Title Screen: straight out in hardcore, else after asking.
-            (Screen::Form(FormKind::Died, ..), Action::Cancel) => match &self.death {
+            (Screen::Form(FormKind::Died, ..), Action::Cancel) => match &mut self.death {
                 Some(d) if d.ready && d.hardcore => self.leave(),
-                Some(d) if d.ready => self.session_form(
-                    FormKind::QuitConfirm,
-                    "Are you sure you want to quit?",
-                    &[],
-                    vec![
-                        button("Title Screen", Action::Confirm),
-                        button("Respawn", Action::Cancel),
-                    ],
-                ),
+                Some(d) if d.ready => {
+                    d.quit_ready = false;
+                    if let Some(s) = &self.session {
+                        s.ask_to_quit_after_death();
+                    }
+                    self.quit_confirm_form();
+                }
                 _ => {}
             },
             // The bed screen's Leave Bed: it stays until the server wakes the player.
@@ -2240,12 +2297,13 @@ impl Menu {
             }
             // The death screen doesn't close on Escape.
             (Screen::Form(FormKind::Died, ..), Action::Back) => {}
+            // Its buttons, and Escape (as its Respawn), once they work.
+            (Screen::Form(FormKind::QuitConfirm, ..), _)
+                if !self.death.as_ref().is_some_and(|d| d.quit_ready) => {}
             (Screen::Form(FormKind::QuitConfirm, ..), Action::Confirm) => self.leave(),
-            (Screen::Form(FormKind::QuitConfirm, ..), Action::Cancel) => {
-                self.press_respawn();
-                self.death_form();
+            (Screen::Form(FormKind::QuitConfirm, ..), Action::Cancel | Action::Back) => {
+                self.respawn_from_quit_confirm();
             }
-            (Screen::Form(FormKind::QuitConfirm, ..), Action::Back) => self.death_form(),
             (Screen::Form(FormKind::Disconnected, ..), Action::Confirm | Action::Cancel) => {
                 self.screen = Screen::Servers;
             }
@@ -3710,6 +3768,7 @@ mod tests {
             hardcore: false,
             ready: false,
             respawn_pressed: false,
+            quit_ready: false,
         }
     }
 
@@ -4473,6 +4532,7 @@ mod tests {
             hardcore: false,
             ready: false,
             respawn_pressed: false,
+            quit_ready: false,
         });
         m.death_form();
         let buttons = |m: &Menu| match &m.screen {
@@ -4488,19 +4548,95 @@ mod tests {
         m.death.as_mut().unwrap().ready = true;
         m.death_form();
         assert_eq!(buttons(&m), (true, true));
-        // Title Screen asks first; going back shows the death screen again.
+        // Title Screen asks first, its buttons and Escape waiting 20 ticks.
         m.act(Action::Cancel, None, &clip);
-        assert!(matches!(m.screen, Screen::Form(FormKind::QuitConfirm, ..)));
-        m.act(Action::Back, None, &clip);
+        let confirm = |m: &Menu| match &m.screen {
+            Screen::Form(FormKind::QuitConfirm, f, _) => (f.button_enabled(0), f.button_enabled(1)),
+            _ => panic!("not the quit confirmation"),
+        };
+        assert_eq!(confirm(&m), (false, false));
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        m.act(Action::Confirm, None, &clip);
+        m.act(Action::Cancel, None, &clip);
+        assert_eq!(confirm(&m), (false, false));
+        m.death.as_mut().unwrap().quit_ready = true;
+        m.quit_confirm_form();
+        assert_eq!(confirm(&m), (true, true));
+        // Its Escape is its Respawn (`setScreen(null)`): a new death screen, without the
+        // cause, waiting again.
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert_eq!(buttons(&m), (false, false));
+        assert_eq!(m.death.as_ref().unwrap().lines, ["Score: 0"]);
+        m.death.as_mut().unwrap().ready = true;
+        m.death_form();
         assert_eq!(buttons(&m), (true, true));
         // Respawn works once.
         m.act(Action::Confirm, None, &clip);
         assert!(m.death.as_ref().unwrap().respawn_pressed);
         assert_eq!(buttons(&m), (false, true));
-        // Quitting from the confirmation leaves.
+        // Quitting from the confirmation leaves, once it may.
         m.act(Action::Cancel, None, &clip);
+        assert_eq!(confirm(&m), (false, false));
+        m.death.as_mut().unwrap().quit_ready = true;
         m.act(Action::Confirm, None, &clip);
         assert!(matches!(m.screen, Screen::Servers) && m.death.is_none());
+    }
+
+    /// The quit confirmation's Respawn with the player alive again (no death screen
+    /// opens): the world.
+    #[test]
+    fn the_quit_confirmation_goes_to_the_world_when_no_death_screen_opens() {
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.death = Some(DeathForm {
+            ready: true,
+            quit_ready: true,
+            ..dead()
+        });
+        m.quit_confirm_form();
+        m.death_screen_closed();
+        assert!(matches!(m.screen, Screen::Game) && m.death.is_none());
+        // Respawned already: nothing more.
+        m.pause();
+        m.death_screen_closed();
+        assert!(matches!(m.screen, Screen::Paused));
+    }
+
+    /// Closing a screen over the world holds the keys held meanwhile (`setScreen(null)`
+    /// grabs the mouse: `KeyMapping.setAll`, not on macOS), whether pressed before it
+    /// opened or while it showed.
+    #[test]
+    fn closing_a_screen_holds_the_keys_held_meanwhile() {
+        use ruthenium_sim::input::Key;
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.screen = Screen::Game;
+        let w = Key::Keyboard(26);
+        let read_again = !cfg!(target_os = "macos");
+        // W held, then the chat screen: let go while it shows, held once it closes.
+        m.key(26, true, false, false, false, &clip);
+        m.game.key(26, true, None);
+        assert!(m.game.holds(w));
+        press(&mut m, 23, false, false, &clip);
+        assert!(matches!(m.screen, Screen::Chat(_)) && !m.game.holds(w));
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(matches!(m.screen, Screen::Game));
+        assert_eq!(m.game.holds(w), read_again);
+        // Let go, then pressed while the Game Menu shows: held once it closes.
+        m.key(26, false, false, false, false, &clip);
+        m.game.key(26, false, None);
+        m.pause();
+        m.key(26, true, false, false, false, &clip);
+        assert!(!m.game.holds(w));
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(matches!(m.screen, Screen::Game));
+        assert_eq!(m.game.holds(w), read_again);
+        // Let go while a screen shows: not held after it.
+        m.pause();
+        m.key(26, false, false, false, false, &clip);
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(!m.game.holds(w));
     }
 
     /// The world behind the death screen is veiled as behind the Game Menu; once the
@@ -4516,6 +4652,7 @@ mod tests {
             hardcore: false,
             ready: true,
             respawn_pressed: true,
+            quit_ready: false,
         });
         m.death_form();
         assert!(m.death_veiled());
