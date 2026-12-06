@@ -23,6 +23,7 @@ use crate::cache::{DEFAULT_BUDGET, PcmCache};
 use crate::decode::Pcm;
 use crate::events::{Choice, Chosen, INTENTIONALLY_EMPTY, SoundEvents, id_key};
 use crate::mixer::{Command, Feed, MixerLink, STATIC_VOICES, StreamFeed, VOICES, VoiceParams};
+use crate::music::{Music, MusicFrequency, MusicManager, MusicPlayer};
 use crate::source::{SoundSource, Volumes};
 use crate::spatial::{ListenerCell, Placement};
 
@@ -102,6 +103,25 @@ impl SoundInstance {
         }
     }
 
+    /// `SimpleSoundInstance.forMusic`: a song, at the listener, no distance.
+    pub fn music(event: impl Into<Cow<'static, str>>, seed: i64) -> SoundInstance {
+        SoundInstance {
+            linear: false,
+            relative: true,
+            ..SoundInstance::at(event, SoundSource::Music, 1.0, 1.0, seed, [0.0; 3])
+        }
+    }
+
+    /// `SimpleSoundInstance.forJukeboxSong`: a record at the jukebox's centre, loud
+    /// (volume 4: heard four times as far).
+    pub fn record(
+        event: impl Into<Cow<'static, str>>,
+        seed: i64,
+        position: [f64; 3],
+    ) -> SoundInstance {
+        SoundInstance::at(event, SoundSource::Records, 4.0, 1.0, seed, position)
+    }
+
     /// `EntityBoundSoundInstance`: starts where the entity is (as floats) and follows it.
     pub fn entity(
         event: impl Into<Cow<'static, str>>,
@@ -162,6 +182,13 @@ impl PlayResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstanceId(u64);
+
+impl InstanceId {
+    #[cfg(test)]
+    pub(crate) fn for_test(n: u64) -> InstanceId {
+        InstanceId(n)
+    }
+}
 
 /// What an entity is to a sound that follows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,6 +260,12 @@ pub struct Engine {
     generation: u64,
     /// Plays dropped because no output was open.
     pub dropped: u64,
+    /// `gainBySource`: a category's gain on top of its slider (the music's fade).
+    gain_by_source: [f32; SoundSource::COUNT],
+    /// `MusicManager`: the songs.
+    music: MusicManager,
+    /// Seeds for the songs' own generators (`createUnseededRandom`).
+    music_seeds: JavaRandom,
 }
 
 impl std::fmt::Debug for Engine {
@@ -267,6 +300,13 @@ impl Engine {
             streaming: vec![None; VOICES].into_boxed_slice(),
             generation: 0,
             dropped: 0,
+            gain_by_source: [1.0; SoundSource::COUNT],
+            music: MusicManager::default(),
+            music_seeds: JavaRandom::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as i64),
+            ),
         }
     }
 
@@ -401,9 +441,11 @@ impl Engine {
         id
     }
 
-    /// `clamp(volume) * clamp(final category volume)`.
+    /// `clamp(volume) * clamp(final category volume) * the category's gain`.
     fn final_volume(&self, volume: f32, source: SoundSource) -> f32 {
-        volume.clamp(0.0, 1.0) * self.volumes.final_volume(source).clamp(0.0, 1.0)
+        volume.clamp(0.0, 1.0)
+            * self.volumes.final_volume(source).clamp(0.0, 1.0)
+            * self.gain_by_source[source.index()]
     }
 
     /// The instance's volume with its sound's (`getVolume`), and pitch (`getPitch`).
@@ -871,6 +913,93 @@ impl Engine {
     pub fn listener_position(&self) -> [f32; 3] {
         self.listener.load().map_or([0.0; 3], |l| l.position)
     }
+
+    /// `updateCategoryVolume`: a category's gain (0 to 1) on top of its slider; its
+    /// playing sounds take it at once.
+    pub fn music_set_category_gain(&mut self, source: SoundSource, gain: f32) {
+        self.gain_by_source[source.index()] = gain.clamp(0.0, 1.0);
+        self.pump();
+        let ids: Vec<InstanceId> = self.instances.keys().copied().collect();
+        for id in ids {
+            if source == SoundSource::Master || self.instances[&id].sound.source == source {
+                self.refresh(id);
+            }
+        }
+    }
+
+    /// `MusicManager.tick`, before the sounds' tick: `music` is what the situation
+    /// asks for, `volume` its volume, and no song starts while a level `loading`.
+    pub fn music_tick(&mut self, music: Option<&Music>, volume: f32, loading: bool) {
+        self.pump();
+        let mut manager = std::mem::take(&mut self.music);
+        manager.tick(self, music, volume, loading);
+        self.music = manager;
+    }
+
+    /// `MusicManager.stopPlaying` (another dimension): `situation` is the music the
+    /// new situation asks for.
+    pub fn music_stop_playing(&mut self, situation: Option<&Music>) {
+        let mut manager = std::mem::take(&mut self.music);
+        manager.stop_playing(self, situation);
+        self.music = manager;
+    }
+
+    /// The Music Frequency option changed (`setMinutesBetweenSongs`), against the music
+    /// of the last tick.
+    pub fn music_set_frequency(&mut self, frequency: MusicFrequency) {
+        let situation = self.music.last_music().cloned();
+        self.music.set_frequency(frequency, situation.as_ref());
+    }
+
+    /// The Music Frequency option as the game starts (no new wait).
+    pub fn music_start_with(&mut self, frequency: MusicFrequency) {
+        self.music.start_with(frequency);
+    }
+
+    /// `showNowPlayingToastIfNeeded`.
+    pub fn music_show_toast_if_needed(&mut self) {
+        self.music.show_toast_if_needed();
+    }
+
+    pub fn music(&self) -> &MusicManager {
+        &self.music
+    }
+
+    /// `getCurrentMusicTranslationKey` with `NowPlayingToast`'s dots: what the song
+    /// playing is called in the language files (`music.game.sweden`).
+    pub fn music_now_playing(&self) -> Option<String> {
+        let id = self.music.current()?;
+        let chosen = self.instances.get(&id)?.chosen.as_ref()?;
+        let name = &chosen.name;
+        let key = if name.namespace() == "minecraft" {
+            name.path().to_owned()
+        } else {
+            format!("{}.{}", name.namespace(), name.path())
+        };
+        Some(key.replace('/', "."))
+    }
+}
+
+impl MusicPlayer for Engine {
+    fn music_play(&mut self, event: &str) -> PlayResult {
+        let seed = (i64::from(self.music_seeds.next(32)) << 32)
+            .wrapping_add(i64::from(self.music_seeds.next(32)));
+        self.play(SoundInstance::music(event.to_owned(), seed))
+    }
+
+    fn music_stop(&mut self, id: Option<InstanceId>) {
+        if let Some(id) = id {
+            self.stop(id);
+        }
+    }
+
+    fn music_is_active(&self, id: InstanceId) -> bool {
+        self.is_active(id)
+    }
+
+    fn music_set_gain(&mut self, gain: f32) {
+        self.music_set_category_gain(SoundSource::Music, gain);
+    }
 }
 
 #[cfg(test)]
@@ -905,6 +1034,7 @@ mod tests {
         "hit": {"sounds": [{"name": "hit1", "volume": 0.5, "pitch": 1.5}]},
         "big": {"sounds": [{"name": "big", "attenuation_distance": 8}]},
         "song": {"sounds": [{"name": "song", "stream": true}]},
+        "music.test": {"sounds": [{"name": "music/game/tune", "stream": true}]},
         "empty": {"sounds": []}
     }"#;
 
@@ -1323,5 +1453,58 @@ mod tests {
             }),
         );
         assert_eq!(r.engine.voices_in_use(), (0, 0));
+    }
+
+    /// `gainBySource` multiplies into every sound of its category, playing ones at once:
+    /// the music's fade.
+    #[test]
+    fn a_category_gain_multiplies_its_sounds() {
+        let mut r = rig();
+        r.engine
+            .decoded(&Id::minecraft("sounds/hit1.ogg").unwrap(), Ok(pcm(48_000)));
+        r.engine.play(hit([0.0, 0.0, -1.0]));
+        let full = render(&mut r.mixer, 256)[200];
+        r.engine.music_set_category_gain(SoundSource::Players, 0.5);
+        let out = render(&mut r.mixer, 256);
+        assert!((out[200] - full / 2.0).abs() < 1e-4, "{} {full}", out[200]);
+        // Another category's gain leaves it be; a gain over 1 is held to 1.
+        r.engine.music_set_category_gain(SoundSource::Music, 0.1);
+        r.engine.music_set_category_gain(SoundSource::Players, 3.0);
+        let out = render(&mut r.mixer, 256);
+        assert!((out[200] - full).abs() < 1e-4, "{} {full}", out[200]);
+    }
+
+    /// The music plays through the engine: a song of the situation's music after its
+    /// wait, called by its file in the language files, faded through the category.
+    #[test]
+    fn the_music_plays_a_song_and_names_it() {
+        let mut r = rig();
+        let tune = Music {
+            event: "minecraft:music.test".into(),
+            min_delay: 0,
+            max_delay: 0,
+            replace_current_music: false,
+        };
+        assert_eq!(r.engine.music_now_playing(), None);
+        r.engine.music_tick(Some(&tune), 1.0, false);
+        let id = r.engine.music().current().expect("a song");
+        assert!(r.engine.is_active(id));
+        assert_eq!(r.engine.music().toasts(), (1, 0));
+        assert_eq!(
+            r.engine.music_now_playing().as_deref(),
+            Some("music.game.tune")
+        );
+        assert_eq!(r.asked.lock().unwrap().streams.len(), 1);
+        // The music's volume falls: the gain follows, three hundredths a tick.
+        r.engine.music_tick(Some(&tune), 0.0, false);
+        assert_eq!(r.engine.music().gain(), 0.97);
+        assert_eq!(r.engine.gain_by_source[SoundSource::Music.index()], 0.97);
+        // Stopped for another dimension, the toast hides.
+        r.engine.music_stop_playing(Some(&tune));
+        render(&mut r.mixer, 64);
+        r.engine.pump();
+        assert_eq!(r.engine.voices_in_use(), (0, 0));
+        assert_eq!(r.engine.music().toasts(), (1, 1));
+        assert_eq!(r.engine.music_now_playing(), None);
     }
 }

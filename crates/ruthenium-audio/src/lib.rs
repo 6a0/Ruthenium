@@ -5,6 +5,7 @@
 //! - [`spatial`]: OpenAL Soft's distance model and stereo panning, and the listener.
 //! - [`mixer`]: the lock-free mixer that runs in the output's callback.
 //! - [`engine`]: vanilla's `SoundEngine`: instances, pools, ticks and volumes.
+//! - [`music`]: vanilla's `MusicManager`: which song, when, and its fade.
 //! - [`loader`]: the thread that decodes; [`output`]: the device or a WAV file;
 //!   [`audio`]: all of it together, with the handle the game plays through.
 
@@ -16,6 +17,9 @@ pub mod events;
 pub mod files;
 mod loader;
 pub mod mixer;
+pub mod music;
+#[cfg(test)]
+mod music_golden;
 pub mod output;
 pub mod source;
 pub mod spatial;
