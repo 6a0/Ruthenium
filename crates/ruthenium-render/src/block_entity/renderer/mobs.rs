@@ -2960,6 +2960,67 @@ impl BlockEntityRenderer {
                     );
                 }
             }
+            // `UndeadHorseRenderer`'s armour (`SimpleEquipmentLayer`, `HORSE_BODY`).
+            "minecraft:skeleton_horse" | "minecraft:zombie_horse" => {
+                if !mob.body_item.is_empty() && !e.baby {
+                    self.add_mob_equipment_layer(
+                        "minecraft:undead_horse_armor#main",
+                        "horse_body",
+                        &mob.body_item,
+                        at,
+                        light,
+                        away_f,
+                        textures,
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                    );
+                }
+            }
+            // `LlamaDecorLayer`: a grown llama's carpet, else a trader llama's own decor.
+            "minecraft:llama" | "minecraft:trader_llama" => {
+                let decor = if e.baby {
+                    "minecraft:llama_baby#decor"
+                } else {
+                    "minecraft:llama#decor"
+                };
+                let worn = (mob.body_item.c.equipment_asset.as_deref())
+                    .filter(|_| !mob.body_item.is_empty() && !e.baby)
+                    .map(|asset| (asset, mob.body_item.c.dyed_color));
+                let trader = (spec.key == "minecraft:trader_llama").then(|| {
+                    let asset = if e.baby {
+                        "minecraft:trader_llama_baby"
+                    } else {
+                        "minecraft:trader_llama"
+                    };
+                    (asset, None)
+                });
+                if let Some(asset) = worn.or(trader) {
+                    self.add_mob_equipment_asset(
+                        decor,
+                        "llama_body",
+                        asset,
+                        at,
+                        light,
+                        away_f,
+                        textures,
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                    );
+                }
+            }
+            // `NautilusRenderer`'s and `ZombieNautilusRenderer`'s armour.
+            "minecraft:nautilus" | "minecraft:zombie_nautilus" => {
+                if !mob.body_item.is_empty() {
+                    self.add_mob_equipment_layer(
+                        "minecraft:nautilus_armor#main",
+                        "nautilus_body",
+                        &mob.body_item,
+                        at,
+                        light,
+                        away_f,
+                        textures,
+                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                    );
+                }
+            }
             "minecraft:breeze" => {
                 // `BreezeEyesLayer`: `RenderTypes.breezeEyes` -> `ENTITY_TRANSLUCENT_EMISSIVE`,
                 // which is fullbright but keeps two-light directional shading (no `UNSHADED`).
@@ -3152,6 +3213,14 @@ impl BlockEntityRenderer {
                 "minecraft:camel" => {
                     Some(("minecraft:camel#saddle", "equipment/camel_saddle/saddle"))
                 }
+                "minecraft:camel_husk" => Some((
+                    "minecraft:camel_husk#saddle",
+                    "equipment/camel_husk_saddle/saddle",
+                )),
+                "minecraft:nautilus" | "minecraft:zombie_nautilus" => Some((
+                    "minecraft:nautilus#saddle",
+                    "equipment/nautilus_saddle/saddle",
+                )),
                 _ => None,
             };
             if let Some((sl, st)) = saddle
@@ -3291,6 +3360,32 @@ impl BlockEntityRenderer {
         let Some(asset) = stack.c.equipment_asset.as_deref() else {
             return;
         };
+        self.add_mob_equipment_asset(
+            layer_name,
+            equipment_kind,
+            (asset, stack.c.dyed_color),
+            at,
+            light,
+            away,
+            textures,
+            moves,
+        );
+    }
+
+    /// The same for an equipment asset and the colour it is dyed, if it is: what no
+    /// stack carries (a trader llama's decor, `EquipmentAssets.TRADER_LLAMA`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_mob_equipment_asset(
+        &mut self,
+        layer_name: &str,
+        equipment_kind: &str,
+        (asset, dyed): (&str, Option<u32>),
+        at: Affine,
+        light: u32,
+        away: f32,
+        textures: &TextureTable,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool + Copy,
+    ) {
         let layers: Vec<(String, Option<u32>)> = {
             let Some(eq) = self.equipment.get(asset) else {
                 return;
@@ -3300,7 +3395,7 @@ impl BlockEntityRenderer {
                 .map(|l| {
                     (
                         equipment::under(&format!("equipment/{equipment_kind}"), &l.texture),
-                        l.colour(stack.c.dyed_color),
+                        l.colour(dyed),
                     )
                 })
                 .collect()
