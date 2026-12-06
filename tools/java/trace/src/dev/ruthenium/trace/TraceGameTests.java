@@ -35,7 +35,7 @@ public final class TraceGameTests implements FabricClientGameTest {
                 .adjustSettings(s -> s.setGameMode(WorldCreationUiState.SelectedGameMode.SURVIVAL))
                 .create()) {
             sp.getConnection().waitForChunksRender();
-            for (List<Scenario> scenarios : List.of(Scenarios.ALL, InventoryScenarios.ALL)) {
+            for (List<Scenario> scenarios : List.of(Scenarios.ALL, InventoryScenarios.ALL, AutoJumpScenarios.ALL)) {
                 for (Scenario scenario : scenarios) {
                     if (only.isEmpty() || only.contains(scenario.name())) {
                         run(ctx, sp, scenario, dir);
@@ -64,6 +64,10 @@ public final class TraceGameTests implements FabricClientGameTest {
         double[] s = scenario.start();
         String tp = "tp @a " + s[0] + " " + s[1] + " " + s[2] + " " + s[3] + " " + s[4];
         server.runCommand(tp);
+        // The auto_jump scenarios run with Auto-Jump on (the header says so); the player
+        // takes the option as it sends its position, well before the trace begins.
+        boolean autoJump = scenario.name().startsWith("auto_jump");
+        ctx.runOnClient(mc -> mc.options.autoJump().set(autoJump));
         releaseAll(ctx);
         ctx.getInput().pressKey(o -> o.keyHotbarSlots[0]);
         ctx.waitTicks(20);
@@ -77,6 +81,7 @@ public final class TraceGameTests implements FabricClientGameTest {
         } finally {
             ctx.runOnClient(mc -> Recorder.end());
             releaseAll(ctx);
+            ctx.runOnClient(mc -> mc.options.autoJump().set(false));
         }
         ctx.waitTicks(5);
     }

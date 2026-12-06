@@ -827,6 +827,9 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
     p.head_y_rot = p.y_rot;
     p.x_rot = tp[4] as f32;
     p.stand(&env);
+    // The option, which a player in the world long before the trace acts on.
+    p.auto_jump = t.header["options"]["autoJump"].as_bool().unwrap_or(false);
+    p.auto_jump_settled();
     p.set_position_reminder(reminder);
     p.old_position = p.position;
     p.old_rot = (p.y_rot, p.x_rot);
@@ -1628,7 +1631,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
 const LOOSE_CROSSHAIR: [&str; 2] = ["wind_charge", "shulker_box"];
 
 /// Scenarios the movement code must reproduce exactly (all of them now).
-const EXACT: [&str; 91] = [
+const EXACT: [&str; 98] = [
     "projectiles",
     "walk_directions",
     "mouse_turn",
@@ -1720,6 +1723,13 @@ const EXACT: [&str; 91] = [
     "attack_range",
     "sulfur_cube",
     "fov",
+    "auto_jump_steps",
+    "auto_jump_moves",
+    "auto_jump_water",
+    "auto_jump_effects",
+    "auto_jump_creative",
+    "auto_jump_ahead",
+    "auto_jump_vehicle",
 ];
 
 #[test]
@@ -1835,6 +1845,13 @@ fn golden_traces() {
         "attack_range",
         "sulfur_cube",
         "fov",
+        "auto_jump_steps",
+        "auto_jump_moves",
+        "auto_jump_water",
+        "auto_jump_effects",
+        "auto_jump_creative",
+        "auto_jump_ahead",
+        "auto_jump_vehicle",
     ];
     // RUTHENIUM_TRACES=a,b replays only those.
     let only = std::env::var("RUTHENIUM_TRACES").ok();
