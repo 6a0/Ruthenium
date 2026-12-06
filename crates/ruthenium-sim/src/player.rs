@@ -1962,6 +1962,12 @@ impl LocalPlayer {
         self.in_water
     }
 
+    /// `isUnderWater`: the eyes were in water at the start of the tick, and the body
+    /// is in it.
+    pub fn is_under_water(&self) -> bool {
+        self.was_underwater && self.in_water
+    }
+
     /// `isInLava` (never on the first tick).
     pub fn in_lava(&self) -> bool {
         !self.first_tick && self.fluids.is_in(false)

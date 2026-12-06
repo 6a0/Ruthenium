@@ -535,6 +535,9 @@ pub struct GameSounds {
     random: JavaRandom,
     /// The sounds moved each tick ([`ticking`]).
     ticking: Vec<ticking::Ticking>,
+    /// The records playing, by jukebox (`LevelEventHandler.playingJukeboxSongs`): the
+    /// level's.
+    records: std::collections::HashMap<[i32; 3], ruthenium_audio::InstanceId>,
 }
 
 impl Default for GameSounds {
@@ -573,6 +576,7 @@ impl GameSounds {
             blocks,
             random: JavaRandom::new(seed),
             ticking: Vec::new(),
+            records: std::collections::HashMap::new(),
         }
     }
 
@@ -994,6 +998,41 @@ impl GameSounds {
     pub fn stop_all(&mut self) {
         self.handle.stop_all();
         self.ticking.clear();
+    }
+
+    /// `playJukeboxSong`: the song of `event` from the jukebox at `pos`, in place of
+    /// the one it played (`SimpleSoundInstance.forJukeboxSong`: records, volume 4, at
+    /// the block's centre).
+    pub fn record_play(&mut self, pos: [i32; 3], event: Cow<'static, str>) {
+        self.record_stop(pos);
+        // Vanilla's instance takes an unseeded generator of its own, not the level's.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        let position = pos.map(|v| f64::from(v) + 0.5);
+        let sound = SoundInstance::record(event, seed, position);
+        if let Some(id) = self.handle.play(sound).id() {
+            self.records.insert(pos, id);
+        }
+    }
+
+    /// `stopJukeboxSong`: the song of the jukebox at `pos`, if it plays one.
+    pub fn record_stop(&mut self, pos: [i32; 3]) {
+        if let Some(id) = self.records.remove(&pos) {
+            self.handle.stop(id);
+        }
+    }
+
+    /// Another level (`setLevel`): every sound stops (`SoundManager.stop`), and the
+    /// new level's jukeboxes play nothing yet.
+    pub fn record_level_changed(&mut self) {
+        self.records.clear();
+        self.handle.stop_all();
+    }
+
+    /// The jukeboxes playing, for tests.
+    pub fn records(&self) -> &std::collections::HashMap<[i32; 3], ruthenium_audio::InstanceId> {
+        &self.records
     }
 }
 

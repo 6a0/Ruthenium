@@ -235,3 +235,71 @@ fn ticks_as_vanillas_music_manager_does() {
         );
     }
 }
+
+/// `Music.CODEC` and `BackgroundMusic` as the game's files and the network have them.
+#[test]
+fn reads_music_from_files_and_the_network() {
+    use serde_json::json;
+    // The overworld's, as its dimension type has it.
+    let overworld = BackgroundMusic::from_json(&json!({
+        "creative": {"max_delay": 24000, "min_delay": 12000, "sound": "minecraft:music.creative"},
+        "default": {"max_delay": 24000, "min_delay": 12000, "sound": "minecraft:music.game"},
+    }));
+    assert_eq!(overworld.default, Some(Music::GAME));
+    assert_eq!(overworld.creative, Some(Music::CREATIVE));
+    assert_eq!(overworld.underwater, None);
+    // The End's replaces; from the network, a byte and an event of its own.
+    let end = Music::from_json(&json!({
+        "sound": {"sound_id": "music.end", "range": 16.0},
+        "min_delay": 6000, "max_delay": 24000, "replace_current_music": 1u8,
+    }));
+    assert_eq!(end, Some(Music::END));
+    // The pale garden's: nothing.
+    assert_eq!(
+        BackgroundMusic::from_json(&json!({})),
+        BackgroundMusic::default()
+    );
+    // A delay below 0 or missing doesn't read.
+    for bad in [
+        json!({"sound": "a", "min_delay": -1, "max_delay": 0}),
+        json!({"sound": "a", "min_delay": 0}),
+        json!({"min_delay": 0, "max_delay": 0}),
+    ] {
+        assert_eq!(Music::from_json(&bad), None, "{bad}");
+    }
+}
+
+/// `BackgroundMusic.select`: under water wins where there is such music, then creative.
+#[test]
+fn selects_underwater_then_creative_then_the_default() {
+    let all = BackgroundMusic {
+        default: Some(Music::GAME),
+        creative: Some(Music::CREATIVE),
+        underwater: Some(Music::UNDER_WATER),
+    };
+    assert_eq!(all.select(false, false), Some(&Music::GAME));
+    assert_eq!(all.select(true, false), Some(&Music::CREATIVE));
+    assert_eq!(all.select(true, true), Some(&Music::UNDER_WATER));
+    let land = BackgroundMusic {
+        underwater: None,
+        ..all.clone()
+    };
+    assert_eq!(land.select(true, true), Some(&Music::CREATIVE));
+    assert_eq!(land.select(false, true), Some(&Music::GAME));
+    let only_creative = BackgroundMusic {
+        creative: Some(Music::CREATIVE),
+        ..BackgroundMusic::default()
+    };
+    assert_eq!(only_creative.select(false, false), None);
+}
+
+/// The options file's names (`MusicFrequency.getSerializedName`).
+#[test]
+fn frequency_names_are_vanillas() {
+    let names = MusicFrequency::ALL.map(MusicFrequency::name);
+    assert_eq!(names, ["DEFAULT", "FREQUENT", "CONSTANT"]);
+    for f in MusicFrequency::ALL {
+        assert_eq!(MusicFrequency::from_name(f.name()), Some(f));
+    }
+    assert_eq!(MusicFrequency::from_name("default"), None);
+}

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use ruthenium_audio::music::BackgroundMusic;
 use ruthenium_javamath::mth;
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::configuration::{RegistryEntry, RegistryTags};
@@ -150,6 +151,48 @@ fn boolean_entry(subject: bool, entry: &Value) -> bool {
     }
 }
 
+/// A float attribute's entry on `subject`: a value, or a modifier of
+/// `AttributeModifier.FLOAT_LIBRARY` with its argument (`alpha_blend`'s a value and an
+/// alpha). One it can't read leaves the subject.
+fn float_entry(subject: f32, entry: &Value) -> f32 {
+    let number = |v: &Value| v.as_f64().map(|v| v as f32);
+    if let Some(v) = number(entry) {
+        return v;
+    }
+    let Some(argument) = entry.get("argument") else {
+        return subject;
+    };
+    let Some(modifier) = entry.get("modifier").and_then(Value::as_str) else {
+        return subject;
+    };
+    if modifier == "alpha_blend" {
+        // `FloatWithAlpha`: a value alone, or `{value, alpha = 1}`.
+        let (value, alpha) = match number(argument) {
+            Some(v) => (Some(v), Some(1.0)),
+            None => (
+                argument.get("value").and_then(number),
+                argument.get("alpha").map_or(Some(1.0), number),
+            ),
+        };
+        let (Some(value), Some(alpha)) = (value, alpha) else {
+            return subject;
+        };
+        return mth::lerp(alpha, subject, value);
+    }
+    let Some(b) = number(argument) else {
+        return subject;
+    };
+    match modifier {
+        "override" => b,
+        "add" => subject + b,
+        "subtract" => subject - b,
+        "multiply" => subject * b,
+        "minimum" => mth::java_min(subject, b),
+        "maximum" => mth::java_max(subject, b),
+        _ => subject,
+    }
+}
+
 /// A boolean from a file (true/false) or from the network (a byte).
 pub fn truthy(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))
@@ -180,6 +223,39 @@ impl Environment {
             value = boolean_entry(value, e);
         }
         value
+    }
+
+    /// `audio/background_music` in the biome with network id `biome`: the biome's own,
+    /// else the dimension type's, else none (`BackgroundMusic.EMPTY`). It takes no
+    /// modifier but `override`.
+    pub fn background_music(&self, biome: Option<u16>) -> BackgroundMusic {
+        const ID: &str = "minecraft:audio/background_music";
+        let biome = biome
+            .and_then(|b| self.biomes.get(usize::from(b)))
+            .and_then(|b| b.attributes.get(ID));
+        biome
+            .or_else(|| self.attributes.get(ID))
+            .map_or_else(BackgroundMusic::default, |v| {
+                BackgroundMusic::from_json(v.get("argument").unwrap_or(v))
+            })
+    }
+
+    /// `audio/music_volume` in the biome with network id `biome`: 1, then the
+    /// dimension type's entry, then the biome's (a value or a float modifier), held to
+    /// 0..1. The pale garden's is 0.
+    pub fn music_volume(&self, biome: Option<u16>) -> f32 {
+        const ID: &str = "minecraft:audio/music_volume";
+        let mut value = 1.0;
+        if let Some(e) = self.attributes.get(ID) {
+            value = float_entry(value, e);
+        }
+        if let Some(e) = biome
+            .and_then(|b| self.biomes.get(usize::from(b)))
+            .and_then(|b| b.attributes.get(ID))
+        {
+            value = float_entry(value, e);
+        }
+        value.clamp(0.0, 1.0)
     }
 
     /// Whether `visual/default_dripstone_particle` in the biome with network id `biome`
@@ -440,6 +516,71 @@ mod tests {
         assert!(at(&e, 9), "an unknown biome keeps the dimension's");
         e.attributes.clear();
         assert_eq!([at(&e, 3), at(&e, 4)], [true, true]);
+    }
+
+    /// The biome's music, else the dimension's; the pale garden's empty one silences
+    /// the dimension's.
+    #[test]
+    fn background_music_by_biome_then_dimension() {
+        use ruthenium_audio::music::Music;
+        let id = "minecraft:audio/background_music";
+        let mut e = Environment::default();
+        assert_eq!(e.background_music(None), BackgroundMusic::default());
+        let game = json!({"min_delay": 12000, "max_delay": 24000, "sound": "minecraft:music.game"});
+        e.attributes.insert(id.into(), json!({"default": game}));
+        let deep_dark = json!({"min_delay": 12000, "max_delay": 24000, "sound": "minecraft:music.overworld.deep_dark"});
+        let biome = |attributes| BiomeLook {
+            attributes,
+            ..BiomeLook::default()
+        };
+        e.biomes = vec![
+            biome(Value::Null),
+            biome(json!({id: {}})),
+            biome(json!({id: {"default": deep_dark}})),
+            biome(json!({id: {"modifier": "override", "argument": {"default": game}}})),
+        ];
+        let default = |b| e.background_music(b).default;
+        assert_eq!(default(None), Some(Music::GAME));
+        assert_eq!(default(Some(0)), Some(Music::GAME));
+        assert_eq!(default(Some(1)), None);
+        assert_eq!(
+            default(Some(2)),
+            Some(Music::game("minecraft:music.overworld.deep_dark"))
+        );
+        assert_eq!(default(Some(3)), Some(Music::GAME));
+        assert_eq!(default(Some(9)), Some(Music::GAME));
+    }
+
+    /// 1 unless set; the dimension's, then the biome's value or modifier, held to 0..1.
+    #[test]
+    fn music_volume_by_dimension_then_biome() {
+        let id = "minecraft:audio/music_volume";
+        let mut e = Environment::default();
+        assert_eq!(e.music_volume(None), 1.0);
+        e.attributes.insert(id.into(), json!(0.5));
+        let biome = |attributes| BiomeLook {
+            attributes,
+            ..BiomeLook::default()
+        };
+        e.biomes = vec![
+            biome(json!({id: 0.0})),
+            biome(json!({id: {"modifier": "multiply", "argument": 0.5}})),
+            biome(json!({id: {"modifier": "add", "argument": 2}})),
+            biome(json!({id: {"modifier": "subtract", "argument": 0.25}})),
+            biome(
+                json!({id: {"modifier": "alpha_blend", "argument": {"value": 1.0, "alpha": 0.5}}}),
+            ),
+            biome(json!({id: {"modifier": "minimum", "argument": 0.1}})),
+            biome(json!({id: {"modifier": "maximum", "argument": 0.1}})),
+            biome(json!({id: {"modifier": "alpha_blend", "argument": 0.0}})),
+            biome(json!({id: {"modifier": "nope", "argument": 0.0}})),
+        ];
+        let at = |b| e.music_volume(Some(b));
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, 7, 8].map(at),
+            [0.0, 0.25, 1.0, 0.25, 0.75, 0.1, 0.5, 0.0, 0.5]
+        );
+        assert_eq!(e.music_volume(None), 0.5);
     }
 
     fn entry(id: &str, data: Option<Tag>) -> RegistryEntry {

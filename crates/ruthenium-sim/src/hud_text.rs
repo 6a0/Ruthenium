@@ -580,6 +580,11 @@ impl HudTextState {
         });
     }
 
+    /// `BossHealthOverlay.shouldPlayMusic`: a bar asks for the boss music.
+    pub fn music_boss(&self) -> bool {
+        self.bosses.iter().any(|b| b.flags & 2 != 0)
+    }
+
     /// `setNowPlaying`.
     pub fn now_playing(&mut self, song: Tag) {
         self.set_overlay(translation("record.nowPlaying", vec![song]), true);

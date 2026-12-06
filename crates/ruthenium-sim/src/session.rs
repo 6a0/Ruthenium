@@ -87,6 +87,7 @@ mod camera;
 mod containers;
 mod creative;
 mod dialogs;
+mod music;
 mod options;
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 mod living_sounds;
@@ -1638,8 +1639,11 @@ impl Game {
             self.connection.check(|c| c.begin_tick(n, level));
             self.tick();
             self.connection.check(PacketChecker::end_tick);
-            if let Some(w) = &self.world {
-                self.sounds.tick(&w.player, &w.entities);
+            // `Minecraft.tick`: the music, then the sounds, with a level or without.
+            self.music_tick();
+            match &self.world {
+                Some(w) => self.sounds.tick(&w.player, &w.entities),
+                None => self.sounds.handle().tick(false, &|_| None),
             }
         }
         self.ticks += u64::from(ticks);
@@ -2480,25 +2484,6 @@ impl Game {
         ChatTypes::from_registry(entries)
     }
 
-    /// What a song of the jukebox registry is called: as the server says, else as
-    /// vanilla's of that name is.
-    fn song_name(&self, id: i32) -> Option<Tag> {
-        let (_, entries) = self
-            .configured
-            .registries
-            .iter()
-            .find(|(r, _)| r == "minecraft:jukebox_song")?;
-        let entry = entries.get(usize::try_from(id).ok()?)?;
-        let own = entry
-            .data
-            .as_ref()
-            .and_then(|d| d.as_compound()?.get("description").cloned());
-        Some(own.unwrap_or_else(|| {
-            let key = format!("jukebox_song.{}", entry.id.replace([':', '/'], "."));
-            translation(&key, Vec::new())
-        }))
-    }
-
     /// The effects of the damage type with this id (`DamageType.effects`), for the
     /// hurt sound.
     fn damage_effects(&self, id: i32) -> String {
@@ -3067,6 +3052,8 @@ impl Game {
                 self.publisher.begin_level(Dims::of(&level));
                 self.particle_level_changed();
                 self.event_level_changed();
+                // `setLevel`: the sounds stop.
+                self.music_level_changed(false);
                 let mut world =
                     World::new(&login.spawn, now, level, biome_bits, entities, environment);
                 world.player.entity_id = login.player_id;
@@ -3111,7 +3098,8 @@ impl Game {
                 let entities = self.new_entities(id);
                 let environment = self.environment(spawn.dimension_type);
                 let w = self.world.as_mut().ok_or("a respawn before the login")?;
-                if spawn.dimension != w.dimension {
+                let dimension_changed = spawn.dimension != w.dimension;
+                if dimension_changed {
                     // Another level: what was published of the old one is void.
                     self.publisher.begin_level(Dims::of(&level));
                     w.level = level;
@@ -3144,6 +3132,10 @@ impl Game {
                 self.death_screen = None;
                 self.bed_screen = false;
                 self.release_keys();
+                // Another dimension's level (`setLevel`): the sounds stop, and the song.
+                if dimension_changed {
+                    self.music_level_changed(true);
+                }
                 self.report(SessionEvent::Respawned);
             }
             play::Clientbound::PostEffects(ids) => {
@@ -4139,11 +4131,9 @@ impl Game {
                 if !global {
                     self.event_level_event(event, pos, data);
                 }
-                // A record starts to play: what it is called shows.
-                if event == LEVEL_EVENT_RECORD_STARTS
-                    && let Some(song) = self.song_name(data)
-                {
-                    self.hud_text.now_playing(song);
+                // A jukebox starts or stops a song.
+                if !global && self.world.is_some() {
+                    self.record_event(event, pos, data);
                 }
             }
             play::Clientbound::Sound {
@@ -4347,6 +4337,7 @@ fn own_skin(
 #[cfg(test)]
 mod tests {
     mod clicks;
+    mod music;
     mod options;
     mod readouts;
     mod stations;

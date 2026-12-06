@@ -55,6 +55,78 @@ impl Music {
     }
 }
 
+/// The holder of a sound event in a file or from the network: its id, or the event
+/// itself (`{sound_id, range}`); namespaced.
+fn sound_event(v: &serde_json::Value) -> Option<String> {
+    let id = match v {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Object(o) => o.get("sound_id")?.as_str()?,
+        _ => return None,
+    };
+    Some(if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
+    })
+}
+
+/// A whole number of the codec's (`NON_NEGATIVE_INT`).
+fn delay(v: &serde_json::Value, key: &str) -> Option<i32> {
+    let n = i32::try_from(v.get(key)?.as_i64()?).ok()?;
+    (n >= 0).then_some(n)
+}
+
+impl Music {
+    /// `Music.CODEC`: `{sound, min_delay, max_delay, replace_current_music = false}`, as
+    /// a file has it or the network's NBT read as JSON (a boolean as a byte).
+    pub fn from_json(v: &serde_json::Value) -> Option<Music> {
+        let replace = match v.get("replace_current_music") {
+            None => false,
+            Some(b) => b.as_bool().or_else(|| b.as_i64().map(|n| n != 0))?,
+        };
+        Some(Music {
+            event: Cow::Owned(sound_event(v.get("sound")?)?),
+            min_delay: delay(v, "min_delay")?,
+            max_delay: delay(v, "max_delay")?,
+            replace_current_music: replace,
+        })
+    }
+}
+
+/// The `audio/background_music` environment attribute (`BackgroundMusic`): the music
+/// of a place, for most, for creative, and under water.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BackgroundMusic {
+    pub default: Option<Music>,
+    pub creative: Option<Music>,
+    pub underwater: Option<Music>,
+}
+
+impl BackgroundMusic {
+    /// `BackgroundMusic.CODEC`. A music that doesn't read is left out, and so is
+    /// everything if the value isn't an object.
+    pub fn from_json(v: &serde_json::Value) -> BackgroundMusic {
+        let music = |key| v.get(key).and_then(Music::from_json);
+        BackgroundMusic {
+            default: music("default"),
+            creative: music("creative"),
+            underwater: music("underwater"),
+        }
+    }
+
+    /// `select`: under water its own if it has one, else creative's if creative and it
+    /// has one, else the default.
+    pub fn select(&self, creative: bool, underwater: bool) -> Option<&Music> {
+        if underwater && self.underwater.is_some() {
+            self.underwater.as_ref()
+        } else if creative && self.creative.is_some() {
+            self.creative.as_ref()
+        } else {
+            self.default.as_ref()
+        }
+    }
+}
+
 /// The Music Frequency option (`MusicManager.MusicFrequency`): the longest wait between
 /// songs in a world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
