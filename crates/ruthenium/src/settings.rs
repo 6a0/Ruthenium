@@ -235,6 +235,11 @@ pub struct Settings {
     pub toggle_sprint: bool,
     /// The volume sliders. Imported from vanilla's `options.txt` when the file has none.
     pub sound: SoundSettings,
+    /// The chat's links open when clicked (vanilla's Web Links, `chatLinks`), asking first
+    /// (Prompt on Links, `chatLinksPrompt`); both on by default. Imported from vanilla's
+    /// `options.txt` when the file doesn't set them.
+    pub chat_links: bool,
+    pub chat_links_prompt: bool,
     /// Escape keeps what is typed in the chat as a draft (vanilla's Save Unsent Chats,
     /// `saveChatDrafts`). Imported from vanilla's `options.txt` when the file doesn't set
     /// it.
@@ -455,6 +460,8 @@ impl Default for Settings {
             toggle_sneak: false,
             toggle_sprint: false,
             sound: SoundSettings::default(),
+            chat_links: true,
+            chat_links_prompt: true,
             save_chat_drafts: false,
             auto_suggestions: true,
             operator_items_tab: false,
@@ -515,6 +522,8 @@ pub enum Row {
     ResourcePacks,
     /// A category's volume.
     Volume(SoundSource),
+    ChatLinks,
+    ChatLinksPrompt,
     SaveChatDrafts,
     Brightness,
     RenderDistance,
@@ -705,6 +714,8 @@ pub const GAME: [Group; 9] = [
     (
         "Chat",
         &[
+            Row::ChatLinks,
+            Row::ChatLinksPrompt,
             Row::ChatOpacity,
             Row::TextBackgroundOpacity,
             Row::ChatScale,
@@ -918,6 +929,8 @@ impl Settings {
             last_server,
             mouse,
             sound,
+            chat_links: flag(chat, "links", d.chat_links),
+            chat_links_prompt: flag(chat, "links_prompt", d.chat_links_prompt),
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
             auto_suggestions: flag(chat, "auto_suggestions", d.auto_suggestions),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
@@ -1255,6 +1268,9 @@ impl Settings {
                 "How strongly enchanted items glint",
                 Slider(percents_or_off()),
             ),
+            // (Vanilla's words: `options.chat.links`, `options.chat.links.prompt`.)
+            Row::ChatLinks => ("Web Links", "", Switch),
+            Row::ChatLinksPrompt => ("Prompt on Links", "", Switch),
             // (Vanilla's words and tooltip.)
             Row::SaveChatDrafts => (
                 "Save Unsent Chats",
@@ -1532,6 +1548,8 @@ impl Settings {
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => 0,
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Volume(s) => (self.sound.volumes[s.index()] * 100.0).round() as usize,
+            Row::ChatLinks => self.chat_links.into(),
+            Row::ChatLinksPrompt => self.chat_links_prompt.into(),
             Row::SaveChatDrafts => self.save_chat_drafts.into(),
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Brightness => (g.brightness * 100.0).round() as usize,
@@ -1628,6 +1646,8 @@ impl Settings {
             }
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {}
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
+            Row::ChatLinks => self.chat_links = value != 0,
+            Row::ChatLinksPrompt => self.chat_links_prompt = value != 0,
             Row::SaveChatDrafts => self.save_chat_drafts = value != 0,
             Row::Brightness => g.brightness = f64::from(percent) / 100.0,
             Row::RenderDistance => {
@@ -1743,6 +1763,10 @@ impl Settings {
              {more_game}\
              \n\
              [chat]\n\
+             # Links in the chat open when clicked, asking first, as vanilla's Web Links and\n\
+             # Prompt on Links.\n\
+             links = {links}\n\
+             links_prompt = {links_prompt}\n\
              # Escape keeps what is typed as a draft, as vanilla's Save Unsent Chats.\n\
              save_drafts = {}\n\
              {chat_look}\
@@ -1793,6 +1817,8 @@ impl Settings {
             more_controls = self.controls_toml(),
             more_game = self.game_toml(),
             chat_look = self.chat_toml(),
+            links = self.chat_links,
+            links_prompt = self.chat_links_prompt,
         ) + &self.sound.toml_section()
             + &self.skin_toml()
             + &self.colour_picker_toml()
@@ -2147,6 +2173,14 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("game", "high_contrast_outline", |v, s| {
         s.game.high_contrast_outline = v.boolean("highContrastBlockOutline")?;
+        Some(())
+    }),
+    ("chat", "links", |v, s| {
+        s.chat_links = v.boolean("chatLinks")?;
+        Some(())
+    }),
+    ("chat", "links_prompt", |v, s| {
+        s.chat_links_prompt = v.boolean("chatLinksPrompt")?;
         Some(())
     }),
     ("chat", "opacity", |v, s| {
@@ -2536,6 +2570,8 @@ mod tests {
                     0.6,
                 ],
             },
+            chat_links: false,
+            chat_links_prompt: false,
             save_chat_drafts: true,
             auto_suggestions: false,
             operator_items_tab: true,
@@ -2968,6 +3004,15 @@ vsync = true
     fn save_unsent_chats_is_imported_once_and_is_the_chat_pages() {
         let chat = GAME.iter().find(|g| g.0 == "Chat").unwrap();
         assert_eq!(chat.1.last(), Some(&Row::SaveChatDrafts));
+        // Web Links and Prompt on Links first, as on vanilla's Chat Settings.
+        assert_eq!(
+            chat.1[..3],
+            [Row::ChatLinks, Row::ChatLinksPrompt, Row::ChatOpacity]
+        );
+        let d = Settings::default();
+        assert_eq!(d.spec(Row::ChatLinks).label, "Web Links");
+        assert_eq!(d.spec(Row::ChatLinksPrompt).label, "Prompt on Links");
+        assert!(d.chat_links && d.chat_links_prompt);
         // (After the heights, as in `ChatOptionsScreen`.)
         let at = chat
             .1
@@ -3133,7 +3178,7 @@ vsync = true
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
             lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
             fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
-            operatorItemsTab:true\nao:false\n";
+            operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
         let s = f.settings.clone();
         // What the file had stays.
@@ -3172,6 +3217,7 @@ vsync = true
         assert_eq!((s.max_fps, s.vsync), (None, false));
         assert_eq!(s.last_server, "example.org");
         assert!(s.advanced_tooltips);
+        assert!(!s.chat_links && !s.chat_links_prompt);
         // Saved as it is, and never taken again.
         f.save();
         let mut again = SettingsFile::load(path);
