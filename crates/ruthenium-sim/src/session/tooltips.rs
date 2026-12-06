@@ -145,7 +145,7 @@ impl Game {
             ];
             line.put("extra", Tag::List(said));
             self.hud_text
-                .system_message(self.hud.ticks(), Tag::Compound(line));
+                .client_message(self.hud.ticks(), Tag::Compound(line));
         }
     }
 

@@ -19,6 +19,10 @@ use super::error::{self, CommandError};
 use super::source::Source;
 use super::suggestion::{self, Builder, Suggestion, Suggestions};
 
+/// `COMMANDS_NOT_ALLOWED_TEXT` and `MESSAGES_NOT_ALLOWED_TEXT`'s keys.
+const COMMANDS_NOT_ALLOWED: &str = "chat_screen.commands_not_allowed";
+const MESSAGES_NOT_ALLOWED: &str = "chat_screen.messages_not_allowed";
+
 /// `suggestionLineLimit`.
 pub const LINES: usize = 10;
 /// `lineStartOffset`.
@@ -140,6 +144,10 @@ pub struct CommandSuggestions {
     usage_at: Option<usize>,
     allow_suggestions: bool,
     keep_suggestions: bool,
+    /// What the Chat option takes away (`setRestrictions`, as not `messagesAllowed` and
+    /// not `commandsAllowed`).
+    no_messages: bool,
+    no_commands: bool,
 }
 
 /// `Character.isWhitespace`'s ASCII part, as `\\s` matches it.
@@ -188,6 +196,17 @@ impl CommandSuggestions {
         if !allow {
             self.list = None;
         }
+    }
+
+    /// `setRestrictions`: whether messages and commands may be sent (the Chat option).
+    pub fn set_restrictions(&mut self, messages_allowed: bool, commands_allowed: bool) {
+        self.no_messages = !messages_allowed;
+        self.no_commands = !commands_allowed;
+    }
+
+    /// `hasAllowedInput`: what is typed may be sent (Enter does nothing else).
+    pub fn has_allowed_input(&self) -> bool {
+        !(self.parse_is_message && self.no_messages || self.parse_is_command && self.no_commands)
     }
 
     /// The list, if it is up (`isVisible`).
@@ -257,6 +276,9 @@ impl CommandSuggestions {
             let mut b = Builder::new(partial, last_word_index(partial));
             suggestion::suggest(ctx.source.custom_tab_suggestions(), &mut b);
             self.pending = Some(Pending::Done(b.build()));
+            if self.no_messages {
+                self.usage.push(UsageLine::NotAllowed(MESSAGES_NOT_ALLOWED));
+            }
             self.usage_at = None;
         } else {
             self.pending = None;
@@ -358,6 +380,12 @@ impl CommandSuggestions {
                 self.usage.push(UsageLine::error(&e, &parse.input));
             }
             self.usage.extend(entries);
+        }
+        if self.parse_is_command && self.no_commands {
+            self.usage.push(UsageLine::NotAllowed(COMMANDS_NOT_ALLOWED));
+        }
+        if self.parse_is_message && self.no_messages {
+            self.usage.push(UsageLine::NotAllowed(MESSAGES_NOT_ALLOWED));
         }
         self.usage_at = (!self.usage.is_empty()).then_some(start);
         self.list = None;
@@ -587,8 +615,14 @@ impl CommandSuggestions {
 /// A line of `commandUsage`: an exception (white) or a node's usage (grey).
 #[derive(Debug, Clone, PartialEq)]
 pub enum UsageLine {
-    Error { error: CommandError, shown: Tag },
+    Error {
+        error: CommandError,
+        shown: Tag,
+    },
     Usage(String),
+    /// What the Chat option doesn't allow (`COMMANDS_NOT_ALLOWED_TEXT`,
+    /// `MESSAGES_NOT_ALLOWED_TEXT`): its translation key, in red.
+    NotAllowed(&'static str),
 }
 
 impl UsageLine {
@@ -604,6 +638,12 @@ impl UsageLine {
         match self {
             UsageLine::Error { shown, .. } => shown.clone(),
             UsageLine::Usage(u) => coloured(u, "gray"),
+            UsageLine::NotAllowed(key) => {
+                let mut c = Compound::new();
+                c.put("translate", Tag::String((*key).to_owned()));
+                c.put("color", Tag::String("red".to_owned()));
+                Tag::Compound(c)
+            }
         }
     }
 }
@@ -742,6 +782,43 @@ mod tests {
             cs.key(Key::Escape, false, &mut f, &mut w.ctx()),
             (false, false)
         );
+    }
+
+    #[test]
+    fn what_the_chat_option_takes_away_is_said_in_red_and_not_sent() {
+        let mut w = World::new(true);
+        let mut cs = CommandSuggestions::new();
+        cs.set_restrictions(false, true);
+        let mut f = field("hi");
+        cs.update(&mut f, &mut w.ctx());
+        assert_eq!(cs.usage().0, [UsageLine::NotAllowed(MESSAGES_NOT_ALLOWED)]);
+        assert!(!cs.has_allowed_input());
+        // Commands may still go.
+        let mut f = field("/gamemode ");
+        cs.update(&mut f, &mut w.ctx());
+        assert!(cs.has_allowed_input());
+        assert!(
+            !cs.usage()
+                .0
+                .iter()
+                .any(|u| matches!(u, UsageLine::NotAllowed(_)))
+        );
+        // Hidden: neither.
+        cs.set_restrictions(false, false);
+        cs.update(&mut f, &mut w.ctx());
+        assert!(!cs.has_allowed_input());
+        assert_eq!(
+            cs.usage().0.last(),
+            Some(&UsageLine::NotAllowed(COMMANDS_NOT_ALLOWED))
+        );
+        assert!(matches!(
+            &cs.usage().0.last().unwrap().tag(),
+            Tag::Compound(c) if c.get("color") == Some(&Tag::String("red".into()))
+        ));
+        // Nothing typed is nothing to send.
+        let mut f = field("");
+        cs.update(&mut f, &mut w.ctx());
+        assert!(cs.has_allowed_input());
     }
 
     #[test]

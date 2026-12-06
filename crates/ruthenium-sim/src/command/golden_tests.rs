@@ -261,6 +261,7 @@ fn line(
             usage.push(match l {
                 UsageLine::Error { error, .. } => format!("E:{}", error_text(error)),
                 UsageLine::Usage(u) => format!("U:{u}"),
+                UsageLine::NotAllowed(key) => format!("N:{key}"),
             });
         }
     }

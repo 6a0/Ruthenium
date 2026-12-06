@@ -42,6 +42,7 @@ use ruthenium_ui::text::{
 use ruthenium_ui::face::Face;
 
 use ruthenium_net::connection::Stage as NetStage;
+use ruthenium_sim::chat_abilities::ChatAbilities;
 use ruthenium_sim::session::{Session, SessionEvent, Transfer};
 
 use crate::account::{AccountStatus, Accounts, Stage, failure_lines};
@@ -293,6 +294,8 @@ enum FormKind {
     Died,
     /// The death screen's Title Screen, confirmed (`DeathScreen.TitleConfirmScreen`).
     QuitConfirm,
+    /// Why the chat is restricted (`RestrictionsScreen`), over the chat screen.
+    Restrictions,
     /// A module's words (its setting `setting`), from Ruthenium Options, which comes
     /// back when it closes (into the world when its key opened it there).
     ModuleText {
@@ -438,6 +441,9 @@ pub struct Menu {
     /// The Settings screen, while it shows.
     settings_screen: Option<SettingsScreen>,
     settings_of: SettingsOf,
+    /// The chat screen under the restrictions (or Chat Settings opened from them), to
+    /// come back as it was.
+    chat_return: Option<Box<ChatScreen>>,
     /// The Game Menu, while it or its options show and until it has gone; how it comes
     /// and goes.
     pause: Option<PauseScreen>,
@@ -690,6 +696,7 @@ impl Menu {
             clicks: 0,
             settings_screen: None,
             settings_of: SettingsOf::Title,
+            chat_return: None,
             pause: None,
             transition: MenuTransition::default(),
             shown_menu: None,
@@ -840,6 +847,8 @@ impl Menu {
         let Screen::Chat(chat) = &mut self.screen else {
             return None;
         };
+        let abilities = ChatAbilities::of(self.settings.settings.chat_visibility);
+        chat.suggest_set_restrictions(abilities.can_send_messages(), abilities.can_send_commands());
         let session = self.session.as_ref();
         let Some((s, (data, target))) = session.and_then(|s| Some((s, s.suggest_data()?))) else {
             return Some(f(chat, None, &self.chat_history));
@@ -1115,8 +1124,10 @@ impl Menu {
         centre: Centre,
     ) {
         let Some(scale) = self.scale else { return };
-        // (A chat screen is interrupted: its draft is kept.)
+        // (A chat screen is interrupted: its draft is kept; so is one waiting under the
+        // restrictions.)
         self.chat_removed(ExitReason::Interrupted);
+        self.chat_return_dropped();
         // (Options that were open over the world.)
         if matches!(self.screen, Screen::Settings) {
             self.settings_screen = None;
@@ -1312,6 +1323,8 @@ impl Menu {
     /// player is dead; or else, while the player is in bed, the bed screen (as the next
     /// `Gui.tick` opens it).
     fn enter_game(&mut self) {
+        // (A chat screen left under the restrictions comes back as an interrupted one.)
+        self.chat_return_dropped();
         let alive = self.death.is_none();
         let mut chat = if alive {
             self.chat_drafts.restore(&self.chat_history)
@@ -1511,6 +1524,8 @@ impl Menu {
             s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
             s.options_set_auto_jump(self.settings.settings.auto_jump);
             s.secure_set_only_show(self.settings.settings.only_show_secure_chat);
+            let chat = &self.settings.settings;
+            s.chat_set_options(chat.chat_visibility, chat.chat_delay);
             s.tooltip_set_options(
                 self.settings.settings.advanced_tooltips,
                 self.tooltip_details,
@@ -1662,6 +1677,7 @@ impl Menu {
                     self.playtime_save(true);
                     self.session = None;
                     self.dialog_session_over();
+                    self.chat_return = None;
                     self.bed = false;
                     self.death = None;
                     self.forget_world = true;
@@ -1686,7 +1702,8 @@ impl Menu {
                                             | FormKind::CodeOfConduct
                                             | FormKind::PackPrompt
                                             | FormKind::Died
-                                            | FormKind::QuitConfirm,
+                                            | FormKind::QuitConfirm
+                                            | FormKind::Restrictions,
                                         ..
                                     )
                             );
@@ -1849,6 +1866,10 @@ impl Menu {
                 self.settings_screen = None;
                 self.screen = if self.settings_of == SettingsOf::Title {
                     Screen::Title
+                } else if let Some(mut chat) = self.chat_return.take() {
+                    // (Opened from the restrictions: back to the chat screen under them.)
+                    chat.init_again();
+                    Screen::Chat(chat)
                 } else {
                     self.transition.change_screen();
                     Screen::Paused
@@ -2172,6 +2193,7 @@ impl Menu {
             | FormKind::Disconnected
             | FormKind::Died
             | FormKind::QuitConfirm
+            | FormKind::Restrictions
             | FormKind::ModuleText { .. }
             | FormKind::ProfileText { .. } => return,
         };
@@ -2198,6 +2220,7 @@ impl Menu {
             | FormKind::Disconnected
             | FormKind::Died
             | FormKind::QuitConfirm
+            | FormKind::Restrictions
             | FormKind::ModuleText { .. }
             | FormKind::ProfileText { .. } => None,
         };
@@ -2326,6 +2349,12 @@ impl Menu {
             (Screen::Form(FormKind::QuitConfirm, ..), Action::Confirm) => self.leave(),
             (Screen::Form(FormKind::QuitConfirm, ..), Action::Cancel | Action::Back) => {
                 self.respawn_from_quit_confirm();
+            }
+            (Screen::Form(FormKind::Restrictions, ..), Action::Cycle) => {
+                self.restrictions_to_chat_settings(scale);
+            }
+            (Screen::Form(FormKind::Restrictions, ..), Action::Cancel | Action::Back) => {
+                self.restrictions_done();
             }
             (Screen::Form(FormKind::Disconnected, ..), Action::Confirm | Action::Cancel) => {
                 self.screen = Screen::Servers;
@@ -2485,6 +2514,7 @@ impl Menu {
                     | FormKind::Disconnected
                     | FormKind::Died
                     | FormKind::QuitConfirm
+                    | FormKind::Restrictions
                     | FormKind::ModuleText { .. }
                     | FormKind::ProfileText { .. } => {}
                     // Try Again, the same way as before.
@@ -3792,6 +3822,35 @@ mod tests {
         press(&mut m, 23, false, false, &clip);
         press(&mut m, SCANCODE_UP, false, false, &clip);
         assert!(matches!(&m.screen, Screen::Chat(c) if c.text() == "hello there"));
+    }
+
+    #[test]
+    fn the_restrictions_open_over_the_chat_and_go_back_to_it_or_to_chat_settings() {
+        let clip = FakeClipboard(RefCell::new(None));
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.settings.settings.chat_visibility = ruthenium_protocol::packets::ChatVisibility::System;
+        m.screen = Screen::Game;
+        press(&mut m, 23, false, false, &clip);
+        m.text_input("half typed");
+        m.open_restrictions();
+        assert!(matches!(m.screen, Screen::Form(FormKind::Restrictions, ..)));
+        // Done: the chat screen as it was.
+        m.act(Action::Cancel, None, &clip);
+        assert_eq!(chat_shows(&m), Some(("half typed".into(), false)));
+        // To Chat Settings, at the Chat page; their Done comes back to the chat too.
+        m.open_restrictions();
+        m.act(Action::Cycle, None, &clip);
+        assert!(matches!(m.screen, Screen::Settings));
+        let chat_page = GAME.iter().position(|g| g.0 == "Chat").unwrap();
+        assert_eq!(m.settings_screen.as_ref().unwrap().page(), chat_page);
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert_eq!(chat_shows(&m), Some(("half typed".into(), false)));
+        assert!(m.chat_return.is_none());
+        // Left for the world another way: what was typed comes back as a draft would.
+        m.open_restrictions();
+        m.enter_game();
+        assert!(m.chat_return.is_none());
     }
 
     /// What the chat screen shows, and whether as a draft.

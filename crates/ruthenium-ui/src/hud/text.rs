@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use ruthenium_assets::Font;
 use ruthenium_javamath::mth;
-use ruthenium_protocol::nbt::Tag;
+use ruthenium_protocol::nbt::{Compound, Tag};
 use ruthenium_protocol::text::{Lang, Style, StyledText};
 use ruthenium_sim::avatar::SkinSource;
 use ruthenium_sim::hud_text::{CHAT_MODIFIED_ICON_SIZE, ChatMessage, ListScores, ListedPlayer};
@@ -29,6 +29,38 @@ use super::{
 
 /// Room between lines' tops.
 const LINE: i32 = 9;
+/// The chat's own links (`ChatComponent.QUEUE_EXPAND_ID`, `GO_TO_RESTRICTIONS_SCREEN`),
+/// and what the restricted line says.
+pub const QUEUE_EXPAND: &str = "minecraft:internal/expand_chat_queue";
+pub const RESTRICTIONS: &str = "minecraft:internal/go_to_restrictions_screen";
+const RESTRICTED: &str = "chat_screen.restricted";
+
+/// One of the chat's own lines, laid out once, with what it does.
+fn own_line(w: &mut Words<'_, '_>, tag: &Arc<Tag>) -> Arc<TextLine> {
+    w.memory
+        .lines(tag, Wrap::Chat(i32::MAX, true), w.font, w.lang)
+        .first()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A `custom` click event with no payload, in its NBT form.
+fn custom_click(id: &str) -> Tag {
+    let mut c = Compound::new();
+    c.put("action", Tag::String("custom".into()));
+    c.put("id", Tag::String(id.into()));
+    Tag::Compound(c)
+}
+
+/// A `show_text` hover event of a translation, in its NBT form.
+fn show_text(key: &str) -> Tag {
+    let mut value = Compound::new();
+    value.put("translate", Tag::String(key.into()));
+    let mut c = Compound::new();
+    c.put("action", Tag::String("show_text".into()));
+    c.put("value", Tag::Compound(value));
+    Tag::Compound(c)
+}
 /// Lines the chat keeps (`trimmedMessages`).
 const CHAT_KEPT: usize = 100;
 /// The chat screen's edit box: the ground behind it (`getBackgroundColor` with the
@@ -185,8 +217,9 @@ pub(super) enum Wrap {
     /// As wide as this at most (`Font.split`).
     Split(i32),
     /// The same, for the chat: what goes on from a line before is set in a little
-    /// (`ComponentRenderUtils.wrapComponents`).
-    Chat(i32),
+    /// (`ComponentRenderUtils.wrapComponents`); with Colors off (`false`), legacy `§`
+    /// codes are taken out first (`stripColor`).
+    Chat(i32, bool),
 }
 
 #[derive(Debug)]
@@ -244,6 +277,10 @@ pub struct HudMemory {
     edit: (usize, String, usize),
     /// Nick Hider: the player's own name shown as another in every text laid out.
     nick: Option<ruthenium_protocol::text::nick::NickSwap>,
+    /// The chat's own lines, made once: the pending line for how many messages wait, and
+    /// the restricted line for how wide the chat is.
+    queue_line: Option<(usize, Arc<Tag>)>,
+    restricted_line: Option<(i32, Arc<Tag>)>,
 }
 
 impl HudMemory {
@@ -267,6 +304,64 @@ impl HudMemory {
     }
 
     /// A frame begins: what has not been asked for in a while is let go of.
+    /// The chat's pending line (`ChatComponent`'s `chat.queue`, in `QUEUE_EXPAND_TEXT_STYLE`):
+    /// how many messages Chat Delay holds back; a click shows the next, and the pointer
+    /// over it says so.
+    fn queue_line(&mut self, count: usize) -> Arc<Tag> {
+        if let Some((n, line)) = &self.queue_line
+            && *n == count
+        {
+            return line.clone();
+        }
+        let mut c = Compound::new();
+        c.put("translate", Tag::String("chat.queue".into()));
+        c.put("with", Tag::List(vec![Tag::String(count.to_string())]));
+        c.put("click_event", custom_click(QUEUE_EXPAND));
+        c.put("hover_event", show_text("chat.queue.tooltip"));
+        let line = Arc::new(Tag::Compound(c));
+        self.queue_line = Some((count, line.clone()));
+        line
+    }
+
+    /// The chat screen's restricted line (`RESTRICTED_CHAT_MESSAGE`: red, underlined, a
+    /// click to the restrictions), in a chat `max_width` wide: cut to fit with "..."
+    /// after it when it is wider, and then saying itself under the pointer
+    /// (`RESTRICTED_CHAT_MESSAGE_WITH_HOVER` through `ComponentRenderUtils.clipText`).
+    fn restricted_line(&mut self, max_width: i32, font: &Font, lang: &dyn Lang) -> Arc<Tag> {
+        if let Some((w, line)) = &self.restricted_line
+            && *w == max_width
+        {
+            return line.clone();
+        }
+        let styled = |c: &mut Compound| {
+            c.put("color", Tag::String("red".into()));
+            c.put("underlined", Tag::Byte(1));
+            c.put("click_event", custom_click(RESTRICTIONS));
+        };
+        let mut full = Compound::new();
+        full.put("translate", Tag::String(RESTRICTED.into()));
+        styled(&mut full);
+        let full = Tag::Compound(full);
+        let said = StyledText::from_nbt_in(&full, lang).plain();
+        let line = if text_width(font, &said) > max_width {
+            let room = max_width - text_width(font, "...");
+            let mut cut = Compound::new();
+            cut.put("text", Tag::String(head_by_width(&said, room, font).into()));
+            styled(&mut cut);
+            cut.put("hover_event", show_text(RESTRICTED));
+            let mut both = Compound::new();
+            both.put("text", Tag::String(String::new()));
+            let parts = vec![Tag::Compound(cut), Tag::String("...".into())];
+            both.put("extra", Tag::List(parts));
+            Tag::Compound(both)
+        } else {
+            full
+        };
+        let line = Arc::new(line);
+        self.restricted_line = Some((max_width, line.clone()));
+        line
+    }
+
     pub(super) fn begin(&mut self) {
         self.frame += 1;
         if self.frame.is_multiple_of(KEPT_FRAMES) {
@@ -329,7 +424,11 @@ impl HudMemory {
             .or_insert_with(|| {
                 // (A chat message's characters with what they do, for the pointer.)
                 let (mut chars, actives) = match wrap {
-                    Wrap::Chat(_) => characters_active(text, lang),
+                    Wrap::Chat(_, true) => characters_active(text, lang),
+                    Wrap::Chat(_, false) => {
+                        let stripped = ruthenium_protocol::text::strip_formatting_nbt(text);
+                        characters_active(&stripped, lang)
+                    }
                     _ => (characters(text, lang), Arc::default()),
                 };
                 if let Some(nick) = nick {
@@ -346,7 +445,7 @@ impl HudMemory {
                         .into_iter()
                         .map(|(chars, _)| line(chars))
                         .collect(),
-                    Wrap::Chat(width) => {
+                    Wrap::Chat(width, _) => {
                         let mut lines: Vec<_> = split(&chars, width, font)
                             .into_iter()
                             .map(|(mut chars, wrapped)| {
@@ -1046,9 +1145,12 @@ impl HudLayout {
                 break;
             }
             let width = decor.wrap(message, chat.wrap, w.font);
-            let lines = w
-                .memory
-                .lines(&message.content, Wrap::Chat(width), w.font, w.lang);
+            let lines = w.memory.lines(
+                &message.content,
+                Wrap::Chat(width, o.colours),
+                w.font,
+                w.lang,
+            );
             for (k, line) in lines.iter().enumerate().rev() {
                 if shown.len() == page.min(CHAT_KEPT) {
                     break 'messages;
@@ -1064,6 +1166,21 @@ impl HudLayout {
             let ground = black(alpha * background);
             self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
         }
+        // Chat Delay's pending line, under the messages, faded or not, while any are kept.
+        let queue = v.hud.texts.chat_queue;
+        let pending = (queue > 0 && !v.hud.texts.chat.is_empty()).then(|| {
+            let ground = black(background);
+            self.chat_fill(
+                &chat,
+                -2,
+                chat.bottom,
+                chat.max_width + 4,
+                chat.bottom + LINE,
+                ground,
+            );
+            let tag = w.memory.queue_line(queue);
+            own_line(w, &tag)
+        });
         let strength = o.text_opacity();
         for (i, (message, alpha, line, ends)) in shown.iter().enumerate().rev() {
             let y = chat.bottom - i as i32 * entry;
@@ -1073,6 +1190,9 @@ impl HudLayout {
                 let colour = black(alpha * strength) | tag.colour;
                 self.chat_fill(&chat, -4, y - entry, -2, y, colour);
             }
+        }
+        if let Some(line) = &pending {
+            self.chat_line(line, &chat, 0, chat.bottom + 1, white(0.5 * strength));
         }
         let from = chat.part_box(page as i32);
         self.parts_shown.chat = Some([from[2], from[3]]);
@@ -1349,9 +1469,12 @@ impl HudLayout {
                 found = true;
             }
             let wrap = decor.wrap(message, chat_wrap, w.font);
-            let split = w
-                .memory
-                .lines(&message.content, Wrap::Chat(wrap), w.font, w.lang);
+            let split = w.memory.lines(
+                &message.content,
+                Wrap::Chat(wrap, o.colours),
+                w.font,
+                w.lang,
+            );
             for (k, line) in split.iter().enumerate().rev() {
                 if lines.len() == kept {
                     break 'messages;
@@ -1397,6 +1520,23 @@ impl HudLayout {
                 let y = chat.bottom - i as i32 * entry;
                 self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
             }
+            // `DisplayMode.FOREGROUND_RESTRICTED`: a line above the messages says the Chat
+            // option restricts the chat; Chat Delay's pending line goes under them.
+            let restricted = v.hud.texts.chat_abilities.has_any_restrictions();
+            let queue = v.hud.texts.chat_queue;
+            let above = chat.bottom - (page.len() as i32 + 1) * entry;
+            let pending = (queue > 0 && (total > 0 || restricted)).then(|| {
+                let (x1, y1) = (chat.max_width + 4, chat.bottom + LINE);
+                self.chat_fill(&chat, -2, chat.bottom, x1, y1, ground);
+                let tag = w.memory.queue_line(queue);
+                own_line(w, &tag)
+            });
+            let restricted_line = restricted.then(|| {
+                let x1 = chat.max_width + 8;
+                self.chat_fill(&chat, -2, above, x1, above + entry, ground);
+                let tag = w.memory.restricted_line(chat.max_width, w.font, w.lang);
+                own_line(w, &tag)
+            });
             let strength = o.text_opacity();
             for (i, (message, line, ends)) in page.iter().enumerate().rev() {
                 let y = chat.bottom - i as i32 * entry;
@@ -1418,6 +1558,20 @@ impl HudLayout {
             // The tags' bars and icons: what shows over them is the screen's to ask.
             let tips = self.chat_tags(w.sprites, w.font, &chat, &decor, page, input.pointer);
             hits.tips.extend(tips);
+            let pose = ChatPose::chat(chat.scale);
+            let own = [
+                (pending, chat.bottom + 1, 0.5 * strength),
+                (restricted_line, above + entry - text - 1, strength),
+            ];
+            for (line, y, opacity) in own {
+                let Some(line) = line else { continue };
+                self.chat_line(&line, &chat, 0, y, white(opacity));
+                if input.pointer.is_some()
+                    && let Some(h) = HitLine::of(&line, w.font, pose, (0, y), opacity)
+                {
+                    hits.lines.push(h);
+                }
+            }
             // The scroll bar (its `y` is mostly negative, so it is mostly faint).
             let count = page.len() as i32;
             if total > 0 && count != total {
@@ -1948,16 +2102,19 @@ mod tests {
     fn lines_are_made_once_and_set_in_where_the_chat_goes_on() {
         let (f, mut m) = (font(), HudMemory::default());
         let t = text("aaa bbb\nc");
-        let chat = m.lines(&t, Wrap::Chat(20), &f, &());
+        let chat = m.lines(&t, Wrap::Chat(20, true), &f, &());
         let lines: Vec<String> = chat.iter().map(|l| shown(&l.chars)).collect();
         assert_eq!(lines, ["aaa", " bbb", "c"]);
         assert_eq!([chat[0].width, chat[1].width], [18, 22]);
         let split = m.lines(&t, Wrap::Split(20), &f, &());
         assert_eq!(shown(&split[1].chars), "bbb");
-        assert!(Arc::ptr_eq(&chat, &m.lines(&t, Wrap::Chat(20), &f, &())));
+        assert!(Arc::ptr_eq(
+            &chat,
+            &m.lines(&t, Wrap::Chat(20, true), &f, &())
+        ));
         // An empty message is one empty line, an empty header none.
         let empty = text("");
-        assert_eq!(m.lines(&empty, Wrap::Chat(20), &f, &()).len(), 1);
+        assert_eq!(m.lines(&empty, Wrap::Chat(20, true), &f, &()).len(), 1);
         assert_eq!(m.lines(&empty, Wrap::Split(20), &f, &()).len(), 0);
         // Ends of lines: a break at the end begins another, a space does not.
         let ends = |s: &str| super::split(&plain(s), 18, &f).len();
@@ -1967,7 +2124,7 @@ mod tests {
             m.begin();
         }
         assert_eq!(m.lines.len(), 4);
-        m.lines(&t, Wrap::Chat(20), &f, &());
+        m.lines(&t, Wrap::Chat(20, true), &f, &());
         m.begin();
         assert_eq!(m.lines.len(), 1);
     }
@@ -2085,6 +2242,16 @@ mod tests {
 
     /// The HUD of `lay_with` with the chat screen open over it.
     fn lay_typing(hud: &HudRecord, input: &ChatInput, memory: &mut HudMemory) -> Laid {
+        lay_typing_with(hud, input, memory, HudOptions::default())
+    }
+
+    /// The same with these options.
+    fn lay_typing_with(
+        hud: &HudRecord,
+        input: &ChatInput,
+        memory: &mut HudMemory,
+        options: HudOptions,
+    ) -> Laid {
         let sprites = HudSprites::with(7, |_| SpriteInfo {
             uv: [0.0, 0.0, 1.0, 1.0],
             width: 16,
@@ -2099,7 +2266,7 @@ mod tests {
             height: 240,
             millis: 0,
             now: Instant::now(),
-            options: HudOptions::default(),
+            options,
             chat: Some(input),
             extras: None,
         };
@@ -3896,6 +4063,140 @@ mod tests {
             texts,
             ..HudRecord::default()
         }
+    }
+
+    #[test]
+    fn chat_delays_pending_line_stands_under_the_chat_and_shows_the_next_on_a_click() {
+        use super::super::{ChatFind, ChatHover};
+        use ruthenium_protocol::dialog::ClickEvent;
+        let mut hud = clickable("ab");
+        hud.texts.chat_queue = 3;
+        // The chat faded long ago: the line still shows, half as strong, on its ground
+        // from the chat's bottom down.
+        let l = lay_with(&hud, 0.0, Instant::now(), &mut HudMemory::default());
+        let texts = l.texts();
+        let pending = texts.iter().find(|t| t.0 == "chat.queue").unwrap();
+        assert_eq!((pending.1, pending.3), ([4, 201], 0x7FFF_FFFF));
+        let ground = ([2, 200, 326, 9], 0x7F00_0000);
+        assert!(
+            l.over()
+                .iter()
+                .any(|(n, r, c)| n.is_empty() && (*r, *c) == ground)
+        );
+        // Not while the chat keeps nothing.
+        hud.texts.chat = Arc::default();
+        let l = lay_with(&hud, 0.0, Instant::now(), &mut HudMemory::default());
+        assert!(l.texts().iter().all(|t| t.0 != "chat.queue"));
+        // The chat screen: its click and what the pointer over it says.
+        let mut hud = clickable("ab");
+        hud.texts.chat_queue = 1;
+        let input = ChatInput {
+            pointer: Some((0, 0)),
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        let shown = l.layout.chat_shown.as_ref().unwrap();
+        assert_eq!(shown.hits.lines.len(), 2);
+        let at = (4 + 1, 201 + 4);
+        let found = shown.hits.find(at, ChatFind::Click { insertions: false });
+        assert!(matches!(
+            found.and_then(|a| a.click.clone()),
+            Some(ClickEvent::Custom { id, .. }) if id == QUEUE_EXPAND
+        ));
+        assert!(matches!(shown.hits.hover(at), Some(ChatHover::Text(_))));
+    }
+
+    #[test]
+    fn a_restricted_chat_says_so_above_its_messages_in_the_chat_screen() {
+        use super::super::ChatFind;
+        use ruthenium_protocol::dialog::ClickEvent;
+        use ruthenium_protocol::packets::ChatVisibility;
+        use ruthenium_sim::chat_abilities::ChatAbilities;
+        let mut hud = clickable("ab");
+        hud.ticks = 0;
+        hud.texts.chat_abilities = ChatAbilities::of(ChatVisibility::System);
+        let restricted = |l: &Laid| {
+            l.layout
+                .texts()
+                .iter()
+                .find(|t| {
+                    t.line
+                        .as_ref()
+                        .is_some_and(|x| shown(&x.chars).starts_with("cha"))
+                })
+                .cloned()
+        };
+        // Not in the chat over the world.
+        let l = lay_with(&hud, 0.0, Instant::now(), &mut HudMemory::default());
+        assert!(restricted(&l).is_none());
+        let input = ChatInput {
+            pointer: Some((0, 0)),
+            ..ChatInput::default()
+        };
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        let t = restricted(&l).unwrap();
+        // A line above the one message (its words at 192): ground from 182, words at 182.
+        assert_eq!((t.x as i32, t.y as i32, t.color), (4, 182, 0xFFFF_FFFF));
+        let first = t.line.as_ref().unwrap().chars[0].1;
+        assert!(first.underlined && first.color == Some(0xFF5555));
+        let ground = ([2, 182, 330, 9], 0x7F00_0000);
+        assert!(
+            l.over()
+                .iter()
+                .any(|(n, r, c)| n.is_empty() && (*r, *c) == ground)
+        );
+        let shown_ = l.layout.chat_shown.as_ref().unwrap();
+        let found = shown_
+            .hits
+            .find((5, 186), ChatFind::Click { insertions: false });
+        assert!(matches!(
+            found.and_then(|a| a.click.clone()),
+            Some(ClickEvent::Custom { id, .. }) if id == RESTRICTIONS
+        ));
+        // With nothing in the chat it still says so, above where the messages would be.
+        hud.texts.chat = Arc::default();
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert_eq!(restricted(&l).unwrap().y as i32, 191);
+        // A chat too narrow for it: cut, with "..." after, and the words say themselves
+        // under the pointer.
+        let options = HudOptions {
+            chat: crate::hud::ChatOptions {
+                width: 0.0,
+                ..Default::default()
+            },
+            ..HudOptions::default()
+        };
+        let l = lay_typing_with(&hud, &input, &mut HudMemory::default(), options);
+        let t = restricted(&l).unwrap();
+        let says = shown(&t.line.as_ref().unwrap().chars);
+        assert!(says.ends_with("...") && says.len() < "chat_screen.restricted...".len());
+        assert!(text_width(&font(), &says) <= 40);
+        let shown_ = l.layout.chat_shown.as_ref().unwrap();
+        assert!(shown_.hits.hover((5, 195)).is_some());
+        // Unrestricted, nothing.
+        hud.texts.chat_abilities = ChatAbilities::default();
+        let l = lay_typing(&hud, &input, &mut HudMemory::default());
+        assert!(restricted(&l).is_none());
+    }
+
+    #[test]
+    fn with_colors_off_the_chat_leaves_legacy_codes_out() {
+        let colour = |colours| {
+            let chat = crate::hud::ChatOptions {
+                colours,
+                ..Default::default()
+            };
+            let l = chat_with(&[("§cred §lbold", 990)], 1000, chat);
+            let t = l.layout.texts()[0].clone();
+            let line = t.line.unwrap();
+            (
+                shown(&line.chars),
+                line.chars[0].1.color,
+                line.chars[5].1.bold,
+            )
+        };
+        assert_eq!(colour(true), ("red bold".into(), Some(0xFF5555), true));
+        assert_eq!(colour(false), ("red bold".into(), None, false));
     }
 
     #[test]

@@ -162,9 +162,11 @@ impl Default for HudOptions {
 /// The chat's options, as vanilla keeps them (each 0 to 1): Chat Text Opacity
 /// (`chatOpacity`), Text Background Opacity (`textBackgroundOpacity`), Chat Text Size
 /// (`chatScale`), Line Spacing (`chatLineSpacing`), Width (`chatWidth`), and Focused and
-/// Unfocused Height (`chatHeightFocused`, `chatHeightUnfocused`).
+/// Unfocused Height (`chatHeightFocused`, `chatHeightUnfocused`); and whether legacy
+/// `§` codes in messages colour them (Colors, `chatColors`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatOptions {
+    pub colours: bool,
     pub opacity: f64,
     pub background: f64,
     pub scale: f64,
@@ -177,6 +179,7 @@ pub struct ChatOptions {
 impl Default for ChatOptions {
     fn default() -> ChatOptions {
         ChatOptions {
+            colours: true,
             opacity: 1.0,
             background: 0.5,
             scale: 1.0,

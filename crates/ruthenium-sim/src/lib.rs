@@ -40,6 +40,7 @@ pub mod blocks;
 pub mod border;
 pub mod bucket;
 pub mod chat;
+pub mod chat_abilities;
 pub mod clock;
 pub mod command;
 pub mod direction;

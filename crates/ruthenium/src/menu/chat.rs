@@ -37,7 +37,11 @@
 //! double click selects a word, dragging selects; the text under the pointer shows its
 //! hover event's tooltip.
 //!
-//! Not yet: the chat restrictions, and the pointing hand over text that can be clicked.
+//! The Chat option's restrictions (`ChatAbilities`): the suggestions say in red what
+//! isn't allowed and Enter keeps it typed; the restricted line above the chat opens
+//! `RestrictionsScreen` ([`super::chat_click`]).
+//!
+//! Not yet: the pointing hand over text that can be clicked.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -391,6 +395,18 @@ impl ChatScreen {
         )
     }
 
+    /// `setRestrictions`: what the Chat option lets be sent (the suggestions say what
+    /// isn't, and Enter doesn't send it).
+    pub fn suggest_set_restrictions(&mut self, messages: bool, commands: bool) {
+        self.suggest.set_restrictions(messages, commands);
+    }
+
+    /// The screen shows again (after the restrictions, or Chat Settings over it): `init`
+    /// runs again on the next frame, the suggestions worked out anew.
+    pub fn init_again(&mut self) {
+        self.suggest_ready = false;
+    }
+
     /// `init`'s part: suggestions not allowed until the text is edited, and the command
     /// as it is worked out (`updateCommandInfo`).
     fn suggest_init(&mut self, ctx: &mut Ctx<'_>) {
@@ -614,6 +630,10 @@ impl ChatScreen {
                 inserts
             }
             SCANCODE_RETURN | SCANCODE_KP_ENTER => {
+                // (What the Chat option doesn't allow stays typed: `hasAllowedInput`.)
+                if !self.suggest.has_allowed_input() {
+                    return ChatOutcome::Stay;
+                }
                 return ChatOutcome::Send(self.field.value().to_owned());
             }
             SCANCODE_PAGE_UP => {

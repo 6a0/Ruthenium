@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ruthenium_audio::music::MusicFrequency;
 use ruthenium_audio::{SoundSource, Volumes};
-use ruthenium_protocol::packets::ParticleStatus;
+use ruthenium_protocol::packets::{ChatVisibility, ParticleStatus};
 use ruthenium_protocol::text::Lang;
 use ruthenium_render::clouds::CloudMode;
 use ruthenium_render::weather;
@@ -164,6 +164,18 @@ impl Default for GameOptions {
     }
 }
 
+/// The Chat option's choices (`ChatVisiblity`), as vanilla's: its key in the file, its
+/// label.
+const CHAT_VISIBILITIES: [(ChatVisibility, &str, &str); 3] = [
+    (ChatVisibility::Full, "full", "Shown"),
+    (ChatVisibility::System, "system", "Commands Only"),
+    (ChatVisibility::Hidden, "hidden", "Hidden"),
+];
+
+/// Chat Delay's longest, in seconds, and its slider's steps (tenths).
+const CHAT_DELAY_MAX: f64 = 6.0;
+const CHAT_DELAY_STEPS: u32 = 60;
+
 /// The Particles option's choices, as vanilla's: its key in the file, its label.
 const PARTICLES: [(ParticleStatus, &str, &str); 3] = [
     (ParticleStatus::All, "all", "All"),
@@ -253,6 +265,13 @@ pub struct Settings {
     /// sender and not changed (vanilla's Only Show Secure Chat, `onlyShowSecureChat`, off
     /// by default).
     pub only_show_secure_chat: bool,
+    /// What the chat lets in and shows (vanilla's Chat, `chatVisibility`: Shown,
+    /// Commands Only or Hidden), told to the server too. Imported from vanilla's
+    /// `options.txt` when the file doesn't set it.
+    pub chat_visibility: ChatVisibility,
+    /// Players' messages are held back this many seconds after the last one shown
+    /// (vanilla's Chat Delay, `chatDelay`: 0 to 6 in tenths, none by default).
+    pub chat_delay: f64,
     /// The creative inventory shows the operator's tab to an operator (vanilla's
     /// Operator Items Tab, `operatorItemsTab`, off by default).
     pub operator_items_tab: bool,
@@ -555,6 +574,8 @@ impl Default for Settings {
             save_chat_drafts: false,
             auto_suggestions: true,
             only_show_secure_chat: false,
+            chat_visibility: ChatVisibility::Full,
+            chat_delay: 0.0,
             operator_items_tab: false,
             advanced_tooltips: false,
             toggle_attack: false,
@@ -645,6 +666,9 @@ pub enum Row {
     ChatHeightUnfocused,
     AutoSuggestions,
     OnlyShowSecureChat,
+    ChatVisibility,
+    ChatColors,
+    ChatDelay,
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
@@ -779,6 +803,7 @@ pub const GAME: [Group; 9] = [
             Row::TextBackgroundOpacity,
             Row::ChatOpacity,
             Row::ChatLineSpacing,
+            Row::ChatDelay,
             Row::ViewBobbing,
             Row::FovEffects,
             Row::DarknessEffects,
@@ -810,12 +835,15 @@ pub const GAME: [Group; 9] = [
     (
         "Chat",
         &[
+            Row::ChatVisibility,
+            Row::ChatColors,
             Row::ChatLinks,
             Row::ChatLinksPrompt,
             Row::ChatOpacity,
             Row::TextBackgroundOpacity,
             Row::ChatScale,
             Row::ChatLineSpacing,
+            Row::ChatDelay,
             Row::ChatWidth,
             Row::ChatHeightFocused,
             Row::ChatHeightUnfocused,
@@ -1031,6 +1059,13 @@ impl Settings {
             save_chat_drafts: flag(chat, "save_drafts", d.save_chat_drafts),
             auto_suggestions: flag(chat, "auto_suggestions", d.auto_suggestions),
             only_show_secure_chat: flag(chat, "only_show_secure", d.only_show_secure_chat),
+            chat_visibility: get(chat, "visibility")
+                .and_then(toml::Value::as_str)
+                .and_then(|v| CHAT_VISIBILITIES.iter().find(|c| c.1 == v))
+                .map_or(d.chat_visibility, |c| c.0),
+            chat_delay: float(chat, "delay")
+                .filter(|v| (0.0..=CHAT_DELAY_MAX).contains(v))
+                .map_or(d.chat_delay, |v| (v * 10.0).round() / 10.0),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
@@ -1049,6 +1084,7 @@ impl Settings {
                 };
                 let c = d.chat;
                 ChatOptions {
+                    colours: flag(chat, "colors", c.colours),
                     opacity: unit("opacity", c.opacity),
                     background: unit("text_background_opacity", c.background),
                     scale: unit("scale", c.scale),
@@ -1577,6 +1613,24 @@ impl Settings {
                 "Only players' messages verified as theirs and unchanged",
                 Switch,
             ),
+            Row::ChatVisibility => (
+                "Chat",
+                "What the chat lets in",
+                Choice(CHAT_VISIBILITIES.iter().map(|c| c.2.to_owned()).collect()),
+            ),
+            Row::ChatColors => ("Colors", "Formatting codes in messages colour them", Switch),
+            Row::ChatDelay => (
+                "Chat Delay",
+                "Holds players' messages back",
+                Slider(
+                    (0..=CHAT_DELAY_STEPS)
+                        .map(|i| match i {
+                            0 => "None".to_owned(),
+                            i => format!("{:.1} s", f64::from(i) / 10.0),
+                        })
+                        .collect(),
+                ),
+            ),
             // Above.
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {
                 ("", "", Switch)
@@ -1718,6 +1772,14 @@ impl Settings {
             Row::ChatHeightUnfocused => percent_step(self.chat.height_unfocused),
             Row::AutoSuggestions => self.auto_suggestions.into(),
             Row::OnlyShowSecureChat => self.only_show_secure_chat.into(),
+            Row::ChatVisibility => CHAT_VISIBILITIES
+                .iter()
+                .position(|c| c.0 == self.chat_visibility)
+                .unwrap_or(0),
+            Row::ChatColors => self.chat.colours.into(),
+            Row::ChatDelay => {
+                ((self.chat_delay * 10.0).round() as u32).min(CHAT_DELAY_STEPS) as usize
+            }
         }
     }
 
@@ -1835,6 +1897,15 @@ impl Settings {
             Row::ChatHeightUnfocused => self.chat.height_unfocused = f64::from(percent) / 100.0,
             Row::AutoSuggestions => self.auto_suggestions = value != 0,
             Row::OnlyShowSecureChat => self.only_show_secure_chat = value != 0,
+            Row::ChatVisibility => {
+                if let Some(c) = CHAT_VISIBILITIES.get(value) {
+                    self.chat_visibility = c.0;
+                }
+            }
+            Row::ChatColors => self.chat.colours = value != 0,
+            Row::ChatDelay => {
+                self.chat_delay = f64::from((value as u32).min(CHAT_DELAY_STEPS)) / 10.0;
+            }
         }
     }
 
@@ -1907,6 +1978,12 @@ impl Settings {
              {more_game}\
              \n\
              [chat]\n\
+             # What the chat shows, as vanilla's Chat: \"full\", \"system\" (commands only) or\n\
+             # \"hidden\"; and whether formatting codes colour messages, as its Colors.\n\
+             visibility = \"{visibility}\"\n\
+             colors = {colors}\n\
+             # Seconds players' messages wait after the last shown, 0 to 6, as Chat Delay.\n\
+             delay = {delay:?}\n\
              # Links in the chat open when clicked, asking first, as vanilla's Web Links and\n\
              # Prompt on Links.\n\
              links = {links}\n\
@@ -1965,6 +2042,12 @@ impl Settings {
             more_controls = self.controls_toml(),
             more_game = self.game_toml(),
             chat_look = self.chat_toml(),
+            visibility = CHAT_VISIBILITIES
+                .iter()
+                .find(|c| c.0 == self.chat_visibility)
+                .map_or("full", |c| c.1),
+            colors = self.chat.colours,
+            delay = self.chat_delay,
             links = self.chat_links,
             links_prompt = self.chat_links_prompt,
         ) + &self.sound.toml_section()
@@ -2016,6 +2099,8 @@ impl Settings {
             },
             allows_listing: self.allow_server_listing,
             particles: self.game.particles,
+            chat_visibility: self.chat_visibility,
+            chat_colors: self.chat.colours,
             ..ClientInformation::default()
         }
     }
@@ -2199,6 +2284,18 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("multiplayer", "allow_server_listing", |v, s| {
         s.allow_server_listing = v.boolean("allowServerListing")?;
+        Some(())
+    }),
+    ("chat", "visibility", |v, s| {
+        s.chat_visibility = CHAT_VISIBILITIES[v.wrapped("chatVisibility", 3)?].0;
+        Some(())
+    }),
+    ("chat", "colors", |v, s| {
+        s.chat.colours = v.boolean("chatColors")?;
+        Some(())
+    }),
+    ("chat", "delay", |v, s| {
+        s.chat_delay = v.chat_delay()?;
         Some(())
     }),
     ("chat", "only_show_secure", |v, s| {
@@ -2729,6 +2826,8 @@ mod tests {
             save_chat_drafts: true,
             auto_suggestions: false,
             only_show_secure_chat: true,
+            chat_visibility: ChatVisibility::System,
+            chat_delay: 2.5,
             operator_items_tab: true,
             advanced_tooltips: true,
             toggle_attack: true,
@@ -2743,6 +2842,7 @@ mod tests {
             },
             allow_server_listing: false,
             chat: ChatOptions {
+                colours: false,
                 opacity: 0.3943661971830986,
                 background: 0.0,
                 scale: 0.75,
@@ -2925,6 +3025,7 @@ vsync = true
             Row::ChatOpacity,
             Row::TextBackgroundOpacity,
             Row::ChatLineSpacing,
+            Row::ChatDelay,
         ];
         for (i, r) in game.iter().enumerate() {
             let before = game[..i].iter().filter(|x| *x == r).count();
@@ -3156,14 +3257,64 @@ vsync = true
     }
 
     #[test]
+    fn the_chat_option_colors_and_delay_are_rows_and_go_to_the_server() {
+        let mut s = Settings::default();
+        assert_eq!(s.spec(Row::ChatVisibility).label, "Chat");
+        assert_eq!(s.get(Row::ChatVisibility), 0);
+        s.set(Row::ChatVisibility, 2);
+        assert_eq!(s.chat_visibility, ChatVisibility::Hidden);
+        s.set(Row::ChatColors, 0);
+        assert!(!s.chat.colours);
+        let info = s.client_information();
+        assert_eq!(
+            (info.chat_visibility, info.chat_colors),
+            (ChatVisibility::Hidden, false)
+        );
+        // The delay's slider: None, then tenths of a second up to six.
+        let ControlSpec::Slider(steps) = s.spec(Row::ChatDelay).control else {
+            panic!()
+        };
+        assert_eq!(
+            (steps.len(), &*steps[0], &*steps[25], &*steps[60]),
+            (61, "None", "2.5 s", "6.0 s")
+        );
+        s.set(Row::ChatDelay, 25);
+        assert_eq!((s.chat_delay, s.get(Row::ChatDelay)), (2.5, 25));
+        // In the file; odd values left out.
+        let again = Settings::parse(&s.to_toml()).unwrap();
+        assert_eq!(
+            (again.chat_visibility, again.chat.colours, again.chat_delay),
+            (ChatVisibility::Hidden, false, 2.5)
+        );
+        let odd = Settings::parse("[chat]\nvisibility = \"loud\"\ndelay = 9.0\n").unwrap();
+        assert_eq!(
+            (odd.chat_visibility, odd.chat_delay),
+            (ChatVisibility::Full, 0.0)
+        );
+    }
+
+    #[test]
     fn save_unsent_chats_is_imported_once_and_is_the_chat_pages() {
         let chat = GAME.iter().find(|g| g.0 == "Chat").unwrap();
         assert_eq!(chat.1.last(), Some(&Row::SaveChatDrafts));
-        // Web Links and Prompt on Links first, as on vanilla's Chat Settings.
+        // Chat and Colors, then Web Links and Prompt on Links first, as on vanilla's Chat
+        // Settings; Chat Delay after the line spacing.
         assert_eq!(
-            chat.1[..3],
-            [Row::ChatLinks, Row::ChatLinksPrompt, Row::ChatOpacity]
+            chat.1[..5],
+            [
+                Row::ChatVisibility,
+                Row::ChatColors,
+                Row::ChatLinks,
+                Row::ChatLinksPrompt,
+                Row::ChatOpacity
+            ]
         );
+        let spacing = chat
+            .1
+            .iter()
+            .position(|r| *r == Row::ChatLineSpacing)
+            .unwrap();
+        assert_eq!(chat.1[spacing + 1], Row::ChatDelay);
         let d = Settings::default();
         assert_eq!(d.spec(Row::ChatLinks).label, "Web Links");
         assert_eq!(d.spec(Row::ChatLinksPrompt).label, "Prompt on Links");
@@ -3334,7 +3485,8 @@ vsync = true
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
             lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
             fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
-            operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n";
+            operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n\
+            chatVisibility:4\nchatColors:false\nchatDelay:2.54\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
         let s = f.settings.clone();
         // What the file had stays.
@@ -3370,6 +3522,11 @@ vsync = true
         assert!(s.auto_jump);
         assert_eq!(s.wheel_sensitivity, crate::vanilla_options::log_mouse(30));
         assert!(s.skin.left_handed && !s.allow_server_listing && s.only_show_secure_chat);
+        // (Vanilla's chat visibility wraps: 4 is Commands Only; the delay goes to tenths.)
+        assert_eq!(
+            (s.chat_visibility, s.chat.colours, s.chat_delay),
+            (ChatVisibility::System, false, 2.5)
+        );
         assert_eq!((s.max_fps, s.vsync), (None, false));
         assert_eq!(s.last_server, "example.org");
         assert!(s.advanced_tooltips);

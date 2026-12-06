@@ -350,6 +350,10 @@ struct FrameInput {
     chat_keep: Option<crate::hud_text::ChatKeep>,
     /// Only Show Secure Chat, when it was set this frame.
     secure_only_show: Option<bool>,
+    /// The Chat option and Chat Delay (seconds), when they were set this frame.
+    chat_options: Option<(ruthenium_protocol::packets::ChatVisibility, f64)>,
+    /// The chat's "pending" line was clicked this frame.
+    chat_accept_next: bool,
     /// Whether Nick Hider shows the player's own skin as the default skin for its id,
     /// when it was set this frame.
     nick_default_skin: Option<bool>,
@@ -866,6 +870,22 @@ impl Session {
     /// The Only Show Secure Chat option (`onlyShowSecureChat`), for messages from then on.
     pub fn secure_set_only_show(&self, on: bool) {
         lock(&self.input).secure_only_show = Some(on);
+    }
+
+    /// The Chat option (`chatVisibility`: what the chat lets in and shows) and Chat
+    /// Delay (`chatDelay`, in seconds), from the next frame on.
+    pub fn chat_set_options(
+        &self,
+        visibility: ruthenium_protocol::packets::ChatVisibility,
+        delay: f64,
+    ) {
+        lock(&self.input).chat_options = Some((visibility, delay));
+    }
+
+    /// The chat's "pending" line was clicked (`ChatScreen`'s `QUEUE_EXPAND_ID`): the
+    /// next message Chat Delay holds back shows now.
+    pub fn chat_accept_next(&self) {
+        lock(&self.input).chat_accept_next = true;
     }
 
     /// Nick Hider: the player's own skin is shown (its arm, its face in the player list)
@@ -2070,6 +2090,18 @@ impl Game {
         if let Some(on) = input.secure_only_show {
             self.secure_chat.only_show = on;
         }
+        if let Some((visibility, delay)) = input.chat_options {
+            let ticks = self.hud.ticks();
+            let abilities = crate::chat_abilities::ChatAbilities::of(visibility);
+            self.hud_text.set_abilities(abilities);
+            self.hud_text.set_message_delay(ticks, delay);
+            self.send_chat_acknowledgement();
+        }
+        if input.chat_accept_next {
+            self.hud_text
+                .accept_next_delayed(self.hud.ticks(), unix_millis());
+            self.send_chat_acknowledgement();
+        }
         if let Some(on) = input.precise_ping {
             // Turned on again, it measures anew.
             if on != self.precise_ping {
@@ -2203,6 +2235,16 @@ impl Game {
     }
 
     /// Vanilla's millisecond clock (`Util.getMillis`).
+    /// Tells the server of the signed messages taken in, if it is due (a message Chat
+    /// Delay let through can make it so: `markMessageAsProcessed`).
+    fn send_chat_acknowledgement(&mut self) {
+        if self.phase == Phase::Play
+            && let Some(offset) = self.hud_text.acknowledge_due()
+        {
+            self.connection.send(play::chat_ack(offset));
+        }
+    }
+
     fn millis(&self) -> i64 {
         self.manual_ms
             .unwrap_or_else(|| self.started.elapsed().as_millis() as i64)
@@ -2578,6 +2620,11 @@ impl Game {
             self.hud_text.select(self.hud.selected());
         }
         self.hud_text.tick(self.hud.ticks());
+        // (`Gui.tick` ticks the chat's listener: Chat Delay lets a message through.)
+        self.hud_text.tick_delayed(self.hud.ticks(), unix_millis());
+        if let Some(offset) = self.hud_text.acknowledge_due() {
+            self.connection.send(play::chat_ack(offset));
+        }
         let mut out = Vec::new();
         // `rightClickDelay`, then `gameMode.tick`: the held slot first, then the
         // connection's tick, where the listener lets the player in once the level is
@@ -4033,9 +4080,7 @@ impl Game {
                 }
             }
             play::Clientbound::PlayerChat(chat) => {
-                let time = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |t| t.as_millis() as i64);
+                let time = unix_millis();
                 let ticks = self.hud.ticks();
                 let receive = crate::hud_text::ChatReceive {
                     only_secure: self.secure_chat.only_show,
@@ -4094,7 +4139,7 @@ impl Game {
             play::Clientbound::DisguisedChat { message, kind } => {
                 let ticks = self.hud.ticks();
                 self.hud_text
-                    .disguised(ticks, &message, &kind, &self.chat_types)?;
+                    .disguised(ticks, unix_millis(), &message, &kind, &self.chat_types)?;
             }
             play::Clientbound::DeleteChat { signature } => {
                 self.hud_text.delete_chat(self.hud.ticks(), &signature)?;
@@ -4274,6 +4319,14 @@ pub fn pick_target(
         player.attributes.block_interaction_range.value(),
         player.attributes.entity_interaction_range.value(),
     )
+}
+
+/// Milliseconds since 1970 began, by the system's clock (`Instant.now` in the chat's
+/// checks; Chat Delay's clock too).
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_millis() as i64)
 }
 
 fn log_configured(c: &Configured, brand: Option<&str>) {

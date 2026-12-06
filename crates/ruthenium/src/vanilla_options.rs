@@ -760,6 +760,18 @@ impl VanillaOptions {
         self.int("guiScale").filter(|v| *v >= 0)
     }
 
+    /// `chatDelay`: 0 to 6 seconds in tenths (else none).
+    pub(crate) fn chat_delay(&self) -> Option<f64> {
+        self.stepped(
+            "chatDelay",
+            (0.0, 6.0),
+            (0, 60),
+            |v| (v * 10.0) as i32,
+            |i| f64::from(i) / 10.0,
+            0.0,
+        )
+    }
+
     /// `entityDistanceScaling`: 0.5 to 5 in quarters (else 1).
     pub(crate) fn entity_distance(&self) -> Option<f64> {
         self.stepped(

@@ -14,7 +14,11 @@ use ruthenium_protocol::text::HoverEvent;
 use ruthenium_protocol::text::active::uuid_string;
 use ruthenium_ui::hud::{ChatHover, ChatTooltip};
 
-use super::{Menu, Screen};
+use ruthenium_sim::chat_abilities::ChatAbilities;
+use ruthenium_ui::modern::{Action, Centre, FormScreen, FormSpec, UiScale};
+
+use super::chat::ExitReason;
+use super::{FormKind, Menu, PackStatus, Screen, SettingsOf, button};
 
 /// `ChatComponent.QUEUE_EXPAND_ID` and `GO_TO_RESTRICTIONS_SCREEN`: the chat's own links
 /// (to the messages held back by Chat Delay, and to the chat restrictions).
@@ -68,15 +72,78 @@ impl Menu {
             return false;
         };
         match &event {
-            // (No message is held back here, so there is nothing to show more of; and the
-            // chat restrictions have no screen yet.)
-            ClickEvent::Custom { id, .. } if id == QUEUE_EXPAND => {}
-            ClickEvent::Custom { id, .. } if id == RESTRICTIONS => {
-                eprintln!("[chat] the chat restrictions screen is not there yet");
+            ClickEvent::Custom { id, .. } if id == QUEUE_EXPAND => {
+                if let Some(s) = &self.session {
+                    s.chat_accept_next();
+                }
             }
+            ClickEvent::Custom { id, .. } if id == RESTRICTIONS => self.open_restrictions(),
             _ => self.chat_click_run(event),
         }
         true
+    }
+
+    /// `RestrictionsScreen` over the chat screen (the restricted line's click): why the
+    /// chat is restricted, with a way to Chat Settings for it, and what the player may and
+    /// may not do. The chat screen waits under it, as it was.
+    pub(super) fn open_restrictions(&mut self) {
+        let Some(scale) = self.scale else { return };
+        if !matches!(self.screen, Screen::Chat(_)) {
+            return;
+        }
+        let Screen::Chat(chat) = std::mem::replace(&mut self.screen, Screen::Game) else {
+            return;
+        };
+        self.chat_return = Some(chat);
+        let abilities = ChatAbilities::of(self.settings.settings.chat_visibility);
+        let message = restrictions_message(abilities);
+        // (Both of the option's restrictions go to Chat Settings: one button.)
+        let mut buttons = Vec::new();
+        if abilities.has_any_restrictions() {
+            buttons.push(button("Go to the Chat Settings screen", Action::Cycle));
+        }
+        buttons.push(button("Done", Action::Cancel));
+        let spec = FormSpec {
+            title: "Restrictions".into(),
+            message,
+            centre: Centre::Form,
+            code: None,
+            fields: Vec::new(),
+            buttons,
+        };
+        let form = FormScreen::new(scale, &self.fonts, spec);
+        self.screen = Screen::Form(FormKind::Restrictions, Box::new(form), PackStatus::Prompt);
+    }
+
+    /// The restrictions' Done or Escape: back to the chat screen under them.
+    pub(super) fn restrictions_done(&mut self) {
+        match self.chat_return.take() {
+            Some(mut chat) => {
+                chat.init_again();
+                self.screen = Screen::Chat(chat);
+            }
+            None => self.enter_game(),
+        }
+    }
+
+    /// The restrictions' button (`GO_TO_CHAT_SETTINGS`): the game's options at the Chat
+    /// page; their Done comes back to the chat screen.
+    pub(super) fn restrictions_to_chat_settings(&mut self, scale: UiScale) {
+        self.open_settings(scale, SettingsOf::Game);
+        let page = crate::settings::GAME.iter().position(|g| g.0 == "Chat");
+        if let (Some(s), Some(page)) = (&mut self.settings_screen, page) {
+            s.turn_to(page);
+        }
+    }
+
+    /// A chat screen waiting under the restrictions goes, its draft kept as an
+    /// interrupted one's (something else took the screen).
+    pub(super) fn chat_return_dropped(&mut self) {
+        if let Some(mut chat) = self.chat_return.take() {
+            let save = self.settings.settings.save_chat_drafts;
+            self.chat_drafts
+                .removed(&mut chat, ExitReason::Interrupted, save);
+        }
     }
 
     /// The pointer moved with the left button held: the edit box's selection follows.
@@ -124,6 +191,35 @@ impl Menu {
     }
 }
 
+/// `RestrictionsScreen`'s words: each restriction, then (after a gap) what the player can
+/// and can't do (`Permissions.CHAT_PERMISSIONS`, in their order).
+fn restrictions_message(abilities: ChatAbilities) -> Vec<String> {
+    let mut message: Vec<String> = abilities
+        .restrictions()
+        .map(|r| r.english().to_owned())
+        .collect();
+    if !message.is_empty() {
+        message.push(String::new());
+    }
+    let can = |allowed: bool, what: &str| {
+        let can = if allowed { "can" } else { "can't" };
+        format!("You {can} {what}")
+    };
+    message.extend([
+        can(abilities.can_send_messages(), "send chat messages"),
+        can(abilities.can_send_commands(), "send commands"),
+        can(
+            abilities.can_receive_system_messages(),
+            "receive system messages from the server",
+        ),
+        can(
+            abilities.can_receive_player_messages(),
+            "receive messages from players",
+        ),
+    ]);
+    message
+}
+
 /// `EntityTooltipInfo.getTooltipLines`: the name if it has one, "Type: " and the type's
 /// name, the UUID.
 fn entity_lines(id: &str, uuid: u128, name: Option<&Arc<Tag>>) -> Vec<Arc<Tag>> {
@@ -145,6 +241,28 @@ fn entity_lines(id: &str, uuid: u128, name: Option<&Arc<Tag>>) -> Vec<Arc<Tag>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_restrictions_say_why_then_what_can_and_cant_be_done() {
+        use ruthenium_protocol::packets::ChatVisibility;
+        assert_eq!(
+            restrictions_message(ChatAbilities::of(ChatVisibility::System)),
+            [
+                "Player chat is restricted in client settings.",
+                "",
+                "You can't send chat messages",
+                "You can send commands",
+                "You can receive system messages from the server",
+                "You can't receive messages from players",
+            ]
+        );
+        let hidden = restrictions_message(ChatAbilities::of(ChatVisibility::Hidden));
+        assert_eq!(hidden[0], "Chat is restricted in client settings.");
+        assert!(hidden[2..].iter().all(|l| l.contains("can't")));
+        let full = restrictions_message(ChatAbilities::of(ChatVisibility::Full));
+        assert_eq!(full.len(), 4);
+        assert!(full.iter().all(|l| !l.contains("can't")));
+    }
 
     #[test]
     fn an_entitys_lines_are_its_name_type_and_uuid() {

@@ -236,6 +236,56 @@ fn nbt_to_json_depth(tag: &Tag, depth: usize) -> Value {
     }
 }
 
+/// `ChatFormatting.stripFormatting`: the legacy codes the game knows (`§` and one of
+/// `0-9a-fk-or`, in either case) taken out of `s`; any other `§` stays.
+pub fn strip_formatting(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§'
+            && let Some(&code) = chars.peek()
+            && matches!(code.to_ascii_lowercase(), '0'..='9' | 'a'..='f' | 'k'..='o' | 'r')
+        {
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A component in its NBT form with [`strip_formatting`] applied to its literal text
+/// and its translations' fallbacks, its children and arguments too: what the chat lays
+/// out with Colors off (`ComponentRenderUtils.stripColor`, on every piece of content
+/// `wrapComponents` visits). Nested past what is ever drawn, it is left as it is.
+pub fn strip_formatting_nbt(tag: &Tag) -> Tag {
+    fn strip(tag: &Tag, depth: usize) -> Tag {
+        if depth >= MAX_DEPTH {
+            return tag.clone();
+        }
+        match tag {
+            Tag::String(s) => Tag::String(strip_formatting(s)),
+            Tag::List(items) => Tag::List(items.iter().map(|t| strip(t, depth + 1)).collect()),
+            Tag::Compound(c) => {
+                let mut out = c.clone();
+                for key in ["text", "fallback"] {
+                    if let Some(Tag::String(s)) = c.get(key) {
+                        out.put(key, Tag::String(strip_formatting(s)));
+                    }
+                }
+                for key in ["extra", "with"] {
+                    if let Some(list @ Tag::List(_)) = c.get(key) {
+                        out.put(key, strip(list, depth));
+                    }
+                }
+                Tag::Compound(out)
+            }
+            other => other.clone(),
+        }
+    }
+    strip(tag, 0)
+}
+
 /// The 16 named colours, by legacy code `0`..`f` (`ChatFormatting.java`).
 pub const NAMED_COLORS: [(&str, u32); 16] = [
     ("black", 0x000000),
@@ -1094,6 +1144,28 @@ mod tests {
             .iter()
             .map(|s| (s.text.as_str(), s.style.color, s.style.bold))
             .collect()
+    }
+
+    #[test]
+    fn colors_off_takes_the_known_legacy_codes_out() {
+        use crate::nbt::Compound;
+        assert_eq!(strip_formatting("§aGreen §LBold§r §zx§"), "Green Bold §zx§");
+        assert_eq!(strip_formatting("§§cred"), "§red");
+        let mut c = Compound::new();
+        c.put("text", Tag::String("§cA".into()));
+        c.put("color", Tag::String("blue".into()));
+        let mut t = Compound::new();
+        t.put("translate", Tag::String("k".into()));
+        t.put("fallback", Tag::String("§l%s".into()));
+        t.put("with", Tag::List(vec![Tag::String("§9b".into())]));
+        c.put(
+            "extra",
+            Tag::List(vec![Tag::Compound(t), Tag::String("§kc".into())]),
+        );
+        let s = StyledText::from_nbt_in(&strip_formatting_nbt(&Tag::Compound(c)), &());
+        assert_eq!(s.plain(), "Abc");
+        // (The component's own colour stays: only the codes go.)
+        assert!(s.spans.iter().all(|sp| sp.style.color == Some(0x5555FF)));
     }
 
     #[test]

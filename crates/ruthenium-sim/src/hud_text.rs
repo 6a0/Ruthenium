@@ -9,8 +9,16 @@
 //! be kept.
 //!
 //! Players' messages are checked as [`crate::secure_chat`] says, and marked as vanilla marks
-//! them (`GuiMessageTag`). Not yet: blocked players; the chat options (its delay, hiding).
+//! them (`GuiMessageTag`). Not yet: blocked players (so Hide Matched Names has nothing
+//! to hide).
+//!
+//! The Chat option restricts what comes in and what shows ([`ChatAbilities`]): each
+//! message keeps where it came from, and those the option hides now come back when it
+//! changes again. Chat Delay holds players' messages back (`ChatListener`'s delayed queue):
+//! one shows each delay after the last that did, a click on the chat's "pending" line
+//! shows the next at once, and a delay set back to none shows them all.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +31,7 @@ use ruthenium_protocol::packets::play::{
 use ruthenium_protocol::text::StyledText;
 
 use crate::avatar::SkinSource;
+use crate::chat_abilities::{ChatAbilities, ChatSource};
 use crate::entity::{PlayerInfos, Teams};
 use crate::item::Stack;
 use crate::item_name::{styled_name, translation};
@@ -131,6 +140,8 @@ pub struct ChatMessage {
     pub added: i32,
     pub content: Arc<Tag>,
     pub tag: Option<ChatTag>,
+    /// Where it came from: the Chat option hides some ([`ChatAbilities::shows`]).
+    pub source: ChatSource,
     signature: Option<Signature>,
     /// When it came in, in seconds since 1970 began (UTC), for the chat's timestamps.
     pub received: i64,
@@ -149,13 +160,14 @@ impl ChatMessage {
         self.tag.as_ref()?.text.as_ref()
     }
 
-    /// A message as the chat keeps it, with no signature (for what is drawn of it
-    /// elsewhere, and tests).
+    /// A message as the chat keeps it, a player's with no signature (for what is drawn
+    /// of it elsewhere, and tests).
     pub fn secure_tagged(added: i32, content: Arc<Tag>, tag: Option<ChatTag>) -> ChatMessage {
         ChatMessage {
             added,
             content,
             tag,
+            source: ChatSource::Player,
             signature: None,
             received: 0,
             repeats: 1,
@@ -305,6 +317,10 @@ pub struct HudTexts {
     pub sidebar: Option<Arc<Sidebar>>,
     /// While it is asked for.
     pub players: Option<Arc<PlayerList>>,
+    /// Messages Chat Delay holds back (`ChatListener.queueSize`).
+    pub chat_queue: usize,
+    /// What the Chat option allows: the chat screen says when it restricts anything.
+    pub chat_abilities: ChatAbilities,
 }
 
 /// How kinds of chat message are written: the `chat_type` registry.
@@ -488,6 +504,40 @@ impl ChatSession {
     }
 }
 
+/// A message Chat Delay holds back (`ChatListener.Message`): what is to be done with it
+/// once it is let through.
+#[derive(Debug, Clone)]
+enum Delayed {
+    /// A player's message (`showMessageToPlayer`), as it is to show if it shows at all,
+    /// and whether it is to (Only Show Secure Chat, filtered out).
+    Player {
+        text: Tag,
+        signature: Option<Signature>,
+        tag: Option<ChatTag>,
+        shows: bool,
+    },
+    /// A player's message that failed its checks (`handleChatMessageError`).
+    Error {
+        signature: Option<Signature>,
+        text: Tag,
+    },
+    /// `handleDisguisedChatMessage`.
+    Disguised { text: Tag },
+}
+
+impl Delayed {
+    /// The signature the queue knows it by (`Message.signature`): a player's message's.
+    fn signature(&self) -> Option<&Signature> {
+        match self {
+            Delayed::Player { signature, .. } => signature.as_ref(),
+            Delayed::Error { .. } | Delayed::Disguised { .. } => None,
+        }
+    }
+}
+
+/// The chat's messages, shared with the HUD.
+type ChatLines = Arc<Vec<Arc<ChatMessage>>>;
+
 /// The HUD's texts as they stand (see the module docs).
 #[derive(Debug, Clone)]
 pub struct HudTextState {
@@ -512,6 +562,16 @@ pub struct HudTextState {
     /// Nick Hider: the player's own id, while its entry in the list shows the default
     /// skin for it.
     pub(crate) nick_skin: Option<u128>,
+    /// What the Chat option allows (`LocalPlayer.chatAbilities`).
+    abilities: ChatAbilities,
+    /// The chat as it shows under a restriction, and the chat it was made of.
+    shown: Option<(ChatLines, ChatLines)>,
+    /// Chat Delay (`messageDelay`), in milliseconds; the messages it holds back
+    /// (`delayedMessageQueue`); and when the last one showed (`previousMessageTime`),
+    /// in milliseconds since 1970 began.
+    delay: i64,
+    delayed: VecDeque<Delayed>,
+    previous_message_time: i64,
 }
 
 impl Default for HudTextState {
@@ -533,6 +593,11 @@ impl Default for HudTextState {
             players: None,
             keep: ChatKeep::VANILLA,
             nick_skin: None,
+            abilities: ChatAbilities::default(),
+            shown: None,
+            delay: 0,
+            delayed: VecDeque::new(),
+            previous_message_time: 0,
         }
     }
 }
@@ -621,12 +686,24 @@ impl HudTextState {
         }
     }
 
-    fn add(&mut self, ticks: i32, text: Tag, signature: Option<Signature>, tag: Option<ChatTag>) {
+    /// `ChatComponent.addMessage`: only if a message from `source` shows.
+    fn add(
+        &mut self,
+        ticks: i32,
+        text: Tag,
+        signature: Option<Signature>,
+        tag: Option<ChatTag>,
+        source: ChatSource,
+    ) {
+        if !self.abilities.shows(source) {
+            return;
+        }
         let received = unix_seconds();
         let chat = Arc::make_mut(&mut self.chat);
         if self.keep.stack
             && let Some(newest) = chat.first_mut()
             && newest.tag == tag
+            && newest.source == source
             && *newest.content == text
         {
             // (A new one in its place: what was made of the old one is let go of.)
@@ -645,12 +722,126 @@ impl HudTextState {
                 added: ticks,
                 content: Arc::new(text),
                 tag,
+                source,
                 signature,
                 received,
                 repeats: 1,
             }),
         );
         chat.truncate(self.keep.messages);
+    }
+
+    /// What the Chat option allows from now on (`refreshChatAbilities`): the chat shows
+    /// what it lets through of the messages kept.
+    pub fn set_abilities(&mut self, abilities: ChatAbilities) {
+        if self.abilities != abilities {
+            self.abilities = abilities;
+            self.shown = None;
+        }
+    }
+
+    /// Chat Delay, in seconds, from now on (`setMessageDelay`): none lets through every
+    /// message held back.
+    pub fn set_message_delay(&mut self, ticks: i32, seconds: f64) {
+        let delay = (seconds * 1000.0) as i64;
+        if delay == 0 && self.delay > 0 {
+            self.flush_delayed(ticks);
+        }
+        self.delay = delay;
+    }
+
+    /// `ChatListener.tick` at `now` (milliseconds since 1970 began): with no delay,
+    /// whatever is held back goes; else, a delay after the last message shown, the next
+    /// that shows does (those that don't show go on the way).
+    pub fn tick_delayed(&mut self, ticks: i32, now: i64) {
+        if self.delay == 0 {
+            if !self.delayed.is_empty() {
+                self.flush_delayed(ticks);
+            }
+        } else if now >= self.previous_message_time + self.delay {
+            while let Some(message) = self.delayed.pop_front() {
+                if self.accept(message, ticks, now) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// `acceptNextDelayedMessage`: the next message held back, now (the chat's "pending"
+    /// line was clicked). Nothing when none is.
+    pub fn accept_next_delayed(&mut self, ticks: i32, now: i64) {
+        if let Some(message) = self.delayed.pop_front() {
+            self.accept(message, ticks, now);
+        }
+    }
+
+    /// `flushQueue`: every message held back, now.
+    fn flush_delayed(&mut self, ticks: i32) {
+        for message in std::mem::take(&mut self.delayed) {
+            // (When does not matter: the time is forgotten after.)
+            self.accept(message, ticks, 0);
+        }
+        self.previous_message_time = 0;
+    }
+
+    /// `handleMessage`: held back while there is a delay, else let through now.
+    fn handle_message(&mut self, message: Delayed, ticks: i32, now: i64) {
+        if self.delay > 0 {
+            self.delayed.push_back(message);
+        } else {
+            self.accept(message, ticks, now);
+        }
+    }
+
+    /// `Message.accept`: what a message held back does once let through. Whether it
+    /// showed.
+    fn accept(&mut self, message: Delayed, ticks: i32, now: i64) -> bool {
+        let players = self.abilities.can_receive_player_messages();
+        let shown = match message {
+            Delayed::Player {
+                text,
+                signature,
+                tag,
+                shows,
+            } => {
+                let shown = shows && players;
+                let processed = signature.clone();
+                if shown {
+                    self.add(ticks, text, signature, tag, ChatSource::Player);
+                }
+                self.mark_processed(processed.as_ref(), shown);
+                shown
+            }
+            Delayed::Error { signature, text } => {
+                self.mark_processed(signature.as_ref(), false);
+                if players {
+                    self.add(
+                        ticks,
+                        text,
+                        None,
+                        Some(ChatTag::error()),
+                        ChatSource::Player,
+                    );
+                }
+                players
+            }
+            Delayed::Disguised { text } => {
+                if players {
+                    self.add(
+                        ticks,
+                        text,
+                        None,
+                        Some(ChatTag::system()),
+                        ChatSource::Player,
+                    );
+                }
+                players
+            }
+        };
+        if shown {
+            self.previous_message_time = now;
+        }
+        shown
     }
 
     /// Nick Hider: the player's own entry in the list shows the default skin for `own`
@@ -670,21 +861,33 @@ impl HudTextState {
         }
     }
 
-    /// `handleSystemMessage` (`addServerSystemMessage`).
+    /// `handleSystemMessage` (`addServerSystemMessage`), if the Chat option lets the
+    /// server's messages in.
     pub fn system_message(&mut self, ticks: i32, text: Tag) {
-        self.add(ticks, text, None, Some(ChatTag::system_single_player()));
+        if self.abilities.can_receive_system_messages() {
+            let tag = Some(ChatTag::system_single_player());
+            self.add(ticks, text, None, tag, ChatSource::SystemServer);
+        }
     }
 
-    /// `handleDisguisedChatMessage`.
+    /// The client's own line (`addClientSystemMessage`, as `debugFeedback` writes one):
+    /// shown whatever the Chat option.
+    pub fn client_message(&mut self, ticks: i32, text: Tag) {
+        let tag = Some(ChatTag::system_single_player());
+        self.add(ticks, text, None, tag, ChatSource::SystemClient);
+    }
+
+    /// `handleDisguisedChatMessage` at `now` (milliseconds since 1970 began).
     pub fn disguised(
         &mut self,
         ticks: i32,
+        now: i64,
         message: &Tag,
         kind: &BoundChatType,
         types: &ChatTypes,
     ) -> Result<(), String> {
         let text = types.decorate(kind, message)?;
-        self.add(ticks, text, None, Some(ChatTag::system()));
+        self.handle_message(Delayed::Disguised { text }, ticks, now);
         Ok(())
     }
 
@@ -719,13 +922,13 @@ impl HudTextState {
         });
         let Some(message) = validated else {
             // `handleChatMessageError`.
-            self.mark_processed(chat.signature.as_ref(), false);
             let mut error = Compound::new();
             error.put("translate", Tag::String("chat.validation_error".into()));
             error.put("color", Tag::String("red".into()));
             error.put("italic", Tag::Byte(1));
             let text = types.decorate(&chat.kind, &Tag::Compound(error))?;
-            self.add(ticks, text, None, Some(ChatTag::error()));
+            let signature = chat.signature.clone();
+            self.handle_message(Delayed::Error { signature, text }, ticks, now);
             return Ok(self.acknowledge_due());
         };
         // `ChatListener.handlePlayerChatMessage`: with Only Show Secure Chat, the words
@@ -743,23 +946,26 @@ impl HudTextState {
         // `showMessageToPlayer`.
         let plain = StyledText::from_nbt_in(&decorated, receive.lang).plain();
         let trust = TrustLevel::evaluate(&message, &plain, now, receive.lang);
-        let shown = !(receive.only_secure && trust == TrustLevel::NotSecure)
+        let shows = !(receive.only_secure && trust == TrustLevel::NotSecure)
             && message.filter != FilterMask::FullyFiltered;
-        if shown {
-            let tag = match trust {
-                TrustLevel::Secure => None,
-                TrustLevel::Modified => Some(ChatTag::modified(&message.content)),
-                TrustLevel::NotSecure => Some(ChatTag::not_secure()),
-            };
-            let text = match &message.filter {
-                FilterMask::Partly(mask) => {
-                    types.decorate(&chat.kind, &filtered(&message.content, mask))?
-                }
-                _ => decorated,
-            };
-            self.add(ticks, text, message.signature.clone(), tag);
-        }
-        self.mark_processed(message.signature.as_ref(), shown);
+        let tag = match trust {
+            TrustLevel::Secure => None,
+            TrustLevel::Modified => Some(ChatTag::modified(&message.content)),
+            TrustLevel::NotSecure => Some(ChatTag::not_secure()),
+        };
+        let text = match &message.filter {
+            FilterMask::Partly(mask) if shows => {
+                types.decorate(&chat.kind, &filtered(&message.content, mask))?
+            }
+            _ => decorated,
+        };
+        let delayed = Delayed::Player {
+            text,
+            signature: message.signature.clone(),
+            tag,
+            shows,
+        };
+        self.handle_message(delayed, ticks, now);
         Ok(self.acknowledge_due())
     }
 
@@ -774,8 +980,9 @@ impl HudTextState {
         }
     }
 
-    /// The acknowledgement `markMessageAsProcessed` found due, if any.
-    fn acknowledge_due(&mut self) -> Option<i32> {
+    /// The acknowledgement `markMessageAsProcessed` found due, if any (a message let
+    /// through by Chat Delay can make one due).
+    pub fn acknowledge_due(&mut self) -> Option<i32> {
         if std::mem::take(&mut self.session.acknowledge) {
             self.take_acknowledgement()
         } else {
@@ -803,7 +1010,12 @@ impl HudTextState {
             .unpack(packed)
             .ok_or("the server deletes a chat message that is not known")?;
         self.session.seen.ignore_pending(&signature);
-        self.delete_message(&signature, ticks);
+        // (One held back by Chat Delay just goes: `removeFromDelayedMessageQueue`.)
+        let held = self.delayed.len();
+        self.delayed.retain(|m| m.signature() != Some(&signature));
+        if self.delayed.len() == held {
+            self.delete_message(&signature, ticks);
+        }
         Ok(())
     }
 
@@ -830,6 +1042,7 @@ impl HudTextState {
             added,
             content: Arc::new(Tag::Compound(marker)),
             tag: Some(ChatTag::system()),
+            source: ChatSource::SystemServer,
             signature: None,
             received,
             repeats: 1,
@@ -910,6 +1123,11 @@ impl HudTextState {
             deletions: std::mem::take(&mut self.deletions),
             keep: self.keep,
             nick_skin: self.nick_skin,
+            abilities: self.abilities,
+            delay: self.delay,
+            // (The chat's listener is the client's, not the connection's.)
+            delayed: std::mem::take(&mut self.delayed),
+            previous_message_time: self.previous_message_time,
             ..HudTextState::default()
         };
     }
@@ -949,7 +1167,9 @@ impl HudTextState {
                     fade_out,
                 }
             });
-        out.chat.clone_from(&self.chat);
+        out.chat = self.shown_chat();
+        out.chat_queue = self.delayed.len();
+        out.chat_abilities = self.abilities;
         out.bosses.clone_from(&self.bosses);
         let of = [scores.rev(), teams.rev()];
         if self.sidebar.as_ref().is_none_or(|(was, _)| *was != of) {
@@ -966,6 +1186,30 @@ impl HudTextState {
             }
             out.players = self.players.as_ref().map(|(_, p)| p.clone());
         }
+    }
+
+    /// The chat as it shows (`refreshTrimmedMessages` with the visible messages' filter):
+    /// all of it unless the Chat option hides some, made again only when the chat changed.
+    fn shown_chat(&mut self) -> Arc<Vec<Arc<ChatMessage>>> {
+        if !self.abilities.has_any_restrictions() {
+            self.shown = None;
+            return self.chat.clone();
+        }
+        if let Some((of, shown)) = &self.shown
+            && Arc::ptr_eq(of, &self.chat)
+        {
+            return shown.clone();
+        }
+        let abilities = self.abilities;
+        let shown: Arc<Vec<_>> = Arc::new(
+            self.chat
+                .iter()
+                .filter(|m| abilities.shows(m.source))
+                .cloned()
+                .collect(),
+        );
+        self.shown = Some((self.chat.clone(), shown.clone()));
+        shown
     }
 
     /// `PlayerTabOverlay`'s players, in its order, and how they show.
@@ -1269,6 +1513,132 @@ mod tests {
         assert_eq!(update.offset, 4);
     }
 
+    /// What the newest messages say (their content argument), the newest first.
+    fn said_in(s: &mut HudTextState) -> Vec<String> {
+        shown(s)
+            .chat
+            .iter()
+            .map(|m| match m.content.as_compound() {
+                Some(c) if !c.list("with").is_empty() => plain(&c.list("with")[1]),
+                _ => plain(&m.content),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chat_delay_lets_one_message_through_each_delay_after_the_last_shown() {
+        let t = types();
+        let mut s = HudTextState::default();
+        s.set_message_delay(0, 2.0);
+        for (i, w) in ["one", "two", "three"].into_iter().enumerate() {
+            s.player_chat(1, 0, &said(i as i32, w), Some(&mut kai()), &t, english())
+                .unwrap();
+        }
+        s.disguised(1, 0, &text("four"), &kind(0), &t).unwrap();
+        let o = shown(&mut s);
+        assert!(o.chat.is_empty());
+        assert_eq!(o.chat_queue, 4);
+        // Nothing has shown yet: the first tick lets one through, at its tick.
+        s.tick_delayed(2, 10_000);
+        assert_eq!(said_in(&mut s), ["one"]);
+        assert_eq!(shown(&mut s).chat[0].added, 2);
+        s.tick_delayed(3, 11_999);
+        assert_eq!(shown(&mut s).chat_queue, 3);
+        s.tick_delayed(4, 12_000);
+        assert_eq!(said_in(&mut s), ["two", "one"]);
+        // The pending line's click: the next at once, and the delay counts from it.
+        s.accept_next_delayed(5, 12_500);
+        assert_eq!(said_in(&mut s), ["three", "two", "one"]);
+        s.tick_delayed(6, 14_000);
+        assert_eq!(shown(&mut s).chat_queue, 1);
+        // No delay: what is left goes at once, and so does what comes after.
+        s.set_message_delay(7, 0.0);
+        assert_eq!(said_in(&mut s)[0], "four");
+        assert_eq!(shown(&mut s).chat_queue, 0);
+        s.player_chat(8, 0, &said(3, "five"), Some(&mut kai()), &t, english())
+            .unwrap();
+        assert_eq!(said_in(&mut s)[0], "five");
+        // A click with nothing held back does nothing.
+        s.accept_next_delayed(9, 15_000);
+        assert_eq!(shown(&mut s).chat.len(), 5);
+    }
+
+    #[test]
+    fn chat_delay_skips_what_does_not_show_and_counts_what_it_lets_through() {
+        let t = types();
+        let mut s = HudTextState::default();
+        s.set_message_delay(0, 1.0);
+        let only = &ChatReceive {
+            only_secure: true,
+            ..*english()
+        };
+        let mut bob = bob();
+        // Not secure, so not shown: passed over in the same tick as the next.
+        s.player_chat(0, 0, &said(0, "plain"), Some(&mut kai()), &t, only)
+            .unwrap();
+        let signed = bob.says(1, "signed", &[]);
+        s.player_chat(0, 1000, &signed, bob.chat(), &t, only)
+            .unwrap();
+        let taken_back = bob.says(2, "taken back", &[]);
+        s.player_chat(0, 1000, &taken_back, bob.chat(), &t, only)
+            .unwrap();
+        // Signed messages count as seen only once they are let through.
+        assert_eq!(s.last_seen_update().1.offset, 0);
+        // Taken back while held: it just goes, and is not counted.
+        s.delete_chat(0, &PackedSignature::Full(taken_back.signature.unwrap()))
+            .unwrap();
+        assert_eq!(shown(&mut s).chat_queue, 2);
+        s.tick_delayed(1, 5000);
+        assert_eq!(said_in(&mut s), ["signed"]);
+        assert_eq!(shown(&mut s).chat_queue, 0);
+        let (seen, update) = s.last_seen_update();
+        assert_eq!((seen, update.offset), (vec![signed.signature.unwrap()], 1));
+        // Kept through a reconfiguration.
+        s.player_chat(0, 0, &said(3, "later"), Some(&mut kai()), &t, english())
+            .unwrap();
+        s.reconfigure();
+        assert_eq!(shown(&mut s).chat_queue, 1);
+    }
+
+    #[test]
+    fn the_chat_option_hides_players_then_the_server_but_never_the_client() {
+        use crate::chat_abilities::ChatAbilities;
+        use ruthenium_protocol::packets::ChatVisibility;
+        let t = types();
+        let mut s = HudTextState::default();
+        let player = |s: &mut HudTextState, i: i32, w: &str| {
+            s.player_chat(0, 0, &said(i, w), Some(&mut kai()), &t, english())
+                .unwrap();
+        };
+        player(&mut s, 0, "hi");
+        s.system_message(0, text("server"));
+        s.client_message(0, text("client"));
+        s.set_abilities(ChatAbilities::of(ChatVisibility::System));
+        let o = shown(&mut s);
+        assert_eq!(o.chat_abilities, ChatAbilities::of(ChatVisibility::System));
+        assert_eq!(said_in(&mut s), ["client", "server"]);
+        // What comes in that does not show is not kept either.
+        player(&mut s, 1, "unseen");
+        s.disguised(0, 0, &text("psst"), &kind(0), &t).unwrap();
+        s.system_message(0, text("server 2"));
+        assert_eq!(said_in(&mut s), ["server 2", "client", "server"]);
+        s.set_abilities(ChatAbilities::of(ChatVisibility::Hidden));
+        s.system_message(0, text("server 3"));
+        s.client_message(0, text("client 2"));
+        assert_eq!(said_in(&mut s), ["client 2", "client"]);
+        // Shown again, the messages kept come back.
+        s.set_abilities(ChatAbilities::default());
+        assert_eq!(
+            said_in(&mut s),
+            ["client 2", "server 2", "client", "server", "hi"]
+        );
+        // (The same list while nothing changes.)
+        s.set_abilities(ChatAbilities::of(ChatVisibility::System));
+        let a = shown(&mut s).chat;
+        assert!(Arc::ptr_eq(&a, &shown(&mut s).chat));
+        assert_eq!(a.len(), 4);
+    }
+
     #[test]
     fn kinds_of_message_are_written_as_the_registry_says() {
         let t = types();
@@ -1365,7 +1735,7 @@ mod tests {
         assert_eq!(plain(&with[1]), "chat.validation_error");
         // The server's own.
         s.system_message(9, text("Saved"));
-        s.disguised(9, &text("psst"), &kind(0), &t).unwrap();
+        s.disguised(9, 0, &text("psst"), &kind(0), &t).unwrap();
         let chat = shown(&mut s).chat;
         assert_eq!(chat[1].content, Arc::new(text("Saved")));
         assert_eq!(
