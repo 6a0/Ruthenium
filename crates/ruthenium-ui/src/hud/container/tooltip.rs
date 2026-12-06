@@ -87,7 +87,8 @@ fn line_y(i: usize) -> i32 {
 /// A slot of Container Preview's picture: as large as a window's.
 const SLOT: i32 = 18;
 
-/// A part of a tooltip with a picture: a line, or Container Preview's slots.
+/// A part of a tooltip with a picture: a line, or the picture (Container Preview's
+/// slots, a bundle's).
 enum Part {
     Line(Arc<super::super::TextLine>),
     Slots,
@@ -188,6 +189,10 @@ impl HudLayout {
         if tooltip.lines.is_empty() {
             return;
         }
+        if let Some(b) = tooltip.bundle.as_deref() {
+            self.tooltip_bundle(sprites, font, lang, memory, d, stacks, tooltip, b);
+            return;
+        }
         if let (Some(preview), Some(contents)) = (d.preview, tooltip.contents.as_deref()) {
             self.tooltip_contents(
                 sprites, font, lang, memory, d, stacks, tooltip, preview, contents,
@@ -282,6 +287,109 @@ impl HudLayout {
                             self.item(stacks, stack.clone(), sx + 1, sy + 1, 0.0);
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+impl HudLayout {
+    /// A bundle's tooltip: its lines with its picture (`ClientBundleTooltip`) under the
+    /// name. The ground and the slots' grounds go under the stacks, the rest over them.
+    #[allow(clippy::too_many_arguments)]
+    fn tooltip_bundle(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        lang: &dyn Lang,
+        memory: &mut HudMemory,
+        d: &ContainerDraw<'_>,
+        stacks: &mut Vec<Stack>,
+        tooltip: &ItemTooltip,
+        b: &ruthenium_sim::tooltip::bundle::Bundle,
+    ) {
+        use super::bundle::{self, BarText, Op};
+        let mut parts: Vec<Part> = (tooltip.lines.iter())
+            .map(|l| Part::Line(memory.lines(l, Wrap::Single, font, lang)[0].clone()))
+            .collect();
+        // (`setTooltipForNextFrame` puts a tooltip's picture second, under the name.)
+        parts.insert(parts.len().min(1), Part::Slots);
+        let words = memory.lines(
+            &bundle::EMPTY_DESCRIPTION,
+            Wrap::Split(bundle::WIDTH),
+            font,
+            lang,
+        );
+        let lines = words.len() as i32;
+        let sizes: Vec<(i32, i32)> = (parts.iter())
+            .map(|p| match p {
+                Part::Line(l) => (l.width, LINE),
+                Part::Slots => (bundle::WIDTH, bundle::height(b.items.len(), lines)),
+            })
+            .collect();
+        let ((w, h), tops) = arrange(&sizes);
+        let (x, y) = place(d.mouse, (d.width, d.height), (w, h));
+        let s = &sprites.container;
+        let (background, frame) = tooltip
+            .style
+            .as_deref()
+            .and_then(|style| s.tooltip_styles.get(style))
+            .unwrap_or((&s.tooltip_background, &s.tooltip_frame));
+        let (x0, y0) = (x - AROUND, y - AROUND);
+        let (pw, ph) = (w + 2 * AROUND, h + 2 * AROUND);
+        self.under
+            .blit(background, sprites.texture, x0, y0, pw, ph, WHITE);
+        self.under
+            .blit(frame, sprites.texture, x0, y0, pw, ph, WHITE);
+        // `GuiGraphicsExtractor.tooltip`: every part's text, then every part's picture.
+        let mut at = 0;
+        for (part, top) in parts.iter().zip(&tops) {
+            match part {
+                Part::Line(l) => self.styled(l, [0, 0], 1, x, y + top, WHITE, true),
+                Part::Slots => at = *top,
+            }
+        }
+        for op in bundle::bundle_ops(b, (x, y + at, w), lines) {
+            match op {
+                Op::Sprite(name, sx, sy, sw, sh) => {
+                    let info = &s.bundle[bundle::sprite(name)];
+                    let list = if bundle::under_items(name) {
+                        &mut self.under
+                    } else {
+                        &mut self.over
+                    };
+                    list.blit(info, sprites.texture, sx, sy, sw, sh, WHITE);
+                }
+                Op::Item(i, ix, iy, _) => self.item(stacks, b.items[i].clone(), ix, iy, 0.0),
+                Op::Decorations(i, ix, iy) => {
+                    self.decorations(font, &b.items[i], ix, iy, None, 0.0);
+                }
+                Op::Hidden(n, cx, cy) => {
+                    let width = super::super::text_width(font, &format!("+{n}"));
+                    self.text(format_args!("+{n}"), cx - width / 2, cy, WHITE, true);
+                }
+                Op::Bar(t, cx, cy) => {
+                    let text = match t {
+                        BarText::Full => &bundle::FULL,
+                        BarText::Empty => &bundle::EMPTY,
+                    };
+                    let line = memory.lines(text, Wrap::Single, font, lang)[0].clone();
+                    self.styled(&line, [0, 0], 1, cx - line.width / 2, cy, WHITE, true);
+                }
+                Op::Words(wx, wy) => {
+                    for (i, line) in words.iter().enumerate() {
+                        let ly = wy + i as i32 * bundle::WORDS_LINE;
+                        self.styled(line, [0, 0], 1, wx, ly, bundle::DESCRIPTION_COLOUR, true);
+                    }
+                }
+                Op::Name(cx, ny) => {
+                    let Some(name) = &b.selected_name else {
+                        continue;
+                    };
+                    let line = memory.lines(name, Wrap::Single, font, lang)[0].clone();
+                    let style = b.selected_style.as_deref();
+                    let at = (cx - line.width / 2, ny);
+                    self.tooltip_text(sprites, &[line], false, style, at, (d.width, d.height));
                 }
             }
         }

@@ -18,7 +18,7 @@ use crate::tooltip;
 const CREATIVE_SLOTS: usize = 45;
 
 /// The tooltip of the stack under the pointer, as a container screen shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ItemTooltip {
     /// The slot it is of.
     pub slot: usize,
@@ -29,6 +29,8 @@ pub struct ItemTooltip {
     /// What the stack holds, if it is a container whose lines list anything: for
     /// Ruthenium's Container Preview to draw in their place.
     pub contents: Option<Arc<tooltip::Contents>>,
+    /// A bundle's picture (`BundleItem.getTooltipImage`), which goes under its name.
+    pub bundle: Option<Arc<tooltip::bundle::Bundle>>,
 }
 
 /// What a tooltip was made of: the same again is the same tooltip.
@@ -42,6 +44,8 @@ struct Made {
     data: usize,
     attack_speed: u64,
     tick_rate: u32,
+    /// The stack of a bundle picked out with the wheel, or -1.
+    bundle_selected: i32,
     /// On the creative screen: whether the slot is one of the tab's own, the selected
     /// tab, the configuration the tabs were built for, and the tags a search names.
     creative: Option<(bool, usize, u64, Vec<String>)>,
@@ -174,19 +178,22 @@ impl Game {
         Arc::make_mut(&mut items.tooltip.registries).set_tags(tags);
     }
 
-    /// The tooltip of the stack in the slot under the pointer, when nothing is carried.
+    /// The tooltip of the stack in the slot under the pointer, when nothing is carried
+    /// or its picture is a bundle's (`showTooltipWithItemInHand`). `bundle_selected` is
+    /// the stack of a bundle the wheel picked out there, or -1.
     pub(super) fn tooltip_view(
         &self,
         hovered: Option<usize>,
         stacks: &[Stack],
         carried: &Stack,
+        bundle_selected: i32,
     ) -> Option<Arc<ItemTooltip>> {
         let slot = hovered?;
         let stack = stacks.get(slot).filter(|s| !s.is_empty())?;
-        if !carried.is_empty() {
+        let items = &self.physics.as_ref()?.items;
+        if !tooltip::bundle::tooltip_shown(carried, stack, items) {
             return None;
         }
-        let items = &self.physics.as_ref()?.items;
         let w = self.world.as_ref()?;
         let state = &self.creative.state;
         let creative = state.screen.as_ref().map(|s| {
@@ -204,6 +211,7 @@ impl Game {
             data: Arc::as_ptr(items) as usize,
             attack_speed: attack_speed.to_bits(),
             tick_rate: w.tick_rate.to_bits(),
+            bundle_selected,
             creative,
         };
         let mut last = lock(&self.tooltips.last);
@@ -250,6 +258,7 @@ impl Game {
             lines: lines.into_iter().map(Arc::new).collect(),
             style: tooltip::style(stack),
             contents: contents.map(Arc::new),
+            bundle: tooltip::bundle::bundle(stack, items, bundle_selected).map(Arc::new),
         });
         *last = Some((made, tooltip.clone()));
         Some(tooltip)

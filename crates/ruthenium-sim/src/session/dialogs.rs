@@ -332,6 +332,7 @@ fn template_tooltip(
             style: crate::tooltip::style(&stack),
             // (A template's item has no components to hold anything.)
             contents: None,
+            bundle: None,
         })
     });
     (stack, tooltip)

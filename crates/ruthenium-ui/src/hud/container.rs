@@ -22,6 +22,7 @@ use crate::draw::SpriteInfo;
 use ruthenium_assets::meta::GuiScaling;
 use ruthenium_javamath::mth;
 
+mod bundle;
 mod creative;
 mod map;
 mod stations;
@@ -51,6 +52,8 @@ pub(super) struct ContainerSprites {
     tooltip_frame: SpriteInfo,
     /// A slot, as a window's picture has them: Container Preview's.
     slot: SpriteInfo,
+    /// A bundle's tooltip picture's, by [`bundle::SPRITES`]' names.
+    bundle: [SpriteInfo; 6],
     /// The sprites of the tooltip styles the packs have.
     tooltip_styles: tooltip::TooltipStyles,
     creative: creative::CreativeSprites,
@@ -71,6 +74,7 @@ impl ContainerSprites {
             tooltip_background: s("tooltip/background"),
             tooltip_frame: s("tooltip/frame"),
             slot: s("container/slot"),
+            bundle: bundle::SPRITES.map(s),
             tooltip_styles: tooltip::TooltipStyles::default(),
             creative: creative::CreativeSprites::with(s),
             station: stations::StationSprites::with(s),
@@ -637,10 +641,11 @@ impl HudLayout {
         if self.work_tooltip(sprites, font, lang, memory, d, left, top, hovered) {
             return;
         }
+        // (A bundle's tooltip shows with a stack carried too: `showTooltipWithItemInHand`.)
         if let Some(h) = hovered
-            && carried.is_empty()
             && !v.stacks[h].is_empty()
             && let Some(tooltip) = v.tooltip.as_deref().filter(|t| t.slot == h)
+            && (carried.is_empty() || tooltip.bundle.is_some())
         {
             self.tooltip_item(sprites, font, lang, memory, d, stacks, tooltip);
         }

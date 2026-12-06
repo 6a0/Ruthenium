@@ -527,7 +527,7 @@ impl Game {
                     .collect();
                 let screen = s.view(m);
                 let carried = p.menus.inventory.carried.clone();
-                let tooltip = self.tooltip_view(screen.hovered, &stacks, &carried);
+                let tooltip = self.tooltip_view(screen.hovered, &stacks, &carried, -1);
                 Some(ContainerView {
                     serial: self.containers.serial,
                     kind: s.kind,
@@ -576,7 +576,7 @@ impl Game {
                 })
                 .collect();
             let screen = s.view(m);
-            let tooltip = self.tooltip_view(screen.hovered, &stacks, &m.carried);
+            let tooltip = self.tooltip_view(screen.hovered, &stacks, &m.carried, -1);
             Some(ContainerView {
                 serial: self.containers.serial,
                 kind: s.kind,

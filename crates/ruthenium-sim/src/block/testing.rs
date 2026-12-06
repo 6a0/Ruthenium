@@ -143,6 +143,10 @@ impl Fixture {
         &self.game.tags
     }
 
+    pub fn items(&self) -> &'static Items {
+        &self.game.items
+    }
+
     /// A state by its printed form (`minecraft:oak_stairs[facing=east]`); panics on a
     /// typo.
     pub fn state(text: &str) -> u32 {

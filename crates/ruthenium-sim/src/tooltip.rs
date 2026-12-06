@@ -19,6 +19,7 @@ use ruthenium_protocol::nbt::{Compound, Tag};
 use crate::item::{Items, Stack};
 use crate::item_name::{hover_name, styled_name, translation as tr};
 
+pub mod bundle;
 mod data;
 mod parts;
 

@@ -989,6 +989,52 @@ mod tests {
     }
 
     #[test]
+    fn a_bundles_tooltip_shows_over_a_carried_stack() {
+        use ruthenium_sim::session::ItemTooltip;
+        use ruthenium_sim::tooltip::bundle::{Bundle, Fraction};
+        let names = Names(RefCell::new(Vec::new()));
+        let held = Stack {
+            identity: 1,
+            item: 1,
+            count: 1,
+            ..Stack::empty()
+        };
+        let mut v = view(Kind::Inventory, Vec::new(), None);
+        v.stacks[9] = held.clone();
+        v.carried = held;
+        let tooltip = |bundle: Option<Bundle>| {
+            Some(Arc::new(ItemTooltip {
+                slot: 9,
+                lines: vec![Arc::new(Tag::String("Bundle".into()))],
+                bundle: bundle.map(Arc::new),
+                ..Default::default()
+            }))
+        };
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        let mouse = (corner.0 + v.slots[9].0 + 1, corner.1 + v.slots[9].1 + 1);
+        let named = |front: &HudLayout| texts(front).iter().any(|t| t.0 == "Bundle");
+        // Another item's tooltip waits until nothing is carried.
+        v.tooltip = tooltip(None);
+        let (_, front, _) = draw_layers(&names, &v, mouse);
+        assert!(!named(&front));
+        // A bundle's shows, its picture with it (`showTooltipWithItemInHand`).
+        v.tooltip = tooltip(Some(Bundle {
+            items: vec![v.stacks[9].clone()],
+            selected: -1,
+            weight: Some(Fraction {
+                numerator: 1,
+                denominator: 2,
+            }),
+            selected_name: None,
+            selected_style: None,
+        }));
+        let (_, front, _) = draw_layers(&names, &v, mouse);
+        assert!(named(&front));
+        let bar = "container/bundle/bundle_progressbar_border";
+        assert_eq!(names.of(&front.over, bar).len(), 1);
+    }
+
+    #[test]
     fn container_preview_draws_a_containers_slots_in_its_tooltip() {
         use crate::hud::ContainerPreviewStyle;
         use ruthenium_sim::session::ItemTooltip;
@@ -1021,6 +1067,7 @@ mod tests {
                 lines: 1..4,
                 more: None,
             })),
+            ..Default::default()
         }));
         // The pointer on that slot.
         let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);

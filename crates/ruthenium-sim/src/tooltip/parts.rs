@@ -47,7 +47,7 @@ impl<'a> Src<'a> {
     }
 
     /// The item's own value of `kind`, where the patch leaves it be.
-    fn default(&self, kind: Kind) -> Option<&'a Value> {
+    pub(super) fn default(&self, kind: Kind) -> Option<&'a Value> {
         if self.added(kind).is_some() || self.removed(kind) {
             return None;
         }
