@@ -413,11 +413,13 @@ impl MusicToast {
         MusicToast::ALL.into_iter().find(|t| t.name() == name)
     }
 
+    /// Its name on the Sound page: vanilla's "Never", "Pause Menu" and "Pause Menu and
+    /// Toast", short enough to sit side by side.
     fn label(self) -> &'static str {
         match self {
             MusicToast::Never => "Never",
-            MusicToast::Pause => "Pause Menu",
-            MusicToast::PauseAndToast => "Pause Menu and Toast",
+            MusicToast::Pause => "Game Menu",
+            MusicToast::PauseAndToast => "Menu + Toast",
         }
     }
 
