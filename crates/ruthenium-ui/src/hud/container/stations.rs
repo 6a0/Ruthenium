@@ -4,9 +4,11 @@
 //! `GrindstoneScreen`, `AbstractMountInventoryScreen`) or draw instead
 //! (`LecternScreen`'s `BookViewScreen`).
 //!
-//! Not drawn: the mount itself beside its slots and the enchanting table's book, which
-//! are a model drawn in the GUI (no renderer for those yet); the enchanting table's
-//! Standard Galactic words when the window has no `minecraft:alt` font.
+//! Not drawn here: the enchanting table's book, a model the renderer draws in its box
+//! (`ruthenium-render`'s `hud`, from [`StationView::book`]). Not drawn at all: the
+//! mount itself beside its slots, a model drawn in the GUI (no renderer for it yet); the
+//! enchanting table's Standard Galactic words when the window has no `minecraft:alt`
+//! font.
 
 use std::sync::{Arc, LazyLock};
 

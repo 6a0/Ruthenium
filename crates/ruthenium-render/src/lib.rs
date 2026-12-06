@@ -716,6 +716,8 @@ pub struct Renderer {
     view_options: ViewOptions,
     /// The HUD, with the world's assets.
     hud: Option<hud::Hud>,
+    /// Whether the enchanting table screen's book is drawn (`--gui-book`).
+    gui_book_shown: bool,
     /// The chat screen, while it is open.
     chat_input: Option<ruthenium_ui::hud::ChatInput>,
     /// The container screen drawn over the HUD, and the pointer in GUI units.
@@ -879,6 +881,7 @@ impl Renderer {
             show_hand: true,
             view_options: ViewOptions::default(),
             hud: None,
+            gui_book_shown: true,
             chat_input: None,
             container_screen: None,
             key_bindings: Arc::default(),
@@ -1104,6 +1107,7 @@ impl Renderer {
         self.hud = rest.gui.map(|atlas| {
             let mut hud = hud::Hud::new(atlas, rest.vignette, rest.containers);
             hud.nick_set(self.nick.as_ref());
+            hud.set_gui_book_shown(self.gui_book_shown);
             hud
         });
         let mut marks = BlockMarks::new(fresh.cracks);
@@ -1216,6 +1220,7 @@ impl Renderer {
                 hud.continue_from(old);
             }
             hud.nick_set(self.nick.as_ref());
+            hud.set_gui_book_shown(self.gui_book_shown);
             hud
         });
         if let Some(old) = old {
@@ -1535,6 +1540,19 @@ impl Renderer {
 
     pub fn gui_glint_options(&self) -> block_entity::renderer::GlintOptions {
         self.gui_glint_options
+    }
+
+    /// Whether the enchanting table screen's book is drawn (it is unless said otherwise:
+    /// a development switch).
+    pub fn set_gui_book_shown(&mut self, on: bool) {
+        self.gui_book_shown = on;
+        if let Some(h) = &mut self.hud {
+            h.set_gui_book_shown(on);
+        }
+    }
+
+    pub fn gui_book_shown(&self) -> bool {
+        self.gui_book_shown
     }
 
     /// The skins that are wanted for what is in view and have not been asked for.

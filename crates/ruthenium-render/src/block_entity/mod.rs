@@ -5,6 +5,7 @@ pub(crate) mod activation;
 pub mod affine;
 pub(crate) mod animation;
 pub(crate) mod avatar;
+pub mod book;
 pub mod equipment;
 pub(crate) mod hand;
 pub mod model;

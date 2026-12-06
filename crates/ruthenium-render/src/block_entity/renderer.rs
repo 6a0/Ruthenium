@@ -32,6 +32,7 @@ use ruthenium_ui::hud::{ExtraItem, HudFace, HudItem, HudLayout, HudText};
 
 use super::affine::Affine;
 use super::avatar::{self, Figure, InventoryPreview, Moment};
+use super::book::{self, BookState};
 use super::equipment::{self, EquipmentSet};
 use super::hand::{self, Hands, Shown};
 use super::model::{Model, ModelSet, Moved, PartDraw, Pose, Skull};
@@ -555,6 +556,7 @@ pub fn texture_paths() -> Vec<String> {
     out.extend(DYES.map(|d| format!("shulker/shulker_{d}")));
     out.extend(SKULLS.map(|s| skull_texture(s).to_owned()));
     out.push(TRIDENT.to_owned());
+    out.push(book::TEXTURE.to_owned());
     out.extend(entities::TEXTURES.map(str::to_owned));
     out.extend(vehicles::texture_paths());
     for i in 0..DEFAULT_SKINS {
@@ -2604,6 +2606,54 @@ impl BlockEntityRenderer {
         self.shadows = shadows;
         self.sorted = sorted;
         pass.reset_scissor();
+    }
+
+    /// Gathers the enchanting table screen's book (`EnchantmentScreen.extractBook`,
+    /// `GuiBookModelRenderer`) in its box `rect` (GUI units), open `open` and its pages
+    /// turned `flip` as of the frame, for [`Self::draw_gui_player`]: the same picture in
+    /// a box, drawn in full light with `ENTITY_IN_UI` lighting. Nothing until the
+    /// model's picture has arrived.
+    pub(crate) fn gather_gui_book(
+        &mut self,
+        rect: [i32; 4],
+        (open, flip): (f32, f32),
+        gui_scale: f32,
+        textures: &TextureTable,
+    ) -> GuiPlayer {
+        let Some(texture) = self
+            .textures
+            .get(book::TEXTURE)
+            .copied()
+            .filter(|t| textures.is_ready(*t))
+        else {
+            return GuiPlayer::default();
+        };
+        let at = book::gui_transform(rect, gui_scale, open);
+        let state = BookState::turned(0.0, flip, open);
+        let light = record_light(GUI_LIGHT.0, GUI_LIGHT.1);
+        self.parts.clear();
+        self.models
+            .draw_layer(book::LAYER, &mut self.parts, |name, m| state.pose(name, m));
+        let instances = self
+            .parts
+            .iter()
+            .map(|p| Instance {
+                batch: (SOLID, 0, p.first_quad),
+                quads: p.quads,
+                transform: at.then_inner(p.transform),
+                light,
+                colour: WHITE,
+                texture,
+                hurt: false,
+                glint: Glint::None,
+                source: 0,
+            })
+            .collect();
+        GuiPlayer {
+            instances,
+            sorted: Vec::new(),
+            scissor: rect.map(|c| (c as f32 * gui_scale).round() as i32),
+        }
     }
 
     /// Gathers the player's own hands as its eyes see them, for [`Self::draw_hand`]
@@ -6163,14 +6213,16 @@ mod tests {
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
         // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
-        // the trident, the other entities', and the boats' and minecarts'.
+        // the trident, the enchanting table's book, the other entities', and the boats'
+        // and minecarts'.
         let vehicles = vehicles::texture_paths().count();
         assert_eq!(
             paths.len(),
-            22 + 17 + 7 + 17 + 1 + entities::TEXTURES.len() + vehicles
+            22 + 17 + 7 + 17 + 1 + 1 + entities::TEXTURES.len() + vehicles
         );
         assert!(paths.iter().any(|p| p == "chest_boat/pale_oak"));
         assert!(paths.iter().any(|p| p == TRIDENT));
+        assert!(paths.iter().any(|p| p == book::TEXTURE));
     }
 
     #[test]

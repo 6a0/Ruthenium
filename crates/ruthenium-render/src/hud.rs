@@ -285,6 +285,61 @@ mod tests {
         let chest = make(Kind::Chest(3), 176, 168, None);
         assert_eq!(inventory_preview(&chest, 480, 270, (0.0, 0.0)), None);
     }
+
+    /// `EnchantmentScreen.extractBook`: the box at 14, 14 of the window, 38 by 31, and
+    /// the book between the screen's last two ticks.
+    #[test]
+    fn the_enchanting_tables_book_is_in_its_box() {
+        use ruthenium_sim::menu::{Kind, screen};
+        use ruthenium_sim::session::{EnchantBook, StationView};
+
+        let view = |kind, station| ContainerView {
+            serial: 0,
+            kind,
+            title: None,
+            image_width: 176,
+            image_height: 166,
+            slots: Vec::new(),
+            stacks: Vec::new(),
+            carried: Stack::empty(),
+            screen: screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            data: Vec::new(),
+            work: None,
+            cooldowns: Vec::new(),
+            creative: None,
+            station,
+            tooltip: None,
+        };
+        let station = StationView {
+            book: EnchantBook {
+                flip: 1.5,
+                o_flip: 1.0,
+                open: 0.6,
+                o_open: 0.4,
+                ..EnchantBook::default()
+            },
+            ..StationView::default()
+        };
+        // 176 by 166 in 480 by 270: the window's corner is at 152, 52.
+        let table = view(Kind::Enchantment, Some(station.clone()));
+        let (rect, (open, flip)) = gui_book(&table, 480, 270, 0.25).unwrap();
+        assert_eq!(rect, [166, 66, 204, 97]);
+        assert!((open - 0.45).abs() < 1e-6 && (flip - 1.125).abs() < 1e-6);
+        // Only the enchanting table's screen has one, and only with its state.
+        assert_eq!(
+            gui_book(&view(Kind::Enchantment, None), 480, 270, 0.0),
+            None
+        );
+        assert_eq!(
+            gui_book(&view(Kind::Lectern, Some(station)), 480, 270, 0.0),
+            None
+        );
+    }
 }
 
 /// See the module docs.
@@ -336,6 +391,8 @@ pub(crate) struct Hud {
     /// this frame's, gathered by the rectangles they are cut to.
     menu: Vec<MenuItem>,
     menu_drawn: Vec<([i32; 4], GuiItems)>,
+    /// Whether the enchanting table screen's book is drawn (a development switch: it is).
+    gui_book_shown: bool,
 }
 
 /// An item a menu shows over the world: the stack, the square it fills (pixels from the
@@ -378,6 +435,8 @@ struct Screen {
     memory: HudMemory,
     stacks: Vec<Stack>,
     player: GuiPlayer,
+    /// The enchanting table's book, drawn as the player preview is.
+    gui_book: GuiPlayer,
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
@@ -388,6 +447,25 @@ struct Screen {
     front_over: Vec<Quad>,
     front_glyphs: u32,
     shown: bool,
+}
+
+/// The enchanting table screen's book: its box (GUI units) and how far it is open and
+/// turned, `partial` of the way from the screen's last tick to its next
+/// (`EnchantmentScreen.extractBook`); nothing for another screen.
+fn gui_book(
+    view: &ContainerView,
+    width: i32,
+    height: i32,
+    partial: f32,
+) -> Option<([i32; 4], (f32, f32))> {
+    if view.kind != ruthenium_sim::menu::Kind::Enchantment {
+        return None;
+    }
+    let book = view.station.as_ref()?.book;
+    let left = (width - view.image_width) / 2;
+    let top = (height - view.image_height) / 2;
+    let [x0, y0, x1, y1] = crate::block_entity::book::GUI_BOX;
+    Some(([left + x0, top + y0, left + x1, top + y1], book.at(partial)))
 }
 
 /// The player preview box of a container screen (`InventoryScreen` and
@@ -454,7 +532,13 @@ impl Hud {
             extra_items: false,
             menu: Vec::new(),
             menu_drawn: Vec::new(),
+            gui_book_shown: true,
         }
+    }
+
+    /// Whether the enchanting table screen's book is drawn (`--gui-book`).
+    pub(crate) fn set_gui_book_shown(&mut self, on: bool) {
+        self.gui_book_shown = on;
     }
 
     /// The items a menu shows over the world from the next frame on.
@@ -921,6 +1005,13 @@ impl Hud {
                 ),
                 None => GuiPlayer::default(),
             };
+            let (width, height) = (scale.width as i32, scale.height as i32);
+            s.gui_book = match gui_book(view, width, height, partial)
+                .filter(|_| self.gui_book_shown)
+            {
+                Some((rect, at)) => models.gather_gui_book(rect, at, scale.scale as f32, textures),
+                None => GuiPlayer::default(),
+            };
             models.gather_gui_items(
                 &s.layout.items,
                 &s.stacks,
@@ -1058,6 +1149,19 @@ impl Hud {
                 // SAFETY: the caller's.
                 unsafe {
                     models.draw_gui_player(pass, frame_data, size, lightmap, indices, &mut s.player)
+                };
+            }
+            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_book.is_empty()) {
+                // SAFETY: the caller's.
+                unsafe {
+                    models.draw_gui_player(
+                        pass,
+                        frame_data,
+                        size,
+                        lightmap,
+                        indices,
+                        &mut s.gui_book,
+                    )
                 };
             }
             if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {

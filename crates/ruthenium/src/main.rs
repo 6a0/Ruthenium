@@ -238,6 +238,8 @@ With no command, opens the game window. Options:
   --gui-glint <on|off>   whether the items a GUI shows (the hotbar, a container's slots,
                          the cursor's stack) have the glint of enchanted things (on,
                          the default), to measure its cost against
+  --gui-book <on|off>    whether the enchanting table's screen draws its book (on, the
+                         default), to measure its cost against
   --particles <on|off>   whether particles are made and drawn (on, the default)
   --local-packs <on|off> whether the packs in the data folder's resourcepacks folder
                          are listed and used (on, the default); off, the resources are
