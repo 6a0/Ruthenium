@@ -984,7 +984,11 @@ impl MusicPlayer for Engine {
     fn music_play(&mut self, event: &str) -> PlayResult {
         let seed = (i64::from(self.music_seeds.next(32)) << 32)
             .wrapping_add(i64::from(self.music_seeds.next(32)));
-        self.play(SoundInstance::music(event.to_owned(), seed))
+        let result = self.play(SoundInstance::music(event.to_owned(), seed));
+        if crate::loader::trace() {
+            eprintln!("[sound] music {event}: {result:?}");
+        }
+        result
     }
 
     fn music_stop(&mut self, id: Option<InstanceId>) {

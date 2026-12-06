@@ -1015,6 +1015,11 @@ impl TitleScreen {
         }
     }
 
+    /// Where the account chip is.
+    pub fn chip_rect(&self) -> Rect {
+        self.chip.rect
+    }
+
     /// Sets the account chip's line.
     pub fn set_account(&mut self, fonts: &Fonts, line: &str) {
         let s = self.scale;

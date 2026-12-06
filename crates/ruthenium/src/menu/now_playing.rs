@@ -249,7 +249,7 @@ impl NowPlaying {
 impl super::Menu {
     /// The Now Playing toast's frame: what the music says, and what to draw (the song's
     /// name, how far in, the notes' colour), if anything.
-    pub(super) fn now_playing_frame(&mut self) -> Option<(String, f32, u32)> {
+    pub(super) fn now_playing_frame(&mut self) -> Option<(String, f32, u32, f32)> {
         let joiner = self.joiner.as_mut()?;
         let sound = joiner.sound().clone();
         let (song, toasts) = {
@@ -278,14 +278,25 @@ impl super::Menu {
             .data_if_ready()
             .and_then(|_| joiner.server_lang().get(&key).cloned())
             .unwrap_or(key);
-        Some((title, portion, self.now_playing.note()))
+        // Top left, as vanilla's, but under the title's account chip.
+        let top = match (&self.screen, &self.title) {
+            (super::Screen::Title, Some(t)) => {
+                let chip = t.chip_rect();
+                chip.y + chip.h + 8.0
+            }
+            _ => MARGIN,
+        };
+        Some((title, portion, self.now_playing.note(), top))
     }
 }
 
-/// Draws the toast with `title` (the song's name), `portion` of it slid in from the top
-/// left (1 for the Game Menu's), its notes in `note` (ARGB).
+/// The toast's distance from the window's edges.
+const MARGIN: f32 = 16.0;
+
+/// Draws the toast with `title` (the song's name), `portion` of it slid in from the
+/// left (1 for the Game Menu's) at `top`, its notes in `note` (ARGB).
 pub(crate) fn draw(
-    (title, portion, note): (&str, f32, u32),
+    (title, portion, note, top): (&str, f32, u32, f32),
     scale: &UiScale,
     fonts: &Fonts,
     atlas: &GlyphAtlas,
@@ -299,10 +310,9 @@ pub(crate) fn draw(
     };
     let line = fonts.shape(title, style);
     let width = 16.0 + 22.0 + 12.0 + line.width / scale.px + 18.0;
-    let margin = 16.0;
     let r = Rect {
-        x: margin - (width + margin) * (1.0 - portion),
-        y: margin,
+        x: MARGIN - (width + MARGIN) * (1.0 - portion),
+        y: top,
         w: width,
         h: 40.0,
     };

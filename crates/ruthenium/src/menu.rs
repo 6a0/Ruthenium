@@ -3516,9 +3516,9 @@ impl Menu {
             &mut self.shapes,
             &mut self.text,
         );
-        if let (Some((title, portion, note)), Some(atlas)) = (&now_playing, atlas) {
+        if let (Some((title, portion, note, top)), Some(atlas)) = (&now_playing, atlas) {
             now_playing::draw(
-                (title, *portion, *note),
+                (title, *portion, *note, *top),
                 &scale,
                 &self.fonts,
                 atlas,

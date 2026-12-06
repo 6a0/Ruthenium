@@ -505,11 +505,9 @@ impl SoundSettings {
             ));
         }
         s.push_str(&format!(
-            "# How often music plays in a world (DEFAULT, FREQUENT or CONSTANT), and where the
-             # song playing is named (never, pause or pause_and_toast).
-             music_frequency = \"{}\"
-music_toast = \"{}\"
-",
+            "# How often music plays in a world (DEFAULT, FREQUENT or CONSTANT), and where the\n\
+             # song playing is named (never, pause or pause_and_toast).\n\
+             music_frequency = \"{}\"\nmusic_toast = \"{}\"\n",
             self.music_frequency.name(),
             self.music_toast.name()
         ));
