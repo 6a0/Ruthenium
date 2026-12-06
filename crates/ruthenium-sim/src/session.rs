@@ -89,6 +89,7 @@ mod creative;
 mod dialogs;
 mod options;
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
+mod living_sounds;
 mod packs;
 mod particle_events;
 mod particles;
@@ -103,7 +104,6 @@ pub use packs::{
     DownloadProgress, KeptPacks, MAX_ACTIVE, MAX_PROMPTED, MAX_TRACKED, PackPrompt, PackToast,
     ResourceReload, ServerPackSetup, download_headers,
 };
-use ruthenium_audio::SoundSource;
 use ruthenium_protocol::profile::ResolvableProfile;
 pub use stations::{BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_pages};
 pub use suggest::{SuggestAnswer, SuggestData};
@@ -3830,30 +3830,11 @@ impl Game {
                 if event == crate::sound::ENTITY_EVENT_DEATH {
                     self.hud.hits.died(entity_id, self.hud.ticks());
                 }
-                // The totem's sound is the packet listener's, for any entity.
-                if let Some(w) = &self.world {
-                    if event == crate::sound::ENTITY_EVENT_TOTEM {
-                        let at = if entity_id == w.player.entity_id {
-                            Some((w.player.position, SoundSource::Players))
-                        } else {
-                            w.entities.get(entity_id).map(|e| {
-                                let player = e.entity_type == self.player_type();
-                                let source = if player {
-                                    SoundSource::Players
-                                } else {
-                                    SoundSource::Neutral
-                                };
-                                (e.position, source)
-                            })
-                        };
-                        if let Some((position, source)) = at {
-                            self.sounds.totem(position, source);
-                        }
-                    } else if event == crate::sound::ENTITY_EVENT_DEATH
-                        && entity_id == w.player.entity_id
-                    {
-                        self.sounds.death(&w.player);
-                    }
+                if let Some(w) = &self.world
+                    && event == crate::sound::ENTITY_EVENT_DEATH
+                    && entity_id == w.player.entity_id
+                {
+                    self.sounds.death(&w.player);
                 }
                 // `Player.handleEntityEvent`: the server finished the item's use; the
                 // player's operator level (events 24 to 28: levels 0 to 4).
@@ -3902,6 +3883,9 @@ impl Game {
                 } else if let Some(w) = &mut self.world {
                     w.entities.entity_event(entity_id, event);
                 }
+                // Items breaking, the totem's sound, the local player's sounds the event
+                // started.
+                self.living_entity_event(entity_id, event);
             }
             play::Clientbound::PlayerAbilities {
                 flags,

@@ -1,0 +1,189 @@
+//! The local player's own sounds that its state starts: a fall's, eating and
+//! drinking. They are kept as [`PlayerSound`]s for the session
+//! to play ([`crate::sound::living`] has vanilla's rules).
+
+use super::{Env, LocalPlayer};
+use crate::item::{Consumable, Stack, animation};
+use crate::sound::PlayerSound;
+use crate::sound::living::{FallBlock, FallSound, Faller, block_below, fall_on, should_emit};
+
+impl LocalPlayer {
+    /// `ItemStack.onUseTick`'s consumable (ItemStack.java:1116), with the ticks left
+    /// before this tick's count goes down.
+    pub(super) fn use_tick_sounds(&mut self) {
+        if let Some(c) = &self.use_item.c.consumable
+            && should_emit(c.ticks(), self.use_remaining)
+        {
+            let c = c.clone();
+            self.consume_sound(&c);
+        }
+    }
+
+    /// `Consumable.onConsume` (Consumable.java:69): the last bite's sound.
+    pub(crate) fn consumed(&mut self, c: &Consumable, _stack: &Stack) {
+        self.consume_sound(c);
+    }
+
+    /// `emitParticlesAndSounds`' sound (`LocalPlayer.playSound`): at the feet.
+    fn consume_sound(&mut self, c: &Consumable) {
+        self.sound(PlayerSound::Consume {
+            sound: c.sound.clone(),
+            drink: c.animation == animation::DRINK,
+            at: self.position,
+        });
+    }
+
+    /// `Entity.checkFallDamage`'s `fallOn` (Entity.java:1595): the block the fall
+    /// ends on, at the distance fallen.
+    pub(super) fn fall_on(&mut self, env: &Env<'_>, state: u32) {
+        let who = Faller {
+            may_fly: self.abilities.may_fly,
+            suppress_bounce: self.keys.shift,
+            safe_fall_distance: self.attributes.safe_fall_distance.value(),
+            fall_damage_multiplier: self.attributes.fall_damage_multiplier.value(),
+        };
+        let at = self.position;
+        for s in fall_on(FallBlock::of(env.blocks, state), self.fall_distance, &who) {
+            match s {
+                FallSound::Event(event) => self.sound(PlayerSound::Plain { event, at }),
+                FallSound::BlockBelow => {
+                    let below = env.state(block_below(at));
+                    if !self.data.silent && !env.blocks.is_air(below) {
+                        self.sound(PlayerSound::BlockFall { state: below, at });
+                    }
+                }
+                FallSound::FallenOn => self.sound(PlayerSound::BlockFall { state, at }),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruthenium_data::v26_3::registries::DataComponentType as K;
+    use ruthenium_protocol::item::{Component, ComponentPatch, ItemStack};
+    use ruthenium_protocol::packets::play::{self, SoundEventRef};
+
+    use super::super::Env;
+    use super::super::tests::{NONE, standing, world};
+    use super::*;
+    use crate::inventory::Hand;
+    use crate::sound::living::{BIG_FALL, SMALL_FALL};
+
+    fn falls(p: &LocalPlayer) -> Vec<PlayerSound> {
+        p.sounds
+            .iter()
+            .filter(|s| matches!(s, PlayerSound::Plain { .. } | PlayerSound::BlockFall { .. }))
+            .cloned()
+            .collect()
+    }
+
+    /// A drop lands with the fall's sound and the sound of the block under the feet;
+    /// a short drop is silent, and one who may fly lands silently.
+    #[test]
+    fn a_landing_after_a_fall_sounds_by_its_height() {
+        let (level, blocks, tags) = world();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        for (game_type, height, want) in [
+            (play::SURVIVAL, 10.0, Some(BIG_FALL)),
+            (play::SURVIVAL, 6.0, Some(SMALL_FALL)),
+            (play::SURVIVAL, 3.5, None),
+            (play::CREATIVE, 10.0, None),
+        ] {
+            let mut p = standing(&env, game_type);
+            p.position[1] += height;
+            p.sounds.clear();
+            for _ in 0..60 {
+                p.tick(&env, NONE);
+            }
+            assert!(p.on_ground);
+            let got = falls(&p);
+            match want {
+                None => assert!(got.is_empty(), "{height} {got:?}"),
+                Some(event) => {
+                    let at = p.position;
+                    assert_eq!(
+                        got,
+                        [
+                            PlayerSound::Plain { event, at },
+                            PlayerSound::BlockFall { state: 1, at }
+                        ],
+                        "{height}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn drink() -> Stack {
+        crate::item::Items::default().stack(&ItemStack {
+            item: ruthenium_data::v26_3::registries::Item::Potion.id() as i32,
+            count: 1,
+            patch: ComponentPatch {
+                added: vec![(
+                    K::Consumable.id() as i32,
+                    Component::Consumable {
+                        consume_seconds: 1.6,
+                        animation: crate::item::animation::DRINK,
+                        sound: SoundEventRef::Direct {
+                            id: "minecraft:entity.generic.drink".into(),
+                            range: None,
+                        },
+                        has_consume_particles: false,
+                    },
+                )],
+                removed: Vec::new(),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// A 32-tick drink is heard after its first 7 ticks, each fourth tick, by the
+    /// ticks left before the tick counts down (24, 20 ... 4), and on past 0 until the
+    /// server ends the use (the client never completes it itself); the server's
+    /// `USE_ITEM_COMPLETE` makes the last sip.
+    #[test]
+    fn drinking_sips_every_fourth_tick_after_the_wait() {
+        let (level, blocks, tags) = world();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: None,
+        };
+        let mut p = standing(&env, play::SURVIVAL);
+        p.inventory.set_hand(Hand::Main, drink());
+        p.start_using_item(Hand::Main);
+        assert_eq!(p.use_remaining, 32);
+        let mut heard = Vec::new();
+        for _ in 0..40 {
+            let before = p.use_remaining;
+            p.sounds.clear();
+            p.tick(&env, NONE);
+            for s in &p.sounds {
+                if let PlayerSound::Consume { drink, sound, .. } = s {
+                    assert!(drink);
+                    assert_eq!(
+                        sound.event().as_deref(),
+                        Some("minecraft:entity.generic.drink")
+                    );
+                    heard.push(before);
+                }
+            }
+        }
+        assert_eq!(heard, [24, 20, 16, 12, 8, 4, 0, -4]);
+        p.sounds.clear();
+        p.complete_using_item(&env);
+        assert!(matches!(
+            p.sounds.as_slice(),
+            [PlayerSound::Consume { drink: true, .. }]
+        ));
+    }
+}

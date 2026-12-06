@@ -1086,6 +1086,7 @@ fn plain_use(p: &mut LocalPlayer, hand: Hand, stack: &Stack) -> (Outcome, Option
             return (Outcome::Consume, None);
         }
         // Consumed at once (`onConsume`).
+        p.consumed(c, stack);
         if let Some(food) = stack.c.food {
             p.eat(food);
         }

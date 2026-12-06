@@ -305,12 +305,27 @@ impl Game {
     /// hand, head, chest, legs, feet, body, saddle: `getItemBySlot`) or, without a slot,
     /// of what it is using.
     fn particle_item_pieces(&mut self, entity_id: i32, slot: Option<usize>, count: u32) {
+        let held = self
+            .slot_stack(entity_id, slot)
+            .map(|(stack, eye, rotation)| (pieces_of(&stack), eye, rotation));
+        if let Some((stack, eye, rotation)) = held {
+            self.particle_with(|p, world, _| {
+                p.engine.item_pieces(world, eye, rotation, &stack, count);
+            });
+        }
+    }
+
+    /// `getItemBySlot` of a living entity (the local player, an avatar or a mob) by
+    /// an entity event's slot (`None`: the item in use), with its eyes and rotation.
+    pub(super) fn slot_stack(
+        &self,
+        entity_id: i32,
+        slot: Option<usize>,
+    ) -> Option<(crate::item::Stack, [f64; 3], (f32, f32))> {
         let (teams, name) = (&self.teams, &self.name);
-        let Some(w) = &self.world else {
-            return;
-        };
+        let w = self.world.as_ref()?;
         let p = &w.player;
-        let held = if entity_id == p.entity_id {
+        if entity_id == p.entity_id {
             let stack = match slot {
                 Some(0) => Some(p.hand(Hand::Main)),
                 Some(1) => Some(p.hand(Hand::Off)),
@@ -324,7 +339,7 @@ impl Game {
                 Some(_) => None,
                 None => Some(p.active_item()),
             };
-            stack.map(|s| (pieces_of(s), p.eye_position(), (p.y_rot, p.x_rot)))
+            stack.map(|s| (s.clone(), p.eye_position(), (p.y_rot, p.x_rot)))
         } else {
             w.entities.get(entity_id).and_then(|e| {
                 let Some(record) = w.entities.avatar_record(e, teams, p.spectator, name) else {
@@ -338,7 +353,7 @@ impl Game {
                         _ => return None,
                     };
                     let eye = [e.position[0], e.eye_y(), e.position[2]];
-                    return Some((pieces_of(stack), eye, (e.y_rot, e.x_rot)));
+                    return Some((stack.clone(), eye, (e.y_rot, e.x_rot)));
                 };
                 let stack = match slot {
                     Some(hand @ (0 | 1)) => &record.held[hand],
@@ -351,13 +366,8 @@ impl Game {
                     e.position[1] + f64::from(record.eye_height),
                     e.position[2],
                 ];
-                Some((pieces_of(stack), eye, (e.y_rot, e.x_rot)))
+                Some((stack.clone(), eye, (e.y_rot, e.x_rot)))
             })
-        };
-        if let Some((stack, eye, rotation)) = held {
-            self.particle_with(|p, world, _| {
-                p.engine.item_pieces(world, eye, rotation, &stack, count);
-            });
         }
     }
 

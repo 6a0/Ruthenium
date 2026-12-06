@@ -349,6 +349,10 @@ pub struct TypeInfo {
     pub(crate) creature: crate::particle::creatures::Kind,
     /// Which classes with particles of their own take its entity events.
     pub(crate) events: crate::particle::EventClass,
+    /// `getSoundSource`, but an evil rabbit's.
+    sound_source: ruthenium_audio::SoundSource,
+    /// `Rabbit.DATA_TYPE_ID`.
+    rabbit_type_field: Option<u8>,
 }
 
 /// When a saddle counts (`canUseSlot(SADDLE)`).
@@ -398,6 +402,7 @@ pub struct PlayerFields {
     pub absorption: Option<u8>,
     pub score: Option<u8>,
     pub sleeping_pos: Option<u8>,
+    pub silent: Option<u8>,
 }
 
 impl PlayerFields {
@@ -413,6 +418,7 @@ impl PlayerFields {
             absorption: d.field("Player.DATA_PLAYER_ABSORPTION_ID"),
             score: d.field("Player.DATA_SCORE_ID"),
             sleeping_pos: d.field("LivingEntity.SLEEPING_POS_ID"),
+            silent: d.field("Entity.DATA_SILENT"),
         }
     }
 }
@@ -427,6 +433,8 @@ pub struct EntityTypes {
     health_field: Option<u8>,
     /// `Entity.DATA_NO_GRAVITY`.
     no_gravity_field: Option<u8>,
+    /// `Entity.DATA_SILENT`.
+    silent_field: Option<u8>,
     player: PlayerFields,
 }
 
@@ -435,6 +443,7 @@ impl EntityTypes {
         let mut types = Vec::new();
         let mut pose_field = None;
         let mut no_gravity_field = None;
+        let mut silent_field = None;
         let mut health_field = None;
         let mut player = PlayerFields::default();
         for d in data {
@@ -470,6 +479,7 @@ impl EntityTypes {
             };
             pose_field = pose_field.or(d.field("Entity.DATA_POSE"));
             no_gravity_field = no_gravity_field.or(d.field("Entity.DATA_NO_GRAVITY"));
+            silent_field = silent_field.or(d.field("Entity.DATA_SILENT"));
             health_field = health_field.or(d.field("LivingEntity.DATA_HEALTH_ID"));
             let collider = if d.is("AbstractBoat") {
                 Collider::Always
@@ -621,6 +631,8 @@ impl EntityTypes {
                 shared_flags_field: d.field("Entity.DATA_SHARED_FLAGS_ID"),
                 creature: crate::particle::creatures::Kind::of(d),
                 events: crate::particle::EventClass::of(d),
+                sound_source: crate::sound::living::type_sound_source(|c| d.is(c)),
+                rabbit_type_field: d.field("Rabbit.DATA_TYPE_ID"),
             };
             let i = d.id as usize;
             if types.len() <= i {
@@ -632,6 +644,7 @@ impl EntityTypes {
             types,
             pose_field,
             no_gravity_field,
+            silent_field,
             health_field,
             player,
         }
@@ -894,6 +907,10 @@ pub struct Entity {
     codec_base: [f64; 3],
     /// `isNoGravity`.
     pub(crate) no_gravity: bool,
+    /// `isSilent` (`DATA_SILENT`).
+    pub silent: bool,
+    /// An evil rabbit: its sounds are hostile.
+    evil_rabbit: bool,
     /// A projectile the client moves: what it keeps of it.
     pub(crate) projectile: Option<Box<ProjectileState>>,
     interpolation: Interpolation,
@@ -1065,6 +1082,8 @@ impl Entity {
             attached_to: None,
             codec_base: [0.0; 3],
             no_gravity: false,
+            silent: false,
+            evil_rabbit: false,
             projectile: info.flight.map(|_| Box::default()),
             interpolation,
             no_physics: info.player,
@@ -1162,6 +1181,15 @@ impl Entity {
             Box::new(m)
         });
         e
+    }
+
+    /// `getSoundSource` (Rabbit.java:341 for the evil one).
+    pub fn sound_source(&self) -> ruthenium_audio::SoundSource {
+        if self.evil_rabbit {
+            ruthenium_audio::SoundSource::Hostile
+        } else {
+            self.info.sound_source
+        }
     }
 
     pub fn info(&self) -> &TypeInfo {
@@ -1760,6 +1788,15 @@ impl Entity {
             && let DataValue::Boolean(b) = value
         {
             self.no_gravity = *b;
+        } else if Some(field) == types.silent_field
+            && let DataValue::Boolean(b) = value
+        {
+            self.silent = *b;
+        } else if Some(field) == t.rabbit_type_field
+            && let DataValue::Int(n) = value
+        {
+            // `Rabbit.Variant.EVIL`.
+            self.evil_rabbit = *n == 99;
         } else if Some(field) == t.dangerous_field
             && let DataValue::Boolean(b) = value
         {

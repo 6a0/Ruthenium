@@ -48,6 +48,7 @@ use crate::shape::{Aabb, Axis, EPSILON, Placed, Shape, collide_all};
 use crate::world::Level;
 
 mod auto_jump;
+mod sounds;
 
 /// `Relative` bits.
 const X: u32 = 1 << 0;
@@ -339,6 +340,10 @@ pub struct Attributes {
     /// armour it wears.
     pub max_health: Attribute,
     pub armor: Attribute,
+    /// How far the player falls before it hurts, and how much a fall hurts: they
+    /// decide the fall sounds ([`crate::sound::living`]).
+    pub safe_fall_distance: Attribute,
+    pub fall_damage_multiplier: Attribute,
 }
 
 impl Default for Attributes {
@@ -364,6 +369,8 @@ impl Default for Attributes {
             scale: Attribute::new(1.0, 0.0625, 16.0),
             max_health: Attribute::new(20.0, 1.0, 1024.0),
             armor: Attribute::new(0.0, 0.0, 30.0),
+            safe_fall_distance: Attribute::new(3.0, -1024.0, 1024.0),
+            fall_damage_multiplier: Attribute::new(1.0, 0.0, 100.0),
         }
     }
 }
@@ -392,6 +399,8 @@ impl Attributes {
             "minecraft:scale" => &mut self.scale,
             "minecraft:max_health" => &mut self.max_health,
             "minecraft:armor" => &mut self.armor,
+            "minecraft:safe_fall_distance" => &mut self.safe_fall_distance,
+            "minecraft:fall_damage_multiplier" => &mut self.fall_damage_multiplier,
             _ => return None,
         })
     }
@@ -420,6 +429,8 @@ impl Attributes {
             &mut a.scale,
             &mut a.max_health,
             &mut a.armor,
+            &mut a.safe_fall_distance,
+            &mut a.fall_damage_multiplier,
         ] {
             attribute.modifiers.clear();
         }
@@ -533,6 +544,8 @@ pub struct PlayerData {
     pub score: i32,
     /// `SLEEPING_POS_ID`: the bed the player sleeps in (`isSleeping` while set).
     pub sleeping_pos: Option<[i32; 3]>,
+    /// `DATA_SILENT`.
+    pub silent: bool,
 }
 
 impl Default for PlayerData {
@@ -546,6 +559,7 @@ impl Default for PlayerData {
             absorption: 0.0,
             score: 0,
             sleeping_pos: None,
+            silent: false,
         }
     }
 }
@@ -1234,6 +1248,7 @@ impl LocalPlayer {
                     self.swimming = b & flag::SWIMMING != 0;
                     self.data.flags = b & !(flag::SPRINTING | flag::SWIMMING);
                 }
+                DataValue::Boolean(b) if field == f.silent => self.data.silent = b,
                 DataValue::Int(n) if field == f.air_supply => self.data.air_supply = n,
                 DataValue::Boolean(b) if field == f.no_gravity => self.data.no_gravity = b,
                 // `assignValues` calls back for every value it assigns, even an
@@ -1565,6 +1580,7 @@ impl LocalPlayer {
         let held = self.hand(self.used_hand());
         if held.same_item(&self.use_item) {
             self.use_item = held.clone();
+            self.use_tick_sounds();
             self.use_remaining -= 1;
         } else {
             self.stop_using_item();
@@ -1595,7 +1611,7 @@ impl LocalPlayer {
         let infinite = self.infinite_materials();
         let before = self.hand(hand).clone();
         if let Some(c) = &before.c.consumable {
-            let _ = c;
+            self.consumed(c, &before);
             if let Some(food) = before.c.food {
                 self.eat(food);
             }
@@ -3406,6 +3422,9 @@ impl LocalPlayer {
             self.fall_distance -= f64::from(movement[1] as f32);
         }
         if self.on_ground {
+            if self.fall_distance > 0.0 {
+                self.fall_on(env, effect_state);
+            }
             self.fall_distance = 0.0;
         }
         let moved_vertically = delta[1].abs() > 0.0;
@@ -4380,7 +4399,7 @@ mod tests {
     }
 
     /// Air, and stone (state 1) where the tests put it, in one chunk at the origin.
-    fn world() -> (Level, Blocks, BlockTags) {
+    pub(super) fn world() -> (Level, Blocks, BlockTags) {
         use ruthenium_prepare::exporters::{BlockPhysics, ShapeData, StatePhysics};
         let state = |shape, flags| StatePhysics {
             shape,
@@ -4425,7 +4444,7 @@ mod tests {
         (level, blocks, BlockTags::new())
     }
 
-    fn standing(env: &Env<'_>, game_type: i32) -> LocalPlayer {
+    pub(super) fn standing(env: &Env<'_>, game_type: i32) -> LocalPlayer {
         let mut p = LocalPlayer::new();
         p.position = [8.5, -60.0, 8.5];
         p.set_game_type(game_type);
@@ -4447,7 +4466,7 @@ mod tests {
         jump: false,
         ..JUMP
     };
-    const NONE: Keys = Keys {
+    pub(super) const NONE: Keys = Keys {
         jump: false,
         ..JUMP
     };

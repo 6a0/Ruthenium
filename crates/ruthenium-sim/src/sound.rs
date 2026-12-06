@@ -24,6 +24,10 @@ use crate::entity::Entities;
 use crate::player::LocalPlayer;
 
 pub mod living;
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+#[rustfmt::skip]
+mod living_golden;
 
 pub use living::ItemSound;
 
@@ -94,7 +98,7 @@ pub enum BlockSound {
 
 /// A sound the local player's movement made (`LocalPlayer.playSound`: at its feet, as
 /// a player's sound), for [`GameSounds::player_sound`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlayerSound {
     /// A block's step sound, at `volume` and `pitch` times its type's.
     Step {
@@ -115,6 +119,17 @@ pub enum PlayerSound {
     Chime {
         volume: f32,
         intensity: f32,
+        at: [f64; 3],
+    },
+    /// An event of the player's own at volume and pitch 1 (a fall's).
+    Plain { event: &'static str, at: [f64; 3] },
+    /// A block type's fall sound at half its volume and three quarters of its pitch
+    /// (`playBlockFallSound`, `HoneyBlock.fallOn`).
+    BlockFall { state: u32, at: [f64; 3] },
+    /// `Consumable.emitParticlesAndSounds`: eating or drinking.
+    Consume {
+        sound: ItemSound,
+        drink: bool,
         at: [f64; 3],
     },
 }
@@ -660,7 +675,7 @@ impl GameSounds {
     /// delayed by its distance (40 blocks a second) if asked and over 10 blocks away.
     pub fn local_at(
         &mut self,
-        event: &'static str,
+        event: impl Into<Cow<'static, str>>,
         source: SoundSource,
         volume: f32,
         pitch: f32,
@@ -858,6 +873,7 @@ impl GameSounds {
                     false,
                 );
             }
+            sound => self.instance_living_sound(sound),
         }
     }
 
@@ -969,7 +985,7 @@ fn entity_state(id: i32, player: &LocalPlayer, entities: &Entities) -> Option<En
     if id == player.entity_id {
         return Some(EntityState {
             position: player.position,
-            silent: false,
+            silent: player.data.silent,
         });
     }
     entities
@@ -977,7 +993,7 @@ fn entity_state(id: i32, player: &LocalPlayer, entities: &Entities) -> Option<En
         .filter(|e| !e.removed)
         .map(|e| EntityState {
             position: e.position,
-            silent: false,
+            silent: e.silent,
         })
 }
 
