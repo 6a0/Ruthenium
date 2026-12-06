@@ -1027,7 +1027,8 @@ impl GameSounds {
     /// new level's jukeboxes play nothing yet.
     pub fn record_level_changed(&mut self) {
         self.records.clear();
-        self.handle.stop_all();
+        // (`stop_all` drops the ticking sounds too: the elytra's loop stops with the rest.)
+        self.stop_all();
     }
 
     /// The jukeboxes playing, for tests.
