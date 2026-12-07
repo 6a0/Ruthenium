@@ -39,7 +39,7 @@ impl BedScreen {
         };
         let label = Text::new(
             fonts,
-            button.label,
+            &crate::lang::label(button.label),
             &scale,
             LABEL_SIZE,
             Weight::SEMIBOLD,
@@ -61,7 +61,7 @@ impl BedScreen {
         self.scale = scale;
         self.label = Text::new(
             fonts,
-            self.button.label,
+            &crate::lang::label(self.button.label),
             &scale,
             LABEL_SIZE,
             Weight::SEMIBOLD,

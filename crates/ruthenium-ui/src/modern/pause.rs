@@ -106,11 +106,11 @@ impl PauseScreen {
             .iter()
             .map(|b| {
                 let label = if b.action == Action::CustomDialog {
-                    &addition
+                    std::borrow::Cow::Borrowed(addition.as_str())
                 } else {
-                    b.label
+                    crate::lang::label(b.label)
                 };
-                Text::new(fonts, label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01)
+                Text::new(fonts, &label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01)
             })
             .collect();
     }

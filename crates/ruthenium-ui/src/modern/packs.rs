@@ -483,7 +483,16 @@ impl PacksScreen {
         self.labels = self
             .buttons
             .iter()
-            .map(|b| Text::new(fonts, b.label, &scale, 16.0, Weight::SEMIBOLD, 0.01))
+            .map(|b| {
+                Text::new(
+                    fonts,
+                    &crate::lang::label(b.label),
+                    &scale,
+                    16.0,
+                    Weight::SEMIBOLD,
+                    0.01,
+                )
+            })
             .collect();
         self.title = Text::new(fonts, TITLE, &scale, 28.0, Weight::SEMIBOLD, 0.01);
         self.drop_info = Text::new(fonts, DROP_INFO, &scale, 14.5, Weight::REGULAR, 0.0);

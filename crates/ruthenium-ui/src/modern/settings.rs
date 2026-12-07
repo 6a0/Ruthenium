@@ -578,7 +578,14 @@ impl SettingsScreen {
             w: BUTTON_W,
             h: BUTTON_H,
         };
-        self.done_label = Text::new(fonts, "Done", s, 16.0, Weight::SEMIBOLD, 0.01);
+        self.done_label = Text::new(
+            fonts,
+            &crate::lang::label("Done"),
+            s,
+            16.0,
+            Weight::SEMIBOLD,
+            0.01,
+        );
         let size = if self.tabs.is_some() { 24.0 } else { 28.0 };
         self.title = Text::new(fonts, &self.name, s, size, Weight::SEMIBOLD, 0.01);
         self.nothing = Text::new(fonts, NOTHING, s, 16.0, Weight::MEDIUM, 0.0);
@@ -591,7 +598,16 @@ impl SettingsScreen {
             tabs.labels = self
                 .sections
                 .iter()
-                .map(|t| Text::new(fonts, &t.title, s, 15.5, Weight::SEMIBOLD, 0.01))
+                .map(|t| {
+                    // A longer name (another language's) is set smaller to fit.
+                    let label = Text::new(fonts, &t.title, s, 15.5, Weight::SEMIBOLD, 0.01);
+                    let w = label.width(s);
+                    if w <= TAB_W - 20.0 {
+                        return label;
+                    }
+                    let size = (15.5 * (TAB_W - 21.0) / w).max(9.0);
+                    Text::new(fonts, &t.title, s, size, Weight::SEMIBOLD, 0.0)
+                })
                 .collect();
             let room = scale.width - 2.0 * TAB_PEEK + TAB_GAP;
             tabs.whole = ((room / TAB_PITCH) as usize)

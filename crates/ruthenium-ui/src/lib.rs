@@ -14,6 +14,7 @@ mod clip;
 pub mod draw;
 pub mod face;
 pub mod hud;
+pub mod lang;
 pub mod logo;
 pub mod modern;
 pub mod scale;

@@ -466,7 +466,14 @@ impl FormScreen {
                         w: 0.0,
                         h: 0.0,
                     },
-                    label: Text::new(fonts, &f.label, &scale, 14.0, Weight::MEDIUM, 0.01),
+                    label: Text::new(
+                        fonts,
+                        &crate::lang::label(&f.label),
+                        &scale,
+                        14.0,
+                        Weight::MEDIUM,
+                        0.01,
+                    ),
                     hint: Text::new(fonts, &f.hint, &scale, TEXT_SIZE, Weight::REGULAR, 0.0),
                     field,
                     shaped,
@@ -685,7 +692,14 @@ impl FormScreen {
         });
         y += 30.0;
         for (f, spec) in self.fields.iter_mut().zip(&self.spec.fields) {
-            f.label = Text::new(fonts, &spec.label, &scale, 14.0, Weight::MEDIUM, 0.01);
+            f.label = Text::new(
+                fonts,
+                &crate::lang::label(&spec.label),
+                &scale,
+                14.0,
+                Weight::MEDIUM,
+                0.01,
+            );
             f.hint = Text::new(fonts, &spec.hint, &scale, TEXT_SIZE, Weight::REGULAR, 0.0);
             (f.shaped, f.stops) = shape_value(fonts, &scale, f.field.value());
             f.rect = Rect {
@@ -725,7 +739,16 @@ impl FormScreen {
             .spec
             .buttons
             .iter()
-            .map(|b| Text::new(fonts, &b.label, &scale, 18.0, Weight::SEMIBOLD, 0.01))
+            .map(|b| {
+                Text::new(
+                    fonts,
+                    &crate::lang::label(&b.label),
+                    &scale,
+                    18.0,
+                    Weight::SEMIBOLD,
+                    0.01,
+                )
+            })
             .collect();
         for i in 0..self.fields.len() {
             self.keep_caret_visible(i);
