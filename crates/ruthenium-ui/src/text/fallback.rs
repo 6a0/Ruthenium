@@ -11,9 +11,10 @@
 //! back. A character no font has is drawn with Nunito's own missing-glyph box;
 //! private-use characters (a resource pack's pictures) are never looked for.
 //!
-//! Distance fields need outlines without overlaps, so static files come before variable
-//! ones, and a face without outlines (colour bitmaps, colour layers) never counts as
-//! having a character.
+//! Static files come before variable ones: a variable file keeps its contours' overlaps,
+//! which have to be cut away before its glyphs' distance fields are made (`text::overlap`,
+//! a little more work a glyph). A face without outlines (colour bitmaps, colour layers)
+//! never counts as having a character.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};

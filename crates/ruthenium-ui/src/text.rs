@@ -3,7 +3,8 @@
 //! (MSDF) atlas built with fdsm, so one atlas renders crisp text at any size.
 //!
 //! Each weight is a static instance of Nunito with overlaps removed (distance fields need
-//! that; see `fonts/README.md`); each has its own atlas entries.
+//! that; see `fonts/README.md`); each has its own atlas entries. A system font's overlaps
+//! are cut away as its glyphs' fields are made ([`overlap`]).
 //!
 //! Characters Nunito lacks come from fonts already on the system ([`fallback`]), and
 //! after them from the game's own GNU Unifont ([`unifont`]). A word that needs a system
@@ -34,6 +35,7 @@ use rustybuzz::ttf_parser::GlyphId;
 use rustybuzz::{Face, UnicodeBuffer};
 
 pub mod fallback;
+pub mod overlap;
 mod unifont;
 
 use fallback::{Chain, SystemFonts, has_outline};
@@ -1088,7 +1090,25 @@ fn close_contours(shape: &mut Shape<Contour>) {
 }
 
 /// The MSDF of one glyph, or `None` if it has no outline.
+///
+/// A system font's contours may overlap (a variable file keeps its overlaps), so its
+/// field is made from the parts of its edges that are on the outline's edge
+/// ([`overlap::visible`]). Nunito's static files have no overlaps, and Unifont's outlines
+/// go round its pixels, so theirs are made from the outline as it is.
 fn render_glyph(fonts: &Fonts, key: (FaceId, u16)) -> Option<Field> {
+    let (shape, w, h, plane) = placed(fonts, key)?;
+    let cut = matches!(key.0, FaceId::System(_)) && overlap::enabled();
+    Some(Field {
+        w,
+        h,
+        texels: msdf(shape, w, h, cut),
+        plane,
+    })
+}
+
+/// A glyph's outline in its field's texels (y down, with the padding), the field's size,
+/// and its plane: where the field lies from the pen, in ems.
+fn placed(fonts: &Fonts, key: (FaceId, u16)) -> Option<(Shape<Contour>, u32, u32, [f32; 4])> {
     let (mut shape, [x_min, y_min, x_max, y_max], upem) = fonts.outline(key)?;
     let s = EM_TEXELS / upem;
     let w = ((x_max - x_min) * s + 2.0 * PAD).ceil() as u32;
@@ -1106,35 +1126,45 @@ fn render_glyph(fonts: &Fonts, key: (FaceId, u16)) -> Option<Field> {
         1.0,
     );
     shape.transform(&nalgebra::Affine2::from_matrix_unchecked(m));
+    let x0 = (x_min / upem - PAD / EM_TEXELS) as f32;
+    let y0 = (-y_max / upem - PAD / EM_TEXELS) as f32;
+    let plane = [
+        x0,
+        y0,
+        x0 + (f64::from(w) / EM_TEXELS) as f32,
+        y0 + (f64::from(h) / EM_TEXELS) as f32,
+    ];
+    Some((shape, w, h, plane))
+}
+
+/// The `w` x `h` MSDF of an outline in texels, as fdsm makes it (edges coloured, error
+/// and sign corrected); with `cut`, from the parts of its edges that are on its edge, as
+/// [`overlap::visible`] leaves them (where any are hidden). The sign comes from the whole
+/// outline's fill either way.
+fn msdf(shape: Shape<Contour>, w: u32, h: u32, cut: bool) -> Vec<[u8; 3]> {
+    let cut = if cut { overlap::visible(&shape) } else { None };
     let colored = Shape::edge_coloring_simple(shape, 0.03, 0x5275_7468);
     let prepared = colored.prepare();
+    let cut = cut.map(|c| Shape::edge_coloring_simple(c, 0.03, 0x5275_7468));
+    let cut_prepared = cut.as_ref().map(|c| c.prepare());
+    let (edges, edges_prepared) = match (&cut, &cut_prepared) {
+        (Some(c), Some(p)) => (c, p),
+        _ => (&colored, &prepared),
+    };
     let mut field = Rgb32FImage::new(w, h);
-    generate_msdf(&prepared, RANGE, &mut field);
+    generate_msdf(edges_prepared, RANGE, &mut field);
     correct_error_msdf(
         &mut field,
-        &colored,
-        &prepared,
+        edges,
+        edges_prepared,
         RANGE,
         &ErrorCorrectionConfig::default(),
     );
     correct_sign_msdf(&mut field, &prepared, FillRule::Nonzero);
-    let texels = field
+    field
         .pixels()
         .map(|p| p.0.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8))
-        .collect();
-    let x0 = (x_min / upem - PAD / EM_TEXELS) as f32;
-    let y0 = (-y_max / upem - PAD / EM_TEXELS) as f32;
-    Some(Field {
-        w,
-        h,
-        texels,
-        plane: [
-            x0,
-            y0,
-            x0 + (f64::from(w) / EM_TEXELS) as f32,
-            y0 + (f64::from(h) / EM_TEXELS) as f32,
-        ],
-    })
+        .collect()
 }
 
 /// One glyph to draw, in window pixels.
@@ -1337,6 +1367,141 @@ impl TextList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`nunitos_fields_are_unchanged`]'s hash, made before the fallback fonts' fields were
+    /// cut (at 5af5359).
+    const NUNITO_FIELDS: u64 = 0x5515_e6c0_f30c_5e61;
+
+    /// FNV-1a over every field of every glyph of the bundled weights: Nunito's fields
+    /// are as they were before fallback fonts' overlapping outlines were handled.
+    #[test]
+    fn nunitos_fields_are_unchanged() {
+        let weights = [
+            Weight::REGULAR,
+            Weight::MEDIUM,
+            Weight::SEMIBOLD,
+            Weight::EXTRABOLD,
+        ];
+        let fonts = Fonts::nunito(&weights);
+        let keys: Vec<(FaceId, u16)> = weights
+            .iter()
+            .flat_map(|&w| {
+                let glyphs = fonts.face(w).number_of_glyphs();
+                (0..glyphs).map(move |g| (FaceId::Nunito(w), g))
+            })
+            .collect();
+        let rendered = Rendered::new(&fonts, &keys);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mut fields = 0;
+        for ((face, id), field) in &rendered.0 {
+            eat(&[matches!(face, FaceId::Nunito(w) if *w == Weight::REGULAR) as u8]);
+            eat(&id.to_le_bytes());
+            let Some(f) = field else { continue };
+            fields += 1;
+            eat(&f.w.to_le_bytes());
+            eat(&f.h.to_le_bytes());
+            for p in f.plane {
+                eat(&p.to_bits().to_le_bytes());
+            }
+            for t in &f.texels {
+                eat(t);
+            }
+        }
+        eprintln!(
+            "{fields} fields of {} glyphs, hash {hash:#018x}",
+            rendered.0.len()
+        );
+        assert_eq!(hash, NUNITO_FIELDS);
+    }
+
+    /// Noto Sans CJK's variable file (CFF2, its strokes overlapping), where this system
+    /// has it.
+    const CJK_VARIABLE: &str = "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc";
+
+    /// The variable CJK font's glyphs, Latin, CJK and full-width alike, are drawn as
+    /// their outlines fill (every contour closed, the non-zero rule).
+    #[test]
+    fn a_variable_cjk_fonts_glyphs_are_drawn_whole() {
+        if !std::path::Path::new(CJK_VARIABLE).exists() {
+            eprintln!("no {CJK_VARIABLE}; skipped");
+            return;
+        }
+        let system: &'static SystemFonts = Box::leak(Box::new(SystemFonts::from_files(vec![(
+            CJK_VARIABLE.into(),
+            None,
+        )])));
+        let fonts = Fonts::with_chain(
+            &[Weight::REGULAR],
+            Chain {
+                system: Some(system),
+                unifont: None,
+            },
+        );
+        let style = TextStyle {
+            size: 20.0,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        };
+        let line = fonts.shape(
+            "LAN内のゲームを検索中, 强制使用Unicode字体 CJK字符 ＬＡＮｎＫ１２！？",
+            style,
+        );
+        let mut keys: Vec<(FaceId, u16)> = line
+            .glyphs
+            .iter()
+            .filter(|g| matches!(g.face, FaceId::System(_)))
+            .map(Glyph::key)
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert!(keys.len() > 30, "{} glyphs from the font", keys.len());
+        let (mut deep, mut weak, mut edge) = (0, 0, 0);
+        for &key in &keys {
+            let (mut shape, w, h, _) = placed(&fonts, key).expect("an outline");
+            // The outline as the font means it: CFF2's contours close of themselves.
+            for c in &mut shape.contours {
+                let (start, end) = (c.segments[0].start(), c.segments.last().unwrap().end());
+                assert_eq!(start, end, "{key:?} has an open contour");
+            }
+            let field = render_glyph(&fonts, key).expect("a field");
+            let m = overlap::tests::misdrawn(&shape, w, h, &field.texels);
+            assert_eq!(m.flipped, 0, "{key:?}: {m:?}");
+            deep += m.deep;
+            weak += m.inside;
+            edge += m.edge;
+        }
+        eprintln!("{deep} samples deep inside, {weak} under half a texel; {edge} by an edge wrong");
+        // Where an edge meets another at a sharp corner, the field reads a little off
+        // near it, as anywhere in an MSDF (each channel runs its edge on past the corner):
+        // a few samples in ten thousand.
+        assert!(
+            edge * 1000 < deep,
+            "{edge} of {deep} samples by an edge drawn wrong"
+        );
+        assert!(
+            weak * 500 < deep,
+            "{weak} of {deep} deep samples read under half a texel"
+        );
+        // What the cutting costs a glyph, against fdsm's own path (a debug build runs
+        // the cutting unoptimised; release, over 957 of Noto Sans CJK's glyphs: 5.2
+        // against 6.6 ms a glyph).
+        let time = |cut: bool| {
+            let start = std::time::Instant::now();
+            for &key in &keys {
+                let (shape, w, h, _) = placed(&fonts, key).expect("an outline");
+                std::hint::black_box(msdf(shape, w, h, cut));
+            }
+            start.elapsed().as_secs_f64() * 1e3 / keys.len() as f64
+        };
+        let (plain, cut) = (time(false), time(true));
+        eprintln!("{plain:.2} ms a glyph as fdsm makes it, {cut:.2} ms cut");
+        assert!(cut < 5.0 * plain, "{plain:.2} ms a glyph, {cut:.2} ms cut");
+    }
 
     #[test]
     fn a_lines_ink_is_measured_round_its_glyphs() {
