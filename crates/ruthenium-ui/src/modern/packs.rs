@@ -213,13 +213,13 @@ fn line_runs(
         .iter()
         .filter(|sp| !sp.text.is_empty())
         .map(|sp| Run {
-            text: Text::new(
+            text: Text::obf_new(
                 fonts,
                 &sp.text.replace('\n', " "),
                 s,
                 size,
                 weight(&sp.style, plain),
-                0.0,
+                sp.style.obfuscated,
             ),
             color: span_color(&sp.style, default),
             underline: sp.style.underlined,
@@ -274,7 +274,8 @@ fn wrapped_runs(
                 while !words.is_empty() {
                     let take = words.len();
                     let joined: String = words[..take].concat();
-                    let shaped = Text::new(fonts, &joined, s, DESCRIPTION_SIZE, w, 0.0);
+                    let obf = sp.style.obfuscated;
+                    let shaped = Text::obf_new(fonts, &joined, s, DESCRIPTION_SIZE, w, obf);
                     let wide = shaped.width(s);
                     if width + wide <= max + 0.5 || width == 0.0 {
                         width += wide;
@@ -298,13 +299,13 @@ fn wrapped_runs(
                             fit = i + 1;
                         }
                         if fit > 0 {
-                            let text = Text::new(
+                            let text = Text::obf_new(
                                 fonts,
                                 &words[..fit].concat(),
                                 s,
                                 DESCRIPTION_SIZE,
                                 w,
-                                0.0,
+                                sp.style.obfuscated,
                             );
                             lines.last_mut().expect("a line").push(Run {
                                 text,
@@ -388,6 +389,9 @@ pub struct PacksScreen {
     pointer: Option<(f32, f32)>,
     /// How long the pointer has been on Open Pack Folder (its tooltip).
     folder_hover: f32,
+    /// Seconds the screen has been updated for: with Reduce Motion, obfuscated text in
+    /// the packs' names and descriptions changes by it.
+    obf_time: f64,
 }
 
 impl PacksScreen {
@@ -431,6 +435,7 @@ impl PacksScreen {
             focus: Focus::Search,
             pointer: None,
             folder_hover: 0.0,
+            obf_time: 0.0,
         };
         screen.layout(scale, fonts);
         screen
@@ -791,6 +796,7 @@ impl PacksScreen {
 
     /// Advances scrolling and the rows' motion by `dt` seconds.
     pub fn update(&mut self, dt: f32) {
+        self.obf_time += f64::from(dt.max(0.0));
         for (side, list) in self.lists.iter_mut().enumerate() {
             list.update(dt);
             let focused = self.focus
@@ -829,6 +835,9 @@ impl PacksScreen {
     /// Adds the screen's shapes and text.
     pub fn draw(&self, shapes: &mut ShapeList, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
         let s = &self.scale;
+        if self.states.still {
+            text.obf_reduce_motion(self.obf_time);
+        }
         if let Some(atlas) = atlas {
             let line = |y: f32, h: f32| Rect {
                 x: 0.0,
@@ -1209,5 +1218,63 @@ mod tests {
             .filter_map(|s| s.image.map(|i| i.texture))
             .collect();
         assert_eq!(icons, [7, 9]);
+    }
+    /// Obfuscated text in a pack's name and description changes as it is drawn; with
+    /// Reduce Motion, three times a second.
+    #[test]
+    fn obfuscated_names_and_descriptions_change_as_they_are_drawn() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let s = UiScale::new(1600, 900);
+        let name = line_runs(
+            &fonts,
+            &s,
+            &plain("§kSecret§r pack"),
+            16.0,
+            Weight::SEMIBOLD,
+            [1.0; 4],
+        );
+        assert_eq!(name[0].text.line.obf.len(), 6);
+        assert!(name[1].text.line.obf.is_empty());
+        let long = plain(&format!("§k{}", "hidden words ".repeat(8)));
+        let lines = wrapped_runs(&fonts, &s, &long, 300.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().flatten().all(|r| !r.text.line.obf.is_empty()));
+        let mut screen = PacksScreen::new(s, &fonts);
+        let title = plain("§kSecret pack");
+        let view = PackRowView {
+            title: &title,
+            description: &long,
+            hover: None,
+            icon: None,
+            incompatible: false,
+            moves: Moves {
+                overlay: true,
+                select: true,
+                unselect: false,
+                up: false,
+                down: false,
+            },
+        };
+        screen.set_rows(&fonts, Side::Available, &[view], None);
+        let mut atlas = GlyphAtlas::new(2048);
+        let mut text = TextList::new();
+        let mut frame = |screen: &PacksScreen, atlas: &mut GlyphAtlas| {
+            text.clear();
+            screen.draw(&mut ShapeList::new(), &mut text, Some(atlas));
+            atlas.add_many(&fonts, &text.take_missing());
+            text.quads().iter().map(|q| q.uv).collect::<Vec<_>>()
+        };
+        for _ in 0..4 {
+            frame(&screen, &mut atlas);
+        }
+        let a = frame(&screen, &mut atlas);
+        assert_ne!(frame(&screen, &mut atlas), a);
+        screen.states.set_reduce_motion(true);
+        screen.update(10.0);
+        let b = frame(&screen, &mut atlas);
+        screen.update(0.2);
+        assert_eq!(frame(&screen, &mut atlas), b);
+        screen.update(0.2);
+        assert_ne!(frame(&screen, &mut atlas), b);
     }
 }

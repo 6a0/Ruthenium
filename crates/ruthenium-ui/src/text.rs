@@ -12,8 +12,15 @@
 //! with what the menus' own text needs and takes in
 //! the glyphs of other text (server names and messages, typed text) as it is drawn:
 //! [`TextList`] notes the glyphs it had to leave out, and they are rendered and added.
+//!
+//! Obfuscated text (`§k`) is set as the text itself, so its line never moves, and each of
+//! its glyphs is drawn, a frame at a time, as another of about its advance from its own
+//! font ([`Fonts::obf_shape`], [`ObfGlyph`]), as vanilla's `Font.getGlyph` swaps in
+//! `FontSet.getRandomGlyph`'s pick of the same rounded-up advance.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fdsm::bezier::scanline::FillRule;
 use fdsm::correct_error::{ErrorCorrectionConfig, correct_error_msdf};
@@ -103,6 +110,8 @@ impl Glyph {
 pub struct Fonts {
     faces: Vec<(Weight, Face<'static>)>,
     fallback: Fallback,
+    /// Obfuscated text's stand-ins, by font (made the first time a font's are needed).
+    obf_pools: Mutex<HashMap<FaceId, Arc<ObfPool>>>,
 }
 
 /// Where the characters Nunito lacks come from.
@@ -140,6 +149,9 @@ pub struct Line {
     pub glyphs: Vec<Glyph>,
     /// Advance width in pixels.
     pub width: f32,
+    /// The glyphs drawn obfuscated, in the order of `glyphs` (none but for
+    /// [`Fonts::obf_shape`]).
+    pub obf: Vec<ObfGlyph>,
 }
 
 impl Fonts {
@@ -189,6 +201,7 @@ impl Fonts {
         Fonts {
             faces,
             fallback: Fallback::None,
+            obf_pools: Mutex::new(HashMap::new()),
         }
     }
 
@@ -298,6 +311,45 @@ impl Fonts {
             size: style.size,
             glyphs,
             width,
+            obf: Vec::new(),
+        }
+    }
+
+    /// Shapes `text` as [`Fonts::shape`] does, all of it obfuscated (`§k`): each glyph
+    /// but a space's is noted with its stand-ins, from which [`TextList`] draws one a
+    /// frame. The line is set, and measures, as the text itself (vanilla measures and
+    /// lines up obfuscated text by its own characters' advances, `StringSplitter`).
+    pub fn obf_shape(&self, text: &str, style: TextStyle) -> Line {
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut obf = Vec::new();
+        let mut pool: Option<Arc<ObfPool>> = None;
+        let em = if style.size > 0.0 { style.size } else { 1.0 };
+        let width = self.shape_each(text, style, |g, at, advance| {
+            // Vanilla leaves spaces be (`Font.getGlyph`, codepoint 32); so do we any
+            // whitespace, which has nothing to draw.
+            let space = text.get(at..).and_then(|s| s.chars().next());
+            if !space.is_some_and(char::is_whitespace) {
+                let family = obf_family(g.face);
+                let p = match &pool {
+                    Some(p) if p.family == family => p.clone(),
+                    _ => pool.insert(self.obf_pool(family)).clone(),
+                };
+                let (start, len) = p.near(advance / em);
+                obf.push(ObfGlyph {
+                    index: glyphs.len() as u32,
+                    advance,
+                    pool: p,
+                    start,
+                    len,
+                });
+            }
+            glyphs.push(g);
+        });
+        Line {
+            size: style.size,
+            glyphs,
+            width,
+            obf,
         }
     }
 
@@ -388,6 +440,66 @@ impl Fonts {
             }
         }
         x
+    }
+
+    /// The stand-ins for obfuscated glyphs of `family` (an [`obf_family`]).
+    fn obf_pool(&self, family: FaceId) -> Arc<ObfPool> {
+        if let Some(p) = self
+            .obf_pools
+            .lock()
+            .expect("obfuscation lock")
+            .get(&family)
+        {
+            return p.clone();
+        }
+        let pool = Arc::new(self.obf_build(family));
+        // A font that has not come yet (Unifont) gives none: ask again next time.
+        if !pool.glyphs.is_empty() {
+            self.obf_pools
+                .lock()
+                .expect("obfuscation lock")
+                .insert(family, pool.clone());
+        }
+        pool
+    }
+
+    /// [`obf_chars`] in `family`, by advance.
+    fn obf_build(&self, family: FaceId) -> ObfPool {
+        let mut glyphs = Vec::new();
+        if let FaceId::Unifont { bold, .. } = family {
+            if let Some(font) = self.fallback().and_then(|c| c.unifont) {
+                for c in obf_chars() {
+                    if font.has(c) && !unifont::invisible(c) {
+                        let (plane, id) = unifont::key(c);
+                        glyphs.push(ObfCandidate {
+                            advance: unifont::advance(font, c, bold),
+                            face: FaceId::Unifont { plane, bold },
+                            id,
+                        });
+                    }
+                }
+            }
+        } else if let Some(face) = self.face_of(family) {
+            let em = face.units_per_em() as f32;
+            for c in obf_chars() {
+                let Some(g) = face.glyph_index(c) else {
+                    continue;
+                };
+                if face.glyph_bounding_box(g).is_none() {
+                    continue;
+                }
+                if let Some(advance) = face.glyph_hor_advance(g) {
+                    glyphs.push(ObfCandidate {
+                        advance: f32::from(advance) / em,
+                        face: family,
+                        id: g.0,
+                    });
+                }
+            }
+        }
+        glyphs.sort_by(|a, b| a.advance.total_cmp(&b.advance).then(a.id.cmp(&b.id)));
+        glyphs.dedup_by_key(|g| (g.face, g.id));
+        ObfPool { family, glyphs }
     }
 
     /// `text` in runs of one font each (see [`itemize`]). Unifont's runs are in plane 0;
@@ -528,6 +640,148 @@ fn ignorable(c: char) -> bool {
         | '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}'
         | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}'
         | '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+/// How near, in ems, a stand-in's advance is to the obfuscated glyph's: either side of
+/// the nearest stand-in's, a span as wide as vanilla's one-unit step (its default font
+/// has 8 units to the em, and picks among glyphs of one rounded-up advance).
+const OBF_NEAR: f32 = 1.0 / 16.0;
+/// The fewest stand-ins a glyph has (where its font has as many): a glyph with few
+/// others near its width (a wide 'W') takes the nearest, so it still changes.
+const OBF_FEWEST: usize = 4;
+/// How often obfuscated text changes with Reduce Motion on (times a second): no more
+/// than the three flashes a second that WCAG 2.3.1 allows.
+pub const OBF_REDUCED_RATE: f64 = 3.0;
+
+/// What obfuscated text is drawn as, in each font: printable ASCII, and the first 96 CJK
+/// ideographs (an em wide, for CJK text in a CJK font or Unifont). A fixed few, so the
+/// atlas holds at most these of each font that obfuscated text is set in, however long
+/// the text runs. (Not the full-width forms: a CJK font's draw badly as distance fields.)
+fn obf_chars() -> impl Iterator<Item = char> {
+    ('!'..='~').chain('\u{4E00}'..='\u{4E5F}')
+}
+
+/// The font an obfuscated glyph's stand-ins come from: its own (Unifont's in plane 0,
+/// where they all are).
+fn obf_family(face: FaceId) -> FaceId {
+    match face {
+        FaceId::Unifont { bold, .. } => FaceId::Unifont { plane: 0, bold },
+        f => f,
+    }
+}
+
+/// A glyph obfuscated text may be drawn as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObfCandidate {
+    /// In ems.
+    pub advance: f32,
+    pub face: FaceId,
+    pub id: u16,
+}
+
+impl ObfCandidate {
+    fn key(&self) -> (FaceId, u16) {
+        (self.face, self.id)
+    }
+}
+
+/// One font's stand-ins ([`obf_chars`] in it), by advance.
+#[derive(Debug, PartialEq)]
+pub struct ObfPool {
+    family: FaceId,
+    glyphs: Vec<ObfCandidate>,
+}
+
+impl ObfPool {
+    /// The stand-ins for a glyph `advance` ems wide (`start`, `len`): those within
+    /// [`OBF_NEAR`] of the nearest one's advance, so a glyph none is as wide as still
+    /// changes, and the next nearest while they are fewer than [`OBF_FEWEST`]. A glyph
+    /// narrower than that (a mark) has none, and is not drawn.
+    fn near(&self, advance: f32) -> (u32, u32) {
+        let g = &self.glyphs;
+        if g.is_empty() || advance.is_nan() || advance < OBF_NEAR {
+            return (0, 0);
+        }
+        let i = g.partition_point(|c| c.advance < advance);
+        let nearest = match (i.checked_sub(1), g.get(i)) {
+            (Some(b), Some(a)) if advance - g[b].advance <= a.advance - advance => g[b].advance,
+            (Some(b), None) => g[b].advance,
+            (_, Some(a)) => a.advance,
+            (None, None) => return (0, 0),
+        };
+        let mut lo = g.partition_point(|c| c.advance < nearest - OBF_NEAR);
+        let mut hi = g.partition_point(|c| c.advance <= nearest + OBF_NEAR);
+        while hi - lo < OBF_FEWEST && (lo > 0 || hi < g.len()) {
+            let below = lo.checked_sub(1).map(|i| advance - g[i].advance);
+            let above = g.get(hi).map(|c| c.advance - advance);
+            match (below, above) {
+                (Some(b), Some(a)) if b <= a => lo -= 1,
+                (Some(_), None) => lo -= 1,
+                _ => hi += 1,
+            }
+        }
+        (lo as u32, (hi - lo) as u32)
+    }
+
+    /// All its stand-ins, by advance.
+    pub fn glyphs(&self) -> &[ObfCandidate] {
+        &self.glyphs
+    }
+}
+
+/// An obfuscated glyph of a [`Line`]: each frame it is drawn as one of its stand-ins
+/// (`pool`'s from `start`, `len` of them), centred in its own advance, so the line
+/// neither moves nor changes width.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObfGlyph {
+    /// Its place in the line's glyphs.
+    pub index: u32,
+    /// Its own advance, in pixels at the line's size.
+    pub advance: f32,
+    pub pool: Arc<ObfPool>,
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ObfGlyph {
+    /// Its stand-ins.
+    pub fn stand_ins(&self) -> &[ObfCandidate] {
+        let s = self.start as usize;
+        &self.pool.glyphs[s..s + self.len as usize]
+    }
+}
+
+/// How obfuscated text is drawn (`--obfuscated`): changing every frame as vanilla's
+/// does, held on one pick, or as plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObfMode {
+    Animated = 0,
+    Still = 1,
+    Off = 2,
+}
+
+static OBF_MODE: AtomicU8 = AtomicU8::new(ObfMode::Animated as u8);
+
+/// Sets how obfuscated text is drawn, for the whole process.
+pub fn obf_set_mode(mode: ObfMode) {
+    OBF_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// How obfuscated text is drawn.
+pub fn obf_mode() -> ObfMode {
+    match OBF_MODE.load(Ordering::Relaxed) {
+        0 => ObfMode::Animated,
+        1 => ObfMode::Still,
+        _ => ObfMode::Off,
+    }
+}
+
+/// Where a run of random numbers starts for `seed` (splitmix64; never zero).
+fn obf_start(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) | 1
 }
 
 /// Where a glyph is in the atlas.
@@ -873,12 +1127,23 @@ pub struct GlyphQuad {
 }
 
 /// Glyph quads for one frame.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TextList {
     quads: Vec<GlyphQuad>,
     clip: crate::Clip,
     /// Glyphs left out because the atlas doesn't have them yet.
     missing: Vec<(FaceId, u16)>,
+    /// The numbers obfuscated glyphs are picked by (xorshift64): drawn on from one frame
+    /// to the next, as vanilla's `Font.random` is.
+    obf_random: u64,
+    /// How obfuscated text is drawn ([`obf_mode`] as the frame began).
+    obf_mode: ObfMode,
+}
+
+impl Default for TextList {
+    fn default() -> TextList {
+        TextList::new()
+    }
 }
 
 impl TextList {
@@ -887,13 +1152,43 @@ impl TextList {
             quads: Vec::with_capacity(256),
             clip: crate::Clip::NONE,
             missing: Vec::new(),
+            obf_random: obf_start(0),
+            obf_mode: obf_mode(),
         }
     }
 
+    /// Empties the list for the next frame. Obfuscated text picks anew, unless it is
+    /// held (`--obfuscated still`).
     pub fn clear(&mut self) {
         self.quads.clear();
         self.clip = crate::Clip::NONE;
         self.missing.clear();
+        self.obf_mode = obf_mode();
+        if self.obf_mode == ObfMode::Still {
+            self.obf_random = obf_start(0);
+        }
+    }
+
+    /// Obfuscated text drawn from now on picks by `seed`: the same seed and the same
+    /// text draw the same glyphs.
+    pub fn obf_seed(&mut self, seed: u64) {
+        let held = self.obf_mode == ObfMode::Still;
+        self.obf_random = obf_start(if held { 0 } else { seed });
+    }
+
+    /// With Reduce Motion on: obfuscated text drawn from now on changes only
+    /// [`OBF_REDUCED_RATE`] times a second, by `time` (seconds).
+    pub fn obf_reduce_motion(&mut self, time: f64) {
+        self.obf_seed((time * OBF_REDUCED_RATE).floor() as u64);
+    }
+
+    /// The next number below `below` (more than 0) for picking obfuscated glyphs.
+    fn obf_next(&mut self, below: u32) -> u32 {
+        let r = &mut self.obf_random;
+        *r ^= *r << 13;
+        *r ^= *r >> 7;
+        *r ^= *r << 17;
+        (*r % u64::from(below)) as u32
     }
 
     /// The glyphs left out since the last clear because the atlas doesn't have them yet
@@ -969,16 +1264,40 @@ impl TextList {
     ) {
         let size = line.size * scale;
         let range = (RANGE / EM_TEXELS) as f32 * size;
-        for g in &line.glyphs {
-            let slot = match atlas.known(g.key()) {
+        let mut obf = match self.obf_mode {
+            ObfMode::Off => &[][..],
+            _ => &line.obf[..],
+        };
+        for (i, g) in line.glyphs.iter().enumerate() {
+            // An obfuscated glyph is one of its stand-ins, centred in its advance.
+            let mut stand_in = None;
+            let (key, dx) = match obf.split_first() {
+                Some((o, rest)) if o.index as usize == i => {
+                    obf = rest;
+                    if o.len == 0 {
+                        continue;
+                    }
+                    let c = o.stand_ins()[self.obf_next(o.len) as usize];
+                    stand_in = Some(o);
+                    (c.key(), 0.5 * (o.advance - c.advance * line.size))
+                }
+                _ => (g.key(), 0.0),
+            };
+            let slot = match atlas.known(key) {
                 Known::Slot(s) => s,
                 Known::Blank => continue,
                 Known::Unknown => {
-                    self.missing.push(g.key());
+                    // All of a glyph's stand-ins are asked for at once: they are few.
+                    match stand_in {
+                        Some(o) => self
+                            .missing
+                            .extend(o.stand_ins().iter().map(ObfCandidate::key)),
+                        None => self.missing.push(key),
+                    }
                     continue;
                 }
             };
-            let (gx, gy) = (g.x, g.y);
+            let (gx, gy) = (g.x + dx, g.y);
             let [px0, py0, px1, py1] = slot.plane.map(|v| v * size);
             let (ox, oy) = (x + gx * scale, y + gy * scale);
             self.quads.push(GlyphQuad {
@@ -1710,6 +2029,237 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
             .collect();
         let full = crate::Clip::NONE.opacity;
         assert_eq!(left, [(100.0, full), (0.0, 0.5 * full), (90.0, 0.5 * full)]);
+    }
+
+    fn obf_style(size: f32) -> TextStyle {
+        TextStyle {
+            size,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        }
+    }
+
+    /// Where an obfuscated glyph's stand-in `c` is drawn: centred in the glyph's advance.
+    fn stand_in_rect(atlas: &GlyphAtlas, line: &Line, o: &ObfGlyph, c: &ObfCandidate) -> [f32; 4] {
+        let g = line.glyphs[o.index as usize];
+        let slot = atlas.get(c.key()).expect("in the atlas");
+        let x = g.x + 0.5 * (o.advance - c.advance * line.size);
+        let [x0, y0, x1, y1] = slot.plane.map(|v| v * line.size);
+        [x + x0, g.y + y0, x + x1, g.y + y1]
+    }
+
+    /// Obfuscated text is set as the text itself; each glyph but a space's is drawn as one
+    /// of its font's glyphs of about its advance (at least four to pick from), centred in
+    /// its own advance; a seed picks the same ones again, and the next frame others.
+    #[test]
+    fn obfuscated_glyphs_are_others_of_their_advance_and_the_line_stays() {
+        let fonts = Fonts::nunito(&[Weight::REGULAR]);
+        let style = obf_style(20.0);
+        let text = "Hidden words, AVWm il!";
+        let plain = fonts.shape(text, style);
+        let line = fonts.obf_shape(text, style);
+        assert_eq!((&line.glyphs, line.width), (&plain.glyphs, plain.width));
+        assert!(plain.obf.is_empty());
+        let spaces = text.matches(' ').count();
+        assert_eq!(line.obf.len(), line.glyphs.len() - spaces);
+        let mut atlas = GlyphAtlas::new(1024);
+        for o in &line.obf {
+            let own = line.glyphs[o.index as usize];
+            let ins = o.stand_ins();
+            assert!(ins.len() >= OBF_FEWEST, "{o:?}");
+            // (Its advance in the line is kerned: the nearest stand-in may be another's.)
+            let near = |c: &ObfCandidate| {
+                (c.advance * 20.0 - o.advance).abs() <= 2.0 * OBF_NEAR * 20.0 + 1e-4
+            };
+            assert!(ins.len() == OBF_FEWEST || ins.iter().all(near), "{o:?}");
+            // (One at least is about as wide, Nunito's ASCII being as varied as it is.)
+            let about = |c: &ObfCandidate| (c.advance * 20.0 - o.advance).abs() <= OBF_NEAR * 20.0;
+            assert!(ins.iter().any(about), "{o:?}");
+            assert!(ins.iter().all(|c| c.face == own.face));
+            assert!(atlas.add_many(
+                &fonts,
+                &ins.iter().map(ObfCandidate::key).collect::<Vec<_>>()
+            ));
+        }
+        let draw = |list: &mut TextList| {
+            list.line(&atlas, &line, 0.0, 0.0, [1.0; 4]);
+            let q: Vec<[f32; 4]> = list.quads().iter().map(|q| q.rect).collect();
+            list.clear();
+            q
+        };
+        let mut list = TextList::new();
+        list.obf_mode = ObfMode::Animated;
+        list.obf_seed(7);
+        let first = draw(&mut list);
+        assert_eq!(first.len(), line.obf.len());
+        assert!(list.take_missing().is_empty());
+        for (q, o) in first.iter().zip(&line.obf) {
+            let at = |c: &ObfCandidate| stand_in_rect(&atlas, &line, o, c);
+            assert!(o.stand_ins().iter().any(|c| at(c) == *q), "{q:?}");
+        }
+        // The same seed, the same glyphs; the next frame, others.
+        list.obf_seed(7);
+        assert_eq!(draw(&mut list), first);
+        let next = draw(&mut list);
+        assert_ne!(next, first);
+        list.obf_seed(8);
+        assert_ne!(draw(&mut list), first);
+        // Held: whatever the seed, the same; off: the text itself.
+        list.obf_mode = ObfMode::Still;
+        list.obf_seed(9);
+        let held = draw(&mut list);
+        list.obf_mode = ObfMode::Still;
+        list.obf_seed(10);
+        assert_eq!(draw(&mut list), held);
+        list.obf_mode = ObfMode::Off;
+        let mut atlas_plain = atlas.clone();
+        atlas_plain.add_text(&fonts, Weight::REGULAR, text);
+        list.line(&atlas_plain, &line, 0.0, 0.0, [1.0; 4]);
+        let off: Vec<[f32; 4]> = list.quads().iter().map(|q| q.rect).collect();
+        list.clear();
+        list.obf_mode = ObfMode::Off;
+        list.line(&atlas_plain, &plain, 0.0, 0.0, [1.0; 4]);
+        assert_eq!(list.quads().iter().map(|q| q.rect).collect::<Vec<_>>(), off);
+    }
+
+    /// Over many frames each glyph is drawn as many of its stand-ins, each now and then.
+    #[test]
+    fn obfuscated_glyphs_take_each_stand_in_in_turn() {
+        let fonts = Fonts::nunito(&[Weight::REGULAR]);
+        let line = fonts.obf_shape("o", obf_style(20.0));
+        let o = &line.obf[0];
+        let mut atlas = GlyphAtlas::new(1024);
+        atlas.add_many(
+            &fonts,
+            &o.stand_ins()
+                .iter()
+                .map(ObfCandidate::key)
+                .collect::<Vec<_>>(),
+        );
+        let mut list = TextList::new();
+        list.obf_mode = ObfMode::Animated;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..400 {
+            list.line(&atlas, &line, 0.0, 0.0, [1.0; 4]);
+            seen.insert(list.quads()[0].uv.map(f32::to_bits));
+            list.clear();
+            list.obf_mode = ObfMode::Animated;
+        }
+        assert_eq!(seen.len(), o.len as usize);
+    }
+
+    /// Glyphs not in the atlas yet ask for all their stand-ins at once, and draw nothing
+    /// meanwhile (not the hidden text); a mark has no stand-in and is not drawn.
+    #[test]
+    fn obfuscated_glyphs_ask_for_their_stand_ins_and_marks_go() {
+        let fonts = Fonts::nunito(&[Weight::REGULAR]);
+        let line = fonts.obf_shape("e", obf_style(20.0));
+        let mut atlas = GlyphAtlas::new(1024);
+        let mut list = TextList::new();
+        list.line(&atlas, &line, 0.0, 0.0, [1.0; 4]);
+        assert!(list.quads().is_empty());
+        let mut wanted: Vec<_> = line.obf[0]
+            .stand_ins()
+            .iter()
+            .map(ObfCandidate::key)
+            .collect();
+        wanted.sort_unstable();
+        assert_eq!(list.take_missing(), wanted);
+        atlas.add_many(&fonts, &wanted);
+        list.clear();
+        list.line(&atlas, &line, 0.0, 0.0, [1.0; 4]);
+        assert_eq!(list.quads().len(), 1);
+        assert!(list.take_missing().is_empty());
+        // A combining mark set as a glyph of its own has no advance: no stand-in.
+        let marked = fonts.obf_shape("x\u{301}", obf_style(20.0));
+        assert_eq!(marked.glyphs.len(), 2);
+        let ins: Vec<u32> = marked.obf.iter().map(|o| o.len).collect();
+        assert!(ins[0] >= 4 && ins[1] == 0, "{ins:?}");
+        // Spaces are left be.
+        let spaced = fonts.obf_shape("a b", obf_style(20.0));
+        let at: Vec<u32> = spaced.obf.iter().map(|o| o.index).collect();
+        assert_eq!(at, [0, 2]);
+    }
+
+    /// A glyph's stand-ins: those within a sixteenth of an em of the nearest one's
+    /// advance, and at least four.
+    #[test]
+    fn stand_ins_are_the_nearest_advances() {
+        let pool = ObfPool {
+            family: FaceId::Nunito(Weight::REGULAR),
+            glyphs: [0.4, 0.45, 0.5, 0.52, 0.54, 0.56, 0.6, 0.7]
+                .iter()
+                .enumerate()
+                .map(|(i, &advance)| ObfCandidate {
+                    advance,
+                    face: FaceId::Nunito(Weight::REGULAR),
+                    id: i as u16,
+                })
+                .collect(),
+        };
+        // Within a sixteenth of the nearest (0.52, the narrower of two as near).
+        assert_eq!(pool.near(0.53), (2, 4));
+        assert_eq!(pool.near(0.57), (2, 5));
+        // Fewer than four so near: the next nearest, either side.
+        assert_eq!(pool.near(0.47), (0, 4));
+        assert_eq!(pool.near(0.7), (4, 4));
+        assert_eq!(pool.near(2.0), (4, 4));
+        // A mark: none.
+        assert_eq!(pool.near(0.01), (0, 0));
+        assert_eq!(pool.near(f32::NAN), (0, 0));
+        // As near either side: the narrower's.
+        let tie = ObfPool {
+            glyphs: [0.375, 0.4375, 0.46875, 0.5, 0.75, 0.78125, 0.8125, 0.875]
+                .iter()
+                .map(|&advance| ObfCandidate {
+                    advance,
+                    ..pool.glyphs[0]
+                })
+                .collect(),
+            ..pool
+        };
+        assert_eq!(tie.near(0.625), (1, 4));
+        let few = ObfPool {
+            glyphs: pool.glyphs[..2].to_vec(),
+            ..pool
+        };
+        assert_eq!(few.near(0.9), (0, 2));
+    }
+
+    /// In Unifont, the stand-ins are Unifont's glyphs (in plane 0), at vanilla's advances.
+    #[test]
+    fn unifont_text_is_obfuscated_with_unifonts_glyphs() {
+        let fonts = Fonts::with_chain(
+            &[Weight::REGULAR],
+            Chain {
+                system: None,
+                unifont: Some(unifont()),
+            },
+        );
+        let line = fonts.obf_shape("\u{1D00}", obf_style(16.0));
+        let regular = FaceId::Unifont {
+            plane: 0,
+            bold: false,
+        };
+        assert_eq!(line.glyphs[0].key(), (regular, 0x1D00));
+        // The ring 'A' is as wide; the 'a', a unit narrower, is the next nearest.
+        let keys: Vec<_> = line.obf[0]
+            .stand_ins()
+            .iter()
+            .map(ObfCandidate::key)
+            .collect();
+        assert_eq!(keys, [(regular, 0x61), (regular, 0x41)]);
+        assert_eq!(
+            line.obf[0].advance,
+            unifont::advance(unifont(), 'A', false) * 16.0
+        );
+        let pool: Vec<_> = line.obf[0]
+            .pool
+            .glyphs()
+            .iter()
+            .map(ObfCandidate::key)
+            .collect();
+        assert_eq!(pool, [(regular, 0x61), (regular, 0x41)]);
     }
 
     /// Each character's advance as its line is set: they add up to the line's width, a

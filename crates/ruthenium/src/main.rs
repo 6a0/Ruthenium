@@ -216,6 +216,11 @@ With no command, opens the game window. Options:
                          CJK, symbols) from the system's fonts and then the game's
                          Unifont (on, the default), from Unifont alone (unifont), or
                          leave it out (off), to measure the fonts' loading against
+  --obfuscated <on|still|off>
+                         how the menus draw obfuscated text (§k): its characters
+                         changing every frame as vanilla's do (on, the default), held
+                         on one pick (still), or as plain text (off), to measure its
+                         cost against
   --check-packets <on|off>
                          whether every packet sent is checked against vanilla's order
                          and the violations printed (on in development builds, off in

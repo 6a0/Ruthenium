@@ -475,6 +475,15 @@ impl Options {
                         v => return Err(format!("--font-fallback: not on, unifont or off: {v}")),
                     }
                 }
+                "--obfuscated" => {
+                    use ruthenium_ui::text::{ObfMode, obf_set_mode};
+                    match value("on, still or off")?.as_str() {
+                        "on" => obf_set_mode(ObfMode::Animated),
+                        "still" => obf_set_mode(ObfMode::Still),
+                        "off" => obf_set_mode(ObfMode::Off),
+                        v => return Err(format!("--obfuscated: not on, still or off: {v}")),
+                    }
+                }
                 // A process-wide switch (`ruthenium_sim::packet_check`), set as it is read.
                 "--check-packets" => match value("on or off")?.as_str() {
                     "on" => ruthenium_sim::packet_check::set_enabled(true),

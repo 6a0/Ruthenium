@@ -5,7 +5,9 @@
 //!
 //! A message of the day is broken into lines by the width of its column, as vanilla's
 //! `font.split` does, and its first two show; its words are measured as they are drawn,
-//! a word set in a fallback font as that font sets it.
+//! a word set in a fallback font as that font sets it. Obfuscated text (`§k`) in a
+//! message, a player count or a name in the player sample changes as it is drawn: every
+//! frame as vanilla's does, or three times a second with Reduce Motion on.
 //!
 //! The pointer on a saved server's row shows over its icon what a click there does
 //! (`OnlineServerEntry`): join on the right half, move the server up or down the list on
@@ -241,7 +243,14 @@ fn runs(fonts: &Fonts, scale: &UiScale, t: &StyledText, size: f32, default: [f32
         .iter()
         .filter(|s| !s.text.is_empty())
         .map(|s| Run {
-            text: Text::new(fonts, &s.text, scale, size, weight(&s.style), 0.0),
+            text: Text::obf_new(
+                fonts,
+                &s.text,
+                scale,
+                size,
+                weight(&s.style),
+                s.style.obfuscated,
+            ),
             color: span_color(&s.style, default),
             underline: s.style.underlined,
             strike: s.style.strikethrough,
@@ -271,7 +280,7 @@ fn char_runs(
             let style = run[0].1;
             let text: String = run.iter().map(|c| c.0).collect();
             Run {
-                text: Text::new(fonts, &text, scale, size, weight(&style), 0.0),
+                text: Text::obf_new(fonts, &text, scale, size, weight(&style), style.obfuscated),
                 color: span_color(&style, default),
                 underline: style.underlined,
                 strike: style.strikethrough,
@@ -802,6 +811,9 @@ impl ServerListScreen {
         time: f64,
     ) {
         let s = &self.scale;
+        if self.list.reduce_motion() {
+            text.obf_reduce_motion(time);
+        }
         if let Some(atlas) = atlas {
             let title = Rect {
                 x: 0.0,
@@ -1769,6 +1781,66 @@ mod tests {
         assert_eq!(screen.motd_splits, 8);
     }
 
+    /// Obfuscated text in a message, a player count and the player sample changes from
+    /// frame to frame and stays where it is; with Reduce Motion, three times a second.
+    #[test]
+    fn obfuscated_text_changes_as_it_is_drawn_and_stays_in_place() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = ServerListScreen::new(UiScale::new(1600, 900), &fonts);
+        let motd = StyledText::literal("Hello §kSecret words§r here", Style::default());
+        let plain = StyledText::literal("Hello Secret words here", Style::default());
+        let status = StyledText::literal("§k12§r / 20", Style::default());
+        let players = [StyledText::literal("§kHidden", Style::default())];
+        let view = |motd| RowView {
+            name: "x",
+            motd,
+            status: &status,
+            players: &players,
+            ping: Ping::Latency(20),
+            icon: None,
+        };
+        screen.set_rows(&fonts, &[view(&plain)]);
+        let plain_w = runs_width(&screen.rows[0].motd[0], &screen.scale);
+        screen.set_rows(&fonts, &[view(&motd)]);
+        let row = &screen.rows[0];
+        assert_eq!(runs_width(&row.motd[0], &screen.scale), plain_w);
+        let obf: Vec<usize> = row.motd[0].iter().map(|r| r.text.line.obf.len()).collect();
+        assert_eq!(obf, [0, "Secretwords".len(), 0]);
+        assert_eq!(row.status[0].text.line.obf.len(), 2);
+        assert_eq!(row.players[0][0].text.line.obf.len(), 6);
+        // The player sample shows.
+        let r = screen.list.row_rect(0);
+        let at = screen.status_rect(&screen.rows[0], r);
+        screen.pointer(Some((at.x + 2.0, at.y + 0.5 * at.h)));
+        let mut atlas = GlyphAtlas::new(2048);
+        let mut text = TextList::new();
+        let frame = |text: &mut TextList, atlas: &GlyphAtlas, screen: &ServerListScreen, time| {
+            text.clear();
+            screen.draw(&mut ShapeList::new(), text, Some(atlas), time);
+            text.quads()
+                .iter()
+                .map(|q| (q.rect, q.uv))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..4 {
+            frame(&mut text, &atlas, &screen, 0.0);
+            atlas.add_many(&fonts, &text.take_missing());
+        }
+        let a = frame(&mut text, &atlas, &screen, 0.0);
+        assert!(text.take_missing().is_empty());
+        let b = frame(&mut text, &atlas, &screen, 0.0);
+        assert_eq!(a.len(), b.len());
+        let changed = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        // Of the 19 obfuscated glyphs most change; nothing else does.
+        assert!(changed > 8, "{changed}");
+        let same: Vec<_> = a.iter().filter(|q| b.contains(q)).collect();
+        assert!(same.len() >= a.len() - 19, "{} of {}", same.len(), a.len());
+        // Reduce Motion: the same within a third of a second, others after it.
+        screen.list.set_reduce_motion(true);
+        let c = frame(&mut text, &atlas, &screen, 10.0);
+        assert_eq!(frame(&mut text, &atlas, &screen, 10.2), c);
+        assert_ne!(frame(&mut text, &atlas, &screen, 10.4), c);
+    }
     /// A stretch of a message is measured in whole words, as they are set, and ends at a
     /// newline.
     #[test]

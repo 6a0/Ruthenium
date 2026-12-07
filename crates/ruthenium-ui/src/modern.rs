@@ -807,6 +807,32 @@ impl Text {
         }
     }
 
+    /// Like [`Text::new`], drawn obfuscated (`§k`) if `obfuscated` says so
+    /// ([`Fonts::obf_shape`]): as wide as the text, its glyphs changing as it is drawn.
+    pub(crate) fn obf_new(
+        fonts: &Fonts,
+        text: &str,
+        scale: &UiScale,
+        size: f32,
+        weight: Weight,
+        obfuscated: bool,
+    ) -> Text {
+        if !obfuscated {
+            return Text::new(fonts, text, scale, size, weight, 0.0);
+        }
+        let px = size * scale.px;
+        let style = TextStyle {
+            size: px,
+            weight,
+            tracking: 0.0,
+        };
+        Text {
+            cap: fonts.cap_height(weight) * px,
+            line: fonts.obf_shape(text, style),
+            ink: None,
+        }
+    }
+
     /// Centred by its ink from now on, not by its advance and capitals: for a mark (an
     /// arrow) that sits off the capitals' middle.
     pub(crate) fn ink_centred(mut self, fonts: &Fonts) -> Text {
