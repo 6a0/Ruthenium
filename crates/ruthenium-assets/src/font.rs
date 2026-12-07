@@ -236,6 +236,8 @@ pub struct Font {
     /// character (`FontSet`'s glyph cache, made at load): asking thousands of providers
     /// for every character of every frame's text would be the frame's whole time.
     first: Option<HashMap<u32, u32>>,
+    /// The font options its providers were chosen by.
+    options: FontOptions,
     /// What could not be read.
     pub warnings: Vec<String>,
 }
@@ -248,10 +250,39 @@ impl std::fmt::Debug for Font {
     }
 }
 
+/// The font options (`FontOption`): Force Unicode Font (`uniform`) and Japanese Glyph
+/// Variants (`jp`). A provider's `filter` keeps it only where each option it names is
+/// as it says (`FontOption.Filter.apply`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FontOptions {
+    pub uniform: bool,
+    pub jp: bool,
+}
+
+impl FontOptions {
+    /// Whether a provider with `filter` is used (an option it doesn't know is never set).
+    fn keep(self, filter: &serde_json::Map<String, Value>) -> bool {
+        filter.iter().all(|(option, wanted)| {
+            let set = match option.as_str() {
+                "uniform" => self.uniform,
+                "jp" => self.jp,
+                _ => false,
+            };
+            wanted.as_bool() == Some(set)
+        })
+    }
+}
+
 impl Font {
     /// The font `id` (`minecraft:default`), as it is with no font option set.
     pub fn load(res: &Resources, id: &Id) -> Font {
+        Font::load_with(res, id, FontOptions::default())
+    }
+
+    /// The font `id` with the font options `options` (`FontManager.updateOptions`).
+    pub fn load_with(res: &Resources, id: &Id, options: FontOptions) -> Font {
         let mut font = Font {
+            options,
             providers: Vec::new(),
             limits: *res.limits(),
             glyphs: 0,
@@ -312,6 +343,7 @@ impl Font {
     #[doc(hidden)]
     pub fn of_glyphs(glyphs: impl IntoIterator<Item = (char, Glyph)>) -> Font {
         let mut font = Font {
+            options: FontOptions::default(),
             providers: vec![Arc::new(Provider::Fixed(
                 glyphs.into_iter().map(|(c, g)| (u32::from(c), g)).collect(),
             ))],
@@ -404,10 +436,7 @@ impl Font {
         within: &mut Vec<Id>,
         read: &mut HashMap<Id, Vec<Arc<Provider>>>,
     ) -> Result<(), String> {
-        // Every option is off.
-        let wanted = p["filter"]
-            .as_object()
-            .is_none_or(|f| f.values().all(|v| v.as_bool() == Some(false)));
+        let wanted = p["filter"].as_object().is_none_or(|f| self.options.keep(f));
         if !wanted {
             return Ok(());
         }
@@ -570,6 +599,7 @@ impl Font {
             &|| false,
         )?;
         let mut font = Font {
+            options: FontOptions::default(),
             providers: vec![Arc::new(Provider::Unihex(Arc::new(unihex)))],
             limits: Limits::trusted(),
             glyphs: 0,
@@ -1047,6 +1077,23 @@ mod tests {
         assert_eq!(font.glyph('F').advance, 2.0);
         // The circle is said and cut.
         assert_eq!(font.warnings.len(), 1);
+        // Force Unicode Font on: the uniform provider is in, the one wanting it off out.
+        let uniform = FontOptions {
+            uniform: true,
+            jp: false,
+        };
+        let font = Font::load_with(&res, &default(), uniform);
+        assert_eq!(font.glyph('D').advance, 1.0);
+        assert_eq!(font.glyph('E').advance, 5.0);
+        assert_eq!(font.glyph('F'), Glyph::MISSING);
+        // Japanese Glyph Variants on alone: neither filtered provider is in.
+        let jp = FontOptions {
+            uniform: false,
+            jp: true,
+        };
+        let font = Font::load_with(&res, &default(), jp);
+        assert_eq!(font.glyph('E'), Glyph::MISSING);
+        assert_eq!(font.glyph('F'), Glyph::MISSING);
     }
 
     #[test]

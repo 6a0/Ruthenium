@@ -34,7 +34,7 @@ pub mod zip;
 
 pub use animation::AtlasAnimations;
 pub use atlas::{ATLASES, Atlas, AtlasDef, AtlasOptions};
-pub use font::Font;
+pub use font::{Font, FontOptions};
 pub use id::Id;
 pub use image::Image;
 pub use limits::{Budget, Limits};
