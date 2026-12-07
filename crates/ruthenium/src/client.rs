@@ -479,6 +479,11 @@ impl Options {
                         v => return Err(format!("--font-fallback: not on, unifont or off: {v}")),
                     }
                 }
+                "--glyph-overlaps" => match value("on or off")?.as_str() {
+                    "on" => ruthenium_ui::text::overlap::set_enabled(true),
+                    "off" => ruthenium_ui::text::overlap::set_enabled(false),
+                    v => return Err(format!("--glyph-overlaps: not on or off: {v}")),
+                },
                 "--obfuscated" => {
                     use ruthenium_ui::text::{ObfMode, obf_set_mode};
                     match value("on, still or off")?.as_str() {

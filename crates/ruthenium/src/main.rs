@@ -217,6 +217,11 @@ With no command, opens the game window. Options:
                          CJK, symbols) from the system's fonts and then the game's
                          Unifont (on, the default), from Unifont alone (unifont), or
                          leave it out (off), to measure the fonts' loading against
+  --glyph-overlaps <on|off>
+                         whether the system fonts' glyphs have the parts of their
+                         contours that lie inside others cut away before their
+                         distance fields are made (on, the default), or are made as
+                         they are (off), to measure the cutting's cost against
   --obfuscated <on|still|off>
                          how the menus draw obfuscated text (§k): its characters
                          changing every frame as vanilla's do (on, the default), held
