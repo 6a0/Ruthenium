@@ -13,6 +13,7 @@ pub mod hub;
 pub mod hud_editor;
 pub mod hud_panel;
 pub mod item_picker;
+pub mod language;
 pub mod list;
 pub mod packs;
 pub mod pause;
@@ -30,6 +31,7 @@ pub use hub::{HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec};
 pub use hud_editor::{HudEditorBar, HudEditorButton};
 pub use hud_panel::{Arrange, GRID_SIZES, HudPanel, HudPanelEvent, HudPanelSpec, PanelModule};
 pub use item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
+pub use language::{LanguageEvent, LanguageKey, LanguageScreen};
 pub use list::ScrollList;
 pub use packs::{Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Side};
 pub use pause::PauseScreen;
@@ -971,8 +973,8 @@ impl TitleScreen {
     pub fn new(scale: UiScale, fonts: &Fonts, version: &str) -> TitleScreen {
         let entries = [
             ("Multiplayer", Action::Multiplayer),
-            ("Settings", Action::Settings),
-            ("Quit", Action::Quit),
+            ("Options...", Action::Settings),
+            ("Quit Game", Action::Quit),
         ];
         let n = entries.len() as f32;
         let column = n * Self::BUTTON_HEIGHT + (n - 1.0) * Self::GAP;
@@ -1006,7 +1008,10 @@ impl TitleScreen {
             .collect();
         let labels = buttons
             .iter()
-            .map(|b| Text::new(fonts, b.label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01))
+            .map(|b| {
+                let label = crate::lang::label(b.label);
+                Text::new(fonts, &label, &scale, LABEL_SIZE, Weight::SEMIBOLD, 0.01)
+            })
             .collect();
         let mut title = TitleScreen {
             version: Text::new(fonts, version, &scale, SMALL_SIZE, Weight::MEDIUM, 0.02),
