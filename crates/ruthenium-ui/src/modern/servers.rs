@@ -4,16 +4,17 @@
 //! below. Hovering a player count shows who is online, as the server tells.
 //!
 //! A message of the day is broken into lines by the width of its column, as vanilla's
-//! `font.split` does, and its first two show. The pointer on a saved server's row shows
-//! over its icon what a click there does (`OnlineServerEntry`): join on the right half,
-//! move the server up or down the list on the left quarters; Shift with Up or Down moves
-//! the selected one. A moved row slides to its new place.
+//! `font.split` does, and its first two show; its words are measured as they are drawn,
+//! a word set in a fallback font as that font sets it.
+//!
+//! The pointer on a saved server's row shows over its icon what a click there does
+//! (`OnlineServerEntry`): join on the right half, move the server up or down the list on
+//! the left quarters; Shift with Up or Down moves the selected one. A moved row slides to
+//! its new place.
 //!
 //! The screen keeps layout, shaped text, scrolling, selection and hover; the client keeps
 //! the servers and their ping results and hands them over as [`RowView`]s whenever they
 //! change.
-
-use std::collections::HashMap;
 
 use ruthenium_protocol::text::{Style, StyledText};
 
@@ -23,8 +24,8 @@ use super::{
     draw_button, draw_focus_ring, mix,
 };
 use crate::Clip;
-use crate::split::split_lines;
-use crate::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
+use crate::split::measure_split_lines;
+use crate::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight, fallback};
 
 /// How a server's ping is going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,8 +119,6 @@ const MOTD_SIZE: f32 = 14.5;
 const MOTD_LINE: f32 = 19.0;
 /// The most lines of a message that show (`OnlineServerEntry.extractContent`).
 const MOTD_LINES: usize = 2;
-/// Characters' widths kept for breaking messages into lines, at most.
-const MAX_WIDTHS: usize = 4096;
 /// The time constant of a moved row's slide to its new place (seconds).
 const SLIDE_TAU: f32 = 0.08;
 /// Over the icon while the pointer is on the row, and a mark at rest and lit (as the
@@ -138,11 +137,23 @@ struct Run {
     strike: bool,
 }
 
+/// What a row's message lines were made from: they are made again only when one of
+/// these changes.
+#[derive(Debug, Clone, PartialEq)]
+struct MotdKey {
+    motd: StyledText,
+    /// The column's width (UI units), the pixels to a unit, the fallback fonts' revision.
+    max: f32,
+    px: f32,
+    fonts: u32,
+}
+
 #[derive(Debug, Clone)]
 struct Row {
     name: Text,
     initial: Text,
     motd: Vec<Vec<Run>>,
+    motd_key: Option<MotdKey>,
     status: Vec<Run>,
     players: Vec<Vec<Run>>,
     latency: Option<Text>,
@@ -269,6 +280,52 @@ fn char_runs(
         .collect()
 }
 
+/// How a message's characters in `style` are set, at `px` pixels to the UI unit.
+fn motd_style(style: &Style, px: f32) -> TextStyle {
+    TextStyle {
+        size: MOTD_SIZE * px,
+        weight: weight(style),
+        tracking: 0.0,
+    }
+}
+
+/// Into `out`, the advances (UI units) of at least the first `n` characters of `rest`
+/// (or up to its first newline, or all) as a line of a message from `rest`'s start sets
+/// them: in runs of one style, as [`char_runs`] draws it, and whole words, so a word is
+/// set in the font it is drawn in.
+fn measure_motd(fonts: &Fonts, px: f32, rest: &[(char, Style)], n: usize, out: &mut Vec<f32>) {
+    out.clear();
+    let mut end = n.min(rest.len());
+    while end < rest.len() && !rest[end].0.is_whitespace() {
+        end += 1;
+    }
+    let newline = rest[..end].iter().position(|c| c.0 == '\n');
+    let mut text = String::new();
+    for run in rest[..newline.unwrap_or(end)].chunk_by(|a, b| a.1 == b.1) {
+        text.clear();
+        text.extend(run.iter().map(|c| c.0));
+        let from = out.len();
+        fonts.measure_advances(&text, motd_style(&run[0].1, px), out);
+        for a in &mut out[from..] {
+            *a /= px;
+        }
+    }
+    // The newline ends the line: the splitter sees it, with nothing measured after.
+    if newline.is_some() {
+        out.push(0.0);
+    }
+}
+
+/// How wide (UI units) [`char_runs`] draws a line of a message.
+fn drawn_width(fonts: &Fonts, px: f32, line: &[(char, Style)]) -> f32 {
+    line.chunk_by(|a, b| a.1 == b.1)
+        .map(|run| {
+            let text: String = run.iter().map(|c| c.0).collect();
+            fonts.shape(&text, motd_style(&run[0].1, px)).width / px
+        })
+        .sum()
+}
+
 /// `color` with its alpha times `k`.
 fn fade(color: [f32; 4], k: f32) -> [f32; 4] {
     [color[0], color[1], color[2], color[3] * k]
@@ -345,8 +402,9 @@ pub struct ServerListScreen {
     pointer: Option<(f32, f32)>,
     /// The marks over a hovered icon: join, up, down.
     marks: [Text; 3],
-    /// Characters' widths at one unit's size, by weight, for breaking messages.
-    widths: HashMap<(char, Weight), f32>,
+    /// How many messages have been broken into lines (tests).
+    #[cfg(test)]
+    motd_splits: usize,
 }
 
 /// The marks over a hovered icon: `›` (join), `ˆ` and `ˇ` (move up and down).
@@ -403,7 +461,8 @@ impl ServerListScreen {
             lan_tile: Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04),
             pointer: None,
             marks: marks(fonts, &scale),
-            widths: HashMap::new(),
+            #[cfg(test)]
+            motd_splits: 0,
         };
         screen.layout(scale, fonts);
         screen
@@ -474,10 +533,8 @@ impl ServerListScreen {
     /// A message is broken into lines by the width of its column in this layout.
     pub fn set_rows(&mut self, fonts: &Fonts, views: &[RowView<'_>]) {
         let s = self.scale;
-        let old = std::mem::take(&mut self.rows);
-        if self.widths.len() > MAX_WIDTHS {
-            self.widths.clear();
-        }
+        let mut old = std::mem::take(&mut self.rows);
+        let revision = fallback::revision();
         let mut rows = Vec::with_capacity(views.len());
         for (i, v) in views.iter().enumerate() {
             let initial: String = v
@@ -492,10 +549,32 @@ impl ServerListScreen {
                 });
             let status = runs(fonts, &s, v.status, 14.0, FAINT);
             let column = motd_width(self.list.area.w, runs_width(&status, &s));
+            // The message is broken into lines again only if it or its column changed.
+            let same = |k: &MotdKey| {
+                k.motd == *v.motd && k.max == column && k.px == s.px && k.fonts == revision
+            };
+            let kept = old
+                .get_mut(i)
+                .filter(|r| r.motd_key.as_ref().is_some_and(same))
+                .map(|r| (std::mem::take(&mut r.motd), r.motd_key.take()));
+            let (motd, motd_key) = kept.unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    self.motd_splits += 1;
+                }
+                let key = MotdKey {
+                    motd: v.motd.clone(),
+                    max: column,
+                    px: s.px,
+                    fonts: revision,
+                };
+                (self.motd_lines(fonts, v.motd, column), Some(key))
+            });
             rows.push(Row {
                 name: Text::new(fonts, v.name, &s, 17.0, Weight::SEMIBOLD, 0.0),
                 initial: Text::new(fonts, &initial, &s, 26.0, Weight::EXTRABOLD, 0.0),
-                motd: self.motd_lines(fonts, v.motd, column),
+                motd,
+                motd_key,
                 status,
                 players: v
                     .players
@@ -526,11 +605,10 @@ impl ServerListScreen {
 
     /// The first lines of a message no wider than `max` (UI units) in the list's font:
     /// vanilla's `font.split(motd, width)` (OnlineServerEntry, ServerSelectionList.java:307),
-    /// of which two show. Breaks keep each character's style, colours and all. Each
-    /// character is measured alone in the font that has it, so where a word is set in a
-    /// fallback font as a whole the line may come out a little wider or narrower than
-    /// measured; the column's clip still holds.
-    fn motd_lines(&mut self, fonts: &Fonts, motd: &StyledText, max: f32) -> Vec<Vec<Run>> {
+    /// of which two show. Breaks keep each character's style, colours and all. The
+    /// characters are measured as [`char_runs`] draws them (a word set in a fallback font
+    /// measured in it), and no line is drawn wider than `max`.
+    fn motd_lines(&self, fonts: &Fonts, motd: &StyledText, max: f32) -> Vec<Vec<Run>> {
         self.motd_split(fonts, motd, max)
             .iter()
             .map(|line| char_runs(fonts, &self.scale, line, MOTD_SIZE, MOTD_DEFAULT))
@@ -538,31 +616,20 @@ impl ServerListScreen {
     }
 
     /// [`Self::motd_lines`]' characters.
-    fn motd_split(
-        &mut self,
-        fonts: &Fonts,
-        motd: &StyledText,
-        max: f32,
-    ) -> Vec<Vec<(char, Style)>> {
+    fn motd_split(&self, fonts: &Fonts, motd: &StyledText, max: f32) -> Vec<Vec<(char, Style)>> {
         let chars: Vec<(char, Style)> = motd
             .spans
             .iter()
             .flat_map(|sp| sp.text.chars().map(move |c| (c, sp.style)))
             .collect();
-        let widths = &mut self.widths;
-        let lines = split_lines(&chars, max, MOTD_LINES, |c, style| {
-            let w = weight(style);
-            let unit = *widths.entry((c, w)).or_insert_with(|| {
-                let mut buf = [0; 4];
-                let style = TextStyle {
-                    size: 1.0,
-                    weight: w,
-                    tracking: 0.0,
-                };
-                fonts.shape(c.encode_utf8(&mut buf), style).width
-            });
-            MOTD_SIZE * unit
-        });
+        let px = self.scale.px;
+        let lines = measure_split_lines(
+            &chars,
+            max,
+            MOTD_LINES,
+            |rest, n, out| measure_motd(fonts, px, rest, n, out),
+            |line| drawn_width(fonts, px, line),
+        );
         lines.into_iter().map(|(line, _)| line).collect()
     }
 
@@ -1543,5 +1610,185 @@ mod tests {
         assert!(images.iter().all(|s| s.clip.rect[1] < s.rect[1]));
         // Buttons come last and are not clipped.
         assert_eq!(shapes.shapes().last().unwrap().clip, Clip::NONE);
+    }
+    /// The old measure: each character alone, in the font that has it.
+    fn split_alone(
+        screen: &ServerListScreen,
+        fonts: &Fonts,
+        motd: &StyledText,
+        max: f32,
+    ) -> Vec<Vec<(char, Style)>> {
+        let chars: Vec<(char, Style)> = motd
+            .spans
+            .iter()
+            .flat_map(|sp| sp.text.chars().map(move |c| (c, sp.style)))
+            .collect();
+        let px = screen.scale.px;
+        crate::split::split_lines(&chars, max, MOTD_LINES, |c, style| {
+            drawn_width(fonts, px, &[(c, *style)])
+        })
+        .into_iter()
+        .map(|l| l.0)
+        .collect()
+    }
+
+    /// Plain text in Nunito breaks where it did when each character was measured alone,
+    /// but where the kerning inside the words decides whether the last one fits: then
+    /// the line is the one that is drawn no wider than the column.
+    #[test]
+    fn plain_messages_break_as_before() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let screen = ServerListScreen::new(UiScale::new(1600, 900), &fonts);
+        let texts = [
+            format!("Hi §6{}", "golden words ".repeat(30)),
+            "The quick brown fox jumps over the lazy dog. ".repeat(4),
+            "§lBold words §rand plain ones, §ofifty-fifty§r: 12,345 players!".repeat(2),
+            "Supercalifragilisticexpialidocious-and-then-some-more-letters".into(),
+            "§aA world\n§bwith lines".into(),
+        ];
+        let px = screen.scale.px;
+        let alone_sum = |line: &[(char, Style)]| -> f32 {
+            line.iter().map(|c| drawn_width(&fonts, px, &[*c])).sum()
+        };
+        let (mut cases, mut kerned) = (0, 0);
+        for text in &texts {
+            let motd = StyledText::literal(text, Style::default());
+            for k in 0..60 {
+                let max = 120.0 + 7.3 * k as f32;
+                let new = screen.motd_split(&fonts, &motd, max);
+                let old = split_alone(&screen, &fonts, &motd, max);
+                cases += 1;
+                let Some(i) = (0..new.len().max(old.len())).find(|&i| new.get(i) != old.get(i))
+                else {
+                    continue;
+                };
+                kerned += 1;
+                let (a, b) = (&old[i], &new[i]);
+                let shown = |l: &[(char, Style)]| l.iter().map(|c| c.0).collect::<String>();
+                let at = format!("{text:?} at {max}: {:?} / {:?}", shown(a), shown(b));
+                if b.len() > a.len() {
+                    // A word more fits, kerned, than its letters alone said.
+                    assert!(drawn_width(&fonts, px, b) <= max, "{at}");
+                    assert!(alone_sum(b) > max, "{at}");
+                } else {
+                    // The line measured alone was drawn wider than the column.
+                    assert!(drawn_width(&fonts, px, a) > max, "{at}");
+                }
+            }
+        }
+        assert!(kerned * 20 < cases, "{kerned} of {cases}");
+    }
+
+    /// Small capitals, CJK, emoji and marks, each word set in the font that draws it:
+    /// every line is drawn no wider than its column, and is as full as it can be.
+    #[test]
+    fn messages_are_measured_as_they_are_drawn() {
+        let fonts = Fonts::new(&WEIGHTS);
+        use crate::text::Coverage;
+        let Some(system) = fallback::system().filter(|s| s.covering('\u{1D00}').is_some()) else {
+            eprintln!("no system font with small capitals; skipped");
+            return;
+        };
+        let screen = ServerListScreen::new(UiScale::new(1600, 900), &fonts);
+        let px = screen.scale.px;
+        let mut texts = vec![
+            "§bᴀʟᴇx ᴀɴᴅ ꜰʀɪᴇɴᴅꜱ §lᴘʟᴀʏ ʜᴇʀᴇ§r ".repeat(5),
+            "Welcome to ᴀʟᴇx's 😀 world! ".repeat(5),
+            "e\u{301}te\u{301} ca\u{300}fe\u{301} na\u{308}ive ".repeat(8),
+        ];
+        if system.covering('日').is_some() {
+            texts.push("日本語のサーバーへようこそ。".repeat(6));
+            texts.push("Welcome 日本語 😀 ᴀʟᴇx! サーバー ".repeat(4));
+        }
+        let mut differs = 0;
+        for text in &texts {
+            let motd = StyledText::literal(text, Style::default());
+            let chars: Vec<(char, Style)> = motd
+                .spans
+                .iter()
+                .flat_map(|sp| sp.text.chars().map(move |c| (c, sp.style)))
+                .collect();
+            for k in 0..30 {
+                let max = 150.0 + 11.1 * k as f32;
+                let lines = screen.motd_split(&fonts, &motd, max);
+                differs += usize::from(lines != split_alone(&screen, &fonts, &motd, max));
+                let mut at = 0;
+                for (i, line) in lines.iter().enumerate() {
+                    let w = drawn_width(&fonts, px, line);
+                    assert!(w <= max + 1e-3, "{text:?}: {w} in {max}");
+                    assert_eq!(&chars[at..at + line.len()], &line[..]);
+                    at += line.len();
+                    // Full: with what follows up to the next line's first space, or its
+                    // first character, it would be too wide.
+                    let Some(next) = lines.get(i + 1) else {
+                        break;
+                    };
+                    let spaced = chars.get(at).is_some_and(|c| c.0 == ' ');
+                    at += usize::from(spaced);
+                    let word = if spaced {
+                        next.iter().position(|c| c.0 == ' ').unwrap_or(next.len())
+                    } else {
+                        1
+                    };
+                    let more = &chars[at - line.len() - usize::from(spaced)..at + word];
+                    assert!(
+                        drawn_width(&fonts, px, more) > max - 1e-3,
+                        "{text:?} at {max}: {:?} could take more",
+                        line.iter().map(|c| c.0).collect::<String>()
+                    );
+                }
+            }
+        }
+        // (Measured alone, many of these break elsewhere.)
+        assert!(differs > 0);
+    }
+
+    /// A message is broken into lines again only when it, its column or the fonts change.
+    #[test]
+    fn messages_are_split_again_only_when_they_change() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut screen = screen_with(3, &fonts);
+        assert_eq!(screen.motd_splits, 3);
+        let (motd, status) = rows(3);
+        let mut views: Vec<RowView> = motd.iter().map(|m| row(m, &status)).collect();
+        let lines = screen.rows[1].motd.len();
+        screen.set_rows(&fonts, &views);
+        assert_eq!(screen.motd_splits, 3);
+        assert_eq!(screen.rows[1].motd.len(), lines);
+        let changed = StyledText::literal("§cSomething else", Style::default());
+        views[1].motd = &changed;
+        screen.set_rows(&fonts, &views);
+        assert_eq!(screen.motd_splits, 4);
+        // A wider player count narrows the column.
+        let wide = StyledText::literal("123456789012 / 123456789012", Style::default());
+        views[2].status = &wide;
+        screen.set_rows(&fonts, &views);
+        assert_eq!(screen.motd_splits, 5);
+        screen.layout(UiScale::new(1280, 720), &fonts);
+        screen.set_rows(&fonts, &views);
+        assert_eq!(screen.motd_splits, 8);
+    }
+
+    /// A stretch of a message is measured in whole words, as they are set, and ends at a
+    /// newline.
+    #[test]
+    fn a_stretch_is_measured_in_whole_words() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let px = 1.5;
+        let chars =
+            |s: &str| -> Vec<(char, Style)> { s.chars().map(|c| (c, Style::default())).collect() };
+        let text = chars("ab ᴀʟᴇxᴀɴᴅ cd ef");
+        let mut all = Vec::new();
+        measure_motd(&fonts, px, &text, text.len(), &mut all);
+        assert_eq!(all.len(), text.len());
+        let mut part = Vec::new();
+        measure_motd(&fonts, px, &text, 4, &mut part);
+        assert_eq!(part.len(), "ab ᴀʟᴇxᴀɴᴅ".chars().count());
+        assert_eq!(part[..], all[..part.len()]);
+        let sum: f32 = all.iter().sum();
+        assert!((sum - drawn_width(&fonts, px, &text)).abs() < 1e-3);
+        measure_motd(&fonts, px, &chars("ab\ncd"), 10, &mut part);
+        assert_eq!(part.len(), 3);
+        assert_eq!(part[2], 0.0);
     }
 }

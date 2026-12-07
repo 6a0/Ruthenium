@@ -292,30 +292,69 @@ impl Fonts {
 
     /// Shapes one line of text: in runs of one font each, set end to end.
     pub fn shape(&self, text: &str, style: TextStyle) -> Line {
-        let track = style.tracking * style.size;
         let mut glyphs = Vec::with_capacity(text.len());
+        let width = self.shape_each(text, style, |g, _, _| glyphs.push(g));
+        Line {
+            size: style.size,
+            glyphs,
+            width,
+        }
+    }
+
+    /// Each character's advance in pixels as [`Fonts::shape`] sets `text`, added to
+    /// `out`: its glyphs' advances with the tracking before them. A character drawn as
+    /// part of another's glyph (a mark set with its letter) or not at all has none, so
+    /// they add up to the line's width. A word is measured as the font it is set in
+    /// sets it, kerning and all, not its characters each on their own.
+    pub fn measure_advances(&self, text: &str, style: TextStyle, out: &mut Vec<f32>) {
+        let track = style.tracking * style.size;
+        let mut by_byte = vec![0.0f32; text.len()];
+        let mut first = true;
+        self.shape_each(text, style, |_, at, advance| {
+            if let Some(a) = by_byte.get_mut(at) {
+                *a += advance + if first { 0.0 } else { track };
+            }
+            first = false;
+        });
+        out.extend(text.char_indices().map(|(i, _)| by_byte[i]));
+    }
+
+    /// Shapes `text` (see [`Fonts::shape`]), handing each glyph to `each` with the byte
+    /// offset of the character its cluster begins at and its advance in pixels (without
+    /// the tracking before it); returns the line's width.
+    fn shape_each(
+        &self,
+        text: &str,
+        style: TextStyle,
+        mut each: impl FnMut(Glyph, usize, f32),
+    ) -> f32 {
+        let track = style.tracking * style.size;
         let mut x = 0.0f32;
+        let mut first = true;
         for (range, id) in self.runs(text, style.weight) {
             if let FaceId::Unifont { bold, .. } = id {
                 let Some(font) = self.fallback().and_then(|c| c.unifont) else {
                     continue;
                 };
                 // Pictures, not outlines to shape: each at vanilla's advance.
-                for c in text[range].chars() {
+                for (i, c) in text[range.clone()].char_indices() {
                     if unifont::invisible(c) || !font.has(c) {
                         continue;
                     }
-                    if !glyphs.is_empty() {
+                    if !first {
                         x += track;
                     }
+                    first = false;
                     let (plane, id) = unifont::key(c);
-                    glyphs.push(Glyph {
+                    let advance = unifont::advance(font, c, bold) * style.size;
+                    let glyph = Glyph {
                         face: FaceId::Unifont { plane, bold },
                         id,
                         x,
                         y: 0.0,
-                    });
-                    x += unifont::advance(font, c, bold) * style.size;
+                    };
+                    each(glyph, range.start + i, advance);
+                    x += advance;
                 }
                 continue;
             }
@@ -323,7 +362,7 @@ impl Fonts {
                 continue;
             };
             let mut buffer = UnicodeBuffer::new();
-            buffer.push_str(&text[range]);
+            buffer.push_str(&text[range.clone()]);
             // Nunito has no right-to-left script: its runs read left to right, whatever
             // stray character comes first. Other runs are guessed (a Hebrew word reads
             // right to left).
@@ -333,23 +372,22 @@ impl Fonts {
             let out = rustybuzz::shape(face, &[], buffer);
             let scale = style.size / face.units_per_em() as f32;
             for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
-                if !glyphs.is_empty() {
+                if !first {
                     x += track;
                 }
-                glyphs.push(Glyph {
+                first = false;
+                let advance = pos.x_advance as f32 * scale;
+                let glyph = Glyph {
                     face: id,
                     id: info.glyph_id as u16,
                     x: x + pos.x_offset as f32 * scale,
                     y: -(pos.y_offset as f32) * scale,
-                });
-                x += pos.x_advance as f32 * scale;
+                };
+                each(glyph, range.start + info.cluster as usize, advance);
+                x += advance;
             }
         }
-        Line {
-            size: style.size,
-            glyphs,
-            width: x,
-        }
+        x
     }
 
     /// `text` in runs of one font each (see [`itemize`]). Unifont's runs are in plane 0;
@@ -1672,5 +1710,47 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
             .collect();
         let full = crate::Clip::NONE.opacity;
         assert_eq!(left, [(100.0, full), (0.0, 0.5 * full), (90.0, 0.5 * full)]);
+    }
+
+    /// Each character's advance as its line is set: they add up to the line's width, a
+    /// kerned pair is measured kerned, and a mark set with its letter has none.
+    #[test]
+    fn advances_are_measured_as_the_line_is_set() {
+        let fonts = Fonts::with_chain(
+            &[Weight::REGULAR],
+            Chain {
+                system: Some(nunito_as_system()),
+                unifont: Some(unifont()),
+            },
+        );
+        let style = TextStyle {
+            size: 16.0,
+            weight: Weight::REGULAR,
+            tracking: 0.05,
+        };
+        for text in [
+            "AV AV",
+            "x \u{1E5D0}\u{1E5D0}",
+            "e\u{301}ab",
+            "",
+            "a\u{200D}b",
+        ] {
+            let mut out = vec![99.0];
+            fonts.measure_advances(text, style, &mut out);
+            assert_eq!(out.len(), 1 + text.chars().count(), "{text:?}");
+            let sum: f32 = out[1..].iter().sum();
+            assert!(
+                (sum - fonts.shape(text, style).width).abs() < 1e-3,
+                "{text:?}"
+            );
+        }
+        let mut av = Vec::new();
+        fonts.measure_advances("AV", style, &mut av);
+        let alone = |s: &str| fonts.shape(s, style).width;
+        assert!(av[0] < alone("A"), "kerned: {} vs {}", av[0], alone("A"));
+        let mut u = Vec::new();
+        fonts.measure_advances("x \u{1E5D0}\u{1E5D0}", style, &mut u);
+        let track = 0.05 * 16.0;
+        assert_eq!(&u[2..], [18.0 + track, 18.0 + track]);
     }
 }
