@@ -245,7 +245,8 @@ impl Fonts {
             return Some((shape, bbox, unifont::ROWS_PER_EM));
         }
         let (bbox, em) = self.glyph_box((id, glyph))?;
-        let shape = fdsm_ttf_parser::load_shape_from_face(self.face_of(id)?, GlyphId(glyph))?;
+        let mut shape = fdsm_ttf_parser::load_shape_from_face(self.face_of(id)?, GlyphId(glyph))?;
+        close_contours(&mut shape);
         Some((shape, bbox, em))
     }
 
@@ -1062,6 +1063,28 @@ impl rustybuzz::ttf_parser::OutlineBuilder for NoOutline {
     fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {}
     fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
     fn close(&mut self) {}
+}
+
+/// Closes every contour that does not end where it began with a line back to its start.
+/// A CFF outline closes its contours of itself, and ttf-parser 0.25 says so (`close`)
+/// before each new one and at a CFF glyph's `endchar` (`cff1.rs:569`), but CFF2 has no
+/// `endchar` and its parser (`cff2.rs`, `parse_char_string`) never closes the last
+/// contour; fdsm-ttf-parser adds a contour's closing line only on `close` or the next
+/// `move_to`. So the last contour of every glyph of a CFF2 font (Noto Sans CJK's
+/// variable file) came open, its fill ran out through the gap, and its field drew a
+/// block where an L, N, n or K was. TrueType's contours (Nunito's) are always closed.
+fn close_contours(shape: &mut Shape<Contour>) {
+    for contour in &mut shape.contours {
+        let (Some(first), Some(last)) = (contour.segments.first(), contour.segments.last()) else {
+            continue;
+        };
+        let (start, end) = (first.start(), last.end());
+        if start != end {
+            contour
+                .segments
+                .push(fdsm::bezier::Segment::line(end, start));
+        }
+    }
 }
 
 /// The MSDF of one glyph, or `None` if it has no outline.
