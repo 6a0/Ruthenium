@@ -44,7 +44,14 @@ fn types() -> EntityTypes {
         vehicle_points: vec![[0.0; 3]],
         attributes: vec![("minecraft:max_health".into(), 20.0)],
     };
-    let horse = ["AbstractHorse", "Animal", "AgeableMob", "Mob", "LivingEntity", "Entity"];
+    let horse = [
+        "AbstractHorse",
+        "Animal",
+        "AgeableMob",
+        "Mob",
+        "LivingEntity",
+        "Entity",
+    ];
     let with = |first: &[&'static str]| -> Vec<&'static str> {
         first.iter().copied().chain(horse).collect()
     };
@@ -60,7 +67,14 @@ fn types() -> EntityTypes {
         ty(LLAMA, &with(&["Llama", "AbstractChestedHorse"]), &fields),
         ty(
             PIG,
-            &["Pig", "Animal", "AgeableMob", "Mob", "LivingEntity", "Entity"],
+            &[
+                "Pig",
+                "Animal",
+                "AgeableMob",
+                "Mob",
+                "LivingEntity",
+                "Entity",
+            ],
             &[("LivingEntity.DATA_HEALTH_ID", 9)],
         ),
         ty(BOAT, &["Boat", "AbstractBoat", "Entity"], &[]),
@@ -132,7 +146,10 @@ fn item_tags() -> ItemTags {
         "minecraft:horse_food",
         ["minecraft:wheat", "minecraft:hay_block", "minecraft:carrot"],
     );
-    t.set("minecraft:llama_food", ["minecraft:wheat", "minecraft:hay_block"]);
+    t.set(
+        "minecraft:llama_food",
+        ["minecraft:wheat", "minecraft:hay_block"],
+    );
     t.set("minecraft:pig_food", ["minecraft:carrot"]);
     t
 }
@@ -190,7 +207,14 @@ impl Setup {
 
     fn held(&self) -> (&'static str, i32) {
         let s = self.p.hand(Hand::Main);
-        (if s.is_empty() { "minecraft:air" } else { s.c.name }, s.count)
+        (
+            if s.is_empty() {
+                "minecraft:air"
+            } else {
+                s.c.name
+            },
+            s.count,
+        )
     }
 
     /// One click with the main hand; what it changed is put back on the mount.
@@ -257,7 +281,16 @@ fn a_wild_horse_rears_at_anything_but_food() {
     s.hold("minecraft:iron_horse_armor", 1);
     assert_eq!(s.click(7), Outcome::Success);
     assert_eq!(s.held(), ("minecraft:iron_horse_armor", 1));
-    assert!(s.entities.get(7).unwrap().mob.as_ref().unwrap().body_item.is_empty());
+    assert!(
+        s.entities
+            .get(7)
+            .unwrap()
+            .mob
+            .as_ref()
+            .unwrap()
+            .body_item
+            .is_empty()
+    );
 }
 
 #[test]
@@ -313,7 +346,16 @@ fn a_saddle_goes_on_by_the_server() {
     s.hold("minecraft:saddle", 1);
     assert_eq!(s.click(7), Outcome::Success);
     assert_eq!(s.held(), ("minecraft:saddle", 1));
-    assert!(s.entities.get(7).unwrap().mob.as_ref().unwrap().saddle_item.is_empty());
+    assert!(
+        s.entities
+            .get(7)
+            .unwrap()
+            .mob
+            .as_ref()
+            .unwrap()
+            .saddle_item
+            .is_empty()
+    );
 }
 
 #[test]
@@ -321,13 +363,29 @@ fn shears_take_the_armour_off_on_the_client() {
     let mut s = Setup::new();
     s.add(7, HORSE);
     s.tame(7);
-    let armour = s
-        .items
-        .new_stack(Item::from_name("minecraft:iron_horse_armor").unwrap().id() as i32, 1);
-    s.entities.get_mut(7).unwrap().mob.as_mut().unwrap().body_item = armour;
+    let armour = s.items.new_stack(
+        Item::from_name("minecraft:iron_horse_armor").unwrap().id() as i32,
+        1,
+    );
+    s.entities
+        .get_mut(7)
+        .unwrap()
+        .mob
+        .as_mut()
+        .unwrap()
+        .body_item = armour;
     s.hold("minecraft:shears", 1);
     assert_eq!(s.click(7), Outcome::Success);
-    assert!(s.entities.get(7).unwrap().mob.as_ref().unwrap().body_item.is_empty());
+    assert!(
+        s.entities
+            .get(7)
+            .unwrap()
+            .mob
+            .as_ref()
+            .unwrap()
+            .body_item
+            .is_empty()
+    );
     // Sneaking, shears do nothing of the sort: the tame horse's inventory opens.
     s.p.set_shift(true);
     assert_eq!(s.click(7), Outcome::Success);

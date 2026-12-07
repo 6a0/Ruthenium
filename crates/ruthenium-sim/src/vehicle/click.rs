@@ -32,9 +32,13 @@ pub(crate) enum Mount {
     /// `SkeletonHorse`.
     SkeletonHorse,
     /// `AbstractChestedHorse`: donkeys and mules, llamas and trader llamas.
-    Chested { llama: bool },
+    Chested {
+        llama: bool,
+    },
     /// `Camel` and `CamelHusk`.
-    Camel { husk: bool },
+    Camel {
+        husk: bool,
+    },
     Pig,
     Strider,
     HappyGhast,
@@ -114,8 +118,16 @@ impl MountState {
             chested: e.chested,
             age_locked: e.age_locked,
             age_lock_timer: e.age_lock_timer,
-            saddle: e.mob.as_ref().map(|m| m.saddle_item.clone()).unwrap_or_default(),
-            body: e.mob.as_ref().map(|m| m.body_item.clone()).unwrap_or_default(),
+            saddle: e
+                .mob
+                .as_ref()
+                .map(|m| m.saddle_item.clone())
+                .unwrap_or_default(),
+            body: e
+                .mob
+                .as_ref()
+                .map(|m| m.body_item.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -187,7 +199,11 @@ impl Click<'_, '_> {
         } else {
             Outcome::Pass
         };
-        if r.consumes_action() { r } else { Outcome::Pass }
+        if r.consumes_action() {
+            r
+        } else {
+            Outcome::Pass
+        }
     }
 
     fn held(&self) -> &Stack {
@@ -302,9 +318,7 @@ impl Click<'_, '_> {
             }
             (Mount::Pig | Mount::Strider, EquipmentSlot::Saddle) => grown,
             (Mount::HappyGhast, EquipmentSlot::Body) => grown,
-            (Mount::Nautilus, EquipmentSlot::Saddle | EquipmentSlot::Body) => {
-                grown && self.tamed()
-            }
+            (Mount::Nautilus, EquipmentSlot::Saddle | EquipmentSlot::Body) => grown && self.tamed(),
             _ => true,
         }
     }
@@ -326,7 +340,8 @@ impl Click<'_, '_> {
 
     /// `Mob.isWearingBodyArmor`.
     fn wearing_body_armor(&self) -> bool {
-        !self.s.body.is_empty() && self.is_equippable_in_slot(&self.s.body.clone(), EquipmentSlot::Body)
+        !self.s.body.is_empty()
+            && self.is_equippable_in_slot(&self.s.body.clone(), EquipmentSlot::Body)
     }
 
     /// `isSaddled` as the click sees the saddle slot.
@@ -402,7 +417,11 @@ impl Click<'_, '_> {
         if r != Outcome::Pass {
             return r;
         }
-        let out_of_control = self.e.body.as_deref().map_or(0.0, |b| b.out_of_control_ticks);
+        let out_of_control = self
+            .e
+            .body
+            .as_deref()
+            .map_or(0.0, |b| b.out_of_control_ticks);
         if self.p.secondary_use() || !(out_of_control < 60.0) {
             Outcome::Pass
         } else {
@@ -427,7 +446,11 @@ impl Click<'_, '_> {
             return r;
         }
         let r = self.mob_interact();
-        if r.consumes_action() { r } else { Outcome::Pass }
+        if r.consumes_action() {
+            r
+        } else {
+            Outcome::Pass
+        }
     }
 
     /// Each mount's `mobInteract`.
@@ -647,7 +670,9 @@ impl Click<'_, '_> {
         if self.holds("minecraft:golden_dandelion")
             && self.e.baby
             && self.s.age_lock_timer == 0
-            && !self.look.entity_is(self.e.entity_type, "minecraft:cannot_be_age_locked")
+            && !self
+                .look
+                .entity_is(self.e.entity_type, "minecraft:cannot_be_age_locked")
         {
             self.s.age_locked = !self.s.age_locked;
             self.s.age_lock_timer = 40;
