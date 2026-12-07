@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ruthenium_assets::pack_meta::Compatibility;
-use ruthenium_assets::{Id, Limits, Pack, Resources};
+use ruthenium_assets::{Limits, Pack, Resources};
 use ruthenium_audio::SoundFiles;
 use ruthenium_render::WorldAssets;
 
@@ -48,8 +48,11 @@ pub const MAX_SERVER_ATLAS: u32 = 8192;
 pub struct Reloaded {
     /// The world's drawing assets (when they were asked for).
     pub world: Option<WorldAssets>,
-    /// `en_us` through the stack: server messages and the HUD's text.
+    /// The language chosen (over English) through the stack: server messages, the
+    /// HUD's text and the menus'.
     pub lang: Arc<HashMap<String, String>>,
+    /// The same with the languages the stack offers.
+    pub language: crate::language::Loaded,
     /// The sound events and files through the stack.
     pub sounds: SoundFiles,
     /// How many server packs it has.
@@ -243,15 +246,24 @@ pub fn build(
     world: bool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Reloaded, String> {
-    build_stack(game, &[], packs, max_texture, world, cancel)
+    build_stack(
+        game,
+        &[],
+        packs,
+        ruthenium_assets::lang::DEFAULT_CODE,
+        max_texture,
+        world,
+        cancel,
+    )
 }
 
 /// [`build`] with the player's packs `local` (lowest first, the game's own among them; empty:
-/// the game's own alone) under the server's.
+/// the game's own alone) under the server's, in `language` (its code).
 pub fn build_stack(
     game: &Path,
     local: &[crate::local_packs::StackEntry],
     packs: &[(u128, PathBuf)],
+    language: &str,
     max_texture: u32,
     world: bool,
     cancel: &Arc<AtomicBool>,
@@ -275,7 +287,7 @@ pub fn build_stack(
     let resources = crate::game_files::with_packs(game, local_opened, opened)?;
     let max_texture = atlas_limit(max_texture, packs.len());
     go_on()?;
-    let lang = Arc::new(language(&resources, packs.len()));
+    let language = crate::language::load(&resources, language, packs.len());
     go_on()?;
     let sounds = SoundFiles::new(resources.clone());
     go_on()?;
@@ -297,7 +309,8 @@ pub fn build_stack(
     );
     Ok(Reloaded {
         world,
-        lang,
+        lang: language.lang.clone(),
+        language,
         sounds,
         packs: packs.len(),
         descriptions,
@@ -305,80 +318,6 @@ pub fn build_stack(
         compatibility,
         local: has_local,
     })
-}
-
-/// `ClientLanguage.loadFrom` for `en_us`: every namespace's `lang/en_us.json` of every
-/// pack, lowest first, later ones over earlier ones. What the `server` packs at the top
-/// add is bounded ([`MAX_LANG_BYTES`], [`MAX_LANG_ENTRIES`]).
-fn language(resources: &Resources, server: usize) -> HashMap<String, String> {
-    let mut namespaces: Vec<&str> = resources
-        .packs()
-        .iter()
-        .flat_map(|p| p.namespaces().iter().map(String::as_str))
-        .collect();
-    namespaces.sort_unstable();
-    namespaces.dedup();
-    let first_server = resources.packs().len().saturating_sub(server);
-    let mut out = HashMap::new();
-    let (mut bytes, mut added) = (0usize, 0usize);
-    let mut server_bytes_full = false;
-    for ns in namespaces {
-        if resources.cancelled() {
-            break;
-        }
-        let Some(id) = Id::new(ns, "lang/en_us.json") else {
-            continue;
-        };
-        for r in resources.stack(&id) {
-            if resources.cancelled() {
-                break;
-            }
-            let from_server = resources
-                .packs()
-                .iter()
-                .position(|p| std::ptr::eq(p, r.pack()))
-                .is_some_and(|i| i >= first_server);
-            if from_server && server_bytes_full {
-                continue;
-            }
-            let max_bytes = from_server.then(|| MAX_LANG_BYTES.saturating_sub(bytes));
-            let (max_added, mut dummy_added) = if from_server {
-                (MAX_LANG_ENTRIES, 0)
-            } else {
-                (usize::MAX, 0)
-            };
-            let added_ref = if from_server {
-                &mut added
-            } else {
-                &mut dummy_added
-            };
-            match ruthenium_assets::lang::merge_strings(
-                &r, max_bytes, max_added, added_ref, &mut out,
-            ) {
-                Ok(file_bytes) => {
-                    if from_server {
-                        bytes = bytes.saturating_add(file_bytes);
-                        if bytes >= MAX_LANG_BYTES {
-                            server_bytes_full = true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    if from_server && max_bytes.is_some() && e.contains("past the language limit") {
-                        eprintln!(
-                            "[server packs] {}: {ns}:lang/en_us.json is past {} MiB of language; left out",
-                            r.pack().name(),
-                            MAX_LANG_BYTES >> 20
-                        );
-                    } else {
-                        eprintln!("[ruthenium] {}: {ns}:lang/en_us.json: {e}", r.pack().name());
-                    }
-                }
-            }
-        }
-    }
-    ruthenium_assets::lang::apply_deprecated(resources, &mut out);
-    out
 }
 
 /// A reload asked for, and who asked (the session's number, for its answer).
@@ -392,6 +331,8 @@ pub struct Request {
     /// Made again even where the resources in use are of these packs (F3+T, a change in
     /// the packs folder): vanilla makes them again whenever asked.
     pub force: bool,
+    /// The language to read (its code; the game's chosen one, set as the reload starts).
+    pub language: String,
 }
 
 impl Request {
@@ -406,6 +347,7 @@ impl Request {
             session,
             local,
             force: false,
+            language: ruthenium_assets::lang::DEFAULT_CODE.to_owned(),
         }
     }
 }
@@ -492,7 +434,7 @@ impl Reloader {
             game,
             world,
             build: Arc::new(|game, r: &Request, max, world, cancel| {
-                build_stack(game, &r.local, &r.packs, max, world, cancel)
+                build_stack(game, &r.local, &r.packs, &r.language, max, world, cancel)
             }),
             running: None,
             abandoned: None,
@@ -672,6 +614,7 @@ impl Reloader {
 mod tests {
     use super::*;
     use crate::test_zip::zip as zip_bytes;
+    use ruthenium_assets::Id;
 
     #[test]
     fn a_waiting_reload_holds_back_the_ones_after_it() {
@@ -965,10 +908,10 @@ mod tests {
         let opened = open_server_packs(&[(1, p)], &cancel).unwrap();
         let r = Resources::new(opened);
         assert!(!r.cancelled());
-        assert_eq!(language(&r, 1).len(), 1);
+        assert_eq!(crate::language::load(&r, "en_us", 1).lang.len(), 1);
         cancel.store(true, Ordering::Relaxed);
         assert!(r.cancelled());
-        assert!(language(&r, 1).is_empty());
+        assert!(crate::language::load(&r, "en_us", 1).lang.is_empty());
     }
 
     const MCMETA: &[u8] = br#"{"pack":{"description":"test","min_format":97,"max_format":97}}"#;
@@ -1022,10 +965,11 @@ mod tests {
         let low = pack("low.zip", r#"{"a":"low","b":"low"}"#);
         let high = pack("high.zip", r#"{"b":"high","c":7}"#);
         let r = Resources::new(vec![low, high]);
-        let lang = language(&r, 2);
+        let lang = crate::language::load(&r, "en_us", 2).lang;
         assert_eq!(lang.get("a").map(String::as_str), Some("low"));
         assert_eq!(lang.get("b").map(String::as_str), Some("high"));
-        assert!(!lang.contains_key("c"), "only strings");
+        // (Numbers and booleans read as their text: `GsonHelper.convertToString`.)
+        assert_eq!(lang.get("c").map(String::as_str), Some("7"));
     }
 
     /// The player's packs' language goes over vanilla's and under the server's, and what
@@ -1066,7 +1010,7 @@ mod tests {
             vec![open_server_pack(&server).unwrap()],
         )
         .unwrap();
-        let lang = language(&r, 1);
+        let lang = crate::language::load(&r, "en_us", 1).lang;
         assert_eq!(lang.get("a").map(String::as_str), Some("local"));
         assert_eq!(lang.get("b").map(String::as_str), Some("server"));
         assert_eq!(lang.len(), MAX_LANG_ENTRIES + 7);
@@ -1092,7 +1036,7 @@ mod tests {
         )
         .unwrap();
         let r = Resources::new(vec![open_server_pack(&p).unwrap()]);
-        assert!(language(&r, 1).is_empty());
+        assert!(crate::language::load(&r, "en_us", 1).lang.is_empty());
     }
 
     /// Entries a server's packs add stop at the cap; those they change don't count.
@@ -1114,7 +1058,10 @@ mod tests {
         )
         .unwrap();
         let r = Resources::new(vec![open_server_pack(&p).unwrap()]);
-        assert_eq!(language(&r, 1).len(), MAX_LANG_ENTRIES);
+        assert_eq!(
+            crate::language::load(&r, "en_us", 1).lang.len(),
+            MAX_LANG_ENTRIES
+        );
     }
 
     /// A solid picture of `width` by `height` in `argb`, as PNG bytes (made here, no

@@ -789,7 +789,11 @@ fn block_entity_assets(
             Some((path, VillagerHat::parse(hat)))
         })
         .collect();
-    let font = Font::load(resources, &Id::minecraft("default").expect("a valid id"));
+    let font = Font::load_with(
+        resources,
+        &Id::minecraft("default").expect("a valid id"),
+        crate::language::font_options(),
+    );
     for w in &font.warnings {
         eprintln!("[ruthenium] {w}");
     }
@@ -877,6 +881,37 @@ fn take_trim_texels(left: &mut u64, width: u32, height: u32) -> bool {
     }
 }
 
+/// The game's language as [`Joiner`] keeps it.
+#[derive(Debug, Default)]
+struct LanguageState {
+    /// The language chosen (`en_us` until said).
+    code: String,
+    /// Whether it has been read since it was chosen.
+    started: bool,
+    /// The game's own resources' language, and the packs' in use (with them).
+    vanilla: Option<Arc<crate::language::Loaded>>,
+    server: Option<Arc<crate::language::Loaded>>,
+    stack: Option<(Arc<Resources>, usize)>,
+    /// English from the game's jar, until a language is read.
+    english: Option<Arc<HashMap<String, String>>>,
+    loading: Option<JoinHandle<LanguageRead>>,
+    /// Chosen again while it was being read: read once more after.
+    again: bool,
+    generation: u64,
+}
+
+/// What the language's thread read: the game's own, and the packs' in use.
+type LanguageRead = (
+    Option<crate::language::Loaded>,
+    Option<(Arc<Resources>, crate::language::Loaded)>,
+);
+
+impl LanguageState {
+    fn in_use(&self) -> Option<&crate::language::Loaded> {
+        self.server.as_deref().or(self.vanilla.as_deref())
+    }
+}
+
 /// Starts joining servers: loads the game data on a thread meanwhile.
 #[derive(Debug)]
 pub struct Joiner {
@@ -885,10 +920,8 @@ pub struct Joiner {
     skins: Option<SkinLoader>,
     /// The packs of the last resource reload, for the skins' loader (none: vanilla's).
     skin_resources: Option<Arc<Resources>>,
-    /// The language server messages are read in: the server packs' over vanilla's,
-    /// once a reload has brought one (none: vanilla's).
-    server_lang: Option<Arc<HashMap<String, String>>>,
-    vanilla_lang: Option<Arc<HashMap<String, String>>>,
+    /// The game's language: the one chosen, read from the packs in use.
+    language: LanguageState,
     /// For the services' discovery document (online logins) and the skins.
     cache_dir: Option<PathBuf>,
     /// Where the sessions' sounds go.
@@ -929,8 +962,7 @@ impl Joiner {
             game,
             skins: None,
             skin_resources: None,
-            server_lang: None,
-            vanilla_lang: None,
+            language: LanguageState::default(),
             cache_dir,
             sound: ruthenium_audio::SoundHandle::off(),
             information: ClientInformation::default(),
@@ -995,22 +1027,135 @@ impl Joiner {
         &self.sound
     }
 
-    /// The language server messages and the HUD are read in now: the reload's, or
-    /// vanilla's (`None`).
-    pub fn set_server_lang(&mut self, lang: Option<Arc<HashMap<String, String>>>) {
-        self.server_lang = lang;
+    /// The language a reload read from the packs it put in use (`resources`, the top
+    /// `server` of them a server's), or vanilla's own again (`None`). Read again
+    /// where it is not of the language chosen now.
+    pub fn set_server_language(
+        &mut self,
+        read: Option<(crate::language::Loaded, Arc<Resources>, usize)>,
+    ) {
+        let l = &mut self.language;
+        l.generation += 1;
+        match read {
+            Some((loaded, resources, server)) => {
+                let stale = loaded.code != l.code;
+                l.server = Some(Arc::new(loaded));
+                l.stack = Some((resources, server));
+                if stale {
+                    self.read_language();
+                }
+            }
+            None => {
+                l.server = None;
+                l.stack = None;
+            }
+        }
     }
 
-    /// The language of server messages (death messages, disconnect reasons): the server
-    /// packs' over vanilla's. The menus' own words stay vanilla's (`data().lang`).
+    /// Chooses the game's language (`LanguageManager.setSelected`, then the reload):
+    /// it is read on a thread, the game's own resources' and the packs' in use, and is
+    /// in use once [`Joiner::poll_language`] says so. The first call reads it at
+    /// start-up.
+    pub fn set_language(&mut self, code: &str) {
+        if self.language.code == code && self.language.started {
+            return;
+        }
+        self.language.code = code.to_owned();
+        self.read_language();
+    }
+
+    /// The language chosen (its code).
+    pub fn language_code(&self) -> &str {
+        &self.language.code
+    }
+
+    fn read_language(&mut self) {
+        let l = &mut self.language;
+        l.started = true;
+        if l.loading.is_some() {
+            l.again = true;
+            return;
+        }
+        let Some(game) = self.game.clone() else {
+            return;
+        };
+        let code = l.code.clone();
+        let stack = l.stack.clone();
+        let read = move || {
+            let vanilla = crate::language::load_vanilla(&game, &code)
+                .map_err(|e| eprintln!("[ruthenium] the game's language can't be read: {e}"))
+                .ok();
+            let packs = stack.map(|(resources, server)| {
+                let loaded = crate::language::load(&resources, &code, server);
+                (resources, loaded)
+            });
+            (vanilla, packs)
+        };
+        l.loading = std::thread::Builder::new()
+            .name("language".into())
+            .spawn(read)
+            .ok();
+    }
+
+    /// Puts the language read on its thread in use, once it is: whether it changed.
+    pub fn poll_language(&mut self) -> bool {
+        let l = &mut self.language;
+        if !l.loading.as_ref().is_some_and(JoinHandle::is_finished) {
+            return false;
+        }
+        let Some(Ok((vanilla, packs))) = l.loading.take().map(JoinHandle::join) else {
+            return false;
+        };
+        if let Some(v) = vanilla {
+            l.vanilla = Some(Arc::new(v));
+        }
+        // (Of packs no longer in use: a reload since brought its own.)
+        if let Some((resources, loaded)) = packs
+            && l.stack
+                .as_ref()
+                .is_some_and(|(r, _)| Arc::ptr_eq(r, &resources))
+        {
+            l.server = Some(Arc::new(loaded));
+        }
+        l.generation += 1;
+        if std::mem::take(&mut l.again) {
+            self.read_language();
+        }
+        true
+    }
+
+    /// Moves whenever the language in use changes.
+    pub fn language_generation(&self) -> u64 {
+        self.language.generation
+    }
+
+    /// The language in use: the packs' in use (a server's over the player's over
+    /// vanilla's), else vanilla's own; until one is read, English from the game's jar.
+    /// Server messages, the HUD and the menus read it.
     pub fn server_lang(&mut self) -> Arc<HashMap<String, String>> {
-        if let Some(l) = &self.server_lang {
-            return l.clone();
+        if let Some(l) = self.language.in_use() {
+            return l.lang.clone();
         }
-        if self.vanilla_lang.is_none() {
-            self.vanilla_lang = Some(Arc::new(self.data().lang.clone()));
+        if self.language.english.is_none() {
+            self.language.english = Some(Arc::new(self.data().lang.clone()));
         }
-        self.vanilla_lang.clone().unwrap_or_default()
+        self.language.english.clone().unwrap_or_default()
+    }
+
+    /// The same without waiting for the game's data.
+    pub fn lang_if_ready(&mut self) -> Option<Arc<HashMap<String, String>>> {
+        if self.language.in_use().is_some() || self.data_if_ready().is_some() {
+            return Some(self.server_lang());
+        }
+        None
+    }
+
+    /// The languages the packs in use offer (`getLanguages`), and whether the language
+    /// in use runs right to left; English alone until they are read.
+    pub fn languages(&self) -> (ruthenium_assets::lang::Languages, bool) {
+        self.language
+            .in_use()
+            .map_or_else(Default::default, |l| (l.languages.clone(), l.rtl))
     }
 
     /// The game data, waiting for it if it is still loading.
@@ -1255,15 +1400,16 @@ impl ruthenium_net::connection::SessionJoin for Join {
 }
 
 /// The connecting screen's line for `stage` (vanilla's `connect.*`).
-pub fn stage_text(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Connecting => "Connecting to the server...",
-        Stage::Transferring => "Transferring to new server...",
-        Stage::Authorizing => "Logging in...",
-        Stage::Encrypting => "Encrypting...",
-        Stage::Negotiating => "Negotiating...",
-        Stage::Joining => "Joining world...",
-    }
+pub fn stage_text(stage: Stage) -> std::borrow::Cow<'static, str> {
+    let (key, english) = match stage {
+        Stage::Connecting => ("connect.connecting", "Connecting to the server..."),
+        Stage::Transferring => ("connect.transferring", "Transferring to new server..."),
+        Stage::Authorizing => ("connect.authorizing", "Logging in..."),
+        Stage::Encrypting => ("connect.encrypting", "Encrypting..."),
+        Stage::Negotiating => ("connect.negotiating", "Negotiating..."),
+        Stage::Joining => ("connect.joining", "Joining world..."),
+    };
+    ruthenium_ui::lang::tr(key, english)
 }
 
 /// The disconnected screen's title and reason; `transferred`: the session followed a
@@ -1274,11 +1420,15 @@ pub fn closed_text(
     lang: &HashMap<String, String>,
     transferred: bool,
 ) -> (String, String) {
-    let title = match (c.during_login, transferred) {
-        (true, false) => "Couldn't connect to the server",
-        (true, true) => "Connection failed while transferring to the server",
-        (false, _) => "Connection lost",
+    let (key, english) = match (c.during_login, transferred) {
+        (true, false) => ("connect.failed", "Failed to connect to the server"),
+        (true, true) => (
+            "connect.failed.transfer",
+            "Connection failed while transferring to the server",
+        ),
+        (false, _) => ("disconnect.lost", "Connection Lost"),
     };
+    let title = lang.get(key).map_or(english, String::as_str);
     let reason = match &c.reason {
         // Vanilla reads it leniently; what doesn't parse shows as it is.
         Reason::Json(j) => match serde_json::from_str::<serde_json::Value>(j) {
@@ -1389,7 +1539,7 @@ mod tests {
         assert_eq!(
             closed_text(&c, &lang, false),
             (
-                "Couldn't connect to the server".into(),
+                "Failed to connect to the server".into(),
                 "You are not white-listed on this server!".into()
             )
         );
@@ -1402,10 +1552,80 @@ mod tests {
             reason: Reason::Text(Tag::String("Server closed".into())),
         };
         assert_eq!(closed_text(&c, &lang, false).1, "Server closed");
-        assert_eq!(closed_text(&c, &lang, true).0, "Connection lost");
+        assert_eq!(closed_text(&c, &lang, true).0, "Connection Lost");
         assert!(left_on_purpose(&Closed {
             during_login: false,
             reason: Reason::Local(Local::Closed)
         }));
+    }
+
+    /// The language is read on a thread when chosen, and is then what server messages,
+    /// the HUD and the menus read; the languages the game offers come with it.
+    #[test]
+    fn a_chosen_language_is_read_and_put_in_use() {
+        let Some(game) = crate::language::test_game_dir() else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        let mut j = Joiner::new(Some(game), None);
+        assert_eq!(j.languages().0.len(), 1, "English alone until read");
+        j.set_language("fr_fr");
+        let before = j.language_generation();
+        let start = std::time::Instant::now();
+        while !j.poll_language() {
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "the language was never read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(j.language_generation() > before);
+        assert_eq!(
+            j.server_lang().get("gui.done").map(String::as_str),
+            Some("Termin\u{e9}")
+        );
+        let (languages, rtl) = j.languages();
+        assert!(languages.len() > 100 && !rtl);
+        assert_eq!(
+            languages.get("ru_ru").map(|l| l.label()).as_deref(),
+            Some(
+                "\u{420}\u{443}\u{441}\u{441}\u{43a}\u{438}\u{439} (\u{420}\u{43e}\u{441}\u{441}\u{438}\u{44f})"
+            )
+        );
+        // A server's packs read in it too, and back to the game's own when they go.
+        let mut lang = HashMap::new();
+        lang.insert("gui.done".to_owned(), "Pack".to_owned());
+        let loaded = crate::language::Loaded {
+            code: "fr_fr".into(),
+            languages: Default::default(),
+            lang: Arc::new(lang),
+            rtl: false,
+        };
+        let resources = Arc::new(Resources::new(Vec::new()));
+        j.set_server_language(Some((loaded, resources, 1)));
+        assert_eq!(
+            j.server_lang().get("gui.done").map(String::as_str),
+            Some("Pack")
+        );
+        j.set_server_language(None);
+        assert_eq!(
+            j.server_lang().get("gui.done").map(String::as_str),
+            Some("Termin\u{e9}")
+        );
+        // Chosen again: the new one is read and put in use.
+        j.set_language("de_de");
+        let start = std::time::Instant::now();
+        while !j.poll_language() {
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "the language was never read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(j.language_code(), "de_de");
+        assert_eq!(
+            j.server_lang().get("gui.done").map(String::as_str),
+            Some("Fertig")
+        );
     }
 }

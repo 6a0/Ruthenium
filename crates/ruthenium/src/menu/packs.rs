@@ -423,7 +423,7 @@ impl Menu {
             // (Without a server's packs, the language and sounds are the player's packs'
             // and stay.)
             if !self.packs.given.is_empty() {
-                j.set_server_lang(None);
+                j.set_server_language(None);
             }
             if !self.packs.sounds_of.is_empty() {
                 self.packs.sounds_of.clear();
@@ -535,6 +535,8 @@ impl Menu {
                 }
                 continue;
             }
+            let mut r = r;
+            r.language = self.settings.settings.language.clone();
             reloader.request(r, max);
         }
         // The first world's assets (or recovering from a failed vanilla cleanup reload):
@@ -548,7 +550,9 @@ impl Menu {
         if want {
             self.packs.world_requested = true;
             if !reloader.busy() {
-                reloader.request(Request::new(Vec::new(), 0, self.packs.local.clone()), max);
+                let mut r = Request::new(Vec::new(), 0, self.packs.local.clone());
+                r.language = self.settings.settings.language.clone();
+                reloader.request(r, max);
             }
         }
         while let Some((request, result)) = reloader.poll(max) {
@@ -673,7 +677,10 @@ impl Menu {
             }
         }
         if let Some(j) = &mut self.joiner {
-            j.set_server_lang((r.packs > 0 || r.local).then(|| r.lang.clone()));
+            j.set_server_language(
+                (r.packs > 0 || r.local)
+                    .then(|| (r.language.clone(), r.resources.clone(), r.packs)),
+            );
             j.set_skin_resources(r.resources.clone());
             if self.packs.sounds_of != request.packs
                 || !same_stack(&self.packs.sounds_local, &request.local)
@@ -991,7 +998,14 @@ mod tests {
         let mut lang = std::collections::HashMap::new();
         lang.insert("death.attack.generic".to_owned(), "PACK %s".to_owned());
         if let Some(j) = &mut m.joiner {
-            j.set_server_lang(Some(std::sync::Arc::new(lang)));
+            let loaded = crate::language::Loaded {
+                code: "en_us".into(),
+                languages: Default::default(),
+                lang: std::sync::Arc::new(lang),
+                rtl: false,
+            };
+            let resources = std::sync::Arc::new(ruthenium_assets::Resources::new(Vec::new()));
+            j.set_server_language(Some((loaded, resources, 0)));
         }
         m.packs.session_number = 4;
         m.packs.given = vec![(1, PathBuf::from("/p.zip"))];
@@ -1037,7 +1051,14 @@ mod tests {
             let mut lang = std::collections::HashMap::new();
             lang.insert("death.attack.generic".to_owned(), "PACK %s".to_owned());
             if let Some(j) = &mut m.joiner {
-                j.set_server_lang(Some(std::sync::Arc::new(lang)));
+                let loaded = crate::language::Loaded {
+                    code: "en_us".into(),
+                    languages: Default::default(),
+                    lang: std::sync::Arc::new(lang),
+                    rtl: false,
+                };
+                let resources = std::sync::Arc::new(ruthenium_assets::Resources::new(Vec::new()));
+                j.set_server_language(Some((loaded, resources, 0)));
             }
         };
         let has_pack_lang = |m: &mut Menu| {

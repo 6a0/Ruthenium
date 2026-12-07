@@ -14,6 +14,7 @@ mod game_files;
 mod ingame;
 mod input_script;
 mod join;
+mod language;
 mod local_packs;
 mod menu;
 mod prepare_cmd;

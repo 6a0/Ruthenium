@@ -115,8 +115,8 @@ impl Menu {
         if self.keys.named_in_lang || self.settings_screen.is_none() {
             return;
         }
-        let loaded = self.joiner.as_mut().and_then(|j| j.data_if_ready());
-        if loaded.is_some_and(|d| d.lang.contains_key("key.forward")) {
+        let loaded = self.joiner.as_mut().and_then(|j| j.lang_if_ready());
+        if loaded.is_some_and(|l| l.contains_key("key.forward")) {
             self.keys.named_in_lang = true;
             self.show_keys();
         }
@@ -224,6 +224,11 @@ impl Menu {
                         self.open_packs(scale);
                     }
                 }
+                Some(Row::Language) => {
+                    if let Some(scale) = self.scale {
+                        self.open_language(scale);
+                    }
+                }
                 _ => {}
             },
             SettingsEvent::Reset { setting } => {
@@ -239,14 +244,14 @@ impl Menu {
     /// How the Controls page names things now: with the game's language once it is
     /// loaded.
     pub(super) fn with_key_naming<T>(&mut self, f: impl FnOnce(&Menu, &KeyNaming<'_>) -> T) -> T {
-        let data = self.joiner.as_mut().and_then(|j| j.data_if_ready());
-        self.keys.named_in_lang = data
-            .as_ref()
-            .is_some_and(|d| d.lang.contains_key("key.forward"));
-        let lang = data.as_ref().map(|d| &d.lang as &dyn Lang);
+        let data = self.joiner.as_mut().and_then(|j| j.lang_if_ready());
+        self.keys.named_in_lang = data.as_ref().is_some_and(|l| l.contains_key("key.forward"));
+        let lang = data.as_deref().map(|l| l as &dyn Lang);
+        let language = self.language_name();
         let naming = KeyNaming {
             lang: lang.filter(|l| l.get("key.forward").is_some()),
             system: &*self.keys.system,
+            language: &language,
         };
         f(self, &naming)
     }

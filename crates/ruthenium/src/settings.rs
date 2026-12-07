@@ -17,6 +17,7 @@ use ruthenium_render::weather;
 use ruthenium_sim::input::MouseOptions;
 use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
+use ruthenium_ui::lang::tr_with;
 use ruthenium_ui::modern::colour_picker::RECENT;
 use ruthenium_ui::modern::{ControlSpec, SectionSpec, SettingSpec};
 
@@ -207,14 +208,14 @@ const CLOUD_DISTANCE_MAX: u32 = 128;
 
 /// The Clouds option's choices: its key in the file, its label.
 const CLOUDS: [(CloudMode, &str, &str); 3] = [
-    (CloudMode::Off, "off", "Off"),
+    (CloudMode::Off, "off", "OFF"),
     (CloudMode::Fast, "fast", "Fast"),
     (CloudMode::Fancy, "fancy", "Fancy"),
 ];
 
 /// The attack indicator's places: its key in the file, its label.
 const INDICATORS: [(AttackIndicator, &str, &str); 3] = [
-    (AttackIndicator::Off, "off", "Off"),
+    (AttackIndicator::Off, "off", "OFF"),
     (AttackIndicator::Crosshair, "crosshair", "Crosshair"),
     (AttackIndicator::Hotbar, "hotbar", "Hotbar"),
 ];
@@ -312,6 +313,33 @@ pub struct Settings {
     /// The resource packs chosen on the packs screen (vanilla's `resourcePacks` and
     /// `incompatibleResourcePacks`; never imported from the launcher's `options.txt`).
     pub resource_packs: crate::local_packs::Selection,
+    /// The game's language by its code (vanilla's `lang`, `en_us` until chosen): any
+    /// code is kept, and one no pack offers reads as English, as in vanilla.
+    pub language: String,
+    /// The HUD's text in Unifont only, and an even GUI scale (vanilla's Force Unicode
+    /// Font, `forceUnicodeFont`, off by default).
+    pub force_unicode_font: bool,
+    /// The fonts' Japanese forms of the characters Chinese and Japanese share (vanilla's
+    /// Japanese Glyph Variants, `japaneseGlyphVariants`: on by default where the
+    /// system's language is Japanese).
+    pub japanese_glyph_variants: bool,
+}
+
+/// The longest language code kept (vanilla keeps any, but a pack's are at most 16).
+const MAX_LANGUAGE: usize = 64;
+
+/// Whether the system's language is Japanese (`Locale.getDefault().getLanguage()` is
+/// `ja`): Japanese Glyph Variants is on by default then. The locale variables say so on
+/// Unix; elsewhere this is false.
+fn system_is_japanese() -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|v| !v.is_empty())
+        .is_some_and(|v| {
+            let lang = v.split(['_', '.', '@', '-']).next().unwrap_or("");
+            lang.eq_ignore_ascii_case("ja")
+        })
 }
 
 /// The HUD editor's grid (on or off, and how far apart its lines are, in GUI pixels) and
@@ -433,7 +461,7 @@ impl MusicToast {
     }
 
     /// Its name on the Sound page: vanilla's "Never", "Pause Menu" and "Pause Menu and
-    /// Toast", short enough to sit side by side.
+    /// Toast", short enough to sit side by side (Ruthenium's words, so not translated).
     fn label(self) -> &'static str {
         match self {
             MusicToast::Never => "Never",
@@ -541,15 +569,15 @@ fn volume_label(s: SoundSource) -> (&'static str, &'static str) {
     match s {
         SoundSource::Master => ("Master Volume", "Every sound"),
         SoundSource::Music => ("Music", "The game's music"),
-        SoundSource::Records => ("Jukebox & Note Blocks", "Records and note blocks"),
+        SoundSource::Records => ("Jukebox/Note Blocks", "Records and note blocks"),
         SoundSource::Weather => ("Weather", "Rain and thunder"),
         SoundSource::Blocks => ("Blocks", "Blocks placed, broken and used"),
-        SoundSource::Hostile => ("Hostile Creatures", "Monsters"),
-        SoundSource::Neutral => ("Friendly Creatures", "Animals and villagers"),
+        SoundSource::Hostile => ("Hostile Mobs", "Monsters"),
+        SoundSource::Neutral => ("Friendly Mobs", "Animals and villagers"),
         SoundSource::Players => ("Players", "Steps, hits and eating"),
-        SoundSource::Ambient => ("Ambient", "Caves and surroundings"),
-        SoundSource::Voice => ("Voice", "The narrator"),
-        SoundSource::Ui => ("Interface", "Menu clicks"),
+        SoundSource::Ambient => ("Ambient/Environment", "Caves and surroundings"),
+        SoundSource::Voice => ("Narrator/Voice", "The narrator"),
+        SoundSource::Ui => ("UI", "Menu clicks"),
     }
 }
 
@@ -591,6 +619,9 @@ impl Default for Settings {
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
             hud_editor: HudEditorOptions::default(),
             resource_packs: crate::local_packs::Selection::default(),
+            language: ruthenium_assets::lang::DEFAULT_CODE.to_owned(),
+            force_unicode_font: false,
+            japanese_glyph_variants: system_is_japanese(),
         }
     }
 }
@@ -669,6 +700,10 @@ pub enum Row {
     ChatVisibility,
     ChatColors,
     ChatDelay,
+    /// Language...: the Language screen (`OptionsScreen`'s button).
+    Language,
+    ForceUnicodeFont,
+    JapaneseGlyphVariants,
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
@@ -728,6 +763,8 @@ const CONTROLS: [Row; CONTROLS_HEAD.len() + Category::ALL.len() + keybinds::COUN
 pub struct KeyNaming<'a> {
     pub lang: Option<&'a dyn Lang>,
     pub system: &'a dyn Fn(i32) -> Option<String>,
+    /// The language chosen, as the Language screen names it.
+    pub language: &'a str,
 }
 
 impl KeyNaming<'_> {
@@ -735,6 +772,7 @@ impl KeyNaming<'_> {
     pub const PLAIN: KeyNaming<'static> = KeyNaming {
         lang: None,
         system: &|_| None,
+        language: "English (US)",
     };
 
     fn action(&self, a: Action) -> String {
@@ -865,7 +903,15 @@ pub const GAME: [Group; 9] = [
             Row::MainHand,
         ],
     ),
-    ("Language", &[]),
+    // (`LanguageSelectScreen`, and its Font Settings' `FontOptionsScreen`.)
+    (
+        "Language",
+        &[
+            Row::Language,
+            Row::ForceUnicodeFont,
+            Row::JapaneseGlyphVariants,
+        ],
+    ),
 ];
 
 /// The rows of some groups, in the order a screen counts them.
@@ -878,6 +924,178 @@ const FPS_STEPS: usize = (FPS_MAX / FPS_STEP) as usize + 1;
 
 /// The longest Direct Connect address kept (vanilla's address field limit).
 const MAX_SERVER: usize = ruthenium_net::server_list::MAX_ADDRESS;
+
+/// Vanilla's text of `key` in the menus' language, else `english`.
+fn own(key: &str, english: &str) -> String {
+    ruthenium_ui::lang::lookup(key).unwrap_or_else(|| english.to_owned())
+}
+
+/// The translation keys of a row's label and of the line under it, where they are
+/// vanilla's words (Ruthenium's own stay English).
+fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
+    let label = match row {
+        Row::Fov => "options.fov",
+        Row::GuiScale => "options.guiScale",
+        Row::Vsync => "options.vsync",
+        Row::MaxFps => "options.framerateLimit",
+        Row::Fullscreen => "options.fullscreen",
+        Row::AttackIndicator => "options.attackIndicator",
+        Row::ViewBobbing => "options.viewBobbing",
+        Row::EntityShadows => "options.entityShadows",
+        Row::Vignette => "options.vignette",
+        Row::Sensitivity => "options.sensitivity",
+        Row::InvertX => "options.invertMouseX",
+        Row::InvertY => "options.invertMouseY",
+        Row::ToggleSneak => "key.sneak",
+        Row::ToggleSprint => "key.sprint",
+        Row::ToggleAttack => "key.attack",
+        Row::ToggleUse => "key.use",
+        Row::DamageTilt => "options.damageTiltStrength",
+        Row::FovEffects => "options.fovEffectScale",
+        Row::DarknessEffects => "options.darknessEffectScale",
+        Row::GlintSpeed => "options.glintSpeed",
+        Row::GlintStrength => "options.glintStrength",
+        Row::Clouds => "options.renderClouds",
+        Row::CloudDistance => "options.renderCloudsDistance",
+        Row::WeatherRadius => "options.weatherRadius",
+        Row::Particles => "options.particles",
+        Row::ChatLinks => "options.chat.links",
+        Row::ChatLinksPrompt => "options.chat.links.prompt",
+        Row::MusicFrequency => "options.music_frequency",
+        Row::MusicToast => "options.musicToast",
+        Row::SaveChatDrafts => "options.chat.drafts",
+        Row::Brightness => "options.gamma",
+        Row::RenderDistance => "options.renderDistance",
+        Row::BiomeBlend => "options.biomeBlendRadius",
+        Row::EntityDistance => "options.entityDistanceScaling",
+        Row::ChunkFade => "options.chunkFade",
+        Row::HighContrastOutline => "options.accessibility.high_contrast_block_outline",
+        Row::SmoothLighting => "options.ao",
+        Row::AutoJump => "options.autoJump",
+        Row::SprintWindow => "options.sprintWindow",
+        Row::WheelSensitivity => "options.mouseWheelSensitivity",
+        Row::DiscreteScroll => "options.discrete_mouse_scroll",
+        Row::OperatorItemsTab => "options.operatorItemsTab",
+        Row::ModelPart(bit) => match bit {
+            0 => "options.modelPart.cape",
+            1 => "options.modelPart.jacket",
+            2 => "options.modelPart.left_sleeve",
+            3 => "options.modelPart.right_sleeve",
+            4 => "options.modelPart.left_pants_leg",
+            5 => "options.modelPart.right_pants_leg",
+            _ => "options.modelPart.hat",
+        },
+        Row::MainHand => "options.mainHand",
+        Row::AllowServerListing => "options.allowServerListing",
+        Row::ChatOpacity => "options.chat.opacity",
+        Row::TextBackgroundOpacity => "options.accessibility.text_background_opacity",
+        Row::ChatScale => "options.chat.scale",
+        Row::ChatLineSpacing => "options.chat.line_spacing",
+        Row::ChatWidth => "options.chat.width",
+        Row::ChatHeightFocused => "options.chat.height.focused",
+        Row::ChatHeightUnfocused => "options.chat.height.unfocused",
+        Row::AutoSuggestions => "options.autoSuggestCommands",
+        Row::OnlyShowSecureChat => "options.onlyShowSecureChat",
+        Row::ChatVisibility => "options.chat.visibility",
+        Row::ChatColors => "options.chat.color",
+        Row::Volume(s) => match s {
+            SoundSource::Master => "soundCategory.master",
+            SoundSource::Music => "soundCategory.music",
+            SoundSource::Records => "soundCategory.record",
+            SoundSource::Weather => "soundCategory.weather",
+            SoundSource::Blocks => "soundCategory.block",
+            SoundSource::Hostile => "soundCategory.hostile",
+            SoundSource::Neutral => "soundCategory.neutral",
+            SoundSource::Players => "soundCategory.player",
+            SoundSource::Ambient => "soundCategory.ambient",
+            SoundSource::Voice => "soundCategory.voice",
+            SoundSource::Ui => "soundCategory.ui",
+        },
+        Row::Language => "options.language.title",
+        Row::ForceUnicodeFont => "options.forceUnicodeFont",
+        Row::JapaneseGlyphVariants => "options.japaneseGlyphVariants",
+        Row::FrameStats
+        | Row::ReduceMotion
+        | Row::MenuSize
+        | Row::ChatDelay
+        | Row::Key(_)
+        | Row::KeyHeading(_)
+        | Row::ResetKeys
+        | Row::ResourcePacks => return (None, None),
+    };
+    let detail = match row {
+        Row::SaveChatDrafts => Some("options.chat.drafts.tooltip"),
+        Row::HighContrastOutline => {
+            Some("options.accessibility.high_contrast_block_outline.tooltip")
+        }
+        Row::JapaneseGlyphVariants => Some("options.japaneseGlyphVariants.tooltip"),
+        _ => None,
+    };
+    (Some(label), detail)
+}
+
+/// The translation key of one of a row's values, where it is vanilla's word for it.
+fn value_key(row: Row, english: &str) -> Option<&'static str> {
+    Some(match (row, english) {
+        (_, "OFF") => "options.off",
+        (Row::Fov, "Normal") => "options.fov.min",
+        (Row::Fov, "Quake Pro") => "options.fov.max",
+        (Row::GuiScale, "Auto") => "options.guiScale.auto",
+        (Row::MaxFps, "Unlimited") => "options.framerateLimit.max",
+        (Row::AttackIndicator, "Crosshair") => "options.attack.crosshair",
+        (Row::AttackIndicator, "Hotbar") => "options.attack.hotbar",
+        (Row::Sensitivity, "*yawn*") => "options.sensitivity.min",
+        (Row::Sensitivity, "HYPERSPEED!!!") => "options.sensitivity.max",
+        (Row::ToggleSneak | Row::ToggleSprint | Row::ToggleAttack | Row::ToggleUse, "Hold") => {
+            "options.key.hold"
+        }
+        (Row::ToggleSneak | Row::ToggleSprint | Row::ToggleAttack | Row::ToggleUse, "Toggle") => {
+            "options.key.toggle"
+        }
+        (Row::Clouds, "Fast") => "options.clouds.fast",
+        (Row::Clouds, "Fancy") => "options.clouds.fancy",
+        (Row::Particles, "All") => "options.particles.all",
+        (Row::Particles, "Decreased") => "options.particles.decreased",
+        (Row::Particles, "Minimal") => "options.particles.minimal",
+        (Row::Brightness, "Moody") => "options.gamma.min",
+        (Row::Brightness, "Default") => "options.gamma.default",
+        (Row::Brightness, "Bright") => "options.gamma.max",
+        (Row::BiomeBlend, "OFF (Fastest)") => "options.biomeBlendRadius.1",
+        (Row::BiomeBlend, "3x3 (Fast)") => "options.biomeBlendRadius.3",
+        (Row::BiomeBlend, "5x5 (Normal)") => "options.biomeBlendRadius.5",
+        (Row::BiomeBlend, "7x7 (High)") => "options.biomeBlendRadius.7",
+        (Row::BiomeBlend, "9x9 (Very High)") => "options.biomeBlendRadius.9",
+        (Row::BiomeBlend, "11x11 (Extreme)") => "options.biomeBlendRadius.11",
+        (Row::BiomeBlend, "13x13 (Showoff)") => "options.biomeBlendRadius.13",
+        (Row::BiomeBlend, "15x15 (Maximum)") => "options.biomeBlendRadius.15",
+        (Row::ChunkFade | Row::ChatDelay, "None") => "gui.none",
+        (Row::MainHand, "Left") => "options.mainHand.left",
+        (Row::MainHand, "Right") => "options.mainHand.right",
+        (Row::ChatVisibility, "Shown") => "options.chat.visibility.full",
+        (Row::ChatVisibility, "Commands Only") => "options.chat.visibility.system",
+        (Row::ChatVisibility, "Hidden") => "options.chat.visibility.hidden",
+        (Row::MusicFrequency, "Default") => "options.music_frequency.default",
+        (Row::MusicFrequency, "Frequent") => "options.music_frequency.frequent",
+        (Row::MusicFrequency, "Constant") => "options.music_frequency.constant",
+        _ => return None,
+    })
+}
+
+/// A page's title: the title of vanilla's screen it stands for, by its translation key
+/// (`None`: Ruthenium's own).
+fn group_key(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "Video" => ("options.videoTitle", "Video Settings"),
+        "Controls" => ("controls.title", "Controls"),
+        "Online" => ("options.online.title", "Online Options"),
+        "Accessibility" => ("options.accessibility.title", "Accessibility Settings"),
+        "Sound" => ("options.sounds.title", "Music & Sound Options"),
+        "Chat" => ("options.chat.title", "Chat Settings"),
+        "Skin" => ("options.skinCustomisation.title", "Skin Customization"),
+        "Language" => ("options.language.title", "Language"),
+        _ => return None,
+    })
+}
 
 impl Settings {
     /// Reads `text` (a `client.toml`); anything missing or unusable takes its default.
@@ -1119,6 +1337,20 @@ impl Settings {
                 .to_owned(),
             hud_editor: HudEditorOptions::parse(section("hud_editor")),
             resource_packs: crate::local_packs::Selection::parse(section("resource_packs")),
+            language: get(section("language"), "code")
+                .and_then(toml::Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= MAX_LANGUAGE)
+                .map_or(d.language, str::to_owned),
+            force_unicode_font: flag(
+                section("language"),
+                "force_unicode_font",
+                d.force_unicode_font,
+            ),
+            japanese_glyph_variants: flag(
+                section("language"),
+                "japanese_glyph_variants",
+                d.japanese_glyph_variants,
+            ),
         })
     }
 
@@ -1173,7 +1405,8 @@ impl Settings {
         groups
             .iter()
             .map(|(title, rows)| SectionSpec {
-                title: (*title).into(),
+                title: group_key(title)
+                    .map_or_else(|| (*title).to_owned(), |(k, english)| own(k, english)),
                 settings: rows
                     .iter()
                     .map(|&r| self.key_spec(r, names).unwrap_or_else(|| self.spec(r)))
@@ -1209,10 +1442,10 @@ impl Settings {
                     n => format!("{n} keys differ from the defaults"),
                 };
                 let control = ControlSpec::Button {
-                    label: "Reset Keys".into(),
+                    label: own("controls.resetAll", "Reset Keys"),
                     enabled: changed > 0,
                 };
-                ("Key Binds".to_owned(), detail, control)
+                (own("controls.keybinds.title", "Key Binds"), detail, control)
             }
             Row::ResourcePacks => {
                 // The player's packs in use, the highest first (the game's own is
@@ -1231,10 +1464,22 @@ impl Settings {
                     format!("In use: {}", packs.join(", "))
                 };
                 let control = ControlSpec::Button {
-                    label: "Resource Packs...".into(),
+                    label: own("options.resourcepack", "Resource Packs..."),
                     enabled: true,
                 };
                 ("Resource Packs".to_owned(), detail, control)
+            }
+            // (`OptionsScreen`'s Language... button; the language chosen beside it.)
+            Row::Language => {
+                let control = ControlSpec::Button {
+                    label: own("options.language", "Language..."),
+                    enabled: true,
+                };
+                (
+                    own("options.language.title", "Language"),
+                    names.language.to_owned(),
+                    control,
+                )
             }
             _ => return None,
         };
@@ -1253,7 +1498,7 @@ impl Settings {
             return spec;
         }
         let percents_or_off = || {
-            std::iter::once("Off".to_owned())
+            std::iter::once("OFF".to_owned())
                 .chain((1..=100).map(|p| format!("{p}%")))
                 .collect()
         };
@@ -1301,11 +1546,17 @@ impl Settings {
                 Switch,
             ),
             Row::MaxFps => (
-                "Max Frame Rate",
+                "Max Framerate",
                 "The most frames drawn each second",
                 Slider(
                     (1..FPS_STEPS as u32)
-                        .map(|k| format!("{} FPS", k * FPS_STEP))
+                        .map(|k| {
+                            tr_with(
+                                "options.framerate",
+                                "%s fps",
+                                &[&(k * FPS_STEP).to_string()],
+                            )
+                        })
                         .chain(std::iter::once("Unlimited".to_owned()))
                         .collect(),
                 ),
@@ -1322,7 +1573,7 @@ impl Settings {
             ),
             Row::ViewBobbing => ("View Bobbing", "The view sways with your steps", Switch),
             Row::EntityShadows => ("Entity Shadows", "Shadows under players", Switch),
-            Row::Vignette => ("Vignette", "The corners darken in the dark", Switch),
+            Row::Vignette => ("Show Vignette", "The corners darken in the dark", Switch),
             // (`options.sensitivity.min` and `.max` at the ends, else twice the value.)
             Row::Sensitivity => (
                 "Sensitivity",
@@ -1368,16 +1619,16 @@ impl Settings {
                 "How far out clouds are drawn",
                 Slider(
                     (CLOUD_DISTANCE_MIN..=CLOUD_DISTANCE_MAX)
-                        .map(|c| format!("{c} chunks"))
+                        .map(|c| tr_with("options.chunks", "%s Chunks", &[&c.to_string()]))
                         .collect(),
                 ),
             ),
             Row::WeatherRadius => (
-                "Weather Radius",
+                "Weather Effect Radius",
                 "How far around you rain and snow fall",
                 Slider(
                     (weather::MIN_RADIUS..=weather::MAX_RADIUS)
-                        .map(|b| format!("{b} blocks"))
+                        .map(|b| tr_with("options.blocks", "%s Blocks", &[&b.to_string()]))
                         .collect(),
                 ),
             ),
@@ -1431,7 +1682,7 @@ impl Settings {
                 "How far around you the world is drawn",
                 Slider(
                     (RENDER_DISTANCE_MIN..=RENDER_DISTANCE_MAX)
-                        .map(|c| format!("{c} chunks"))
+                        .map(|c| tr_with("options.chunks", "%s Chunks", &[&c.to_string()]))
                         .collect(),
                 ),
             ),
@@ -1506,7 +1757,7 @@ impl Settings {
                 Slider(
                     (0..=SPRINT_WINDOW_MAX)
                         .map(|t| match t {
-                            0 => "Off".to_owned(),
+                            0 => "OFF".to_owned(),
                             t => t.to_string(),
                         })
                         .collect(),
@@ -1632,13 +1883,27 @@ impl Settings {
                 ),
             ),
             // Above.
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {
-                ("", "", Switch)
-            }
+            Row::Key(_)
+            | Row::KeyHeading(_)
+            | Row::ResetKeys
+            | Row::ResourcePacks
+            | Row::Language => ("", "", Switch),
+            // (`FontOptionsScreen`'s.)
+            Row::ForceUnicodeFont => (
+                "Force Unicode Font",
+                "The HUD's text in Unifont, at an even GUI scale",
+                Switch,
+            ),
+            // (Vanilla's words and tooltip.)
+            Row::JapaneseGlyphVariants => (
+                "Japanese Glyph Variants",
+                "Uses Japanese variants of CJK characters in the default font.",
+                Switch,
+            ),
             Row::Volume(s) => {
                 let (label, detail) = volume_label(s);
                 // `percentValueOrOffLabel`.
-                let steps = std::iter::once("Off".to_owned())
+                let steps = std::iter::once("OFF".to_owned())
                     .chain((1..=100).map(|p| format!("{p}%")))
                     .collect();
                 (label, detail, Slider(steps))
@@ -1664,9 +1929,24 @@ impl Settings {
                 ),
             ),
         };
+        let words = |values: Vec<String>| {
+            values
+                .into_iter()
+                .map(|v| match value_key(row, &v) {
+                    Some(key) => own(key, &v),
+                    None => v,
+                })
+                .collect()
+        };
+        let control = match control {
+            Choice(v) => Choice(words(v)),
+            Slider(v) => Slider(words(v)),
+            c => c,
+        };
+        let (label_key, detail_key) = row_keys(row);
         SettingSpec {
-            label: label.into(),
-            detail: detail.into(),
+            label: label_key.map_or_else(|| label.to_owned(), |k| own(k, label)),
+            detail: detail_key.map_or_else(|| detail.to_owned(), |k| own(k, detail)),
             control,
             value: self.get(row),
         }
@@ -1780,6 +2060,9 @@ impl Settings {
             Row::ChatDelay => {
                 ((self.chat_delay * 10.0).round() as u32).min(CHAT_DELAY_STEPS) as usize
             }
+            Row::Language => 0,
+            Row::ForceUnicodeFont => self.force_unicode_font.into(),
+            Row::JapaneseGlyphVariants => self.japanese_glyph_variants.into(),
         }
     }
 
@@ -1906,6 +2189,9 @@ impl Settings {
             Row::ChatDelay => {
                 self.chat_delay = f64::from((value as u32).min(CHAT_DELAY_STEPS)) / 10.0;
             }
+            Row::Language => {}
+            Row::ForceUnicodeFont => self.force_unicode_font = value != 0,
+            Row::JapaneseGlyphVariants => self.japanese_glyph_variants = value != 0,
         }
     }
 
@@ -2056,6 +2342,25 @@ impl Settings {
             + &self.profiles_toml()
             + &self.hud_editor.toml_section()
             + &self.resource_packs.toml_section()
+            + &self.language_toml()
+    }
+
+    /// The `[language]` section: the language and the fonts' options.
+    fn language_toml(&self) -> String {
+        format!(
+            "\n[language]\n\
+             # The game's language by its code, as vanilla's options.txt has it (\"en_us\",\n\
+             # \"de_de\", \"ja_jp\"); one no pack offers reads as English.\n\
+             code = {}\n\
+             # The HUD's text in Unifont, as vanilla's Force Unicode Font.\n\
+             force_unicode_font = {}\n\
+             # Japanese forms of the characters Chinese and Japanese share, as vanilla's\n\
+             # Japanese Glyph Variants.\n\
+             japanese_glyph_variants = {}\n",
+            toml::Value::String(self.language.clone()),
+            self.force_unicode_font,
+            self.japanese_glyph_variants,
+        )
     }
 
     /// The `[profiles]` section: the HUD profile chosen.
@@ -2085,11 +2390,12 @@ impl Settings {
     }
 
     /// What the server is told of the options (`Options.buildPlayerInformation`): the
-    /// render distance, the skin's parts, the main hand, whether it may list the player,
-    /// and the particles; the language and the chat as vanilla's defaults.
+    /// language, the render distance, the chat, the skin's parts, the main hand, whether
+    /// it may list the player, and the particles.
     pub fn client_information(&self) -> ruthenium_protocol::packets::ClientInformation {
         use ruthenium_protocol::packets::{ClientInformation, MainHand};
         ClientInformation {
+            language: self.language.clone(),
             view_distance: self.game.render_distance as u8,
             model_parts: self.skin.parts,
             main_hand: if self.skin.left_handed {
@@ -2263,6 +2569,21 @@ type ImportFn = fn(&VanillaOptions, &mut Settings) -> Option<()>;
 /// `client.toml`, and how vanilla's value sets it (as `Options`' codecs read it; see
 /// [`crate::vanilla_options`]). Percent sliders take the nearest percent.
 const IMPORTS: &[(&str, &str, ImportFn)] = &[
+    // (`lang`: any text, as `FieldAccess.process(String, String)` reads it.)
+    ("language", "code", |v, s| {
+        let code = v.raw("lang")?;
+        (!code.is_empty() && code.len() <= MAX_LANGUAGE).then_some(())?;
+        s.language = code.to_owned();
+        Some(())
+    }),
+    ("language", "force_unicode_font", |v, s| {
+        s.force_unicode_font = v.boolean("forceUnicodeFont")?;
+        Some(())
+    }),
+    ("language", "japanese_glyph_variants", |v, s| {
+        s.japanese_glyph_variants = v.boolean("japaneseGlyphVariants")?;
+        Some(())
+    }),
     ("display", "vsync", |v, s| {
         s.vsync = v.boolean("enableVsync")?;
         Some(())
@@ -2862,6 +3183,9 @@ mod tests {
                 packs: vec!["file/Old \"quoted\" \u{e9}.zip".into(), "vanilla".into()],
                 incompatible: vec!["file/Old \"quoted\" \u{e9}.zip".into()],
             },
+            language: "ja_jp".into(),
+            force_unicode_font: true,
+            japanese_glyph_variants: !Settings::default().japanese_glyph_variants,
         };
         assert_eq!(Settings::parse(&s.to_toml()), Ok(s.clone()));
         assert!(Settings::has_chat_drafts(&s.to_toml()));
@@ -2912,7 +3236,11 @@ vsync = true
         for r in rows_of(&GAME) {
             if !matches!(
                 r,
-                Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks
+                Row::Key(_)
+                    | Row::KeyHeading(_)
+                    | Row::ResetKeys
+                    | Row::ResourcePacks
+                    | Row::Language
             ) && !rows.contains(&r)
             {
                 rows.push(r);
@@ -2983,7 +3311,7 @@ vsync = true
         let scale = labels(Row::GuiScale);
         assert_eq!((scale[0].as_str(), scale.len()), ("Auto", 9));
         let fps = labels(Row::MaxFps);
-        assert_eq!((fps[0].as_str(), fps.len()), ("10 FPS", FPS_STEPS));
+        assert_eq!((fps[0].as_str(), fps.len()), ("10 fps", FPS_STEPS));
         assert_eq!(labels(Row::Sensitivity).len(), 201);
         assert_eq!(labels(Row::FovEffects)[100], "100%");
         // Glint Speed and Glint Strength: vanilla's defaults, and "Off" at nothing.
@@ -2991,7 +3319,7 @@ vsync = true
             let l = labels(row);
             assert_eq!(
                 (l[0].as_str(), l[default].as_str(), l.len()),
-                ("Off", &*format!("{default}%"), 101)
+                ("OFF", &*format!("{default}%"), 101)
             );
             assert_eq!(s.get(row), default);
         }
@@ -3121,6 +3449,7 @@ vsync = true
         let names = KeyNaming {
             lang: None,
             system: &|v| (v == 26).then(|| "W".to_owned()),
+            language: "English (US)",
         };
         let spec = |s: &Settings, r| s.key_spec(r, &names).unwrap();
         let control = |s: &Settings, r| spec(s, r).control;
@@ -3614,14 +3943,14 @@ vsync = true
             ["0.01", "1.00", "10.00"]
         );
         assert_eq!(labels(&s, Row::ChunkFade)[..2], ["None", "0.05 s"]);
-        assert_eq!(labels(&s, Row::SprintWindow)[..2], ["Off", "1"]);
+        assert_eq!(labels(&s, Row::SprintWindow)[..2], ["OFF", "1"]);
         let sens = labels(&s, Row::Sensitivity);
         assert_eq!(
             [&sens[0], &sens[100], &sens[200]],
             ["*yawn*", "100%", "HYPERSPEED!!!"]
         );
         for row in [Row::DamageTilt, Row::FovEffects, Row::DarknessEffects] {
-            assert_eq!(labels(&s, row)[0], "Off", "{row:?}");
+            assert_eq!(labels(&s, row)[0], "OFF", "{row:?}");
         }
         // Vanilla's sections: View Bobbing is Accessibility's, the skin has its own.
         let in_group = |title| GAME.iter().find(|g| g.0 == title).unwrap().1;
@@ -3629,5 +3958,92 @@ vsync = true
         assert!(!in_group("Video").contains(&Row::ViewBobbing));
         assert_eq!(in_group("Skin").len(), 8);
         assert_eq!(in_group("Online"), [Row::AllowServerListing]);
+    }
+
+    /// The language and the fonts' options: vanilla's `lang`, `forceUnicodeFont` and
+    /// `japaneseGlyphVariants` taken once, and the language told to the server.
+    #[test]
+    fn the_language_is_imported_and_told_to_the_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("client.toml");
+        let mut f = SettingsFile::load(path.clone());
+        let vanilla =
+            "version:4671\nlang:ja_jp\nforceUnicodeFont:true\njapaneseGlyphVariants:true\n";
+        f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
+        let s = f.settings.clone();
+        assert_eq!(s.language, "ja_jp");
+        assert!(s.force_unicode_font && s.japanese_glyph_variants);
+        assert_eq!(s.client_information().language, "ja_jp");
+        f.save();
+        let mut again = SettingsFile::load(path);
+        assert_eq!(again.settings, s);
+        again.import_vanilla(|| panic!("vanilla's options read twice"));
+        // Any code is kept as vanilla keeps it; an empty one is not.
+        let odd = VanillaOptions::read("lang:\nforceUnicodeFont:yes\n");
+        let mut s = Settings::default();
+        for (_, _, import) in IMPORTS {
+            import(&odd, &mut s);
+        }
+        assert_eq!(s.language, "en_us");
+        assert!(!s.force_unicode_font);
+        // The Language page: the language, then the fonts' two switches.
+        let names = KeyNaming {
+            language: "Deutsch (Deutschland)",
+            ..KeyNaming::PLAIN
+        };
+        let page = Settings::default().sections_named(&GAME, &names);
+        let language = page.last().unwrap();
+        assert_eq!(language.title, "Language");
+        let labels: Vec<&str> = language.settings.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Language", "Force Unicode Font", "Japanese Glyph Variants"]
+        );
+        assert_eq!(language.settings[0].detail, "Deutsch (Deutschland)");
+        assert!(matches!(
+            &language.settings[0].control,
+            ControlSpec::Button { label, enabled: true } if label == "Language..."
+        ));
+    }
+
+    /// With the game's English read, every row, value and page reads as it does with no
+    /// language read: the English in the code is vanilla's for every key it names.
+    #[test]
+    fn the_menus_read_the_same_in_vanillas_english() {
+        let Some(game) = crate::language::test_game_dir() else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        let s = Settings::default();
+        let names = KeyNaming::PLAIN;
+        ruthenium_ui::lang::set(None);
+        let without = s.sections_named(&GAME, &names);
+        let en = crate::language::load_vanilla(&game, "en_us").unwrap();
+        ruthenium_ui::lang::set(Some(en.lang.clone()));
+        let with = s.sections_named(&GAME, &names);
+        let de = crate::language::load_vanilla(&game, "de_de").unwrap();
+        ruthenium_ui::lang::set(Some(de.lang.clone()));
+        let german = s.sections_named(&GAME, &names);
+        ruthenium_ui::lang::set(None);
+        for (a, b) in with.iter().zip(&without) {
+            assert_eq!(a.title, b.title);
+            for (x, y) in a.settings.iter().zip(&b.settings) {
+                assert_eq!((&x.label, &x.detail), (&y.label, &y.detail), "{}", b.title);
+                assert!(x.control == y.control, "{}: {}", b.title, y.label);
+            }
+        }
+        // And in German they read otherwise (the keys are there).
+        let video = |p: &[SectionSpec]| p[0].title.clone();
+        assert_ne!(video(&german), video(&without));
+        let fov = |p: &[SectionSpec]| {
+            p.iter()
+                .flat_map(|s| &s.settings)
+                .find(|r| r.label == "FOV" || r.label == "Sichtfeld")
+                .map(|r| r.label.clone())
+        };
+        assert_eq!(fov(&german).as_deref(), Some("Sichtfeld"));
+        for (k, english) in ruthenium_ui::lang::labels() {
+            assert_eq!(en.lang.get(k).map(String::as_str), Some(english), "{k}");
+        }
     }
 }

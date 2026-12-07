@@ -229,7 +229,10 @@ impl Servers {
         Entry {
             id,
             ping: Ping::Pinging,
-            motd: StyledText::literal("Pinging...", Style::default()),
+            motd: StyledText::literal(
+                &ruthenium_ui::lang::tr("multiplayer.status.pinging", "Pinging..."),
+                Style::default(),
+            ),
             status: StyledText::default(),
             players: Vec::new(),
             icon: s
@@ -294,7 +297,9 @@ impl Servers {
                         .is_some_and(|v| v.protocol == PROTOCOL_VERSION);
                     e.status = match (&status.players, &status.version) {
                         (_, Some(v)) if !compatible => red_text(&v.name),
-                        (_, None) => red_text("Old"),
+                        (_, None) => {
+                            red_text(&ruthenium_ui::lang::tr("multiplayer.status.old", "Old"))
+                        }
                         (Some(p), _) => StyledText::literal(
                             &format!("§7{}§8 / §7{}", p.online, p.max),
                             Style::default(),
@@ -331,7 +336,13 @@ impl Servers {
                     e.ping = Ping::Failed;
                     e.status = StyledText::default();
                     e.players.clear();
-                    e.motd = coloured("Can't connect to server", PURE_RED);
+                    e.motd = coloured(
+                        &ruthenium_ui::lang::tr(
+                            "multiplayer.status.cannot_connect",
+                            "Can't connect to server",
+                        ),
+                        PURE_RED,
+                    );
                 }
                 // An older server answered the legacy ping: shown as incompatible.
                 PingEvent::Legacy(l) => {

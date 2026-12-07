@@ -98,7 +98,12 @@ impl Menu {
     /// Where the pointer is in GUI units, and the GUI's size.
     pub(super) fn gui_pointer(&self) -> Option<Pointer> {
         let ((pw, ph), (ww, wh)) = self.container.sizes?;
-        let gui = GuiScale::new(pw, ph, self.settings.settings.game.gui_scale, false);
+        let gui = GuiScale::new(
+            pw,
+            ph,
+            self.settings.settings.game.gui_scale,
+            self.settings.settings.force_unicode_font,
+        );
         let (x, y) = self.mouse.unwrap_or((-1.0, -1.0));
         Some(Pointer {
             x: f64::from(x) * f64::from(gui.width) / f64::from(ww.max(1)),

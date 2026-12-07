@@ -691,7 +691,7 @@ impl Menu {
             pixel_size.0,
             pixel_size.1,
             self.settings.settings.game.gui_scale,
-            false,
+            self.settings.settings.force_unicode_font,
         );
         let size = [gui.width as i32, gui.height as i32];
         let millis = self.started.elapsed().as_millis() as i64;

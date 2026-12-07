@@ -1256,7 +1256,7 @@ impl Menu {
             pixel.0,
             pixel.1,
             self.settings.settings.game.gui_scale,
-            false,
+            self.settings.settings.force_unicode_font,
         );
         let (gx, gy) = gui.to_gui(f64::from(x), f64::from(y), window);
         Some([gx as f32, gy as f32])
@@ -1705,7 +1705,12 @@ impl Menu {
             self.mods.save();
         }
         let gui_scale = self.settings.settings.game.gui_scale;
-        let gui = GuiScale::new(pixel_size.0, pixel_size.1, gui_scale, false);
+        let gui = GuiScale::new(
+            pixel_size.0,
+            pixel_size.1,
+            gui_scale,
+            self.settings.settings.force_unicode_font,
+        );
         let px = gui.scale.max(1) as f32;
         self.mods.gui = [gui.width.max(1) as f32, gui.height.max(1) as f32];
         if editing {

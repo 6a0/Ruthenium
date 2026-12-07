@@ -777,6 +777,12 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     joiner.set_sound(audio.handle());
     joiner.start_services_keys();
     let data = joiner.data();
+    // (The game's language, read before joining: nothing is drawn meanwhile.)
+    joiner.set_language(&settings.settings.language);
+    while joiner.language_code() != ruthenium_assets::lang::DEFAULT_CODE && !joiner.poll_language()
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     joiner.information = settings.settings.client_information();
     let mut session = joiner.join(&address, &accounts, server_packs)?;
     ruthenium_sim::menu::creative::hotbars::set_path(Some(data_dir.join("hotbar.nbt")));
@@ -895,14 +901,13 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                         r.packs.len(),
                         if r.recovery { " (recovery)" } else { "" }
                     );
-                    reloader.request(
-                        crate::resource_reload::Request::new(
-                            r.packs.clone(),
-                            session_number,
-                            crate::local_packs::vanilla_stack(),
-                        ),
-                        HEADLESS_MAX_TEXTURE,
+                    let mut request = crate::resource_reload::Request::new(
+                        r.packs.clone(),
+                        session_number,
+                        crate::local_packs::vanilla_stack(),
                     );
+                    request.language = settings.settings.language.clone();
+                    reloader.request(request, HEADLESS_MAX_TEXTURE);
                 }
                 SessionEvent::ContainerOpened => println!("{t:7.3}s  container screen open"),
                 SessionEvent::Clipboard(text) => println!("{t:7.3}s  copied {text:?}"),
@@ -960,7 +965,9 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                         "{t:7.3}s  resources reloaded with {} server pack(s)",
                         request.packs.len()
                     );
-                    joiner.set_server_lang((r.packs > 0).then(|| r.lang.clone()));
+                    joiner.set_server_language(
+                        (r.packs > 0).then(|| (r.language.clone(), r.resources.clone(), r.packs)),
+                    );
                     creative_options(&session, &mut joiner);
                     joiner.set_skin_resources(r.resources.clone());
                     joiner.sound().replace_files(r.sounds);

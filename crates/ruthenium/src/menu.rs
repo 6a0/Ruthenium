@@ -62,6 +62,7 @@ mod chat_click;
 mod container;
 mod dialog;
 mod keys;
+mod language;
 mod mods;
 mod now_playing;
 mod packs;
@@ -372,6 +373,8 @@ enum Screen {
     Hub,
     /// The Resource Packs screen, from MC Options ([`packs_screen`]).
     Packs,
+    /// The Language screen, from MC Options ([`language`]).
+    Language,
     /// Respawn was pressed and the server answered: the level loads again under the
     /// death screen's veil as it goes, with nothing to click, until the player is in
     /// the world (vanilla's level loading screen, a split second).
@@ -528,6 +531,10 @@ pub struct Menu {
     fonts_revision: u32,
     /// The server's resource packs: the prompt, the toast, the reloads.
     packs: packs::PackState,
+    /// The Language screen, while it shows.
+    language_screen: Option<Box<ruthenium_ui::modern::LanguageScreen>>,
+    /// The game's language the menus last took in (`Joiner::language_generation`).
+    language_seen: u64,
     /// When the server's warning that chat can't be verified came (its toast's start).
     secure_toast: Option<Instant>,
     /// The server's dialogs showing, and their input.
@@ -643,12 +650,14 @@ fn prepare() -> Prepared {
 }
 
 fn pack_label(p: PackStatus) -> String {
+    use ruthenium_ui::lang::{tr, tr_with};
     let v = match p {
-        PackStatus::Enabled => "Enabled",
-        PackStatus::Disabled => "Disabled",
-        PackStatus::Prompt => "Prompt",
+        PackStatus::Enabled => tr("manageServer.resourcePack.enabled", "Enabled"),
+        PackStatus::Disabled => tr("manageServer.resourcePack.disabled", "Disabled"),
+        PackStatus::Prompt => tr("manageServer.resourcePack.prompt", "Prompt"),
     };
-    format!("Server Resource Packs: {v}")
+    let name = tr("manageServer.resourcePack", "Server Resource Packs");
+    tr_with("options.generic_value", "%s: %s", &[&name, &v])
 }
 
 /// The code of conduct's choice button (vanilla's "Do not notify again for this Code of
@@ -741,6 +750,8 @@ impl Menu {
             chat_hover_off: false,
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
+            language_screen: None,
+            language_seen: 0,
             secure_toast: None,
             dialogs: dialog::Dialogs::default(),
             mods: mods::Mods::new(),
@@ -819,7 +830,10 @@ impl Menu {
         self.session_form_at(
             FormKind::Playing,
             &title,
-            &["Loading the world..."],
+            &[&ruthenium_ui::lang::tr(
+                "multiplayer.downloadingTerrain",
+                "Loading terrain...",
+            )],
             vec![button("Disconnect", Action::Cancel)],
             Centre::Message,
         );
@@ -1040,6 +1054,7 @@ impl Menu {
         let game = &self.settings.settings.game;
         (self.hud && self.session.is_some()).then(|| ruthenium_render::HudParams {
             gui_scale: game.gui_scale,
+            force_unicode: self.settings.settings.force_unicode_font,
             vignette: game.vignette,
             options: ruthenium_ui::hud::HudOptions {
                 crosshair: self.crosshair,
@@ -1080,6 +1095,11 @@ impl Menu {
         // The world's assets (vanilla's for the first world, then whatever a server's
         // packs make them) come with the reloads.
         self.sync_reloads(renderer);
+        if let Some(j) = &mut self.joiner
+            && let Some(lang) = j.lang_if_ready()
+        {
+            renderer.set_language(lang);
+        }
         let Some(joiner) = self.joiner.as_mut().filter(|_| self.session.is_some()) else {
             return;
         };
@@ -1096,7 +1116,11 @@ impl Menu {
     }
 
     /// Lets the menus join servers.
-    pub fn set_joiner(&mut self, joiner: Joiner) {
+    pub fn set_joiner(&mut self, mut joiner: Joiner) {
+        self.apply_font_options();
+        // (The game's language is read from the start, on a thread.)
+        joiner.set_language(&self.settings.settings.language);
+        joiner.information = self.settings.settings.client_information();
         self.joiner = Some(joiner);
     }
 
@@ -1158,7 +1182,7 @@ impl Menu {
         self.session_form_at(
             FormKind::Connecting,
             &title,
-            &[crate::join::stage_text(stage)],
+            &[&crate::join::stage_text(stage)],
             vec![button("Cancel", Action::Cancel)],
             Centre::Message,
         );
@@ -1176,14 +1200,16 @@ impl Menu {
             return;
         }
         self.conduct = Some((hash, false));
+        let title =
+            ruthenium_ui::lang::tr("multiplayer.codeOfConduct.title", "Server Code of Conduct");
         self.session_form(
             FormKind::CodeOfConduct,
-            "Code of Conduct",
+            &title,
             &[text],
             vec![
                 button(&conduct_label(false), Action::Cycle),
-                button("Accept", Action::Confirm),
-                button("Decline", Action::Cancel),
+                button("Acknowledge", Action::Confirm),
+                button("Disconnect", Action::Cancel),
             ],
         );
     }
@@ -1371,7 +1397,9 @@ impl Menu {
             Screen::Paused
             | Screen::Hub
             | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => true,
-            Screen::Settings | Screen::Packs => self.settings_of != SettingsOf::Title,
+            Screen::Settings | Screen::Packs | Screen::Language => {
+                self.settings_of != SettingsOf::Title
+            }
             _ => false,
         }
     }
@@ -1408,9 +1436,13 @@ impl Menu {
         } else {
             "Respawn"
         };
+        let title = match d.title {
+            "Game Over!" => ruthenium_ui::lang::tr("deathScreen.title.hardcore", "Game Over!"),
+            t => ruthenium_ui::lang::tr("deathScreen.title", t),
+        };
         self.session_form(
             FormKind::Died,
-            d.title,
+            &title,
             &lines,
             vec![
                 button(respawn, Action::Confirm),
@@ -1427,9 +1459,11 @@ impl Menu {
     /// buttons work 20 ticks after it opened (`setDelay(20)`).
     fn quit_confirm_form(&mut self) {
         let ready = self.death.as_ref().is_some_and(|d| d.quit_ready);
+        let title =
+            ruthenium_ui::lang::tr("deathScreen.quit.confirm", "Are you sure you want to quit?");
         self.session_form(
             FormKind::QuitConfirm,
-            "Are you sure you want to quit?",
+            &title,
             &[],
             vec![
                 button("Title Screen", Action::Confirm),
@@ -1613,7 +1647,11 @@ impl Menu {
                     if let Some(c) = &cause {
                         lines.push(self.mods.nick_text(crate::join::plain_text(c, lang)));
                     }
-                    lines.push(format!("Score: {score}"));
+                    lines.push(ruthenium_ui::lang::tr_with(
+                        "deathScreen.score.value",
+                        "Score: %s",
+                        &[&score.to_string()],
+                    ));
                     self.game.release(self.session.as_ref());
                     // (It takes the bed screen's place.)
                     self.bed = false;
@@ -1861,6 +1899,11 @@ impl Menu {
                             }
                         }
                     }
+                    // The font options choose the HUD font's providers again
+                    // (`Options.updateFontOptions`): the world's assets are made again.
+                    if matches!(row, Row::ForceUnicodeFont | Row::JapaneseGlyphVariants) {
+                        self.font_options_changed();
+                    }
                 }
             }
             SettingsEvent::Pressed { .. } | SettingsEvent::Reset { .. } => self.key_row_event(e),
@@ -1895,7 +1938,10 @@ impl Menu {
         }
         self.settings_of = of;
         let mut screen = match of {
-            SettingsOf::Title => SettingsScreen::paged(scale, fonts, "Settings", sections),
+            SettingsOf::Title => {
+                let title = ruthenium_ui::lang::tr("options.title", "Options");
+                SettingsScreen::paged(scale, fonts, &title, sections)
+            }
             SettingsOf::Game => SettingsScreen::paged(scale, fonts, "MC Options", sections),
         };
         screen.set_reduce_motion(self.settings.settings.reduce_motion);
@@ -1938,6 +1984,7 @@ impl Menu {
             || self.hub_wants_text()
             || self.hud_editor_wants_text()
             || self.packs_wants_text()
+            || self.language_wants_text()
     }
 
     /// Lays every live screen out for the window, if its size changed.
@@ -1973,6 +2020,9 @@ impl Menu {
         }
         self.mods_layout();
         self.packs_layout(scale);
+        if let Some(l) = &mut self.language_screen {
+            l.layout(scale, &self.fonts);
+        }
         self.accounts_seen = None;
         self.sync_accounts();
         if let Screen::Form(_, form, _) = &mut self.screen {
@@ -2094,7 +2144,7 @@ impl Menu {
             label: "Server Name".into(),
             value: v.into(),
             max: MAX_NAME,
-            hint: DEFAULT_NAME.into(),
+            hint: ruthenium_ui::lang::tr("selectServer.defaultName", DEFAULT_NAME).into_owned(),
         };
         let addr_field = |v: &str| Field {
             label: "Server Address".into(),
@@ -2113,11 +2163,11 @@ impl Menu {
                 };
                 let spec = FormSpec {
                     title: if kind == FormKind::Add {
-                        "Add Server"
+                        ruthenium_ui::lang::tr("manageServer.add.title", "Add Server")
                     } else {
-                        "Edit Server"
+                        ruthenium_ui::lang::tr("manageServer.edit.title", "Edit Server Info")
                     }
-                    .into(),
+                    .into_owned(),
                     message: Vec::new(),
                     centre: Default::default(),
                     code: None,
@@ -2132,7 +2182,8 @@ impl Menu {
             }
             FormKind::Direct => (
                 FormSpec {
-                    title: "Direct Connect".into(),
+                    title: ruthenium_ui::lang::tr("selectServer.direct", "Direct Connection")
+                        .into_owned(),
                     message: Vec::new(),
                     centre: Centre::Field,
                     code: None,
@@ -2148,11 +2199,16 @@ impl Menu {
                 let Some(e) = entry(i) else { return };
                 (
                     FormSpec {
-                        title: "Delete Server?".into(),
-                        message: vec![
-                            format!("'{}' will be removed from your list.", e.name),
-                            "This can't be undone.".into(),
-                        ],
+                        title: ruthenium_ui::lang::tr(
+                            "selectServer.deleteQuestion",
+                            "Are you sure you want to remove this server?",
+                        )
+                        .into_owned(),
+                        message: vec![ruthenium_ui::lang::tr_with(
+                            "selectServer.deleteWarning",
+                            "'%s' will be lost forever! (A long time!)",
+                            &[&e.name],
+                        )],
                         centre: Default::default(),
                         code: None,
                         fields: Vec::new(),
@@ -2469,11 +2525,12 @@ impl Menu {
                 let value = |i: usize| form.field(i).value().to_owned();
                 match kind {
                     FormKind::Add | FormKind::Edit(_) => {
-                        let name = value(0);
-                        let mut e = ServerEntry::new(
-                            if name.is_empty() { DEFAULT_NAME } else { &name },
-                            &value(1),
-                        );
+                        let mut name = value(0);
+                        if name.is_empty() {
+                            name = ruthenium_ui::lang::tr("selectServer.defaultName", DEFAULT_NAME)
+                                .into_owned();
+                        }
+                        let mut e = ServerEntry::new(&name, &value(1));
                         e.pack_status = pack;
                         if let Some(s) = &mut self.servers {
                             match kind {
@@ -2632,6 +2689,10 @@ impl Menu {
                 self.packs_key(scancode, down, repeat, shift, shortcut, nav, clipboard);
                 return None;
             }
+            Screen::Language => {
+                self.language_key(scancode, down, repeat, shift, shortcut, clipboard);
+                return None;
+            }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
             _ => {}
         }
@@ -2644,6 +2705,7 @@ impl Menu {
             | Screen::HudEditor
             | Screen::Hub
             | Screen::Packs
+            | Screen::Language
             | Screen::Respawning => None,
             Screen::Paused => {
                 let screen = self.pause.as_mut()?;
@@ -2878,6 +2940,9 @@ impl Menu {
         if matches!(self.screen, Screen::Packs) {
             self.packs_text(text);
         }
+        if matches!(self.screen, Screen::Language) {
+            self.language_text(text);
+        }
         if matches!(self.screen, Screen::HudEditor) {
             self.hud_editor_text(text);
         }
@@ -2924,6 +2989,7 @@ impl Menu {
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
             (Screen::Packs, ..) => self.packs_wheel(notches),
+            (Screen::Language, ..) => self.language_wheel(notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
@@ -3017,6 +3083,10 @@ impl Menu {
             }
             Screen::Packs => {
                 self.packs_button(down, ux, uy);
+                None
+            }
+            Screen::Language => {
+                self.language_button(down, ux, uy);
                 None
             }
             Screen::Dialog => None,
@@ -3350,6 +3420,7 @@ impl Menu {
             .last_frame
             .map_or(0.0, |t| (now - t).as_secs_f32().min(MAX_STEP));
         self.last_frame = Some(now);
+        let language_pending = self.language_frame();
         let scale = self.layout(pixel_size);
         self.poll_session();
         self.check_pack_prompt();
@@ -3448,8 +3519,9 @@ impl Menu {
         };
         self.shapes.clear();
         self.text.clear();
-        // Only the backdrop until the text and the logo can be drawn too.
-        if atlas.is_none() && !matches!(self.atlas, Atlas::Failed) {
+        // Only the backdrop until the text and the logo can be drawn too, and (for a
+        // moment at start-up) the game's language is read.
+        if (atlas.is_none() && !matches!(self.atlas, Atlas::Failed)) || language_pending {
             return GuiFrame::default();
         }
         self.appear.step(1.0, dt, APPEAR_TAU, APPEAR_TAU);
@@ -3457,7 +3529,10 @@ impl Menu {
         if self.session.is_none() {
             self.transition.end();
         }
-        let options = matches!(self.screen, Screen::Settings | Screen::Hub | Screen::Packs);
+        let options = matches!(
+            self.screen,
+            Screen::Settings | Screen::Hub | Screen::Packs | Screen::Language
+        );
         self.transition
             .step(self.game_menu_open() || self.death_veiled(), options, dt);
         if let Some(ShownMenu::Coming(share)) = self.shown_menu {
@@ -3476,7 +3551,13 @@ impl Menu {
                 .bed_button
                 .get_or_insert_with(|| BedScreen::new(scale, &self.fonts));
             let gui = self.settings.settings.game.gui_scale;
-            b.place(Some(GuiScale::new(pixel_size.0, pixel_size.1, gui, false)));
+            let unicode = self.settings.settings.force_unicode_font;
+            b.place(Some(GuiScale::new(
+                pixel_size.0,
+                pixel_size.1,
+                gui,
+                unicode,
+            )));
             let hit = pointer.and_then(|(x, y)| b.hit(x, y));
             b.states.hover(hit);
             b.states.update(dt);
@@ -3508,6 +3589,13 @@ impl Menu {
                     &mut self.text,
                     atlas,
                 );
+            }
+            Screen::Language => {
+                if let Some(ui) = &mut self.language_screen {
+                    ui.pointer(pointer);
+                    ui.update(dt);
+                    ui.draw(&mut self.shapes, &mut self.text, atlas);
+                }
             }
             Screen::Hub => {
                 hub_ev = self.mods.draw_hub(
@@ -4628,7 +4716,7 @@ mod tests {
                 assert!(matches!(m.screen, Screen::Settings));
                 assert_eq!(m.settings_of, SettingsOf::Game);
                 let screen = m.settings_screen.as_ref().unwrap();
-                assert_eq!(screen.sections[0].title, "Video");
+                assert_eq!(screen.sections[0].title, "Video Settings");
             }
             // They come as the menu did.
             assert!(m.transition.shows() && !m.transition.menu_shows());
