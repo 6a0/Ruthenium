@@ -407,6 +407,8 @@ mod tests {
                 equippable: slot.map(|slot| Equippable {
                     slot,
                     swappable: true,
+                    equip_on_interact: false,
+                    can_be_sheared: false,
                 }),
                 ..Components::default()
             }),
