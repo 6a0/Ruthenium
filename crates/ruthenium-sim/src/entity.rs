@@ -330,6 +330,11 @@ pub struct TypeInfo {
     suffocating_field: Option<u8>,
     /// `TamableAnimal.DATA_FLAGS_ID`.
     tame_flags_field: Option<u8>,
+    /// `AbstractChestedHorse.DATA_ID_CHEST` and `AgeableMob.AGE_LOCKED`.
+    chest_field: Option<u8>,
+    age_locked_field: Option<u8>,
+    /// What clicking it does, for the mounts whose clicks the client works out.
+    pub(crate) mount: Option<crate::vehicle::Mount>,
     /// An avatar's own fields.
     avatar_fields: AvatarFields,
     /// A living mob's own fields.
@@ -360,11 +365,11 @@ pub struct TypeInfo {
 pub(crate) enum SaddleRule {
     /// Llamas: a saddle is never for them.
     Never,
-    /// Skeleton and zombie horses.
+    /// Horses, skeleton and zombie horses.
     Always,
     /// Alive and grown: camels, pigs, striders.
     Grown,
-    /// Alive, grown and tame: horses, donkeys, mules, nautiluses.
+    /// Alive, grown and tame: donkeys, mules, nautiluses.
     GrownTamed,
 }
 
@@ -597,7 +602,8 @@ impl EntityTypes {
                 snaps_rider: d.is("AbstractHorse"),
                 saddle_rule: if d.is("Llama") {
                     SaddleRule::Never
-                } else if d.is("SkeletonHorse") || d.is("ZombieHorse") {
+                } else if d.is("Horse") || d.is("SkeletonHorse") || d.is("ZombieHorse") {
+                    // (`Horse.canUseSlot` is true for every slot, as these two's.)
                     SaddleRule::Always
                 } else if d.is("AbstractHorse") && !d.is("Camel") || d.is("AbstractNautilus") {
                     SaddleRule::GrownTamed
@@ -623,6 +629,9 @@ impl EntityTypes {
                 },
                 mob_fields: mob::MobFields::of(d),
                 tame_flags_field: d.field("TamableAnimal.DATA_FLAGS_ID"),
+                chest_field: d.field("AbstractChestedHorse.DATA_ID_CHEST"),
+                age_locked_field: d.field("AgeableMob.AGE_LOCKED"),
+                mount: crate::vehicle::Mount::of(|class| d.is(class)),
                 custom_name_field: d.field("Entity.DATA_CUSTOM_NAME"),
                 custom_name_visible_field: d.field("Entity.DATA_CUSTOM_NAME_VISIBLE"),
                 description_field: d.field("Mannequin.DATA_DESCRIPTION"),
@@ -943,6 +952,12 @@ pub struct Entity {
     pub(crate) suffocating: bool,
     /// `TamableAnimal.isTame`.
     pub(crate) tame: bool,
+    /// `AbstractChestedHorse.hasChest`.
+    pub(crate) chested: bool,
+    /// `AgeableMob.isAgeLocked`, and `ageLockParticleTimer`: the ticks before a golden
+    /// dandelion can lock or unlock it again (counted down by the client too).
+    pub(crate) age_locked: bool,
+    pub(crate) age_lock_timer: i32,
     /// The sitting bit in the tameable animal flags.
     pub(crate) sitting: bool,
     /// How a player or mannequin holds itself.
@@ -1102,6 +1117,9 @@ impl Entity {
             boost_time_total: 0,
             suffocating: false,
             tame: false,
+            chested: false,
+            age_locked: false,
+            age_lock_timer: 0,
             sitting: false,
             avatar: None,
             mob: None,
@@ -1864,6 +1882,14 @@ impl Entity {
         {
             self.tame = b & 4 != 0;
             self.sitting = b & 1 != 0;
+        } else if Some(field) == t.chest_field
+            && let DataValue::Boolean(b) = value
+        {
+            self.chested = *b;
+        } else if Some(field) == t.age_locked_field
+            && let DataValue::Boolean(b) = value
+        {
+            self.age_locked = *b;
         } else if Some(field) == t.custom_name_field
             && let DataValue::OptionalComponent(name) = value
         {
@@ -2205,7 +2231,6 @@ impl Entities {
         self.entities.get(&id)
     }
 
-    #[cfg(test)]
     pub(crate) fn get_mut(&mut self, id: i32) -> Option<&mut Entity> {
         self.entities.get_mut(&id)
     }
@@ -3730,6 +3755,10 @@ impl Entities {
         }
         e.interpolate(speed, &free);
         e.tick_count += 1;
+        // `AgeableMob.aiStep`: the golden dandelion's wait runs down on the client too.
+        if e.age_lock_timer > 0 {
+            e.age_lock_timer -= 1;
+        }
         if let Some(l) = &mut e.look {
             l.tick(e.tick_count);
         }
@@ -4281,6 +4310,7 @@ mod tests {
     const PIG: i32 = 4;
     const STRIDER: i32 = 5;
     const REMOTE_PLAYER: i32 = 6;
+    const DONKEY: i32 = 8;
     const PLAYER_ID: i32 = 1;
 
     fn data(
@@ -4382,6 +4412,24 @@ mod tests {
                     ("Entity.DATA_CUSTOM_NAME", 2),
                     ("Entity.DATA_CUSTOM_NAME_VISIBLE", 3),
                     ("Mannequin.DATA_DESCRIPTION", 19),
+                ],
+            ),
+            data(
+                DONKEY as u32,
+                "minecraft:donkey",
+                &[
+                    "Donkey",
+                    "AbstractChestedHorse",
+                    "AbstractHorse",
+                    "Animal",
+                    "Mob",
+                    "LivingEntity",
+                    "Entity",
+                ],
+                (1.3964844, 1.5),
+                &[
+                    ("AbstractHorse.DATA_ID_FLAGS", 17),
+                    ("AbstractChestedHorse.DATA_ID_CHEST", 19),
                 ],
             ),
         ])
@@ -4856,21 +4904,21 @@ mod tests {
 
     #[test]
     fn a_horse_is_steered_only_with_a_saddle() {
+        let saddle = || ruthenium_protocol::item::ItemStack {
+            item: ruthenium_data::v26_3::registries::Item::Saddle.id() as i32,
+            count: 1,
+            patch: Default::default(),
+        };
+        // A donkey wears it only once tame (`AbstractHorse.canUseSlot`).
         let mut e = Entities::new(PLAYER_ID, false);
-        add(&mut e, 7, 3, [0.5, 0.0, 0.5]);
+        add(&mut e, 7, DONKEY, [0.5, 0.0, 0.5]);
         let mut player = player_at([0.5, 0.0, 0.5]);
         e.set_passengers(7, &[PLAYER_ID]);
         e.sync_riding(&mut player);
         assert!(!e.controlled_by_local(7));
         assert!(e.vehicle_move().is_none());
         assert!(player.riding.is_some_and(|r| !r.controls));
-        let saddle = ruthenium_protocol::item::ItemStack {
-            item: ruthenium_data::v26_3::registries::Item::Saddle.id() as i32,
-            count: 1,
-            patch: Default::default(),
-        };
-        e.set_equipment(7, &[(play::EQUIPMENT_SADDLE, saddle)]);
-        // Only a tame horse can wear it.
+        e.set_equipment(7, &[(play::EQUIPMENT_SADDLE, saddle())]);
         e.sync_riding(&mut player);
         assert!(!e.controlled_by_local(7));
         e.set_data(7, &[(17, DataValue::Byte(2))], &types());
@@ -4882,6 +4930,14 @@ mod tests {
         e.set_passengers(7, &[]);
         e.sync_riding(&mut player);
         assert!(player.riding.is_none() && !player.hands_busy);
+        // A horse uses every slot (`Horse.canUseSlot`): wild, it is steered too.
+        add(&mut e, 9, 3, [0.5, 0.0, 0.5]);
+        e.set_passengers(9, &[PLAYER_ID]);
+        e.sync_riding(&mut player);
+        assert!(!e.controlled_by_local(9));
+        e.set_equipment(9, &[(play::EQUIPMENT_SADDLE, saddle())]);
+        e.sync_riding(&mut player);
+        assert!(e.controlled_by_local(9));
     }
 
     #[test]

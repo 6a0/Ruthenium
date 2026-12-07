@@ -2809,6 +2809,7 @@ impl Game {
             for s in world.sounds.drain(..) {
                 self.sounds.block(s, &physics.blocks);
             }
+            world.take_mount_changes().apply(&mut w.entities);
             let selected = w.player.inventory.selected;
             self.connection.check(|c| c.set_selected(selected));
             for p in out.drain(..) {

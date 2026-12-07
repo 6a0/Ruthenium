@@ -151,6 +151,26 @@ pub struct World<'a> {
     pub sounds: Vec<crate::sound::BlockSound>,
     /// The dimension's environment (water doesn't evaporate without it).
     pub environment: Option<&'a crate::environment::Environment>,
+    /// What clicks changed of the mounts clicked, for the caller to put back
+    /// ([`World::take_mount_changes`]).
+    mount_changes: MountChanges,
+}
+
+/// What clicks on mounts changed of them on the client (their health, chest, age lock,
+/// saddle and body slots), to be put back once the click's world is done with.
+#[derive(Debug, Default)]
+#[must_use]
+pub struct MountChanges(Vec<(i32, crate::vehicle::MountState)>);
+
+impl MountChanges {
+    /// Puts the changes back on the mounts.
+    pub fn apply(self, entities: &mut Entities) {
+        for (id, s) in self.0 {
+            if let Some(e) = entities.get_mut(id) {
+                e.set_mount_state(s);
+            }
+        }
+    }
 }
 
 impl<'a> World<'a> {
@@ -181,7 +201,13 @@ impl<'a> World<'a> {
             set_log: None,
             sounds: Vec::new(),
             environment: None,
+            mount_changes: MountChanges::default(),
         }
+    }
+
+    /// What clicks changed of the mounts, to put back on the entities.
+    pub fn take_mount_changes(&mut self) -> MountChanges {
+        std::mem::take(&mut self.mount_changes)
     }
 
     /// The dimension's environment.
@@ -715,13 +741,11 @@ impl GameMode {
                     if let Some(e) = w.entities.get(id)
                         && within_entity_range(p, &e.bounding_box)
                     {
-                        let rideable = e.rideable_interaction(p.secondary_use());
-                        let outcome =
-                            self.interact(p, id, e.entity_type, e.position, location, hand, out);
+                        let outcome = self.interact(p, w, id, location, hand, out);
                         if outcome == Outcome::Success {
                             p.swing(hand, held.c.interact_swing());
                         }
-                        if outcome.consumes_action() || rideable == Some(true) && !p.spectator {
+                        if outcome.consumes_action() {
                             return;
                         }
                     }
@@ -760,30 +784,59 @@ impl GameMode {
     }
 
     /// `MultiPlayerGameMode.interact` and `Player.interactOn`.
-    #[allow(clippy::too_many_arguments)]
     fn interact(
         &mut self,
         p: &mut LocalPlayer,
+        w: &mut World<'_>,
         id: i32,
-        entity_type: i32,
-        position: [f64; 3],
         location: [f64; 3],
         hand: Hand,
         out: &mut Vec<Vec<u8>>,
     ) -> Outcome {
+        let entities = w.entities;
+        let Some(e) = entities.get(id) else {
+            return Outcome::Pass;
+        };
         self.ensure_carried(&p.inventory, out);
         let rel = [
-            location[0] - position[0],
-            location[1] - position[1],
-            location[2] - position[2],
+            location[0] - e.position[0],
+            location[1] - e.position[1],
+            location[2] - e.position[2],
         ];
         out.push(play::interact(id, hand.id(), rel, p.secondary_use()));
         if p.game_type() == play::SPECTATOR || p.spectator {
             return Outcome::Pass;
         }
+        // A mount's click: vanilla's, with what it changed of the mount kept for the
+        // next click and put back on it after (a click before this one in the same tick
+        // may have changed it already).
+        if let Some(mount) = e.info.mount {
+            let changes = &mut w.mount_changes.0;
+            let mut state = match changes.iter().position(|(i, _)| *i == id) {
+                Some(at) => changes.remove(at).1,
+                None => crate::vehicle::MountState::of(e),
+            };
+            let outcome = crate::vehicle::Click {
+                e,
+                mount,
+                s: &mut state,
+                p,
+                hand,
+                look: crate::vehicle::Lookup {
+                    items: w.items,
+                    item_tags: w.item_tags,
+                },
+            }
+            .run();
+            if state != crate::vehicle::MountState::of(e) {
+                w.mount_changes.0.push((id, state));
+            }
+            return outcome;
+        }
         // `Entity.interact`: an armor stand answers on the server's side; the other
-        // entities' own interactions (trading, riding, breeding, leashes...) and items'
+        // entities' own interactions (trading, breeding, leashes...) and items'
         // `interactLivingEntity` aren't ported and count as passing.
+        let entity_type = e.entity_type;
         let name = u32::try_from(entity_type)
             .ok()
             .and_then(EntityType::from_id)

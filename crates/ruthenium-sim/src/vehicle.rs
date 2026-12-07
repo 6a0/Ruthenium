@@ -31,7 +31,9 @@ use crate::player::{
 };
 use crate::shape::Aabb;
 
+mod click;
 mod loose;
+pub(crate) use click::{Click, Lookup, Mount, MountState};
 pub(crate) use loose::{Loose, OrbTarget};
 
 /// What kind of vehicle an entity type is, for the client's simulation.
@@ -194,32 +196,6 @@ impl Body {
             self.status,
             Some(Status::UnderWater | Status::UnderFlowingWater)
         )
-    }
-}
-
-impl Entity {
-    /// What clicking a rideable entity does on the client (`Entity.interact`): `Some`
-    /// with whether it takes the click (`SUCCESS`: the next hand isn't tried), `None`
-    /// for other entities. A boat takes it unless the player sneaks or it has been under
-    /// water too long; a grown horse that carries no one takes it (riding it, opening its
-    /// inventory, or what the held item does with it); a harnessed happy ghast unless the
-    /// player sneaks; a grown camel with a seat free, or opening its inventory; a saddled
-    /// pig or strider that carries no one unless the player sneaks; a grown tame
-    /// nautilus. Items held aren't looked into further: a horse's food, chests and
-    /// armour all take the click as well.
-    pub(crate) fn rideable_interaction(&self, secondary_use: bool) -> Option<bool> {
-        let body = self.body.as_deref()?;
-        Some(match body.kind {
-            RideKind::None => return None,
-            RideKind::Boat { .. } => !secondary_use && body.out_of_control_ticks < 60.0,
-            RideKind::Horse { .. } => self.alive() && self.passengers.is_empty() && !self.baby,
-            RideKind::HappyGhast => self.alive() && !self.baby && self.body_armor && !secondary_use,
-            RideKind::Camel => !self.baby && (secondary_use || self.passengers.len() < 2),
-            RideKind::Pig | RideKind::Strider => {
-                self.is_saddled() && self.passengers.is_empty() && !secondary_use
-            }
-            RideKind::Nautilus => !self.baby && self.tame,
-        })
     }
 }
 

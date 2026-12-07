@@ -242,6 +242,10 @@ impl UseCooldown {
 pub struct Equippable {
     pub slot: EquipmentSlot,
     pub swappable: bool,
+    /// `equipOnInteract`: clicking a mob that can wear it puts it on.
+    pub equip_on_interact: bool,
+    /// `canBeSheared`: shears take it off a mob.
+    pub can_be_sheared: bool,
 }
 
 /// A shield's patterns in their order.
@@ -836,11 +840,15 @@ impl Components {
                     swappable,
                     asset,
                     allowed_entities,
+                    equip_on_interact,
+                    can_be_sheared,
                     ..
                 } => {
                     self.equippable = Some(Equippable {
                         slot: EquipmentSlot::from_id(*slot),
                         swappable: *swappable,
+                        equip_on_interact: *equip_on_interact,
+                        can_be_sheared: *can_be_sheared,
                     });
                     self.equipment_asset = asset.as_deref().map(Arc::from);
                     self.equip_allowed = allowed_entities.clone().map(Arc::new);
@@ -1747,6 +1755,8 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
         c.equippable = Some(Equippable {
             slot: EquipmentSlot::from_name(o.get("slot").and_then(|s| s.as_str()).unwrap_or("")),
             swappable: bool_or(o, "swappable", true),
+            equip_on_interact: bool_or(o, "equip_on_interact", false),
+            can_be_sheared: bool_or(o, "can_be_sheared", false),
         });
         c.equipment_asset = o
             .get("asset_id")

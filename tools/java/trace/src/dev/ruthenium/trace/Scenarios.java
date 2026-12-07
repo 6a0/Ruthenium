@@ -3088,6 +3088,92 @@ public final class Scenarios {
                         ctx.waitTicks(20);
                         gone(ctx, server, "minecraft:horse");
                     }),
+            new Scenario("horse_items",
+                    "Seven still mobs in a row, each clicked from two blocks west. A wild horse at half health (10 of 20): fed wheat five times (each heals 2 and is eaten on the client) and once more at full health (taken, not eaten on the client; the server eats it for temper), then clicked with a stick and with iron horse armour (it gets mad: taken, nothing put on). A tame horse: the armour goes on and is used up on the client (equipBodyArmor), shears take it off (the client empties the slot), wheat at full health is taken but not eaten. A tame donkey at 15 of 20: wheat heals it, a chest goes on (eaten on the client), and the next click with a chest rides it; sneaking off. A tame foal: a golden dandelion locks its age (eaten), a second one 5 ticks later does nothing (the 40-tick wait: both hands are tried), and one after the wait unlocks it; wheat at full health is taken, not eaten. A wild skeleton horse with nothing in hand and with wheat: it passes, and the off hand is tried. A tame horse a husk rides: wheat is taken, not eaten (the server eats it), nothing in hand passes. A tame llama at 5 of 20: hay heals it 10 twice (eaten on the client), and once more at full health (taken, eaten only by the server).",
+                    List.of("item replace entity @a hotbar.0 with minecraft:wheat 12",
+                            "item replace entity @a hotbar.1 with minecraft:chest 2",
+                            "item replace entity @a hotbar.2 with minecraft:iron_horse_armor",
+                            "item replace entity @a hotbar.3 with minecraft:shears",
+                            "item replace entity @a hotbar.4 with minecraft:golden_dandelion 3",
+                            "item replace entity @a hotbar.5 with minecraft:stick",
+                            "item replace entity @a hotbar.7 with minecraft:hay_block 3"),
+                    start(0.5, -60, -9.5, -90, 0), (ctx, server) -> {
+                        String still = "NoAI:1b,PersistenceRequired:1b,Silent:1b,Rotation:[90f,0f],"
+                                + "attributes:[{id:\"minecraft:max_health\",base:20d}]";
+                        server.runCommand("summon minecraft:horse 3.5 -60 -9.5 {Variant:0,Health:10f," + still + "}");
+                        server.runCommand("summon minecraft:horse 3.5 -60 -6.5 {Tame:1b,Variant:0,Health:20f," + still + "}");
+                        server.runCommand("summon minecraft:donkey 3.5 -60 -3.5 {Tame:1b,Health:15f," + still + "}");
+                        server.runCommand("summon minecraft:horse 3.5 -60 -0.5 {Tame:1b,Age:-24000,Variant:0,Health:20f," + still + "}");
+                        server.runCommand("summon minecraft:skeleton_horse 3.5 -60 2.5 {Health:20f," + still + "}");
+                        server.runCommand("summon minecraft:horse 3.5 -60 5.5 {Tame:1b,Variant:0,Health:20f," + still
+                                + ",Passengers:[{id:\"minecraft:husk\",NoAI:1b,PersistenceRequired:1b,Silent:1b}]}");
+                        server.runCommand("summon minecraft:llama 3.5 -60 8.5 {Tame:1b,Variant:0,Health:5f," + still + "}");
+                        ctx.waitTicks(10);
+                        // The wild horse at half health.
+                        slot(ctx, 0);
+                        aim(ctx, server, 1.5, -60, -9.5, 3.5, -59.2, -9.5);
+                        for (int i = 0; i < 6; i++) {
+                            use(ctx);
+                        }
+                        slot(ctx, 5);
+                        use(ctx);
+                        ctx.waitTicks(25);
+                        slot(ctx, 2);
+                        use(ctx);
+                        ctx.waitTicks(25);
+                        // The tame horse.
+                        aim(ctx, server, 1.5, -60, -6.5, 3.5, -59.2, -6.5);
+                        use(ctx);
+                        ctx.waitTicks(5);
+                        slot(ctx, 3);
+                        use(ctx);
+                        ctx.waitTicks(10);
+                        slot(ctx, 0);
+                        use(ctx);
+                        // The donkey.
+                        aim(ctx, server, 1.5, -60, -3.5, 3.5, -59.2, -3.5);
+                        use(ctx);
+                        slot(ctx, 1);
+                        use(ctx);
+                        ctx.waitTicks(5);
+                        use(ctx);
+                        ctx.waitTicks(10);
+                        hold(ctx, 3, SNEAK);
+                        ctx.waitTicks(10);
+                        // The foal.
+                        aim(ctx, server, 1.5, -60, -0.5, 3.5, -59.6, -0.5);
+                        slot(ctx, 4);
+                        use(ctx);
+                        use(ctx);
+                        ctx.waitTicks(40);
+                        use(ctx);
+                        slot(ctx, 0);
+                        use(ctx);
+                        // The skeleton horse.
+                        aim(ctx, server, 1.5, -60, 2.5, 3.5, -59.2, 2.5);
+                        slot(ctx, 6);
+                        use(ctx);
+                        slot(ctx, 0);
+                        use(ctx);
+                        // The ridden horse.
+                        aim(ctx, server, 1.5, -60, 5.5, 3.5, -59.2, 5.5);
+                        use(ctx);
+                        slot(ctx, 6);
+                        use(ctx);
+                        // The llama.
+                        aim(ctx, server, 1.5, -60, 8.5, 3.5, -59.2, 8.5);
+                        slot(ctx, 7);
+                        use(ctx);
+                        use(ctx);
+                        use(ctx);
+                        ctx.waitTicks(10);
+                        server.runCommand("kill @e[type=minecraft:item]");
+                        server.runCommand("kill @e[type=minecraft:husk]");
+                        server.runCommand("kill @e[type=minecraft:skeleton_horse]");
+                        server.runCommand("kill @e[type=minecraft:llama]");
+                        server.runCommand("kill @e[type=minecraft:donkey]");
+                        gone(ctx, server, "minecraft:horse");
+                    }),
             new Scenario("sleeping",
                     "At midnight, a red bed facing east (foot at 3 -60 0, head at 4 -60 0) with a still pig standing on its head. Looking down at the foot, a click puts the player to sleep in the head (the server's teleport and entity data: the sleeping pose and the bed, which lay the player an eighth above the bed's top): the bed screen opens and lets go of the keys, the pitch goes to 0, and the pig doesn't push the sleeper. W is pressed while in bed (the screen takes it). After 100 ticks the server wakes the player beside the bed: the screen closes and reads the held W, and the player walks at once. Asleep again, Leave Bed is clicked after 20 ticks (STOP_SLEEPING, sent outside a tick): the server wakes the player.",
                     List.of("time set midnight",

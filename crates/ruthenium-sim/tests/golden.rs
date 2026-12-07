@@ -107,6 +107,47 @@ fn vanilla_item_tags(game: &Path) -> ruthenium_sim::item::ItemTags {
     tags
 }
 
+/// Vanilla's entity type tags from the jar's data pack, nested tags expanded, by registry
+/// id (as the server's tags packet brings them).
+fn vanilla_entity_type_tags(game: &Path) -> ruthenium_sim::item::IdTags {
+    let jar = ruthenium_assets::zip::Zip::open(&game.join("versions/26.3/client.jar")).unwrap();
+    const DIR: &str = "data/minecraft/tags/entity_type/";
+    fn types(jar: &ruthenium_assets::zip::Zip, tag: &str, out: &mut Vec<i32>) {
+        let Some(i) = jar.find(&format!("{DIR}{tag}.json")) else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_slice(&jar.read(i).unwrap()).unwrap();
+        for n in v["values"].as_array().unwrap() {
+            let n = n.as_str().or_else(|| n["id"].as_str()).unwrap();
+            match n.strip_prefix("#minecraft:") {
+                Some(nested) => types(jar, nested, out),
+                None => out.extend(
+                    ruthenium_data::v26_3::registries::EntityType::from_name(n)
+                        .map(|t| t.id() as i32),
+                ),
+            }
+        }
+    }
+    let mut tags = ruthenium_sim::item::IdTags::default();
+    let names: Vec<String> = jar
+        .with_prefix(DIR)
+        .filter_map(|i| {
+            Some(
+                jar.name(i)
+                    .strip_prefix(DIR)?
+                    .strip_suffix(".json")?
+                    .to_owned(),
+            )
+        })
+        .collect();
+    for tag in names {
+        let mut members = Vec::new();
+        types(&jar, &tag, &mut members);
+        tags.set(&format!("minecraft:{tag}"), members);
+    }
+    tags
+}
+
 /// Vanilla's block transformers (axes, shovels, hoes) from the jar's data pack.
 fn vanilla_transformers(game: &Path) -> ruthenium_sim::use_on::Transformers {
     let jar = ruthenium_assets::zip::Zip::open(&game.join("versions/26.3/client.jar")).unwrap();
@@ -626,7 +667,8 @@ fn handle(
             }
         }
         Clientbound::SetEquipment { entity_id, slots } => {
-            c.entities.set_equipment(entity_id, &slots)
+            c.entities.set_equipment(entity_id, &slots);
+            c.entities.set_worn(entity_id, &slots, items);
         }
         Clientbound::EntityEvent { entity_id, event } if entity_id != p.entity_id => {
             c.entities.entity_event(entity_id, event)
@@ -1084,6 +1126,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
             game_mode.handle_keybinds(&mut p, &mut world, &hit, &mut use_keys, &mut sent);
         }
         let sets_got = world.set_log.take().unwrap_or_default();
+        world.take_mount_changes().apply(&mut client.entities);
         // `gameRenderer.tick`: the camera's field of view eases, with the FOV Effects
         // option the tick's state record says it ran with.
         if let Some(scale) = records[i..]
@@ -1631,7 +1674,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
 const LOOSE_CROSSHAIR: [&str; 2] = ["wind_charge", "shulker_box"];
 
 /// Scenarios the movement code must reproduce exactly (all of them now).
-const EXACT: [&str; 98] = [
+const EXACT: [&str; 99] = [
     "projectiles",
     "walk_directions",
     "mouse_turn",
@@ -1707,6 +1750,7 @@ const EXACT: [&str; 98] = [
     "happy_ghast",
     "riding_death",
     "horse_promoted",
+    "horse_items",
     "happy_ghast_ai",
     "camel_ride",
     "pig_ride",
@@ -1747,6 +1791,13 @@ fn golden_traces() {
             let mut items =
                 Items::load(&exports, &game.join("versions/26.3/generated/reports")).unwrap();
             items.enchantments = vanilla_enchantments(&game);
+            // The tags the server sends, where the items' rules read them (who may wear
+            // a saddle or armour).
+            items.tags = std::sync::Arc::new(ruthenium_sim::item::MenuTags {
+                items: vanilla_item_tags(&game),
+                entity_types: vanilla_entity_type_tags(&game),
+                ..Default::default()
+            });
             items
         },
         item_tags: vanilla_item_tags(&game),
@@ -1829,6 +1880,7 @@ fn golden_traces() {
         "happy_ghast",
         "riding_death",
         "horse_promoted",
+        "horse_items",
         "happy_ghast_ai",
         "camel_ride",
         "pig_ride",
