@@ -1712,7 +1712,7 @@ impl BlockEntityRenderer {
                             flags,
                         } => {
                             let mut styled: Vec<(char, Style)> =
-                                StyledText::from_nbt_in(text, &self.lang)
+                                StyledText::from_nbt_in(text, &*self.lang)
                                     .spans
                                     .iter()
                                     .flat_map(|s| s.text.chars().map(|c| (c, s.style)))

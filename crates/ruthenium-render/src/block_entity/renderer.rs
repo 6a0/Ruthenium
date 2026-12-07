@@ -1431,7 +1431,7 @@ pub(crate) struct BlockEntityRenderer {
     patterns: HashMap<[i32; 3], Patterns>,
     font: Font,
     alt_font: Font,
-    lang: HashMap<String, String>,
+    lang: Arc<HashMap<String, String>>,
     pages: GlyphPages,
     signs: HashMap<[i32; 3], Sign>,
     heads: HashMap<[i32; 3], Head>,
@@ -1690,7 +1690,7 @@ impl BlockEntityRenderer {
             patterns: HashMap::new(),
             font: assets.font,
             alt_font: assets.alt_font,
-            lang: assets.lang,
+            lang: Arc::new(assets.lang),
             pages: GlyphPages::default(),
             signs: HashMap::new(),
             heads: HashMap::new(),
@@ -1956,7 +1956,7 @@ impl BlockEntityRenderer {
         };
         self.font = assets.font;
         self.alt_font = assets.alt_font;
-        self.lang = assets.lang;
+        self.lang = Arc::new(assets.lang);
         self.equipment = assets.equipment;
         self.trim_bases = assets
             .trims
@@ -3130,7 +3130,7 @@ impl BlockEntityRenderer {
             if self.names.len() >= KEPT_NAMES {
                 self.names.clear();
             }
-            let (lang, nick) = (&self.lang, &self.nick);
+            let (lang, nick) = (&*self.lang, &self.nick);
             let line = |text: &nbt::Tag| {
                 let mut line: Vec<(char, Style)> = StyledText::from_nbt_in(text, lang)
                     .spans
@@ -3280,7 +3280,7 @@ impl BlockEntityRenderer {
                         self.signs.clear();
                     }
                     let sides = ["front_text", "back_text"].map(|key| {
-                        let text = SignText::read(tag.as_ref()?, key, &self.lang)?;
+                        let text = SignText::read(tag.as_ref()?, key, &*self.lang)?;
                         Some(Box::new(Side {
                             text,
                             glyphs: Vec::new(),
@@ -4568,6 +4568,18 @@ impl BlockEntityRenderer {
     /// The language texts are translated with.
     pub fn lang(&self) -> &HashMap<String, String> {
         &self.lang
+    }
+
+    /// Translates texts with `lang` from now on (the game's language changed): whether
+    /// it is another.
+    pub fn set_lang(&mut self, lang: Arc<HashMap<String, String>>) -> bool {
+        if Arc::ptr_eq(&self.lang, &lang) {
+            return false;
+        }
+        self.lang = lang;
+        // (Names laid out in the old one are laid out again.)
+        self.names.clear();
+        true
     }
 
     /// Adds the items a GUI shows (`GuiGraphicsExtractor.item`, `GuiItemAtlas.drawToSlot`):

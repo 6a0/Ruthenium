@@ -1757,6 +1757,18 @@ impl Renderer {
         self.uploads.stats()
     }
 
+    /// Translates the world's and the HUD's texts with `lang` from now on (the game's
+    /// language in use; until the world's assets are loaded this does nothing, and they
+    /// bring their own).
+    pub fn set_language(&mut self, lang: Arc<std::collections::HashMap<String, String>>) {
+        if let Some(b) = &mut self.block_entities
+            && b.set_lang(lang)
+            && let Some(h) = &mut self.hud
+        {
+            h.forget_text();
+        }
+    }
+
     /// Whether the world's assets are loaded ([`Self::load_world`]).
     pub fn has_world(&self) -> bool {
         self.world.is_some()

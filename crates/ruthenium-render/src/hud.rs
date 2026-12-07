@@ -111,6 +111,8 @@ impl Vignette {
 pub struct HudParams {
     /// The GUI Scale option: the largest scale taken, or 0 for the largest that fits.
     pub gui_scale: u32,
+    /// Force Unicode Font: an odd GUI scale goes one up (`Window.calculateScale`).
+    pub force_unicode: bool,
     pub options: HudOptions,
     /// The Vignette option: whether the frame's corners darken in the dark.
     pub vignette: bool,
@@ -765,6 +767,11 @@ impl Hud {
         self.gui_book_shown = on;
     }
 
+    /// The game's language changed: the text it keeps laid out is laid out again.
+    pub fn forget_text(&mut self) {
+        self.keys_seen = None;
+    }
+
     /// Whether container screens draw the mount and the smithing table's armour stand
     /// beside their slots (they do unless said otherwise).
     pub fn set_gui_entities(&mut self, on: bool) {
@@ -1114,7 +1121,7 @@ impl Hud {
             self.extras.clear();
             return;
         };
-        let scale = GuiScale::new(size[0], size[1], params.gui_scale, false);
+        let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode);
         let view = HudView {
             hud: &frame.hud,
             partial,
