@@ -5,8 +5,9 @@
 //! carried by honey, the block put down at the end), and a shulker box's lid
 //! (`ShulkerBoxBlockEntity`), which lifts or pushes the player as it opens.
 //!
-//! Only the local player and the vehicle it controls are moved: other entities follow
-//! the server's moves.
+//! They push the local player, the vehicle it controls and the level's other entities
+//! (`Entity.move` as the client runs it for one it doesn't control, in
+//! `vehicle/pushed.rs`); only what the client simulates is launched by slime.
 
 // `!(a <= b)` keeps Java's comparisons as written (NaN included).
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -16,7 +17,7 @@ use crate::block::{Class, Pos};
 use crate::block_entity::{Data, Lid, MovingPiston, progress_delta_aabb, shape_max};
 use crate::blocks::AIR;
 use crate::direction::Direction;
-use crate::entity::Entity;
+use crate::entity::{Entities, Entity, PlayerInfos};
 use crate::interact::World;
 use crate::player::{Env, LocalPlayer, MoverType};
 use crate::shape::{Aabb, Axis, Shape};
@@ -30,19 +31,21 @@ const PUSH_ONLY: u8 = 1;
 const POPPED: u8 = 2;
 const IMMOVEABLE: u8 = 3;
 
-/// What a piston or a shulker box's lid moves on the client: the local player, and the
-/// vehicle it controls (`canSimulateMovement`; the rest follow the server).
+/// What a piston or a shulker box's lid moves on the client: the local player, the
+/// vehicle it controls (`canSimulateMovement`), and any other entity in the way.
 #[derive(Debug)]
 pub enum Pushed<'p> {
     Player(&'p mut LocalPlayer),
     Vehicle(&'p mut Entity),
+    /// One the client doesn't control.
+    Other(&'p mut Entity),
 }
 
 impl Pushed<'_> {
     fn bounding_box(&self) -> Aabb {
         match self {
             Pushed::Player(p) => p.bounding_box(),
-            Pushed::Vehicle(e) => e.bounding_box,
+            Pushed::Vehicle(e) | Pushed::Other(e) => e.bounding_box,
         }
     }
 
@@ -51,36 +54,45 @@ impl Pushed<'_> {
     fn found_in(&self, area: &Aabb) -> bool {
         let present = match self {
             Pushed::Player(p) => !p.removed && !p.spectator,
-            Pushed::Vehicle(e) => !e.removed,
+            Pushed::Vehicle(e) | Pushed::Other(e) => !e.removed,
         };
         present && self.bounding_box().intersects(area)
+    }
+
+    /// `canSimulateMovement`: slime launches it.
+    fn simulated(&self) -> bool {
+        match self {
+            Pushed::Player(_) | Pushed::Vehicle(_) => true,
+            Pushed::Other(e) => e.simulated_on_client(),
+        }
     }
 
     fn delta(&mut self) -> &mut [f64; 3] {
         match self {
             Pushed::Player(p) => &mut p.delta,
-            Pushed::Vehicle(e) => &mut e.delta,
+            Pushed::Vehicle(e) | Pushed::Other(e) => &mut e.delta,
         }
     }
 
     fn position(&self) -> [f64; 3] {
         match self {
             Pushed::Player(p) => p.position,
-            Pushed::Vehicle(e) => e.position,
+            Pushed::Vehicle(e) | Pushed::Other(e) => e.position,
         }
     }
 
     fn on_ground(&self) -> bool {
         match self {
             Pushed::Player(p) => p.on_ground,
-            Pushed::Vehicle(e) => e.on_ground,
+            Pushed::Vehicle(e) | Pushed::Other(e) => e.on_ground,
         }
     }
 
-    fn supporting_block(&self) -> Option<[i32; 3]> {
+    fn supporting_block(&self, env: &Env<'_>) -> Option<[i32; 3]> {
         match self {
             Pushed::Player(p) => p.supporting_block(),
             Pushed::Vehicle(e) => e.supporting_block(),
+            Pushed::Other(e) => e.pushed_supporting_block(env),
         }
     }
 
@@ -88,6 +100,7 @@ impl Pushed<'_> {
         match self {
             Pushed::Player(p) => p.move_by(env, kind, v, game_time),
             Pushed::Vehicle(e) => e.entity_move(env, kind, v, game_time, true),
+            Pushed::Other(e) => e.pushed_move(env, kind, v, game_time),
         }
     }
 
@@ -95,6 +108,7 @@ impl Pushed<'_> {
         match self {
             Pushed::Player(p) => p.apply_effects_between(env, from, to),
             Pushed::Vehicle(e) => e.apply_effects_between(env, from, to),
+            Pushed::Other(e) => e.pushed_effects_between(env, from, to),
         }
     }
 
@@ -102,8 +116,17 @@ impl Pushed<'_> {
         match self {
             Pushed::Player(p) => p.remove_latest_movement_recording(),
             Pushed::Vehicle(e) => e.remove_latest_movement_recording(),
+            Pushed::Other(e) => e.pushed_remove_latest_movement_recording(),
         }
     }
+}
+
+/// The level's other entities as block entities tick, which pistons and lids push too.
+struct OtherEntities<'e> {
+    entities: &'e mut Entities,
+    players: &'e PlayerInfos,
+    /// The vehicle the player controls, taken out to be pushed with the player.
+    vehicle: Option<i32>,
 }
 
 impl World<'_> {
@@ -128,20 +151,49 @@ impl World<'_> {
 
     /// `Level.tickBlockEntities`, after the entities: each ticker in turn, the ones
     /// whose block entity is gone taken out. `game_time` is the level's (pistons
-    /// move an entity at most 0.51 an axis in one).
+    /// move an entity at most 0.51 an axis in one). Only the player is pushed.
     pub fn tick_block_entities(&mut self, player: &mut LocalPlayer, game_time: i64) {
-        self.tick_block_entities_riding(player, None, game_time);
+        self.tick_block_entities_pushing(player, None, None, game_time);
     }
 
-    /// [`Self::tick_block_entities`] also pushing the vehicle the player controls
-    /// (`vehicle`, with the boxes it collides with), which the client moves too.
-    pub fn tick_block_entities_riding(
+    /// [`Self::tick_block_entities`] pushing the level's entities too: the vehicle the
+    /// player controls as the client moves it, the rest as vanilla's client pushes
+    /// what it doesn't control. The world's own [`World::entities`] aren't read.
+    pub fn tick_block_entities_with(
+        &mut self,
+        player: &mut LocalPlayer,
+        entities: &mut Entities,
+        players: &PlayerInfos,
+        game_time: i64,
+    ) {
+        let mut vehicle = entities.take_controlled_vehicle(player);
+        let others = OtherEntities {
+            vehicle: vehicle.as_ref().map(|(e, _)| e.id),
+            entities: &mut *entities,
+            players,
+        };
+        self.tick_block_entities_pushing(
+            player,
+            vehicle.as_mut().map(|(e, c)| (e, c.as_slice())),
+            Some(others),
+            game_time,
+        );
+        if let Some((e, _)) = vehicle {
+            entities.put_back(e);
+        }
+    }
+
+    fn tick_block_entities_pushing(
         &mut self,
         player: &mut LocalPlayer,
         vehicle: Option<(&mut Entity, &[Aabb])>,
+        mut others: Option<OtherEntities<'_>>,
         game_time: i64,
     ) {
-        let colliders = self.entities.colliders(player);
+        let colliders = match &others {
+            Some(o) => o.entities.colliders(player),
+            None => self.entities.colliders(player),
+        };
         let mut targets: Vec<(Pushed<'_>, &[Aabb])> = Vec::with_capacity(2);
         if let Some((v, c)) = vehicle {
             targets.push((Pushed::Vehicle(v), c));
@@ -158,10 +210,10 @@ impl World<'_> {
             let s = self.get(pos);
             match self.level.block_entities.get(pos) {
                 Some(Data::Piston(_)) if state::is(s, "minecraft:moving_piston") => {
-                    self.tick_moving_piston(pos, &mut targets, game_time)
+                    self.tick_moving_piston(pos, &mut targets, &mut others, game_time)
                 }
                 Some(Data::Shulker(_)) if self.blocks.is_class(s, Class::ShulkerBoxBlock) => {
-                    self.tick_shulker_box(pos, s, &mut targets, game_time)
+                    self.tick_shulker_box(pos, s, &mut targets, &mut others, game_time)
                 }
                 _ => {}
             }
@@ -391,6 +443,7 @@ impl World<'_> {
         &mut self,
         pos: Pos,
         targets: &mut [(Pushed<'_>, &[Aabb])],
+        others: &mut Option<OtherEntities<'_>>,
         game_time: i64,
     ) {
         let Some(be) = self.level.block_entities.piston_mut(pos) else {
@@ -423,12 +476,8 @@ impl World<'_> {
         }
         let new_progress = be.progress + 0.5;
         let be = be.clone();
-        for (target, colliders) in targets.iter_mut() {
-            self.move_collided_entities(pos, new_progress, &be, target, colliders, game_time);
-        }
-        for (target, colliders) in targets.iter_mut() {
-            self.move_stuck_entities(pos, new_progress, &be, target, colliders, game_time);
-        }
+        self.move_collided_entities(pos, new_progress, &be, targets, others, game_time);
+        self.move_stuck_entities(pos, new_progress, &be, targets, others, game_time);
         if let Some(be) = self.level.block_entities.piston_mut(pos) {
             be.progress = new_progress.min(1.0);
             refresh_piston_shapes(self.blocks, be);
@@ -444,8 +493,8 @@ impl World<'_> {
         pos: Pos,
         new_progress: f32,
         be: &MovingPiston,
-        target: &mut Pushed<'_>,
-        colliders: &[Aabb],
+        targets: &mut [(Pushed<'_>, &[Aabb])],
+        others: &mut Option<OtherEntities<'_>>,
         game_time: i64,
     ) {
         let movement = be.movement_direction();
@@ -457,18 +506,40 @@ impl World<'_> {
         };
         let aabb = move_by_progress(pos, &bounds, be);
         let area = movement_area(&aabb, movement, delta_progress).minmax(&aabb);
-        if !target.found_in(&area) {
-            return;
-        }
         let boxes = shape.aabbs();
-        if state::is(be.moved, "minecraft:slime_block") {
-            // `canSimulateMovement`: the client moves these.
+        let push = &mut |w: &mut Self, target: &mut Pushed<'_>, colliders: &[Aabb]| {
+            w.move_collided_entity(
+                pos,
+                be,
+                (movement, delta_progress),
+                &boxes,
+                target,
+                colliders,
+                game_time,
+            );
+        };
+        self.for_each_pushed(&area, false, targets, others, push);
+    }
+
+    /// One entity `moveCollidedEntities` found.
+    #[allow(clippy::too_many_arguments)]
+    fn move_collided_entity(
+        &mut self,
+        pos: Pos,
+        be: &MovingPiston,
+        (movement, delta_progress): (Direction, f64),
+        boxes: &[Aabb],
+        target: &mut Pushed<'_>,
+        colliders: &[Aabb],
+        game_time: i64,
+    ) {
+        if state::is(be.moved, "minecraft:slime_block") && target.simulated() {
             let n = movement.normal();
             let axis = movement.axis() as usize;
             target.delta()[axis] = f64::from(n[axis]);
         }
         let mut delta: f64 = 0.0;
-        for b in &boxes {
+        for b in boxes {
             let moving = movement_area(&move_by_progress(pos, b, be), movement, delta_progress);
             let entity = target.bounding_box();
             if moving.intersects(&entity) {
@@ -530,8 +601,8 @@ impl World<'_> {
         pos: Pos,
         new_progress: f32,
         be: &MovingPiston,
-        target: &mut Pushed<'_>,
-        colliders: &[Aabb],
+        targets: &mut [(Pushed<'_>, &[Aabb])],
+        others: &mut Option<OtherEntities<'_>>,
         game_time: i64,
     ) {
         if !state::is(be.moved, "minecraft:honey_block") {
@@ -545,24 +616,87 @@ impl World<'_> {
         let area = Aabb::new([0.0, top, 0.0], [1.0, 1.5000010000000001, 1.0]);
         let aabb = move_by_progress(pos, &area, be);
         let delta_progress = f64::from(new_progress - be.progress);
-        // `matchesStickyCritera`: on the ground, on this block or over the area.
-        let at = target.position();
-        let over = at[0] >= aabb.min[0]
-            && at[0] <= aabb.max[0]
-            && at[2] >= aabb.min[2]
-            && at[2] <= aabb.max[2];
-        if target.found_in(&aabb)
-            && target.on_ground()
-            && (target.supporting_block() == Some(pos) || over)
-        {
-            self.move_by_piston(
-                movement,
-                target,
-                delta_progress,
-                movement,
-                colliders,
-                game_time,
-            );
+        let push = &mut |w: &mut Self, target: &mut Pushed<'_>, colliders: &[Aabb]| {
+            // `matchesStickyCritera`: on the ground, on this block or over the area.
+            let at = target.position();
+            let over = at[0] >= aabb.min[0]
+                && at[0] <= aabb.max[0]
+                && at[2] >= aabb.min[2]
+                && at[2] <= aabb.max[2];
+            if !target.on_ground() {
+                return;
+            }
+            let supported = over || target.supporting_block(&w.env_with(colliders)) == Some(pos);
+            if supported {
+                w.move_by_piston(
+                    movement,
+                    target,
+                    delta_progress,
+                    movement,
+                    colliders,
+                    game_time,
+                );
+            }
+        };
+        self.for_each_pushed(&aabb, false, targets, others, push);
+    }
+
+    /// Each entity `getEntities(null, area)` finds, given to `push` with the boxes it
+    /// collides with: the level's others in section order, then the vehicle the player
+    /// controls and the player. `lid`: for a shulker box's lid, which a shulker doesn't
+    /// follow here (`Shulker.move` teleports it, by a random the client doesn't share).
+    /// Block-attached entities aren't moved on the client and are left out.
+    fn for_each_pushed(
+        &mut self,
+        area: &Aabb,
+        lid: bool,
+        targets: &mut [(Pushed<'_>, &[Aabb])],
+        others: &mut Option<OtherEntities<'_>>,
+        push: &mut dyn FnMut(&mut Self, &mut Pushed<'_>, &[Aabb]),
+    ) {
+        if let Some(o) = others.as_mut() {
+            // The player's box, for the boats that collide with it.
+            let local = targets.iter().find_map(|(t, _)| match t {
+                Pushed::Player(p) if p.is_alive() && !p.is_dead_or_dying() && !p.spectator => {
+                    Some(p.bounding_box())
+                }
+                _ => None,
+            });
+            let found: Vec<i32> = o
+                .entities
+                .in_box(area)
+                .into_iter()
+                .filter(|e| {
+                    Some(e.id) != o.vehicle
+                        && !e.removed
+                        && !e.is_spectator(o.players)
+                        && !e.ignores_pistons()
+                        && !e.block_attached()
+                        && !(lid && e.info.key == "minecraft:shulker")
+                })
+                .map(|e| e.id)
+                .collect();
+            for id in found {
+                let colliders = o.entities.colliders_of(id, local);
+                let Some(e) = o.entities.get_mut(id) else {
+                    continue;
+                };
+                push(self, &mut Pushed::Other(e), &colliders);
+                o.entities.moved(id);
+            }
+        }
+        for (target, colliders) in targets.iter_mut() {
+            if target.found_in(area) {
+                push(self, target, colliders);
+            }
+        }
+    }
+
+    /// The level as entities moving with `colliders` meet it.
+    fn env_with<'e>(&'e self, colliders: &'e [Aabb]) -> Env<'e> {
+        Env {
+            colliders,
+            ..self.env()
         }
     }
 
@@ -608,6 +742,7 @@ impl World<'_> {
         pos: Pos,
         s: u32,
         targets: &mut [(Pushed<'_>, &[Aabb])],
+        others: &mut Option<OtherEntities<'_>>,
         game_time: i64,
     ) {
         let facing = state::get_dir(s, "facing").unwrap_or(Direction::Up);
@@ -658,25 +793,16 @@ impl World<'_> {
             f64::from(pos[2]) + 0.5,
         ];
         let aabb = progress_delta_aabb(1.0, facing, old, new, bottom);
-        for (target, colliders) in targets.iter_mut() {
-            if !target.found_in(&aabb) {
-                continue;
-            }
-            let n = facing.normal();
-            let v = [
-                (aabb.size(Axis::X) + 0.01) * f64::from(n[0]),
-                (aabb.size(Axis::Y) + 0.01) * f64::from(n[1]),
-                (aabb.size(Axis::Z) + 0.01) * f64::from(n[2]),
-            ];
-            let env = Env {
-                level: &*self.level,
-                blocks: self.blocks,
-                tags: self.tags,
-                colliders,
-                others: None,
-            };
-            target.push(&env, MoverType::ShulkerBox, v, game_time);
-        }
+        let n = facing.normal();
+        let v = [
+            (aabb.size(Axis::X) + 0.01) * f64::from(n[0]),
+            (aabb.size(Axis::Y) + 0.01) * f64::from(n[1]),
+            (aabb.size(Axis::Z) + 0.01) * f64::from(n[2]),
+        ];
+        let push = &mut |w: &mut Self, target: &mut Pushed<'_>, colliders: &[Aabb]| {
+            target.push(&w.env_with(colliders), MoverType::ShulkerBox, v, game_time);
+        };
+        self.for_each_pushed(&aabb, true, targets, others, push);
     }
 
     // --- The structure a piston moves ------------------------------------------------
@@ -976,6 +1102,9 @@ impl JavaHashMap {
         out
     }
 }
+
+#[cfg(test)]
+mod pushing_tests;
 
 #[cfg(test)]
 mod tests {

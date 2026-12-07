@@ -2881,23 +2881,23 @@ impl Game {
         // `tickBlockEntities`: moving pistons and shulker boxes' lids, which push the
         // player; then `sendChanges`, for a player still in the level.
         if !w.frozen {
-            let mut vehicle = w.entities.take_controlled_vehicle(&w.player);
+            // The world's own entities aren't read: the level's are handed over to be
+            // pushed.
+            let unread = crate::entity::Entities::default();
             interact::World::new(
                 &mut w.level,
                 &mut w.predictions,
                 &physics.blocks,
                 &self.tags,
-                &w.entities,
+                &unread,
                 &w.fluid_shapes,
             )
-            .tick_block_entities_riding(
+            .tick_block_entities_with(
                 &mut w.player,
-                vehicle.as_mut().map(|(e, c)| (e, c.as_slice())),
+                &mut w.entities,
+                &self.players,
                 w.game_time,
             );
-            if let Some((e, _)) = vehicle {
-                w.entities.put_back(e);
-            }
         }
         if loaded && w.player.is_alive() {
             w.entities.sync_riding(&mut w.player);

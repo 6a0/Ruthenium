@@ -237,6 +237,13 @@ impl Pickable {
 #[derive(Debug, Clone)]
 pub struct TypeInfo {
     pub key: String,
+    /// `getPistonPushReaction` is `IGNORE_ENTITY` for the whole type: markers, area
+    /// effect clouds, displays, interactions and ominous item spawners (an armour
+    /// stand only as a marker, [`Entity::marker`]).
+    piston_ignores: bool,
+    /// A `BlockAttachedEntity` (item frames, paintings, leash knots): its `move` does
+    /// nothing on the client.
+    block_attached: bool,
     pub(crate) size: Size,
     pub(crate) living: bool,
     /// Players and mannequins (`Avatar`): sized by pose.
@@ -269,7 +276,7 @@ pub struct TypeInfo {
     /// is true on the client).
     pub hurt_by_attack: bool,
     /// A `Projectile`: picked with a radius of 1 (`getPickRadius`).
-    projectile: bool,
+    pub(crate) projectile: bool,
     /// How the client moves it, if it is a projectile it ticks.
     flight: Option<Flight>,
     /// An `AbstractWindCharge`: its box hangs 0.15 below its position.
@@ -497,6 +504,12 @@ impl EntityTypes {
             };
             let info = TypeInfo {
                 key: d.key.clone(),
+                piston_ignores: d.is("Marker")
+                    || d.is("AreaEffectCloud")
+                    || d.is("Display")
+                    || d.is("Interaction")
+                    || d.is("OminousItemSpawner"),
+                block_attached: d.is("BlockAttachedEntity"),
                 size: Size {
                     width: d.width,
                     height: d.height,
@@ -924,11 +937,15 @@ pub struct Entity {
     pub(crate) projectile: Option<Box<ProjectileState>>,
     interpolation: Interpolation,
     /// A remote player that is a spectator goes through everything (`noPhysics`).
-    no_physics: bool,
+    pub(crate) no_physics: bool,
     /// The name scoreboard teams know it by: a player's name, else its UUID.
     scoreboard_name: String,
     section: i64,
     pub(crate) info: TypeInfo,
+    /// `pistonDeltas` and `pistonDeltasGameTime`: how far pistons moved it along each
+    /// axis this game tick (at most 0.51).
+    pub(crate) piston_deltas: [f64; 3],
+    pub(crate) piston_deltas_game_time: i64,
     /// The physics of a vehicle the client can move.
     pub(crate) body: Option<Box<Body>>,
     /// `isSaddled` and `isWearingBodyArmor` (a sulfur cube's `hasBodyItem`): what its
@@ -1105,6 +1122,8 @@ impl Entity {
             scoreboard_name: player.map_or_else(|| uuid_string(p.uuid), |i| i.name.clone()),
             section: 0,
             info: info.clone(),
+            piston_deltas: [0.0; 3],
+            piston_deltas_game_time: 0,
             body: (info.ride != RideKind::None || info.loose.is_some())
                 .then(|| Box::new(Body::new(info.ride))),
             saddled: false,
@@ -1269,7 +1288,7 @@ impl Entity {
 
     /// `isSpectator`: a player by its player-list entry
     /// (`AbstractClientPlayer.gameMode`).
-    fn is_spectator(&self, players: &PlayerInfos) -> bool {
+    pub(crate) fn is_spectator(&self, players: &PlayerInfos) -> bool {
         self.info.player
             && players
                 .get(self.uuid)
@@ -1392,20 +1411,60 @@ impl Entity {
         rotate_y(point, -self.y_rot * DEG_TO_RAD_F)
     }
 
-    /// `setPos`: the position and the box.
-    /// `AbstractInterpolationHandler.applyPredictedMovement`: shifts an active linear
-    /// interpolation target by the client-predicted delta so server corrections blend
-    /// smoothly on top of client movement.
-    pub(crate) fn shift_interpolation_target(&mut self, delta: [f64; 3]) {
-        if let Interpolation::Linear {
-            target, remaining, ..
-        } = &mut self.interpolation
-            && *remaining > 0
-        {
-            for i in 0..3 {
-                target.position[i] += delta[i];
+    /// `AbstractInterpolationHandler.applyPredictedMovement` (from `recordMovement`): a
+    /// move both sides make shifts where the interpolation heads, if the entity fits
+    /// there (`free`: `noCollision`), and where the handler last left it, so that the
+    /// next interpolation doesn't take the move in a second time.
+    pub(crate) fn apply_predicted_movement(
+        &mut self,
+        delta: [f64; 3],
+        free: &dyn Fn(&Aabb) -> bool,
+    ) {
+        let size = self.size;
+        let fits = |p: [f64; 3]| free(&size.bounding_box(add(p, delta)));
+        match &mut self.interpolation {
+            Interpolation::Snap => {}
+            Interpolation::Linear { target, last, .. } => {
+                if fits(target.position) {
+                    target.add_delta(delta);
+                }
+                last.add_delta(delta);
+            }
+            Interpolation::Stepped(s) => {
+                if fits(s.target.position) {
+                    s.add_delta(delta);
+                }
+                s.last.add_delta(delta);
             }
         }
+    }
+
+    /// `getPistonPushReaction` is `IGNORE_ENTITY`: pistons and shulker boxes' lids
+    /// leave it where it is.
+    pub(crate) fn ignores_pistons(&self) -> bool {
+        self.info.piston_ignores || self.marker
+    }
+
+    /// `noPhysics`: a spectating player, a vex, the ender dragon, an arrow coming back
+    /// or flying through everything.
+    pub(crate) fn goes_through_everything(&self) -> bool {
+        self.no_physics
+            || self.info.vex
+            || self.info.key == "minecraft:ender_dragon"
+            || self.projectile.as_ref().is_some_and(|p| p.no_physics)
+    }
+
+    /// A `BlockAttachedEntity`, which a push doesn't move on the client.
+    pub(crate) fn block_attached(&self) -> bool {
+        self.info.block_attached
+    }
+
+    /// A type's default value of an attribute.
+    pub(crate) fn default_attribute(&self, name: &str) -> Option<f64> {
+        self.info
+            .default_attributes
+            .iter()
+            .find_map(|(k, v)| (k == name).then_some(*v))
     }
 
     /// `HangingEntity.recalculateBoundingBox` (`ItemFrame.java:82-124`,
@@ -2357,7 +2416,8 @@ impl Entities {
 
     /// The entity moved: into another section (`Callback.onMove`), maybe into a chunk
     /// that doesn't tick.
-    fn moved(&mut self, id: i32) {
+    /// An entity moved: its section follows its position (`EntityInLevelCallback.onMove`).
+    pub(crate) fn moved(&mut self, id: i32) {
         let Some(e) = self.entities.get_mut(&id) else {
             return;
         };
@@ -3680,10 +3740,18 @@ impl Entities {
         }
     }
 
-    /// The boxes a vehicle collides with as it moves (`getEntityCollisions`): a boat
-    /// with what can be collided with or pushed, a living one with what can be collided
-    /// with; not what rides with it.
+    /// The boxes a vehicle collides with as it moves ([`Self::colliders_of`]).
     fn vehicle_colliders(&self, id: i32, player: &LocalPlayer) -> Vec<Aabb> {
+        let local = (player.is_alive() && !player.is_dead_or_dying() && !player.spectator)
+            .then(|| player.bounding_box());
+        self.colliders_of(id, local)
+    }
+
+    /// The boxes entity `id` collides with as it moves (`getEntityCollisions`,
+    /// `canCollideWith`): a boat with what can be collided with or pushed (`local`: the
+    /// local player's box, when it is alive and not a spectator), anything else with
+    /// what can be collided with; not what rides with it.
+    pub(crate) fn colliders_of(&self, id: i32, local: Option<Aabb>) -> Vec<Aabb> {
         let Some(v) = self.entities.get(&id) else {
             return Vec::new();
         };
@@ -3718,13 +3786,11 @@ impl Entities {
         }
         // The local player, when it doesn't ride with it.
         if boat
+            && let Some(b) = local
             && let Some(local) = self.local_id
             && self.root_vehicle(local) != root
-            && player.is_alive()
-            && !player.is_dead_or_dying()
-            && !player.spectator
         {
-            out.push(player.bounding_box());
+            out.push(b);
         }
         out
     }
@@ -4826,6 +4892,40 @@ mod tests {
         }
         let third = |a: f32| mth::lerp_f64(f64::from(a), 0.5, target);
         assert_eq!(xs, [third(1.0 / 3.0), third(2.0 / 3.0), target, target]);
+    }
+
+    #[test]
+    fn a_push_during_interpolation_is_taken_in_once() {
+        // A zombie follows in steps, a boat linearly.
+        for kind in [ZOMBIE, BOAT] {
+            let mut e = Entities::new(PLAYER_ID, false);
+            e.chunk_loaded(0, 0);
+            add(&mut e, 5, kind, [0.5, -60.0, 0.5]);
+            e.move_entity(5, Some(&VecDelta::Linear([1229, 0, 0])), None, true);
+            let target = (mth::round(0.5 * 4096.0) + 1229) as f64 / 4096.0;
+            let mut p = player_at([10.0, -60.0, 0.5]);
+            tick(&mut e, &Teams::default(), &mut p);
+            // A piston's push between two ticks.
+            let (level, blocks, tags) = world();
+            let env = Env {
+                level: &level,
+                blocks: &blocks,
+                tags: &tags,
+                colliders: &[],
+                others: None,
+            };
+            let pushed = e.get_mut(5).unwrap();
+            pushed.pushed_move(&env, crate::player::MoverType::Piston, [0.0, 0.0, 0.25], 1);
+            for _ in 0..3 {
+                tick(&mut e, &Teams::default(), &mut p);
+            }
+            // Where the server's move ends, shifted by the push once: its target moved
+            // with it, and so did the handler's last place, so that the next tick
+            // doesn't take the push for a move of its own.
+            let at = e.get(5).unwrap().position;
+            assert!((at[0] - target).abs() < 1e-12, "{kind}: {at:?}");
+            assert_eq!(at[2], 0.75, "{kind}");
+        }
     }
 
     #[test]

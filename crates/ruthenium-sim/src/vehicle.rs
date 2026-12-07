@@ -33,6 +33,7 @@ use crate::shape::Aabb;
 
 mod click;
 mod loose;
+mod pushed;
 pub(crate) use click::{Click, Lookup, Mount, MountState};
 pub(crate) use loose::{Loose, OrbTarget};
 
@@ -97,8 +98,6 @@ pub(crate) struct Body {
     on_ground_no_blocks: bool,
     stuck_speed_multiplier: [f64; 3],
     movement_this_tick: Vec<Movement>,
-    piston_deltas: [f64; 3],
-    piston_deltas_game_time: i64,
     fluids: FluidInteraction,
     /// `wasTouchingWater`.
     in_water: bool,
@@ -153,8 +152,6 @@ impl Body {
             on_ground_no_blocks: false,
             stuck_speed_multiplier: [0.0; 3],
             movement_this_tick: Vec::new(),
-            piston_deltas: [0.0; 3],
-            piston_deltas_game_time: 0,
             fluids: FluidInteraction::default(),
             in_water: false,
             first_tick: true,
@@ -1687,17 +1684,16 @@ impl Entity {
         if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] <= 1.0E-7 {
             return v;
         }
-        let body = self.body_mut();
-        if game_time != body.piston_deltas_game_time {
-            body.piston_deltas = [0.0; 3];
-            body.piston_deltas_game_time = game_time;
+        if game_time != self.piston_deltas_game_time {
+            self.piston_deltas = [0.0; 3];
+            self.piston_deltas_game_time = game_time;
         }
         let Some(axis) = (0..3).find(|&i| v[i] != 0.0) else {
             return [0.0; 3];
         };
-        let limited = (v[axis] + body.piston_deltas[axis]).clamp(-0.51, 0.51);
-        let amount = limited - body.piston_deltas[axis];
-        body.piston_deltas[axis] = limited;
+        let limited = (v[axis] + self.piston_deltas[axis]).clamp(-0.51, 0.51);
+        let amount = limited - self.piston_deltas[axis];
+        self.piston_deltas[axis] = limited;
         if amount.abs() <= 9.999999747378752E-6 {
             return [0.0; 3];
         }

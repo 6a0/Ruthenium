@@ -365,7 +365,7 @@ impl Entity {
                 self.position[2] + movement[2],
             ]);
             // `Entity.recordMovement` -> `interpolationHandler.applyPredictedMovement`.
-            self.shift_interpolation_target(movement);
+            self.apply_predicted_movement(movement, &|b| env.no_collision(b));
             let to = self.position;
             let moves = &mut self.body_mut().movement_this_tick;
             if moves.len() >= 100 {

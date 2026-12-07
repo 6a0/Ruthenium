@@ -1186,23 +1186,16 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
                 );
             }
         });
-        let mut vehicle = client.entities.take_controlled_vehicle(&p);
+        let unread = Entities::default();
         interact::World::new(
             &mut cl.level,
             &mut cl.predictions,
             blocks,
             tags,
-            &client.entities,
+            &unread,
             &fluid_shapes,
         )
-        .tick_block_entities_riding(
-            &mut p,
-            vehicle.as_mut().map(|(e, c)| (e, c.as_slice())),
-            game_time,
-        );
-        if let Some((e, _)) = vehicle {
-            client.entities.put_back(e);
-        }
+        .tick_block_entities_with(&mut p, &mut client.entities, &client.players, game_time);
         if loaded && p.is_alive() {
             client.entities.sync_riding(&mut p);
             let vehicle = client.entities.vehicle_move();
