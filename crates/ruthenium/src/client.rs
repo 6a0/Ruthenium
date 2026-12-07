@@ -102,8 +102,11 @@ pub struct Options {
     /// HUD's modules run on a profile of their own).
     pub hud_profile: Option<std::path::PathBuf>,
     /// Development: start on this menu screen (`servers`, `add`, `direct`, `delete`,
-    /// `accounts`, `sign-in`, `code`, `sign-in-failed`, `sign-out`, `settings`).
+    /// `accounts`, `sign-in`, `code`, `sign-in-failed`, `sign-out`, `settings`, `language`,
+    /// `language-page`).
     pub screen: Option<String>,
+    /// Development: the game's language for this run (`--language de_de`), as if chosen.
+    pub language: Option<String>,
     /// Development: select this server (or account) in the list, or focus this setting.
     pub select: Option<usize>,
     /// Development: with `--screen settings` and `--select`, that key binding's row
@@ -300,6 +303,7 @@ impl Options {
             servers_file: None,
             hud_profile: None,
             screen: None,
+            language: None,
             select: None,
             capture: false,
             input: None,
@@ -745,6 +749,7 @@ impl Options {
                     ))?);
                 }
                 "--screen" => o.screen = Some(value("a screen name")?),
+                "--language" => o.language = Some(value("a language code")?),
                 "--packs-screen" => o.packs_screen = true,
                 "--capture" => o.capture = true,
                 "--input" => {
@@ -1010,6 +1015,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     );
     joiner.set_sound(audio.handle());
     joiner.start_services_keys();
+    if let Some(code) = &opts.language {
+        menu.set_language_for_run(code);
+    }
     menu.set_joiner(joiner);
     if let Some(mut engine) = audio.handle().lock() {
         engine.music_start_with(menu.settings().sound.music_frequency);
@@ -1722,7 +1730,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             menu.open_packs_screen(window.pixel_size());
         }
         if let Some(name) = start_screen.take() {
-            if name == "settings" {
+            if name == "language" {
+                menu.open_language_named(window.pixel_size());
+            } else if name == "language-page" {
+                menu.open_language_page_named(window.pixel_size());
+            } else if name == "settings" {
                 menu.open_settings_named(window.pixel_size(), opts.select);
                 if opts.capture {
                     menu.capture_focused();
