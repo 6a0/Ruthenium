@@ -426,7 +426,7 @@ impl ServerListScreen {
     pub fn new(scale: UiScale, fonts: &Fonts) -> ServerListScreen {
         let entries = [
             ("Join Server", Action::Join),
-            ("Direct Connect", Action::DirectConnect),
+            ("Direct Connection", Action::DirectConnect),
             ("Add Server", Action::AddServer),
             ("Edit", Action::EditServer),
             ("Delete", Action::DeleteServer),
@@ -465,8 +465,22 @@ impl ServerListScreen {
             ],
             rows: Vec::new(),
             lan: Vec::new(),
-            scanning: Text::new(fonts, SCANNING, &scale, 14.0, Weight::MEDIUM, 0.0),
-            lan_title: Text::new(fonts, LAN_TITLE, &scale, 17.0, Weight::SEMIBOLD, 0.0),
+            scanning: Text::new(
+                fonts,
+                &crate::lang::tr("lanServer.scanning", SCANNING),
+                &scale,
+                14.0,
+                Weight::MEDIUM,
+                0.0,
+            ),
+            lan_title: Text::new(
+                fonts,
+                &crate::lang::tr("lanServer.title", LAN_TITLE),
+                &scale,
+                17.0,
+                Weight::SEMIBOLD,
+                0.0,
+            ),
             lan_tile: Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04),
             pointer: None,
             marks: marks(fonts, &scale),
@@ -518,11 +532,41 @@ impl ServerListScreen {
         self.labels = self
             .buttons
             .iter()
-            .map(|b| Text::new(fonts, b.label, &scale, 16.0, Weight::SEMIBOLD, 0.01))
+            .map(|b| {
+                Text::new(
+                    fonts,
+                    &crate::lang::label(b.label),
+                    &scale,
+                    16.0,
+                    Weight::SEMIBOLD,
+                    0.01,
+                )
+            })
             .collect();
-        self.title = Text::new(fonts, "Multiplayer", &scale, 28.0, Weight::SEMIBOLD, 0.01);
-        self.scanning = Text::new(fonts, SCANNING, &scale, 14.0, Weight::MEDIUM, 0.0);
-        self.lan_title = Text::new(fonts, LAN_TITLE, &scale, 17.0, Weight::SEMIBOLD, 0.0);
+        self.title = Text::new(
+            fonts,
+            &crate::lang::label("Multiplayer"),
+            &scale,
+            28.0,
+            Weight::SEMIBOLD,
+            0.01,
+        );
+        self.scanning = Text::new(
+            fonts,
+            &crate::lang::tr("lanServer.scanning", SCANNING),
+            &scale,
+            14.0,
+            Weight::MEDIUM,
+            0.0,
+        );
+        self.lan_title = Text::new(
+            fonts,
+            &crate::lang::tr("lanServer.title", LAN_TITLE),
+            &scale,
+            17.0,
+            Weight::SEMIBOLD,
+            0.0,
+        );
         self.lan_tile = Text::new(fonts, "LAN", &scale, 15.0, Weight::EXTRABOLD, 0.04);
         self.marks = marks(fonts, &scale);
         self.empty = [
