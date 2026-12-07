@@ -408,6 +408,28 @@ impl Pack {
             })
             .collect();
         names.sort();
+        // The languages: the asset index's `pack.mcmeta` lists them (the launcher's
+        // asset folder is a layer of the game's own pack, read for its metadata as any
+        // pack's root, FixedPathPackResources.java:132; the jar has no `pack.mcmeta`).
+        let languages = names
+            .binary_search_by(|(n, _)| (**n).cmp("pack.mcmeta"))
+            .ok()
+            .and_then(|i| {
+                let hash = &names[i].1;
+                let bytes = std::fs::read(objects.join(&hash[..2]).join(&**hash)).ok()?;
+                let meta: Value = serde_json::from_slice(&bytes).ok()?;
+                meta.get("language").cloned()
+            });
+        let mut metadata = serde_json::json!({
+            "pack": {
+                "description": {"translate": "resourcePack.vanilla.description"},
+                "min_format": [PACK_FORMAT.major, PACK_FORMAT.minor],
+                "max_format": [PACK_FORMAT.major, i32::MAX],
+            }
+        });
+        if let Some(l) = languages {
+            metadata["language"] = l;
+        }
         Ok(Pack {
             name: "vanilla".into(),
             layers: vec![
@@ -422,13 +444,7 @@ impl Pack {
             ],
             namespaces: VANILLA_NAMESPACES.iter().map(|s| s.to_string()).collect(),
             filter: None,
-            metadata: serde_json::json!({
-                "pack": {
-                    "description": {"translate": "resourcePack.vanilla.description"},
-                    "min_format": [PACK_FORMAT.major, PACK_FORMAT.minor],
-                    "max_format": [PACK_FORMAT.major, i32::MAX],
-                }
-            }),
+            metadata,
             limits: Limits::trusted(),
             budget: Arc::default(),
             untrusted: false,
@@ -606,18 +622,23 @@ impl Pack {
         }
         // Don't permanently retain arbitrary unused JSON sections from untrusted pack.mcmeta:
         // only its description (at most `mcmeta_bytes`), which names the pack in the
-        // Resource Packs readout.
+        // Resource Packs readout, and the languages it offers (the game lists a server's
+        // too, `LanguageManager.extractLanguages`).
         let description = metadata
             .get("pack")
             .and_then(|p| p.get("description"))
             .cloned()
             .unwrap_or(Value::Null);
+        let mut kept = serde_json::json!({ "pack": { "description": description } });
+        if let Some(l) = metadata.get("language") {
+            kept["language"] = l.clone();
+        }
         Ok(Pack {
             name,
             layers,
             namespaces,
             filter,
-            metadata: serde_json::json!({ "pack": { "description": description } }),
+            metadata: kept,
             limits: *limits,
             budget,
             untrusted: true,
@@ -752,12 +773,17 @@ impl Pack {
                 Layer::Index { .. } => {}
             }
         }
+        // The description, and the languages the pack offers (`LanguageManager`).
+        let mut kept = serde_json::json!({ "pack": { "description": listing.description } });
+        if let Some(l) = metadata.get("language") {
+            kept["language"] = l.clone();
+        }
         Ok(Pack {
             name,
             layers,
             namespaces,
             filter,
-            metadata: serde_json::json!({ "pack": { "description": listing.description } }),
+            metadata: kept,
             limits: *limits,
             budget,
             untrusted: true,
