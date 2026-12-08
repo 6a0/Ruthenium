@@ -17,11 +17,12 @@ use ruthenium_trace::{Record, Trace};
 use std::time::{Duration, Instant};
 
 /// The traces replayed.
-const TRACES: [&str; 4] = [
+const TRACES: [&str; 5] = [
     "inventory_clicks",
     "chest_clicks",
     "furnace_clicks",
     "creative_clicks",
+    "bundle_clicks",
 ];
 
 /// The handled packets the replay gives the client: the menus', the slots' and the held
@@ -53,6 +54,7 @@ fn from_a_screen(id: u8) -> bool {
         pl::Serverbound::SelectTrade,
         pl::Serverbound::SetBeacon,
         pl::Serverbound::PlaceRecipe,
+        pl::Serverbound::BundleItemSelected,
     ]
     .map(|p| p.id() as u8)
     .contains(&id)
@@ -122,6 +124,29 @@ fn vanilla_recipe_sets() -> crate::item::RecipeSets {
     out
 }
 
+/// The item tags the server sends in `update_tags` that the clicks read: the bundles
+/// (`BundleMouseActions.matches`), from the jar's data pack. (The traces name that
+/// packet only.)
+fn vanilla_item_tags() -> ruthenium_protocol::packets::configuration::RegistryTags {
+    use ruthenium_assets::zip::Zip;
+    use ruthenium_data::v26_3::registries::Item;
+    let game = std::path::PathBuf::from(std::env::var_os("RUTHENIUM_GAME_DIR").unwrap());
+    let jar = Zip::open(&game.join("versions/26.3/client.jar")).expect("the game's jar");
+    let i = (jar.find("data/minecraft/tags/item/bundles.json")).expect("the tag");
+    let v: serde_json::Value = serde_json::from_slice(&jar.read(i).unwrap()).unwrap();
+    let ids = (v["values"].as_array().unwrap().iter())
+        .map(|n| {
+            let n = n.as_str().expect("an item, no nested tag");
+            Item::from_name(n).unwrap().id() as i32
+        })
+        .collect();
+    let tags = vec![("minecraft:bundles".to_owned(), ids)];
+    ruthenium_protocol::packets::configuration::RegistryTags {
+        registry: "minecraft:item".into(),
+        tags,
+    }
+}
+
 /// The bindings a recorded event matched, by their names.
 fn binds(r: &Record) -> Binds {
     let mut b = Binds {
@@ -154,6 +179,8 @@ struct Replay {
     /// The presses' clock: a double click comes at once, any other press a second later.
     clock: Instant,
     sent: Vec<(i64, Vec<u8>)>,
+    /// One recorded frame's screen events: its frame number, tick and pointer.
+    pending: Option<(i64, i64, Vec<ScreenInput>, Pointer)>,
 }
 
 impl Replay {
@@ -243,17 +270,64 @@ impl Replay {
             "drag" => None,
             other => panic!("a screen event {other:?}"),
         };
-        let drag = input.is_none();
-        self.frame(
-            n,
-            0,
-            FrameInput {
-                screen_inputs: input.into_iter().collect(),
-                pointer: Some(self.pointer(x, y)),
-                drag,
-                ..FrameInput::default()
-            },
-        );
+        let pointer = self.pointer(x, y);
+        let Some(input) = input else {
+            self.flush();
+            self.frame(
+                n,
+                0,
+                FrameInput {
+                    pointer: Some(pointer),
+                    drag: true,
+                    ..FrameInput::default()
+                },
+            );
+            return;
+        };
+        // A frame's events go in one frame, as the window handed them over: what its
+        // drawing does (a bundle's stop-hovering) comes after all of them.
+        let f = e.value["f"].as_i64().unwrap_or(-1);
+        if self.pending.as_ref().is_some_and(|p| p.0 != f) {
+            self.flush();
+        }
+        // The pointer moved over the slot vanilla had drawn as hovered in a frame with no
+        // event (the trace keeps no moves): that frame first.
+        let drawn = e.value["hovered"]
+            .as_i64()
+            .and_then(|h| usize::try_from(h).ok());
+        let hovered = (self.r.game.containers.screen.as_ref()).map(|s| s.hovered);
+        if self.pending.is_none()
+            && e.str("screen") != Some("CreativeModeInventoryScreen")
+            && hovered.is_some_and(|h| h != drawn)
+        {
+            self.frame(
+                n,
+                0,
+                FrameInput {
+                    pointer: Some(pointer),
+                    ..FrameInput::default()
+                },
+            );
+        }
+        let p = (self.pending).get_or_insert_with(|| (f, n, Vec::new(), pointer));
+        p.1 = n;
+        p.2.push(input);
+        p.3 = pointer;
+    }
+
+    /// The frame of the screen events waiting.
+    fn flush(&mut self) {
+        if let Some((_, n, screen_inputs, pointer)) = self.pending.take() {
+            self.frame(
+                n,
+                0,
+                FrameInput {
+                    screen_inputs,
+                    pointer: Some(pointer),
+                    ..FrameInput::default()
+                },
+            );
+        }
     }
 }
 
@@ -274,6 +348,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
     // (Taken at the configuration's end, which the rig skips.)
     r.game.containers.registries = r.game.configured.keys();
     r.game.recipe_sets = vanilla_recipe_sets();
+    r.game.apply_tags(&[vanilla_item_tags()]);
     r.game.configured.features = (t.header["features"].as_array().expect("features").iter())
         .map(|f| f.as_str().unwrap().to_owned())
         .collect();
@@ -307,6 +382,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
         gui: (0, 0),
         clock: Instant::now(),
         sent: Vec::new(),
+        pending: None,
     };
     let mut want: Vec<(i64, Vec<u8>)> = Vec::new();
     for rec in &t.records {
@@ -319,6 +395,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
                 }
             }
             "handle" if FED.contains(&rec.str("name").unwrap_or("")) => {
+                p.flush();
                 let bytes = rec.bytes().expect("a fed packet's bytes");
                 let mut reader = Reader::new(&bytes);
                 let id = reader.varint().unwrap() as u32;
@@ -328,6 +405,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
                 p.frame(n, 0, FrameInput::default());
             }
             "tick" => {
+                p.flush();
                 let clicks = rec.value["clicks"]["key.inventory"].as_u64().unwrap_or(0);
                 p.frame(
                     n,
@@ -339,6 +417,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
                 );
             }
             "menu" => {
+                p.flush();
                 p.gui = (
                     rec.value["gw"].as_i64().unwrap() as i32,
                     rec.value["gh"].as_i64().unwrap() as i32,
@@ -370,6 +449,7 @@ fn replay(name: &str, physics: Physics) -> Result<usize, String> {
             _ => {}
         }
     }
+    p.flush();
     let show = |s: &[(i64, Vec<u8>)], i: usize| {
         s.get(i).map_or("nothing".to_string(), |(n, b)| {
             format!(

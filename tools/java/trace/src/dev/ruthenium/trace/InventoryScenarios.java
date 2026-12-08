@@ -159,6 +159,14 @@ public final class InventoryScenarios {
         settle(ctx);
     }
 
+    /** The wheel turned {@code y} notches (up is positive) over slot {@code index}, a frame after the pointer got there. */
+    private static void scrollOver(ClientGameTestContext ctx, int index, double y) {
+        over(ctx, index);
+        ctx.waitTick();
+        ctx.runOnClient(mc -> mc.mouseHandler.onScroll(mc.getWindow().handle(), 0.0, y));
+        settle(ctx);
+    }
+
     private static void escape(ClientGameTestContext ctx) {
         ctx.getInput().pressKey(InputConstants.KEY_ESCAPE);
         settle(ctx);
@@ -372,6 +380,56 @@ public final class InventoryScenarios {
                         settle(ctx);
                         escape(ctx);
                         server.runCommand("gamemode survival @a");
+                        ctx.waitTicks(5);
+                    }),
+            new Scenario("bundle_clicks",
+                    "Bundles in the inventory screen: an empty one carried over stone (all in), dirt (as much as fits), the dirt again and a shulker box (both refused), then right-clicked on an empty slot (one stack out) and on dirt (swapped); the bundle in a slot given the carried dirt and right-clicked with nothing carried (one stack onto the cursor); a filled one's stacks picked with the wheel up and down, the pick taken out with a right click, let go by moving away, by a shift-click and by a number key; Escape over a picked bundle closes.",
+                    List.of(), start(0.5, -60, 0.5, -90, 0), (ctx, server) -> {
+                        server.runCommand("item replace entity @a hotbar.0 with minecraft:bundle");
+                        server.runCommand("item replace entity @a hotbar.1 with minecraft:red_bundle[minecraft:bundle_contents=[{id:\"minecraft:dirt\",count:10},{id:\"minecraft:sand\",count:5},{id:\"minecraft:apple\",count:2}]]");
+                        server.runCommand("item replace entity @a hotbar.2 with minecraft:bundle[minecraft:bundle_contents=[{id:\"minecraft:cobblestone\",count:3},{id:\"minecraft:torch\",count:4}]]");
+                        server.runCommand("item replace entity @a inventory.0 with minecraft:stone 40");
+                        server.runCommand("item replace entity @a inventory.1 with minecraft:dirt 64");
+                        server.runCommand("item replace entity @a inventory.2 with minecraft:ender_pearl 3");
+                        server.runCommand("item replace entity @a inventory.4 with minecraft:shulker_box");
+                        ctx.waitTicks(5);
+                        ctx.getInput().pressKey(INVENTORY);
+                        ctx.waitTicks(3);
+                        // The empty bundle carried: stone in, dirt as far as it fits, refused.
+                        click(ctx, 36, LEFT);
+                        click(ctx, 9, LEFT);
+                        click(ctx, 10, LEFT);
+                        click(ctx, 10, LEFT);
+                        click(ctx, 13, LEFT);
+                        // One stack out into an empty slot; on the dirt it is swapped.
+                        click(ctx, 14, RIGHT);
+                        click(ctx, 14, RIGHT);
+                        // The bundle in a slot takes the carried dirt, gives a stack back.
+                        click(ctx, 14, LEFT);
+                        click(ctx, 14, RIGHT);
+                        click(ctx, 15, LEFT);
+                        // The pearls go into it.
+                        click(ctx, 11, LEFT);
+                        click(ctx, 14, LEFT);
+                        // The wheel over the filled bundle: up (the last), up, the pick out.
+                        scrollOver(ctx, 37, 1.0);
+                        scrollOver(ctx, 37, 1.0);
+                        click(ctx, 37, RIGHT);
+                        click(ctx, 16, LEFT);
+                        // Down, then away (let go).
+                        scrollOver(ctx, 37, -1.0);
+                        over(ctx, 17);
+                        ctx.waitTicks(2);
+                        // Half notches, then a shift-click lets go before it moves.
+                        scrollOver(ctx, 38, 0.5);
+                        scrollOver(ctx, 38, 0.5);
+                        shiftClick(ctx, 38);
+                        // A number key's swap lets go too.
+                        scrollOver(ctx, 37, -1.0);
+                        keyOver(ctx, 37, hotbar(4), false);
+                        // Escape over a bundle with a pick.
+                        scrollOver(ctx, 40, 1.0);
+                        escape(ctx);
                         ctx.waitTicks(5);
                     }));
 }
