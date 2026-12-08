@@ -1,7 +1,8 @@
 //! Entities that are not avatars: non-living entities (`ItemEntityRenderer`,
 //! `ThrownItemRenderer`, `FireworkEntityRenderer`, `ArrowRenderer`, `ThrownTridentRenderer`,
 //! `ExperienceOrbRenderer`, `EndCrystalRenderer`, `WindChargeRenderer`,
-//! `FishingHookRenderer`, `ItemFrameRenderer`, `PaintingRenderer`, `DisplayRenderer`,
+//! `FishingHookRenderer`, `LlamaSpitRenderer` and `ShulkerBulletRenderer` (via
+//! [`super::spit_bullet`]), `ItemFrameRenderer`, `PaintingRenderer`, `DisplayRenderer`,
 //! `ArmorStandRenderer`, `TntRenderer`, `FallingBlockRenderer`), boats and minecarts (via
 //! [`super::vehicles`]) and living mobs (via [`super::mobs`]).
 
@@ -127,6 +128,7 @@ fn in_reach(e: &EntityRecord, look: Option<&Look>, away: f64, view_scale: f64) -
         }
         Some(Look::EndCrystal { beam: Some(_), .. }) => true,
         Some(Look::FishingHook { .. }) => away < 4096.0,
+        Some(Look::ShulkerBullet) => away < 16384.0,
         Some(Look::ItemFrame { .. }) => within(16.0 * 64.0 * view_scale),
         Some(Look::Painting { width, height, .. }) => {
             let size = (f64::from(*width) + f64::from(*height) + 0.0625) / 3.0;
@@ -998,6 +1000,8 @@ impl BlockEntityRenderer {
             let block = match look {
                 Some(Look::Orb { .. }) => (block + 7).min(15),
                 Some(Look::Thrown { bright: true, .. }) => 15,
+                // (`ShulkerBulletRenderer.getBlockLightLevel`.)
+                Some(Look::ShulkerBullet) => 15,
                 _ => block,
             };
             let light = record_light(block, sky);
@@ -1183,6 +1187,12 @@ impl BlockEntityRenderer {
                         light | UNSHADED,
                         |name, m| wind_charge_part(name, m, age),
                     );
+                }
+                Look::LlamaSpit => {
+                    self.add_llama_spit(base, turned(e, partial), light, textures);
+                }
+                Look::ShulkerBullet => {
+                    self.add_shulker_bullet(base, age, turned(e, partial), light, textures);
                 }
                 Look::ArmorStand(s) => {
                     let s: &Stand = s;
@@ -2146,7 +2156,7 @@ impl BlockEntityRenderer {
 
     /// Adds a model's parts, posed by `moves`, as `drawn` says: the layer, the picture,
     /// the colour and what glints over them.
-    fn add_model(
+    pub(super) fn add_model(
         &mut self,
         model: Model,
         at: Affine,

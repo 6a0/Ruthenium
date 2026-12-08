@@ -1719,7 +1719,10 @@ impl Creatures {
                     engine.creature_bubbles(world, start.position, movement);
                 }
             }
-            Source::ShulkerBullet => engine.creature_bullet(world, e.position, e.delta),
+            Source::ShulkerBullet => {
+                let (from, movement) = e.bullet_trail();
+                engine.creature_bullet(world, from, movement);
+            }
             Source::Firework => engine.creature_rocket(world, e.position, e.delta),
             Source::EyeOfEnder => engine.creature_eye(world, e.position, e.delta, in_water),
             // Made as it is added ([`Creatures::added`]).

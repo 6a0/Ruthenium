@@ -33,6 +33,9 @@ use crate::fluid::FluidInteraction;
 use crate::player::LocalPlayer;
 use crate::shape::Aabb;
 
+#[path = "spit_bullet.rs"]
+mod spit_bullet;
+
 /// How a projectile type flies on the client.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Flight {
@@ -50,6 +53,10 @@ pub(crate) enum Flight {
     /// `AbstractArrow.tick`: how much of its motion water leaves it (`getWaterInertia`),
     /// and whether it is a trident, which is not used up by what it strikes.
     Arrow { water_inertia: f32, trident: bool },
+    /// `LlamaSpit.tick` ([`spit_bullet`]).
+    LlamaSpit,
+    /// `ShulkerBullet.tick` on the client ([`spit_bullet`]).
+    ShulkerBullet,
 }
 
 impl Flight {
@@ -79,6 +86,10 @@ impl Flight {
                 acceleration: 0.0,
                 wither_skull: false,
             })
+        } else if d.is("LlamaSpit") {
+            Some(Flight::LlamaSpit)
+        } else if d.is("ShulkerBullet") {
+            Some(Flight::ShulkerBullet)
         } else if d.is("AbstractHurtingProjectile") {
             Some(Flight::Hurting {
                 inertia: 0.95,
@@ -254,6 +265,14 @@ impl Entities {
                 trident,
             } => {
                 self.arrow_tick(id, water_inertia, trident, cx, player);
+                return;
+            }
+            Flight::LlamaSpit => {
+                self.spit_tick(id, cx);
+                return;
+            }
+            Flight::ShulkerBullet => {
+                self.bullet_tick(id, cx);
                 return;
             }
             Flight::Throwable { gravity } => {

@@ -1114,6 +1114,9 @@ pub(super) const MOB_SPECS: &[MobSpec] = &[
 
 /// Extra variant & overlay textures loaded lazily for mobs (below `textures/entity/`).
 const EXTRA_MOB_TEXTURES: &[&str] = &[
+    // (Not mobs: llama spit and shulker bullets, [`super::spit_bullet`].)
+    super::spit_bullet::SPIT_TEXTURE,
+    super::spit_bullet::BULLET_TEXTURE,
     "zombie/drowned_outer_layer",
     "zombie/drowned_outer_layer_baby",
     "skeleton/stray_overlay",

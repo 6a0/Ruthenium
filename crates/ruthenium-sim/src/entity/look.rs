@@ -74,6 +74,9 @@ pub(crate) enum Kind {
         bottom: Option<u8>,
     },
     WindCharge,
+    /// `LlamaSpitRenderer` and `ShulkerBulletRenderer`: turned as the entity is.
+    LlamaSpit,
+    ShulkerBullet,
     /// `ArmorStandRenderer`: its flags, and how its six parts are turned ([`Stand::poses`]).
     ArmorStand {
         flags: Option<u8>,
@@ -610,6 +613,8 @@ impl Kind {
                 bottom: d.field("EndCrystal.DATA_SHOW_BOTTOM"),
             }),
             "wind_charge" | "breeze_wind_charge" => Some(Kind::WindCharge),
+            "llama_spit" => Some(Kind::LlamaSpit),
+            "shulker_bullet" => Some(Kind::ShulkerBullet),
             "armor_stand" => Some(Kind::ArmorStand {
                 flags: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
                 poses: [
@@ -751,6 +756,10 @@ pub enum Look {
         beam: Option<[i32; 3]>,
     },
     WindCharge,
+    /// Llama spit and a shulker bullet: drawn as the entity is turned (and, a bullet, by
+    /// its age).
+    LlamaSpit,
+    ShulkerBullet,
     /// An armour stand. (Shared, not copied, each time a frame takes it.)
     ArmorStand(Arc<Stand>),
     /// A fishing bobber: its casting player's entity id, the entity it hooked, and
@@ -842,6 +851,8 @@ impl Look {
                 beam: None,
             },
             Kind::WindCharge => Look::WindCharge,
+            Kind::LlamaSpit => Look::LlamaSpit,
+            Kind::ShulkerBullet => Look::ShulkerBullet,
             Kind::ArmorStand { .. } => Look::ArmorStand(Arc::default()),
             Kind::FishingHook { .. } => Look::FishingHook {
                 owner: p.data,
@@ -1481,6 +1492,8 @@ mod tests {
             Some(Kind::Arrow { spectral: true, .. })
         ));
         assert_eq!(kind("minecraft:breeze_wind_charge"), Some(Kind::WindCharge));
+        assert_eq!(kind("minecraft:llama_spit"), Some(Kind::LlamaSpit));
+        assert_eq!(kind("minecraft:shulker_bullet"), Some(Kind::ShulkerBullet));
         // Mobs and avatars have none.
         assert_eq!(kind("minecraft:zombie"), None);
         assert_eq!(kind("minecraft:player"), None);

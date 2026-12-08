@@ -49,6 +49,9 @@ pub enum Model {
     Arrow,
     EndCrystal,
     WindCharge,
+    /// Llama spit and a shulker bullet (`LlamaSpitModel`, `ShulkerBulletModel`).
+    LlamaSpit,
+    ShulkerBullet,
     /// An experience orb: one square turned to the camera, with one of the eleven
     /// pictures of its sheet (0 to 10).
     Orb(u8),
@@ -73,7 +76,7 @@ pub enum Model {
 pub const ORBS: u8 = 11;
 
 impl Model {
-    pub const ALL: [Model; 55] = [
+    pub const ALL: [Model; 57] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -129,6 +132,8 @@ impl Model {
         Model::Arrow,
         Model::EndCrystal,
         Model::WindCharge,
+        Model::LlamaSpit,
+        Model::ShulkerBullet,
         Model::Orb(0),
         Model::Orb(1),
         Model::Orb(2),
@@ -205,6 +210,8 @@ impl Model {
             Model::Arrow => "minecraft:arrow#main",
             Model::EndCrystal => "minecraft:end_crystal#main",
             Model::WindCharge => "minecraft:wind_charge#main",
+            Model::LlamaSpit => "minecraft:llama_spit#main",
+            Model::ShulkerBullet => "minecraft:shulker_bullet#main",
             // (Made here: see [`Model::made`].)
             Model::Orb(_) => "ruthenium:experience_orb#main",
             Model::ArmorStand { small: false } => "minecraft:armor_stand#main",

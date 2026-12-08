@@ -56,6 +56,7 @@ mod gui_entity;
 mod mob_anims;
 mod mobs;
 mod outline;
+mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
@@ -68,6 +69,9 @@ mod loom_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod mob_anim_golden;
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::type_complexity)]
+mod spit_bullet_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod vehicle_golden;
