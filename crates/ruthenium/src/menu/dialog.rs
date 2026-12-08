@@ -162,6 +162,50 @@ impl Menu {
         matches!(self.screen, Screen::Dialog)
     }
 
+    /// Whether a nether portal closes the screen of the dialogs on top
+    /// (`isAllowedInPortal`, which is `isPauseScreen` for them): a dialog that doesn't
+    /// pause, and the waiting screen; the warning and the confirmations
+    /// (`ConfirmScreen`s) pause.
+    pub(super) fn dialog_closes_in_portal(&self) -> bool {
+        if !self.dialog_showing() {
+            return false;
+        }
+        match self.dialogs.stack.last() {
+            Some(Shown {
+                role: Role::Waiting,
+                ..
+            }) => true,
+            Some(Shown {
+                role: Role::Dialog,
+                screen,
+            }) => matches!(&screen.kind, ScreenKind::Dialog { dialog, .. } if !dialog.common.pause),
+            _ => false,
+        }
+    }
+
+    /// Shows `dialog` as `showDialog` does, without the session's lists and items; the
+    /// waiting screen in its place if `waiting`.
+    #[cfg(test)]
+    pub(super) fn dialog_test_show(&mut self, dialog: Arc<Dialog>, waiting: bool) {
+        let kind = ScreenKind::Dialog {
+            dialog,
+            list: Vec::new(),
+            items: Vec::new(),
+        };
+        let screen = self.dialog_new_screen(kind);
+        if !self.dialog_showing() {
+            self.dialogs.base = self.dialog_current_back();
+        }
+        self.dialogs.stack = vec![Shown {
+            screen,
+            role: Role::Dialog,
+        }];
+        self.dialog_enter();
+        if waiting {
+            self.dialog_activate(Target::Waiting);
+        }
+    }
+
     /// What shows under the dialogs now.
     fn dialog_current_back(&self) -> Back {
         match self.screen {

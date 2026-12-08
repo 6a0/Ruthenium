@@ -59,6 +59,7 @@ pub use mods::HubView;
 
 mod chat;
 mod chat_click;
+mod closing;
 mod container;
 mod dialog;
 mod keys;
@@ -1553,6 +1554,7 @@ impl Menu {
                 r.step(s, s.view().as_ref(), terrain);
             }
             s.set_screen_open(!in_world);
+            s.set_portal_screen(self.closing_portal_screen());
             s.set_bed_screen_keys(self.bed_screen_keys());
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
             s.set_particles(self.settings.settings.game.particles, self.particles_on);
@@ -1707,6 +1709,8 @@ impl Menu {
                 SessionEvent::ReloadResources(r) => self.reload_asked(r),
                 SessionEvent::ContainerOpened if !self.leaving => self.container_opened(),
                 SessionEvent::ContainerClosed => self.container_closed(),
+                SessionEvent::ScreenClosed if !self.leaving => self.closing_server_closed(),
+                SessionEvent::PortalClosedScreen if !self.leaving => self.closing_portal(),
                 SessionEvent::Clipboard(text) => self.container.clipboard = Some(text),
                 SessionEvent::InBed if !self.leaving => self.in_bed(),
                 SessionEvent::WokeUp => self.woke_up(),

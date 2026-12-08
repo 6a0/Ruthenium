@@ -291,6 +291,20 @@ impl Menu {
         self.screen = Screen::Packs;
     }
 
+    /// The screen goes without `onClose` (`setScreen(null)`, as a server's close does):
+    /// nothing is committed, the icons are let go.
+    pub(super) fn closing_packs_dropped(&mut self) {
+        let Some(mut view) = self.packs.view.take() else {
+            return;
+        };
+        self.packs
+            .icons_to_free
+            .extend(view.icons.drain().filter_map(|(_, i)| match i {
+                Icon::Ready(t) => Some(t),
+                _ => None,
+            }));
+    }
+
     /// Done or Escape (`onClose`): the model is committed, the choice saved, and the
     /// resources made again if it changed; MC Options shows again.
     fn close_packs(&mut self) {

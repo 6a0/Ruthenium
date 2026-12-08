@@ -96,6 +96,8 @@ mod living_sounds;
 mod packs;
 mod particle_events;
 mod particles;
+mod portals;
+pub use portals::PortalScreen;
 mod stations;
 mod suggest;
 mod tooltips;
@@ -227,6 +229,14 @@ pub enum SessionEvent {
     ContainerOpened,
     /// The container screen closed.
     ContainerClosed,
+    /// The server closed the screen (`handleContainerClose`: `clientSideCloseContainer`
+    /// closes whatever is open, `setScreen(null)`): the client's own (the chat, the Game
+    /// Menu, a dialog) go too. It comes before what the session's own screens do then.
+    ScreenClosed,
+    /// The player is in a nether portal while the client shows a screen of its own that
+    /// portals close ([`PortalScreen::Closes`]): it closes to the world, if it still
+    /// shows.
+    PortalClosedScreen,
     /// The creative inventory's search box copied or cut this to the clipboard.
     Clipboard(String),
     /// The server offered resource packs and the player is asked
@@ -322,6 +332,8 @@ struct FrameInput {
     attack_clicks: u32,
     /// A screen is open over the world (keys and clicks aren't read).
     screen_open: bool,
+    /// What a portal does to the screen shown, when the main thread said this frame.
+    portal_screen: Option<PortalScreen>,
     /// The player list's key is held.
     player_list: bool,
     /// Presses of Toggle Spectator Shader Effects, and whether Highlight Players is
@@ -1084,6 +1096,8 @@ struct Game {
     use_keys: UseKeys,
     /// A screen is open over the world.
     screen_open: bool,
+    /// What a portal does to the screen the main thread shows ([`PortalScreen`]).
+    portal_screen: PortalScreen,
     /// The death screen or its quit confirmation, while open. The session opens the
     /// death screen itself, as vanilla's packet listener and `Gui.tick` do, so it counts
     /// as a screen from that tick on.
@@ -1384,6 +1398,7 @@ impl Game {
             hotbar_clicks: [0; 9],
             use_keys: UseKeys::default(),
             screen_open: false,
+            portal_screen: PortalScreen::Stays,
             death_screen: None,
             bed_screen: false,
             bed_screen_keys: None,
@@ -2105,6 +2120,9 @@ impl Game {
         self.use_keys.use_down = input.use_down;
         self.use_keys.attack_down = input.attack_down;
         self.screen_open = input.screen_open;
+        if let Some(p) = input.portal_screen {
+            self.portal_screen = p;
+        }
         self.player_list = input.player_list;
         self.camera_state.outlines_down = input.spectator_outlines;
         if let Some(scale) = input.fov_effects {
@@ -2917,6 +2935,14 @@ impl Game {
             }
             self.sounds.player_sound(s);
         }
+        // `handlePortalTransitionEffect` (LocalPlayer.java:961): in a nether portal, a
+        // screen not allowed there closes, before the tick's position is sent.
+        if std::mem::take(&mut w.player.portal_tick).close_screen {
+            self.portal_close_screen();
+        }
+        let (Some(w), Some(physics)) = (&mut self.world, &self.physics) else {
+            return;
+        };
         // `tickBlockEntities`: moving pistons and shulker boxes' lids, which push the
         // player; then `sendChanges`, for a player still in the level.
         if w.tick_rate_manager.runs_normally() {
@@ -3877,7 +3903,7 @@ impl Game {
             } => self.open_screen(container_id, menu_type, title),
             play::Clientbound::ContainerClose { container_id } => {
                 eprintln!("[menu] the server closed container {container_id}");
-                self.client_side_close_container();
+                self.server_close_screen();
             }
             play::Clientbound::ContainerSetData {
                 container_id,
@@ -4479,6 +4505,7 @@ mod tests {
     mod music;
     mod options;
     mod outline;
+    mod portals;
     mod readouts;
     mod stations;
     mod ticking;

@@ -765,6 +765,34 @@ impl Game {
         }
     }
 
+    /// `handleContainerClose`: `clientSideCloseContainer`, whose `setScreen(null)` closes
+    /// whatever screen is open, not only a container's (the packet's id isn't read). The
+    /// main thread is told first ([`SessionEvent::ScreenClosed`]) and closes its own (the
+    /// chat, keeping what was typed as the draft; the Game Menu; a dialog). A death
+    /// screen (or its quit confirmation) goes too, and while the player is dead a new one
+    /// takes its place, without the cause (`new DeathScreen(null, ...)`). The bed screen
+    /// opens again at once, as the next `Gui.tick` does (the session's stays open).
+    pub(super) fn server_close_screen(&mut self) {
+        if self.world.is_none() {
+            return;
+        }
+        self.report(SessionEvent::ScreenClosed);
+        let death = self.death_screen.take().is_some();
+        self.client_side_close_container();
+        if death && self.death_screen.is_none() {
+            self.report(SessionEvent::DeathScreenClosed);
+        }
+    }
+
+    /// A portal closed the dialog shown over the container screen: the screen goes
+    /// (`removed`), its menu stays open, as `setScreen(null)` leaves it.
+    pub(super) fn portal_drop_container_screen(&mut self) {
+        if self.replace_screen() {
+            eprintln!("[menu] the container screen under it goes, its menu open");
+            self.report(SessionEvent::ContainerClosed);
+        }
+    }
+
     /// The level or the player is replaced (a respawn, a new login, a
     /// reconfiguration): another menu open is closed first if `tell` (`handleRespawn`),
     /// and any screen goes without a word.

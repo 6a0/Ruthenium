@@ -1218,7 +1218,7 @@ impl Menu {
 
     /// The editor's state is put away (it closed, or another screen took its place). A
     /// colour picker open as it goes counts as picked.
-    fn hud_editor_gone(&mut self) {
+    pub(super) fn hud_editor_gone(&mut self) {
         let used = self.mods.panel.as_mut().and_then(HudPanel::close_picker);
         if let Some(HudPanelEvent::ColourUsed(c)) = used {
             self.colour_used(c);

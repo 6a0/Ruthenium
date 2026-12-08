@@ -912,9 +912,20 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     request.language = settings.settings.language.clone();
                     reloader.request(request, HEADLESS_MAX_TEXTURE);
                 }
-                SessionEvent::ContainerOpened => println!("{t:7.3}s  container screen open"),
+                SessionEvent::ContainerOpened => {
+                    println!("{t:7.3}s  container screen open");
+                    // (Nothing shows over it here: a portal closes it.)
+                    session.set_portal_screen(ruthenium_sim::session::PortalScreen::Container);
+                }
                 SessionEvent::Clipboard(text) => println!("{t:7.3}s  copied {text:?}"),
-                SessionEvent::ContainerClosed => println!("{t:7.3}s  container screen closed"),
+                SessionEvent::ContainerClosed => {
+                    println!("{t:7.3}s  container screen closed");
+                    session.set_portal_screen(ruthenium_sim::session::PortalScreen::Stays);
+                }
+                SessionEvent::ScreenClosed => println!("{t:7.3}s  the server closed the screen"),
+                SessionEvent::PortalClosedScreen => {
+                    println!("{t:7.3}s  a portal closed the screen")
+                }
                 SessionEvent::Transfer(to) => {
                     println!("{t:7.3}s  transferred to {}", to.to);
                     transfer = Some(to.clone());
