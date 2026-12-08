@@ -143,6 +143,10 @@ pub struct ChatMessage {
     /// Where it came from: the Chat option hides some ([`ChatAbilities::shows`]).
     pub source: ChatSource,
     signature: Option<Signature>,
+    /// The signatures of the repeats counted on it before the newest (whose own is
+    /// `signature`), the oldest first, at most [`SIGNATURES`]: the server may take any of
+    /// them back ([`HudTextState::delete_chat`]), which counts that one off.
+    stacked: Vec<Signature>,
     /// When it came in, in seconds since 1970 began (UTC), for the chat's timestamps.
     pub received: i64,
     /// How many times it came one right after another: more than once only where
@@ -169,6 +173,7 @@ impl ChatMessage {
             tag,
             source: ChatSource::Player,
             signature: None,
+            stacked: Vec::new(),
             received: 0,
             repeats: 1,
         }
@@ -706,10 +711,16 @@ impl HudTextState {
             && newest.source == source
             && *newest.content == text
         {
-            // (A new one in its place: what was made of the old one is let go of.)
+            // (A new one in its place: what was made of the old one is let go of. The
+            // repeats' signatures are kept, so that any of them can be taken back.)
+            let mut stacked = newest.stacked.clone();
+            stacked.extend(newest.signature.clone());
+            let over = stacked.len().saturating_sub(SIGNATURES);
+            stacked.drain(..over);
             *newest = Arc::new(ChatMessage {
                 added: ticks,
                 signature,
+                stacked,
                 received,
                 repeats: newest.repeats.saturating_add(1),
                 ..ChatMessage::clone(newest)
@@ -724,6 +735,7 @@ impl HudTextState {
                 tag,
                 source,
                 signature,
+                stacked: Vec::new(),
                 received,
                 repeats: 1,
             }),
@@ -1029,15 +1041,28 @@ impl HudTextState {
         Ok(())
     }
 
-    /// `deleteMessageOrDelay`.
+    /// `deleteMessageOrDelay`. One of the repeats stacked on a line (the Chat module's)
+    /// is counted off it at once, the line staying as it is for the others; the last one
+    /// left goes as vanilla's message does.
     fn delete_message(&mut self, signature: &Signature, ticks: i32) {
         let found = self
             .chat
             .iter()
-            .position(|m| m.signature.as_ref() == Some(signature));
+            .position(|m| m.signature.as_ref() == Some(signature) || m.stacked.contains(signature));
         let Some(i) = found else {
             return;
         };
+        if self.chat[i].repeats > 1 {
+            let mut m = ChatMessage::clone(&self.chat[i]);
+            if m.signature.as_ref() == Some(signature) {
+                m.signature = m.stacked.pop();
+            } else {
+                m.stacked.retain(|s| s != signature);
+            }
+            m.repeats -= 1;
+            Arc::make_mut(&mut self.chat)[i] = Arc::new(m);
+            return;
+        }
         let (added, received) = (self.chat[i].added, self.chat[i].received);
         if ticks < added + DELETION_DELAY {
             self.deletions
@@ -1054,6 +1079,7 @@ impl HudTextState {
             tag: Some(ChatTag::system()),
             source: ChatSource::SystemServer,
             signature: None,
+            stacked: Vec::new(),
             received,
             repeats: 1,
         });
@@ -2023,6 +2049,42 @@ mod tests {
         s.system_message(707, text("y"));
         let chat = shown(&mut s).chat;
         assert_eq!((chat[0].repeats, chat[1].repeats, chat.len()), (1, 2, 100));
+    }
+
+    #[test]
+    fn a_repeat_taken_back_is_counted_off_its_stacked_line() {
+        let t = types();
+        let mut s = HudTextState::default();
+        s.chat_set_keep(ChatKeep {
+            messages: 100,
+            stack: true,
+        });
+        let mut bob = bob();
+        let hi: Vec<PlayerChat> = (0..3).map(|i| bob.says(i, "hi", &[])).collect();
+        for m in &hi {
+            s.player_chat(0, 0, m, bob.chat(), &t, english()).unwrap();
+        }
+        let line = |s: &mut HudTextState| {
+            let chat = shown(s).chat;
+            (chat.len(), plain(&chat[0].content), chat[0].repeats)
+        };
+        let hi_line = line(&mut s);
+        assert_eq!((hi_line.0, hi_line.2), (1, 3));
+        let back = |s: &mut HudTextState, m: &PlayerChat| {
+            let packed = PackedSignature::Full(m.signature.clone().unwrap());
+            s.delete_chat(1000, &packed).unwrap();
+        };
+        // An older repeat, then the newest: each counted off, the line staying.
+        back(&mut s, &hi[1]);
+        assert_eq!(line(&mut s), (1, hi_line.1.clone(), 2));
+        back(&mut s, &hi[2]);
+        assert_eq!(line(&mut s), (1, hi_line.1.clone(), 1));
+        // Taken back twice, the second time it is no longer there.
+        back(&mut s, &hi[1]);
+        assert_eq!(line(&mut s), (1, hi_line.1.clone(), 1));
+        // The last one left goes as vanilla's does.
+        back(&mut s, &hi[0]);
+        assert_eq!(line(&mut s), (1, "chat.deleted_marker".to_owned(), 1));
     }
 
     #[test]
