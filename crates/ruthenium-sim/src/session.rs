@@ -86,12 +86,16 @@ use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 mod camera;
 mod containers;
 mod creative;
+mod debug_keys;
 mod dialogs;
 mod enchant_book;
 mod game_mode_switcher;
 mod music;
 mod options;
 mod perspective;
+pub use debug_keys::{
+    DebugAction, debug_feedback, debug_translated, debug_translation, debug_warning, version_lines,
+};
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 pub use enchant_book::EnchantBook;
 mod living_sounds;
@@ -241,6 +245,8 @@ pub enum SessionEvent {
     PortalClosedScreen,
     /// The creative inventory's search box copied or cut this to the clipboard.
     Clipboard(String),
+    /// A debug key (F3 + C, F3 + I) copied this to the clipboard (`setClipboard`).
+    DebugClipboard(String),
     /// The server offered resource packs and the player is asked
     /// (`addOrUpdatePackPrompt`): show the prompt, or update the one showing. Answer with
     /// [`Session::answer_pack_prompt`].
@@ -403,6 +409,8 @@ struct FrameInput {
     /// Presses of Toggle Perspective (F5), and the view a new session starts with.
     perspective_clicks: u32,
     perspective: Option<crate::perspective::CameraType>,
+    /// The debug keys' work, in order.
+    debug_actions: Vec<debug_keys::DebugAction>,
 }
 
 /// The local player as of the last tick, for the screen.
@@ -1261,6 +1269,8 @@ struct Game {
     /// The Precise Ping module is on, and the round trips its requests measured.
     precise_ping: bool,
     ping_meter: crate::precise_ping::PingMeter,
+    /// F3 + I's query to the server and what its answer makes (`DebugQueryHandler`).
+    debug_queries: debug_keys::DebugQueries,
 }
 
 /// The feature flag that switches minecarts to their new movement, which doesn't
@@ -1518,6 +1528,7 @@ impl Game {
             tps: crate::tps::TpsMeter::default(),
             precise_ping: false,
             ping_meter: crate::precise_ping::PingMeter::default(),
+            debug_queries: debug_keys::DebugQueries::default(),
         }
     }
 
@@ -2243,6 +2254,7 @@ impl Game {
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         self.game_mode_switcher_input(input.game_mode_switch, &input.debug_feedback);
+        self.debug_input(&input.debug_actions);
         if let Some((status, on)) = input.particles {
             self.particle_options(status, on);
         }
@@ -3665,6 +3677,11 @@ impl Game {
                     w.tick_rate_manager.set_frozen_ticks_to_run(tick_steps);
                 }
             }
+            // `handleTagQueryPacket`: an answer to F3 + I.
+            play::Clientbound::TagQuery {
+                transaction_id,
+                tag,
+            } => self.debug_tag_query(transaction_id, tag),
             play::Clientbound::AddEntity(add) => {
                 if let Some(w) = &mut self.world
                     && let Some(physics) = &self.physics
@@ -4622,6 +4639,7 @@ fn own_skin(
 #[cfg(test)]
 mod tests {
     mod clicks;
+    mod debug_keys;
     mod music;
     mod options;
     mod outline;

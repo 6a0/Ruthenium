@@ -2854,14 +2854,6 @@ pub mod play {
         })
     }
 
-    /// `ServerboundChangeGameModePacket` (F3 + N, the game mode switcher): the game
-    /// type's id, a VarInt (`GameType.STREAM_CODEC`).
-    pub fn change_game_mode(game_type: i32) -> Vec<u8> {
-        wire::packet(pl::Serverbound::ChangeGameMode.id(), |o| {
-            wire::write_varint(o, game_type)
-        })
-    }
-
     /// The channels the client listens on (`minecraft:register`).
     pub fn register(channels: &[&str]) -> Vec<u8> {
         wire::packet(pl::Serverbound::CustomPayload.id(), |o| {
@@ -2935,7 +2927,7 @@ pub mod play {
     }
 
     /// `ServerboundChangeGameModePacket`: the game mode the player asks for (the game
-    /// mode switcher's, F3 + F4), by its id.
+    /// mode switcher's, F3 + F4, and F3 + N), by its id (`GameType.STREAM_CODEC`).
     pub fn change_game_mode(game_type: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::ChangeGameMode.id(), |o| {
             wire::write_varint(o, game_type)

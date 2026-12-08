@@ -853,6 +853,16 @@ impl HudTextState {
         }
     }
 
+    /// `ChatComponent.clearMessages(false)` (F3 + D): the messages held back are let
+    /// through first (`flushQueue`), then every message goes, and those waiting to be
+    /// taken away with them. What was typed stays in the history.
+    pub fn clear_messages(&mut self, ticks: i32) {
+        self.flush_delayed(ticks);
+        self.deletions.clear();
+        self.chat = Arc::default();
+        self.shown = None;
+    }
+
     /// From now on keeps the chat as `keep` says; what is past its length goes now.
     pub fn chat_set_keep(&mut self, keep: ChatKeep) {
         self.keep = keep;
@@ -1598,6 +1608,30 @@ mod tests {
             .unwrap();
         s.reconfigure();
         assert_eq!(shown(&mut s).chat_queue, 1);
+    }
+
+    /// F3 + D (`clearMessages(false)`): a message held back by Chat Delay goes through
+    /// first (it counts as seen), then the chat is empty; the messages after it show.
+    #[test]
+    fn clearing_the_chat_lets_through_what_is_held_back_and_empties_it() {
+        let t = types();
+        let mut s = HudTextState::default();
+        s.client_message(0, text("client"));
+        s.system_message(0, text("server"));
+        s.set_message_delay(0, 2.0);
+        let mut bob = bob();
+        let signed = bob.says(0, "held", &[]);
+        s.player_chat(0, 1000, &signed, bob.chat(), &t, english())
+            .unwrap();
+        assert_eq!(shown(&mut s).chat_queue, 1);
+        assert_eq!(s.last_seen_update().1.offset, 0);
+        s.clear_messages(0);
+        assert!(said_in(&mut s).is_empty());
+        assert_eq!(shown(&mut s).chat_queue, 0);
+        let (seen, _) = s.last_seen_update();
+        assert_eq!(seen, vec![signed.signature.unwrap()]);
+        s.client_message(0, text("after"));
+        assert_eq!(said_in(&mut s), ["after"]);
     }
 
     #[test]

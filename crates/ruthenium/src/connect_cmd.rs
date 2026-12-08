@@ -935,6 +935,9 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 SessionEvent::PortalClosedScreen => {
                     println!("{t:7.3}s  a portal closed the screen")
                 }
+                SessionEvent::DebugClipboard(text) => {
+                    println!("{t:7.3}s  a debug key copied {text:?}")
+                }
                 SessionEvent::Transfer(to) => {
                     println!("{t:7.3}s  transferred to {}", to.to);
                     transfer = Some(to.clone());

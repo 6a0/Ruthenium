@@ -10,7 +10,7 @@ use ruthenium_protocol::packets::configuration::RegistryTags;
 
 use super::{Game, Session, lock};
 use crate::item::Stack;
-use crate::item_name::{styled_name, translation};
+use crate::item_name::styled_name;
 use crate::menu::creative::tabs::TabType;
 use crate::tooltip;
 
@@ -136,20 +136,8 @@ impl Game {
             } else {
                 "debug.advanced_tooltips.off"
             };
-            let prefix = tooltip::flagged(
-                tooltip::coloured(translation("debug.prefix", Vec::new()), "yellow"),
-                "bold",
-            );
-            let mut line = ruthenium_protocol::nbt::Compound::new();
-            line.put("text", Tag::String(String::new()));
-            let said = vec![
-                prefix,
-                Tag::String(" ".into()),
-                translation(key, Vec::new()),
-            ];
-            line.put("extra", Tag::List(said));
-            self.hud_text
-                .client_message(self.hud.ticks(), Tag::Compound(line));
+            let line = super::debug_keys::debug_translated(key);
+            self.hud_text.client_message(self.hud.ticks(), line);
         }
     }
 

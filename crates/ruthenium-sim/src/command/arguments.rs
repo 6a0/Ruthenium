@@ -1047,7 +1047,7 @@ fn plain_suggestions(t: T, mut b: Builder, src: &Source) -> Listed {
 
 /// `String.format(Locale.ROOT, "%.2f", v)`: rounded half up (away from zero), as Java's
 /// formatter rounds the exact value.
-fn fixed2(v: f64) -> String {
+pub(crate) fn fixed2(v: f64) -> String {
     // (A tie in two decimals is exact only for eighths: x.125, x.375, x.625, x.875.)
     let scaled = v * 100.0;
     if (v * 8.0).fract() == 0.0 && (scaled.fract().abs() - 0.5).abs() < 1e-9 {

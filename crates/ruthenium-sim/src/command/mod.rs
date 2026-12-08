@@ -19,6 +19,7 @@ mod tables;
 mod golden_tests;
 
 pub use arguments::Listed;
+pub(crate) use arguments::fixed2;
 pub use dispatcher::{Completion, Dispatcher, ParseResults};
 pub use error::CommandError;
 pub use source::{Source, Target};
