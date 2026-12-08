@@ -749,6 +749,15 @@ pub struct Frame {
     pub post_effects: Vec<String>,
     /// The entity the camera follows when it is not the player (`/spectate`).
     pub camera_entity: Option<i32>,
+    /// The view Toggle Perspective chose (`Options.cameraType`).
+    pub camera_type: crate::perspective::CameraType,
+    /// How far from the camera entity's eyes a detached camera would stand
+    /// ([`crate::perspective::camera_distance`]).
+    pub camera_distance: f32,
+    /// The local player as an entity to draw while the camera is detached from its eyes
+    /// (`LevelExtractor.java:269`: the camera's own entity is drawn when the camera is
+    /// detached, and the local player only while it is the camera's).
+    pub own: Option<EntityRecord>,
     /// The particles as the last tick left them (the same snapshot until the next).
     pub particles: Arc<crate::particle::ParticleSnapshot>,
     /// The level's maps as the last packets left them.
@@ -818,11 +827,20 @@ impl Frame {
             entities: Vec::new(),
             post_effects: Vec::new(),
             camera_entity: None,
+            camera_type: crate::perspective::CameraType::FirstPerson,
+            camera_distance: crate::perspective::DEFAULT_DISTANCE,
+            own: None,
             particles: crate::particle::ParticleSnapshot::empty(),
             maps: Arc::default(),
             entities_dropped: 0,
             terrain_stamp: 0,
         }
+    }
+
+    /// Whether the entity `id` is left out of the drawn world: the camera's own while the
+    /// camera is in its eyes (`LevelExtractor.java:269`).
+    pub fn camera_hides(&self, id: i32) -> bool {
+        self.camera_entity == Some(id) && self.camera_type.is_first_person()
     }
 
     /// How far the current tick has come at `now`, 0 to 1 (vanilla's partial tick):

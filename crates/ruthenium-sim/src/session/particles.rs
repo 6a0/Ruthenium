@@ -207,7 +207,9 @@ impl Game {
             level: &w.level,
             env,
             camera: eye,
-            scoping_eye: w.player.is_scoping().then_some(eye),
+            // (`SpellParticle.isCloseToScopingPlayer`: in the first person only.)
+            scoping_eye: (w.player.is_scoping() && self.camera_state.perspective.is_first_person())
+                .then_some(eye),
             nearest_player: &nearest,
             entity_position: &entity_position,
         };

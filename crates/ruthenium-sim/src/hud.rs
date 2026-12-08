@@ -280,6 +280,9 @@ pub struct HudRecord {
     pub survival: bool,
     /// The local game mode is spectator.
     pub spectator: bool,
+    /// The camera is in the eyes (`CameraType.isFirstPerson`): the crosshair is drawn only
+    /// then (`Hud.extractCrosshair`).
+    pub first_person: bool,
     pub hardcore: bool,
     pub health: f32,
     /// The `max_health` attribute's value.
@@ -354,6 +357,7 @@ impl Default for HudRecord {
             ticks: 0,
             survival: false,
             spectator: false,
+            first_person: true,
             hardcore: false,
             health: 0.0,
             max_health: 20.0,

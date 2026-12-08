@@ -90,6 +90,7 @@ mod dialogs;
 mod enchant_book;
 mod music;
 mod options;
+mod perspective;
 pub use dialogs::{DIALOG as DIALOG_REGISTRY, DialogContext};
 pub use enchant_book::EnchantBook;
 mod living_sounds;
@@ -390,6 +391,9 @@ struct FrameInput {
     creative: creative::CreativeInput,
     /// The Weather Radius option (3 to 10), when it was set this frame.
     ambient_weather_radius: Option<i32>,
+    /// Presses of Toggle Perspective (F5), and the view a new session starts with.
+    perspective_clicks: u32,
+    perspective: Option<crate::perspective::CameraType>,
 }
 
 /// The local player as of the last tick, for the screen.
@@ -454,6 +458,9 @@ pub struct Session {
     /// What the command suggestions read, and the connection's question ids.
     suggest: Arc<Mutex<suggest::Shared>>,
     suggest_asks: Mutex<crate::command::suggest::Asks>,
+    /// The prepared game's blocks, which a detached camera stops at
+    /// ([`Session::perspective_place`]).
+    blocks: Option<Arc<Blocks>>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -529,6 +536,7 @@ impl Session {
         let game_dialogs = dialogs.clone();
         let suggest = Arc::new(Mutex::new(suggest::Shared::default()));
         let game_suggest = suggest.clone();
+        let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
             .spawn(move || {
@@ -561,6 +569,7 @@ impl Session {
             dialogs,
             suggest,
             suggest_asks: Mutex::default(),
+            blocks,
         })
     }
 
@@ -840,6 +849,41 @@ impl Session {
     /// A press of Toggle Spectator Shader Effects (F4), read by the next tick.
     pub fn toggle_spectator_effect(&self) {
         lock(&self.input).spectator_effect_toggles += 1;
+    }
+
+    /// A press of Toggle Perspective (F5), read by the next tick.
+    pub fn perspective_toggle(&self) {
+        lock(&self.input).perspective_clicks += 1;
+    }
+
+    /// The view from the next tick on, as the main thread kept it from another session
+    /// (vanilla's lives in its options).
+    pub fn perspective_set(&self, camera: crate::perspective::CameraType) {
+        lock(&self.input).perspective = Some(camera);
+    }
+
+    /// Where the camera is and how it is turned for the view `camera` from eyes at
+    /// `eyes` turned so ([`crate::perspective::place`]), pulled in where the published
+    /// blocks are in the way of a detached one (none without the prepared game).
+    pub fn perspective_place(
+        &self,
+        camera: crate::perspective::CameraType,
+        eyes: [f64; 3],
+        y_rot: f32,
+        x_rot: f32,
+        distance: f32,
+    ) -> ([f64; 3], f32, f32) {
+        let Some(blocks) = self.blocks.as_deref() else {
+            return crate::perspective::place(camera, eyes, y_rot, x_rot, distance, |_, _| None);
+        };
+        self.scene.with_terrain(|t| {
+            // (An unloaded chunk is air, as its void air stops nothing.)
+            let block_at = |p: [i32; 3]| t.probe(p).map_or(0, |p| u32::from(p.block));
+            crate::perspective::place(camera, eyes, y_rot, x_rot, distance, |from, to| {
+                let hit = crate::pick::clip_visual(block_at, blocks, from, to);
+                (!hit.miss).then_some(hit.location)
+            })
+        })
     }
 
     /// Whether Highlight Players (`key.spectatorOutlines`) is held from now on.
@@ -1145,6 +1189,8 @@ struct Game {
     /// (`nick_default_skin`).
     own_skin: Arc<SkinSource>,
     nick_default_skin: bool,
+    /// The name over the local player's head as last put together.
+    own_name: perspective::OwnName,
     /// The outline last published, with the block state, the place and whether the
     /// held item filled it that it was made for.
     outline: Option<(Target, bool)>,
@@ -1421,6 +1467,7 @@ impl Game {
             simulation_distance: i32::MAX,
             own_skin: Arc::new(SkinSource::Profile(Default::default())),
             nick_default_skin: false,
+            own_name: None,
             outline: None,
             fov: FovEase::default(),
             camera_eye: EyeEase::default(),
@@ -1900,6 +1947,27 @@ impl Game {
         let camera_state = &self.camera_state;
         // Highlight Players: a spectator's outlines of every player.
         let highlight_players = w.player.spectator && camera_state.outlines_down;
+        // F5's view: the camera entity's distance, and the local player to draw while it
+        // is the camera's entity and the camera is out of its eyes.
+        let camera_type = camera_state.perspective;
+        let camera_entity = camera_state
+            .entity
+            .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed));
+        let camera_distance = perspective::distance(w, camera_entity);
+        let own_drawn = !camera_type.is_first_person() && camera_entity.is_none();
+        let own = own_drawn.then(|| {
+            let p = &w.player;
+            let name = perspective::own_name(
+                &mut self.own_name,
+                own_name,
+                teams,
+                scoreboard,
+                p.secondary_use(),
+            );
+            let outline = perspective::own_outline(p, teams, own_name, highlight_players);
+            (name, outline)
+        });
+        let uuid = self.uuid;
         self.publisher.publish_frame(
             || Frame::new(now, w.environment.clone(), w.dimension_name.clone()),
             |f| {
@@ -1925,9 +1993,9 @@ impl Game {
                 f.post_effects
                     .extend(camera_state.requested().map(str::to_owned));
                 // (One gone from the level leaves the camera with the player.)
-                f.camera_entity = camera_state
-                    .entity
-                    .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed));
+                f.camera_entity = camera_entity;
+                f.camera_type = camera_type;
+                f.camera_distance = camera_distance;
                 let p = &w.player;
                 let s = &mut f.player;
                 s.entity_id = p.entity_id;
@@ -1989,6 +2057,7 @@ impl Game {
                     }
                 }
                 f.hud.fill(hud, p, hardcore, left_handed, target_alive);
+                f.hud.first_person = camera_type.is_first_person();
                 f.hud.ping = ping;
                 f.hud.tick_rate = w.tick_rate_manager.tick_rate();
                 f.hud.reduced_debug_info = reduced_debug_info;
@@ -2083,6 +2152,10 @@ impl Game {
                         outline: e.outline_colour(&self.teams, highlight_players),
                     });
                 }
+                f.own = own.map(|(name, outline)| {
+                    let avatar = f.player.avatar.clone();
+                    perspective::own_record(&w.player, uuid, avatar, Some(name), outline)
+                });
             },
         );
     }
@@ -2104,6 +2177,7 @@ impl Game {
         if !under_screen {
             self.containers.inventory_clicks += input.inventory_clicks;
             self.camera_state.toggles += input.spectator_effect_toggles;
+            self.camera_state.perspective_clicks += input.perspective_clicks;
             self.use_keys.use_clicks += input.use_clicks;
             self.use_keys.swap_clicks += input.swap_clicks;
             self.use_keys.attack_clicks += input.attack_clicks;
@@ -2127,6 +2201,9 @@ impl Game {
         self.camera_state.outlines_down = input.spectator_outlines;
         if let Some(scale) = input.fov_effects {
             self.fov_effects = scale;
+        }
+        if let Some(camera) = input.perspective {
+            self.camera_state.perspective = camera;
         }
         if let Some(causes) = input.fov_causes {
             self.fov_causes = causes;
@@ -2799,7 +2876,13 @@ impl Game {
                 others: None,
             };
             hit = Some(pick_target(&env, &w.entities, &self.players, &w.player));
-            // (`gui.handleKeybinds`, then Toggle Spectator Shader Effects.)
+            // (Toggle Perspective, `gui.handleKeybinds`, then Toggle Spectator Shader
+            // Effects.)
+            let camera_key = (self.camera_state.entity)
+                .and_then(|id| w.entities.get(id))
+                .map(|e| e.info().key.clone());
+            self.camera_state
+                .take_perspective_clicks(camera_key.as_deref());
             self.camera_state.take_toggles();
             let mut saved_hotbars = Vec::new();
             for (slot, pending) in self.hotbar_clicks.iter_mut().enumerate() {
@@ -2883,11 +2966,13 @@ impl Game {
             colliders: &[],
             others: None,
         };
-        // `gameRenderer.tick`: the camera's field of view eases towards the player's.
+        // `gameRenderer.tick`: the camera's field of view eases towards the player's
+        // (the spyglass's only with the camera in the eyes).
         let inputs = FovInputs::of(&w.player);
+        let first_person = self.camera_state.perspective.is_first_person();
         let target = match &self.fov_causes {
-            None => fov::modifier(&inputs, true, self.fov_effects),
-            Some(causes) => fov::modifier_by_cause(&inputs, true, self.fov_effects, causes),
+            None => fov::modifier(&inputs, first_person, self.fov_effects),
+            Some(causes) => fov::modifier_by_cause(&inputs, first_person, self.fov_effects, causes),
         };
         self.fov.tick(target);
         // `Camera.tick`: the eye height eases towards the camera entity's: the player's,
@@ -6127,6 +6212,148 @@ mod tests {
     /// camera follows only an entity there is; a creeper seen from gives its effect,
     /// which F4 turns off and on; a respawn makes a new player, with none; and a glowing
     /// creeper's outline is its team's colour, or white.
+    /// Toggle Perspective's presses are read by the ticks (`handleKeybinds`): each cycles
+    /// the view, and the frames say which, how far a detached camera would stand (the
+    /// `camera_distance` attribute times the scale) and, out of the eyes, carry the local
+    /// player to draw, with no crosshair.
+    #[test]
+    fn f5_cycles_the_view_and_the_frames_carry_the_player_out_of_its_eyes() {
+        use crate::perspective::CameraType;
+        use ruthenium_data::v26_3::registries::{Attribute, EntityType};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let f = r.frame(50);
+        assert_eq!(f.camera_type, CameraType::FirstPerson);
+        assert!(f.own.is_none() && f.hud.first_person);
+        assert_eq!(f.camera_distance, 4.0);
+        let press = || FrameInput {
+            perspective_clicks: 1,
+            ..FrameInput::default()
+        };
+        r.frame_with(50, press());
+        let f = r.frame(50);
+        assert_eq!(f.camera_type, CameraType::ThirdPersonBack);
+        assert!(!f.hud.first_person);
+        let own = f.own.as_ref().expect("the player, drawn from behind");
+        assert_eq!(own.id, f.player.entity_id);
+        assert_eq!(own.position, f.player.position);
+        assert_eq!(own.avatar, f.player.avatar);
+        assert_eq!(own.entity_type, EntityType::Player.id() as i32);
+        assert!(own.name.is_some());
+        // Half the size with a camera distance of 6: 3 blocks back.
+        let attribute = |a: Attribute, base: f64| play::AttributeSnapshot {
+            attribute: a.id() as i32,
+            base,
+            modifiers: Vec::new(),
+        };
+        r.packet(play::Clientbound::UpdateAttributes {
+            entity_id: f.player.entity_id,
+            attributes: vec![
+                attribute(Attribute::CameraDistance, 6.0),
+                attribute(Attribute::Scale, 0.5),
+            ],
+        });
+        assert_eq!(r.frame(50).camera_distance, 3.0);
+        r.frame_with(50, press());
+        let f = r.frame(50);
+        assert_eq!(f.camera_type, CameraType::ThirdPersonFront);
+        assert!(f.own.is_some());
+        // Two presses in one frame: round to the back again.
+        r.frame_with(
+            50,
+            FrameInput {
+                perspective_clicks: 2,
+                ..FrameInput::default()
+            },
+        );
+        let f = r.frame(50);
+        assert_eq!(f.camera_type, CameraType::ThirdPersonBack);
+        // A spectated entity is the camera's: the player isn't drawn, the creeper is,
+        // from its own default distance.
+        r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+            entity_id: 900,
+            uuid: 900,
+            entity_type: EntityType::from_name("minecraft:creeper").unwrap().id() as i32,
+            position: [8.5, 1.0, 10.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        })));
+        r.packet(play::Clientbound::SetCamera { camera_id: 900 });
+        let f = r.frame(50);
+        assert_eq!(f.camera_entity, Some(900));
+        assert!(f.own.is_none() && !f.camera_hides(900));
+        assert_eq!(f.camera_distance, 4.0);
+        // Back in the eyes (before them, then in them): hidden again, its effect on.
+        r.frame_with(
+            50,
+            FrameInput {
+                perspective_clicks: 2,
+                ..FrameInput::default()
+            },
+        );
+        let f = r.frame(50);
+        assert_eq!(f.camera_type, CameraType::FirstPerson);
+        assert!(f.camera_hides(900) && f.hud.first_person);
+        assert_eq!(f.post_effects, ["minecraft:creeper"]);
+        // Another session starts with the view the last one left.
+        r.frame_with(
+            50,
+            FrameInput {
+                perspective: Some(CameraType::ThirdPersonFront),
+                ..FrameInput::default()
+            },
+        );
+        assert_eq!(r.frame(50).camera_type, CameraType::ThirdPersonFront);
+    }
+
+    /// A spyglass narrows the view only from the eyes
+    /// (`AbstractClientPlayer.getFieldOfViewModifier`'s `firstPerson`).
+    #[test]
+    fn f5_keeps_a_spyglass_from_narrowing_the_view() {
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let spyglass = ruthenium_data::v26_3::registries::Item::from_name("minecraft:spyglass")
+            .unwrap()
+            .id() as i32;
+        r.packet(play::Clientbound::SetPlayerInventory {
+            slot: 0,
+            item: ruthenium_protocol::item::ItemStack {
+                item: spyglass,
+                count: 1,
+                ..Default::default()
+            },
+        });
+        let hold = |use_clicks, perspective_clicks| FrameInput {
+            use_down: true,
+            use_clicks,
+            perspective_clicks,
+            ..FrameInput::default()
+        };
+        let mut f = r.frame_with(50, hold(1, 0));
+        for _ in 0..10 {
+            f = r.frame_with(50, hold(0, 0));
+        }
+        assert!(f.player.first_person.scoping);
+        assert!(f.player.fov.now < 0.2, "{}", f.player.fov.now);
+        f = r.frame_with(50, hold(0, 1));
+        for _ in 0..30 {
+            f = r.frame_with(50, hold(0, 0));
+        }
+        assert!(f.player.first_person.scoping);
+        assert!(
+            (f.player.fov.now - 1.0).abs() < 1e-3,
+            "{}",
+            f.player.fov.now
+        );
+    }
+
     #[test]
     fn post_effects_the_camera_and_outlines_are_published() {
         use ruthenium_data::v26_3::registries::EntityType;
