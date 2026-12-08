@@ -169,10 +169,13 @@ impl Default for HudOptions {
 /// (`chatOpacity`), Text Background Opacity (`textBackgroundOpacity`), Chat Text Size
 /// (`chatScale`), Line Spacing (`chatLineSpacing`), Width (`chatWidth`), and Focused and
 /// Unfocused Height (`chatHeightFocused`, `chatHeightUnfocused`); and whether legacy
-/// `§` codes in messages colour them (Colors, `chatColors`).
+/// `§` codes in messages colour them (Colors, `chatColors`); and whether Text Background
+/// Opacity is for more than the chat (Text Background: Everywhere, `backgroundForChatOnly`
+/// false; see [`ChatOptions::background_opacity`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatOptions {
     pub colours: bool,
+    pub background_everywhere: bool,
     pub opacity: f64,
     pub background: f64,
     pub scale: f64,
@@ -186,6 +189,7 @@ impl Default for ChatOptions {
     fn default() -> ChatOptions {
         ChatOptions {
             colours: true,
+            background_everywhere: false,
             opacity: 1.0,
             background: 0.5,
             scale: 1.0,
@@ -198,6 +202,17 @@ impl Default for ChatOptions {
 }
 
 impl ChatOptions {
+    /// How dark what lies behind text other than the chat's is, 0 to 1
+    /// (`Options.getBackgroundOpacity`): its own `default` while the option is for the
+    /// chat only, else Text Background Opacity.
+    pub fn background_opacity(&self, default: f32) -> f32 {
+        if self.background_everywhere {
+            self.background as f32
+        } else {
+            default
+        }
+    }
+
     /// `ChatComponent.defaultUnfocusedPct`: 90 units, ten lines.
     pub const DEFAULT_UNFOCUSED: f64 = 70.0 / 160.0;
 

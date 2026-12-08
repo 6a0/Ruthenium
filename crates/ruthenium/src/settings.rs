@@ -707,6 +707,8 @@ pub enum Row {
     AllowServerListing,
     ChatOpacity,
     TextBackgroundOpacity,
+    /// Text Background: Chat or Everywhere (`backgroundForChatOnly`).
+    TextBackground,
     ChatScale,
     ChatLineSpacing,
     ChatWidth,
@@ -858,6 +860,7 @@ pub const GAME: [Group; 9] = [
         &[
             Row::MenuBackgroundBlur,
             Row::TextBackgroundOpacity,
+            Row::TextBackground,
             Row::ChatOpacity,
             Row::ChatLineSpacing,
             Row::ChatDelay,
@@ -1009,6 +1012,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::AllowServerListing => "options.allowServerListing",
         Row::ChatOpacity => "options.chat.opacity",
         Row::TextBackgroundOpacity => "options.accessibility.text_background_opacity",
+        Row::TextBackground => "options.accessibility.text_background",
         Row::ChatScale => "options.chat.scale",
         Row::ChatLineSpacing => "options.chat.line_spacing",
         Row::ChatWidth => "options.chat.width",
@@ -1091,6 +1095,8 @@ fn value_key(row: Row, english: &str) -> Option<&'static str> {
         (Row::ChunkFade | Row::ChatDelay, "None") => "gui.none",
         (Row::MainHand, "Left") => "options.mainHand.left",
         (Row::MainHand, "Right") => "options.mainHand.right",
+        (Row::TextBackground, "Chat") => "options.accessibility.text_background.chat",
+        (Row::TextBackground, "Everywhere") => "options.accessibility.text_background.everywhere",
         (Row::ChatVisibility, "Shown") => "options.chat.visibility.full",
         (Row::ChatVisibility, "Commands Only") => "options.chat.visibility.system",
         (Row::ChatVisibility, "Hidden") => "options.chat.visibility.hidden",
@@ -1330,6 +1336,11 @@ impl Settings {
                 let c = d.chat;
                 ChatOptions {
                     colours: flag(chat, "colors", c.colours),
+                    background_everywhere: flag(
+                        chat,
+                        "text_background_everywhere",
+                        c.background_everywhere,
+                    ),
                     opacity: unit("opacity", c.opacity),
                     background: unit("text_background_opacity", c.background),
                     scale: unit("scale", c.scale),
@@ -1910,6 +1921,11 @@ impl Settings {
                 Choice(CHAT_VISIBILITIES.iter().map(|c| c.2.to_owned()).collect()),
             ),
             Row::ChatColors => ("Colors", "Formatting codes in messages colour them", Switch),
+            Row::TextBackground => (
+                "Text Background",
+                "Just the chat, or names and the chat box too",
+                Choice(vec!["Chat".to_owned(), "Everywhere".to_owned()]),
+            ),
             Row::ChatDelay => (
                 "Chat Delay",
                 "Holds players' messages back",
@@ -2098,6 +2114,7 @@ impl Settings {
                 .position(|c| c.0 == self.chat_visibility)
                 .unwrap_or(0),
             Row::ChatColors => self.chat.colours.into(),
+            Row::TextBackground => self.chat.background_everywhere.into(),
             Row::ChatDelay => {
                 ((self.chat_delay * 10.0).round() as u32).min(CHAT_DELAY_STEPS) as usize
             }
@@ -2228,6 +2245,7 @@ impl Settings {
                 }
             }
             Row::ChatColors => self.chat.colours = value != 0,
+            Row::TextBackground => self.chat.background_everywhere = value != 0,
             Row::ChatDelay => {
                 self.chat_delay = f64::from((value as u32).min(CHAT_DELAY_STEPS)) / 10.0;
             }
@@ -2496,7 +2514,10 @@ impl Settings {
              line_spacing = {:?}\n\
              width = {:?}\n\
              height_focused = {:?}\n\
-             height_unfocused = {:?}\n",
+             height_unfocused = {:?}\n\
+             # Text Background: whether its opacity is for names over heads and text\n\
+             # displays too (vanilla's Everywhere), or for the chat only.\n\
+             text_background_everywhere = {}\n",
             c.opacity,
             c.background,
             c.scale,
@@ -2504,6 +2525,7 @@ impl Settings {
             c.width,
             c.height_focused,
             c.height_unfocused,
+            c.background_everywhere,
         )
     }
 
@@ -2664,6 +2686,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("chat", "colors", |v, s| {
         s.chat.colours = v.boolean("chatColors")?;
+        Some(())
+    }),
+    ("chat", "text_background_everywhere", |v, s| {
+        s.chat.background_everywhere = !v.boolean("backgroundForChatOnly")?;
         Some(())
     }),
     ("chat", "delay", |v, s| {
@@ -3232,6 +3258,7 @@ mod tests {
             allow_server_listing: false,
             chat: ChatOptions {
                 colours: false,
+                background_everywhere: true,
                 opacity: 0.3943661971830986,
                 background: 0.0,
                 scale: 0.75,
@@ -3657,6 +3684,26 @@ vsync = true
         let mut again = SettingsFile::load(path);
         assert!(again.settings.auto_suggestions);
         again.import_auto_suggestions(|| panic!("imported twice"));
+    }
+
+    #[test]
+    fn text_background_is_the_chats_only_until_it_is_everywhere() {
+        let mut s = Settings::default();
+        let page = GAME.iter().find(|g| g.0 == "Accessibility").unwrap().1;
+        let at = page.iter().position(|r| *r == Row::TextBackground).unwrap();
+        // (After Text Background Opacity, as on `AccessibilityOptionsScreen`.)
+        assert_eq!(page[at - 1], Row::TextBackgroundOpacity);
+        assert_eq!(s.spec(Row::TextBackground).label, "Text Background");
+        s.set(Row::TextBackgroundOpacity, 80);
+        assert_eq!(
+            (s.get(Row::TextBackground), s.chat.background_opacity(0.25)),
+            (0, 0.25)
+        );
+        s.set(Row::TextBackground, 1);
+        assert!(s.chat.background_everywhere);
+        assert_eq!(s.chat.background_opacity(0.25), 0.8);
+        let back = Settings::parse(&s.to_toml()).unwrap();
+        assert_eq!(back.get(Row::TextBackground), 1);
     }
 
     #[test]

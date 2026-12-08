@@ -193,6 +193,12 @@ pub enum SessionEvent {
     LoggedIn {
         name: String,
     },
+    /// The player's own entry in the player list came under another name than before
+    /// (a server's nickname plugin takes it out and adds it again): what the player is
+    /// called now, which Nick Hider hides as well as the login's.
+    Renamed {
+        name: String,
+    },
     /// The server's code of conduct: answer with [`Session::answer_code_of_conduct`].
     CodeOfConduct(String),
     /// The configuration is done and play has begun (again, after a reconfiguration).
@@ -394,6 +400,8 @@ struct FrameInput {
     nick_default_skin: Option<bool>,
     /// Whether the Precise Ping module is on, when it was set this frame.
     precise_ping: Option<bool>,
+    /// Whether the HUD is hidden (F1), when it was set this frame.
+    hud_hidden: Option<bool>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -1007,6 +1015,12 @@ impl Session {
         lock(&self.input).nick_default_skin = Some(on);
     }
 
+    /// Whether the HUD is hidden (F1): the names over heads that vanilla hides with it
+    /// are left out of the frames from then on ([`crate::entity::Entities::name_record`]).
+    pub fn names_set_hud_hidden(&self, hidden: bool) {
+        lock(&self.input).hud_hidden = Some(hidden);
+    }
+
     /// Whether the Precise Ping module is on: from the next tick on, each tick sends
     /// vanilla's ping request (as the debug screen's network charts do) unless the
     /// server's policy turns the module off, and the frames carry the round trips.
@@ -1228,8 +1242,13 @@ struct Game {
     /// (`nick_default_skin`).
     own_skin: Arc<SkinSource>,
     nick_default_skin: bool,
+    /// The HUD is hidden (F1): names over heads that go with it are not drawn.
+    hud_hidden: bool,
     /// The name over the local player's head as last put together.
     own_name: perspective::OwnName,
+    /// The name the player's own entry in the player list had when last looked at
+    /// ([`SessionEvent::Renamed`]).
+    own_listed: Option<String>,
     /// The outline last published, with the block state, the place and whether the
     /// held item filled it that it was made for.
     outline: Option<(Target, bool)>,
@@ -1510,7 +1529,9 @@ impl Game {
             simulation_distance: i32::MAX,
             own_skin: Arc::new(SkinSource::Profile(Default::default())),
             nick_default_skin: false,
+            hud_hidden: false,
             own_name: None,
+            own_listed: None,
             outline: None,
             fov: FovEase::default(),
             camera_eye: EyeEase::default(),
@@ -2015,7 +2036,7 @@ impl Game {
             let outline = perspective::own_outline(p, teams, own_name, highlight_players);
             (name, outline)
         });
-        let uuid = self.uuid;
+        let (uuid, hud_hidden) = (self.uuid, self.hud_hidden);
         self.publisher.publish_frame(
             || Frame::new(now, w.environment.clone(), w.dimension_name.clone()),
             |f| {
@@ -2207,15 +2228,22 @@ impl Game {
                         avatar: w
                             .entities
                             .avatar_record(e, &self.teams, p.spectator, &self.name),
-                        name: w
-                            .entities
-                            .name_record(e, &self.teams, p.spectator, &self.name),
+                        name: w.entities.name_record(
+                            e,
+                            &self.teams,
+                            p.spectator,
+                            &self.name,
+                            hud_hidden,
+                        ),
                         outline: e.outline_colour(&self.teams, highlight_players),
                     });
                 }
                 f.own = own.map(|(name, outline)| {
                     let avatar = f.player.avatar.clone();
-                    perspective::own_record(&w.player, uuid, avatar, Some(name), outline)
+                    // (Its own name is hidden with the HUD, whatever its team:
+                    // `LivingEntityRenderer.java:207` looks at teams only for others, :224.)
+                    let name = (!hud_hidden).then_some(name);
+                    perspective::own_record(&w.player, uuid, avatar, name, outline)
                 });
             },
         );
@@ -2318,6 +2346,9 @@ impl Game {
         if let Some(on) = input.nick_default_skin {
             self.nick_default_skin = on;
             self.hud_text.nick_set_default_skin(on.then_some(self.uuid));
+        }
+        if let Some(hidden) = input.hud_hidden {
+            self.hud_hidden = hidden;
         }
         if let Some(language) = &input.language {
             self.containers.work.language = language.clone();
@@ -3881,6 +3912,17 @@ impl Game {
                 }
                 self.players.update(actions, &entries);
                 self.secure_chat.secure_player_info(actions, &entries)?;
+                // A rename of the player's own entry (taken out and added again under
+                // another name), for Nick Hider: the login's name is the first one.
+                if let Some(info) = self.players.get(self.uuid) {
+                    let was = self.own_listed.as_deref().unwrap_or(&self.name);
+                    if info.name != was {
+                        self.own_listed = Some(info.name.clone());
+                        self.report(SessionEvent::Renamed {
+                            name: info.name.clone(),
+                        });
+                    }
+                }
                 // `isSpectator` reads the player's entry (kept once found, so a removal
                 // leaves it as it was).
                 if let Some(w) = &mut self.world
@@ -6206,6 +6248,45 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_of_the_players_own_entry_is_told_for_nick_hider() {
+        let mut r = rig(None);
+        r.packet(login());
+        (r.game.uuid, r.game.name) = (7, "Me".into());
+        let add = |uuid, name: &str| play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD,
+            entries: vec![play::PlayerInfoEntry {
+                uuid,
+                name: Some(name.into()),
+                ..Default::default()
+            }],
+        };
+        let renamed = |r: &mut Rig| {
+            r.frame(1);
+            (r.events.try_iter())
+                .filter_map(|e| match e {
+                    SessionEvent::Renamed { name } => Some(name),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Listed under the login's name, and someone else: nothing to tell.
+        r.packet(add(7, "Me"));
+        r.packet(add(8, "Kai"));
+        assert!(renamed(&mut r).is_empty());
+        // Taken out and added again under another name (an add alone keeps the first).
+        r.packet(add(7, "Nick"));
+        assert!(renamed(&mut r).is_empty());
+        r.packet(play::Clientbound::PlayerInfoRemove { ids: vec![7] });
+        r.packet(add(7, "Nick"));
+        assert_eq!(renamed(&mut r), ["Nick"]);
+        r.packet(add(7, "Nick"));
+        assert!(renamed(&mut r).is_empty());
+        r.packet(play::Clientbound::PlayerInfoRemove { ids: vec![7] });
+        r.packet(add(7, "Me"));
+        assert_eq!(renamed(&mut r), ["Me"]);
+    }
+
+    #[test]
     fn precise_ping_sends_vanillas_ping_each_tick_where_the_server_allows_it() {
         use crate::policy::CHANNEL;
         use ruthenium_data::v26_3::packets::play as pl;
@@ -6333,6 +6414,15 @@ mod tests {
         assert_eq!(own.avatar, f.player.avatar);
         assert_eq!(own.entity_type, EntityType::Player.id() as i32);
         assert!(own.name.is_some());
+        // F1 hides its name, as vanilla's would be (`LivingEntityRenderer.java:224`).
+        let hud = |hidden| FrameInput {
+            hud_hidden: Some(hidden),
+            ..FrameInput::default()
+        };
+        r.frame_with(50, hud(true));
+        assert!(r.frame(50).own.as_ref().unwrap().name.is_none());
+        r.frame_with(50, hud(false));
+        assert!(r.frame(50).own.as_ref().unwrap().name.is_some());
         // Half the size with a camera distance of 6: 3 blocks back.
         let attribute = |a: Attribute, base: f64| play::AttributeSnapshot {
             attribute: a.id() as i32,

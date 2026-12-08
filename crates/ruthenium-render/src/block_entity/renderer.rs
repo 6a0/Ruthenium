@@ -1533,6 +1533,8 @@ pub(crate) struct BlockEntityRenderer {
     /// How names over heads are drawn (the Nametags module), and Nick Hider's swap of
     /// the player's own name in them and in text displays.
     nametag_style: nametag::NametagStyle,
+    /// How dark the default ground behind text displays is, 0 to 1.
+    text_background: f32,
     nick: Option<ruthenium_protocol::text::nick::NickSwap>,
     /// The item a totem's pop holds up, drawn over the hands in the eye's own space: its
     /// parts, what of them is drawn from back to front, and the view it is seen with.
@@ -1762,6 +1764,7 @@ impl BlockEntityRenderer {
             hurt_colour: VANILLA_HURT_COLOUR,
             hurt_armour: false,
             nametag_style: nametag::NametagStyle::default(),
+            text_background: 0.25,
             nick: None,
             activation: Vec::new(),
             activation_sorted: Vec::new(),
@@ -1876,12 +1879,19 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// How dark the default ground behind text displays is, 0 to 1 (vanilla's
+    /// `getBackgroundOpacity(0.25F)`); they are laid out every frame.
+    pub fn nametag_set_text_background(&mut self, opacity: f32) {
+        self.text_background = opacity;
+    }
+
     /// Nick Hider's swap of the player's own name, or none; names over heads are laid
     /// out again when it changes.
     pub fn nick_set(&mut self, nick: Option<&ruthenium_protocol::text::nick::NickSwap>) {
         if self.nick.as_ref() != nick {
             self.nick = nick.cloned();
             self.names.clear();
+            self.signs.clear();
         }
     }
 
@@ -3293,8 +3303,13 @@ impl BlockEntityRenderer {
                     if self.signs.len() >= KEPT_SIGNS {
                         self.signs.clear();
                     }
+                    let nick = self.nick.as_ref();
                     let sides = ["front_text", "back_text"].map(|key| {
-                        let text = SignText::read(tag.as_ref()?, key, &*self.lang)?;
+                        let mut text = SignText::read(tag.as_ref()?, key, &*self.lang)?;
+                        // (Nick Hider: a sign that names the player.)
+                        if let Some(nick) = nick {
+                            text.nick_apply(nick);
+                        }
                         Some(Box::new(Side {
                             text,
                             glyphs: Vec::new(),

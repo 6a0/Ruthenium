@@ -1840,6 +1840,8 @@ impl Menu {
                         if let Some(r) = &mut self.route {
                             r.fail(format!("{title}: {reason}"));
                         }
+                        // (Nick Hider: a kick that names the player.)
+                        let reason = self.mods.nick_text(reason);
                         self.session_form(
                             FormKind::Disconnected,
                             &title,
@@ -1850,6 +1852,7 @@ impl Menu {
                     return;
                 }
                 SessionEvent::LoggedIn { name } => self.mods.nick_logged_in(name),
+                SessionEvent::Renamed { name } => self.mods.nick_renamed(name),
                 _ => {}
             }
         }

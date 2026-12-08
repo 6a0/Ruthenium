@@ -43,6 +43,13 @@ pub(crate) struct SignText {
 }
 
 impl SignText {
+    /// Nick Hider: the player's own name in its lines shown as `nick` has it.
+    pub fn nick_apply(&mut self, nick: &ruthenium_protocol::text::nick::NickSwap) {
+        for line in &mut self.lines {
+            nick.apply(line);
+        }
+    }
+
     /// The text under `key` of a sign's data. Nothing if it is not there, is not four lines
     /// or has nothing to draw.
     pub fn read(tag: &nbt::Tag, key: &str, lang: &dyn Lang) -> Option<SignText> {
@@ -781,6 +788,19 @@ mod tests {
         );
         let t = read(&lit).unwrap();
         assert_eq!((t.dye, t.glowing), (5, true));
+    }
+
+    #[test]
+    fn nick_hider_swaps_the_players_name_on_a_sign() {
+        let mut t = read(&sign(&["Developer", "was here", "", "developer"], &[])).unwrap();
+        let nick = ruthenium_protocol::text::nick::NickSwap::new("Developer", "You").unwrap();
+        t.nick_apply(&nick);
+        let plain: Vec<String> = t
+            .lines
+            .iter()
+            .map(|l| l.iter().map(|c| c.0).collect())
+            .collect();
+        assert_eq!(plain, ["You", "was here", "", "You"]);
     }
 
     #[test]

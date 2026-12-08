@@ -6,10 +6,12 @@
 
 use super::Style;
 
-/// What the player's own name is shown as.
+/// What the player's own name is shown as: every name it has had this session (the one
+/// it logged in with, and one the server's player list renamed it to since), the longest
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NickSwap {
-    name: Vec<char>,
+    names: Vec<Vec<char>>,
     with: Vec<char>,
 }
 
@@ -30,37 +32,70 @@ impl NickSwap {
     /// `name` shown as `with`; `None` where there is nothing to swap (no name yet, or
     /// the same words).
     pub fn new(name: &str, with: &str) -> Option<NickSwap> {
-        (!name.is_empty() && name != with).then(|| NickSwap {
-            name: name.chars().collect(),
+        NickSwap::of(&[name], with)
+    }
+
+    /// Each of `names` shown as `with` (the empty ones, `with` itself and repeats left
+    /// out); `None` where that leaves nothing to swap.
+    pub fn of(names: &[&str], with: &str) -> Option<NickSwap> {
+        let mut kept: Vec<Vec<char>> = Vec::new();
+        for name in names {
+            let name: Vec<char> = name.chars().collect();
+            if !name.is_empty() && !name.iter().copied().eq(with.chars()) && !kept.contains(&name) {
+                kept.push(name);
+            }
+        }
+        // (The longest first: one name may begin another.)
+        kept.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        (!kept.is_empty()).then(|| NickSwap {
+            names: kept,
             with: with.chars().collect(),
         })
     }
 
     /// Whether this swaps `name` for `with` (without making one to compare).
     pub fn is(&self, name: &str, with: &str) -> bool {
-        self.name.iter().copied().eq(name.chars()) && self.with.iter().copied().eq(with.chars())
+        self.is_of(&[name], with)
     }
 
-    /// Swaps every whole occurrence of the name in `chars` (one that is not part of a
+    /// Whether this is [`NickSwap::of`] `names` and `with` (without making one).
+    pub fn is_of(&self, names: &[&str], with: &str) -> bool {
+        let equal = |m: &Vec<char>, n: &str| m.iter().copied().eq(n.chars());
+        equal(&self.with, with)
+            && (names.iter())
+                .filter(|n| !n.is_empty() && **n != with)
+                .all(|n| self.names.iter().any(|m| equal(m, n)))
+            && (self.names.iter()).all(|m| names.iter().any(|n| equal(m, n)))
+    }
+
+    /// Swaps every whole occurrence of a name in `chars` (one that is not part of a
     /// longer word: `Developers` and `xDeveloper` are not the name `Developer`), in any
     /// case. Each character put in takes the style of the name's character in its place,
     /// the last one's past its end, so a name in one colour stays in it and the words
     /// about it keep theirs. Says whether anything was swapped.
     pub fn apply(&self, chars: &mut Vec<(char, Style)>) -> bool {
-        let n = self.name.len();
         let mut out: Option<Vec<(char, Style)>> = None;
         let (mut at, mut copied) = (0, 0);
-        while at + n <= chars.len() {
-            let found = chars[at..at + n]
+        while at < chars.len() {
+            // (The longest name that is there.)
+            let found = self
+                .names
                 .iter()
-                .zip(&self.name)
-                .all(|(&(c, _), &m)| same(c, m))
-                && (at == 0 || !name_char(chars[at - 1].0))
-                && chars.get(at + n).is_none_or(|&(c, _)| !name_char(c));
-            if !found {
+                .map(Vec::len)
+                .zip(&self.names)
+                .find(|&(n, name)| {
+                    at + n <= chars.len()
+                        && (at == 0 || !name_char(chars[at - 1].0))
+                        && chars.get(at + n).is_none_or(|&(c, _)| !name_char(c))
+                        && chars[at..at + n]
+                            .iter()
+                            .zip(name)
+                            .all(|(&(c, _), &m)| same(c, m))
+                });
+            let Some((n, _)) = found else {
                 at += 1;
                 continue;
-            }
+            };
             let o = out.get_or_insert_with(|| Vec::with_capacity(chars.len()));
             o.extend_from_slice(&chars[copied..at]);
             let styles = &chars[at..at + n];
@@ -142,6 +177,24 @@ mod tests {
         let long = NickSwap::new("Dev", "Developer Dev").unwrap();
         assert_eq!(long.apply_str("Dev, Dev!"), "Developer Dev, Developer Dev!");
         assert!(!s.apply(&mut Vec::new()));
+    }
+
+    #[test]
+    fn a_name_the_player_was_renamed_to_is_swapped_as_well() {
+        let s = NickSwap::of(&["Developer", "", "Dev", "You", "Dev"], "You").unwrap();
+        assert_eq!(
+            s.apply_str("Dev and Developer, not Devs: dev"),
+            "You and You, not Devs: You"
+        );
+        // (Each is found once, the longer first; what is put in is not looked at again.)
+        let s = NickSwap::of(&["Dev", "Developer"], "Dev Developer").unwrap();
+        assert_eq!(s.apply_str("Developer Dev"), "Dev Developer Dev Developer");
+        assert!(s.is_of(&["Developer", "Dev"], "Dev Developer"));
+        assert!(s.is_of(&["Developer", "Dev", "Dev", ""], "Dev Developer"));
+        assert!(!s.is_of(&["Developer"], "Dev Developer"));
+        assert!(!s.is_of(&["Developer", "Dev", "Kai"], "Dev Developer"));
+        assert!(!s.is_of(&["Developer", "Dev"], "Dev"));
+        assert_eq!(NickSwap::of(&["You", ""], "You"), None);
     }
 
     #[test]

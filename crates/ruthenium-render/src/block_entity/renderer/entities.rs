@@ -1745,8 +1745,10 @@ impl BlockEntityRenderer {
                                 .rotate_y(std::f32::consts::PI)
                                 .scale([-0.025, -0.025, -0.025])
                                 .translate([1.0 - width / 2.0, -height, 0.0]);
+                            // (`(int)(backgroundAlpha * 255.0F) << 24`.)
                             let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
-                                (u32::from(nametag::BACKGROUND_ALPHA) << 24) as i32
+                                let alpha = (self.text_background.clamp(0.0, 1.0) * 255.0) as u32;
+                                (alpha << 24) as i32
                             } else {
                                 argb_lerp(prog, *prev_background, *background)
                             };

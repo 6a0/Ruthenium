@@ -708,6 +708,8 @@ pub struct Renderer {
     /// How names over heads are drawn (the Nametags module), and Nick Hider's swap of the
     /// player's own name in what is shown.
     nametag_style: NametagStyle,
+    /// The default ground behind text displays ([`Renderer::nametag_set_text_background`]).
+    text_background: f32,
     nick: Option<ruthenium_protocol::text::nick::NickSwap>,
     /// The glint's strength and speed, and whether a GUI's items glint.
     gui_glint_options: block_entity::renderer::GlintOptions,
@@ -887,6 +889,7 @@ impl Renderer {
             hurt_colour_abgr: terrain::world::VANILLA_HURT_COLOUR,
             hurt_armour: false,
             nametag_style: NametagStyle::default(),
+            text_background: 0.25,
             nick: None,
             gui_glint_options: Default::default(),
             marks: None,
@@ -1119,6 +1122,7 @@ impl Renderer {
             b.set_hurt_colour_abgr(self.hurt_colour_abgr);
             b.set_hurt_armour(self.hurt_armour);
             b.nametag_set_style(self.nametag_style);
+            b.nametag_set_text_background(self.text_background);
             b.nick_set(self.nick.as_ref());
         }
         // Without the GUI's sprites there is no HUD.
@@ -1481,20 +1485,35 @@ impl Renderer {
         }
     }
 
-    /// Nick Hider: the player's own name (`own.0`) shown as `own.1` in the HUD's texts,
-    /// its screens' and names over heads; `None`: as it is. Cheap to call every frame:
-    /// what is laid out is laid out again only when this changes.
-    pub fn nick_set(&mut self, own: Option<(&str, &str)>) {
+    /// How dark the ground behind a text display that asks for the default one is, 0 to
+    /// 1 (vanilla's `getBackgroundOpacity(0.25F)`, `DisplayRenderer.java:243`: Text
+    /// Background Opacity where Text Background is Everywhere).
+    pub fn nametag_set_text_background(&mut self, opacity: f32) {
+        self.text_background = opacity;
+        if let Some(b) = &mut self.block_entities {
+            b.nametag_set_text_background(opacity);
+        }
+    }
+
+    /// Nick Hider: the player's own names (`own.0`: the one it logged in with, and one
+    /// the server renamed it to since) shown as `own.1` in the HUD's texts, its screens',
+    /// names over heads, text displays and signs; `None`: as they are. Cheap to call every
+    /// frame: what is laid out is laid out again only when this changes.
+    pub fn nick_set(&mut self, own: Option<(&[&str], &str)>) {
         let same = match (&self.nick, own) {
-            (Some(swap), Some((name, with))) => swap.is(name, with),
+            (Some(swap), Some((names, with))) => swap.is_of(names, with),
             (None, None) => true,
+            // (Names that leave nothing to swap are none.)
+            (None, Some((names, with))) => {
+                ruthenium_protocol::text::nick::NickSwap::of(names, with).is_none()
+            }
             _ => false,
         };
         if same {
             return;
         }
         self.nick =
-            own.and_then(|(name, with)| ruthenium_protocol::text::nick::NickSwap::new(name, with));
+            own.and_then(|(names, with)| ruthenium_protocol::text::nick::NickSwap::of(names, with));
         if let Some(b) = &mut self.block_entities {
             b.nick_set(self.nick.as_ref());
         }

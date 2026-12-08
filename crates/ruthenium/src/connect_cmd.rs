@@ -870,6 +870,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
             match &e {
                 SessionEvent::Stage(s) => println!("{t:7.3}s  {}", stage_text(*s)),
                 SessionEvent::LoggedIn { name } => println!("{t:7.3}s  logged in as {name}"),
+                SessionEvent::Renamed { name } => println!("{t:7.3}s  renamed {name}"),
                 SessionEvent::CodeOfConduct(text) => {
                     println!(
                         "{t:7.3}s  code of conduct (declined: answer it in the window):\n{text}"

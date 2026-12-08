@@ -15,9 +15,6 @@ pub(crate) const LINE: f32 = 9.0 * 1.15 * 0.025;
 /// How far before its shadow a glyph lies when it has one, in the text's units
 /// (`Font.SHADOW_DEPTH`, `BakedSheetGlyph.java:105`).
 const SHADOW_DEPTH: f32 = 0.03;
-/// How much what lies behind a name covers, of 255: a quarter (the game's own measure
-/// while its text background option is for the chat only; [`NametagStyle`]).
-pub(crate) const BACKGROUND_ALPHA: u8 = 63;
 /// How far behind the text its background lies, in the text's units.
 const BEHIND: f32 = -0.01;
 const WHITE: u32 = 0xFF_FFFF;
@@ -30,8 +27,9 @@ pub(crate) const DISCRETE_DISTANCE: f64 = 32.0;
 /// Nametags module has them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NametagStyle {
-    /// How much the box behind a name covers, 0 to 1 (the game's: a quarter, its text
-    /// background option's for the chat only, `Options.getBackgroundOpacity(0.25F)`).
+    /// How much the box behind a name covers, 0 to 1 (the game's:
+    /// `getBackgroundOpacity(0.25F)`, `SubmitNodeCollection.java:138`: a quarter, or Text
+    /// Background Opacity where Text Background is Everywhere; the client works it out).
     pub background: f32,
     /// The text casts a shadow (the game's names do not: `SubmitNodeCollection.java:165`
     /// makes them with `dropShadow` false).
@@ -260,7 +258,6 @@ mod tests {
             (vanilla.background_alpha(), vanilla.text_alpha()),
             (63, 127)
         );
-        assert_eq!(vanilla.background_alpha(), BACKGROUND_ALPHA);
         let at = |background| NametagStyle {
             background,
             ..vanilla

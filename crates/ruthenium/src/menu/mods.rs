@@ -230,8 +230,10 @@ pub(super) struct Mods {
     /// What the readouts show that is read now and then (the memory).
     readouts: super::readouts::Readouts,
     /// The name the server knows the player by (its profile's, from the login), which
-    /// Nick Hider shows as another.
+    /// Nick Hider shows as another; and the one the server's player list renamed it to
+    /// since, if any (empty: none).
     nick_own: String,
+    nick_renamed: String,
     /// The folder the profiles are kept in; the one in use and the one the player chose
     /// (their files' names); whether the choice is kept in the settings.
     profiles: profiles::ProfileDir,
@@ -291,6 +293,7 @@ impl Mods {
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
+            nick_renamed: String::new(),
             profiles: profiles::ProfileDir::default(),
             stem: ruthenium_mods::profile::DEFAULT_STEM.into(),
             chosen: ruthenium_mods::profile::DEFAULT_STEM.into(),
@@ -306,6 +309,13 @@ impl Mods {
     /// Hider hides.
     pub(super) fn nick_logged_in(&mut self, name: String) {
         self.nick_own = name;
+        self.nick_renamed.clear();
+    }
+
+    /// The server's player list renamed the player to `name`: Nick Hider hides that one
+    /// as well.
+    pub(super) fn nick_renamed(&mut self, name: String) {
+        self.nick_renamed = name;
     }
 
     /// `text` with the player's own name in it shown as Nick Hider has it (for what the
@@ -316,8 +326,9 @@ impl Mods {
             reduced_debug_info: false,
             server: &self.server,
         };
+        let names = [self.nick_own.as_str(), self.nick_renamed.as_str()];
         let swap = ruthenium_mods::nick_hider(&self.profile, &gate)
-            .and_then(|n| ruthenium_protocol::text::nick::NickSwap::new(&self.nick_own, n.name));
+            .and_then(|n| ruthenium_protocol::text::nick::NickSwap::of(&names, n.name));
         match swap {
             Some(swap) => swap.apply_str(&text),
             None => text,
@@ -1996,6 +2007,7 @@ impl Menu {
             trackpad,
             effects_names,
             nick_own,
+            nick_renamed,
             ..
         } = &mut self.mods;
         let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
@@ -2157,8 +2169,16 @@ impl Menu {
         let (messages, stack) = ruthenium_mods::chat_keep(profile);
         session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
         // Nametags and Nick Hider: only what is drawn (laid out again only on a change).
+        // (Off, the game's ground behind them: a quarter, or Text Background Opacity where
+        // Text Background is Everywhere, as behind text displays; on, the module's.)
+        let text_background = self.settings.settings.chat.background_opacity(0.25);
+        renderer.nametag_set_text_background(text_background);
         let nametags = ruthenium_mods::nametag_style(profile, &world_gate);
-        renderer.nametag_set_style(nametags.map_or_else(Default::default, |n| {
+        let vanilla = || ruthenium_render::NametagStyle {
+            background: text_background,
+            ..Default::default()
+        };
+        renderer.nametag_set_style(nametags.map_or_else(vanilla, |n| {
             ruthenium_render::NametagStyle {
                 background: n.background,
                 shadow: n.shadow,
@@ -2167,8 +2187,11 @@ impl Menu {
             }
         }));
         let nick = ruthenium_mods::nick_hider(profile, &world_gate);
-        renderer.nick_set(nick.map(|n| (nick_own.as_str(), n.name)));
+        let names = [nick_own.as_str(), nick_renamed.as_str()];
+        renderer.nick_set(nick.map(|n| (&names[..], n.name)));
         session.nick_set_default_skin(nick.is_some_and(|n| n.default_skin));
+        // F1: the names that vanilla hides with the HUD.
+        session.names_set_hud_hidden(hud_hidden);
         // Precise Ping: the session sends its requests while it is on (and the server
         // allows it, which the session knows first).
         session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));

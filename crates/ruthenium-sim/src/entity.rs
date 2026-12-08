@@ -3309,13 +3309,16 @@ impl Entities {
     /// `MobRenderer.shouldShowName`; `EntityRenderer.shouldShowName` and
     /// `ArmorStandRenderer.shouldShowName` for what is not alive and for armour stands,
     /// whose names are shown whenever they are said to be). How far it is seen from is
-    /// left to the one who draws.
+    /// left to the one who draws. While the HUD is hidden (F1, `hud_hidden`), a living
+    /// entity's name goes too, unless it is on a team: vanilla asks only in the end
+    /// (`LivingEntityRenderer.java:224`), past the team's rules, which return first.
     pub fn name_record(
         &self,
         e: &Entity,
         teams: &Teams,
         spectator: bool,
         viewer: &str,
+        hud_hidden: bool,
     ) -> Option<NameRecord> {
         let n = e.naming.as_deref()?;
         let (invisible, discrete) = match e.avatar.as_deref() {
@@ -3348,8 +3351,7 @@ impl Entities {
                 visibility::HIDE_FOR_OWN_TEAM if own.is_some() => !same(t) && visible,
                 _ => visible,
             },
-            // (The heads-up display cannot be hidden yet.)
-            None => visible && e.passengers.is_empty(),
+            None => !hud_hidden && visible && e.passengers.is_empty(),
         };
         // A player's name is always there to show; a mannequin's only if it has one that
         // is said to be shown; a mob's whenever its name is said to be shown. (Nor while
@@ -5206,7 +5208,7 @@ mod tests {
         let name = |e: &mut Entities| {
             e.refresh_names(&teams, &crate::scoreboard::Scoreboard::default());
             let stand = e.get(5).unwrap();
-            e.name_record(stand, &teams, false, "Developer")
+            e.name_record(stand, &teams, false, "Developer", false)
         };
         assert!(name(&mut e).is_none());
         let line = Tag::String("Hologram".to_owned());
@@ -5221,6 +5223,12 @@ mod tests {
         assert_eq!(shown.text.name, line);
         assert!(!shown.discrete);
         assert_eq!((shown.distance, shown.offset), (64.0, 0));
+        // Not alive, nor alive by the game's measure: shown with the HUD hidden too.
+        let stand = e.get(5).unwrap();
+        assert!(
+            e.name_record(stand, &teams, false, "Developer", true)
+                .is_some()
+        );
         e.set_data(5, &[(3, DataValue::Boolean(false))], &types);
         assert!(name(&mut e).is_none());
     }
@@ -5536,7 +5544,7 @@ mod tests {
     /// The name over `id` as the player "Developer" is shown it.
     fn name(e: &mut Entities, id: i32, teams: &Teams, spectator: bool) -> Option<NameRecord> {
         e.refresh_names(teams, &Scoreboard::default());
-        e.name_record(e.get(id).unwrap(), teams, spectator, "Developer")
+        e.name_record(e.get(id).unwrap(), teams, spectator, "Developer", false)
     }
 
     #[test]
@@ -5568,6 +5576,23 @@ mod tests {
     }
 
     #[test]
+    fn the_hidden_hud_hides_a_name_but_one_on_a_team() {
+        let mut e = Entities::new(PLAYER_ID, false);
+        add_player(&mut e, 9, "Kai", [5.5, -60.0, 5.5]);
+        let mut teams = Teams::default();
+        let shown = |e: &mut Entities, teams: &Teams, hud_hidden: bool| {
+            e.refresh_names(teams, &Scoreboard::default());
+            e.name_record(e.get(9).unwrap(), teams, false, "Developer", hud_hidden)
+                .is_some()
+        };
+        assert!(shown(&mut e, &teams, false));
+        assert!(!shown(&mut e, &teams, true));
+        // A team's rules answer first (`LivingEntityRenderer.java:207-221`).
+        teams.apply("red", 0, Some(&team(0, 0)), &["Kai".to_owned()]);
+        assert!(shown(&mut e, &teams, true));
+    }
+
+    #[test]
     fn a_score_stands_below_a_players_name() {
         let mut e = Entities::new(PLAYER_ID, false);
         add_player(&mut e, 9, "Kai", [5.5, -60.0, 5.5]);
@@ -5578,14 +5603,14 @@ mod tests {
         scores.set_score("Kai", "hp", 14, None, None);
         e.refresh_names(&teams, &scores);
         let shown = e
-            .name_record(e.get(9).unwrap(), &teams, false, "Developer")
+            .name_record(e.get(9).unwrap(), &teams, false, "Developer", false)
             .unwrap();
         assert_eq!(shown.text.below, scores.below_name("Kai"));
         assert!(shown.text.below.is_some());
         scores.reset_score("Kai", None);
         e.refresh_names(&teams, &scores);
         let shown = e
-            .name_record(e.get(9).unwrap(), &teams, false, "Developer")
+            .name_record(e.get(9).unwrap(), &teams, false, "Developer", false)
             .unwrap();
         assert_eq!(shown.text.below, None);
     }

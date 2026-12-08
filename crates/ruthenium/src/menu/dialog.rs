@@ -860,7 +860,7 @@ impl Menu {
         let label =
             ruthenium_protocol::text::StyledText::from_nbt_in(d.common.external_title(), lang)
                 .plain();
-        Some((d, label))
+        Some((d, self.mods.nick_text(label)))
     }
 }
 
