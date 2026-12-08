@@ -1098,6 +1098,8 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             consume
         }
         Class::Bundle => {
+            // `BundleItem.use`: the stacks come out as the use ticks
+            // (`LocalPlayer`'s bundle module, `BundleItem.onUseTick`).
             p.start_using_item(hand);
             ok
         }

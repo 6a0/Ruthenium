@@ -1775,6 +1775,38 @@ public final class Scenarios {
                         server.runCommand("kill @e[type=!minecraft:player]");
                         ctx.waitTicks(5);
                     }),
+            new Scenario("bundle_use",
+                    "Bundles held in use: one with three stacks used at the sky (the first thrown on the use's first tick, the next on ticks 12 and 14, the main hand swinging with each), let go; one with twelve single items used for 14 ticks (two thrown) and let go, then held past the 200 ticks the server finishes the use at (the rest thrown every second tick; the use starts again, empty); one with two stacks used against the floor (use_item_on first, then the use); one in the off hand with the main hand empty (the main hand swings).",
+                    List.of(), start(0.5, -60, 0.5, -90, -30), (ctx, server) -> {
+                        server.runCommand("item replace entity @a hotbar.0 with minecraft:bundle[minecraft:bundle_contents=[{id:\"minecraft:stone\",count:16},{id:\"minecraft:dirt\",count:8},{id:\"minecraft:apple\",count:2}]]");
+                        server.runCommand("item replace entity @a hotbar.1 with minecraft:red_bundle[minecraft:bundle_contents=[{id:\"minecraft:stone\",count:1},{id:\"minecraft:dirt\",count:1},{id:\"minecraft:sand\",count:1},{id:\"minecraft:gravel\",count:1},{id:\"minecraft:cobblestone\",count:1},{id:\"minecraft:oak_planks\",count:1},{id:\"minecraft:apple\",count:1},{id:\"minecraft:bread\",count:1},{id:\"minecraft:stick\",count:1},{id:\"minecraft:torch\",count:1},{id:\"minecraft:glass\",count:1},{id:\"minecraft:oak_log\",count:1}]]");
+                        server.runCommand("item replace entity @a hotbar.2 with minecraft:bundle[minecraft:bundle_contents=[{id:\"minecraft:cobblestone\",count:3},{id:\"minecraft:torch\",count:4}]]");
+                        server.runCommand("item replace entity @a weapon.offhand with minecraft:blue_bundle[minecraft:bundle_contents=[{id:\"minecraft:sand\",count:5},{id:\"minecraft:bread\",count:2}]]");
+                        ctx.waitTicks(5);
+                        hold(ctx, 20, USE);
+                        ctx.waitTicks(5);
+                        ctx.getInput().pressKey(hotbar(1));
+                        ctx.waitTicks(2);
+                        hold(ctx, 14, USE);
+                        ctx.waitTicks(5);
+                        hold(ctx, 215, USE);
+                        ctx.waitTicks(5);
+                        server.runCommand("kill @e[type=minecraft:item]");
+                        ctx.getInput().pressKey(hotbar(2));
+                        ctx.getInput().lookAt(-90, 60);
+                        ctx.waitTicks(2);
+                        hold(ctx, 20, USE);
+                        // The stacks thrown at the feet go before they can be picked up.
+                        server.runCommand("kill @e[type=minecraft:item]");
+                        ctx.waitTicks(5);
+                        ctx.getInput().pressKey(hotbar(3));
+                        ctx.getInput().lookAt(-90, -30);
+                        ctx.waitTicks(2);
+                        hold(ctx, 16, USE);
+                        ctx.waitTicks(5);
+                        server.runCommand("kill @e[type=!minecraft:player]");
+                        ctx.waitTicks(5);
+                    }),
             new Scenario("elytra_glide",
                     "Wearing an elytra: jump, then press jump again in the air to glide down to the floor, landing and sliding until the server ends the glide. Then from 20 blocks up, glide east diving (pitch 30), pull up (pitch -20: the descent flattens), glide through a curtain of weeping vines at x = 14 (gliding doesn't climb them), dive again and fly into a stone wall at x = 31 (resistance V: no damage).",
                     List.of(ELYTRA, UNHURT,

@@ -40,9 +40,13 @@ import net.minecraft.network.protocol.BundlePacket;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ItemStackTemplate;
+import net.minecraft.world.item.component.BundleContents;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
@@ -347,6 +351,16 @@ public final class Recorder {
             }
             o.addProperty("main", stack(p.getMainHandItem()));
             o.addProperty("off", stack(p.getOffhandItem()));
+            // A bundle's contents in either hand (the first comes out first), and the swing
+            // going on with its animation as the tick began and ended (a bundle in use
+            // swings the main hand as it throws, and shows that swing).
+            bundle(o, "mainBundle", p.getMainHandItem());
+            bundle(o, "offBundle", p.getOffhandItem());
+            LivingEntity.SwingDescription swing = p.getCurrentSwing();
+            o.addProperty("swing", swing == null ? ""
+                    : swing.hand().name() + "/" + swing.animation().type().name() + "/" + swing.durationTicks());
+            o.addProperty("swingO", p.getSwingAnimation(0.0F));
+            o.addProperty("swingNow", p.getSwingAnimation(1.0F));
             // What the crosshair is on, as this tick's pick found it.
             HitResult hit = mc.hitResult;
             o.addProperty("hit", hit == null ? "NONE" : hit.getType().name());
@@ -553,6 +567,19 @@ public final class Recorder {
     /** An item stack as {@code id*count}, empty as "". */
     private static String stack(ItemStack s) {
         return s.isEmpty() ? "" : BuiltInRegistries.ITEM.getKey(s.getItem()) + "*" + s.getCount();
+    }
+
+    /** A stack's bundle contents as {@code id*count} joined by commas, if it has any. */
+    private static void bundle(JsonObject o, String key, ItemStack s) {
+        BundleContents contents = s.get(DataComponents.BUNDLE_CONTENTS);
+        if (contents == null) {
+            return;
+        }
+        List<String> items = new ArrayList<>();
+        for (ItemStackTemplate t : contents.items()) {
+            items.add(BuiltInRegistries.ITEM.getKey(t.item().value()) + "*" + t.count());
+        }
+        o.addProperty(key, String.join(",", items));
     }
 
     private static JsonArray vec(Vec3 v) {

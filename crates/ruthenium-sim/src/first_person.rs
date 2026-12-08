@@ -255,6 +255,12 @@ impl FirstPerson {
         }
     }
 
+    /// The swing going on (`getCurrentSwing`) and its animation before and after the
+    /// last tick (`swingState.oldAnimation`, `animation`).
+    pub fn swing_state(&self) -> (Option<crate::avatar::Swing>, f32, f32) {
+        (self.swing.current, self.swing.old, self.swing.now)
+    }
+
     /// Whether a swing has begun to show (`swingState.animation > 0`).
     pub fn swinging(&self) -> bool {
         self.swing.now > 0.0

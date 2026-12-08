@@ -49,9 +49,33 @@ impl Game {
         }
         // What the event made the local player play (`USE_ITEM_COMPLETE`'s last bite).
         if let Some(w) = &mut self.world {
-            for s in w.player.sounds.drain(..) {
-                self.sounds.player_sound(s);
+            for s in std::mem::take(&mut w.player.sounds) {
+                self.local_player_sound(s);
             }
+        }
+    }
+
+    /// A sound the local player made, played as vanilla plays it. A bundle's throws draw
+    /// from the level's random, which the particles draw from too (as a bundle's clicks
+    /// do, [`super::containers`]): the remove sound's pitch and `playLocalSound`'s seed,
+    /// and the unplayed drop sound's pitch. The rest go to [`GameSounds::player_sound`].
+    ///
+    /// [`GameSounds::player_sound`]: crate::sound::GameSounds::player_sound
+    pub(super) fn local_player_sound(&mut self, s: crate::sound::PlayerSound) {
+        use crate::sound::PlayerSound;
+        let random = &mut self.particles.engine.level_random;
+        match s {
+            PlayerSound::BundleRemoveOne { at } => {
+                let pitch = 0.8 + random.next_float() * 0.4;
+                random.next(32);
+                random.next(32);
+                let event = crate::sound::BUNDLE_REMOVE_ONE;
+                (self.sounds).local_at(event, SoundSource::Players, 0.8, pitch, at, false);
+            }
+            PlayerSound::BundleDropContents => {
+                random.next_float();
+            }
+            s => self.sounds.player_sound(s),
         }
     }
 }
@@ -59,6 +83,31 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::{DEFAULT_DIRTY_CAPACITY, Scene};
+    use crate::sound::PlayerSound;
+    use ruthenium_net::connection::Connection;
+    use ruthenium_protocol::packets::ClientInformation;
+
+    /// A bundle's throw draws from the level's random as vanilla's client does: the remove
+    /// sound's pitch, its seed (two words) and the drop sound's pitch; other sounds of the
+    /// player don't touch it.
+    #[test]
+    fn a_bundles_throw_draws_four_words_from_the_levels_random() {
+        let (connection, _remote) = Connection::detached();
+        let (publisher, _scene) = Scene::new(DEFAULT_DIRTY_CAPACITY);
+        let (tx, _events) = std::sync::mpsc::channel();
+        let info = ClientInformation::default();
+        let mut game = Game::new(connection, Vec::new(), None, tx, publisher, info);
+        let mut want = game.particles.engine.level_random;
+        game.local_player_sound(PlayerSound::BundleRemoveOne { at: [0.0; 3] });
+        game.local_player_sound(PlayerSound::BundleDropContents);
+        game.local_player_sound(PlayerSound::ElytraStart);
+        want.next_float();
+        want.next(32);
+        want.next(32);
+        want.next_float();
+        assert_eq!(game.particles.engine.level_random, want);
+    }
 
     #[test]
     fn break_events_name_vanillas_slots() {

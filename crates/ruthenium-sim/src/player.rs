@@ -48,7 +48,10 @@ use crate::shape::{Aabb, Axis, EPSILON, Placed, Shape, collide_all};
 use crate::world::Level;
 
 mod auto_jump;
+mod bundle;
 mod sounds;
+
+pub use bundle::{BUNDLE_USE_DURATION, bundle_drops_on};
 
 /// `Relative` bits.
 const X: u32 = 1 << 0;
@@ -606,6 +609,9 @@ pub struct Env<'a> {
 pub struct Others<'a> {
     pub entities: &'a crate::entity::Entities,
     pub players: &'a crate::entity::PlayerInfos,
+    /// The items' data, for what a bundle in use throws out ([`bundle`]); none in a
+    /// tick that doesn't need it.
+    pub items: Option<&'a crate::item::Items>,
 }
 
 impl<'a> Env<'a> {
@@ -1567,7 +1573,7 @@ impl LocalPlayer {
             self.use_item = held;
             self.release_using(env);
             if self.use_item.c.use_on_release() {
-                self.updating_using_item();
+                self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
             }
         }
         self.stop_using_item();
@@ -1615,8 +1621,9 @@ impl LocalPlayer {
     }
 
     /// `LivingEntity.updatingUsingItem`: the use goes on while the hand holds the same
-    /// item, else it stops. The client never finishes it itself.
-    fn updating_using_item(&mut self) {
+    /// item, else it stops. The client never finishes it itself. `ItemStack.onUseTick`
+    /// runs first: a consumable's sounds, then the item's own (a bundle's throws).
+    fn updating_using_item(&mut self, items: Option<&crate::item::Items>) {
         if !self.started_using {
             return;
         }
@@ -1624,6 +1631,7 @@ impl LocalPlayer {
         if held.same_item(&self.use_item) {
             self.use_item = held.clone();
             self.use_tick_sounds();
+            self.bundle_use_tick(items);
             self.use_remaining -= 1;
         } else {
             self.stop_using_item();
@@ -2061,7 +2069,7 @@ impl LocalPlayer {
         self.base_tick(env);
         // LivingEntity.tick: a player taken out of the level this tick (dying) doesn't
         // move any more.
-        self.updating_using_item();
+        self.updating_using_item(env.others.as_ref().and_then(|o| o.items));
         if !self.removed {
             self.ai_step(env, keys);
         }

@@ -138,6 +138,12 @@ pub enum PlayerSound {
     },
     /// A glide began: the elytra's loop starts (`LocalPlayer.onSyncedDataUpdated`).
     ElytraStart,
+    /// A bundle in use threw a stack out: `playRemoveOneSound` (`LocalPlayer.playSound`,
+    /// volume 0.8, pitch `0.8 + nextFloat * 0.4` from the level's random).
+    BundleRemoveOne { at: [f64; 3] },
+    /// And `playDropContentsSound`: only its pitch is drawn from the level's random; the
+    /// client plays it for nobody (`except` is null), the server's packet brings it.
+    BundleDropContents,
 }
 
 /// A block sound's event, volume and pitch from the block's type: breaking's hit
@@ -525,6 +531,9 @@ pub const GAME_EVENT_ARROW_HIT: u8 = 6;
 pub const GAME_EVENT_PUFFER_FISH_STING: u8 = 9;
 pub const GAME_EVENT_ELDER_GUARDIAN: u8 = 10;
 
+/// `SoundEvents.BUNDLE_REMOVE_ONE`.
+pub const BUNDLE_REMOVE_ONE: &str = "minecraft:item.bundle.remove_one";
+
 /// `EntityEvent`s that play a sound here.
 pub const ENTITY_EVENT_DEATH: u8 = 3;
 pub const ENTITY_EVENT_TOTEM: u8 = 35;
@@ -885,6 +894,13 @@ impl GameSounds {
                     at,
                     false,
                 );
+            }
+            PlayerSound::BundleRemoveOne { at } => {
+                let pitch = 0.8 + self.next_float() * 0.4;
+                self.local_at(BUNDLE_REMOVE_ONE, s, 0.8, pitch, at, false);
+            }
+            PlayerSound::BundleDropContents => {
+                self.next_float();
             }
             PlayerSound::PortalTrigger => {
                 let pitch = self.next_float() * 0.4 + 0.8;

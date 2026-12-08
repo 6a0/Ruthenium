@@ -3058,22 +3058,25 @@ impl Game {
                         others: Some(Others {
                             entities,
                             players: &self.players,
+                            items: Some(&*physics.items),
                         }),
                         ..env
                     };
                     player.tick(&env, keys);
                 }
             });
-        for s in w.player.sounds.drain(..) {
+        let sounds = std::mem::take(&mut w.player.sounds);
+        let portal = std::mem::take(&mut w.player.portal_tick);
+        for s in sounds {
             // `doWaterSplashEffect`'s particles come with its sound.
             if matches!(s, crate::sound::PlayerSound::Splash { .. }) {
                 self.particles.local_splash = true;
             }
-            self.sounds.player_sound(s);
+            self.local_player_sound(s);
         }
         // `handlePortalTransitionEffect` (LocalPlayer.java:961): in a nether portal, a
         // screen not allowed there closes, before the tick's position is sent.
-        if std::mem::take(&mut w.player.portal_tick).close_screen {
+        if portal.close_screen {
             self.portal_close_screen();
         }
         let (Some(w), Some(physics)) = (&mut self.world, &self.physics) else {
@@ -4655,6 +4658,7 @@ fn own_skin(
 
 #[cfg(test)]
 mod tests {
+    mod bundle_use;
     mod clicks;
     mod debug_keys;
     mod music;

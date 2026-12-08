@@ -4814,6 +4814,7 @@ mod tests {
                 others: Some(crate::player::Others {
                     entities: e,
                     players,
+                    items: None,
                 }),
             };
             // A full-strength sprinting spin that went over x 6 to 10 this tick, into a
@@ -4877,6 +4878,7 @@ mod tests {
             others: Some(crate::player::Others {
                 entities: e,
                 players: &players,
+                items: None,
             }),
         };
         let mut p = player_at(at);

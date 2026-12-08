@@ -1178,6 +1178,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
                 let others = Some(Others {
                     entities,
                     players: &client.players,
+                    items: Some(items),
                 });
                 p.tick(
                     &Env {
@@ -1361,6 +1362,52 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
                     n,
                     format!(
                         "tick {n} (heartbeat count {reminder}): the hands differ\n  got  {use_got:?}\n  want {use_exp:?}\n  sent {sent:02x?}"
+                    ),
+                ));
+            }
+        }
+        // A bundle's contents in either hand and the swing going on, where the trace
+        // records them (a bundle in use throws its stacks and swings the main hand).
+        if s.value.get("swing").is_some() {
+            let bundle = |hand| {
+                ruthenium_sim::menu::bundle::Contents::of(p.hand(hand), items).map(|c| {
+                    c.items
+                        .iter()
+                        .map(|s| s.describe())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+            };
+            let (swing, old, now) = p.first_person.swing_state();
+            let swing = swing.map_or(String::new(), |s| {
+                let hand = if s.off_hand { "OFF_HAND" } else { "MAIN_HAND" };
+                let kind = ["NONE", "WHACK", "STAB"]
+                    .get(s.kind as usize)
+                    .unwrap_or(&"?");
+                format!("{hand}/{kind}/{}", s.duration)
+            });
+            // `SwingState.getAnimation` at 0 and 1 (`Mth.lerp`, past a wrap from 1 to 0).
+            let to = if now >= old { now } else { now + 1.0 };
+            let lerp = |a: f32| (old + a * (to - old)).to_bits();
+            let got = (
+                bundle(Hand::Main),
+                bundle(Hand::Off),
+                swing,
+                lerp(0.0),
+                lerp(1.0),
+            );
+            let want = (
+                s.str("mainBundle").map(str::to_owned),
+                s.str("offBundle").map(str::to_owned),
+                s.str("swing").unwrap().to_owned(),
+                s.f32("swingO").unwrap().to_bits(),
+                s.f32("swingNow").unwrap().to_bits(),
+            );
+            if got != want {
+                return Err((
+                    n,
+                    format!(
+                        "tick {n}: the bundles or the swing differ\n  got  {got:?}\n  want {want:?}"
                     ),
                 ));
             }
@@ -1670,7 +1717,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
 const LOOSE_CROSSHAIR: [&str; 2] = ["wind_charge", "shulker_box"];
 
 /// Scenarios the movement code must reproduce exactly (all of them now).
-const EXACT: [&str; 99] = [
+const EXACT: [&str; 100] = [
     "projectiles",
     "walk_directions",
     "mouse_turn",
@@ -1770,6 +1817,7 @@ const EXACT: [&str; 99] = [
     "auto_jump_creative",
     "auto_jump_ahead",
     "auto_jump_vehicle",
+    "bundle_use",
 ];
 
 #[test]
@@ -1900,6 +1948,7 @@ fn golden_traces() {
         "auto_jump_creative",
         "auto_jump_ahead",
         "auto_jump_vehicle",
+        "bundle_use",
     ];
     // RUTHENIUM_TRACES=a,b replays only those.
     let only = std::env::var("RUTHENIUM_TRACES").ok();
