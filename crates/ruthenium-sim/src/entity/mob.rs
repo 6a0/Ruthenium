@@ -161,6 +161,97 @@ impl DragonFlightHistory {
     }
 }
 
+/// The ender dragon's parts (`EnderDragon.subEntities`), in their order: name, width
+/// and height (`EnderDragon`'s constructor, EnderDragon.java:93-101). A part's box is
+/// its size around where it is (`EntityDimensions.scalable`).
+pub const DRAGON_PARTS: [(&str, f32, f32); 8] = [
+    ("head", 1.0, 1.0),
+    ("neck", 3.0, 3.0),
+    ("body", 5.0, 3.0),
+    ("tail", 2.0, 2.0),
+    ("tail", 2.0, 2.0),
+    ("tail", 2.0, 2.0),
+    ("wing", 4.0, 2.0),
+    ("wing", 4.0, 2.0),
+];
+
+/// `EntityDimensions.makeBoundingBox` of part `i` at `p`.
+pub fn dragon_part_box(i: usize, p: [f64; 3]) -> crate::shape::Aabb {
+    let (_, w, h) = DRAGON_PARTS[i];
+    let half = f64::from(w / 2.0);
+    crate::shape::Aabb {
+        min: [p[0] - half, p[1], p[2] - half],
+        max: [p[0] + half, p[1] + f64::from(h), p[2] + half],
+    }
+}
+
+/// The parts' placing at the end of `EnderDragon.aiStep` (EnderDragon.java:251-312,
+/// `tickPart`), as the client does it: around the dragon by its yaw (already wrapped),
+/// tilted by how it climbed five to ten ticks ago, the head raised by the last five
+/// ticks' climb (lowered by one while sitting), the tail following the flight history.
+/// `yRotA` only turns on the server, so the client's head and neck turn with the yaw.
+fn place_dragon_parts(
+    parts: &mut [[f64; 3]; 8],
+    position: [f64; 3],
+    y_rot: f32,
+    history: &DragonFlightHistory,
+    sitting: bool,
+) {
+    let mut tick_part = |i: usize, x: f32, y: f64, z: f32| {
+        parts[i] = [
+            position[0] + f64::from(x),
+            position[1] + y,
+            position[2] + f64::from(z),
+        ];
+    };
+    let tilt = (history.get(5).0 - history.get(10).0) as f32 * 10.0 * 0.017453292;
+    let cc_tilt = mth::cos(f64::from(tilt));
+    let ss_tilt = mth::sin(f64::from(tilt));
+    let rot1 = y_rot * 0.017453292;
+    let ss1 = mth::sin(f64::from(rot1));
+    let cc1 = mth::cos(f64::from(rot1));
+    tick_part(2, ss1 * 0.5, 0.0, -cc1 * 0.5);
+    tick_part(6, cc1 * 4.5, 2.0, ss1 * 4.5);
+    tick_part(7, cc1 * -4.5, 2.0, ss1 * -4.5);
+    let y_rot_a = 0.0_f32;
+    let ss2 = mth::sin(f64::from(y_rot * 0.017453292 - y_rot_a * 0.01));
+    let cc2 = mth::cos(f64::from(y_rot * 0.017453292 - y_rot_a * 0.01));
+    // `getHeadYOffset`.
+    let y_offset = if sitting {
+        -1.0
+    } else {
+        (history.get(5).0 - history.get(0).0) as f32
+    };
+    tick_part(
+        0,
+        ss2 * 6.5 * cc_tilt,
+        f64::from(y_offset + ss_tilt * 6.5),
+        -cc2 * 6.5 * cc_tilt,
+    );
+    tick_part(
+        1,
+        ss2 * 5.5 * cc_tilt,
+        f64::from(y_offset + ss_tilt * 5.5),
+        -cc2 * 5.5 * cc_tilt,
+    );
+    let p1 = history.get(5);
+    for i in 0..3 {
+        let p0 = history.get(12 + i as i32 * 2);
+        // `rotWrap`.
+        let wrap = mth::wrap_degrees_f64(f64::from(p0.1 - p1.1)) as f32;
+        let rot = y_rot * 0.017453292 + wrap * 0.017453292;
+        let ss = mth::sin(f64::from(rot));
+        let cc = mth::cos(f64::from(rot));
+        let dd = (i + 1) as f32 * 2.0;
+        tick_part(
+            3 + i,
+            -(ss1 * 1.5 + ss * dd) * cc_tilt,
+            p0.0 - p1.0 - f64::from((dd + 1.5) * ss_tilt) + 1.5,
+            (cc1 * 1.5 + cc * dd) * cc_tilt,
+        );
+    }
+}
+
 /// Synched-data field ids for living mobs, looked up from `entity_dimensions.bin`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MobFields {
@@ -521,6 +612,10 @@ pub enum MobExtra {
         flap_time_old: f32,
         dragon_death_time: i32,
         flight_history: Box<DragonFlightHistory>,
+        /// Where its parts are (`EnderDragonPart`s, in [`DRAGON_PARTS`]' order): at the
+        /// origin, where `Entity`'s constructor puts them, until the dragon's first
+        /// `aiStep` with its AI on and alive places them.
+        parts: Box<[[f64; 3]; 8]>,
     },
     Parrot {
         flap: f32,
@@ -776,6 +871,7 @@ impl MobExtra {
                 flap_time_old: 0.0,
                 dragon_death_time: 0,
                 flight_history: Box::default(),
+                parts: Box::new([[0.0; 3]; 8]),
             },
             "minecraft:parrot" => MobExtra::Parrot {
                 flap: 0.0,
@@ -1008,6 +1104,14 @@ impl MobSim {
             MobExtra::Wither {
                 target_b, target_c, ..
             } => Some([target_b, target_c]),
+            _ => None,
+        }
+    }
+
+    /// Where an ender dragon's parts are, in [`DRAGON_PARTS`]' order.
+    pub(crate) fn dragon_parts(&self) -> Option<&[[f64; 3]; 8]> {
+        match &self.extra {
+            MobExtra::EnderDragon { parts, .. } => Some(parts),
             _ => None,
         }
     }
@@ -2048,6 +2152,7 @@ impl MobSim {
                 flap_time_old,
                 dragon_death_time,
                 flight_history,
+                parts,
             } => {
                 *flap_time_old = *flap_time;
                 if e.health <= 0.0 {
@@ -2065,6 +2170,7 @@ impl MobSim {
                         let wrapped = mth::wrap_degrees(e.y_rot);
                         flight_history.record(e.position[1], wrapped);
                         self.body_rot = wrapped;
+                        place_dragon_parts(parts, e.position, wrapped, flight_history, sitting);
                     }
                 }
             }
@@ -2312,6 +2418,115 @@ mod tests {
             guardian_target_eye: None,
             wither_targets: [None, None],
         }
+    }
+
+    include!("dragon_golden.rs");
+
+    /// `DragonPartGolden`'s flights, through the dragon's tick: its parts after every
+    /// tick hashed as the game's own `EnderDragon.aiStep` placed them.
+    #[test]
+    fn dragon_parts_are_where_the_games_own_dragon_puts_them() {
+        let mut rng: u64 = 0x447261676f6e5061;
+        let mut below = |n: i32| -> i32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as i32 % n
+        };
+        let mut placed = 0;
+        for (c, want_hash) in DRAGON_HASHES.iter().enumerate() {
+            let mut sim = MobSim::new("minecraft:ender_dragon", (0.0, 0.0), 0.0, 200.0, false, 1);
+            let mut input = base_input();
+            for (i, (whole, offset)) in [(2000, 1000), (200, 0), (2000, 1000)]
+                .into_iter()
+                .enumerate()
+            {
+                let w = below(whole) - offset;
+                input.position[i] = f64::from(w) + f64::from(below(1000)) / 1000.0;
+            }
+            input.y_rot = (below(720000) - 360000) as f32 / 1000.0;
+            let mut phase = below(11);
+            input.no_ai = below(8) == 0;
+            input.health = 200.0;
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let mut mix = |v: f64| {
+                for b in v.to_bits().to_le_bytes() {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            };
+            for _ in 0..DRAGON_TICKS {
+                if below(10) == 0 {
+                    phase = below(11);
+                }
+                if below(25) == 0 {
+                    input.no_ai = !input.no_ai;
+                }
+                if below(30) == 0 {
+                    input.health = if input.health > 0.0 { 0.0 } else { 200.0 };
+                }
+                for v in &mut input.position {
+                    *v += f64::from(below(2001) - 1000) / 1000.0;
+                }
+                input.y_rot += (below(4001) - 2000) as f32 / 100.0;
+                if below(15) == 0 {
+                    input.y_rot += 360.0 * (below(5) - 2) as f32;
+                }
+                if let MobExtra::EnderDragon { phase: p, .. } = &mut sim.extra {
+                    *p = phase;
+                }
+                sim.tick(&input);
+                let parts = *sim.dragon_parts().unwrap();
+                for (i, p) in parts.iter().enumerate() {
+                    let b = dragon_part_box(i, *p);
+                    for v in [p[0], p[1], p[2], b.min[0], b.max[1], b.max[2]] {
+                        mix(v);
+                    }
+                }
+                placed += usize::from(parts[0] != [0.0; 3]);
+            }
+            if let Some(want) = DRAGON_LAST.get(c) {
+                assert_eq!(sim.dragon_parts().unwrap(), want, "case {c}");
+            }
+            assert_eq!(hash, *want_hash, "case {c}");
+        }
+        assert!(placed > DRAGON_CASES * DRAGON_TICKS / 2, "{placed}");
+    }
+
+    #[test]
+    fn dragon_parts_stay_put_without_its_ai_and_while_it_dies() {
+        let mut sim = MobSim::new("minecraft:ender_dragon", (0.0, 0.0), 0.0, 200.0, false, 1);
+        let mut input = base_input();
+        input.position = [10.0, 70.0, -4.0];
+        input.health = 200.0;
+        // Without its AI, the parts never leave the origin.
+        input.no_ai = true;
+        sim.tick(&input);
+        assert_eq!(sim.dragon_parts(), Some(&[[0.0; 3]; 8]));
+        // With it, they go round the dragon: facing north (hovering, so sitting: the head
+        // a block lower), the body half a block ahead, the wings 4.5 aside two up, the
+        // tail behind.
+        input.no_ai = false;
+        sim.tick(&input);
+        let placed = *sim.dragon_parts().unwrap();
+        assert_eq!(
+            placed,
+            [
+                [10.0, 69.0, -10.5],
+                [10.0, 69.0, -9.5],
+                [10.0, 70.0, -4.5],
+                [10.0, 71.5, -0.5],
+                [10.0, 71.5, 1.5],
+                [10.0, 71.5, 3.5],
+                [14.5, 72.0, -4.0],
+                [5.5, 72.0, -4.0],
+            ]
+        );
+        // Dying, they stay where they were.
+        input.position = [20.0, 80.0, 0.0];
+        input.health = 0.0;
+        sim.tick(&input);
+        assert_eq!(sim.dragon_parts(), Some(&placed));
     }
 
     #[test]

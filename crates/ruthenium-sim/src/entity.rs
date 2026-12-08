@@ -2271,6 +2271,30 @@ pub struct Entities {
     local_holding: [i32; 2],
     /// How many chunks from the player the server ticks.
     pub simulation_distance: i32,
+    /// `ClientLevel.dragonParts`: the ender dragons whose parts are in the level, in the
+    /// order they came (`onTrackingStart`, whether their chunk ticks or not).
+    dragons: Vec<i32>,
+}
+
+/// One thing `Level.getEntities` finds: an entity, or one of an ender dragon's parts.
+#[derive(Debug, Clone, Copy)]
+pub enum Touched<'a> {
+    Entity(&'a Entity),
+    /// An `EnderDragonPart`: not a living entity, so nothing hits it.
+    DragonPart(DragonPart),
+}
+
+/// An `EnderDragonPart` as the level has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragonPart {
+    /// Its id: the dragon's and its place among the parts after it
+    /// (`EnderDragon.recreateFromPacket`).
+    pub id: i32,
+    /// The dragon (`parentMob`).
+    pub dragon: i32,
+    /// Which part, in [`mob::DRAGON_PARTS`]' order.
+    pub index: usize,
+    pub bounding_box: Aabb,
 }
 
 impl Entities {
@@ -2344,13 +2368,41 @@ impl Entities {
         out
     }
 
-    /// What `Level.getEntities(player, b)` finds for the local player: the entities
-    /// touching `b` in order, spectators aside. (The ender dragon's parts aren't
-    /// tracked.)
-    pub fn touching(&self, b: &Aabb, players: &PlayerInfos) -> Vec<&Entity> {
-        let mut found = self.in_box(b);
-        found.retain(|e| !e.removed && !e.is_spectator(players));
+    /// What `Level.getEntities(player, b)` finds for the local player (Level.java:766,
+    /// with `NO_SPECTATORS`): the entities touching `b` in order, spectators aside, then
+    /// the ender dragons' parts touching it.
+    pub fn touching(&self, b: &Aabb, players: &PlayerInfos) -> Vec<Touched<'_>> {
+        let mut found: Vec<Touched<'_>> = self
+            .in_box(b)
+            .into_iter()
+            .filter(|e| !e.removed && !e.is_spectator(players))
+            .map(Touched::Entity)
+            .collect();
+        found.extend(
+            self.dragon_parts()
+                .filter(|p| p.bounding_box.intersects(b))
+                .map(Touched::DragonPart),
+        );
         found
+    }
+
+    /// `ClientLevel.dragonParts`: every ender dragon's parts, the dragons in the order
+    /// they came.
+    pub fn dragon_parts(&self) -> impl Iterator<Item = DragonPart> + '_ {
+        self.dragons
+            .iter()
+            .filter_map(|id| self.entities.get(id))
+            .flat_map(|e| {
+                let parts = e.mob.as_deref().and_then(|m| m.dragon_parts());
+                parts.into_iter().flat_map(move |parts| {
+                    parts.iter().enumerate().map(move |(index, &p)| DragonPart {
+                        id: e.id + index as i32 + 1,
+                        dragon: e.id,
+                        index,
+                        bounding_box: mob::dragon_part_box(index, p),
+                    })
+                })
+            })
     }
 
     /// The ids in tick order, the local player's among them.
@@ -2481,6 +2533,9 @@ impl Entities {
             st.owner = Some(p.data);
         }
         let (id, section) = (e.id, e.section);
+        if e.mob.as_deref().is_some_and(|m| m.dragon_parts().is_some()) {
+            self.dragons.push(id);
+        }
         self.entities.insert(id, e);
         self.sections.entry(section).or_default().push(id);
         if self.chunk_ticks(section) {
@@ -2494,6 +2549,8 @@ impl Entities {
         let Some(e) = self.entities.remove(&id) else {
             return;
         };
+        // `onTrackingEnd`: a dragon's parts go with it.
+        self.dragons.retain(|&d| d != id);
         if let Some(s) = self.sections.get_mut(&e.section) {
             s.retain(|&i| i != id);
             if s.is_empty() {
@@ -4377,6 +4434,8 @@ mod tests {
     const STRIDER: i32 = 5;
     const REMOTE_PLAYER: i32 = 6;
     const DONKEY: i32 = 8;
+    const ITEM: i32 = 9;
+    const DRAGON: i32 = 10;
     const PLAYER_ID: i32 = 1;
 
     fn data(
@@ -4497,6 +4556,20 @@ mod tests {
                     ("AbstractHorse.DATA_ID_FLAGS", 17),
                     ("AbstractChestedHorse.DATA_ID_CHEST", 19),
                 ],
+            ),
+            data(
+                ITEM as u32,
+                "minecraft:item",
+                &["ItemEntity", "Entity"],
+                (0.25, 0.25),
+                &[],
+            ),
+            data(
+                DRAGON as u32,
+                "minecraft:ender_dragon",
+                &["EnderDragon", "Mob", "LivingEntity", "Entity"],
+                (16.0, 8.0),
+                &[("Mob.DATA_MOB_FLAGS_ID", 15)],
             ),
         ])
     }
@@ -4707,6 +4780,97 @@ mod tests {
         assert_eq!(p.delta, [2.0 * -0.2, 0.5 * -0.2, 0.2]);
         assert!(p.sprinting);
         assert_eq!((p.auto_spin_attack_ticks, p.attack_strength_ticker), (0, 0));
+    }
+
+    /// A riptide spin from `at` six blocks east, into a wall.
+    fn spin_into_wall(e: &Entities, at: [f64; 3]) -> LocalPlayer {
+        let (level, blocks, tags) = world();
+        let players = PlayerInfos::default();
+        let env = Env {
+            level: &level,
+            blocks: &blocks,
+            tags: &tags,
+            colliders: &[],
+            others: Some(crate::player::Others {
+                entities: e,
+                players: &players,
+            }),
+        };
+        let mut p = player_at(at);
+        let before = p.bounding_box();
+        p.position[0] += 6.0;
+        p.delta = [2.0, 0.0, 0.0];
+        p.horizontal_collision = true;
+        p.attack_strength_ticker = 50;
+        p.auto_spin_attack_ticks = 10;
+        p.check_auto_spin_attack(&env, &before);
+        p
+    }
+
+    #[test]
+    fn a_riptide_spin_goes_on_at_a_wall_past_an_item() {
+        let mut e = Entities::new(PLAYER_ID, false);
+        e.chunk_loaded(0, 0);
+        let p = spin_into_wall(&e, [5.0, -60.0, 8.0]);
+        assert_eq!(p.auto_spin_attack_ticks, 0);
+        // `getEntities` finds the item: not a living entity, so it isn't hit, but the
+        // wall doesn't end the spin either.
+        add(&mut e, 5, ITEM, [8.0, -59.0, 8.0]);
+        let p = spin_into_wall(&e, [5.0, -60.0, 8.0]);
+        assert_eq!((p.delta, p.auto_spin_attack_ticks), ([2.0, 0.0, 0.0], 10));
+        assert_eq!(p.attack_strength_ticker, 50);
+        // Picked up (gone from the level), it no longer counts.
+        e.remove(5);
+        let p = spin_into_wall(&e, [5.0, -60.0, 8.0]);
+        assert_eq!(p.auto_spin_attack_ticks, 0);
+    }
+
+    #[test]
+    fn a_riptide_spin_goes_on_at_a_wall_past_an_ender_dragon_part() {
+        let mut e = Entities::new(PLAYER_ID, false);
+        e.chunk_loaded(0, 0);
+        // A dragon facing north (yaw 0): its last tail part sticks out of its own box
+        // behind it, z 14.5 to 16.5 against the box's 16.
+        add(&mut e, 20, DRAGON, [8.0, -60.0, 8.0]);
+        // Before its first tick the parts are at the origin: the spin past the tail's
+        // place ends at the wall.
+        assert!(e.dragon_parts().all(|part| part.bounding_box.min[1] == 0.0));
+        let p = spin_into_wall(&e, [5.0, -57.5, 16.5]);
+        assert_eq!(p.auto_spin_attack_ticks, 0);
+        // A spin at the origin touches them there.
+        let p = spin_into_wall(&e, [-3.0, 0.0, 0.0]);
+        assert_eq!(p.auto_spin_attack_ticks, 10);
+        let mut player = player_at([100.0, -60.0, 100.0]);
+        tick(&mut e, &Teams::default(), &mut player);
+        let tail = e.dragon_parts().nth(5).unwrap();
+        assert_eq!((tail.id, tail.dragon, tail.index), (26, 20, 5));
+        assert_eq!(
+            tail.bounding_box,
+            Aabb::new([7.0, -58.5, 14.5], [9.0, -56.5, 16.5])
+        );
+        // Now the tail is touched, after the entities: not a living entity, so nothing
+        // is hit, and the spin goes on.
+        let area = Aabb::new([4.7, -57.5, 16.2], [11.3, -55.7, 16.8]);
+        let touched = e.touching(&area, &PlayerInfos::default());
+        assert!(matches!(
+            touched[..],
+            [Touched::DragonPart(DragonPart { id: 26, .. })]
+        ));
+        let p = spin_into_wall(&e, [5.0, -57.5, 16.5]);
+        assert_eq!((p.delta, p.auto_spin_attack_ticks), ([2.0, 0.0, 0.0], 10));
+        assert_eq!(p.attack_strength_ticker, 50);
+        // Inside the dragon's own box, the dragon is first and takes the hit.
+        let p = spin_into_wall(&e, [5.0, -57.5, 15.5]);
+        assert_eq!(p.delta, [2.0 * -0.2, 0.0, 0.0]);
+        assert_eq!((p.auto_spin_attack_ticks, p.attack_strength_ticker), (0, 0));
+        // Added again with its id, it replaces itself: one set of parts.
+        add(&mut e, 20, DRAGON, [8.0, -60.0, 8.0]);
+        assert_eq!(e.dragon_parts().count(), 8);
+        // Gone with its dragon.
+        e.remove(20);
+        assert_eq!(e.dragon_parts().count(), 0);
+        let p = spin_into_wall(&e, [5.0, -57.5, 16.5]);
+        assert_eq!(p.auto_spin_attack_ticks, 0);
     }
 
     #[test]

@@ -11,8 +11,8 @@
 //! An item with an `attack_range` (a spear) aims first with its own reach
 //! ([`closest_hit`]), as `LocalPlayer.raycastHitResult` does ([`raycast`]).
 //!
-//! Not here: the ender dragon's parts (the dragon itself is never picked; its parts
-//! aren't tracked).
+//! Not here: the ender dragon's parts (the dragon itself is never picked; its parts,
+//! which are, are in [`Entities::dragon_parts`] but not looked at yet).
 
 use std::cell::Cell;
 

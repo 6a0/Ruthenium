@@ -2529,6 +2529,7 @@ impl BlockEntityRenderer {
             flap_time_old,
             dragon_death_time,
             flight_history,
+            ..
         } = &mob.extra
         {
             let d_partial = if *dragon_death_time > 0 { 0.0 } else { partial };

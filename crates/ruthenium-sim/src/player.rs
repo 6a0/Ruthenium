@@ -40,7 +40,7 @@ use ruthenium_protocol::wire;
 use crate::block::Class;
 use crate::blocks::{BlockTags, Blocks, Who};
 use crate::effect::{Effect, Effects};
-use crate::entity::EntityTypes;
+use crate::entity::{EntityTypes, Touched};
 use crate::fluid::FluidInteraction;
 use crate::inventory::{Cooldowns, Hand, Inventory};
 use crate::item::{EquipmentSlot, Food, Stack};
@@ -2716,10 +2716,11 @@ impl LocalPlayer {
         }
     }
 
-    /// `checkAutoSpinAttack` on the client: the first living entity touched on the way
-    /// (from the box before the move to the one after) is attacked, without a packet,
-    /// ends the spin and bounces the player back at a fifth of its motion. Touching
-    /// nothing at all, running into a wall ends the spin.
+    /// `checkAutoSpinAttack` on the client (LivingEntity.java:3239): the first living
+    /// entity touched on the way (from the box before the move to the one after) is
+    /// attacked, without a packet, ends the spin and bounces the player back at a fifth
+    /// of its motion. Touching nothing at all, running into a wall ends the spin;
+    /// touching anything else (an item, an arrow, an ender dragon's part) doesn't.
     pub(crate) fn check_auto_spin_attack(&mut self, env: &Env<'_>, before: &Aabb) {
         let area = before.minmax(&self.bounding_box());
         let touched = env
@@ -2730,7 +2731,10 @@ impl LocalPlayer {
             if self.horizontal_collision {
                 self.auto_spin_attack_ticks = 0;
             }
-        } else if let Some(e) = touched.iter().find(|e| e.info().living) {
+        } else if let Some(e) = touched.iter().find_map(|t| match t {
+            Touched::Entity(e) if e.info().living => Some(*e),
+            _ => None,
+        }) {
             // `Player.doAutoAttackOnTouch`: `attack`, with `onAttack`.
             self.attack(e.info().hurt_by_attack);
             self.on_attack();
