@@ -519,8 +519,12 @@ impl ChatScreen {
     /// if any (typed, so not the draft as it was brought back, and not empty); else the
     /// screen just closes.
     pub fn woke_up(&self) -> Option<String> {
-        let text = self.field.value();
-        (!self.draft && !text.is_empty()).then(|| text.to_owned())
+        self.wakes_to_chat().then(|| self.field.value().to_owned())
+    }
+
+    /// Whether waking goes on in a plain chat screen ([`ChatScreen::woke_up`]).
+    pub fn wakes_to_chat(&self) -> bool {
+        !self.draft && !self.field.value().is_empty()
     }
 
     /// Whether inserting into the edit box now tells its responder (`insertText`: when

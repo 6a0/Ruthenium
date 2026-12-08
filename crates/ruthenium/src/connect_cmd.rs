@@ -398,6 +398,7 @@ impl Player {
     fn begin(&mut self, session: &Session) {
         let Some(st) = self.steps.get(self.at) else {
             session.set_keys(Keys::default());
+            session.set_bed_screen_keys(Some(Keys::default()));
             session.set_use(false);
             session.set_attack(false);
             return;
@@ -407,6 +408,8 @@ impl Player {
             st.keys, st.ms, st.turn
         );
         session.set_keys(st.keys);
+        // The script's keys are the ones physically held, under the bed screen too.
+        session.set_bed_screen_keys(Some(st.keys));
         session.set_hotbar_activators(st.activators.0, st.activators.1);
         for &slot in &st.hotbar {
             session.hotbar_key(slot);

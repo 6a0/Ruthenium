@@ -1553,6 +1553,7 @@ impl Menu {
                 r.step(s, s.view().as_ref(), terrain);
             }
             s.set_screen_open(!in_world);
+            s.set_bed_screen_keys(self.bed_screen_keys());
             s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
             s.set_particles(self.settings.settings.game.particles, self.particles_on);
             s.ambient_set_weather_radius(self.settings.settings.game.weather_radius as i32);
@@ -1571,6 +1572,26 @@ impl Menu {
             }
             s.frame();
         }
+    }
+
+    /// While the bed screen shows, the movement keys held should the session wake the
+    /// player now ([`Session::set_bed_screen_keys`]): as [`Menu::woke_up`] would leave
+    /// them, the keys physically held if the screen closes to the world (nothing typed:
+    /// `setScreen(null)`, `KeyMapping.setAll`), none if a chat screen takes its place.
+    fn bed_screen_keys(&self) -> Option<ruthenium_sim::player::Keys> {
+        let Screen::Chat(chat) = &self.screen else {
+            return None;
+        };
+        if !chat.in_bed() {
+            return None;
+        }
+        // (No chat screen is put away to come back meanwhile: one comes back before the
+        // world shows, and the bed screen opens only over the world.)
+        Some(if chat.wakes_to_chat() {
+            Default::default()
+        } else {
+            self.game.keys_on_entering(self.keys.physical().into_iter())
+        })
     }
 
     /// Whether the mouse should be grabbed: in the world, the window focused, and the
@@ -1605,6 +1626,38 @@ impl Menu {
         self.screen = Screen::Servers;
     }
 
+    /// The death screen opened (`DeathScreen`, `KeyMapping.releaseAll`): the player died
+    /// of `cause` with `score`.
+    fn died(&mut self, cause: Option<&ruthenium_protocol::nbt::Tag>, hardcore: bool, score: i32) {
+        if let Some(r) = &mut self.route {
+            r.fail("the player died".into());
+        }
+        let lang = self.joiner.as_mut().map(|j| j.server_lang());
+        let empty = std::collections::HashMap::new();
+        let lang = lang.as_deref().unwrap_or(&empty);
+        let mut lines = Vec::new();
+        if let Some(c) = cause {
+            lines.push(self.mods.nick_text(crate::join::plain_text(c, lang)));
+        }
+        lines.push(ruthenium_ui::lang::tr_with(
+            "deathScreen.score.value",
+            "Score: %s",
+            &[&score.to_string()],
+        ));
+        self.game.release(self.session.as_ref());
+        // (It takes the bed screen's place.)
+        self.bed = false;
+        self.death = Some(DeathForm {
+            title: if hardcore { "Game Over!" } else { "You Died!" },
+            lines,
+            hardcore,
+            ready: false,
+            respawn_pressed: false,
+            quit_ready: false,
+        });
+        self.death_form();
+    }
+
     /// Takes in the session's news and shows it.
     fn poll_session(&mut self) {
         let Some(session) = &self.session else {
@@ -1636,35 +1689,7 @@ impl Menu {
                     cause,
                     hardcore,
                     score,
-                } if !self.leaving => {
-                    if let Some(r) = &mut self.route {
-                        r.fail("the player died".into());
-                    }
-                    let lang = self.joiner.as_mut().map(|j| j.server_lang());
-                    let empty = std::collections::HashMap::new();
-                    let lang = lang.as_deref().unwrap_or(&empty);
-                    let mut lines = Vec::new();
-                    if let Some(c) = &cause {
-                        lines.push(self.mods.nick_text(crate::join::plain_text(c, lang)));
-                    }
-                    lines.push(ruthenium_ui::lang::tr_with(
-                        "deathScreen.score.value",
-                        "Score: %s",
-                        &[&score.to_string()],
-                    ));
-                    self.game.release(self.session.as_ref());
-                    // (It takes the bed screen's place.)
-                    self.bed = false;
-                    self.death = Some(DeathForm {
-                        title: if hardcore { "Game Over!" } else { "You Died!" },
-                        lines,
-                        hardcore,
-                        ready: false,
-                        respawn_pressed: false,
-                        quit_ready: false,
-                    });
-                    self.death_form();
-                }
+                } if !self.leaving => self.died(cause.as_ref(), hardcore, score),
                 SessionEvent::PackPrompt(p) if !self.leaving => {
                     if last_prompt == Some(idx) {
                         self.pack_prompt_arrived(p);
@@ -4911,6 +4936,145 @@ mod tests {
         m.key(26, false, false, false, false, &clip);
         press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
         assert!(!m.game.holds(w));
+    }
+
+    /// The bed screen lets go of the keys as any screen does (`KeyMapping.releaseAll`),
+    /// and waking (the server's, after Leave Bed or Escape asked or in the morning) holds
+    /// the ones held then, pressed before it opened or while it showed (`onPlayerWokeUp`:
+    /// `setScreen(null)`, `grabMouse`, `KeyMapping.setAll`, not on macOS); text typed
+    /// goes on in a chat screen, which holds them once it closes. The session's tick that
+    /// wakes the player is told the same keys beforehand.
+    #[test]
+    fn waking_holds_the_keys_held_under_the_bed_screen() {
+        use ruthenium_sim::input::Key;
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.screen = Screen::Game;
+        let w = Key::Keyboard(26);
+        let read_again = !cfg!(target_os = "macos");
+        let forward = |m: &Menu| m.bed_screen_keys().map(|k| k.forward);
+        let key = |m: &mut Menu, down| m.key(26, down, false, false, false, &clip);
+        // W held as the player lies down: let go, and held again on waking.
+        key(&mut m, true);
+        assert!(m.game.holds(w));
+        assert_eq!(forward(&m), None);
+        m.in_bed();
+        assert!(bed_shows(&m).is_some() && !m.game.holds(w));
+        assert_eq!(forward(&m), Some(read_again));
+        // Escape asks to leave the bed: the screen and the keys stay as they are.
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(bed_shows(&m).is_some() && !m.game.holds(w));
+        m.woke_up();
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
+        assert_eq!(forward(&m), None);
+        // Let go under the bed screen: not held on waking.
+        m.in_bed();
+        key(&mut m, false);
+        assert_eq!(forward(&m), Some(false));
+        m.woke_up();
+        assert!(m.in_world() && !m.game.holds(w));
+        // Pressed under it (its text box takes the key, the keyboard's state is kept):
+        // held on waking.
+        m.in_bed();
+        key(&mut m, true);
+        assert!(!m.game.holds(w));
+        assert_eq!(forward(&m), Some(read_again));
+        m.woke_up();
+        assert_eq!(m.game.holds(w), read_again);
+        // Text typed: a chat screen takes its place, holding nothing until it closes.
+        m.in_bed();
+        m.text_input("morning");
+        assert_eq!(forward(&m), Some(false));
+        m.woke_up();
+        assert!(matches!(m.screen, Screen::Chat(_)) && bed_shows(&m).is_none());
+        assert!(!m.game.holds(w));
+        assert_eq!(forward(&m), None);
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
+        // The window's focus lost under the bed screen: the keys go up (a key going down
+        // or up meanwhile never arrives), so nothing is held on waking.
+        m.in_bed();
+        m.focus(false);
+        assert_eq!(forward(&m), Some(false));
+        m.focus(true);
+        m.woke_up();
+        assert!(m.in_world() && !m.game.holds(w));
+        // A key pressed again after the focus came back is held.
+        m.in_bed();
+        key(&mut m, false);
+        key(&mut m, true);
+        m.woke_up();
+        assert_eq!(m.game.holds(w), read_again);
+    }
+
+    /// The bed screen's other ways out each end in the world with the keys held then:
+    /// another screen closing over it (the bed screen comes back, as `Gui.tick` opens
+    /// it), dying in bed and respawning, a respawn or a level loading while in bed, and
+    /// leaving the server.
+    #[test]
+    fn the_bed_screens_other_ways_out_hold_the_keys_held_then() {
+        use ruthenium_sim::input::Key;
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.screen = Screen::Game;
+        let w = Key::Keyboard(26);
+        let read_again = !cfg!(target_os = "macos");
+        let forward = |m: &Menu| m.bed_screen_keys().map(|k| k.forward);
+        m.key(26, true, false, false, false, &clip);
+        // In bed under the Game Menu: closing it brings the bed screen, holding nothing.
+        m.pause();
+        m.in_bed();
+        assert!(matches!(m.screen, Screen::Paused));
+        assert_eq!(forward(&m), None);
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        assert!(bed_shows(&m).is_some() && !m.game.holds(w));
+        assert_eq!(forward(&m), Some(read_again));
+        m.woke_up();
+        assert_eq!(m.game.holds(w), read_again);
+        // Dying in bed: the death screen takes its place; the world after the respawn.
+        m.in_bed();
+        m.died(None, false, 0);
+        assert!(matches!(m.screen, Screen::Form(FormKind::Died, ..)));
+        assert!(!m.bed && !m.game.holds(w));
+        assert_eq!(forward(&m), None);
+        m.respawned();
+        assert!(matches!(m.screen, Screen::Respawning));
+        m.woke_up();
+        m.enter_game();
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
+        // Respawned alive into another level: the loading form, then the world.
+        m.in_bed();
+        m.respawned();
+        assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+        assert_eq!(forward(&m), None);
+        m.woke_up();
+        m.enter_game();
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
+        // A level loading while in bed (the configuration phase, then the login): the
+        // bed screen put away goes as on waking once the level is in.
+        m.in_bed();
+        m.connecting_form(NetStage::Joining);
+        m.level_loading();
+        assert_eq!(forward(&m), None);
+        m.woke_up();
+        m.enter_game();
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
+        // Leaving the server from bed: the next session's world holds what is held then.
+        m.in_bed();
+        m.leave();
+        assert!(!m.bed && !m.game.holds(w));
+        m.leaving = false;
+        m.screen = Screen::Game;
+        m.enter_game();
+        assert!(m.in_world());
+        assert_eq!(m.game.holds(w), read_again);
     }
 
     /// The world behind the death screen is veiled as behind the Game Menu; once the

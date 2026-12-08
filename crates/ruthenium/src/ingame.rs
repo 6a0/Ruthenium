@@ -33,7 +33,7 @@ use ruthenium_ui::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
 /// How long the window may be out of focus before the game pauses.
 const PAUSE_AFTER: Duration = Duration::from_millis(500);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct InGame {
     motion: MouseMotion,
     held: HeldKeys,
@@ -194,6 +194,21 @@ impl InGame {
             }
         }
         self.send_held(session);
+    }
+
+    /// The movement keys the game would read if the screen closed now and the mouse were
+    /// grabbed again ([`InGame::enter`] with what the keyboard holds, `physical`), as the
+    /// game thread's tick that closes the bed screen reads them
+    /// (`InBedChatScreen.onPlayerWokeUp`, `Gui.java:106`: `setScreen(null)`, then
+    /// `grabMouse`'s `KeyMapping.setAll`, all before the tick's `handleKeybinds` and the
+    /// player's tick, `Minecraft.java:1782-1800`). Nothing changes here.
+    pub fn keys_on_entering(
+        &self,
+        physical: impl Iterator<Item = Key>,
+    ) -> ruthenium_sim::player::Keys {
+        let mut entered = self.clone();
+        entered.enter(None, physical);
+        entered.keys()
     }
 
     /// A screen opened (`KeyMapping.releaseAll`).

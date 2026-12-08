@@ -309,6 +309,9 @@ struct FrameInput {
     /// The movement keys held as the frame's events left them (none while a screen is
     /// open).
     keys: Keys,
+    /// While the main thread shows the bed screen, the movement keys held should it
+    /// close to the world ([`Session::set_bed_screen_keys`]).
+    bed_screen_keys: Option<Keys>,
     /// Hotbar key presses, by slot (`KeyMapping.click`).
     hotbar_clicks: [u32; 9],
     /// The use and attack keys held, and presses of the use, swap-hands and attack keys.
@@ -664,8 +667,9 @@ impl Session {
     /// ([`Session::handoff_stats`] counts it).
     pub fn frame(&self) -> u64 {
         let mut input = lock(&self.input);
-        let (keys, use_down, attack_down, screen_open, player_list) = (
+        let (keys, bed_screen_keys, use_down, attack_down, screen_open, player_list) = (
             input.keys,
+            input.bed_screen_keys,
             input.use_down,
             input.attack_down,
             input.screen_open,
@@ -675,6 +679,7 @@ impl Session {
         let held = (input.creative.save_down, input.creative.load_down);
         let frame = std::mem::take(&mut *input);
         input.keys = keys;
+        input.bed_screen_keys = bed_screen_keys;
         input.use_down = use_down;
         input.attack_down = attack_down;
         input.screen_open = screen_open;
@@ -749,6 +754,19 @@ impl Session {
     /// The movement keys held from now on (`Keys::default()` while a screen is open).
     pub fn set_keys(&self, keys: Keys) {
         lock(&self.input).keys = keys;
+    }
+
+    /// Whether the main thread shows the bed screen (from [`SessionEvent::InBed`] until it
+    /// hears of [`SessionEvent::WokeUp`]), and if so the movement keys held should it close
+    /// now: the keys physically held if it closes to the world
+    /// (`InBedChatScreen.onPlayerWokeUp` with nothing typed: `setScreen(null)`, whose
+    /// `grabMouse` reads them with `KeyMapping.setAll`, except on macOS), none if it goes
+    /// on as a chat screen. The tick that wakes the player holds them, as vanilla's does
+    /// (`Gui.tick` closes the screen before that tick's player reads the keys,
+    /// `Minecraft.java:1782-1800`), and so do the ticks until the main thread, which let
+    /// go of [`Session::set_keys`]' keys under the screen, has heard and holds them itself.
+    pub fn set_bed_screen_keys(&self, keys: Option<Keys>) {
+        lock(&self.input).bed_screen_keys = keys;
     }
 
     /// The frame's turn of the camera (`Entity.turn`'s amounts, from
@@ -1072,8 +1090,9 @@ struct Game {
     death_screen: Option<DeathScreen>,
     /// The bed screen is open (`InBedChatScreen`).
     bed_screen: bool,
-    /// The movement keys the frame's input held, whatever screen took them.
-    held_keys: Keys,
+    /// While the main thread shows the bed screen, the movement keys held should it
+    /// close ([`Session::set_bed_screen_keys`]).
+    bed_screen_keys: Option<Keys>,
     /// The world is hardcore (the login says).
     hardcore: bool,
     /// The server reduces the debug information (the login's, then entity events 22
@@ -1367,7 +1386,7 @@ impl Game {
             screen_open: false,
             death_screen: None,
             bed_screen: false,
-            held_keys: Keys::default(),
+            bed_screen_keys: None,
             hardcore: false,
             reduced_debug_info: false,
             server_policy: Default::default(),
@@ -2066,7 +2085,14 @@ impl Game {
             self.use_keys.attack_clicks += input.attack_clicks;
         }
         self.keys = input.keys;
-        self.held_keys = input.keys;
+        self.bed_screen_keys = input.bed_screen_keys;
+        // Woken already, the main thread not yet out of the bed screen: the keys the
+        // screen's closing held (`setAll`, on the waking tick).
+        if !self.bed_screen
+            && let Some(keys) = self.bed_screen_keys
+        {
+            self.keys = keys;
+        }
         self.use_keys.use_down = input.use_down;
         self.use_keys.attack_down = input.attack_down;
         self.screen_open = input.screen_open;
@@ -2685,10 +2711,8 @@ impl Game {
         if self.bed_screen && !w.player.is_sleeping() {
             self.bed_screen = false;
             // Grabbing the mouse reads the keys physically held (`KeyMapping.setAll`,
-            // except on macOS).
-            if !cfg!(target_os = "macos") {
-                self.keys = self.held_keys;
-            }
+            // except on macOS), as the main thread works them out.
+            self.keys = self.bed_screen_keys.unwrap_or_default();
             let _ = self.events.send(SessionEvent::WokeUp);
         } else if no_screen && !found_dead && w.player.is_sleeping() {
             self.bed_screen = true;
@@ -5039,6 +5063,74 @@ mod tests {
         assert!(r.game.frame(FrameInput::default()));
         r.remote.sent();
         r
+    }
+
+    /// The tick that wakes the player closes the bed screen and reads the keys physically
+    /// held (`Gui.tick`, `InBedChatScreen.onPlayerWokeUp`, `setScreen(null)`, then
+    /// `grabMouse`'s `KeyMapping.setAll`, all before that tick's player:
+    /// `Minecraft.java:1782-1800`), as the main thread says they would be; they stay held
+    /// until the main thread has heard and holds them itself. Text typed in it goes on in
+    /// a chat screen: nothing is held.
+    #[test]
+    fn waking_holds_the_keys_the_bed_screen_closes_to() {
+        let mut r = start(None);
+        let w = Keys {
+            forward: true,
+            ..Keys::default()
+        };
+        let sleep = |r: &mut Rig, asleep: bool| {
+            r.game.world.as_mut().unwrap().player.data.sleeping_pos = asleep.then_some([8, 0, 8]);
+        };
+        let woken = |r: &Rig| {
+            r.events
+                .try_iter()
+                .filter(|e| matches!(e, SessionEvent::InBed | SessionEvent::WokeUp))
+                .map(|e| matches!(e, SessionEvent::WokeUp))
+                .collect::<Vec<_>>()
+        };
+        // The main thread's bed screen, W held or not, physically.
+        let under = |keys: Option<Keys>| FrameInput {
+            screen_open: true,
+            bed_screen_keys: keys,
+            ..FrameInput::default()
+        };
+        r.frame(100);
+        r.events.try_iter().count();
+        for (typed, held) in [(false, w), (true, Keys::default())] {
+            // W held as the player lies down: the bed screen lets go of it.
+            sleep(&mut r, true);
+            r.frame_with(
+                50,
+                FrameInput {
+                    keys: w,
+                    ..FrameInput::default()
+                },
+            );
+            assert_eq!(woken(&r), [false]);
+            assert_eq!(r.game.keys, Keys::default());
+            r.frame_with(50, under(Some(held)));
+            assert_eq!(r.game.keys, Keys::default());
+            // Woken: that tick holds what the screen closes to, and so do the frames
+            // before the main thread hears.
+            sleep(&mut r, false);
+            r.frame_with(50, under(Some(held)));
+            assert_eq!(woken(&r), [true]);
+            assert_eq!(r.game.keys, held, "typed {typed}");
+            r.frame_with(50, under(Some(held)));
+            assert_eq!(r.game.keys, held, "typed {typed}");
+            // Heard: the main thread's keys (a chat screen holds none).
+            let after = if typed {
+                under(None)
+            } else {
+                FrameInput {
+                    keys: w,
+                    ..FrameInput::default()
+                }
+            };
+            r.frame_with(50, after);
+            assert_eq!(r.game.keys, held, "typed {typed}");
+            r.frame_with(50, FrameInput::default());
+        }
     }
 
     /// What a run left behind: every packet sent, and the player.
