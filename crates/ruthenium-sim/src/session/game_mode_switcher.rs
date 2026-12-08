@@ -2,13 +2,11 @@
 //! (`GameModeSwitcherScreen.switchToHoveredGameMode`), and the "[Debug]:" lines in the
 //! chat that F3 + G and F3 + F4 print (`KeyboardHandler.debugFeedbackTranslated`).
 
-use ruthenium_protocol::nbt::{Compound, Tag};
+use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::play;
 
 use super::{Game, Session, lock};
 use crate::game_mode_switcher::{GameModeIcon, switch_to};
-use crate::item_name::translation;
-use crate::tooltip;
 
 impl Session {
     /// The game mode switcher closed on `to` (a game mode id): the server is asked
@@ -23,22 +21,10 @@ impl Session {
     }
 }
 
-/// `decorateDebugComponent` in yellow: "[Debug]:" in bold yellow, a space, then what
-/// happened.
+/// `debugFeedbackTranslated`: "[Debug]:" in bold yellow, a space, then what happened
+/// (the debug keys' own helper).
 fn debug_line(key: &str) -> Tag {
-    let prefix = tooltip::flagged(
-        tooltip::coloured(translation("debug.prefix", Vec::new()), "yellow"),
-        "bold",
-    );
-    let mut line = Compound::new();
-    line.put("text", Tag::String(String::new()));
-    let said = vec![
-        prefix,
-        Tag::String(" ".into()),
-        translation(key, Vec::new()),
-    ];
-    line.put("extra", Tag::List(said));
-    Tag::Compound(line)
+    super::debug_keys::debug_translated(key)
 }
 
 impl Game {
