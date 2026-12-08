@@ -32,8 +32,9 @@ impl LevelLoad {
         }
     }
 
-    /// A tick (`tickClientLoad`). `no_wait`: the camera is outside the build height, or
-    /// the player is a spectator or dead, so there is no chunk to wait for.
+    /// A tick (`tickClientLoad`). `no_wait`: the player is a spectator or dead, so there
+    /// is no chunk to wait for. Vanilla also skips the wait when the camera is outside the
+    /// build height; the caller doesn't check that yet.
     pub fn tick(&mut self, now_ms: i64, player_chunk_ready: bool, no_wait: bool) {
         if let LevelLoad::WaitingForPlayerChunk { timeout_at } = *self {
             let timed_out = now_ms > timeout_at;

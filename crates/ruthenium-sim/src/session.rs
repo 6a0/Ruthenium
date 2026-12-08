@@ -35,7 +35,7 @@
 //! Transfers: see [`transfer`] (the session ends, and says where to go next with the
 //! cookies; the client follows).
 //!
-//! Not yet: dialogs and server links (ignored).
+//! Dialogs and server links: see [`dialogs`].
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
