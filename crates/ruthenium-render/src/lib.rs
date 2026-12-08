@@ -2351,7 +2351,7 @@ impl Renderer {
             Some(w) if self.post_effects => (
                 self.post_requests
                     .resolve(w.frame.post_effects.iter().map(String::as_str)),
-                w.frame.entities.iter().any(|e| e.outline.is_some()),
+                (w.frame.entities.iter().chain(&w.frame.own)).any(|e| e.outline.is_some()),
             ),
             _ => (Vec::new(), false),
         };

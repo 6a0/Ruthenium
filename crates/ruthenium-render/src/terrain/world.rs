@@ -1999,7 +1999,13 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("players_gather");
-        if frame.entities.iter().all(|e| e.avatar.is_none()) {
+        // The own player from a detached camera (F5) is in `frame.own`.
+        if frame
+            .entities
+            .iter()
+            .chain(&frame.own)
+            .all(|e| e.avatar.is_none())
+        {
             return;
         }
         let now = Instant::now();

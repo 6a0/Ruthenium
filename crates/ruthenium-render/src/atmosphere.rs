@@ -845,25 +845,28 @@ impl Atmosphere {
             }
         };
         let player = &frame.player;
+        // (Only with the camera in the eyes: `LevelExtractor` sets `isEyeInWater` only in
+        // the first person.)
         let water = (player.eye_in_water
             && player.game_type != SPECTATOR
-            && player.pose != Pose::Sleeping)
-            .then(|| {
-                let mut eye = player.position;
-                eye[1] += f64::from(player.eye_height);
-                let light = scene.with_terrain(|t| t.probe(eye.map(|c| c.floor() as i32)));
-                // What the sky lacks to its full light, as of the tick.
-                let lacks = (15.0 - float(self.probe.value(Attribute::SkyLightLevel, 1.0))) as i32;
-                let light = light.map_or(15 - lacks, |p| {
-                    (i32::from(p.sky_light) - lacks).max(i32::from(p.block_light))
-                });
-                WaterOverlay::new(
-                    light.max(0),
-                    environment.ambient_light,
-                    camera.y_rot,
-                    camera.x_rot,
-                )
+            && player.pose != Pose::Sleeping
+            && frame.camera_type.is_first_person())
+        .then(|| {
+            let mut eye = player.position;
+            eye[1] += f64::from(player.eye_height);
+            let light = scene.with_terrain(|t| t.probe(eye.map(|c| c.floor() as i32)));
+            // What the sky lacks to its full light, as of the tick.
+            let lacks = (15.0 - float(self.probe.value(Attribute::SkyLightLevel, 1.0))) as i32;
+            let light = light.map_or(15 - lacks, |p| {
+                (i32::from(p.sky_light) - lacks).max(i32::from(p.block_light))
             });
+            WaterOverlay::new(
+                light.max(0),
+                environment.ambient_light,
+                camera.y_rot,
+                camera.x_rot,
+            )
+        });
         Look {
             fog,
             sky,
@@ -1311,6 +1314,11 @@ mod tests {
         assert_eq!(water(&|f| f.player.eye_in_water = false), None);
         assert_eq!(water(&|f| f.player.game_type = SPECTATOR), None);
         assert_eq!(water(&|f| f.player.pose = Pose::Sleeping), None);
+        // Nor with the camera out of the eyes (F5).
+        let behind = |f: &mut Frame| {
+            f.camera_type = ruthenium_sim::perspective::CameraType::ThirdPersonBack;
+        };
+        assert_eq!(water(&behind), None);
         // A storm takes 5 levels of the sky's light (15 towards 4 by 0.527): 10 are left.
         let storm = water(&|f| {
             f.rain = 1.0;

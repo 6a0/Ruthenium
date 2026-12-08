@@ -40,7 +40,6 @@ pub struct NametagStyle {
     pub scale: f32,
     /// The player's own name over its head while the camera is not in its eyes (the game
     /// never shows it: `LivingEntityRenderer.java:224`, `entity != getCameraEntity()`).
-    /// Ruthenium has no third-person camera yet, so nothing draws it.
     pub own: bool,
 }
 

@@ -308,6 +308,7 @@ impl InGame {
                     Click::Inventory => s.inventory_key(),
                     Click::Hotbar(slot) => s.hotbar_key(slot),
                     Click::SpectatorEffect => s.toggle_spectator_effect(),
+                    Click::Perspective => s.perspective_toggle(),
                 }
             }
         }
@@ -468,6 +469,8 @@ enum Click {
     Hotbar(u8),
     /// Toggle Spectator Shader Effects.
     SpectatorEffect,
+    /// Toggle Perspective (F5).
+    Perspective,
 }
 
 /// What a press of `key` clicks: every binding on it that the game acts on so far.
@@ -478,6 +481,7 @@ fn clicks(binds: &KeyBinds, key: Key) -> impl Iterator<Item = Click> + '_ {
         Action::SwapOffhand => Some(Click::SwapHands),
         Action::Inventory => Some(Click::Inventory),
         Action::ToggleSpectatorShaderEffects => Some(Click::SpectatorEffect),
+        Action::TogglePerspective => Some(Click::Perspective),
         a => a.hotbar_slot().map(Click::Hotbar),
     })
 }
@@ -537,6 +541,10 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
     }
     // `Camera.alignWithEntity`: the camera's own eased eye height, not the entity's.
     position[1] += f64::from(p.camera_eye.at(partial_tick).unwrap_or(eye_height));
+    // Out of the eyes (F5): behind them, or before them looking back, as far as the
+    // blocks allow.
+    let (position, y_rot, x_rot) =
+        session.perspective_place(f.camera_type, position, y_rot, x_rot, f.camera_distance);
     Some(WorldView {
         scene: session.scene().clone(),
         camera: CameraPose {

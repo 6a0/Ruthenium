@@ -644,7 +644,8 @@ fn fishing_hand_pos(
     seen: &PlayerView<'_>,
     partial: f32,
 ) -> Option<[f64; 3]> {
-    if owner == frame.player.entity_id {
+    // (The local player's from its body as anyone's out of the first person, F5.)
+    if owner == frame.player.entity_id && frame.camera_type.is_first_person() {
         let fp = &frame.player.first_person;
         let rod_in_main = fp.held[0].c.name == "minecraft:fishing_rod";
         let right_arm = rod_in_main != fp.left_handed;
@@ -689,10 +690,8 @@ fn fishing_hand_pos(
             eye[2] + p[2],
         ]);
     }
-    let owner_e = frame
-        .entities
-        .iter()
-        .find(|e| e.id == owner && e.avatar.is_some())?;
+    let owner_e =
+        (frame.entities.iter().chain(&frame.own)).find(|e| e.id == owner && e.avatar.is_some())?;
     let r = owner_e.avatar.as_deref()?;
     let rod_in_main = r.held[0].c.name == "minecraft:fishing_rod";
     let right_arm = rod_in_main != r.left_handed;
@@ -851,9 +850,9 @@ impl BlockEntityRenderer {
             .collect();
         for e in frame.entities.iter().chain(&flying) {
             // The camera's own entity is not seen from inside (a spectated one,
-            // `LevelRenderer.extractVisibleEntities`); the parts of one that glows are
-            // marked with its outline's colour.
-            if frame.camera_entity == Some(e.id) {
+            // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the
+            // parts of one that glows are marked with its outline's colour.
+            if frame.camera_hides(e.id) {
                 continue;
             }
             self.outline_from(e.outline);
@@ -2457,6 +2456,27 @@ pub(super) mod tests {
                 );
             }
         }
+        // Out of the first person (F5) the line leaves the body's hand, as another
+        // player's: from the player as the frame has it to draw, and none without it.
+        frame.camera_type = ruthenium_sim::perspective::CameraType::ThirdPersonBack;
+        let camera = CameraPose {
+            position: [10.0, 65.27, 16.25],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            fov: 70.0,
+        };
+        let view = View::new(&camera, 16.0 / 9.0);
+        let seen = PlayerView {
+            camera: &camera,
+            fov_option: 70.0,
+            view: &view,
+            view_distance: 8,
+            entity_distance: 1.0,
+            partial,
+            sky_darken: 0,
+            screen: [1600.0, 900.0],
+        };
+        assert_eq!(fishing_hand_pos(7, &frame, &seen, partial), None);
     }
 
     use std::collections::BTreeMap;

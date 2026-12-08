@@ -716,11 +716,11 @@ impl HudLayout {
         self.words(words);
     }
 
-    /// `extractCrosshair`. A spectator's shows only on what it can open, which is not
-    /// worked out yet: it has none.
+    /// `extractCrosshair`: only with the camera in the eyes. A spectator's shows only on
+    /// what it can open, which is not worked out yet: it has none.
     fn crosshair(&mut self, s: &HudSprites, v: &HudView<'_>) {
         let h = v.hud;
-        if h.spectator || !v.options.crosshair {
+        if h.spectator || !h.first_person || !v.options.crosshair {
             return;
         }
         // Ruthenium's Hit Indicator module, over the crosshair.
@@ -1825,6 +1825,12 @@ mod tests {
             crosshair(&survivor(), options),
             [("hud/crosshair".into(), [206, 112, 15, 15])]
         );
+        // With the camera out of the eyes (F5), none: not even the indicator.
+        let behind = HudRecord {
+            first_person: false,
+            ..survivor()
+        };
+        assert!(crosshair(&behind, options).is_empty());
         // Half charged: the bar's ground and eight of its sixteen units.
         let charging = HudRecord {
             attack_strength: 0.5,

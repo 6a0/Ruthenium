@@ -516,6 +516,9 @@ pub struct Menu {
     hud: bool,
     /// Development: whether an item's tooltip says more than its name.
     tooltip_details: bool,
+    /// The view F5 last chose, which a new session starts with (vanilla keeps it in its
+    /// options for the whole run, unsaved).
+    perspective: ruthenium_sim::perspective::CameraType,
     /// The route played once the session is in the world (`--route`).
     route: Option<RoutePlayer>,
     /// The key bindings' rows and what the keyboard holds.
@@ -744,6 +747,7 @@ impl Menu {
             crosshair: true,
             hud: true,
             tooltip_details: true,
+            perspective: ruthenium_sim::perspective::CameraType::FirstPerson,
             route: None,
             keys,
             chat_history: ChatHistory::default(),
@@ -1320,6 +1324,7 @@ impl Menu {
                 if !transferred {
                     eprintln!("[ruthenium] joining {name} ({address})");
                 }
+                s.perspective_set(self.perspective);
                 self.session = Some(s);
                 self.connecting_form(if transferred {
                     NetStage::Transferring
@@ -1571,6 +1576,9 @@ impl Menu {
             );
             if let Some(lang) = self.joiner.as_mut().map(|j| j.server_lang()) {
                 s.set_language(lang);
+            }
+            if let Some(f) = s.scene().frame() {
+                self.perspective = f.camera_type;
             }
             s.frame();
         }

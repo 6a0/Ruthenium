@@ -142,8 +142,14 @@ pub fn gather(
     out.clear();
     let width = base_width * style.width;
     let p = f64::from(partial);
-    for e in &frame.entities {
-        if e.id == frame.player.entity_id || e.size[0] <= 0.0 || e.size[1] <= 0.0 {
+    // The local player's own box only from a detached camera (F5), as
+    // `EntityHitboxDebugRenderer` draws the camera entity's out of the first person.
+    let entities = frame
+        .entities
+        .iter()
+        .filter(|e| e.id != frame.player.entity_id);
+    for e in entities.chain(&frame.own) {
+        if e.size[0] <= 0.0 || e.size[1] <= 0.0 {
             continue;
         }
         let rel: [f32; 3] = std::array::from_fn(|i| {
@@ -493,7 +499,7 @@ mod tests {
         let mut flat = base_entity(44, EntityType::Interaction);
         flat.size = [1.0, 0.0];
         let other = base_entity(45, EntityType::EndCrystal);
-        frame.entities = vec![local, marker, flat, other];
+        frame.entities = vec![local.clone(), marker, flat, other];
 
         let mut out = Vec::new();
         gather(
@@ -505,5 +511,17 @@ mod tests {
             &mut out,
         );
         assert_eq!(out.len(), 12);
+        // From a detached camera (F5) the player's own box is drawn, once, with its
+        // eyes' line and look (a living one's 17 lines).
+        frame.own = Some(local);
+        gather(
+            &frame,
+            1.0,
+            [0.0; 3],
+            2.5,
+            &HitboxStyle::default(),
+            &mut out,
+        );
+        assert_eq!(out.len(), 12 + 17);
     }
 }

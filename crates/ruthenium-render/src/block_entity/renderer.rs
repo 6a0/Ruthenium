@@ -2400,11 +2400,12 @@ impl BlockEntityRenderer {
             .filter(|t| self.show_shadows && textures.is_ready(*t));
         // `Entity.getViewScale`.
         let scale = seen.view_scale();
-        for e in &frame.entities {
+        // The local player too while the camera is detached from its eyes (F5).
+        for e in frame.entities.iter().chain(&frame.own) {
             // The camera's own entity is not seen from inside (a spectated one,
-            // `LevelRenderer.extractVisibleEntities`); the parts of one that glows are
-            // marked with its outline's colour.
-            if frame.camera_entity == Some(e.id) {
+            // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the
+            // parts of one that glows are marked with its outline's colour.
+            if frame.camera_hides(e.id) {
                 continue;
             }
             self.outline_from(e.outline);
@@ -2492,7 +2493,10 @@ impl BlockEntityRenderer {
                         piece,
                     }));
             }
-            if let Some(name) = &e.name {
+            // (The player's own only as the Nametags module has it: vanilla's camera entity
+            // has none, LivingEntityRenderer.java:224.)
+            let own = e.id == frame.player.entity_id;
+            if let Some(name) = e.name.as_ref().filter(|_| !own || self.nametag_style.own) {
                 // Its top, lowered with it where it crouches.
                 let mut top = from;
                 top[1] += r.size[1];
@@ -2914,7 +2918,10 @@ impl BlockEntityRenderer {
         /// `GameType.SPECTATOR`.
         const SPECTATOR: i32 = 3;
         let r = &frame.player.first_person;
-        if r.sleeping || frame.player.game_type == SPECTATOR {
+        // Neither the hands nor the fire before the eyes out of the first person (F5:
+        // `renderItemInHand`, and `LevelExtractor` sets `isOnFire` only in it).
+        if r.sleeping || frame.player.game_type == SPECTATOR || !frame.camera_type.is_first_person()
+        {
             return;
         }
         // From the view's own space (x to the right, y up, ahead at negative z) to
