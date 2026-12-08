@@ -47,6 +47,7 @@ use crate::scoreboard::{NameRecord, NameText, Scoreboard, team_name};
 use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
+mod fishing_hook;
 pub mod look;
 pub mod mob;
 mod projectile;
@@ -935,6 +936,8 @@ pub struct Entity {
     evil_rabbit: bool,
     /// A projectile the client moves: what it keeps of it.
     pub(crate) projectile: Option<Box<ProjectileState>>,
+    /// A fishing hook: what the client keeps of it.
+    pub(crate) hook: Option<Box<fishing_hook::Hook>>,
     interpolation: Interpolation,
     /// A remote player that is a spectator goes through everything (`noPhysics`).
     pub(crate) no_physics: bool,
@@ -1117,6 +1120,8 @@ impl Entity {
             silent: false,
             evil_rabbit: false,
             projectile: info.flight.map(|_| Box::default()),
+            hook: (info.loose == Some(crate::vehicle::Loose::FishingHook))
+                .then(|| Box::new(fishing_hook::Hook::new(p.uuid))),
             interpolation,
             no_physics: info.player,
             scoreboard_name: player.map_or_else(|| uuid_string(p.uuid), |i| i.name.clone()),
@@ -2624,6 +2629,7 @@ impl Entities {
         if self.chunk_ticks(section) {
             self.start_ticking(id);
         }
+        self.hook_added(id, p.data);
     }
 
     /// `handleRemoveEntities` for one id (`removeEntity`; the local player isn't one
@@ -3355,6 +3361,7 @@ impl Entities {
                 e.set_data(*field, v, types, game_time);
             }
         }
+        self.hook_data(id, values);
     }
 
     /// What `handleAddEntity` leaves to the items' table: the stack a thrown item has
@@ -4218,6 +4225,11 @@ impl Entities {
                 colliders: &colliders,
                 ..*cx.env
             };
+            if kind == crate::vehicle::Loose::FishingHook {
+                self.hook_tick(id, &env, cx, player);
+                self.moved(id);
+                return;
+            }
             let orb_targets: Vec<crate::vehicle::OrbTarget> = if kind == crate::vehicle::Loose::Orb
             {
                 let mut out = Vec::new();
@@ -4245,33 +4257,8 @@ impl Entities {
             } else {
                 Vec::new()
             };
-            let hooked_pos = if kind == crate::vehicle::Loose::FishingHook
-                && let Some(look::Look::FishingHook {
-                    hooked: Some(hid), ..
-                }) = self.entities.get(&id).and_then(|e| e.look.as_ref())
-            {
-                if Some(*hid) == self.local_id {
-                    (!player.removed).then(|| {
-                        [
-                            player.position[0],
-                            player.position[1] + f64::from(player.dimensions().height) * 0.8,
-                            player.position[2],
-                        ]
-                    })
-                } else {
-                    self.entities.get(hid).filter(|t| !t.removed).map(|t| {
-                        [
-                            t.position[0],
-                            t.position[1] + f64::from(t.size.height) * 0.8,
-                            t.position[2],
-                        ]
-                    })
-                }
-            } else {
-                None
-            };
             if let Some(e) = self.entities.get_mut(&id) {
-                e.loose_tick(kind, &env, &orb_targets, hooked_pos);
+                e.loose_tick(kind, &env, &orb_targets);
             }
             self.moved(id);
             return;

@@ -4191,6 +4191,8 @@ impl Game {
                     }
                 } else if let Some(w) = &mut self.world {
                     w.entities.entity_event(entity_id, event);
+                    w.entities
+                        .hook_entity_event(entity_id, event, &mut w.player);
                 }
                 // Items breaking, the totem's sound, the local player's sounds the event
                 // started.

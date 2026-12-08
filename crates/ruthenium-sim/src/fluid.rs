@@ -239,15 +239,20 @@ struct Current {
 }
 
 impl Current {
-    /// `CurrentAccumulator.applyTo` for a player: the average flow, scaled, with a
-    /// minimum push when nearly still.
-    fn apply_to(&self, delta: &mut [f64; 3], scale: f64) {
+    /// `CurrentAccumulator.applyTo`: for a player the average flow, for anything else
+    /// the flow's direction, scaled, with a minimum push when nearly still.
+    fn apply_to(&self, delta: &mut [f64; 3], scale: f64, player: bool) {
         let s = self.sum;
         if self.count == 0 || s[0] * s[0] + s[1] * s[1] + s[2] * s[2] < 9.999999747378752E-6 {
             return;
         }
-        let inv = 1.0 / f64::from(self.count);
-        let mut impulse = [s[0] * inv * scale, s[1] * inv * scale, s[2] * inv * scale];
+        let mut impulse = if player {
+            let inv = 1.0 / f64::from(self.count);
+            [s[0] * inv * scale, s[1] * inv * scale, s[2] * inv * scale]
+        } else {
+            let n = normalize(s);
+            [n[0] * scale, n[1] * scale, n[2] * scale]
+        };
         let length =
             (impulse[0] * impulse[0] + impulse[1] * impulse[1] + impulse[2] * impulse[2]).sqrt();
         if delta[0].abs() < 0.003 && delta[2].abs() < 0.003 && length < 0.0045000000000000005 {
@@ -447,12 +452,22 @@ impl FluidInteraction {
         })
     }
 
-    /// `applyCurrentTo`.
+    /// `applyCurrentTo` for a player.
     pub fn apply_current(&self, water: bool, delta: &mut [f64; 3], scale: f64) {
         if water {
-            self.water.apply_to(delta, scale);
+            self.water.apply_to(delta, scale, true);
         } else {
-            self.lava.apply_to(delta, scale);
+            self.lava.apply_to(delta, scale, true);
+        }
+    }
+
+    /// `applyCurrentTo` for an entity that is not a player: pushed the flow's way at
+    /// the full scale, however much of it there is.
+    pub fn apply_current_to_entity(&self, water: bool, delta: &mut [f64; 3], scale: f64) {
+        if water {
+            self.water.apply_to(delta, scale, false);
+        } else {
+            self.lava.apply_to(delta, scale, false);
         }
     }
 }

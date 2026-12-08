@@ -291,7 +291,7 @@ impl Entity {
 
     /// `Entity.baseTick`'s movement parts: powder snow's flags, the fluids (with the
     /// currents' push), lava halving a fall.
-    fn base_tick(&mut self, env: &Env<'_>) {
+    pub(crate) fn base_tick(&mut self, env: &Env<'_>) {
         let b = self.bounding_box;
         let eye = (
             mth::floor(self.position[0]),
@@ -1816,7 +1816,7 @@ impl Entity {
 
     /// `Entity.applyEffectsFromBlocks`: slime it stands on, then the blocks its moves
     /// went through. `controlled`: the client moves it (`canSimulateMovement`).
-    fn apply_effects_from_blocks(&mut self, env: &Env<'_>, controlled: bool) {
+    pub(crate) fn apply_effects_from_blocks(&mut self, env: &Env<'_>, controlled: bool) {
         let mut movements = std::mem::take(&mut self.body_mut().movement_this_tick);
         match movements.last() {
             None => movements.push(Movement {
@@ -2002,8 +2002,9 @@ fn update_fluids(
     if !pushed {
         return;
     }
+    // (`CurrentAccumulator.applyTo`: none of these is a player.)
     if in_water {
-        body.fluids.apply_current(true, delta, 0.014);
+        body.fluids.apply_current_to_entity(true, delta, 0.014);
     }
     if in_lava {
         let scale = if env.level.fast_lava() {
@@ -2011,7 +2012,7 @@ fn update_fluids(
         } else {
             0.0023333333333333335
         };
-        body.fluids.apply_current(false, delta, scale);
+        body.fluids.apply_current_to_entity(false, delta, scale);
     }
 }
 

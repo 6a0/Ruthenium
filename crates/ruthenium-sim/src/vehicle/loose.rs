@@ -62,20 +62,15 @@ const AIR_DRAG: f32 = 0.98;
 
 impl Entity {
     /// One client tick of a loose thing, after `commonTick`.
-    pub(crate) fn loose_tick(
-        &mut self,
-        kind: Loose,
-        env: &Env<'_>,
-        orb_targets: &[OrbTarget],
-        hooked_pos: Option<[f64; 3]>,
-    ) {
+    pub(crate) fn loose_tick(&mut self, kind: Loose, env: &Env<'_>, orb_targets: &[OrbTarget]) {
         if self.body.is_none() {
             return;
         }
         match kind {
             Loose::Item => self.item_tick(env),
             Loose::Orb => self.orb_tick(env, orb_targets),
-            Loose::FishingHook => self.fishing_hook_tick(env, hooked_pos),
+            // Its own tick (`entity::fishing_hook`).
+            Loose::FishingHook => {}
             Loose::Tnt => {
                 self.apply_gravity();
                 self.loose_move(env, self.delta);
@@ -252,52 +247,6 @@ impl Entity {
         self.update_loose_fluids(env);
     }
 
-    /// `FishingHook.tick` on the client (`FishingHook.java:151-250`): snaps to a hooked
-    /// entity, bobs in water, or flies under `0.03` gravity and `0.92` drag.
-    fn fishing_hook_tick(&mut self, env: &Env<'_>, hooked_pos: Option<[f64; 3]>) {
-        if let Some(pos) = hooked_pos {
-            self.delta = [0.0; 3];
-            self.set_pos(pos);
-            return;
-        }
-        let bp = [
-            mth::floor(self.position[0]),
-            mth::floor(self.position[1]),
-            mth::floor(self.position[2]),
-        ];
-        let fluid = env.blocks.fluid(env.state(bp));
-        let liquid_height = if fluid.fluid.is_water() {
-            fluid.own_height()
-        } else {
-            0.0
-        };
-        let in_water = liquid_height > 0.0;
-        let biting = matches!(self.look, Some(Look::FishingHook { biting: true, .. }));
-        if in_water {
-            let mut force =
-                self.position[1] + self.delta[1] - f64::from(bp[1]) - f64::from(liquid_height);
-            if force.abs() < 0.01 {
-                force += force.signum() * 0.1;
-            }
-            self.delta = [
-                self.delta[0] * 0.9,
-                self.delta[1] - force * 0.1,
-                self.delta[2] * 0.9,
-            ];
-            if biting {
-                self.delta[1] -= 0.025;
-            }
-        } else if !self.on_ground && !self.no_gravity {
-            self.delta[1] -= ORB_GRAVITY;
-        }
-        self.loose_move(env, self.delta);
-        self.apply_effects_from_blocks(env, true);
-        if !in_water && (self.on_ground || self.body().horizontal_collision) {
-            self.delta = [0.0; 3];
-        }
-        self.delta = self.delta.map(|c| c * 0.92);
-    }
-
     /// `ItemEntity.setFluidMovement`: slowed, and lifted while it does not rise fast.
     fn fluid_movement(&mut self, multiplier: f64) {
         let lift = if self.delta[1] < 0.05999999865889549 {
@@ -335,7 +284,7 @@ impl Entity {
     /// `Entity.move(SELF, delta)` of an entity both sides move and neither controls:
     /// what it stands on is found only when it moved up or down, and a fall hurts
     /// nothing here.
-    fn loose_move(&mut self, env: &Env<'_>, delta: [f64; 3]) {
+    pub(crate) fn loose_move(&mut self, env: &Env<'_>, delta: [f64; 3]) {
         let mut delta = delta;
         let stuck = self.body().stuck_speed_multiplier;
         if stuck[0] * stuck[0] + stuck[1] * stuck[1] + stuck[2] * stuck[2] > 1.0E-7 {
@@ -746,30 +695,5 @@ mod tests {
         let far = e.get(8).unwrap();
         assert_eq!(far.position[0], 19.5, "far orb must not drift horizontally");
         assert!(far.position[1] < -59.0, "far orb still falls under gravity");
-    }
-
-    /// `FishingHook.tick`: falls under 0.03 gravity + 0.92 drag in air, and snaps to a
-    /// hooked entity when `hooked` is set.
-    #[test]
-    fn fishing_hook_falls_and_snaps_to_hooked_entity() {
-        const HOOK: i32 = 4;
-        let (level, blocks) = world();
-        let mut e = entities();
-        add(&mut e, 9, HOOK, [8.5, -50.0, 8.5], [0.2, 0.0, 0.0]);
-        tick(&mut e, &level, &blocks);
-        let h = e.get(9).unwrap();
-        assert!((h.position[0] - 8.7).abs() < 1e-6);
-        assert!(h.position[1] < -50.0);
-        assert!((h.delta[0] - 0.2 * 0.92).abs() < 1e-6);
-
-        // Hooked onto local player -> snaps to player's 0.8 * height.
-        if let Some(Look::FishingHook { hooked, .. }) = &mut e.get_mut(9).unwrap().look {
-            *hooked = Some(PLAYER);
-        }
-        tick(&mut e, &level, &blocks);
-        let h = e.get(9).unwrap();
-        assert_eq!(h.position[0], 8.5);
-        assert_eq!(h.position[2], 8.5);
-        assert!(h.position[1] < -58.0 && h.position[1] > -60.0);
     }
 }
