@@ -266,8 +266,31 @@ fn version_facts(json: &Value, id: &str, jar_sha1: &str) -> Result<Generated, St
         ));
     }
     let pack = &json["pack_version"];
+    let text = |what: &str| {
+        json[what]
+            .as_str()
+            .ok_or_else(|| format!("version.json: {what} is not a string"))
+    };
     let mut body = String::new();
     body += &format!("/// The version name.\npub const ID: &str = {id:?};\n\n");
+    body += &format!(
+        "/// The version's display name (`WorldVersion.name`).\npub const NAME: &str = {:?};\n\n",
+        text("name")?
+    );
+    body += &format!(
+        "/// The data version's series (`DataVersion.series`).\npub const SERIES: &str = {:?};\n\n",
+        text("series_id")?
+    );
+    body += &format!(
+        "/// When the jar was built (ISO 8601).\npub const BUILD_TIME: &str = {:?};\n\n",
+        text("build_time")?
+    );
+    body += &format!(
+        "/// Whether the version is a release (`WorldVersion.stable`).\npub const STABLE: bool = {};\n\n",
+        json["stable"]
+            .as_bool()
+            .ok_or("version.json: stable is not a boolean")?
+    );
     body += &format!(
         "/// The protocol version sent in the handshake.\npub const PROTOCOL_VERSION: i32 = {};\n\n",
         num(&json["protocol_version"], "protocol_version")?

@@ -6,6 +6,18 @@
 /// The version name.
 pub const ID: &str = "26.3";
 
+/// The version's display name (`WorldVersion.name`).
+pub const NAME: &str = "26.3";
+
+/// The data version's series (`DataVersion.series`).
+pub const SERIES: &str = "main";
+
+/// When the jar was built (ISO 8601).
+pub const BUILD_TIME: &str = "2026-09-15T11:20:48+00:00";
+
+/// Whether the version is a release (`WorldVersion.stable`).
+pub const STABLE: bool = true;
+
 /// The protocol version sent in the handshake.
 pub const PROTOCOL_VERSION: i32 = 777;
 
