@@ -25,6 +25,7 @@ use ruthenium_javamath::mth;
 mod bundle;
 mod creative;
 mod map;
+mod recipe_book;
 mod stations;
 mod tooltip;
 mod work;
@@ -61,6 +62,7 @@ pub(super) struct ContainerSprites {
     /// The sprites of the tooltip styles the packs have.
     tooltip_styles: tooltip::TooltipStyles,
     creative: creative::CreativeSprites,
+    recipe_book: recipe_book::RecipeBookSprites,
     station: stations::StationSprites,
     work: work::WorkSprites,
 }
@@ -81,6 +83,7 @@ impl ContainerSprites {
             bundle: bundle::SPRITES.map(s),
             tooltip_styles: tooltip::TooltipStyles::default(),
             creative: creative::CreativeSprites::with(s),
+            recipe_book: recipe_book::RecipeBookSprites::with(s),
             station: stations::StationSprites::with(s),
             work: work::WorkSprites::with(s),
         }
@@ -103,6 +106,8 @@ pub struct ContainerDraw<'a> {
     /// The window's picture (`textures/gui/container/...`), once it has arrived: the
     /// renderer's texture index.
     pub background: Option<u32>,
+    /// The recipe book's picture (`textures/gui/recipe_book.png`), likewise.
+    pub recipe_book_background: Option<u32>,
     /// How far the view's tick has come (the cooldowns).
     pub partial: f32,
     /// The `minecraft:alt` font (an enchanting table's words), if there is one.
@@ -155,6 +160,7 @@ pub fn background_name(kind: Kind) -> &'static str {
 pub fn background_path(name: &str) -> String {
     match name {
         "book" => "textures/gui/book.png".into(),
+        RECIPE_BOOK => "textures/gui/recipe_book.png".into(),
         MENU_BACKGROUND => "textures/gui/inworld_menu_background.png".into(),
         n => format!("textures/gui/container/{n}.png"),
     }
@@ -183,6 +189,10 @@ fn placeholder_body_end(inventory: bool, image_height: i32) -> i32 {
 /// screens are drawn over: kept among the screens' pictures under this name.
 pub const MENU_BACKGROUND: &str = "inworld_menu_background";
 
+/// The recipe book's picture (`RecipeBookComponent.RECIPE_BOOK_LOCATION`), kept among
+/// the screens' pictures under this name.
+pub const RECIPE_BOOK: &str = "recipe_book";
+
 /// Every picture a container screen (or a dialog's) may need.
 pub const BACKGROUNDS: &[&str] = &[
     MENU_BACKGROUND,
@@ -205,6 +215,7 @@ pub const BACKGROUNDS: &[&str] = &[
     "book",
     "horse",
     "nautilus",
+    RECIPE_BOOK,
     work::BACKGROUNDS[0],
     work::BACKGROUNDS[1],
     work::BACKGROUNDS[2],
@@ -342,7 +353,15 @@ impl HudLayout {
         let s = &sprites.container;
         let v = d.view;
         let (iw, ih) = (v.image_width, v.image_height);
-        let (left, top) = ((d.width - iw) / 2, (d.height - ih) / 2);
+        // A recipe book beside the window moves it (`updateScreenPosition`, as the screen
+        // has it); one over it leaves only its picture (`AbstractRecipeBookScreen`).
+        let book = v.recipe_book.as_deref().map(|r| &r.book);
+        let left = match &v.recipe_book {
+            Some(_) => v.screen.left,
+            None => (d.width - iw) / 2,
+        };
+        let top = (d.height - ih) / 2;
+        let covered = book.is_some_and(|b| b.visible && b.narrow);
         // `extractTransparentBackground`.
         self.gradient(0, 0, d.width, d.height, 0xC010_1010, 0xD010_1010);
         // A lectern's book isn't a container window.
@@ -475,6 +494,18 @@ impl HudLayout {
                 16,
                 WHITE,
             );
+        }
+        if covered {
+            // `AbstractRecipeBookScreen.extractRenderState`: a book over the window leaves
+            // only its picture under it, no button, slots or labels.
+            if let Some(b) = book {
+                self.recipe_book(sprites, font, lang, memory, d, b, stacks, front);
+            }
+            front.container_front(sprites, font, lang, memory, d, stacks, (left, top), None);
+            return;
+        }
+        if let Some(b) = book {
+            self.recipe_book_button(sprites, d, b);
         }
         if let Some(cv) = &v.creative {
             self.creative_front(sprites, font, lang, memory, cv, stacks, left, top);
@@ -609,6 +640,12 @@ impl HudLayout {
                 WHITE,
             );
         }
+        // `AbstractRecipeBookScreen.extractSlots`: the ghost recipe after the slots, then
+        // the book a stratum up.
+        if let Some(b) = book {
+            self.recipe_book_ghost(font, d, b, stacks, (left, top));
+            self.recipe_book(sprites, font, lang, memory, d, b, stacks, front);
+        }
         // `extractCarriedItem`'s `nextStratum`: the stack on the cursor, and all that
         // is drawn after it, lie over everything above, the slots' counts too.
         front.container_front(sprites, font, lang, memory, d, stacks, (left, top), hovered);
@@ -648,6 +685,13 @@ impl HudLayout {
             }
         }
         self.work_front(sprites, d);
+        // The recipe book's widgets set theirs while drawn, ahead of the screen's.
+        let book = v.recipe_book.as_deref();
+        if let Some(rb) = book
+            && self.recipe_book_widget_tooltip(sprites, font, lang, memory, d, &rb.book)
+        {
+            return;
+        }
         // A button's tooltip comes first (`extractTooltip`'s is set if none is), an
         // offer's after.
         if self.station_tooltip(sprites, font, memory, lang, d, (left, top)) {
@@ -659,11 +703,18 @@ impl HudLayout {
             return;
         }
         // (A bundle's tooltip shows with a stack carried too: `showTooltipWithItemInHand`.)
+        let mut shown = false;
         if let Some(h) = hovered
             && !v.stacks[h].is_empty()
             && let Some(tooltip) = v.tooltip.as_deref().filter(|t| t.slot == h)
             && (carried.is_empty() || tooltip.bundle.is_some())
         {
+            self.tooltip_item(sprites, font, lang, memory, d, stacks, tooltip);
+            shown = true;
+        }
+        // `RecipeBookComponent.extractTooltip`: a recipe button's, or a ghost slot's
+        // (when the screen showed none).
+        if !shown && let Some(tooltip) = book.and_then(|rb| rb.tooltip.as_deref()) {
             self.tooltip_item(sprites, font, lang, memory, d, stacks, tooltip);
         }
         if let Some(cv) = &v.creative {

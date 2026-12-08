@@ -587,7 +587,16 @@ fn inventory_preview(
     height: i32,
     mouse: (f64, f64),
 ) -> Option<InventoryPreview> {
-    let left = (width - view.image_width) / 2;
+    // A recipe book beside the window moves it (`updateScreenPosition`); one over it
+    // hides the player under it.
+    let book = view.recipe_book.as_ref().map(|r| &r.book);
+    if book.is_some_and(|b| b.visible && b.narrow) {
+        return None;
+    }
+    let left = match book {
+        Some(_) => view.screen.left,
+        None => (width - view.image_width) / 2,
+    };
     let top = (height - view.image_height) / 2;
     let (rect, size) = match view.kind {
         ruthenium_sim::menu::Kind::Inventory => ([left + 26, top + 8, left + 75, top + 78], 30.0),
@@ -1220,6 +1229,17 @@ impl Hud {
                 .map(|(_, t)| *t)
                 .filter(|t| textures.is_ready(*t))
                 .map(TextureId::index);
+            let recipe_book_background = view
+                .recipe_book
+                .as_ref()
+                .and_then(|_| {
+                    self.containers
+                        .iter()
+                        .find(|(n, _)| n == ruthenium_ui::hud::RECIPE_BOOK)
+                })
+                .map(|(_, t)| *t)
+                .filter(|t| textures.is_ready(*t))
+                .map(TextureId::index);
             let nick = self.memory.nick();
             let s = self.screen.get_or_insert_with(|| {
                 let mut s = Screen::default();
@@ -1238,6 +1258,7 @@ impl Hud {
                 height: scale.height as i32,
                 mouse: (mx.floor() as i32, my.floor() as i32),
                 background,
+                recipe_book_background,
                 partial,
                 alt_font: Some(models.alt_font()),
                 preview: params.options.container_preview,

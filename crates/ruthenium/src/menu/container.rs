@@ -184,10 +184,21 @@ impl Menu {
         }
     }
 
-    /// Whether the screen takes typed text (the creative one, an anvil).
+    /// Whether the screen takes typed text (the creative one, an anvil, a recipe book's
+    /// search box).
     pub(super) fn container_wants_text(&self) -> bool {
         matches!(self.screen, Screen::Container)
-            && (self.creative_shown().is_some() || self.anvil_box().is_some())
+            && (self.creative_shown().is_some()
+                || self.anvil_box().is_some()
+                || self.recipe_book_shown().is_some())
+    }
+
+    /// The open screen's recipe book, while it shows (as the last view has it): whether
+    /// it covers the window, and whether its search box is focused.
+    fn recipe_book_shown(&self) -> Option<(bool, bool)> {
+        let v = self.session.as_ref()?.container_view()?;
+        let b = &v.recipe_book.as_ref()?.book;
+        b.visible.then_some((b.narrow, b.search_focused))
     }
 
     /// A key went down or repeated over the screen (`keyPressed`); Escape and the
@@ -208,16 +219,46 @@ impl Menu {
             self.creative_key(scancode, down, shift, shortcut, clipboard, search);
             return;
         }
+        let book = self.recipe_book_shown();
         if !down {
+            if book.is_some()
+                && let Some(s) = &self.session
+            {
+                s.screen_input(ScreenInput::KeyReleased);
+            }
             return;
         }
         let mut binds = self.screen_binds(Key::scancode(scancode));
         binds.escape = scancode == SCANCODE_ESCAPE;
         (binds.page_up, binds.page_down) = (scancode == PAGE_UP, scancode == PAGE_DOWN);
         let (ctrl, at) = (self.ctrl_held(), self.pointer_at());
+        // `AbstractRecipeBookScreen.keyPressed`: the book reads the key first. A book over
+        // the window takes Escape, and a focused search box every key but Escape, so
+        // those don't close the screen.
+        let mut book_took = false;
+        if let Some((narrow, focused)) = book {
+            let key = Key::scancode(scancode);
+            let k = ruthenium_sim::menu::creative::CreativeKey {
+                binds,
+                chat: self.binds().on(key).any(|a| a == Action::Chat),
+                key: ruthenium_sim::menu::creative::edit_box::KeyPress {
+                    scancode,
+                    shift,
+                    shortcut,
+                    clipboard: (shortcut && scancode == SCANCODE_V)
+                        .then(|| clipboard.get())
+                        .flatten(),
+                },
+                ctrl,
+            };
+            if let Some(s) = &self.session {
+                s.screen_input(ScreenInput::RecipeBookKey { key: k });
+            }
+            book_took = if binds.escape { narrow } else { focused };
+        }
         // A lectern's book screen isn't a container screen: the inventory key does
         // nothing there.
-        let book = self
+        let lectern = self
             .session
             .as_ref()
             .and_then(|s| s.container_view())
@@ -247,7 +288,7 @@ impl Menu {
         if let Some(s) = &self.session {
             s.screen_input(ScreenInput::Key { binds, ctrl, at });
         }
-        if binds.escape || (binds.inventory && !swallowed && !book) {
+        if !book_took && (binds.escape || (binds.inventory && !swallowed && !lectern)) {
             self.container_closed();
         }
     }

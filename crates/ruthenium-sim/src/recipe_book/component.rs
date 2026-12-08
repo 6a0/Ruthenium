@@ -407,6 +407,8 @@ pub struct BookView {
     /// The hovered recipe button's stack and whether it has more recipes (its tooltip),
     /// when the overlay doesn't show.
     pub hovered: Option<(Stack, bool)>,
+    /// `SlotSelectTime.currentIndex`: which of a slot's items shows (the overlay's).
+    pub slot_index: usize,
 }
 
 impl RecipeBook {
@@ -1257,6 +1259,7 @@ impl RecipeBook {
                 .map(|g| (g.slot, g.items[index % g.items.len()].clone(), g.result))
                 .collect(),
             hovered,
+            slot_index: index,
         }
     }
 }

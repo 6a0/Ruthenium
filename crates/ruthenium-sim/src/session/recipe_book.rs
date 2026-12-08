@@ -388,7 +388,10 @@ impl Game {
             Some((stack, many)) => self
                 .tooltip_view(Some(0), std::slice::from_ref(stack), &Stack::empty(), -1)
                 .map(|t| {
+                    // (Lines only: `getTooltipFromItem` has no picture.)
                     let mut t = (*t).clone();
+                    t.bundle = None;
+                    t.contents = None;
                     if *many {
                         t.lines.push(Arc::new(crate::item_name::translation(
                             "gui.recipebook.moreRecipes",
@@ -399,7 +402,12 @@ impl Game {
                 }),
             None => s.hovered.and_then(|h| {
                 let stack = b.ghost_stack(h)?;
-                self.tooltip_view(Some(0), std::slice::from_ref(&stack), &Stack::empty(), -1)
+                let t =
+                    self.tooltip_view(Some(0), std::slice::from_ref(&stack), &Stack::empty(), -1)?;
+                let mut t = (*t).clone();
+                t.bundle = None;
+                t.contents = None;
+                Some(Arc::new(t))
             }),
         };
         Some(Arc::new(RecipeBookDraw {

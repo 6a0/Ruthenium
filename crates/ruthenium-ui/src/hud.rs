@@ -32,7 +32,7 @@ use ruthenium_sim::hud::{HudEffect, HudRecord, OFF_HAND};
 
 pub use self::chat_hits::{ChatFind, ChatHits, ChatHover, ChatPose, ChatTip, EditShown, HitLine};
 pub use self::container::{
-    BACKGROUNDS, ContainerDraw, GuiBannerPictures, MENU_BACKGROUND, background_name,
+    BACKGROUNDS, ContainerDraw, GuiBannerPictures, MENU_BACKGROUND, RECIPE_BOOK, background_name,
     background_path, gui_banner_result, view_background,
 };
 pub use self::container::{MapDecorationSprites, MapPictures, shown_map};

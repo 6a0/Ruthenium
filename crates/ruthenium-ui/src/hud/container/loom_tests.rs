@@ -137,6 +137,7 @@ fn draw(v: &ContainerView, pictures: Option<&Pictures>) -> (HudLayout, Vec<Strin
         height: 300,
         mouse: (-100, -100),
         background: Some(3),
+        recipe_book_background: None,
         partial: 0.0,
         alt_font: Some(&alt),
         preview: None,

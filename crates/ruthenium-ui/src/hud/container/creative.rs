@@ -117,7 +117,14 @@ impl HudLayout {
         top: i32,
     ) {
         if let Some(sb) = &cv.search {
-            self.search_box(font, memory, sb, left + SEARCH_X, top + SEARCH_Y);
+            self.search_box(
+                font,
+                memory,
+                sb,
+                left + SEARCH_X,
+                top + SEARCH_Y,
+                SEARCH_WIDTH,
+            );
         }
         if let Some((scroll, enabled)) = cv.scroller {
             let s = &sprites.container.creative;
@@ -139,15 +146,17 @@ impl HudLayout {
         }
     }
 
-    /// The search box (`EditBox.extractWidgetRenderState`, unbordered, white with a
-    /// shadow): the text from where it is scrolled to, the caret and the selection.
-    fn search_box(
+    /// A search box's text (`EditBox.extractWidgetRenderState`, white with a shadow):
+    /// the text from where it is scrolled to, the caret and the selection, at `x` and
+    /// `text_y` in `width` (the creative one's, and the recipe book's inside its frame).
+    pub(super) fn search_box(
         &mut self,
         font: &Font,
         memory: &mut HudMemory,
         sb: &ruthenium_sim::menu::creative::SearchBoxView,
         x: i32,
         text_y: i32,
+        width: i32,
     ) {
         let value = sb.text.as_str();
         // UTF-16 places to byte offsets.
@@ -162,8 +171,8 @@ impl HudLayout {
             value.len()
         };
         let caret = byte(sb.cursor);
-        let display = memory.edit_display(value, caret, font, SEARCH_WIDTH);
-        let shown = head_by_width(&value[display..], SEARCH_WIDTH, font);
+        let display = memory.edit_display(value, caret, font, width);
+        let shown = head_by_width(&value[display..], width, font);
         let shown_end = display + shown.len();
         let on_screen = (display..=shown_end).contains(&caret);
         let mut draw_x = x;
@@ -182,7 +191,7 @@ impl HudLayout {
             sb.cursor < value.encode_utf16().count() || value.encode_utf16().count() >= SEARCH_MAX;
         let mut cursor_x = draw_x;
         if !on_screen {
-            cursor_x = if caret > display { x + SEARCH_WIDTH } else { x };
+            cursor_x = if caret > display { x + width } else { x };
         } else if insert {
             cursor_x -= 1;
             draw_x -= 1;
@@ -194,7 +203,7 @@ impl HudLayout {
         let anchor = byte(sb.highlight).clamp(display, shown_end);
         if anchor != caret {
             let highlight_x = x + text_width(font, &value[display..anchor]);
-            let right = x + SEARCH_WIDTH;
+            let right = x + width;
             let (x0, x1) = (cursor_x.min(right), (highlight_x - 1).min(right));
             self.over.fill(
                 x0.min(x1),
