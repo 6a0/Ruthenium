@@ -62,6 +62,7 @@ mod chat_click;
 mod closing;
 mod container;
 mod dialog;
+mod game_mode_switcher;
 mod keys;
 mod language;
 mod mods;
@@ -366,6 +367,8 @@ enum Screen {
     Chat(Box<ChatScreen>),
     /// A container screen over the world (the session runs it).
     Container,
+    /// F3 + F4's game mode switcher over the world.
+    GameModeSwitcher(Box<ruthenium_sim::game_mode_switcher::GameModeSwitcher>),
     /// A server's dialog over the world, or a screen it opened ([`dialog`]).
     Dialog,
     /// The HUD editor over the world ([`mods`]).
@@ -497,6 +500,10 @@ pub struct Menu {
     transferred: bool,
     /// The death screen while the player is dead: its texts and buttons as shown.
     death: Option<DeathForm>,
+    /// F3 + G's chunk borders, shown or not, and the items F3 + F4's switcher shows
+    /// (made once the game's data is there).
+    chunk_borders: ruthenium_sim::chunk_borders::ChunkBorders,
+    game_mode_switcher_icons: Option<[ruthenium_sim::item::Stack; 4]>,
     /// The session's bed screen is up (from [`SessionEvent::InBed`] until the player is
     /// out of bed, dead, respawned or gone): the bed screen shows whenever no other does.
     bed: bool,
@@ -738,6 +745,8 @@ impl Menu {
             leaving: false,
             transferred: false,
             death: None,
+            chunk_borders: Default::default(),
+            game_mode_switcher_icons: None,
             bed: false,
             bed_button: None,
             game,
@@ -2704,6 +2713,10 @@ impl Menu {
                 }
                 return None;
             }
+            Screen::GameModeSwitcher(_) => {
+                self.game_mode_switcher_screen_key(scancode, down);
+                return None;
+            }
             Screen::Container => {
                 self.container_key(scancode, down, shift, shortcut, clipboard);
                 return None;
@@ -2743,7 +2756,8 @@ impl Menu {
             | Screen::Hub
             | Screen::Packs
             | Screen::Language
-            | Screen::Respawning => None,
+            | Screen::Respawning
+            | Screen::GameModeSwitcher(_) => None,
             Screen::Paused => {
                 let screen = self.pause.as_mut()?;
                 let key = match scancode {
@@ -3138,7 +3152,7 @@ impl Menu {
                     b.states.mouse_up(hit).map(|_| b.button.action)
                 }
             }
-            Screen::Chat(_) | Screen::Respawning => None,
+            Screen::Chat(_) | Screen::Respawning | Screen::GameModeSwitcher(_) => None,
             Screen::Container => {
                 self.container_button(1, down);
                 None
@@ -3476,6 +3490,7 @@ impl Menu {
         };
         renderer.set_chat_input(chat);
         self.container_frame(renderer, pixel_size, window_size);
+        self.game_mode_switcher_frame(renderer);
         self.dialog_frame(renderer, pixel_size);
         self.mods_frame(renderer, pixel_size, window_size);
         self.name_keys_once_lang_loads();
@@ -3607,8 +3622,8 @@ impl Menu {
                     p.draw(&mut self.shapes, &mut self.text, atlas, logo);
                 }
             }
-            // Only the veil, going.
-            Screen::Respawning => {}
+            // Only the veil, going; the game mode switcher is the HUD's.
+            Screen::Respawning | Screen::GameModeSwitcher(_) => {}
             Screen::HudEditor => {
                 hud_editor_ev = self.mods.draw_hud_editor(
                     pointer,

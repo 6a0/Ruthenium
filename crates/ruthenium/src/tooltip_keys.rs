@@ -10,6 +10,10 @@ pub enum DebugKey {
     #[default]
     AdvancedTooltips,
     ReloadResourcePacks,
+    /// F3 + G.
+    ShowChunkBorders,
+    /// F3 + F4.
+    SwitchGameMode,
 }
 
 /// Whether the debug modifier is held, and the debug key last pressed.
@@ -32,8 +36,12 @@ impl TooltipKeys {
             return false;
         }
         // (In `handleDebugKeys`' order: Advanced Tooltips is looked at first.)
-        self.pressed = if binds.matches(Action::DebugShowAdvancedTooltips, key) {
+        self.pressed = if binds.matches(Action::DebugShowChunkBorders, key) {
+            DebugKey::ShowChunkBorders
+        } else if binds.matches(Action::DebugShowAdvancedTooltips, key) {
             DebugKey::AdvancedTooltips
+        } else if binds.matches(Action::DebugSwitchGameMode, key) {
+            DebugKey::SwitchGameMode
         } else if binds.matches(Action::DebugReloadResourcePacks, key) {
             DebugKey::ReloadResourcePacks
         } else {
@@ -93,5 +101,23 @@ mod tests {
         assert!(keys.key(&binds, false, tooltips, true));
         assert_eq!(keys.pressed(), DebugKey::AdvancedTooltips);
         assert!(!keys.key(&binds, true, reload, true));
+    }
+
+    #[test]
+    fn the_chunk_borders_and_game_mode_switcher_keys_count_with_the_modifier_held() {
+        let binds = KeyBinds::DEFAULT;
+        let modifier = binds.get(Action::DebugModifier);
+        let borders = binds.get(Action::DebugShowChunkBorders);
+        let switcher = binds.get(Action::DebugSwitchGameMode);
+        let mut keys = TooltipKeys::default();
+        assert!(!keys.key(&binds, false, borders, true));
+        assert!(!keys.key(&binds, false, switcher, true));
+        assert!(!keys.key(&binds, false, modifier, true));
+        assert!(keys.key(&binds, false, borders, true));
+        assert_eq!(keys.pressed(), DebugKey::ShowChunkBorders);
+        assert!(keys.key(&binds, false, switcher, true));
+        assert_eq!(keys.pressed(), DebugKey::SwitchGameMode);
+        assert!(!keys.key(&binds, false, switcher, false));
+        assert!(!keys.key(&binds, true, switcher, true));
     }
 }

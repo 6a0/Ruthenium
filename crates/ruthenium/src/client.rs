@@ -1618,6 +1618,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Some((crate::tooltip_keys::DebugKey::ReloadResourcePacks, undo)) => {
                 menu.reload_resource_packs_key(undo);
             }
+            Some((crate::tooltip_keys::DebugKey::ShowChunkBorders, undo)) => {
+                menu.debug_chunk_borders(undo);
+            }
+            Some((crate::tooltip_keys::DebugKey::SwitchGameMode, undo)) => {
+                menu.game_mode_switcher_key(undo);
+            }
             None => {}
         }
         if std::mem::take(&mut toggle_fullscreen) {
