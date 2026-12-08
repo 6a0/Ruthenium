@@ -981,6 +981,19 @@ impl Menu {
         }
     }
 
+    /// The client quits: a colour picker still open (on Ruthenium Options or the HUD
+    /// editor's panel) counts as picked, as when its window goes.
+    pub(super) fn mods_pickers_quit(&mut self) {
+        let hub = self.mods.hub.as_mut().and_then(HubScreen::close_picker);
+        if let Some(HubEvent::ColourUsed(c)) = hub {
+            self.colour_used(c);
+        }
+        let panel = self.mods.panel.as_mut().and_then(HudPanel::close_picker);
+        if let Some(HudPanelEvent::ColourUsed(c)) = panel {
+            self.colour_used(c);
+        }
+    }
+
     /// A colour was picked: first among the colours picked last, in the client's
     /// settings.
     fn colour_used(&mut self, colour: u32) {
@@ -3499,6 +3512,22 @@ mod tests {
         assert_eq!(m.settings.settings.recent_colours, [grey]);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(Profile::parse(&text).as_ref(), Ok(&m.mods.profile));
+        // So does quitting the client with it open.
+        m.screen = Screen::Paused;
+        m.act(Button::Settings, None, &NoClipboard);
+        let slab = m.mods.hub.as_ref().unwrap().slab_rect(0);
+        m.hub_button(true, slab.x + 8.0, slab.y + 8.0);
+        m.hub_button(false, slab.x + 8.0, slab.y + 8.0);
+        for _ in 0..colour + 2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(m.mods.hub.as_ref().unwrap().picker().is_some());
+        key(&mut m, SCANCODE_DOWN, false, false);
+        let darker = m.mods.profile.state(0).values[colour] as u32;
+        assert_ne!(darker, grey);
+        m.save_at_exit();
+        assert_eq!(m.settings.settings.recent_colours, [darker, grey]);
     }
 
     #[test]

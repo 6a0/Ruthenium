@@ -2019,7 +2019,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
     }
 
-    menu.save_settings();
+    menu.save_at_exit();
     // A route's record, and how it ended.
     let mut failed = false;
     if let Some(c) = &reload_check {

@@ -1944,6 +1944,13 @@ impl Menu {
         self.set_setting(Row::Fullscreen, usize::from(on));
     }
 
+    /// The client quits: what is still open counts as done (a colour picker's colour as
+    /// picked), then everything is saved.
+    pub fn save_at_exit(&mut self) {
+        self.mods_pickers_quit();
+        self.save_settings();
+    }
+
     /// Saves the settings and the HUD profile if they changed.
     pub fn save_settings(&mut self) {
         self.settings.save();
