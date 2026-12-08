@@ -213,6 +213,17 @@ impl ChatOptions {
         }
     }
 
+    /// The colour behind text other than the chat's (`Options.getBackgroundColor(int)`,
+    /// Options.java:1532-1534): its own `default` while the option is for the chat only,
+    /// else black as dark as Text Background Opacity (`ARGB.colorFromFloat`).
+    pub fn background_colour(&self, default: u32) -> u32 {
+        if self.background_everywhere {
+            ((self.background.clamp(0.0, 1.0) as f32 * 255.0).floor() as u32) << 24
+        } else {
+            default
+        }
+    }
+
     /// `ChatComponent.defaultUnfocusedPct`: 90 units, ten lines.
     pub const DEFAULT_UNFOCUSED: f64 = 70.0 / 160.0;
 
@@ -1283,6 +1294,19 @@ mod tests {
             c: std::sync::Arc::new(c),
             ..Stack::empty()
         }
+    }
+
+    #[test]
+    fn the_chat_boxs_ground_follows_text_background_everywhere() {
+        // Options.java:1532-1534: the default while the option is for the chat only.
+        let mut o = ChatOptions {
+            background: 0.8,
+            ..ChatOptions::default()
+        };
+        assert_eq!(o.background_colour(0x8000_0000), 0x8000_0000);
+        o.background_everywhere = true;
+        // `ARGB.colorFromFloat`: floor(0.8 * 255) = 204.
+        assert_eq!(o.background_colour(0x8000_0000), 204 << 24);
     }
 
     #[test]

@@ -1434,8 +1434,10 @@ impl HudLayout {
         let (width, height) = (v.width, v.height);
         let o = &v.options.chat;
         let chat_wrap = ChatGeometry::of(o, height).map_or(i32::MAX, |g| g.wrap);
+        // (`getBackgroundColor(0x80000000)`, ChatScreen.java:275: Text Background.)
+        let ground = o.background_colour(CHAT_INPUT_GROUND);
         self.over
-            .fill(2, height - 14, width - 2, height - 2, CHAT_INPUT_GROUND);
+            .fill(2, height - 14, width - 2, height - 2, ground);
         let parts = v.extras.map(|e| e.parts).unwrap_or_default();
         let decor = ChatDecor::of(parts.chat.as_ref(), w.font);
         // (The Chat module's longer history; never less than vanilla's.)
