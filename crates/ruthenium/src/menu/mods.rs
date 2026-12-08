@@ -2216,6 +2216,7 @@ impl Menu {
         // allows it, which the session knows first).
         session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));
         session.precise_ping_clock(ruthenium_platform::nano_time());
+        session.hits_sound_set(ruthenium_mods::hit_sounds(profile, &world_gate));
     }
 }
 

@@ -208,6 +208,28 @@ mod tests {
     }
 
     #[test]
+    fn the_third_person_from_behind_marks_hits_too_but_not_from_in_front() {
+        let first = marked(&record(100, true, false), 0.5, None);
+        assert!(first.is_empty(), "the module off");
+        let shown = marked(
+            &record(100, true, false),
+            0.5,
+            Some(HitMarkerStyle::default()),
+        );
+        let behind = HudRecord {
+            first_person: false,
+            ..record(100, true, false)
+        };
+        assert_eq!(marked(&behind, 0.5, Some(HitMarkerStyle::default())), shown);
+        let front = HudRecord {
+            camera_front: true,
+            ..behind
+        };
+        assert!(marked(&front, 0.5, Some(HitMarkerStyle::default())).is_empty());
+        assert!(!shown.is_empty());
+    }
+
+    #[test]
     fn four_strokes_about_the_middle_while_the_hit_is_new() {
         let style = HitMarkerStyle {
             fade: false,

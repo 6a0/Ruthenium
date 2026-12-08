@@ -405,6 +405,8 @@ struct FrameInput {
     /// Vanilla's clock (`System.nanoTime`) as the client read it this frame, for the
     /// Precise Ping module's requests.
     precise_ping_clock: Option<i64>,
+    /// The Hit Indicator's sounds, when they were set this frame.
+    hit_sounds: Option<crate::hits::HitSounds>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -1038,6 +1040,12 @@ impl Session {
         lock(&self.input).precise_ping_clock = Some(nanos);
     }
 
+    /// Which of the player's own hits the Hit Indicator sounds (none while it is off or
+    /// the server turns it off).
+    pub fn hits_sound_set(&self, sounds: crate::hits::HitSounds) {
+        lock(&self.input).hit_sounds = Some(sounds);
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -1309,6 +1317,8 @@ struct Game {
     /// When the connection's thread read the pong being handled (`handlePongResponse`
     /// runs there).
     pong_read: Option<Instant>,
+    /// Which of the player's own hits make a sound.
+    hit_sounds: crate::hits::HitSounds,
     /// F3 + I's query to the server and what its answer makes (`DebugQueryHandler`).
     debug_queries: debug_keys::DebugQueries,
 }
@@ -1573,6 +1583,7 @@ impl Game {
             ping_meter: crate::precise_ping::PingMeter::default(),
             ping_clock: None,
             pong_read: None,
+            hit_sounds: crate::hits::HitSounds::default(),
             debug_queries: debug_keys::DebugQueries::default(),
         }
     }
@@ -2159,6 +2170,7 @@ impl Game {
                 }
                 f.hud.fill(hud, p, hardcore, left_handed, target_alive);
                 f.hud.first_person = camera_type.is_first_person();
+                f.hud.camera_front = camera_type.is_mirrored();
                 f.hud.ping = ping;
                 f.hud.tick_rate = w.tick_rate_manager.tick_rate();
                 f.hud.reduced_debug_info = reduced_debug_info;
@@ -2362,6 +2374,9 @@ impl Game {
             }
             self.precise_ping = on;
         }
+        if let Some(sounds) = input.hit_sounds {
+            self.hit_sounds = sounds;
+        }
         // (Taken once: the two clocks run alike, and the requests' numbers keep apart.)
         if let Some(nanos) = input.precise_ping_clock
             && self.ping_clock.is_none()
@@ -2494,6 +2509,26 @@ impl Game {
             loaded: w.loaded,
         });
         *lock(&self.view) = view;
+    }
+
+    /// A sound at `position`: one of an attack the server took where the player stands
+    /// may be a stronger hit of its own within the target's invulnerable ticks, which
+    /// sends no damage event (see `crate::hits`).
+    fn hits_attack_sound(&mut self, event: &play::SoundEventRef, position: [i32; 3]) {
+        // (Where the server has the player: as far behind as the connection's lag.)
+        const REACH: f64 = 2.0;
+        let Some(w) = &self.world else { return };
+        let at = crate::sound::packet_position(position);
+        let near = (0..3)
+            .map(|i| (at[i] - w.player.position[i]).powi(2))
+            .sum::<f64>()
+            <= REACH * REACH;
+        let taken = near
+            && crate::sound::event_name(event)
+                .is_some_and(|n| crate::hits::ATTACK_SOUNDS.contains(&n.as_ref()));
+        if taken && self.hud.hits.attack_taken(self.hud.ticks()) && self.hit_sounds.hits {
+            self.sounds.hits_hit(&w.player);
+        }
     }
 
     /// Vanilla's millisecond clock (`Util.getMillis`).
@@ -4229,7 +4264,12 @@ impl Game {
                 self.particle_entity_event(entity_id, event);
                 self.event_entity_event(entity_id, event);
                 if event == crate::sound::ENTITY_EVENT_DEATH {
-                    self.hud.hits.died(entity_id, self.hud.ticks());
+                    let died = self.hud.hits.died(entity_id, self.hud.ticks());
+                    if self.hit_sounds.kill(died)
+                        && let Some(w) = &self.world
+                    {
+                        self.sounds.hits_kill(&w.player);
+                    }
                 }
                 if let Some(w) = &self.world
                     && event == crate::sound::ENTITY_EVENT_DEATH
@@ -4371,7 +4411,17 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     let tick = self.hud.ticks();
                     let own = w.player.entity_id;
+                    let before = self.hud.hits;
                     (self.hud.hits).damage_event(own, tick, entity_id, cause, direct, thorns);
+                    // The Hit Indicator's sound for a hit of the player's.
+                    let player = ruthenium_data::v26_3::registries::EntityType::Player as i32;
+                    let on_player = w
+                        .entities
+                        .get(entity_id)
+                        .is_some_and(|e| e.entity_type == player);
+                    if self.hit_sounds.hit(&before, &self.hud.hits, on_player) {
+                        self.sounds.hits_hit(&w.player);
+                    }
                     if entity_id == w.player.entity_id {
                         w.player.handle_damage_event();
                         self.sounds.hurt(&w.player, &effects);
@@ -4551,9 +4601,11 @@ impl Game {
                 volume,
                 pitch,
                 seed,
-            } => self
-                .sounds
-                .sound(&event, source, position, volume, pitch, seed),
+            } => {
+                self.hits_attack_sound(&event, position);
+                self.sounds
+                    .sound(&event, source, position, volume, pitch, seed)
+            }
             play::Clientbound::SoundEntity {
                 event,
                 source,
@@ -5689,6 +5741,50 @@ mod tests {
         let f = r.frame(1);
         assert!(f.hud.hits.last_hurt.is_some());
         assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 0);
+    }
+
+    /// A stronger hit within the target's invulnerable ticks sends no damage event, but
+    /// its attack's sound where the player stands: one more hit; a sweep's targets are
+    /// one.
+    #[test]
+    fn an_attacks_sound_where_the_player_stands_is_a_stronger_hit() {
+        use ruthenium_data::v26_3::registries::SoundEvent;
+        let mut r = start(None);
+        let f = r.frame(10);
+        let (me, zombie) = (f.player.entity_id, f.player.entity_id + 100);
+        let feet = f.player.position;
+        let hit = |entity_id| play::Clientbound::DamageEvent {
+            entity_id,
+            source_type: 0,
+            cause: me,
+            direct: me,
+        };
+        let sound = |event: SoundEvent, away: f64| play::Clientbound::Sound {
+            event: play::SoundEventRef::Registry(event as i32),
+            source: 7,
+            position: [feet[0] + away, feet[1], feet[2]].map(|v| (v * 8.0) as i32),
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        };
+        // A sweep: three hurt at once, one attack; its sound follows.
+        for e in [zombie, zombie + 1, zombie + 2] {
+            r.packet(hit(e));
+        }
+        r.packet(sound(SoundEvent::EntityPlayerAttackSweep, 0.0));
+        let f = r.frame(1);
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 1);
+        // Three ticks on: someone's attack ten blocks off, a hit that did nothing, and
+        // then the player's own stronger hit.
+        r.frame(150);
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, 10.0));
+        r.packet(sound(SoundEvent::EntityPlayerAttackNodamage, 0.0));
+        let f = r.frame(1);
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 1);
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, 0.5));
+        let f = r.frame(1);
+        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 2);
+        assert_eq!(f.hud.hits.last_melee.map(|l| l.target), Some(zombie + 2));
     }
 
     /// The death screen's Title Screen puts the quit confirmation in its place, its

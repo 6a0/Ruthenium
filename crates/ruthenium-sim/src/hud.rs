@@ -283,6 +283,9 @@ pub struct HudRecord {
     /// The camera is in the eyes (`CameraType.isFirstPerson`): the crosshair is drawn only
     /// then (`Hud.extractCrosshair`).
     pub first_person: bool,
+    /// The camera looks at the player from in front (`CameraType.isMirrored`): the
+    /// middle of the screen is not where the player looks.
+    pub camera_front: bool,
     pub hardcore: bool,
     pub health: f32,
     /// The `max_health` attribute's value.
@@ -358,6 +361,7 @@ impl Default for HudRecord {
             survival: false,
             spectator: false,
             first_person: true,
+            camera_front: false,
             hardcore: false,
             health: 0.0,
             max_health: 20.0,

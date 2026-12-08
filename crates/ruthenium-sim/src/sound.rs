@@ -957,6 +957,37 @@ impl GameSounds {
         self.player(player, hurt_sound(effects), 1.0, pitch);
     }
 
+    /// The Hit Indicator's sound for a hit of the player's the server took: vanilla's own
+    /// ding for its arrows' hits on players, as `handleGameEvent` plays it
+    /// (ClientPacketListener.java:1586).
+    pub fn hits_hit(&mut self, player: &LocalPlayer) {
+        let p = player.position;
+        let at = [p[0], player.eye_position()[1], p[2]];
+        self.local_at(
+            "minecraft:entity.arrow.hit_player",
+            SoundSource::Players,
+            0.18,
+            0.45,
+            at,
+            false,
+        );
+    }
+
+    /// The Hit Indicator's sound for a kill of the player's: an experience orb's pickup,
+    /// louder than a pickup's and at its middle pitch.
+    pub fn hits_kill(&mut self, player: &LocalPlayer) {
+        let p = player.position;
+        let at = [p[0], player.eye_position()[1], p[2]];
+        self.local_at(
+            "minecraft:entity.experience_orb.pickup",
+            SoundSource::Players,
+            0.3,
+            1.0,
+            at,
+            false,
+        );
+    }
+
     /// Entity event 3 for the local player: its death sound.
     pub fn death(&mut self, player: &LocalPlayer) {
         let pitch = self.pitch(Pitch::Spread(1.0, 0.2));

@@ -3,7 +3,7 @@
 //! Neither guesses a hit from the player's clicks, and neither does anything: they only
 //! show what the server said.
 
-use ruthenium_sim::hits::COMBO_TIMEOUTS;
+use ruthenium_sim::hits::{COMBO_TIMEOUTS, HitSounds};
 use ruthenium_ui::hud::{
     HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
 };
@@ -121,6 +121,7 @@ const MARKER_KILL_COLOUR: usize = 5;
 const MARKER_DURATION: usize = 6;
 const MARKER_FADE: usize = 7;
 const MARKER_RANGED: usize = 8;
+const MARKER_SOUND: usize = 9;
 
 /// How long it shows, in milliseconds (a tick is 50).
 const MARKER_DURATIONS: Kind = Kind::Slider {
@@ -166,7 +167,7 @@ impl HudModule for HitIndicator {
         Placement::new(Anchor::Centre, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 9] = [
+        const SETTINGS: [SettingDef; 10] = [
             SettingDef {
                 key: "gap",
                 label: "Gap",
@@ -215,6 +216,17 @@ impl HudModule for HitIndicator {
                 "Your arrows', tridents' and explosions' hits too, not only your attacks",
                 true,
             ),
+            SettingDef::choice(
+                "sound",
+                "Sound",
+                "The game's own: an arrow's ding, an orb for a kill",
+                &[
+                    ("off", "Off"),
+                    ("hits", "Hits"),
+                    ("kills", "Kills"),
+                    ("both", "Both"),
+                ],
+            ),
         ];
         &SETTINGS
     }
@@ -247,6 +259,29 @@ pub fn hit_marker_style(profile: &Profile, gate: &Gate<'_>) -> Option<HitMarkerS
         fade: value(MARKER_FADE) != 0,
         melee_only: value(MARKER_RANGED) == 0,
     })
+}
+
+/// Which hits the Hit Indicator sounds while it is on (none while it is off or the
+/// server turns it off); the HUD hidden does not quiet it.
+pub fn hit_sounds(profile: &Profile, gate: &Gate<'_>) -> HitSounds {
+    let Some(i) = MODULES.iter().position(|m| m.id() == HitIndicator.id()) else {
+        return HitSounds::default();
+    };
+    let state = profile.state(i);
+    let shown = Gate {
+        hud_hidden: false,
+        ..*gate
+    };
+    if hidden(&HitIndicator, state.enabled, &shown).is_some() {
+        return HitSounds::default();
+    }
+    let value = |i: usize| state.values.get(i).copied().unwrap_or(0);
+    let sound = value(MARKER_SOUND);
+    HitSounds {
+        hits: sound == 1 || sound == 3,
+        kills: sound == 2 || sound == 3,
+        ranged: value(MARKER_RANGED) != 0,
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +398,30 @@ mod tests {
             ..gate(&open)
         };
         assert_eq!(hit_marker_style(&p, &f1), None);
+        // Its sounds: none by default; as set, with its Ranged Hits; the HUD hidden
+        // keeps them, the server's no does not.
+        p.state_mut(i).values = defaults(&HitIndicator);
+        assert_eq!(
+            hit_sounds(&p, &gate(&open)),
+            HitSounds {
+                ranged: true,
+                ..HitSounds::default()
+            }
+        );
+        p.state_mut(i).values[MARKER_SOUND] = 3;
+        p.state_mut(i).values[MARKER_RANGED] = 0;
+        let both = HitSounds {
+            hits: true,
+            kills: true,
+            ranged: false,
+        };
+        assert_eq!(hit_sounds(&p, &f1), both);
+        p.state_mut(i).values[MARKER_SOUND] = 2;
+        let kills = hit_sounds(&p, &gate(&open));
+        assert!(kills.kills && !kills.hits);
+        assert_eq!(hit_sounds(&p, &gate(&strict)), HitSounds::default());
+        p.state_mut(i).enabled = false;
+        assert_eq!(hit_sounds(&p, &gate(&open)), HitSounds::default());
     }
 
     #[test]

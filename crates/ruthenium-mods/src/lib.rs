@@ -42,7 +42,7 @@ pub use module::{ClockLocale, DateOrder, JoinedServer, LocalTime, search_modules
 pub use module::{ShownWhen, module_conditions, module_note, setting_conditions, setting_shown};
 pub use modules::container_preview::container_preview_style;
 pub use modules::hitboxes::{HitboxStyle, hitbox_style};
-pub use modules::hits::hit_marker_style;
+pub use modules::hits::{hit_marker_style, hit_sounds};
 pub use modules::info::server_icon_wanted;
 pub use modules::interface::chat_keep;
 pub use modules::nametags::{NametagStyle, NickHide, nametag_style, nick_hider};

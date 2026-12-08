@@ -753,12 +753,18 @@ impl HudLayout {
     /// what it can open, which is not worked out yet: it has none.
     fn crosshair(&mut self, s: &HudSprites, v: &HudView<'_>) {
         let h = v.hud;
+        // Ruthenium's Hit Indicator module, over the crosshair; in the third person too
+        // from behind, where the middle of the screen is still on the player's line of
+        // sight (the camera backs off along it), not from in front.
+        if !h.spectator
+            && v.options.crosshair
+            && !h.camera_front
+            && let Some(style) = &v.options.hit_marker
+        {
+            hit_marker::draw(style, v, &mut self.under);
+        }
         if h.spectator || !h.first_person || !v.options.crosshair {
             return;
-        }
-        // Ruthenium's Hit Indicator module, over the crosshair.
-        if let Some(style) = &v.options.hit_marker {
-            hit_marker::draw(style, v, &mut self.under);
         }
         let (t, list) = (s.texture, &mut self.crosshair);
         // Ruthenium's Crosshair module, in place of the game's picture.
