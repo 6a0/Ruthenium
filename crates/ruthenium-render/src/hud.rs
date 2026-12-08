@@ -477,6 +477,8 @@ pub(crate) struct Hud {
     /// The decorations' sprites, and whether maps are drawn at all (`--map-pictures`).
     map_decorations: Option<ruthenium_ui::hud::MapDecorationSprites>,
     map_pictures: bool,
+    /// F3 + F4's game mode switcher, while it is open.
+    game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
 }
 
 /// An item a menu shows over the world: the stack, the square it fills (pixels from the
@@ -690,6 +692,17 @@ impl Hud {
             map_ready: Vec::new(),
             map_decorations: None,
             map_pictures: true,
+            game_mode_switcher: None,
+        }
+    }
+
+    /// F3 + F4's game mode switcher for this frame (`None`: it is not open).
+    pub fn game_mode_switcher_set(
+        &mut self,
+        view: Option<&ruthenium_ui::hud::GameModeSwitcherView>,
+    ) {
+        if self.game_mode_switcher.as_ref() != view {
+            self.game_mode_switcher = view.cloned();
         }
     }
 
@@ -1313,6 +1326,63 @@ impl Hud {
             s.front_items = models.take_gui_items();
             s.front_over.clear();
             s.front_glyphs = models.gui_over(&s.front, textures, &mut s.front_over);
+            s.shown = true;
+        }
+        // F3 + F4's game mode switcher, where a container screen would be (it opens
+        // only over the world).
+        if container.is_none()
+            && let Some(view) = &self.game_mode_switcher
+        {
+            let background = self
+                .containers
+                .iter()
+                .find(|(n, _)| n == ruthenium_ui::hud::GAME_MODE_SWITCHER_BACKGROUND)
+                .map(|(_, t)| *t)
+                .filter(|t| textures.is_ready(*t))
+                .map(TextureId::index);
+            let nick = self.memory.nick();
+            let s = self.screen.get_or_insert_with(|| {
+                let mut s = Screen::default();
+                s.memory.nick_set(nick);
+                Box::new(s)
+            });
+            let draw = ruthenium_ui::hud::GameModeSwitcherDraw {
+                view,
+                width: scale.width as i32,
+                height: scale.height as i32,
+                background,
+            };
+            let lang = WithKeys {
+                lang: models.lang(),
+                keys,
+            };
+            s.layout.game_mode_switcher(
+                sprites,
+                models.font(),
+                &lang,
+                &mut s.memory,
+                &draw,
+                &mut s.stacks,
+            );
+            s.front.clear();
+            s.player = GuiPlayer::default();
+            s.gui_book = GuiPlayer::default();
+            s.gui_entity = GuiPlayer::default();
+            s.gui_banner = GuiBanner::default();
+            models.gather_gui_items(
+                &s.layout.items,
+                &s.stacks,
+                scale.scale as f32,
+                None,
+                block_atlas,
+                textures,
+            );
+            s.items = models.take_gui_items();
+            s.over.clear();
+            s.glyphs = models.gui_over(&s.layout, textures, &mut s.over);
+            s.front_items = GuiItems::default();
+            s.front_over.clear();
+            s.front_glyphs = 0;
             s.shown = true;
         }
         self.dialog_alone = false;

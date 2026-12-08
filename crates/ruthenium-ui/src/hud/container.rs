@@ -212,6 +212,8 @@ pub const BACKGROUNDS: &[&str] = &[
     work::BACKGROUNDS[4],
     work::BACKGROUNDS[5],
     work::BACKGROUNDS[6],
+    // F3 + F4's game mode switcher's.
+    super::GAME_MODE_SWITCHER_BACKGROUND,
 ];
 
 fn translated(key: &str) -> Arc<Tag> {

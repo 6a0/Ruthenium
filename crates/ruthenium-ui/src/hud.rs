@@ -15,6 +15,7 @@ mod container;
 mod crosshair;
 pub mod dialog;
 mod extras;
+mod game_mode_switcher;
 mod hit_marker;
 mod parts;
 mod saturation;
@@ -40,6 +41,9 @@ pub use self::crosshair::{
     CrosshairStyle, IndicatorStyle,
 };
 pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
+pub use self::game_mode_switcher::{
+    GAME_MODE_SWITCHER_BACKGROUND, GameModeSwitcherDraw, GameModeSwitcherView,
+};
 pub use self::hit_marker::{
     HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
 };
@@ -317,6 +321,8 @@ pub struct HudSprites {
     saturation_rim: SaturationRim,
     container: self::container::ContainerSprites,
     dialog: self::dialog::DialogSprites,
+    /// F3 + F4's switcher's slot and its frame.
+    game_mode_switcher: [SpriteInfo; 2],
 }
 
 impl HudSprites {
@@ -377,6 +383,7 @@ impl HudSprites {
             saturation_rim: SaturationRim::default(),
             container: self::container::ContainerSprites::with(&s),
             dialog: self::dialog::DialogSprites::with(&s),
+            game_mode_switcher: self::game_mode_switcher::SPRITES.map(s),
         }
     }
 

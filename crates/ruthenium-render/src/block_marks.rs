@@ -154,6 +154,9 @@ pub(crate) struct BlockMarks {
     lines: Vec<[[f32; 3]; 2]>,
     /// Extra depth-tested world lines drawn before translucent terrain (e.g. entity hitboxes).
     extra_lines: Vec<crate::hitboxes::ExtraLine>,
+    /// World lines drawn over everything after the translucent terrain (F3 + G's
+    /// section box, an always-on-top gizmo's).
+    on_top_lines: Vec<crate::hitboxes::ExtraLine>,
     /// The boxes of its shape, each its two corners from the camera, while they are
     /// filled.
     boxes: Vec<[[f32; 3]; 2]>,
@@ -192,6 +195,7 @@ impl BlockMarks {
             overlay: None,
             lines: Vec::new(),
             extra_lines: Vec::new(),
+            on_top_lines: Vec::new(),
             boxes: Vec::new(),
             outline_translucent: false,
             width: 2.5,
@@ -219,6 +223,16 @@ impl BlockMarks {
     pub fn set_extra_lines(&mut self, lines: impl FnOnce(&mut Vec<crate::hitboxes::ExtraLine>)) {
         self.extra_lines.clear();
         lines(&mut self.extra_lines);
+    }
+
+    /// F3 + G's chunk borders for this frame: `gather` adds to the extra depth-tested
+    /// lines (after [`Self::set_extra_lines`]) and to the lines over everything.
+    pub fn chunk_borders_set(
+        &mut self,
+        gather: impl FnOnce(&mut Vec<crate::hitboxes::ExtraLine>, &mut Vec<crate::hitboxes::ExtraLine>),
+    ) {
+        self.on_top_lines.clear();
+        gather(&mut self.extra_lines, &mut self.on_top_lines);
     }
 
     /// Mutable access to the extra depth-tested world lines for this frame.
@@ -250,6 +264,7 @@ impl BlockMarks {
     pub fn gather_nothing(&mut self) {
         self.lines.clear();
         self.extra_lines.clear();
+        self.on_top_lines.clear();
         self.boxes.clear();
         self.cracks.iter_mut().for_each(Vec::clear);
         self.records = None;
@@ -382,6 +397,12 @@ impl BlockMarks {
         (cracks, outline, extra)
     }
 
+    /// Whether the lines over everything are drawn `when`: after the translucent
+    /// terrain, as vanilla's always-on-top gizmos come after its level's features.
+    fn chunk_borders_on_top_at(&self, when: When) -> bool {
+        when == When::AfterTranslucent && !self.on_top_lines.is_empty()
+    }
+
     /// Draws what of the gathered is drawn `when`, into `pass`, in `fog`; `size` is the
     /// target's, in pixels.
     ///
@@ -400,7 +421,8 @@ impl BlockMarks {
         when: When,
     ) {
         let (cracks, outline, extra) = self.plan(when);
-        if cracks.is_none() && !outline && !extra {
+        let on_top = self.chunk_borders_on_top_at(when);
+        if cracks.is_none() && !outline && !extra && !on_top {
             return;
         }
         let records = match self.records {
@@ -523,6 +545,27 @@ impl BlockMarks {
                 // SAFETY: the push constants are outline.vert's and the records they
                 // point at were written just above; PipelineId::Outline is always depth-tested.
                 unsafe { pass.draw(PipelineId::Outline.index(), &push(first), 6, count as u32) };
+            }
+        }
+        if on_top {
+            let count = self.on_top_lines.len().min(room(frame_data, LINE.bytes()));
+            if let Some((first, bytes)) = frame_data
+                .alloc(count as u32 * LINE.words(), 4)
+                .filter(|_| count > 0)
+            {
+                for (line, record) in self.on_top_lines.iter().zip(bytes.as_chunks_mut::<32>().0) {
+                    write_line(record, &line.ends, line.width, line.abgr);
+                }
+                // SAFETY: as the extra lines'; PipelineId::OutlineThrough ignores the
+                // depth, so these lie over everything drawn before them.
+                unsafe {
+                    pass.draw(
+                        PipelineId::OutlineThrough.index(),
+                        &push(first),
+                        6,
+                        count as u32,
+                    )
+                };
             }
         }
     }
@@ -792,6 +835,32 @@ mod tests {
         // Beyond what a section's vertices reach there is nothing.
         slanted.positions[0] = [40.0, 0.0, 0.0];
         assert!(crack_words(&slanted, [0.0; 3], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn chunk_borders_add_to_the_extra_lines_and_draw_their_box_after_translucent() {
+        let mut marks = BlockMarks::new([None; STAGES]);
+        let line = |w| crate::hitboxes::ExtraLine {
+            ends: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            width: w,
+            abgr: 0xFFFF_FFFF,
+        };
+        marks.set_extra_lines(|out| out.push(line(1.0)));
+        marks.chunk_borders_set(|lines, on_top| {
+            lines.push(line(2.0));
+            on_top.push(line(3.0));
+        });
+        assert_eq!(marks.extra_lines, [line(1.0), line(2.0)]);
+        assert_eq!(marks.on_top_lines, [line(3.0)]);
+        assert!(!marks.chunk_borders_on_top_at(When::Solid));
+        assert!(!marks.chunk_borders_on_top_at(When::BeforeTranslucent));
+        assert!(marks.chunk_borders_on_top_at(When::AfterTranslucent));
+        // Off the next frame, and nothing drawn when nothing is.
+        marks.chunk_borders_set(|_, _| {});
+        assert!(!marks.chunk_borders_on_top_at(When::AfterTranslucent));
+        marks.chunk_borders_set(|_, on_top| on_top.push(line(3.0)));
+        marks.gather_nothing();
+        assert!(marks.on_top_lines.is_empty());
     }
 
     #[test]

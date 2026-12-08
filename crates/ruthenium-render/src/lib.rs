@@ -8,6 +8,7 @@ mod backdrop;
 pub mod block_entity;
 mod block_marks;
 mod check_pass;
+pub mod chunk_borders;
 pub mod clouds;
 #[cfg(test)]
 mod clouds_golden;
@@ -717,6 +718,10 @@ pub struct Renderer {
     block_overlay: Option<BlockOverlay>,
     /// The Hitboxes module's style, while it is on (and allowed by reducedDebugInfo).
     hitbox_style: Option<HitboxStyle>,
+    /// F3 + G's chunk borders are drawn.
+    chunk_borders: bool,
+    /// F3 + F4's game mode switcher, while it is open over the world.
+    game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
     show_hand: bool,
     view_options: ViewOptions,
@@ -886,6 +891,8 @@ impl Renderer {
             high_contrast_outline: false,
             block_overlay: None,
             hitbox_style: None,
+            chunk_borders: false,
+            game_mode_switcher: None,
             show_hand: true,
             view_options: ViewOptions::default(),
             hud: None,
@@ -1440,6 +1447,19 @@ impl Renderer {
     /// The Hitboxes module's style (`None`: off or hidden by `reducedDebugInfo`).
     pub fn set_hitbox_style(&mut self, style: Option<HitboxStyle>) {
         self.hitbox_style = style;
+    }
+
+    /// Whether F3 + G's chunk borders are drawn (`DebugRenderer`'s `ChunkBorderRenderer`).
+    pub fn set_chunk_borders(&mut self, on: bool) {
+        self.chunk_borders = on;
+    }
+
+    /// F3 + F4's game mode switcher, drawn over the HUD while it is open.
+    pub fn set_game_mode_switcher(
+        &mut self,
+        view: Option<ruthenium_ui::hud::GameModeSwitcherView>,
+    ) {
+        self.game_mode_switcher = view;
     }
 
     /// First-person overlay tweaks (low fire, low shield, small totem pop).
@@ -2585,6 +2605,23 @@ impl Renderer {
             } else {
                 marks.set_extra_lines(|_| {});
             }
+            // F3 + G's, about the section the camera's entity is in (its position as of
+            // the tick, `blockPosition`).
+            let borders = self.chunk_borders.then(|| {
+                let at = w
+                    .frame
+                    .camera_entity
+                    .and_then(|id| w.frame.entities.iter().find(|e| e.id == id))
+                    .map_or(w.frame.player.position, |e| e.position);
+                let dims = w.scene.with_terrain(|t| t.dims());
+                chunk_borders::ChunkBorders::at(at, dims.min_section, dims.sections)
+            });
+            let forward = w.camera.axes()[0];
+            marks.chunk_borders_set(|lines, on_top| {
+                if let Some(b) = borders {
+                    b.gather(w.camera.position, forward, lines, on_top);
+                }
+            });
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
         }
         if let (Some(w), Some(seen), Some(renderer), Some(models)) =
@@ -2652,6 +2689,7 @@ impl Renderer {
                     .scene
                     .with_terrain(|t| hud::EyeLight::at_eyes(t, w.frame, look.sky_darken));
                 hud.set_gui_entities(self.show_gui_entities);
+                hud.game_mode_switcher_set(self.game_mode_switcher.as_ref());
                 hud.gather(
                     w.frame,
                     w.partial_tick,
