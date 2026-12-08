@@ -88,6 +88,7 @@ mod containers;
 mod creative;
 mod dialogs;
 mod enchant_book;
+mod game_mode_switcher;
 mod music;
 mod options;
 mod perspective;
@@ -360,6 +361,10 @@ struct FrameInput {
     /// were set this frame; and the option as the debug key changed it.
     tooltip_options: Option<(bool, bool)>,
     tooltip_announce: Option<bool>,
+    /// F3 + F4's switcher closed on a game mode, and the debug keys' lines for the chat
+    /// (their translation keys), this frame.
+    game_mode_switch: Option<i32>,
+    debug_feedback: Vec<&'static str>,
     /// The Particles option and the particles' development switch, when set this frame.
     particles: Option<(ruthenium_protocol::packets::ParticleStatus, bool)>,
     /// The options were saved this frame: what the server is to be told of them.
@@ -1381,6 +1386,7 @@ impl World {
         // `handleLogin`: the game mode's abilities.
         let mut player = LocalPlayer::new();
         player.set_game_type(spawn.game_type);
+        player.previous_game_type = spawn.previous_game_type;
         World {
             dimension: spawn.dimension.clone(),
             player,
@@ -2034,6 +2040,8 @@ impl Game {
                 s.sprinting = p.sprinting;
                 s.flying = p.abilities.flying;
                 s.game_type = p.game_type();
+                s.previous_game_type = p.previous_game_type;
+                s.permission_level = p.permission_level;
                 s.health = p.health;
                 s.food = p.food;
                 s.selected_slot = p.inventory.selected;
@@ -2234,6 +2242,7 @@ impl Game {
             self.fov_causes = causes;
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
+        self.game_mode_switcher_input(input.game_mode_switch, &input.debug_feedback);
         if let Some((status, on)) = input.particles {
             self.particle_options(status, on);
         }
@@ -3359,6 +3368,7 @@ impl Game {
                 w.player.portal.cooldown = spawn.portal_cooldown;
                 self.sounds.instance_player_replaced();
                 w.player.set_game_type(spawn.game_type);
+                w.player.previous_game_type = spawn.previous_game_type;
                 // The new player, with no effects of its own, is the camera's
                 // (ClientPacketListener.java:1284, 1308).
                 self.camera_state.post_effects.clear();
@@ -3439,9 +3449,9 @@ impl Game {
             play::Clientbound::GameEvent { event, param } => {
                 if let Some(w) = &mut self.world {
                     match event {
-                        GAME_EVENT_CHANGE_GAME_MODE => {
-                            w.player.set_game_type((param + 0.5).floor() as i32)
-                        }
+                        GAME_EVENT_CHANGE_GAME_MODE => w
+                            .player
+                            .set_game_type_noting_previous((param + 0.5).floor() as i32),
                         GAME_EVENT_IMMEDIATE_RESPAWN => w.player.show_death_screen = param == 0.0,
                         GAME_EVENT_LEVEL_CHUNKS_LOAD_START => {
                             if let Some(l) = &mut w.load {

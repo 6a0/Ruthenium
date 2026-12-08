@@ -726,6 +726,10 @@ pub struct LocalPlayer {
     /// The client's game mode (`MultiPlayerGameMode.localPlayerMode`): the abilities
     /// follow it, and in spectator mode the player always flies.
     game_type: i32,
+    /// The game mode the player was in before (`previousLocalPlayerMode`): the login's
+    /// or the respawn's word for it, or the one a change of game mode left; the game
+    /// mode switcher opens on it.
+    pub previous_game_type: Option<i32>,
     /// `isSpectator`: the player list's game mode for this player, which can lag
     /// behind [`Self::game_type`]. Spectators go through everything.
     pub spectator: bool,
@@ -983,6 +987,7 @@ impl LocalPlayer {
             removed: false,
             show_death_screen: true,
             game_type: play::SURVIVAL,
+            previous_game_type: None,
             spectator: false,
             creative: false,
             permission_level: 0,
@@ -1158,6 +1163,7 @@ impl LocalPlayer {
         p.creative = self.creative;
         p.show_death_screen = self.show_death_screen;
         p.set_game_type(self.game_type);
+        p.previous_game_type = self.previous_game_type;
         // (An option, not the player's: the new player still has Auto-Jump on until it
         // first sends its position.)
         p.auto_jump = self.auto_jump;
@@ -1183,6 +1189,15 @@ impl LocalPlayer {
     }
 
     /// `setLocalMode` (and `adjustPlayer`): the game mode and its abilities.
+    /// `setLocalMode(GameType)`: the game mode a change of game mode gives, the one the
+    /// player leaves kept as the previous one when it is another.
+    pub fn set_game_type_noting_previous(&mut self, game_type: i32) {
+        if game_type != self.game_type {
+            self.previous_game_type = Some(self.game_type);
+        }
+        self.set_game_type(game_type);
+    }
+
     pub fn set_game_type(&mut self, game_type: i32) {
         self.game_type = game_type;
         self.abilities.set_game_type(game_type);

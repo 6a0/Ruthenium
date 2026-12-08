@@ -2897,6 +2897,14 @@ pub mod play {
         })
     }
 
+    /// `ServerboundChangeGameModePacket`: the game mode the player asks for (the game
+    /// mode switcher's, F3 + F4), by its id.
+    pub fn change_game_mode(game_type: i32) -> Vec<u8> {
+        wire::packet(pl::Serverbound::ChangeGameMode.id(), |o| {
+            wire::write_varint(o, game_type)
+        })
+    }
+
     /// `ServerboundChatCommandSignedPacket`: a command with arguments the server takes as
     /// chat, each signed by name (none without a chat session).
     pub fn chat_command_signed(

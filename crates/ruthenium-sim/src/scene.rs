@@ -650,6 +650,10 @@ pub struct PlayerState {
     pub sprinting: bool,
     pub flying: bool,
     pub game_type: i32,
+    /// The game mode before (`previousLocalPlayerMode`), which F3 + F4's switcher opens on.
+    pub previous_game_type: Option<i32>,
+    /// The operator level the server gave (0 to 4), which F3 + F4's switcher asks for.
+    pub permission_level: i32,
     pub health: f32,
     pub food: i32,
     pub selected_slot: i32,
@@ -805,6 +809,8 @@ impl Frame {
                 sprinting: false,
                 flying: false,
                 game_type: 0,
+                previous_game_type: None,
+                permission_level: 0,
                 health: 0.0,
                 food: 0,
                 selected_slot: 0,
