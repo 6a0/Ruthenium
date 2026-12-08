@@ -222,7 +222,7 @@ fn restrictions_message(abilities: ChatAbilities) -> Vec<String> {
 
 /// `EntityTooltipInfo.getTooltipLines`: the name if it has one, "Type: " and the type's
 /// name, the UUID.
-fn entity_lines(id: &str, uuid: u128, name: Option<&Arc<Tag>>) -> Vec<Arc<Tag>> {
+pub(super) fn entity_lines(id: &str, uuid: u128, name: Option<&Arc<Tag>>) -> Vec<Arc<Tag>> {
     let mut lines: Vec<Arc<Tag>> = name.cloned().into_iter().collect();
     let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
     let mut kind = Compound::new();

@@ -2383,7 +2383,17 @@ impl Renderer {
             ),
             _ => (Vec::new(), false),
         };
-        self.update_post(&post::wanted(glowing, &effects), surface);
+        // A dialog's screen over the world blurs the world and the HUD under it (Menu
+        // Background Blur, from 1): the blur chain's targets too.
+        let dialog_blur = match (&world, &self.hud) {
+            (Some(_), Some(hud)) => hud.dialog_blur(),
+            _ => 0,
+        };
+        let mut asked = effects.clone();
+        if dialog_blur >= 1 {
+            asked.push(post::Effect::Blur);
+        }
+        self.update_post(&post::wanted(glowing, &asked), surface);
         // The world's work that stages uploads, before the frame's copies are recorded:
         // what changed in the level, finished meshes, new jobs.
         self.world_times = WorldTimes::default();
@@ -2732,11 +2742,23 @@ impl Renderer {
             _ => None,
         };
         let chains: Vec<Vec<post::Step>> = effects.iter().map(|e| post::chain(*e)).collect();
+        let blur_chain = (dialog_blur >= 1).then(|| post::menu_blur_chain(dialog_blur));
         let post_main = match (&view, &self.post) {
-            (Some(_), Some(p)) if !chains.is_empty() && chains.iter().all(|c| p.has(c)) => {
+            (Some(_), Some(p))
+                if (!chains.is_empty() || blur_chain.is_some())
+                    && chains.iter().chain(&blur_chain).all(|c| p.has(c)) =>
+            {
                 p.get(post::Slot::Main)
             }
             _ => None,
+        };
+        // The world and the HUD blurred under a dialog this frame: the HUD goes into the
+        // world's picture first, and the dialog's screen over the blurred picture.
+        let screen_apart = post_main.is_some() && blur_chain.is_some();
+        let hud_part = if screen_apart {
+            hud::HudPart::Screen
+        } else {
+            hud::HudPart::All
         };
         let post_size = self.post.as_ref().map_or([1.0; 2], post::Targets::size);
         let outline_push = outline.map(|t| post::copy_push(t, post_size));
@@ -2832,6 +2854,40 @@ impl Renderer {
                 }
             }
             post_copy = Some(post::copy_push(main, post_size));
+            // Under a dialog: the HUD over the world's picture, and both blurred
+            // (`GuiRenderer`'s "GUI before blur", then `processBlurEffect`); the screen
+            // goes over them in the window's pass.
+            if screen_apart
+                && let (Some(steps), Some(p)) = (&blur_chain, &self.post)
+                && let Some(swap) = p.get(post::Slot::Swap)
+            {
+                let mut pass = encoder.texture_pass_with_depth(
+                    &self.pipelines,
+                    &self.textures,
+                    swap,
+                    depth,
+                    [0.0; 4],
+                );
+                let copy = post::copy_push(main, post_size);
+                // SAFETY: as the window's pass, where the same is drawn over the world's
+                // picture; the targets are the window's size and format.
+                unsafe {
+                    pass.draw(PipelineId::PostOverWorld.index(), &copy, 3, 1);
+                    if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities) {
+                        hud.draw(
+                            &mut pass,
+                            &mut self.frame_data,
+                            seen.size,
+                            models,
+                            renderer.shared(),
+                            hud::HudPart::UnderScreen,
+                        );
+                    }
+                }
+                pass.finish();
+                p.record(&mut encoder, &self.pipelines, &self.textures, steps);
+                post_copy = Some(post::copy_push(swap, post_size));
+            }
             self.frames.zone_end(&ctx, zone);
         }
         // Off-screen passes, before the late acquire: the backdrop for this swapchain's
@@ -2897,6 +2953,7 @@ impl Renderer {
                                     seen.size,
                                     models,
                                     renderer.shared(),
+                                    hud_part,
                                 );
                             }
                         }
@@ -3132,6 +3189,7 @@ impl Renderer {
                                 seen.size,
                                 models,
                                 renderer.shared(),
+                                hud_part,
                             );
                         }
                         self.world_times.draw_ns = started.elapsed().as_nanos() as u64;

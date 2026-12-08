@@ -538,6 +538,9 @@ pub struct Menu {
     /// Development (`--chat-hover off`): the chat's text is not looked through for the
     /// pointer (no hover tooltips, no clicks on it).
     chat_hover_off: bool,
+    /// Development (`--dialog-blur off`): the world is not blurred under a dialog's
+    /// screens, whatever Menu Background Blur says.
+    dialog_blur_off: bool,
     /// The fallback fonts' revision the text was shaped with: text is shaped again when a
     /// font arrives (Unifont, read meanwhile).
     fonts_revision: u32,
@@ -765,6 +768,7 @@ impl Menu {
             chat_history: ChatHistory::default(),
             chat_drafts: Drafts::default(),
             chat_hover_off: false,
+            dialog_blur_off: false,
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
             language_screen: None,
@@ -1064,6 +1068,12 @@ impl Menu {
     /// Development: whether the chat's text is looked through for the pointer.
     pub fn set_chat_hover(&mut self, on: bool) {
         self.chat_hover_off = !on;
+    }
+
+    /// Development: whether the world is blurred under a dialog's screens (by Menu
+    /// Background Blur).
+    pub fn set_dialog_blur(&mut self, on: bool) {
+        self.dialog_blur_off = !on;
     }
 
     /// How this frame's HUD is to be drawn: over the world, and under a screen that is

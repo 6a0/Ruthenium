@@ -18,7 +18,10 @@
 use std::sync::Arc;
 
 use ruthenium_protocol::dialog::{self as d, AfterAction, ClickEvent, Dialog, Kind, Text};
+use ruthenium_protocol::text::{Active, HoverEvent};
 use ruthenium_sim::command::CommandCheck;
+use ruthenium_sim::session::Session;
+use ruthenium_ui::hud::ChatTooltip;
 use ruthenium_ui::hud::dialog::{
     DialogItem, DialogScreen, DrawContext, Outcome, ScreenKind, UiEvent, UiKey,
 };
@@ -115,6 +118,43 @@ fn translated(key: &str, args: Vec<ruthenium_protocol::nbt::Tag>) -> Text {
     Arc::new(ruthenium_protocol::nbt::Tag::Compound(c))
 }
 
+/// What vanilla draws under one of its screens (`Screen.extractBackground`), for the
+/// screens Ruthenium draws in vanilla's look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenBackground {
+    /// Nothing: the chat (`ChatScreen.extractBackground` draws none), or no screen.
+    Nothing,
+    /// In-game UI's dark gradient (`isInGameUi`: `extractTransparentBackground`): a
+    /// container screen's, drawn with it.
+    Darkened,
+    /// The world and the HUD blurred this far (`extractBlurredBackground`, Menu
+    /// Background Blur; 0: not blurred), the menu background over them: a dialog's
+    /// screens.
+    Blurred(u32),
+    /// Ruthenium's own menus and their veil.
+    Own,
+}
+
+/// What a text's hover event shows (`GuiGraphicsExtractor.componentHoverEffect`):
+/// `show_text`'s text, `show_item`'s item tooltip, `show_entity`'s lines with advanced
+/// tooltips only (F3 + H).
+fn hover_tooltip(
+    active: &Active,
+    session: Option<&Session>,
+    advanced: bool,
+) -> Option<ChatTooltip> {
+    match active.hover.as_ref()? {
+        HoverEvent::ShowText(text) => Some(ChatTooltip::Text(text.clone())),
+        HoverEvent::ShowItem(item) => session?
+            .chat_click_item_tooltip(item)
+            .map(ChatTooltip::Item),
+        HoverEvent::ShowEntity { id, uuid, name } if advanced => Some(ChatTooltip::Lines(
+            super::chat_click::entity_lines(id, *uuid, name.as_ref()),
+        )),
+        _ => None,
+    }
+}
+
 /// `Util.getPlatform().openUri`.
 fn open_uri(url: &str) {
     let opener = if cfg!(target_os = "windows") {
@@ -160,6 +200,21 @@ impl Menu {
     /// Whether a dialog's screens show.
     pub(super) fn dialog_showing(&self) -> bool {
         matches!(self.screen, Screen::Dialog)
+    }
+
+    /// What is drawn under the screen showing, as vanilla's would have it
+    /// ([`ScreenBackground`]).
+    pub(super) fn screen_background(&self) -> ScreenBackground {
+        match self.screen {
+            Screen::Dialog => ScreenBackground::Blurred(if self.dialog_blur_off {
+                0
+            } else {
+                self.settings.settings.game.menu_background_blur
+            }),
+            Screen::Container => ScreenBackground::Darkened,
+            Screen::Game | Screen::Chat(_) => ScreenBackground::Nothing,
+            _ => ScreenBackground::Own,
+        }
     }
 
     /// Whether a nether portal closes the screen of the dialogs on top
@@ -741,6 +796,12 @@ impl Menu {
         let millis = self.started.elapsed().as_millis() as i64;
         let (px, py) = self.dialog_pointer();
         let showing = self.dialog_showing();
+        let blur = match self.screen_background() {
+            ScreenBackground::Blurred(r) => r,
+            _ => 0,
+        };
+        let advanced = self.settings.settings.advanced_tooltips;
+        let session = self.session.as_ref();
         let queued = std::mem::take(&mut self.dialogs.queued);
         let outcomes = renderer.dialog_frame(|frame| {
             let Some(f) = frame else {
@@ -756,12 +817,19 @@ impl Menu {
                 out.extend(top.screen.event(e, f.font));
             }
             top.screen.pointer(px, py);
+            // The body text under the pointer: its hover event, shown over the screen.
+            let tip = top
+                .screen
+                .text_hover()
+                .and_then(|a| hover_tooltip(a, session, advanced));
+            top.screen.set_text_tooltip(tip);
             let cx = DrawContext {
                 sprites: f.sprites,
                 font: f.font,
                 lang: f.lang,
                 millis,
                 background: f.background,
+                blur,
             };
             top.screen.draw(f.layers, &cx);
             out
@@ -959,5 +1027,68 @@ mod tests {
             assert!(m.chat_click(ON, false, Instant::now()));
             assert_eq!(chat_text(&m), Some("hello"));
         }
+    }
+    #[test]
+    fn a_dialog_blurs_the_world_by_menu_background_blur_and_the_other_screens_do_not() {
+        use super::ScreenBackground::*;
+        use crate::account::Accounts;
+        use crate::settings::SettingsFile;
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        assert_eq!(m.screen_background(), Own);
+        m.open_chat(ChatMethod::Message);
+        assert_eq!(m.screen_background(), Nothing);
+        m.screen = Screen::Container;
+        assert_eq!(m.screen_background(), Darkened);
+        m.screen = Screen::Game;
+        assert_eq!(m.screen_background(), Nothing);
+        let d = ruthenium_protocol::dialog::Dialog::from_tag(
+            &ruthenium_protocol::nbt::Tag::Compound({
+                let mut c = ruthenium_protocol::nbt::Compound::new();
+                c.put(
+                    "type",
+                    ruthenium_protocol::nbt::Tag::String("notice".into()),
+                );
+                c.put("title", ruthenium_protocol::nbt::Tag::String("t".into()));
+                c
+            }),
+        )
+        .unwrap();
+        m.dialog_test_show(std::sync::Arc::new(d), false);
+        assert_eq!(m.screen_background(), Blurred(5));
+        m.settings.settings.game.menu_background_blur = 2;
+        assert_eq!(m.screen_background(), Blurred(2));
+        m.set_dialog_blur(false);
+        assert_eq!(m.screen_background(), Blurred(0));
+    }
+
+    #[test]
+    fn a_body_texts_hover_shows_its_text_and_an_entity_only_with_advanced_tooltips() {
+        use ruthenium_protocol::nbt::Tag;
+        use ruthenium_protocol::text::HoverEvent;
+        use ruthenium_ui::hud::ChatTooltip;
+        let text = Active {
+            hover: Some(HoverEvent::ShowText(std::sync::Arc::new(Tag::String(
+                "t".into(),
+            )))),
+            ..Active::default()
+        };
+        assert!(matches!(
+            super::hover_tooltip(&text, None, false),
+            Some(ChatTooltip::Text(_))
+        ));
+        let entity = Active {
+            hover: Some(HoverEvent::ShowEntity {
+                id: "minecraft:pig".into(),
+                uuid: 7,
+                name: None,
+            }),
+            ..Active::default()
+        };
+        assert_eq!(super::hover_tooltip(&entity, None, false), None);
+        assert!(matches!(
+            super::hover_tooltip(&entity, None, true),
+            Some(ChatTooltip::Lines(_))
+        ));
+        assert_eq!(super::hover_tooltip(&Active::default(), None, true), None);
     }
 }

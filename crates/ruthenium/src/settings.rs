@@ -134,6 +134,10 @@ pub struct GameOptions {
     pub high_contrast_outline: bool,
     /// Smooth Lighting (`ao`): blocks lit corner by corner, or a face at a time.
     pub smooth_lighting: bool,
+    /// Menu Background Blur (`menuBackgroundBlurriness`, 0 to 10): how far the world is
+    /// blurred under the screens in vanilla's look (a server's dialogs); Ruthenium's own
+    /// menus blur in their own way.
+    pub menu_background_blur: u32,
 }
 
 impl Default for GameOptions {
@@ -161,6 +165,7 @@ impl Default for GameOptions {
             chunk_fade: 0.75,
             high_contrast_outline: false,
             smooth_lighting: true,
+            menu_background_blur: MENU_BLUR_DEFAULT,
         }
     }
 }
@@ -195,6 +200,9 @@ const BIOME_BLEND_MAX: u32 = 7;
 const ENTITY_DISTANCE_STEPS: (u32, u32) = (2, 20);
 /// Chunk Fade Time's slider: twentieths of a second up to 2 (`IntRange(0, 40)` over 20).
 const CHUNK_FADE_STEPS: u32 = 40;
+/// Menu Background Blur: `IntRange(0, 10)`, 5 until set (`BLURRINESS_DEFAULT_VALUE`).
+const MENU_BLUR_MAX: u32 = 10;
+const MENU_BLUR_DEFAULT: u32 = 5;
 /// Sprint Window: up to 10 ticks, 7 until set.
 const SPRINT_WINDOW_MAX: u32 = 10;
 const SPRINT_WINDOW: u32 = 7;
@@ -662,6 +670,7 @@ pub enum Row {
     Clouds,
     CloudDistance,
     WeatherRadius,
+    MenuBackgroundBlur,
     Particles,
     /// A key binding.
     Key(Action),
@@ -833,6 +842,7 @@ pub const GAME: [Group; 9] = [
             Row::Particles,
             Row::EntityShadows,
             Row::EntityDistance,
+            Row::MenuBackgroundBlur,
             Row::CloudDistance,
             Row::WeatherRadius,
             Row::Vignette,
@@ -846,6 +856,7 @@ pub const GAME: [Group; 9] = [
     (
         "Accessibility",
         &[
+            Row::MenuBackgroundBlur,
             Row::TextBackgroundOpacity,
             Row::ChatOpacity,
             Row::ChatLineSpacing,
@@ -966,6 +977,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::Clouds => "options.renderClouds",
         Row::CloudDistance => "options.renderCloudsDistance",
         Row::WeatherRadius => "options.weatherRadius",
+        Row::MenuBackgroundBlur => "options.accessibility.menu_background_blurriness",
         Row::Particles => "options.particles",
         Row::ChatLinks => "options.chat.links",
         Row::ChatLinksPrompt => "options.chat.links.prompt",
@@ -1226,6 +1238,11 @@ impl Settings {
                 .map_or(g.chunk_fade, |s| s / 20.0),
             high_contrast_outline: flag(game, "high_contrast_outline", g.high_contrast_outline),
             smooth_lighting: flag(game, "smooth_lighting", g.smooth_lighting),
+            menu_background_blur: number(
+                "menu_background_blur",
+                0..=MENU_BLUR_MAX,
+                g.menu_background_blur,
+            ),
         };
         let skin_section = section("skin");
         let mut skin = d.skin;
@@ -1633,6 +1650,19 @@ impl Settings {
                         .collect(),
                 ),
             ),
+            // (`genericValueOrOffLabel`.)
+            Row::MenuBackgroundBlur => (
+                "Menu Background Blur",
+                "How blurred the world is under dialogs",
+                Slider(
+                    (0..=MENU_BLUR_MAX)
+                        .map(|r| match r {
+                            0 => "OFF".to_owned(),
+                            r => r.to_string(),
+                        })
+                        .collect(),
+                ),
+            ),
             Row::WeatherRadius => (
                 "Weather Effect Radius",
                 "How far around you rain and snow fall",
@@ -2012,6 +2042,7 @@ impl Settings {
                 .weather_radius
                 .clamp(weather::MIN_RADIUS, weather::MAX_RADIUS)
                 .abs_diff(weather::MIN_RADIUS) as usize,
+            Row::MenuBackgroundBlur => g.menu_background_blur.min(MENU_BLUR_MAX) as usize,
             // Not values: they act (see `SettingsEvent::Pressed`).
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => 0,
             // (Vanilla's own may lie between two steps: the nearest shows.)
@@ -2132,6 +2163,7 @@ impl Settings {
             Row::WeatherRadius => {
                 g.weather_radius = (weather::MIN_RADIUS + value as u32).min(weather::MAX_RADIUS);
             }
+            Row::MenuBackgroundBlur => g.menu_background_blur = (value as u32).min(MENU_BLUR_MAX),
             Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {}
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
             Row::ChatLinks => self.chat_links = value != 0,
@@ -2490,7 +2522,9 @@ impl Settings {
              # Seconds, 0 to 2 in twentieths.\n\
              chunk_fade = {:?}\n\
              high_contrast_outline = {}\n\
-             smooth_lighting = {}\n",
+             smooth_lighting = {}\n\
+             # Menu Background Blur under a server's dialogs, 0 (off) to {MENU_BLUR_MAX}.\n\
+             menu_background_blur = {}\n",
             g.render_distance,
             g.brightness,
             g.biome_blend,
@@ -2498,6 +2532,7 @@ impl Settings {
             g.chunk_fade,
             g.high_contrast_outline,
             g.smooth_lighting,
+            g.menu_background_blur,
         )
     }
 
@@ -2763,6 +2798,16 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("game", "high_contrast_outline", |v, s| {
         s.game.high_contrast_outline = v.boolean("highContrastBlockOutline")?;
+        Some(())
+    }),
+    ("game", "menu_background_blur", |v, s| {
+        let r = v.int_range(
+            "menuBackgroundBlurriness",
+            0,
+            MENU_BLUR_MAX as i32,
+            MENU_BLUR_DEFAULT as i32,
+        )?;
+        s.game.menu_background_blur = r as u32;
         Some(())
     }),
     ("chat", "links", |v, s| {
@@ -3133,6 +3178,7 @@ mod tests {
                 chunk_fade: 1.35,
                 high_contrast_outline: true,
                 smooth_lighting: false,
+                menu_background_blur: 0,
             },
             keys: {
                 let mut k = KeyBinds::DEFAULT;
@@ -3315,7 +3361,8 @@ vsync = true
         // Out of range in the file.
         let s = Settings::parse(
             "[game]\nfov = 111\ngui_scale = -1\nvignette = 3\nattack_indicator = \"x\"\n\
-             damage_tilt = 101\nfov_effects = \"all\"\nglint_speed = 101\nglint_strength = -1\nclouds = true\ncloud_distance = 129\nweather_radius = 2\n",
+             damage_tilt = 101\nfov_effects = \"all\"\nglint_speed = 101\nglint_strength = -1\nclouds = true\ncloud_distance = 129\nweather_radius = 2\n\
+             menu_background_blur = 11\n",
         )
         .unwrap();
         assert_eq!(s.game, GameOptions::default());
@@ -3379,7 +3426,12 @@ vsync = true
         ];
         for (i, r) in game.iter().enumerate() {
             let before = game[..i].iter().filter(|x| *x == r).count();
-            assert!(before == 0 || before == 1 && twice.contains(r), "{r:?}");
+            let shown_twice = twice.contains(r) || *r == Row::MenuBackgroundBlur;
+            assert!(before == 0 || before == 1 && shown_twice, "{r:?}");
+        }
+        // (Menu Background Blur, on Video Settings and Accessibility Settings.)
+        for g in ["Video", "Accessibility"] {
+            assert!(in_group(g).contains(&Row::MenuBackgroundBlur), "{g}");
         }
         for g in ["Chat", "Accessibility"] {
             let rows = GAME.iter().find(|x| x.0 == g).unwrap().1;
@@ -3837,7 +3889,7 @@ vsync = true
             lastServer:example.org\nadvancedItemTooltips:true\npauseOnLostFocus:false\nguiScale:120\nbobView:false\n\
             fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
             operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n\
-            chatVisibility:4\nchatColors:false\nchatDelay:2.54\n";
+            chatVisibility:4\nchatColors:false\nchatDelay:2.54\nmenuBackgroundBlurriness:2\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
         let s = f.settings.clone();
         // What the file had stays.
@@ -3859,6 +3911,7 @@ vsync = true
             (20, 1.0, 5, 2.5, 0.25)
         );
         assert!(g.high_contrast_outline && !g.view_bobbing && !g.smooth_lighting);
+        assert_eq!(g.menu_background_blur, 2);
         assert_eq!((g.glint_speed, g.fov_effects, g.damage_tilt), (30, 25, 0));
         // Darkness Pulsing's file holds its slider's place: the square of it.
         assert_eq!(g.darkness_effects, 25);
@@ -3967,6 +4020,8 @@ vsync = true
         );
         assert_eq!(labels(&s, Row::ChunkFade)[..2], ["None", "0.05 s"]);
         assert_eq!(labels(&s, Row::SprintWindow)[..2], ["OFF", "1"]);
+        let blur = labels(&s, Row::MenuBackgroundBlur);
+        assert_eq!([&blur[0], &blur[5], &blur[10]], ["OFF", "5", "10"]);
         let sens = labels(&s, Row::Sensitivity);
         assert_eq!(
             [&sens[0], &sens[100], &sens[200]],

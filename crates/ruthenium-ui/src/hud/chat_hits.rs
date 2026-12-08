@@ -34,6 +34,17 @@ pub struct ChatPose {
 }
 
 impl ChatPose {
+    /// No move and no scale (`new Matrix3x2f()`, `ClickableStyleFinder`'s first pose): a
+    /// screen's own text, where it is laid out.
+    pub const IDENTITY: ChatPose = ChatPose {
+        m00: 1.0,
+        m01: 0.0,
+        m10: 0.0,
+        m11: 1.0,
+        m20: 0.0,
+        m21: 0.0,
+    };
+
     /// The chat's pose (`ChatComponent.extractRenderState`): `scale(s, s)`, then
     /// `translate(4, 0)`.
     pub fn chat(scale: f32) -> ChatPose {
@@ -348,18 +359,19 @@ impl EditShown {
     }
 }
 
+/// (The golden's font and generator are shared with the dialogs' body text test.)
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ruthenium_assets::font::Picture;
     use ruthenium_protocol::dialog::ClickEvent;
     use ruthenium_protocol::text::HoverEvent;
 
     /// The shared generator (`ChatHitsGolden.java`): a 64-bit LCG.
-    struct Gen(u64);
+    pub(crate) struct Gen(pub(crate) u64);
 
     impl Gen {
-        fn next(&mut self, n: u32) -> u32 {
+        pub(crate) fn next(&mut self, n: u32) -> u32 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
@@ -370,11 +382,11 @@ mod tests {
 
     /// "abcdefghij", an accented letter taller than the line, and a space: the golden's
     /// made-up glyphs.
-    const CHARS: [char; 12] = [
+    pub(crate) const CHARS: [char; 12] = [
         'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', '\u{e9}', ' ',
     ];
 
-    fn font() -> Font {
+    pub(crate) fn font() -> Font {
         Font::of_glyphs(CHARS.iter().enumerate().map(|(k, &c)| {
             let glyph = if c == ' ' {
                 Glyph {
@@ -415,14 +427,14 @@ mod tests {
         }))
     }
 
-    fn fnv(hash: &mut u64, v: u32) {
+    pub(crate) fn fnv(hash: &mut u64, v: u32) {
         for i in 0..4 {
             *hash = (*hash ^ u64::from(v >> (8 * i) & 0xFF)).wrapping_mul(0x100000001B3);
         }
     }
 
     /// The run an active was made for: its fields all say `r<run>`.
-    fn run_of(a: &Active) -> u32 {
+    pub(crate) fn run_of(a: &Active) -> u32 {
         let id = match (&a.click, &a.hover, &a.insertion) {
             (Some(ClickEvent::CopyToClipboard(v)), ..) => v.clone(),
             (_, Some(HoverEvent::ShowText(t)), _) => match &**t {

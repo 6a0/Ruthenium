@@ -491,6 +491,7 @@ fn drawing_clips_the_body_to_its_scissor() {
             lang: &l,
             millis: 0,
             background: Some(3),
+            blur: 0,
         },
     );
     assert!(layers.shown);
@@ -557,4 +558,234 @@ fn a_multi_line_box_keeps_to_its_limits() {
         m.key(Key::Copy, false, false, "", &f),
         (true, Some(String::new()))
     );
+}
+
+/// A plain message's body text finds under the pointer what vanilla's finds
+/// (`DialogTextHitsGolden.java`: its `FocusableTextWidget`, wrapped and centred, asked as a
+/// click and as the hover scan ask), with the chat's golden font and generator.
+#[test]
+fn the_body_text_finds_what_vanillas_widget_finds() {
+    use crate::hud::ChatFind;
+    use crate::hud::chat_hits::tests::{CHARS, Gen, fnv, font as golden_font, run_of};
+    let f = golden_font();
+    let mut wrong = Vec::new();
+    for (case, want) in super::text_hits_golden::DIALOG_TEXT_HITS_GOLDEN
+        .iter()
+        .enumerate()
+    {
+        let mut g = Gen((case as u64).wrapping_mul(7919).wrapping_add(17));
+        let max_width = 20 + g.next(101) as i32;
+        let (gx, gy) = (g.next(50) as i32, g.next(50) as i32);
+        let mut extra = Vec::new();
+        for r in 0..1 + g.next(6) {
+            let len = 1 + g.next(6);
+            let text: String = (0..len).map(|_| CHARS[g.next(12) as usize]).collect();
+            let mut run = serde_json::json!({"text": text});
+            for key in ["bold", "italic", "underlined", "strikethrough"] {
+                let n = match key {
+                    "bold" | "italic" => 4,
+                    "underlined" => 5,
+                    _ => 6,
+                };
+                if g.next(n) == 0 {
+                    run[key] = true.into();
+                }
+            }
+            if g.next(8) == 0 {
+                run["shadow_color"] = 0.into();
+            }
+            let id = format!("r{r}");
+            if g.next(2) == 0 {
+                run["click_event"] =
+                    serde_json::json!({"action": "copy_to_clipboard", "value": id});
+            }
+            if g.next(2) == 0 {
+                run["hover_event"] = serde_json::json!({"action": "show_text", "value": id});
+            }
+            if g.next(3) == 0 {
+                run["insertion"] = id.into();
+            }
+            extra.push(run);
+        }
+        let d = dialog(serde_json::json!({
+            "type": "notice", "title": "t",
+            "body": {"type": "plain_message", "contents": {"text": "", "extra": extra}, "width": max_width},
+        }));
+        let mut s = DialogScreen::new(ScreenKind::Dialog {
+            dialog: d,
+            list: Vec::new(),
+            items: Vec::new(),
+        });
+        s.layout([400, 2000], &f, &lang());
+        let [x, y, w, h] = rect(&s, "Message(0)");
+        assert_eq!(w, max_width);
+        let lines = (h - 8) / 9;
+        let mut hash = 0xCBF29CE484222325u64;
+        fnv(&mut hash, lines as u32);
+        for py in gy - 3..=gy + 9 * lines + 11 {
+            for px in gx - 3..=gx + max_width + 3 {
+                let at = (f64::from(px - gx + x), f64::from(py - gy + y));
+                for what in [ChatFind::Click { insertions: false }, ChatFind::Hover] {
+                    let found = s.debug_text_at(at, what).map_or(-1, |a| run_of(a) as i32);
+                    fnv(&mut hash, found as u32);
+                }
+            }
+        }
+        if hash != *want {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases differ: {wrong:?}", wrong.len());
+}
+
+/// A plain message whose second run runs a command and says something under the pointer.
+fn linked(after: &str) -> DialogScreen {
+    screen(dialog(serde_json::json!({
+        "type": "notice", "title": "t", "after_action": after, "pause": false,
+        "body": {"type": "plain_message", "contents": {"text": "", "extra": [
+            {"text": "plain "},
+            {"text": "link", "click_event": {"action": "run_command", "command": "say hi"},
+             "hover_event": {"action": "show_text", "value": "tip"}}
+        ]}},
+    })))
+}
+
+fn press(s: &mut DialogScreen, (x, y): (i32, i32)) -> Vec<Outcome> {
+    let press = UiEvent::Press {
+        x: f64::from(x),
+        y: f64::from(y),
+        button: 1,
+        shift: false,
+    };
+    s.event(press, &font())
+}
+
+#[test]
+fn a_click_on_the_body_text_runs_its_event_as_the_dialogs_action() {
+    let mut s = linked("close");
+    // "plain link": 34 + 24 units, centred in the 200 wide widget, under its padding.
+    let [x, y, w, _] = rect(&s, "Message(0)");
+    assert_eq!(w, 200);
+    let left = x + 100 - 58 / 2;
+    let link = (left + 34 + 10, y + 4 + 4);
+    // (No click sound: `AbstractStringWidget.onClick` plays none.)
+    let run = |after| {
+        vec![Outcome::Run(
+            Some(ClickEvent::RunCommand("say hi".into())),
+            after,
+        )]
+    };
+    assert_eq!(press(&mut s, link), run(AfterAction::Close));
+    // The plain run, the widget beside the text and the line under it do nothing.
+    assert_eq!(press(&mut s, (left + 10, y + 8)), []);
+    assert_eq!(press(&mut s, (x + 2, y + 8)), []);
+    assert_eq!(press(&mut s, (link.0, y + 4 + 10)), []);
+    // The dialog's after action goes with it.
+    for (name, after) in [
+        ("none", AfterAction::None),
+        ("wait_for_response", AfterAction::WaitForResponse),
+    ] {
+        let mut s = linked(name);
+        assert_eq!(press(&mut s, link), run(after), "{name}");
+    }
+    // The pointer over it: its hover event; over the plain run, none.
+    s.pointer(f64::from(link.0), f64::from(link.1));
+    assert!(s.text_hover().is_some_and(|a| a.hover.is_some()));
+    s.pointer(f64::from(left + 10), f64::from(y + 8));
+    assert_eq!(s.text_hover(), None);
+}
+
+#[test]
+fn the_focused_body_text_runs_its_first_click_on_enter() {
+    let f = font();
+    let mut s = linked("close");
+    let mut n = 0;
+    while s.debug_focus() != "Message(0)" {
+        tab(&mut s, 1);
+        n += 1;
+        assert!(n < 10, "never focused: {}", s.debug_focus());
+    }
+    let run = vec![Outcome::Run(
+        Some(ClickEvent::RunCommand("say hi".into())),
+        AfterAction::Close,
+    )];
+    assert_eq!(s.event(key(scancode::RETURN), &f), run);
+    assert_eq!(s.event(key(scancode::SPACE), &f), run);
+    // A body text with no click event takes no key.
+    let mut s = screen(dialog(serde_json::json!({
+        "type": "notice", "title": "t",
+        "body": {"type": "plain_message", "contents": "plain"},
+    })));
+    while s.debug_focus() != "Message(0)" {
+        tab(&mut s, 1);
+    }
+    assert!(
+        !s.event(key(scancode::RETURN), &f)
+            .iter()
+            .any(|o| matches!(o, Outcome::Run(..)))
+    );
+}
+
+#[test]
+fn the_screen_says_how_far_to_blur_under_it() {
+    let sprites = HudSprites::with(7, |_| SpriteInfo {
+        uv: [0.0, 0.0, 1.0, 1.0],
+        width: 16,
+        height: 16,
+        scaling: ruthenium_assets::meta::GuiScaling::Stretch,
+    });
+    let (f, l) = (font(), lang());
+    let mut s = linked("close");
+    let mut layers = DialogLayers::default();
+    for blur in [5, 0] {
+        let cx = DrawContext {
+            sprites: &sprites,
+            font: &f,
+            lang: &l,
+            millis: 0,
+            background: Some(3),
+            blur,
+        };
+        s.draw(&mut layers, &cx);
+        assert_eq!(layers.blur, blur);
+    }
+}
+
+#[test]
+fn a_scrolled_body_text_is_found_where_it_is_drawn() {
+    let f = font();
+    let link = serde_json::json!({"text": "link",
+        "click_event": {"action": "run_command", "command": "say hi"},
+        "hover_event": {"action": "show_text", "value": "tip"}});
+    let messages: Vec<serde_json::Value> = (0..12)
+        .map(|_| serde_json::json!({"type": "plain_message", "contents": link, "width": 50}))
+        .collect();
+    let mut s = screen(dialog(serde_json::json!({
+        "type": "notice", "title": "T", "body": messages, "pause": false,
+    })));
+    s.layout([400, 200], &f, &lang());
+    let scroll = UiEvent::Scroll {
+        x: 200.0,
+        y: 100.0,
+        amount: -3.0,
+    };
+    s.event(scroll, &f);
+    // "link" (24 units) in the middle of each 50 wide text, as drawn after the scroll.
+    let on = |s: &DialogScreen, part: &str| {
+        let [x, y, ..] = rect(s, part);
+        (x + 13 + 4, y + 4 + 4)
+    };
+    let at = on(&s, "Message(2)");
+    let run = vec![Outcome::Run(
+        Some(ClickEvent::RunCommand("say hi".into())),
+        AfterAction::Close,
+    )];
+    assert_eq!(press(&mut s, at), run);
+    s.pointer(f64::from(at.0), f64::from(at.1));
+    assert!(s.text_hover().is_some());
+    // The first is scrolled out of the body's room, under the header: not hovered there.
+    let at = on(&s, "Message(0)");
+    assert!(at.1 < s.debug_scroll().unwrap()[1]);
+    s.pointer(f64::from(at.0), f64::from(at.1));
+    assert_eq!(s.text_hover(), None);
 }

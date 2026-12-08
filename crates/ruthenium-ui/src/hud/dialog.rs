@@ -52,6 +52,9 @@ pub struct DialogLayers {
     pub size: [i32; 2],
     /// Something is drawn this frame.
     pub shown: bool,
+    /// How far what is under the screen is blurred (Menu Background Blur's radius,
+    /// `GuiRenderState.blurBeforeThisStratum`): the world and the HUD, from 1 up.
+    pub blur: u32,
 }
 
 impl DialogLayers {
@@ -59,6 +62,7 @@ impl DialogLayers {
         self.used = 0;
         self.stacks.clear();
         self.shown = false;
+        self.blur = 0;
     }
 
     /// The layers drawn this frame.
@@ -122,3 +126,5 @@ pub fn clip_quad(q: &crate::Quad, clip: [i32; 4]) -> Option<crate::Quad> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_hits_golden;

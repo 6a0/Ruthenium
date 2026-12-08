@@ -153,8 +153,9 @@ const H: [f32; 2] = [1.0, 0.0];
 const V: [f32; 2] = [0.0, 1.0];
 
 /// The blur's radius when a pass asks for none (`Radius` below 0.5: `box_blur.fsh`'s
-/// `MenuBlurRadius`, the Menu Background Blur option, 5 by default). Ruthenium's menus
-/// blur in their own way and have no such option: vanilla's default stands.
+/// `MenuBlurRadius`, the Menu Background Blur option, 5 by default). The level's `blur`
+/// effect takes vanilla's default; the dialogs' blur takes the option
+/// ([`menu_blur_chain`]); Ruthenium's own menus blur in their own way.
 pub(crate) const MENU_BLUR_RADIUS: f32 = 5.0;
 
 /// `box_blur`'s radius: `Radius` rounded, or the menus' when it is below one half.
@@ -164,6 +165,21 @@ pub(crate) fn blur_radius(radius: f32) -> f32 {
     } else {
         MENU_BLUR_RADIUS
     }
+}
+
+/// Vanilla's menu blur (`GameRenderer.processBlurEffect`: the `blur` chain, three rounds
+/// across and down) at Menu Background Blur's `radius` (`MenuBlurRadius`, from 1), over
+/// the picture of the world and the HUD in `Swap` (`GuiRenderer`'s "GUI before blur"),
+/// through `Main` and back into `Swap`.
+pub(crate) fn menu_blur_chain(radius: u32) -> Vec<Step> {
+    use Slot::*;
+    let r = blur_radius(radius as f32);
+    [(Swap, Main, H), (Main, Swap, V)]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .map(|(src, out, dir)| blur(src, out, dir, r))
+        .collect()
 }
 
 /// One of the spider's lenses (`rotscale` with `spiderclip`): its window's scale,
@@ -493,6 +509,21 @@ mod tests {
         // Left out again, said once.
         assert_eq!(r.resolve(["pack:glow"]), []);
         assert_eq!(r.failed.len(), 1);
+    }
+
+    #[test]
+    fn the_dialogs_blur_takes_the_option_and_ends_in_the_swap_target() {
+        for radius in [1, 5, 10] {
+            let steps = menu_blur_chain(radius);
+            assert_eq!(steps.len(), 6);
+            assert_eq!(steps[0].src, Slot::Swap);
+            assert_eq!(steps[5].out, Slot::Swap);
+            for (i, s) in steps.iter().enumerate() {
+                assert_ne!(s.src, s.out);
+                assert_eq!(s.params[0][2], radius as f32);
+                assert_eq!(s.params[0][..2], if i % 2 == 0 { H } else { V });
+            }
+        }
     }
 
     #[test]

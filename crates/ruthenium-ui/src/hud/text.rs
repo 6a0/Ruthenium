@@ -179,6 +179,9 @@ pub(super) enum Wrap {
     Single,
     /// As wide as this at most (`Font.split`).
     Split(i32),
+    /// The same, with what the characters do kept ([`Style::active`]), for text that
+    /// takes the pointer outside the chat (a dialog's body, `AbstractStringWidget`).
+    Active(i32),
     /// The same, for the chat: what goes on from a line before is set in a little
     /// (`ComponentRenderUtils.wrapComponents`); with Colors off (`false`), legacy `§`
     /// codes are taken out first (`stripColor`).
@@ -387,7 +390,7 @@ impl HudMemory {
             .or_insert_with(|| {
                 // (A chat message's characters with what they do, for the pointer.)
                 let (mut chars, actives) = match wrap {
-                    Wrap::Chat(_, true) => characters_active(text, lang),
+                    Wrap::Chat(_, true) | Wrap::Active(_) => characters_active(text, lang),
                     Wrap::Chat(_, false) => {
                         let stripped = ruthenium_protocol::text::strip_formatting_nbt(text);
                         characters_active(&stripped, lang)
@@ -404,7 +407,7 @@ impl HudMemory {
                 };
                 let lines = match wrap {
                     Wrap::Single => vec![line(chars)],
-                    Wrap::Split(width) => split(&chars, width, font)
+                    Wrap::Split(width) | Wrap::Active(width) => split(&chars, width, font)
                         .into_iter()
                         .map(|(chars, _)| line(chars))
                         .collect(),

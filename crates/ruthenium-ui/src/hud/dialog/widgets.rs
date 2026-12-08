@@ -8,7 +8,7 @@ use ruthenium_protocol::dialog::{
     self as d, AfterAction, Body, ClickEvent, Control, Dialog, Kind, Text, Value,
 };
 use ruthenium_protocol::nbt::{Compound, Tag};
-use ruthenium_protocol::text::Lang;
+use ruthenium_protocol::text::{Active, Lang};
 use ruthenium_sim::item::Stack;
 use ruthenium_sim::menu::work::edit_box::{EditBox, EditKey};
 use ruthenium_sim::session::ItemTooltip;
@@ -18,7 +18,9 @@ use super::layout::{self, Cell, Grid, Node, Scroll};
 use super::multiline::{self, MultiField};
 use crate::draw::SpriteInfo;
 use crate::hud::text::{HudMemory, TextLine, Wrap, head_by_width};
-use crate::hud::{HudSprites, WHITE, text_width};
+use crate::hud::{
+    ChatFind, ChatHits, ChatPose, ChatTooltip, HitLine, HudSprites, WHITE, text_width,
+};
 
 /// Vanilla's widget and screen numbers.
 const BUTTON_HEIGHT: i32 = 20;
@@ -299,6 +301,9 @@ struct Laid {
     scroll: Option<([i32; 4], i32)>,
     /// The tab order: widget indices.
     tab: Vec<usize>,
+    /// The body texts' lines that do anything, where they are drawn with the body not
+    /// scrolled, for the pointer (`AbstractStringWidget.visitLines`).
+    texts: Vec<(Part, ChatHits)>,
 }
 
 /// See the module docs.
@@ -318,6 +323,21 @@ pub struct DialogScreen {
     pointer: (f64, f64),
     /// Translated texts made here.
     texts: Vec<(String, Text)>,
+    /// What the body text under the pointer shows, as the owner made it
+    /// ([`DialogScreen::text_hover`], [`DialogScreen::set_text_tooltip`]).
+    text_tip: Option<ChatTooltip>,
+}
+
+/// A plain message body's, or an item body's description's, message.
+fn body_message(dialog: &Dialog, i: usize) -> Option<&d::Message> {
+    match dialog.common.body.get(i)? {
+        Body::Message(m)
+        | Body::Item {
+            description: Some(m),
+            ..
+        } => Some(m),
+        Body::Item { .. } => None,
+    }
 }
 
 /// `Component.translatable(key, args...)` as a tag.
@@ -508,6 +528,7 @@ impl DialogScreen {
             dragging: false,
             pointer: (-1.0, -1.0),
             texts: Vec::new(),
+            text_tip: None,
         };
         for i in 0..s.inputs.len() {
             s.update_message(i);
@@ -851,6 +872,34 @@ impl DialogScreen {
         for (w, p) in widgets.iter_mut().zip(&places) {
             (w.x, w.y) = (p[0], p[1]);
         }
+        // Each body text's lines as `MultiLineTextWidget.visitLines` lays them out,
+        // centred (`setCentered`: `TextAlignment.CENTER` about the widget's middle), from
+        // the padding down (`FocusableTextWidget.getTextY`).
+        let mut texts = Vec::new();
+        for w in &widgets {
+            let (Part::Message(i) | Part::ItemText(i)) = w.part else {
+                continue;
+            };
+            let Some(message) = body_message(dialog, i) else {
+                continue;
+            };
+            let wrap = Wrap::Active(w.w - 2 * PADDING);
+            let lines = self.memory.lines(&message.contents, wrap, font, lang);
+            let hits = ChatHits {
+                lines: lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, line)| {
+                        let at = (w.x + w.w / 2 - line.width / 2, w.y + PADDING + 9 * n as i32);
+                        HitLine::of(line, font, ChatPose::IDENTITY, at, 1.0)
+                    })
+                    .collect(),
+                tips: Vec::new(),
+            };
+            if !hits.lines.is_empty() {
+                texts.push((w.part, hits));
+            }
+        }
         let scroll = contents.scroll().map(|s| {
             (
                 [s.x, s.y, s.content.width() + 2 * s.reserve, s.h],
@@ -871,6 +920,7 @@ impl DialogScreen {
             widgets,
             scroll,
             tab: order,
+            texts,
         }
     }
 
@@ -943,6 +993,7 @@ impl DialogScreen {
             widgets,
             scroll: None,
             tab,
+            texts: Vec::new(),
         }
     }
 
@@ -995,6 +1046,7 @@ impl DialogScreen {
             widgets,
             scroll: None,
             tab: vec![1],
+            texts: Vec::new(),
         }
     }
 
@@ -1018,6 +1070,61 @@ impl DialogScreen {
 
     fn find(&self, part: Part) -> Option<&Placed> {
         self.laid.widgets.iter().find(|w| w.part == part)
+    }
+
+    /// What the body text `part` has under the pointer, for `what`
+    /// (`ActiveTextCollector.ClickableStyleFinder` at `(int) x, (int) y`, or the hover
+    /// scan): its lines were placed with the body not scrolled, so the pointer is moved
+    /// down by the scroll instead.
+    fn text_at(&self, part: Part, what: ChatFind) -> Option<&Active> {
+        let w = self.find(part)?;
+        let hits = &self.laid.texts.iter().find(|(p, _)| *p == part)?.1;
+        let dy = if w.body { self.scroll as i32 } else { 0 };
+        let (x, y) = self.pointer;
+        hits.find((x as i32, y as i32 + dy), what)
+    }
+
+    /// The first click event of a body text's message (`FocusableTextWidget.keyPressed`'s
+    /// `getMessage().visit`), as its lines hold it: a click event only on empty text, or
+    /// on the space a line was broken at, is not found.
+    fn first_click(&self, part: Part) -> Option<ClickEvent> {
+        let hits = &self.laid.texts.iter().find(|(p, _)| *p == part)?.1;
+        hits.lines.iter().find_map(|l| {
+            l.chars
+                .iter()
+                .find_map(|(_, s)| l.actives.get(s.active? as usize)?.click.clone())
+        })
+    }
+
+    /// A body text's click event run as the dialog's action
+    /// (`DialogBodyHandlers.runActionOnParent`: `runAction(Optional.of(event))`, then
+    /// the dialog's after action).
+    fn run_text(&self, event: ClickEvent) -> Option<Outcome> {
+        let ScreenKind::Dialog { dialog, .. } = &self.kind else {
+            return None;
+        };
+        Some(Outcome::Run(Some(event), dialog.common.after_action))
+    }
+
+    /// What the body text under the pointer does when it has a hover event, while its
+    /// widget is hovered (`AbstractStringWidget.extractWidgetRenderState`: the hover scan
+    /// only then).
+    pub fn text_hover(&self) -> Option<&Active> {
+        self.laid.texts.iter().find_map(|(part, _)| {
+            let w = self.find(*part)?;
+            if !self.hovered(w) {
+                return None;
+            }
+            self.text_at(*part, ChatFind::Hover)
+        })
+    }
+
+    /// What the body text under the pointer shows over it this frame
+    /// (`componentHoverEffect`), made by the owner from [`Self::text_hover`] (an item's
+    /// tooltip needs the session). A widget's own tooltip comes first
+    /// (`setTooltipForNextFrame` keeps it: the text's is asked for last).
+    pub fn set_text_tooltip(&mut self, tip: Option<ChatTooltip>) {
+        self.text_tip = tip;
     }
 
     /// The waiting screen's Back: seconds since it opened, at most five (each second of
@@ -1243,6 +1350,14 @@ impl DialogScreen {
                     self.set_focus(Some(w.part), true);
                     self.dragging = true;
                     match w.part {
+                        // `AbstractStringWidget.onClick`: the style clicked runs its event
+                        // (no sound: `FocusableTextWidget.playDownSound`).
+                        Part::Message(_) | Part::ItemText(_) => {
+                            let event = self
+                                .text_at(w.part, ChatFind::Click { insertions: false })
+                                .and_then(|a| a.click.clone());
+                            out.extend(event.and_then(|e| self.run_text(e)));
+                        }
                         Part::Input(i) => match self.inputs[i] {
                             InputState::Slider { .. } => {
                                 if let InputState::Slider { dragging, .. } = &mut self.inputs[i] {
@@ -1400,6 +1515,14 @@ impl DialogScreen {
                     self.press(part, k.shift, out);
                     taken = true;
                 }
+                // `FocusableTextWidget.keyPressed`: the message's first click event runs;
+                // without one the key goes on.
+                Part::Message(_) | Part::ItemText(_) if is_selection(code) => {
+                    if let Some(event) = self.first_click(part) {
+                        out.extend(self.run_text(event));
+                        taken = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1482,6 +1605,14 @@ impl DialogScreen {
         self.focus.map_or_else(String::new, |p| format!("{p:?}"))
     }
 
+    /// What the first body text has at `(x, y)` for `what`.
+    #[cfg(test)]
+    pub(super) fn debug_text_at(&mut self, at: (f64, f64), what: ChatFind) -> Option<&Active> {
+        self.pointer = at;
+        let part = self.laid.texts.first()?.0;
+        self.text_at(part, what)
+    }
+
     #[cfg(test)]
     pub(super) fn debug_scroll(&self) -> Option<[i32; 4]> {
         self.laid.scroll.map(|s| s.0)
@@ -1497,6 +1628,10 @@ impl DialogScreen {
         layers.begin();
         layers.size = self.laid.size;
         layers.shown = true;
+        // `Screen.extractBackground`: no screen of a dialog is in-game UI, so each blurs
+        // what is under it (`extractBlurredBackground`), then lays the menu background
+        // over it.
+        layers.blur = cx.blur;
         self.memory.begin();
         let mut memory = std::mem::take(&mut self.memory);
         let mut p = Painter {
@@ -1606,7 +1741,7 @@ impl DialogScreen {
                 }
                 let lines = p.memory.lines(
                     &message.contents,
-                    Wrap::Split(w - 2 * PADDING),
+                    Wrap::Active(w - 2 * PADDING),
                     p.font,
                     p.lang,
                 );
@@ -1784,58 +1919,76 @@ impl DialogScreen {
             .and_then(|f| widgets.iter().find(|w| w.part == f))
             .copied()
             .filter(|_| self.keyboard);
-        let Some((w, by_mouse)) = hovered.map(|w| (w, true)).or(focused.map(|w| (w, false))) else {
-            return;
-        };
+        let shown = hovered.map(|w| (w, true)).or(focused.map(|w| (w, false)));
         // (Item tooltips show only while hovered.)
-        let Some(tip) = self
-            .tooltip_of(w.part)
-            .filter(|t| by_mouse || !matches!(t, Tooltip::Item(_)))
-        else {
-            return;
+        let widget_tip = shown.and_then(|(w, by_mouse)| {
+            let tip = self
+                .tooltip_of(w.part)
+                .filter(|t| by_mouse || !matches!(t, Tooltip::Item(_)))?;
+            Some((tip, w, by_mouse))
+        });
+        // `extractDeferredElements`: the body text's hover event, if no widget's tooltip
+        // was asked for before it.
+        let text_tip = match (&widget_tip, &self.text_tip) {
+            (None, Some(t)) => Some(t.clone()),
+            _ => None,
         };
-        let (lines, style) = match &tip {
-            Tooltip::Text(t) => (
+        let [sw, sh] = self.laid.size;
+        // (`extraSpaceAfterFirstLine`: an item's tooltip has two more units under its name.)
+        let (lines, style, extra) = match (&widget_tip, &text_tip) {
+            (Some((Tooltip::Text(t), ..)), _) => (
                 p.memory
                     .lines(t, Wrap::Split(TOOLTIP_WIDTH), p.font, p.lang)
                     .to_vec(),
                 None,
+                false,
             ),
-            Tooltip::Item(t) => (
+            (Some((Tooltip::Item(t), ..)), _) | (None, Some(ChatTooltip::Item(t))) => (
                 t.lines
                     .iter()
                     .map(|l| p.memory.lines(l, Wrap::Single, p.font, p.lang)[0].clone())
                     .collect(),
                 t.style.clone(),
+                true,
             ),
+            // `componentHoverEffect`: `show_text` broken into lines half the screen wide,
+            // 200 at least; `show_entity`'s lines as they are.
+            (None, Some(ChatTooltip::Text(t))) => (
+                p.memory
+                    .lines(t, Wrap::Split((sw / 2).max(200)), p.font, p.lang)
+                    .to_vec(),
+                None,
+                false,
+            ),
+            (None, Some(ChatTooltip::Tag(t))) => (
+                p.memory.lines(t, Wrap::Split(210), p.font, p.lang).to_vec(),
+                None,
+                false,
+            ),
+            (None, Some(ChatTooltip::Lines(l))) => (
+                l.iter()
+                    .map(|l| p.memory.lines(l, Wrap::Single, p.font, p.lang)[0].clone())
+                    .collect(),
+                None,
+                false,
+            ),
+            (None, None) => return,
         };
         if lines.is_empty() {
             return;
         }
+        // `GuiGraphicsExtractor.tooltip`: ten units a line, two less with one line or
+        // without the extra space.
         let tw = lines.iter().map(|l| l.width).max().unwrap_or(0);
-        let th = if lines.len() == 1 {
-            8
-        } else {
-            10 * lines.len() as i32
-        };
-        let [sw, sh] = self.laid.size;
+        let th = 10 * lines.len() as i32 - if extra && lines.len() != 1 { 0 } else { 2 };
         let (mx, my) = (self.pointer.0.floor() as i32, self.pointer.1.floor() as i32);
-        let r = self.rect(&w);
-        let (x, y) = match (&tip, by_mouse) {
-            // `DefaultTooltipPositioner` for an item.
-            (Tooltip::Item(_), _) => {
-                let (mut x, mut y) = (mx + 12, my - 12);
-                if x + tw > sw {
-                    x = (x - 24 - tw).max(4);
-                }
-                if y + th + 3 > sh {
-                    y = sh - (th + 3);
-                }
-                (x, y)
+        let (x, y) = match widget_tip {
+            Some((Tooltip::Text(_), w, true)) => {
+                menu_tooltip(self.rect(&w), sw, sh, mx, my, tw, th)
             }
-            (_, true) => menu_tooltip(r, sw, sh, mx, my, tw, th),
             // `BelowOrAboveWidgetTooltipPositioner`.
-            (_, false) => {
+            Some((Tooltip::Text(_), w, false)) => {
+                let r = self.rect(&w);
                 let mut x = r[0] + 3;
                 let mut y = r[1] + r[3] + 3 + 1;
                 if y + th + 3 > sh {
@@ -1846,12 +1999,23 @@ impl DialogScreen {
                 }
                 (x, y)
             }
+            // `DefaultTooltipPositioner`: an item's, and the text's hover event.
+            _ => {
+                let (mut x, mut y) = (mx + 12, my - 12);
+                if x + tw > sw {
+                    x = (x - 24 - tw).max(4);
+                }
+                if y + th + 3 > sh {
+                    y = sh - (th + 3);
+                }
+                (x, y)
+            }
         };
         p.layers
             .current()
             .tooltip_box(p.sprites, style.as_deref(), x, y, tw, th);
         for (i, line) in lines.iter().enumerate() {
-            let ly = 10 * i as i32 + if i > 0 { 2 } else { 0 };
+            let ly = 10 * i as i32 + if extra && i > 0 { 2 } else { 0 };
             p.text(line, x, y + ly, WHITE);
         }
     }
@@ -2096,6 +2260,9 @@ pub struct DrawContext<'a> {
     pub millis: i64,
     /// The in-world menu background's texture, once it is there.
     pub background: Option<u32>,
+    /// Menu Background Blur (`menuBackgroundBlurriness`): how far the world under the
+    /// screen is blurred (`Screen.extractBlurredBackground`), none below 1.
+    pub blur: u32,
 }
 
 struct Painter<'a, 'b> {

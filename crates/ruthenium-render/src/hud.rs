@@ -417,6 +417,18 @@ mod tests {
     }
 }
 
+/// What of the HUD a draw puts down. Under a dialog vanilla draws the HUD, blurs it with
+/// the world, then draws the dialog's screen (`GuiRenderer`'s "GUI before blur" and "GUI
+/// after blur").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HudPart {
+    All,
+    /// Everything but a dialog's screen.
+    UnderScreen,
+    /// A dialog's screen alone.
+    Screen,
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct Hud {
@@ -883,6 +895,16 @@ impl Hud {
     /// Whether a dialog's screen was laid out for this frame.
     pub fn dialog_shown(&self) -> bool {
         self.dialog.shown
+    }
+
+    /// How far the dialog's screen laid out for this frame blurs what is under it
+    /// (Menu Background Blur), 0 if none shows.
+    pub fn dialog_blur(&self) -> u32 {
+        if self.dialog.shown {
+            self.dialog.blur
+        } else {
+            0
+        }
     }
 
     /// The dialog's layers without a world (the configuration): their quads only.
@@ -1430,8 +1452,8 @@ impl Hud {
     }
 
     /// Draws the frame's HUD into `pass`, which has a depth attachment, on a target of
-    /// `size` pixels. `shared` is the light map and the quads' indices, which the items
-    /// are drawn with.
+    /// `size` pixels, or `part` of it. `shared` is the light map and the quads' indices,
+    /// which the items are drawn with.
     ///
     /// # Safety
     /// As [`BlockEntityRenderer::draw`]; [`Self::gather`] has run for this frame, and
@@ -1443,6 +1465,7 @@ impl Hud {
         size: [f32; 2],
         models: &mut BlockEntityRenderer,
         shared: Option<(TextureId, (vk::Buffer, u64))>,
+        part: HudPart,
     ) {
         if self.scale == 0 {
             return;
@@ -1472,134 +1495,157 @@ impl Hud {
             unsafe { pass.draw(pipeline.index(), &push, 6, quads.len() as u32) };
             drawn += quads.len() as u32;
         };
-        // Under everything else of the HUD: its picture is smooth, and darkens what is
-        // behind it.
-        if let Some(quad) = self.vignette_quad
-            && let Some((first, bytes)) = frame_data.alloc(1, gui::QUAD_BYTES)
-        {
-            gui::write_quad_with(quad, SamplerId::LinearRepeat, bytes);
-            let mut push = [0u8; 16];
-            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-            push[8..12].copy_from_slice(&scale.to_ne_bytes());
-            push[12..16].copy_from_slice(&first.to_ne_bytes());
-            // SAFETY: as the quads below; its picture has arrived.
-            unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, 1) };
-        }
-        quads(
-            pass,
-            frame_data,
-            PipelineId::Crosshair,
-            self.layout.crosshair.quads(),
-        );
-        quads(
-            pass,
-            frame_data,
-            PipelineId::WorldGui,
-            self.layout.under.quads(),
-        );
-        if let Some((lightmap, indices)) =
-            shared.filter(|_| !self.layout.items.is_empty() || self.extra_items)
-        {
-            // Among themselves the items' faces hide each other; nothing of the world
-            // hides them.
-            pass.clear_depth();
-            models.put_gui_items(std::mem::take(&mut self.items));
-            // SAFETY: the caller's.
-            unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
-        }
-        quads(pass, frame_data, PipelineId::WorldGui, &self.over);
-        // A container screen over all of the HUD, its items over its own quads.
         let mut screen_glyphs = 0;
-        if let Some(s) = self.screen.as_mut().filter(|s| s.shown) {
-            quads(
-                pass,
-                frame_data,
-                PipelineId::WorldGui,
-                s.layout.under.quads(),
-            );
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.player.is_empty()) {
-                // SAFETY: the caller's.
-                unsafe {
-                    models.draw_gui_player(pass, frame_data, size, lightmap, indices, &mut s.player)
-                };
-            }
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_book.is_empty()) {
-                // SAFETY: the caller's.
-                unsafe {
-                    models.draw_gui_player(
-                        pass,
-                        frame_data,
-                        size,
-                        lightmap,
-                        indices,
-                        &mut s.gui_book,
-                    )
-                };
-            }
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_entity.is_empty()) {
-                // SAFETY: the caller's.
-                unsafe {
-                    models.draw_gui_player(
-                        pass,
-                        frame_data,
-                        size,
-                        lightmap,
-                        indices,
-                        &mut s.gui_entity,
-                    )
-                };
-            }
-            // A loom's banner, over the window like the player (`GuiBannerResultRenderer`).
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_banner.is_empty()) {
-                // SAFETY: the caller's.
-                unsafe {
-                    let banner = &mut s.gui_banner;
-                    models.draw_gui_banner(pass, frame_data, size, lightmap, indices, banner)
-                };
-            }
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {
-                pass.clear_depth();
-                models.put_gui_items(std::mem::take(&mut s.items));
-                // SAFETY: the caller's.
-                unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
-            }
-            quads(pass, frame_data, PipelineId::WorldGui, &s.over);
-            // The cursor's stratum: its stack over the window's items and their counts,
-            // and its own count and the tooltips over that.
-            quads(
-                pass,
-                frame_data,
-                PipelineId::WorldGui,
-                s.front.under.quads(),
-            );
-            if let Some((lightmap, indices)) = shared.filter(|_| !s.front.items.is_empty()) {
-                pass.clear_depth();
-                models.put_gui_items(std::mem::take(&mut s.front_items));
-                // SAFETY: the caller's.
-                unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
-            }
-            quads(pass, frame_data, PipelineId::WorldGui, &s.front_over);
-            screen_glyphs = s.glyphs + s.front_glyphs;
-        }
-        // A dialog's screen over all of that, layer by layer.
-        for piece in &mut self.dialog_drawn {
-            quads(pass, frame_data, PipelineId::WorldGui, &piece.under);
-            if piece.has_items
-                && let Some((lightmap, indices)) = shared
+        if part != HudPart::Screen {
+            // Under everything else of the HUD: its picture is smooth, and darkens what is
+            // behind it.
+            if let Some(quad) = self.vignette_quad
+                && let Some((first, bytes)) = frame_data.alloc(1, gui::QUAD_BYTES)
             {
+                gui::write_quad_with(quad, SamplerId::LinearRepeat, bytes);
+                let mut push = [0u8; 16];
+                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                push[12..16].copy_from_slice(&first.to_ne_bytes());
+                // SAFETY: as the quads below; its picture has arrived.
+                unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, 1) };
+            }
+            quads(
+                pass,
+                frame_data,
+                PipelineId::Crosshair,
+                self.layout.crosshair.quads(),
+            );
+            quads(
+                pass,
+                frame_data,
+                PipelineId::WorldGui,
+                self.layout.under.quads(),
+            );
+            if let Some((lightmap, indices)) =
+                shared.filter(|_| !self.layout.items.is_empty() || self.extra_items)
+            {
+                // Among themselves the items' faces hide each other; nothing of the world
+                // hides them.
                 pass.clear_depth();
-                models.put_gui_items(std::mem::take(&mut piece.items));
+                models.put_gui_items(std::mem::take(&mut self.items));
                 // SAFETY: the caller's.
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
-            quads(pass, frame_data, PipelineId::WorldGui, &piece.over);
-            screen_glyphs += piece.glyphs;
+            quads(pass, frame_data, PipelineId::WorldGui, &self.over);
+            // A container screen over all of the HUD, its items over its own quads.
+            if let Some(s) = self.screen.as_mut().filter(|s| s.shown) {
+                quads(
+                    pass,
+                    frame_data,
+                    PipelineId::WorldGui,
+                    s.layout.under.quads(),
+                );
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.player.is_empty()) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        models.draw_gui_player(
+                            pass,
+                            frame_data,
+                            size,
+                            lightmap,
+                            indices,
+                            &mut s.player,
+                        )
+                    };
+                }
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_book.is_empty()) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        models.draw_gui_player(
+                            pass,
+                            frame_data,
+                            size,
+                            lightmap,
+                            indices,
+                            &mut s.gui_book,
+                        )
+                    };
+                }
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_entity.is_empty()) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        models.draw_gui_player(
+                            pass,
+                            frame_data,
+                            size,
+                            lightmap,
+                            indices,
+                            &mut s.gui_entity,
+                        )
+                    };
+                }
+                // A loom's banner, over the window like the player (`GuiBannerResultRenderer`).
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.gui_banner.is_empty()) {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        let banner = &mut s.gui_banner;
+                        models.draw_gui_banner(pass, frame_data, size, lightmap, indices, banner)
+                    };
+                }
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {
+                    pass.clear_depth();
+                    models.put_gui_items(std::mem::take(&mut s.items));
+                    // SAFETY: the caller's.
+                    unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+                }
+                quads(pass, frame_data, PipelineId::WorldGui, &s.over);
+                // The cursor's stratum: its stack over the window's items and their counts,
+                // and its own count and the tooltips over that.
+                quads(
+                    pass,
+                    frame_data,
+                    PipelineId::WorldGui,
+                    s.front.under.quads(),
+                );
+                if let Some((lightmap, indices)) = shared.filter(|_| !s.front.items.is_empty()) {
+                    pass.clear_depth();
+                    models.put_gui_items(std::mem::take(&mut s.front_items));
+                    // SAFETY: the caller's.
+                    unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+                }
+                quads(pass, frame_data, PipelineId::WorldGui, &s.front_over);
+                screen_glyphs = s.glyphs + s.front_glyphs;
+            }
         }
-        self.stats = HudStats {
-            quads: drawn.saturating_sub(self.glyphs + screen_glyphs),
-            items: self.layout.items.len() as u32,
-            glyphs: self.glyphs + screen_glyphs,
+        if part != HudPart::UnderScreen {
+            // A dialog's screen over all of that, layer by layer.
+            for piece in &mut self.dialog_drawn {
+                quads(pass, frame_data, PipelineId::WorldGui, &piece.under);
+                if piece.has_items
+                    && let Some((lightmap, indices)) = shared
+                {
+                    pass.clear_depth();
+                    models.put_gui_items(std::mem::take(&mut piece.items));
+                    // SAFETY: the caller's.
+                    unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+                }
+                quads(pass, frame_data, PipelineId::WorldGui, &piece.over);
+                screen_glyphs += piece.glyphs;
+            }
+        }
+        let hud_glyphs = if part == HudPart::Screen {
+            0
+        } else {
+            self.glyphs
         };
+        let stats = HudStats {
+            quads: drawn.saturating_sub(hud_glyphs + screen_glyphs),
+            items: self.layout.items.len() as u32,
+            glyphs: hud_glyphs + screen_glyphs,
+        };
+        // (The screen drawn apart adds to what was drawn under it.)
+        if part == HudPart::Screen {
+            self.stats.quads += stats.quads;
+            self.stats.glyphs += stats.glyphs;
+        } else {
+            self.stats = stats;
+        }
     }
 }

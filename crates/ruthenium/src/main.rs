@@ -236,6 +236,8 @@ With no command, opens the game window. Options:
                          Effects at 100% or at 0%
   --chat-hover <on|off>  whether the chat screen looks through its text for the pointer
                          each frame (on, the default): its hover tooltips and clicks
+  --dialog-blur <on|off> whether the world is blurred under a server's dialogs by Menu
+                         Background Blur (on, the default), as vanilla's screens blur it
   --clouds <off|fast|fancy>
                          the clouds, as vanilla's Clouds option (fancy, the default)
   --weather <on|off>     whether rain and snow are drawn (on, the default)
