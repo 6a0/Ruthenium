@@ -556,6 +556,26 @@ pub fn clip_collider(env: &Env<'_>, from: [f64; 3], to: [f64; 3]) -> BlockHit {
     )
 }
 
+/// `BlockGetter.clip` with `ClipContext.Block.VISUAL` and no fluid: the first block
+/// a detached camera stops at ([`Blocks::visual`]) along the segment from `from` to
+/// `to`, else a miss at `to`. `block_at` gives the state at a position.
+pub fn clip_visual(
+    block_at: impl Fn([i32; 3]) -> u32,
+    blocks: &crate::blocks::Blocks,
+    from: [f64; 3],
+    to: [f64; 3],
+) -> BlockHit {
+    traverse(
+        from,
+        to,
+        |pos| clip_shape(&blocks.visual(block_at(pos), pos)?, from, to, pos),
+        || {
+            let delta = sub(from, to);
+            BlockHit::miss(to, Direction::approximate_nearest(delta), containing(to))
+        },
+    )
+}
+
 /// [`clip`], with no fluid cache needed for [`FluidMode::None`].
 fn clip_blocks(
     env: &Env<'_>,

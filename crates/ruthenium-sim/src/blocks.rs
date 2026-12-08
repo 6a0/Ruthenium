@@ -456,6 +456,32 @@ impl Blocks {
         })
     }
 
+    /// The shape a detached camera stops at (`getVisualShape`, what
+    /// `ClipContext.Block.VISUAL` clips), placed in the world; `None` when it is empty.
+    /// Glass, stained and tinted glass and copper grates (`TransparentBlock`), bars and
+    /// panes (`IronBarsBlock`) and powder snow have none; soul sand and mud are whole
+    /// blocks; snow layers and fences are their outlines (`getShape`); every other block
+    /// is its collision shape (`BlockBehaviour.getVisualShape`, BlockBehaviour.java:334),
+    /// as [`Blocks::collision`] has it.
+    pub fn visual(&self, id: u32, pos: [i32; 3]) -> Option<Placed<'_>> {
+        use crate::block::Class;
+        let is = |class| self.is_class(id, class);
+        if is(Class::TransparentBlock) || is(Class::IronBarsBlock) || is(Class::PowderSnowBlock) {
+            return None;
+        }
+        if is(Class::SoulSandBlock) || is(Class::MudBlock) {
+            return Some(Placed {
+                shape: &self.block,
+                offset: None,
+                pos: [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            });
+        }
+        if is(Class::SnowLayerBlock) || is(Class::FenceBlock) {
+            return self.outline(id, pos, "minecraft:air");
+        }
+        self.collision(id, pos)
+    }
+
     /// Whether the state's shape is the full block (`Shapes.block()`).
     pub fn is_full_block(&self, id: u32) -> bool {
         self.shapes[self.state(id).shape as usize].is_block()

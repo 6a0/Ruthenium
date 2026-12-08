@@ -12,6 +12,8 @@
 //! - [`first_person`]: what of the local player is only drawn: its hands' swings, its
 //!   view's bob and tilt, what its hands hold up, and the blocks being broken.
 //! - [`fov`]: how far speed, flight and items widen or narrow the view.
+//! - [`perspective`]: the camera's view (F5): first person, from behind or from the
+//!   front, and how far back walls let it stand.
 //! - [`effect`]: mob effects as the client keeps them.
 //! - [`entity`]: the other entities: where they are, their sizes, and their pushes.
 //! - [`item`], [`inventory`], [`interact`]: item stacks and their components, the
@@ -70,6 +72,7 @@ pub mod menu;
 pub mod mining;
 pub mod packet_check;
 pub mod particle;
+pub mod perspective;
 pub mod pick;
 pub mod piston;
 pub mod place;

@@ -344,6 +344,9 @@ pub struct Attributes {
     /// decide the fall sounds ([`crate::sound::living`]).
     pub safe_fall_distance: Attribute,
     pub fall_damage_multiplier: Attribute,
+    /// How far a detached camera stands from the entity's eyes
+    /// ([`crate::perspective::camera_distance`]).
+    pub camera_distance: Attribute,
 }
 
 impl Default for Attributes {
@@ -371,6 +374,8 @@ impl Default for Attributes {
             armor: Attribute::new(0.0, 0.0, 30.0),
             safe_fall_distance: Attribute::new(3.0, -1024.0, 1024.0),
             fall_damage_multiplier: Attribute::new(1.0, 0.0, 100.0),
+            // (Attributes.java:36.)
+            camera_distance: Attribute::new(4.0, 0.0, 32.0),
         }
     }
 }
@@ -401,6 +406,7 @@ impl Attributes {
             "minecraft:armor" => &mut self.armor,
             "minecraft:safe_fall_distance" => &mut self.safe_fall_distance,
             "minecraft:fall_damage_multiplier" => &mut self.fall_damage_multiplier,
+            "minecraft:camera_distance" => &mut self.camera_distance,
             _ => return None,
         })
     }
@@ -431,6 +437,7 @@ impl Attributes {
             &mut a.armor,
             &mut a.safe_fall_distance,
             &mut a.fall_damage_multiplier,
+            &mut a.camera_distance,
         ] {
             attribute.modifiers.clear();
         }
