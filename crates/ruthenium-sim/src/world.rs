@@ -1257,6 +1257,32 @@ impl Level {
             .filter(|p| !p.shape.is_empty())
     }
 
+    /// `BlockState.getShape(level, pos, context)` for an entity holding `held_item`
+    /// (see [`Blocks::outline`]), placed at `pos`; `None` when it is empty. A shulker
+    /// box's is its block entity's box, with the lid where the last tick left it
+    /// (`ShulkerBoxBlock.getShape`: `Shapes.create(getBoundingBox(state))`, which reads
+    /// `getProgress(1.0F)`), and a full block without one, as exported. Of the blocks
+    /// whose `getShape` reads the level, it is the only one that reads a block entity
+    /// (a moving piston's outline is empty whatever it carries).
+    pub fn outline<'a>(
+        &'a self,
+        blocks: &'a Blocks,
+        state: u32,
+        pos: [i32; 3],
+        held_item: &str,
+    ) -> Option<Placed<'a>> {
+        if kind_of(state) == Some(Kind::ShulkerBox)
+            && let Some(s) = self.block_entities.shulker(pos)
+        {
+            return Some(Placed {
+                shape: s.shape(),
+                offset: None,
+                pos: [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            });
+        }
+        blocks.outline(state, pos, held_item)
+    }
+
     /// The collision shape of `state` at `pos` for `who`, placed there, if it has one.
     fn placed_shape<'a>(
         &'a self,

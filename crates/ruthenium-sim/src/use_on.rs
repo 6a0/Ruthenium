@@ -278,8 +278,8 @@ fn cushion_fits(w: &World<'_>, b: &Aabb) -> bool {
         max: anchor.max,
     };
     let anchored = cells(&search).any(|pos| {
-        w.blocks
-            .outline(w.get(pos), pos, "minecraft:air")
+        w.level
+            .outline(w.blocks, w.get(pos), pos, "minecraft:air")
             .is_some_and(|s| bounds(&s).intersects(&anchor))
     });
     let smothered = cells(&next_deflated(b)).all(|pos| w.blocks.suffocating(w.get(pos), w.tags));

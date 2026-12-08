@@ -613,7 +613,8 @@ fn clip_with_interaction_override(
     state: u32,
     held_item: &str,
 ) -> Option<BlockHit> {
-    let mut hit = clip_shape(&env.blocks.outline(state, pos, held_item)?, from, to, pos)?;
+    let outline = env.level.outline(env.blocks, state, pos, held_item)?;
+    let mut hit = clip_shape(&outline, from, to, pos)?;
     if let Some(shape) = env.blocks.interaction_shape(state, pos)
         && let Some(over) = clip_shape(&shape, from, to, pos)
         && length_sqr(sub(over.location, from)) < length_sqr(sub(hit.location, from))
@@ -906,6 +907,9 @@ pub fn pick(
         _ => filter_hit_result(HitResult::Block(block), from, block_range),
     }
 }
+
+#[cfg(test)]
+mod shulker_tests;
 
 #[cfg(test)]
 mod tests {

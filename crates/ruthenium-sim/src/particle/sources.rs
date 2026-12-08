@@ -187,7 +187,7 @@ impl ParticleEngine {
             return;
         }
         // The outline as nothing in particular sees it (`getShape(level, pos)`).
-        let Some(placed) = env.blocks.outline(state, pos, "") else {
+        let Some(placed) = env.level.outline(env.blocks, state, pos, "") else {
             return;
         };
         let origin = pos.map(f64::from);
@@ -229,8 +229,8 @@ impl ParticleEngine {
             return;
         }
         let Some(bounds) = env
-            .blocks
-            .outline(state, pos, "")
+            .level
+            .outline(env.blocks, state, pos, "")
             .and_then(|placed| local_bounds(&placed))
         else {
             return;

@@ -63,7 +63,7 @@ fn outline_top(world: &World<'_>, state: u32, pos: [i32; 3], column: Option<(f64
     let Some(env) = &world.env else {
         return f64::NEG_INFINITY;
     };
-    let Some(placed) = env.blocks.outline(state, pos, "") else {
+    let Some(placed) = env.level.outline(env.blocks, state, pos, "") else {
         return f64::NEG_INFINITY;
     };
     match column {

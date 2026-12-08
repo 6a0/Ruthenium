@@ -163,6 +163,12 @@ impl ShulkerBox {
         self.lid == Lid::Closed
     }
 
+    /// `ShulkerBoxBlock.getShape` (its collision shape too): the box with its lid where
+    /// it is now.
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
     /// `triggerEvent`: the server's count of players with the box open.
     pub fn trigger(&mut self, b0: u8, b1: u8) {
         if b0 == 1 {

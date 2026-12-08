@@ -1826,12 +1826,16 @@ impl Game {
             }
             let held = p.hand(Hand::Main).c.name;
             let filled = held == physics.blocks.name(state);
+            // A shulker box's outline moves with its lid, whatever its state says.
+            let lid =
+                crate::block_entity::kind_of(state) == Some(crate::block_entity::Kind::ShulkerBox);
             if let Some((target, was_filled)) = &self.outline
                 && (target.state, target.pos, *was_filled) == (state, pos, filled)
+                && !lid
             {
                 return Some(target.clone());
             }
-            let placed = physics.blocks.outline(state, pos, held)?;
+            let placed = w.level.outline(&physics.blocks, state, pos, held)?;
             let offset = placed.offset.unwrap_or([0.0; 3]);
             let edges = placed
                 .shape
@@ -4448,6 +4452,7 @@ mod tests {
     mod clicks;
     mod music;
     mod options;
+    mod outline;
     mod readouts;
     mod stations;
 
