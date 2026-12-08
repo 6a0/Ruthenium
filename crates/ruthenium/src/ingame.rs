@@ -509,6 +509,22 @@ pub struct WorldView {
     /// The game thread's frame the camera is of, and how far its tick had come.
     pub frame: Arc<Frame>,
     pub partial_tick: f32,
+    /// The same while the level is frozen too ([`Frame::tick_partial_unfrozen`]): what
+    /// players, what carries one and the local player's own view go by.
+    pub unfrozen_partial_tick: f32,
+}
+
+/// The partial tick the camera goes by: its entity's (`getCameraEntityPartialTicks`,
+/// Camera.java:111-113). The player's goes on while the level is frozen; a spectated
+/// entity that is frozen (`isEntityFrozen`) stands where its last tick left it.
+fn camera_partial_tick(f: &Frame, now: Instant) -> f32 {
+    match f
+        .camera_entity
+        .filter(|id| f.entities.iter().any(|e| e.id == *id))
+    {
+        Some(id) if f.tick_entity_frozen(id) => 1.0,
+        _ => f.tick_partial_unfrozen(now),
+    }
 }
 
 /// The world as the session's latest frame has it, seen from the player's eyes: the
@@ -519,7 +535,9 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
     let camera = session.camera()?;
     let f = &camera.frame;
     let partial_tick = f.partial_tick(now);
-    let t = f64::from(partial_tick);
+    let unfrozen_partial_tick = f.tick_partial_unfrozen(now);
+    let camera_partial = camera_partial_tick(f, now);
+    let t = f64::from(camera_partial);
     let p = &f.player;
     let mut position: [f64; 3] =
         std::array::from_fn(|i| p.old_position[i] + (p.position[i] - p.old_position[i]) * t);
@@ -532,7 +550,6 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
         .camera_entity
         .and_then(|id| f.entities.iter().find(|e| e.id == id))
     {
-        let t = if f.frozen { 1.0 } else { t };
         position =
             std::array::from_fn(|i| e.old_position[i] + (e.position[i] - e.old_position[i]) * t);
         let head = e
@@ -549,7 +566,7 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
         eye_height = e.eye_height;
     }
     // `Camera.alignWithEntity`: the camera's own eased eye height, not the entity's.
-    position[1] += f64::from(p.camera_eye.at(partial_tick).unwrap_or(eye_height));
+    position[1] += f64::from(p.camera_eye.at(camera_partial).unwrap_or(eye_height));
     // Out of the eyes (F5): behind them, or before them looking back, as far as the
     // blocks allow.
     let (position, y_rot, x_rot) =
@@ -561,13 +578,14 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
             y_rot,
             x_rot,
             // The option's degrees times the eased modifier (`Camera.calculateFov`).
-            fov: p.fov.field_of_view(fov, partial_tick),
+            fov: p.fov.field_of_view(fov, camera_partial),
         },
         fov_option: fov,
         // What every session tells its server (`crate::join`).
         view_distance: i32::from(ClientInformation::default().view_distance),
         frame: camera.frame.clone(),
         partial_tick,
+        unfrozen_partial_tick,
     })
 }
 
@@ -894,6 +912,56 @@ pub fn draw_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The camera's partial tick while the level is frozen: the player's goes on, as does
+    /// a spectated player's (or what carries one); a spectated mob's stands at 1. The
+    /// world's own stands at 1 then.
+    #[test]
+    fn the_camera_goes_by_its_entitys_partial_tick() {
+        use ruthenium_sim::scene::EntityRecord;
+        let now = Instant::now();
+        let mut f = Frame::new(
+            now - Duration::from_millis(25),
+            Arc::new(ruthenium_sim::environment::Environment::default()),
+            Arc::from("minecraft:overworld"),
+        );
+        f.ms_per_tick = 50.0;
+        assert_eq!(camera_partial_tick(&f, now), 0.5);
+        f.frozen = true;
+        assert_eq!(f.partial_tick(now), 1.0);
+        assert_eq!(camera_partial_tick(&f, now), 0.5);
+        f.entities.push(EntityRecord {
+            id: 5,
+            uuid: 5,
+            entity_type: 0,
+            position: [0.0; 3],
+            old_position: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            old_rot: (0.0, 0.0),
+            on_ground: true,
+            pose: 0,
+            baby: false,
+            age: 0,
+            size: [0.6, 1.8],
+            eye_height: 1.62,
+            flags: 0,
+            vehicle: None,
+            look: None,
+            mob: None,
+            avatar: None,
+            name: None,
+            outline: None,
+        });
+        f.camera_entity = Some(5);
+        assert_eq!(camera_partial_tick(&f, now), 1.0);
+        f.tick_unfrozen.push(5);
+        assert_eq!(camera_partial_tick(&f, now), 0.5);
+        // One not in the frame: the player's.
+        f.tick_unfrozen.clear();
+        f.camera_entity = Some(6);
+        assert_eq!(camera_partial_tick(&f, now), 0.5);
+    }
 
     #[test]
     fn wraps_degrees_like_vanilla() {

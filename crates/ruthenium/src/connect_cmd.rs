@@ -67,6 +67,9 @@
 //!
 //! The Auto-Jump option comes from the settings file, as in the window; `--auto-jump
 //! on` or `off` overrides it for the run.
+//!
+//! `--tick-log MS` prints every MS milliseconds the level's game time, whether it runs
+//! normally, and what the TPS module reads (`/tick freeze`, `step` and `sprint` checks).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -681,6 +684,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut server_packs = PackStatus::Prompt;
     let mut pack_answer = false;
     let mut auto_jump = None;
+    let mut tick_log: Option<Duration> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -694,6 +698,15 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
             }
             "--script" => {
                 script = Some(parse_script(it.next().ok_or("--script needs steps")?)?);
+            }
+            "--tick-log" => {
+                let v = it.next().ok_or("--tick-log needs milliseconds")?;
+                let ms = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms > 0)
+                    .ok_or(format!("--tick-log: not a number of milliseconds: {v}"))?;
+                tick_log = Some(Duration::from_millis(ms));
             }
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(it.next().ok_or("--data-dir needs a folder")?));
@@ -842,6 +855,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
     let mut next_frame = Instant::now();
     // The newest chat message printed.
     let mut chat_seen: Option<Arc<ChatMessage>> = None;
+    let mut last_tick_log: Option<Instant> = None;
     // Transfers are followed as in the window: the session numbers tell the reloads of
     // one from the next's.
     let mut transfer = None;
@@ -1058,6 +1072,21 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 println!("{t:7.3}s  chat: {}{tag}", plain_text(&m.content, &lang));
             }
             chat_seen = chat.first().cloned();
+            if let Some(every) = tick_log
+                && last_tick_log.is_none_or(|l: Instant| l.elapsed() >= every)
+            {
+                last_tick_log = Some(Instant::now());
+                let tps = f.hud.tps;
+                println!(
+                    "{t:7.3}s  tick: game time {}, ticks {}, {}, tps {} (frozen {}, stepping {})",
+                    f.game_time,
+                    f.ticks,
+                    if f.frozen { "frozen" } else { "runs" },
+                    tps.measured.map_or("--".to_owned(), |m| format!("{m:.1}")),
+                    tps.frozen,
+                    tps.stepping,
+                );
+            }
         }
         if let Some(v) = crate::ingame::world_view(&session, Instant::now(), 70.0) {
             audio.set_listener(&crate::sound::listener(&v.camera));

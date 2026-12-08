@@ -731,6 +731,9 @@ pub struct Frame {
     /// The level doesn't run normally (`!TickRateManager.runsNormally`): the server froze
     /// the game (`/tick freeze`) and no `/tick step` is running.
     pub frozen: bool,
+    /// While [`Frame::frozen`], the entities that go on all the same: the players and
+    /// what carries one (`!TickRateManager.isEntityFrozen`). Empty otherwise.
+    pub tick_unfrozen: Vec<i32>,
     /// The level's game time.
     pub game_time: i64,
     pub clocks: Vec<ClockSample>,
@@ -788,6 +791,7 @@ impl Frame {
             tick_start: now,
             ms_per_tick: crate::clock::DEFAULT_MS_PER_TICK,
             frozen: false,
+            tick_unfrozen: Vec::new(),
             game_time: 0,
             clocks: Vec::new(),
             rain: 0.0,
@@ -851,12 +855,29 @@ impl Frame {
 
     /// How far the current tick has come at `now`, 0 to 1 (vanilla's partial tick):
     /// positions are drawn that far from a tick's old values to its new ones.
+    /// While the level doesn't run normally it stands at 1 (`getGameTimeDeltaPartialTick(false)`,
+    /// DeltaTracker.java:104-109).
     pub fn partial_tick(&self, now: Instant) -> f32 {
         if self.frozen {
             return 1.0;
         }
+        self.tick_partial_unfrozen(now)
+    }
+
+    /// How far the current tick has come at `now` whether the level runs normally or not
+    /// (`getGameTimeDeltaPartialTick(true)`): the client ticks on while frozen, and
+    /// players, what carries one and the camera on them are drawn this far
+    /// (`Camera.getCameraEntityPartialTicks`, Camera.java:111-113).
+    pub fn tick_partial_unfrozen(&self, now: Instant) -> f32 {
         let ms = now.saturating_duration_since(self.tick_start).as_secs_f32() * 1000.0;
         (ms / self.ms_per_tick).clamp(0.0, 1.0)
+    }
+
+    /// `TickRateManager.isEntityFrozen` as of the frame: the level doesn't run normally
+    /// and `id` is neither a player nor carries one. Such an entity is drawn where its
+    /// last tick left it (`LevelExtractor.java:267`).
+    pub fn tick_entity_frozen(&self, id: i32) -> bool {
+        self.frozen && !self.tick_unfrozen.contains(&id)
     }
 }
 

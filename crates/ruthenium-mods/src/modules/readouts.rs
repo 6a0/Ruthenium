@@ -44,6 +44,7 @@ const PREVIEW_MEMORY: MemoryUse = MemoryUse {
 const PREVIEW_TPS: TpsReading = TpsReading {
     measured: Some(19.9),
     frozen: false,
+    stepping: false,
 };
 const PREVIEW_PACK: &str = "Example Server Pack";
 
@@ -155,7 +156,8 @@ const TPS_HEALTH: usize = LINE_SETTINGS + 1;
 
 /// The game's text colours the rate is shown in by how near the target it is: green
 /// from 90% of it, gold from 75%, red under that, aqua when frozen (`ChatFormatting`'s
-/// GREEN, GOLD, RED, AQUA). The thresholds are the usual servers' (18 and 15 of 20).
+/// GREEN, GOLD, RED, AQUA; a step while frozen in the frozen colour). The thresholds are
+/// the usual servers' (18 and 15 of 20).
 const TPS_GOOD: u32 = 0xFF55_FF55;
 const TPS_FAIR: u32 = 0xFFFF_AA00;
 const TPS_POOR: u32 = 0xFFFF_5555;
@@ -174,7 +176,14 @@ fn rate_text(rate: f32) -> String {
 /// it (`None`: the text's own).
 fn tps_value(reading: TpsReading, target: f32) -> (String, Option<u32>) {
     if reading.frozen {
-        return ("Frozen".into(), Some(TPS_FROZEN));
+        // A `/tick step` runs its ticks: what the debug screen says "frozen - stepping"
+        // of (DebugEntryTps.java:31-32).
+        let said = if reading.stepping {
+            "Stepping"
+        } else {
+            "Frozen"
+        };
+        return (said.into(), Some(TPS_FROZEN));
     }
     let Some(measured) = reading.measured else {
         return ("--".into(), None);
@@ -538,6 +547,7 @@ mod tests {
             tps: Some(TpsReading {
                 measured: Some(measured),
                 frozen: false,
+                stepping: false,
             }),
             tick_rate,
             ..HudCtx::empty(&names)
@@ -581,6 +591,7 @@ mod tests {
             tps: Some(TpsReading {
                 measured: None,
                 frozen: true,
+                stepping: false,
             }),
             ..at(0.0, 20.0)
         };
@@ -589,6 +600,32 @@ mod tests {
             [
                 ("TPS: ".to_owned(), white),
                 ("Frozen".to_owned(), TPS_FROZEN)
+            ]
+        );
+        // Frozen with a step's ticks to run (`/tick step`): stepping, in the same colour,
+        // without the target.
+        let stepping = HudCtx {
+            tps: Some(TpsReading {
+                measured: None,
+                frozen: true,
+                stepping: true,
+            }),
+            ..at(0.0, 20.0)
+        };
+        assert_eq!(
+            drawn("tps", &stepping, &[]).unwrap().0,
+            [
+                ("TPS: ".to_owned(), white),
+                ("Stepping".to_owned(), TPS_FROZEN)
+            ]
+        );
+        // A sprint far over the target: its rate as measured, in the good colour.
+        assert_eq!(
+            drawn("tps", &at(2_400.0, 20.0), &[]).unwrap().0,
+            [
+                ("TPS: ".to_owned(), white),
+                ("2400.0".to_owned(), TPS_GOOD),
+                (" / 20".to_owned(), white)
             ]
         );
         let measuring = HudCtx {

@@ -1973,11 +1973,15 @@ impl Game {
         let (hud, hardcore) = (&self.hud, self.hardcore);
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
-        // (Frozen while a step runs too: the debug screen says "frozen - stepping".)
+        // (Frozen while a step runs too, and stepping: the debug screen's "frozen -
+        // stepping", DebugEntryTps.java:31-33.)
         let rates = &w.tick_rate_manager;
-        let tps = self
-            .tps
-            .reading(now_ms, rates.tick_rate(), rates.is_frozen());
+        let tps = self.tps.reading(
+            now_ms,
+            rates.tick_rate(),
+            rates.is_frozen(),
+            rates.is_stepping_forward(),
+        );
         // (Only while its requests go: the module is on and the server allows it.)
         let precise_ping = (self.precise_ping
             && self.server_policy.allows(crate::precise_ping::ID))
@@ -2022,6 +2026,17 @@ impl Game {
                 f.tick_start = tick_start;
                 f.ms_per_tick = ms_per_tick;
                 f.frozen = !w.tick_rate_manager.runs_normally();
+                // What goes on while frozen: the players and what carries one.
+                f.tick_unfrozen.clear();
+                if f.frozen {
+                    f.tick_unfrozen.push(w.player.entity_id);
+                    f.tick_unfrozen.extend(
+                        w.entities
+                            .iter()
+                            .filter(|e| !e.removed && !w.entities.tick_entity_frozen(e.id, false))
+                            .map(|e| e.id),
+                    );
+                }
                 f.game_time = w.game_time;
                 w.clocks.samples(&mut f.clocks);
                 f.rain = w.level.weather.rain;
@@ -3680,14 +3695,14 @@ impl Game {
                 // `handleTickingState` (ClientPacketListener.java:694-701).
                 if let Some(w) = &mut self.world {
                     let m = &mut w.tick_rate_manager;
-                    let before = (m.tick_rate(), m.is_frozen());
                     m.set_tick_rate(tick_rate);
                     m.set_frozen(frozen);
-                    // A new rate, or the game frozen or thawed: the time packets before
-                    // it measure another rate.
-                    if (m.tick_rate(), m.is_frozen()) != before {
-                        self.tps.reset();
-                    }
+                    // A new rate, the game frozen or thawed, or a `/tick sprint` begun or
+                    // ended (the server says its state again then, unchanged or not:
+                    // `requestGameToSprint` and `finishTickSprint`,
+                    // ServerTickRateManager.java:70-95): the time packets before it
+                    // measure another rate.
+                    self.tps.reset();
                 }
             }
             play::Clientbound::TickingStep { tick_steps } => {

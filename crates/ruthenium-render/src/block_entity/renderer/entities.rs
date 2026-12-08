@@ -832,15 +832,17 @@ impl BlockEntityRenderer {
         // frozen), and the mark of the tumbles of the items still there.
         let clock = (!frame.frozen).then(|| frame.ticks as f64 + f64::from(seen.partial));
         self.tumble_mark = self.tumble_mark.wrapping_add(1);
+        // The particles' partial tick: 1 while the level is frozen.
+        let world_partial = if frame.frozen { 1.0 } else { seen.partial };
         // An elder guardian's curse: its face before the camera.
-        self.add_elder_guardian_faces(frame, seen.partial, facing, textures);
+        self.add_elder_guardian_faces(frame, world_partial, facing, textures);
         // `ItemPickupParticle`: what was picked up, drawn where it flies into its picker.
         let flying: Vec<EntityRecord> = frame
             .particles
             .pickups
             .iter()
             .map(|p| {
-                let at = p.position(seen.partial);
+                let at = p.position(world_partial);
                 EntityRecord {
                     position: at,
                     old_position: at,
@@ -869,8 +871,13 @@ impl BlockEntityRenderer {
             {
                 t.seen = self.tumble_mark;
             }
-            // What is not a player stands still while the game is frozen.
-            let partial = if frame.frozen { 1.0 } else { seen.partial };
+            // What is not a player, nor carries one, stands still while the game is frozen
+            // (`isEntityFrozen`, LevelExtractor.java:267).
+            let partial = if frame.tick_entity_frozen(e.id) {
+                1.0
+            } else {
+                seen.partial
+            };
             let away: f64 = (0..3).map(|i| (e.position[i] - camera[i]).powi(2)).sum();
             if away.is_nan() || !in_reach(e, look, away, view_scale) {
                 continue;

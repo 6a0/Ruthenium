@@ -1424,6 +1424,9 @@ pub struct TickView<'a> {
     pub local: EntitySpot,
     /// The level's game time as the entities' ticks saw it.
     pub game_time: i64,
+    /// `TickRateManager.runsNormally`: while not, only players and what carries one
+    /// tick (`isEntityFrozen`).
+    pub runs_normally: bool,
 }
 
 impl TickView<'_> {
@@ -1494,6 +1497,9 @@ impl Creatures {
             let Some(e) = entities.get(id).filter(|e| !e.removed) else {
                 continue;
             };
+            if entities.tick_entity_frozen(id, view.runs_normally) {
+                continue;
+            }
             let kind = e.info.creature;
             if kind.source == Source::None && !kind.splashes {
                 continue;

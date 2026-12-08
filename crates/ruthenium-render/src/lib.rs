@@ -179,6 +179,9 @@ pub struct WorldFrame<'a> {
     /// and how far its tick has come.
     pub frame: &'a Frame,
     pub partial_tick: f32,
+    /// The same while the level is frozen too (`getGameTimeDeltaPartialTick(true)`): what
+    /// players, what carries one, and the local player's hands and view bob go by.
+    pub unfrozen_partial_tick: f32,
     /// The HUD over it, unless it is hidden.
     pub hud: Option<HudParams>,
 }
@@ -2501,10 +2504,11 @@ impl Renderer {
                 };
                 // The view sways with the player's steps and tilts when it is hurt; the
                 // hands are seen with their own field of view, and move by themselves.
+                // (By the camera entity's partial tick: `bobView` reads the camera's state.)
                 let bob = self.view_options.bob(
                     Affine::IDENTITY,
                     &w.frame.player.first_person,
-                    w.partial_tick,
+                    w.unfrozen_partial_tick,
                 );
                 let hand = CameraPose {
                     fov: HAND_FOV * fov_scale,
@@ -2613,7 +2617,7 @@ impl Renderer {
                 marks.set_extra_lines(|out| {
                     hitboxes::gather(
                         w.frame,
-                        w.partial_tick,
+                        w.unfrozen_partial_tick,
                         w.camera.position,
                         block_marks::line_width(seen.size[0]),
                         style,
@@ -2681,7 +2685,7 @@ impl Renderer {
                 view,
                 view_distance: w.view_distance,
                 entity_distance: self.entity_distance,
-                partial: w.partial_tick,
+                partial: w.unfrozen_partial_tick,
                 sky_darken: look.sky_darken,
                 screen: seen.size,
             };

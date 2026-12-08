@@ -3565,7 +3565,7 @@ impl Entities {
                 continue;
             };
             // Frozen: only players (and what carries one) tick.
-            let frozen = !cx.runs_normally && !e.info.player && !self.carries_local(id);
+            let frozen = self.tick_entity_frozen(id, cx.runs_normally);
             if e.removed || e.vehicle.is_some() || frozen {
                 continue;
             }
@@ -3583,6 +3583,36 @@ impl Entities {
             v = self.vehicle_of(x);
         }
         false
+    }
+
+    /// `TickRateManager.isEntityFrozen` (TickRateManager.java:63-65) for `id`: while
+    /// the level doesn't run normally, everything stands still but players (the local one
+    /// or another) and what carries one, however far down (`countPlayerPassengers`,
+    /// Entity.java:3686-3688, counts the passengers' passengers too).
+    pub fn tick_entity_frozen(&self, id: i32, runs_normally: bool) -> bool {
+        let player = |p: i32| {
+            Some(p) == self.local_id || self.entities.get(&p).is_some_and(|e| e.info.player)
+        };
+        if runs_normally || player(id) {
+            return false;
+        }
+        let mut below: Vec<i32> = self
+            .entities
+            .get(&id)
+            .map_or_else(Vec::new, |e| e.passengers.clone());
+        // (A bounded walk: a server could make a loop of passengers.)
+        for _ in 0..256 {
+            let Some(p) = below.pop() else {
+                break;
+            };
+            if player(p) {
+                return false;
+            }
+            if let Some(e) = self.entities.get(&p) {
+                below.extend_from_slice(&e.passengers);
+            }
+        }
+        true
     }
 
     /// The local player's vehicle (`getVehicle`).

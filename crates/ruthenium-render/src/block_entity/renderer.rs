@@ -1166,6 +1166,9 @@ pub(crate) struct PlayerView<'a> {
     pub view_distance: i32,
     /// The Entity Distance option (`entityDistanceScaling`): the view scale's factor.
     pub entity_distance: f64,
+    /// How far the tick has come, also while the level is frozen
+    /// (`getGameTimeDeltaPartialTick(true)`): an entity that is frozen
+    /// ([`Frame::tick_entity_frozen`]) is drawn at 1 instead.
     pub partial: f32,
     /// What the sky's light lacks to its full strength now (`getSkyDarken`).
     pub sky_darken: i32,
@@ -2412,9 +2415,9 @@ impl BlockEntityRenderer {
             let Some(r) = e.avatar.as_deref() else {
                 continue;
             };
-            // The game may be frozen: then only players go on.
-            let goes_on = matches!(*r.skin, SkinSource::Player { .. });
-            let partial = if frame.frozen && !goes_on {
+            // The game may be frozen: then only players, and what carries one, go on
+            // (`LevelExtractor`'s partial tick by `isEntityFrozen`, LevelExtractor.java:267).
+            let partial = if frame.tick_entity_frozen(e.id) {
                 1.0
             } else {
                 partial

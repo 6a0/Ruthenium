@@ -130,7 +130,9 @@ fn push_ring(out: &mut Vec<ExtraLine>, x: [f32; 2], y: f32, z: [f32; 2], width: 
     }
 }
 
-/// Gathers depth-tested entity hitbox line segments for `frame` at `partial` tick into `out`.
+/// Gathers depth-tested entity hitbox line segments for `frame` at `partial` tick into `out`
+/// (the partial tick that goes on while the level is frozen: a frozen entity's box
+/// stands where its last tick left it, `EntityHitboxDebugRenderer.java:41`).
 pub fn gather(
     frame: &Frame,
     partial: f32,
@@ -141,7 +143,7 @@ pub fn gather(
 ) {
     out.clear();
     let width = base_width * style.width;
-    let p = f64::from(partial);
+    let unfrozen = partial;
     // The local player's own box only from a detached camera (F5), as
     // `EntityHitboxDebugRenderer` draws the camera entity's out of the first person.
     let entities = frame
@@ -152,6 +154,12 @@ pub fn gather(
         if e.size[0] <= 0.0 || e.size[1] <= 0.0 {
             continue;
         }
+        let partial = if frame.tick_entity_frozen(e.id) {
+            1.0
+        } else {
+            unfrozen
+        };
+        let p = f64::from(partial);
         let rel: [f32; 3] = std::array::from_fn(|i| {
             let pos = e.old_position[i] + (e.position[i] - e.old_position[i]) * p;
             (pos - camera[i]) as f32
@@ -420,6 +428,35 @@ mod tests {
         assert_eq!(look.abgr, LOOK_VECTOR_ABGR);
         assert_vec_close(look.ends[0], [0.0, 1.62, 0.0], 1e-5);
         assert_vec_close(look.ends[1], [0.0, 1.62, -2.0], 1e-4);
+    }
+
+    /// While the level is frozen, a box stands where its entity's last tick left it,
+    /// unless the entity goes on (a player, or what carries one):
+    /// `EntityHitboxDebugRenderer`'s partial tick by `isEntityFrozen`.
+    #[test]
+    fn a_frozen_entitys_box_stands_still() {
+        let mut frame = empty_frame(1);
+        frame.frozen = true;
+        for id in [2, 3] {
+            let mut e = base_entity(id, EntityType::Item);
+            e.old_position = [0.0; 3];
+            e.position = [2.0, 0.0, 0.0];
+            e.size = [1.0, 1.0];
+            frame.entities.push(e);
+        }
+        frame.tick_unfrozen.push(3);
+        let mut out = Vec::new();
+        gather(
+            &frame,
+            0.5,
+            [0.0; 3],
+            2.5,
+            &HitboxStyle::default(),
+            &mut out,
+        );
+        // Each box's first edge starts at its low x corner.
+        assert_eq!(out[0].ends[0][0], 1.5);
+        assert_eq!(out[12].ends[0][0], 0.5);
     }
 
     #[test]

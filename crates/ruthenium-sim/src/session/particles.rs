@@ -471,13 +471,11 @@ impl Game {
             if splashed {
                 Creatures::local_splash(&mut p.engine, world, LocalSplash { spot: local });
             }
-            if !w.tick_rate_manager.runs_normally() {
-                return;
-            }
             let view = TickView {
                 entities: &w.entities,
                 local_id: w.player.entity_id,
                 local,
+                runs_normally: w.tick_rate_manager.runs_normally(),
                 // The time the entities' ticks saw: the level's tick came after them.
                 game_time: w.game_time - 1,
             };
@@ -569,7 +567,12 @@ impl Game {
                 let on = on_block(player.position, player.supporting_block());
                 engine.sprint(world, spot, on);
             }
+            // (`tickEffects` is a part of the entity's tick: not of a frozen one's.)
+            let runs_normally = w.tick_rate_manager.runs_normally();
             for (&id, f) in followed.iter() {
+                if w.entities.tick_entity_frozen(id, runs_normally) {
+                    continue;
+                }
                 let (spot, sprints, invisible) = if id == player.entity_id {
                     let invisible = player.data.flags & crate::player::flag::INVISIBLE != 0;
                     (spot_of(w, id), false, invisible)

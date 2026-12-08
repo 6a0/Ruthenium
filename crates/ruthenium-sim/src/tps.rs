@@ -12,8 +12,14 @@
 //! The game time is the one field of `ClientboundSetTimePacket` no command sets: `/time
 //! set` and `/time add` change the world clocks (the day), not the game time. A server
 //! that is another (a proxy's, or after a restart) can send a lower one: the measure then
-//! starts again, as it does on a login, a configuration and a change of the tick rate or
-//! of freezing.
+//! starts again, as it does on a login, a configuration and every ticking state the
+//! server sends (a new rate, freezing or thawing, and a `/tick sprint` begun or ended).
+//!
+//! A `/tick sprint` is nothing else to a client: the server runs its ticks as fast as it
+//! can and says so to no one (`ServerTickRateManager.requestGameToSprint`,
+//! ServerTickRateManager.java:70-78, sends only the unfrozen state), so its time packets
+//! come as fast, and the measure is the rate it sprints at. (The debug screen says
+//! "sprinting" only of the integrated server's, DebugEntryTps.java:40-44.)
 
 use std::collections::VecDeque;
 
@@ -33,6 +39,9 @@ pub struct TpsReading {
     pub measured: Option<f32>,
     /// The server froze the game (`/tick freeze`: `TickRateManager.isFrozen`).
     pub frozen: bool,
+    /// Frozen, and a `/tick step` runs its ticks (`isSteppingForward`: the debug
+    /// screen's "frozen - stepping", DebugEntryTps.java:31-32).
+    pub stepping: bool,
 }
 
 /// The time packets of the last while: when each arrived and the game time it carried.
@@ -64,15 +73,17 @@ impl TpsMeter {
         self.samples.clear();
     }
 
-    /// The reading at `now`, for a server that announced `tick_rate` and `frozen`. A
+    /// The reading at `now`, for a server that announced `tick_rate` and `frozen`, with
+    /// a step's ticks still to run or not (`stepping`, which counts only while frozen). A
     /// server that has sent nothing for half as long again as its packets are apart
     /// (and half a second) is taken to have run no tick since its last one: the rate
     /// falls while it hangs.
-    pub fn reading(&self, now: i64, tick_rate: f32, frozen: bool) -> TpsReading {
+    pub fn reading(&self, now: i64, tick_rate: f32, frozen: bool, stepping: bool) -> TpsReading {
         if frozen {
             return TpsReading {
                 measured: None,
                 frozen,
+                stepping,
             };
         }
         let measured = match (self.samples.front(), self.samples.back()) {
@@ -88,7 +99,11 @@ impl TpsMeter {
             }
             _ => None,
         };
-        TpsReading { measured, frozen }
+        TpsReading {
+            measured,
+            frozen,
+            stepping: false,
+        }
     }
 }
 
@@ -113,23 +128,23 @@ mod tests {
         let mut m = TpsMeter::default();
         // One packet is no measure.
         m.time_packet(1_000, 100);
-        assert_eq!(m.reading(1_000, 20.0, false).measured, None);
+        assert_eq!(m.reading(1_000, 20.0, false, false).measured, None);
         // A packet a second, 20 ticks apart: 20 a second.
         let (at, time) = feed(&mut m, (1_000, 100), 1_000, 20, 3);
-        assert_eq!(m.reading(at, 20.0, false).measured, Some(20.0));
+        assert_eq!(m.reading(at, 20.0, false, false).measured, Some(20.0));
         // A server at half its rate: its packets come every two seconds with 20 ticks;
         // once the window holds only those, it reads 10.
         let (at, time) = feed(&mut m, (at, time), 2_000, 20, 4);
-        assert_eq!(m.reading(at, 20.0, false).measured, Some(10.0));
+        assert_eq!(m.reading(at, 20.0, false, false).measured, Some(10.0));
         // In between, the window's two ends: 20 + 20 + 20 ticks over 1 + 2 + 2 s.
         let mut mixed = TpsMeter::default();
         let end = feed(&mut mixed, (0, 0), 1_000, 20, 2);
         let (at2, _) = feed(&mut mixed, end, 2_000, 20, 2);
-        assert_eq!(mixed.reading(at2, 20.0, false).measured, Some(12.0));
+        assert_eq!(mixed.reading(at2, 20.0, false, false).measured, Some(12.0));
         // A slow server's packets 20 s apart (`/tick rate 1`) still give a rate.
         let mut slow = TpsMeter::default();
         let (at3, _) = feed(&mut slow, (0, 0), 20_000, 20, 2);
-        assert_eq!(slow.reading(at3, 1.0, false).measured, Some(1.0));
+        assert_eq!(slow.reading(at3, 1.0, false, false).measured, Some(1.0));
         // The window: only the last five seconds, and the sample before them.
         assert!(m.samples.len() <= 4, "{:?}", m.samples);
         let _ = time;
@@ -139,25 +154,60 @@ mod tests {
     fn a_frozen_or_hung_server_reads_as_such() {
         let mut m = TpsMeter::default();
         let (at, _) = feed(&mut m, (0, 0), 1_000, 20, 6);
-        assert_eq!(m.reading(at, 20.0, false).measured, Some(20.0));
-        // Frozen: no number, the state.
-        let frozen = m.reading(at, 20.0, true);
+        assert_eq!(m.reading(at, 20.0, false, false).measured, Some(20.0));
+        // Frozen: no number, the state; stepping too, while frozen only.
+        let frozen = m.reading(at, 20.0, true, false);
         assert_eq!(
             frozen,
             TpsReading {
                 measured: None,
-                frozen: true
+                frozen: true,
+                stepping: false
+            }
+        );
+        assert_eq!(
+            m.reading(at, 20.0, true, true),
+            TpsReading {
+                measured: None,
+                frozen: true,
+                stepping: true
+            }
+        );
+        assert_eq!(
+            m.reading(at, 20.0, false, true),
+            TpsReading {
+                measured: Some(20.0),
+                frozen: false,
+                stepping: false
             }
         );
         // Nothing for 1.5 s and a half more than a packet's gap: still the last measure.
-        assert_eq!(m.reading(at + 2_000, 20.0, false).measured, Some(20.0));
+        assert_eq!(
+            m.reading(at + 2_000, 20.0, false, false).measured,
+            Some(20.0)
+        );
         // Longer: no tick since the last packet, so the rate falls with the wait.
-        let hung = m.reading(at + 5_000, 20.0, false).measured.unwrap();
+        let hung = m.reading(at + 5_000, 20.0, false, false).measured.unwrap();
         assert_eq!(hung, 100.0 * 1000.0 / 10_000.0);
         // At `/tick rate 10` the packets are 2 s apart: 2.6 s of nothing is no hang yet.
         let mut half = TpsMeter::default();
         let (at, _) = feed(&mut half, (0, 0), 2_000, 20, 3);
-        assert_eq!(half.reading(at + 2_600, 10.0, false).measured, Some(10.0));
+        assert_eq!(
+            half.reading(at + 2_600, 10.0, false, false).measured,
+            Some(10.0)
+        );
+    }
+
+    /// `/tick sprint`: the time packets come as fast as the server runs, and the measure
+    /// is that rate, however far over the announced one.
+    #[test]
+    fn a_sprint_measures_as_fast_as_it_runs() {
+        let mut m = TpsMeter::default();
+        let (at, _) = feed(&mut m, (0, 0), 10, 20, 200);
+        assert_eq!(m.reading(at, 20.0, false, false).measured, Some(2_000.0));
+        // (Its packets are many: no more are kept than the window needs, or than
+        // [`KEPT`].)
+        assert!(m.samples.len() <= KEPT);
     }
 
     #[test]
@@ -166,10 +216,13 @@ mod tests {
         let (at, _) = feed(&mut m, (0, 50_000), 1_000, 20, 3);
         // A lower game time (a proxy's other server): only the new one counts.
         m.time_packet(at + 1_000, 300);
-        assert_eq!(m.reading(at + 1_000, 20.0, false).measured, None);
+        assert_eq!(m.reading(at + 1_000, 20.0, false, false).measured, None);
         m.time_packet(at + 2_000, 320);
-        assert_eq!(m.reading(at + 2_000, 20.0, false).measured, Some(20.0));
+        assert_eq!(
+            m.reading(at + 2_000, 20.0, false, false).measured,
+            Some(20.0)
+        );
         m.reset();
-        assert_eq!(m.reading(at + 2_000, 20.0, false).measured, None);
+        assert_eq!(m.reading(at + 2_000, 20.0, false, false).measured, None);
     }
 }

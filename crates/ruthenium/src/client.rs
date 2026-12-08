@@ -1879,6 +1879,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             view_distance: w.view_distance,
             frame: &w.frame,
             partial_tick: w.partial_tick,
+            unfrozen_partial_tick: w.unfrozen_partial_tick,
             hud,
         });
         let report = renderer.render(&BACKGROUND, world, gui)?;

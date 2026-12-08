@@ -1,6 +1,6 @@
 //! The TPS module's measure (`crate::tps`) as the session keeps it: fed by the time
-//! packets as they arrive, started again by a new rate, freezing and a new server, and
-//! published with every frame.
+//! packets as they arrive, started again by every ticking state (a new rate, freezing, a
+//! sprint's ends) and a new server, and published with every frame.
 
 use super::*;
 use crate::tps::TpsReading;
@@ -32,8 +32,10 @@ fn the_servers_rate_is_measured_from_its_time_packets() {
     assert_eq!(ticking(&mut r, 10.0, false).measured, None);
     assert_eq!(time(&mut r, 1_080, 2_000).measured, None);
     assert_eq!(time(&mut r, 1_100, 2_000).measured, Some(10.0));
-    // The same rate again changes nothing.
-    assert_eq!(ticking(&mut r, 10.0, false).measured, Some(10.0));
+    // The same state again (as at either end of a `/tick sprint`) starts it anew too.
+    assert_eq!(ticking(&mut r, 10.0, false).measured, None);
+    assert_eq!(time(&mut r, 1_120, 2_000).measured, None);
+    assert_eq!(time(&mut r, 1_140, 2_000).measured, Some(10.0));
     // Frozen: said so, packets or not; thawed, measured anew.
     let frozen = ticking(&mut r, 10.0, true);
     assert_eq!((frozen.frozen, frozen.measured), (true, None));

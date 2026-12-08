@@ -34,7 +34,7 @@ fn at_time(r: &mut Rig, game_time: i64) {
 
 /// `/tick freeze`, then `/tick step 3`: three ticks of game time run, then the level
 /// stands still again. A packet waits for the next tick to begin; the TPS module says
-/// frozen throughout.
+/// frozen throughout, and stepping while a step's ticks are still to run.
 #[test]
 fn a_step_runs_exactly_its_ticks_while_frozen() {
     let mut r = start(None);
@@ -47,20 +47,22 @@ fn a_step_runs_exactly_its_ticks_while_frozen() {
     assert_eq!(ticks(&mut r, 2), [(1_000, true), (1_000, true)]);
     step(&r, 3);
     assert!(r.frame(0).frozen);
+    assert!(r.frame(0).hud.tps.stepping);
     let stepped: Vec<_> = (0..5)
         .map(|_| {
             let f = r.frame(50);
-            (f.game_time, f.frozen, f.hud.tps.frozen)
+            (f.game_time, f.frozen, f.hud.tps.frozen, f.hud.tps.stepping)
         })
         .collect();
+    // (The last step's tick leaves none to run: no longer stepping as it runs.)
     assert_eq!(
         stepped,
         [
-            (1_001, false, true),
-            (1_002, false, true),
-            (1_003, false, true),
-            (1_003, true, true),
-            (1_003, true, true)
+            (1_001, false, true, true),
+            (1_002, false, true, true),
+            (1_003, false, true, false),
+            (1_003, true, true, false),
+            (1_003, true, true, false)
         ]
     );
     // `/tick step stop` before the steps ran: none run.
@@ -295,4 +297,294 @@ fn a_step_moves_the_block_entities_its_ticks() {
     step(&r, 2);
     let opened: Vec<_> = (0..4).map(|_| lid(&r.frame(50)).unwrap()).collect();
     assert_eq!(opened, [0.1, 0.2, 0.2, 0.2]);
+}
+
+/// A time packet with `game_time` handled in a frame `ms` after the last; the frame.
+fn time_after(r: &mut Rig, game_time: i64, ms: i64) -> Arc<Frame> {
+    r.packet(play::Clientbound::SetTime {
+        game_time,
+        clocks: Vec::new(),
+    });
+    r.frame(ms)
+}
+
+/// `/tick sprint` as a client sees it: the server says its state again (unfrozen) as the
+/// sprint begins and again (as it was) as it ends (`requestGameToSprint`,
+/// `finishTickSprint`, ServerTickRateManager.java:70-95), and in between its time
+/// packets come as fast as it runs. The client ticks on at its own rate; its game time
+/// follows the packets, and the TPS module measures the sprint as it is and starts
+/// again at each end of it.
+#[test]
+fn a_sprint_is_its_time_packets_and_nothing_else() {
+    let mut r = start(None);
+    at_time(&mut r, 1_000);
+    for i in 1..=3 {
+        time_after(&mut r, 1_000 + 20 * i, 1_000);
+    }
+    assert_eq!(r.frame(0).hud.tps.measured, Some(20.0));
+    let ticks_before = r.frame(0).ticks;
+    // `/tick sprint 2000`: the state again, unchanged; the measure starts anew.
+    ticking(&r, 20.0, false);
+    let f = r.frame(0);
+    assert_eq!((f.hud.tps.measured, f.frozen), (None, false));
+    // A packet every 10 ms with 20 ticks more: 2000 a second. The client's own tick
+    // stays 50 ms long and the game time is the server's as each packet comes.
+    let mut game_time = 1_060;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        game_time += 20;
+        let f = time_after(&mut r, game_time, 10);
+        assert_eq!(f.ms_per_tick, 50.0);
+        assert!(!f.frozen && !f.hud.tps.frozen);
+        // (A tick that ran in the frame came after the packet.)
+        assert!(
+            f.game_time == game_time || f.game_time == game_time + 1,
+            "{} {game_time}",
+            f.game_time
+        );
+        seen.push(f.hud.tps.measured);
+    }
+    assert_eq!(seen[0], None);
+    assert!(seen[1..].iter().all(|m| *m == Some(2_000.0)), "{seen:?}");
+    // 100 ms: two ticks of the client's own.
+    assert_eq!(r.frame(0).ticks - ticks_before, 2);
+    // The sprint ends: the state again; the measure starts anew at the server's rate.
+    ticking(&r, 20.0, false);
+    assert_eq!(r.frame(0).hud.tps.measured, None);
+    time_after(&mut r, game_time + 20, 1_000);
+    assert_eq!(
+        time_after(&mut r, game_time + 40, 1_000).hud.tps.measured,
+        Some(20.0)
+    );
+}
+
+/// A sprint of a frozen game thaws it for its length (`requestGameToSprint` keeps the
+/// state it had and unfreezes) and freezes it again after.
+#[test]
+fn a_sprint_of_a_frozen_game_thaws_it_for_its_length() {
+    let mut r = start(None);
+    at_time(&mut r, 500);
+    ticking(&r, 20.0, true);
+    assert_eq!(ticks(&mut r, 2), [(500, true), (500, true)]);
+    ticking(&r, 20.0, false);
+    let f = time_after(&mut r, 900, 50);
+    assert_eq!((f.game_time, f.frozen), (901, false));
+    let f = time_after(&mut r, 1_300, 50);
+    assert_eq!((f.game_time, f.frozen), (1_301, false));
+    ticking(&r, 20.0, true);
+    let f = r.frame(0);
+    assert!(f.hud.tps.frozen && !f.hud.tps.stepping);
+    assert_eq!(ticks(&mut r, 2), [(1_301, true), (1_301, true)]);
+}
+
+fn add(r: &Rig, entity_id: i32, kind: EntityType, x: f64) {
+    if kind == EntityType::Player {
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD,
+            entries: vec![play::PlayerInfoEntry {
+                uuid: entity_id as u128,
+                name: Some("Other".into()),
+                ..Default::default()
+            }],
+        });
+    }
+    r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+        entity_id,
+        uuid: entity_id as u128,
+        entity_type: kind.id() as i32,
+        position: [x, 1.0, 10.5],
+        movement: [0.0; 3],
+        x_rot: 0,
+        y_rot: 0,
+        y_head_rot: 0,
+        data: 0,
+    })));
+}
+
+fn moved_to(r: &Rig, entity_id: i32, x: f64) {
+    r.packet(play::Clientbound::TeleportEntity {
+        entity_id,
+        change: play::PositionChange {
+            position: [x, 1.0, 10.5],
+            delta: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 0.0,
+            relatives: 0,
+        },
+        on_ground: true,
+    });
+}
+
+/// Frozen, what carries a player goes on as players do (`isEntityFrozen`: no player
+/// passengers, however far down, `countPlayerPassengers`): it ticks, and the frame says
+/// it is drawn between its ticks. Off it, the player leaves it frozen.
+#[test]
+fn what_carries_a_player_goes_on_while_frozen() {
+    let Some(physics) = physics() else {
+        return;
+    };
+    let mut r = start(Some(physics));
+    let own = r.game.world.as_ref().unwrap().player.entity_id;
+    add(&r, 900, EntityType::Pig, 10.5);
+    add(&r, 901, EntityType::Player, 10.5);
+    add(&r, 902, EntityType::Zombie, 12.5);
+    add(&r, 903, EntityType::Horse, 14.5);
+    add(&r, 904, EntityType::Pig, 14.5);
+    // A horse that carries a pig that carries a player; a pig and a zombie alone.
+    r.packet(play::Clientbound::SetPassengers {
+        vehicle: 904,
+        passengers: vec![901],
+    });
+    r.packet(play::Clientbound::SetPassengers {
+        vehicle: 903,
+        passengers: vec![904],
+    });
+    let x = |f: &Frame, id: i32| f.entities.iter().find(|e| e.id == id).unwrap().position[0];
+    let f = r.frame(50);
+    assert!(f.tick_unfrozen.is_empty() && !f.tick_entity_frozen(902));
+    ticking(&r, 20.0, true);
+    let f = r.frame(50);
+    assert!(f.frozen);
+    let mut unfrozen = f.tick_unfrozen.clone();
+    unfrozen.sort_unstable();
+    assert_eq!(unfrozen, [own, 901, 903, 904]);
+    assert!(f.tick_entity_frozen(900) && f.tick_entity_frozen(902));
+    assert!(!f.tick_entity_frozen(own) && !f.tick_entity_frozen(903));
+    let (horse, zombie) = (x(&f, 903), x(&f, 902));
+    moved_to(&r, 903, horse + 3.0);
+    moved_to(&r, 902, zombie + 3.0);
+    r.frame(50);
+    let f = r.frame(50);
+    assert!(x(&f, 903) > horse, "{} {horse}", x(&f, 903));
+    assert_eq!(x(&f, 902), zombie);
+    // The player gets off: the horse and its pig stand still with the rest.
+    r.packet(play::Clientbound::SetPassengers {
+        vehicle: 904,
+        passengers: vec![],
+    });
+    let f = r.frame(50);
+    let horse = x(&f, 903);
+    assert!(f.tick_entity_frozen(903) && f.tick_entity_frozen(904));
+    moved_to(&r, 903, horse + 3.0);
+    r.frame(50);
+    assert_eq!(x(&r.frame(50), 903), horse);
+    // Thawed: nothing is listed.
+    ticking(&r, 20.0, false);
+    assert!(r.frame(50).tick_unfrozen.is_empty());
+}
+
+/// The particles of entities' own ticks: frozen, an enderman's portal particles stop
+/// (`aiStep` is not run), while one that carries a player goes on making them; so do
+/// effects' particles (`tickEffects`), a player's but not a mob's. A step's tick makes
+/// them again.
+#[test]
+fn a_frozen_entity_throws_off_no_particles() {
+    use ruthenium_protocol::particle::Particle;
+    let Some(physics) = physics() else {
+        return;
+    };
+    let mut r = start(Some(physics));
+    let pending = |r: &Rig| r.game.particles.engine.counts().1;
+    add(&r, 900, EntityType::Enderman, 12.5);
+    r.frame(50);
+    r.frame(50);
+    ticking(&r, 20.0, true);
+    r.frame(50);
+    // (The engine takes in nothing new while frozen: what was made waits.)
+    let before = pending(&r);
+    for _ in 0..5 {
+        r.frame(50);
+    }
+    assert_eq!(pending(&r), before);
+    step(&r, 1);
+    r.frame(50);
+    assert!(!r.frame(0).particles.records.is_empty());
+    let before = pending(&r);
+    assert_eq!(before, 0);
+    for _ in 0..3 {
+        r.frame(50);
+    }
+    assert_eq!(pending(&r), 0);
+    // A player on it: its portal particles go on.
+    add(&r, 901, EntityType::Player, 12.5);
+    r.packet(play::Clientbound::SetPassengers {
+        vehicle: 900,
+        passengers: vec![901],
+    });
+    r.frame(50);
+    assert!(pending(&r) > 0);
+    r.packet(play::Clientbound::SetPassengers {
+        vehicle: 900,
+        passengers: vec![],
+    });
+    // Effects: a zombie's stop, a player's go on.
+    let effects = |entity_id: i32| play::Clientbound::SetEntityData {
+        entity_id,
+        values: vec![(
+            10,
+            play::DataValue::Particles(vec![Particle {
+                kind: ruthenium_data::v26_3::registries::ParticleType::EntityEffect,
+                data: ruthenium_protocol::particle::ParticleData::Colour(-1),
+            }]),
+        )],
+        complete: false,
+    };
+    add(&r, 902, EntityType::Zombie, 6.5);
+    r.packet(effects(902));
+    step(&r, 1);
+    r.frame(50);
+    r.frame(50);
+    let before = pending(&r);
+    assert_eq!(before, 0);
+    for _ in 0..40 {
+        r.frame(50);
+    }
+    assert_eq!(pending(&r), 0);
+    r.packet(effects(901));
+    for _ in 0..40 {
+        r.frame(50);
+    }
+    assert!(pending(&r) > 0);
+}
+
+/// `animateTick` around the player, while the level runs normally only
+/// (Minecraft.java:1840-1843): frozen, the torches around make no flames; a step's tick
+/// makes them.
+#[test]
+fn a_frozen_level_animates_nothing() {
+    let Some(physics) = physics() else {
+        return;
+    };
+    let torch = (0..physics.blocks.len() as u32)
+        .find(|&id| physics.blocks.name(id) == "minecraft:torch")
+        .expect("a torch");
+    let mut r = start(Some(physics));
+    for x in 3..14 {
+        for y in 0..4 {
+            for z in 3..14 {
+                if (x, z) != (8, 8) {
+                    r.packet(play::Clientbound::BlockUpdate {
+                        pos: [x, y, z],
+                        state: torch,
+                    });
+                }
+            }
+        }
+    }
+    r.frame(50);
+    assert!(r.game.particles.engine.counts().0 > 0);
+    ticking(&r, 20.0, true);
+    r.frame(50);
+    let (drawn, pending, _) = r.game.particles.engine.counts();
+    for _ in 0..10 {
+        r.frame(50);
+    }
+    assert_eq!(r.game.particles.engine.counts(), (drawn, 0, 0));
+    assert_eq!(pending, 0);
+    // A step's tick: the flames there were go on and new ones come.
+    step(&r, 1);
+    let before = r.frame(0).particles.sequence;
+    let f = r.frame(50);
+    assert!(f.particles.sequence > before);
+    assert!(!f.particles.records.is_empty());
 }
