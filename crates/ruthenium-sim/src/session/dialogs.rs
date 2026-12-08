@@ -2,19 +2,23 @@
 //! `handleShowDialog`, `handleClearDialog`, `handleServerLinks` and its
 //! `DialogConnectionAccess`): the `minecraft:dialog` registry and its tags from the
 //! configuration (entries named without data are the player's game's own), the
-//! server's links, a dialog's item bodies made into stacks with their tooltips, the
-//! command check a dialog's command goes through, and the custom click actions sent
-//! back.
+//! server's links, a dialog's item bodies and `show_item` hover events made into stacks
+//! with their tooltips, the command check a dialog's command goes through, and the
+//! custom click actions sent back.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use ruthenium_data::v26_3::registries::DataComponentType as Kind;
 use ruthenium_protocol::commands::CommandTree;
 use ruthenium_protocol::dialog::{
     self, Body, Dialog, DialogRef, DialogSet, ItemTemplate, ServerLink, Shown,
 };
+use ruthenium_protocol::item::codec;
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_protocol::packets::configuration::{RegistryEntry, RegistryTags};
 use ruthenium_protocol::packets::{configuration as cfg, play};
+use ruthenium_protocol::wire::full_identifier;
 
 use super::{Game, Phase, Session, SessionEvent, lock};
 use crate::environment::LocalRegistries;
@@ -148,11 +152,59 @@ impl DialogContext {
     }
 }
 
+/// The registries an item template's components are read with in play (vanilla's
+/// `RegistryOps`): the keys of the registries the configuration sent, by id, and the
+/// tags the server sent.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TemplateRegistries {
+    keys: HashMap<String, Vec<String>>,
+    tags: HashMap<String, HashSet<String>>,
+}
+
+impl TemplateRegistries {
+    fn new(keys: HashMap<String, Vec<String>>, tags: &[RegistryTags]) -> TemplateRegistries {
+        let mut r = TemplateRegistries {
+            keys,
+            tags: HashMap::new(),
+        };
+        r.set_tags(tags);
+        r
+    }
+
+    /// The tags of the registries `tags` names (`update_tags` replaces a registry's).
+    fn set_tags(&mut self, tags: &[RegistryTags]) {
+        for t in tags {
+            let names = t.tags.iter().map(|(n, _)| full_identifier(n)).collect();
+            self.tags.insert(full_identifier(&t.registry), names);
+        }
+    }
+}
+
+impl codec::Registries for TemplateRegistries {
+    fn id(&self, registry: &str, key: &str) -> Option<i32> {
+        let keys = self.keys.get(registry)?;
+        keys.iter().position(|k| k == key).map(|i| i as i32)
+    }
+
+    fn has_tag(&self, registry: &str, tag: &str) -> bool {
+        self.tags.get(registry).is_some_and(|t| t.contains(tag))
+    }
+}
+
 /// What the main thread reads of the game thread for dialogs.
 #[derive(Debug, Clone, Default)]
 pub(super) struct DialogShared {
     pub context: Arc<DialogContext>,
+    /// The items: there from the start, so that a dialog shown in configuration has
+    /// its stacks.
     pub items: Option<Arc<Items>>,
+    /// The registries of the last play phase (none before the first).
+    pub registries: Option<Arc<TemplateRegistries>>,
+    /// In a configuration after play: a dialog shown now is read without registries
+    /// (`Dialog.CONTEXT_FREE_STREAM_CODEC`), as one before the first play.
+    pub configuring: bool,
+    /// The `--item-components off` dev flag: templates are their items' own stacks.
+    pub ignore_components: bool,
     pub commands: Arc<CommandTree>,
     pub permission_level: i32,
     pub tick_rate: f32,
@@ -162,6 +214,23 @@ pub(super) struct DialogShared {
 
 pub(super) type SharedDialogs = Arc<Mutex<DialogShared>>;
 
+impl DialogShared {
+    /// The registries a dialog's components are read with: none in configuration
+    /// (`Dialog.CONTEXT_FREE_STREAM_CODEC`, `ItemStackTemplate.CODEC` without
+    /// `RegistryOps`), the play phase's in play.
+    fn dialog_registries(&self) -> Option<&TemplateRegistries> {
+        self.registries.as_deref().filter(|_| !self.configuring)
+    }
+}
+
+/// A session's dialog state at its start: the items it has from the start.
+pub(super) fn new_shared(physics: Option<&super::Physics>) -> SharedDialogs {
+    Arc::new(Mutex::new(DialogShared {
+        items: physics.map(|p| p.items.clone()),
+        ..DialogShared::default()
+    }))
+}
+
 impl Session {
     /// The dialog registry, its tags and the server's links, as of now.
     pub fn dialog_context(&self) -> Arc<DialogContext> {
@@ -169,13 +238,11 @@ impl Session {
     }
 
     /// A dialog's item bodies as stacks (`ItemStackTemplate.create`), in the body's
-    /// order, with their tooltips. The components the template names are not read: the
-    /// stack is the item's own.
+    /// order, with their tooltips. In configuration the components are read without
+    /// registries, as vanilla reads a dialog there.
     pub fn dialog_items(&self, d: &Dialog) -> Vec<(Stack, Option<Arc<ItemTooltip>>)> {
         let shared = lock(&self.dialogs).clone();
-        let registry = ruthenium_data::v26_3::registries::REGISTRIES
-            .iter()
-            .find(|r| r.name == "minecraft:item");
+        let registries = shared.dialog_registries();
         d.common
             .body
             .iter()
@@ -183,18 +250,22 @@ impl Session {
                 Body::Item { item, .. } => Some(item),
                 _ => None,
             })
-            .map(|t| template_tooltip(&shared, registry, t))
+            .map(|t| template_tooltip(&shared, registries, t))
             .collect()
     }
 
-    /// A `show_item` hover event's tooltip (`setTooltipForNextFrame` of
-    /// `ItemStackTemplate.create`): the item's own stack, as for a dialog's item.
+    /// A `show_item` hover event's tooltip (`GuiGraphicsExtractor.componentHoverEffect`:
+    /// `setTooltipForNextFrame` of `ItemStackTemplate.create`). Chat arrives in play, so
+    /// its components are read with the play registries.
     pub fn chat_click_item_tooltip(&self, t: &ItemTemplate) -> Option<Arc<ItemTooltip>> {
         let shared = lock(&self.dialogs).clone();
-        let registry = ruthenium_data::v26_3::registries::REGISTRIES
-            .iter()
-            .find(|r| r.name == "minecraft:item");
-        template_tooltip(&shared, registry, t).1
+        template_tooltip(&shared, shared.registries.as_deref(), t).1
+    }
+
+    /// The `--item-components` dev flag: off, a hover's or a dialog's item is its item's
+    /// own stack, its components not read.
+    pub fn set_item_components(&self, on: bool) {
+        lock(&self.dialogs).ignore_components = !on;
     }
 
     /// `verifyCommand` for a command (its slash taken off) a dialog runs.
@@ -258,12 +329,25 @@ impl Game {
             links,
         ));
         s.items = self.physics.as_ref().map(|p| p.items.clone());
+        s.registries = Some(Arc::new(TemplateRegistries::new(
+            self.configured.keys(),
+            &self.configured.tags,
+        )));
+        s.configuring = false;
+    }
+
+    /// Play went back to configuration: dialogs are read without registries until it ends.
+    pub(super) fn dialog_reconfigure(&mut self) {
+        lock(&self.dialogs).configuring = true;
     }
 
     /// The server's tags changed in play.
     pub(super) fn dialog_tags(&mut self, tags: &[RegistryTags]) {
         let mut s = lock(&self.dialogs);
         Arc::make_mut(&mut s.context).set_tags(tags);
+        if let Some(r) = &mut s.registries {
+            Arc::make_mut(r).set_tags(tags);
+        }
     }
 
     /// What a dialog's commands are checked with, and its tooltips read, as of this frame.
@@ -307,16 +391,32 @@ impl Game {
 #[cfg(test)]
 mod tests;
 
-/// A template's stack (its components not read) and its tooltip, if it has lines.
+/// A template's stack (`ItemStackTemplate.create`) and its tooltip, if it has lines,
+/// with its contents' and a bundle's pictures as a slot's tooltip has them. Its components
+/// are read by their codecs, with `registries` (none: as in configuration). A template
+/// whose components vanilla's codec refuses makes no stack here: vanilla refuses the
+/// whole text component or dialog around it (and, sent in a packet, the packet), which
+/// is kept and shown without it.
 fn template_tooltip(
     shared: &DialogShared,
-    registry: Option<&ruthenium_data::registry::Registry>,
+    registries: Option<&TemplateRegistries>,
     t: &ItemTemplate,
 ) -> (Stack, Option<Arc<ItemTooltip>>) {
-    let (Some(items), Some(id)) = (&shared.items, registry.and_then(|r| r.id_of(&t.id))) else {
+    let Some(items) = &shared.items else {
         return (Stack::empty(), None);
     };
-    let stack = items.new_stack(id as i32, t.count);
+    let components = t
+        .components
+        .as_deref()
+        .filter(|_| !shared.ignore_components);
+    let registries = registries.map(|r| r as &dyn codec::Registries);
+    let Some(stack) = codec::template(&t.id, t.count, components, registries)
+        .ok()
+        .map(|s| items.stack(&s))
+        .filter(|s| valid_strict(s, items))
+    else {
+        return (Stack::empty(), None);
+    };
     let cx = crate::tooltip::Context {
         items,
         advanced: shared.advanced,
@@ -324,16 +424,48 @@ fn template_tooltip(
         player: Some((1.0, shared.attack_speed)),
         tick_rate: shared.tick_rate,
     };
-    let lines = crate::tooltip::lines(&stack, &cx);
+    let (lines, contents) = crate::tooltip::lines_and_contents(&stack, &cx);
     let tooltip = (!lines.is_empty()).then(|| {
         Arc::new(ItemTooltip {
             slot: 0,
             lines: lines.into_iter().map(Arc::new).collect(),
             style: crate::tooltip::style(&stack),
-            // (A template's item has no components to hold anything.)
-            contents: None,
-            bundle: None,
+            contents: contents.map(Arc::new),
+            bundle: crate::tooltip::bundle::bundle(&stack, items, -1).map(Arc::new),
         })
     });
     (stack, tooltip)
+}
+
+/// `ItemStack.validateStrict` (what `ItemStackTemplate.create` keeps): not both damageable
+/// and stackable, the stacks it holds (a container's, a bundle's, a crossbow's) and the
+/// stack itself no larger than their maximum.
+fn valid_strict(stack: &Stack, items: &Items) -> bool {
+    use ruthenium_protocol::item::Component;
+    if stack.c.max_damage.is_some() && stack.max_stack_size() > 1 {
+        return false;
+    }
+    let held = [
+        Kind::Container,
+        Kind::BundleContents,
+        Kind::ChargedProjectiles,
+    ];
+    for kind in held {
+        let contained = match stack.patch.get(kind) {
+            Some(
+                Component::Container(l)
+                | Component::BundleContents(l)
+                | Component::ChargedProjectiles(l),
+            ) => l,
+            _ => continue,
+        };
+        let too_many = contained
+            .iter()
+            .filter(|s| !s.is_empty())
+            .any(|s| s.count > items.stack(s).max_stack_size());
+        if too_many {
+            return false;
+        }
+    }
+    stack.count <= stack.max_stack_size()
 }

@@ -261,6 +261,8 @@ pub struct Options {
     /// Whether the world is blurred under a dialog's screens (the default, by Menu
     /// Background Blur).
     pub dialog_blur: Option<bool>,
+    /// Whether a hover event's or a dialog's item reads its components (the default).
+    pub item_components: Option<bool>,
     /// The Clouds option for the run, and a game time to draw the clouds at.
     pub clouds: Option<ruthenium_render::clouds::CloudMode>,
     pub cloud_time: Option<i64>,
@@ -373,6 +375,7 @@ impl Options {
             fov_effects: None,
             chat_hover: None,
             dialog_blur: None,
+            item_components: None,
             clouds: None,
             cloud_time: None,
             cloud_distance: None,
@@ -654,7 +657,7 @@ impl Options {
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
                 | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--dialog-blur" | "--gui-entities" | "--map-pictures" => {
+                | "--dialog-blur" | "--gui-entities" | "--map-pictures" | "--item-components" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -687,6 +690,7 @@ impl Options {
                         "--post-effects" => o.post_effects = Some(on),
                         "--chat-hover" => o.chat_hover = Some(on),
                         "--dialog-blur" => o.dialog_blur = Some(on),
+                        "--item-components" => o.item_components = Some(on),
                         "--face-culling" => o.face_culling = Some(on),
                         _ => o.translucent = Some(on),
                     }
@@ -1009,6 +1013,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.dialog_blur {
         menu.set_dialog_blur(on);
+    }
+    if let Some(on) = opts.item_components {
+        menu.set_item_components(on);
     }
     if let Some(path) = &opts.route {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;

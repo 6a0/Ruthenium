@@ -1445,7 +1445,7 @@ impl Game {
             sent_information: None,
             sprint_window: 7,
             auto_jump: false,
-            dialogs: dialogs::SharedDialogs::default(),
+            dialogs: dialogs::new_shared(physics.as_ref()),
             connection: crate::packet_check::Outbound::new(connection),
             known_packs,
             events,
@@ -3263,6 +3263,7 @@ impl Game {
                     .switch(Protocol::Configuration, play::configuration_acknowledged());
                 self.phase = Phase::Configuration;
                 self.collecting = Configured::default();
+                self.dialog_reconfigure();
                 self.drop_screen(false);
                 self.world = None;
                 self.publisher.end_level();
@@ -7787,6 +7788,44 @@ mod tests {
         );
         assert_eq!(crate::menu::Placeholder::mount(5).before, 17);
         assert_eq!(crate::menu::Placeholder::mount(0).before, 2);
+    }
+
+    /// A dialog's item reads its components with the play phase's registries and tags,
+    /// the tags as the server updates them, and without registries in a configuration
+    /// after play; the items are there from the start.
+    #[test]
+    fn dialog_items_read_with_the_phases_registries() {
+        use ruthenium_protocol::item::codec::Registries as _;
+        let Some(physics) = physics() else { return };
+        let mut r = rig(Some(physics));
+        assert!(lock(&r.game.dialogs).items.is_some());
+        r.game.phase = Phase::Play;
+        r.packet(login());
+        r.frame(50);
+        r.game.configured.registries.push((
+            "minecraft:enchantment".into(),
+            vec![
+                entry("minecraft:sharpness", None),
+                entry("minecraft:unbreaking", None),
+            ],
+        ));
+        r.game.dialog_configure();
+        let regs = |r: &Rig| lock(&r.game.dialogs).registries.clone().unwrap();
+        assert_eq!(
+            regs(&r).id("minecraft:enchantment", "minecraft:unbreaking"),
+            Some(1)
+        );
+        assert!(!regs(&r).has_tag("minecraft:block", "minecraft:logs"));
+        r.packet(play::Clientbound::UpdateTags(vec![RegistryTags {
+            registry: "minecraft:block".into(),
+            tags: vec![("minecraft:logs".into(), vec![])],
+        }]));
+        r.frame(50);
+        assert!(regs(&r).has_tag("minecraft:block", "minecraft:logs"));
+        assert!(!lock(&r.game.dialogs).configuring);
+        r.packet(play::Clientbound::StartConfiguration);
+        r.game.frame(FrameInput::default());
+        assert!(lock(&r.game.dialogs).configuring);
     }
 
     /// `handleShowDialog` (a registry entry, an entry without data, an inline dialog),

@@ -238,6 +238,10 @@ With no command, opens the game window. Options:
                          each frame (on, the default): its hover tooltips and clicks
   --dialog-blur <on|off> whether the world is blurred under a server's dialogs by Menu
                          Background Blur (on, the default), as vanilla's screens blur it
+  --item-components <on|off>
+                         whether a show_item hover's and a dialog's item read the
+                         components they name (on, the default), or are their items'
+                         own stacks
   --clouds <off|fast|fancy>
                          the clouds, as vanilla's Clouds option (fancy, the default)
   --weather <on|off>     whether rain and snow are drawn (on, the default)

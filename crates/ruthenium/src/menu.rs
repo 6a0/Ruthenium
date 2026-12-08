@@ -541,6 +541,9 @@ pub struct Menu {
     /// Development (`--dialog-blur off`): the world is not blurred under a dialog's
     /// screens, whatever Menu Background Blur says.
     dialog_blur_off: bool,
+    /// Development (`--item-components off`): a hover event's or a dialog's item is its
+    /// item's own stack, the components it names not read.
+    item_components_off: bool,
     /// The fallback fonts' revision the text was shaped with: text is shaped again when a
     /// font arrives (Unifont, read meanwhile).
     fonts_revision: u32,
@@ -769,6 +772,7 @@ impl Menu {
             chat_drafts: Drafts::default(),
             chat_hover_off: false,
             dialog_blur_off: false,
+            item_components_off: false,
             fonts_revision: ruthenium_ui::text::fallback::revision(),
             packs: packs::PackState::default(),
             language_screen: None,
@@ -1076,6 +1080,11 @@ impl Menu {
         self.dialog_blur_off = !on;
     }
 
+    /// Development: whether a hover event's or a dialog's item reads its components.
+    pub fn set_item_components(&mut self, on: bool) {
+        self.item_components_off = !on;
+    }
+
     /// How this frame's HUD is to be drawn: over the world, and under a screen that is
     /// open over it, unless it is switched off.
     pub fn hud_params(&self) -> Option<ruthenium_render::HudParams> {
@@ -1348,6 +1357,7 @@ impl Menu {
                     eprintln!("[ruthenium] joining {name} ({address})");
                 }
                 s.perspective_set(self.perspective);
+                s.set_item_components(!self.item_components_off);
                 self.session = Some(s);
                 self.connecting_form(if transferred {
                     NetStage::Transferring
