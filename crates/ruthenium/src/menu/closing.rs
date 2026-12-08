@@ -28,6 +28,7 @@ impl Menu {
                 Screen::Chat(_)
                     | Screen::Dialog
                     | Screen::HudEditor
+                    | Screen::GameModeSwitcher(_)
                     | Screen::Form(FormKind::Restrictions, ..)
             );
         if ours {
@@ -47,12 +48,14 @@ impl Menu {
 
     /// What a nether portal does to the screen shown now (`isAllowedInPortal`): the
     /// session's container screen closes, a dialog that doesn't pause and the waiting
-    /// screen close; the rest (the chat, the Game Menu and the other pause screens, the
-    /// death screen) stay.
+    /// screen close, and so does the game mode switcher (`GameModeSwitcherScreen` is no
+    /// pause screen, GameModeSwitcherScreen.java:150); the rest (the chat, the Game Menu
+    /// and the other pause screens, the death screen) stay.
     pub(super) fn closing_portal_screen(&self) -> PortalScreen {
         match self.screen {
             Screen::Container => PortalScreen::Container,
             Screen::Dialog if self.dialog_closes_in_portal() => PortalScreen::Closes,
+            Screen::GameModeSwitcher(_) => PortalScreen::Closes,
             _ => PortalScreen::Stays,
         }
     }
@@ -205,6 +208,25 @@ mod tests {
         m.dialog_test_show(notice(true), true);
         assert_eq!(m.closing_portal_screen(), PortalScreen::Closes);
         m.closing_portal();
+        assert!(matches!(m.screen, Screen::Game));
+    }
+
+    /// The game mode switcher is no pause screen: a portal closes it, and so does the
+    /// server's close, without asking for a game mode.
+    #[test]
+    fn a_portal_or_the_server_closes_the_game_mode_switcher() {
+        let switcher = || {
+            Screen::GameModeSwitcher(Box::new(
+                ruthenium_sim::game_mode_switcher::GameModeSwitcher::new(0, None),
+            ))
+        };
+        let mut m = menu();
+        m.screen = switcher();
+        assert_eq!(m.closing_portal_screen(), PortalScreen::Closes);
+        m.closing_portal();
+        assert!(matches!(m.screen, Screen::Game));
+        m.screen = switcher();
+        m.closing_server_closed();
         assert!(matches!(m.screen, Screen::Game));
     }
 }
