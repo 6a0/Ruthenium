@@ -2678,7 +2678,11 @@ impl HubScreen {
                         note.left_in(text, atlas, s, r, CONFLICT_TEXT);
                     }
                 }
-                detail.draw(shapes, text, atlas);
+                // (Under a picker the rows' card is put away: its edges showed just
+                // beside the picker's, a card on a card.)
+                if self.picker.is_none() && self.item_picker.is_none() {
+                    detail.draw(shapes, text, atlas);
+                }
                 if let Some((_, picker)) = &self.picker {
                     // Over the window, veiled, as a card of its own.
                     shapes.set_clip(Clip::NONE);
@@ -3757,6 +3761,7 @@ mod tests {
         assert_eq!(hub.mouse_up(x, y, &fonts), None);
         assert!(!hub.dragging() && hub.picker().is_some());
         // It is drawn over the rows, the window veiled under it.
+        hub.update(10.0);
         let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
         hub.draw(&mut shapes, &mut text, None, Some(3), None);
         let all = shapes.shapes();
@@ -3768,6 +3773,10 @@ mod tests {
             .iter()
             .position(|s| s.glass && s.rect == px(hub.picker().unwrap().panel()));
         assert!(veil.unwrap() < panel.unwrap(), "{veil:?} {panel:?}");
+        // The rows' card is put away under it, its edges not beside the picker's.
+        let frame = px(hub.module_frame);
+        let card = |r: [f32; 4]| (r[0] - frame[0]).abs() < 1.0 && r[1] >= frame[1] - 1.0;
+        assert!(!all.iter().any(|s| s.glass && card(s.rect)));
         // Going back to the slabs puts it away; so does the window closing (the client
         // asks it first what was picked).
         hub.open_module(None, &fonts);
