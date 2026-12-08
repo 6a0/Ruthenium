@@ -548,6 +548,17 @@ impl Entities {
                 out.push((b, player.position, false));
             }
         }
+        // Then the dragons' parts (`Level.getEntities`): alive and pickable, riding
+        // nothing, and hurt by nothing on the client, so a hit turns the projectile back.
+        for part in self.dragon_parts() {
+            if part.id != id
+                && part.dragon != id
+                && part.bounding_box.intersects(search)
+                && allowed(part.id)
+            {
+                out.push((part.bounding_box, part.position, false));
+            }
+        }
         out
     }
 
@@ -606,6 +617,7 @@ mod tests {
     const WIND_CHARGE: i32 = 2;
     const ARROW: i32 = 3;
     const TRIDENT: i32 = 4;
+    const DRAGON: i32 = 5;
     const STONE: u32 = 1;
     const WATER: u32 = 2;
 
@@ -658,6 +670,12 @@ mod tests {
                 "minecraft:arrow",
                 &["Arrow", "AbstractArrow", "Projectile", "Entity"],
                 (0.5, 0.5),
+            ),
+            data(
+                5,
+                "minecraft:ender_dragon",
+                &["EnderDragon", "Mob", "LivingEntity", "Entity"],
+                (16.0, 8.0),
             ),
             data(
                 2,
@@ -1055,6 +1073,30 @@ mod tests {
         let a = e.get(5).unwrap();
         // At the zombie's box (0.6 wide), not past it.
         assert_eq!(a.position, [6.0 - f64::from(0.6f32) / 2.0, -49.0, 8.5]);
+        assert!(!a.in_ground && !a.removed);
+        let back = 5.0 * -0.5 * 0.2 * f64::from(0.99f32);
+        assert_eq!(a.delta, [back, -0.05, 0.0]);
+    }
+
+    /// An ender dragon's part turns an arrow back as an entity it does not hurt does,
+    /// though the dragon itself is far off.
+    #[test]
+    fn an_arrow_falls_back_from_an_ender_dragon_part() {
+        let (level, blocks, _) = world();
+        let mut e = Entities::new(PLAYER, false);
+        e.chunk_loaded(0, 0);
+        // The arrow first, so that it ticks before the dragon's own tick moves its parts
+        // round the dragon.
+        add(&mut e, 5, ARROW, [2.5, -49.0, 8.5], [5.0, 0.0, 0.0], 0);
+        add(&mut e, 20, DRAGON, [8.5, 40.0, 8.5], [0.0; 3], 0);
+        // A tail part (2 wide) from x 6 to 8.
+        let mut parts = [[8.5, 30.0, 8.5]; 8];
+        parts[3] = [7.0, -50.0, 8.5];
+        e.place_dragon_parts(20, parts);
+        let mut p = player_at([8.5, -60.0, 2.5]);
+        tick(&mut e, &level, &blocks, &mut p);
+        let a = e.get(5).unwrap();
+        assert_eq!(a.position, [6.0, -49.0, 8.5]);
         assert!(!a.in_ground && !a.removed);
         let back = 5.0 * -0.5 * 0.2 * f64::from(0.99f32);
         assert_eq!(a.delta, [back, -0.05, 0.0]);

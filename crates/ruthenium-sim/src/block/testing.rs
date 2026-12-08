@@ -279,6 +279,26 @@ impl Fixture {
         out
     }
 
+    /// One tick of `keys` with the crosshair on `hit`. Returns the packets it sent.
+    pub fn keys_on(&mut self, hit: HitResult, mut keys: UseKeys) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let game = self.game;
+        let mut w = World::new(
+            &mut self.level,
+            &mut self.predictions,
+            &game.blocks,
+            &game.tags,
+            &self.entities,
+            &self.fluid_shapes,
+        )
+        .with_items(&game.items)
+        .with_item_tags(&game.item_tags);
+        self.game_mode.right_click_delay = 0;
+        self.game_mode
+            .handle_keybinds(&mut self.player, &mut w, &hit, &mut keys, &mut out);
+        out
+    }
+
     /// Clicks the middle of a face.
     pub fn click_face(&mut self, pos: Pos, face: Direction) -> Vec<Vec<u8>> {
         let n = face.normal();

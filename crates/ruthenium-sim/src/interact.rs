@@ -22,7 +22,7 @@ use ruthenium_data::v26_3::registries::EntityType;
 use ruthenium_protocol::packets::play;
 
 use crate::blocks::{BlockTags, Blocks};
-use crate::entity::{Entities, PlayerInfos};
+use crate::entity::{Entities, PlayerInfos, Touched};
 use crate::inventory::{Hand, Inventory};
 use crate::item::{Class, Stack};
 use crate::mining;
@@ -424,8 +424,14 @@ impl GameMode {
                     .c
                     .attack_range
                     .is_none_or(|r| r.is_in_range(p.eye_position(), location, p.creative));
-                if in_range && let Some(e) = w.entities.get(id) {
-                    self.attack(p, id, e.info().hurt_by_attack, out);
+                if in_range && let Some(target) = w.entities.entity_or_part(id) {
+                    // A dragon's part takes the attack for its dragon on the server; on
+                    // the client its `hurtClient` is `Entity`'s, false.
+                    let hurts = match target {
+                        Touched::Entity(e) => e.info().hurt_by_attack,
+                        Touched::DragonPart(_) => false,
+                    };
+                    self.attack(p, id, hurts, out);
                 }
             }
             HitResult::Block(ref b) if !b.miss && !w.is_air(b.pos) => {
@@ -730,16 +736,17 @@ impl GameMode {
             match *hit {
                 HitResult::Entity { id, location } => {
                     // Nothing outside the world border is used, with either hand.
-                    if let Some(e) = w.entities.get(id)
+                    let target = w.entities.entity_or_part(id);
+                    if let Some(t) = target
                         && !w
                             .level
                             .border
-                            .block_within_bounds(e.position.map(ruthenium_javamath::mth::floor))
+                            .block_within_bounds(t.position().map(ruthenium_javamath::mth::floor))
                     {
                         return;
                     }
-                    if let Some(e) = w.entities.get(id)
-                        && within_entity_range(p, &e.bounding_box)
+                    if let Some(t) = target
+                        && within_entity_range(p, &t.bounding_box())
                     {
                         let outcome = self.interact(p, w, id, location, hand, out);
                         if outcome == Outcome::Success {
@@ -794,19 +801,25 @@ impl GameMode {
         out: &mut Vec<Vec<u8>>,
     ) -> Outcome {
         let entities = w.entities;
-        let Some(e) = entities.get(id) else {
+        let Some(target) = entities.entity_or_part(id) else {
             return Outcome::Pass;
         };
         self.ensure_carried(&p.inventory, out);
+        let at = target.position();
         let rel = [
-            location[0] - e.position[0],
-            location[1] - e.position[1],
-            location[2] - e.position[2],
+            location[0] - at[0],
+            location[1] - at[1],
+            location[2] - at[2],
         ];
         out.push(play::interact(id, hand.id(), rel, p.secondary_use()));
         if p.game_type() == play::SPECTATOR || p.spectator {
             return Outcome::Pass;
         }
+        // A dragon's part: `Entity.interact` finds no leash to tie or cut on it, and
+        // it isn't a living entity for the item to be used on, so the click passes.
+        let Touched::Entity(e) = target else {
+            return Outcome::Pass;
+        };
         // A mount's click: vanilla's, with what it changed of the mount kept for the
         // next click and put back on it after (a click before this one in the same tick
         // may have changed it already).
@@ -1237,7 +1250,131 @@ pub(crate) fn pov_hit(p: &LocalPlayer, w: &World<'_>, fluid: FluidMode) -> Block
 mod tests {
     use crate::block::testing::Fixture;
     use crate::direction::Direction;
+    use crate::entity::{EntityTypes, PlayerInfos};
     use crate::first_person::Destruction;
+    use crate::interact::UseKeys;
+    use crate::inventory::Hand;
+    use crate::pick::HitResult;
+    use ruthenium_prepare::exporters::EntityTypeData;
+    use ruthenium_protocol::packets::play;
+
+    /// An ender dragon (id 20) far above, its head (part 21) at \`head\` and the other
+    /// parts beside it.
+    fn dragon(f: &mut Fixture, head: [f64; 3]) {
+        let types = EntityTypes::new(&[EntityTypeData {
+            id: 0,
+            key: "minecraft:ender_dragon".into(),
+            width: 16.0,
+            height: 8.0,
+            eye_height: 6.8,
+            fixed: false,
+            update_interval: 3,
+            classes: ["EnderDragon", "Mob", "LivingEntity", "Entity"]
+                .map(str::to_owned)
+                .to_vec(),
+            fields: Vec::new(),
+            baby: None,
+            passenger_points: vec![[0.0, 8.0, 0.0]],
+            vehicle_points: vec![[0.0; 3]],
+            attributes: Vec::new(),
+        }]);
+        let add = play::AddEntity {
+            entity_id: 20,
+            uuid: 20,
+            entity_type: 0,
+            position: [0.5, 40.0, 0.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        };
+        f.entities.add(&add, &types, &PlayerInfos::default());
+        let mut parts = [[0.5, 30.0, 0.5]; 8];
+        parts[0] = head;
+        f.entities.place_dragon_parts(20, parts);
+    }
+
+    /// Hitting a dragon's part sends the attack for the part, by its own id; the part
+    /// takes no hit on the client (\`hurtClient\`), so a sprinting hit at full strength
+    /// keeps its sprint and speed.
+    #[test]
+    fn an_attack_on_a_dragon_part_goes_to_the_part() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.floor();
+        f.player.on_ground = true;
+        dragon(&mut f, [0.5, -59.0, 2.5]);
+        f.player.attack_strength_ticker = 100;
+        f.player.sprinting = true;
+        f.player.delta = [0.0, 0.0, 0.2];
+        let hit = HitResult::Entity {
+            id: 21,
+            location: [0.5, -58.5, 2.0],
+        };
+        let keys = UseKeys {
+            attack_down: true,
+            attack_clicks: 1,
+            ..UseKeys::default()
+        };
+        let out = f.keys_on(hit, keys);
+        assert!(out.contains(&play::attack(21)), "{out:?}");
+        assert!(!out.contains(&play::attack(20)));
+        assert_eq!(f.player.attack_strength_ticker, 0);
+        assert!(f.player.sprinting);
+        assert_eq!(f.player.delta, [0.0, 0.0, 0.2]);
+        // A part the level doesn't have (its dragon gone) is nothing to attack.
+        f.entities.remove(20);
+        let out = f.keys_on(hit, keys);
+        assert!(!out.iter().any(|p| *p == play::attack(21)));
+    }
+
+    /// Using a hand on a part sends the interaction for the part, where it was met
+    /// from the part's own position; nothing on the client takes it, so both hands
+    /// try. Out of reach, nothing is sent.
+    #[test]
+    fn a_use_on_a_dragon_part_goes_to_the_part() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.floor();
+        f.player.on_ground = true;
+        let head = [0.5, -59.0, 2.5];
+        dragon(&mut f, head);
+        let location = [0.7, -58.5, 2.0];
+        let rel = [0, 1, 2].map(|i| location[i] - head[i]);
+        let keys = UseKeys {
+            use_clicks: 1,
+            ..UseKeys::default()
+        };
+        let out = f.keys_on(HitResult::Entity { id: 23, location }, keys);
+        assert!(out.is_empty(), "{out:?}");
+        let out = f.keys_on(HitResult::Entity { id: 21, location }, keys);
+        for hand in Hand::BOTH {
+            assert!(
+                out.contains(&play::interact(21, hand.id(), rel, false)),
+                "{out:?}"
+            );
+        }
+        // Beyond the entity interaction range (3 from the eyes to the box).
+        dragon(&mut f, [0.5, -59.0, 6.5]);
+        let far = [0.5, -58.5, 6.0];
+        let rel = [0, 1, 2].map(|i| far[i] - [0.5, -59.0, 6.5][i]);
+        let out = f.keys_on(
+            HitResult::Entity {
+                id: 21,
+                location: far,
+            },
+            keys,
+        );
+        for hand in Hand::BOTH {
+            assert!(
+                !out.contains(&play::interact(21, hand.id(), rel, false)),
+                "{out:?}"
+            );
+        }
+    }
 
     /// A block the server puts back cracks again while the player keeps breaking it,
     /// as vanilla's does: the cracks follow `destroyBlockProgress`, which

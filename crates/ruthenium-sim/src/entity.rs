@@ -2278,11 +2278,45 @@ pub struct Entities {
 }
 
 /// One thing `Level.getEntities` finds: an entity, or one of an ender dragon's parts.
+/// Also what an `EntityHitResult` holds ([`Entities::entity_or_part`]).
 #[derive(Debug, Clone, Copy)]
 pub enum Touched<'a> {
     Entity(&'a Entity),
     /// An `EnderDragonPart`: not a living entity, so nothing hits it.
     DragonPart(DragonPart),
+}
+
+impl Touched<'_> {
+    pub fn id(&self) -> i32 {
+        match self {
+            Touched::Entity(e) => e.id,
+            Touched::DragonPart(p) => p.id,
+        }
+    }
+
+    /// `position()`.
+    pub fn position(&self) -> [f64; 3] {
+        match self {
+            Touched::Entity(e) => e.position,
+            Touched::DragonPart(p) => p.position,
+        }
+    }
+
+    /// `getBoundingBox()`.
+    pub fn bounding_box(&self) -> Aabb {
+        match self {
+            Touched::Entity(e) => e.bounding_box,
+            Touched::DragonPart(p) => p.bounding_box,
+        }
+    }
+
+    /// `getStringUUID`'s UUID: a part's is its own (see [`DragonPart::uuid`]).
+    pub fn uuid(&self) -> u128 {
+        match self {
+            Touched::Entity(e) => e.uuid,
+            Touched::DragonPart(p) => p.uuid,
+        }
+    }
 }
 
 /// An `EnderDragonPart` as the level has it.
@@ -2295,7 +2329,29 @@ pub struct DragonPart {
     pub dragon: i32,
     /// Which part, in [`mob::DRAGON_PARTS`]' order.
     pub index: usize,
+    pub position: [f64; 3],
     pub bounding_box: Aabb,
+    /// Its UUID. Vanilla's is random (`Entity`'s constructor, `createInsecureUUID`)
+    /// and known to no one else, the server included; this one stands in for it, a
+    /// version 4 UUID drawn from the dragon's and the part's place.
+    pub uuid: u128,
+}
+
+impl DragonPart {
+    /// A version 4 UUID (`createInsecureUUID`'s bits) for part `index` of the dragon
+    /// with UUID `dragon`, the same every time it is asked for.
+    fn uuid_of(dragon: u128, index: usize) -> u128 {
+        // splitmix64 over the dragon's halves and the part.
+        let mix = |mut z: u64| {
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+        let seed = mix(dragon as u64 ^ mix((dragon >> 64) as u64 ^ index as u64));
+        let most = mix(seed.wrapping_add(0x9e3779b97f4a7c15)) & !0xf000 | 0x4000;
+        let least = mix(seed.wrapping_add(0x3c6ef372fe94f82a)) & 0x3fff_ffff_ffff_ffff | 1 << 63;
+        u128::from(most) << 64 | u128::from(least)
+    }
 }
 
 impl Entities {
@@ -2400,10 +2456,36 @@ impl Entities {
                         id: e.id + index as i32 + 1,
                         dragon: e.id,
                         index,
+                        position: p,
                         bounding_box: mob::dragon_part_box(index, p),
+                        uuid: DragonPart::uuid_of(e.uuid, index),
                     })
                 })
             })
+    }
+
+    /// What a hit's id names (`EntityHitResult.getEntity`): the entity with that id, or
+    /// else the ender dragon part with it. The server leaves a dragon's part ids free
+    /// (`EnderDragon` takes its id and the next eight), so the two never meet.
+    pub fn entity_or_part(&self, id: i32) -> Option<Touched<'_>> {
+        if let Some(e) = self.entities.get(&id) {
+            return Some(Touched::Entity(e));
+        }
+        self.dragon_parts()
+            .find(|p| p.id == id)
+            .map(Touched::DragonPart)
+    }
+
+    /// Puts dragon `id`'s parts where a test wants them.
+    #[cfg(test)]
+    pub(crate) fn place_dragon_parts(&mut self, id: i32, parts: [[f64; 3]; 8]) {
+        if let Some(m) = self
+            .entities
+            .get_mut(&id)
+            .and_then(|e| e.mob.as_deref_mut())
+        {
+            m.set_dragon_parts(parts);
+        }
     }
 
     /// The ids in tick order, the local player's among them.
@@ -4872,6 +4954,41 @@ mod tests {
         assert_eq!(e.dragon_parts().count(), 0);
         let p = spin_into_wall(&e, [5.0, -57.5, 16.5]);
         assert_eq!(p.auto_spin_attack_ticks, 0);
+    }
+
+    /// What a hit's id names: an entity, or a dragon's part with its own place, box and
+    /// UUID (a version 4 one, the same each time, none like another's).
+    #[test]
+    fn a_hit_names_an_entity_or_a_dragon_part() {
+        let mut e = Entities::new(PLAYER_ID, false);
+        e.chunk_loaded(0, 0);
+        add(&mut e, 20, DRAGON, [8.0, -60.0, 8.0]);
+        add(&mut e, 5, ZOMBIE, [2.0, -60.0, 2.0]);
+        assert!(matches!(e.entity_or_part(5), Some(Touched::Entity(z)) if z.id == 5));
+        assert!(matches!(e.entity_or_part(20), Some(Touched::Entity(d)) if d.id == 20));
+        let mut parts = [[0.0; 3]; 8];
+        parts[7] = [3.0, -55.0, 4.0];
+        e.place_dragon_parts(20, parts);
+        let Some(Touched::DragonPart(wing)) = e.entity_or_part(28) else {
+            panic!("no part 28");
+        };
+        assert_eq!((wing.dragon, wing.index), (20, 7));
+        let t = e.entity_or_part(28).unwrap();
+        assert_eq!((t.id(), t.position()), (28, [3.0, -55.0, 4.0]));
+        assert_eq!(t.bounding_box(), mob::dragon_part_box(7, [3.0, -55.0, 4.0]));
+        assert!(e.entity_or_part(29).is_none() && e.entity_or_part(6).is_none());
+        let uuids: Vec<u128> = (21..=28)
+            .map(|id| e.entity_or_part(id).unwrap().uuid())
+            .collect();
+        for (i, u) in uuids.iter().enumerate() {
+            assert_eq!(u >> 76 & 0xf, 4, "version");
+            assert_eq!(u >> 62 & 0b11, 0b10, "variant");
+            assert_ne!(*u, e.get(20).unwrap().uuid);
+            assert!(uuids[i + 1..].iter().all(|o| o != u));
+            assert_eq!(e.entity_or_part(21 + i as i32).unwrap().uuid(), *u);
+        }
+        e.remove(20);
+        assert!(e.entity_or_part(21).is_none());
     }
 
     #[test]

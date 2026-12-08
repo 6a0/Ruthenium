@@ -1777,15 +1777,16 @@ impl Game {
             },
             Some(pick::HitResult::Entity { id, .. }) => w
                 .entities
-                .get(*id)
-                .map_or(crate::command::Target::None, |e| {
-                    crate::command::Target::Entity(e.uuid)
+                .entity_or_part(*id)
+                .map_or(crate::command::Target::None, |t| {
+                    crate::command::Target::Entity(t.uuid())
                 }),
             _ => crate::command::Target::None,
         });
         let target_alive = match hit {
             Some(pick::HitResult::Entity { id, location }) => {
                 let p = &w.player;
+                // (A dragon's part is no living entity: not found here.)
                 w.entities
                     .get(id)
                     .is_some_and(|e| e.info.living && !e.removed && e.health > 0.0)

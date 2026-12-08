@@ -1116,6 +1116,14 @@ impl MobSim {
         }
     }
 
+    /// Puts an ender dragon's parts where a test wants them.
+    #[cfg(test)]
+    pub(crate) fn set_dragon_parts(&mut self, placed: [[f64; 3]; 8]) {
+        if let MobExtra::EnderDragon { parts, .. } = &mut self.extra {
+            **parts = placed;
+        }
+    }
+
     /// Active laser target id for `Guardian` / `ElderGuardian`, if non-zero.
     pub(crate) fn guardian_target(&self) -> Option<i32> {
         match self.extra {

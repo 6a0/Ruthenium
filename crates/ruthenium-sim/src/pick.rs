@@ -11,8 +11,9 @@
 //! An item with an `attack_range` (a spear) aims first with its own reach
 //! ([`closest_hit`]), as `LocalPlayer.raycastHitResult` does ([`raycast`]).
 //!
-//! Not here: the ender dragon's parts (the dragon itself is never picked; its parts,
-//! which are, are in [`Entities::dragon_parts`] but not looked at yet).
+//! The ender dragon itself is never picked; its parts are, after every entity, as
+//! `Level.getEntities` lists them. A hit on one carries the part's own id
+//! ([`Entities::entity_or_part`] says what an id names).
 
 use std::cell::Cell;
 
@@ -656,32 +657,49 @@ pub fn entity_hit(
     let mut nearest = max_distance_sqr;
     let mut hovered: Option<(i32, [f64; 3])> = None;
     let except_root = entities.root_vehicle(except);
-    for e in entities.in_box(search) {
-        if e.id == except || !e.is_pickable(players) {
-            continue;
-        }
-        let r = f64::from(e.pick_radius());
-        let b = e.bounding_box.inflate([r, r, r]);
+    // One candidate: its id, its box grown by its pick radius, `canBePickedFromInside`
+    // and its root vehicle.
+    let mut consider = |id: i32, b: Aabb, from_inside: bool, root: i32| {
         let clip_point = clip_box(&b, from, to);
         let inside = (0..3).all(|i| from[i] >= b.min[i] && from[i] < b.max[i]);
         if inside {
-            if nearest >= 0.0 && e.can_be_picked_from_inside() {
-                hovered = Some((e.id, clip_point.unwrap_or(from)));
+            if nearest >= 0.0 && from_inside {
+                hovered = Some((id, clip_point.unwrap_or(from)));
                 nearest = 0.0;
             }
         } else if let Some(location) = clip_point {
             let dd = distance_sqr(from, location);
             if dd < nearest || nearest == 0.0 {
-                if entities.root_vehicle(e.id) == except_root {
+                if root == except_root {
                     if nearest == 0.0 {
-                        hovered = Some((e.id, location));
+                        hovered = Some((id, location));
                     }
                 } else {
-                    hovered = Some((e.id, location));
+                    hovered = Some((id, location));
                     nearest = dd;
                 }
             }
         }
+    };
+    for e in entities.in_box(search) {
+        if e.id == except || !e.is_pickable(players) {
+            continue;
+        }
+        let r = f64::from(e.pick_radius());
+        consider(
+            e.id,
+            e.bounding_box.inflate([r, r, r]),
+            e.can_be_picked_from_inside(),
+            entities.root_vehicle(e.id),
+        );
+    }
+    // Then the dragons' parts (not the camera's own, when it is a dragon): pickable,
+    // with no pick radius, picked from inside, and never riding anything.
+    for part in entities.dragon_parts() {
+        if part.id == except || part.dragon == except || !part.bounding_box.intersects(search) {
+            continue;
+        }
+        consider(part.id, part.bounding_box, true, part.id);
     }
     hovered
 }
@@ -766,18 +784,27 @@ pub fn closest_hit(
         .inflate([1.0; 3]);
     let mut closest: Option<(i32, [f64; 3])> = None;
     let mut closest_distance = f64::MAX;
-    for e in entities.in_box(&search) {
-        if e.id == camera.id || !e.is_pickable(players) {
-            continue;
-        }
-        let b = &e.bounding_box;
-        let Some(location) = hit_with_margin(env, b, from, to, margin, held_item) else {
+    // The entities, then the dragons' parts (`Level.getEntities`).
+    let candidates = entities
+        .in_box(&search)
+        .into_iter()
+        .filter(|e| e.id != camera.id && e.is_pickable(players))
+        .map(|e| (e.id, e.bounding_box))
+        .chain(
+            entities
+                .dragon_parts()
+                .filter(|p| p.id != camera.id && p.dragon != camera.id)
+                .filter(|p| p.bounding_box.intersects(&search))
+                .map(|p| (p.id, p.bounding_box)),
+        );
+    for (id, b) in candidates {
+        let Some(location) = hit_with_margin(env, &b, from, to, margin, held_item) else {
             continue;
         };
         let distance = distance_sqr(camera.eye, location);
         if distance < closest_distance {
             closest_distance = distance;
-            closest = Some((e.id, location));
+            closest = Some((id, location));
         }
     }
     match closest {
@@ -915,7 +942,7 @@ mod shulker_tests;
 mod tests {
     use super::*;
     use crate::blocks::{BlockTags, Blocks, offset};
-    use crate::entity::EntityTypes;
+    use crate::entity::{EntityTypes, mob};
     use crate::world::Level;
     use ruthenium_prepare::exporters::{
         BlockPhysics, EntityTypeData, OffsetData, ShapeData, StatePhysics,
@@ -1259,6 +1286,7 @@ mod tests {
     // Entities.
 
     const PLAYER_ID: i32 = 1;
+    const DRAGON: i32 = 5;
     const ZOMBIE: i32 = 0;
     const ARMOR_STAND: i32 = 1;
     const ARROW: i32 = 2;
@@ -1327,6 +1355,13 @@ mod tests {
                     "Entity",
                 ],
                 (1.0, 1.0),
+                &[],
+            ),
+            data(
+                DRAGON as u32,
+                "minecraft:ender_dragon",
+                &["EnderDragon", "Mob", "LivingEntity", "Entity"],
+                (16.0, 8.0),
                 &[],
             ),
         ])
@@ -1602,5 +1637,240 @@ mod tests {
             pick_in(&level, &e, &camera()),
             HitResult::Entity { id: 6, .. }
         ));
+    }
+
+    /// A dragon (id 20, its parts 21 to 28) far off, its parts all at \`rest\` but part
+    /// \`index\` at \`at\`.
+    fn dragon_with_part(index: usize, at: [f64; 3]) -> Entities {
+        let mut e = entities();
+        add(&mut e, 20, DRAGON, [0.5, 40.0, 0.5]);
+        let mut parts = [[0.5, 30.0, 0.5]; 8];
+        parts[index] = at;
+        e.place_dragon_parts(20, parts);
+        e
+    }
+
+    /// The crosshair meets the dragon's parts, each by its own id, never the dragon.
+    #[test]
+    fn the_crosshair_picks_an_ender_dragon_part() {
+        let level = level(&[]);
+        let eye = camera().eye;
+        // The head (1 wide) ahead at x 2.5, at the eyes' height.
+        let e = dragon_with_part(0, [2.5, eye[1] - 0.5, 0.5]);
+        assert_entity(pick_in(&level, &e, &camera()), 21, [2.0, eye[1], 0.5]);
+        // A wing (index 6, 4 wide) instead.
+        let e = dragon_with_part(6, [3.0, eye[1] - 1.0, 0.5]);
+        assert_entity(pick_in(&level, &e, &camera()), 27, [1.0, eye[1], 0.5]);
+        // The dragon's own box (16 wide, 8 high) around the eyes: never picked.
+        let mut e = entities();
+        add(&mut e, 20, DRAGON, [0.5, -62.0, 0.5]);
+        e.place_dragon_parts(20, [[0.5, 30.0, 0.5]; 8]);
+        assert!(pick_in(&level, &e, &camera()).is_miss());
+        // A part behind a nearer zombie isn't, nor one past a block.
+        let mut e = dragon_with_part(0, [2.5, eye[1] - 0.5, 0.5]);
+        add(&mut e, 5, ZOMBIE, [1.5, -60.0, 0.5]);
+        assert_entity(pick_in(&level, &e, &camera()), 5, [1.2, eye[1], 0.5]);
+        let walled = level_behind();
+        let e = dragon_with_part(0, [3.5, eye[1] - 0.5, 0.5]);
+        assert!(matches!(
+            pick_in(&walled, &e, &camera()),
+            HitResult::Block(_)
+        ));
+    }
+
+    /// Looking out of a dragon (a spectator in it), its own parts aren't there
+    /// (\`Level.getEntities\` leaves out the excepted entity's parts).
+    #[test]
+    fn a_dragons_own_parts_are_not_picked_from_it() {
+        let level = level(&[]);
+        let eye = camera().eye;
+        let e = dragon_with_part(0, [2.5, eye[1] - 0.5, 0.5]);
+        let from_dragon = Camera { id: 20, ..camera() };
+        assert!(pick_in(&level, &e, &from_dragon).is_miss());
+        // Nor is the part itself, as a camera.
+        let from_part = Camera { id: 21, ..camera() };
+        assert!(pick_in(&level, &e, &from_part).is_miss());
+    }
+
+    /// A player riding the dragon still picks its parts: a part rides nothing, so it
+    /// isn't in the rider's vehicle stack.
+    #[test]
+    fn a_dragons_rider_picks_its_parts() {
+        let level = level(&[]);
+        let eye = camera().eye;
+        let mut e = dragon_with_part(0, [2.5, eye[1] - 0.5, 0.5]);
+        e.set_passengers(20, &[PLAYER_ID]);
+        assert_eq!(e.root_vehicle(PLAYER_ID), 20);
+        assert_entity(pick_in(&level, &e, &camera()), 21, [2.0, eye[1], 0.5]);
+    }
+
+    /// From inside a part, the part is picked where the eyes are, and an entity met
+    /// after it along the way takes over (the search was at distance zero).
+    #[test]
+    fn a_part_around_the_eyes_is_picked_there() {
+        let level = level(&[]);
+        let c = camera();
+        let e = dragon_with_part(2, [0.5, c.eye[1] - 1.0, 0.5]);
+        assert_eq!(
+            pick_in(&level, &e, &c),
+            HitResult::Entity {
+                id: 23,
+                location: c.eye,
+            }
+        );
+    }
+
+    /// A spear's reach meets the parts too, after the entities.
+    #[test]
+    fn attack_ranges_meet_dragon_parts() {
+        let level = level(&[]);
+        let eye = camera().eye;
+        let e = dragon_with_part(0, [4.5, eye[1] - 0.5, 0.5]);
+        assert_entity(
+            closest_in(&level, &e, &camera(), eye),
+            21,
+            [4.0, eye[1], 0.5],
+        );
+        // Not from the dragon itself.
+        let from_dragon = Camera { id: 20, ..camera() };
+        assert!(closest_in(&level, &e, &from_dragon, eye).is_miss());
+    }
+
+    const DRAGON_PICK_GOLDEN: &str = include_str!("pick/dragon_pick_golden.txt");
+
+    /// \`DragonPickGolden\`: 26.3's own \`ProjectileUtil.getEntityHitResult\` over dragons
+    /// its \`aiStep\` placed (and sometimes a zombie by a part), along rays from a
+    /// generator repeated here: from around the dragon or inside a part, towards a
+    /// part's or the zombie's centre, some of them looking out of the dragon itself.
+    #[test]
+    fn dragon_parts_are_picked_as_the_game_picks_them() {
+        let bits = |s: &str| f64::from_bits(u64::from_str_radix(s, 16).unwrap());
+        let rng = Cell::new(0x5069636b52617973u64);
+        let below = |n: i32| -> i32 {
+            let next = rng
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng.set(next);
+            (next >> 33) as i32 % n
+        };
+        // From -whole to whole in thousandths.
+        let jitter = |whole: i32| f64::from(below(2 * whole * 1000 + 1) - whole * 1000) / 1000.0;
+        let mut lines = DRAGON_PICK_GOLDEN.lines().filter(|l| !l.starts_with('#'));
+        let (mut scenes, mut kinds) = (0, [0usize; 11]);
+        while let Some(scene) = lines.next() {
+            let w: Vec<&str> = scene.split(' ').collect();
+            assert_eq!(w[0], "scene");
+            let dragon = [bits(w[1]), bits(w[2]), bits(w[3])];
+            let (zombie, rest) = if w[4] == "-" {
+                (None, &w[5..])
+            } else {
+                (Some([bits(w[4]), bits(w[5]), bits(w[6])]), &w[7..])
+            };
+            let parts: [[f64; 3]; 8] = std::array::from_fn(|i| {
+                [
+                    bits(rest[3 * i]),
+                    bits(rest[3 * i + 1]),
+                    bits(rest[3 * i + 2]),
+                ]
+            });
+            let mut e = Entities::new(PLAYER_ID, false);
+            add(&mut e, 20, DRAGON, dragon);
+            if let Some(z) = zombie {
+                add(&mut e, 40, ZOMBIE, z);
+            }
+            e.place_dragon_parts(20, parts);
+            let center = |b: &Aabb| [0, 1, 2].map(|i| mth::lerp_f64(0.5, b.min[i], b.max[i]));
+            let zombie_box = zombie.map(|_| e.get(40).unwrap().bounding_box);
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let mut mix = |v: u64| {
+                for b in v.to_le_bytes() {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            };
+            let mut full = Vec::new();
+            for _ in 0..25 {
+                let mode = below(10);
+                let except = if mode == 0 { 20 } else { PLAYER_ID };
+                let target = below(9) as usize;
+                let aim_box = match zombie_box {
+                    Some(b) if target == 8 => b,
+                    _ => mob::dragon_part_box(target % 8, parts[target % 8]),
+                };
+                let c = center(&aim_box);
+                let aim = [c[0] + jitter(2), c[1] + jitter(2), c[2] + jitter(2)];
+                let from = if mode == 1 || mode == 2 {
+                    let i = below(8) as usize;
+                    let c = center(&mob::dragon_part_box(i, parts[i]));
+                    [c[0] + jitter(1), c[1] + jitter(1), c[2] + jitter(1)]
+                } else {
+                    [
+                        dragon[0] + jitter(14),
+                        dragon[1] + jitter(10),
+                        dragon[2] + jitter(14),
+                    ]
+                };
+                let scale = f64::from(500 + below(1001)) / 1000.0;
+                let to = [0, 1, 2].map(|i| from[i] + (aim[i] - from[i]) * scale);
+                let mut max_value = distance_sqr(from, to);
+                if below(4) == 0 {
+                    max_value *= 0.25;
+                }
+                let search = Aabb::new(
+                    [from[0] - 0.3, from[1] - 1.62, from[2] - 0.3],
+                    [from[0] + 0.3, from[1] + 0.18, from[2] + 0.3],
+                )
+                .expand_towards(sub(to, from))
+                .inflate([1.0; 3]);
+                let hit = entity_hit(
+                    &e,
+                    &PlayerInfos::default(),
+                    except,
+                    from,
+                    to,
+                    &search,
+                    max_value,
+                );
+                let kind: i64 = match hit {
+                    None => -1,
+                    Some((21..=28, _)) => i64::from(hit.unwrap().0 - 21),
+                    Some((40, _)) => 8,
+                    Some(_) => 9,
+                };
+                kinds[(kind + 1) as usize] += 1;
+                mix((kind + 1) as u64);
+                if let Some((_, at)) = hit {
+                    for v in at {
+                        mix(v.to_bits());
+                    }
+                }
+                full.push((kind, hit.map(|h| h.1)));
+            }
+            let mut next = lines.next().unwrap();
+            let mut want_full = Vec::new();
+            while let Some(ray) = next.strip_prefix("ray ") {
+                let w: Vec<&str> = ray.split(' ').collect();
+                want_full.push(if w[0] == "-" {
+                    (-1, None)
+                } else {
+                    (
+                        w[0].parse().unwrap(),
+                        Some([bits(w[1]), bits(w[2]), bits(w[3])]),
+                    )
+                });
+                next = lines.next().unwrap();
+            }
+            if !want_full.is_empty() {
+                assert_eq!(full, want_full, "scene {scenes}");
+            }
+            let want = u64::from_str_radix(next.strip_prefix("hash ").unwrap(), 16).unwrap();
+            assert_eq!(hash, want, "scene {scenes}");
+            scenes += 1;
+        }
+        assert_eq!(scenes, 80);
+        // Misses, every part, the zombie; never the dragon.
+        assert!(kinds[..10].iter().all(|&k| k > 0), "{kinds:?}");
+        assert_eq!(kinds[10], 0);
     }
 }
