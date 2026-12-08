@@ -28,6 +28,7 @@ pub mod packets;
 pub mod particle;
 pub mod profile;
 pub mod recipe;
+pub mod snbt;
 pub mod status;
 pub mod text;
 pub mod trade;

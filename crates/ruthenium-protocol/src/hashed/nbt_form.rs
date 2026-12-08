@@ -48,7 +48,7 @@ pub(super) fn generic(t: &Tag) -> Hash {
 }
 
 /// `Tag.toString()` (`StringTagVisitor`): the SNBT a lenient NBT codec writes.
-pub(super) fn snbt(t: &Tag) -> String {
+pub(crate) fn snbt(t: &Tag) -> String {
     let mut out = String::new();
     write_snbt(t, &mut out);
     out
@@ -154,7 +154,7 @@ fn unquoted_key(k: &str) -> bool {
 }
 
 /// `StringTag.quoteAndEscape`: double quotes unless the first quote inside is one.
-fn quote(s: &str, o: &mut String) {
+pub(crate) fn quote(s: &str, o: &mut String) {
     let mut body = String::new();
     let mut q: Option<char> = None;
     for c in s.chars() {
@@ -184,7 +184,7 @@ fn quote(s: &str, o: &mut String) {
 
 /// `Float.toString` / `Double.toString` from Rust's shortest digits (`sci`, as
 /// `{:e}` prints them): plain from 10^-3 up to 10^7, else `d.dddE±n`.
-fn java_float(v: f64, nan: bool, sci: &str) -> String {
+pub(crate) fn java_float(v: f64, nan: bool, sci: &str) -> String {
     if nan {
         return "NaN".into();
     }

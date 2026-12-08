@@ -92,6 +92,12 @@ impl Compound {
         self.entries.iter().map(|(n, t)| (n.as_str(), t))
     }
 
+    /// Takes an entry out, keeping the others in their order.
+    pub fn remove(&mut self, name: &str) -> Option<Tag> {
+        let i = self.entries.iter().position(|(n, _)| n == name)?;
+        Some(self.entries.remove(i).1)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

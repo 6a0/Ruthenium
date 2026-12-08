@@ -30,7 +30,7 @@
 //! (`HashError::Unsupported`).
 
 mod enums;
-mod nbt_form;
+pub(crate) mod nbt_form;
 pub mod ops;
 mod text;
 mod values;

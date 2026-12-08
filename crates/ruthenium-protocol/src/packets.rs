@@ -1581,6 +1581,13 @@ pub mod play {
         TickingStep {
             tick_steps: i32,
         },
+        /// `ClientboundTagQueryPacket`: the answer to a debug query for a block entity's
+        /// or an entity's data (F3 + I): the query's transaction id, and the tag (`None`
+        /// when the server has none to give).
+        TagQuery {
+            transaction_id: i32,
+            tag: Option<crate::nbt::Tag>,
+        },
         /// `ClientboundPongResponsePacket`: the number a `ping_request` carried, echoed.
         PongResponse {
             time: i64,
@@ -2235,6 +2242,10 @@ pub mod play {
                 C::TickingStep => Clientbound::TickingStep {
                     tick_steps: r.varint()?,
                 },
+                C::TagQuery => Clientbound::TagQuery {
+                    transaction_id: r.varint()?,
+                    tag: r.nbt()?,
+                },
                 C::PongResponse => Clientbound::PongResponse { time: r.i64()? },
                 C::SetEntityMotion => Clientbound::SetEntityMotion {
                     entity_id: r.varint()?,
@@ -2823,6 +2834,32 @@ pub mod play {
 
     pub fn player_loaded() -> Vec<u8> {
         wire::packet(pl::Serverbound::PlayerLoaded.id(), |_| {})
+    }
+
+    /// `ServerboundBlockEntityTagQueryPacket` (F3 + I on a block): the transaction id,
+    /// a VarInt, and the block's position, packed as a long.
+    pub fn block_entity_tag_query(transaction_id: i32, pos: [i32; 3]) -> Vec<u8> {
+        wire::packet(pl::Serverbound::BlockEntityTagQuery.id(), |o| {
+            wire::write_varint(o, transaction_id);
+            o.extend_from_slice(&pack_block_pos(pos).to_be_bytes());
+        })
+    }
+
+    /// `ServerboundEntityTagQueryPacket` (F3 + I on an entity): the transaction id and
+    /// the entity's id, both VarInts.
+    pub fn entity_tag_query(transaction_id: i32, entity_id: i32) -> Vec<u8> {
+        wire::packet(pl::Serverbound::EntityTagQuery.id(), |o| {
+            wire::write_varint(o, transaction_id);
+            wire::write_varint(o, entity_id);
+        })
+    }
+
+    /// `ServerboundChangeGameModePacket` (F3 + N, the game mode switcher): the game
+    /// type's id, a VarInt (`GameType.STREAM_CODEC`).
+    pub fn change_game_mode(game_type: i32) -> Vec<u8> {
+        wire::packet(pl::Serverbound::ChangeGameMode.id(), |o| {
+            wire::write_varint(o, game_type)
+        })
     }
 
     /// The channels the client listens on (`minecraft:register`).
@@ -4102,6 +4139,47 @@ mod tests {
         }
         assert_eq!(pl::Clientbound::TickingStep.id(), 131);
         assert!(play::Clientbound::decode(pl::Clientbound::TickingStep.id(), &[]).is_err());
+    }
+
+    #[test]
+    fn the_debug_queries_and_their_answer() {
+        // `ServerboundBlockEntityTagQueryPacket`: the transaction id, then the packed
+        // position; `ServerboundEntityTagQueryPacket`: the transaction id and the entity.
+        let mut want = vec![pl::Serverbound::BlockEntityTagQuery.id() as u8, 3];
+        want.extend_from_slice(&play::pack_block_pos([-5, 70, 12]).to_be_bytes());
+        assert_eq!(play::block_entity_tag_query(3, [-5, 70, 12]), want);
+        assert_eq!(pl::Serverbound::BlockEntityTagQuery.id(), 2);
+        assert_eq!(
+            play::entity_tag_query(0, 300),
+            [pl::Serverbound::EntityTagQuery.id() as u8, 0, 0xAC, 0x02]
+        );
+        assert_eq!(pl::Serverbound::EntityTagQuery.id(), 25);
+        // `ServerboundChangeGameModePacket`: the game type's id.
+        assert_eq!(
+            play::change_game_mode(play::SPECTATOR),
+            [pl::Serverbound::ChangeGameMode.id() as u8, 3]
+        );
+        // `ClientboundTagQueryPacket`: the transaction id, then a tag or none (an end
+        // tag).
+        let mut answer = vec![7];
+        let mut tag = crate::nbt::Compound::new();
+        tag.put("id", crate::nbt::Tag::String("minecraft:chest".into()));
+        crate::nbt::write_network(&mut answer, &crate::nbt::Tag::Compound(tag.clone())).unwrap();
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::TagQuery.id(), &answer).unwrap(),
+            play::Clientbound::TagQuery {
+                transaction_id: 7,
+                tag: Some(crate::nbt::Tag::Compound(tag)),
+            }
+        );
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::TagQuery.id(), &[1, 0]).unwrap(),
+            play::Clientbound::TagQuery {
+                transaction_id: 1,
+                tag: None,
+            }
+        );
+        assert_eq!(pl::Clientbound::TagQuery.id(), 126);
     }
 
     #[test]
