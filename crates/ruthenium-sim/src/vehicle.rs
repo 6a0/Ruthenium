@@ -1946,6 +1946,8 @@ impl InsideMover for InsideWalk<'_> {
                     e.body_mut().fall_distance = 0.0;
                 }
             }
+            // A vehicle's portal process does nothing on the client.
+            Inside::NetherPortal => {}
             Inside::Honey => {
                 if !e.honey_sliding(pos) {
                     return;

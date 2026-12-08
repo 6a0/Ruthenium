@@ -850,6 +850,11 @@ pub struct LocalPlayer {
     /// What of the player is only drawn: its hands' swings and heights, its view's bob
     /// and tilt.
     pub first_person: crate::first_person::FirstPerson,
+    /// The nether portal it stands in, and the effect's intensity.
+    pub portal: crate::portal::PortalState,
+    /// What the portal did at the start of the last `aiStep`; the session takes it
+    /// (a screen not allowed in portals closes).
+    pub portal_tick: crate::portal::PortalTick,
 }
 
 /// Where the vehicle the player controls is, for `ServerboundMoveVehiclePacket`
@@ -915,6 +920,8 @@ pub(crate) enum Inside {
     PowderSnow,
     BubbleColumn,
     Honey,
+    /// `NetherPortalBlock.entityInside`: the player's portal process.
+    NetherPortal,
 }
 
 /// `Entity.turn` on a rotation: the mouse's turn for one frame (from
@@ -1042,6 +1049,8 @@ impl LocalPlayer {
             jump_riding_scale: 0.0,
             riding_jump: None,
             first_person: crate::first_person::FirstPerson::default(),
+            portal: crate::portal::PortalState::default(),
+            portal_tick: crate::portal::PortalTick::default(),
         }
     }
 
@@ -1145,6 +1154,9 @@ impl LocalPlayer {
         // (An option, not the player's: the new player still has Auto-Jump on until it
         // first sends its position.)
         p.auto_jump = self.auto_jump;
+        // The old player's portal effect (the cooldown is the spawn info's: the
+        // session's to set).
+        p.portal = self.portal.respawned(0);
         p
     }
 
@@ -2402,6 +2414,12 @@ impl LocalPlayer {
         if self.sprint_trigger_time > 0 {
             self.sprint_trigger_time -= 1;
         }
+        // `handlePortalTransitionEffect` and `processPortalCooldown` (the level loading
+        // screen is gone: the player only ticks once loaded).
+        self.portal_tick = self.portal.tick();
+        if self.portal_tick.trigger_sound {
+            self.sound(crate::sound::PlayerSound::PortalTrigger);
+        }
         let was_jumping = self.keys.jump;
         let was_shift = self.keys.shift;
         let had_forward = self.has_forward_impulse();
@@ -2880,6 +2898,12 @@ impl LocalPlayer {
                         (dy + 0.06).min(0.7)
                     }
                 };
+            }
+            Inside::NetherPortal => {
+                // `canUsePortal(false)`: not riding (the walk stops for the dead).
+                if self.riding.is_none() {
+                    self.portal.set_as_inside(pos);
+                }
             }
             Inside::Honey => {
                 if self.sliding_down_honey(pos) {
@@ -4286,6 +4310,8 @@ pub(crate) fn inside_kind(env: &Env<'_>, state: u32) -> Option<Inside> {
         Some(Inside::BubbleColumn)
     } else if is(Class::HoneyBlock) {
         Some(Inside::Honey)
+    } else if is(Class::NetherPortalBlock) {
+        Some(Inside::NetherPortal)
     } else {
         None
     }

@@ -75,6 +75,7 @@ pub mod piston;
 pub mod place;
 pub mod player;
 pub mod policy;
+pub mod portal;
 mod potion_colours;
 pub mod precise_ping;
 pub mod predict;

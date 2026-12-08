@@ -3155,6 +3155,7 @@ impl Game {
                     World::new(&login.spawn, now, level, biome_bits, entities, environment);
                 world.player.entity_id = login.player_id;
                 world.player.show_death_screen = login.show_death_screen;
+                world.player.portal.cooldown = login.spawn.portal_cooldown;
                 // A new player, with no effects of its own, is the camera's
                 // (ClientPacketListener.java:538).
                 self.camera_state.post_effects.clear();
@@ -3219,6 +3220,7 @@ impl Game {
                 // `handleRespawn`: a new player, with what the server says to keep, in
                 // the new game mode; not loaded until the level is ready.
                 w.player = w.player.respawned(data_to_keep);
+                w.player.portal.cooldown = spawn.portal_cooldown;
                 self.sounds.instance_player_replaced();
                 w.player.set_game_type(spawn.game_type);
                 // The new player, with no effects of its own, is the camera's

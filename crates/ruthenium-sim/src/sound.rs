@@ -124,6 +124,9 @@ pub enum PlayerSound {
     },
     /// An event of the player's own at volume and pitch 1 (a fall's).
     Plain { event: &'static str, at: [f64; 3] },
+    /// `handlePortalTransitionEffect`: a nether portal's effect starts
+    /// (`forLocalAmbience(PORTAL_TRIGGER, ...)`, at the listener).
+    PortalTrigger,
     /// A block type's fall sound at half its volume and three quarters of its pitch
     /// (`playBlockFallSound`, `HoneyBlock.fallOn`).
     BlockFall { state: u32, at: [f64; 3] },
@@ -882,6 +885,13 @@ impl GameSounds {
                     at,
                     false,
                 );
+            }
+            PlayerSound::PortalTrigger => {
+                let pitch = self.next_float() * 0.4 + 0.8;
+                let seed = self.seed();
+                let mut s = SoundInstance::ui("minecraft:block.portal.trigger", pitch, 0.25, seed);
+                s.source = SoundSource::Ambient;
+                self.handle.play(s);
             }
             sound => self.instance_living_sound(sound),
         }
