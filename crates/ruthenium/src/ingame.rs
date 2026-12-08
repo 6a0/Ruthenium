@@ -1,6 +1,6 @@
 //! In the world: the mouse grabbed and turning the camera, the keys and buttons pressing
-//! the bindings they are bound to (movement, hotbar, swap hands, attack, use, player
-//! list) and the scroll wheel, handed to the game thread; where
+//! the bindings they are bound to (movement, hotbar, swap hands, drop, attack, use, pick
+//! block, player list), Ctrl held, and the scroll wheel, handed to the game thread; where
 //! the world is seen from; and a readout of where the player is and what the terrain is
 //! doing (always while the world can't be drawn, else with the frame statistics).
 //!
@@ -227,6 +227,7 @@ impl InGame {
             s.set_keys(Default::default());
             s.set_player_list(false);
             s.set_spectator_outlines(false);
+            s.set_control_down(false);
             s.set_use(false);
             s.set_attack(false);
             s.set_hotbar_activators(false, false);
@@ -305,6 +306,8 @@ impl InGame {
                         s.set_use(true);
                     }
                     Click::SwapHands => s.swap_hands_key(),
+                    Click::Drop => s.drop_key(),
+                    Click::PickItem => s.pick_key(),
                     Click::Inventory => s.inventory_key(),
                     Click::Hotbar(slot) => s.hotbar_key(slot),
                     Click::SpectatorEffect => s.toggle_spectator_effect(),
@@ -326,6 +329,8 @@ impl InGame {
         s.set_use(self.use_down());
         s.set_player_list(held.action_down(binds, Action::PlayerList));
         s.set_spectator_outlines(held.action_down(binds, Action::SpectatorOutlines));
+        // `hasControlDown`: Left Ctrl or Right Ctrl, whatever they are bound to.
+        s.set_control_down(held.is_down(Key::Keyboard(224)) || held.is_down(Key::Keyboard(228)));
         s.set_hotbar_activators(
             held.action_down(binds, Action::SaveToolbarActivator),
             held.action_down(binds, Action::LoadToolbarActivator),
@@ -465,6 +470,8 @@ enum Click {
     Attack,
     Use,
     SwapHands,
+    Drop,
+    PickItem,
     Inventory,
     Hotbar(u8),
     /// Toggle Spectator Shader Effects.
@@ -479,6 +486,8 @@ fn clicks(binds: &KeyBinds, key: Key) -> impl Iterator<Item = Click> + '_ {
         Action::Attack => Some(Click::Attack),
         Action::Use => Some(Click::Use),
         Action::SwapOffhand => Some(Click::SwapHands),
+        Action::Drop => Some(Click::Drop),
+        Action::PickItem => Some(Click::PickItem),
         Action::Inventory => Some(Click::Inventory),
         Action::ToggleSpectatorShaderEffects => Some(Click::SpectatorEffect),
         Action::TogglePerspective => Some(Click::Perspective),
@@ -986,6 +995,10 @@ mod tests {
         assert_eq!(of(&b, Key::Keyboard(32)), [Click::Hotbar(2)]);
         assert_eq!(of(&b, Key::Keyboard(9)), [Click::SwapHands]);
         assert_eq!(of(&b, Key::Keyboard(26)), []);
+        // Q drops, the middle button picks (the spectator menu's binding on it isn't
+        // ported).
+        assert_eq!(of(&b, Key::Keyboard(20)), [Click::Drop]);
+        assert_eq!(of(&b, Key::Mouse(2)), [Click::PickItem]);
         // Rebound: attack on a key, use on a side button, the hotbar on letters, and
         // two bindings on one key both click.
         b.set(Action::Attack, Key::Keyboard(13));
@@ -998,7 +1011,7 @@ mod tests {
         assert_eq!(of(&b, Key::Keyboard(30)), []);
         assert_eq!(
             of(&b, Key::Keyboard(20)),
-            [Click::SwapHands, Click::Hotbar(0)]
+            [Click::Drop, Click::SwapHands, Click::Hotbar(0)]
         );
         // Held, a button walks and a key attacks.
         let mut g = InGame::default();
