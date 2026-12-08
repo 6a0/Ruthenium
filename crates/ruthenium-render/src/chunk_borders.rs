@@ -241,10 +241,20 @@ mod tests {
             .map(|x| colour(if x % 4 == 0 { CELL_BORDER } else { YELLOW }))
             .collect();
         assert_eq!(side, want);
-        // The rings: y = -64 is a multiple of 8, -62 not; each ring 4 lines.
-        assert_eq!(lines[28].abgr, colour(CELL_BORDER));
-        assert_eq!(lines[32].abgr, colour(YELLOW));
+        // The rings, 4 lines each from y = -64 up: cyan where y is a multiple of 8.
+        let rings: Vec<u32> = lines[28..28 + 193 * 4]
+            .iter()
+            .step_by(4)
+            .map(|l| l.abgr)
+            .collect();
+        let want: Vec<u32> = (-64..=320)
+            .step_by(2)
+            .map(|y: i32| colour(if y % 8 == 0 { CELL_BORDER } else { YELLOW }))
+            .collect();
+        assert_eq!(rings, want);
         assert!(lines[28..28 + 193 * 4].iter().all(|l| l.width == THIN));
+        // Vanilla's widths, in pixels.
+        assert_eq!((THICK, THIN), (4.0, 1.0));
         // Then the thick blue: 4 corners and 25 rings.
         let thick = &lines[28 + 193 * 4..lines.len() - 16];
         assert_eq!(thick.len(), 4 + 25 * 4);
