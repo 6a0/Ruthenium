@@ -530,6 +530,33 @@ fn bundles_refuse_terminal_packets_and_hold_at_most_4096() {
     assert_eq!(bundles, [4096], "a full bundle is still one");
 }
 
+#[test]
+fn a_pong_is_handed_on_with_the_time_it_was_read_but_in_a_bundle() {
+    let pong = |time: i64| (pl::Clientbound::PongResponse, time.to_be_bytes().to_vec());
+    let delimiter = (pl::Clientbound::BundleDelimiter, vec![]);
+    let before = std::time::Instant::now();
+    // (A terminal packet in a bundle ends it.)
+    let end = (pl::Clientbound::StartConfiguration, vec![]);
+    let events = bundle_ending(vec![
+        pong(7),
+        delimiter.clone(),
+        pong(8),
+        delimiter.clone(),
+        delimiter,
+        end,
+    ]);
+    let after = std::time::Instant::now();
+    let pongs: Vec<&Event> = events
+        .iter()
+        .filter(|e| matches!(e, Event::Pong { .. } | Event::Bundle(_)))
+        .collect();
+    let [Event::Pong { time: 7, read }, Event::Bundle(bundle)] = pongs.as_slice() else {
+        panic!("{pongs:?}");
+    };
+    assert!(before <= *read && *read <= after);
+    assert_eq!(bundle, &[play::Clientbound::PongResponse { time: 8 }]);
+}
+
 /// An encrypting server: hello, then the key packet, then everything encrypted.
 async fn encrypting_server(listener: TcpListener, port: u16, authenticate: bool) -> Option<String> {
     let key = private_key();

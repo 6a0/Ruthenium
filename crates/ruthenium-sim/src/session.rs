@@ -402,6 +402,9 @@ struct FrameInput {
     precise_ping: Option<bool>,
     /// Whether the HUD is hidden (F1), when it was set this frame.
     hud_hidden: Option<bool>,
+    /// Vanilla's clock (`System.nanoTime`) as the client read it this frame, for the
+    /// Precise Ping module's requests.
+    precise_ping_clock: Option<i64>,
     /// Presses of the inventory key in the world.
     inventory_clicks: u32,
     /// The language stacks' names are read in, when it was set this frame.
@@ -1028,6 +1031,13 @@ impl Session {
         lock(&self.input).precise_ping = Some(on);
     }
 
+    /// Vanilla's clock as the client reads it now (`System.nanoTime`, nanoseconds; see
+    /// `ruthenium_platform::nano_time`): the Precise Ping module's requests carry its
+    /// milliseconds (`Util.getMillis`), as vanilla's do, rather than the session's.
+    pub fn precise_ping_clock(&self, nanos: i64) {
+        lock(&self.input).precise_ping_clock = Some(nanos);
+    }
+
     /// The game is paused (`pauseGame`: the Game Menu opens): breaking a block stops.
     pub fn pause(&self) {
         lock(&self.input).paused = true;
@@ -1292,6 +1302,13 @@ struct Game {
     /// The Precise Ping module is on, and the round trips its requests measured.
     precise_ping: bool,
     ping_meter: crate::precise_ping::PingMeter,
+    /// How far vanilla's millisecond clock is ahead of the session's (`Util.getMillis`
+    /// less [`Self::millis`]), once the client has said; until then the requests carry
+    /// the session's.
+    ping_clock: Option<i64>,
+    /// When the connection's thread read the pong being handled (`handlePongResponse`
+    /// runs there).
+    pong_read: Option<Instant>,
     /// F3 + I's query to the server and what its answer makes (`DebugQueryHandler`).
     debug_queries: debug_keys::DebugQueries,
 }
@@ -1554,6 +1571,8 @@ impl Game {
             tps: crate::tps::TpsMeter::default(),
             precise_ping: false,
             ping_meter: crate::precise_ping::PingMeter::default(),
+            ping_clock: None,
+            pong_read: None,
             debug_queries: debug_keys::DebugQueries::default(),
         }
     }
@@ -2343,6 +2362,12 @@ impl Game {
             }
             self.precise_ping = on;
         }
+        // (Taken once: the two clocks run alike, and the requests' numbers keep apart.)
+        if let Some(nanos) = input.precise_ping_clock
+            && self.ping_clock.is_none()
+        {
+            self.ping_clock = Some(nanos.div_euclid(1_000_000) - self.millis());
+        }
         if let Some(on) = input.nick_default_skin {
             self.nick_default_skin = on;
             self.hud_text.nick_set_default_skin(on.then_some(self.uuid));
@@ -2527,6 +2552,10 @@ impl Game {
                 }
             }
             Event::Bundle(packets) => self.bundle(packets.into()),
+            Event::Pong { time, read } => {
+                self.pong_read = Some(read);
+                return self.handle(Event::Play(play::Clientbound::PongResponse { time }));
+            }
             Event::Closed(mut c) => {
                 if c.reason == Reason::Local(Local::Closed)
                     && let Some(r) = self.close_reason.take()
@@ -2880,8 +2909,10 @@ impl Game {
         // `ClientPacketListener.tick`: `pingDebugMonitor.tick`, which vanilla runs while
         // the network charts show, for the Precise Ping module where the server allows it.
         if self.precise_ping && self.server_policy.allows(crate::precise_ping::ID) {
-            self.ping_meter.sent(now, now_us);
-            self.connection.send(play::ping_request(now));
+            // `new ServerboundPingRequestPacket(Util.getMillis())` (PingDebugMonitor.java:18).
+            let number = self.ping_clock.map_or(now, |ahead| now + ahead);
+            self.ping_meter.sent(number, now_us);
+            self.connection.send(play::ping_request(number));
         }
         // `LocalPlayer.tick` once loaded: the drop throttle.
         if w.loaded {
@@ -3719,7 +3750,11 @@ impl Game {
                 }
             }
             play::Clientbound::PongResponse { time } => {
-                let at = self.micros();
+                // Timed when the connection's thread read it, where vanilla handles it
+                // (`handlePongResponse` does not wait for the game thread,
+                // ClientPacketListener.java:2491-2493); in a bundle, now.
+                let since = self.pong_read.take().map(|read| read.elapsed());
+                let at = self.micros() - since.map_or(0, |s| s.as_micros() as i64);
                 self.ping_meter.pong(time, at);
             }
             play::Clientbound::TickingState { tick_rate, frozen } => {
@@ -6284,6 +6319,52 @@ mod tests {
         r.packet(play::Clientbound::PlayerInfoRemove { ids: vec![7] });
         r.packet(add(7, "Me"));
         assert_eq!(renamed(&mut r), ["Me"]);
+    }
+
+    #[test]
+    fn precise_ping_counts_by_vanillas_clock_and_times_the_echo_as_it_was_read() {
+        use ruthenium_data::v26_3::packets::play as pl;
+        let mut r = rig(None);
+        r.packet(login());
+        r.frame(100);
+        let number = |sent: Vec<Sent>| -> Vec<i64> {
+            sent.into_iter()
+                .filter_map(|s| match s {
+                    Sent::Packet(p) if p[0] == pl::Serverbound::PingRequest.id() as u8 => {
+                        Some(i64::from_be_bytes(p[1..9].try_into().unwrap()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        r.remote.sent();
+        // The client's reading of `System.nanoTime` (the machine up for 3 days): the
+        // requests carry its milliseconds, as `Util.getMillis` (not the session's).
+        let up = 3 * 86_400_000_i64;
+        let on = FrameInput {
+            precise_ping: Some(true),
+            precise_ping_clock: Some(up * 1_000_000 + 999_999),
+            ..FrameInput::default()
+        };
+        r.frame_with(50, on);
+        assert_eq!(number(r.remote.sent()), [up]);
+        // It goes on with the session's clock; a later reading changes nothing.
+        let later = FrameInput {
+            precise_ping_clock: Some(7),
+            ..FrameInput::default()
+        };
+        r.frame_with(50, later);
+        assert_eq!(number(r.remote.sent()), [up + 50]);
+        // The echo, read by the connection's thread 30 ms before the game thread took
+        // it: its round trip ends at the read (`handlePongResponse` runs there).
+        let read = Instant::now() - Duration::from_millis(30);
+        r.remote.event(Event::Pong {
+            time: up + 50,
+            read,
+        });
+        let f = r.frame(70);
+        let latest = f.hud.precise_ping.expect("a round trip").latest;
+        assert!((39.0..=40.0).contains(&latest), "{latest}");
     }
 
     #[test]

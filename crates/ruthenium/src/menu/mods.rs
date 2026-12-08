@@ -480,6 +480,23 @@ impl HubView {
     }
 }
 
+/// How the system writes times and dates, for the Clock and the Date.
+fn clock_locale(l: &ruthenium_platform::ClockLocale) -> ruthenium_mods::ClockLocale<'_> {
+    use ruthenium_mods::DateOrder as To;
+    use ruthenium_platform::DateOrder as From;
+    ruthenium_mods::ClockLocale {
+        twelve_hour: l.twelve_hour,
+        date_order: l.date_order.map(|o| match o {
+            From::YearMonthDay => To::YearMonthDay,
+            From::DayMonthYear => To::DayMonthYear,
+            From::MonthDayYear => To::MonthDayYear,
+        }),
+        date_separator: l.date_separator,
+        months: l.months.as_ref(),
+        weekdays: l.weekdays.as_ref(),
+    }
+}
+
 /// A module's setting as a row shows it (`text`: its words, for one that is words).
 fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize, text: &str) -> SettingSpec {
     let control = match def.kind {
@@ -1918,7 +1935,7 @@ impl Menu {
         let utc_offset = match self.mods.utc_offset {
             Some((at, offset)) if now.duration_since(at) < UTC_OFFSET_ASKED => offset,
             _ => {
-                let offset = ruthenium_platform::utc_offset();
+                let offset = ruthenium_platform::local_now().map_or(0, |t| t.utc_offset);
                 self.mods.utc_offset = Some((now, offset));
                 offset
             }
@@ -2087,6 +2104,7 @@ impl Menu {
             preview: view.editing,
             hud_parts,
             utc_offset,
+            clock_locale: clock_locale(ruthenium_platform::clock_locale()),
             memory,
             tps: frame.as_ref().map(|f| f.hud.tps),
             precise_ping: frame.as_ref().and_then(|f| f.hud.precise_ping),
@@ -2197,6 +2215,7 @@ impl Menu {
         // Precise Ping: the session sends its requests while it is on (and the server
         // allows it, which the session knows first).
         session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));
+        session.precise_ping_clock(ruthenium_platform::nano_time());
     }
 }
 

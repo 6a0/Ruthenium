@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line};
 use crate::module::{
-    Category, GLYPH_HEIGHT, HudCtx, HudModule, JoinedServer, LocalTime, Painter, SettingDef,
+    Category, ClockLocale, DateOrder, GLYPH_HEIGHT, HudCtx, HudModule, JoinedServer, LocalTime,
+    Painter, SettingDef,
 };
 use crate::place::{Anchor, Placement};
 use ruthenium_ui::hud::HudImage;
@@ -146,6 +147,16 @@ pub(crate) struct Clock;
 const CLOCK_HOURS: usize = LINE_SETTINGS;
 const CLOCK_SECONDS: usize = LINE_SETTINGS + 1;
 
+/// Whether the Hours setting's place `hours` is a 12-hour clock: Automatic as the
+/// system's locale has it (24 hours where it does not say).
+fn clock_twelve(hours: usize, locale: ClockLocale<'_>) -> bool {
+    match hours {
+        1 => false,
+        2 => true,
+        _ => locale.twelve_hour.unwrap_or(false),
+    }
+}
+
 /// The time on a 24-hour clock (`15:07`) or a 12-hour one (`3:07 PM`, midnight
 /// `12:00 AM`), with the seconds or without.
 fn clock_text(t: LocalTime, twelve: bool, seconds: bool) -> String {
@@ -190,8 +201,8 @@ impl HudModule for Clock {
             SettingDef::choice(
                 "hours",
                 "Hours",
-                "",
-                &[("24", "24-Hour"), ("12", "12-Hour")],
+                "Automatic: as your system's region settings have it",
+                &[("auto", "Automatic"), ("24", "24-Hour"), ("12", "12-Hour")],
             ),
             SettingDef::switch("seconds", "Seconds", "", false),
         ];
@@ -201,7 +212,7 @@ impl HudModule for Clock {
         let t = cx.clock.or(cx.preview.then_some(PREVIEW_TIME))?;
         let text = clock_text(
             t,
-            value(values, CLOCK_HOURS) == 1,
+            clock_twelve(value(values, CLOCK_HOURS), cx.clock_locale),
             value(values, CLOCK_SECONDS) != 0,
         );
         Some(line(p, &text, values))
@@ -241,21 +252,47 @@ const WEEKDAYS: [&str; 7] = [
 ];
 
 /// The date in `format` (the Format setting's place), after the day's name if
-/// `weekday`.
-fn date_text(t: LocalTime, format: usize, weekday: bool) -> String {
-    let month = MONTHS[usize::from(t.month.clamp(1, 12)) - 1];
+/// `weekday`. Automatic writes the numbers in the system's order with its separator
+/// (ISO where it does not say); the month and day names are the system's language's
+/// where it has them (vanilla's language files have none), else English.
+fn date_text(t: LocalTime, format: usize, weekday: bool, locale: ClockLocale<'_>) -> String {
+    let k = usize::from(t.month.clamp(1, 12)) - 1;
+    let month = locale.months.map_or(MONTHS[k], |m| m[k].as_str());
     let (y, m, d) = (t.year, t.month, t.day);
     let date = match format {
-        1 => format!("{d} {month} {y}"),
-        2 => format!("{month} {d}, {y}"),
-        3 => format!("{d:02}/{m:02}/{y}"),
-        4 => format!("{m:02}/{d:02}/{y}"),
-        _ => format!("{y:04}-{m:02}-{d:02}"),
+        1 => format!("{y:04}-{m:02}-{d:02}"),
+        2 => format!("{d} {month} {y}"),
+        3 => format!("{month} {d}, {y}"),
+        4 => format!("{d:02}/{m:02}/{y}"),
+        5 => format!("{m:02}/{d:02}/{y}"),
+        _ => automatic_date(t, locale),
     };
     if weekday {
-        format!("{}, {date}", WEEKDAYS[usize::from(t.weekday % 7)])
+        let k = usize::from(t.weekday % 7);
+        let day = locale.weekdays.map_or(WEEKDAYS[k], |w| w[k].as_str());
+        format!("{day}, {date}")
     } else {
         date
+    }
+}
+
+/// The date as the system writes it short: its order and separator, four-figure years.
+fn automatic_date(t: LocalTime, locale: ClockLocale<'_>) -> String {
+    let (y, m, d) = (t.year, t.month, t.day);
+    match locale.date_order {
+        Some(DateOrder::DayMonthYear) => {
+            let s = locale.date_separator.unwrap_or('/');
+            format!("{d:02}{s}{m:02}{s}{y}")
+        }
+        Some(DateOrder::MonthDayYear) => {
+            let s = locale.date_separator.unwrap_or('/');
+            format!("{m:02}{s}{d:02}{s}{y}")
+        }
+        Some(DateOrder::YearMonthDay) => {
+            let s = locale.date_separator.unwrap_or('-');
+            format!("{y:04}{s}{m:02}{s}{d:02}")
+        }
+        None => format!("{y:04}-{m:02}-{d:02}"),
     }
 }
 
@@ -286,8 +323,9 @@ impl HudModule for Date {
             SettingDef::choice(
                 "format",
                 "Format",
-                "",
+                "Automatic: as your system's region settings write it",
                 &[
+                    ("auto", "Automatic"),
                     ("iso", "2026-12-31"),
                     ("day_month_year", "31 December 2026"),
                     ("month_day_year", "December 31, 2026"),
@@ -310,6 +348,7 @@ impl HudModule for Date {
             t,
             value(values, DATE_FORMAT),
             value(values, DATE_WEEKDAY) != 0,
+            cx.clock_locale,
         );
         Some(line(p, &text, values))
     }
@@ -455,15 +494,28 @@ mod tests {
             "15:07:09"
         );
         assert_eq!(
-            said("clock", &cx, &[(CLOCK_HOURS, 1)]).unwrap().0,
+            said("clock", &cx, &[(CLOCK_HOURS, 2)]).unwrap().0,
             "3:07 PM"
         );
         assert_eq!(
-            said("clock", &cx, &[(CLOCK_HOURS, 1), (CLOCK_SECONDS, 1)])
+            said("clock", &cx, &[(CLOCK_HOURS, 2), (CLOCK_SECONDS, 1)])
                 .unwrap()
                 .0,
             "3:07:09 PM"
         );
+        // Automatic, the default, as the system has it; 24 hours where it does not
+        // say. A choice of hours is the player's whatever the system says.
+        let twelve = ClockLocale {
+            twelve_hour: Some(true),
+            ..ClockLocale::default()
+        };
+        let us = HudCtx {
+            clock_locale: twelve,
+            ..cx
+        };
+        assert_eq!(said("clock", &us, &[]).unwrap().0, "3:07 PM");
+        assert_eq!(said("clock", &us, &[(CLOCK_HOURS, 1)]).unwrap().0, "15:07");
+        assert_eq!(said("clock", &cx, &[(CLOCK_HOURS, 0)]).unwrap().0, "15:07");
         // Midnight and noon on a 12-hour clock; the small hours on a 24-hour one.
         assert_eq!(clock_text(NIGHT, true, false), "12:04 AM");
         assert_eq!(clock_text(NIGHT, false, true), "00:04:05");
@@ -488,12 +540,13 @@ mod tests {
             clock: Some(NIGHT),
             ..HudCtx::empty(&names)
         };
-        let texts: Vec<String> = (0..5)
+        let texts: Vec<String> = (0..6)
             .map(|f| said("date", &cx, &[(DATE_FORMAT, f)]).unwrap().0)
             .collect();
         assert_eq!(
             texts,
             [
+                "2027-01-09",
                 "2027-01-09",
                 "9 January 2027",
                 "January 9, 2027",
@@ -501,10 +554,11 @@ mod tests {
                 "01/09/2027"
             ]
         );
-        // ISO by default; the weekday before it (the 9th of January 2027 is a Saturday).
+        // Automatic by default, ISO where the system does not say; the weekday before it
+        // (the 9th of January 2027 is a Saturday).
         assert_eq!(said("date", &cx, &[]).unwrap().0, "2027-01-09");
         assert_eq!(
-            said("date", &cx, &[(DATE_FORMAT, 2), (DATE_WEEKDAY, 1)])
+            said("date", &cx, &[(DATE_FORMAT, 3), (DATE_WEEKDAY, 1)])
                 .unwrap()
                 .0,
             "Saturday, January 9, 2027"
@@ -514,7 +568,34 @@ mod tests {
             month: 12,
             ..NIGHT
         };
-        assert_eq!(date_text(sunday, 1, true), "Sunday, 9 December 2027");
+        let english = ClockLocale::default();
+        assert_eq!(
+            date_text(sunday, 2, true, english),
+            "Sunday, 9 December 2027"
+        );
+        // The system's order and separator, and its language's names.
+        let months: [String; 12] = std::array::from_fn(|k| format!("M{}", k + 1));
+        let days: [String; 7] = std::array::from_fn(|k| format!("D{k}"));
+        let german = ClockLocale {
+            twelve_hour: Some(false),
+            date_order: Some(DateOrder::DayMonthYear),
+            date_separator: Some('.'),
+            months: Some(&months),
+            weekdays: Some(&days),
+        };
+        assert_eq!(date_text(sunday, 0, false, german), "09.12.2027");
+        assert_eq!(date_text(sunday, 2, true, german), "D0, 9 M12 2027");
+        assert_eq!(date_text(sunday, 3, false, german), "M12 9, 2027");
+        let us = ClockLocale {
+            date_order: Some(DateOrder::MonthDayYear),
+            ..ClockLocale::default()
+        };
+        assert_eq!(date_text(sunday, 0, false, us), "12/09/2027");
+        let swedish = ClockLocale {
+            date_order: Some(DateOrder::YearMonthDay),
+            ..ClockLocale::default()
+        };
+        assert_eq!(date_text(sunday, 0, false, swedish), "2027-12-09");
         assert_eq!(said("date", &HudCtx::empty(&names), &[]), None);
     }
 
@@ -581,8 +662,8 @@ mod tests {
         let mut p = Profile::default();
         for (id, set) in [
             ("server_address", [(ADDRESS_SHOW, 2), (0, 0)]),
-            ("clock", [(CLOCK_HOURS, 1), (CLOCK_SECONDS, 1)]),
-            ("date", [(DATE_FORMAT, 4), (DATE_WEEKDAY, 1)]),
+            ("clock", [(CLOCK_HOURS, 2), (CLOCK_SECONDS, 1)]),
+            ("date", [(DATE_FORMAT, 5), (DATE_WEEKDAY, 1)]),
             ("playtime", [(PLAYTIME_FORMAT, 1), (PLAYTIME_COUNT, 1)]),
         ] {
             let s = p.state_mut(by_id(id).unwrap());
@@ -603,6 +684,11 @@ mod tests {
             assert!(text.contains(line), "{line}: {text}");
         }
         assert_eq!(Profile::parse(&text), Ok(p));
+        // A file from before Automatic: its choices are read by name, as they were.
+        let old = text.replace("hours = \"12\"", "hours = \"24\"");
+        let old = Profile::parse(&old).unwrap();
+        assert_eq!(old.state(by_id("clock").unwrap()).values[CLOCK_HOURS], 1);
+        assert_eq!(old.state(by_id("date").unwrap()).values[DATE_FORMAT], 5);
     }
 
     #[test]

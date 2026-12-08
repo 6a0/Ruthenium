@@ -407,6 +407,28 @@ pub struct LocalTime {
     pub second: u8,
 }
 
+/// The order a written date's numbers go in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateOrder {
+    YearMonthDay,
+    DayMonthYear,
+    MonthDayYear,
+}
+
+/// How the system's locale writes times and dates (what the Clock's and the Date's
+/// Automatic choices follow; vanilla's own dates follow it too), and the month and day
+/// names it writes; each `None` where the system does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockLocale<'a> {
+    pub twelve_hour: Option<bool>,
+    pub date_order: Option<DateOrder>,
+    /// What stands between a short date's numbers.
+    pub date_separator: Option<char>,
+    /// From January, and from Sunday.
+    pub months: Option<&'a [String; 12]>,
+    pub weekdays: Option<&'a [String; 7]>,
+}
+
 /// The server the player is on, as its entry in the server list has it (a direct
 /// connection's entry is "Minecraft Server", as vanilla names it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,6 +510,8 @@ pub struct HudCtx<'a> {
     pub zoom: Option<f32>,
     /// The local date and time.
     pub clock: Option<LocalTime>,
+    /// How the system writes them.
+    pub clock_locale: ClockLocale<'a>,
     /// The server the player is on (`None`: not on one).
     pub joined: Option<JoinedServer<'a>>,
     /// How long the player has been on this server: since this session's world first
@@ -557,6 +581,7 @@ impl<'a> HudCtx<'a> {
             place: None,
             zoom: None,
             clock: None,
+            clock_locale: ClockLocale::default(),
             joined: None,
             playtime: None,
             playtime_all: None,

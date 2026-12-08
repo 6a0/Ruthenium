@@ -11,8 +11,11 @@
 //! of its keep-alives, updated every few seconds.
 //!
 //! The module sends the same packet at the same rate, and only while it is on and the
-//! server has not turned it off (its id is [`ID`]). Each echo is timed against the
-//! session's microsecond clock, so a round trip under a millisecond still reads.
+//! server has not turned it off (its id is [`ID`]). The requests carry vanilla's own
+//! number, `Util.getMillis` (the system's monotonic clock, which the client reads and
+//! tells the session). Each echo is timed when the connection's thread read it, as
+//! vanilla times it on its network thread, against the session's microsecond clock, so
+//! a round trip under a millisecond still reads.
 
 use std::collections::VecDeque;
 

@@ -247,6 +247,14 @@ pub enum Event {
     /// The play packets of one bundle, in order (`ClientboundBundlePacket`): handled
     /// together, as one task. Never empty.
     Bundle(Vec<play::Clientbound>),
+    /// `ClientboundPongResponsePacket` outside a bundle, and when this thread read it:
+    /// vanilla handles it on its network thread (`handlePongResponse`,
+    /// ClientPacketListener.java:2491-2493), so its time is the read's, not the game
+    /// thread's.
+    Pong {
+        time: i64,
+        read: std::time::Instant,
+    },
     /// The last event.
     Closed(Closed),
 }
@@ -579,7 +587,12 @@ impl Net<'_> {
     async fn play(&mut self, p: play::Clientbound) -> Result<(), Reason> {
         if let Some(p) = self.net_play(p).await? {
             self.paused = p.is_terminal();
-            self.event(Event::Play(p));
+            if let play::Clientbound::PongResponse { time } = p {
+                let read = std::time::Instant::now();
+                self.event(Event::Pong { time, read });
+            } else {
+                self.event(Event::Play(p));
+            }
         }
         Ok(())
     }
