@@ -347,10 +347,6 @@ unsafe fn draw_world(
     // SAFETY: the caller's.
     unsafe { world.draw_translucent(pass, frame_data) };
     draw_marks(pass, frame_data, When::AfterTranslucent);
-    if let Some(((models, _), _)) = &mut models {
-        // SAFETY: the caller's; `draw` has run for this frame just above.
-        unsafe { models.draw_over(pass) };
-    }
     // The particles that are blended, after the translucent terrain as vanilla has them.
     if let Some((p, camera, records)) = &mut particles {
         // SAFETY: the caller's; the records were written with the solid ones'.
@@ -388,6 +384,14 @@ unsafe fn draw_world(
                 &look.fog,
             )
         };
+    }
+    // What is seen through everything (names over heads, see-through text displays)
+    // last, over the clouds and the weather: vanilla's see-through pass comes after its
+    // main pass (`LevelRenderer.addMainPass`, `executeSeeThrough` after
+    // `executeClassicTransparency`, which draws the clouds and the weather).
+    if let Some(((models, _), _)) = &mut models {
+        // SAFETY: the caller's; `draw` has run for this frame just above.
+        unsafe { models.draw_over(pass) };
     }
     // The player's own hands, before everything: the depths of the world are gone
     // first, and they are seen with a field of view of their own.
