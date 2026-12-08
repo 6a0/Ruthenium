@@ -1570,6 +1570,24 @@ pub mod play {
             show_progress: bool,
             can_restock: bool,
         },
+        /// `ClientboundRecipeBookAddPacket`: recipes the player knows now, and whether they
+        /// replace the whole book.
+        RecipeBookAdd {
+            entries: Vec<crate::recipe::RecipeBookAddEntry>,
+            replace: bool,
+        },
+        /// `ClientboundRecipeBookRemovePacket`: recipes no longer known, by display id.
+        RecipeBookRemove {
+            recipes: Vec<i32>,
+        },
+        /// `ClientboundRecipeBookSettingsPacket`.
+        RecipeBookSettings(crate::recipe::RecipeBookSettings),
+        /// `ClientboundPlaceGhostRecipePacket`: the recipe a click asked for couldn't be
+        /// placed; the menu shows it as a ghost.
+        PlaceGhostRecipe {
+            container_id: i32,
+            recipe: Box<crate::recipe::RecipeDisplay>,
+        },
         /// `ClientboundTickingStatePacket`: the server's tick rate and whether it froze the
         /// game.
         TickingState {
@@ -2234,6 +2252,25 @@ pub mod play {
                     villager_xp: r.varint()?,
                     show_progress: r.bool()?,
                     can_restock: r.bool()?,
+                },
+                C::RecipeBookAdd => {
+                    let (entries, replace) = crate::recipe::read_recipe_book_add(&mut r)?;
+                    Clientbound::RecipeBookAdd { entries, replace }
+                }
+                C::RecipeBookRemove => {
+                    let n = r.count(usize::MAX)?;
+                    let mut recipes = Vec::with_capacity(n.min(2048));
+                    for _ in 0..n {
+                        recipes.push(r.varint()?);
+                    }
+                    Clientbound::RecipeBookRemove { recipes }
+                }
+                C::RecipeBookSettings => Clientbound::RecipeBookSettings(
+                    crate::recipe::RecipeBookSettings::read(&mut r)?,
+                ),
+                C::PlaceGhostRecipe => Clientbound::PlaceGhostRecipe {
+                    container_id: r.varint()?,
+                    recipe: Box::new(crate::recipe::RecipeDisplay::read(&mut r)?),
                 },
                 C::TickingState => Clientbound::TickingState {
                     tick_rate: r.f32()?,
@@ -3056,6 +3093,37 @@ pub mod play {
     pub fn select_trade(offer: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::SelectTrade.id(), |o| {
             wire::write_varint(o, offer)
+        })
+    }
+
+    /// `ServerboundPlaceRecipePacket`: the recipe book's recipe (by display id) to put in
+    /// the open menu's grid, as many times as can be made if `use_max_items`.
+    pub fn place_recipe(container_id: i32, recipe: i32, use_max_items: bool) -> Vec<u8> {
+        wire::packet(pl::Serverbound::PlaceRecipe.id(), |o| {
+            wire::write_varint(o, container_id);
+            wire::write_varint(o, recipe);
+            wire::write_bool(o, use_max_items);
+        })
+    }
+
+    /// `ServerboundRecipeBookChangeSettingsPacket`: a book type (`writeEnum`: its
+    /// ordinal), whether its book is open and whether it filters.
+    pub fn recipe_book_change_settings(
+        book: crate::recipe::RecipeBookType,
+        open: bool,
+        filtering: bool,
+    ) -> Vec<u8> {
+        wire::packet(pl::Serverbound::RecipeBookChangeSettings.id(), |o| {
+            wire::write_varint(o, book as i32);
+            wire::write_bool(o, open);
+            wire::write_bool(o, filtering);
+        })
+    }
+
+    /// `ServerboundRecipeBookSeenRecipePacket`: the recipe's highlight was seen.
+    pub fn recipe_book_seen_recipe(recipe: i32) -> Vec<u8> {
+        wire::packet(pl::Serverbound::RecipeBookSeenRecipe.id(), |o| {
+            wire::write_varint(o, recipe)
         })
     }
 
@@ -4934,6 +5002,119 @@ mod tests {
             [1, 9, 1, 0xC8, 1]
         );
         assert_eq!(play::set_beacon(None, None)[1..], [0, 0]);
+    }
+
+    #[test]
+    fn reads_and_writes_the_recipe_books_packets() {
+        use crate::recipe::{RecipeBookType, RecipeDisplay, SlotDisplay};
+        let decode =
+            |kind: pl::Clientbound, b: &[u8]| play::Clientbound::decode(kind.id(), b).unwrap();
+        // One entry: id 300 (two bytes), a shaped 1x2 display of item 5 over item 5 to
+        // item 9 at the crafting table (item 7), group 3 (written 4), category 2, the
+        // requirements of item 5 twice; flags 3; not replacing.
+        let mut b = vec![
+            1, 0xAC, 2, 1, 1, 2, 2, 4, 5, 4, 5, 4, 9, 4, 7, 4, 2, 1, 2, 2, 5, 2, 5,
+        ];
+        b.extend([3, 0]);
+        let play::Clientbound::RecipeBookAdd { entries, replace } =
+            decode(pl::Clientbound::RecipeBookAdd, &b)
+        else {
+            panic!("not recipe_book_add");
+        };
+        assert!(!replace);
+        let e = &entries[0];
+        assert!(e.notification() && e.highlight());
+        assert_eq!(
+            (e.contents.id, e.contents.group, e.contents.category),
+            (300, Some(3), 2)
+        );
+        assert_eq!(
+            e.contents.display,
+            RecipeDisplay::Shaped {
+                width: 1,
+                height: 2,
+                ingredients: vec![SlotDisplay::Item(5), SlotDisplay::Item(5)],
+                result: SlotDisplay::Item(9),
+                station: SlotDisplay::Item(7),
+            }
+        );
+        assert_eq!(
+            e.contents.crafting_requirements,
+            Some(vec![crate::item::HolderSet::Ids(vec![5]); 2])
+        );
+        // A furnace display with no group and no requirements, replacing the book.
+        let mut b = vec![1, 7, 2, 4, 1, 1, 4, 2, 4, 3, 0xC8, 1];
+        b.extend(0.35f32.to_be_bytes());
+        b.extend([0, 4, 0, 0, 1]);
+        let play::Clientbound::RecipeBookAdd { entries, replace } =
+            decode(pl::Clientbound::RecipeBookAdd, &b)
+        else {
+            panic!("not recipe_book_add");
+        };
+        assert!(replace && entries[0].flags == 0);
+        assert_eq!(entries[0].contents.group, None);
+        assert_eq!(entries[0].contents.crafting_requirements, None);
+        let RecipeDisplay::Furnace {
+            duration,
+            experience,
+            ..
+        } = entries[0].contents.display
+        else {
+            panic!();
+        };
+        assert_eq!((duration, experience), (200, 0.35));
+        // A shaped display whose ingredients don't fill it is refused, as vanilla's
+        // constructor refuses it.
+        assert!(
+            play::Clientbound::decode(
+                pl::Clientbound::RecipeBookAdd.id(),
+                &[1, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            decode(pl::Clientbound::RecipeBookRemove, &[2, 4, 0x80, 1]),
+            play::Clientbound::RecipeBookRemove {
+                recipes: vec![4, 128]
+            }
+        );
+        let play::Clientbound::RecipeBookSettings(s) = decode(
+            pl::Clientbound::RecipeBookSettings,
+            &[1, 0, 0, 1, 0, 0, 1, 1],
+        ) else {
+            panic!();
+        };
+        assert!(s.get(RecipeBookType::Crafting).open && !s.get(RecipeBookType::Crafting).filtering);
+        assert!(s.get(RecipeBookType::Furnace).filtering);
+        assert!(s.get(RecipeBookType::Smoker).open && s.get(RecipeBookType::Smoker).filtering);
+        assert_eq!(
+            decode(pl::Clientbound::PlaceGhostRecipe, &[2, 3, 0, 4, 1, 0]),
+            play::Clientbound::PlaceGhostRecipe {
+                container_id: 2,
+                recipe: Box::new(RecipeDisplay::Stonecutter {
+                    input: SlotDisplay::Empty,
+                    result: SlotDisplay::Item(1),
+                    station: SlotDisplay::Empty,
+                })
+            }
+        );
+        assert_eq!(
+            play::place_recipe(1, 300, true),
+            [pl::Serverbound::PlaceRecipe.id() as u8, 1, 0xAC, 2, 1]
+        );
+        assert_eq!(
+            play::recipe_book_change_settings(RecipeBookType::BlastFurnace, true, false),
+            [
+                pl::Serverbound::RecipeBookChangeSettings.id() as u8,
+                2,
+                1,
+                0
+            ]
+        );
+        assert_eq!(
+            play::recipe_book_seen_recipe(5),
+            [pl::Serverbound::RecipeBookSeenRecipe.id() as u8, 5]
+        );
     }
 
     #[test]

@@ -250,6 +250,7 @@ mod tests {
             creative,
             station: None,
             tooltip: None,
+            recipe_book: None,
         };
 
         // Survival inventory: 176x166 centered in 480x270 -> left=152, top=52.
@@ -316,6 +317,7 @@ mod tests {
             creative: None,
             station,
             tooltip: None,
+            recipe_book: None,
         };
         let station = StationView {
             book: EnchantBook {
@@ -371,6 +373,7 @@ mod tests {
             creative: None,
             station: None,
             tooltip: None,
+            recipe_book: None,
         };
         let state = MountState {
             alive: true,

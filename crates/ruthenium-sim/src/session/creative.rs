@@ -246,8 +246,8 @@ impl Game {
                     creative::slot_clicked(s, c, at, *slot, *button, *input);
                     false
                 }
-                // A workstation's edit box's.
-                ScreenInput::EditKey { .. } => false,
+                // A workstation's edit box's, and a recipe book's key.
+                ScreenInput::EditKey { .. } | ScreenInput::RecipeBookKey { .. } => false,
                 ScreenInput::Tab(i) => {
                     let tabs = c.creative.tabs.clone();
                     if let Some((t, _)) = tabs.shown().nth(*i) {

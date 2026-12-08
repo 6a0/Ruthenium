@@ -164,6 +164,8 @@ pub struct Screen {
     /// `hoveredSlot` as the last frame drew it (a click moves [`Self::hovered`] to the
     /// slot under the pointer at once; the bundles' stop-hovering waits for a frame).
     pub(super) bundle_drawn: Option<usize>,
+    /// The recipe book beside the window (`AbstractRecipeBookScreen`), as it last was.
+    pub recipe_book: Option<crate::recipe_book::component::Area>,
 }
 
 /// What the drawing needs of the screen, as of the last event or frame.
@@ -208,6 +210,7 @@ impl Screen {
             last_quick_moved: Stack::empty(),
             bundle_wheel: crate::input::ScrollWheel::default(),
             bundle_drawn: None,
+            recipe_book: None,
         };
         s.resize(width, height);
         s
@@ -220,8 +223,12 @@ impl Screen {
         self.bundle_wheel = crate::input::ScrollWheel::default();
     }
 
-    /// `isHovering`: within a slot's 16 units and one more around.
+    /// `isHovering`: within a slot's 16 units and one more around (never while a recipe
+    /// book covers the window).
     fn is_hovering(&self, x: i32, y: i32, mx: f64, my: f64) -> bool {
+        if self.recipe_book.is_some_and(|b| b.covers) {
+            return false;
+        }
         let (mx, my) = (mx - f64::from(self.left), my - f64::from(self.top));
         mx >= f64::from(x - 1)
             && mx < f64::from(x + 17)
@@ -244,6 +251,17 @@ impl Screen {
         if let Some((x, y)) = c.outside_except() {
             let (x, y) = (f64::from(x), f64::from(y));
             outside &= !(mx >= x && mx <= x + 26.0 && my >= y && my <= y + 32.0);
+        }
+        // `AbstractRecipeBookScreen.hasClickedOutside`: not over the book either.
+        if let Some(b) = &self.recipe_book {
+            outside &= b.clicked_outside(
+                mx,
+                my,
+                self.left,
+                self.top,
+                self.image_width,
+                self.image_height,
+            );
         }
         c.clicked_outside(outside);
         outside

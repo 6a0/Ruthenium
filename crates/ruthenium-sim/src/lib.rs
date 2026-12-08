@@ -84,6 +84,7 @@ pub mod portal;
 mod potion_colours;
 pub mod precise_ping;
 pub mod predict;
+pub mod recipe_book;
 pub mod scene;
 pub mod scoreboard;
 pub mod secure_chat;

@@ -308,6 +308,16 @@ pub struct PacketChecker {
     /// What the open menu is (`None`: not known).
     open: Option<Open>,
     context: Context,
+    /// The recipe book as the server filled it (`None`: not known).
+    recipes: Option<RecipeBookSeen>,
+}
+
+/// The recipe book's recipes and highlights as the server's packets left them
+/// (`recipe_book_add`, `recipe_book_remove`), for the client's recipe book packets.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RecipeBookSeen {
+    known: std::collections::HashSet<i32>,
+    highlighted: std::collections::HashSet<i32>,
 }
 
 impl PacketChecker {
@@ -351,6 +361,7 @@ impl PacketChecker {
             inventory_state: None,
             open: None,
             context: Context::default(),
+            recipes: None,
         }
     }
 
@@ -521,6 +532,30 @@ impl PacketChecker {
                 self.input = Some(0);
                 self.new_player();
                 self.dimension = Some(login.spawn.dimension.clone());
+                // `handleLogin`: a new, empty recipe book.
+                self.recipes = Some(RecipeBookSeen::default());
+            }
+            play::Clientbound::RecipeBookAdd { entries, replace } => {
+                if let Some(b) = &mut self.recipes {
+                    if *replace {
+                        b.known.clear();
+                        b.highlighted.clear();
+                    }
+                    for e in entries {
+                        b.known.insert(e.contents.id);
+                        if e.highlight() {
+                            b.highlighted.insert(e.contents.id);
+                        }
+                    }
+                }
+            }
+            play::Clientbound::RecipeBookRemove { recipes } => {
+                if let Some(b) = &mut self.recipes {
+                    for id in recipes {
+                        b.known.remove(id);
+                        b.highlighted.remove(id);
+                    }
+                }
             }
             play::Clientbound::Respawn {
                 spawn,
@@ -882,6 +917,9 @@ impl PacketChecker {
             S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
                 self.menu_packet(id, r)?;
             }
+            S::PlaceRecipe | S::RecipeBookChangeSettings | S::RecipeBookSeenRecipe => {
+                self.recipe_book_packet(id, r)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1019,6 +1057,9 @@ impl PacketChecker {
             S::BundleItemSelected => self.bundle_select(r)?,
             S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
                 self.menu_packet(id, r)?;
+            }
+            S::PlaceRecipe | S::RecipeBookChangeSettings | S::RecipeBookSeenRecipe => {
+                self.recipe_book_packet(id, r)?;
             }
             _ => {}
         }
@@ -1491,6 +1532,79 @@ impl PacketChecker {
                     self.flag("INV-C10", name, detail);
                 }
                 self.expect = Some(Expect::Click { slot });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// INV-C10: the recipe book's packets, as its widget sends them
+    /// (`RecipeBookComponent`), on the inventory, crafting table and furnace screens:
+    /// - `place_recipe`: for the menu open, one with a recipe book (the inventory's, a
+    ///   crafting table's or a furnace kind's), and a recipe the book has
+    ///   (`tryPlaceRecipe` sends a button's).
+    /// - `recipe_book_change_settings`: the open menu's book type
+    ///   (`sendUpdateSettings` sends `menu.getRecipeBookType()`'s).
+    /// - `recipe_book_seen_recipe`: a recipe still highlighted, once
+    ///   (`LocalPlayer.removeRecipeHighlight` sends it only while `willHighlight`).
+    fn recipe_book_packet(&mut self, id: S, r: &mut Reader<'_>) -> Result<(), WireError> {
+        let name = id.name();
+        // The open menu's book type (`RecipeBookType`'s ordinal), if it has a book.
+        let book_type = match &self.open {
+            None => return Ok(()),
+            Some(Open::Inventory) => Some(0),
+            Some(Open::Mount) => None,
+            Some(Open::Menu { kind, .. }) => {
+                match u32::try_from(*kind).ok().and_then(MenuType::from_id) {
+                    Some(MenuType::Crafting) => Some(0),
+                    Some(MenuType::Furnace) => Some(1),
+                    Some(MenuType::BlastFurnace) => Some(2),
+                    Some(MenuType::Smoker) => Some(3),
+                    _ => None,
+                }
+            }
+        };
+        match id {
+            S::PlaceRecipe => {
+                let container = r.varint()?;
+                let recipe = r.varint()?;
+                let _max = r.bool()?;
+                if let Some(open) = self.container
+                    && container != open
+                {
+                    let detail = format!("a recipe for menu {container}, menu {open} is open");
+                    self.flag("INV-C10", name, detail);
+                } else if book_type.is_none() {
+                    self.flag("INV-C10", name, "from a menu with no recipe book".into());
+                } else if self
+                    .recipes
+                    .as_ref()
+                    .is_some_and(|b| !b.known.contains(&recipe))
+                {
+                    let detail = format!("recipe {recipe}, which the book doesn't have");
+                    self.flag("INV-C10", name, detail);
+                }
+            }
+            S::RecipeBookChangeSettings => {
+                let t = r.varint()?;
+                let _open = r.bool()?;
+                let _filtering = r.bool()?;
+                if book_type != Some(t) {
+                    let detail = match book_type {
+                        Some(b) => format!("book type {t}, the open menu's is {b}"),
+                        None => format!("book type {t} from a menu with no recipe book"),
+                    };
+                    self.flag("INV-C10", name, detail);
+                }
+            }
+            S::RecipeBookSeenRecipe => {
+                let recipe = r.varint()?;
+                if let Some(b) = &mut self.recipes
+                    && !b.highlighted.remove(&recipe)
+                {
+                    let detail = format!("recipe {recipe}, which isn't highlighted");
+                    self.flag("INV-C10", name, detail);
+                }
             }
             _ => {}
         }
@@ -2439,6 +2553,62 @@ mod tests {
         c.handled(&offers(4, 2));
         c.sent(&play::select_trade(0));
         assert_eq!(broken(&c).len(), 5);
+    }
+
+    fn recipes(ids: &[(i32, bool)], replace: bool) -> play::Clientbound {
+        use ruthenium_protocol::recipe::{
+            RecipeBookAddEntry, RecipeDisplay, RecipeDisplayEntry, SlotDisplay,
+        };
+        let entries = ids
+            .iter()
+            .map(|&(id, highlight)| RecipeBookAddEntry {
+                contents: RecipeDisplayEntry {
+                    id,
+                    display: RecipeDisplay::Stonecutter {
+                        input: SlotDisplay::Empty,
+                        result: SlotDisplay::Empty,
+                        station: SlotDisplay::Empty,
+                    },
+                    group: None,
+                    category: 0,
+                    crafting_requirements: None,
+                },
+                flags: if highlight { 2 } else { 0 },
+            })
+            .collect();
+        play::Clientbound::RecipeBookAdd { entries, replace }
+    }
+
+    #[test]
+    fn the_recipe_books_packets_follow_the_book_and_the_menu() {
+        use ruthenium_protocol::recipe::RecipeBookType as T;
+        let mut c = joined();
+        c.handled(&recipes(&[(3, false), (5, true), (8, true)], true));
+        // The inventory's book is a crafting one.
+        c.sent(&play::place_recipe(0, 3, false));
+        c.sent(&play::recipe_book_change_settings(T::Crafting, true, false));
+        c.sent(&play::recipe_book_seen_recipe(5));
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // A recipe it doesn't have, a highlight seen twice, another menu's id.
+        c.sent(&play::place_recipe(0, 4, true));
+        c.sent(&play::recipe_book_seen_recipe(5));
+        c.sent(&play::place_recipe(2, 3, false));
+        assert_eq!(broken(&c).len(), 3);
+        // The furnace's book type on a furnace; not the crafting one there.
+        open(&mut c, 2, MenuType::Furnace);
+        c.sent(&play::recipe_book_change_settings(T::Furnace, false, true));
+        c.sent(&play::place_recipe(2, 8, false));
+        assert_eq!(broken(&c).len(), 3);
+        c.sent(&play::recipe_book_change_settings(T::Crafting, false, true));
+        assert_eq!(broken(&c).len(), 4);
+        // No book on an anvil; a removed recipe and its highlight are gone.
+        open(&mut c, 3, MenuType::Anvil);
+        c.sent(&play::place_recipe(3, 3, false));
+        c.sent(&play::recipe_book_change_settings(T::Crafting, true, true));
+        assert_eq!(broken(&c).len(), 6);
+        c.handled(&play::Clientbound::RecipeBookRemove { recipes: vec![8] });
+        c.sent(&play::recipe_book_seen_recipe(8));
+        assert_eq!(broken(&c).len(), 7);
     }
 
     #[test]

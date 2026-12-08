@@ -903,6 +903,7 @@ mod tests {
             stacks: vec![Stack::empty(); menu.slots.len()],
             carried: Stack::empty(),
             tooltip: None,
+            recipe_book: None,
             screen: ruthenium_sim::menu::screen::View {
                 left: 0,
                 top: 0,

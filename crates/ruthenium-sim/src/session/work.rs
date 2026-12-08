@@ -23,6 +23,11 @@ pub(super) struct WorkSession {
 }
 
 impl WorkSession {
+    /// The item tags as the server last sent them (the recipe book's ingredients).
+    pub(super) fn item_tags(&self) -> Option<&HashMap<String, Vec<i32>>> {
+        self.tags.get("minecraft:item")
+    }
+
     pub(super) fn set_tags(&mut self, tags: &[RegistryTags]) {
         for t in tags {
             self.tags

@@ -104,6 +104,7 @@ mod particle_events;
 mod particles;
 mod portals;
 pub use portals::PortalScreen;
+mod recipe_book;
 mod stations;
 mod suggest;
 mod tooltips;
@@ -115,6 +116,7 @@ pub use packs::{
     DownloadProgress, KeptPacks, MAX_ACTIVE, MAX_PROMPTED, MAX_TRACKED, PackPrompt, PackToast,
     ResourceReload, ServerPackSetup, download_headers,
 };
+pub use recipe_book::RecipeBookDraw;
 use ruthenium_protocol::profile::ResolvableProfile;
 pub use stations::{BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_pages};
 pub use suggest::{SuggestAnswer, SuggestData};
@@ -1133,6 +1135,8 @@ struct Game {
     item_tags: crate::item::ItemTags,
     /// The recipe property sets the server sent.
     recipe_sets: crate::item::RecipeSets,
+    /// The player's recipe book, and its widget on the screen open.
+    recipe_books: recipe_book::RecipeBooks,
     /// The creative inventory.
     creative: creative::CreativeSession,
     /// The block transformers of the configuration's registry.
@@ -1459,6 +1463,7 @@ impl Game {
             tags: BlockTags::new(),
             item_tags: crate::item::ItemTags::new(),
             recipe_sets: crate::item::RecipeSets::new(),
+            recipe_books: recipe_book::RecipeBooks::default(),
             creative: creative::CreativeSession::default(),
             transformers: crate::use_on::Transformers::default(),
             clock: TickClock::new(0),
@@ -3283,6 +3288,8 @@ impl Game {
                     login.spawn.game_type
                 );
                 self.drop_screen(false);
+                // `handleLogin`: the new player's recipe book is a new one.
+                self.recipe_books.reset();
                 // The channels again, now that the player is in a level: a plugin that
                 // only hears of them once the player has joined still does.
                 self.connection
@@ -3644,6 +3651,15 @@ impl Game {
                     self.recipe_sets.set(&key, items);
                 }
             }
+            play::Clientbound::RecipeBookAdd { entries, replace } => {
+                self.recipe_book_add(entries, replace);
+            }
+            play::Clientbound::RecipeBookRemove { recipes } => self.recipe_book_remove(&recipes),
+            play::Clientbound::RecipeBookSettings(s) => self.recipe_book_settings(s),
+            play::Clientbound::PlaceGhostRecipe {
+                container_id,
+                recipe,
+            } => self.recipe_book_ghost(container_id, &recipe),
             play::Clientbound::SetHeldSlot { slot } => {
                 // `Inventory.isHotbarSlot`.
                 if let Some(w) = &mut self.world

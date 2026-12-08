@@ -95,8 +95,13 @@ pub enum ScreenInput {
         key: crate::menu::creative::CreativeKey,
         at: At,
     },
-    /// A key went up (the creative screen's `keyReleased`).
+    /// A key went up (the creative screen's and the recipe book's `keyReleased`).
     KeyReleased,
+    /// A key over a screen with a recipe book, with what its search box reads of it,
+    /// sent ahead of the same key's `Key` (which goes no further if the book took it).
+    RecipeBookKey {
+        key: crate::menu::creative::CreativeKey,
+    },
     /// Typed text (the creative screen's `charTyped`).
     Text(String),
     /// The wheel over the screen: SDL's vertical amount (`mouseScrolled`).
@@ -150,6 +155,8 @@ pub struct ContainerView {
     pub station: Option<super::StationView>,
     /// The tooltip of the stack in the slot under the pointer, if it has one.
     pub tooltip: Option<Arc<super::ItemTooltip>>,
+    /// The recipe book of the inventory, crafting table and furnaces' screens.
+    pub recipe_book: Option<Arc<super::RecipeBookDraw>>,
 }
 
 /// The session's container screen state.
@@ -183,6 +190,8 @@ struct Ctx<'a> {
     dropped: usize,
     /// The sounds bundles played.
     bundle_sounds: Vec<crate::menu::bundle::Sound>,
+    /// The slots clicked (the recipe book's `slotClicked`).
+    clicked: Vec<i32>,
 }
 
 impl Clicker for Ctx<'_> {
@@ -199,6 +208,7 @@ impl Clicker for Ctx<'_> {
     }
 
     fn click(&mut self, slot: i32, button: i32, input: Input) {
+        self.clicked.push(slot);
         let id = self.menus.container().id;
         if let Some((packet, outcome)) = self.menus.container_mut().handle_container_input(
             self.inv,
@@ -304,8 +314,10 @@ impl Game {
             sent: Vec::new(),
             dropped: 0,
             bundle_sounds: Vec::new(),
+            clicked: Vec::new(),
         };
         let r = f(screen, &mut ctx);
+        let clicked = std::mem::take(&mut ctx.clicked);
         ctx.sent.extend(ctx.menus.container_mut().take_outbox());
         let (sent, dropped) = (std::mem::take(&mut ctx.sent), ctx.dropped);
         let bundle_sounds = std::mem::take(&mut ctx.bundle_sounds);
@@ -329,6 +341,8 @@ impl Game {
             random.next(32);
             self.sounds.player(p, s.event(), s.volume(), pitch);
         }
+        self.recipe_books.clicked = clicked;
+        self.recipe_book_slots_clicked();
         Some(r)
     }
 
@@ -433,8 +447,9 @@ impl Game {
                     shift,
                     binds,
                 };
-                // A button of the screen takes the press first.
-                if !self.station_press(button, x, y) {
+                // A button of the screen takes the press first (the recipe book's before).
+                if !self.recipe_book_press(button, x, y, shift) && !self.station_press(button, x, y)
+                {
                     self.with_screen(|s, c| s.mouse_clicked(c, m, double));
                 }
                 self.containers.last_click = Some((when, serial, button));
@@ -453,16 +468,24 @@ impl Game {
                     shift,
                     binds,
                 };
-                self.with_screen(|s, c| s.mouse_released(c, m));
+                if !self.recipe_book_release() {
+                    self.with_screen(|s, c| s.mouse_released(c, m));
+                }
             }
             ScreenInput::Drag { at } => {
                 let (x, y) = self.place(at);
                 if crate::menu::log_enabled() {
                     eprintln!("[menu] drag at {x}, {y}");
                 }
-                self.with_screen(|s, c| s.mouse_dragged(c, x, y));
+                if !self.recipe_book_drag() {
+                    self.with_screen(|s, c| s.mouse_dragged(c, x, y));
+                }
             }
             ScreenInput::Key { binds, ctrl, at } => {
+                // `AbstractRecipeBookScreen.keyPressed`: the book took it.
+                if self.recipe_book_took_key() {
+                    return;
+                }
                 // `AnvilScreen.keyPressed`: Escape closes; a key its box took or could
                 // take goes no further.
                 if swallow && !binds.escape {
@@ -490,7 +513,9 @@ impl Game {
                 self.with_screen(|_, c| c.click(slot, button, input));
             }
             // The creative screen's alone.
-            ScreenInput::CreativeKey { .. } | ScreenInput::KeyReleased | ScreenInput::Tab(_) => {}
+            ScreenInput::CreativeKey { .. } | ScreenInput::Tab(_) => {}
+            ScreenInput::KeyReleased => self.recipe_book_key_released(),
+            ScreenInput::RecipeBookKey { ref key } => self.recipe_book_key(key),
             ScreenInput::Scroll { y, at } => {
                 // The window's wheel acts on the slot the last frame drew as hovered; a
                 // script's on the slot it names.
@@ -503,7 +528,11 @@ impl Game {
                 });
             }
             ScreenInput::Text(ref text) => {
-                self.with_screen(|_, c| crate::menu::work::screen::text(c, text));
+                // The recipe book's search box first.
+                let rest = self.recipe_book_text(text);
+                if !rest.is_empty() {
+                    self.with_screen(|_, c| crate::menu::work::screen::text(c, &rest));
+                }
             }
             ScreenInput::EditKey {
                 key,
@@ -530,6 +559,7 @@ impl Game {
         if resized && let Some(s) = &mut self.containers.screen {
             s.resize(p.width, p.height);
             let kind = s.kind;
+            self.recipe_book_resized();
             self.station_layout(kind);
             let Some(s) = &self.containers.screen else {
                 return;
@@ -586,12 +616,13 @@ impl Game {
                     station: None,
                     work: None,
                     tooltip,
+                    recipe_book: None,
                 })
             });
             *lock(&self.container_view) = view.map(Arc::new);
             return;
         }
-        if drag {
+        if drag && !self.recipe_book_drag() {
             if crate::menu::log_enabled() {
                 eprintln!("[menu] drag at {x}, {y}");
             }
@@ -603,6 +634,7 @@ impl Game {
         });
         self.station_sync();
         let station = self.station_view();
+        let recipe_book = self.recipe_book_view();
         let view = self.containers.screen.as_ref().and_then(|s| {
             let w = self.world.as_ref()?;
             let p = &w.player;
@@ -647,6 +679,7 @@ impl Game {
                 creative: None,
                 station,
                 tooltip,
+                recipe_book,
             })
         });
         *lock(&self.container_view) = view.map(Arc::new);
@@ -671,6 +704,7 @@ impl Game {
         self.containers.screen = Some(Screen::new(kind, width, height));
         self.containers.title = title.map(Arc::new);
         self.containers.serial += 1;
+        self.recipe_book_opened();
         self.station_opened(kind);
         // It takes the place of the death screen or the bed screen.
         self.death_screen = None;
@@ -685,6 +719,7 @@ impl Game {
         let Some(s) = self.containers.screen.take() else {
             return false;
         };
+        self.recipe_book_closed();
         if s.kind == Kind::Creative {
             self.creative_removed();
         }
@@ -858,6 +893,7 @@ impl Game {
             self.close_container();
         }
         self.creative_new_player();
+        self.recipe_book_closed();
         if self.containers.screen.take().is_some() {
             self.report(SessionEvent::ContainerClosed);
         }
@@ -923,6 +959,7 @@ impl Game {
             if let Some(w) = &mut self.world {
                 crate::menu::work::screen::tick(w.player.menus.container_mut());
             }
+            self.recipe_book_tick();
         }
     }
 

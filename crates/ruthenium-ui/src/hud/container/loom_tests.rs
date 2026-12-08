@@ -85,6 +85,7 @@ fn loom(patterns: Vec<i32>, selected: i32, start_row: i32) -> ContainerView {
         stacks,
         carried: Stack::empty(),
         tooltip: None,
+        recipe_book: None,
         screen: ruthenium_sim::menu::screen::View {
             left: 0,
             top: 0,
