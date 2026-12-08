@@ -45,6 +45,9 @@
 //! `swheel.N.Y`: the wheel turned Y notches (positive up) over slot N (a bundle's
 //! pick).
 //!
+//! The debug keys' session part: `dbg.c`, `dbg.d`, `dbg.i`, `dbg.si` (Shift) and
+//! `dbg.n` (F3 with C, D, I and N); what they copy is printed.
+//!
 //! What the chat shows is printed as it comes. A death is printed, and Respawn pressed as soon as the death screen's buttons work;
 //! the script goes on (it doesn't start over) once the player is back.
 //!
@@ -111,6 +114,8 @@ struct Step {
     screen: Vec<ScreenEvent>,
     /// Save Hotbar and Load Hotbar held through the step.
     activators: (bool, bool),
+    /// Debug keys' session actions at the step's start (`dbg.K`).
+    debug: Vec<ruthenium_sim::session::DebugAction>,
     ms: u64,
     turn: (f32, f32),
 }
@@ -146,6 +151,7 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
                 inventory: 0,
                 screen: Vec::new(),
                 activators: (false, false),
+                debug: Vec::new(),
                 ms: ms.parse().map_err(|_| bad())?,
                 turn,
             };
@@ -171,6 +177,7 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
                     "inv" => st.inventory += 1,
                     "csave" => st.activators.0 = true,
                     "cload" => st.activators.1 = true,
+                    k if debug_action(k).is_some() => st.debug.extend(debug_action(k)),
                     k if screen_events(k).is_some() => {
                         st.screen.extend(screen_events(k).unwrap_or_default());
                     }
@@ -183,6 +190,21 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
             Ok(st)
         })
         .collect()
+}
+
+/// A script's debug key (the session's part of F3 with it): `dbg.c` (copy location),
+/// `dbg.d` (clear chat), `dbg.i` and `dbg.si` (copy the recreate command, without and
+/// with Shift), `dbg.n` (spectator and back).
+fn debug_action(k: &str) -> Option<ruthenium_sim::session::DebugAction> {
+    use ruthenium_sim::session::DebugAction;
+    Some(match k.strip_prefix("dbg.")? {
+        "c" => DebugAction::CopyLocation,
+        "d" => DebugAction::ClearChat,
+        "i" => DebugAction::CopyRecreateCommand { shift: false },
+        "si" => DebugAction::CopyRecreateCommand { shift: true },
+        "n" => DebugAction::Spectate,
+        _ => return None,
+    })
 }
 
 /// A script's container screen event, made when its step begins.
@@ -428,6 +450,10 @@ impl Player {
         }
         for _ in 0..st.inventory {
             session.inventory_key();
+        }
+        for action in &st.debug {
+            println!("          debug key: {action:?}");
+            session.debug_key(action.clone());
         }
         let now = Instant::now();
         let mouse = |button: u8| Binds {

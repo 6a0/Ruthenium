@@ -398,18 +398,22 @@ impl Game {
     }
 }
 
-/// What the client keeps of the block entity at `pos` (the data the server sent for
-/// drawing it: `saveWithoutMetadata` of the client's block entity in vanilla).
+/// What the client keeps of the block entity at `pos`, for vanilla's
+/// `saveWithoutMetadata` of the client's block entity: the data the server sent for
+/// drawing it, with its `components` (empty when it sent none, as `saveWithoutMetadata`
+/// always writes them). A block entity that saves more than it is sent (a container's
+/// empty `Items`, say) is not made up.
 fn client_block_entity(w: &World, pos: [i32; 3]) -> Option<Tag> {
     let column = w.level.column(pos[0] >> 4, pos[2] >> 4)?;
     let record = column.block_entities().iter().find(|r| r.pos == pos)?;
-    Some(
-        record
-            .tag
-            .as_deref()
-            .cloned()
-            .unwrap_or(Tag::Compound(Compound::new())),
-    )
+    let mut tag = match record.tag.as_deref() {
+        Some(Tag::Compound(c)) => c.clone(),
+        _ => Compound::new(),
+    };
+    if tag.get("components").is_none() {
+        tag.put("components", Tag::Compound(Compound::new()));
+    }
+    Some(Tag::Compound(tag))
 }
 
 #[cfg(test)]
