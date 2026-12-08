@@ -103,8 +103,7 @@ impl Entities {
         st.fluids.update(cx.env, &b, eye, false);
         st.in_water = st.fluids.is_in(true);
         if st.in_water {
-            st.fluids
-                .apply_current_to_entity(true, &mut e.delta, 0.014);
+            st.fluids.apply_current_to_entity(true, &mut e.delta, 0.014);
         }
         if st.fluids.is_in(false) {
             let scale = if fast_lava {

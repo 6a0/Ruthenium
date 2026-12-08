@@ -19,8 +19,10 @@
 //! (another player, a vehicle, what hangs on a block, an end crystal, a shulker
 //! bullet); a breeze ends the move; a trident hits one entity at most.
 //!
-//! Not run: fishing hooks, llama spit, shulker bullets and firework rockets (which keep
-//! the server's position between updates); a trident's loyalty bringing it back;
+//! Fishing hooks (`fishing_hook`) and llama spit and shulker bullets (`spit_bullet`)
+//! have ticks of their own.
+//!
+//! Not run: firework rockets (which keep the server's position between updates); a trident's loyalty bringing it back;
 //! thrown things' rotations aren't kept up; the world border isn't a hit
 //! (`clipIncludingBorder`); bubble columns on the first tick and the blocks' own
 //! effects (`applyEffectsFromBlocks`) do nothing.
@@ -356,7 +358,7 @@ impl Entities {
         st.fluids.update(cx.env, &b, eye, false);
         st.in_water = st.fluids.is_in(true);
         if st.in_water {
-            st.fluids.apply_current(true, &mut e.delta, 0.014);
+            st.fluids.apply_current_to_entity(true, &mut e.delta, 0.014);
         }
         if st.fluids.is_in(false) {
             let scale = if fast_lava {
@@ -364,7 +366,8 @@ impl Entities {
             } else {
                 0.0023333333333333335
             };
-            st.fluids.apply_current(false, &mut e.delta, scale);
+            st.fluids
+                .apply_current_to_entity(false, &mut e.delta, scale);
         }
         self.moved(id);
     }
@@ -573,7 +576,7 @@ impl Entities {
         st.in_water = st.fluids.is_in(true);
         if !in_ground {
             if st.in_water {
-                st.fluids.apply_current(true, &mut e.delta, 0.014);
+                st.fluids.apply_current_to_entity(true, &mut e.delta, 0.014);
             }
             if st.fluids.is_in(false) {
                 let scale = if fast_lava {
@@ -581,7 +584,8 @@ impl Entities {
                 } else {
                     0.0023333333333333335
                 };
-                st.fluids.apply_current(false, &mut e.delta, scale);
+                st.fluids
+                    .apply_current_to_entity(false, &mut e.delta, scale);
             }
         }
         self.moved(id);
