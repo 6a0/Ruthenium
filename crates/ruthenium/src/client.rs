@@ -967,6 +967,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         (None, None) => menu.set_hud_profile(None),
     }
     menu.set_playtime_path(kept_in.map(|d| crate::menu::playtime_path(d)));
+    // F3 + S writes under the data folder (`gameDirectory`).
+    menu.debug_set_folder(kept_in.cloned());
     // The player's packs are where the settings are (none for benchmarks).
     menu.set_pack_folder(
         kept_in
@@ -1298,8 +1300,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut toggle_vsync = false;
     let mut toggle_overlay = false;
     let mut tooltip_keys = crate::tooltip_keys::TooltipKeys::default();
-    // (F3 + H or F3 + T; with whether the modifier's press flipped the frame stats.)
-    let mut tooltip_toggle: Option<(crate::tooltip_keys::DebugKey, bool)> = None;
+    // The debug keys pressed this frame (F3 + H, F3 + T, ...), and whether one of them
+    // takes back the frame stats the modifier's press flipped.
+    let mut debug_pressed: Vec<crate::tooltip_keys::DebugKey> = Vec::new();
+    let mut debug_undo = false;
     let mut toggle_fullscreen = false;
     let mut fullscreen_event: Option<bool> = None;
     // Left mouse button changes (down, x, y, shift) and keys (scancode, down, repeat,
@@ -1373,22 +1377,28 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Event::FocusLost => {}
             Event::Fullscreen(on) => fullscreen_event = Some(on),
             Event::FilesDropped => menu.files_dropped(ruthenium_platform::take_dropped_files()),
-            // The debug modifier and the keys for advanced tooltips (F3 + H) and for
-            // reloading the resource packs (F3 + T): the modifier itself goes on to what
+            // The debug modifier and the debug keys (F3 + H, F3 + T, ...): a press that
+            // is a debug action goes nowhere else; the modifier itself goes on to what
             // else it does.
             Event::Key {
                 scancode,
                 down,
                 repeat: false,
                 ..
-            } if tooltip_keys.key(
-                menu.binds(),
-                menu.capturing(),
-                Key::scancode(scancode),
-                down,
-            ) =>
+            } if {
+                let taken = tooltip_keys.key(
+                    menu.binds(),
+                    menu.capturing(),
+                    Key::scancode(scancode),
+                    down,
+                    &menu.debug_state(),
+                );
+                // (The crash keys' countdown uses the hold without taking the key.)
+                debug_undo |= tooltip_keys.undo();
+                taken
+            } =>
             {
-                tooltip_toggle = Some((tooltip_keys.pressed(), true))
+                debug_pressed.extend_from_slice(tooltip_keys.pressed());
             }
             // The fullscreen key works everywhere (`handleGlobalKeyPress`) but just after a
             // key was bound, the debug screen's (the frame stats) except while a key is
@@ -1469,15 +1479,17 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 use crate::input_script::Step;
                 eprintln!("[ruthenium] --input: {step:?}");
                 match step {
+                    // (A scripted modifier never flipped the frame stats.)
                     Step::Key(code, down)
                         if tooltip_keys.key(
                             menu.binds(),
                             menu.capturing(),
                             Key::scancode(code),
                             down,
+                            &menu.debug_state(),
                         ) =>
                     {
-                        tooltip_toggle = Some((tooltip_keys.pressed(), false))
+                        debug_pressed.extend_from_slice(tooltip_keys.pressed())
                     }
                     Step::Key(code, down) => {
                         // (Left Shift and Right Shift's scancodes.)
@@ -1611,21 +1623,16 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         if std::mem::take(&mut toggle_overlay) {
             menu.toggle_frame_stats();
         }
-        match tooltip_toggle.take() {
-            Some((crate::tooltip_keys::DebugKey::AdvancedTooltips, undo)) => {
-                menu.tooltip_toggle_advanced(undo);
-            }
-            Some((crate::tooltip_keys::DebugKey::ReloadResourcePacks, undo)) => {
-                menu.reload_resource_packs_key(undo);
-            }
-            Some((crate::tooltip_keys::DebugKey::ShowChunkBorders, undo)) => {
-                menu.debug_chunk_borders(undo);
-            }
-            Some((crate::tooltip_keys::DebugKey::SwitchGameMode, undo)) => {
-                menu.game_mode_switcher_key(undo);
-            }
-            None => {}
+        if std::mem::take(&mut debug_undo) {
+            menu.debug_undo();
         }
+        for key in debug_pressed.drain(..) {
+            menu.debug_key(key, tooltip_keys.shift(), &mut renderer);
+        }
+        if let Some(step) = tooltip_keys.crash_tick(Instant::now()) {
+            menu.debug_crash(step);
+        }
+        menu.debug_frame();
         if std::mem::take(&mut toggle_fullscreen) {
             menu.toggle_fullscreen();
         }
@@ -1803,6 +1810,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         renderer.set_key_bindings(menu.bound_keys());
         // What a dialog's screen copied (the frame before), to the window's clipboard.
         if let Some(text) = menu.dialog_take_clipboard() {
+            window.set_clipboard_text(&text);
+        }
+        // What a debug key copied (F3 + C, F3 + I).
+        if let Some(text) = menu.debug_take_clipboard() {
             window.set_clipboard_text(&text);
         }
         let gui = if opts.empty_window {

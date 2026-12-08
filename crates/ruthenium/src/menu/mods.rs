@@ -2034,6 +2034,13 @@ impl Menu {
                 item_colour: h.item_colour,
             }
         });
+        // F3 + B's hitboxes, as vanilla draws them, where the module draws none.
+        let hitbox_style = hitbox_style.or_else(|| {
+            super::debug_keys::debug_hitboxes(
+                self.settings.settings.debug_hitboxes,
+                reduced_debug_info,
+            )
+        });
         renderer.set_hitbox_style(hitbox_style);
         // Fullbright, Time Changer, Weather Changer: what the world is drawn with only.
         let world_look = ruthenium_mods::world_look(profile, &world_gate);

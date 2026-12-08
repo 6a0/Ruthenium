@@ -320,6 +320,47 @@ pub fn build_stack(
     })
 }
 
+/// F3 + S (`TextureManager.dumpAllSheets`): the atlases of the player's packs `local`
+/// and the server's `packs` over the game's, made again as a reload makes them, written
+/// to `dir` as vanilla's `TextureAtlas.dumpContents` writes them: each mip level as
+/// `<id>_<level>.png` and the sprites' places as `<id>.txt`, the id being the atlas
+/// texture's with `/` and `:` as `_` (`Identifier.toDebugFileName`). The atlases
+/// in use are not read back from the GPU: an animated sprite shows its first frame.
+pub fn debug_dump_atlases(
+    game: &Path,
+    local: &[crate::local_packs::StackEntry],
+    packs: &[(u128, PathBuf)],
+    dir: &Path,
+) -> Result<usize, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let local_opened = open_local_packs(local, &cancel)?;
+    let opened = open_server_packs(packs, &cancel)?;
+    let resources = crate::game_files::with_packs(game, local_opened, opened)?;
+    let options = ruthenium_assets::atlas::AtlasOptions {
+        max_size: atlas_limit(
+            ruthenium_assets::atlas::AtlasOptions::default().max_size,
+            packs.len(),
+        ),
+        ..Default::default()
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut written = 0;
+    for atlas in ruthenium_assets::atlas::build_all(&resources, &options) {
+        let atlas = atlas.map_err(|e| format!("{e}"))?;
+        let name = format!("minecraft:{}", atlas.def.texture).replace(['/', ':'], "_");
+        for (level, image) in atlas.levels.iter().enumerate() {
+            let path = dir.join(format!("{name}_{level}.png"));
+            std::fs::write(&path, image.encode_png())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let path = dir.join(format!("{name}.txt"));
+        std::fs::write(&path, atlas.dump_index())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 /// A reload asked for, and who asked (the session's number, for its answer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -1088,6 +1129,41 @@ mod tests {
             argb as u8,
             (argb >> 24) as u8,
         ]
+    }
+
+    /// F3 + S writes each atlas's mip levels and sprite list under vanilla's names.
+    /// Needs the imported game (`RUTHENIUM_GAME_DIR`).
+    #[test]
+    fn the_atlases_are_dumped_under_vanillas_names() {
+        let Some(game) = std::env::var_os("RUTHENIUM_GAME_DIR").map(PathBuf::from) else {
+            eprintln!("RUTHENIUM_GAME_DIR is not set; skipped");
+            return;
+        };
+        if crate::game_files::vanilla(&game).is_err() {
+            eprintln!("no imported game in {}; skipped", game.display());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("screenshots/debug");
+        let n = super::debug_dump_atlases(&game, &[], &[], &dir).unwrap();
+        assert_eq!(n, ruthenium_assets::atlas::ATLASES.len());
+        for name in [
+            "minecraft_textures_atlas_blocks.png_0.png",
+            "minecraft_textures_atlas_blocks.png_4.png",
+            "minecraft_textures_atlas_blocks.png.txt",
+            "minecraft_textures_atlas_gui.png_0.png",
+            "minecraft_textures_atlas_celestials.png.txt",
+        ] {
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        assert!(!dir.join("minecraft_textures_atlas_gui.png_1.png").exists());
+        let index =
+            std::fs::read_to_string(dir.join("minecraft_textures_atlas_blocks.png.txt")).unwrap();
+        assert!(
+            index.contains("minecraft:block/stone"),
+            "{}",
+            &index[..200.min(index.len())]
+        );
     }
 
     /// Every consumer of the world's pictures and of the sounds reads the reload's stack:

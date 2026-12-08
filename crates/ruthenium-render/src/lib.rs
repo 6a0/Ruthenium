@@ -1679,6 +1679,14 @@ impl Renderer {
         }
     }
 
+    /// F3 + A (`levelExtractor.allChanged`): every section of the world meshed again
+    /// with the same assets. Nothing without a world.
+    pub fn debug_reload_chunks(&mut self) {
+        if let Some(w) = &mut self.world {
+            w.remesh_all(&mut self.uploads, self.last_frame);
+        }
+    }
+
     /// Biome Blend: over how many columns each way grass, leaves and water take the mean
     /// of the biomes' colours (0 to 7; 2 unless said otherwise). Takes effect when the
     /// world's assets are loaded ([`Self::load_world`]), and from then on every section

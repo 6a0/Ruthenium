@@ -61,6 +61,7 @@ mod chat;
 mod chat_click;
 mod closing;
 mod container;
+mod debug_keys;
 mod dialog;
 mod game_mode_switcher;
 mod keys;
@@ -552,6 +553,8 @@ pub struct Menu {
     dialogs: dialog::Dialogs,
     /// The HUD modules: their profile, what they read, and the HUD editor.
     mods: mods::Mods,
+    /// What the debug keys keep between frames.
+    debug: debug_keys::DebugKeys,
 }
 
 impl std::fmt::Debug for Menu {
@@ -769,6 +772,7 @@ impl Menu {
             secure_toast: None,
             dialogs: dialog::Dialogs::default(),
             mods: mods::Mods::new(),
+            debug: debug_keys::DebugKeys::default(),
         };
         menu.mods_keys_changed();
         menu
@@ -1729,6 +1733,7 @@ impl Menu {
                 SessionEvent::ScreenClosed if !self.leaving => self.closing_server_closed(),
                 SessionEvent::PortalClosedScreen if !self.leaving => self.closing_portal(),
                 SessionEvent::Clipboard(text) => self.container.clipboard = Some(text),
+                SessionEvent::DebugClipboard(text) => self.debug_copied(text),
                 SessionEvent::InBed if !self.leaving => self.in_bed(),
                 SessionEvent::WokeUp => self.woke_up(),
                 SessionEvent::RespawnReady => {
@@ -3495,7 +3500,10 @@ impl Menu {
         self.mods_frame(renderer, pixel_size, window_size);
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
-        if matches!(self.screen, Screen::Game) && self.game.should_pause() {
+        if matches!(self.screen, Screen::Game)
+            && self.settings.settings.pause_on_lost_focus
+            && self.game.should_pause()
+        {
             self.pause();
         }
         if matches!(self.screen, Screen::Game)

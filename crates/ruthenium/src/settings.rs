@@ -279,6 +279,12 @@ pub struct Settings {
     /// Tooltips say how worn an item is, what it is and how many components it has
     /// (vanilla's `advancedItemTooltips`, which the debug key's F3 + H flips).
     pub advanced_tooltips: bool,
+    /// The game pauses when the window has been out of focus a while (vanilla's
+    /// `pauseOnLostFocus`, on by default, which F3 + P flips).
+    pub pause_on_lost_focus: bool,
+    /// Entities' hitboxes are drawn (vanilla's `entity_hitboxes` debug entry, which
+    /// F3 + B flips; kept in `debug-profile.json` there).
+    pub debug_hitboxes: bool,
     /// Attack and Use toggle instead of being held (vanilla's `toggleAttack`,
     /// `toggleUse`).
     pub toggle_attack: bool,
@@ -606,6 +612,8 @@ impl Default for Settings {
             chat_delay: 0.0,
             operator_items_tab: false,
             advanced_tooltips: false,
+            pause_on_lost_focus: true,
+            debug_hitboxes: false,
             toggle_attack: false,
             toggle_use: false,
             sprint_window: SPRINT_WINDOW,
@@ -1286,6 +1294,8 @@ impl Settings {
                 .map_or(d.chat_delay, |v| (v * 10.0).round() / 10.0),
             operator_items_tab: flag(controls, "operator_items_tab", d.operator_items_tab),
             advanced_tooltips: flag(controls, "advanced_tooltips", d.advanced_tooltips),
+            pause_on_lost_focus: flag(controls, "pause_on_lost_focus", d.pause_on_lost_focus),
+            debug_hitboxes: flag(controls, "debug_hitboxes", d.debug_hitboxes),
             toggle_attack: flag(controls, "toggle_attack", d.toggle_attack),
             toggle_use: flag(controls, "toggle_use", d.toggle_use),
             sprint_window,
@@ -2425,13 +2435,19 @@ impl Settings {
              # Vanilla's mouseWheelSensitivity (0.01 to 10), exactly; and whether any motion\n\
              # of the wheel scrolls one step.\n\
              wheel_sensitivity = {:?}\n\
-             discrete_scroll = {}\n",
+             discrete_scroll = {}\n\
+             # Whether the game pauses when the window is out of focus (F3 + P).\n\
+             pause_on_lost_focus = {}\n\
+             # Whether entities' hitboxes are drawn (F3 + B).\n\
+             debug_hitboxes = {}\n",
             self.toggle_attack,
             self.toggle_use,
             self.auto_jump,
             self.sprint_window,
             self.wheel_sensitivity,
             self.discrete_scroll,
+            self.pause_on_lost_focus,
+            self.debug_hitboxes,
         )
     }
 
@@ -2629,6 +2645,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("controls", "advanced_tooltips", |v, s| {
         s.advanced_tooltips = v.plain_boolean("advancedItemTooltips")?;
+        Some(())
+    }),
+    ("controls", "pause_on_lost_focus", |v, s| {
+        s.pause_on_lost_focus = v.plain_boolean("pauseOnLostFocus")?;
         Some(())
     }),
     ("controls", "toggle_attack", |v, s| {
@@ -3151,6 +3171,8 @@ mod tests {
             chat_delay: 2.5,
             operator_items_tab: true,
             advanced_tooltips: true,
+            pause_on_lost_focus: false,
+            debug_hitboxes: true,
             toggle_attack: true,
             toggle_use: true,
             sprint_window: 0,
@@ -3812,7 +3834,7 @@ vsync = true
             discrete_mouse_scroll:true\nmodelPart_hat:false\nmodelPart_cape:false\n\
             mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
-            lastServer:example.org\nadvancedItemTooltips:true\nguiScale:120\nbobView:false\n\
+            lastServer:example.org\nadvancedItemTooltips:true\npauseOnLostFocus:false\nguiScale:120\nbobView:false\n\
             fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
             operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n\
             chatVisibility:4\nchatColors:false\nchatDelay:2.54\n";
@@ -3859,6 +3881,7 @@ vsync = true
         assert_eq!((s.max_fps, s.vsync), (None, false));
         assert_eq!(s.last_server, "example.org");
         assert!(s.advanced_tooltips);
+        assert!(!s.pause_on_lost_focus);
         assert!(!s.chat_links && !s.chat_links_prompt);
         // Saved as it is, and never taken again.
         f.save();
