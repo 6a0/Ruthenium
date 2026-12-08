@@ -181,6 +181,8 @@ struct Ctx<'a> {
     registries: &'a HashMap<String, Vec<String>>,
     sent: Vec<Vec<u8>>,
     dropped: usize,
+    /// The sounds bundles played.
+    bundle_sounds: Vec<crate::menu::bundle::Sound>,
 }
 
 impl Clicker for Ctx<'_> {
@@ -211,11 +213,22 @@ impl Clicker for Ctx<'_> {
             self.sent.extend(self.menus.container_mut().take_outbox());
             self.sent.push(packet);
             self.dropped += outcome.dropped.len();
+            self.bundle_sounds.extend(outcome.sounds);
         }
     }
 
     fn work(&mut self, f: &mut dyn FnMut(&mut Menu, &mut Inventory, &Who)) {
         f(self.menus.container_mut(), self.inv, &self.who);
+    }
+
+    fn select_bundle_item(&mut self, slot: usize, selected: i32) {
+        let items = self.who.items;
+        (self.menus.container_mut()).bundle_toggle_selected(self.inv, slot, selected, items);
+        if crate::menu::log_enabled() {
+            eprintln!("[menu] sent bundle slot {slot} selected {selected}");
+        }
+        self.sent
+            .push(play::select_bundle_item(slot as i32, selected));
     }
 }
 
@@ -290,16 +303,31 @@ impl Game {
             registries: &self.containers.registries,
             sent: Vec::new(),
             dropped: 0,
+            bundle_sounds: Vec::new(),
         };
         let r = f(screen, &mut ctx);
         ctx.sent.extend(ctx.menus.container_mut().take_outbox());
         let (sent, dropped) = (std::mem::take(&mut ctx.sent), ctx.dropped);
+        let bundle_sounds = std::mem::take(&mut ctx.bundle_sounds);
         for packet in sent {
             super::work::log_sent(&packet);
             self.connection.send(packet);
         }
         for _ in 0..dropped {
             p.swing(Hand::Main, crate::item::DEFAULT_SWING);
+        }
+        // `LocalPlayer.playSound`: the pitch from the level's random, then
+        // `playLocalSound`'s seed (`nextLong`), which the particles draw from too.
+        for s in bundle_sounds {
+            let random = &mut self.particles.engine.level_random;
+            let pitch = if s.drawn_pitch() {
+                0.8 + random.next_float() * 0.4
+            } else {
+                1.0
+            };
+            random.next(32);
+            random.next(32);
+            self.sounds.player(p, s.event(), s.volume(), pitch);
         }
         Some(r)
     }
@@ -444,8 +472,14 @@ impl Game {
                 // script's on the place it names.
                 let pointer = (!matches!(at, At::Gui(..))).then(|| self.place(at));
                 if self.with_screen(|s, c| s.key_pressed(c, binds, ctrl, pointer)) == Some(true) {
-                    // `onClose`.
+                    // `onClose`: the menu closes, then the hovered slot's bundle lets go
+                    // of its pick (the server hears of it after the close).
+                    let bundle = self.with_screen(|s, c| s.bundle_closing(c)).flatten();
                     self.close_container();
+                    if let Some(slot) = bundle {
+                        self.connection
+                            .send(play::select_bundle_item(slot as i32, -1));
+                    }
                 }
             }
             ScreenInput::Click {
@@ -457,8 +491,16 @@ impl Game {
             }
             // The creative screen's alone.
             ScreenInput::CreativeKey { .. } | ScreenInput::KeyReleased | ScreenInput::Tab(_) => {}
-            ScreenInput::Scroll { y, .. } => {
-                self.with_screen(|s, c| s.mouse_scrolled(c, y));
+            ScreenInput::Scroll { y, at } => {
+                // The window's wheel acts on the slot the last frame drew as hovered; a
+                // script's on the slot it names.
+                let pointer = matches!(at, At::Slot(_)).then(|| self.place(at));
+                self.with_screen(|s, c| {
+                    if let Some((mx, my)) = pointer {
+                        s.hovered = s.slot_at(c.menu(), mx.floor(), my.floor());
+                    }
+                    s.mouse_scrolled(c, y)
+                });
             }
             ScreenInput::Text(ref text) => {
                 self.with_screen(|_, c| crate::menu::work::screen::text(c, text));
@@ -555,7 +597,10 @@ impl Game {
             }
             self.with_screen(|s, c| s.mouse_dragged(c, x, y));
         }
-        self.with_screen(|s, c| s.frame(c, x, y));
+        self.with_screen(|s, c| {
+            s.frame(c, x, y);
+            s.bundle_frame(c);
+        });
         self.station_sync();
         let station = self.station_view();
         let view = self.containers.screen.as_ref().and_then(|s| {
@@ -576,7 +621,10 @@ impl Game {
                 })
                 .collect();
             let screen = s.view(m);
-            let tooltip = self.tooltip_view(screen.hovered, &stacks, &m.carried, -1);
+            // (A bundle's picture shows the stack the wheel picked out of it.)
+            let picked =
+                (screen.hovered.and_then(|h| stacks.get(h))).map_or(-1, Stack::bundle_selected);
+            let tooltip = self.tooltip_view(screen.hovered, &stacks, &m.carried, picked);
             Some(ContainerView {
                 serial: self.containers.serial,
                 kind: s.kind,

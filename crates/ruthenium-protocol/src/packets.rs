@@ -3004,6 +3004,16 @@ pub mod play {
         })
     }
 
+    /// `ServerboundSelectBundleItemPacket`: the stack the wheel picked out of the bundle in
+    /// the open menu's slot `slot` (`BundleMouseActions`), or -1 for none (the server
+    /// refuses anything below -1).
+    pub fn select_bundle_item(slot: i32, selected: i32) -> Vec<u8> {
+        wire::packet(pl::Serverbound::BundleItemSelected.id(), |o| {
+            wire::write_varint(o, slot);
+            wire::write_varint(o, selected);
+        })
+    }
+
     /// `ServerboundSelectTradePacket`: the merchant's offer chosen, by its place in the
     /// list.
     pub fn select_trade(offer: i32) -> Vec<u8> {

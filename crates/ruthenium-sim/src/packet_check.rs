@@ -878,6 +878,7 @@ impl PacketChecker {
             S::ContainerClick => _ = self.container_click(r)?,
             S::ContainerClose => self.container_close(r)?,
             S::ContainerButtonClick => self.menu_button(r)?,
+            S::BundleItemSelected => self.bundle_select(r)?,
             S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
                 self.menu_packet(id, r)?;
             }
@@ -1015,6 +1016,7 @@ impl PacketChecker {
             S::ContainerClick => _ = self.container_click(r)?,
             S::ContainerClose => self.container_close(r)?,
             S::ContainerButtonClick => self.menu_button(r)?,
+            S::BundleItemSelected => self.bundle_select(r)?,
             S::SetBeacon | S::RenameItem | S::SelectTrade | S::ContainerSlotStateChanged => {
                 self.menu_packet(id, r)?;
             }
@@ -1390,6 +1392,24 @@ impl PacketChecker {
             && container != open
         {
             let detail = format!("a button in menu {container}, menu {open} is open");
+            self.flag("INV-C10", name, detail);
+        }
+        Ok(())
+    }
+
+    /// INV-C10: `select_bundle_item` (`BundleMouseActions.toggleSelectedBundleItem`)
+    /// names a slot (the hovered one, never below 0) and picks one of the twelve stacks a
+    /// bundle shows at most (`getNumberOfItemsToShow` bounds the wheel), or none (-1):
+    /// the server's codec refuses anything below -1 and drops the connection.
+    fn bundle_select(&mut self, r: &mut Reader<'_>) -> Result<(), WireError> {
+        let name = S::BundleItemSelected.name();
+        let slot = r.varint()?;
+        let selected = r.varint()?;
+        if slot < 0 {
+            self.flag("INV-C10", name, format!("slot {slot}"));
+        }
+        if !(-1..12).contains(&selected) {
+            let detail = format!("stack {selected} picked (a bundle shows at most 12)");
             self.flag("INV-C10", name, detail);
         }
         Ok(())
@@ -2306,6 +2326,20 @@ mod tests {
         open(&mut c, 4, MenuType::Enchantment);
         c.sent(&play::set_beacon(Some(0), None));
         assert_eq!(broken(&c), ["INV-C10"]);
+    }
+
+    #[test]
+    fn a_bundle_pick_names_a_slot_and_a_shown_stack() {
+        let mut c = joined();
+        c.sent(&play::select_bundle_item(9, 0));
+        c.sent(&play::select_bundle_item(36, 11));
+        c.sent(&play::select_bundle_item(9, -1));
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // Past the twelve a bundle shows, below none, and no slot.
+        c.sent(&play::select_bundle_item(9, 12));
+        c.sent(&play::select_bundle_item(9, -2));
+        c.sent(&play::select_bundle_item(-1, 0));
+        assert_eq!(broken(&c), ["INV-C10"; 3]);
     }
 
     fn open(c: &mut PacketChecker, id: i32, kind: MenuType) {

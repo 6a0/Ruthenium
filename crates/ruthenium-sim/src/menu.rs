@@ -14,13 +14,15 @@
 //! up one of each ingredient (`ResultSlot.onTake`, with
 //! `CraftingRecipe.defaultCraftingReminder`'s remainders).
 //!
-//! Not modelled: bundles' own clicks (`BundleItem.overrideStackedOnOther` and
-//! `overrideOtherStackedOnMe`: such a click is predicted as if the bundle were a plain
-//! item) and the equip sounds of armour slots.
+//! A pickup click with or on a bundle is the bundle's own ([`bundle`]:
+//! `BundleItem.overrideStackedOnOther` and `overrideOtherStackedOnMe`).
+//!
+//! Not modelled: the equip sounds of armour slots.
 
 use crate::inventory::Inventory;
 use crate::item::{EquipmentSlot, Items, RecipeSets, Stack};
 
+pub mod bundle;
 pub mod creative;
 pub mod mount;
 pub mod screen;
@@ -272,10 +274,12 @@ pub struct Who<'a> {
 }
 
 /// What a click did besides the menu: the stacks the player dropped
-/// (`Player.drop`: on the client only the main hand swings, once for each).
+/// (`Player.drop`: on the client only the main hand swings, once for each), and the
+/// sounds a bundle played.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outcome {
     pub dropped: Vec<Stack>,
+    pub sounds: Vec<bundle::Sound>,
 }
 
 /// The player's menus: its own (`inventoryMenu`) and the one open over it, if any
@@ -1097,9 +1101,13 @@ impl Menu {
                 let Some(i) = self.index(slot) else {
                     return;
                 };
+                // `tryItemClickBehaviourOverride`: a bundle may take the click.
+                let bundled = self.bundle_click(inv, who, i, primary, out);
                 let clicked = self.get(inv, i);
                 let carried = self.carried.clone();
-                if clicked.is_empty() {
+                if bundled {
+                    // (What a bundle did is all the click does.)
+                } else if clicked.is_empty() {
                     if !carried.is_empty() {
                         let amount = if primary { carried.count } else { 1 };
                         self.carried = self.safe_insert(inv, i, carried, amount, who);

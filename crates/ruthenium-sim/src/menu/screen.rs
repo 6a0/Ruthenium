@@ -75,6 +75,11 @@ pub trait Clicker {
     /// screen's own changes: a button, a scroll bar, a name); a clicker that can't
     /// change the menu does nothing.
     fn work(&mut self, _f: &mut dyn FnMut(&mut Menu, &mut Inventory, &Who)) {}
+    /// `BundleMouseActions.toggleSelectedBundleItem`'s doing: the bundle in slot `slot`
+    /// of the screen's menu picks `selected` out (`BundleItem.toggleSelectedItem`) and
+    /// the server is told (`ServerboundSelectBundleItemPacket`); a clicker that can't
+    /// send does nothing.
+    fn select_bundle_item(&mut self, _slot: usize, _selected: i32) {}
 }
 
 /// `java.util.HashSet` of slots by their identity hash codes: the order a quick-craft
@@ -153,6 +158,12 @@ pub struct Screen {
     quick_crafting_remainder: i32,
     doubleclick: bool,
     last_quick_moved: Stack,
+    /// `BundleMouseActions`' `ScrollWheelHandler` (made again with the screen's
+    /// `init`).
+    pub(super) bundle_wheel: crate::input::ScrollWheel,
+    /// `hoveredSlot` as the last frame drew it (a click moves [`Self::hovered`] to the
+    /// slot under the pointer at once; the bundles' stop-hovering waits for a frame).
+    pub(super) bundle_drawn: Option<usize>,
 }
 
 /// What the drawing needs of the screen, as of the last event or frame.
@@ -195,6 +206,8 @@ impl Screen {
             quick_crafting_remainder: 0,
             doubleclick: false,
             last_quick_moved: Stack::empty(),
+            bundle_wheel: crate::input::ScrollWheel::default(),
+            bundle_drawn: None,
         };
         s.resize(width, height);
         s
@@ -204,6 +217,7 @@ impl Screen {
     pub fn resize(&mut self, width: i32, height: i32) {
         self.left = (width - self.image_width) / 2;
         self.top = (height - self.image_height) / 2;
+        self.bundle_wheel = crate::input::ScrollWheel::default();
     }
 
     /// `isHovering`: within a slot's 16 units and one more around.
@@ -252,6 +266,7 @@ impl Screen {
         if slot.is_some() {
             super::work::screen::slot_clicked(c, id, button, input);
         }
+        Self::bundle_clicked(c, slot, input);
         c.click(id, button, input);
     }
 
@@ -504,8 +519,12 @@ impl Screen {
         self.is_quick_crafting = false;
     }
 
-    /// `mouseScrolled` (`scroll`: positive is up): a workstation's list scrolls.
+    /// `mouseScrolled` (`scroll`: positive is up): a bundle under the pointer takes the
+    /// wheel first, else a workstation's list scrolls.
     pub fn mouse_scrolled(&mut self, c: &mut dyn Clicker, scroll: f64) {
+        if self.bundle_scrolled(c, 0.0, scroll) {
+            return;
+        }
         super::work::screen::mouse_scrolled(c, scroll);
     }
 

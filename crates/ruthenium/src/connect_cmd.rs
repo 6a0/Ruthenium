@@ -42,6 +42,8 @@
 //! `ekey.K` (a key an edit box reads, then the same key's bindings: `backspace`,
 //! `delete`, `home`, `end`, `left`, `right`, `all`, `cut`) and `ikey` (the inventory
 //! key over the screen, which closes it unless an edit box takes it).
+//! `swheel.N.Y`: the wheel turned Y notches (positive up) over slot N (a bundle's
+//! pick).
 //!
 //! What the chat shows is printed as it comes. A death is printed, and Respawn pressed as soon as the death screen's buttons work;
 //! the script goes on (it doesn't start over) once the player is back.
@@ -198,6 +200,8 @@ enum ScreenEvent {
     Tab(usize),
     Scroll(f64),
     Wheel(f64),
+    /// The wheel over a slot (a bundle's pick).
+    WheelOver(usize, f64),
     EditKey(ruthenium_sim::menu::work::edit_box::EditKey),
 }
 
@@ -323,6 +327,7 @@ fn screen_events(k: &str) -> Option<Vec<ScreenEvent>> {
         ["at", x, y] => click(1, At::Window(x.parse().ok()?, y.parse().ok()?), false),
         ["rat", x, y] => click(3, At::Window(x.parse().ok()?, y.parse().ok()?), false),
         ["wheel", n] => vec![ScreenEvent::Wheel(n.parse().ok()?)],
+        ["swheel", n, y] => vec![ScreenEvent::WheelOver(n.parse().ok()?, y.parse().ok()?)],
         ["ekey", k] => {
             use ruthenium_sim::menu::work::edit_box::EditKey as E;
             let key = match *k {
@@ -463,6 +468,10 @@ impl Player {
                 ScreenEvent::Wheel(amount) => ScreenInput::Scroll {
                     y: amount,
                     at: At::Outside,
+                },
+                ScreenEvent::WheelOver(slot, y) => ScreenInput::Scroll {
+                    y,
+                    at: At::Slot(slot),
                 },
                 ScreenEvent::EditKey(key) => ScreenInput::EditKey {
                     key,

@@ -88,6 +88,30 @@ impl Fraction {
     pub fn mul_and_truncate(self, factor: i32) -> i32 {
         self.numerator.wrapping_mul(factor) / self.denominator
     }
+
+    /// `subtract` (a bundle's room left, or its weight less a stack taken out: either
+    /// may go below zero with contents a server made up).
+    pub fn minus(self, o: Fraction) -> Option<Fraction> {
+        let (a, b) = (i128::from(self.numerator), i128::from(self.denominator));
+        let (c, d) = (i128::from(o.numerator), i128::from(o.denominator));
+        Fraction::of(a * d - c * b, b * d)
+    }
+
+    /// `divideBy` a weight above zero (`multiplyBy(o.invert())`).
+    pub fn divided_by(self, o: Fraction) -> Option<Fraction> {
+        if o.numerator <= 0 {
+            return None;
+        }
+        Fraction::of(
+            i128::from(self.numerator) * i128::from(o.denominator),
+            i128::from(self.denominator) * i128::from(o.numerator),
+        )
+    }
+
+    /// `intValue`: the whole part, towards zero.
+    pub fn int_value(self) -> i32 {
+        self.numerator / self.denominator
+    }
 }
 
 /// What one stack in a bundle weighs by (`BundleContents.getWeight`): the stacks of a
@@ -207,6 +231,37 @@ fn weight(list: &[ItemStack], items: &Items) -> Option<Fraction> {
         None if m.bees => Weighs::Bees,
         None => Weighs::Share(m.max),
     })
+}
+
+/// A stack's `bundle_contents` (`get(BUNDLE_CONTENTS)`), as its patch or its item's own
+/// say; none if it has none.
+pub(crate) fn stack_contents<'a>(stack: &'a Stack, items: &'a Items) -> Option<&'a [ItemStack]> {
+    contents(Src {
+        stack,
+        defaults: items.tooltip.defaults_of(stack.item),
+    })
+}
+
+/// `BundleContents.weight` of a stack's contents: none where it leaves an `int`.
+pub(crate) fn contents_weight(list: &[ItemStack], items: &Items) -> Option<Fraction> {
+    weight(list, items)
+}
+
+/// `BundleContents.getWeight` of a stack: what one of it weighs in a bundle (a bundle its
+/// contents and a sixteenth, a hive with bees all of a bundle, anything else its share
+/// of a full stack); none where that leaves an `int`.
+pub(crate) fn stack_weight(stack: &Stack, items: &Items) -> Option<Fraction> {
+    let src = Src {
+        stack,
+        defaults: items.tooltip.defaults_of(stack.item),
+    };
+    if let Some(list) = contents(src) {
+        return weight(list, items)?.plus(BUNDLE_IN_BUNDLE);
+    }
+    if has_bees(src) {
+        return Some(Fraction::ONE);
+    }
+    Some(Fraction::one_in(stack.max_stack_size()))
 }
 
 /// `BundleItem.getTooltipImage`: the picture of a bundle's tooltip, unless its

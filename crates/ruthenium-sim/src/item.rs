@@ -582,6 +582,10 @@ pub struct Components {
     pub equip_allowed: Option<Arc<HolderSet>>,
     /// What the workstations read ([`crate::menu::work::ItemFacts`]).
     pub work: Arc<crate::menu::work::ItemFacts>,
+    /// The stack of its `bundle_contents` picked out with the wheel
+    /// (`BundleContents.selectedItem`), which no packet carries: a copy keeps it, a stack
+    /// from the server has none ([`crate::menu::bundle`]).
+    pub bundle_selected: Option<i32>,
 }
 
 /// What the registered potion `id` is called in names (`Potion.name`): longer and
@@ -1185,6 +1189,12 @@ impl Stack {
     /// `nextDamageWillBreak`.
     pub fn next_damage_will_break(&self) -> bool {
         self.c.damageable() && self.c.damage.unwrap_or(0) >= self.c.max_damage.unwrap_or(0) - 1
+    }
+
+    /// `BundleItem.getSelectedItemIndex`: the stack of its bundle picked out with the
+    /// wheel, or -1.
+    pub fn bundle_selected(&self) -> i32 {
+        self.c.bundle_selected.unwrap_or(-1)
     }
 
     /// The cooldown group (`ItemCooldowns.getCooldownGroup`).
