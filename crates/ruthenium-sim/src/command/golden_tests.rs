@@ -3,8 +3,10 @@
 //! commands packet and read back by the client's node builder, with a made-up
 //! `ClientSuggestionProvider` (three players, two teams, three levels, the synced
 //! registries of the built-in data, a few tags, the crosshair on a block or an
-//! entity, selectors allowed or not). Every prefix of about ninety commands is a
-//! case (with the caret at its end, and once inside the whole command).
+//! entity, selectors allowed or not). Every prefix of about 130 commands is a
+//! case (with the caret at its end, and once inside the whole command); among them
+//! SNBT values, text components, styles, NBT paths, items with components and item
+//! predicates, half typed and malformed.
 
 use ruthenium_protocol::commands::CommandTree;
 use ruthenium_protocol::nbt::Tag;
@@ -17,8 +19,8 @@ use super::suggest::{Asks, CommandSuggestions, Ctx, Input, UsageLine};
 struct Case {
     selectors: bool,
     block: bool,
-    /// Only where the parse stopped and the arguments are compared (the SNBT and
-    /// grammar-read arguments, which are not read in full).
+    /// Only where the parse stopped and the arguments are compared (for an argument
+    /// read only in part; none is now).
     partial: bool,
     input: &'static str,
     cursor: usize,

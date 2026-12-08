@@ -1,13 +1,10 @@
 //! `EntitySelectorParser` with `EntitySelectorOptions`: a player's name, a UUID, or
 //! `@` and a selector type with options in brackets, read as vanilla reads them,
 //! and what may come next where the reading stopped (`fillSuggestions`).
-//!
-//! The `nbt` option's compound is read by its brackets and quotes
-//! ([`super::arguments::skip_snbt`]), not by the SNBT grammar.
 
 use ruthenium_data::v26_3::registries::EntityType;
 
-use super::arguments::skip_snbt;
+use super::arguments::read_compound;
 use super::error::{CommandError, translatable};
 use super::reader::Reader;
 use super::source::Source;
@@ -458,7 +455,7 @@ impl<'s> SelectorParser<'s> {
             }
             "nbt" => {
                 Self::invert(r);
-                skip_snbt(r, true)?;
+                read_compound(r)?;
             }
             "scores" => {
                 r.expect('{')?;

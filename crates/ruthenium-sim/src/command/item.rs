@@ -1,16 +1,16 @@
-//! `ItemParser` (an item's id with components in brackets) and the item predicate's
-//! first part (`ComponentPredicateParser`'s grammar): read as vanilla reads them, and
-//! what may come next where the reading stopped.
+//! `ItemParser` (an item's id with components in brackets) and the item predicate
+//! (`ItemPredicateArgument` on `ComponentPredicateParser`'s grammar): read as vanilla
+//! reads them, and what may come next where the reading stopped.
 //!
-//! The components' values are read by their brackets and quotes, not decoded. Of the
-//! predicate's grammar, the type (an id, `#` and a tag, or `*`) and the brackets
-//! around its tests are read, the tests by their brackets and quotes; it suggests
-//! ids, tags and `*` for the type and the component names inside the brackets.
+//! The components' values are read as SNBT ([`super::snbt`]) but not decoded: a
+//! value that reads is taken as the component's (vanilla's codec may still refuse
+//! it, which the server reports, and a predicate then suggests nothing after it).
 
-use ruthenium_data::v26_3::registries::Item;
+use ruthenium_data::v26_3::registries::{DataComponentType, Item};
 
-use super::arguments::skip_snbt;
+use super::arguments::read_snbt;
 use super::error::CommandError;
+use super::packrat::{Grammar, Lookups, Rule, Term, Val};
 use super::reader::Reader;
 use super::source::Source;
 use super::suggestion::{self, Builder, Suggestions};
@@ -78,7 +78,7 @@ fn read_components(r: &mut Reader<'_>, next: &mut Next) -> Result<(), CommandErr
             r.expect('=')?;
             *next = Next::Nothing;
             r.skip_whitespace();
-            skip_snbt(r, false)?;
+            read_snbt(r)?;
             r.skip_whitespace();
         }
         *next = Next::MoreOrEnd;
@@ -168,96 +168,204 @@ fn components(b: &mut Builder, suffix: &str) {
     }
 }
 
-/// The predicate's type: an item, `#` and an item tag, or `*`.
-fn predicate_type(r: &mut Reader<'_>, src: &Source) -> Result<(), CommandError> {
-    if r.at('*') {
-        r.skip();
-        return Ok(());
-    }
-    if r.at('#') {
-        r.skip();
-        let id = r.read_identifier()?;
-        if src.tag_members("minecraft:item", &id).is_none() {
-            return Err(r.error(UNKNOWN_TAG, &[&id]));
-        }
-        return Ok(());
-    }
-    let id = r.read_identifier()?;
-    if Item::from_name(&id).is_none() {
-        return Err(r.error(UNKNOWN_ITEM, &[&id]));
-    }
-    Ok(())
+/// `ItemPredicateArgument`'s pseudo component and predicate (`COUNT_ID`).
+const COUNT: &str = "minecraft:count";
+
+// The lookups of the predicate's grammar (`ComponentPredicateParser`'s rules).
+const ELEMENT: u8 = 0;
+const TAG: u8 = 1;
+const COMPONENT: u8 = 2;
+const PREDICATE: u8 = 3;
+
+/// `ItemPredicateArgument.Context`: the items, the item tags, the components and
+/// the predicate types the client has.
+struct PredicateLookups<'a> {
+    src: &'a Source,
 }
 
-/// `ItemPredicateArgument.parse`: the type, then its tests in brackets.
-pub fn parse_predicate(r: &mut Reader<'_>, src: &Source) -> Result<(), CommandError> {
-    let start = r.cursor;
-    let result = (|| {
-        predicate_type(r, src)?;
-        if r.at('[') {
-            let mut depth = 0u32;
-            while r.can_read() {
-                let c = r.peek();
-                match c {
-                    '"' | '\'' => {
-                        r.skip();
-                        r.read_until(c)?;
-                        continue;
-                    }
-                    '[' | '{' => depth += 1,
-                    ']' | '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            r.skip();
-                            return Ok(());
-                        }
-                    }
-                    _ => {}
-                }
-                r.skip();
+impl Lookups for PredicateLookups<'_> {
+    fn validate(&self, kind: u8, cursor: usize, id: &str) -> Result<Val, CommandError> {
+        let found = match kind {
+            ELEMENT => Item::from_name(id).is_some(),
+            TAG => self.src.tag_members("minecraft:item", id).is_some(),
+            // `lookupComponentType`: the pseudo one, or one with a codec.
+            COMPONENT => id == COUNT || COMPONENTS.iter().any(|&(c, t)| c == id && !t),
+            // `lookupPredicateType`: the pseudo one, a predicate type, or any component
+            // (whether the stack has it).
+            _ => {
+                id == COUNT
+                    || predicate_types().contains(&id)
+                    || DataComponentType::from_name(id).is_some()
             }
-            return Err(r.error("parsing.expected", &["]"]));
+        };
+        if found {
+            return Ok(Val::Str(id.into()));
         }
-        Ok(())
-    })();
-    result.inspect_err(|_| r.cursor = start)
+        let key = match kind {
+            ELEMENT => UNKNOWN_ITEM,
+            TAG => UNKNOWN_TAG,
+            COMPONENT => UNKNOWN_COMPONENT,
+            _ => "arguments.item.predicate.unknown",
+        };
+        Err(CommandError::at(key, &[id], cursor))
+    }
+
+    fn resources(&self, kind: u8) -> Vec<String> {
+        let own = |s: &str| s.to_owned();
+        match kind {
+            ELEMENT => Item::NAMES.iter().copied().map(own).collect(),
+            TAG => self
+                .src
+                .tag_names("minecraft:item")
+                .into_iter()
+                .map(own)
+                .collect(),
+            COMPONENT => std::iter::once(COUNT)
+                .chain(COMPONENTS.iter().filter(|&&(_, t)| !t).map(|&(c, _)| c))
+                .map(own)
+                .collect(),
+            _ => std::iter::once(COUNT)
+                .chain(predicate_types().iter().copied())
+                .map(own)
+                .collect(),
+        }
+    }
 }
 
-/// The predicate's suggestions: the type's (items, tags, `*`), then `[`, then inside
-/// the brackets the component names after `[`, `,`, `|` or `!`.
+/// The `data_component_predicate_type` registry's elements.
+fn predicate_types() -> &'static [&'static str] {
+    ruthenium_data::v26_3::registries::registry("minecraft:data_component_predicate_type")
+        .map_or(&[], |r| r.entries)
+}
+
+/// `ComponentPredicateParser.createGrammar`: a type (an item, `#` and a tag, or `*`),
+/// then in brackets tests (a component, with `=` and its value, or a predicate with
+/// `~` and its value) or'd by `|`, negated by `!`, and'd by `,`.
+fn predicate_grammar() -> Grammar {
+    let mut g = Grammar::new();
+    let top = g.atom("top");
+    let kind = g.atom("type");
+    let any_type = g.atom("any_type");
+    let element_type = g.atom("element_type");
+    let tag_type = g.atom("tag_type");
+    let conditions = g.atom("conditions");
+    let alternatives = g.atom("alternatives");
+    let term = g.atom("term");
+    let negation = g.atom("negation");
+    let test = g.atom("test");
+    let component_type = g.atom("component_type");
+    let predicate_type = g.atom("predicate_type");
+    let id = g.atom("id");
+    let tag = g.atom("tag");
+    let unit = |_: &mut super::packrat::State<'_>| Some(Val::Unit);
+    g.put(id, Rule::Identifier);
+    g.put_complex(
+        top,
+        Term::alt([
+            Term::seq([
+                Term::named(kind),
+                Term::ch(&['[']),
+                Term::Cut,
+                Term::opt(Term::named(conditions)),
+                Term::ch(&[']']),
+            ]),
+            Term::named(kind),
+        ]),
+        unit,
+    );
+    g.put_complex(
+        kind,
+        Term::alt([
+            Term::named(element_type),
+            Term::seq([Term::ch(&['#']), Term::Cut, Term::named(tag_type)]),
+            Term::named(any_type),
+        ]),
+        unit,
+    );
+    g.put_complex(any_type, Term::ch(&['*']), unit);
+    g.put(element_type, Rule::Lookup { id, kind: ELEMENT });
+    g.put(tag_type, Rule::Lookup { id, kind: TAG });
+    g.put_complex(
+        conditions,
+        Term::seq([
+            Term::named(alternatives),
+            Term::opt(Term::seq([Term::ch(&[',']), Term::named(conditions)])),
+        ]),
+        unit,
+    );
+    g.put_complex(
+        alternatives,
+        Term::seq([
+            Term::named(term),
+            Term::opt(Term::seq([Term::ch(&['|']), Term::named(alternatives)])),
+        ]),
+        unit,
+    );
+    g.put_complex(
+        term,
+        Term::alt([
+            Term::named(test),
+            Term::seq([Term::ch(&['!']), Term::named(negation)]),
+        ]),
+        unit,
+    );
+    g.put_complex(negation, Term::named(test), unit);
+    // (`createComponentTest` / `createPredicateTest` decode the value with the
+    // component's or predicate's codec; it is taken as decoding here.)
+    g.put_complex(
+        test,
+        Term::alt([
+            Term::seq([
+                Term::named(component_type),
+                Term::ch(&['=']),
+                Term::Cut,
+                Term::named(tag),
+            ]),
+            Term::seq([
+                Term::named(predicate_type),
+                Term::ch(&['~']),
+                Term::Cut,
+                Term::named(tag),
+            ]),
+            Term::named(component_type),
+        ]),
+        unit,
+    );
+    g.put(
+        component_type,
+        Rule::Lookup {
+            id,
+            kind: COMPONENT,
+        },
+    );
+    g.put(
+        predicate_type,
+        Rule::Lookup {
+            id,
+            kind: PREDICATE,
+        },
+    );
+    g.put(tag, Rule::TagParse);
+    g.top = top;
+    g
+}
+
+thread_local! {
+    static PREDICATE_GRAMMAR: std::rc::Rc<Grammar> = std::rc::Rc::new(predicate_grammar());
+}
+
+/// `ItemPredicateArgument.parse` (`Grammar.parseForCommands`).
+pub fn parse_predicate(r: &mut Reader<'_>, src: &Source) -> Result<(), CommandError> {
+    let grammar = PREDICATE_GRAMMAR.with(std::rc::Rc::clone);
+    let start = r.cursor;
+    grammar
+        .parse_for_commands(r.chars, &mut r.cursor, &PredicateLookups { src })
+        .map(drop)
+        .inspect_err(|_| r.cursor = start)
+}
+
+/// `ItemPredicateArgument.listSuggestions` (`Grammar.parseForSuggestions`).
 pub fn suggest_predicate(b: Builder, src: &Source) -> Suggestions {
-    let input = b.input().to_vec();
-    let rest: String = input[b.start()..].iter().collect();
-    if let Some(open) = rest.find('[') {
-        let inside = &rest[open + 1..];
-        let last = inside.rfind([',', '|', '!', '[']).map_or(0, |i| i + 1);
-        if inside[last..].contains(['=', '~', '{', '"', '\'']) {
-            return Suggestions::default();
-        }
-        let at = b.start() + rest[..open + 1].chars().count() + inside[..last].chars().count();
-        let mut sub = b.offset(at);
-        components(&mut sub, "");
-        return sub.build();
-    }
-    let mut b = b;
-    let mut r = Reader::new(&input, b.start());
-    if predicate_type(&mut r, src).is_ok()
-        && !r.can_read()
-        && !rest.is_empty()
-        && !rest.starts_with('*')
-    {
-        let mut after = b.offset(r.cursor);
-        after.suggest("[");
-        let mut whole = b.restart();
-        suggestion::suggest_resource(Item::NAMES.iter().copied(), &mut whole);
-        whole.add(after);
-        return whole.build();
-    }
-    let tags = src.tag_names("minecraft:item");
-    suggestion::suggest_resource_prefixed(tags.iter().copied(), &mut b, "#");
-    suggestion::suggest_resource(Item::NAMES.iter().copied(), &mut b);
-    if rest.is_empty() {
-        b.suggest("*");
-    }
-    b.build()
+    let grammar = PREDICATE_GRAMMAR.with(std::rc::Rc::clone);
+    grammar.parse_for_suggestions(&b, &PredicateLookups { src })
 }

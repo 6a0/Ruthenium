@@ -5,7 +5,7 @@
 use ruthenium_data::block::Property;
 use ruthenium_data::v26_3::registries::Block;
 
-use super::arguments::skip_snbt;
+use super::arguments::read_compound;
 use super::error::CommandError;
 use super::reader::Reader;
 use super::source::Source;
@@ -94,7 +94,7 @@ impl<'s> Parser<'s> {
         }
         if self.allow_nbt && r.at('{') {
             self.next = Next::Nothing;
-            skip_snbt(r, true)?;
+            read_compound(r)?;
         }
         Ok(())
     }

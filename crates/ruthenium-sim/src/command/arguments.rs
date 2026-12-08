@@ -3,11 +3,12 @@
 //! the client (`listSuggestions` with `ClientSuggestionProvider`'s data), or the
 //! node's suggestion provider (`SuggestionProviders`) in its place.
 //!
-//! The SNBT, text component, style, NBT path, particle options and inline
-//! resources (`ResourceOrIdArgument`) are read by their brackets and quotes up to the
-//! next space ([`skip_snbt`], [`token`]), which is where each ends when it is well
-//! formed; their contents are not checked here, so their own exceptions are not
-//! shown (the server still reports them).
+//! SNBT is read by vanilla's grammar ([`super::snbt`]): the NBT arguments, text
+//! components and styles, the compounds of NBT paths, particles, block states,
+//! selectors and items, and the values written out in place of an id
+//! (`ResourceOrIdArgument`). What the codecs then make of a value (a text
+//! component's, a particle's, an item component's) is not checked here, so a value
+//! that reads but does not decode shows no error (the server still reports it).
 
 use ruthenium_data::v26_3::registries::{CommandArgumentType as T, EntityType};
 use ruthenium_protocol::commands::{ArgumentType, StringKind};
@@ -15,6 +16,7 @@ use ruthenium_protocol::commands::{ArgumentType, StringKind};
 use super::block;
 use super::error::{CommandError, translatable};
 use super::item;
+use super::packrat::{Grammar, NoLookups, Rule, Term, Val};
 use super::reader::{Reader, java_float_string};
 use super::selector::{GAME_TYPES, MISSING_SELECTOR_TYPE, SelectorParser};
 use super::source::{Source, Target};
@@ -366,8 +368,14 @@ fn plain_type(t: T, r: &mut Reader<'_>, src: &Source) -> Result<Value, CommandEr
                 _ => return Err(r.error("argument.hexcolor.invalid", &[&s])),
             }
         }
-        T::Component | T::Style | T::NbtTag | T::NbtPath => token(r)?,
-        T::NbtCompoundTag => skip_snbt(r, true)?,
+        // `ParserBasedArgument` over `SnbtGrammar` (`ComponentArgument`,
+        // `StyleArgument`, `NbtTagArgument`).
+        T::Component | T::Style | T::NbtTag => {
+            super::snbt::grammar().parse_for_commands(r.chars, &mut r.cursor, &NoLookups)?;
+        }
+        T::NbtPath => nbt_path(r)?,
+        // `CompoundTagArgument`.
+        T::NbtCompoundTag => read_compound(r)?,
         T::Objective | T::Team => {
             r.read_unquoted();
         }
@@ -393,8 +401,9 @@ fn plain_type(t: T, r: &mut Reader<'_>, src: &Source) -> Result<Value, CommandEr
             if ruthenium_data::v26_3::registries::ParticleType::from_name(&id).is_none() {
                 return Err(r.error("particle.notFound", &[&id]));
             }
+            // (`readParticle`: the options, if any, are any value the codec then reads.)
             if r.at('{') {
-                skip_snbt(r, true)?;
+                read_snbt(r)?;
             }
         }
         T::ScoreboardSlot => named(
@@ -417,7 +426,7 @@ fn plain_type(t: T, r: &mut Reader<'_>, src: &Source) -> Result<Value, CommandEr
             let name = until_space(r);
             if tables::slot_range(&name).is_none() {
                 r.cursor = start;
-                token(r)?;
+                resource_or_id(r, src, "minecraft:slot_source")?;
             }
         }
         T::ResourceLocation | T::Dimension => {
@@ -470,22 +479,8 @@ fn plain_type(t: T, r: &mut Reader<'_>, src: &Source) -> Result<Value, CommandEr
             }
             r.cursor = start + text.chars().count();
         }
-        // `ResourceOrIdArgument`: an id, which must be in the registry when the client
-        // has it, or the element written out.
         _ if inline_registry(t).is_some() => {
-            let registry = inline_registry(t).unwrap_or_default();
-            if r.at('{') || r.at('[') || r.at('"') || r.at('\'') {
-                skip_snbt(r, false)?;
-            } else {
-                let id = r.read_identifier()?;
-                if let Some(elements) = src.elements(registry)
-                    && !elements.contains(&id.as_str())
-                {
-                    return Err(
-                        r.error("argument.resource_or_id.no_such_element", &[&id, registry])
-                    );
-                }
-            }
+            resource_or_id(r, src, inline_registry(t).unwrap_or_default())?;
         }
         // Anything else: a token.
         _ => token(r)?,
@@ -735,40 +730,116 @@ pub(super) fn token(r: &mut Reader<'_>) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// An SNBT value (`TagParser.parseAsArgument`), by its brackets and quotes; a
-/// compound (`parseCompoundAsArgument`) must start with `{`.
-pub(crate) fn skip_snbt(r: &mut Reader<'_>, compound: bool) -> Result<(), CommandError> {
-    r.skip_whitespace();
-    if compound && !r.at('{') {
-        return Err(r.error("argument.nbt.expected.compound", &[]));
+/// An SNBT value (`TagParser.parseAsArgument`): the reader is left after it.
+pub(crate) fn read_snbt(r: &mut Reader<'_>) -> Result<(), CommandError> {
+    super::snbt::parse_as_argument(r.chars, &mut r.cursor).map(drop)
+}
+
+/// An SNBT compound (`TagParser.parseCompoundAsArgument`): any value, which must
+/// then be a compound (the error after it).
+pub(crate) fn read_compound(r: &mut Reader<'_>) -> Result<(), CommandError> {
+    super::snbt::parse_compound_as_argument(r.chars, &mut r.cursor).map(drop)
+}
+
+thread_local! {
+    /// `ResourceOrIdArgument.createGrammar`: an id, or else an SNBT value.
+    static RESOURCE_OR_ID: std::rc::Rc<Grammar> = {
+        let mut g = Grammar::new();
+        let literal = super::snbt::build(&mut g);
+        let result = g.atom("result");
+        let id = g.atom("id");
+        let value = g.atom("value");
+        g.put(id, Rule::Identifier);
+        g.put_shared(value, g.rule(literal));
+        g.put_complex(result, Term::alt([Term::named(id), Term::named(value)]), move |s| {
+            s.scope.get(id).cloned().or_else(|| s.scope.get(value).cloned())
+        });
+        g.top = result;
+        std::rc::Rc::new(g)
+    };
+}
+
+/// `ResourceOrIdArgument.parse`: an id, which must be in the registry when the
+/// client has it (`ReferenceResult`), or the element written out (`InlineResult`).
+fn resource_or_id(r: &mut Reader<'_>, src: &Source, registry: &str) -> Result<(), CommandError> {
+    let grammar = RESOURCE_OR_ID.with(std::rc::Rc::clone);
+    let found = grammar.parse_for_commands(r.chars, &mut r.cursor, &NoLookups)?;
+    if let Val::Str(id) = found
+        && let Some(elements) = src.elements(registry)
+        && !elements.contains(&&*id)
+    {
+        return Err(r.error("argument.resource_or_id.no_such_element", &[&id, registry]));
     }
-    if r.at('{') || r.at('[') {
-        let start = r.cursor;
-        let mut depth = 0u32;
-        while r.can_read() {
-            let c = r.peek();
-            match c {
-                '"' | '\'' => {
-                    r.skip();
-                    r.read_until(c)?;
-                    continue;
+    Ok(())
+}
+
+/// `NbtPathArgument.parse`: nodes up to a space, a `.` between names.
+fn nbt_path(r: &mut Reader<'_>) -> Result<(), CommandError> {
+    const INVALID_NODE: &str = "arguments.nbtpath.node.invalid";
+    let mut first = true;
+    while r.can_read() && r.peek() != ' ' {
+        // `parseNode`.
+        let name = match r.peek() {
+            '"' | '\'' => Some(r.read_string()?),
+            '[' => {
+                r.skip();
+                // (`reader.peek()` past the end throws, which brigadier reports.)
+                if !r.can_read() {
+                    let n = r.chars.len();
+                    return Err(r.error(
+                        "command.exception",
+                        &[&format!("Index {n} out of bounds for length {n}")],
+                    ));
                 }
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        r.skip();
-                        return Ok(());
+                match r.peek() {
+                    '{' => {
+                        read_compound(r)?;
+                        r.expect(']')?;
+                    }
+                    ']' => r.skip(),
+                    _ => {
+                        r.read_int()?;
+                        r.expect(']')?;
                     }
                 }
-                _ => {}
+                None
             }
-            r.skip();
+            '{' => {
+                if !first {
+                    return Err(r.error(INVALID_NODE, &[]));
+                }
+                read_compound(r)?;
+                None
+            }
+            _ => {
+                // `readUnquotedName`.
+                let start = r.cursor;
+                while r.can_read()
+                    && !matches!(r.peek(), ' ' | '"' | '\'' | '[' | ']' | '.' | '{' | '}')
+                {
+                    r.skip();
+                }
+                if r.cursor == start {
+                    return Err(r.error(INVALID_NODE, &[]));
+                }
+                Some(r.since(start))
+            }
+        };
+        // `readObjectNode`.
+        if let Some(name) = name {
+            if name.is_empty() {
+                return Err(r.error(INVALID_NODE, &[]));
+            }
+            if r.at('{') {
+                read_compound(r)?;
+            }
         }
-        let _ = start;
-        return Err(r.error("argument.nbt.expected.value", &[]));
+        first = false;
+        if r.can_read() && !matches!(r.peek(), ' ' | '[' | '{') {
+            r.expect('.')?;
+        }
     }
-    token(r)
+    Ok(())
 }
 
 /// Reads up to a character `stop` says ends it, outside quotes and brackets (a
@@ -986,6 +1057,10 @@ fn plain_suggestions(t: T, mut b: Builder, src: &Source) -> Listed {
         T::BlockState => return Listed::Ready(block::suggest(b, src, false)),
         T::BlockPredicate => return Listed::Ready(block::suggest(b, src, true)),
         T::ItemStack => return Listed::Ready(item::suggest(b)),
+        // `ParserBasedArgument.listSuggestions`: `Grammar.parseForSuggestions`.
+        T::Component | T::Style | T::NbtTag => {
+            return Listed::Ready(super::snbt::grammar().parse_for_suggestions(&b, &NoLookups));
+        }
         T::ItemPredicate => return Listed::Ready(item::suggest_predicate(b, src)),
         T::TeamColor => suggestion::suggest(tables::TEAM_COLORS.iter().copied(), &mut b),
         T::HexColor => suggestion::suggest(["F00", "FF0000"], &mut b),

@@ -140,9 +140,7 @@ impl Suggestions {
         }
         let start = suggestions.iter().map(|s| s.start).min().unwrap_or(0);
         let end = suggestions.iter().map(|s| s.end).max().unwrap_or(0);
-        let mut list: Vec<Suggestion> = Vec::new();
-        dedup_into(
-            &mut list,
+        let mut list = java_set_order(
             suggestions
                 .into_iter()
                 .map(|s| s.expand(command, start, end)),
@@ -157,12 +155,59 @@ impl Suggestions {
             0 => Suggestions::default(),
             1 => input.pop().unwrap_or_default(),
             _ => {
-                let mut all = Vec::new();
-                dedup_into(&mut all, input.into_iter().flat_map(|s| s.list));
+                let all = java_set_order(input.into_iter().flat_map(|s| s.list));
                 Suggestions::create(command, all)
             }
         }
     }
+}
+
+/// `String.hashCode`.
+fn java_string_hash(s: &str) -> i32 {
+    s.encode_utf16()
+        .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(i32::from(u)))
+}
+
+/// `Suggestion.hashCode` (`Objects.hash(range, text, tooltip)`, and the value for an
+/// integer one) of one without a tooltip.
+fn java_hash(s: &Suggestion) -> i32 {
+    let range = 31i32
+        .wrapping_add(s.start as i32)
+        .wrapping_mul(31)
+        .wrapping_add(s.end as i32);
+    let h = 31i32
+        .wrapping_add(range)
+        .wrapping_mul(31)
+        .wrapping_add(java_string_hash(&s.text))
+        .wrapping_mul(31);
+    match s.int {
+        Some(v) => 31i32.wrapping_add(h).wrapping_mul(31).wrapping_add(v),
+        None => h,
+    }
+}
+
+/// The suggestions put in a `HashSet` and read back: each once, in the order of the
+/// set's table (`HashMap.hash`'s bucket at the size the table grew to), the order they
+/// came within a bucket. Only ties of `compareToIgnoreCase` (`b` and `B`) keep this
+/// order through the sort after. With tooltips, whose hashes are not made here, they
+/// stay in the order they came.
+fn java_set_order(items: impl Iterator<Item = Suggestion>) -> Vec<Suggestion> {
+    let mut out = Vec::new();
+    dedup_into(&mut out, items);
+    if out.iter().any(|s| s.tooltip.is_some()) {
+        return out;
+    }
+    let mut capacity = 16usize;
+    while out.len() * 4 > capacity * 3 {
+        capacity *= 2;
+    }
+    let bucket = |s: &Suggestion| {
+        let h = java_hash(s) as u32;
+        (h ^ (h >> 16)) as usize & (capacity - 1)
+    };
+    let mut keyed: Vec<(usize, Suggestion)> = out.into_iter().map(|s| (bucket(&s), s)).collect();
+    keyed.sort_by_key(|(b, _)| *b);
+    keyed.into_iter().map(|(_, s)| s).collect()
 }
 
 /// Each suggestion once (the `HashSet` they go through), in the order first seen.
@@ -418,6 +463,30 @@ mod tests {
         }
         let texts: Vec<String> = b.build().list.into_iter().map(|s| s.text).collect();
         assert_eq!(texts, ["1", "2", "10"]);
+    }
+
+    #[test]
+    fn ties_keep_the_order_of_javas_hash_set() {
+        // `Suggestions.create` over brigadier's `HashSet`, as 26.3's brigadier orders them.
+        let order = |spec: &str| {
+            let input = chars("abc");
+            let mut b = Builder::new(&input, 3);
+            for c in spec.chars() {
+                b.suggest(&c.to_string());
+            }
+            b.build()
+                .list
+                .into_iter()
+                .map(|s| s.text)
+                .collect::<String>()
+        };
+        assert_eq!(order("Bb"), "Bb");
+        assert_eq!(order("bB"), "Bb");
+        let upper_first: String = ('A'..='Z').chain('a'..='z').collect();
+        let lower_last: String = upper_first.chars().rev().collect();
+        let java = "AabBcCdDEefFgGhHIijJkKlLMmnNoOpPQqrRsStTUuvVwWxXYyzZ";
+        assert_eq!(order(&upper_first), java);
+        assert_eq!(order(&lower_last), java);
     }
 
     #[test]
