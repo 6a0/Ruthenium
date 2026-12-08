@@ -289,6 +289,8 @@ pub struct TypeInfo {
     /// `AbstractArrow.IN_GROUND` and `ID_FLAGS`.
     in_ground_field: Option<u8>,
     arrow_flags_field: Option<u8>,
+    /// `AbstractArrow.PIERCE_LEVEL`.
+    pierce_level_field: Option<u8>,
     /// `FireworkRocketEntity.DATA_ATTACHED_TO_TARGET`.
     attached_to_field: Option<u8>,
     /// `blocksBuilding`: whether it stops blocks being placed where it is.
@@ -546,6 +548,7 @@ impl EntityTypes {
                 armor_stand_flags_field: d.field("ArmorStand.DATA_CLIENT_FLAGS"),
                 in_ground_field: d.field("AbstractArrow.IN_GROUND"),
                 arrow_flags_field: d.field("AbstractArrow.ID_FLAGS"),
+                pierce_level_field: d.field("AbstractArrow.PIERCE_LEVEL"),
                 attached_to_field: d.field("FireworkRocketEntity.DATA_ATTACHED_TO_TARGET"),
                 blocks_building: if d.is("ArmorStand") {
                     BlocksBuilding::UnlessMarker
@@ -926,6 +929,9 @@ pub struct Entity {
     pub in_ground: bool,
     /// A firework rocket's entity, the one it carries (`DATA_ATTACHED_TO_TARGET`).
     pub attached_to: Option<i32>,
+    /// The entity a rocket found to carry (`attachedToEntity`): its id and, for the
+    /// local player, which of its lives ([`Entities::local_respawned`]).
+    rocket_holds: Option<(i32, u32)>,
     /// `VecDeltaCodec`'s base: the last position the server sent.
     codec_base: [f64; 3],
     /// `isNoGravity`.
@@ -1115,6 +1121,7 @@ impl Entity {
             marker: false,
             in_ground: false,
             attached_to: None,
+            rocket_holds: None,
             codec_base: [0.0; 3],
             no_gravity: false,
             silent: false,
@@ -1904,6 +1911,12 @@ impl Entity {
             if let Some(p) = &mut self.projectile {
                 p.no_physics = b & 2 != 0;
             }
+        } else if Some(field) == t.pierce_level_field
+            && let DataValue::Byte(b) = value
+        {
+            if let Some(p) = &mut self.projectile {
+                p.pierce_level = *b;
+            }
         } else if Some(field) == t.attached_to_field
             && let DataValue::OptionalUnsignedInt(id) = value
         {
@@ -2017,6 +2030,8 @@ pub struct Team {
     pub collision_rule: i32,
     /// Its members see those of it who are invisible.
     pub see_invisible: bool,
+    /// Its members may hurt each other (`allowFriendlyFire`).
+    pub friendly_fire: bool,
     /// What stands before and after its members' names, as components.
     pub prefix: Tag,
     pub suffix: Tag,
@@ -2059,6 +2074,7 @@ impl Teams {
                 name: name.to_owned(),
                 collision_rule: rule::ALWAYS,
                 see_invisible: true,
+                friendly_fire: true,
                 prefix: Tag::String(String::new()),
                 suffix: Tag::String(String::new()),
                 colour: None,
@@ -2071,6 +2087,7 @@ impl Teams {
             && let Some(t) = self.teams.get_mut(name)
         {
             // Unknown ids read as the first rule.
+            t.friendly_fire = p.options & 1 != 0;
             t.see_invisible = p.options & 2 != 0;
             t.prefix = p.prefix.clone();
             t.suffix = p.suffix.clone();
@@ -2265,6 +2282,8 @@ pub struct Entities {
     sections: BTreeMap<i64, Vec<i32>>,
     ticking_chunks: std::collections::HashSet<(i32, i32)>,
     local_id: Option<i32>,
+    /// Which of the local player's lives this is: a respawn makes a new player.
+    local_life: u32,
     /// The local player's vehicle and passengers.
     local_vehicle: Option<i32>,
     local_passengers: Vec<i32>,
@@ -2501,6 +2520,9 @@ impl Entities {
     /// The local player came back (`handleRespawn` in the same level): a new player
     /// with the same id, so it ticks last now.
     pub fn local_respawned(&mut self) {
+        // A new `LocalPlayer` (ClientPacketListener.java:1289): what holds the old one
+        // keeps it.
+        self.local_life += 1;
         if let Some(id) = self.local_id {
             self.ticking.retain(|&t| t != id);
             self.ticking.push(id);
@@ -4333,16 +4355,8 @@ impl Entities {
             self.moved(id);
         }
         self.boat_look_tick(id);
+        self.rocket_tick(id, cx, player);
         let e = &self.entities[&id];
-        // `FireworkRocketEntity.tick`: a rocket attached to the local player boosts it
-        // while it glides (the rocket finds the player while it is in the level).
-        if e.attached_to.is_some()
-            && e.attached_to == self.local_id
-            && cx.local.alive
-            && player.fall_flying()
-        {
-            player.rocket_boost();
-        }
         if e.info.living && !e.info.no_push {
             // `pushEntities` → `getPushableEntities` → `doPush` → `LocalPlayer.push`,
             // which a sleeping player ignores.
@@ -4375,6 +4389,40 @@ impl Entities {
             && std::mem::take(&mut e.scale_dirty)
         {
             e.refresh_dimensions();
+        }
+    }
+
+    /// `FireworkRocketEntity.tick`'s hold on what it carries: once that is in the
+    /// level the rocket keeps it (`attachedToEntity`), and boosts it while it glides.
+    /// The local player is a new object after a respawn, so a rocket that found the
+    /// old one never boosts the new one (FireworkRocketEntity.java:116-147). What the
+    /// rocket boosts is the local player only: the server moves the others.
+    fn rocket_tick(&mut self, id: i32, cx: &TickContext<'_, '_>, player: &mut LocalPlayer) {
+        let Some(e) = self.entities.get(&id) else {
+            return;
+        };
+        let Some(target) = e.attached_to else {
+            return;
+        };
+        let holds = e.rocket_holds.or_else(|| {
+            if Some(target) == self.local_id {
+                cx.local.alive.then_some((target, self.local_life))
+            } else {
+                self.entities
+                    .get(&target)
+                    .filter(|t| !t.removed && t.info.living)
+                    .map(|_| (target, 0))
+            }
+        });
+        if let Some(e) = self.entities.get_mut(&id) {
+            e.rocket_holds = holds;
+        }
+        if holds.is_some()
+            && holds == self.local_id.map(|l| (l, self.local_life))
+            && cx.local.alive
+            && player.fall_flying()
+        {
+            player.rocket_boost();
         }
     }
 
