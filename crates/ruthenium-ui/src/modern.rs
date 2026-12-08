@@ -38,7 +38,7 @@ pub use packs::{Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Side};
 pub use pause::PauseScreen;
 pub use search::{Query, Rank, SearchField, Searched};
 pub use servers::{Ping, RowView, ServerListScreen};
-pub use settings::{ControlSpec, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen};
+pub use settings::{ControlSpec, RowWhen, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen};
 pub use symbol::{Symbol, SymbolSheet};
 pub use transition::{MenuLook, MenuTransition};
 

@@ -66,6 +66,29 @@ pub struct SettingSpec {
     pub value: usize,
 }
 
+/// When a row shows: while row `on` (counted as [`SettingsEvent::Changed`] counts
+/// them) shows and has one of `values`; see [`SettingsScreen::set_conditions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowWhen {
+    pub row: usize,
+    pub on: usize,
+    pub values: Vec<usize>,
+}
+
+impl RowWhen {
+    /// The same conditions on rows `by` further on (a page with rows of its own first).
+    pub fn shifted(conditions: &[RowWhen], by: usize) -> Vec<RowWhen> {
+        conditions
+            .iter()
+            .map(|c| RowWhen {
+                row: c.row + by,
+                on: c.on + by,
+                values: c.values.clone(),
+            })
+            .collect()
+    }
+}
+
 /// A titled group of settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionSpec {
@@ -284,6 +307,9 @@ struct Row {
     /// The detail's lines after the first, where it is too long for its row (a narrow
     /// screen).
     more: Vec<Text>,
+    /// Its conditions do not hold ([`SettingsScreen::set_conditions`]): it takes no room
+    /// and does not show.
+    hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +447,8 @@ pub struct SettingsScreen {
     frame: Option<Rect>,
     /// Laid out for a narrow frame: see [`Self::set_narrow`].
     narrow: bool,
+    /// When rows show: see [`Self::set_conditions`].
+    conditions: Vec<RowWhen>,
 }
 
 impl SettingsScreen {
@@ -540,6 +568,7 @@ impl SettingsScreen {
             still: false,
             frame,
             narrow: false,
+            conditions: Vec::new(),
             sections,
         };
         screen.pages[0].shown = 1.0;
@@ -642,15 +671,9 @@ impl SettingsScreen {
         }
         let old = std::mem::take(&mut self.rows);
         self.headers.clear();
-        let mut y = 0.0;
         let sections = std::mem::take(&mut self.sections);
         for (k, section) in sections.iter().enumerate() {
             let page = if self.tabs.is_some() { k } else { 0 };
-            if self.tabs.is_some() {
-                y = 0.0;
-            } else if k > 0 {
-                y += SECTION_GAP;
-            }
             if self.tabs.is_none() && !section.title.is_empty() {
                 self.headers.push(Header {
                     text: Text::new(
@@ -661,12 +684,10 @@ impl SettingsScreen {
                         Weight::EXTRABOLD,
                         0.08,
                     ),
-                    y,
+                    y: 0.0,
                 });
-                y += HEADER_H;
             }
-            let count = section.settings.len();
-            for (j, spec) in section.settings.iter().enumerate() {
+            for spec in &section.settings {
                 let i = self.rows.len();
                 let control = Control::new(&spec.control, fonts, s);
                 let (value, shown) = old
@@ -686,11 +707,6 @@ impl SettingsScreen {
                 } else {
                     Text::new(fonts, &spec.label, s, 17.0, Weight::SEMIBOLD, 0.0)
                 };
-                let after_heading = j > 0 && matches!(self.rows[i - 1].control, Control::Heading);
-                let before_heading = section
-                    .settings
-                    .get(j + 1)
-                    .is_some_and(|n| n.control == ControlSpec::Heading);
                 let detail = Text::new(fonts, &spec.detail, s, 13.5, Weight::REGULAR, 0.0);
                 let words = label.width(s).max(detail.width(s));
                 let stacked = self.narrow
@@ -718,23 +734,141 @@ impl SettingsScreen {
                     control,
                     shown,
                     page,
-                    y,
+                    // (Stacked below, with the rows that show.)
+                    y: 0.0,
                     h,
-                    first: !heading && (j == 0 || after_heading),
-                    last: !heading && (j + 1 == count || before_heading),
+                    first: false,
+                    last: false,
                     stacked,
                     more: Vec::new(),
+                    hidden: false,
                 });
                 self.wrap_detail(i, &spec.detail, fonts);
-                y += self.rows[i].h;
             }
-            self.pages[page].content_h = y;
         }
         self.sections = sections;
+        self.hide_rows();
+        self.stack();
         for page in 0..self.pages.len() {
             self.clamp_scroll(page);
             self.pages[page].scroll = self.pages[page].scroll_target;
         }
+    }
+
+    /// Puts the rows that show one under another on their pages, each titled section's
+    /// header over its rows, and marks each card's first and last row (a heading ends one
+    /// card and begins the next). A hidden row takes no room.
+    fn stack(&mut self) {
+        let paged = self.tabs.is_some();
+        let (mut y, mut i, mut header) = (0.0, 0, 0);
+        for k in 0..self.sections.len() {
+            let page = if paged { k } else { 0 };
+            if paged {
+                y = 0.0;
+            } else if k > 0 {
+                y += SECTION_GAP;
+            }
+            if !paged && !self.sections[k].title.is_empty() {
+                if let Some(h) = self.headers.get_mut(header) {
+                    h.y = y;
+                }
+                header += 1;
+                y += HEADER_H;
+            }
+            let end = (i + self.sections[k].settings.len()).min(self.rows.len());
+            let mut card: Option<usize> = None;
+            for j in i..end {
+                let r = &mut self.rows[j];
+                (r.y, r.first, r.last) = (y, false, false);
+                if r.hidden {
+                    continue;
+                }
+                y += r.h;
+                if matches!(r.control, Control::Heading) {
+                    if let Some(last) = card.take() {
+                        self.rows[last].last = true;
+                    }
+                    continue;
+                }
+                r.first = card.is_none();
+                card = Some(j);
+            }
+            if let Some(last) = card {
+                self.rows[last].last = true;
+            }
+            i = end;
+            self.pages[page].content_h = y;
+        }
+    }
+
+    /// Hides the rows whose conditions ([`Self::set_conditions`]) do not hold now: a row
+    /// with a condition shows while the row it names shows and has one of its values.
+    /// Whether any row came or went.
+    fn hide_rows(&mut self) -> bool {
+        let mut changed = false;
+        // (A condition on a row with a condition of its own may need a second look.)
+        for _ in 0..=self.rows.len() {
+            let mut again = false;
+            for i in 0..self.rows.len() {
+                let hidden = self.conditions.iter().any(|c| {
+                    c.row == i
+                        && self
+                            .rows
+                            .get(c.on)
+                            .is_none_or(|on| on.hidden || !c.values.contains(&on.value))
+                });
+                if self.rows[i].hidden != hidden {
+                    self.rows[i].hidden = hidden;
+                    again = true;
+                }
+            }
+            changed |= again;
+            if !again {
+                break;
+            }
+        }
+        changed
+    }
+
+    /// The rows that show may have changed with a value: they are stacked again, and
+    /// one that went gives up the focus and the pointer.
+    fn rows_changed(&mut self) {
+        if self.hide_rows() {
+            self.restack();
+        }
+    }
+
+    /// The rows stacked again after rows came or went (see [`Self::stack`]); one that
+    /// went gives up the focus and a drag.
+    fn restack(&mut self) {
+        self.stack();
+        self.enable_rows();
+        for page in 0..self.pages.len() {
+            self.clamp_scroll(page);
+        }
+        if self.focused().is_some_and(|f| self.rows[f].hidden) {
+            let visible = self.states.focus_visible();
+            self.states.set_focus(None, visible);
+        }
+        if self.dragging.is_some_and(|d| self.rows[d].hidden) {
+            self.dragging = None;
+        }
+    }
+
+    /// Rows that show only while other rows have some values (a module's setting that
+    /// means something in one of its modes): from now on, each row of `conditions`
+    /// shows only while its row `on` shows and has one of its `values` (a row with
+    /// several conditions, while all of them hold). Hidden rows take no room, the focus
+    /// or the pointer; they show again as the values change.
+    pub fn set_conditions(&mut self, conditions: Vec<RowWhen>) {
+        self.conditions = conditions;
+        self.hide_rows();
+        self.restack();
+    }
+
+    /// Whether row `i` shows (its conditions hold; see [`Self::set_conditions`]).
+    pub fn row_shown(&self, i: usize) -> bool {
+        self.rows.get(i).is_some_and(|r| !r.hidden)
     }
 
     /// In a narrow screen, row `i`'s detail goes on over more lines where it is too long
@@ -782,8 +916,10 @@ impl SettingsScreen {
     fn enable_rows(&mut self) {
         for i in 0..self.rows.len() {
             let r = &self.rows[i];
-            self.states
-                .set_enabled(i, r.page == self.page && r.control.selectable());
+            self.states.set_enabled(
+                i,
+                r.page == self.page && r.control.selectable() && !r.hidden,
+            );
         }
     }
 
@@ -812,6 +948,7 @@ impl SettingsScreen {
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
         self.enable_rows();
+        self.rows_changed();
     }
 
     /// Shows key binding row `i` awaiting a key (or none).
@@ -887,6 +1024,7 @@ impl SettingsScreen {
     pub fn set_value(&mut self, i: usize, value: usize) {
         if let Some(r) = self.rows.get_mut(i) {
             r.value = value.min(r.control.steps() - 1);
+            self.rows_changed();
         }
     }
 
@@ -956,6 +1094,7 @@ impl SettingsScreen {
         (0..self.rows.len()).find(|&i| {
             let r = &self.rows[i];
             r.page == self.page
+                && !r.hidden
                 && !matches!(r.control, Control::Heading)
                 && self.row_rect(i).contains(x, y)
         })
@@ -1134,10 +1273,12 @@ impl SettingsScreen {
     fn change(&mut self, i: usize, value: usize) -> Option<SettingsEvent> {
         let r = self.rows.get_mut(i)?;
         let value = value.min(r.control.steps() - 1);
-        (r.value != value).then(|| {
-            r.value = value;
-            SettingsEvent::Changed { setting: i, value }
-        })
+        if r.value == value {
+            return None;
+        }
+        r.value = value;
+        self.rows_changed();
+        Some(SettingsEvent::Changed { setting: i, value })
     }
 
     /// The pointer moved to `(x, y)` (UI units), or left (`None`); a slider being
@@ -1277,6 +1418,7 @@ impl SettingsScreen {
 
     /// Focuses setting `i` with its ring showing (or nothing), scrolling it into view.
     pub fn focus(&mut self, i: Option<usize>) {
+        let i = i.filter(|&i| self.rows.get(i).is_none_or(|r| !r.hidden));
         if let Some(page) = i.and_then(|i| self.rows.get(i)).map(|r| r.page) {
             self.turn_to(page);
         }
@@ -1472,7 +1614,7 @@ impl SettingsScreen {
         }
         let mut first = None;
         for (i, row) in self.rows.iter().enumerate() {
-            if row.page != page {
+            if row.page != page || row.hidden {
                 continue;
             }
             if matches!(row.control, Control::Heading) {
@@ -1498,7 +1640,7 @@ impl SettingsScreen {
         }
         let mut empty = true;
         for i in 0..self.rows.len() {
-            if self.rows[i].page != page {
+            if self.rows[i].page != page || self.rows[i].hidden {
                 continue;
             }
             empty = false;
@@ -1861,6 +2003,62 @@ mod tests {
         let (dx, dy) = centre(sc.done.rect);
         sc.mouse_down(dx, dy);
         assert_eq!(sc.mouse_up(dx, dy), Some(SettingsEvent::Done));
+    }
+
+    #[test]
+    fn rows_with_conditions_show_only_while_they_hold() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut sc = screen(1600, 900);
+        let full = sc.content_height();
+        let (y2, h1) = (sc.row_rect(2).y, sc.row_rect(1).h);
+        let at = |sc: &SettingsScreen, i: usize| centre(sc.row_rect(i));
+        // The frame rate while VSync is on; Reduce Motion with the two largest sizes.
+        let when = |row, on, values: &[usize]| RowWhen {
+            row,
+            on,
+            values: values.to_vec(),
+        };
+        sc.set_conditions(vec![when(1, 0, &[1]), when(3, 2, &[2, 3])]);
+        assert!(sc.row_shown(1) && !sc.row_shown(3));
+        assert_eq!(sc.content_height(), full - sc.rows[3].h);
+        // The second card is the one row: its first and its last.
+        assert!(sc.rows[2].first && sc.rows[2].last && !sc.rows[3].last);
+        // A hidden row takes neither the pointer nor the focus: Tab goes past it to Done.
+        let (x3, y3) = at(&sc, 2);
+        assert_eq!(sc.hit(x3, y3 + sc.rows[2].h), None);
+        sc.focus(Some(3));
+        assert_eq!(sc.focused(), None);
+        sc.focus(Some(2));
+        sc.key(Key::Next, true);
+        assert_eq!(sc.states.focused(), Some(sc.len()));
+        // VSync off: the frame rate goes and what is under it moves up.
+        let (x0, y0) = at(&sc, 0);
+        sc.mouse_down(x0, y0);
+        sc.mouse_up(x0, y0);
+        assert!(!sc.row_shown(1));
+        assert_eq!(sc.row_rect(2).y, y2 - h1);
+        assert!(sc.rows[0].first && sc.rows[0].last);
+        // The largest size: Reduce Motion comes, the card's last row now.
+        assert_eq!(
+            sc.change(2, 3),
+            Some(SettingsEvent::Changed {
+                setting: 2,
+                value: 3
+            })
+        );
+        assert!(sc.row_shown(3) && sc.rows[3].last && !sc.rows[2].last);
+        // A row whose row is hidden is hidden, whatever that row's value.
+        sc.set_conditions(vec![when(1, 0, &[1]), when(3, 1, &[25])]);
+        assert!(!sc.row_shown(3));
+        sc.set_value(0, 1);
+        assert!(sc.row_shown(1) && sc.row_shown(3));
+        // A new layout keeps them as they are.
+        sc.set_value(0, 0);
+        sc.layout(UiScale::new(1280, 720), &fonts);
+        assert!(!sc.row_shown(1) && !sc.row_shown(3) && sc.row_shown(2));
+        // Shifted past a row of the page's own.
+        let moved = RowWhen::shifted(&[when(1, 0, &[1])], 1);
+        assert_eq!(moved, [when(2, 1, &[1])]);
     }
 
     #[test]

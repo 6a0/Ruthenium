@@ -290,6 +290,9 @@ pub struct HudPanel {
     picker: Option<(usize, ColourPicker)>,
     /// The module's rows have the keys (Enter on a module selected in the editor).
     rows_keys: bool,
+    /// Each module's rows that show only while another of its settings has some values
+    /// ([`Self::set_module_conditions`]).
+    module_conditions: Vec<Vec<super::settings::RowWhen>>,
     headings: [Text; 2],
     captions: Vec<Text>,
     /// Under a group's rows while the pointer is on none of their buttons: what they
@@ -342,6 +345,7 @@ impl HudPanel {
             detail: None,
             picker: None,
             rows_keys: false,
+            module_conditions: Vec::new(),
             headings: [blank(), blank()],
             captions: Vec::new(),
             rests: [blank(), blank(), blank()],
@@ -681,6 +685,18 @@ impl HudPanel {
         self.enable();
     }
 
+    /// Rows of a module's that show only while another of its settings has some values:
+    /// `conditions[m]` for module `m`, counted by its settings (Show not among them).
+    pub fn set_module_conditions(&mut self, conditions: Vec<Vec<super::settings::RowWhen>>) {
+        self.module_conditions = conditions;
+        if let (Some(c), Some(d)) = (
+            self.module().and_then(|m| self.module_conditions.get(m)),
+            &mut self.detail,
+        ) {
+            d.set_conditions(super::settings::RowWhen::shifted(c, 1));
+        }
+    }
+
     /// Shows module `m`: its rows, its Show switch first.
     pub fn show_module(&mut self, m: usize, fonts: &Fonts) {
         if m >= self.spec.modules.len() {
@@ -705,6 +721,9 @@ impl HudPanel {
         let mut screen = SettingsScreen::framed(self.scale, fonts, Self::NO_RECT, vec![section]);
         screen.set_reduce_motion(self.still);
         screen.set_narrow(true, fonts);
+        if let Some(c) = self.module_conditions.get(m) {
+            screen.set_conditions(super::settings::RowWhen::shifted(c, 1));
+        }
         self.detail = Some(screen);
         self.name_view(fonts);
         self.frame_rows(fonts);

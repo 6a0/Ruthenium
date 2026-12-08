@@ -15,7 +15,7 @@
 use ruthenium_sim::hud::{ActiveCooldown, HudEffect, KitCount};
 use ruthenium_sim::item::Stack;
 use ruthenium_ui::hud::{HudExtras, HudParts, HudSprite, PartPlace, PartsShown};
-use ruthenium_ui::modern::{Query, Searched, Symbol};
+use ruthenium_ui::modern::{Query, RowWhen, Searched, Symbol};
 
 use crate::place::Placement;
 
@@ -263,6 +263,73 @@ impl SettingDef {
             default: 0,
         }
     }
+}
+
+/// A setting that means something only while another setting of the same module has
+/// some values (a mode's own settings): its row shows on the module's page and in the
+/// HUD editor's panel only then. The value it keeps meanwhile is not changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownWhen {
+    /// The setting shown or not, by its key.
+    pub setting: &'static str,
+    /// The setting it depends on, by its key, and the values of that one it shows with.
+    pub on: &'static str,
+    pub values: &'static [usize],
+}
+
+/// `module`'s [`ShownWhen`]s as conditions on its rows, counted by its settings (an
+/// unknown key, which a test rules out, gives none).
+pub fn setting_conditions(module: &dyn HudModule) -> Vec<RowWhen> {
+    let place = |key: &str| module.settings().iter().position(|s| s.key == key);
+    module
+        .shown_when()
+        .iter()
+        .filter_map(|w| {
+            Some(RowWhen {
+                row: place(w.setting)?,
+                on: place(w.on)?,
+                values: w.values.to_vec(),
+            })
+        })
+        .collect()
+}
+
+/// Every module's [`setting_conditions`], in the order of [`MODULES`]: what Ruthenium
+/// Options and the HUD editor's panel are given.
+pub fn module_conditions() -> Vec<Vec<RowWhen>> {
+    MODULES.iter().map(|m| setting_conditions(*m)).collect()
+}
+
+/// Whether `module`'s setting `setting` shows with `values` (one for each of its
+/// settings): its conditions hold, and those of the settings they name.
+pub fn setting_shown(module: &dyn HudModule, setting: usize, values: &[usize]) -> bool {
+    let conditions = setting_conditions(module);
+    let mut seen = Vec::new();
+    let mut next = vec![setting];
+    while let Some(row) = next.pop() {
+        if seen.contains(&row) {
+            continue;
+        }
+        seen.push(row);
+        for c in conditions.iter().filter(|c| c.row == row) {
+            let value = values.get(c.on).copied().unwrap_or(0);
+            if !c.values.contains(&value) {
+                return false;
+            }
+            next.push(c.on);
+        }
+    }
+    true
+}
+
+/// What a module's slab and page say of it on this server: why it does not show (see
+/// [`hidden`]; the player having it off aside), else what of it the server turned off
+/// with `values` as they are ([`HudModule::limited`]).
+pub fn module_note(module: &dyn HudModule, values: &[usize], gate: &Gate<'_>) -> Option<String> {
+    hidden(module, true, gate)
+        .map(Hidden::reason)
+        .or_else(|| module.limited(values, gate))
+        .map(str::to_owned)
 }
 
 /// The frame rate over the last second or so.
@@ -651,6 +718,17 @@ pub trait HudModule: std::fmt::Debug + Sync {
     fn settings(&self) -> &'static [SettingDef] {
         &[]
     }
+    /// Its settings that show only while another of its settings has some values; see
+    /// [`ShownWhen`].
+    fn shown_when(&self) -> &'static [ShownWhen] {
+        &[]
+    }
+    /// What of it the server has turned off, with `values` as they are, while it still
+    /// shows (a mode of it: Ping's Precise): the line its page and its slab show. A
+    /// module the server turns off whole says so by [`hidden`] instead.
+    fn limited(&self, _values: &[usize], _gate: &Gate<'_>) -> Option<&'static str> {
+        None
+    }
     /// Draws itself with `values` (one for each of its settings) and says how large it
     /// is; `None` (having drawn nothing) while it has nothing to show.
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]>;
@@ -874,6 +952,96 @@ pub(crate) mod tests {
         assert_eq!(
             hidden(coordinates, true, &reduced),
             Some(Hidden::ReducedDebugInfo)
+        );
+    }
+
+    #[test]
+    fn every_condition_names_its_own_settings_and_their_values() {
+        for m in MODULES {
+            let settings = m.settings();
+            for w in m.shown_when() {
+                let on = settings.iter().find(|s| s.key == w.on);
+                let on = on.unwrap_or_else(|| panic!("{}: no setting {}", m.id(), w.on));
+                assert!(
+                    settings.iter().any(|s| s.key == w.setting) && w.setting != w.on,
+                    "{}: {} shown by {}",
+                    m.id(),
+                    w.setting,
+                    w.on
+                );
+                assert!(
+                    !w.values.is_empty() && w.values.iter().all(|&v| v < on.kind.values()),
+                    "{}: {:?} for {}",
+                    m.id(),
+                    w.values,
+                    w.on
+                );
+            }
+            assert_eq!(
+                setting_conditions(*m).len(),
+                m.shown_when().len(),
+                "{}",
+                m.id()
+            );
+        }
+        assert_eq!(module_conditions().len(), MODULES.len());
+    }
+
+    #[test]
+    fn pings_precise_rows_show_only_in_its_precise_mode_and_the_server_s_no_is_said() {
+        let ping = MODULES[by_id("ping").unwrap()];
+        let key = |k: &str| ping.settings().iter().position(|s| s.key == k).unwrap();
+        let (mode, show, jitter) = (key("mode"), key("show"), key("jitter"));
+        let mut values: Vec<usize> = ping.settings().iter().map(|s| s.default).collect();
+        let rows = |values: &[usize]| {
+            (0..values.len())
+                .filter(|&i| setting_shown(ping, i, values))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&values), (0..=mode).collect::<Vec<_>>());
+        values[mode] = 1;
+        assert_eq!(rows(&values), (0..values.len()).collect::<Vec<_>>());
+        assert_eq!(
+            setting_conditions(ping),
+            [
+                RowWhen {
+                    row: show,
+                    on: mode,
+                    values: vec![1]
+                },
+                RowWhen {
+                    row: jitter,
+                    on: mode,
+                    values: vec![1]
+                },
+            ]
+        );
+        // A server that turns the mode off: said on its page while the mode is chosen,
+        // the module still showing the player list's number.
+        let open = ServerPolicy::default();
+        let strict = ServerPolicy::disabling(&["precise_ping"]);
+        let gate = |server| Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server,
+        };
+        assert_eq!(module_note(ping, &values, &gate(&open)), None);
+        assert_eq!(
+            module_note(ping, &values, &gate(&strict)).as_deref(),
+            Some("Precise mode not allowed on this server")
+        );
+        assert_eq!(hidden(ping, true, &gate(&strict)), None);
+        values[mode] = 0;
+        assert_eq!(module_note(ping, &values, &gate(&strict)), None);
+        // A module the server turns off says that, as before.
+        assert_eq!(
+            module_note(
+                &StandIn,
+                &[],
+                &gate(&ServerPolicy::disabling(&["stand_in"]))
+            )
+            .as_deref(),
+            Some(Hidden::Server.reason())
         );
     }
 

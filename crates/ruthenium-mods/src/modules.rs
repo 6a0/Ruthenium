@@ -198,17 +198,39 @@ impl HudModule for Ping {
             SettingDef::choice(
                 "show",
                 "Show",
-                "Precise: the mean of the last second, or the last round trip",
+                "The mean of the last second, or the last round trip",
                 &[("average", "Average"), ("latest", "Latest")],
             ),
             SettingDef::switch(
                 "jitter",
                 "Jitter",
-                "Precise: how much one round trip differs from the next",
+                "How much one round trip differs from the next",
                 false,
             ),
         ];
         &SETTINGS
+    }
+    fn shown_when(&self) -> &'static [crate::module::ShownWhen] {
+        use crate::module::ShownWhen;
+        // Show and Jitter are the Precise mode's.
+        &[
+            ShownWhen {
+                setting: "show",
+                on: "mode",
+                values: &[1],
+            },
+            ShownWhen {
+                setting: "jitter",
+                on: "mode",
+                values: &[1],
+            },
+        ]
+    }
+    fn limited(&self, values: &[usize], gate: &crate::module::Gate<'_>) -> Option<&'static str> {
+        // (The readout is the player list's then: the module still shows.)
+        let precise = values.get(PING_MODE) == Some(&1);
+        (precise && !gate.server.allows(ruthenium_sim::precise_ping::ID))
+            .then_some("Precise mode not allowed on this server")
     }
     fn draw(&self, cx: &HudCtx<'_>, values: &[usize], p: &mut Painter<'_>) -> Option<[f32; 2]> {
         // Precise, once its first echo is back; until then, and where the server turns

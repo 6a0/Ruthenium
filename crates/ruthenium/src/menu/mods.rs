@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ruthenium_mods::module::{by_id, hidden};
+use ruthenium_mods::module::by_id;
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
 use ruthenium_mods::view::{self as view_mods, ZoomState};
 use ruthenium_mods::{
@@ -807,7 +807,7 @@ impl Menu {
                         .position(|c| *c == category)
                         .unwrap_or(0),
                     enabled: state.enabled,
-                    note: hidden(*module, true, &gate).map(|h| h.reason().to_owned()),
+                    note: ruthenium_mods::module_note(*module, &state.values, &gate),
                     settings: module
                         .settings()
                         .iter()
@@ -947,6 +947,7 @@ impl Menu {
             crowd(&mut spec);
         }
         let mut hub = HubScreen::new(scale, &self.fonts, spec);
+        hub.set_module_conditions(ruthenium_mods::module_conditions());
         hub.set_reduce_motion(self.settings.settings.reduce_motion);
         // (Out of a world there is no HUD to edit.)
         hub.set_edit_hud(!self.mods.hub_from_title);
@@ -1227,6 +1228,7 @@ impl Menu {
             grid_size: grid_place(options.grid_size),
         };
         let mut panel = HudPanel::new(scale, &self.fonts, spec, !options.panel);
+        panel.set_module_conditions(ruthenium_mods::module_conditions());
         panel.set_reduce_motion(still);
         let m = &mut self.mods;
         m.panel = Some(panel);
@@ -1271,7 +1273,7 @@ impl Menu {
             category: module.category().name().into(),
             about: module.about().into(),
             enabled: state.enabled,
-            note: hidden(module, true, &gate).map(|h| h.reason().to_owned()),
+            note: ruthenium_mods::module_note(module, &state.values, &gate),
             settings: module
                 .settings()
                 .iter()
@@ -3279,6 +3281,45 @@ mod tests {
         m.hud_editor_button(1, true, done.x + 1.0, done.y + 1.0);
         m.hud_editor_button(1, false, done.x + 1.0, done.y + 1.0);
         assert!(matches!(m.screen, Screen::Game));
+    }
+
+    #[test]
+    fn pings_precise_rows_show_in_its_precise_mode_on_its_page_and_the_panel() {
+        let mut m = menu();
+        let ping = by_id("ping").unwrap();
+        let key_of = |k: &str| MODULES[ping].settings().iter().position(|s| s.key == k);
+        let [mode, show, jitter] = ["mode", "show", "jitter"].map(|k| key_of(k).unwrap());
+        // (Rows count Show first.)
+        let shown = |rows: &ruthenium_ui::modern::SettingsScreen| {
+            [mode, show, jitter].map(|k| rows.row_shown(k + 1))
+        };
+        m.screen = Screen::Paused;
+        m.act(Button::Settings, None, &NoClipboard);
+        let (hub, fonts) = (m.mods.hub.as_mut().unwrap(), &m.fonts);
+        hub.open_module(Some(ping), fonts);
+        let rows = |m: &Menu| m.mods.hub.as_ref().unwrap().module_rows().unwrap().clone();
+        assert_eq!(shown(&rows(&m)), [true, false, false]);
+        // The mode's row by the keys (the first Down comes to the switch), Right: Precise.
+        for _ in 0..mode + 2 {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RIGHT, false, false);
+        assert_eq!(m.mods.profile.state(ping).values[mode], 1);
+        assert_eq!(shown(&rows(&m)), [true, true, true]);
+        // The editor's panel, the same; and back to the player list's number, changed
+        // elsewhere (an undo), they go again.
+        m.hub_gone();
+        m.open_hud_editor();
+        m.mods.editor.select(&[ping]);
+        frame(&mut m);
+        assert_eq!(shown(panel(&m).rows().unwrap()), [true, true, true]);
+        m.hud_editor_panel_event(HudPanelEvent::Setting {
+            module: ping,
+            setting: mode,
+            value: 0,
+        });
+        frame(&mut m);
+        assert_eq!(shown(panel(&m).rows().unwrap()), [true, false, false]);
     }
 
     #[test]

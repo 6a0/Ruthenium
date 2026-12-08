@@ -455,6 +455,9 @@ pub struct HubScreen {
     detail: Option<SettingsScreen>,
     detail_name: Option<Text>,
     detail_note: Option<Text>,
+    /// Each module's rows that show only while another of its settings has some values
+    /// ([`Self::set_module_conditions`]).
+    module_conditions: Vec<Vec<super::settings::RowWhen>>,
     settings: SettingsScreen,
     info: Vec<Info>,
     /// The colour picker over the open module's rows, and the row it is for.
@@ -525,6 +528,7 @@ impl HubScreen {
             detail: None,
             detail_name: None,
             detail_note: None,
+            module_conditions: Vec::new(),
             settings,
             info: Vec::new(),
             picker: None,
@@ -1747,6 +1751,25 @@ impl HubScreen {
         self.enable();
     }
 
+    /// Rows of a module's page that show only while another of its settings has some
+    /// values: `conditions[m]` for module `m`, counted by its settings (Show not
+    /// among them).
+    pub fn set_module_conditions(&mut self, conditions: Vec<Vec<super::settings::RowWhen>>) {
+        self.module_conditions = conditions;
+        let open = self.open.filter(|_| self.tab == HubTab::Modules);
+        if let (Some(c), Some(d)) = (
+            open.and_then(|m| self.module_conditions.get(m)),
+            &mut self.detail,
+        ) {
+            d.set_conditions(super::settings::RowWhen::shifted(c, 1));
+        }
+    }
+
+    /// The open module's rows (its Show switch first), if a module's page shows.
+    pub fn module_rows(&self) -> Option<&SettingsScreen> {
+        self.detail.as_ref().filter(|_| self.open.is_some())
+    }
+
     /// Opens module `m`'s settings on the Modules tab, or goes back to the lanes
     /// (`None`), where the module that was open has the focus.
     pub fn open_module(&mut self, m: Option<usize>, fonts: &Fonts) {
@@ -1777,6 +1800,9 @@ impl HubScreen {
             let mut screen =
                 SettingsScreen::framed(self.scale, fonts, self.module_frame, vec![section]);
             screen.set_reduce_motion(self.still);
+            if let Some(c) = self.module_conditions.get(m) {
+                screen.set_conditions(super::settings::RowWhen::shifted(c, 1));
+            }
             screen
         });
         match m {
