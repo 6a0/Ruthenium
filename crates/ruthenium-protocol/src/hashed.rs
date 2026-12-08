@@ -29,14 +29,14 @@
 //! predicates and in hover events' items; a dialog written inline in a click event
 //! (`HashError::Unsupported`).
 
-mod enums;
+pub(crate) mod enums;
 pub(crate) mod nbt_form;
 pub mod ops;
 mod text;
 mod values;
 
 #[cfg(test)]
-mod golden;
+pub(crate) mod golden;
 #[cfg(test)]
 mod tests;
 
@@ -240,6 +240,14 @@ impl IdEnum {
                 .iter()
                 .find(|(i, _)| *i == id)
                 .map_or(*default, |(_, n)| n),
+        }
+    }
+
+    /// The id the network sends for `name` (what a codec reads by name), if it is one.
+    pub(crate) fn id(&self, name: &str) -> Option<i32> {
+        match self {
+            IdEnum::Continuous(names, _) => names.iter().position(|n| *n == name).map(|i| i as i32),
+            IdEnum::Sparse(pairs, _) => pairs.iter().find(|(_, n)| *n == name).map(|(i, _)| *i),
         }
     }
 }

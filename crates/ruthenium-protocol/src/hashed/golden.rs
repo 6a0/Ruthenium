@@ -47,7 +47,7 @@ pub(super) const PRIMITIVES: &[(&str, i32)] = &[
 ];
 
 /// The data pack registries the server synchronises: their keys in id order.
-pub(super) const REGISTRIES: &[(&str, &[&str])] = &[
+pub(crate) const REGISTRIES: &[(&str, &[&str])] = &[
     (
         "minecraft:worldgen/biome",
         &[

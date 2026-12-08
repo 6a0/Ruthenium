@@ -5,10 +5,10 @@
 use super::{IdEnum, Out};
 
 /// `rarity`
-pub(super) const RARITY: IdEnum =
+pub(crate) const RARITY: IdEnum =
     IdEnum::Continuous(&["common", "uncommon", "rare", "epic"], Out::Zero);
 /// `dye_color`
-pub(super) const DYE_COLOR: IdEnum = IdEnum::Continuous(
+pub(crate) const DYE_COLOR: IdEnum = IdEnum::Continuous(
     &[
         "white",
         "orange",
@@ -30,7 +30,7 @@ pub(super) const DYE_COLOR: IdEnum = IdEnum::Continuous(
     Out::Zero,
 );
 /// `item_use_animation`
-pub(super) const ITEM_USE_ANIMATION: IdEnum = IdEnum::Continuous(
+pub(crate) const ITEM_USE_ANIMATION: IdEnum = IdEnum::Continuous(
     &[
         "none",
         "eat",
@@ -48,14 +48,14 @@ pub(super) const ITEM_USE_ANIMATION: IdEnum = IdEnum::Continuous(
     Out::Zero,
 );
 /// `equipment_slot`
-pub(super) const EQUIPMENT_SLOT: IdEnum = IdEnum::Continuous(
+pub(crate) const EQUIPMENT_SLOT: IdEnum = IdEnum::Continuous(
     &[
         "mainhand", "feet", "legs", "chest", "head", "offhand", "body", "saddle",
     ],
     Out::Zero,
 );
 /// `equipment_slot_group`
-pub(super) const EQUIPMENT_SLOT_GROUP: IdEnum = IdEnum::Continuous(
+pub(crate) const EQUIPMENT_SLOT_GROUP: IdEnum = IdEnum::Continuous(
     &[
         "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
         "saddle",
@@ -63,30 +63,30 @@ pub(super) const EQUIPMENT_SLOT_GROUP: IdEnum = IdEnum::Continuous(
     Out::Zero,
 );
 /// `attribute_operation`
-pub(super) const ATTRIBUTE_OPERATION: IdEnum = IdEnum::Continuous(
+pub(crate) const ATTRIBUTE_OPERATION: IdEnum = IdEnum::Continuous(
     &["add_value", "add_multiplied_base", "add_multiplied_total"],
     Out::Zero,
 );
 /// `swing_animation_type`
-pub(super) const SWING_ANIMATION_TYPE: IdEnum =
+pub(crate) const SWING_ANIMATION_TYPE: IdEnum =
     IdEnum::Continuous(&["none", "whack", "stab"], Out::Zero);
 /// `firework_shape`
-pub(super) const FIREWORK_SHAPE: IdEnum = IdEnum::Continuous(
+pub(crate) const FIREWORK_SHAPE: IdEnum = IdEnum::Continuous(
     &["small_ball", "large_ball", "star", "creeper", "burst"],
     Out::Zero,
 );
 /// `fox_variant`
-pub(super) const FOX_VARIANT: IdEnum = IdEnum::Continuous(&["red", "snow"], Out::Zero);
+pub(crate) const FOX_VARIANT: IdEnum = IdEnum::Continuous(&["red", "snow"], Out::Zero);
 /// `salmon_size`
-pub(super) const SALMON_SIZE: IdEnum =
+pub(crate) const SALMON_SIZE: IdEnum =
     IdEnum::Continuous(&["small", "medium", "large"], Out::Clamp);
 /// `parrot_variant`
-pub(super) const PARROT_VARIANT: IdEnum = IdEnum::Continuous(
+pub(crate) const PARROT_VARIANT: IdEnum = IdEnum::Continuous(
     &["red_blue", "blue", "green", "yellow_blue", "gray"],
     Out::Clamp,
 );
 /// `tropical_fish_pattern`
-pub(super) const TROPICAL_FISH_PATTERN: IdEnum = IdEnum::Sparse(
+pub(crate) const TROPICAL_FISH_PATTERN: IdEnum = IdEnum::Sparse(
     &[
         (0, "kob"),
         (256, "sunstreak"),
@@ -104,9 +104,9 @@ pub(super) const TROPICAL_FISH_PATTERN: IdEnum = IdEnum::Sparse(
     "kob",
 );
 /// `mooshroom_variant`
-pub(super) const MOOSHROOM_VARIANT: IdEnum = IdEnum::Continuous(&["red", "brown"], Out::Clamp);
+pub(crate) const MOOSHROOM_VARIANT: IdEnum = IdEnum::Continuous(&["red", "brown"], Out::Clamp);
 /// `rabbit_variant`
-pub(super) const RABBIT_VARIANT: IdEnum = IdEnum::Sparse(
+pub(crate) const RABBIT_VARIANT: IdEnum = IdEnum::Sparse(
     &[
         (0, "brown"),
         (1, "white"),
@@ -119,7 +119,7 @@ pub(super) const RABBIT_VARIANT: IdEnum = IdEnum::Sparse(
     "brown",
 );
 /// `horse_variant`
-pub(super) const HORSE_VARIANT: IdEnum = IdEnum::Continuous(
+pub(crate) const HORSE_VARIANT: IdEnum = IdEnum::Continuous(
     &[
         "white",
         "creamy",
@@ -132,13 +132,13 @@ pub(super) const HORSE_VARIANT: IdEnum = IdEnum::Continuous(
     Out::Wrap,
 );
 /// `llama_variant`
-pub(super) const LLAMA_VARIANT: IdEnum =
+pub(crate) const LLAMA_VARIANT: IdEnum =
     IdEnum::Continuous(&["creamy", "white", "brown", "gray"], Out::Clamp);
 /// `axolotl_variant`
-pub(super) const AXOLOTL_VARIANT: IdEnum =
+pub(crate) const AXOLOTL_VARIANT: IdEnum =
     IdEnum::Continuous(&["lucy", "wild", "gold", "cyan", "blue"], Out::Zero);
 /// `minecraft:data_component_predicate_type` (not in ruthenium-data), by id.
-pub(super) const DATA_COMPONENT_PREDICATE_TYPE: &[&str] = &[
+pub(crate) const DATA_COMPONENT_PREDICATE_TYPE: &[&str] = &[
     "minecraft:damage",
     "minecraft:enchantments",
     "minecraft:stored_enchantments",

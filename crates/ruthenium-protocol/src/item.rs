@@ -28,6 +28,8 @@ use crate::packets::play::{SoundEventRef, read_sound_event};
 use crate::profile::ResolvableProfile;
 use crate::wire::{self, MAX_STRING, Reader, WireError};
 
+pub mod codec;
+
 /// How deeply stacks and recursive values (a stack in a bundle in a bundle, an effect's
 /// hidden effect) may nest before the reader refuses them, so that a hostile packet
 /// can't exhaust the stack.
