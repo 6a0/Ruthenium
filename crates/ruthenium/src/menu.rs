@@ -1430,12 +1430,15 @@ impl Menu {
         }
     }
 
-    /// Whether the Game Menu or its options are open.
+    /// Whether the Game Menu or its options are open. (Ruthenium Options and its forms
+    /// opened from the title are the title's.)
     fn game_menu_open(&self) -> bool {
         match self.screen {
-            Screen::Paused
-            | Screen::Hub
-            | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => true,
+            Screen::Paused => true,
+            Screen::Hub
+            | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => {
+                !self.mods.hub_from_title
+            }
             Screen::Settings | Screen::Packs | Screen::Language => {
                 self.settings_of != SettingsOf::Title
             }
@@ -2381,6 +2384,7 @@ impl Menu {
             (Screen::Title, Action::Quit) => return Some(Action::Quit),
             (Screen::Title, Action::Accounts) => self.open_accounts(scale),
             (Screen::Title, Action::Settings) => self.open_settings(scale, SettingsOf::Title),
+            (Screen::Title, Action::RutheniumOptions) => self.open_hub_from_title(scale),
             (Screen::Title, other) => eprintln!("[ruthenium] {other:?}: not there yet"),
             (Screen::Servers, Action::Back) => {
                 // Without a renderer at hand (a key), the next frame frees the icons.
@@ -2407,7 +2411,10 @@ impl Menu {
                 Action::Cancel | Action::Back,
             ) => self.leave(),
             (Screen::Paused, Action::Back) => self.enter_game(),
-            (Screen::Paused, Action::Settings) => self.open_hub(scale, HubView::Modules),
+            (Screen::Paused, Action::Settings) => {
+                self.mods.hub_from_title = false;
+                self.open_hub(scale, HubView::Modules);
+            }
             (Screen::Paused, Action::GameSettings) => self.open_settings(scale, SettingsOf::Game),
             (Screen::Paused, Action::Cancel) => self.leave(),
             // `PauseScreen.addCustomDialogButtons`: the dialog over the Game Menu.
@@ -2705,15 +2712,19 @@ impl Menu {
                 return None;
             }
             Screen::Game => {
-                // Ruthenium Options' key, while no binding is on it.
+                // Ruthenium Options' key and the HUD editor's, while none of the game's
+                // bindings is on them.
                 if down
                     && !repeat
-                    && scancode == mods::SCANCODE_RIGHT_SHIFT
                     && self.route.is_none()
-                    && self.options_key_free()
+                    && self.options_key(scancode)
                     && let Some(scale) = self.scale
                 {
                     self.open_hub_over_world(scale);
+                    return None;
+                }
+                if down && !repeat && self.route.is_none() && self.hud_editor_key_is(scancode) {
+                    self.open_hud_editor();
                     return None;
                 }
                 self.game.key(scancode, down, self.session.as_ref());
@@ -2769,6 +2780,11 @@ impl Menu {
                 return None;
             }
             Screen::Paused if escape => return self.act(Action::Back, None, clipboard),
+            // Ruthenium Options' key opens it over the title too.
+            Screen::Title if down && !repeat && self.options_key(scancode) => {
+                self.open_hub_from_title(self.scale?);
+                return None;
+            }
             _ => {}
         }
         let action = match &mut self.screen {
@@ -3530,7 +3546,10 @@ impl Menu {
             self.pause();
             match shown {
                 ShownMenu::Coming(_) => {}
-                ShownMenu::RutheniumOptions(view) => self.open_hub(scale, view),
+                ShownMenu::RutheniumOptions(view) => {
+                    self.mods.hub_from_title = false;
+                    self.open_hub(scale, view);
+                }
                 ShownMenu::GameOptions(page) => {
                     self.open_settings(scale, SettingsOf::Game);
                     if let Some(s) = &mut self.settings_screen {

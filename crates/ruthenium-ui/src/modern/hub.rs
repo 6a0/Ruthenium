@@ -477,6 +477,8 @@ pub struct HubScreen {
     /// How far what is under the header has come, from 0 to 1.
     shown: f32,
     still: bool,
+    /// Edit HUD can be pressed (there is a world).
+    edit_hud: bool,
 }
 
 impl HubScreen {
@@ -494,6 +496,7 @@ impl HubScreen {
             tabs: [NO_RECT; 4],
             done: NO_RECT,
             edit: NO_RECT,
+            edit_hud: true,
             back: NO_RECT,
             view: NO_RECT,
             profiles_view: NO_RECT,
@@ -1685,10 +1688,17 @@ impl HubScreen {
             let i = self.slab(m);
             self.states.set_enabled(i, listing && !self.slabs[m].hidden);
         }
+        self.states.set_enabled(EDIT, self.edit_hud);
         let shown = self.search_shown();
         self.states.set_enabled(SEARCH, shown);
         self.states
             .set_enabled(CLEAR, shown && !self.search.value().is_empty());
+    }
+
+    /// Whether Edit HUD can be pressed (not out of a world).
+    pub fn set_edit_hud(&mut self, on: bool) {
+        self.edit_hud = on;
+        self.enable();
     }
 
     /// Reduced motion: knobs, highlights and scrolling jump instead of sliding.

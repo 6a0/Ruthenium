@@ -28,8 +28,9 @@ use super::hub::{HubKey, draw_slab_button};
 use super::settings::{ACCENT, CONFLICT_TEXT, KNOB, TRACK_OFF, smooth};
 use super::symbol::Symbol;
 use super::{
-    ButtonStates, ControlSpec, Ease, FAINT, Rect, SOFT, SectionSpec, SettingSpec, SettingsEvent,
-    SettingsScreen, ShapeList, Text, UiScale, WHITE_TEXT, draw_focus_ring, mix, px_rect,
+    ButtonStates, ControlSpec, Ease, FAINT, Key, Rect, SOFT, SectionSpec, SettingSpec,
+    SettingsEvent, SettingsScreen, ShapeList, Text, UiScale, WHITE_TEXT, draw_focus_ring, mix,
+    px_rect,
 };
 use crate::Clip;
 use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
@@ -287,6 +288,8 @@ pub struct HudPanel {
     /// one of them.
     detail: Option<SettingsScreen>,
     picker: Option<(usize, ColourPicker)>,
+    /// The module's rows have the keys (Enter on a module selected in the editor).
+    rows_keys: bool,
     headings: [Text; 2],
     captions: Vec<Text>,
     /// Under a group's rows while the pointer is on none of their buttons: what they
@@ -338,6 +341,7 @@ impl HudPanel {
             grid_rows,
             detail: None,
             picker: None,
+            rows_keys: false,
             headings: [blank(), blank()],
             captions: Vec::new(),
             rests: [blank(), blank(), blank()],
@@ -669,6 +673,7 @@ impl HudPanel {
 
     /// Shows the list of every module.
     pub fn show_list(&mut self, fonts: &Fonts) {
+        self.rows_keys = false;
         self.view = View::List;
         self.detail = None;
         self.picker = None;
@@ -683,6 +688,7 @@ impl HudPanel {
         }
         self.view = View::Module(m);
         self.searching = false;
+        self.rows_keys = false;
         self.picker = None;
         let module = &self.spec.modules[m];
         let mut rows = vec![SettingSpec {
@@ -710,6 +716,7 @@ impl HudPanel {
     pub fn show_group(&mut self, count: usize, spread: bool, fonts: &Fonts) {
         self.view = View::Group(count, spread);
         self.searching = false;
+        self.rows_keys = false;
         self.detail = None;
         self.picker = None;
         self.name_view(fonts);
@@ -830,12 +837,44 @@ impl HudPanel {
     /// The search field lets go of the focus (a click elsewhere).
     pub fn blur(&mut self) {
         self.searching = false;
+        self.unfocus_rows();
+    }
+
+    /// The module's rows take the keys, the first one focused (the panel shown); whether
+    /// a module's rows show.
+    pub fn focus_rows(&mut self) -> bool {
+        if !matches!(self.view, View::Module(_)) || self.detail.is_none() {
+            return false;
+        }
+        if self.hidden {
+            self.set_hidden(false);
+        }
+        self.searching = false;
+        self.rows_keys = true;
+        if let Some(d) = &mut self.detail {
+            d.focus(Some(0));
+        }
+        true
+    }
+
+    /// The module's rows let go of the keys.
+    fn unfocus_rows(&mut self) {
+        if std::mem::take(&mut self.rows_keys)
+            && let Some(d) = &mut self.detail
+        {
+            d.focus(None);
+        }
+    }
+
+    /// Whether the module's rows have the keys.
+    pub fn rows_focused(&self) -> bool {
+        self.rows_keys
     }
 
     /// Whether the keys are the panel's: the search field has the focus, or a colour
     /// picker shows.
     pub fn wants_keys(&self) -> bool {
-        self.searching || self.picker.is_some()
+        self.searching || self.picker.is_some() || self.rows_keys
     }
 
     /// Whether typed text is wanted (the search, a colour picker's hex field).
@@ -1208,6 +1247,28 @@ impl HudPanel {
             };
             let e = picker.key(key, down)?;
             return self.picker_event(e);
+        }
+        if self.rows_keys {
+            let View::Module(m) = self.view else {
+                self.rows_keys = false;
+                return None;
+            };
+            if key == HubKey::Back {
+                if down {
+                    self.unfocus_rows();
+                }
+                return None;
+            }
+            let rows = self.detail.as_mut()?;
+            let e = match key {
+                HubKey::Next | HubKey::Down => rows.key(Key::Next, down),
+                HubKey::Previous | HubKey::Up => rows.key(Key::Previous, down),
+                HubKey::Left if down => rows.adjust(-1),
+                HubKey::Right if down => rows.adjust(1),
+                HubKey::Activate => rows.key(Key::Activate, down),
+                _ => None,
+            }?;
+            return self.rows_event(m, e, Some(fonts));
         }
         if !self.searching || !down {
             return None;

@@ -16,8 +16,8 @@
 //! player's, kept in the settings ([`crate::settings::HudEditorOptions`]).
 //!
 //! Right Shift, while no binding is on that key, opens Ruthenium Options from the world
-//! (as its button on the Game Menu does from there) and closes it again, and closes the
-//! editor too.
+//! (as its button on the Game Menu does from there) and from the title, and closes it
+//! again, and closes the editor too.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -43,6 +43,7 @@ use ruthenium_ui::modern::{
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{GlyphAtlas, TextList};
 
+mod editor_menu;
 mod profiles;
 pub use profiles::profile_stem_ok;
 
@@ -55,7 +56,8 @@ use super::{
 
 /// SDL scancodes: the editor's own key, undo and redo, reset, search, the grid and the
 /// panel; Alt and Control.
-pub(super) const SCANCODE_RIGHT_SHIFT: u32 = 229;
+#[cfg(test)]
+const SCANCODE_RIGHT_SHIFT: u32 = 229;
 const SCANCODE_R: u32 = 21;
 /// Ruthenium Options' search: Ctrl+F finds it, Ctrl+A (`SCANCODE_A`, the menu's) selects
 /// its words, Ctrl+V pastes. In the HUD editor Ctrl+A selects every module, Ctrl+F the
@@ -176,6 +178,8 @@ pub(super) struct Mods {
     panel_busy: bool,
     /// The left button went down on the panel: it goes up there too.
     panel_pressed: bool,
+    /// The editor's menu, while it is open (the right button, the menu key).
+    context: Option<editor_menu::EditorMenu>,
     /// How much of the card shows: it fades while modules are dragged.
     bar_fade: Ease,
     /// The GUI's size in its units, as the last frame had it.
@@ -188,6 +192,9 @@ pub(super) struct Mods {
     /// Its key opened it from the world (not its button on the Game Menu): it closes
     /// into the world.
     hub_over_world: bool,
+    /// It was opened from the title (no world): it closes back there, and Edit HUD
+    /// can't be pressed. Set where it is opened, kept while a form stands over it.
+    pub(super) hub_from_title: bool,
     /// Its search's words while a form over it has the screen (it comes back with them).
     hub_query: String,
     /// The window's pixel and window sizes, as the last frame had them.
@@ -258,11 +265,13 @@ impl Mods {
             panel_follow: false,
             panel_busy: false,
             panel_pressed: false,
+            context: None,
             bar_fade: Ease { value: 1.0 },
             gui: [1.0, 1.0],
             editor_text: None,
             hub: None,
             hub_over_world: false,
+            hub_from_title: false,
             hub_query: String::new(),
             sizes: None,
             wheel: 0.0,
@@ -387,6 +396,11 @@ impl Mods {
             text.fade_from(from.1, self.bar_fade.value);
         }
         panel.draw(shapes, text, atlas, symbols);
+        if let Some(c) = &mut self.context {
+            c.menu.pointer(pointer);
+            c.menu.update(dt);
+            c.menu.draw(shapes, text, atlas);
+        }
         e
     }
 
@@ -822,7 +836,7 @@ impl Menu {
                     detail: "Move and resize what the modules show".into(),
                     control: ControlSpec::Button {
                         label: "Edit HUD".into(),
-                        enabled: true,
+                        enabled: !self.mods.hub_from_title,
                     },
                     value: 0,
                 }],
@@ -902,8 +916,15 @@ impl Menu {
             s.pause();
         }
         self.pause = None;
+        self.mods.hub_from_title = false;
         self.open_hub(scale, HubView::Modules);
         self.mods.hub_over_world = true;
+    }
+
+    /// Opens Ruthenium Options over the title, from its button or its key.
+    pub(super) fn open_hub_from_title(&mut self, scale: UiScale) {
+        self.mods.hub_from_title = true;
+        self.open_hub(scale, HubView::Modules);
     }
 
     /// Opens Ruthenium Options over the Game Menu.
@@ -916,6 +937,8 @@ impl Menu {
         }
         let mut hub = HubScreen::new(scale, &self.fonts, spec);
         hub.set_reduce_motion(self.settings.settings.reduce_motion);
+        // (Out of a world there is no HUD to edit.)
+        hub.set_edit_hud(!self.mods.hub_from_title);
         match view {
             HubView::Modules | HubView::Crowd => {}
             HubView::Settings => hub.show_tab(HubTab::Settings),
@@ -929,8 +952,8 @@ impl Menu {
         self.screen = Screen::Hub;
     }
 
-    /// Ruthenium Options closes: into the world if its key opened it there, else back to
-    /// the Game Menu.
+    /// Ruthenium Options closes: into the world if its key opened it there, back to the
+    /// title out of a session, else back to the Game Menu.
     fn close_hub(&mut self) {
         if self.mods.hub_over_world {
             self.enter_game();
@@ -938,7 +961,11 @@ impl Menu {
         }
         self.hub_gone();
         self.transition.change_screen();
-        self.screen = Screen::Paused;
+        self.screen = if self.mods.hub_from_title {
+            Screen::Title
+        } else {
+            Screen::Paused
+        };
     }
 
     /// Ruthenium Options is put away (it closed, or another screen took its place), and
@@ -986,9 +1013,12 @@ impl Menu {
                 self.mods.profile.state_mut(module).values[setting] = value;
                 self.mods.changed = Some(Instant::now());
             }
-            HubEvent::EditHud | HubEvent::Setting(SettingsEvent::Pressed { setting: EDIT_ROW }) => {
+            HubEvent::EditHud | HubEvent::Setting(SettingsEvent::Pressed { setting: EDIT_ROW })
+                if !self.mods.hub_from_title =>
+            {
                 self.open_hud_editor();
             }
+            HubEvent::EditHud => {}
             HubEvent::ColourUsed(c) => self.colour_used(c),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
@@ -1011,7 +1041,7 @@ impl Menu {
         clipboard: &dyn super::Clipboard,
     ) {
         // Its own key closes it, whatever shows in it.
-        if scancode == SCANCODE_RIGHT_SHIFT && self.options_key_free() {
+        if self.options_key(scancode) {
             if down && !repeat {
                 self.close_hub();
             }
@@ -1119,12 +1149,30 @@ impl Menu {
         }
     }
 
-    /// Whether Ruthenium Options' own key is free: no binding is on Right Shift.
-    pub(super) fn options_key_free(&self) -> bool {
-        self.binds()
-            .on(Key::scancode(SCANCODE_RIGHT_SHIFT))
-            .next()
-            .is_none()
+    /// Whether `scancode` is Ruthenium Options' key: its binding (Right Shift at
+    /// first), while none of the game's own bindings is on that key too.
+    pub(super) fn options_key(&self, scancode: u32) -> bool {
+        self.ruthenium_key(Action::RutheniumOptions, scancode)
+    }
+
+    /// Whether `scancode` is the HUD editor's key, likewise (none at first).
+    pub(super) fn hud_editor_key_is(&self, scancode: u32) -> bool {
+        self.ruthenium_key(Action::HudEditor, scancode)
+    }
+
+    /// Whether `scancode` is one of Ruthenium's own keys, `action`'s, and none of the
+    /// game's is on it: that key is the game's then. (The debug keys' own count only
+    /// with F3 held: they leave it free.)
+    fn ruthenium_key(&self, action: Action, scancode: u32) -> bool {
+        use ruthenium_sim::keybinds::Category;
+        let key = Key::scancode(scancode);
+        let binds = self.binds();
+        let games = |a: &Action| match a.category() {
+            Category::Ruthenium => false,
+            Category::Debug => matches!(a, Action::DebugOverlay | Action::DebugModifier),
+            _ => true,
+        };
+        binds.get(action) == key && !binds.on(key).any(|a| games(&a))
     }
 
     /// Opens the HUD editor over the world: the keys are let go and the mouse is free.
@@ -1165,6 +1213,7 @@ impl Menu {
         m.panel_follow = true;
         m.panel_busy = false;
         m.panel_pressed = false;
+        m.context = None;
         m.bar_fade = Ease { value: 1.0 };
         m.editor_text = None;
         m.wheel = 0.0;
@@ -1228,6 +1277,7 @@ impl Menu {
         m.bar = None;
         m.panel = None;
         m.panel_pressed = false;
+        m.context = None;
         m.editor_text = None;
         m.save();
     }
@@ -1248,7 +1298,12 @@ impl Menu {
             let (ux, uy) = scale.from_window(x, y, window, pixel);
             let card = self.mods.bar.as_ref().is_some_and(|b| b.covers(ux, uy));
             let panel = self.mods.panel.as_ref().is_some_and(|p| p.covers(ux, uy));
-            if card || panel {
+            let menu = self
+                .mods
+                .context
+                .as_ref()
+                .is_some_and(|c| c.menu.covers(ux, uy));
+            if card || panel || menu {
                 return None;
             }
         }
@@ -1262,10 +1317,13 @@ impl Menu {
         Some([gx as f32, gy as f32])
     }
 
-    /// A key went down or up in the editor. While the panel's search has the focus, or
-    /// a colour picker shows, the keys are theirs (Escape leaves the search, or closes
-    /// the picker). Else, as it goes down: Escape or Ruthenium Options' key closes the
-    /// editor, the arrows nudge the selected modules (further with Shift; by the grid's
+    /// A key went down or up in the editor. While the editor's menu is open, the keys
+    /// that move along it are its own. While the panel's search or a module's rows have
+    /// the focus, or a colour picker shows, the keys are theirs (Escape leaves the
+    /// search or the rows, or closes the picker). Else, as it goes down: Ruthenium
+    /// Options' key closes the editor, Escape lets go of the selection and then closes
+    /// it, Tab, Enter, Space, + and - and the menu key do what [`editor_menu`] says,
+    /// the arrows nudge the selected modules (further with Shift; by the grid's
     /// lines while it is on), Ctrl+Z takes a step back and Ctrl+Y or Ctrl+Shift+Z does it
     /// again, R puts the selected modules back where they stand by default, Ctrl+A
     /// selects every module shown, Ctrl+F goes to the search, G turns the grid on or
@@ -1278,7 +1336,10 @@ impl Menu {
         shift: bool,
         shortcut: bool,
     ) {
-        let own_key = scancode == SCANCODE_RIGHT_SHIFT && self.options_key_free();
+        let own_key = self.options_key(scancode) || self.hud_editor_key_is(scancode);
+        if !own_key && self.hud_editor_menu_key(scancode, down, repeat, shift) {
+            return;
+        }
         if let Some(panel) = self.mods.panel.as_mut().filter(|p| p.wants_keys())
             && !own_key
         {
@@ -1307,8 +1368,20 @@ impl Menu {
         if !down {
             return;
         }
-        if !repeat && (scancode == SCANCODE_ESCAPE || own_key) {
+        if !repeat && own_key {
             self.close_hud_editor();
+            return;
+        }
+        // Escape lets go of the selection first.
+        if !repeat && scancode == SCANCODE_ESCAPE {
+            if self.mods.editor.selection().is_empty() {
+                self.close_hud_editor();
+            } else {
+                self.mods.editor.select(&[]);
+            }
+            return;
+        }
+        if self.hud_editor_more_keys(scancode, repeat, shift, shortcut) {
             return;
         }
         match scancode {
@@ -1483,6 +1556,10 @@ impl Menu {
     /// pointer (else the selected ones) grows or shrinks a step a notch, a finer one with
     /// Control.
     pub(super) fn hud_editor_wheel(&mut self, notches: f32) {
+        // (The menu goes, and the wheel does nothing else.)
+        if self.mods.context.take().is_some() {
+            return;
+        }
         let over_panel = self.hud_editor_pointer().is_some_and(|(x, y)| {
             let busy = self.mods.editor.dragging() || self.mods.editor.selecting();
             !busy && self.mods.panel.as_ref().is_some_and(|p| p.covers(x, y))
@@ -1514,9 +1591,12 @@ impl Menu {
     /// A mouse button (SDL's numbering) went down or up in the editor, the pointer at
     /// `(ux, uy)` in UI units: the left one presses the panel's controls and the card's
     /// pills, picks modules up (Shift: adds them to the selection or takes them away)
-    /// and draws a marquee from empty space; the right one turns the module under the
-    /// pointer on or off.
+    /// and draws a marquee from empty space; the right one opens the editor's menu
+    /// ([`editor_menu`]). While the menu is open, the left button is its own.
     pub(super) fn hud_editor_button(&mut self, button: u8, down: bool, ux: f32, uy: f32) {
+        if button == 1 && self.hud_editor_menu_button(down, ux, uy) {
+            return;
+        }
         let point = self.hud_editor_point();
         let add = self.held_any(&SHIFT);
         let m = &mut self.mods;
@@ -1573,9 +1653,11 @@ impl Menu {
                     None => {}
                 }
             }
+            // The menu, for the module under the pointer or the editor's own (not over
+            // the card or the panel).
             (3, true) if point.is_some() => {
-                m.editor.toggle(point, &m.layout, &mut m.profile);
-                m.changed = Some(Instant::now());
+                m.context = None;
+                self.hud_editor_menu_open(Some((ux, uy)), point);
             }
             _ => {}
         }
@@ -2563,6 +2645,184 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_works_without_a_mouse() {
+        let mut m = menu();
+        let fps = by_id("fps").unwrap();
+        m.mods.profile.state_mut(fps).enabled = true;
+        m.open_hud_editor();
+        frame(&mut m);
+        // Tab and Shift+Tab go through the modules one by one.
+        key(&mut m, SCANCODE_TAB, false, false);
+        let first = m.mods.editor.selected().unwrap();
+        key(&mut m, SCANCODE_TAB, false, false);
+        assert_ne!(m.mods.editor.selected(), Some(first));
+        key(&mut m, SCANCODE_TAB, true, false);
+        assert_eq!(m.mods.editor.selected(), Some(first));
+        m.mods.editor.select(&[fps]);
+        frame(&mut m);
+        // + and - make it larger and smaller, as one step back.
+        let scale = |m: &Menu| m.mods.profile.state(fps).placement.scale;
+        key(&mut m, 46, false, false);
+        key(&mut m, 46, false, false);
+        assert!((scale(&m) - 1.1).abs() < 1e-4, "{}", scale(&m));
+        key(&mut m, 45, false, false);
+        assert!((scale(&m) - 1.05).abs() < 1e-4);
+        key(&mut m, SCANCODE_Z, false, true);
+        assert_eq!(scale(&m), 1.0);
+        // Space hides it and shows it again.
+        key(&mut m, SCANCODE_SPACE, false, false);
+        assert!(!m.mods.profile.state(fps).enabled);
+        key(&mut m, SCANCODE_SPACE, false, false);
+        assert!(m.mods.profile.state(fps).enabled);
+        // Enter: its rows on the panel take the keys (the panel shown); Enter on Show
+        // hides it, Down goes on to its settings.
+        m.hud_editor_panel_event(HudPanelEvent::Shown(false));
+        m.mods.panel.as_mut().unwrap().set_hidden(true);
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(panel(&m).rows_focused() && !panel(&m).hidden());
+        assert_eq!(panel(&m).module(), Some(fps));
+        assert!(m.settings.settings.hud_editor.panel);
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(!m.mods.profile.state(fps).enabled);
+        key(&mut m, SCANCODE_DOWN, false, false);
+        assert_eq!(panel(&m).rows().unwrap().focused(), Some(1));
+        // Escape leaves the rows, then lets go of the module, then closes the editor.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(!panel(&m).rows_focused() && m.mods.editor.selected() == Some(fps));
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::HudEditor) && m.mods.editor.selection().is_empty());
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(!matches!(m.screen, Screen::HudEditor));
+    }
+
+    #[test]
+    fn the_right_button_and_the_menu_key_open_the_editor_s_menu() {
+        use editor_menu::EditorItem;
+        let mut m = menu();
+        let fps = by_id("fps").unwrap();
+        m.mods.profile.state_mut(fps).enabled = true;
+        m.open_hud_editor();
+        frame(&mut m);
+        // On a module: what can be done to it, its key beside each.
+        point(&mut m, 10.0, 8.0);
+        m.other_mouse_button(3, true);
+        let c = m.mods.context.as_ref().unwrap();
+        assert_eq!(m.mods.editor.selected(), Some(fps));
+        assert_eq!(
+            c.items,
+            [
+                EditorItem::Toggle,
+                EditorItem::Settings,
+                EditorItem::Larger,
+                EditorItem::Smaller,
+                EditorItem::Reset
+            ]
+        );
+        // Larger, by the pointer.
+        let row = c.menu.row_rect(2);
+        click_ui(&mut m, row);
+        assert!(m.mods.context.is_none());
+        assert!((m.mods.profile.state(fps).placement.scale - 1.05).abs() < 1e-4);
+        // A press off the menu closes it and does nothing else.
+        m.other_mouse_button(3, true);
+        let r = m.mods.context.as_ref().unwrap().menu.rect();
+        m.hud_editor_button(1, true, r.x - 20.0, r.y);
+        m.hud_editor_button(1, false, r.x - 20.0, r.y);
+        assert!(m.mods.context.is_none() && !m.mods.editor.dragging());
+        assert_eq!(m.mods.editor.selected(), Some(fps));
+        // Shift+F10 with it selected: the same menu, its first row focused; Escape
+        // closes the menu, not the editor.
+        key(&mut m, 67, true, false);
+        let c = m.mods.context.as_ref().unwrap();
+        assert_eq!(
+            (c.items[0], c.menu.focused()),
+            (EditorItem::Toggle, Some(0))
+        );
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(m.mods.context.is_none() && matches!(m.screen, Screen::HudEditor));
+        assert_eq!(m.mods.editor.selected(), Some(fps));
+        // Nothing selected, the menu key: the editor's own; Down and Enter turn the grid
+        // on.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        key(&mut m, 101, false, false);
+        let c = m.mods.context.as_ref().unwrap();
+        assert_eq!(
+            c.items[..3],
+            [EditorItem::SelectAll, EditorItem::Grid, EditorItem::Panel]
+        );
+        key(&mut m, SCANCODE_DOWN, false, false);
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert!(m.mods.context.is_none() && m.settings.settings.hud_editor.grid);
+        // The wheel closes it too; Undo there takes the step back.
+        key(&mut m, 101, false, false);
+        m.hud_editor_wheel(1.0);
+        assert!(m.mods.context.is_none());
+        key(&mut m, 101, false, false);
+        let undo = m
+            .mods
+            .context
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| *i == EditorItem::Undo)
+            .unwrap();
+        for _ in 0..undo {
+            key(&mut m, SCANCODE_DOWN, false, false);
+        }
+        key(&mut m, SCANCODE_RETURN, false, false);
+        assert_eq!(m.mods.profile.state(fps).placement.scale, 1.0);
+        // Drawn over the rest.
+        key(&mut m, 101, false, false);
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        let pointer = m.hud_editor_pointer();
+        m.mods
+            .draw_hud_editor(pointer, 1.0, (None, &m.fonts), None, &mut shapes, &mut text);
+        let menu = m.mods.context.as_ref().unwrap().menu.rect();
+        let last = shapes.shapes().last().unwrap().rect;
+        assert!(last[0] >= menu.x * m.scale.unwrap().px - 1.0);
+    }
+
+    #[test]
+    fn the_hud_editor_s_key_opens_and_closes_it_once_bound() {
+        let mut m = menu();
+        // Unbound at first: nothing. (H is F3+H's too, which leaves it free.)
+        assert!(!m.hud_editor_key_is(SCANCODE_H));
+        m.settings
+            .settings
+            .keys
+            .set(Action::HudEditor, Key::scancode(SCANCODE_H));
+        m.key(SCANCODE_H, true, false, false, false, &NoClipboard);
+        m.key(SCANCODE_H, false, false, false, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::HudEditor));
+        key(&mut m, SCANCODE_H, false, false);
+        assert!(matches!(m.screen, Screen::Game));
+        // A game's binding on the same key: the key is the game's.
+        m.settings
+            .settings
+            .keys
+            .set(Action::Inventory, Key::scancode(SCANCODE_H));
+        assert!(!m.hud_editor_key_is(SCANCODE_H));
+        // Ruthenium Options' key can move too (to K, which nothing else has).
+        const SCANCODE_K: u32 = 14;
+        m.settings
+            .settings
+            .keys
+            .set(Action::RutheniumOptions, Key::scancode(SCANCODE_K));
+        assert!(m.options_key(SCANCODE_K) && !m.options_key(SCANCODE_RIGHT_SHIFT));
+        key(&mut m, SCANCODE_K, false, false);
+        assert!(matches!(m.screen, Screen::Hub));
+        key(&mut m, SCANCODE_K, false, false);
+        assert!(matches!(m.screen, Screen::Game));
+        // G is the game's (Quick Actions): not there.
+        m.settings
+            .settings
+            .keys
+            .set(Action::RutheniumOptions, Key::scancode(SCANCODE_G));
+        assert!(!m.options_key(SCANCODE_G));
+    }
+
+    #[test]
     fn every_module_s_rows_fit_the_panel() {
         let mut m = menu();
         m.open_hud_editor();
@@ -2792,11 +3052,14 @@ mod tests {
         frame(&mut m);
         let on_hud = MODULES.iter().filter(|m| m.on_hud()).count();
         assert_eq!(m.mods.layout.placed.len(), on_hud);
-        // The right button turns the module under the pointer on (it is off at first).
+        // The right button opens the menu for the module under the pointer: its first
+        // row shows it (it is off at first).
         point(&mut m, 10.0, 8.0);
         m.other_mouse_button(3, true);
         m.other_mouse_button(3, false);
-        assert!(m.mods.profile.state(fps).enabled);
+        let row = m.mods.context.as_ref().unwrap().menu.row_rect(0);
+        click_ui(&mut m, row);
+        assert!(m.mods.profile.state(fps).enabled && m.mods.context.is_none());
         // Picked up six units into it and let go near the lower left corner: it is
         // placed from there. ("240 FPS" is 48 by 12.)
         left(&mut m, true);
@@ -2848,7 +3111,10 @@ mod tests {
         );
         key(&mut m, SCANCODE_Z, false, true);
         let kept = m.mods.profile.clone();
-        // Escape closes it: back in the world, the profile in its file.
+        // Escape lets go of the selection, then closes it: back in the world, the
+        // profile in its file.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::HudEditor) && m.mods.editor.selection().is_empty());
         key(&mut m, SCANCODE_ESCAPE, false, false);
         assert!(matches!(m.screen, Screen::Game) && m.mods.bar.is_none());
         let text = std::fs::read_to_string(&path).unwrap();
@@ -2945,7 +3211,7 @@ mod tests {
         left(&mut m, false);
         assert_eq!(m.mods.editor.selected(), None);
         m.other_mouse_button(3, true);
-        assert!(!m.mods.profile.state(fps).enabled);
+        assert!(!m.mods.profile.state(fps).enabled && m.mods.context.is_none());
         // Reset All: back where it stands by default, in one step.
         let bar = m.mods.bar.as_ref().unwrap();
         let (reset, done) = (bar.button_rect(0), bar.button_rect(1));
@@ -3233,6 +3499,51 @@ mod tests {
         assert_eq!(m.settings.settings.recent_colours, [grey]);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(Profile::parse(&text).as_ref(), Ok(&m.mods.profile));
+    }
+
+    #[test]
+    fn ruthenium_options_opens_from_the_title_and_closes_back_to_it() {
+        let mut m = menu();
+        m.screen = Screen::Title;
+        m.act(Button::RutheniumOptions, None, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub) && !m.game_menu_open());
+        // No world: Edit HUD and the Settings tab's row do nothing.
+        let edit = m.mods.hub.as_ref().unwrap().edit_rect();
+        m.hub_button(true, edit.x + 4.0, edit.y + 4.0);
+        m.hub_button(false, edit.x + 4.0, edit.y + 4.0);
+        m.hub_event(HubEvent::Setting(SettingsEvent::Pressed {
+            setting: EDIT_ROW,
+        }));
+        assert!(matches!(m.screen, Screen::Hub) && m.mods.bar.is_none());
+        assert!(matches!(
+            &m.hub_spec().settings[0].settings[0].control,
+            ruthenium_ui::modern::ControlSpec::Button { enabled: false, .. }
+        ));
+        // Escape (and Done) go back to the title.
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Title) && m.mods.hub.is_none());
+        // Its key opens it there and closes it again; a module's words typed in a form
+        // come back to it, and it still closes to the title.
+        key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
+        assert!(matches!(m.screen, Screen::Hub));
+        let nick = by_id("nick_hider").unwrap();
+        m.mod_text_open(nick, 0);
+        assert!(!m.game_menu_open());
+        m.act(Button::Cancel, None, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub) && m.mods.hub_from_title);
+        key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
+        assert!(matches!(m.screen, Screen::Title) && m.mods.hub.is_none());
+        // From the Game Menu, Edit HUD works again and it goes back there.
+        m.screen = Screen::Paused;
+        m.act(Button::Settings, None, &NoClipboard);
+        assert!(m.game_menu_open() && !m.mods.hub_from_title);
+        key(&mut m, SCANCODE_ESCAPE, false, false);
+        assert!(matches!(m.screen, Screen::Paused));
+        m.act(Button::Settings, None, &NoClipboard);
+        let edit = m.mods.hub.as_ref().unwrap().edit_rect();
+        m.hub_button(true, edit.x + 4.0, edit.y + 4.0);
+        m.hub_button(false, edit.x + 4.0, edit.y + 4.0);
+        assert!(matches!(m.screen, Screen::HudEditor));
     }
 
     #[test]

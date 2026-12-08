@@ -503,10 +503,16 @@ pub enum Action {
     DebugImprovedTransparency,
     /// Ruthenium's own, after the game's: the Zoom module's key, held.
     Zoom,
+    /// Ruthenium Options' key (Right Shift): opens the window from the world and the
+    /// title, and closes it and the HUD editor.
+    RutheniumOptions,
+    /// The HUD editor's key (none at first): opens the editor from the world and closes
+    /// it.
+    HudEditor,
 }
 
 /// How many mappings there are.
-pub const COUNT: usize = 63;
+pub const COUNT: usize = 65;
 /// How many of them are the game's (the first ones, in `options.txt`'s order); the rest
 /// are Ruthenium's own, which vanilla's files and text know nothing of.
 pub const VANILLA_COUNT: usize = 62;
@@ -686,6 +692,19 @@ const MAPPINGS: [Mapping; COUNT] = [
     ),
     // C, as zoom mods have it (no vanilla binding is on it by default).
     m("key.ruthenium.zoom", C::Ruthenium, K(6), "Zoom"),
+    // Right Shift, as mod menus have it.
+    m(
+        "key.ruthenium.options",
+        C::Ruthenium,
+        K(229),
+        "Ruthenium Options",
+    ),
+    m(
+        "key.ruthenium.hud_editor",
+        C::Ruthenium,
+        Key::UNBOUND,
+        "Edit HUD",
+    ),
 ];
 
 impl Action {
@@ -754,6 +773,8 @@ impl Action {
         Action::DebugLightmapTexture,
         Action::DebugImprovedTransparency,
         Action::Zoom,
+        Action::RutheniumOptions,
+        Action::HudEditor,
     ];
 
     /// The Controls list's order: by heading, then by `order`, then by the names
@@ -821,6 +842,8 @@ impl Action {
         Action::DebugFpsCharts,
         Action::DebugNetworkCharts,
         Action::DebugLightmapTexture,
+        Action::HudEditor,
+        Action::RutheniumOptions,
         Action::Zoom,
     ];
 
@@ -1284,6 +1307,8 @@ mod tests {
             assert!(Action::SORTED[VANILLA_COUNT..].contains(&a));
         }
         assert_eq!(Action::Zoom.default_key(), Key::Keyboard(6));
+        assert_eq!(Action::RutheniumOptions.default_key(), Key::Keyboard(229));
+        assert!(Action::HudEditor.default_key().is_unbound());
         // Headings come in their order, each once.
         let mut seen: Vec<Category> = Vec::new();
         for a in Action::SORTED {

@@ -27,7 +27,7 @@ use ruthenium_ui::hud::HudExtras;
 
 use crate::layout::{Layout, Placed};
 use crate::module::{MODULES, Measure};
-use crate::place::{Placement, Rect};
+use crate::place::{Placement, Rect, SCALE_MIN, clamp_scale};
 use crate::profile::{ModuleState, Profile};
 use crate::snap::{Guide, snap};
 
@@ -115,6 +115,20 @@ impl Marquee {
     }
 }
 
+/// A module being resized by its handle: the corner across from the handle stays where
+/// it is.
+#[derive(Debug, Clone, PartialEq)]
+struct Resize {
+    module: usize,
+    /// The corner that stays, and which way the handle is from it (1 or -1 across and
+    /// down).
+    fixed: [f32; 2],
+    way: [f32; 2],
+    /// Its size at a scale of 1.
+    size: [f32; 2],
+    before: ModuleState,
+}
+
 /// How selected modules are lined up: by their left edges, their middles across or
 /// their right edges, or by their tops, their middles down or their bottoms, at those of
 /// the box round them.
@@ -146,6 +160,9 @@ const UNDO_STEPS: usize = 200;
 const NUDGE: f32 = 1.0;
 const NUDGE_FAR: f32 = 10.0;
 const GRID_FAR: f32 = 4.0;
+/// The resize handle's side in GUI units, and how far round it a press still takes it.
+const HANDLE: f32 = 5.0;
+const HANDLE_REACH: f32 = 1.5;
 
 const OUTLINE: u32 = 0x66FF_FFFF;
 const OUTLINE_HOVERED: u32 = 0xCCFF_FFFF;
@@ -157,6 +174,7 @@ const MARQUEE_FILL: u32 = 0x1CD1_DEFF;
 const LABEL: u32 = 0xFFFF_FFFF;
 const LABEL_FAINT: u32 = 0xFFAA_AAAA;
 const LABEL_GROUND: u32 = 0xC000_0000;
+const HANDLE_GROUND: u32 = 0xE01A_1E2E;
 
 /// See the module docs.
 #[derive(Debug, Clone, Default)]
@@ -166,6 +184,9 @@ pub struct Editor {
     hovered: Option<usize>,
     drag: Option<Drag>,
     marquee: Option<Marquee>,
+    resize: Option<Resize>,
+    /// The pointer is over the resize handle.
+    handle_hovered: bool,
     guides: Vec<Guide>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -203,6 +224,24 @@ fn touches(a: Rect, b: Rect) -> bool {
     a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
 }
 
+/// Which way a module's resize handle is from its middle: toward the screen's middle,
+/// where there is room to grow (1 or -1 across and down).
+fn handle_way(r: Rect, screen: [f32; 2]) -> [f32; 2] {
+    let c = r.centre();
+    [
+        if c[0] <= 0.5 * screen[0] { 1.0 } else { -1.0 },
+        if c[1] <= 0.5 * screen[1] { 1.0 } else { -1.0 },
+    ]
+}
+
+/// The corner of `r` that way (1: right or bottom).
+fn corner(r: Rect, way: [f32; 2]) -> [f32; 2] {
+    [
+        if way[0] > 0.0 { r.right() } else { r.x },
+        if way[1] > 0.0 { r.bottom() } else { r.y },
+    ]
+}
+
 impl Editor {
     pub fn new() -> Editor {
         Editor::default()
@@ -233,6 +272,48 @@ impl Editor {
         }
     }
 
+    /// Tab: the next module laid out (`forwards` false: the one before), in reading
+    /// order (by its top, then its left), selected alone; the first (or the last) when
+    /// none is selected.
+    pub fn select_next(&mut self, forwards: bool, layout: &Layout) {
+        if self.dragging() || self.marquee.is_some() || layout.placed.is_empty() {
+            return;
+        }
+        let mut order: Vec<&Placed> = layout.placed.iter().collect();
+        order.sort_by(|a, b| (a.rect.y.total_cmp(&b.rect.y)).then(a.rect.x.total_cmp(&b.rect.x)));
+        let n = order.len();
+        let at = self
+            .selected
+            .last()
+            .and_then(|m| order.iter().position(|p| p.module == *m));
+        let to = match (at, forwards) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(k), true) => (k + 1) % n,
+            (Some(k), false) => (k + n - 1) % n,
+        };
+        self.select(&[order[to].module]);
+    }
+
+    /// The right button at `point` (`None`: the menu key) opens a menu: a module there
+    /// that is not selected is selected alone. Whether the menu is the selection's (the
+    /// pointer is on a module, or a key opened it with something selected), else the
+    /// editor's own.
+    pub fn menu_target(&mut self, point: Option<[f32; 2]>, layout: &Layout) -> bool {
+        if self.dragging() || self.marquee.is_some() {
+            return false;
+        }
+        match point.and_then(|p| at(layout, p)) {
+            Some(m) => {
+                if !self.selected.contains(&m) {
+                    self.select(&[m]);
+                }
+                true
+            }
+            None => point.is_none() && !self.selected.is_empty(),
+        }
+    }
+
     /// Selects every module laid out.
     pub fn select_all(&mut self, layout: &Layout) {
         if self.drag.is_none() {
@@ -241,8 +322,14 @@ impl Editor {
         }
     }
 
+    /// Modules are held: dragged, or one resized by its handle.
     pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.resize.is_some()
+    }
+
+    /// A module is being resized by its handle.
+    pub fn resizing(&self) -> bool {
+        self.resize.is_some()
     }
 
     /// A marquee is being drawn.
@@ -253,6 +340,43 @@ impl Editor {
     /// The marquee being drawn, if one is.
     pub fn marquee(&self) -> Option<Rect> {
         self.marquee.as_ref().map(Marquee::rect)
+    }
+
+    /// The selected module's resize handle, when one module alone is selected and
+    /// nothing else is under way: the module, and where the handle is (a square on its
+    /// corner toward the screen's middle).
+    pub fn handle(&self, layout: &Layout) -> Option<(usize, Rect)> {
+        if self.drag.is_some() || self.marquee.is_some() {
+            return None;
+        }
+        let m = self.resize.as_ref().map(|r| r.module).or(self.selected())?;
+        let p = layout.placed.iter().find(|p| p.module == m)?;
+        let [x, y] = corner(p.rect, handle_way(p.rect, layout.screen));
+        let half = 0.5 * HANDLE;
+        Some((
+            m,
+            Rect {
+                x: x - half,
+                y: y - half,
+                w: HANDLE,
+                h: HANDLE,
+            },
+        ))
+    }
+
+    /// Whether `point` takes the resize handle.
+    fn on_handle(&self, point: [f32; 2], layout: &Layout) -> Option<usize> {
+        let (m, r) = self.handle(layout)?;
+        let near = point[0] >= r.x - HANDLE_REACH
+            && point[0] <= r.right() + HANDLE_REACH
+            && point[1] >= r.y - HANDLE_REACH
+            && point[1] <= r.bottom() + HANDLE_REACH;
+        near.then_some(m)
+    }
+
+    /// Whether the pointer is over the resize handle (or resizing by it).
+    pub fn over_handle(&self) -> bool {
+        self.handle_hovered || self.resize.is_some()
     }
 
     /// The grid's lines `size` GUI units apart (`None`: no grid).
@@ -365,12 +489,31 @@ impl Editor {
             .collect()
     }
 
-    /// The button went down at `point` (`add`: with Shift). On a module, it is selected
+    /// The button went down at `point` (`add`: with Shift). On the selected module's
+    /// handle, it is resized (see [`Self::pointer_moved`]). On a module, it is selected
     /// (Shift: added, or taken away if it was) and what is selected is picked up; on
     /// nothing, a marquee starts, and without Shift nothing is selected any more.
     pub fn pointer_down(&mut self, point: [f32; 2], add: bool, profile: &Profile, layout: &Layout) {
         self.open = false;
         self.marquee = None;
+        // The selected module's handle resizes it.
+        if !add
+            && self.drag.is_none()
+            && let Some(m) = self.on_handle(point, layout)
+            && let Some(p) = layout.placed.iter().find(|p| p.module == m)
+            && p.size[0] > 0.0
+            && p.size[1] > 0.0
+        {
+            let way = handle_way(p.rect, layout.screen);
+            self.resize = Some(Resize {
+                module: m,
+                fixed: corner(p.rect, [-way[0], -way[1]]),
+                way,
+                size: p.size,
+                before: profile.state(m).clone(),
+            });
+            return;
+        }
         let Some(module) = at(layout, point) else {
             if !add {
                 self.selected.clear();
@@ -424,6 +567,41 @@ impl Editor {
     ) {
         self.guides.clear();
         self.hovered = point.and_then(|p| at(layout, p));
+        self.handle_hovered = point.is_some_and(|p| self.on_handle(p, layout).is_some());
+        if let (Some(r), Some(point)) = (&self.resize, point) {
+            // As large as reaches the pointer from the corner that stays, either way,
+            // in steps of a hundredth, and no larger than the screen has room for.
+            let reach = [
+                ((point[0] - r.fixed[0]) * r.way[0]).max(0.0),
+                ((point[1] - r.fixed[1]) * r.way[1]).max(0.0),
+            ];
+            let room = |k: usize| {
+                let room = if r.way[k] > 0.0 {
+                    layout.screen[k] - r.fixed[k]
+                } else {
+                    r.fixed[k]
+                };
+                room / r.size[k]
+            };
+            let wanted = (reach[0] / r.size[0]).max(reach[1] / r.size[1]);
+            let scale = clamp_scale((wanted * 100.0).round() / 100.0).min(room(0).min(room(1)));
+            let scale = scale.max(SCALE_MIN.min(room(0).min(room(1))));
+            let (w, h) = (r.size[0] * scale, r.size[1] * scale);
+            let at = [
+                if r.way[0] > 0.0 {
+                    r.fixed[0]
+                } else {
+                    r.fixed[0] - w
+                },
+                if r.way[1] > 0.0 {
+                    r.fixed[1]
+                } else {
+                    r.fixed[1] - h
+                },
+            ];
+            profile.state_mut(r.module).placement = Placement::at(at, r.size, scale, layout.screen);
+            return;
+        }
         if let (Some(m), Some(point)) = (&mut self.marquee, point) {
             m.to = point;
             let area = m.rect();
@@ -495,6 +673,11 @@ impl Editor {
     pub fn pointer_up(&mut self, profile: &Profile) {
         self.guides.clear();
         self.marquee = None;
+        if let Some(r) = self.resize.take() {
+            self.record(Kind::Scale, vec![(r.module, r.before)], profile);
+            self.open = false;
+            return;
+        }
         if let Some(drag) = self.drag.take() {
             if !drag.moved
                 && let Some(m) = drag.clicked
@@ -517,6 +700,9 @@ impl Editor {
         self.guides.clear();
         if let Some(m) = self.marquee.take() {
             self.selected = m.base;
+        }
+        if let Some(r) = self.resize.take() {
+            *profile.state_mut(r.module) = r.before;
         }
         if let Some(drag) = self.drag.take() {
             for held in drag.held {
@@ -546,7 +732,7 @@ impl Editor {
         layout: &Layout,
         profile: &mut Profile,
     ) {
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let modules = self.targets(point, layout);
@@ -578,7 +764,7 @@ impl Editor {
 
     /// Moves the selected modules by so many units together, as far as the screen goes.
     pub fn nudge(&mut self, dx: f32, dy: f32, layout: &Layout, profile: &mut Profile) {
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let places = self.places(layout, profile);
@@ -636,7 +822,7 @@ impl Editor {
     /// Turns the module at `point` on or off, or every one selected when it is one of
     /// them or there is none: all as the first is not.
     pub fn toggle(&mut self, point: Option<[f32; 2]>, layout: &Layout, profile: &mut Profile) {
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let modules = self.targets(point, layout);
@@ -658,7 +844,7 @@ impl Editor {
 
     /// Puts the selected modules back where they stand by default, at their own size.
     pub fn reset(&mut self, profile: &mut Profile) {
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let modules = self.selected.clone();
@@ -672,7 +858,7 @@ impl Editor {
 
     /// Puts every module back where it stands by default, at its own size: one step.
     pub fn reset_all(&mut self, profile: &mut Profile) {
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let modules: Vec<usize> = (0..MODULES.len()).collect();
@@ -690,7 +876,7 @@ impl Editor {
         let Some(b) = bounds(placed.iter().map(|p| p.rect)).filter(|_| placed.len() >= 2) else {
             return;
         };
-        if self.drag.is_some() {
+        if self.dragging() {
             return;
         }
         let modules: Vec<usize> = placed.iter().map(|p| p.module).collect();
@@ -723,7 +909,7 @@ impl Editor {
     /// last stay where they are. Three or more.
     pub fn distribute(&mut self, across: bool, layout: &Layout, profile: &mut Profile) {
         let mut placed = self.placed(layout);
-        if placed.len() < 3 || self.drag.is_some() {
+        if placed.len() < 3 || self.dragging() {
             return;
         }
         let along = |r: &Rect| if across { (r.x, r.w) } else { (r.y, r.h) };
@@ -777,7 +963,7 @@ impl Editor {
     /// Takes the last step back, selecting what was selected when it was taken; whether
     /// there was one.
     pub fn undo(&mut self, profile: &mut Profile) -> bool {
-        if self.drag.is_some() {
+        if self.dragging() {
             return false;
         }
         self.open = false;
@@ -795,7 +981,7 @@ impl Editor {
     /// Does the step last taken back again, selecting what was selected when it was
     /// taken; whether there was one.
     pub fn redo(&mut self, profile: &mut Profile) -> bool {
-        if self.drag.is_some() {
+        if self.dragging() {
             return false;
         }
         self.open = false;
@@ -861,6 +1047,22 @@ impl Editor {
         }
         for p in self.placed(layout) {
             outline(out, p.rect, OUTLINE_SELECTED);
+        }
+        // The handle: a dark square in a light ring, lit under the pointer.
+        if let Some((_, r)) = self.handle(layout) {
+            let ring = if self.over_handle() {
+                OUTLINE_HOVERED | 0xFF00_0000
+            } else {
+                OUTLINE_SELECTED
+            };
+            out.fill(r.x, r.y, r.right(), r.bottom(), ring);
+            out.fill(
+                r.x + line,
+                r.y + line,
+                r.right() - line,
+                r.bottom() - line,
+                HANDLE_GROUND,
+            );
         }
         if let Some(r) = self.marquee() {
             out.fill(r.x, r.y, r.right(), r.bottom(), MARQUEE_FILL);
@@ -1008,6 +1210,89 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_module_s_corner_resizes_it_from_the_corner_across() {
+        let (mut e, mut p) = (Editor::new(), profile());
+        // No handle until one module alone is selected.
+        assert_eq!(e.handle(&layout(&p)), None);
+        drag(&mut e, &mut p, [105.0, 105.0], [105.0, 105.0], true);
+        // Up and left of the middle: its handle is on its lower right corner.
+        let (m, h) = e.handle(&layout(&p)).unwrap();
+        assert_eq!((m, h.centre()), (0, [140.0, 112.0]));
+        // Dragged out: twice as large, the upper left corner where it was.
+        e.pointer_down([141.0, 113.0], false, &p, &layout(&p));
+        assert!(e.dragging() && e.resizing());
+        e.pointer_moved(Some([180.0, 100.0]), false, 3.0, &layout(&p), &mut p);
+        let r = rect(&p, 0);
+        assert_eq!((r.x, r.y, r.w, r.h), (100.0, 100.0, 80.0, 24.0));
+        // Further down than across: the height decides.
+        e.pointer_moved(Some([150.0, 136.0]), false, 3.0, &layout(&p), &mut p);
+        assert_eq!(p.state(0).placement.scale, 3.0);
+        e.pointer_moved(Some([180.0, 112.0]), false, 3.0, &layout(&p), &mut p);
+        e.pointer_up(&p);
+        assert!(!e.dragging());
+        assert_eq!(p.state(0).placement.scale, 2.0);
+        // One step back, whatever it went through.
+        e.undo(&mut p);
+        assert_eq!(p.state(0).placement.scale, 1.0);
+        assert_eq!((rect(&p, 0).x, rect(&p, 0).y), (100.0, 100.0));
+        // Down and right of the middle: the upper left corner, and the lower right stays.
+        drag(&mut e, &mut p, [305.0, 205.0], [305.0, 205.0], true);
+        let (_, h) = e.handle(&layout(&p)).unwrap();
+        assert_eq!(h.centre(), [300.0, 200.0]);
+        e.pointer_down([300.0, 200.0], false, &p, &layout(&p));
+        e.pointer_moved(Some([330.0, 211.0]), false, 3.0, &layout(&p), &mut p);
+        let r = rect(&p, 1);
+        assert_eq!((r.right(), r.bottom(), r.w), (340.0, 212.0, 20.0));
+        // Never past the screen's edge: no larger than there is room for.
+        e.pointer_moved(Some([-500.0, -500.0]), false, 3.0, &layout(&p), &mut p);
+        assert_eq!(p.state(1).placement.scale, 3.0);
+        // Let go of (the window lost the focus): as it was.
+        e.cancel(&mut p);
+        assert_eq!(p.state(1).placement.scale, 1.0);
+        // Another module's corner is that module's, picked up.
+        e.select(&[0]);
+        e.pointer_down([300.0, 200.0], false, &p, &layout(&p));
+        assert!(!e.resizing() && e.dragging() && e.selected() == Some(1));
+        e.pointer_up(&p);
+        // Drawn while one is selected: a square at the corner.
+        let mut marks = HudExtras::new();
+        e.draw(&layout(&p), 2.0, &Sixes, &mut marks);
+        assert!(marks.quads().iter().any(|q| q.color == HANDLE_GROUND));
+    }
+
+    #[test]
+    fn tab_goes_through_the_modules_in_reading_order_and_the_menu_picks_its_module() {
+        let (mut e, p) = (Editor::new(), three());
+        let l = laid(&p, 3);
+        // (100, 100), (300, 200) and (160, 40): the top one first.
+        e.select_next(true, &l);
+        assert_eq!(e.selection(), [2]);
+        e.select_next(true, &l);
+        e.select_next(true, &l);
+        assert_eq!(e.selection(), [1]);
+        e.select_next(true, &l);
+        assert_eq!(e.selection(), [2]);
+        e.select_next(false, &l);
+        assert_eq!(e.selection(), [1]);
+        e.select(&[]);
+        e.select_next(false, &l);
+        assert_eq!(e.selection(), [1]);
+        // The right button on another module: it alone; on one of several selected:
+        // all of them; on nothing: the editor's own menu, the selection kept.
+        assert!(e.menu_target(Some([105.0, 105.0]), &l));
+        assert_eq!(e.selection(), [0]);
+        e.select(&[0, 1]);
+        assert!(e.menu_target(Some([305.0, 205.0]), &l));
+        assert_eq!(e.selection(), [0, 1]);
+        assert!(!e.menu_target(Some([5.0, 5.0]), &l));
+        assert_eq!(e.selection(), [0, 1]);
+        // The menu key: the selection's while there is one.
+        assert!(e.menu_target(None, &l));
+        e.select(&[]);
+        assert!(!e.menu_target(None, &l));
+    }
+
+    #[test]
     fn a_dragged_module_lines_up_unless_it_is_free_and_stays_on_the_screen() {
         let (mut e, mut p) = (Editor::new(), profile());
         // Under the other module, two units off its left edge, a unit under its bottom.
@@ -1126,8 +1411,9 @@ mod tests {
         e.draw(&l, 2.0, &Sixes, &mut marks);
         let fps = by_id("fps").unwrap();
         assert_eq!(fps, 0);
-        // Four sides around the other, four around this one, and the label's ground.
-        assert_eq!(marks.quads().len(), 9);
+        // Four sides around the other, four around this one, its handle (two), and the
+        // label's ground.
+        assert_eq!(marks.quads().len(), 11);
         assert_eq!(marks.quads()[0].color, OUTLINE);
         assert_eq!(marks.quads()[4].color, OUTLINE_SELECTED);
         let texts: Vec<&str> = marks.texts().iter().map(|t| t.text.as_str()).collect();

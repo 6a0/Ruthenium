@@ -8,6 +8,7 @@ use crate::text::{Fonts, GlyphAtlas, Line, TextList, TextStyle, Weight};
 pub mod accounts;
 pub mod bed;
 pub mod colour_picker;
+pub mod context_menu;
 pub mod form;
 pub mod hub;
 pub mod hud_editor;
@@ -401,6 +402,8 @@ pub enum Action {
     Cycle,
     /// The Game Menu's button for the server's dialogs.
     CustomDialog,
+    /// The title's way to Ruthenium Options (the Game Menu's is `Settings`).
+    RutheniumOptions,
 }
 
 /// A pill button.
@@ -974,6 +977,7 @@ impl TitleScreen {
         let entries = [
             ("Multiplayer", Action::Multiplayer),
             ("Options...", Action::Settings),
+            ("Ruthenium Options", Action::RutheniumOptions),
             ("Quit Game", Action::Quit),
         ];
         let n = entries.len() as f32;
@@ -1170,7 +1174,7 @@ mod tests {
         let s = UiScale::new(1600, 900);
         let fonts = Fonts::new(&WEIGHTS);
         let t = TitleScreen::new(s, &fonts, "Ruthenium 0.0.0");
-        assert_eq!(t.buttons.len(), 3);
+        assert_eq!(t.buttons.len(), 4);
         for b in &t.buttons {
             assert_eq!(b.rect.x + b.rect.w * 0.5, 800.0);
         }
@@ -1179,14 +1183,15 @@ mod tests {
         assert_eq!(t.logo.x + 0.5 * t.logo.w, 800.0);
         assert_eq!(t.hit(800.0, first.y + 1.0), Some(0));
         assert_eq!(t.buttons[0].action, Action::Multiplayer);
-        let last = t.buttons[2].rect;
-        assert_eq!(t.hit(800.0, last.y + last.h - 0.5), Some(2));
-        assert_eq!(t.buttons[2].action, Action::Quit);
+        assert_eq!(t.buttons[2].action, Action::RutheniumOptions);
+        let last = t.buttons[3].rect;
+        assert_eq!(t.hit(800.0, last.y + last.h - 0.5), Some(3));
+        assert_eq!(t.buttons[3].action, Action::Quit);
         assert_eq!(t.hit(10.0, 10.0), None);
         // Pills: radius is half the height, in pixels.
         let mut shapes = ShapeList::new();
         let mut text = TextList::new();
-        let rest = ButtonStates::new(3);
+        let rest = ButtonStates::new(4);
         t.draw(&mut shapes, &mut text, None, None, None, &rest);
         let p = shapes.shapes()[0];
         assert_eq!(p.radius, 0.5 * (p.rect[3] - p.rect[1]));
@@ -1315,7 +1320,7 @@ mod tests {
         let s = UiScale::new(1600, 900);
         let fonts = Fonts::new(&WEIGHTS);
         let t = TitleScreen::new(s, &fonts, "Ruthenium 0.0.0");
-        let mut st = ButtonStates::new(3);
+        let mut st = ButtonStates::new(4);
         st.hover(Some(0));
         st.key(Key::Next, true);
         st.key(Key::Next, true);
@@ -1324,25 +1329,25 @@ mod tests {
         let mut text = TextList::new();
         t.draw(&mut shapes, &mut text, None, None, None, &st);
         let sh = shapes.shapes().to_vec();
-        // Pill 0 (hovered), pill 1 (focused) and its ring, pill 2, the chip and the
-        // placeholder for its face.
-        assert_eq!(sh.len(), 6);
-        assert!(sh[4].glass && !sh[5].glass && sh[5].image.is_none());
+        // Pill 0 (hovered), pill 1 (focused) and its ring, pills 2 and 3, the chip and
+        // the placeholder for its face.
+        assert_eq!(sh.len(), 7);
+        assert!(sh[5].glass && !sh[6].glass && sh[6].image.is_none());
         // The chip is top left; with a face, the face is an image inside it.
-        assert_eq!((sh[4].rect[0], sh[4].rect[1]), (16.0 * s.px, 16.0 * s.px));
+        assert_eq!((sh[5].rect[0], sh[5].rect[1]), (16.0 * s.px, 16.0 * s.px));
         shapes.clear();
         t.draw(&mut shapes, &mut text, None, None, Some(9), &st);
-        let face = shapes.shapes()[5];
+        let face = shapes.shapes()[6];
         assert_eq!(face.image.map(|i| i.texture), Some(9));
-        assert!(face.rect[0] > sh[4].rect[0] && face.rect[3] < sh[4].rect[3]);
+        assert!(face.rect[0] > sh[5].rect[0] && face.rect[3] < sh[5].rect[3]);
         // As far from the pill's left edge as the text is from the face.
-        let inset = face.rect[0] - sh[4].rect[0];
+        let inset = face.rect[0] - sh[5].rect[0];
         assert!((inset - CHIP_GAP * s.px).abs() < 1e-3);
         assert!(
             (t.chip.rect.x + CHIP_GAP + CHIP_FACE + CHIP_GAP) * s.px - face.rect[2] - inset < 1e-3
         );
-        assert_eq!(t.hit(20.0, 20.0), Some(3));
-        assert_eq!(t.action(3), Some(Action::Accounts));
+        assert_eq!(t.hit(20.0, 20.0), Some(4));
+        assert_eq!(t.action(4), Some(Action::Accounts));
         let width = |s: &Shape| s.rect[2] - s.rect[0];
         assert!(width(&sh[0]) > width(&sh[3]));
         assert!(sh[2].ring > 0.0 && !sh[2].glass);

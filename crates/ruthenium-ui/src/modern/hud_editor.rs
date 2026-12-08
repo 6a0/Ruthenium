@@ -21,8 +21,8 @@ const TINT: [f32; 4] = [0.04, 0.05, 0.10, 0.5];
 
 const HINTS: [&str; 3] = [
     "Drag to move    Drag on empty space or Shift+click to select more",
-    "Scroll resizes    Right-click shows or hides    Arrows nudge    R resets",
-    "G grid    H panel    Ctrl+F search    Ctrl+Z undoes    Esc is done",
+    "Scroll or drag the corner to resize    Right-click for more    Arrows nudge",
+    "Tab selects    Enter settings    G grid    H panel    Ctrl+Z undoes    Esc is done",
 ];
 
 /// The card's pills, in their order.
