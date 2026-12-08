@@ -308,6 +308,15 @@ impl Menu {
         }
     }
 
+    /// The window has been out of focus long enough over the world, and Pause on Lost
+    /// Focus (F3 + P) is on: the Game Menu opens (`Minecraft.tick`'s
+    /// `pauseOnLostFocus` check).
+    pub(super) fn debug_pauses_on_focus_loss(&self) -> bool {
+        matches!(self.screen, Screen::Game)
+            && self.settings.settings.pause_on_lost_focus
+            && self.game.should_pause()
+    }
+
     /// The debug keys' copied text, for the window's clipboard.
     pub fn debug_take_clipboard(&mut self) -> Option<String> {
         self.debug.clipboard.take()
@@ -395,5 +404,12 @@ mod tests {
         assert!(debug_hitboxes(true, false).is_some());
         assert!(debug_hitboxes(true, true).is_none());
         assert!(debug_hitboxes(false, false).is_none());
+        // Out of focus over the world: no pause with the option off, a pause with it on.
+        m.screen = Screen::Game;
+        m.game.set_focus(false, None);
+        std::thread::sleep(Duration::from_millis(520));
+        assert!(!m.debug_pauses_on_focus_loss());
+        m.debug_menu_key(DebugKey::FocusPause, false);
+        assert!(m.debug_pauses_on_focus_loss());
     }
 }

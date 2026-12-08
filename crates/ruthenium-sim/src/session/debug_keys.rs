@@ -450,8 +450,8 @@ mod tests {
     #[test]
     fn commands_are_written_as_vanillas() {
         assert_eq!(
-            location_command("minecraft:the_nether", [1.0, 64.5, -3.125], -90.0, 12.345),
-            "/execute in minecraft:the_nether run tp @s 1.00 64.50 -3.13 -90.00 12.35"
+            location_command("minecraft:the_nether", [0.125, 64.5, -3.125], -90.0, 12.345),
+            "/execute in minecraft:the_nether run tp @s 0.13 64.50 -3.13 -90.00 12.35"
         );
         let chest = ruthenium_data::v26_3::registries::Block::Chest;
         let state = chest.info().default_state;

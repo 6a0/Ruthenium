@@ -85,18 +85,23 @@ fn spectate_asks_for_spectator_and_back_with_permission() {
     keys(&mut r, vec![DebugAction::Spectate]);
     assert!(sent(&mut r).is_empty());
     assert_eq!(lines(&mut r), ["debug.creative_spectator.error"]);
-    // An operator in creative: spectator is asked for.
+    // An operator, put in survival: spectator is asked for.
     r.game.world.as_mut().unwrap().player.permission_level = 2;
+    r.packet(play::Clientbound::GameEvent {
+        event: GAME_EVENT_CHANGE_GAME_MODE,
+        param: 0.0,
+    });
+    r.frame(1);
     keys(&mut r, vec![DebugAction::Spectate]);
     assert_eq!(sent(&mut r), [play::change_game_mode(play::SPECTATOR)]);
-    // The server makes it so: back to creative, the game mode before.
+    // The server makes it so: back to survival, the game mode before.
     r.packet(play::Clientbound::GameEvent {
         event: GAME_EVENT_CHANGE_GAME_MODE,
         param: 3.0,
     });
     r.frame(1);
     keys(&mut r, vec![DebugAction::Spectate]);
-    assert_eq!(sent(&mut r), [play::change_game_mode(play::CREATIVE)]);
+    assert_eq!(sent(&mut r), [play::change_game_mode(play::SURVIVAL)]);
     // The same game mode again keeps the one before.
     r.packet(play::Clientbound::GameEvent {
         event: GAME_EVENT_CHANGE_GAME_MODE,
@@ -104,7 +109,7 @@ fn spectate_asks_for_spectator_and_back_with_permission() {
     });
     r.frame(1);
     keys(&mut r, vec![DebugAction::Spectate]);
-    assert_eq!(sent(&mut r), [play::change_game_mode(play::CREATIVE)]);
+    assert_eq!(sent(&mut r), [play::change_game_mode(play::SURVIVAL)]);
     // A respawn's previous game mode is the one to go back to; with none, creative.
     for (previous, back) in [
         (Some(play::ADVENTURE), play::ADVENTURE),

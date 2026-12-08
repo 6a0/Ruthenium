@@ -3500,10 +3500,7 @@ impl Menu {
         self.mods_frame(renderer, pixel_size, window_size);
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
-        if matches!(self.screen, Screen::Game)
-            && self.settings.settings.pause_on_lost_focus
-            && self.game.should_pause()
-        {
+        if self.debug_pauses_on_focus_loss() {
             self.pause();
         }
         if matches!(self.screen, Screen::Game)
