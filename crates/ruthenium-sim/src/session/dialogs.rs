@@ -273,7 +273,7 @@ impl Game {
         };
         let mut s = lock(&self.dialogs);
         s.permission_level = w.player.permission_level;
-        s.tick_rate = w.tick_rate;
+        s.tick_rate = w.tick_rate_manager.tick_rate();
         s.attack_speed = w.player.attributes.attack_speed.base;
         s.advanced = self.tooltips_advanced();
     }

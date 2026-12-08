@@ -1230,8 +1230,8 @@ struct World {
     predictions: Predictions,
     /// The fluid shapes item use's raycasts have met (`FlowingFluid`'s cache).
     fluid_shapes: pick::FluidShapes,
-    tick_rate: f32,
-    frozen: bool,
+    /// The level's `TickRateManager`: the server's rate, freezing and `/tick step`.
+    tick_rate_manager: clock::TickRateManager,
     /// The level's game time: the server's (`set_time`), counted on by the ticks
     /// (`tickTime`). Pistons tell ticks apart by it; camels time sitting and getting up.
     game_time: i64,
@@ -1275,10 +1275,11 @@ impl World {
         }
     }
 
-    /// The end of a client tick: unless the server froze the game, the border moves
-    /// and the game time and the world clocks go on by one (`tickTime`).
+    /// The end of a client tick: while the level runs normally (not frozen, or a step
+    /// under way), the border moves and the game time and the world clocks go on by one
+    /// (`ClientLevel.tick`, ClientLevel.java:299-303, `tickTime`).
     fn tick_time(&mut self) {
-        if !self.frozen {
+        if self.tick_rate_manager.runs_normally() {
             self.level.border.tick();
             self.game_time += 1;
             self.clocks.tick(self.game_time);
@@ -1310,8 +1311,7 @@ impl World {
             game_mode: GameMode::default(),
             predictions: Predictions::new(),
             fluid_shapes: pick::FluidShapes::new(),
-            tick_rate: 20.0,
-            frozen: false,
+            tick_rate_manager: clock::TickRateManager::default(),
             game_time: 0,
             clocks: Clocks::default(),
             environment,
@@ -1729,7 +1729,7 @@ impl Game {
         self.publisher.publish_level(&mut w.level);
         w.entities.refresh_names(&self.teams, &self.scoreboard);
         let now = Instant::now();
-        let ms_per_tick = clock::ms_per_tick(w.tick_rate, !w.frozen);
+        let ms_per_tick = w.tick_rate_manager.ms_per_tick();
         // The tick under way began this long before the clock's last reading.
         let into_tick = Duration::from_secs_f64(
             f64::from(self.clock.partial_tick()) * f64::from(ms_per_tick) / 1000.0,
@@ -1866,7 +1866,11 @@ impl Game {
         let (hud, hardcore) = (&self.hud, self.hardcore);
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
-        let tps = self.tps.reading(now_ms, w.tick_rate, w.frozen);
+        // (Frozen while a step runs too: the debug screen says "frozen - stepping".)
+        let rates = &w.tick_rate_manager;
+        let tps = self
+            .tps
+            .reading(now_ms, rates.tick_rate(), rates.is_frozen());
         // (Only while its requests go: the module is on and the server allows it.)
         let precise_ping = (self.precise_ping
             && self.server_policy.allows(crate::precise_ping::ID))
@@ -1889,7 +1893,7 @@ impl Game {
                 f.ticks = w.ticks;
                 f.tick_start = tick_start;
                 f.ms_per_tick = ms_per_tick;
-                f.frozen = w.frozen;
+                f.frozen = !w.tick_rate_manager.runs_normally();
                 f.game_time = w.game_time;
                 w.clocks.samples(&mut f.clocks);
                 f.rain = w.level.weather.rain;
@@ -1970,7 +1974,7 @@ impl Game {
                 }
                 f.hud.fill(hud, p, hardcore, left_handed, target_alive);
                 f.hud.ping = ping;
-                f.hud.tick_rate = w.tick_rate;
+                f.hud.tick_rate = w.tick_rate_manager.tick_rate();
                 f.hud.reduced_debug_info = reduced_debug_info;
                 f.hud.server_policy = server_policy.clone();
                 f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
@@ -2298,7 +2302,7 @@ impl Game {
 
     fn ms_per_tick(&self) -> f32 {
         match &self.world {
-            Some(w) => clock::ms_per_tick(w.tick_rate, !w.frozen),
+            Some(w) => w.tick_rate_manager.ms_per_tick(),
             None => clock::DEFAULT_MS_PER_TICK,
         }
     }
@@ -2644,6 +2648,12 @@ impl Game {
     fn tick(&mut self) {
         let now = self.millis();
         let now_us = self.micros();
+        // `Minecraft.tick` first of all ticks the level's `TickRateManager`
+        // (Minecraft.java:1763-1766; a client on a server is never paused): whether this
+        // tick runs the game, and a step's tick used up.
+        if let Some(w) = &mut self.world {
+            w.tick_rate_manager.tick();
+        }
         if self.world.is_some() {
             self.tick_chat_keys();
         }
@@ -2795,7 +2805,7 @@ impl Game {
         };
         // `gameRenderer.tick`, while the level runs normally: the item a totem showed
         // goes on.
-        if !w.frozen {
+        if w.tick_rate_manager.runs_normally() {
             w.item_activation.tick();
         }
         let Some(physics) = &self.physics else {
@@ -2879,8 +2889,8 @@ impl Game {
                 spectator: w.player.spectator,
                 alive: w.player.is_alive(),
             },
-            tick_rate: w.tick_rate,
-            runs_normally: !w.frozen,
+            tick_rate: w.tick_rate_manager.tick_rate(),
+            runs_normally: w.tick_rate_manager.runs_normally(),
             game_time: w.game_time,
         };
         let (loaded, keys) = (w.loaded, self.keys);
@@ -2908,7 +2918,7 @@ impl Game {
         }
         // `tickBlockEntities`: moving pistons and shulker boxes' lids, which push the
         // player; then `sendChanges`, for a player still in the level.
-        if !w.frozen {
+        if w.tick_rate_manager.runs_normally() {
             // The world's own entities aren't read: the level's are handed over to be
             // pushed.
             let unread = crate::entity::Entities::default();
@@ -3195,6 +3205,9 @@ impl Game {
                     w.dimension = spawn.dimension.clone();
                     w.dimension_name = Arc::from(spawn.dimension.as_str());
                     w.environment = environment;
+                    // A new `ClientLevel`, with a new `TickRateManager` (the server sends
+                    // its state again: `PlayerList.sendLevelInfo`, PlayerList.java:667).
+                    w.tick_rate_manager = clock::TickRateManager::default();
                     w.ticks = 0;
                     w.forgotten_while_dead.clear();
                 } else {
@@ -3483,14 +3496,24 @@ impl Game {
                 self.ping_meter.pong(time, at);
             }
             play::Clientbound::TickingState { tick_rate, frozen } => {
+                // `handleTickingState` (ClientPacketListener.java:694-701).
                 if let Some(w) = &mut self.world {
+                    let m = &mut w.tick_rate_manager;
+                    let before = (m.tick_rate(), m.is_frozen());
+                    m.set_tick_rate(tick_rate);
+                    m.set_frozen(frozen);
                     // A new rate, or the game frozen or thawed: the time packets before
                     // it measure another rate.
-                    if (w.tick_rate, w.frozen) != (tick_rate, frozen) {
+                    if (m.tick_rate(), m.is_frozen()) != before {
                         self.tps.reset();
                     }
-                    w.tick_rate = tick_rate;
-                    w.frozen = frozen;
+                }
+            }
+            play::Clientbound::TickingStep { tick_steps } => {
+                // `handleTickingStep` (ClientPacketListener.java:704-710): `/tick step`'s
+                // ticks, run from the next tick on while the game is frozen.
+                if let Some(w) = &mut self.world {
+                    w.tick_rate_manager.set_frozen_ticks_to_run(tick_steps);
                 }
             }
             play::Clientbound::AddEntity(add) => {
@@ -4455,6 +4478,7 @@ mod tests {
     mod outline;
     mod readouts;
     mod stations;
+    mod ticking;
 
     use super::*;
     use crate::scene::{SectionKey, WHOLE_COLUMN, dirty};
@@ -6736,13 +6760,21 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(shown(&r.frame(50)), Some((paper, ITEM_ACTIVATION_TICKS)));
         }
+        // A step's ticks move it on (`gameRenderer.tick` runs normally through them).
+        r.packet(play::Clientbound::TickingStep { tick_steps: 2 });
+        for left in [1, 2, 2, 2] {
+            assert_eq!(
+                shown(&r.frame(50)),
+                Some((paper, ITEM_ACTIVATION_TICKS - left))
+            );
+        }
         r.packet(play::Clientbound::TickingState {
             tick_rate: 20.0,
             frozen: false,
         });
         assert_eq!(
             shown(&r.frame(50)),
-            Some((paper, ITEM_ACTIVATION_TICKS - 1))
+            Some((paper, ITEM_ACTIVATION_TICKS - 3))
         );
         // Through a respawn it goes on.
         r.packet(play::Clientbound::Respawn {
@@ -6751,7 +6783,7 @@ mod tests {
         });
         assert_eq!(
             shown(&r.frame(50)),
-            Some((paper, ITEM_ACTIVATION_TICKS - 2))
+            Some((paper, ITEM_ACTIVATION_TICKS - 4))
         );
         // Back to configuration: gone with the level.
         r.packet(play::Clientbound::StartConfiguration);

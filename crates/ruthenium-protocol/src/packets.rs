@@ -1570,9 +1570,16 @@ pub mod play {
             show_progress: bool,
             can_restock: bool,
         },
+        /// `ClientboundTickingStatePacket`: the server's tick rate and whether it froze the
+        /// game.
         TickingState {
             tick_rate: f32,
             frozen: bool,
+        },
+        /// `ClientboundTickingStepPacket`: the ticks a `/tick step` runs while the game is
+        /// frozen (0 when stepping stops), a VarInt.
+        TickingStep {
+            tick_steps: i32,
         },
         /// `ClientboundPongResponsePacket`: the number a `ping_request` carried, echoed.
         PongResponse {
@@ -2224,6 +2231,9 @@ pub mod play {
                 C::TickingState => Clientbound::TickingState {
                     tick_rate: r.f32()?,
                     frozen: r.bool()?,
+                },
+                C::TickingStep => Clientbound::TickingStep {
+                    tick_steps: r.varint()?,
                 },
                 C::PongResponse => Clientbound::PongResponse { time: r.i64()? },
                 C::SetEntityMotion => Clientbound::SetEntityMotion {
@@ -4029,6 +4039,32 @@ mod tests {
                 )],
             }
         );
+    }
+
+    #[test]
+    fn the_ticking_state_and_step() {
+        // `ClientboundTickingStatePacket`: the rate, a float, and frozen; then
+        // `ClientboundTickingStepPacket`: the steps, a VarInt.
+        let mut state = Vec::new();
+        wire::write_f32(&mut state, 12.5);
+        state.push(1);
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::TickingState.id(), &state).unwrap(),
+            play::Clientbound::TickingState {
+                tick_rate: 12.5,
+                frozen: true,
+            }
+        );
+        for steps in [0, 1, 20, 300, i32::MAX] {
+            let mut step = Vec::new();
+            wire::write_varint(&mut step, steps);
+            assert_eq!(
+                play::Clientbound::decode(pl::Clientbound::TickingStep.id(), &step).unwrap(),
+                play::Clientbound::TickingStep { tick_steps: steps }
+            );
+        }
+        assert_eq!(pl::Clientbound::TickingStep.id(), 131);
+        assert!(play::Clientbound::decode(pl::Clientbound::TickingStep.id(), &[]).is_err());
     }
 
     #[test]

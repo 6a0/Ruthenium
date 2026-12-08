@@ -469,7 +469,7 @@ impl Game {
             if splashed {
                 Creatures::local_splash(&mut p.engine, world, LocalSplash { spot: local });
             }
-            if w.frozen {
+            if !w.tick_rate_manager.runs_normally() {
                 return;
             }
             let view = TickView {
@@ -592,7 +592,7 @@ impl Game {
             }
             // The level's own: block entities' ticks and rain's splashes come before
             // the explosions' (the level's tick), its blocks' after.
-            let level_ticks = (!w.frozen && engine.enabled())
+            let level_ticks = (w.tick_rate_manager.runs_normally() && engine.enabled())
                 .then_some(world.env)
                 .flatten();
             if let Some(env) = level_ticks {
@@ -602,7 +602,7 @@ impl Game {
             if let Some(env) = level_ticks {
                 ambient_animate(engine, ambient, world, w, env);
             }
-            if !w.frozen {
+            if w.tick_rate_manager.runs_normally() {
                 engine.tick(world, &|id| spot_of(w, id));
             }
         });

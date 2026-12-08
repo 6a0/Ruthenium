@@ -210,7 +210,7 @@ impl Game {
             details: self.tooltips.details,
             data: Arc::as_ptr(items) as usize,
             attack_speed: attack_speed.to_bits(),
-            tick_rate: w.tick_rate.to_bits(),
+            tick_rate: w.tick_rate_manager.tick_rate().to_bits(),
             bundle_selected,
             creative,
         };
@@ -228,7 +228,7 @@ impl Game {
             // (The base attack damage is the player's own of the game: the server
             // has no reason to send another, and it is not kept.)
             player: Some((1.0, attack_speed)),
-            tick_rate: w.tick_rate,
+            tick_rate: w.tick_rate_manager.tick_rate(),
         };
         let (mut lines, mut contents) = if made.details {
             tooltip::lines_and_contents(stack, &cx)

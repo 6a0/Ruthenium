@@ -2245,7 +2245,8 @@ pub struct TickContext<'a, 'e> {
     pub tick_rate: f32,
     /// The level's game time (`getGameTime`).
     pub game_time: i64,
-    /// `TickRateManager.runsNormally`: false while the game is frozen.
+    /// `TickRateManager.runsNormally`: false while the game is frozen, unless a
+    /// `/tick step` is running.
     pub runs_normally: bool,
 }
 

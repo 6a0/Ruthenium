@@ -724,7 +724,8 @@ pub struct Frame {
     /// what [`Frame::partial_tick`] interpolates with.
     pub tick_start: Instant,
     pub ms_per_tick: f32,
-    /// The server froze the game (`/tick freeze`).
+    /// The level doesn't run normally (`!TickRateManager.runsNormally`): the server froze
+    /// the game (`/tick freeze`) and no `/tick step` is running.
     pub frozen: bool,
     /// The level's game time.
     pub game_time: i64,
