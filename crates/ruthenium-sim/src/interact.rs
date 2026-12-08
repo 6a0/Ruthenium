@@ -1,8 +1,9 @@
 //! Using items, attacking and breaking blocks, as the client does it
-//! (`Minecraft.startUseItem`, `startAttack`, `continueAttack`, the hands' part of
-//! `handleKeybinds`, and `MultiPlayerGameMode`'s `useItem`, `useItemOn`, `interact`,
-//! `releaseUsingItem`, `attack`, `piercingAttack` and the block breaking:
-//! `startDestroyBlock`, `continueDestroyBlock`, `stopDestroyBlock`, `destroyBlock`):
+//! (`Minecraft.startUseItem`, `startAttack`, `continueAttack`, `pickBlockOrEntity`, the
+//! hands' part of `handleKeybinds` with the drop key, and `MultiPlayerGameMode`'s
+//! `useItem`, `useItemOn`, `interact`, `releaseUsingItem`, `attack`, `piercingAttack`,
+//! `dropItem` and the block breaking: `startDestroyBlock`, `continueDestroyBlock`,
+//! `stopDestroyBlock`, `destroyBlock`):
 //! the packets in vanilla's order, and the client's own prediction of what each item
 //! does (`Item.use` and its overrides on the client side), which starts and stops the
 //! use that slows the player, of what an attack does to the attacker (see
@@ -62,6 +63,11 @@ pub struct UseKeys {
     pub swap_clicks: u32,
     pub attack_clicks: u32,
     pub pick_clicks: u32,
+    /// Presses of the drop key (Q).
+    pub drop_clicks: u32,
+    /// Either Ctrl key is held (`Minecraft.hasControlDown`, read as the tick runs): a
+    /// drop takes the whole stack, a pick takes the block's data.
+    pub control_down: bool,
 }
 
 /// What the client's item use, attacks and block breaking keep between ticks:
@@ -326,8 +332,8 @@ impl GameMode {
     }
 
     /// `handleKeybinds` from the off-hand key to `continueAttack` (the hotbar keys,
-    /// read before, are the caller's), then `missTime` counts down. `hit` is this
-    /// tick's pick.
+    /// read before, are the caller's): swap hands, drop, then the attack, use and pick
+    /// block presses, then `missTime` counts down. `hit` is this tick's pick.
     pub fn handle_keybinds(
         &mut self,
         p: &mut LocalPlayer,
@@ -348,6 +354,12 @@ impl GameMode {
                 ));
             }
         }
+        while keys.drop_clicks > 0 {
+            keys.drop_clicks -= 1;
+            if !p.spectator {
+                self.drop_item(p, keys.control_down, out);
+            }
+        }
         let mut instant_attack = false;
         if p.is_using_item() {
             if !keys.use_down {
@@ -365,8 +377,10 @@ impl GameMode {
                 keys.use_clicks -= 1;
                 self.start_use_item(p, w, hit, out);
             }
-            // Picking blocks isn't ported: its presses are dropped.
-            keys.pick_clicks = 0;
+            while keys.pick_clicks > 0 {
+                keys.pick_clicks -= 1;
+                pick_block_or_entity(hit, keys.control_down, out);
+            }
         }
         if keys.use_down && self.right_click_delay == 0 && !p.is_using_item() {
             self.start_use_item(p, w, hit, out);
@@ -375,6 +389,29 @@ impl GameMode {
         self.continue_attack(p, w, hit, !instant_attack && keys.attack_down, out);
         if self.miss_time > 0 {
             self.miss_time -= 1;
+        }
+    }
+
+    /// `MultiPlayerGameMode.dropItem` (`MultiPlayerGameMode.java:583`): the client takes
+    /// one item, or the whole stack, from the selected slot at once
+    /// (`Inventory.removeFromSelected`), sends the held slot if it changed and then the
+    /// drop (`DROP_ALL_ITEMS` or `DROP_ITEM`), and swings the main hand if something
+    /// was there (`swing(MAIN_HAND, DEFAULT, false)`: on the client a swing that sends
+    /// nothing). An empty hand still sends the drop. The server takes the same from
+    /// its slot and, expecting the client's prediction, sends no slot back
+    /// (`ServerPlayer.drop`'s `setRemoteSlot`). Nothing throttles these (the drop spam
+    /// throttler is the creative screen's, `LocalPlayer.canDropItems`).
+    pub fn drop_item(&mut self, p: &mut LocalPlayer, all: bool, out: &mut Vec<Vec<u8>>) {
+        let action = if all {
+            play::ACTION_DROP_ALL_ITEMS
+        } else {
+            play::ACTION_DROP_ITEM
+        };
+        let prediction = p.inventory.remove_from_selected(all);
+        self.ensure_carried(&p.inventory, out);
+        out.push(play::player_action(action, [0; 3], play::DOWN, 0));
+        if !prediction.is_empty() {
+            p.swing(Hand::Main, crate::item::DEFAULT_SWING);
         }
     }
 
@@ -920,6 +957,22 @@ impl GameMode {
     }
 }
 
+/// `Minecraft.pickBlockOrEntity` (`Minecraft.java:2381`): a press of pick block asks
+/// the server for the item of the block or the entity under the crosshair
+/// (`handlePickItemFromBlock`, `handlePickItemFromEntity`), with its data when Ctrl
+/// is held; a miss sends nothing. The server finds or makes the stack and moves the
+/// slot (`ServerGamePacketListenerImpl.tryPickItem`), so nothing changes here. An
+/// ender dragon's part goes by its own id, as `EntityHitResult.getEntity` is the part
+/// (the server's `getEntityOrPart` reads it). Spectators send it too: vanilla doesn't
+/// check (its middle button also works the spectator menu, `keySpectatorHotbar`).
+fn pick_block_or_entity(hit: &HitResult, include_data: bool, out: &mut Vec<Vec<u8>>) {
+    match hit {
+        HitResult::Block(b) if b.miss => {}
+        HitResult::Block(b) => out.push(play::pick_item_from_block(b.pos, include_data)),
+        HitResult::Entity { id, .. } => out.push(play::pick_item_from_entity(*id, include_data)),
+    }
+}
+
 /// `BlockState.attack` on the client (a redstone ore lights up; the other blocks'
 /// attacks are the server's).
 fn block_attacked(p: &LocalPlayer, w: &mut World<'_>, pos: [i32; 3], state: u32) {
@@ -1374,6 +1427,158 @@ mod tests {
                 "{out:?}"
             );
         }
+    }
+
+    /// The drop key takes one item (Ctrl: the stack) from the selected slot, after the
+    /// held slot goes out, and swings the hand when something was there; an empty
+    /// hand still sends it, without a swing; a spectator's presses do nothing.
+    #[test]
+    fn the_drop_key_drops_from_the_selected_slot() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        let miss = HitResult::Block(crate::pick::BlockHit::miss([0.0; 3], Direction::Up, [0; 3]));
+        let drop_one = play::player_action(play::ACTION_DROP_ITEM, [0; 3], play::DOWN, 0);
+        let drop_all = play::player_action(play::ACTION_DROP_ALL_ITEMS, [0; 3], play::DOWN, 0);
+        f.player.inventory.selected = 2;
+        f.hold(Hand::Main, "minecraft:dirt", 5);
+        let drop = |control_down| UseKeys {
+            drop_clicks: 1,
+            control_down,
+            ..UseKeys::default()
+        };
+        let out = f.keys_on(miss, drop(false));
+        assert_eq!(out, [play::set_carried_item(2), drop_one.clone()]);
+        assert_eq!(f.player.inventory.items[2].count, 4);
+        // (The swing shows from its second tick.)
+        f.player.first_person.tick_swing();
+        f.player.first_person.tick_swing();
+        assert!(f.player.first_person.swinging());
+        let out = f.keys_on(miss, drop(true));
+        assert_eq!(out, [drop_all]);
+        assert!(f.player.inventory.items[2].is_empty());
+        // Nothing in the hand: the drop goes out all the same, with no swing.
+        let mut empty = Fixture::new().unwrap();
+        let out = empty.keys_on(miss, drop(false));
+        assert_eq!(out, [drop_one]);
+        empty.player.first_person.tick_swing();
+        empty.player.first_person.tick_swing();
+        assert!(!empty.player.first_person.swinging());
+        // Two presses in a tick, two drops.
+        f.hold(Hand::Main, "minecraft:dirt", 5);
+        let keys = UseKeys {
+            drop_clicks: 2,
+            ..UseKeys::default()
+        };
+        assert_eq!(f.keys_on(miss, keys).len(), 2);
+        assert_eq!(f.player.inventory.items[2].count, 3);
+        // A spectator.
+        f.player.spectator = true;
+        assert!(f.keys_on(miss, drop(true)).is_empty());
+        assert_eq!(f.player.inventory.items[2].count, 3);
+    }
+
+    /// Pick block sends the block or the entity under the crosshair (a dragon's part by
+    /// its own id), with its data while Ctrl is held, and nothing for a miss; the server
+    /// moves the slot, so nothing changes here. A spectator sends it too.
+    #[test]
+    fn pick_block_asks_for_the_block_or_the_entity() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        let pick = |control_down| UseKeys {
+            pick_clicks: 1,
+            control_down,
+            ..UseKeys::default()
+        };
+        let miss = HitResult::Block(crate::pick::BlockHit::miss([0.0; 3], Direction::Up, [0; 3]));
+        assert!(f.keys_on(miss, pick(true)).is_empty());
+        let block = HitResult::Block(crate::pick::BlockHit {
+            location: [3.5, -60.0, 1.5],
+            direction: Direction::Up,
+            pos: [3, -61, 1],
+            inside: false,
+            miss: false,
+            world_border: false,
+        });
+        f.player.inventory.selected = 4;
+        assert_eq!(
+            f.keys_on(block, pick(false)),
+            [play::pick_item_from_block([3, -61, 1], false)]
+        );
+        assert_eq!(
+            f.keys_on(block, pick(true)),
+            [play::pick_item_from_block([3, -61, 1], true)]
+        );
+        assert_eq!(f.player.inventory.selected, 4);
+        assert_eq!(f.game_mode.carried_index, 0);
+        dragon(&mut f, [0.5, -59.0, 2.5]);
+        let part = HitResult::Entity {
+            id: 21,
+            location: [0.5, -58.5, 2.0],
+        };
+        assert_eq!(
+            f.keys_on(part, pick(false)),
+            [play::pick_item_from_entity(21, false)]
+        );
+        f.player.spectator = true;
+        assert_eq!(
+            f.keys_on(block, pick(false)),
+            [play::pick_item_from_block([3, -61, 1], false)]
+        );
+    }
+
+    /// A tick with every hand key pressed sends in `handleKeybinds`' order: swap hands,
+    /// the held slot and the drops, the attack and its punch, the use, then pick block,
+    /// here all on a dragon's part.
+    #[test]
+    fn the_hand_keys_go_out_in_vanillas_order() {
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.floor();
+        f.player.on_ground = true;
+        dragon(&mut f, [0.5, -59.0, 2.5]);
+        f.player.attack_strength_ticker = 100;
+        f.player.inventory.selected = 1;
+        f.hold(Hand::Main, "minecraft:dirt", 5);
+        let hit = HitResult::Entity {
+            id: 21,
+            location: [0.5, -58.5, 2.0],
+        };
+        let keys = UseKeys {
+            swap_clicks: 1,
+            drop_clicks: 2,
+            attack_clicks: 1,
+            use_clicks: 1,
+            pick_clicks: 1,
+            ..UseKeys::default()
+        };
+        let out = f.keys_on(hit, keys);
+        let drop_one = play::player_action(play::ACTION_DROP_ITEM, [0; 3], play::DOWN, 0);
+        let swap = play::player_action(play::ACTION_SWAP_ITEM_WITH_OFFHAND, [0; 3], play::DOWN, 0);
+        assert_eq!(
+            out[..6],
+            [
+                swap,
+                play::set_carried_item(1),
+                drop_one.clone(),
+                drop_one,
+                play::attack(21),
+                play::punch(),
+            ],
+            "{out:02x?}"
+        );
+        let (uses, last) = out[6..].split_at(out.len() - 7);
+        // (Each hand's interaction, then its item's use.)
+        let interact = play::interact(21, Hand::Main.id(), [0.0, 0.5, -0.5], false)[0];
+        let use_item = play::use_item(0, 0, 0.0, 0.0)[0];
+        assert!(
+            !uses.is_empty() && uses.iter().all(|p| p[0] == interact || p[0] == use_item),
+            "{out:02x?}"
+        );
+        assert_eq!(last, [play::pick_item_from_entity(21, false)]);
+        assert_eq!(f.player.inventory.items[1].count, 3);
     }
 
     /// A block the server puts back cracks again while the player keeps breaking it,

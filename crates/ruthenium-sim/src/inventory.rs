@@ -78,6 +78,18 @@ impl Inventory {
         }
     }
 
+    /// `removeFromSelected`: one item, or all, taken from the selected slot (`removeItem`,
+    /// `ItemStack.split`); empty when the slot is.
+    pub fn remove_from_selected(&mut self, all: bool) -> Stack {
+        let i = self.selected_index();
+        let s = &mut self.items[i];
+        if s.is_empty() {
+            return Stack::empty();
+        }
+        let n = if all { s.count } else { 1 };
+        s.split(n)
+    }
+
     pub(crate) fn selected_index(&self) -> usize {
         usize::try_from(self.selected).unwrap_or(0).min(8)
     }

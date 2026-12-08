@@ -809,6 +809,16 @@ impl PacketChecker {
                     self.flag("INV-C8", name, detail);
                 }
             }
+            S::PickItemFromBlock => {
+                let _pos = r.i64()?;
+                let _include_data = r.bool()?;
+                self.key_under_screen(name);
+            }
+            S::PickItemFromEntity => {
+                let _entity = r.varint()?;
+                let _include_data = r.bool()?;
+                self.key_under_screen(name);
+            }
             S::UseItem => {
                 self.held_item(name);
                 let _hand = r.varint()?;
@@ -1117,6 +1127,15 @@ impl PacketChecker {
         }
     }
 
+    /// INV-C11: the drop and pick block keys act only in `handleKeybinds`, which doesn't
+    /// run under a screen, and a screen opened by the keys before them (the inventory
+    /// key) lets go of their presses (`KeyMapping.releaseAll`).
+    fn key_under_screen(&mut self, name: &'static str) {
+        if self.context.screen == Some(true) {
+            self.flag("INV-C11", name, "a key's action with a screen open".into());
+        }
+    }
+
     /// INV-C5: a prediction's sequence is one more than the last.
     fn predicted(&mut self, name: &'static str, seq: i32) {
         if let Some(last) = self.sequence
@@ -1140,6 +1159,9 @@ impl PacketChecker {
                     ACTION_DROP_ALL | ACTION_DROP | ACTION_RELEASE | ACTION_STAB
                 ) {
                     self.held_item(name);
+                }
+                if matches!(action, ACTION_DROP_ALL | ACTION_DROP) {
+                    self.key_under_screen(name);
                 }
                 if pos != 0 || face != 0 || seq != 0 {
                     let detail = format!(
@@ -1971,6 +1993,57 @@ mod tests {
             &[use_item(1, 0.0, 0.0), pick, use_item(2, 0.0, 0.0)],
         );
         assert_eq!(broken(&c), Vec::<&str>::new());
+    }
+
+    /// The drop key's and pick block's packets: in their places among the keys, and
+    /// never under a screen.
+    #[test]
+    fn drops_and_picks_go_in_their_place_and_never_under_a_screen() {
+        let pick_block = play::pick_item_from_block([1, 2, 3], false);
+        let pick_entity = play::pick_item_from_entity(7, true);
+        let mut c = joined();
+        tick(
+            &mut c,
+            1,
+            &[
+                action(ACTION_SWAP, 0),
+                action(ACTION_DROP, 0),
+                action(ACTION_DROP_ALL, 0),
+                play::attack(3),
+                play::punch(),
+                use_item(1, 0.0, 0.0),
+                pick_block.clone(),
+                pick_entity.clone(),
+            ],
+        );
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // A drop after the attack, a pick before it.
+        let mut c = joined();
+        tick(&mut c, 1, &[play::punch(), action(ACTION_DROP, 0)]);
+        assert_eq!(broken(&c), ["INV-O2"]);
+        let mut c = joined();
+        tick(
+            &mut c,
+            1,
+            &[pick_entity.clone(), play::attack(3), play::punch()],
+        );
+        assert_eq!(broken(&c), ["INV-O2"]);
+        // A screen open as the keys would run.
+        for p in [
+            action(ACTION_DROP, 0),
+            action(ACTION_DROP_ALL, 0),
+            pick_block,
+            pick_entity,
+        ] {
+            let mut c = joined();
+            c.begin_tick(1, true);
+            c.set_screen(true);
+            c.set_riding(false);
+            c.sent(&p);
+            c.sent(&play::client_tick_end());
+            c.end_tick();
+            assert_eq!(broken(&c), ["INV-C11"], "{p:02x?}");
+        }
     }
 
     #[test]

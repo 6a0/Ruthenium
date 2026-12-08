@@ -331,6 +331,10 @@ struct FrameInput {
     swap_clicks: u32,
     attack_down: bool,
     attack_clicks: u32,
+    /// Presses of the drop and pick block keys, and whether Ctrl is held.
+    drop_clicks: u32,
+    pick_clicks: u32,
+    control_down: bool,
     /// A screen is open over the world (keys and clicks aren't read).
     screen_open: bool,
     /// What a portal does to the screen shown, when the main thread said this frame.
@@ -697,8 +701,10 @@ impl Session {
             input.player_list,
         );
         let spectator_outlines = input.spectator_outlines;
+        let control_down = input.control_down;
         let held = (input.creative.save_down, input.creative.load_down);
         let frame = std::mem::take(&mut *input);
+        input.control_down = control_down;
         input.keys = keys;
         input.bed_screen_keys = bed_screen_keys;
         input.use_down = use_down;
@@ -816,6 +822,22 @@ impl Session {
     /// A press of the swap-hands key (F).
     pub fn swap_hands_key(&self) {
         lock(&self.input).swap_clicks += 1;
+    }
+
+    /// A press of the drop key (Q): one item, or the stack with Ctrl held as the tick
+    /// reads it.
+    pub fn drop_key(&self) {
+        lock(&self.input).drop_clicks += 1;
+    }
+
+    /// A press of the pick block key (the middle button).
+    pub fn pick_key(&self) {
+        lock(&self.input).pick_clicks += 1;
+    }
+
+    /// Whether either Ctrl key is held (`Minecraft.hasControlDown`).
+    pub fn set_control_down(&self, down: bool) {
+        lock(&self.input).control_down = down;
     }
 
     /// The attack key (the left mouse button) pressed or let go: a press counts as a
@@ -2181,6 +2203,8 @@ impl Game {
             self.use_keys.use_clicks += input.use_clicks;
             self.use_keys.swap_clicks += input.swap_clicks;
             self.use_keys.attack_clicks += input.attack_clicks;
+            self.use_keys.drop_clicks += input.drop_clicks;
+            self.use_keys.pick_clicks += input.pick_clicks;
         }
         self.keys = input.keys;
         self.bed_screen_keys = input.bed_screen_keys;
@@ -2193,6 +2217,7 @@ impl Game {
         }
         self.use_keys.use_down = input.use_down;
         self.use_keys.attack_down = input.attack_down;
+        self.use_keys.control_down = input.control_down;
         self.screen_open = input.screen_open;
         if let Some(p) = input.portal_screen {
             self.portal_screen = p;
@@ -6605,6 +6630,104 @@ mod tests {
         r.packet(at(3));
         let f = r.frame_with(0, FrameInput::default());
         assert!(f.breaking.is_empty(), "{:?}", f.breaking);
+    }
+
+    /// The drop key takes from the selected slot and sends the drop (the whole stack
+    /// with Ctrl held), the pick block key sends the block under the crosshair (with
+    /// its data with Ctrl held), and a screen the inventory key opens first in the
+    /// tick lets go of both keys' presses (`KeyMapping.releaseAll`).
+    #[test]
+    fn the_drop_and_pick_block_keys_reach_the_server() {
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        // In survival, looking down at the stone under its feet.
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 0.0,
+        });
+        r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+            id: 2,
+            position: [8.5, 0.0, 8.5],
+            delta: [0.0; 3],
+            y_rot: 0.0,
+            x_rot: 90.0,
+            relatives: 0,
+        }));
+        for _ in 0..5 {
+            r.frame(50);
+        }
+        let dirt = ruthenium_data::v26_3::registries::Item::from_name("minecraft:dirt")
+            .unwrap()
+            .id() as i32;
+        r.game.world.as_mut().unwrap().player.inventory.set(
+            0,
+            crate::item::Stack {
+                identity: 1,
+                item: dirt,
+                count: 5,
+                ..crate::item::Stack::empty()
+            },
+        );
+        let packets = |r: &mut Rig| -> Vec<Vec<u8>> {
+            r.remote
+                .sent()
+                .into_iter()
+                .filter_map(|s| match s {
+                    Sent::Packet(p) => Some(p),
+                    _ => None,
+                })
+                .collect()
+        };
+        r.remote.sent();
+        let drop_one = play::player_action(play::ACTION_DROP_ITEM, [0; 3], play::DOWN, 0);
+        let drop_all = play::player_action(play::ACTION_DROP_ALL_ITEMS, [0; 3], play::DOWN, 0);
+        let count = |r: &Rig| r.game.world.as_ref().unwrap().player.inventory.items[0].count;
+        r.frame_with(
+            50,
+            FrameInput {
+                drop_clicks: 1,
+                ..FrameInput::default()
+            },
+        );
+        let sent = packets(&mut r);
+        assert!(sent.contains(&drop_one), "{sent:02x?}");
+        assert_eq!(count(&r), 4);
+        r.frame_with(
+            50,
+            FrameInput {
+                drop_clicks: 1,
+                control_down: true,
+                ..FrameInput::default()
+            },
+        );
+        let sent = packets(&mut r);
+        assert!(sent.contains(&drop_all) && !sent.contains(&drop_one));
+        assert_eq!(count(&r), 0);
+        r.frame_with(
+            50,
+            FrameInput {
+                pick_clicks: 1,
+                control_down: true,
+                ..FrameInput::default()
+            },
+        );
+        let sent = packets(&mut r);
+        assert!(sent.contains(&play::pick_item_from_block([8, -1, 8], true)));
+        r.frame_with(
+            50,
+            FrameInput {
+                inventory_clicks: 1,
+                drop_clicks: 1,
+                pick_clicks: 1,
+                ..FrameInput::default()
+            },
+        );
+        let sent = packets(&mut r);
+        assert!(!sent.contains(&drop_one) && !sent.contains(&drop_all));
+        let pick = play::pick_item_from_block([8, -1, 8], false);
+        assert!(!sent.contains(&pick), "{sent:02x?}");
     }
 
     /// The server's particles are in the frame from the tick after their packet, stay

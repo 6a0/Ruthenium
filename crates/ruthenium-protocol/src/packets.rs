@@ -3206,6 +3206,25 @@ pub mod play {
         })
     }
 
+    /// `ServerboundPickItemFromBlockPacket`: pick block on a block (the middle button),
+    /// and whether to take its data along (`hasControlDown`, which the server only
+    /// honours for a player with infinite materials).
+    pub fn pick_item_from_block(block_pos: [i32; 3], include_data: bool) -> Vec<u8> {
+        wire::packet(pl::Serverbound::PickItemFromBlock.id(), |o| {
+            wire::write_i64(o, pack_block_pos(block_pos));
+            wire::write_bool(o, include_data);
+        })
+    }
+
+    /// `ServerboundPickItemFromEntityPacket`: pick block on an entity, by its id (an
+    /// ender dragon part's own), and whether to take its data along.
+    pub fn pick_item_from_entity(entity_id: i32, include_data: bool) -> Vec<u8> {
+        wire::packet(pl::Serverbound::PickItemFromEntity.id(), |o| {
+            wire::write_varint(o, entity_id);
+            wire::write_bool(o, include_data);
+        })
+    }
+
     /// `ServerboundPunchPacket`: the main-hand swing that ends each attack click, after
     /// the attack or digging packet, or alone on a miss (26.3 has no hand-choosing swing
     /// packet; the server swings the main hand).
@@ -4718,6 +4737,18 @@ mod tests {
         assert_eq!(rest[9..], [5, 0xAC, 0x02]);
         let p = play::player_action(play::ACTION_SWAP_ITEM_WITH_OFFHAND, [0; 3], play::DOWN, 0);
         assert_eq!(p[1..], [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let p = play::pick_item_from_block([1, 2, 3], true);
+        let (pid, rest) = body(&p);
+        assert_eq!(pid, pl::Serverbound::PickItemFromBlock.id());
+        let mut r = Reader::new(rest);
+        assert_eq!(play::unpack_block_pos(r.i64().unwrap()), [1, 2, 3]);
+        assert!(r.bool().unwrap());
+        r.finish().unwrap();
+        assert_eq!(
+            play::pick_item_from_entity(300, false),
+            [id(pl::Serverbound::PickItemFromEntity), 0xAC, 0x02, 0]
+        );
 
         assert_eq!(play::punch(), [id(pl::Serverbound::Punch)]);
         assert_eq!(play::attack(300), [id(pl::Serverbound::Attack), 0xAC, 0x02]);
