@@ -1657,12 +1657,19 @@ impl Menu {
     /// pills, picks modules up (Shift: adds them to the selection or takes them away)
     /// and draws a marquee from empty space; the right one opens the editor's menu
     /// ([`editor_menu`]). While the menu is open, the left button is its own.
-    pub(super) fn hud_editor_button(&mut self, button: u8, down: bool, ux: f32, uy: f32) {
+    pub(super) fn hud_editor_button(
+        &mut self,
+        button: u8,
+        down: bool,
+        ux: f32,
+        uy: f32,
+        shift: bool,
+    ) {
         if button == 1 && self.hud_editor_menu_button(down, ux, uy) {
             return;
         }
         let point = self.hud_editor_point();
-        let add = self.held_any(&SHIFT);
+        let add = shift || self.held_any(&SHIFT);
         let m = &mut self.mods;
         let busy = m.editor.dragging() || m.editor.selecting();
         let hit = m.bar.as_ref().and_then(|b| b.hit(ux, uy));
@@ -2535,7 +2542,7 @@ mod tests {
 
     fn left(m: &mut Menu, down: bool) {
         let (ux, uy) = m.hud_editor_pointer().unwrap();
-        m.hud_editor_button(1, down, ux, uy);
+        m.hud_editor_button(1, down, ux, uy, false);
     }
 
     fn menu() -> Menu {
@@ -2561,8 +2568,8 @@ mod tests {
     /// A click at `r`'s middle (UI units).
     fn click_ui(m: &mut Menu, r: ruthenium_ui::modern::Rect) {
         let (x, y) = (r.x + 0.5 * r.w, r.y + 0.5 * r.h);
-        m.hud_editor_button(1, true, x, y);
-        m.hud_editor_button(1, false, x, y);
+        m.hud_editor_button(1, true, x, y, false);
+        m.hud_editor_button(1, false, x, y, false);
     }
 
     fn panel(m: &Menu) -> &HudPanel {
@@ -2663,7 +2670,7 @@ mod tests {
             });
         }
         m.mods.panel_pressed = true;
-        m.hud_editor_button(1, false, 0.0, 0.0);
+        m.hud_editor_button(1, false, 0.0, 0.0, false);
         assert_eq!(m.mods.profile.state(fps).values[k], b);
         key(&mut m, SCANCODE_Z, false, true);
         assert_eq!(m.mods.profile.state(fps).values[k], was);
@@ -2851,8 +2858,8 @@ mod tests {
         // A press off the menu closes it and does nothing else.
         m.other_mouse_button(3, true);
         let r = m.mods.context.as_ref().unwrap().menu.rect();
-        m.hud_editor_button(1, true, r.x - 20.0, r.y);
-        m.hud_editor_button(1, false, r.x - 20.0, r.y);
+        m.hud_editor_button(1, true, r.x - 20.0, r.y, false);
+        m.hud_editor_button(1, false, r.x - 20.0, r.y, false);
         assert!(m.mods.context.is_none() && !m.mods.editor.dragging());
         assert_eq!(m.mods.editor.selected(), Some(fps));
         // Shift+F10 with it selected: the same menu, its first row focused; Escape
@@ -3340,8 +3347,8 @@ mod tests {
         // Reset All: back where it stands by default, in one step.
         let bar = m.mods.bar.as_ref().unwrap();
         let (reset, done) = (bar.button_rect(0), bar.button_rect(1));
-        m.hud_editor_button(1, true, reset.x + 1.0, reset.y + 1.0);
-        m.hud_editor_button(1, false, reset.x + 1.0, reset.y + 1.0);
+        m.hud_editor_button(1, true, reset.x + 1.0, reset.y + 1.0, false);
+        m.hud_editor_button(1, false, reset.x + 1.0, reset.y + 1.0, false);
         assert_eq!(m.mods.profile, Profile::default());
         assert_eq!(m.take_clicks(), 1);
         // A module held when the window loses the focus goes back.
@@ -3365,8 +3372,8 @@ mod tests {
         // Done closes it.
         m.screen = Screen::Game;
         m.open_hud_editor();
-        m.hud_editor_button(1, true, done.x + 1.0, done.y + 1.0);
-        m.hud_editor_button(1, false, done.x + 1.0, done.y + 1.0);
+        m.hud_editor_button(1, true, done.x + 1.0, done.y + 1.0, false);
+        m.hud_editor_button(1, false, done.x + 1.0, done.y + 1.0, false);
         assert!(matches!(m.screen, Screen::Game));
     }
 
@@ -4425,5 +4432,357 @@ mod tests {
         key_ev(&mut dm, SHIFT[0], true);
         assert_eq!(draw_dialog(&mut dm, &mut layers), (27, false));
         key_ev(&mut dm, SHIFT[0], false);
+    }
+
+    #[test]
+    fn hud_editor_drags_and_group_drags_snap_to_vanilla_hud_parts_and_alt_frees() {
+        use ruthenium_ui::hud::{PartsShown, VanillaParts};
+
+        let mut m = menu();
+        m.open_hud_editor();
+        // Hide the panel so it does not intercept clicks on the screen edges.
+        if let Some(panel) = &mut m.mods.panel {
+            panel.set_hidden(true);
+        }
+        let fps = by_id("fps").unwrap();
+        let ping = by_id("ping").unwrap();
+        m.mods.profile.state_mut(fps).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            20.0,
+            20.0,
+        );
+        m.mods.profile.state_mut(ping).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            90.0,
+            20.0,
+        );
+
+        let vanilla = VanillaParts {
+            hotbar: Some([149.0, 248.0, 182.0, 22.0]),
+            health: Some([149.0, 231.0, 81.0, 9.0]),
+            ..VanillaParts::default()
+        };
+        let frame_vanilla = |m: &mut Menu| -> HudExtras {
+            let view = m.mods_before_frame(SIZE, SIZE);
+            let names = KeyNames::default();
+            let cx = HudCtx {
+                preview: true,
+                hud_parts: PartsShown {
+                    vanilla,
+                    ..PartsShown::default()
+                },
+                ..HudCtx::empty(&names)
+            };
+            let server = ServerPolicy::default();
+            let gate = Gate {
+                hud_hidden: false,
+                reduced_debug_info: false,
+                server: &server,
+            };
+            let mut out = HudExtras::new();
+            let view = View {
+                editing: true,
+                ..view
+            };
+            let mods = &mut m.mods;
+            lay_out(
+                &mods.profile,
+                &cx,
+                &gate,
+                view,
+                &Sixes,
+                &mut out,
+                &mut mods.layout,
+            );
+            // Keep only the two modules under test so unrelated preview boxes don't compete
+            // with the vanilla HUD snap lines at the same coordinates.
+            mods.layout
+                .placed
+                .retain(|p| p.module == fps || p.module == ping);
+            mods.editor.draw(&mods.layout, view.px, &Sixes, &mut out);
+            out
+        };
+        let move_to = |m: &mut Menu, x: f32, y: f32| -> HudExtras {
+            m.mouse_moved(4.0 * x, 4.0 * y, 0.0, 0.0);
+            frame_vanilla(m)
+        };
+
+        frame_vanilla(&mut m);
+        assert_eq!(m.mods.layout.snap_targets.len(), 2);
+
+        // Clicking on the hotbar selects nothing (vanilla HUD parts are not selectable).
+        move_to(&mut m, 180.0, 255.0);
+        left(&mut m, true);
+        left(&mut m, false);
+        assert!(m.mods.editor.selection().is_empty());
+
+        // Drag FPS near the hotbar's left edge (149) and health's top edge (231).
+        let fps_rect = |m: &Menu| {
+            m.mods
+                .layout
+                .placed
+                .iter()
+                .find(|p| p.module == fps)
+                .unwrap()
+                .rect
+        };
+        let r0 = fps_rect(&m);
+        move_to(&mut m, r0.x + 1.0, r0.y + 1.0);
+        left(&mut m, true);
+        // Move so left = 150.5 (1.5 from hotbar left 149) and top = 232.0 (1.0 from health top 231,
+        // clear of Chat's default bottom edge at 230).
+        let out = move_to(&mut m, 150.5 + 1.0, 232.0 + 1.0);
+        let r1 = fps_rect(&m);
+        assert_eq!((r1.x, r1.y), (149.0, 231.0));
+        // Magenta guides (0xFFFF_55FF) are drawn.
+        assert_eq!(
+            out.quads()
+                .iter()
+                .filter(|q| q.color == 0xFFFF_55FF)
+                .count(),
+            2
+        );
+
+        // Holding Alt bypasses vanilla HUD snapping and clears guides.
+        m.key(ALT[0], true, false, false, false, &NoClipboard);
+        let out = move_to(&mut m, 150.5 + 1.0, 232.0 + 1.0);
+        let r_free = fps_rect(&m);
+        assert_eq!((r_free.x, r_free.y), (150.5, 232.0));
+        assert_eq!(
+            out.quads()
+                .iter()
+                .filter(|q| q.color == 0xFFFF_55FF)
+                .count(),
+            0
+        );
+        m.key(ALT[0], false, false, false, false, &NoClipboard);
+        left(&mut m, false);
+
+        // Group drag (FPS + Ping): snap the group box's horizontal middle to health's middle (189.5).
+        m.mods.profile.state_mut(fps).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            20.0,
+            20.0,
+        );
+        m.mods.profile.state_mut(ping).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            90.0,
+            20.0,
+        );
+        frame_vanilla(&mut m);
+        m.mods.editor.select(&[fps, ping]);
+        let r_fps = fps_rect(&m);
+        let r_ping = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == ping)
+            .unwrap()
+            .rect;
+        let group_w = r_ping.right() - r_fps.x;
+        // Grab at fps top-left + (1, 1). Target group centre = 189.5 => target group x = 189.5 - 0.5 * group_w.
+        move_to(&mut m, r_fps.x + 1.0, r_fps.y + 1.0);
+        left(&mut m, true);
+        let target_x = 189.5 - 0.5 * group_w;
+        let out = move_to(&mut m, target_x + 1.0 + 1.0, 120.0);
+        let new_fps = fps_rect(&m);
+        let new_ping = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == ping)
+            .unwrap()
+            .rect;
+        let new_centre = 0.5 * (new_fps.x + new_ping.right());
+        assert!((new_centre - 189.5).abs() <= 0.25, "centre={new_centre}");
+        assert!(out.quads().iter().any(|q| q.color == 0xFFFF_55FF));
+        left(&mut m, false);
+    }
+
+    #[test]
+    fn input_script_modifiers_and_chords_drive_hud_editor_and_hub() {
+        use crate::input_script::{InputScript, ScriptModifiers, Step};
+        use std::time::{Duration, Instant};
+
+        // Runs a parsed `--input` script through the exact modifier/key/text/pointer path
+        // that `client.rs` uses when dispatching scripted steps to `Menu`.
+        fn run_script(m: &mut Menu, script: &str) {
+            let mut s = InputScript::parse(script).expect("valid --input script");
+            let mut mods = ScriptModifiers::default();
+            let mut ptr = (0.0f32, 0.0f32);
+            let t = Instant::now();
+            // Arm the script, then advance far enough to execute all steps in order.
+            assert!(s.due(t, true).is_empty() || !script.is_empty());
+            let mut all = s.due(t, true);
+            all.extend(s.due(t + Duration::from_secs(60), true));
+            for step in all {
+                match step {
+                    Step::Key {
+                        scancode,
+                        down,
+                        mods: explicit,
+                    } => {
+                        let (shift, shortcut) = mods.key(scancode, down, explicit);
+                        m.key(scancode, down, false, shift, shortcut, &NoClipboard);
+                    }
+                    Step::Button {
+                        button: 1,
+                        down,
+                        mods: explicit,
+                    } => {
+                        let shift = mods.click_shift(explicit);
+                        let (ux, uy) = m.scale.unwrap().from_window(ptr.0, ptr.1, SIZE, SIZE);
+                        m.hud_editor_button(1, down, ux, uy, shift);
+                    }
+                    Step::Button { button, down, .. } => m.other_mouse_button(button, down),
+                    Step::Move(x, y) => {
+                        let (dx, dy) = (x - ptr.0, y - ptr.1);
+                        ptr = (x, y);
+                        m.mouse_moved(x, y, dx, dy);
+                    }
+                    Step::Text(text) => m.text_input(&text),
+                    Step::Shot => {}
+                }
+            }
+        }
+
+        // 1. HUD Editor: Ctrl+A (chord), Ctrl+F (chord), held Ctrl+A / Ctrl+Z / Ctrl+Shift+Z,
+        // Shift+Tab, Shift+Right (10-unit nudge), and Shift+click multi-select.
+        let mut m = menu();
+        m.open_hud_editor();
+        frame(&mut m);
+        let on_hud = m.mods.layout.placed.len();
+        assert!(on_hud > 2);
+
+        // Chord `ctrl+a` selects every module laid out.
+        run_script(&mut m, "ctrl+a@10");
+        assert_eq!(m.mods.editor.selection().len(), on_hud);
+
+        // Chord `ctrl+f` clears the selection and focuses the panel's search field.
+        run_script(&mut m, "ctrl+f@10 type=fps@0");
+        assert!(m.mods.editor.selection().is_empty());
+        assert!(panel(&m).searching());
+        assert_eq!(panel(&m).query(), "fps");
+
+        // Leave search with Escape, then test held `hold=ctrl` + `key.keyboard.a+` + `up=ctrl`.
+        run_script(
+            &mut m,
+            "key.keyboard.escape+@10 key.keyboard.escape-@0 hold=ctrl@10 key.keyboard.a+@10 key.keyboard.a-@0 up=ctrl@10",
+        );
+        assert!(!panel(&m).searching());
+        assert_eq!(m.mods.editor.selection().len(), on_hud);
+
+        // Select one module with Tab, then Shift+Tab wraps backwards, then Shift+Right nudges 10 units,
+        // then Ctrl+Z undoes and Ctrl+Shift+Z redoes.
+        run_script(&mut m, "key.keyboard.escape+@10 key.keyboard.escape-@0");
+        assert!(m.mods.editor.selection().is_empty());
+        run_script(&mut m, "key.keyboard.tab+@10 key.keyboard.tab-@0");
+        let first = m.mods.editor.selected().expect("first module selected");
+        run_script(&mut m, "shift+tab@10");
+        let last = m.mods.editor.selected().expect("wrapped to last module");
+        assert_ne!(first, last);
+        // Move `fps` to a clear interior spot so a 10-unit Shift+Right nudge isn't clamped.
+        let fps = by_id("fps").unwrap();
+        m.mods.profile.state_mut(fps).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            40.0,
+            40.0,
+        );
+        frame(&mut m);
+        m.mods.editor.select(&[fps]);
+        let before_x = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap()
+            .rect
+            .x;
+        run_script(&mut m, "shift+right@10");
+        frame(&mut m);
+        let after_x = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap()
+            .rect
+            .x;
+        assert_eq!(after_x, before_x + 10.0);
+        run_script(&mut m, "ctrl+z@10");
+        frame(&mut m);
+        let undone_x = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap()
+            .rect
+            .x;
+        assert_eq!(undone_x, before_x);
+        run_script(&mut m, "ctrl+shift+z@10");
+        frame(&mut m);
+        let redone_x = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap()
+            .rect
+            .x;
+        assert_eq!(redone_x, after_x);
+
+        // Shift+click via chord `shift+key.mouse.left+` adds a second (topmost) module.
+        let top = m
+            .mods
+            .layout
+            .placed
+            .last()
+            .expect("at least one module")
+            .module;
+        assert_ne!(top, fps);
+        m.mods.profile.state_mut(top).placement = ruthenium_mods::place::Placement::new(
+            ruthenium_mods::place::Anchor::TopLeft,
+            220.0,
+            180.0,
+        );
+        if let Some(p) = &mut m.mods.panel {
+            p.set_hidden(true);
+        }
+        frame(&mut m);
+        let pr = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == top)
+            .unwrap()
+            .rect;
+        let script = format!(
+            "move={},{}@10 shift+key.mouse.left+@10 shift+key.mouse.left-@0",
+            4.0 * (pr.x + 2.0),
+            4.0 * (pr.y + 2.0)
+        );
+        run_script(&mut m, &script);
+        assert_eq!(m.mods.editor.selection(), &[fps, top]);
+
+        // 2. Hub (Ruthenium Options): Ctrl+F focuses search, typing fills it, Ctrl+A selects
+        // all text in the search field so typing replaces it.
+        let mut h = menu();
+        h.open_hub(h.scale.unwrap(), HubView::Info);
+        assert!(matches!(h.screen, Screen::Hub));
+        run_script(&mut h, "ctrl+f@10 type=ping@0");
+        let hub = h.mods.hub.as_ref().expect("hub open");
+        assert!(hub.searching());
+        assert_eq!(hub.query(), "ping");
+        run_script(&mut h, "ctrl+a@10 type=fps@0");
+        let hub = h.mods.hub.as_ref().expect("hub open");
+        assert_eq!(hub.query(), "fps");
     }
 }

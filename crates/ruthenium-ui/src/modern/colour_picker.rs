@@ -252,6 +252,10 @@ pub struct ColourPicker {
 }
 
 impl ColourPicker {
+    /// Ideal width and height of the picker card in UI units.
+    pub const WIDTH: f32 = PANEL_W;
+    pub const HEIGHT: f32 = PAD + TITLE_H + SQUARE + 20.0 + DONE_H + PAD;
+
     /// A panel for the setting `label`, at `colour`, centred in `area` (UI units).
     pub fn new(
         scale: UiScale,
@@ -313,10 +317,10 @@ impl ColourPicker {
         self.area = area;
         let s = &scale;
         let w = PANEL_W.min(area.w);
-        let h = PAD + TITLE_H + SQUARE + 20.0 + DONE_H + PAD;
+        let h = Self::HEIGHT;
         self.panel = Rect {
-            x: area.x + 0.5 * (area.w - w),
-            y: area.y + 0.5 * (area.h - h),
+            x: (area.x + 0.5 * (area.w - w)).clamp(0.0, (scale.width - w).max(0.0)),
+            y: (area.y + 0.5 * (area.h - h)).clamp(0.0, (scale.height - h).max(0.0)),
             w,
             h,
         };

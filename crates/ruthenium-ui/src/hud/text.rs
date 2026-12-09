@@ -3808,7 +3808,14 @@ mod tests {
         assert!(placed_texts(&l).is_empty(), "{:?}", placed_texts(&l));
         assert!(!l.over().iter().any(|q| q.0.starts_with("boss_bar")));
         assert!(l.layout.faces.is_empty());
-        assert_eq!(l.layout.parts_shown, Default::default());
+        assert_eq!(
+            l.layout.parts_shown,
+            crate::hud::PartsShown {
+                vanilla: l.layout.parts_shown.vanilla,
+                ..crate::hud::PartsShown::default()
+            }
+        );
+        assert!(l.layout.parts_shown.vanilla.hotbar.is_some());
         // Typed in, the chat shows its lines all the same, where the game puts them.
         let input = ChatInput::default();
         let game = lay_parts(&hud, HudParts::default(), Some(&input));

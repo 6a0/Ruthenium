@@ -645,6 +645,13 @@ impl Editor {
                 .iter()
                 .filter(|p| !drag.held.iter().any(|h| h.module == p.module))
                 .map(|p| p.rect)
+                .chain(
+                    layout
+                        .snap_targets
+                        .iter()
+                        .copied()
+                        .filter(|r| r.w > 0.0 && r.h > 0.0),
+                )
                 .collect();
             let snapped = snap(held, &others, layout.screen, reach, self.grid);
             (to.x, to.y) = (snapped.x, snapped.y);
@@ -1152,6 +1159,7 @@ mod tests {
                     hidden: None,
                 })
                 .collect(),
+            snap_targets: Vec::new(),
         }
     }
 
@@ -1720,5 +1728,103 @@ mod tests {
         let before = p.state(0).clone();
         assert!(!e.changed(0, Some(0), before, &p));
         assert!(!e.can_undo() && e.can_redo());
+    }
+
+    #[test]
+    fn drags_and_group_drags_snap_to_vanilla_hud_parts_unless_free() {
+        let hotbar = Rect {
+            x: 149.0,
+            y: 248.0,
+            w: 182.0,
+            h: 22.0,
+        };
+        let health = Rect {
+            x: 149.0,
+            y: 231.0,
+            w: 81.0,
+            h: 9.0,
+        };
+        let with_vanilla = |p: &Profile, n: usize| Layout {
+            snap_targets: vec![hotbar, health],
+            ..laid(p, n)
+        };
+        let (mut e, mut p) = (Editor::new(), three());
+        // Vanilla parts are never selectable, draggable, or outlined.
+        let l = with_vanilla(&p, 3);
+        e.pointer_down([160.0, 255.0], false, &p, &l);
+        assert!(e.selection().is_empty() && !e.dragging());
+        e.pointer_up(&p);
+        let mut marks = HudExtras::new();
+        e.draw(&l, 2.0, &Sixes, &mut marks);
+        // Only the 3 modules' outlines (4 sides each = 12 quads), never vanilla parts.
+        assert_eq!(marks.quads().len(), 12);
+
+        // Single drag: left edge near hotbar's left edge (149) and bottom near health's top (231).
+        // Module 0 is 40x12 at (100, 100); grab at top-left (100, 100).
+        // Moving to (148, 217): left is 1 from 149 (nearer than right 188 is to health centre 189.5),
+        // and bottom (229) is 2 from health top (231).
+        e.set_grid(Some(16.0));
+        e.pointer_down([100.0, 100.0], false, &p, &with_vanilla(&p, 3));
+        e.pointer_moved(
+            Some([148.0, 217.0]),
+            false,
+            3.0,
+            &with_vanilla(&p, 3),
+            &mut p,
+        );
+        let r = rect(&p, 0);
+        // Guides beat the 16-unit grid.
+        assert_eq!((r.x, r.y), (149.0, 219.0));
+        assert_eq!(e.guides.len(), 2);
+        let mut marks = HudExtras::new();
+        e.draw(&with_vanilla(&p, 3), 2.0, &Sixes, &mut marks);
+        assert_eq!(marks.quads().iter().filter(|q| q.color == GUIDE).count(), 2);
+
+        // Middle-to-middle alignment with health (health centre x = 189.5, y = 235.5).
+        // Module 0 is 40x12, so centre aligns at x = 169.5, y = 229.5.
+        e.pointer_moved(
+            Some([171.0, 229.0]),
+            false,
+            3.0,
+            &with_vanilla(&p, 3),
+            &mut p,
+        );
+        let r = rect(&p, 0);
+        assert_eq!((r.x, r.y), (169.5, 229.5));
+        assert_eq!(e.guides.len(), 2);
+
+        // Alt (`free = true`) bypasses vanilla HUD part snapping and clears guides.
+        e.pointer_moved(
+            Some([151.0, 217.0]),
+            true,
+            3.0,
+            &with_vanilla(&p, 3),
+            &mut p,
+        );
+        let r = rect(&p, 0);
+        assert_eq!((r.x, r.y), (151.0, 217.0));
+        assert!(e.guides.is_empty());
+        e.pointer_up(&p);
+
+        // Group drag: select modules 0 and 2, drag group box's right edge near hotbar's right (331).
+        let mut p = three();
+        e.set_grid(None);
+        e.select(&[0, 2]);
+        // Group box is (100, 40) to (200, 112), width 100, height 72; grab at (100, 100) -> grab=(0, 60).
+        // Group box x = ptr.x, right = ptr.x + 100; bottom = ptr.y - 60 + 72 = ptr.y + 12.
+        // Put right near 331 (ptr.x = 233 -> right = 333, 2 from 331) and bottom near hotbar top 248 (ptr.y = 234 -> bottom = 246, 2 from 248).
+        e.pointer_down([100.0, 100.0], false, &p, &with_vanilla(&p, 3));
+        e.pointer_moved(
+            Some([233.0, 234.0]),
+            false,
+            3.0,
+            &with_vanilla(&p, 3),
+            &mut p,
+        );
+        let l = with_vanilla(&p, 3);
+        assert_eq!(l.placed[2].rect.right(), 331.0);
+        assert_eq!(l.placed[0].rect.bottom(), 248.0);
+        assert_eq!(e.guides.len(), 2);
+        e.pointer_up(&p);
     }
 }

@@ -1354,8 +1354,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     // Where `--input`'s pointer is (its `move=` steps), in window coordinates.
     let mut script_pointer = (0.0f32, 0.0f32);
     let mut script_moved = false;
-    // Whether `--input` holds a Shift key down (for its clicks).
-    let mut script_shift = false;
+    // Modifier keys currently held down by `--input` (for its keys and clicks).
+    let mut script_mods = crate::input_script::ScriptModifiers::default();
     let mut text_input = false;
     let mut mouse_grabbed = false;
     let mut screenshot_requested = false;
@@ -1518,27 +1518,32 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 eprintln!("[ruthenium] --input: {step:?}");
                 match step {
                     // (A scripted modifier never flipped the frame stats.)
-                    Step::Key(code, down)
+                    Step::Key { scancode, down, .. }
                         if tooltip_keys.key(
                             menu.binds(),
                             menu.capturing(),
-                            Key::scancode(code),
+                            Key::scancode(scancode),
                             down,
                             &menu.debug_state(),
                         ) =>
                     {
                         debug_pressed.extend_from_slice(tooltip_keys.pressed())
                     }
-                    Step::Key(code, down) => {
-                        // (Left Shift and Right Shift's scancodes.)
-                        if code == 225 || code == 229 {
-                            script_shift = down;
-                        }
-                        keys.push((code, down, false, script_shift, false))
+                    Step::Key {
+                        scancode,
+                        down,
+                        mods,
+                    } => {
+                        let (shift, shortcut) = script_mods.key(scancode, down, mods);
+                        keys.push((scancode, down, false, shift, shortcut));
                     }
-                    Step::Button(1, down) => {
+                    Step::Button {
+                        button: 1,
+                        down,
+                        mods,
+                    } => {
                         let (x, y) = script_pointer;
-                        clicks.push((down, x, y, script_shift));
+                        clicks.push((down, x, y, script_mods.click_shift(mods)));
                     }
                     Step::Move(x, y) => {
                         let (dx, dy) = (x - script_pointer.0, y - script_pointer.1);
@@ -1546,7 +1551,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                         script_moved = true;
                         menu.mouse_moved(x, y, dx, dy);
                     }
-                    Step::Button(b, down) => menu.other_mouse_button(b, down),
+                    Step::Button { button, down, .. } => menu.other_mouse_button(button, down),
                     Step::Text(text) => typed.push_str(&text),
                     Step::Shot => {
                         renderer.request_screenshot();

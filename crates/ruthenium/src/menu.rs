@@ -3157,7 +3157,8 @@ impl Menu {
         if matches!(self.screen, Screen::HudEditor)
             && let Some((ux, uy)) = self.hud_editor_pointer()
         {
-            self.hud_editor_button(button, down, ux, uy);
+            let shift = self.shift_held();
+            self.hud_editor_button(button, down, ux, uy, shift);
         }
         if matches!(self.screen, Screen::Container) {
             self.container_button(button, down);
@@ -3226,7 +3227,7 @@ impl Menu {
                 None
             }
             Screen::HudEditor => {
-                self.hud_editor_button(1, down, ux, uy);
+                self.hud_editor_button(1, down, ux, uy, shift);
                 None
             }
             Screen::Hub => {

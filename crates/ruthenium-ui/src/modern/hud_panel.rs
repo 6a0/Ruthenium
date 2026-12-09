@@ -714,21 +714,47 @@ impl HudPanel {
         }
     }
 
-    /// Where a colour picker stands: beside the panel, in the half of the window (top or
-    /// bottom) away from what is selected.
+    /// Whether the room beside the panel is wide enough for a colour picker without
+    /// overlapping the panel or squeezing the picker's swatches past its card.
+    fn picker_fits_beside(&self) -> bool {
+        let (s, r) = (&self.scale, self.rect());
+        let beside = match self.side {
+            Side::Left => s.width - MARGIN - (r.x + r.w + MARGIN),
+            Side::Right => (r.x - MARGIN) - MARGIN,
+        };
+        beside >= ColourPicker::WIDTH
+    }
+
+    /// Where a colour picker stands: beside the panel when the window is wide enough,
+    /// else across the window (with the panel put away underneath it), in the half of
+    /// the window (top or bottom) away from what is selected and kept inside the margins.
     fn picker_area(&self) -> Rect {
         let (s, r) = (&self.scale, self.rect());
-        let (x0, x1) = match self.side {
-            Side::Left => (r.x + r.w + MARGIN, s.width - MARGIN),
-            Side::Right => (MARGIN, r.x - MARGIN),
+        let (x0, x1) = if self.picker_fits_beside() {
+            match self.side {
+                Side::Left => (r.x + r.w + MARGIN, s.width - MARGIN),
+                Side::Right => (MARGIN, r.x - MARGIN),
+            }
+        } else {
+            (MARGIN, s.width - MARGIN)
         };
         let half = 0.5 * s.height;
         let low = self.focus.is_some_and(|(_, y)| y < half);
+        let h = ColourPicker::HEIGHT;
+        let (y0, y1) = if low {
+            let top = half.min((s.height - MARGIN - h).max(MARGIN));
+            let bottom = (s.height - MARGIN).max(top + 1.0);
+            (top, bottom)
+        } else {
+            let top = MARGIN.min((s.height - h).max(0.0));
+            let bottom = half.max((top + h).min(s.height - MARGIN));
+            (top, bottom.max(top + 1.0))
+        };
         Rect {
             x: x0,
-            y: if low { half } else { 0.0 },
+            y: y0,
             w: (x1 - x0).max(1.0),
-            h: half,
+            h: (y1 - y0).max(1.0),
         }
     }
 
@@ -1530,7 +1556,11 @@ impl HudPanel {
         if self.hidden && self.wanted == self.side {
             self.draw_tab(shapes, text, atlas, 1.0 - shown);
         }
-        if shown > 0.0 {
+        // (On a narrow window the colour picker stands across the window instead of
+        // beside the panel: the panel is put away underneath it so its card edges never
+        // show beside or behind the picker's.)
+        let show_panel = shown > 0.0 && (self.picker.is_none() || self.picker_fits_beside());
+        if show_panel {
             let k = shown * self.fade.value;
             let at = (shapes.shapes().len(), text.quads().len());
             self.draw_panel(shapes, text, atlas, symbols);
@@ -2629,6 +2659,166 @@ mod tests {
                 dis_icon_a < en_icon_a,
                 "{a:?} disabled icon alpha {dis_icon_a} should be dimmer than enabled {en_icon_a}"
             );
+        }
+    }
+
+    #[test]
+    fn colour_picker_never_overlaps_panel_edges_or_clips_across_sides_and_window_sizes() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut s_spec = spec();
+        // Full 18 presets and 8 recent colours so the rightmost swatch column is exercised.
+        s_spec.colour_presets = (0..18)
+            .map(|k| {
+                (
+                    format!("Preset {k}"),
+                    0xFF00_0000 | (k as u32 * 0x000D_1107),
+                )
+            })
+            .collect();
+        s_spec.recent_colours = (0..8)
+            .map(|k| 0xFF00_0000 | (k as u32 * 0x0011_2233))
+            .collect();
+
+        let overlaps_px = |a: [f32; 4], b: [f32; 4]| {
+            a[0] < b[2] - 0.5 && b[0] < a[2] - 0.5 && a[1] < b[3] - 0.5 && b[1] < a[3] - 0.5
+        };
+
+        let cases = [
+            (1920, 1080, 1.0),
+            (1280, 720, 1.0),
+            (1280, 720, 1.3),
+            (1024, 768, 1.0),
+            (1024, 768, 1.15),
+            (1024, 768, 1.3),
+            (800, 600, 1.0),
+            (800, 600, 1.3),
+        ];
+
+        for (pw, ph, factor) in cases {
+            let scale = UiScale::sized(pw, ph, factor);
+            let window = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: scale.width,
+                h: scale.height,
+            };
+            for side in [Side::Right, Side::Left] {
+                for top_focus in [true, false] {
+                    let mut p = HudPanel::new(scale, &fonts, s_spec.clone(), false);
+                    let fx = match side {
+                        // Focus on left pushes panel to Right; focus on right pushes panel to Left.
+                        Side::Right => 0.1 * scale.width,
+                        Side::Left => 0.9 * scale.width,
+                    };
+                    let fy = if top_focus {
+                        0.15 * scale.height
+                    } else {
+                        0.85 * scale.height
+                    };
+                    p.follow(Some((fx, fy)));
+                    for _ in 0..100 {
+                        p.update(0.02, false, &fonts);
+                    }
+                    assert_eq!(p.side(), side, "{pw}x{ph}@{factor} {side:?}");
+                    p.show_module(0, &fonts);
+                    let row = p.rows().unwrap().row_rect(3);
+                    assert_eq!(click(&mut p, &fonts, row), Some(HudPanelEvent::Turned));
+                    let picker = p.picker().expect("picker open");
+                    let pr = picker.panel();
+
+                    // Picker card stays inside the window and keeps every control inside it.
+                    assert!(
+                        inside(window, pr),
+                        "{pw}x{ph}@{factor} {side:?} top={top_focus}: picker {pr:?} outside {window:?}"
+                    );
+                    assert!(inside(pr, picker.square_rect()));
+                    assert!(inside(pr, picker.hue_rect()));
+                    assert!(inside(pr, picker.alpha_rect()));
+                    assert!(inside(pr, picker.hex_rect()));
+                    assert!(inside(pr, picker.done_rect()));
+                    for k in 0..2 {
+                        assert!(inside(pr, picker.compare_rect(k)));
+                    }
+                    for k in 0..18 {
+                        assert!(
+                            inside(pr, picker.preset_rect(k)),
+                            "{pw}x{ph}@{factor} {side:?}: preset {k} {:?} outside {pr:?}",
+                            picker.preset_rect(k)
+                        );
+                    }
+                    for k in 0..8 {
+                        assert!(
+                            inside(pr, picker.recent_rect(k)),
+                            "{pw}x{ph}@{factor} {side:?}: recent {k} {:?} outside {pr:?}",
+                            picker.recent_rect(k)
+                        );
+                    }
+
+                    // Draw shapes and verify no card-edge overlap between glass cards (and on
+                    // narrow windows where the picker would overlap the panel, the panel and
+                    // its detail card are put away underneath).
+                    let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+                    p.draw(&mut shapes, &mut text, None, None);
+                    let glass: Vec<[f32; 4]> = shapes
+                        .shapes()
+                        .iter()
+                        .filter(|sh| sh.glass)
+                        .map(|sh| sh.rect)
+                        .collect();
+                    let picker_px = px_rect(&scale, pr);
+                    let panel_px = px_rect(&scale, p.rect());
+                    let same_px =
+                        |a: [f32; 4], b: [f32; 4]| (0..4).all(|k| (a[k] - b[k]).abs() < 1.0);
+                    let inside_px = |outer: [f32; 4], inner: [f32; 4]| {
+                        inner[0] >= outer[0] - 4.0
+                            && inner[1] >= outer[1] - 4.0
+                            && inner[2] <= outer[2] + 4.0
+                            && inner[3] <= outer[3] + 4.0
+                    };
+                    if p.picker_fits_beside() {
+                        // Side-by-side: panel glass and picker glass are strictly disjoint,
+                        // and every drawn shape belongs cleanly inside one or the other.
+                        assert!(glass.iter().any(|&g| same_px(g, panel_px)));
+                        assert!(glass.iter().any(|&g| same_px(g, picker_px)));
+                        assert!(
+                            !overlaps_px(panel_px, picker_px),
+                            "{pw}x{ph}@{factor} {side:?}: card overlap {panel_px:?} vs {picker_px:?}"
+                        );
+                        assert!(
+                            shapes
+                                .shapes()
+                                .iter()
+                                .all(|sh| inside_px(panel_px, sh.rect)
+                                    || inside_px(picker_px, sh.rect)),
+                            "{pw}x{ph}@{factor} {side:?}: shape outside panel and picker"
+                        );
+                        // At least MARGIN gap between panel and picker cards.
+                        let gap = match side {
+                            Side::Left => pr.x - (p.rect().x + p.rect().w),
+                            Side::Right => p.rect().x - (pr.x + pr.w),
+                        };
+                        assert!(
+                            gap >= MARGIN - 1e-2,
+                            "{pw}x{ph}@{factor} {side:?}: gap {gap} < {MARGIN}"
+                        );
+                    } else {
+                        // Narrow window: panel and its settings card are put away under the
+                        // picker so no card edges peek beside or behind the picker.
+                        assert!(glass.iter().any(|&g| same_px(g, picker_px)));
+                        assert!(
+                            !glass.iter().any(|&g| same_px(g, panel_px)),
+                            "{pw}x{ph}@{factor} {side:?}: panel glass drawn under picker"
+                        );
+                        assert!(
+                            shapes
+                                .shapes()
+                                .iter()
+                                .all(|sh| inside_px(picker_px, sh.rect)),
+                            "{pw}x{ph}@{factor} {side:?}: shape outside picker {picker_px:?} (panel {panel_px:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 }

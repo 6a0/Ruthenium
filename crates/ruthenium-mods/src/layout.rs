@@ -35,6 +35,9 @@ pub struct Placed {
 pub struct Layout {
     pub screen: [f32; 2],
     pub placed: Vec<Placed>,
+    /// Non-module vanilla HUD boxes (`x, y, w, h` in GUI units) currently shown on the
+    /// screen: snap targets for drags, never selectable or draggable themselves.
+    pub snap_targets: Vec<Rect>,
 }
 
 /// How much of a module that does not show is seen in the editor.
@@ -60,6 +63,12 @@ pub fn lay_out(
 ) {
     layout.screen = view.screen;
     layout.placed.clear();
+    layout.snap_targets.clear();
+    if !gate.hud_hidden {
+        for [x, y, w, h] in cx.hud_parts.vanilla.rects() {
+            layout.snap_targets.push(Rect { x, y, w, h });
+        }
+    }
     out.parts.px = view.px;
     // (What the items modules draw show of their cooldowns.)
     out.set_cooldowns(
@@ -406,5 +415,70 @@ mod tests {
         // With the HUD hidden they are all faint, and said to be hidden.
         let (_, layout) = lay(&p, editing, true);
         assert_eq!(layout.placed[fps].hidden, Some(Hidden::HudHidden));
+    }
+
+    #[test]
+    fn vanilla_hud_parts_become_snap_targets_when_the_hud_shows() {
+        use ruthenium_ui::hud::{PartsShown, VanillaParts};
+        let p = Profile::default();
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            preview: true,
+            hud_parts: PartsShown {
+                vanilla: VanillaParts {
+                    hotbar: Some([149.0, 248.0, 182.0, 22.0]),
+                    health: Some([149.0, 231.0, 81.0, 9.0]),
+                    // Degenerate zero-sized rect is filtered out.
+                    armour: Some([149.0, 221.0, 0.0, 9.0]),
+                    ..VanillaParts::default()
+                },
+                ..PartsShown::default()
+            },
+            ..HudCtx::empty(&names)
+        };
+        let server = ServerPolicy::default();
+        let editing = View {
+            editing: true,
+            ..VIEW
+        };
+        let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &server,
+        };
+        lay_out(&p, &cx, &gate, editing, &Sixes, &mut out, &mut layout);
+        assert_eq!(
+            layout.snap_targets,
+            [
+                Rect {
+                    x: 149.0,
+                    y: 248.0,
+                    w: 182.0,
+                    h: 22.0,
+                },
+                Rect {
+                    x: 149.0,
+                    y: 231.0,
+                    w: 81.0,
+                    h: 9.0,
+                },
+            ]
+        );
+        // With the HUD hidden (F1), vanilla HUD parts are not drawn and not snap targets.
+        let hidden_gate = Gate {
+            hud_hidden: true,
+            ..gate
+        };
+        lay_out(
+            &p,
+            &cx,
+            &hidden_gate,
+            editing,
+            &Sixes,
+            &mut out,
+            &mut layout,
+        );
+        assert!(layout.snap_targets.is_empty());
     }
 }

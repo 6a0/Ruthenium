@@ -179,6 +179,50 @@ impl HudParts {
     }
 }
 
+/// Boxes (`x, y, w, h` in GUI units) of the game's own non-module HUD parts as last laid
+/// out (`None`: not drawn this frame), so the HUD editor can snap modules against them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VanillaParts {
+    /// The nine-slot hotbar.
+    pub hotbar: Option<[f32; 4]>,
+    /// The off-hand slot beside the hotbar.
+    pub offhand: Option<[f32; 4]>,
+    /// The player's rows of hearts (at their unshaken base).
+    pub health: Option<[f32; 4]>,
+    /// The armour icons over the hearts.
+    pub armour: Option<[f32; 4]>,
+    /// The food icons over the hotbar's right end.
+    pub food: Option<[f32; 4]>,
+    /// A mount's rows of hearts, in the food's place.
+    pub vehicle_health: Option<[f32; 4]>,
+    /// The air bubbles over the food or mount hearts.
+    pub air: Option<[f32; 4]>,
+    /// The experience bar above the hotbar.
+    pub experience: Option<[f32; 4]>,
+    /// The status effect icons in the top-right corner.
+    pub effects: Option<[f32; 4]>,
+}
+
+impl VanillaParts {
+    /// Every box drawn this frame with a positive width and height.
+    pub fn rects(&self) -> impl Iterator<Item = [f32; 4]> {
+        [
+            self.hotbar,
+            self.offhand,
+            self.health,
+            self.armour,
+            self.food,
+            self.vehicle_health,
+            self.air,
+            self.experience,
+            self.effects,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
+    }
+}
+
 /// How large each of the game's parts was when last laid out, in GUI units, before a
 /// module made it larger or smaller (`None`: it was not drawn).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -199,6 +243,8 @@ pub struct PartsShown {
     pub action_bar: Option<[f32; 2]>,
     /// The title (and subtitle, when shown) box.
     pub title: Option<[f32; 2]>,
+    /// Non-module vanilla HUD parts drawn this frame, as snap targets for the HUD editor.
+    pub vanilla: VanillaParts,
 }
 
 /// Where a part's drawing begins in the layout's lists.

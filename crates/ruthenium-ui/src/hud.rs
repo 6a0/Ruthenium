@@ -50,7 +50,7 @@ pub use self::hit_marker::{
 };
 pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,
-    PartsOff, PartsShown, SidebarPart, TitlePart,
+    PartsOff, PartsShown, SidebarPart, TitlePart, VanillaParts,
 };
 pub use self::saturation::{SaturationRim, SaturationStyle};
 use self::text::Words;
@@ -842,6 +842,8 @@ impl HudLayout {
         let off = !h.slots[OFF_HAND].is_empty();
         self.under
             .blit(&s.hotbar, t, centre - 91, bottom - 22, 182, 22, WHITE);
+        self.parts_shown.vanilla.hotbar =
+            Some([(centre - 91) as f32, (bottom - 22) as f32, 182.0, 22.0]);
         self.under.blit(
             &s.hotbar_selection,
             t,
@@ -852,6 +854,13 @@ impl HudLayout {
             WHITE,
         );
         if off {
+            let off_x = if off_left {
+                centre - 91 - 29
+            } else {
+                centre + 91 + 7
+            };
+            self.parts_shown.vanilla.offhand =
+                Some([off_x as f32, (bottom - 22) as f32, 22.0, 22.0]);
             if off_left {
                 self.under.blit(
                     &s.hotbar_offhand_left,
@@ -991,6 +1000,7 @@ impl HudLayout {
         // extractArmor.
         if h.armor > 0 {
             let y = base - (rows - 1) * row_height - 10;
+            self.parts_shown.vanilla.armour = Some([left as f32, y as f32, 81.0, 9.0]);
             for i in 0..10 {
                 let sprite = match (i * 2 + 1).cmp(&h.armor) {
                     std::cmp::Ordering::Less => 2,
@@ -1014,7 +1024,16 @@ impl HudLayout {
         };
         let containers = (f64::from(max_health) / 2.0).ceil() as i32;
         let absorbing = (f64::from(absorption) / 2.0).ceil() as i32;
-        for index in (0..containers + absorbing).rev() {
+        let total_hearts = containers + absorbing;
+        if total_hearts > 0 {
+            let cols = total_hearts.min(10);
+            let heart_rows = (total_hearts - 1) / 10 + 1;
+            let top = base - (heart_rows - 1) * row_height;
+            let width = ((cols - 1) * 8 + 9) as f32;
+            let height = (base + 9 - top) as f32;
+            self.parts_shown.vanilla.health = Some([left as f32, top as f32, width, height]);
+        }
+        for index in (0..total_hearts).rev() {
             let x = left + index % 10 * 8;
             let mut y = base - index / 10 * row_height;
             if current + absorption <= 4 {
@@ -1059,6 +1078,9 @@ impl HudLayout {
         let hungry = usize::from(has(HUNGER));
         let saturation = saturation::saturation_plan(v.options.saturation, h, v.partial);
         let mount = h.vehicle_max_hearts();
+        if mount == 0 {
+            self.parts_shown.vanilla.food = Some([(right - 81) as f32, base as f32, 81.0, 9.0]);
+        }
         for i in (0..10).filter(|_| mount == 0) {
             let mut y = base;
             if h.saturation <= 0.0 && h.ticks % (h.food * 3 + 1) == 0 {
@@ -1087,6 +1109,7 @@ impl HudLayout {
         if h.eye_in_water || air < max_air {
             let rows = (mount as f32 / 10.0).ceil() as i32;
             let y = base - 10 - (rows - 1).max(0) * 10;
+            self.parts_shown.vanilla.air = Some([(right - 81) as f32, y as f32, 81.0, 9.0]);
             let bubble =
                 |offset: i32| ((((air + offset) * 10) as f32) / max_air as f32).ceil() as i32;
             let full = bubble(-2);
@@ -1119,6 +1142,19 @@ impl HudLayout {
         let current = h.vehicle_health.ceil() as i32;
         let (right, t) = (v.width / 2 + 91, s.texture);
         let mut y = v.height - 39;
+        if hearts > 0 {
+            let cols = hearts.min(10);
+            let rows = (hearts - 1) / 10 + 1;
+            let width = (cols - 1) * 8 + 9;
+            let top = y - (rows - 1) * 10;
+            let height = (rows - 1) * 10 + 9;
+            self.parts_shown.vanilla.vehicle_health = Some([
+                (right - width) as f32,
+                top as f32,
+                width as f32,
+                height as f32,
+            ]);
+        }
         let mut base = 0;
         while hearts > 0 {
             let row = hearts.min(10);
@@ -1146,6 +1182,7 @@ impl HudLayout {
         let left = (v.width - 182) / 2;
         let top = v.height - 24 - 5;
         if h.experience_needed() > 0 {
+            self.parts_shown.vanilla.experience = Some([left as f32, top as f32, 182.0, 5.0]);
             let progress = (h.experience_progress * 183.0) as i32;
             self.over
                 .blit(&s.experience_background, t, left, top, 182, 5, WHITE);
@@ -1208,6 +1245,13 @@ impl HudLayout {
             let sprite = known.map_or(&s.missing, |i| &s.effects[i]);
             self.over
                 .blit(sprite, t, x + 3, y + 3, 18, 18, white(alpha));
+        }
+        if good > 0 || bad > 0 {
+            let cols = good.max(bad);
+            let x = (v.width - 25 * cols) as f32;
+            let y = if good > 0 { 1.0 } else { 27.0 };
+            let bottom = if bad > 0 { 51.0 } else { 25.0 };
+            self.parts_shown.vanilla.effects = Some([x, y, (25 * cols - 1) as f32, bottom - y]);
         }
         self.sorted = sorted;
     }
@@ -2152,5 +2196,67 @@ mod tests {
         let mut digits = [0u8; 12];
         assert_eq!(decimal(-2_147_483_648, &mut digits), "-2147483648");
         assert_eq!(decimal(64, &mut digits), "64");
+    }
+
+    #[test]
+    fn vanilla_parts_record_each_visible_hud_element_box() {
+        // Survival with offhand (left), armour, extra hearts, air, XP bar and effects.
+        let mut hud = HudRecord {
+            health: 20.0,
+            max_health: 20.0,
+            armor: 12,
+            air: 150,
+            eye_in_water: true,
+            effects: vec![effect(0, 400), effect(18, 400)],
+            ..survivor()
+        };
+        hud.slots[OFF_HAND] = stack(1, Components::default());
+        let v = lay(&hud).layout.parts_shown.vanilla;
+        assert_eq!(v.hotbar, Some([122.0, 218.0, 182.0, 22.0]));
+        assert_eq!(v.offhand, Some([93.0, 218.0, 22.0, 22.0]));
+        assert_eq!(v.health, Some([122.0, 201.0, 81.0, 9.0]));
+        assert_eq!(v.armour, Some([122.0, 191.0, 81.0, 9.0]));
+        assert_eq!(v.food, Some([223.0, 201.0, 81.0, 9.0]));
+        assert_eq!(v.vehicle_health, None);
+        assert_eq!(v.air, Some([223.0, 191.0, 81.0, 9.0]));
+        assert_eq!(v.experience, Some([122.0, 211.0, 182.0, 5.0]));
+        assert_eq!(v.effects, Some([402.0, 1.0, 24.0, 50.0]));
+        // Left-handed puts offhand on the right of the hotbar; riding a mount replaces food.
+        hud.left_handed = true;
+        hud.vehicle_health = 20.0;
+        hud.vehicle_max_health = 40.0;
+        let v = lay(&hud).layout.parts_shown.vanilla;
+        assert_eq!(v.offhand, Some([311.0, 218.0, 22.0, 22.0]));
+        assert_eq!(v.food, None);
+        assert_eq!(v.vehicle_health, Some([223.0, 191.0, 81.0, 19.0]));
+        assert_eq!(v.air, Some([223.0, 181.0, 81.0, 9.0]));
+        // Creative has hotbar, offhand, mount hearts and effects, but no survival bars.
+        let creative = HudRecord {
+            survival: false,
+            ..hud.clone()
+        };
+        let v = lay(&creative).layout.parts_shown.vanilla;
+        assert!(v.hotbar.is_some() && v.offhand.is_some() && v.vehicle_health.is_some());
+        assert!(v.effects.is_some());
+        assert_eq!(
+            (v.health, v.armour, v.food, v.air, v.experience),
+            (None, None, None, None, None)
+        );
+        // Spectator has no hotbar or survival bars; hidden effects are omitted when replaced.
+        let spectator = HudRecord {
+            spectator: true,
+            survival: false,
+            vehicle_max_health: 0.0,
+            effects: Vec::new(),
+            ..hud
+        };
+        assert_eq!(
+            lay(&spectator).layout.parts_shown.vanilla,
+            VanillaParts::default()
+        );
+        assert_eq!(
+            lay(&spectator).layout.parts_shown.vanilla.rects().count(),
+            0
+        );
     }
 }
