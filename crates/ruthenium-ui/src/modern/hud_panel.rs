@@ -16,7 +16,7 @@
 //! [`ColourPicker`] beside the panel, in the half of the window away from the module;
 //! words are set on a form, as in Ruthenium Options ([`HudPanelEvent::Pressed`]). With
 //! several selected it says how many, with buttons that line them up and spread them out,
-//! each a glass slab with a picture drawn here of what it does, and its name under the
+//! each a flat slab with a picture drawn here of what it does, and its name under the
 //! row while the pointer is on it.
 //!
 //! The button in its corner hides it, and the tab it leaves at the window's edge shows
@@ -24,7 +24,7 @@
 //! profile and applies each [`HudPanelEvent`].
 
 use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
-use super::hub::{HubKey, draw_slab_button};
+use super::hub::HubKey;
 use super::settings::{ACCENT, CONFLICT_TEXT, KNOB, TRACK_OFF, smooth};
 use super::symbol::Symbol;
 use super::{
@@ -37,6 +37,25 @@ use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
 
 /// The sizes the grid's lines can be apart, in GUI units.
 pub const GRID_SIZES: [u32; 4] = [4, 8, 16, 32];
+
+/// The Grid and Grid Size rows shown in the HUD editor panel and Ruthenium Options'
+/// Settings tab (`grid_size`: place in [`GRID_SIZES`]).
+pub fn grid_setting_specs(grid: bool, grid_size: usize) -> [SettingSpec; 2] {
+    [
+        SettingSpec {
+            label: "Grid".into(),
+            detail: "Drags snap to its lines (G)".into(),
+            control: ControlSpec::Switch,
+            value: usize::from(grid),
+        },
+        SettingSpec {
+            label: "Grid Size".into(),
+            detail: "In GUI pixels".into(),
+            control: ControlSpec::Choice(GRID_SIZES.iter().map(u32::to_string).collect()),
+            value: grid_size.min(GRID_SIZES.len() - 1),
+        },
+    ]
+}
 
 /// A module as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,9 +220,14 @@ const GAP: f32 = 10.0;
 /// The tab at the window's edge that shows a hidden panel.
 const TAB_W: f32 = 28.0;
 const TAB_H: f32 = 64.0;
+/// Where the tab stands along the edge when nothing blocks it, and the gap it keeps from
+/// modules when it moves clear of them.
+const TAB_TOP: f32 = MARGIN + 8.0;
+const TAB_GAP: f32 = 6.0;
 /// A group's buttons and the line under each row of them.
 const ARRANGE_H: f32 = 46.0;
 const ARRANGE_GAP: f32 = 6.0;
+const ARRANGE_CORNER: f32 = 8.0;
 const ICON: f32 = 20.0;
 const CAPTION_H: f32 = 30.0;
 const HEADING_H: f32 = 30.0;
@@ -224,6 +248,14 @@ const FIELD_LIT: [f32; 4] = [0.7, 0.76, 0.95, 0.16];
 const ROW_HOVER: [f32; 4] = [0.92, 0.94, 1.0, 0.07];
 const ROUND_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.05];
 const ROUND_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.16];
+/// Group arrange buttons: flat on the panel's dark glass (never glass-on-glass, which
+/// would sample the unveiled sky behind the panel again).
+const ARRANGE_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.08];
+const ARRANGE_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.16];
+const ARRANGE_DISABLED: [f32; 4] = [0.85, 0.88, 1.0, 0.03];
+const ARRANGE_EDGE: [f32; 4] = [0.85, 0.88, 1.0, 0.12];
+const ARRANGE_EDGE_LIT: [f32; 4] = [0.90, 0.93, 1.0, 0.24];
+const ARRANGE_EDGE_DISABLED: [f32; 4] = [0.85, 0.88, 1.0, 0.05];
 /// How much of a symbol shows while its module is off.
 const SYMBOL_OFF: f32 = 0.55;
 
@@ -266,7 +298,10 @@ pub struct HudPanel {
     subtitle: Option<(Text, bool)>,
     /// `‹` and `›`.
     chevrons: [Text; 2],
-    blank: Text,
+    /// Where the hidden panel's tab stands along its edge (UI units), and the module
+    /// boxes it avoids covering.
+    tab_y: f32,
+    tab_avoid: Vec<Rect>,
     query: String,
     query_text: Text,
     hint: Text,
@@ -328,7 +363,8 @@ impl HudPanel {
             title: blank(),
             subtitle: None,
             chevrons: [blank(), blank()],
-            blank: blank(),
+            tab_y: TAB_TOP,
+            tab_avoid: Vec::new(),
             query: String::new(),
             query_text: blank(),
             hint: blank(),
@@ -375,20 +411,7 @@ impl HudPanel {
     fn grid_specs(spec: &HudPanelSpec) -> Vec<SectionSpec> {
         vec![SectionSpec {
             title: String::new(),
-            settings: vec![
-                SettingSpec {
-                    label: "Grid".into(),
-                    detail: "Drags snap to its lines (G)".into(),
-                    control: ControlSpec::Switch,
-                    value: usize::from(spec.grid),
-                },
-                SettingSpec {
-                    label: "Grid Size".into(),
-                    detail: "In GUI pixels".into(),
-                    control: ControlSpec::Choice(GRID_SIZES.iter().map(u32::to_string).collect()),
-                    value: spec.grid_size.min(GRID_SIZES.len() - 1),
-                },
-            ],
+            settings: grid_setting_specs(spec.grid, spec.grid_size).into(),
         }]
     }
 
@@ -399,7 +422,6 @@ impl HudPanel {
         let small = |t: &str, size: f32, weight: Weight| Text::new(fonts, t, s, size, weight, 0.0);
         self.chevrons = ["\u{2039}", "\u{203a}"]
             .map(|c| Text::new(fonts, c, s, 22.0, Weight::SEMIBOLD, 0.0).ink_centred(fonts));
-        self.blank = small("", 12.0, Weight::REGULAR);
         self.hint = small("Search modules", 15.0, Weight::MEDIUM);
         self.nothing = small("No module has that", 15.0, Weight::MEDIUM);
         self.query_text = small(&self.query, 15.0, Weight::MEDIUM);
@@ -437,6 +459,7 @@ impl HudPanel {
             .collect();
         self.name_view(fonts);
         self.frame_rows(fonts);
+        self.place_tab();
     }
 
     /// The title and the line under it for what shows.
@@ -539,10 +562,93 @@ impl HudPanel {
                 Side::Left => 0.0,
                 Side::Right => s.width - TAB_W,
             },
-            y: MARGIN + 8.0,
+            y: self.tab_y,
             w: TAB_W,
             h: TAB_H,
         }
+    }
+
+    /// Keeps the hidden panel's tab clear of `boxes` (modules' rectangles, in UI units)
+    /// along its edge.
+    pub fn set_tab_avoid(&mut self, boxes: &[Rect]) {
+        if self.tab_avoid.as_slice() != boxes {
+            self.tab_avoid.clear();
+            self.tab_avoid.extend_from_slice(boxes);
+            self.place_tab();
+        }
+    }
+
+    /// Picks `self.tab_y` along the current edge: keeps [`TAB_TOP`] when clear, else the
+    /// highest clear spot within the window's margins (with [`TAB_GAP`] breathing room
+    /// when one fits, else tight, else minimum overlap).
+    fn place_tab(&mut self) {
+        let s = &self.scale;
+        let max_screen = (s.height - TAB_H).max(0.0);
+        let y_lo = MARGIN.min(max_screen);
+        let y_hi = (s.height - MARGIN - TAB_H).clamp(y_lo, max_screen);
+        let default_y = TAB_TOP.clamp(y_lo, y_hi);
+        let tab_x = match self.side {
+            Side::Left => 0.0,
+            Side::Right => s.width - TAB_W,
+        };
+        let blocks: Vec<(f32, f32)> = self
+            .tab_avoid
+            .iter()
+            .filter(|r| r.w > 0.0 && r.h > 0.0 && r.x < tab_x + TAB_W && r.x + r.w > tab_x)
+            .map(|r| (r.y, r.y + r.h))
+            .collect();
+        if blocks.is_empty() {
+            self.tab_y = default_y;
+            return;
+        }
+        let overlap = |y: f32, pad: f32| -> f32 {
+            let (t0, t1) = (y, y + TAB_H);
+            blocks
+                .iter()
+                .map(|&(a, b)| (t1.min(b + pad) - t0.max(a - pad)).max(0.0))
+                .sum()
+        };
+        if overlap(default_y, TAB_GAP) <= 1e-3 {
+            self.tab_y = default_y;
+            return;
+        }
+        let mut padded = Vec::with_capacity(blocks.len() * 2 + 3);
+        padded.push(y_lo);
+        padded.push(default_y);
+        padded.push(y_hi);
+        for &(a, b) in &blocks {
+            padded.push((b + TAB_GAP).clamp(y_lo, y_hi));
+            padded.push((a - TAB_GAP - TAB_H).clamp(y_lo, y_hi));
+        }
+        padded.sort_by(f32::total_cmp);
+        if let Some(&y) = padded.iter().find(|&&y| overlap(y, TAB_GAP) <= 1e-3) {
+            self.tab_y = y;
+            return;
+        }
+        if overlap(default_y, 0.0) <= 1e-3 {
+            self.tab_y = default_y;
+            return;
+        }
+        let mut candidates = Vec::with_capacity(blocks.len() * 4 + 3);
+        candidates.push(y_lo);
+        candidates.push(default_y);
+        candidates.push(y_hi);
+        for &(a, b) in &blocks {
+            for c in [a - TAB_H, a, b - TAB_H, b] {
+                candidates.push(c.clamp(y_lo, y_hi));
+            }
+        }
+        candidates.sort_by(f32::total_cmp);
+        let mut best_y = default_y;
+        let mut best_ov = overlap(default_y, 0.0);
+        for y in candidates {
+            let ov = overlap(y, 0.0);
+            if ov + 1e-4 < best_ov {
+                best_ov = ov;
+                best_y = y;
+            }
+        }
+        self.tab_y = best_y;
     }
 
     pub fn search_rect(&self) -> Rect {
@@ -1381,6 +1487,7 @@ impl HudPanel {
             self.side = self.wanted;
             self.picker = None;
             self.frame_rows(fonts);
+            self.place_tab();
             self.clamp_scroll();
         }
         let faded = if busy { DRAG_SHOWN } else { 1.0 };
@@ -1752,7 +1859,23 @@ impl HudPanel {
                 self.states.look(ARRANGE + i),
                 self.states.enabled(ARRANGE + i),
             );
-            draw_slab_button(shapes, text, atlas, s, r, &self.blank, look, enabled);
+            let (r, fill, edge) = if enabled {
+                let lit = look.hover.max(0.5 * look.focus);
+                let mut fill = mix(ARRANGE_TINT, ARRANGE_HOVER, lit);
+                fill[3] += 0.08 * look.press;
+                (
+                    r.scaled(look.size()),
+                    fill,
+                    mix(ARRANGE_EDGE, ARRANGE_EDGE_LIT, lit),
+                )
+            } else {
+                (r, ARRANGE_DISABLED, ARRANGE_EDGE_DISABLED)
+            };
+            shapes.rounded(s, r, ARRANGE_CORNER, fill);
+            shapes.ring(s, r, ARRANGE_CORNER, 1.0, edge);
+            if enabled {
+                draw_focus_ring(shapes, s, r, ARRANGE_CORNER, look.focus);
+            }
             let colour = if enabled {
                 mix(SOFT, WHITE_TEXT, look.hover)
             } else {
@@ -2270,5 +2393,242 @@ mod tests {
         p.set_hidden(true);
         p.focus_search();
         assert!(!p.hidden() && p.searching());
+    }
+
+    #[test]
+    fn hidden_tab_avoids_modules_at_the_top_of_its_edge() {
+        let (mut p, fonts) = panel();
+        let s = UiScale::new(1600, 900);
+        p.set_hidden(true);
+        let overlaps = |a: Rect, b: Rect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        // Clear edge: stays at the default top spot.
+        assert_eq!(p.tab_rect().y, TAB_TOP);
+        // Modules on the opposite edge or far down on this edge leave the default spot alone.
+        p.set_tab_avoid(&[
+            Rect {
+                x: 8.0,
+                y: 8.0,
+                w: 120.0,
+                h: 60.0,
+            },
+            Rect {
+                x: s.width - 120.0,
+                y: 400.0,
+                w: 112.0,
+                h: 60.0,
+            },
+        ]);
+        assert_eq!(p.tab_rect().y, TAB_TOP);
+
+        // A module at the top of the right edge: the tab moves clear below it, and hits
+        // follow the shifted tab (not the old top spot).
+        let top_right = Rect {
+            x: s.width - 120.0,
+            y: 12.0,
+            w: 112.0,
+            h: 54.0,
+        };
+        p.set_tab_avoid(&[top_right]);
+        let tab = p.tab_rect();
+        assert!(!overlaps(tab, top_right), "{tab:?} vs {top_right:?}");
+        assert!(
+            tab.y >= top_right.y + top_right.h + TAB_GAP - 1e-3
+                && tab.y + tab.h <= s.height - MARGIN + 1e-3,
+            "{tab:?}"
+        );
+        assert!(
+            !p.covers(tab.x + 4.0, TAB_TOP + 4.0) && p.covers(tab.x + 4.0, tab.y + 4.0),
+            "hit testing tracks the shifted tab"
+        );
+
+        // Multiple modules stacked along the right edge:
+        // (1) Fits cleanly into a wide gap between two modules.
+        let m1 = Rect {
+            x: s.width - 100.0,
+            y: 12.0,
+            w: 92.0,
+            h: 48.0,
+        };
+        let m2 = Rect {
+            x: s.width - 100.0,
+            y: 150.0,
+            w: 92.0,
+            h: 50.0,
+        };
+        p.set_tab_avoid(&[m1, m2]);
+        let tab = p.tab_rect();
+        assert!(
+            !overlaps(tab, m1) && !overlaps(tab, m2),
+            "{tab:?} vs {m1:?}, {m2:?}"
+        );
+        assert!(
+            tab.y >= m1.y + m1.h && tab.y + tab.h <= m2.y,
+            "sits in the gap between m1 and m2: {tab:?}"
+        );
+
+        // (2) Tightly packed top modules: skips below the whole cluster.
+        let packed = [
+            Rect {
+                x: s.width - 100.0,
+                y: 10.0,
+                w: 92.0,
+                h: 40.0,
+            },
+            Rect {
+                x: s.width - 100.0,
+                y: 56.0,
+                w: 92.0,
+                h: 44.0,
+            },
+            Rect {
+                x: s.width - 100.0,
+                y: 108.0,
+                w: 92.0,
+                h: 52.0,
+            },
+        ];
+        p.set_tab_avoid(&packed);
+        let tab = p.tab_rect();
+        for m in packed {
+            assert!(!overlaps(tab, m), "{tab:?} vs {m:?}");
+        }
+        assert!(tab.y >= 160.0 + TAB_GAP - 1e-3, "{tab:?}");
+
+        // (3) Almost wall-to-wall covered with only a narrow 40-unit gap: picks minimum
+        // overlap at that gap rather than staying fully buried at the top.
+        let wall = [
+            Rect {
+                x: s.width - 100.0,
+                y: 0.0,
+                w: 100.0,
+                h: 300.0,
+            },
+            Rect {
+                x: s.width - 100.0,
+                y: 340.0,
+                w: 100.0,
+                h: 560.0,
+            },
+        ];
+        p.set_tab_avoid(&wall);
+        let tab = p.tab_rect();
+        let ov: f32 = wall
+            .iter()
+            .map(|m| ((tab.y + tab.h).min(m.y + m.h) - tab.y.max(m.y)).max(0.0))
+            .sum();
+        assert!((ov - (TAB_H - 40.0)).abs() < 1e-2, "{tab:?} ov={ov}");
+
+        // Switching to the left side recomputes the tab for left-edge modules.
+        let top_left = Rect {
+            x: 8.0,
+            y: 10.0,
+            w: 100.0,
+            h: 70.0,
+        };
+        p.set_tab_avoid(&[top_left]);
+        assert_eq!(p.tab_rect().y, TAB_TOP, "right edge is clear");
+        p.follow(Some((s.width - 100.0, 100.0)));
+        for _ in 0..100 {
+            p.update(0.01, false, &fonts);
+        }
+        assert_eq!(p.side(), Side::Left);
+        let tab = p.tab_rect();
+        assert_eq!(tab.x, 0.0);
+        assert!(!overlaps(tab, top_left), "{tab:?} vs {top_left:?}");
+        assert!(tab.y >= top_left.y + top_left.h + TAB_GAP - 1e-3, "{tab:?}");
+    }
+
+    #[test]
+    fn align_and_distribute_buttons_are_flat_and_match_visual_weight() {
+        let (mut p, fonts) = panel();
+        let s = UiScale::new(1600, 900);
+        let same_rect =
+            |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-2);
+        let inside_px = |outer: [f32; 4], inner: [f32; 4]| {
+            inner[0] >= outer[0] - 2.5
+                && inner[1] >= outer[1] - 2.5
+                && inner[2] <= outer[2] + 2.5
+                && inner[3] <= outer[3] + 2.5
+        };
+
+        // 3+ modules selected: all 6 align and 2 distribute buttons enabled.
+        p.show_group(3, true, &fonts);
+        p.update(1.0, false, &fonts);
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        p.draw(&mut shapes, &mut text, None, None);
+        // Only the panel container itself uses glass; no arrange button punches through it.
+        let glass_shapes: Vec<_> = shapes.shapes().iter().filter(|sh| sh.glass).collect();
+        assert_eq!(glass_shapes.len(), 1);
+        assert!(same_rect(glass_shapes[0].rect, px_rect(&s, p.rect())));
+
+        let button_shapes = |p: &HudPanel, list: &ShapeList, a: Arrange| {
+            let target = px_rect(&s, p.arrange_rect(a));
+            let bg = list
+                .shapes()
+                .iter()
+                .find(|sh| same_rect(sh.rect, target) && sh.ring == 0.0)
+                .unwrap_or_else(|| panic!("missing background for {a:?}"));
+            let rim = list
+                .shapes()
+                .iter()
+                .find(|sh| same_rect(sh.rect, target) && sh.ring > 0.0)
+                .unwrap_or_else(|| panic!("missing border ring for {a:?}"));
+            let icon_max_alpha = list
+                .shapes()
+                .iter()
+                .filter(|sh| {
+                    !same_rect(sh.rect, target) && inside_px(target, sh.rect) && sh.ring == 0.0
+                })
+                .map(|sh| sh.fill[3])
+                .fold(0.0_f32, f32::max);
+            (*bg, *rim, icon_max_alpha)
+        };
+
+        let (align_bg, align_rim, align_icon_a) = button_shapes(&p, &shapes, Arrange::Left);
+        for a in Arrange::ALL {
+            let (bg, rim, icon_a) = button_shapes(&p, &shapes, a);
+            assert!(!bg.glass && !rim.glass, "{a:?} must be flat on the panel");
+            assert_eq!(bg.fill, align_bg.fill, "{a:?} fill should match align");
+            assert_eq!(rim.fill, align_rim.fill, "{a:?} rim should match align");
+            assert!(
+                (icon_a - align_icon_a).abs() < 1e-4,
+                "{a:?} icon alpha {icon_a} vs {align_icon_a}"
+            );
+        }
+
+        // 2 modules selected: distribute buttons disabled, strictly dimmer than align and
+        // still flat (never glass-on-glass).
+        p.show_group(2, false, &fonts);
+        p.update(1.0, false, &fonts);
+        let (mut shapes2, mut text2) = (ShapeList::new(), TextList::new());
+        p.draw(&mut shapes2, &mut text2, None, None);
+        assert_eq!(
+            shapes2.shapes().iter().filter(|sh| sh.glass).count(),
+            1,
+            "still only the outer panel is glass"
+        );
+        let (en_bg, en_rim, en_icon_a) = button_shapes(&p, &shapes2, Arrange::Left);
+        for a in [Arrange::Across, Arrange::Down] {
+            let (dis_bg, dis_rim, dis_icon_a) = button_shapes(&p, &shapes2, a);
+            assert!(!dis_bg.glass && !dis_rim.glass);
+            assert!(
+                dis_bg.fill[3] < en_bg.fill[3],
+                "{a:?} disabled fill alpha {} should be dimmer than enabled {}",
+                dis_bg.fill[3],
+                en_bg.fill[3]
+            );
+            assert!(
+                dis_rim.fill[3] < en_rim.fill[3],
+                "{a:?} disabled rim alpha {} should be dimmer than enabled {}",
+                dis_rim.fill[3],
+                en_rim.fill[3]
+            );
+            assert!(
+                dis_icon_a < en_icon_a,
+                "{a:?} disabled icon alpha {dis_icon_a} should be dimmer than enabled {en_icon_a}"
+            );
+        }
     }
 }

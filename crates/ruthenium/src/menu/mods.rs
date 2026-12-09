@@ -565,8 +565,10 @@ fn crowd(spec: &mut HubSpec) {
     }
 }
 
-/// The row of Ruthenium Options' Settings tab that opens the editor.
+/// The rows of Ruthenium Options' Settings tab.
 const EDIT_ROW: usize = 0;
+const GRID_ROW: usize = 1;
+const GRID_SIZE_ROW: usize = 2;
 
 /// A key's name as short as a key of the Keystrokes module has room for: mouse buttons
 /// by their letters, a name of several words by its initials (`Left Shift`: `LS`,
@@ -840,6 +842,20 @@ impl Menu {
             _ => "Not kept in files: they last until Ruthenium closes".to_owned(),
         };
         let (profiles, _) = self.profile_specs();
+        let grid_options = self.settings.settings.hud_editor;
+        let mut hud_settings = vec![SettingSpec {
+            label: "HUD Editor".into(),
+            detail: "Move and resize what the modules show".into(),
+            control: ControlSpec::Button {
+                label: "Edit HUD".into(),
+                enabled: !self.mods.hub_from_title,
+            },
+            value: 0,
+        }];
+        hud_settings.extend(ruthenium_ui::modern::hud_panel::grid_setting_specs(
+            grid_options.grid,
+            grid_place(grid_options.grid_size),
+        ));
         HubSpec {
             categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),
             modules,
@@ -859,15 +875,7 @@ impl Menu {
             held_item: self.held_item(),
             settings: vec![SectionSpec {
                 title: "HUD".into(),
-                settings: vec![SettingSpec {
-                    label: "HUD Editor".into(),
-                    detail: "Move and resize what the modules show".into(),
-                    control: ControlSpec::Button {
-                        label: "Edit HUD".into(),
-                        enabled: !self.mods.hub_from_title,
-                    },
-                    value: 0,
-                }],
+                settings: hud_settings,
             }],
             info: vec![
                 (
@@ -1062,6 +1070,14 @@ impl Menu {
             }
             HubEvent::EditHud => {}
             HubEvent::ColourUsed(c) => self.colour_used(c),
+            HubEvent::Setting(SettingsEvent::Changed {
+                setting: GRID_ROW,
+                value,
+            }) => self.hud_editor_grid(Some(value != 0), None),
+            HubEvent::Setting(SettingsEvent::Changed {
+                setting: GRID_SIZE_ROW,
+                value,
+            }) => self.hud_editor_grid(None, Some(value)),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
@@ -1511,6 +1527,10 @@ impl Menu {
         if let Some(panel) = &mut self.mods.panel {
             panel.set_grid(options.grid, grid_place(options.grid_size));
         }
+        if let Some(hub) = &mut self.mods.hub {
+            hub.set_setting(GRID_ROW, usize::from(options.grid));
+            hub.set_setting(GRID_SIZE_ROW, grid_place(options.grid_size));
+        }
     }
 
     /// What the player did on the editor's panel.
@@ -1764,12 +1784,17 @@ impl Menu {
             }
             m.panel_follow = true;
         }
-        // (The side is picked again once a drag ends, never in the middle of one.)
+        // (The side and tab place are picked again once a drag ends, never in the middle of one.)
         let busy = m.editor.dragging() || m.editor.selecting();
         if m.panel_busy && !busy {
             m.panel_follow = true;
         }
         m.panel_busy = busy;
+        if !busy {
+            self.hud_editor_sync_tab();
+        }
+        let m = &mut self.mods;
+        let Some(panel) = &mut m.panel else { return };
         if !m.panel_follow || busy {
             return;
         }
@@ -1805,6 +1830,30 @@ impl Menu {
         if let Some([x0, y0, x1, y1]) = bounds {
             panel.follow(Some((0.5 * (x0 + x1) * kx, 0.5 * (y0 + y1) * ky)));
         }
+    }
+
+    /// Tells the editor's panel where every module stands (in UI units) so its hidden
+    /// tab stays clear of them, never in the middle of a drag.
+    fn hud_editor_sync_tab(&mut self) {
+        let Some(scale) = self.scale else { return };
+        let m = &mut self.mods;
+        if m.editor.dragging() || m.editor.selecting() {
+            return;
+        }
+        let Some(panel) = &mut m.panel else { return };
+        let (kx, ky) = (scale.width / m.gui[0], scale.height / m.gui[1]);
+        let boxes: Vec<ruthenium_ui::modern::Rect> = m
+            .layout
+            .placed
+            .iter()
+            .map(|p| ruthenium_ui::modern::Rect {
+                x: p.rect.x * kx,
+                y: p.rect.y * ky,
+                w: p.rect.w * kx,
+                h: p.rect.h * ky,
+            })
+            .collect();
+        panel.set_tab_avoid(&boxes);
     }
 
     /// Before the frame's modules are laid out: the editor's state is put away if
@@ -2227,6 +2276,9 @@ impl Menu {
         session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));
         session.precise_ping_clock(ruthenium_platform::nano_time());
         session.hits_sound_set(ruthenium_mods::hit_sounds(profile, &world_gate));
+        if view.editing {
+            self.hud_editor_sync_tab();
+        }
     }
 }
 
@@ -3772,5 +3824,192 @@ mod tests {
                 assert_eq!(hub.shown_modules().len(), 80);
             }
         }
+    }
+
+    #[test]
+    fn settings_tab_has_grid_rows_that_update_persist_and_sync_with_the_editor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings_path = SettingsFile::path_in(tmp.path());
+        let mut m = Menu::new(
+            None,
+            Accounts::disabled(),
+            SettingsFile::load(settings_path.clone()),
+        );
+        m.layout(SIZE);
+        m.screen = Screen::Paused;
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Settings);
+
+        // The Settings tab's HUD section has HUD Editor, Grid and Grid Size matching the
+        // HUD editor panel's rows.
+        let spec = m.hub_spec();
+        assert_eq!(spec.settings.len(), 1);
+        assert_eq!(spec.settings[0].title, "HUD");
+        let rows = &spec.settings[0].settings;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[EDIT_ROW].label, "HUD Editor");
+        assert_eq!(
+            rows[GRID_ROW..=GRID_SIZE_ROW],
+            ruthenium_ui::modern::hud_panel::grid_setting_specs(false, 1)
+        );
+
+        let click_hub = |m: &mut Menu, r: ruthenium_ui::modern::Rect| {
+            let (x, y) = (r.x + 0.5 * r.w, r.y + 0.5 * r.h);
+            m.hub_button(true, x, y);
+            m.hub_button(false, x, y);
+        };
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.settings().value(GRID_ROW), Some(0));
+        assert_eq!(hub.settings().value(GRID_SIZE_ROW), Some(1));
+
+        // Toggle Grid on by clicking its row on the Settings tab.
+        let grid_row = hub.settings().row_rect(GRID_ROW);
+        click_hub(&mut m, grid_row);
+        assert!(m.settings.settings.hud_editor.grid);
+        assert_eq!(
+            m.mods.hub.as_ref().unwrap().settings().value(GRID_ROW),
+            Some(1)
+        );
+
+        // Change Grid Size to 32 (index 3) via keyboard navigation on the Settings tab.
+        // Clicking the Grid row focused it; Down moves to Grid Size, Right steps 8 -> 16 -> 32.
+        key(&mut m, SCANCODE_DOWN, false, false);
+        key(&mut m, SCANCODE_RIGHT, false, false);
+        key(&mut m, SCANCODE_RIGHT, false, false);
+        assert_eq!(m.settings.settings.hud_editor.grid_size, 32);
+        assert_eq!(
+            m.mods.hub.as_ref().unwrap().settings().value(GRID_SIZE_ROW),
+            Some(3)
+        );
+
+        // Persisted to client.toml on disk.
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        let parsed = crate::settings::Settings::parse(&saved).unwrap();
+        assert!(parsed.hud_editor.grid);
+        assert_eq!(parsed.hud_editor.grid_size, 32);
+
+        // Opening the HUD editor uses the same Grid state and size.
+        m.open_hud_editor();
+        assert_eq!(m.mods.editor.grid(), Some(32.0));
+        assert_eq!(panel(&m).grid_rows().value(0), Some(1));
+        assert_eq!(panel(&m).grid_rows().value(1), Some(3));
+
+        // Changing Grid in the HUD editor stays in sync when reopening Settings.
+        key(&mut m, SCANCODE_G, false, false);
+        m.hud_editor_panel_event(HudPanelEvent::GridSize(0));
+        assert!(!m.settings.settings.hud_editor.grid);
+        assert_eq!(m.settings.settings.hud_editor.grid_size, 4);
+        m.close_hud_editor();
+        m.open_hub(scale, HubView::Settings);
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.settings().value(GRID_ROW), Some(0));
+        assert_eq!(hub.settings().value(GRID_SIZE_ROW), Some(0));
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        let parsed = crate::settings::Settings::parse(&saved).unwrap();
+        assert!(!parsed.hud_editor.grid);
+        assert_eq!(parsed.hud_editor.grid_size, 4);
+    }
+
+    #[test]
+    fn hidden_panel_tab_avoids_top_edge_modules_and_does_not_jump_mid_drag() {
+        let mut m = menu();
+        let fps = by_id("fps").unwrap();
+        // Put every module near the bottom-left except FPS at TopRight, so the right-side
+        // tab has FPS directly under its default top spot.
+        for i in 0..MODULES.len() {
+            let state = m.mods.profile.state_mut(i);
+            state.enabled = false;
+            state.placement = Placement::new(Anchor::BottomLeft, 4.0, -4.0);
+        }
+        let fps_state = m.mods.profile.state_mut(fps);
+        fps_state.enabled = true;
+        fps_state.placement = Placement::new(Anchor::TopRight, -4.0, 4.0);
+
+        m.open_hud_editor();
+        // Hide the panel to its tab.
+        key(&mut m, SCANCODE_H, false, false);
+        assert!(panel(&m).hidden());
+        frame(&mut m);
+        draw(&mut m);
+        frame(&mut m);
+        draw(&mut m);
+
+        let scale = m.scale.unwrap();
+        let (kx, ky) = (scale.width / m.mods.gui[0], scale.height / m.mods.gui[1]);
+        let fps_ui = {
+            let r = m
+                .mods
+                .layout
+                .placed
+                .iter()
+                .find(|p| p.module == fps)
+                .unwrap()
+                .rect;
+            ruthenium_ui::modern::Rect {
+                x: r.x * kx,
+                y: r.y * ky,
+                w: r.w * kx,
+                h: r.h * ky,
+            }
+        };
+        let tab = panel(&m).tab_rect();
+        let overlaps = |a: ruthenium_ui::modern::Rect, b: ruthenium_ui::modern::Rect| {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        assert!(!overlaps(tab, fps_ui), "tab {tab:?} covered {fps_ui:?}");
+        assert!(tab.y >= fps_ui.y + fps_ui.h, "{tab:?} vs {fps_ui:?}");
+
+        // Move FPS away from the top edge: the tab returns to its default top position.
+        m.mods.profile.state_mut(fps).placement = Placement::new(Anchor::Bottom, 0.0, -20.0);
+        frame(&mut m);
+        frame(&mut m);
+        let default_y = panel(&m).tab_rect().y;
+        assert!((default_y - 24.0).abs() < 1e-3, "{default_y}");
+
+        // Drag FPS back up to the top-right edge: the tab must not jump mid-drag, and
+        // moves out of the way once the drag finishes.
+        let r = m
+            .mods
+            .layout
+            .placed
+            .iter()
+            .find(|p| p.module == fps)
+            .unwrap()
+            .rect;
+        point(&mut m, r.x + 2.0, r.y + 2.0);
+        left(&mut m, true);
+        point(&mut m, 470.0, 6.0);
+        assert!(m.mods.editor.dragging());
+        frame(&mut m);
+        assert_eq!(
+            panel(&m).tab_rect().y,
+            default_y,
+            "tab must stay put while dragging"
+        );
+        left(&mut m, false);
+        assert!(!m.mods.editor.dragging());
+        frame(&mut m);
+        frame(&mut m);
+        let fps_after = {
+            let r = m
+                .mods
+                .layout
+                .placed
+                .iter()
+                .find(|p| p.module == fps)
+                .unwrap()
+                .rect;
+            ruthenium_ui::modern::Rect {
+                x: r.x * kx,
+                y: r.y * ky,
+                w: r.w * kx,
+                h: r.h * ky,
+            }
+        };
+        let tab_after = panel(&m).tab_rect();
+        assert!(
+            !overlaps(tab_after, fps_after),
+            "tab {tab_after:?} should clear {fps_after:?} after drag ends"
+        );
     }
 }
