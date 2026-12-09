@@ -1970,11 +1970,17 @@ impl Menu {
         // The server's icon: its list entry's, else its status's.
         let want_icon = !self.leaving && ruthenium_mods::server_icon_wanted(&self.mods.profile);
         let (servers, servers_path) = (&self.servers, &self.servers_path);
-        let (name, address) = (&self.server_name, &self.server_address);
+        let (name, address) = super::server_icon::server_icon_target(
+            &self.server_name,
+            &self.server_address,
+            &self.connected_to,
+            self.transferred,
+        );
+        let pixels = ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px);
         let server_icon = self
             .mods
             .server_icon
-            .frame(renderer, number, address, want_icon, || {
+            .frame(renderer, number, address, pixels, want_icon, || {
                 crate::servers::listed_icon(
                     servers.as_ref().map(|s| &s.list),
                     servers_path.as_deref(),

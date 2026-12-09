@@ -41,9 +41,9 @@ const ADDRESS_SHOW: usize = LINE_SETTINGS;
 const ADDRESS_ICON: usize = LINE_SETTINGS + 1;
 
 /// A line of text as [`line`] draws it, after `icon` if there is one: the icon as tall
-/// as the text's glyphs (8 units: 16 pixels at a GUI scale of 2, a quarter of a 64-texel
-/// favicon, which its mip levels give texel for pixel), then the room the ground leaves
-/// at the edges, then the text. No icon, no room for one.
+/// as the text's glyphs (8 units; the client makes it as many pixels as that is,
+/// [`server_icon_pixels`]), then the room the ground leaves at the edges, then the
+/// text. No icon, no room for one.
 fn icon_line(
     p: &mut Painter<'_>,
     icon: Option<HudImage>,
@@ -91,6 +91,15 @@ pub fn server_icon_wanted(profile: &crate::profile::Profile) -> bool {
         let state = profile.state(i);
         state.enabled && value(&state.values, ADDRESS_ICON) != 0
     })
+}
+
+/// How many pixels tall Server Address draws the server's icon: as tall as the text's
+/// glyphs, at its size factor, at `px` pixels a GUI unit. The client makes the icon
+/// that large, so that it is drawn texel for pixel.
+pub fn server_icon_pixels(profile: &crate::profile::Profile, px: f32) -> u32 {
+    let scale =
+        crate::module::by_id(ServerAddress.id()).map_or(1.0, |i| profile.state(i).placement.scale);
+    (GLYPH_HEIGHT * scale * px).round().max(1.0) as u32
 }
 
 impl HudModule for ServerAddress {
