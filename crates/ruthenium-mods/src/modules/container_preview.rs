@@ -176,9 +176,29 @@ mod tests {
                 ..plain
             })
         );
-        // Tint by Dye and Compact are passed on as they are.
+        // Tint by Dye and Compact are passed on as they are, each its own.
         profile.state_mut(i).values[PREVIEW_TINT] = 1;
+        let tint = ContainerPreviewStyle {
+            lines: true,
+            tint: true,
+            compact: false,
+        };
+        assert_eq!(
+            container_preview_style(&profile, &gate(&open, false), false),
+            Some(tint)
+        );
+        profile.state_mut(i).values[PREVIEW_TINT] = 0;
         profile.state_mut(i).values[PREVIEW_COMPACT] = 1;
+        let compact = ContainerPreviewStyle {
+            lines: true,
+            tint: false,
+            compact: true,
+        };
+        assert_eq!(
+            container_preview_style(&profile, &gate(&open, false), false),
+            Some(compact)
+        );
+        profile.state_mut(i).values[PREVIEW_TINT] = 1;
         let all = ContainerPreviewStyle {
             lines: true,
             tint: true,

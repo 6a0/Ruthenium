@@ -564,13 +564,14 @@ fn a_containers_equal_stacks_merge_and_a_dyed_shulker_box_has_its_dye() {
         let c = lines_and_contents(&holding(name, one()), &cx).1.unwrap();
         assert_eq!(c.dye, dye, "{name}");
     }
-    // More kinds than six rows hold: the kinds past them counted.
+    // More kinds than six rows hold: the kinds past them counted (three of 57; the
+    // game's list, six stacks).
     let kinds: Vec<ItemStack> = (0..60)
         .map(|i| ItemStack {
             patch: ComponentPatch {
                 added: vec![(
                     Kind::MaxStackSize.id() as i32,
-                    Component::MaxStackSize(i + 1),
+                    Component::MaxStackSize(i % 57 + 1),
                 )],
                 ..Default::default()
             },
@@ -584,6 +585,10 @@ fn a_containers_equal_stacks_merge_and_a_dyed_shulker_box_has_its_dye() {
     let more = c.merged_more.as_deref().map(flat);
     assert_eq!(
         more.as_deref(),
+        Some("<-:i>[item.container.more_items (3)]")
+    );
+    assert_eq!(
+        c.more.as_deref().map(flat).as_deref(),
         Some("<-:i>[item.container.more_items (6)]")
     );
 }
