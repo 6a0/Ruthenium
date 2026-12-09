@@ -500,6 +500,21 @@ fn black(alpha: f32) -> u32 {
     (mth::floor_f32(alpha * 255.0) as u32) << 24
 }
 
+/// `ARGB.multiply` (ARGB.java:82-87): each channel of one times the other's, over 255.
+fn argb_multiply(lhs: u32, rhs: u32) -> u32 {
+    if lhs == u32::MAX {
+        return rhs;
+    }
+    if rhs == u32::MAX {
+        return lhs;
+    }
+    (0..4).fold(0, |out, i| {
+        let shift = 24 - 8 * i;
+        let channel = (lhs >> shift & 0xFF) * (rhs >> shift & 0xFF) / 255;
+        out | channel << shift
+    })
+}
+
 /// How much of a chat message still shows, `age` ticks after it came in
 /// (`AlphaCalculator.timeBased`).
 fn chat_alpha(age: i32) -> f32 {
@@ -766,7 +781,38 @@ impl HudLayout {
         }
     }
 
-    /// `extractSelectedItemName`.
+    /// `GuiGraphicsExtractor.textWithBackdrop`'s ground (GuiGraphicsExtractor.java:293-298)
+    /// under words `width` wide at `(x, y)` of a pose `scale` times as large from
+    /// `origin`: `ground` (`getBackgroundColor(0.0F)`, so nothing while Text Background
+    /// is for the chat only) as clear as the words' `color` (`ARGB.multiply`), two units
+    /// round them. Where it went (`x, y, w, h`), if anywhere.
+    #[allow(clippy::too_many_arguments)]
+    fn backdrop(
+        &mut self,
+        ground: u32,
+        origin: [i32; 2],
+        scale: i32,
+        [x, y]: [i32; 2],
+        width: i32,
+        color: u32,
+    ) -> Option<[f32; 4]> {
+        if ground == 0 {
+            return None;
+        }
+        let [x0, y0] = [origin[0] + (x - 2) * scale, origin[1] + (y - 2) * scale];
+        let [x1, y1] = [
+            origin[0] + (x + width + 2) * scale,
+            origin[1] + (y + LINE + 2) * scale,
+        ];
+        let colour = argb_multiply(ground, color);
+        // (A fill that is not seen at all adds nothing.)
+        if colour >> 24 != 0 {
+            self.over.fill(x0, y0, x1, y1, colour);
+        }
+        Some([x0, y0, x1 - x0, y1 - y0].map(|v| v as f32))
+    }
+
+    /// `extractSelectedItemName`, over its `textWithBackdrop` ground.
     pub(super) fn selected_name(&mut self, w: &mut Words<'_, '_>) {
         let v = w.view;
         let Some((name, left)) = &v.hud.texts.selected else {
@@ -777,7 +823,10 @@ impl HudLayout {
         let y = v.height - 59 + if v.hud.survival { 0 } else { 14 };
         let alpha = ((*left as f32 * 256.0 / 10.0) as i32).min(255);
         if alpha > 0 {
-            self.plain(&line, x, y, (alpha as u32) << 24 | 0xFF_FFFF, true);
+            let color = (alpha as u32) << 24 | 0xFF_FFFF;
+            let ground = v.options.chat.background_colour_for_opacity(0.0);
+            self.backdrop(ground, [0, 0], 1, [x, y], line.width, color);
+            self.plain(&line, x, y, color, true);
         }
     }
 
@@ -883,8 +932,14 @@ impl HudLayout {
         let left = v.width - width - 3;
         let right = v.width - 3 + 2;
         let header = bottom - count * LINE;
+        // (Hud.java:712-713: `getBackgroundColor(0.3F)` and `(0.4F)`; the module's
+        // Background instead while it says one.)
+        let o = &v.options.chat;
         let (ground, title_ground) = match part.and_then(|p| p.background) {
-            None => (black(0.3), black(0.4)),
+            None => (
+                o.background_colour_for_opacity(0.3),
+                o.background_colour_for_opacity(0.4),
+            ),
             Some(k) if k > 0.0 => (black(k), black((k + 0.1).min(1.0))),
             Some(_) => (0, 0),
         };
@@ -941,10 +996,17 @@ impl HudLayout {
             0xFF_FFFF
         };
         let line = w.line(&overlay.text);
-        if line.chars.is_empty() {
+        let part = parts.action_bar;
+        let own = part.and_then(|p| p.background);
+        // The game's ground (`textWithBackdrop`) unless the module says its own; it shows
+        // even round no words at all.
+        let ground = match own {
+            None => v.options.chat.background_colour_for_opacity(0.0),
+            Some(_) => 0,
+        };
+        if line.chars.is_empty() && ground == 0 {
             return;
         }
-        let part = parts.action_bar;
         let shadow = part.is_none_or(|p| p.shadow);
         let mark = self.part_mark();
         let origin = [v.width / 2, v.height - 68];
@@ -954,7 +1016,8 @@ impl HudLayout {
             (origin[1] - 4) as f32,
             line.width as f32,
         );
-        let from = if let Some(bg) = part.and_then(|p| p.background).filter(|&b| b > 0.0) {
+        let backdrop = self.backdrop(ground, origin, 1, [-line.width / 2, -4], line.width, color);
+        let from = if let Some(bg) = own.filter(|&b| b > 0.0) {
             let (x0, y0, bw, bh) = (tx - 3.0, ty - 2.0, tw + 6.0, 8.0 + 4.0);
             let bg_alpha =
                 mth::floor_f32((alpha as f32 * bg.clamp(0.0, 1.0)).clamp(0.0, 255.0)) as u32;
@@ -963,7 +1026,7 @@ impl HudLayout {
             }
             [x0, y0, bw, bh]
         } else {
-            [tx, ty, tw, LINE as f32]
+            backdrop.unwrap_or([tx, ty, tw, LINE as f32])
         };
         self.styled(&line, origin, 1, -line.width / 2, -4, color, shadow);
         self.parts_shown.action_bar = Some([from[2], from[3]]);
@@ -1009,7 +1072,14 @@ impl HudLayout {
                 None => [x0, y0, x1, y1],
             });
         };
+        // Each over its `textWithBackdrop` ground (the title module has no ground of its
+        // own), which shows even round no words at all.
+        let ground = v.options.chat.background_colour_for_opacity(0.0);
         let line = w.line(&title.title);
+        let at = [-line.width / 2, -10];
+        if let Some([x, y, w, h]) = self.backdrop(ground, origin, 4, at, line.width, color) {
+            include(x, y, x + w, y + h);
+        }
         self.styled(&line, origin, 4, -line.width / 2, -10, color, shadow);
         if !line.chars.is_empty() {
             let x0 = (origin[0] + (-line.width / 2) * 4) as f32;
@@ -1018,6 +1088,10 @@ impl HudLayout {
         }
         if show_subtitle && let Some(subtitle) = &title.subtitle {
             let sub = w.line(subtitle);
+            let at = [-sub.width / 2, 5];
+            if let Some([x, y, w, h]) = self.backdrop(ground, origin, 2, at, sub.width, color) {
+                include(x, y, x + w, y + h);
+            }
             self.styled(&sub, origin, 2, -sub.width / 2, 5, color, shadow);
             if !sub.chars.is_empty() {
                 let x0 = (origin[0] + (-sub.width / 2) * 2) as f32;
@@ -1286,11 +1360,15 @@ impl HudLayout {
         }
         self.over
             .fill(sides[0], y - 1, sides[1], y + rows * LINE, LIST_GROUND);
+        // (PlayerTabOverlay.java:192: `getBackgroundColor(553648127)`.)
+        let slot_ground = v.options.chat.background_colour(LIST_SLOT);
         for (i, p) in (0..).zip(&list.players) {
             let left = first + i / rows * (slot_width + 5);
             let top = y + i % rows * LINE;
-            self.over
-                .fill(left, top, left + slot_width, top + 8, LIST_SLOT);
+            if slot_ground != 0 {
+                self.over
+                    .fill(left, top, left + slot_width, top + 8, slot_ground);
+            }
             let mut x = left;
             if faces {
                 self.faces.push(HudFace {
@@ -3452,6 +3530,16 @@ mod tests {
     /// The HUD of `hud` with modules placing the game's parts as `parts` says, and the
     /// chat screen open over it when there is `input`.
     fn lay_parts(hud: &HudRecord, parts: crate::hud::HudParts, input: Option<&ChatInput>) -> Laid {
+        lay_parts_with(hud, parts, input, HudOptions::default())
+    }
+
+    /// The same with these options.
+    fn lay_parts_with(
+        hud: &HudRecord,
+        parts: crate::hud::HudParts,
+        input: Option<&ChatInput>,
+        options: HudOptions,
+    ) -> Laid {
         let names = RefCell::new(Vec::new());
         let sprites = HudSprites::with(7, |id| {
             let mut names = names.borrow_mut();
@@ -3473,7 +3561,7 @@ mod tests {
             height: 240,
             millis: 0,
             now: Instant::now(),
-            options: HudOptions::default(),
+            options,
             chat: input,
             extras: Some(&extras),
         };
@@ -4115,6 +4203,198 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Text Background Opacity at `opacity`, for everything or for the chat only.
+    fn text_background(opacity: f64, everywhere: bool) -> HudOptions {
+        let mut o = HudOptions::default();
+        o.chat.background = opacity;
+        o.chat.background_everywhere = everywhere;
+        o
+    }
+
+    /// The fills of `texts` laid out with these options and modules.
+    fn grounds(
+        texts: HudTexts,
+        parts: crate::hud::HudParts,
+        o: HudOptions,
+    ) -> Vec<([i32; 4], u32)> {
+        let hud = HudRecord {
+            texts,
+            ..HudRecord::default()
+        };
+        let l = lay_parts_with(&hud, parts, None, o);
+        let fills = l.over().into_iter().filter(|q| q.0.is_empty());
+        fills.map(|(_, at, colour)| (at, colour)).collect()
+    }
+
+    #[test]
+    fn text_background_everywhere_grounds_the_sidebar_titles_action_bar_and_list() {
+        use crate::hud::{ActionBarPart, HudParts, SidebarPart};
+        // `getBackgroundColor` at 0.8 where it is Everywhere: `ARGB.colorFromFloat`,
+        // floor(0.8 * 255) = 204, black.
+        const EVERY: u32 = 204 << 24;
+        let (chat_only, everywhere) = (text_background(0.8, false), text_background(0.8, true));
+        let none = HudParts::default;
+
+        // The sidebar (Hud.java:712-715): 0.3 and 0.4 (76, 102) for the chat only, the
+        // option's for both where it is Everywhere, nothing at all at 0.
+        let sidebar = || HudTexts {
+            sidebar: Some(sidebar_of(&[("abcd", "12")])),
+            ..HudTexts::default()
+        };
+        let colours = |g: Vec<([i32; 4], u32)>| g.into_iter().map(|q| q.1).collect::<Vec<_>>();
+        assert_eq!(
+            colours(grounds(sidebar(), none(), chat_only)),
+            [102 << 24, 76 << 24]
+        );
+        assert_eq!(colours(grounds(sidebar(), none(), everywhere)), [EVERY; 2]);
+        let clear = text_background(0.0, true);
+        assert!(grounds(sidebar(), none(), clear).is_empty());
+        // The Scoreboard module's Background wins while it says one; As Options is the
+        // option's.
+        let board = |background| HudParts {
+            sidebar: Some(SidebarPart {
+                background,
+                ..sidebar_part(None)
+            }),
+            ..HudParts::default()
+        };
+        let own = grounds(sidebar(), board(Some(0.5)), everywhere);
+        assert_eq!(colours(own), [153 << 24, 127 << 24]);
+        assert!(grounds(sidebar(), board(Some(0.0)), everywhere).is_empty());
+        assert_eq!(
+            colours(grounds(sidebar(), board(None), everywhere)),
+            [EVERY; 2]
+        );
+
+        // The title and subtitle (Hud.java:382, 388; `textWithBackdrop`,
+        // GuiGraphicsExtractor.java:293-298): nothing for the chat only
+        // (`getBackgroundColor(0.0F)` is 0), else two units round the words at their
+        // scale, as clear as they are (`ARGB.multiply`).
+        let titled = |time, title: &str| HudTexts {
+            title: Some(Title {
+                title: text(title),
+                subtitle: Some(text("abc")),
+                time,
+                fade_in: 10,
+                stay: 70,
+                fade_out: 20,
+            }),
+            ..HudTexts::default()
+        };
+        assert!(grounds(titled(50, "Hello"), none(), chat_only).is_empty());
+        // "Hello", 30 wide, four times as large from (213, 120): -17 to 17 across, -12 to
+        // 1 down; "abc", 18 wide, twice: -11 to 11, 3 to 16.
+        let (title_box, sub_box) = ([145, 72, 136, 52], [191, 126, 44, 26]);
+        assert_eq!(
+            grounds(titled(50, "Hello"), none(), everywhere),
+            [(title_box, EVERY), (sub_box, EVERY)]
+        );
+        // At 127 of 255: 204 * 127 / 255 = 101.
+        assert_eq!(
+            colours(grounds(titled(95, "Hello"), none(), everywhere)),
+            [101 << 24; 2]
+        );
+        // A title of no words still has its ground, four units wide.
+        assert_eq!(
+            grounds(titled(50, ""), none(), everywhere)[0],
+            ([213 - 8, 72, 16, 52], EVERY)
+        );
+        // The title module draws the words where they were: the grounds go first.
+        let hud = HudRecord {
+            texts: titled(50, "Hello"),
+            ..HudRecord::default()
+        };
+        let l = lay_parts_with(&hud, none(), None, everywhere);
+        let ats: Vec<usize> = l.layout.texts().iter().map(|t| t.at).collect();
+        assert_eq!(ats, [1, 2]);
+        assert_eq!(
+            l.layout.parts_shown.title,
+            Some([136.0, 126.0 + 26.0 - 72.0])
+        );
+
+        // The action bar (Hud.java:350): the same, 18 wide from (213, 172).
+        let message = |time, animated, says: &str| HudTexts {
+            overlay: Some(Overlay {
+                text: text(says),
+                time,
+                animated,
+            }),
+            ..HudTexts::default()
+        };
+        assert!(grounds(message(60, false, "abc"), none(), chat_only).is_empty());
+        let bar_box = [213 - 11, 172 - 6, 22, 13];
+        assert_eq!(
+            grounds(message(60, false, "abc"), none(), everywhere),
+            [(bar_box, EVERY)]
+        );
+        // Fading and in the rainbow: black still, as clear as the words (127).
+        assert_eq!(
+            grounds(message(10, true, "abc"), none(), everywhere),
+            [(bar_box, 101 << 24)]
+        );
+        assert_eq!(
+            grounds(message(60, false, ""), none(), everywhere),
+            [([213 - 2, 166, 4, 13], EVERY)]
+        );
+        assert!(grounds(message(60, false, ""), none(), chat_only).is_empty());
+        // The Action Bar module: As Options is the option's, Off none, its own instead.
+        let bar = |background| HudParts {
+            action_bar: Some(ActionBarPart {
+                place: None,
+                background,
+                shadow: true,
+            }),
+            ..HudParts::default()
+        };
+        assert_eq!(
+            grounds(message(60, false, "abc"), bar(None), everywhere),
+            [(bar_box, EVERY)]
+        );
+        assert!(grounds(message(60, false, "abc"), bar(Some(0.0)), everywhere).is_empty());
+        assert_eq!(
+            grounds(message(60, false, "abc"), bar(Some(0.5)), everywhere),
+            [([201, 166, 24, 12], 127 << 24)]
+        );
+
+        // The selected item's name (Hud.java:648): "Sword", 30 wide at (198, 195) (out of
+        // survival, 14 lower).
+        let named = HudTexts {
+            selected: Some((text("Sword"), 40)),
+            ..HudTexts::default()
+        };
+        assert!(grounds(named.clone(), none(), chat_only).is_empty());
+        assert_eq!(
+            grounds(named, none(), everywhere),
+            [([196, 193, 34, 13], EVERY)]
+        );
+
+        // The player list's slots (PlayerTabOverlay.java:192): `getBackgroundColor(553648127)`,
+        // a faint white for the chat only, else the option's black; none at 0.
+        let players = || HudTexts {
+            players: Some(Arc::new(list(
+                vec![player(1, "aaaa", 20)],
+                ListScores::None,
+            ))),
+            ..HudTexts::default()
+        };
+        let slot = |o| grounds(players(), none(), o)[1].1;
+        assert_eq!(slot(chat_only), 0x20FF_FFFF);
+        assert_eq!(slot(everywhere), EVERY);
+        // (The list's own ground stays the game's 0x80000000 either way.)
+        assert_eq!(
+            grounds(players(), none(), clear),
+            [(grounds(players(), none(), chat_only)[0].0, 0x8000_0000)]
+        );
+    }
+
+    #[test]
+    fn argb_multiply_is_the_games() {
+        // ARGB.java:82-87: white on either side gives the other unchanged.
+        assert_eq!(argb_multiply(u32::MAX, 0x1234_5678), 0x1234_5678);
+        assert_eq!(argb_multiply(204 << 24, u32::MAX), 204 << 24);
+        assert_eq!(argb_multiply(0xFF80_40C0, 0x80FF_8080), 0x8080_2060);
     }
 
     /// A chat message whose text copies "x" when clicked and says "tip" when pointed at.

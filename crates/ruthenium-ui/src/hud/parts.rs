@@ -104,7 +104,8 @@ pub struct SidebarPart {
     /// The objective's name shows over the lines, on its own ground.
     pub title: bool,
     /// How strong the lines' ground is (0 to 1; the title's a tenth more), instead of the
-    /// game's 0.3 and 0.4 (`Options.getBackgroundColor`).
+    /// game's (`Options.getBackgroundColor(0.3F)` and `(0.4F)`: Text Background Opacity
+    /// where Text Background is Everywhere); `None`: the game's.
     pub background: Option<f32>,
     /// The words have the shadow the game's sidebar does not.
     pub shadow: bool,
@@ -114,7 +115,9 @@ pub struct SidebarPart {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActionBarPart {
     pub place: Option<PartPlace>,
-    /// How strong its ground is (0 to 1); `None`: no ground (as vanilla).
+    /// How strong its own ground is (0 to 1; 0: none); `None`: the game's
+    /// (`textWithBackdrop`: none, or Text Background Opacity's where Text Background is
+    /// Everywhere).
     pub background: Option<f32>,
     /// Text shadow (vanilla: true).
     pub shadow: bool,

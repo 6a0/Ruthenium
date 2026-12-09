@@ -217,6 +217,16 @@ impl ChatOptions {
         }
     }
 
+    /// The colour behind text other than the chat's whose own is `default_opacity` of
+    /// black (`Options.getBackgroundColor(float)`, Options.java:1528-1530): black as dark
+    /// as [`ChatOptions::background_opacity`] (`ARGB.colorFromFloat`). The sidebar
+    /// passes 0.3 and 0.4, `textWithBackdrop` (titles, the action bar, the selected
+    /// item's name) 0, so nothing at all while the option is for the chat only.
+    pub fn background_colour_for_opacity(&self, default_opacity: f32) -> u32 {
+        let alpha = self.background_opacity(default_opacity).clamp(0.0, 1.0);
+        (mth::floor_f32(alpha * 255.0) as u32) << 24
+    }
+
     /// The colour behind text other than the chat's (`Options.getBackgroundColor(int)`,
     /// Options.java:1532-1534): its own `default` while the option is for the chat only,
     /// else black as dark as Text Background Opacity (`ARGB.colorFromFloat`).

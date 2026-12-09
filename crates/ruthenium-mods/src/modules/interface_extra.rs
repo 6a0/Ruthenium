@@ -20,7 +20,10 @@ pub(crate) struct ActionBar;
 const AB_BACKGROUND: usize = 0;
 const AB_SHADOW: usize = 1;
 
+/// Its Background's choices: as the game's options have it (`textWithBackdrop`: no
+/// ground, or Text Background Opacity's where Text Background is Everywhere), or its own.
 const AB_GROUND_CHOICES: &[(&str, &str)] = &[
+    ("options", "As Options"),
     ("off", "Off"),
     ("quarter", "25%"),
     ("half", "50%"),
@@ -28,7 +31,14 @@ const AB_GROUND_CHOICES: &[(&str, &str)] = &[
     ("full", "100%"),
 ];
 
-const AB_GROUNDS: [Option<f32>; 5] = [None, Some(0.25), Some(0.5), Some(0.75), Some(1.0)];
+const AB_GROUNDS: [Option<f32>; 6] = [
+    None,
+    Some(0.0),
+    Some(0.25),
+    Some(0.5),
+    Some(0.75),
+    Some(1.0),
+];
 
 const AB_SAMPLE: &str = "Action Bar Message";
 
@@ -283,7 +293,7 @@ mod tests {
             offset: [0.0, 12.0],
             scale: 1.5,
         };
-        ActionBar.place_part(&cx, &[2, 0], Some(place), &mut parts);
+        ActionBar.place_part(&cx, &[3, 0], Some(place), &mut parts);
         assert_eq!(
             parts.action_bar,
             Some(ActionBarPart {
@@ -292,6 +302,12 @@ mod tests {
                 shadow: false,
             })
         );
+
+        // Off is no ground even where Text Background is Everywhere; As Options (the
+        // default) is the game's.
+        ActionBar.place_part(&cx, &[1, 1], None, &mut parts);
+        assert_eq!(parts.action_bar.map(|p| p.background), Some(Some(0.0)));
+        assert_eq!(AB_GROUND_CHOICES[defs[0]].1, "As Options");
 
         // Outside preview with no active part: returns None and draws nothing.
         let mut out = HudExtras::new();
@@ -355,7 +371,7 @@ mod tests {
         let mut out = HudExtras::new();
         let size = ActionBar.draw(
             &preview,
-            &[2, 0],
+            &[3, 0],
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
