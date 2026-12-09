@@ -101,6 +101,9 @@ pub struct GameMode {
     /// it) is broken again with `isDestroying` false, and cracks
     /// (`MultiPlayerGameMode.java:281`).
     pub cracks: Option<([i32; 3], i32)>,
+    /// The entities attacked (`ServerboundAttackPacket` sent) since the session last
+    /// took them: the Combo Counter waits for their sounds (`ruthenium_sim::hits`).
+    pub attacked: Vec<i32>,
 }
 
 impl Default for GameMode {
@@ -117,6 +120,7 @@ impl Default for GameMode {
             destroy_direction: None,
             is_destroying: false,
             cracks: None,
+            attacked: Vec::new(),
         }
     }
 }
@@ -494,6 +498,7 @@ impl GameMode {
     fn attack(&mut self, p: &mut LocalPlayer, id: i32, hurts: bool, out: &mut Vec<Vec<u8>>) {
         self.ensure_carried(&p.inventory, out);
         out.push(play::attack(id));
+        self.attacked.push(id);
         p.attack(hurts);
         p.reset_attack_strength_ticker();
         if p.abilities.instabuild {

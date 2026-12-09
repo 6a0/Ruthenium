@@ -18,7 +18,27 @@
 //! a strong or weak one's (`Player.attack`, `attackVisualEffects`, `doSweepAttack`,
 //! Player.java:974-983, 1045-1058, 1145). Such a sound where the player stands, with no
 //! damage event of its own just before, soon after one of its melee hits and with no
-//! hurt since, is counted as a hit on the same target ([`HitLog::attack_taken`]).
+//! hurt since, is counted as a hit on the same target ([`HitLog::attack_sound`]).
+//!
+//! Only the player's own attacks on that target may count so. Every player near gets
+//! the sound (`playSound(null, ...)`), and the attack it answers may have been on a boat,
+//! an armour stand or another mob, which sends no damage event either (only
+//! `LivingEntity` broadcasts one). So the client keeps the attacks it sent
+//! (`ServerboundAttackPacket`, `MultiPlayerGameMode.attack`) until a sound answers each:
+//! the server plays exactly one of [`ATTACK_SOUNDS`] or [`NO_DAMAGE_SOUND`] for each
+//! attack it runs, in the order they came (`Player.attack`, Player.java:940-993; the
+//! knockback sound comes besides and is not one of them). A sound counts only when every
+//! attack still waiting was on one entity, and one the last melee attack hurt (the one
+//! attacked, or a sweep's other): whichever attack it answers, it was on that entity. The server ignores some attacks without a sound (out
+//! of its reach, `cannotAttack`): one of those waits on, and while it does, a sound can't
+//! be told apart from it unless it was on the same target. After [`ATTACK_ANSWER`] it is
+//! given up on (a sound for it later than that comes after a stalled connection, in a
+//! burst with the damage events, never 2 ticks after one). With one too many waiting the
+//! oldest is given up on while its sound may still come, so the log is unsure: nothing
+//! counts until no attack waits. Where the client can't be sure, the hit is not counted:
+//! the counter may miss a stronger hit, never count one too many.
+//! Which sounds are the player's own (where it stands, nearer it than any other player)
+//! is the session's part.
 //!
 //! The Combo Counter counts attacks, not targets: a sweep's other targets, hurt in the
 //! same tick as the one attacked, add nothing (the PvP clients' combo counters count
@@ -32,6 +52,20 @@ pub const COMBO_TIMEOUTS: [i32; 5] = [20, 40, 60, 100, 200];
 /// (`damageCooldownTime > 10`, from 20, LivingEntity.java:1219; a tick more for the
 /// client's and the server's ticks not lining up).
 pub const STRONGER_WINDOW: i32 = 10;
+
+/// How long, in client ticks, an attack sent waits for its sound: past it, the attack is
+/// given up on (the server ignored it, or the connection is too slow to tell).
+pub const ATTACK_ANSWER: i32 = 40;
+
+/// The attacks sent kept waiting for their sounds at most.
+const SENT_KEPT: usize = 8;
+
+/// The entities one melee attack hurt that are kept at most.
+const STRUCK_KEPT: usize = 8;
+
+/// The sound of an attack the server did not take (`Player.attack`'s `hurtOrSimulate`
+/// false, Player.java:989; a deflected projectile, :1014): an answer, but no hit.
+pub const NO_DAMAGE_SOUND: &str = "minecraft:entity.player.attack.nodamage";
 
 /// The sounds of an attack the server took, played where the attacker stands
 /// (`attackVisualEffects`, `doSweepAttack`): one of them for each attack.
@@ -94,6 +128,15 @@ pub struct HitLog {
     combos: [u32; COMBO_TIMEOUTS.len()],
     /// The entity the last damage to which was the player's, and when.
     credited: Option<(i32, i32)>,
+    /// The player's attacks sent whose sound has not come back, oldest first: the entity
+    /// attacked and the tick it was sent at.
+    sent: [Option<(i32, i32)>; SENT_KEPT],
+    /// One too many attacks waited and the oldest was given up on, its sound perhaps
+    /// still to come: until no attack waits, no sound counts.
+    unsure: bool,
+    /// The entities the last melee attack hurt: the one attacked and a sweep's others
+    /// (as many as are kept).
+    struck: [Option<i32>; STRUCK_KEPT],
 }
 
 impl HitLog {
@@ -139,6 +182,10 @@ impl HitLog {
             .is_none_or(|l| l.tick != tick || l.target == entity)
         {
             self.count_melee(tick);
+            self.struck = [None; STRUCK_KEPT];
+        }
+        if let Some(free) = self.struck.iter_mut().find(|s| s.is_none()) {
+            *free = Some(entity);
         }
         self.last_melee = Some(landed);
     }
@@ -154,31 +201,83 @@ impl HitLog {
         }
     }
 
-    /// The server played one of [`ATTACK_SOUNDS`] where the player stands at `tick`:
-    /// an attack of its own was taken. With no damage event of its own in this tick or
-    /// the last (which this sound follows), within [`STRONGER_WINDOW`] of its last melee
-    /// hit and not hurt since, it was a stronger hit on that target within its
-    /// invulnerable ticks: counted as a hit on it (see the module docs). Whether it was.
-    pub fn attack_taken(&mut self, tick: i32) -> bool {
+    /// The player sent an attack on `target` at `tick` (`MultiPlayerGameMode.attack`):
+    /// it waits for its sound ([`Self::attack_sound`]).
+    pub fn attack_sent(&mut self, target: i32, tick: i32) {
+        self.expire(tick);
+        if self.sent[SENT_KEPT - 1].is_some() {
+            self.sent_pop();
+            self.unsure = true;
+        }
+        if let Some(free) = self.sent.iter_mut().find(|s| s.is_none()) {
+            *free = Some((target, tick));
+        }
+    }
+
+    /// Gives up on the attacks that waited longer than [`ATTACK_ANSWER`]: the server
+    /// ignored them.
+    fn expire(&mut self, tick: i32) {
+        while self.sent[0].is_some_and(|(_, at)| tick.wrapping_sub(at) > ATTACK_ANSWER) {
+            self.sent_pop();
+        }
+    }
+
+    /// The oldest attack waiting, taken off; with none left waiting the log is sure again.
+    fn sent_pop(&mut self) -> Option<(i32, i32)> {
+        let first = self.sent[0].take();
+        self.sent.rotate_left(1);
+        if self.sent[0].is_none() {
+            self.unsure = false;
+        }
+        first
+    }
+
+    /// The server played an attack's sound at `tick` that the session takes for the
+    /// player's own (see the module docs): one of [`ATTACK_SOUNDS`] (`taken`), or
+    /// [`NO_DAMAGE_SOUND`]. It answers the oldest attack waiting; with none waiting it was
+    /// someone else's. An attack taken, with every attack that waited on one entity the
+    /// last melee attack hurt (the one attacked or a sweep's other), no damage event of
+    /// its own in this tick or the last (which this sound follows), within
+    /// [`STRONGER_WINDOW`] of that attack and not hurt since, was a stronger hit on that
+    /// entity within its invulnerable ticks: counted as a hit on it. Whether it was.
+    pub fn attack_sound(&mut self, tick: i32, taken: bool) -> bool {
+        self.expire(tick);
+        let (waiting, sure) = (self.sent, !self.unsure);
+        if self.sent_pop().is_none() {
+            return false;
+        }
         let Some(last) = self.last_melee else {
             return false;
         };
+        let Some((target, _)) = waiting[0] else {
+            return false;
+        };
+        let one = waiting.iter().flatten().all(|&(t, _)| t == target);
+        let struck = self.struck.contains(&Some(target));
         let since = tick.wrapping_sub(last.tick);
         let hurt_since = self
             .last_hurt
             .is_some_and(|h| h.wrapping_sub(last.tick) >= 0);
-        if !(2..=STRONGER_WINDOW).contains(&since) || hurt_since {
+        if !taken
+            || !sure
+            || !one
+            || !struck
+            || !(2..=STRONGER_WINDOW).contains(&since)
+            || hurt_since
+        {
             return false;
         }
         self.count_melee(tick);
+        self.struck = [None; STRUCK_KEPT];
+        self.struck[0] = Some(target);
         let landed = Landed {
             tick,
-            target: last.target,
+            target,
             killed: false,
         };
         self.last = Some(landed);
         self.last_melee = Some(landed);
-        self.credited = Some((last.target, tick));
+        self.credited = Some((target, tick));
         true
     }
 
@@ -229,6 +328,7 @@ mod tests {
     const ZOMBIE: i32 = 20;
     const OTHER: i32 = 30;
     const ARROW: i32 = 40;
+    const BOAT: i32 = 50;
 
     /// The player's attack on `target` at `tick`.
     fn hit(log: &mut HitLog, target: i32, tick: i32) {
@@ -298,6 +398,7 @@ mod tests {
     fn a_sweep_is_one_attack_and_a_stronger_hit_is_one_more() {
         let mut log = HitLog::default();
         // A sweep: the target and two more hurt in the same tick.
+        log.attack_sent(ARROW, 98);
         for target in [ZOMBIE, OTHER, ARROW] {
             hit(&mut log, target, 100);
         }
@@ -308,31 +409,140 @@ mod tests {
         let mut twice = log;
         hit(&mut twice, ARROW, 100);
         assert_eq!(twice.combo(1, 100), 2);
-        // The attack's sound right after its damage event: the same hit.
-        assert!(!log.attack_taken(100) && !log.attack_taken(101));
+        // The attack's sound right after its damage event: the same hit, and the answer
+        // to its attack.
+        assert!(!log.attack_sound(101, true));
         assert_eq!(log.combo(1, 101), 1);
-        // Five ticks on, a sound with no damage event: a stronger hit within the
-        // target's invulnerable ticks, counted on it.
-        assert!(log.attack_taken(105));
+        // An attack on one of them, and five ticks on, its sound with no damage event:
+        // a stronger hit within its invulnerable ticks, counted on it.
+        log.attack_sent(ZOMBIE, 103);
+        assert!(log.attack_sound(105, true));
         assert_eq!(log.combo(1, 105), 2);
         let stronger = Landed {
             tick: 105,
-            target: ARROW,
+            target: ZOMBIE,
             killed: false,
         };
         assert_eq!((log.last, log.last_melee), (Some(stronger), Some(stronger)));
         // Its target dying of it is the player's kill, by melee.
-        assert_eq!(log.died(ARROW, 106), Some(true));
-        // Past the window, or hurt since: not a stronger hit (a boat's, an armour
-        // stand's, someone else's near).
-        assert!(!log.attack_taken(105 + STRONGER_WINDOW + 1));
+        assert_eq!(log.died(ZOMBIE, 106), Some(true));
+        // That stronger hit hurt the zombie alone.
+        let mut other = log;
+        other.attack_sent(OTHER, 107);
+        assert!(!other.attack_sound(108, true));
+        // Past the window, or hurt since: not a stronger hit.
+        log.attack_sent(ZOMBIE, 110);
+        assert!(!log.attack_sound(105 + STRONGER_WINDOW + 1, true));
         hit(&mut log, ZOMBIE, 200);
         log.hurt(201);
-        assert!(!log.attack_taken(205));
-        assert!(!HitLog::default().attack_taken(5));
+        log.attack_sent(ZOMBIE, 202);
+        assert!(!log.attack_sound(205, true));
+        // An attack the server did not take: answered, no hit.
+        hit(&mut log, ZOMBIE, 210);
+        log.attack_sent(ZOMBIE, 211);
+        assert!(!log.attack_sound(213, false));
+        assert_eq!(log.combo(1, 213), 1);
+        let mut none = HitLog::default();
+        none.attack_sent(ZOMBIE, 3);
+        assert!(!none.attack_sound(5, true));
         // The next attack after the hurt starts again.
         hit(&mut log, ZOMBIE, 220);
-        assert_eq!(log.combo(1, 220), 1, "the hurt ended the combo");
+        assert_eq!(log.combo(1, 220), 2, "one before, within the timeout");
+    }
+
+    /// Someone else's attack near the player, or its own on a boat, in the window: none
+    /// of its stronger hits.
+    #[test]
+    fn only_the_players_own_attack_on_what_it_hurt_is_a_stronger_hit() {
+        // A sweep: the zombie attacked, the other hurt besides.
+        let mut first = HitLog::default();
+        first.attack_sent(ZOMBIE, 98);
+        hit(&mut first, ZOMBIE, 100);
+        hit(&mut first, OTHER, 100);
+        assert!(!first.attack_sound(100, true));
+        // No attack of the player's waits: another player's sound where it stands.
+        let mut log = first;
+        assert!(!log.attack_sound(105, true));
+        assert_eq!(log.combo(1, 105), 1);
+        // Its attack on a boat (no damage event, but a sound).
+        let mut log = first;
+        log.attack_sent(BOAT, 103);
+        assert!(!log.attack_sound(105, true));
+        assert_eq!(log.combo(1, 105), 1);
+        // Two waiting, the boat's and the zombie's: either may be the one answered.
+        let mut log = first;
+        log.attack_sent(BOAT, 102);
+        log.attack_sent(ZOMBIE, 103);
+        assert!(!log.attack_sound(105, true));
+        // Its answer comes next, the boat's taken off first: the zombie's is alone.
+        assert!(log.attack_sound(106, true));
+        // Two waiting on two the sweep hurt: either too.
+        let mut log = first;
+        log.attack_sent(OTHER, 102);
+        log.attack_sent(ZOMBIE, 103);
+        assert!(!log.attack_sound(105, true));
+        assert!(log.attack_sound(106, true));
+        assert_eq!(log.last_melee.map(|l| l.target), Some(ZOMBIE));
+        // The sweep's other alone: a stronger hit on it; not once the next attack has
+        // hurt the zombie alone.
+        let mut log = first;
+        log.attack_sent(OTHER, 103);
+        assert!(log.attack_sound(105, true));
+        assert_eq!(log.last_melee.map(|l| l.target), Some(OTHER));
+        let mut log = first;
+        hit(&mut log, ZOMBIE, 103);
+        log.attack_sent(OTHER, 104);
+        assert!(!log.attack_sound(106, true));
+        // An attack the server ignored, on the zombie, then one on the boat answered:
+        // the zombie's waits on, but the boat's is there too.
+        let mut log = first;
+        log.attack_sent(ZOMBIE, 102);
+        log.attack_sent(BOAT, 103);
+        assert!(!log.attack_sound(105, true));
+        assert!(
+            !log.attack_sound(106, true),
+            "nothing waits on the zombie alone"
+        );
+        assert_eq!(log.combo(1, 106), 1);
+        // Two on the zombie: one sound each, both counted (the second ten ticks after
+        // the first stronger one is still within its window).
+        let mut log = first;
+        log.attack_sent(ZOMBIE, 102);
+        log.attack_sent(ZOMBIE, 104);
+        assert!(log.attack_sound(104, true) && log.attack_sound(106, true));
+        assert_eq!(log.combo(1, 106), 3);
+        assert!(
+            !log.attack_sound(107, true),
+            "two sounds answered two attacks"
+        );
+    }
+
+    /// An attack the server ignored is given up on after [`ATTACK_ANSWER`]; one too many
+    /// waiting leaves the log unsure until none waits.
+    #[test]
+    fn unanswered_attacks_are_given_up_on_and_one_too_many_counts_nothing_until_none_waits() {
+        // An attack on a boat the server ignored, then a stronger hit's sound on the
+        // target: the boat's waits for 40 ticks, then it is given up on.
+        let mut first = HitLog::default();
+        first.attack_sent(OTHER, 99);
+        hit(&mut first, ZOMBIE, 130);
+        first.attack_sent(ZOMBIE, 136);
+        let mut log = first;
+        assert!(!log.attack_sound(99 + ATTACK_ANSWER, true));
+        let mut log = first;
+        assert!(log.attack_sound(100 + ATTACK_ANSWER, true));
+        // One too many waiting: the oldest given up on, its sound perhaps to come.
+        let mut log = HitLog::default();
+        hit(&mut log, ZOMBIE, 100);
+        for _ in 0..=SENT_KEPT {
+            log.attack_sent(ZOMBIE, 101);
+        }
+        for _ in 0..SENT_KEPT {
+            assert!(!log.attack_sound(103, true));
+        }
+        // None waits: sure again.
+        log.attack_sent(ZOMBIE, 104);
+        assert!(log.attack_sound(106, true));
     }
 
     #[test]

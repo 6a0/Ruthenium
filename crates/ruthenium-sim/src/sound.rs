@@ -550,6 +550,10 @@ pub struct GameSounds {
     /// The records playing, by jukebox (`LevelEventHandler.playingJukeboxSongs`): the
     /// level's.
     records: std::collections::HashMap<[i32; 3], ruthenium_audio::InstanceId>,
+    /// The local sounds asked for (`local_at`), with or without an engine: what the
+    /// session's tests read.
+    #[cfg(test)]
+    pub local_played: Vec<String>,
 }
 
 impl Default for GameSounds {
@@ -589,6 +593,8 @@ impl GameSounds {
             random: JavaRandom::new(seed),
             ticking: Vec::new(),
             records: std::collections::HashMap::new(),
+            #[cfg(test)]
+            local_played: Vec::new(),
         }
     }
 
@@ -704,6 +710,9 @@ impl GameSounds {
         position: [f64; 3],
         distance_delay: bool,
     ) {
+        let event = event.into();
+        #[cfg(test)]
+        self.local_played.push(event.to_string());
         if !self.handle.is_on() {
             return;
         }

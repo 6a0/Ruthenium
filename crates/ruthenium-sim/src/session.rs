@@ -2577,22 +2577,38 @@ impl Game {
         *lock(&self.view) = view;
     }
 
-    /// A sound at `position`: one of an attack the server took where the player stands
-    /// may be a stronger hit of its own within the target's invulnerable ticks, which
-    /// sends no damage event (see `crate::hits`).
-    fn hits_attack_sound(&mut self, event: &play::SoundEventRef, position: [i32; 3]) {
+    /// A sound at `position`: an attack's, the player's own, answers one of the attacks
+    /// it sent, and one the server took may be a stronger hit of its own within the
+    /// target's invulnerable ticks, which sends no damage event (see `crate::hits`).
+    ///
+    /// The server plays it as the attacker's (`Player.playServerSideSound`: where it
+    /// stands, its `getSoundSource`, players), to every player near. It is taken for the
+    /// player's own where the player stands, and no other player stands as near it: one
+    /// that does may have made it (and the player's own, in a crowd, goes uncounted).
+    fn hits_attack_sound(&mut self, event: &play::SoundEventRef, source: i32, position: [i32; 3]) {
         // (Where the server has the player: as far behind as the connection's lag.)
         const REACH: f64 = 2.0;
         let Some(w) = &self.world else { return };
+        let Some(name) = crate::sound::event_name(event) else {
+            return;
+        };
+        let taken = crate::hits::ATTACK_SOUNDS.contains(&name.as_ref());
+        let players = ruthenium_audio::SoundSource::from_index(source)
+            == Some(ruthenium_audio::SoundSource::Players);
+        if !(taken || name == crate::hits::NO_DAMAGE_SOUND) || !players {
+            return;
+        }
         let at = crate::sound::packet_position(position);
-        let near = (0..3)
-            .map(|i| (at[i] - w.player.position[i]).powi(2))
-            .sum::<f64>()
-            <= REACH * REACH;
-        let taken = near
-            && crate::sound::event_name(event)
-                .is_some_and(|n| crate::hits::ATTACK_SOUNDS.contains(&n.as_ref()));
-        if taken && self.hud.hits.attack_taken(self.hud.ticks()) && self.hit_sounds.hits {
+        let away = |p: [f64; 3]| (0..3).map(|i| (at[i] - p[i]).powi(2)).sum::<f64>();
+        let own = away(w.player.position);
+        let player = ruthenium_data::v26_3::registries::EntityType::Player as i32;
+        let others_nearer = w.entities.iter().any(|e| {
+            e.entity_type == player && e.id != w.player.entity_id && away(e.position) <= own
+        });
+        if own > REACH * REACH || others_nearer {
+            return;
+        }
+        if self.hud.hits.attack_sound(self.hud.ticks(), taken) && self.hit_sounds.hits {
             self.sounds.hits_hit(&w.player);
         }
     }
@@ -3180,6 +3196,10 @@ impl Game {
                 self.sounds.block(s, &physics.blocks);
             }
             world.take_mount_changes().apply(&mut w.entities);
+            // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
+            for target in w.game_mode.attacked.drain(..) {
+                self.hud.hits.attack_sent(target, self.hud.ticks());
+            }
             let selected = w.player.inventory.selected;
             self.connection.check(|c| c.set_selected(selected));
             for p in out.drain(..) {
@@ -4684,7 +4704,7 @@ impl Game {
                 pitch,
                 seed,
             } => {
-                self.hits_attack_sound(&event, position);
+                self.hits_attack_sound(&event, source, position);
                 self.sounds
                     .sound(&event, source, position, volume, pitch, seed)
             }
@@ -5825,48 +5845,262 @@ mod tests {
         assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 0);
     }
 
-    /// A stronger hit within the target's invulnerable ticks sends no damage event, but
-    /// its attack's sound where the player stands: one more hit; a sweep's targets are
-    /// one.
+    /// The Hit Indicator's choice of sounds, as the mods hand it to the session each frame
+    /// (`Session::hits_sound_set`, which `FrameInput::hit_sounds` carries): a hit of the
+    /// player's dings, a kill sounds the orb, its arrows' hits only with Ranged Hits;
+    /// nothing while it is off.
     #[test]
-    fn an_attacks_sound_where_the_player_stands_is_a_stronger_hit() {
-        use ruthenium_data::v26_3::registries::SoundEvent;
+    fn the_hit_indicators_sounds_are_the_ones_the_mods_chose() {
+        use crate::hits::HitSounds;
+        const DING: &str = "minecraft:entity.arrow.hit_player";
+        const ORB: &str = "minecraft:entity.experience_orb.pickup";
         let mut r = start(None);
         let f = r.frame(10);
-        let (me, zombie) = (f.player.entity_id, f.player.entity_id + 100);
-        let feet = f.player.position;
+        let me = f.player.entity_id;
+        let (zombie, arrow) = (me + 100, me + 50);
+        let hit = |entity_id, direct| play::Clientbound::DamageEvent {
+            entity_id,
+            source_type: 0,
+            cause: me,
+            direct,
+        };
+        let death = |entity_id| play::Clientbound::EntityEvent {
+            entity_id,
+            event: crate::sound::ENTITY_EVENT_DEATH,
+        };
+        let played = |r: &mut Rig, sounds: Option<HitSounds>| {
+            r.frame_with(
+                50,
+                FrameInput {
+                    hit_sounds: sounds,
+                    ..FrameInput::default()
+                },
+            );
+            std::mem::take(&mut r.game.sounds.local_played)
+        };
+        // Off at first: a hit and a kill are quiet.
+        r.packet(hit(zombie, me));
+        r.packet(death(zombie));
+        assert!(played(&mut r, None).is_empty());
+        // Hits and kills, melee only.
+        let both = HitSounds {
+            hits: true,
+            kills: true,
+            ranged: false,
+        };
+        played(&mut r, Some(both));
+        r.packet(hit(zombie, me));
+        r.packet(death(zombie));
+        assert_eq!(played(&mut r, None), [DING, ORB]);
+        // The choice holds over frames that don't carry it; an arrow's hit and kill
+        // sound only with Ranged Hits.
+        r.packet(hit(zombie + 1, arrow));
+        r.packet(death(zombie + 1));
+        assert!(played(&mut r, None).is_empty());
+        let ranged = HitSounds {
+            ranged: true,
+            ..both
+        };
+        played(&mut r, Some(ranged));
+        r.packet(hit(zombie + 2, arrow));
+        r.packet(death(zombie + 2));
+        assert_eq!(played(&mut r, None), [DING, ORB]);
+        // Kills only, then turned off.
+        let kills = HitSounds {
+            hits: false,
+            ..ranged
+        };
+        played(&mut r, Some(kills));
+        r.packet(hit(zombie + 3, me));
+        r.packet(death(zombie + 3));
+        assert_eq!(played(&mut r, None), [ORB]);
+        played(&mut r, Some(HitSounds::default()));
+        r.packet(hit(zombie + 4, me));
+        r.packet(death(zombie + 4));
+        assert!(played(&mut r, None).is_empty());
+    }
+
+    /// What `Session::hits_sound_set` is given goes to the game thread with the next
+    /// frame, once.
+    #[test]
+    fn the_hit_sounds_set_go_with_the_next_frame() {
+        let (connection, _remote) = Connection::detached();
+        let session = Session::with_connection(
+            connection,
+            Vec::new(),
+            None,
+            ClientInformation::default(),
+            (String::from("Player"), 0),
+            crate::sound::GameSounds::default(),
+            None,
+            None,
+            ServerPackSetup::default(),
+            HashMap::new(),
+        )
+        .unwrap();
+        let sounds = crate::hits::HitSounds {
+            hits: true,
+            kills: false,
+            ranged: true,
+        };
+        session.hits_sound_set(sounds);
+        assert_eq!(lock(&session.input).hit_sounds, Some(sounds));
+        session.frame();
+        assert_eq!(lock(&session.input).hit_sounds, None);
+    }
+
+    /// A stronger hit within the target's invulnerable ticks sends no damage event, but
+    /// its attack's sound where the player stands: one more hit, when the player's own
+    /// attack on that target waits for it, with the Hit Indicator's ding. A sweep's
+    /// targets are one; another player's attack near it, or its own on a boat, is none.
+    #[test]
+    fn an_attacks_sound_where_the_player_stands_is_a_stronger_hit() {
+        use ruthenium_audio::SoundSource;
+        use ruthenium_data::v26_3::registries::{EntityType, SoundEvent};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 0.0,
+        });
+        let (zombie, boat, other) = (900, 901, 902);
+        let add = |entity_id, name: &str, position| {
+            play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id,
+                uuid: entity_id as u128,
+                entity_type: EntityType::from_name(name).unwrap().id() as i32,
+                position,
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            }))
+        };
+        // The zombie two blocks ahead (south), the boat two to the west.
+        r.packet(add(zombie, "minecraft:zombie", [8.5, 0.0, 10.5]));
+        r.packet(add(boat, "minecraft:oak_boat", [6.5, 0.0, 8.5]));
+        // The Hit Indicator's ding is on.
+        let f = r.frame_with(
+            50,
+            FrameInput {
+                hit_sounds: Some(crate::hits::HitSounds {
+                    hits: true,
+                    ..Default::default()
+                }),
+                ..FrameInput::default()
+            },
+        );
+        let (me, feet) = (f.player.entity_id, f.player.position);
         let hit = |entity_id| play::Clientbound::DamageEvent {
             entity_id,
             source_type: 0,
             cause: me,
             direct: me,
         };
-        let sound = |event: SoundEvent, away: f64| play::Clientbound::Sound {
+        let sound_from = |event: SoundEvent, source, at: [f64; 3]| play::Clientbound::Sound {
             event: play::SoundEventRef::Registry(event as i32),
-            source: 7,
-            position: [feet[0] + away, feet[1], feet[2]].map(|v| (v * 8.0) as i32),
+            source,
+            position: at.map(|v| (v * 8.0) as i32),
             volume: 1.0,
             pitch: 1.0,
             seed: 0,
         };
-        // A sweep: three hurt at once, one attack; its sound follows.
-        for e in [zombie, zombie + 1, zombie + 2] {
+        let sound = |event, at| sound_from(event, 7, at);
+        let off = |dx: f64| [feet[0] + dx, feet[1], feet[2]];
+        // An attack click, sent to the server.
+        let attack = |r: &mut Rig, target: i32| {
+            r.frame_with(
+                50,
+                FrameInput {
+                    attack_clicks: 1,
+                    ..FrameInput::default()
+                },
+            );
+            let sent = r.remote.sent();
+            assert!(
+                sent.contains(&Sent::Packet(play::attack(target))),
+                "{sent:?}"
+            );
+        };
+        let combo = |r: &mut Rig| {
+            let f = r.frame(50);
+            f.hud.hits.combo(1, f.hud.ticks)
+        };
+        let dings = |r: &mut Rig| {
+            let played = std::mem::take(&mut r.game.sounds.local_played);
+            played
+                .iter()
+                .filter(|s| s.ends_with("arrow.hit_player"))
+                .count()
+        };
+        // A sweep: three hurt at once, one attack (a ding for each hurt); its sound
+        // follows.
+        attack(&mut r, zombie);
+        for e in [zombie, zombie + 10, zombie + 11] {
             r.packet(hit(e));
         }
-        r.packet(sound(SoundEvent::EntityPlayerAttackSweep, 0.0));
-        let f = r.frame(1);
-        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 1);
-        // Three ticks on: someone's attack ten blocks off, a hit that did nothing, and
-        // then the player's own stronger hit.
-        r.frame(150);
-        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, 10.0));
-        r.packet(sound(SoundEvent::EntityPlayerAttackNodamage, 0.0));
-        let f = r.frame(1);
-        assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 1);
-        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, 0.5));
-        let f = r.frame(1);
+        r.packet(sound(SoundEvent::EntityPlayerAttackSweep, feet));
+        assert_eq!(combo(&mut r), 1);
+        assert_eq!(dings(&mut r), 3);
+        // Another attack on it: someone's attack ten blocks off, then the player's own
+        // stronger hit.
+        attack(&mut r, zombie);
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, off(10.0)));
+        assert_eq!(combo(&mut r), 1);
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, off(0.5)));
+        let f = r.frame(50);
         assert_eq!(f.hud.hits.combo(1, f.hud.ticks), 2);
-        assert_eq!(f.hud.hits.last_melee.map(|l| l.target), Some(zombie + 2));
+        assert_eq!(f.hud.hits.last_melee.map(|l| l.target), Some(zombie));
+        assert_eq!(dings(&mut r), 1);
+        // Not a sound of an attack waiting: nothing.
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, feet));
+        assert_eq!(combo(&mut r), 2);
+        // An attack the server did not take: its sound answers it. (A sound of the
+        // same name but not a player's, before it, is no answer.)
+        attack(&mut r, zombie);
+        let hostile = SoundSource::Hostile as i32;
+        r.packet(sound_from(
+            SoundEvent::EntityPlayerAttackStrong,
+            hostile,
+            feet,
+        ));
+        r.packet(sound(SoundEvent::EntityPlayerAttackNodamage, feet));
+        r.packet(sound(SoundEvent::EntityPlayerAttackStrong, feet));
+        assert_eq!(combo(&mut r), 2);
+        // Another player a block and a half off: its attack's sound where it stands,
+        // though the player's own attack waits, is not one; the player's own is.
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD,
+            entries: vec![play::PlayerInfoEntry {
+                uuid: other as u128,
+                name: Some("Other".into()),
+                ..Default::default()
+            }],
+        });
+        r.packet(add(other, "minecraft:player", off(1.5)));
+        attack(&mut r, zombie);
+        r.packet(sound(SoundEvent::EntityPlayerAttackCrit, off(1.25)));
+        assert_eq!(combo(&mut r), 2);
+        r.packet(sound(SoundEvent::EntityPlayerAttackCrit, off(0.25)));
+        assert_eq!(combo(&mut r), 3);
+        assert_eq!(dings(&mut r), 1);
+        // The player's own attack on the boat, turned to it: no hit on the zombie.
+        r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+            id: 5,
+            position: feet,
+            delta: [0.0; 3],
+            y_rot: 90.0,
+            x_rot: 35.0,
+            relatives: 0,
+        }));
+        r.frame(50);
+        attack(&mut r, boat);
+        r.packet(sound(SoundEvent::EntityPlayerAttackWeak, feet));
+        assert_eq!(combo(&mut r), 3);
+        assert_eq!(dings(&mut r), 0);
     }
 
     /// The death screen's Title Screen puts the quit confirmation in its place, its
