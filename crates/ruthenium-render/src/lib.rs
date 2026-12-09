@@ -1026,14 +1026,17 @@ impl Renderer {
     /// full for now ([`ruthenium_gpu::Error::try_again`]: a reload right after another
     /// one, say), the textures made are destroyed, their uploads taken back, and the
     /// assets come back with the error, to try again in a later frame; the world is drawn
-    /// with what it had meanwhile. Any other failure puts nothing in place either, so a
-    /// first load that fails leaves no texture behind.
+    /// with what it had meanwhile; but a ring that was idle when the burst began makes no
+    /// more room later, and that refusal is final. Any other failure puts nothing in
+    /// place either, so a first load that fails leaves no texture behind.
     pub fn install_world(
         &mut self,
         mut assets: WorldAssets,
         workers: usize,
     ) -> Result<(), WorldRefused> {
         let first = self.world.is_none();
+        // (A ring that held nothing makes no more room by a later frame.)
+        let idle = self.uploads.idle();
         let phase = self.uploads.phase();
         self.uploads.set_phase(UploadPhase::Loading);
         let mark = self.uploads.mark();
@@ -1048,6 +1051,21 @@ impl Renderer {
             Ok(f) => f,
             Err(error) => {
                 undo(self, made);
+                if idle
+                    && matches!(
+                        error,
+                        ruthenium_gpu::Error::Upload(ruthenium_gpu::UploadError::Full)
+                    )
+                {
+                    let error = ruthenium_gpu::Error::Unsupported(format!(
+                        "the world's textures are more than the upload ring holds at once ({} MiB)",
+                        self.uploads.capacity() >> 20
+                    ));
+                    return Err(WorldRefused {
+                        error,
+                        assets: None,
+                    });
+                }
                 let assets = error.try_again().then(|| Box::new(assets));
                 return Err(WorldRefused { error, assets });
             }
@@ -2211,6 +2229,44 @@ impl Renderer {
         self.block_entities
             .as_ref()
             .map(BlockEntityRenderer::item_pool_stats)
+    }
+
+    /// Creates textures of `desc`'s size (contents `texels`) as a loading screen stages
+    /// them (`UploadPhase::Loading`: no budget, no cap on a batch's images) until the
+    /// upload ring or the texture table takes no more for now, and returns them (for
+    /// `--exercise-reloads`: a ring full for this frame). Stops at `max`.
+    pub fn exercise_fill_uploads(
+        &mut self,
+        desc: TextureDesc,
+        texels: &[u8],
+        max: usize,
+    ) -> Result<Vec<TextureId>, ruthenium_gpu::Error> {
+        let phase = self.uploads.phase();
+        self.uploads.set_phase(UploadPhase::Loading);
+        let mut made = Vec::new();
+        let result = loop {
+            if made.len() == max {
+                break Ok(());
+            }
+            match self
+                .textures
+                .create_with(&mut self.uploads, desc, &[texels], Arrival::NextFrame)
+            {
+                Ok(id) => made.push(id),
+                Err(e) if e.try_again() => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        self.uploads.set_phase(phase);
+        match result {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                for id in made {
+                    self.textures.destroy(id);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Asks for the vertices of the first `count` items' models and stages them, as a

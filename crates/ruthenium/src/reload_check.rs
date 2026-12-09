@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use ruthenium_gpu::{Arrival, TextureDesc};
+use ruthenium_gpu::TextureDesc;
 use ruthenium_render::{Renderer, WorldAssets};
 
 use crate::resource_reload::InstallRetry;
@@ -34,6 +34,8 @@ const GIVE_UP_AFTER: Duration = Duration::from_millis(250);
 const GIVE_UP_TRIES: u32 = 5;
 /// One-texel textures made at most to fill the upload ring for a frame.
 const MAX_FILLERS: usize = 4096;
+/// A filler texture's side: 256 KiB a texture, so the ring fills in tens of them.
+const FILLER: u32 = 256;
 
 /// A reload whose world assets the renderer refused for now, tried again each frame.
 struct Waiting {
@@ -279,28 +281,23 @@ impl ReloadCheck {
         Ok(())
     }
 
-    /// Fills the upload ring for this frame: one-texel textures, each its own image, until
-    /// the ring (or the texture table) takes no more. They are destroyed again with
-    /// [`Self::unfill`] once the reload has tried.
+    /// Fills the upload ring's bytes for this frame: textures of [`FILLER`] texels square,
+    /// staged as behind a loading screen (where a world's burst is staged, and where only
+    /// bytes, not a batch's count of images, can refuse it), until the ring (or the
+    /// texture table) takes no more. They are destroyed again with [`Self::unfill`] once
+    /// the reload has tried.
     fn fill(renderer: &mut Renderer) -> Result<Vec<ruthenium_gpu::TextureId>, String> {
-        let mut fillers = Vec::new();
-        loop {
-            if fillers.len() == MAX_FILLERS {
-                Self::unfill(renderer, fillers);
-                return Err(format!(
-                    "{MAX_FILLERS} one-texel textures didn't fill the ring"
-                ));
-            }
-            match renderer.create_texture(TextureDesc::rgba8(1, 1), &[&[0; 4]], Arrival::NextFrame)
-            {
-                Ok(id) => fillers.push(id),
-                Err(e) if e.try_again() => return Ok(fillers),
-                Err(e) => {
-                    Self::unfill(renderer, fillers);
-                    return Err(format!("a one-texel texture failed: {e}"));
-                }
-            }
+        let texels = vec![0; (FILLER * FILLER * 4) as usize];
+        let fillers = renderer
+            .exercise_fill_uploads(TextureDesc::rgba8(FILLER, FILLER), &texels, MAX_FILLERS)
+            .map_err(|e| format!("a filler texture failed: {e}"))?;
+        if fillers.len() == MAX_FILLERS {
+            Self::unfill(renderer, fillers);
+            return Err(format!(
+                "{MAX_FILLERS} filler textures didn't fill the ring"
+            ));
         }
+        Ok(fillers)
     }
 
     fn unfill(renderer: &mut Renderer, fillers: Vec<ruthenium_gpu::TextureId>) {
@@ -419,9 +416,9 @@ impl ReloadCheck {
         }
     }
 
-    /// A reload right after another one, in the same frame: the first one's pictures
-    /// fill the ring's images for the frame, so the second has to wait, and is in place
-    /// a frame later.
+    /// A reload right after another one, in the same frame: vanilla's two bursts fit the
+    /// ring together (a burst is held to bytes, not to a frame batch's count of images),
+    /// so the second is in place at once and the first one's textures go.
     fn back_to_back(&mut self, renderer: &mut Renderer) -> Result<(), String> {
         let (first, second) = (self.assets(renderer)?, self.assets(renderer)?);
         renderer
@@ -429,19 +426,13 @@ impl ReloadCheck {
             .map_err(|e| format!("the first of two reloads failed: {e}"))?;
         let what = "the second of two reloads in a frame";
         match self.install(renderer, second, what)? {
-            None => Err(format!("{what} found room: the ring was never full")),
-            Some(assets) => {
-                let now = Instant::now();
-                let mut retry = InstallRetry::new(now);
-                retry.again(now);
-                self.waiting = Some(Waiting {
-                    assets,
-                    retry,
-                    held: Some(0),
-                    what,
-                });
+            None => {
+                self.installed(renderer, what);
                 Ok(())
             }
+            Some(_) => Err(format!(
+                "{what} was refused: two of vanilla's bursts no longer fit the ring together"
+            )),
         }
     }
 

@@ -76,6 +76,37 @@ const MAX_STREAMS: usize = 16;
 /// Writes at least this large are timed, to measure the speed of the mapped ring.
 const TIMED_WRITE: usize = 64 << 10;
 
+/// How full a batch's image copies are, and whether it takes more.
+#[derive(Clone, Copy, Debug)]
+struct BatchRoom {
+    /// In gameplay a batch holds at most [`MAX_IMAGE_COPIES`] regions and [`MAX_IMAGES`]
+    /// images, so a frame's recording stays bounded. Behind a loading screen
+    /// ([`UploadPhase::Loading`]) it takes as many as it is given, as the budget takes any
+    /// number of bytes the ring holds: a world's textures are staged as one burst, all or
+    /// nothing, and a burst over the caps would be refused in every frame.
+    capped: bool,
+    regions: usize,
+    images: usize,
+    /// On the copy lane: the images released by the transfer queue and not yet acquired.
+    released: Option<usize>,
+}
+
+impl BatchRoom {
+    /// Whether the batch takes `regions` more regions, for an image it already writes
+    /// (`known`) or a new one.
+    fn takes(self, regions: usize, known: bool) -> bool {
+        if !self.capped {
+            return true;
+        }
+        self.regions + regions <= MAX_IMAGE_COPIES
+            && (known
+                || (self.images < MAX_IMAGES
+                    && self
+                        .released
+                        .is_none_or(|released| released + self.images < MAX_RELEASED)))
+    }
+}
+
 /// Why data could not be staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadError {
@@ -819,6 +850,20 @@ impl UploadRing {
         self.streams.len() == MAX_STREAMS
     }
 
+    /// Whether the ring holds nothing: no bytes, no copies waiting for a batch, no image
+    /// waiting to be acquired, nothing streaming. A burst that finds it full now (more
+    /// bytes than it holds) finds it full in every later frame too.
+    pub fn idle(&self) -> bool {
+        self.ring.occupied() == 0
+            && self.frame_buffers.is_empty()
+            && self.copy_buffers.is_empty()
+            && self.frame_images.is_empty()
+            && self.copy_images.is_empty()
+            && self.released.is_empty()
+            && self.streams.is_empty()
+            && self.tiles.is_empty()
+    }
+
     /// Where the uploads staged so far end, for [`Self::rollback`].
     pub fn mark(&self) -> UploadMark {
         UploadMark {
@@ -1113,12 +1158,13 @@ impl UploadRing {
             Lane::Copy => (&self.copy_images, in_copy),
             Lane::Frame => (&self.frame_images, in_frame),
         };
-        if copies.regions.len() + regions.len() > MAX_IMAGE_COPIES
-            || (known.is_none() && copies.images.len() == MAX_IMAGES)
-            || (lane == Lane::Copy
-                && known.is_none()
-                && self.released.len() + copies.images.len() >= MAX_RELEASED)
-        {
+        let room = BatchRoom {
+            capped: self.budget.phase() == UploadPhase::Gameplay,
+            regions: copies.regions.len(),
+            images: copies.images.len(),
+            released: (lane == Lane::Copy).then_some(self.released.len()),
+        };
+        if !room.takes(regions.len(), known.is_some()) {
             return Err(UploadError::Full);
         }
         let total: u64 = regions.iter().map(|(_, d)| d.len() as u64).sum();
@@ -1921,6 +1967,35 @@ mod tests {
         for_runs(&[1, 1, 2, 3, 3, 3, 1], |v, r| runs.push((v, r)));
         assert_eq!(runs, vec![(1, 0..2), (2, 2..3), (3, 3..6), (1, 6..7)]);
         for_runs::<u8>(&[], |_, _| panic!("no runs in nothing"));
+    }
+
+    #[test]
+    fn a_loading_burst_is_not_held_to_a_frame_batch_s_caps() {
+        let room = |capped, regions, images, released| BatchRoom {
+            capped,
+            regions,
+            images,
+            released,
+        };
+        // In gameplay: the image cap, the region cap, and on the copy lane the images
+        // still to be acquired.
+        assert!(room(true, MAX_IMAGES - 1, MAX_IMAGES - 1, None).takes(1, false));
+        assert!(!room(true, MAX_IMAGES, MAX_IMAGES, None).takes(1, false));
+        assert!(room(true, MAX_IMAGES, MAX_IMAGES, None).takes(1, true));
+        assert!(!room(true, MAX_IMAGE_COPIES, 1, None).takes(1, true));
+        assert!(!room(true, 10, 10, Some(MAX_RELEASED - 10)).takes(1, false));
+        assert!(room(true, 10, 10, Some(MAX_RELEASED - 11)).takes(1, false));
+        // Behind a loading screen: a world's burst of more images than a frame's batch
+        // holds (232 block entity pictures, the sky, weather, particles, cracks...).
+        assert!(
+            room(
+                false,
+                4 * MAX_IMAGE_COPIES,
+                4 * MAX_IMAGES,
+                Some(MAX_RELEASED)
+            )
+            .takes(1, false)
+        );
     }
 
     #[test]
