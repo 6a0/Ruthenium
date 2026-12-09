@@ -387,7 +387,18 @@ fn seeded_world_particles_go_as_vanillas() {
                 }
             }
         }
-        if (alive, h.0) != (lived, hash) {
+        // A falling leaf flows and sways by the system library's `pow`, `cos` and `sin`
+        // (as vanilla's by HotSpot's), whose last bit is the platform's: the golden was
+        // made on x86-64 Linux, where glibc's agree with HotSpot's, so elsewhere only a
+        // leaf's lifetime is held to it.
+        let bit_exact = cfg!(all(target_arch = "x86_64", target_os = "linux"))
+            || !matches!(
+                kind,
+                ParticleType::CherryLeaves
+                    | ParticleType::PaleOakLeaves
+                    | ParticleType::TintedLeaves
+            );
+        if alive != lived || (bit_exact && h.0 != hash) {
             wrong.push((c, kind, alive, lived));
         }
     }

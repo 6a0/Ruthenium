@@ -129,8 +129,9 @@ mod tests {
             m.chat_drafts.latest().map(|d| d.text.as_str()),
             Some("half a message")
         );
-        // `setAll` as the mouse is grabbed: W walks again.
-        assert!(m.game.holds(Key::scancode(W)));
+        // `setAll` as the mouse is grabbed: W walks again (not on macOS, where vanilla
+        // doesn't read the keys again).
+        assert_eq!(m.game.holds(Key::scancode(W)), !cfg!(target_os = "macos"));
         // The chat opens again with it.
         m.open_chat(ChatMethod::Message);
         assert!(matches!(&m.screen, Screen::Chat(c) if c.text() == "half a message"));
@@ -206,7 +207,7 @@ mod tests {
         m.key_event(W, true, false);
         m.closing_portal();
         assert!(matches!(m.screen, Screen::Game));
-        assert!(m.game.holds(Key::scancode(W)));
+        assert_eq!(m.game.holds(Key::scancode(W)), !cfg!(target_os = "macos"));
         m.dialog_test_show(notice(true), true);
         assert_eq!(m.closing_portal_screen(), PortalScreen::Closes);
         m.closing_portal();

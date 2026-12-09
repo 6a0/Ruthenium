@@ -196,14 +196,25 @@ impl Hash {
         }
     }
 
+    /// A NaN is hashed as one value (Java's `doubleToLongBits`, as the golden tool
+    /// hashes): its sign and payload are the processor's (x86 makes 0/0 negative, ARM
+    /// positive), and a trail or vibration's last tick lerps by 1/0.
     fn double(&mut self, d: f64) {
-        let bits = d.to_bits();
+        let bits = if d.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            d.to_bits()
+        };
         self.word(bits as u32);
         self.word((bits >> 32) as u32);
     }
 
     fn float(&mut self, f: f32) {
-        self.word(f.to_bits());
+        self.word(if f.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            f.to_bits()
+        });
     }
 }
 
