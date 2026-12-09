@@ -42,15 +42,15 @@ pub enum Symbol {
     Outline,
     /// An item lying flat on the ground, another falling to it: item physics.
     ItemPhysics,
-    /// A server rack: the server's address. (A stand-in until it is drawn.)
+    /// A server rack, each unit's light apart: the server's address.
     Server,
-    /// A clock face: the time. (A stand-in until it is drawn.)
+    /// A clock face: the time.
     Clock,
-    /// A calendar page: the date. (A stand-in until it is drawn.)
+    /// A calendar page: the date.
     Calendar,
-    /// An hourglass: time played. (A stand-in until it is drawn.)
+    /// An hourglass: time played.
     Hourglass,
-    /// A pad with a dot: mouse movement. (A stand-in until it is drawn.)
+    /// A pad with a dot: mouse movement.
     Trackpad,
     /// A title over rows of a name and a short score on a faint ground: the sidebar.
     Scoreboard,
@@ -78,22 +78,21 @@ pub enum Symbol {
     /// A drumstick in a lighter rim, as the rim the module draws round the food icons:
     /// saturation.
     Saturation,
-    /// A bulb over its base: fullbright. (A stand-in until it is drawn.)
+    /// A bulb on its threads, its rays about it: fullbright.
     Fullbright,
-    /// A sun half over the horizon: the time of day. (A stand-in until it is drawn.)
+    /// A sun half over the horizon, its rays about it: the time of day.
     TimeOfDay,
-    /// A cloud and the rain under it: the weather. (A stand-in until it is drawn.)
+    /// A cloud and the rain under it: the weather.
     Weather,
-    /// A name tag over a head: nametags. (A stand-in until it is drawn.)
+    /// A name tag over a head: nametags.
     Nametag,
-    /// A name tag struck through: the nick hider. (A stand-in until it is drawn.)
+    /// A name tag struck through: the nick hider.
     NickHider,
-    /// A chip with its pins: memory. (A stand-in until it is drawn.)
+    /// A memory stick, its chips and its pins: memory.
     Memory,
-    /// A stopwatch: the server's ticks a second. (A stand-in until it is drawn.)
+    /// A stopwatch: the server's ticks a second.
     Tps,
-    /// Three sheets stacked, each over the last: resource packs. (A stand-in until it is
-    /// drawn.)
+    /// A framed picture before two more: resource packs.
     Packs,
     /// A box's lid over a grid of its slots, one of them holding something: a
     /// container's contents.
@@ -250,7 +249,6 @@ impl Symbol {
                 bar(0.4, 0.53, 0.88, 0.66, leaf(0.065)),
                 (Shape::Line([0.43, 0.63], [0.17, 0.87], 0.13), 0.55),
             ],
-            // Stand-ins, each a box of its own width, until each is drawn.
             Symbol::Effects => vec![
                 // The cork, lighter; the neck; the empty part of the bottle, lighter, over
                 // what fills it.
@@ -512,51 +510,110 @@ impl Symbol {
                 (Shape::Line([0.84, 0.68], [0.85, 0.69], 0.14), 1.0),
             ],
             Symbol::Fullbright => vec![
-                bar(0.28, 0.12, 0.72, 0.58, leaf(0.2)),
-                bar(0.38, 0.62, 0.62, 0.72, [0.0; 4]),
-                (Shape::Bar([0.4, 0.76, 0.6, 0.86], leaf(0.04)), 0.6),
+                // The bulb, its neck, two threads and its tip lighter; four rays about
+                // it, lighter.
+                bar(0.32, 0.14, 0.68, 0.52, leaf(0.17)),
+                bar(0.4, 0.5, 0.6, 0.62, [0.0; 4]),
+                (Shape::Line([0.39, 0.67], [0.61, 0.67], 0.06), 1.0),
+                (Shape::Line([0.39, 0.75], [0.61, 0.75], 0.06), 1.0),
+                (Shape::Bar([0.44, 0.8, 0.56, 0.87], leaf(0.03)), 0.6),
+                (Shape::Line([0.12, 0.33], [0.22, 0.33], 0.08), 0.55),
+                (Shape::Line([0.78, 0.33], [0.88, 0.33], 0.08), 0.55),
+                (Shape::Line([0.2, 0.12], [0.26, 0.18], 0.08), 0.55),
+                (Shape::Line([0.8, 0.12], [0.74, 0.18], 0.08), 0.55),
             ],
             Symbol::TimeOfDay => vec![
-                (Shape::HalfRing([0.5, 0.62], 0.22, 0.16), 1.0),
-                bar(0.1, 0.68, 0.9, 0.8, leaf(0.05)),
-                (Shape::Line([0.5, 0.14], [0.5, 0.26], 0.09), 0.6),
-                (Shape::Line([0.16, 0.36], [0.24, 0.42], 0.09), 0.6),
-                (Shape::Line([0.84, 0.36], [0.76, 0.42], 0.09), 0.6),
+                // The sun, risen half over the horizon; its rays lighter.
+                (Shape::HalfRing([0.5, 0.64], 0.1, 0.2), 1.0),
+                bar(0.1, 0.68, 0.9, 0.78, leaf(0.05)),
+                (Shape::Line([0.5, 0.14], [0.5, 0.26], 0.08), 0.6),
+                (Shape::Line([0.22, 0.28], [0.29, 0.35], 0.08), 0.6),
+                (Shape::Line([0.78, 0.28], [0.71, 0.35], 0.08), 0.6),
+                (Shape::Line([0.1, 0.56], [0.2, 0.56], 0.08), 0.6),
+                (Shape::Line([0.8, 0.56], [0.9, 0.56], 0.08), 0.6),
             ],
             Symbol::Weather => vec![
-                bar(0.14, 0.3, 0.86, 0.54, leaf(0.12)),
-                bar(0.3, 0.16, 0.62, 0.34, leaf(0.1)),
-                (Shape::Line([0.3, 0.64], [0.24, 0.84], 0.08), 0.6),
-                (Shape::Line([0.52, 0.64], [0.46, 0.84], 0.08), 0.6),
-                (Shape::Line([0.74, 0.64], [0.68, 0.84], 0.08), 0.6),
+                // A cloud of three swells on a flat base; three strokes of rain lighter.
+                bar(0.14, 0.38, 0.86, 0.58, leaf(0.1)),
+                (Shape::Line([0.34, 0.38], [0.341, 0.38], 0.26), 1.0),
+                (Shape::Line([0.57, 0.32], [0.571, 0.32], 0.32), 1.0),
+                (Shape::Line([0.74, 0.42], [0.741, 0.42], 0.2), 1.0),
+                (Shape::Line([0.3, 0.66], [0.25, 0.84], 0.08), 0.6),
+                (Shape::Line([0.52, 0.66], [0.47, 0.84], 0.08), 0.6),
+                (Shape::Line([0.74, 0.66], [0.69, 0.84], 0.08), 0.6),
             ],
             Symbol::Nametag => vec![
-                bar(0.12, 0.14, 0.88, 0.38, leaf(0.06)),
-                (Shape::Bar([0.34, 0.5, 0.66, 0.86], leaf(0.08)), 0.6),
+                // The tag's ground, lighter, with its two words; the head under it, and
+                // its shoulders lighter.
+                (Shape::Bar([0.12, 0.12, 0.88, 0.38], leaf(0.07)), 0.42),
+                bar(0.2, 0.2, 0.56, 0.3, leaf(0.03)),
+                bar(0.61, 0.2, 0.8, 0.3, leaf(0.03)),
+                bar(0.35, 0.44, 0.65, 0.71, leaf(0.08)),
+                (Shape::Bar([0.22, 0.74, 0.78, 0.88], leaf(0.07)), 0.6),
             ],
             Symbol::NickHider => vec![
-                bar(0.12, 0.34, 0.42, 0.66, leaf(0.08)),
-                bar(0.58, 0.34, 0.88, 0.66, leaf(0.08)),
-                (Shape::Line([0.38, 0.86], [0.62, 0.14], 0.08), 1.0),
+                // The same tag, struck through.
+                (Shape::Bar([0.12, 0.33, 0.88, 0.63], leaf(0.08)), 0.42),
+                bar(0.2, 0.43, 0.54, 0.53, leaf(0.03)),
+                bar(0.6, 0.43, 0.8, 0.53, leaf(0.03)),
+                (Shape::Line([0.18, 0.8], [0.82, 0.16], 0.09), 1.0),
             ],
-            Symbol::Memory => vec![
-                bar(0.24, 0.24, 0.76, 0.76, leaf(0.08)),
-                (Shape::Line([0.36, 0.1], [0.36, 0.2], 0.07), 0.6),
-                (Shape::Line([0.64, 0.1], [0.64, 0.2], 0.07), 0.6),
-                (Shape::Line([0.36, 0.8], [0.36, 0.9], 0.07), 0.6),
-                (Shape::Line([0.64, 0.8], [0.64, 0.9], 0.07), 0.6),
-            ],
-            Symbol::Tps => vec![
-                (Shape::HalfRing([0.5, 0.6], 0.28, 0.12), 1.0),
-                (Shape::Line([0.5, 0.6], [0.66, 0.42], 0.09), 1.0),
-                bar(0.42, 0.12, 0.58, 0.2, [0.0; 4]),
-                (Shape::Bar([0.2, 0.7, 0.8, 0.8], leaf(0.04)), 0.6),
-            ],
-            Symbol::Packs => vec![
-                (Shape::Bar([0.3, 0.12, 0.88, 0.5], leaf(0.08)), 0.4),
-                (Shape::Bar([0.21, 0.31, 0.79, 0.69], leaf(0.08)), 0.65),
-                bar(0.12, 0.5, 0.7, 0.88, leaf(0.08)),
-            ],
+            Symbol::Memory => {
+                // A memory stick: its board lighter, three chips on it, a row of pins
+                // under it with the notch apart.
+                let mut v = vec![(Shape::Bar([0.1, 0.26, 0.9, 0.64], leaf(0.07)), 0.42)];
+                for x in [0.17, 0.42, 0.67] {
+                    v.push(bar(x, 0.34, x + 0.16, 0.56, leaf(0.04)));
+                }
+                for x in [0.14, 0.27, 0.53, 0.66, 0.79] {
+                    v.push(bar(x, 0.68, x + 0.07, 0.8, leaf(0.025)));
+                }
+                v
+            }
+            Symbol::Tps => {
+                // A stopwatch: its ring of short strokes, the crown on its stem and a
+                // button at its shoulder, four marks inside lighter, and the needle.
+                let (c, r) = ([0.5, 0.57], 0.29);
+                let at = |k: f32| {
+                    let a = k * std::f32::consts::TAU / 20.0;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                };
+                let mut v: Vec<Piece> = (0..20)
+                    .map(|k| (Shape::Line(at(k as f32), at(k as f32 + 1.0), 0.09), 1.0))
+                    .collect();
+                v.push(bar(0.4, 0.1, 0.6, 0.18, leaf(0.04)));
+                v.push((Shape::Line([0.5, 0.18], [0.5, 0.26], 0.07), 1.0));
+                v.push((Shape::Line([0.75, 0.3], [0.8, 0.25], 0.09), 1.0));
+                for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+                    let from = [c[0] + dx * 0.15, c[1] + dy * 0.15];
+                    let to = [c[0] + dx * 0.2, c[1] + dy * 0.2];
+                    v.push((Shape::Line(from, to, 0.06), 0.55));
+                }
+                v.push((Shape::Line(c, [0.63, 0.42], 0.08), 1.0));
+                v
+            }
+            Symbol::Packs => {
+                // A picture in its frame (the sun and two hills in it), and the edges of
+                // two more behind it, each lighter.
+                let (x0, y0, x1, y1) = (0.14, 0.38, 0.66, 0.84);
+                let edge = |a: [f32; 2], b: [f32; 2], o: f32| (Shape::Line(a, b, 0.07), o);
+                let mut v = vec![
+                    edge([x0, y0], [x1, y0], 1.0),
+                    edge([x1, y0], [x1, y1], 1.0),
+                    edge([x1, y1], [x0, y1], 1.0),
+                    edge([x0, y1], [x0, y0], 1.0),
+                    (Shape::Line([0.29, 0.52], [0.291, 0.52], 0.1), 1.0),
+                    edge([0.22, 0.77], [0.36, 0.61], 1.0),
+                    edge([0.36, 0.61], [0.46, 0.72], 1.0),
+                    edge([0.43, 0.69], [0.51, 0.6], 1.0),
+                    edge([0.51, 0.6], [0.59, 0.77], 1.0),
+                ];
+                for (d, o) in [(0.09, 0.6), (0.18, 0.35)] {
+                    v.push(edge([x0 + d, y0 - d], [x1 + d, y0 - d], o));
+                    v.push(edge([x1 + d, y0 - d], [x1 + d, y1 - d], o));
+                }
+                v
+            }
             Symbol::ContainerPreview => {
                 // The lid; under it three slots by two, faint, the first one full.
                 let mut v = vec![bar(0.12, 0.12, 0.88, 0.3, leaf(0.07))];
