@@ -33,7 +33,7 @@ const PAGE_DOWN: u32 = 78;
 #[derive(Debug, Default)]
 pub(super) struct ContainerInput {
     /// The window's pixel and window sizes, as the last frame had them.
-    sizes: Option<((u32, u32), (u32, u32))>,
+    pub(super) sizes: Option<((u32, u32), (u32, u32))>,
     /// The button held (`MouseHandler.activeButton`), and whether the pointer moved
     /// this frame.
     held: Option<u8>,

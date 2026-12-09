@@ -124,13 +124,36 @@ fn dye_tint(dye: u32) -> u32 {
 
 /// How Container Preview's Compact mode writes a merged stack's count where the game's
 /// number would not fit a slot: up to three digits (18 units, a slot's width) as the
-/// game writes counts; from a thousand, thousands with one decimal, rounded down so it
-/// never says more than there is ("1.7k" for 1728, "12k" past ten thousand).
+/// game writes counts; from a thousand in thousands, millions or billions with one
+/// decimal below ten of the unit, rounded down so it never says more than there is
+/// ("1.7k" for 1728, "12k" past ten thousand, "1.2m" from a million).
 fn short_count(n: i32) -> Option<String> {
     match n {
-        ..1000 => None,
-        1000..10_000 => Some(format!("{}.{}k", n / 1000, n % 1000 / 100)),
-        _ => Some(format!("{}k", n / 1000)),
+        ..1_000 => None,
+        1_000..10_000 => Some(format!("{}.{}k", n / 1_000, n % 1_000 / 100)),
+        10_000..1_000_000 => Some(format!("{}k", n / 1_000)),
+        1_000_000..10_000_000 => Some(format!("{}.{}m", n / 1_000_000, n % 1_000_000 / 100_000)),
+        10_000_000..1_000_000_000 => Some(format!("{}m", n / 1_000_000)),
+        _ => Some(format!(
+            "{}.{}b",
+            n / 1_000_000_000,
+            n % 1_000_000_000 / 100_000_000
+        )),
+    }
+}
+
+/// Where and at what scale a slot's short count (`width` units wide at unit scale) sits
+/// in the `SLOT`x`SLOT` slot at `(sx, sy)`: at unit scale where it fits, matching the
+/// game's count position (`sx + 1 + 19 - 2 - width`, `sy + 1 + 6 + 3`), and scaled down
+/// to fit `SLOT` where it is wider (e.g. `"1.7k"` measures 19 units in the default font)
+/// so it never overflows the slot's left edge, keeping its right and bottom edges on the
+/// slot's (`sx + SLOT`, `sy + SLOT`).
+fn place_short_count(sx: i32, sy: i32, width: i32) -> (f32, f32, f32) {
+    if width > SLOT {
+        let scale = SLOT as f32 / width as f32;
+        (sx as f32, (sy + SLOT) as f32 - 8.0 * scale, scale)
+    } else {
+        ((sx + SLOT - width) as f32, (sy + 1 + 6 + 3) as f32, 1.0)
     }
 }
 
@@ -353,8 +376,15 @@ impl HudLayout {
                                 };
                                 self.decorations(font, &one, sx + 1, sy + 1, None, 0.0);
                                 let width = super::super::text_width(font, &count);
-                                let (cx, cy) = (sx + 1 + 19 - 2 - width, sy + 1 + 6 + 3);
-                                self.text(format_args!("{count}"), cx, cy, WHITE, true);
+                                let (cx, cy, scale) = place_short_count(sx, sy, width);
+                                self.text_scaled(
+                                    format_args!("{count}"),
+                                    cx,
+                                    cy,
+                                    scale,
+                                    WHITE,
+                                    true,
+                                );
                             }
                         }
                         self.item(stacks, stack.clone(), sx + 1, sy + 1, 0.0);
@@ -510,8 +540,27 @@ mod tests {
         assert_eq!(dye_tint(0xFFFFFF), 0xFFFF_FFFF);
         assert_eq!(dye_tint(0x1D1D21), 0xFF8E_8E90);
         assert_eq!(dye_tint(0x3C44AA), 0xFF9E_A2D5);
-        // Up to three digits as the game writes them; then thousands, rounded down.
-        let counts = [1, 99, 999, 1000, 1728, 1999, 9999, 10_000, 25_344];
+        // Up to three digits as the game writes them; then thousands, millions, billions,
+        // rounded down.
+        let counts = [
+            1,
+            99,
+            999,
+            1000,
+            1728,
+            1999,
+            9999,
+            10_000,
+            25_344,
+            999_999,
+            1_000_000,
+            1_290_000,
+            9_999_999,
+            10_000_000,
+            999_999_999,
+            1_000_000_000,
+            i32::MAX,
+        ];
         assert_eq!(
             counts.map(short_count),
             [
@@ -523,9 +572,47 @@ mod tests {
                 Some("1.9k".to_owned()),
                 Some("9.9k".to_owned()),
                 Some("10k".to_owned()),
-                Some("25k".to_owned())
+                Some("25k".to_owned()),
+                Some("999k".to_owned()),
+                Some("1.0m".to_owned()),
+                Some("1.2m".to_owned()),
+                Some("9.9m".to_owned()),
+                Some("10m".to_owned()),
+                Some("999m".to_owned()),
+                Some("1.0b".to_owned()),
+                Some("2.1b".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn short_counts_fit_inside_their_slot() {
+        let (sx, sy) = (40, 20);
+        // Fits at unit scale: right-aligned to the slot's right edge, vanilla y.
+        for width in [6, 12, 17, 18] {
+            let (cx, cy, scale) = place_short_count(sx, sy, width);
+            assert_eq!(scale, 1.0, "width {width}");
+            assert_eq!(cx, (sx + SLOT - width) as f32, "width {width}");
+            assert_eq!(cy, (sy + 1 + 6 + 3) as f32, "width {width}");
+            assert!(cx >= sx as f32, "width {width}");
+            assert_eq!(cx + width as f32 * scale, (sx + SLOT) as f32);
+        }
+        // Wider than 18 units (e.g. "1.7k" = 19, "1.2m" = 20, "100k" = 23, uniform-6 = 24):
+        // scaled down so left edge stays at sx and right/bottom edges align with the slot.
+        for width in [19, 20, 23, 24, 30] {
+            let (cx, cy, scale) = place_short_count(sx, sy, width);
+            assert!(scale < 1.0 && scale > 0.0, "width {width}");
+            assert_eq!(cx, sx as f32, "width {width}");
+            assert!(
+                (cx + width as f32 * scale - (sx + SLOT) as f32).abs() < 1e-4,
+                "width {width}"
+            );
+            assert!(cy > sy as f32, "width {width}");
+            assert!(
+                (cy + 8.0 * scale - (sy + SLOT) as f32).abs() < 1e-4,
+                "width {width}"
+            );
+        }
     }
 
     #[test]

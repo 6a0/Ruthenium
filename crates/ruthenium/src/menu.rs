@@ -1085,6 +1085,22 @@ impl Menu {
         self.item_components_off = !on;
     }
 
+    /// The HUD's options for this frame (crosshair, chat, and Ruthenium's HUD/tooltip
+    /// modules).
+    pub(super) fn hud_options(&self) -> ruthenium_ui::hud::HudOptions {
+        let game = &self.settings.settings.game;
+        ruthenium_ui::hud::HudOptions {
+            // Not with the debug screen's 3D crosshair (`Hud.extractCrosshair`).
+            crosshair: self.crosshair && !self.debug_crosshair(),
+            attack_indicator: game.attack_indicator,
+            chat: self.settings.settings.chat,
+            crosshair_style: self.crosshair_style(),
+            saturation: self.saturation_style(),
+            hit_marker: self.hit_marker_style(),
+            container_preview: self.container_preview_style(),
+        }
+    }
+
     /// How this frame's HUD is to be drawn: over the world, and under a screen that is
     /// open over it, unless it is switched off.
     pub fn hud_params(&self) -> Option<ruthenium_render::HudParams> {
@@ -1093,16 +1109,7 @@ impl Menu {
             gui_scale: game.gui_scale,
             force_unicode: self.settings.settings.force_unicode_font,
             vignette: game.vignette,
-            options: ruthenium_ui::hud::HudOptions {
-                // Not with the debug screen's 3D crosshair (`Hud.extractCrosshair`).
-                crosshair: self.crosshair && !self.debug_crosshair(),
-                attack_indicator: game.attack_indicator,
-                chat: self.settings.settings.chat,
-                crosshair_style: self.crosshair_style(),
-                saturation: self.saturation_style(),
-                hit_marker: self.hit_marker_style(),
-                container_preview: self.container_preview_style(),
-            },
+            options: self.hud_options(),
             millis: self.started.elapsed().as_millis() as i64,
             now: Instant::now(),
         })

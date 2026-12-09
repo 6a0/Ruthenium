@@ -4080,4 +4080,348 @@ mod tests {
             "tab {tab_after:?} should clear {fps_after:?} after drag ends"
         );
     }
+
+    /// `Shift to Show` in Container Preview: exercises `Menu::key` -> `shift_held()` ->
+    /// `container_preview_style()` -> `hud_options()` (used by `hud_params()`) and
+    /// `dialog_draw_frame()` (used by `dialog_frame()`) across a container screen,
+    /// the creative inventory, and a dialog item tooltip.
+    #[test]
+    fn container_preview_shift_to_show_passes_shift_held_through_menu_screens() {
+        use std::sync::Arc;
+
+        use ruthenium_assets::font::Glyph;
+        use ruthenium_assets::meta::GuiScaling;
+        use ruthenium_protocol::nbt::{Compound, Tag};
+        use ruthenium_sim::item::Stack;
+        use ruthenium_sim::menu::creative::CreativeView;
+        use ruthenium_sim::session::{ContainerView, ItemTooltip};
+        use ruthenium_ui::draw::SpriteInfo;
+        use ruthenium_ui::hud::dialog::{DialogItem, DialogLayers};
+        use ruthenium_ui::hud::{
+            ContainerDraw, ContainerPreviewStyle, HudLayout, HudMemory, HudSprites,
+        };
+
+        let cp = by_id("container_preview").unwrap();
+        let shift_setting = MODULES[cp]
+            .settings()
+            .iter()
+            .position(|s| s.key == "shift")
+            .unwrap();
+        let set_preview = |m: &mut Menu, enabled: bool, shift_to_show: bool| {
+            let s = m.mods.profile.state_mut(cp);
+            s.enabled = enabled;
+            s.values[shift_setting] = usize::from(shift_to_show);
+        };
+        let key_ev = |m: &mut Menu, code: u32, down: bool| {
+            m.key(code, down, false, down, false, &NoClipboard);
+        };
+
+        let font = ruthenium_assets::Font::of_glyphs((' '..='~').map(|c| {
+            (
+                c,
+                Glyph {
+                    advance: 6.0,
+                    ..Glyph::MISSING
+                },
+            )
+        }));
+        // Distinguish the slot sprite by its UV x coordinate.
+        let sprites = HudSprites::with(7, |id| SpriteInfo {
+            uv: [
+                f32::from(u8::from(id.path() == "container/slot")),
+                0.0,
+                1.0,
+                1.0,
+            ],
+            width: 18,
+            height: 18,
+            scaling: GuiScaling::Stretch,
+        });
+
+        let held = |count| Stack {
+            identity: 1,
+            item: 1,
+            count,
+            ..Stack::empty()
+        };
+        let mut box_slots = vec![Stack::empty(); 27];
+        box_slots[0] = held(64);
+        let line = |s: &str| Arc::new(Tag::String(s.into()));
+        let tooltip = Arc::new(ItemTooltip {
+            slot: 9,
+            lines: vec![line("Shulker Box"), line("64 x Stone")],
+            contents: Some(Arc::new(ruthenium_sim::tooltip::Contents {
+                slots: box_slots,
+                columns: 9,
+                lines: 1..2,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let container_view = |kind: ruthenium_sim::menu::Kind, creative: Option<CreativeView>| {
+            let menu = ruthenium_sim::menu::Menu::new(kind, 1);
+            let (image_width, image_height) = ruthenium_sim::menu::screen::image_size(kind);
+            let mut stacks = vec![Stack::empty(); menu.slots.len().max(10)];
+            stacks[9] = held(1);
+            let mut slots: Vec<_> = menu.slots.iter().map(|s| (s.x, s.y, s.rule)).collect();
+            if slots.len() <= 9 {
+                slots = (0..10)
+                    .map(|i| (9 + i * 18, 18, ruthenium_sim::menu::Rule::Plain))
+                    .collect();
+            }
+            ContainerView {
+                serial: 1,
+                kind,
+                title: Some(line("Title")),
+                image_width,
+                image_height,
+                slots,
+                stacks,
+                carried: Stack::empty(),
+                tooltip: Some(tooltip.clone()),
+                recipe_book: None,
+                screen: ruthenium_sim::menu::screen::View {
+                    left: 0,
+                    top: 0,
+                    hovered: None,
+                    quick_craft: None,
+                },
+                data: Vec::new(),
+                cooldowns: vec![Default::default(); menu.slots.len().max(10)],
+                creative: creative.map(Arc::new),
+                station: None,
+                work: None,
+            }
+        };
+        let render_container = |v: &ContainerView, preview: Option<ContainerPreviewStyle>| {
+            let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+            let mouse = (corner.0 + v.slots[9].0 + 1, corner.1 + v.slots[9].1 + 1);
+            let (mut layout, mut front) = (HudLayout::default(), HudLayout::default());
+            let d = ContainerDraw {
+                view: v,
+                width: 400,
+                height: 300,
+                mouse,
+                background: Some(3),
+                recipe_book_background: None,
+                partial: 0.0,
+                alt_font: None,
+                preview,
+                map_pictures: None,
+                gui_banner_pictures: None,
+            };
+            layout.container(
+                &sprites,
+                &font,
+                &(),
+                &mut HudMemory::default(),
+                &d,
+                &mut Vec::new(),
+                &mut front,
+            );
+            let slots_drawn = front
+                .under
+                .quads()
+                .iter()
+                .filter(|q| q.uv[0] == 1.0)
+                .count();
+            let has_item_list = front.texts().iter().any(|t| {
+                t.line
+                    .as_ref()
+                    .map(|l| l.chars.iter().map(|(c, _)| *c).collect::<String>())
+                    .unwrap_or_else(|| t.text.clone())
+                    == "64 x Stone"
+            });
+            (slots_drawn, has_item_list)
+        };
+
+        // 1. Container screen & Creative inventory via `Menu::hud_options()` (used by `hud_params`).
+        let inventory_view = container_view(ruthenium_sim::menu::Kind::Inventory, None);
+        let creative_view = container_view(
+            ruthenium_sim::menu::Kind::Creative,
+            Some(CreativeView {
+                tabs: Vec::new(),
+                selected: None,
+                background: "creative_inventory/tab_items".into(),
+                title: None,
+                scroller: None,
+                search: None,
+                inventory_tab: false,
+            }),
+        );
+
+        let mut m = menu();
+        m.container_opened();
+        assert!(matches!(m.screen, Screen::Container));
+        set_preview(&mut m, true, true);
+
+        // Shift up: suppressed -> falls back to the game's item list on both screens.
+        assert!(!m.shift_held());
+        assert_eq!(m.hud_options().container_preview, None);
+        assert_eq!(
+            render_container(&inventory_view, m.hud_options().container_preview),
+            (0, true)
+        );
+        assert_eq!(
+            render_container(&creative_view, m.hud_options().container_preview),
+            (0, true)
+        );
+
+        // Left Shift down: preview slots shown, game's item list suppressed.
+        key_ev(&mut m, SHIFT[0], true);
+        assert!(m.shift_held());
+        assert_eq!(
+            m.hud_options().container_preview,
+            Some(ContainerPreviewStyle::default())
+        );
+        assert_eq!(
+            render_container(&inventory_view, m.hud_options().container_preview),
+            (27, false)
+        );
+        assert_eq!(
+            render_container(&creative_view, m.hud_options().container_preview),
+            (27, false)
+        );
+
+        // Right Shift also held, Left Shift released: Shift still held -> preview stays on.
+        key_ev(&mut m, SHIFT[1], true);
+        assert!(matches!(m.screen, Screen::Container));
+        key_ev(&mut m, SHIFT[0], false);
+        assert!(m.shift_held());
+        assert_eq!(
+            m.hud_options().container_preview,
+            Some(ContainerPreviewStyle::default())
+        );
+
+        // Right Shift released: suppressed again -> falls back to game's item list.
+        key_ev(&mut m, SHIFT[1], false);
+        assert!(!m.shift_held());
+        assert_eq!(m.hud_options().container_preview, None);
+        assert_eq!(
+            render_container(&inventory_view, m.hud_options().container_preview),
+            (0, true)
+        );
+
+        // Losing window focus while Shift is held releases Shift and suppresses preview.
+        key_ev(&mut m, SHIFT[0], true);
+        assert!(m.hud_options().container_preview.is_some());
+        m.focus(false);
+        assert!(!m.shift_held());
+        assert_eq!(m.hud_options().container_preview, None);
+
+        // Shift-to-Show disabled: Shift state does not hide the preview.
+        set_preview(&mut m, true, false);
+        assert!(!m.shift_held());
+        assert_eq!(
+            m.hud_options().container_preview,
+            Some(ContainerPreviewStyle::default())
+        );
+        assert_eq!(
+            render_container(&inventory_view, m.hud_options().container_preview),
+            (27, false)
+        );
+        assert_eq!(
+            render_container(&creative_view, m.hud_options().container_preview),
+            (27, false)
+        );
+        key_ev(&mut m, SHIFT[0], true);
+        assert_eq!(
+            m.hud_options().container_preview,
+            Some(ContainerPreviewStyle::default())
+        );
+        key_ev(&mut m, SHIFT[0], false);
+
+        // Module disabled: holding Shift does not enable preview.
+        set_preview(&mut m, false, true);
+        key_ev(&mut m, SHIFT[0], true);
+        assert_eq!(m.hud_options().container_preview, None);
+        key_ev(&mut m, SHIFT[0], false);
+
+        // 2. Dialog path via `Menu::dialog_draw_frame()` (body of `Menu::dialog_frame()`).
+        let dialog_tag = Tag::Compound({
+            let mut item = Compound::new();
+            item.put("id", Tag::String("minecraft:shulker_box".into()));
+            let mut body = Compound::new();
+            body.put("type", Tag::String("minecraft:item".into()));
+            body.put("item", Tag::Compound(item));
+            body.put("show_tooltip", Tag::Byte(1));
+            let mut root = Compound::new();
+            root.put("type", Tag::String("notice".into()));
+            root.put("title", Tag::String("Box".into()));
+            root.put("body", Tag::List(vec![Tag::Compound(body)]));
+            root
+        });
+        let dialog = Arc::new(ruthenium_protocol::dialog::Dialog::from_tag(&dialog_tag).unwrap());
+        let mut dm = menu();
+        dm.settings.settings.game.gui_scale = 1;
+        dm.container.sizes = Some(((400, 300), (400, 300)));
+        dm.dialog_test_show_items(
+            dialog,
+            vec![DialogItem {
+                stack: held(1),
+                tooltip: Some(tooltip.clone()),
+            }],
+            false,
+        );
+        assert!(matches!(dm.screen, Screen::Dialog));
+        // Locate the rendered dialog item so we hover directly over it.
+        let mut layers = DialogLayers::default();
+        let draw_dialog = |m: &mut Menu, layers: &mut DialogLayers| {
+            let mut frame = ruthenium_render::DialogFrame {
+                sprites: &sprites,
+                font: &font,
+                lang: &(),
+                background: Some(3),
+                layers,
+            };
+            m.dialog_draw_frame((400, 300), &mut frame);
+            let slots = layers
+                .layers()
+                .iter()
+                .flat_map(|l| l.layout.under.quads().iter().chain(l.layout.over.quads()))
+                .filter(|q| q.uv[0] == 1.0)
+                .count();
+            let has_item_list = layers
+                .layers()
+                .iter()
+                .flat_map(|l| l.layout.texts().iter())
+                .any(|t| {
+                    t.line
+                        .as_ref()
+                        .map(|l| l.chars.iter().map(|(c, _)| *c).collect::<String>())
+                        .unwrap_or_else(|| t.text.clone())
+                        == "64 x Stone"
+                });
+            (slots, has_item_list)
+        };
+        draw_dialog(&mut dm, &mut layers);
+        let item_pos = layers
+            .layers()
+            .iter()
+            .flat_map(|l| l.layout.items.iter())
+            .next()
+            .map(|i| (i.x as f32 + 1.0, i.y as f32 + 1.0))
+            .expect("dialog item laid out");
+        dm.mouse = Some(item_pos);
+
+        // Shift-to-Show enabled on Dialog: suppressed with Shift up, shown with Shift held.
+        set_preview(&mut dm, true, true);
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (0, true));
+        key_ev(&mut dm, SHIFT[0], true);
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (27, false));
+        key_ev(&mut dm, SHIFT[0], false);
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (0, true));
+        // Right Shift also works on Dialog.
+        key_ev(&mut dm, SHIFT[1], true);
+        assert!(matches!(dm.screen, Screen::Dialog));
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (27, false));
+        key_ev(&mut dm, SHIFT[1], false);
+
+        // Shift-to-Show disabled on Dialog: shown regardless of Shift state.
+        set_preview(&mut dm, true, false);
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (27, false));
+        key_ev(&mut dm, SHIFT[0], true);
+        assert_eq!(draw_dialog(&mut dm, &mut layers), (27, false));
+        key_ev(&mut dm, SHIFT[0], false);
+    }
 }

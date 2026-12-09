@@ -242,10 +242,21 @@ impl Menu {
     /// waiting screen in its place if `waiting`.
     #[cfg(test)]
     pub(super) fn dialog_test_show(&mut self, dialog: Arc<Dialog>, waiting: bool) {
+        self.dialog_test_show_items(dialog, Vec::new(), waiting);
+    }
+
+    /// Shows `dialog` with resolved `items`, as `showDialog` does.
+    #[cfg(test)]
+    pub(super) fn dialog_test_show_items(
+        &mut self,
+        dialog: Arc<Dialog>,
+        items: Vec<DialogItem>,
+        waiting: bool,
+    ) {
         let kind = ScreenKind::Dialog {
             dialog,
             list: Vec::new(),
-            items: Vec::new(),
+            items,
         };
         let screen = self.dialog_new_screen(kind);
         if !self.dialog_showing() {
@@ -779,13 +790,12 @@ impl Menu {
         });
     }
 
-    /// The frame's part: the input taken in, what it asked for done, and the screen on
-    /// top laid out and drawn for the renderer.
-    pub(super) fn dialog_frame(
+    /// Draws the top dialog into `f` (the body of [`Self::dialog_frame`]).
+    pub(super) fn dialog_draw_frame(
         &mut self,
-        renderer: &mut ruthenium_render::Renderer,
         pixel_size: (u32, u32),
-    ) {
+        f: &mut ruthenium_render::DialogFrame<'_>,
+    ) -> Vec<Outcome> {
         let gui = ruthenium_ui::GuiScale::new(
             pixel_size.0,
             pixel_size.1,
@@ -804,37 +814,48 @@ impl Menu {
         let container_preview = self.container_preview_style();
         let session = self.session.as_ref();
         let queued = std::mem::take(&mut self.dialogs.queued);
-        let outcomes = renderer.dialog_frame(|frame| {
-            let Some(f) = frame else {
-                return Vec::new();
-            };
-            f.layers.begin();
-            let Some(top) = self.dialogs.stack.last_mut().filter(|_| showing) else {
-                return Vec::new();
-            };
-            top.screen.layout(size, f.font, f.lang);
-            let mut out = Vec::new();
-            for e in queued {
-                out.extend(top.screen.event(e, f.font));
+        f.layers.begin();
+        let Some(top) = self.dialogs.stack.last_mut().filter(|_| showing) else {
+            return Vec::new();
+        };
+        top.screen.layout(size, f.font, f.lang);
+        let mut out = Vec::new();
+        for e in queued {
+            out.extend(top.screen.event(e, f.font));
+        }
+        top.screen.pointer(px, py);
+        // The body text under the pointer: its hover event, shown over the screen.
+        let tip = top
+            .screen
+            .text_hover()
+            .and_then(|a| hover_tooltip(a, session, advanced));
+        top.screen.set_text_tooltip(tip);
+        let cx = DrawContext {
+            sprites: f.sprites,
+            font: f.font,
+            lang: f.lang,
+            millis,
+            background: f.background,
+            blur,
+            container_preview,
+        };
+        top.screen.draw(f.layers, &cx);
+        out
+    }
+
+    /// The frame's part: the input taken in, what it asked for done, and the screen on
+    /// top laid out and drawn for the renderer.
+    pub(super) fn dialog_frame(
+        &mut self,
+        renderer: &mut ruthenium_render::Renderer,
+        pixel_size: (u32, u32),
+    ) {
+        let outcomes = renderer.dialog_frame(|frame| match frame {
+            Some(mut f) => self.dialog_draw_frame(pixel_size, &mut f),
+            None => {
+                self.dialogs.queued.clear();
+                Vec::new()
             }
-            top.screen.pointer(px, py);
-            // The body text under the pointer: its hover event, shown over the screen.
-            let tip = top
-                .screen
-                .text_hover()
-                .and_then(|a| hover_tooltip(a, session, advanced));
-            top.screen.set_text_tooltip(tip);
-            let cx = DrawContext {
-                sprites: f.sprites,
-                font: f.font,
-                lang: f.lang,
-                millis,
-                background: f.background,
-                blur,
-                container_preview,
-            };
-            top.screen.draw(f.layers, &cx);
-            out
         });
         for o in outcomes {
             self.dialog_outcome(o);

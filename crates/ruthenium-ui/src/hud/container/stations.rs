@@ -1126,9 +1126,16 @@ mod tests {
             lines.contains(&("Lore".into(), x, y + 12 + 20)),
             "{lines:?}"
         );
-        // "1.7k", four characters six wide: its right edge where "64" ends.
-        let short = ("1.7k".into(), x + 1 + 19 - 2 - 24, y + 13 + 9);
-        assert!(lines.contains(&short), "{lines:?}");
+        // "1.7k", four characters six wide (24 > 18): scaled to 18/24 = 0.75 so it
+        // begins at the slot's left edge x and meets its right and bottom edges.
+        let short = front
+            .texts()
+            .iter()
+            .find(|t| t.text == "1.7k")
+            .expect("1.7k drawn");
+        assert_eq!(short.x, x as f32);
+        assert_eq!(short.scale, 18.0 / 24.0);
+        assert_eq!(short.y, (y + 12 + 18) as f32 - 8.0 * short.scale);
         assert!(!lines.iter().any(|l| l.0 == "1728"), "{lines:?}");
         assert!(lines.contains(&("5".into(), x + 18 + 1 + 19 - 2 - 6, y + 13 + 9)));
         // Past six rows of kinds: the merged line that counts them right under.
@@ -1151,6 +1158,133 @@ mod tests {
             lines.contains(&("and 2 more".into(), x, y + 68)),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn container_preview_counts_stay_inside_their_slots() {
+        use crate::hud::ContainerPreviewStyle;
+        use ruthenium_sim::session::ItemTooltip;
+        let vanilla_font = Font::of_glyphs((' '..='~').map(|c| {
+            let advance = match c {
+                '.' => 2.0,
+                ' ' => 4.0,
+                'k' => 5.0,
+                _ => 6.0,
+            };
+            (
+                c,
+                Glyph {
+                    advance,
+                    ..Glyph::MISSING
+                },
+            )
+        }));
+        let held = |count| Stack {
+            identity: 1,
+            item: 1,
+            count,
+            ..Stack::empty()
+        };
+        // 1-digit, 2-digit, 3-digit, 3-char short, and 4-char short forms (k, m, b).
+        let cases: [(i32, &str, bool); 9] = [
+            (5, "5", true),
+            (64, "64", true),
+            (999, "999", true),
+            (1_728, "1.7k", false),
+            (9_999, "9.9k", false),
+            (10_000, "10k", false),
+            (125_000, "125k", false),
+            (1_250_000, "1.2m", false),
+            (i32::MAX, "2.1b", false),
+        ];
+        let merged: Vec<Stack> = cases.iter().map(|&(n, ..)| held(n)).collect();
+        let line = |s: &str| Arc::new(Tag::String(s.into()));
+        let mut v = view(Kind::Inventory, Vec::new(), None);
+        v.stacks[9] = held(1);
+        v.tooltip = Some(Arc::new(ItemTooltip {
+            slot: 9,
+            lines: vec![line("Box"), line("stacks")],
+            contents: Some(Arc::new(ruthenium_sim::tooltip::Contents {
+                slots: merged.clone(),
+                columns: 9,
+                lines: 1..2,
+                merged,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }));
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        let mouse = (corner.0 + v.slots[9].0 + 1, corner.1 + v.slots[9].1 + 1);
+        let (x, y) = (mouse.0 + 12, mouse.1 - 12);
+        let style = ContainerPreviewStyle {
+            compact: true,
+            ..ContainerPreviewStyle::default()
+        };
+        for (label, f) in [("vanilla", &vanilla_font), ("uniform", &font())] {
+            let names = Names(RefCell::new(Vec::new()));
+            let sprites = names.sprites();
+            let (mut layout, mut front) = (HudLayout::default(), HudLayout::default());
+            let d = ContainerDraw {
+                view: &v,
+                width: 400,
+                height: 300,
+                mouse,
+                background: Some(3),
+                recipe_book_background: None,
+                partial: 0.0,
+                alt_font: None,
+                preview: Some(style),
+                map_pictures: None,
+                gui_banner_pictures: None,
+            };
+            layout.container(
+                &sprites,
+                f,
+                &(),
+                &mut HudMemory::default(),
+                &d,
+                &mut Vec::new(),
+                &mut front,
+            );
+            for (col, &(_, want, vanilla_count)) in cases.iter().enumerate() {
+                let sx = x + col as i32 * 18;
+                let sy = y + 12;
+                let t = front
+                    .texts()
+                    .iter()
+                    .find(|t| t.text == want)
+                    .unwrap_or_else(|| panic!("{label}: missing {want:?}"));
+                let width = text_width(f, want);
+                // Never overflows past the slot's left edge.
+                assert!(t.x >= sx as f32, "{label} {want}: x={} < sx={sx}", t.x);
+                // Right edge aligns with the slot's right edge (sx + 18).
+                let right = t.x + width as f32 * t.scale;
+                assert!(
+                    (right - (sx + 18) as f32).abs() < 1e-4,
+                    "{label} {want}: right={right}, want {}",
+                    sx + 18
+                );
+                // Bottom of the 8-unit glyphs aligns with the slot's bottom edge (sy + 18).
+                assert!(t.y >= sy as f32, "{label} {want}: y={} < sy={sy}", t.y);
+                let bottom = t.y + 8.0 * t.scale;
+                assert!(
+                    (bottom - (sy + 18) as f32).abs() < 1e-4,
+                    "{label} {want}: bottom={bottom}, want {}",
+                    sy + 18
+                );
+                if vanilla_count || width <= 18 {
+                    // 1-3 digit counts and short counts that already fit stay at unit scale,
+                    // in vanilla's exact integer position.
+                    assert_eq!(t.scale, 1.0, "{label} {want}");
+                    assert_eq!(t.x, (sx + 1 + 19 - 2 - width) as f32, "{label} {want}");
+                    assert_eq!(t.y, (sy + 1 + 6 + 3) as f32, "{label} {want}");
+                } else {
+                    // Wider short counts (e.g. "1.7k" = 19 in vanilla font) scale down to fit.
+                    assert!(t.scale < 1.0 && t.scale > 0.0, "{label} {want}");
+                    assert_eq!(t.x, sx as f32, "{label} {want}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -695,6 +695,22 @@ impl HudLayout {
         (t.x, t.y, t.color, t.shadow) = (x as f32, y as f32, color, shadow);
     }
 
+    /// Plain text at `(x, y)`, `scale` times as large as unit GUI size.
+    pub(super) fn text_scaled(
+        &mut self,
+        text: std::fmt::Arguments<'_>,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: u32,
+        shadow: bool,
+    ) {
+        use std::fmt::Write;
+        let t = self.next_text();
+        let _ = t.text.write_fmt(text);
+        (t.x, t.y, t.scale, t.color, t.shadow) = (x, y, scale, color, shadow);
+    }
+
     /// A styled line, `scale` times as large about `origin` (`GuiGraphics.text` under a
     /// translated and scaled pose).
     #[allow(clippy::too_many_arguments)]

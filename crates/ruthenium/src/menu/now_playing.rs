@@ -4,6 +4,7 @@
 //! still in the Game Menu while a song plays (at either Pause setting). Drawn in the
 //! menus' own style; the timings and the notes' colours are vanilla's.
 
+use ruthenium_sim::item::DYE_COLOURS;
 use ruthenium_ui::modern::{Rect, ShapeList, UiScale};
 use ruthenium_ui::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
 
@@ -19,18 +20,18 @@ const TICK_MS: i64 = 50;
 /// `ColorLerper.Type.MUSIC_NOTE`: 30 ticks a colour, through these dyes'
 /// `textureDiffuseColor` at 1.25 times their brightness (white is its own grey).
 const NOTE_DYES: [u32; 12] = [
-    0xF9FFFE, // white
-    0x9D9D97, // light gray
-    0x3AB3DA, // light blue
-    0x3C44AA, // blue
-    0x169C9C, // cyan
-    0x5E7C16, // green
-    0x80C71F, // lime
-    0xFED83D, // yellow
-    0xF9801D, // orange
-    0xF38BAA, // pink
-    0xB02E26, // red
-    0xC74EBD, // magenta
+    DYE_COLOURS[0],  // white
+    DYE_COLOURS[8],  // light gray
+    DYE_COLOURS[3],  // light blue
+    DYE_COLOURS[11], // blue
+    DYE_COLOURS[9],  // cyan
+    DYE_COLOURS[13], // green
+    DYE_COLOURS[5],  // lime
+    DYE_COLOURS[4],  // yellow
+    DYE_COLOURS[1],  // orange
+    DYE_COLOURS[6],  // pink
+    DYE_COLOURS[14], // red
+    DYE_COLOURS[2],  // magenta
 ];
 
 /// `ColorLerper.getModifiedColor` for the notes.
