@@ -655,6 +655,11 @@ impl HudTextState {
         self.bosses.iter().any(|b| b.flags & 2 != 0)
     }
 
+    /// `BossHealthOverlay.shouldCreateWorldFog`: a bar asks for world fog (bit 2).
+    pub fn creates_world_fog(&self) -> bool {
+        self.bosses.iter().any(|b| b.flags & 4 != 0)
+    }
+
     /// `setNowPlaying`.
     pub fn now_playing(&mut self, song: Tag) {
         self.set_overlay(translation("record.nowPlaying", vec![song]), true);

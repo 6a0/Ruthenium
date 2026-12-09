@@ -69,6 +69,10 @@ const STAR_SEED: i64 = 10842;
 const END_HALF: f32 = 100.0;
 const END_REPEATS: f32 = 16.0;
 const END_GREY: [u8; 4] = [0x28, 0x28, 0x28, 0xFF];
+/// The End's flash quad (`SkyRenderer.java:60-61, 140`).
+const END_FLASH_DISTANCE: f32 = 100.0;
+const END_FLASH_SCALE: f32 = 60.0;
+const END_FLASH_MIN_INTENSITY: f32 = 1.0E-5;
 const WHITE: [u8; 4] = [255; 4];
 
 /// A picture of the sky, as RGBA8.
@@ -87,6 +91,9 @@ pub struct SkyImages {
     /// The moon's phases, from full through waning and new to waxing.
     pub moon: [Option<SkyImage>; 8],
     pub end_sky: Option<SkyImage>,
+    /// The End's flash sprite (`textures/environment/celestial/end_flash.png`,
+    /// SkyRenderer.java:49).
+    pub end_flash: Option<SkyImage>,
 }
 
 /// The files of the moon's phases under `textures/environment/celestial/moon/`, in the
@@ -137,7 +144,21 @@ pub enum Sky {
     /// Nothing: a dimension without one, or a camera that cannot see it.
     None,
     Overworld(OverworldSky),
-    End,
+    End(EndSky),
+}
+
+/// The sky over the End (`SkyRenderer.java:107-113, 138-145`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EndSky {
+    pub flash: Option<EndFlashSky>,
+}
+
+/// The End's flash quad (`SkyRenderer.renderEndFlash`, SkyRenderer.java:228-235).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndFlashSky {
+    pub intensity: f32,
+    pub x_angle: f32,
+    pub y_angle: f32,
 }
 
 /// The sky over a dimension with a sun.
@@ -439,6 +460,7 @@ struct Pictures {
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
     end_sky: Option<TextureId>,
+    end_flash: Option<TextureId>,
 }
 
 /// The draws of `sky` into `draws`, in the order they are blended.
@@ -447,7 +469,7 @@ fn plan(sky: &Sky, pieces: &Pieces, pictures: &Pictures, draws: &mut Vec<Draw>) 
     let none = TextureId::MISSING;
     match *sky {
         Sky::None => {}
-        Sky::End => {
+        Sky::End(end) => {
             if let Some(texture) = pictures.end_sky {
                 draws.push(Draw {
                     piece: pieces.end,
@@ -457,6 +479,29 @@ fn plan(sky: &Sky, pieces: &Pieces, pictures: &Pictures, draws: &mut Vec<Draw>) 
                     kind: TEXTURED,
                     texture,
                     sampler: SamplerId::NearestRepeat,
+                });
+            }
+            // `SkyRenderer.renderEndFlash` (SkyRenderer.java:140-143, 228-235, 360-378):
+            // same celestial quad and additive pipeline as the sun, scaled to 60 at 100
+            // blocks distance along `(x_angle, y_angle)`.
+            if let Some(flash) = end.flash
+                && flash.intensity > END_FLASH_MIN_INTENSITY
+                && let Some(texture) = pictures.end_flash
+            {
+                let model = chain(&[
+                    turn(1, (180.0 - flash.y_angle).to_radians()),
+                    turn(0, (-90.0 - flash.x_angle).to_radians()),
+                    moved([0.0, END_FLASH_DISTANCE, 0.0]),
+                    scaled([END_FLASH_SCALE, 1.0, END_FLASH_SCALE]),
+                ]);
+                draws.push(Draw {
+                    piece: pieces.sun,
+                    blend: 2,
+                    model,
+                    colour: [flash.intensity; 4],
+                    kind: TEXTURED,
+                    texture,
+                    sampler: SamplerId::NearestClamp,
                 });
             }
         }
@@ -550,6 +595,7 @@ pub(crate) struct SkyRenderer {
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
     end_sky: Option<TextureId>,
+    end_flash: Option<TextureId>,
     draws: Vec<Draw>,
 }
 
@@ -607,12 +653,13 @@ pub(crate) fn sky_push(
     push
 }
 
-/// The textures of the sun's, the moon's phases' and the End sky's pictures.
+/// The textures of the sun's, the moon's phases', the End sky's and the End flash's pictures.
 #[derive(Clone, Copy)]
 pub(crate) struct SkyPictures {
     sun: Option<TextureId>,
     moon: [Option<TextureId>; 8],
     end_sky: Option<TextureId>,
+    end_flash: Option<TextureId>,
 }
 
 impl SkyPictures {
@@ -635,11 +682,14 @@ impl SkyPictures {
             sun,
             moon,
             end_sky: picture(&images.end_sky)?,
+            end_flash: picture(&images.end_flash)?,
         })
     }
 
     pub(crate) fn destroy(self, textures: &mut TextureTable) {
-        let ids = [self.sun, self.end_sky].into_iter().chain(self.moon);
+        let ids = [self.sun, self.end_sky, self.end_flash]
+            .into_iter()
+            .chain(self.moon);
         for id in ids.flatten() {
             textures.destroy(id);
         }
@@ -676,7 +726,12 @@ impl SkyRenderer {
         let range = pool
             .alloc(bytes.len() as u64, 8)
             .map_err(|e| Error::Unsupported(format!("no room for the sky's meshes: {e:?}")))?;
-        let SkyPictures { sun, moon, end_sky } = *pictures;
+        let SkyPictures {
+            sun,
+            moon,
+            end_sky,
+            end_flash,
+        } = *pictures;
         Ok(SkyRenderer {
             pool,
             range,
@@ -687,23 +742,26 @@ impl SkyRenderer {
             sun,
             moon,
             end_sky,
+            end_flash,
             draws: Vec::new(),
         })
     }
 
-    /// Takes a resource reload's pictures of the sun, the moon and the End's sky in place
-    /// of the ones it has (destroyed); the meshes stay.
+    /// Takes a resource reload's pictures of the sun, the moon, the End's sky and its
+    /// flash in place of the ones it has (destroyed); the meshes stay.
     pub(crate) fn replace_pictures(&mut self, textures: &mut TextureTable, pictures: SkyPictures) {
         let old = SkyPictures {
             sun: self.sun,
             moon: self.moon,
             end_sky: self.end_sky,
+            end_flash: self.end_flash,
         };
         old.destroy(textures);
         SkyPictures {
             sun: self.sun,
             moon: self.moon,
             end_sky: self.end_sky,
+            end_flash: self.end_flash,
         } = pictures;
     }
 
@@ -758,6 +816,7 @@ impl SkyRenderer {
             sun: usable(self.sun),
             moon: self.moon.map(usable),
             end_sky: usable(self.end_sky),
+            end_flash: usable(self.end_flash),
         };
         plan(sky, &self.pieces, &pictures, &mut self.draws);
         if self.draws.is_empty() {
@@ -1000,6 +1059,7 @@ mod tests {
             sun: Some(TextureId::MISSING),
             moon: [Some(TextureId::MISSING); 8],
             end_sky: Some(TextureId::MISSING),
+            end_flash: Some(TextureId::MISSING),
         }
     }
 
@@ -1164,7 +1224,8 @@ mod tests {
     #[test]
     fn the_end_is_its_box() {
         let (_, pieces) = meshes();
-        let draws = planned(&Sky::End, &all_pictures());
+        let plain = Sky::End(EndSky::default());
+        let draws = planned(&plain, &all_pictures());
         assert_eq!(draws.len(), 1);
         let d = draws[0];
         assert_eq!((d.piece, d.blend, d.kind), (pieces.end, 1, TEXTURED));
@@ -1172,7 +1233,78 @@ mod tests {
             (d.sampler, d.colour, d.model),
             (SamplerId::NearestRepeat, [1.0; 4], IDENTITY)
         );
-        assert_eq!(planned(&Sky::End, &Pictures::default()), []);
+        assert_eq!(planned(&plain, &Pictures::default()), []);
+    }
+
+    #[test]
+    fn the_end_flash_quad_draws_above_threshold_with_vanilla_transform() {
+        let (_, pieces) = meshes();
+        // At or below 1e-5: no flash quad is emitted (`SkyRenderer.java:140`).
+        let faint = Sky::End(EndSky {
+            flash: Some(EndFlashSky {
+                intensity: 1.0E-5,
+                x_angle: 0.0,
+                y_angle: 0.0,
+            }),
+        });
+        assert_eq!(planned(&faint, &all_pictures()).len(), 1);
+
+        // Above 1e-5: drawn after the End box using the additive celestial pipeline.
+        let active = Sky::End(EndSky {
+            flash: Some(EndFlashSky {
+                intensity: 0.75,
+                x_angle: -60.0,
+                y_angle: 0.0,
+            }),
+        });
+        let draws = planned(&active, &all_pictures());
+        assert_eq!(draws.len(), 2);
+        let flash = draws[1];
+        assert_eq!(
+            (flash.piece, flash.blend, flash.kind, flash.sampler),
+            (pieces.sun, 2, TEXTURED, SamplerId::NearestClamp)
+        );
+        assert_eq!(flash.colour, [0.75; 4]);
+        // At x_angle = -60 (60 deg up), y_angle = 0 (south, +Z), centre is at 100 * (0, sin 60, cos 60).
+        let centre = apply(&flash.model, [0.0; 3]);
+        assert!(
+            close(
+                centre,
+                [
+                    0.0,
+                    100.0 * 60.0_f32.to_radians().sin(),
+                    100.0 * 60.0_f32.to_radians().cos(),
+                ],
+                1e-3
+            ),
+            "{centre:?}"
+        );
+        // Scale is 60 in X and Z (half-extent 60 -> 120 across).
+        let edge = apply(&flash.model, [1.0, 0.0, 0.0]);
+        let dx = edge[0] - centre[0];
+        let dy = edge[1] - centre[1];
+        let dz = edge[2] - centre[2];
+        assert!(((dx * dx + dy * dy + dz * dz).sqrt() - 60.0).abs() < 1e-3);
+
+        // At y_angle = 90 (west, -X), x_angle = 0: centre sits at (-100, 0, 0).
+        let west = Sky::End(EndSky {
+            flash: Some(EndFlashSky {
+                intensity: 0.5,
+                x_angle: 0.0,
+                y_angle: 90.0,
+            }),
+        });
+        let w_draws = planned(&west, &all_pictures());
+        assert!(close(
+            apply(&w_draws[1].model, [0.0; 3]),
+            [-100.0, 0.0, 0.0],
+            1e-3
+        ));
+
+        // Without the end_flash texture, only the End box draws.
+        let mut no_flash_tex = all_pictures();
+        no_flash_tex.end_flash = None;
+        assert_eq!(planned(&active, &no_flash_tex).len(), 1);
     }
 
     #[test]

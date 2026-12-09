@@ -866,13 +866,11 @@ impl BlockEntityRenderer {
             .collect();
         // Lightning bolts, near enough (`LightningBolt.shouldRenderAtSqrDistance`), wherever
         // the view looks.
-        let reach = super::lightning::BOLT_REACH * view_scale;
         for bolt in &frame.bolts {
-            let from = std::array::from_fn::<f64, 3, _>(|i| bolt.position[i] - camera[i]);
-            let away: f64 = from.iter().map(|d| d * d).sum();
-            if away.is_nan() || away >= reach * reach {
+            if !super::lightning::bolt_in_reach(bolt.position, camera, view_scale) {
                 continue;
             }
+            let from = std::array::from_fn::<f64, 3, _>(|i| bolt.position[i] - camera[i]);
             let start = self.bolt_quads.len();
             super::lightning::bolt_quads(bolt.seed, &mut self.bolt_quads);
             let origin = from.map(|d| d as f32);

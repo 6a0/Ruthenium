@@ -360,10 +360,11 @@ fn block_tag(jar: &Zip, name: &str, out: &mut std::collections::HashSet<String>,
 const GRASS_MAP: &str = "textures/colormap/grass.png";
 const FOLIAGE_MAP: &str = "textures/colormap/foliage.png";
 const DRY_FOLIAGE_MAP: &str = "textures/colormap/dry_foliage.png";
-/// The sky's pictures: the sun, the folder of the moon's phases, and the End's sky.
+/// The sky's pictures: the sun, the folder of the moon's phases, the End's sky and its flash.
 const SUN: &str = "textures/environment/celestial/sun.png";
 const MOON_DIR: &str = "textures/environment/celestial/moon/";
 const END_SKY: &str = "textures/environment/end_sky.png";
+const END_FLASH: &str = "textures/environment/celestial/end_flash.png";
 /// The clouds' cells, and the pictures of rain and snow.
 const CLOUDS: &str = "textures/environment/clouds.png";
 const RAIN: &str = "textures/environment/rain.png";
@@ -472,6 +473,7 @@ pub fn load_world_assets_from(
         sun: sky_image(SUN),
         moon: MOON_PHASES.map(|phase| sky_image(&format!("{MOON_DIR}{phase}.png"))),
         end_sky: sky_image(END_SKY),
+        end_flash: sky_image(END_FLASH),
     };
     let underwater = sky_image(UNDERWATER);
     let pixels = |map: Option<Image>| map.map_or(Vec::new(), |m| m.pixels);

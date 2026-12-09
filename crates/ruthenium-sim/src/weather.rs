@@ -10,8 +10,13 @@
 
 use crate::biome::Precipitation;
 use crate::blocks::{BlockTags, Blocks};
+use crate::entity::Entities;
+use crate::shape::Aabb;
 use crate::world::Level;
-use ruthenium_javamath::mth;
+use ruthenium_data::v26_3::blocks::BlockState;
+use ruthenium_data::v26_3::registries::Block;
+use ruthenium_javamath::{mth, random::JavaRandom};
+use ruthenium_protocol::chunk::BlockPlane;
 
 /// `ClientboundGameEventPacket` events that set the weather.
 pub const START_RAINING: u8 = 1;
@@ -161,6 +166,51 @@ fn clamp(v: f32) -> f32 {
 /// The chance a thunderstorm strikes a chunk the server ticks, each tick: one in this
 /// many (`ServerLevel.tickThunder`, ServerLevel.java:553).
 pub const THUNDER_CHANCE: i32 = 100_000;
+/// Search radius in blocks for lightning rods (`ServerLevel.findLightningRod`,
+/// ServerLevel.java:621, `PoiManager.getInRange`, PoiManager.java:100-101).
+pub const LIGHTNING_ROD_RADIUS: i32 = 128;
+const LIGHTNING_ROD_RADIUS_SQR: i64 = (LIGHTNING_ROD_RADIUS as i64) * (LIGHTNING_ROD_RADIUS as i64);
+/// All eight copper lightning rod blocks (`PoiTypes.LIGHTNING_ROD`, PoiTypes.java:54-58,
+/// `Blocks.LIGHTNING_ROD`, Blocks.java:5196).
+const LIGHTNING_ROD_BLOCKS: [Block; 8] = [
+    Block::LightningRod,
+    Block::ExposedLightningRod,
+    Block::WeatheredLightningRod,
+    Block::OxidizedLightningRod,
+    Block::WaxedLightningRod,
+    Block::WaxedExposedLightningRod,
+    Block::WaxedWeatheredLightningRod,
+    Block::WaxedOxidizedLightningRod,
+];
+
+/// Inclusive/exclusive state ID bounds covering all lightning rod blocks, for fast
+/// scanning of dense chunk sections.
+fn lightning_rod_state_bounds() -> (u16, u16) {
+    static BOUNDS: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
+    *BOUNDS.get_or_init(|| {
+        let mut lo = u32::MAX;
+        let mut hi = 0u32;
+        for b in LIGHTNING_ROD_BLOCKS {
+            let info = b.info();
+            lo = lo.min(info.first_state);
+            hi = hi.max(info.first_state + info.state_count);
+        }
+        (lo as u16, hi as u16)
+    })
+}
+
+/// Whether `state` is one of the eight lightning rod blocks (`PoiTypes.LIGHTNING_ROD`).
+pub fn is_lightning_rod(state: u32) -> bool {
+    BlockState::from_id(state).is_some_and(|s| LIGHTNING_ROD_BLOCKS.contains(&s.block()))
+}
+
+/// A living entity that a local thunder strike can target (`ServerLevel.java:634-638`),
+/// used for the local player (not stored inside [`Entities`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LivingTarget {
+    pub position: [f64; 3],
+    pub bounding_box: Aabb,
+}
 /// The chunks thunder strikes in around a player: within this many chunks
 /// (`DistanceManager.naturalSpawnChunkCounter`, a `FixedPlayerDistanceChunkTracker(8)`),
 /// and among those, ones whose middle is nearer than 128 blocks
@@ -259,20 +309,24 @@ impl Lightning {
     /// The drawn storm's own bolts as `tickEntities` would tick them, into `out` (their
     /// flashes are taken here), then a new strike where the storm is drawn and the
     /// server has none (`tickThunder` for each of `chunks`, the chunks around the player
-    /// it would strike in; rain must fall where it strikes, `isRainingAt` by the drawn
-    /// weather). The new bolt ticks from the next tick, as a bolt the server sends.
+    /// it would strike in; target chosen via `findLightningTargetAround`, then rain
+    /// checked via `isRainingAt` by the drawn weather). The new bolt ticks from the next
+    /// tick, as a bolt the server sends.
     pub fn drawn_tick(
         &mut self,
         sky: &Sky<'_>,
         server: &Weather,
+        entities: Option<&Entities>,
+        local: Option<LivingTarget>,
         chunks: impl FnOnce() -> Vec<(i32, i32)>,
         out: &mut Vec<crate::entity::lightning::BoltEvent>,
     ) {
         let mut flashed = false;
         self.bolts.retain_mut(|(position, bolt)| {
-            let tick = bolt.tick(false);
+            let in_water = sky.point_in_water(*position);
+            let tick = bolt.tick(false, in_water, *position, [0.0; 3]);
             flashed |= tick.flash;
-            if tick.sounds.is_some() || tick.flash {
+            if tick.sounds.is_some() || tick.flash || tick.splash.is_some() {
                 out.push(crate::entity::lightning::BoltEvent {
                     position: *position,
                     tick,
@@ -295,24 +349,26 @@ impl Lightning {
         let Some(&(cx, cz)) = chunks.get(draw as usize) else {
             return;
         };
-        // `getBlockRandomPos`'s place in the chunk, then `findLightningTargetAround`:
-        // the top of the column (lightning rods and the living in it aside).
+        // `getBlockRandomPos`'s place in the chunk, then `findLightningTargetAround`
+        // (ServerLevel.java:554, 627-645).
         let x = cx * 16 + self.random.next_int(16);
         let z = cz * 16 + self.random.next_int(16);
         if !sky.level.has_chunk(cx, cz) {
             return;
         }
-        let mut y = sky.motion_blocking_height(x, z);
-        if y == sky.level.min_y() - 1 {
-            y += 2;
-        }
-        if !sky.is_raining_at([x, y, z]) {
+        let target =
+            find_lightning_target_around(sky, [x, 0, z], entities, local, &mut self.random);
+        if !sky.is_raining_at(target) {
             return;
         }
         let seed =
             (i64::from(self.random.next(32)) << 32).wrapping_add(i64::from(self.random.next(32)));
         // `Vec3.atBottomCenterOf`.
-        let position = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
+        let position = [
+            f64::from(target[0]) + 0.5,
+            f64::from(target[1]),
+            f64::from(target[2]) + 0.5,
+        ];
         self.bolts
             .push((position, crate::entity::lightning::Bolt::new(seed)));
     }
@@ -405,6 +461,340 @@ impl Sky<'_> {
             .rev()
             .find(|&y| blocks(level.block(x, y, z)))
             .map_or(bottom, |y| y + 1)
+    }
+
+    /// `getHeight(WORLD_SURFACE)` (`Heightmap.Types.WORLD_SURFACE`, Heightmap.java:147):
+    /// one above the highest non-air block in `(x, z)`, or `min_y` where none or no chunk.
+    pub fn world_surface_height(&self, x: i32, z: i32) -> i32 {
+        let level = self.level;
+        let bottom = level.min_y();
+        let Some(col) = level.column(x >> 4, z >> 4) else {
+            return bottom;
+        };
+        let (lx, lz) = (x & 15, z & 15);
+        for (si, section) in col.sections().iter().enumerate().rev() {
+            let base_y = bottom + (si as i32) * 16;
+            match &section.blocks {
+                BlockPlane::Uniform(s) => {
+                    if !self.blocks.is_air(u32::from(*s)) {
+                        return base_y + 16;
+                    }
+                }
+                BlockPlane::Dense(_) => {
+                    for ly in (0..16).rev() {
+                        if !self
+                            .blocks
+                            .is_air(u32::from(section.blocks.get(lx, ly, lz)))
+                        {
+                            return base_y + ly + 1;
+                        }
+                    }
+                }
+            }
+        }
+        bottom
+    }
+
+    /// `ServerLevel.findLightningRod` (ServerLevel.java:615-625): closest lightning rod
+    /// (`PoiTypes.LIGHTNING_ROD`) within [`LIGHTNING_ROD_RADIUS`] blocks (3D Euclidean,
+    /// `PoiManager.getInRange`, PoiManager.java:87-102, 167-178) whose `y` equals
+    /// `world_surface_height(x, z) - 1`; returns `rod_pos.above(1)`.
+    pub fn find_lightning_rod(&self, center: [i32; 3]) -> Option<[i32; 3]> {
+        let level = self.level;
+        let min_y = level.min_y();
+        let (rod_lo, rod_hi) = lightning_rod_state_bounds();
+        let cx0 = (center[0] - LIGHTNING_ROD_RADIUS) >> 4;
+        let cx1 = (center[0] + LIGHTNING_ROD_RADIUS) >> 4;
+        let cz0 = (center[2] - LIGHTNING_ROD_RADIUS) >> 4;
+        let cz1 = (center[2] + LIGHTNING_ROD_RADIUS) >> 4;
+        let min_sy = ((center[1] - LIGHTNING_ROD_RADIUS - min_y) >> 4).max(0) as usize;
+        let max_sy = ((center[1] + LIGHTNING_ROD_RADIUS - min_y) >> 4).max(-1);
+
+        let mut best: Option<([i32; 3], i64)> = None;
+        let mut consider = |pos: [i32; 3]| {
+            let dx = i64::from(pos[0] - center[0]);
+            let dz = i64::from(pos[2] - center[2]);
+            if dx.abs() > i64::from(LIGHTNING_ROD_RADIUS)
+                || dz.abs() > i64::from(LIGHTNING_ROD_RADIUS)
+            {
+                return;
+            }
+            let dy = i64::from(pos[1] - center[1]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > LIGHTNING_ROD_RADIUS_SQR {
+                return;
+            }
+            if best.is_some_and(|(_, best_d2)| d2 >= best_d2) {
+                return;
+            }
+            if pos[1] == self.world_surface_height(pos[0], pos[2]) - 1 {
+                best = Some((pos, d2));
+            }
+        };
+
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let Some(col) = level.column(cx, cz) else {
+                    continue;
+                };
+                let sections = col.sections();
+                if max_sy < 0 || min_sy >= sections.len() {
+                    continue;
+                }
+                let end_sy = (max_sy as usize).min(sections.len() - 1);
+                for (si, section) in sections.iter().enumerate().take(end_sy + 1).skip(min_sy) {
+                    let base_y = min_y + (si as i32) * 16;
+                    match &section.blocks {
+                        BlockPlane::Uniform(s) => {
+                            if *s >= rod_lo && *s < rod_hi && is_lightning_rod(u32::from(*s)) {
+                                // Only blocks at the top of the section can be the column's
+                                // world surface if the whole section is non-air.
+                                let y = base_y + 15;
+                                for lz in 0..16 {
+                                    for lx in 0..16 {
+                                        consider([cx * 16 + lx, y, cz * 16 + lz]);
+                                    }
+                                }
+                            }
+                        }
+                        BlockPlane::Dense(states) => {
+                            for (idx, &s) in states.iter().enumerate() {
+                                if s >= rod_lo && s < rod_hi && is_lightning_rod(u32::from(s)) {
+                                    let lx = (idx & 15) as i32;
+                                    let lz = ((idx >> 4) & 15) as i32;
+                                    let ly = (idx >> 8) as i32;
+                                    consider([cx * 16 + lx, base_y + ly, cz * 16 + lz]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(p, _)| [p[0], p[1] + 1, p[2]])
+    }
+
+    /// Whether a zero-sized point entity at `pos` touches water
+    /// (`EntityFluidInteraction.update`, Entity.java:4227).
+    fn point_in_water(&self, pos: [f64; 3]) -> bool {
+        let b = Aabb { min: pos, max: pos }.inflate([-0.001; 3]);
+        let range = |i: usize| mth::floor(b.min[i])..mth::ceil(b.max[i]);
+        range(0).any(|x| {
+            range(1).any(|y| {
+                range(2).any(|z| {
+                    let f = self.blocks.fluid(self.level.block(x, y, z));
+                    if !f.fluid.is_water() {
+                        return false;
+                    }
+                    let above = self.blocks.fluid(self.level.block(x, y + 1, z));
+                    let height = if f.fluid.is_same(above.fluid) {
+                        1.0
+                    } else {
+                        f.own_height()
+                    };
+                    f64::from(y) + f64::from(height) > b.min[1]
+                })
+            })
+        })
+    }
+}
+
+/// `ServerLevel.findLightningTargetAround` (ServerLevel.java:627-645):
+/// start at `MOTION_BLOCKING` heightmap of `pos`, prefer the closest sky-exposed
+/// lightning rod within 128 blocks, else pick a random alive sky-visible living entity
+/// inside the 3-block-inflated column up to `maxY + 1`, else fall back to `center`
+/// (raised by 2 if `center.y == minY - 1`).
+pub fn find_lightning_target_around(
+    sky: &Sky<'_>,
+    pos: [i32; 3],
+    entities: Option<&Entities>,
+    local: Option<LivingTarget>,
+    random: &mut JavaRandom,
+) -> [i32; 3] {
+    let center = [pos[0], sky.motion_blocking_height(pos[0], pos[2]), pos[2]];
+    find_lightning_target_from(sky, center, entities, local, random)
+}
+
+/// Body of `ServerLevel.findLightningTargetAround` (ServerLevel.java:629-644) given an
+/// already-resolved `center`.
+pub fn find_lightning_target_from(
+    sky: &Sky<'_>,
+    mut center: [i32; 3],
+    entities: Option<&Entities>,
+    local: Option<LivingTarget>,
+    random: &mut JavaRandom,
+) -> [i32; 3] {
+    if let Some(rod_above) = sky.find_lightning_rod(center) {
+        return rod_above;
+    }
+    // `AABB.encapsulatingFullBlocks(center, center.atY(this.getMaxY() + 1)).inflate(3.0)`
+    // (ServerLevel.java:634, AABB.java:47-56, LevelHeightAccessor.java:11-13).
+    let top_y = sky.level.min_y() + sky.level.height();
+    let search = Aabb {
+        min: [
+            f64::from(center[0]),
+            f64::from(center[1].min(top_y)),
+            f64::from(center[2]),
+        ],
+        max: [
+            f64::from(center[0] + 1),
+            f64::from(center[1].max(top_y) + 1),
+            f64::from(center[2] + 1),
+        ],
+    }
+    .inflate([3.0; 3]);
+    let mut targets: Vec<[i32; 3]> = Vec::new();
+    if let Some(entities) = entities {
+        for e in entities.in_box(&search) {
+            if !e.removed && e.info.living && e.health > 0.0 {
+                let bp = e.position.map(mth::floor);
+                if sky.can_see_sky(bp) {
+                    targets.push(bp);
+                }
+            }
+        }
+    }
+    if let Some(player) = local
+        && player.bounding_box.intersects(&search)
+    {
+        let bp = player.position.map(mth::floor);
+        if sky.can_see_sky(bp) {
+            targets.push(bp);
+        }
+    }
+    if !targets.is_empty() {
+        let pick = random.next_int(targets.len() as i32) as usize;
+        return targets[pick];
+    }
+    if center[1] == sky.level.min_y() - 1 {
+        center[1] += 2;
+    }
+    center
+}
+
+/// The sound played when an End flash starts (`SoundEvents.WEATHER_END_FLASH`,
+/// ClientLevel.java:317).
+pub const END_FLASH_SOUND: &str = "minecraft:weather.end_flash";
+/// Ticks between the flash starting and its directional sound playing
+/// (`EndFlashState.SOUND_DELAY_IN_TICKS`, EndFlashState.java:7, ClientLevel.java:324).
+pub const END_FLASH_SOUND_DELAY: i32 = 30;
+/// Ticks per End flash interval (`EndFlashState.FLASH_INTERVAL_IN_TICKS`, EndFlashState.java:8).
+pub const END_FLASH_INTERVAL: i64 = 600;
+/// Maximum start offset within an interval (`EndFlashState.MAX_FLASH_OFFSET_IN_TICKS`,
+/// EndFlashState.java:9).
+pub const END_FLASH_MAX_OFFSET: i32 = 200;
+/// Minimum flash duration in ticks (`EndFlashState.MIN_FLASH_DURATION_IN_TICKS`,
+/// EndFlashState.java:10).
+pub const END_FLASH_MIN_DURATION: i32 = 100;
+/// Maximum flash duration in ticks (`EndFlashState.MAX_FLASH_DURATION_IN_TICKS`,
+/// EndFlashState.java:11).
+pub const END_FLASH_MAX_DURATION: i32 = 380;
+
+/// Snapshot of [`EndFlashState`] published per frame for lightmap and sky rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EndFlashSample {
+    pub old_intensity: f32,
+    pub intensity: f32,
+    pub x_angle: f32,
+    pub y_angle: f32,
+}
+
+impl EndFlashSample {
+    /// `EndFlashState.getIntensity(partialTicks)` (EndFlashState.java:54-56).
+    pub fn intensity(&self, partial: f32) -> f32 {
+        mth::lerp(partial, self.old_intensity, self.intensity)
+    }
+}
+
+/// The End's periodic sky flash (`EndFlashState`, EndFlashState.java:6-61).
+///
+/// Re-seeds from `clock_time / 600` whenever that quotient differs from `flash_seed`
+/// (which starts at `0`, matching Java's default field value: interval 0 has `duration == 0`
+/// and produces zero intensity).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EndFlashState {
+    flash_seed: i64,
+    offset: i32,
+    duration: i32,
+    intensity: f32,
+    old_intensity: f32,
+    x_angle: f32,
+    y_angle: f32,
+}
+
+impl EndFlashState {
+    pub fn new() -> EndFlashState {
+        EndFlashState::default()
+    }
+
+    /// `EndFlashState.tick(clockTime)` (EndFlashState.java:20-24).
+    pub fn tick(&mut self, clock_time: i64) {
+        self.calculate_parameters(clock_time);
+        self.old_intensity = self.intensity;
+        self.intensity = self.calculate_intensity(clock_time);
+    }
+
+    /// `EndFlashState.calculateFlashParameters` (EndFlashState.java:26-37).
+    fn calculate_parameters(&mut self, clock_time: i64) {
+        let new_seed = clock_time / END_FLASH_INTERVAL;
+        if new_seed != self.flash_seed {
+            let mut rng = JavaRandom::new(new_seed);
+            let _ = rng.next_float();
+            self.offset = rng.next_int(END_FLASH_MAX_OFFSET + 1);
+            let max_dur = END_FLASH_MAX_DURATION.min(END_FLASH_INTERVAL as i32 - self.offset);
+            self.duration =
+                rng.next_int(max_dur - END_FLASH_MIN_DURATION + 1) + END_FLASH_MIN_DURATION;
+            self.x_angle = rng.next_float() * (10.0 - -60.0) + -60.0;
+            self.y_angle = rng.next_float() * (180.0 - -180.0) + -180.0;
+            self.flash_seed = new_seed;
+        }
+    }
+
+    /// `EndFlashState.calculateIntensity` (EndFlashState.java:39-44).
+    fn calculate_intensity(&self, clock_time: i64) -> f32 {
+        let within = clock_time % END_FLASH_INTERVAL;
+        // When `duration == 0` (initial interval 0 before any re-seed), Java's `0.0F / 0`
+        // produces NaN and `Mth.sin(NaN)` indexes `SIN[0] == 0.0F`.
+        if self.duration > 0
+            && within >= i64::from(self.offset)
+            && within <= i64::from(self.offset + self.duration)
+        {
+            let angle = (within - i64::from(self.offset)) as f32 * std::f32::consts::PI
+                / self.duration as f32;
+            mth::sin(f64::from(angle))
+        } else {
+            0.0
+        }
+    }
+
+    /// `EndFlashState.getXAngle` (EndFlashState.java:46-48).
+    pub fn x_angle(&self) -> f32 {
+        self.x_angle
+    }
+
+    /// `EndFlashState.getYAngle` (EndFlashState.java:50-52).
+    pub fn y_angle(&self) -> f32 {
+        self.y_angle
+    }
+
+    /// `EndFlashState.getIntensity(partialTicks)` (EndFlashState.java:54-56).
+    pub fn intensity(&self, partial: f32) -> f32 {
+        mth::lerp(partial, self.old_intensity, self.intensity)
+    }
+
+    /// `EndFlashState.flashStartedThisTick` (EndFlashState.java:58-60).
+    pub fn flash_started_this_tick(&self) -> bool {
+        self.intensity > 0.0 && self.old_intensity <= 0.0
+    }
+
+    /// Snapshot for the published [`crate::scene::Frame`].
+    pub fn sample(&self) -> EndFlashSample {
+        EndFlashSample {
+            old_intensity: self.old_intensity,
+            intensity: self.intensity,
+            x_angle: self.x_angle,
+            y_angle: self.y_angle,
+        }
     }
 }
 
@@ -614,7 +1004,7 @@ mod tests {
             let (mut strikes, mut flashed, mut sounds) = (Vec::new(), 0, 0);
             for _ in 0..ticks {
                 let mut out = Vec::new();
-                l.drawn_tick(sky, server, all, &mut out);
+                l.drawn_tick(sky, server, None, None, all, &mut out);
                 strikes.extend(l.bolts.iter().filter(|b| b.1.is_new()).map(|b| b.0));
                 sounds += out.iter().filter(|e| e.tick.sounds.is_some()).count();
                 if l.shown(server, &sky.weather) > 0 {
@@ -738,5 +1128,296 @@ mod tests {
         look.set_goal(Some([1.0, 1.0]));
         look.tick(&Weather::new(true, false, "minecraft:the_end"));
         assert_eq!(look.levels(), None);
+    }
+
+    fn entity_types_for_lightning() -> crate::entity::EntityTypes {
+        use ruthenium_prepare::exporters::EntityTypeData;
+        let make =
+            |id, key: &str, classes: &[&str], width: f32, height: f32, fields: &[(&str, u8)]| {
+                EntityTypeData {
+                    id,
+                    key: key.into(),
+                    width,
+                    height,
+                    eye_height: height * 0.85,
+                    fixed: false,
+                    update_interval: 3,
+                    classes: classes.iter().map(|&s| s.into()).collect(),
+                    fields: fields
+                        .iter()
+                        .map(|&(name, index)| (name.to_owned(), index, 0))
+                        .collect(),
+                    baby: None,
+                    passenger_points: vec![[0.0, f64::from(height), 0.0]],
+                    vehicle_points: vec![[0.0; 3]],
+                    attributes: Vec::new(),
+                }
+            };
+        crate::entity::EntityTypes::new(&[
+            make(
+                0,
+                "minecraft:zombie",
+                &["Zombie", "Mob", "LivingEntity", "Entity"],
+                0.6,
+                1.95,
+                &[("LivingEntity.DATA_HEALTH_ID", 9)],
+            ),
+            make(
+                1,
+                "minecraft:item",
+                &["ItemEntity", "Entity"],
+                0.25,
+                0.25,
+                &[],
+            ),
+        ])
+    }
+
+    fn spawn_entity(
+        entities: &mut Entities,
+        types: &crate::entity::EntityTypes,
+        id: i32,
+        entity_type: i32,
+        position: [f64; 3],
+    ) {
+        use crate::entity::PlayerInfos;
+        use ruthenium_protocol::packets::play::AddEntity;
+        let players = PlayerInfos::default();
+        entities.add(
+            &AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type,
+                position,
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            },
+            types,
+            &players,
+        );
+    }
+
+    #[test]
+    fn find_lightning_target_prefers_closest_exposed_lightning_rod_over_entities_and_ground() {
+        let (mut level, blocks, tags) = world();
+        for cx in -9..=9 {
+            level.add_empty_chunk(cx, 0);
+        }
+        level.set_block(4, 63, 4, 1); // ground at y=63 -> center=(4, 64, 4)
+
+        // Put a living entity right at center (4, 64, 4).
+        let types = entity_types_for_lightning();
+        let mut entities = Entities::default();
+        spawn_entity(&mut entities, &types, 1, 0, [4.5, 64.0, 4.5]);
+
+        // Place an exposed oxidized copper lightning rod at (40, 70, 4) and a closer waxed
+        // lightning rod at (20, 68, 4), plus a covered rod even closer at (6, 65, 4).
+        let waxed = Block::WaxedLightningRod.default_state().id();
+        let oxidized = Block::OxidizedLightningRod.default_state().id();
+        let plain = Block::LightningRod.default_state().id();
+        for b in LIGHTNING_ROD_BLOCKS {
+            assert!(is_lightning_rod(b.default_state().id()));
+        }
+        assert!(!is_lightning_rod(0));
+        assert!(!is_lightning_rod(1));
+
+        level.set_block(40, 70, 4, oxidized);
+        level.set_block(20, 68, 4, waxed);
+        level.set_block(6, 65, 4, plain);
+        level.set_block(6, 66, 4, 1); // covers the rod at (6, 65, 4)
+
+        let sky = Sky {
+            level: &level,
+            weather: level.weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        let mut rng = JavaRandom::new(1);
+        // Closest exposed rod wins over living entity and ground, returning rod.above(1).
+        assert_eq!(
+            find_lightning_target_around(&sky, [4, 0, 4], Some(&entities), None, &mut rng),
+            [20, 69, 4]
+        );
+
+        // Removing the closer rod selects the farther exposed copper variant at (40, 70, 4).
+        level.set_block(20, 68, 4, 0);
+        let sky = Sky {
+            level: &level,
+            weather: level.weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        assert_eq!(
+            find_lightning_target_around(&sky, [4, 0, 4], Some(&entities), None, &mut rng),
+            [40, 71, 4]
+        );
+
+        // A rod 129 blocks away (> 128) is ignored, falling back to the living entity.
+        level.set_block(40, 70, 4, 0);
+        level.set_block(4 + 129, 64, 4, plain);
+        let sky = Sky {
+            level: &level,
+            weather: level.weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        assert_eq!(
+            find_lightning_target_around(&sky, [4, 0, 4], Some(&entities), None, &mut rng),
+            [4, 64, 4]
+        );
+
+        // At exactly 128 blocks away, the rod IS within range.
+        level.set_block(4 + 128, 64, 4, plain);
+        let sky = Sky {
+            level: &level,
+            weather: level.weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        assert_eq!(
+            find_lightning_target_around(&sky, [4, 0, 4], Some(&entities), None, &mut rng),
+            [132, 65, 4]
+        );
+    }
+
+    #[test]
+    fn find_lightning_target_picks_alive_sky_visible_living_entities_and_handles_min_y_edge() {
+        use ruthenium_protocol::packets::play::DataValue;
+
+        let (mut level, blocks, tags) = world();
+        level.set_block(8, 63, 8, 1); // ground -> center = (8, 64, 8)
+        // Put a roof at (9, 80, 8) to block sky for an entity beneath it.
+        level.set_block(9, 80, 8, 1);
+
+        let types = entity_types_for_lightning();
+        let mut entities = Entities::default();
+        // 1: alive, sky-visible, inside inflated column (x=10 is within [8-3, 9+3] = [5, 12]).
+        spawn_entity(&mut entities, &types, 1, 0, [10.5, 65.0, 8.5]);
+        // 2: dead living entity (health = 0) -> ignored.
+        spawn_entity(&mut entities, &types, 2, 0, [8.5, 65.0, 8.5]);
+        entities.set_data(2, &[(9, DataValue::Float(0.0))], &types);
+        // 3: alive living entity under a roof -> cannot see sky -> ignored.
+        spawn_entity(&mut entities, &types, 3, 0, [9.5, 65.0, 8.5]);
+        // 4: non-living entity (item) -> ignored.
+        spawn_entity(&mut entities, &types, 4, 1, [8.5, 65.0, 8.5]);
+        // 5: alive living entity outside inflated 3-block column (x=13 > 12) -> ignored.
+        spawn_entity(&mut entities, &types, 5, 0, [13.5, 65.0, 8.5]);
+
+        let sky = Sky {
+            level: &level,
+            weather: level.weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        let mut rng = JavaRandom::new(9);
+        assert_eq!(
+            find_lightning_target_around(&sky, [8, 0, 8], Some(&entities), None, &mut rng),
+            [10, 65, 8]
+        );
+
+        // Adding a second eligible target (the local player) picks uniformly between both.
+        let local = LivingTarget {
+            position: [6.5, 70.0, 8.5],
+            bounding_box: Aabb::new([6.2, 70.0, 8.2], [6.8, 71.8, 8.8]),
+        };
+        let (mut hit_mob, mut hit_player) = (0, 0);
+        for _ in 0..40 {
+            let t = find_lightning_target_around(
+                &sky,
+                [8, 0, 8],
+                Some(&entities),
+                Some(local),
+                &mut rng,
+            );
+            if t == [10, 65, 8] {
+                hit_mob += 1;
+            } else if t == [6, 70, 8] {
+                hit_player += 1;
+            } else {
+                panic!("unexpected target {t:?}");
+            }
+        }
+        assert!(hit_mob > 0 && hit_player > 0, "{hit_mob}/{hit_player}");
+
+        // With no eligible rods or living entities, `center.y == min_y - 1` shifts up by 2
+        // (`ServerLevel.java:640-642`).
+        let min_y = level.min_y();
+        assert_eq!(
+            find_lightning_target_from(&sky, [2, min_y - 1, 2], None, None, &mut rng),
+            [2, min_y + 1, 2]
+        );
+        // Normal center is returned unchanged.
+        assert_eq!(
+            find_lightning_target_from(&sky, [2, 64, 2], None, None, &mut rng),
+            [2, 64, 2]
+        );
+    }
+
+    #[test]
+    fn end_flash_state_matches_vanilla_schedule_curve_and_start_edge() {
+        let mut state = EndFlashState::new();
+        // Interval 0 (clock_time 0..600): `new_seed == 0 == flash_seed`, so no parameters
+        // are generated and intensity stays 0 (including clock_time == 0 without NaN).
+        for t in 0..600 {
+            state.tick(t);
+            assert_eq!(state.intensity(1.0), 0.0, "tick {t}");
+            assert!(!state.flash_started_this_tick(), "tick {t}");
+        }
+
+        // Entering interval 1 (seed 1) generates parameters in vanilla's bounds.
+        let mut starts = 0;
+        let mut peak = 0.0f32;
+        for t in 600..1200 {
+            let prev = state.intensity;
+            state.tick(t);
+            let now = state.intensity;
+            assert_eq!(state.intensity(0.0), prev);
+            assert!((state.intensity(0.5) - (prev + now) * 0.5).abs() < 1e-6);
+            if state.flash_started_this_tick() {
+                starts += 1;
+                assert!(prev <= 0.0 && now > 0.0);
+            }
+            peak = peak.max(now);
+        }
+        assert_eq!(starts, 1, "one start edge per 600-tick interval");
+        assert!(peak > 0.99, "sine peaks near 1.0, got {peak}");
+        assert!((-60.0..=10.0).contains(&state.x_angle()));
+        assert!((-180.0..=180.0).contains(&state.y_angle()));
+        assert!((0..=END_FLASH_MAX_OFFSET).contains(&state.offset));
+        assert!(
+            (END_FLASH_MIN_DURATION..=END_FLASH_MAX_DURATION.min(600 - state.offset))
+                .contains(&state.duration)
+        );
+
+        // Verify exact JavaRandom sequence for seed 1 (`EndFlashState.java:29-34`).
+        let mut rng = JavaRandom::new(1);
+        let _ = rng.next_float();
+        let offset = rng.next_int(201);
+        let max_dur = 380.min(600 - offset);
+        let duration = rng.next_int(max_dur - 100 + 1) + 100;
+        let x_angle = rng.next_float() * 70.0 - 60.0;
+        let y_angle = rng.next_float() * 360.0 - 180.0;
+        assert_eq!(
+            (
+                state.offset,
+                state.duration,
+                state.x_angle(),
+                state.y_angle()
+            ),
+            (offset, duration, x_angle, y_angle)
+        );
+        // At `within == offset`, `sin(0) == 0.0`, so the flash starts at `offset + 1`!
+        let mut check = EndFlashState::new();
+        check.tick(600 + i64::from(offset));
+        assert_eq!(check.intensity(1.0), 0.0);
+        assert!(!check.flash_started_this_tick());
+        check.tick(600 + i64::from(offset) + 1);
+        assert!(check.intensity(1.0) > 0.0);
+        assert!(check.flash_started_this_tick());
+        check.tick(600 + i64::from(offset) + 2);
+        assert!(!check.flash_started_this_tick());
     }
 }

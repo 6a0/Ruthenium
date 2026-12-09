@@ -734,6 +734,34 @@ impl GameSounds {
         self.handle.play(sound);
     }
 
+    /// `ClientLevel.tick` (ClientLevel.java:313-325): plays a `DirectionalSoundInstance`
+    /// delayed by `delay` ticks, anchored 10 blocks from the camera along `(x_angle, y_angle)`
+    /// with no attenuation.
+    pub fn directional_delayed(
+        &mut self,
+        event: &'static str,
+        source: SoundSource,
+        camera: [f64; 3],
+        x_angle: f32,
+        y_angle: f32,
+        delay: i32,
+    ) {
+        #[cfg(test)]
+        self.local_played.push(event.to_owned());
+        if !self.handle.is_on() {
+            return;
+        }
+        let seed = self.seed();
+        let sound = ticking::DirectionalSound::sound(event, source, seed, camera, x_angle, y_angle);
+        if let Some(id) = self.handle.play_delayed(sound, delay) {
+            self.ticking.push(ticking::Ticking {
+                id,
+                kind: ticking::Kind::Directional(ticking::DirectionalSound { x_angle, y_angle }),
+                orphaned: false,
+            });
+        }
+    }
+
     /// `LocalPlayer.playSound`: at the player's feet, as a player's sound.
     pub fn player(&mut self, player: &LocalPlayer, event: &'static str, volume: f32, pitch: f32) {
         self.local_at(
@@ -1052,6 +1080,7 @@ impl GameSounds {
                 fall_flying: player.fall_flying(),
                 position: player.position,
                 delta: player.delta,
+                camera: player.eye_position(),
             };
             let list = &mut self.ticking;
             self.handle

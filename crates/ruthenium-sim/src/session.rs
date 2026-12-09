@@ -1410,6 +1410,8 @@ struct World {
     clocks: Clocks,
     /// What the dimension looks like, for drawing.
     environment: Arc<Environment>,
+    /// The End's periodic sky flash (`ClientLevel.endFlashState`, ClientLevel.java:258).
+    end_flash: Option<crate::weather::EndFlashState>,
     /// The dimension's name again, shared with the published frames.
     dimension_name: Arc<str>,
     /// Client ticks run in this level.
@@ -1476,6 +1478,14 @@ impl World {
         self.ticks += 1;
     }
 
+    /// `Level.getDefaultClockTime` (Level.java:882-888): total ticks of the dimension's
+    /// `default_clock`, or 0 when the dimension has none.
+    fn default_clock_time(&self) -> i64 {
+        self.environment
+            .default_clock
+            .map_or(0, |id| self.clocks.get(id).total_ticks)
+    }
+
     fn new(
         spawn: &play::SpawnInfo,
         now: i64,
@@ -1503,6 +1513,9 @@ impl World {
             tick_rate_manager: clock::TickRateManager::default(),
             game_time: 0,
             clocks: Clocks::default(),
+            end_flash: environment
+                .has_end_flashes()
+                .then(crate::weather::EndFlashState::new),
             environment,
             dimension_name: Arc::from(spawn.dimension.as_str()),
             ticks: 0,
@@ -2093,6 +2106,8 @@ impl Game {
             &w.level.weather,
             &self.weather_look.applied(w.level.weather),
         );
+        let boss_world_fog = hud_text.creates_world_fog();
+        let end_flash = w.end_flash.map(|s| s.sample());
         let lightning = &self.lightning;
         // A spectated entity's effects are what the camera sees by (none of a thing
         // that does not live, or lives without any).
@@ -2157,6 +2172,8 @@ impl Game {
                 f.thunder = w.level.weather.thunder;
                 f.drawn_weather = drawn_weather;
                 f.sky_flash = sky_flash;
+                f.end_flash = end_flash;
+                f.boss_world_fog = boss_world_fog;
                 f.bolts.clear();
                 f.bolts
                     .extend(w.entities.bolt_records().chain(lightning.bolt_records()));
@@ -3187,6 +3204,7 @@ impl Game {
             w.tick_time();
             self.weather_look.tick(&w.level.weather);
             self.lightning.level_tick();
+            self.tick_end_flash();
             self.event_tick();
             self.particle_tick();
             self.connection.send(play::client_tick_end());
@@ -3349,6 +3367,11 @@ impl Game {
                 tags: &self.tags,
             };
             let (position, spectator) = (w.player.position, w.player.spectator);
+            let local =
+                (!spectator && w.player.is_alive()).then_some(crate::weather::LivingTarget {
+                    position,
+                    bounding_box: w.player.bounding_box(),
+                });
             let distance = self.simulation_distance;
             let chunks = || {
                 if spectator {
@@ -3357,10 +3380,20 @@ impl Game {
                     crate::weather::thunder_chunks(position, distance)
                 }
             };
-            self.lightning
-                .drawn_tick(&sky, &w.level.weather, chunks, &mut bolts);
+            self.lightning.drawn_tick(
+                &sky,
+                &w.level.weather,
+                Some(&w.entities),
+                local,
+                chunks,
+                &mut bolts,
+            );
         }
+        let mut bolt_splashes = Vec::new();
         for b in &bolts {
+            if let Some(splash) = b.tick.splash {
+                bolt_splashes.push(splash);
+            }
             if let Some((thunder, impact)) = b.tick.sounds {
                 use crate::entity::lightning as bolt;
                 if ruthenium_audio::trace() {
@@ -3385,15 +3418,58 @@ impl Game {
                 );
             }
         }
-        // `level.tick`: the world border, then the game time, the sky's flash; and the
-        // weather drawn.
+        // `level.tick`: the world border, then the game time, the sky's flash, the End's
+        // flash (`ClientLevel.java:306-327`), and the weather drawn.
         w.tick_time();
         self.lightning.level_tick();
         self.weather_look.tick(&w.level.weather);
+        self.tick_end_flash();
+        if !bolt_splashes.is_empty() {
+            // `Entity.doWaterSplashEffect` particles for bolts that entered water this tick.
+            self.particle_with(|p, world, _| {
+                let bubble = ruthenium_protocol::particle::Particle::simple(
+                    ruthenium_data::v26_3::registries::ParticleType::Bubble,
+                );
+                let splash_opt = ruthenium_protocol::particle::Particle::simple(
+                    ruthenium_data::v26_3::registries::ParticleType::Splash,
+                );
+                for s in &bolt_splashes {
+                    p.engine.add(world, &bubble, s.position, s.bubble_vel);
+                    p.engine.add(world, &splash_opt, s.position, s.splash_vel);
+                }
+            });
+        }
         // Then the particles, as `Minecraft.tick` has them after the level's tick.
         self.event_tick();
         self.particle_tick();
         self.connection.send(play::client_tick_end());
+    }
+
+    /// `ClientLevel.tick` (ClientLevel.java:310-327): advances the End's periodic sky
+    /// flash on the dimension's default clock and schedules `minecraft:weather.end_flash`
+    /// delayed by 30 ticks when a flash begins.
+    fn tick_end_flash(&mut self) {
+        let Some(w) = &mut self.world else {
+            return;
+        };
+        let clock_time = w.default_clock_time();
+        let Some(end_flash) = &mut w.end_flash else {
+            return;
+        };
+        end_flash.tick(clock_time);
+        // Ruthenium has no credits/WinScreen yet (ClientLevel.java:312).
+        if end_flash.flash_started_this_tick() {
+            let (x_angle, y_angle) = (end_flash.x_angle(), end_flash.y_angle());
+            let camera = w.player.eye_position();
+            self.sounds.directional_delayed(
+                crate::weather::END_FLASH_SOUND,
+                ruthenium_audio::SoundSource::Weather,
+                camera,
+                x_angle,
+                y_angle,
+                crate::weather::END_FLASH_SOUND_DELAY,
+            );
+        }
     }
 
     /// The packets every phase handles alike. `cookie` and `pong` build the phase's
@@ -3655,6 +3731,10 @@ impl Game {
                     w.dimension = spawn.dimension.clone();
                     w.dimension_name = Arc::from(spawn.dimension.as_str());
                     w.environment = environment;
+                    w.end_flash = w
+                        .environment
+                        .has_end_flashes()
+                        .then(crate::weather::EndFlashState::new);
                     // A new `ClientLevel`, with a new `TickRateManager` (the server sends
                     // its state again: `PlayerList.sendLevelInfo`, PlayerList.java:667).
                     w.tick_rate_manager = clock::TickRateManager::default();
@@ -7222,7 +7302,7 @@ mod tests {
             let mut b = Bolt::new(bolt_seed(id as u128, id));
             let (mut time, mut out) = (0, Vec::new());
             loop {
-                let t = b.tick(false);
+                let t = b.tick(false, false, [0.0; 3], [0.0; 3]);
                 if t.flash {
                     time = 2;
                 }
@@ -7271,6 +7351,81 @@ mod tests {
             r.frame(50);
         }
         run(&mut r, 902, true);
+    }
+
+    #[test]
+    fn end_flash_ticks_sounds_and_publishes_with_boss_world_fog() {
+        let mut r = rig(None);
+        // Add an End dimension type with skybox="end" and default_clock="minecraft:the_end".
+        let mut end_dim = Compound::new();
+        end_dim.put("min_y", Tag::Int(0));
+        end_dim.put("height", Tag::Int(256));
+        end_dim.put("has_skylight", Tag::Byte(0));
+        end_dim.put("has_ceiling", Tag::Byte(0));
+        end_dim.put("ambient_light", Tag::Float(0.25));
+        end_dim.put("skybox", Tag::String("end".into()));
+        end_dim.put("default_clock", Tag::String("minecraft:the_end".into()));
+        r.game.configured.registries[0]
+            .1
+            .push(entry("minecraft:the_end", Some(Tag::Compound(end_dim))));
+        // In the overworld: no End flash state.
+        r.packet(login());
+        assert_eq!(r.frame(50).end_flash, None);
+        assert!(!r.frame(50).boss_world_fog);
+
+        // Respawn into the End (dimension_type id 2, world clock id 1 is minecraft:the_end).
+        r.packet(play::Clientbound::Respawn {
+            spawn: Box::new(spawn(2, "minecraft:the_end")),
+            data_to_keep: 0,
+        });
+        // Advance the End's default clock into interval 1 where a flash occurs.
+        r.packet(play::Clientbound::SetTime {
+            game_time: 600,
+            clocks: vec![(
+                1,
+                ClockState {
+                    total_ticks: 600,
+                    partial_tick: 0.0,
+                    rate: 1.0,
+                },
+            )],
+        });
+        let mut saw_positive = false;
+        for _ in 0..400 {
+            let f = r.frame(50);
+            let ef = f.end_flash.expect("End dimension publishes end_flash");
+            if ef.intensity > 0.0 {
+                saw_positive = true;
+                break;
+            }
+        }
+        assert!(saw_positive, "End flash should brighten during interval 1");
+        assert!(
+            r.game
+                .sounds
+                .local_played
+                .iter()
+                .any(|s| s == crate::weather::END_FLASH_SOUND),
+            "expected End flash sound to be scheduled: {:?}",
+            r.game.sounds.local_played
+        );
+        // Boss bar with create_world_fog flag (bit 2 = 4) sets `frame.boss_world_fog`.
+        r.packet(play::Clientbound::BossEvent {
+            id: 77,
+            event: play::BossEvent::Add {
+                name: Tag::String("Dragon".into()),
+                progress: 1.0,
+                color: 0,
+                overlay: 0,
+                flags: 4,
+            },
+        });
+        assert!(r.frame(50).boss_world_fog);
+        r.packet(play::Clientbound::BossEvent {
+            id: 77,
+            event: play::BossEvent::Remove,
+        });
+        assert!(!r.frame(50).boss_world_fog);
     }
 
     #[test]

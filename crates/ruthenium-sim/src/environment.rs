@@ -106,6 +106,14 @@ pub struct Environment {
     pub biomes: Vec<BiomeLook>,
 }
 
+impl Environment {
+    /// `DimensionType.hasEndFlashes` (DimensionType.java:125-127): whether End flashes
+    /// run in this dimension (`skybox == END`).
+    pub fn has_end_flashes(&self) -> bool {
+        self.skybox.trim_start_matches("minecraft:") == "end"
+    }
+}
+
 /// An NBT value as the JSON its file would hold. Bytes become numbers, so a boolean
 /// the server sent reads 0 or 1 where a file says false or true: [`truthy`] reads both.
 pub fn nbt_to_json(tag: &Tag) -> Value {

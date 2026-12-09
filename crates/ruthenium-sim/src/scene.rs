@@ -752,6 +752,11 @@ pub struct Frame {
     pub sky_flash: i32,
     /// The lightning bolts to draw: the level's and the drawn storm's own.
     pub bolts: Vec<crate::entity::lightning::BoltRecord>,
+    /// The End's flash as of this tick (`EndFlashState`, EndFlashState.java:6-61),
+    /// present when `environment.has_end_flashes()` (`DimensionType.java:125-127`).
+    pub end_flash: Option<crate::weather::EndFlashSample>,
+    /// `BossHealthOverlay.shouldCreateWorldFog`: a boss bar asks for world fog.
+    pub boss_world_fog: bool,
     /// The effects of the entity the camera follows when it is not the player
     /// ([`Frame::camera_entity`]): what its fog and sky are seen by (`FogRenderer`
     /// reads the camera's entity), while the light map stays the player's. `None`: the
@@ -816,6 +821,8 @@ impl Frame {
             drawn_weather: None,
             sky_flash: 0,
             bolts: Vec::new(),
+            end_flash: None,
+            boss_world_fog: false,
             camera_sight: None,
             dimension,
             environment,

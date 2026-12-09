@@ -4268,7 +4268,7 @@ impl Entities {
             return;
         }
         if e.bolt.is_some() {
-            self.bolt_tick(id);
+            self.bolt_tick(id, cx.env);
             return;
         }
         if let Some(kind) = e.info.loose {

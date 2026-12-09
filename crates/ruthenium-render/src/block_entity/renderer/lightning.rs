@@ -13,6 +13,27 @@ pub const BOLT_COLOUR: [f32; 4] = [0.45, 0.45, 0.5, 0.3];
 /// How far a bolt is drawn from, times the view scale.
 pub const BOLT_REACH: f64 = 64.0;
 
+/// Packs an RGBA float colour into `u32` (little-endian RGBA for `unpackUnorm4x8`),
+/// rounding each channel's 255ths down as `ARGB.colorFromFloat` does.
+pub fn pack_bolt_colour(colour: [f32; 4]) -> u32 {
+    let [r, g, b, a] = colour.map(|c| (c * 255.0).floor() as u32);
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+/// Whether a bolt at `bolt` is within draw reach of `camera`
+/// (`LightningBolt.shouldRenderAtSqrDistance`, LightningBolt.java:240-243):
+/// strictly less than `(64.0 * view_scale)^2` in squared 3D distance.
+pub fn bolt_in_reach(bolt: [f64; 3], camera: [f64; 3], view_scale: f64) -> bool {
+    let reach = BOLT_REACH * view_scale;
+    let away: f64 = (0..3)
+        .map(|i| {
+            let d = bolt[i] - camera[i];
+            d * d
+        })
+        .sum();
+    !away.is_nan() && away < reach * reach
+}
+
 /// The quads of a bolt drawn by `seed`, from its feet, as `submit` gives them (each its
 /// four corners in order), into `out`.
 pub fn bolt_quads(seed: i64, out: &mut Vec<[[f32; 3]; 4]>) {
@@ -130,5 +151,46 @@ mod tests {
             bolt_quads(seed, &mut quads);
             assert_eq!((quads.len() * 4, fnv(&quads)), (count, hash), "case {case}");
         }
+    }
+
+    #[test]
+    fn bolt_colour_packs_with_floor_per_channel() {
+        // `(0.45, 0.45, 0.5, 0.3)` * 255 = (114.75, 114.75, 127.5, 76.5) -> floor = (114, 114, 127, 76).
+        let packed = pack_bolt_colour(BOLT_COLOUR);
+        let [r, g, b, a] = packed.to_le_bytes();
+        assert_eq!([r, g, b, a], [114, 114, 127, 76]);
+        assert_eq!(packed, 0x4c7f_7272);
+        assert_eq!(pack_bolt_colour([0.0, 0.0, 0.0, 0.0]), 0);
+        assert_eq!(pack_bolt_colour([1.0, 1.0, 1.0, 1.0]), 0xffff_ffff);
+    }
+
+    #[test]
+    fn bolt_draw_reach_scales_with_entity_view_scale() {
+        let cam = [10.0, 64.0, -20.0];
+        // Default view scale 1.0: cutoff strictly below 64 blocks.
+        assert!(bolt_in_reach([10.0, 64.0, -20.0], cam, 1.0));
+        assert!(bolt_in_reach([10.0 + 63.99, 64.0, -20.0], cam, 1.0));
+        assert!(!bolt_in_reach([10.0 + 64.0, 64.0, -20.0], cam, 1.0));
+        assert!(!bolt_in_reach([10.0 + 64.01, 64.0, -20.0], cam, 1.0));
+        // 3D Euclidean distance: 36^2 * 3 = 3888 < 4096, 37^2 * 3 = 4107 >= 4096.
+        assert!(bolt_in_reach(
+            [cam[0] + 36.0, cam[1] + 36.0, cam[2] + 36.0],
+            cam,
+            1.0
+        ));
+        assert!(!bolt_in_reach(
+            [cam[0] + 37.0, cam[1] + 37.0, cam[2] + 37.0],
+            cam,
+            1.0
+        ));
+        // Scaling by 0.5 halves reach to 32 blocks; scaling by 2.0 doubles reach to 128 blocks.
+        assert!(bolt_in_reach([cam[0] + 31.99, cam[1], cam[2]], cam, 0.5));
+        assert!(!bolt_in_reach([cam[0] + 32.0, cam[1], cam[2]], cam, 0.5));
+        assert!(bolt_in_reach([cam[0] + 127.99, cam[1], cam[2]], cam, 2.0));
+        assert!(!bolt_in_reach([cam[0] + 128.0, cam[1], cam[2]], cam, 2.0));
+        // Zero view scale or NaN coordinates never draw.
+        assert!(!bolt_in_reach(cam, cam, 0.0));
+        assert!(!bolt_in_reach([f64::NAN, 64.0, 0.0], cam, 1.0));
+        assert!(!bolt_in_reach(cam, [0.0, f64::NAN, 0.0], 1.0));
     }
 }

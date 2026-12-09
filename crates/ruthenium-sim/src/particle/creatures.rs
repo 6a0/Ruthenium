@@ -1183,6 +1183,9 @@ impl Kind {
             "EndCrystal",
             "PrimedTnt",
             "AbstractMinecart",
+            // `LightningBolt`'s water splash runs in `entity::lightning::Bolt::tick` so it
+            // shares the bolt's own random (`Entity.baseTick` -> `doWaterSplashEffect`).
+            "LightningBolt",
         ]
         .iter()
         .any(|c| d.is(c));

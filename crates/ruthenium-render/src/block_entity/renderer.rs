@@ -5664,9 +5664,7 @@ impl BlockEntityRenderer {
             self.stats.overflowed += count as u64;
             return;
         };
-        // `ARGB.colorFromFloat`: each channel's 255ths, rounded down.
-        let [r, g, b, a] = lightning::BOLT_COLOUR.map(|c| (c * 255.0).floor() as u32);
-        let colour = r | (g << 8) | (b << 16) | (a << 24);
+        let colour = lightning::pack_bolt_colour(lightning::BOLT_COLOUR);
         for (corners, record) in self.bolt_quads[..count]
             .iter()
             .zip(bytes.as_chunks_mut::<LIT_QUAD_BYTES>().0)

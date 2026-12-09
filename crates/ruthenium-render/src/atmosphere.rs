@@ -29,7 +29,7 @@ use ruthenium_sim::player::Pose;
 use ruthenium_sim::scene::{ClockSample, Frame, Scene};
 
 use crate::clouds::CloudLook;
-use crate::sky::{OverworldSky, Sky};
+use crate::sky::{EndFlashSky, EndSky, OverworldSky, Sky};
 use crate::terrain::{CameraPose, LightmapInputs};
 
 /// Degrees to radians, as the game's single-precision constant.
@@ -788,8 +788,22 @@ impl Atmosphere {
             // `LightmapRenderStateExtractor.extract`, at the frame that follows a tick.
             let darkness =
                 player.sight.darkness.map_or(0.0, |b| b.at(partial)) * options.darkness_effects;
+            // `LightmapRenderStateExtractor.java:56-64`: End flash raises `sky_factor`
+            // (a third as much under a boss bar that creates world fog) unless flashes
+            // are hidden.
+            let mut sky_factor = float(read(Attribute::SkyLightFactor));
+            if let Some(flash) = frame.end_flash
+                && !options.hide_lightning_flashes
+            {
+                let intensity = flash.intensity(partial);
+                sky_factor += if frame.boss_world_fog {
+                    intensity / 3.0
+                } else {
+                    intensity
+                };
+            }
             self.lightmap = LightmapInputs {
-                sky_factor: float(read(Attribute::SkyLightFactor)),
+                sky_factor,
                 block_factor: 1.4 + if options.flicker { self.flicker } else { 0.0 },
                 block_light_tint: rgb(read(Attribute::BlockLightTint)),
                 sky_light_color: rgb(read(Attribute::SkyLightColor)),
@@ -879,7 +893,13 @@ impl Atmosphere {
         let sky = match environment.skybox.trim_start_matches("minecraft:") {
             _ if medium.hides_sky() || seen_by.hides_sky() => Sky::None,
             "none" => Sky::None,
-            "end" => Sky::End,
+            "end" => Sky::End(EndSky {
+                flash: frame.end_flash.map(|f| EndFlashSky {
+                    intensity: f.intensity(partial),
+                    x_angle: f.x_angle,
+                    y_angle: f.y_angle,
+                }),
+            }),
             _ => {
                 // The horizon: the sea's level, or a flat world's floor.
                 let horizon = if dims.flat {
@@ -1599,6 +1619,63 @@ mod tests {
             ..options
         };
         assert_eq!(drawn_with(&env, midnight, hidden, flash), dark);
+    }
+
+    #[test]
+    fn end_flash_brightens_lightmap_and_draws_sky_quad() {
+        use ruthenium_sim::weather::EndFlashSample;
+        let mut env = (*day_and_night(false)).clone();
+        env.skybox = "minecraft:end".into();
+        let env = Arc::new(env);
+        let options = AtmosphereOptions::default();
+        let sample = EndFlashSample {
+            old_intensity: 0.6,
+            intensity: 0.9,
+            x_angle: -30.0,
+            y_angle: 45.0,
+        };
+        let base = drawn_with(&env, 600, options, |_| {});
+        let flashed = drawn_with(&env, 600, options, |f| f.end_flash = Some(sample));
+        let boss_fog = drawn_with(&env, 600, options, |f| {
+            f.end_flash = Some(sample);
+            f.boss_world_fog = true;
+        });
+        let hidden = drawn_with(
+            &env,
+            600,
+            AtmosphereOptions {
+                hide_lightning_flashes: true,
+                ..options
+            },
+            |f| f.end_flash = Some(sample),
+        );
+        // `drawn_with` samples at partial = 0.0 (`old_intensity == 0.6`) or 1.0 (`intensity == 0.9`);
+        // verify the exact delta against `sample.intensity`!
+        let delta_full = flashed.lightmap.sky_factor - base.lightmap.sky_factor;
+        let delta_boss = boss_fog.lightmap.sky_factor - base.lightmap.sky_factor;
+        assert!(
+            delta_full > 0.5,
+            "expected End flash sky_factor boost, got {delta_full}"
+        );
+        assert!(
+            (delta_boss - delta_full / 3.0).abs() < 1e-5,
+            "boss world fog should divide boost by 3: full={delta_full}, boss={delta_boss}"
+        );
+        // `hide_lightning_flashes` suppresses the lightmap contribution (`LightmapRenderStateExtractor.java:57`),
+        // while `Sky::End` still carries the flash quad (`SkyRenderer.java:108-113, 140-143`).
+        assert_eq!(hidden.lightmap.sky_factor, base.lightmap.sky_factor);
+        match (flashed.sky, hidden.sky) {
+            (Sky::End(a), Sky::End(b)) => {
+                let fa = a.flash.expect("sky flash present");
+                let fb = b
+                    .flash
+                    .expect("sky flash stays under hide_lightning_flashes");
+                assert_eq!(fa, fb);
+                assert_eq!((fa.x_angle, fa.y_angle), (-30.0, 45.0));
+                assert!((fa.intensity - delta_full).abs() < 1e-5);
+            }
+            other => panic!("expected End sky: {other:?}"),
+        }
     }
 
     #[test]

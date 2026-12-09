@@ -914,6 +914,11 @@ impl Engine {
         self.listener.load().map_or([0.0; 3], |l| l.position)
     }
 
+    /// Where the listener is now, if a listener has been placed yet.
+    pub fn listener_if_set(&self) -> Option<[f32; 3]> {
+        self.listener.load().map(|l| l.position)
+    }
+
     /// `updateCategoryVolume`: a category's gain (0 to 1) on top of its slider; its
     /// playing sounds take it at once.
     pub fn music_set_category_gain(&mut self, source: SoundSource, gain: f32) {
