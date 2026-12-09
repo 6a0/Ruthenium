@@ -2024,6 +2024,7 @@ impl Game {
         let (hud, hardcore) = (&self.hud, self.hardcore);
         let reduced_debug_info = self.reduced_debug_info;
         let server_policy = &self.server_policy;
+        let item_tags = &self.item_tags;
         // (Frozen while a step runs too, and stepping: the debug screen's "frozen -
         // stepping", DebugEntryTps.java:31-33.)
         let rates = &w.tick_rate_manager;
@@ -2168,7 +2169,8 @@ impl Game {
                         )));
                     }
                 }
-                f.hud.fill(hud, p, hardcore, left_handed, target_alive);
+                f.hud
+                    .fill(hud, p, hardcore, left_handed, target_alive, item_tags);
                 f.hud.first_person = camera_type.is_first_person();
                 f.hud.camera_front = camera_type.is_mirrored();
                 f.hud.ping = ping;
@@ -2176,12 +2178,18 @@ impl Game {
                 f.hud.reduced_debug_info = reduced_debug_info;
                 f.hud.server_policy = server_policy.clone();
                 f.hud.biome = w.level.biome_id(p.position.map(|v| v.floor() as i32));
-                // (`getVehicleMaxHearts`: a living vehicle under 1.5 health has none; not
-                // told apart here.)
-                f.hud.vehicle_hearts = p
+                // `getPlayerVehicleWithHealth`: what the player rides, if it is alive (its
+                // max health is a mob's; an avatar or an armour stand has the default 20).
+                let vehicle = p
                     .riding
                     .as_ref()
-                    .is_some_and(|r| w.entities.get(r.vehicle).is_some_and(|e| e.info.living));
+                    .and_then(|r| w.entities.get(r.vehicle))
+                    .filter(|e| e.info.living);
+                (f.hud.vehicle_health, f.hud.vehicle_max_health) = vehicle
+                    .map_or((0.0, 0.0), |e| {
+                        (e.health, e.mob.as_ref().map_or(20.0, |m| m.max_health))
+                    });
+                f.hud.vehicle_hearts = f.hud.vehicle_max_hearts() > 0;
                 f.hud.tps = tps;
                 f.hud.precise_ping = precise_ping;
                 hud_text.fill(

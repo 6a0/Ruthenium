@@ -300,6 +300,13 @@ pub struct HudRecord {
     /// The player rides something alive, whose hearts take the food's place
     /// (`Hud.getVehicleMaxHearts` above 0: `Hud.java:747`, `:804-809`).
     pub vehicle_hearts: bool,
+    /// What the player rides that is alive: its health and its `max_health` (0 when it
+    /// rides nothing alive).
+    pub vehicle_health: f32,
+    pub vehicle_max_health: f32,
+    /// A press of use would be taken by the main hand's item before the off hand's is
+    /// tried, looking at nothing ([`crate::interact::saturation_main_hand_takes_use`]).
+    pub main_hand_uses: bool,
     pub air: i32,
     pub max_air: i32,
     pub eye_in_water: bool,
@@ -371,6 +378,9 @@ impl Default for HudRecord {
             food: 0,
             saturation: 0.0,
             vehicle_hearts: false,
+            vehicle_health: 0.0,
+            vehicle_max_health: 0.0,
+            main_hand_uses: false,
             air: MAX_AIR,
             max_air: MAX_AIR,
             eye_in_water: false,
@@ -405,6 +415,15 @@ impl Default for HudRecord {
 }
 
 impl HudRecord {
+    /// `Hud.getVehicleMaxHearts` (`Hud.java:747`): how many hearts the mount shows, at
+    /// most thirty; none for one under 1.5 health at most, or nothing alive.
+    pub fn vehicle_max_hearts(&self) -> i32 {
+        if self.vehicle_max_health <= 0.0 {
+            return 0;
+        }
+        ((self.vehicle_max_health + 0.5) as i32 / 2).min(30)
+    }
+
     /// `Player.getXpNeededForNextLevel`.
     pub fn experience_needed(&self) -> i32 {
         let level = self.experience_level;
@@ -419,6 +438,7 @@ impl HudRecord {
 
     /// Takes in the player and the HUD's state as a tick left them. `target_alive` is
     /// the frame's: whether the crosshair is on something alive within the held item's reach.
+    /// `item_tags`: the server's (`#minecraft:arrows` counts a bow's arrows).
     pub fn fill(
         &mut self,
         state: &HudState,
@@ -426,6 +446,7 @@ impl HudRecord {
         hardcore: bool,
         left_handed: bool,
         target_alive: bool,
+        item_tags: &crate::item::ItemTags,
     ) {
         use ruthenium_protocol::packets::play;
         let p = player;
@@ -481,7 +502,8 @@ impl HudRecord {
             p.inventory.hand(crate::inventory::Hand::Main),
             p.inventory.hand(crate::inventory::Hand::Off),
         ];
-        self.held_counts = held.map(|h| held_count(&p.inventory, h));
+        self.held_counts = held.map(|h| held_count(&p.inventory, h, item_tags));
+        self.main_hand_uses = crate::interact::saturation_main_hand_takes_use(p);
         self.attack_strength = p.attack_strength_scale(0.0);
         self.attack_delay = p.attack_strength_delay();
         self.target_alive = target_alive;
@@ -515,7 +537,7 @@ impl HudRecord {
             if stack.is_empty() {
                 continue;
             }
-            if let Some(i) = kit_index(stack.c.name) {
+            if let Some(i) = kit_index(stack, item_tags) {
                 self.kit[i].count += stack.count;
                 if !kit_found[i] {
                     kit_found[i] = true;
@@ -533,25 +555,44 @@ impl HudRecord {
     }
 }
 
-/// Which slot in [`KIT_ITEMS`] an item registry name belongs to, if any.
-fn kit_index(name: &str) -> Option<usize> {
-    if ARROWS.contains(&name) {
+/// Which slot in [`KIT_ITEMS`] a stack belongs to, if any.
+fn kit_index(stack: &Stack, item_tags: &crate::item::ItemTags) -> Option<usize> {
+    if status_is_arrow(stack, item_tags) {
         return Some(11);
     }
-    KIT_ITEMS[..11].iter().position(|&(id, _)| id == name)
+    KIT_ITEMS[..11]
+        .iter()
+        .position(|&(id, _)| id == stack.c.name)
 }
 
-/// The item tag `#minecraft:arrows` (`data/minecraft/tags/item/arrows.json`).
+/// The item tag `#minecraft:arrows`.
+const ARROWS_TAG: &str = "minecraft:arrows";
+/// What it holds in vanilla's data pack (`data/minecraft/tags/item/arrows.json`): only
+/// until the server has sent its tags.
 const ARROWS: [&str; 3] = [
     "minecraft:arrow",
     "minecraft:tipped_arrow",
     "minecraft:spectral_arrow",
 ];
 
+/// `stack.is(ItemTags.ARROWS)` (`ProjectileWeaponItem.ARROW_ONLY`), by the server's tag
+/// (a data pack may change it), or vanilla's own list while the server has sent none.
+fn status_is_arrow(stack: &Stack, item_tags: &crate::item::ItemTags) -> bool {
+    if item_tags.knows(ARROWS_TAG) {
+        item_tags.is(stack, ARROWS_TAG)
+    } else {
+        !stack.is_empty() && ARROWS.contains(&stack.c.name)
+    }
+}
+
 /// How many of what `held` is the inventory has (`Inventory.countItem`); for a bow or a
 /// crossbow, how many arrows (`BowItem.java:107`, `CrossbowItem.java:60`); nothing for
 /// an empty hand.
-fn held_count(inventory: &crate::inventory::Inventory, held: &Stack) -> i32 {
+fn held_count(
+    inventory: &crate::inventory::Inventory,
+    held: &Stack,
+    item_tags: &crate::item::ItemTags,
+) -> i32 {
     if held.is_empty() {
         return 0;
     }
@@ -560,7 +601,7 @@ fn held_count(inventory: &crate::inventory::Inventory, held: &Stack) -> i32 {
         .map(|i| inventory.get(i))
         .filter(|s| {
             if weapon {
-                !s.is_empty() && ARROWS.contains(&s.c.name)
+                status_is_arrow(s, item_tags)
             } else {
                 s.same_item(held)
             }
@@ -645,7 +686,7 @@ mod tests {
         let mut p = LocalPlayer::new();
         let mut record = HudRecord::default();
         let mut shows = |hud: &HudState, p: &LocalPlayer| {
-            record.fill(hud, p, false, false, false);
+            record.fill(hud, p, false, false, false, &crate::item::ItemTags::new());
             (record.ticks, hud.highlight())
         };
         let stack = |identity, item, added: Vec<(i32, Component)>| Stack {
@@ -697,10 +738,27 @@ mod tests {
         hud.slot_set(0, &Stack::empty(), &stack(5, 5, Vec::new()));
         hud.tick(&p);
         hud.tick(&p);
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         assert_eq!(record.pop[0], 3);
         assert_eq!(record.selected, 1);
         assert_eq!(record.slots[0].item, 6);
+    }
+
+    #[test]
+    fn a_mounts_hearts_are_its_health_halved_and_rounded_to_thirty_at_most() {
+        let hearts = |max| {
+            HudRecord {
+                vehicle_max_health: max,
+                ..HudRecord::default()
+            }
+            .vehicle_max_hearts()
+        };
+        // `Hud.getVehicleMaxHearts`: `(int)(maxHealth + 0.5f) / 2`, at most 30.
+        assert_eq!(hearts(0.0), 0);
+        assert_eq!(hearts(15.0), 7);
+        assert_eq!(hearts(15.5), 8);
+        assert_eq!(hearts(53.0), 26);
+        assert_eq!(hearts(100.0), 30);
     }
 
     #[test]
@@ -720,7 +778,7 @@ mod tests {
         let mut p = LocalPlayer::new();
         let hud = HudState::default();
         let mut record = HudRecord::default();
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         assert_eq!(record.held_counts, [0, 0]);
         assert!(record.armour.iter().all(Stack::is_empty));
         // Stone in the hand and two more stacks of it; a helmet and boots worn.
@@ -731,20 +789,43 @@ mod tests {
         p.inventory.set(36, stack(5, 8, 1, "minecraft:iron_boots"));
         // A bow in the other hand, and arrows of every kind, and something else.
         p.inventory.set(40, stack(6, 9, 1, "minecraft:bow"));
-        p.inventory.set(5, stack(7, 10, 16, "minecraft:arrow"));
+        let id = |name| {
+            ruthenium_data::v26_3::registries::Item::from_name(name).map_or(0, |i| i.id() as i32)
+        };
         p.inventory
-            .set(6, stack(8, 11, 2, "minecraft:spectral_arrow"));
-        p.inventory
-            .set(7, stack(9, 12, 5, "minecraft:tipped_arrow"));
+            .set(5, stack(7, id("minecraft:arrow"), 16, "minecraft:arrow"));
+        p.inventory.set(
+            6,
+            stack(
+                8,
+                id("minecraft:spectral_arrow"),
+                2,
+                "minecraft:spectral_arrow",
+            ),
+        );
+        p.inventory.set(
+            7,
+            stack(9, id("minecraft:tipped_arrow"), 5, "minecraft:tipped_arrow"),
+        );
         p.inventory
             .set(8, stack(10, 13, 7, "minecraft:firework_rocket"));
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         assert_eq!(record.held_counts, [77, 23]);
+        // A server whose data pack leaves tipped arrows out of `#minecraft:arrows`.
+        let mut tags = crate::item::ItemTags::new();
+        tags.set(
+            "minecraft:arrows",
+            ["minecraft:arrow", "minecraft:spectral_arrow"],
+        );
+        record.fill(&hud, &p, false, false, false, &tags);
+        assert_eq!(record.held_counts, [77, 18]);
+        assert_eq!(record.kit[11].count, 18);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         let worn: Vec<i32> = record.armour.iter().map(|s| s.item).collect();
         assert_eq!(worn, [7, 0, 0, 8]);
         // An empty main hand counts nothing, though the inventory has empty slots.
         p.inventory.selected = 1;
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         assert_eq!(record.held_counts[0], 0);
     }
 
@@ -821,7 +902,7 @@ mod tests {
         p.cooldowns.add("custom:mystery", 40);
         p.cooldowns.add("minecraft:wind_charge", 0);
 
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
 
         // Zero-length cooldown excluded; sorted by (left asc, group asc).
         let summary: Vec<(&str, f32, f32)> = record
@@ -859,7 +940,7 @@ mod tests {
         for _ in 0..20 {
             p.cooldowns.tick();
         }
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         let groups: Vec<&str> = record
             .active_cooldowns
             .iter()
@@ -942,7 +1023,7 @@ mod tests {
         p.inventory
             .set(23, make(18, 1, 64, "minecraft:stone", None));
 
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
 
         let counts: [i32; KIT_COUNT] = record.kit.each_ref().map(|k| k.count);
         assert_eq!(counts, [3, 2, 32, 2, 64, 16, 64, 12, 24, 48, 16, 18]);
@@ -957,7 +1038,7 @@ mod tests {
         // Removing all splash potions clears count to 0 and stack to empty.
         p.inventory.set(2, Stack::empty());
         p.inventory.set(15, Stack::empty());
-        record.fill(&hud, &p, false, false, false);
+        record.fill(&hud, &p, false, false, false, &crate::item::ItemTags::new());
         assert_eq!(record.kit[1].count, 0);
         assert!(record.kit[1].stack.is_empty());
         // Other items remain intact.

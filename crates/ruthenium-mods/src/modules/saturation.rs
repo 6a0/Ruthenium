@@ -11,7 +11,7 @@
 use ruthenium_ui::hud::SaturationStyle;
 use ruthenium_ui::modern::Symbol;
 
-use super::{BACKGROUND, COLOUR, SHADOW, line};
+use super::{BACKGROUND, COLOUR, SHADOW, line, lines};
 use crate::module::{
     Category, Gate, HudCtx, HudModule, Nourishment, Painter, Policy, SettingDef, by_id, hidden,
 };
@@ -60,8 +60,8 @@ impl HudModule for Saturation {
     }
     fn default_placement(&self) -> Placement {
         // Right of the food row, level with it (the row ends 91 units right of the
-        // middle; the longer line, 150 units, clears it): out of the way of the held
-        // item's name and the action bar above the row.
+        // middle; a line of 150 units would clear it, the readout is half that): out of
+        // the way of the held item's name and the action bar above the row.
         Placement::new(Anchor::Bottom, 170.0, -28.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
@@ -103,11 +103,7 @@ impl HudModule for Saturation {
             food: 17,
             saturation: 7.2,
         }))?;
-        let text = if readout == 1 {
-            format!("Saturation {:.1}", n.saturation)
-        } else {
-            format!("Food {} | Saturation {:.1}", n.food, n.saturation)
-        };
+        let saturation = format!("Saturation {:.1}", n.saturation);
         let look = [BACKGROUND, SHADOW, COLOUR];
         let look: [usize; 3] = std::array::from_fn(|k| {
             values
@@ -115,7 +111,13 @@ impl HudModule for Saturation {
                 .copied()
                 .unwrap_or(look[k].default)
         });
-        Some(line(p, &text, &look))
+        if readout == 1 {
+            return Some(line(p, &saturation, &look));
+        }
+        // The food over it, not beside it: no wider than the saturation alone, so it
+        // stays clear of the food row wherever that does (a narrow GUI, as 1920 by 1080
+        // at a GUI scale of 4, put one line of both over the row).
+        Some(lines(p, &[format!("Food {}", n.food), saturation], &look))
     }
 }
 
@@ -184,7 +186,14 @@ mod tests {
         assert_eq!(texts, ["Saturation 3.2"]);
         assert_eq!(size, Some([6.0 * 14.0 + 6.0, 12.0]));
         values[SATURATION_READOUT] = 2;
-        assert_eq!(drawn(&fed, &values).1, ["Food 14 | Saturation 3.2"]);
+        // With the food over it, no wider.
+        assert_eq!(
+            drawn(&fed, &values),
+            (
+                Some([6.0 * 14.0 + 6.0, 21.0]),
+                vec!["Food 14".to_owned(), "Saturation 3.2".to_owned()]
+            )
+        );
         values[SATURATION_READOUT] = 0;
         assert_eq!(drawn(&fed, &values), (None, vec![]));
         values[SATURATION_READOUT] = 2;
@@ -195,7 +204,7 @@ mod tests {
             preview: true,
             ..none
         };
-        assert_eq!(drawn(&editing, &values).1, ["Food 17 | Saturation 7.2"]);
+        assert_eq!(drawn(&editing, &values).1, ["Food 17", "Saturation 7.2"]);
     }
 
     #[test]

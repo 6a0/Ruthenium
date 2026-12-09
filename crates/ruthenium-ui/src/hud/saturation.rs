@@ -118,8 +118,7 @@ pub(super) struct SaturationPlan {
 }
 
 /// What the module marks this frame, `None` while it is off. Not while the player rides
-/// something alive: vanilla draws its hearts in the food's place then
-/// (`Hud.java:804-809`; that is not drawn here yet, the row is, unmarked).
+/// something alive: its hearts take the food's place then (`Hud.java:804-809`).
 pub(super) fn saturation_plan(
     style: Option<SaturationStyle>,
     h: &HudRecord,
@@ -143,16 +142,23 @@ pub(super) fn saturation_plan(
     })
 }
 
-/// The food the player would eat on using an item: the main hand's, else the off
-/// hand's, if it is eaten (`Consumable` with `FoodProperties`) and the player can eat it
-/// now (`Player.canEat`: hungry, or food that can always be eaten). A main hand that
-/// drinks or eats something else first is used instead (`Consumable.canConsume`); other
-/// uses of a main hand (a bow, a shield) are not looked at.
+/// The food the player would eat on using an item (`Minecraft.startUseItem`'s hands in
+/// order): the main hand's, else the off hand's, if it is eaten (`Consumable` with
+/// `FoodProperties`) and the player can eat it now (`Player.canEat`: hungry, or food
+/// that can always be eaten). A main hand that drinks or eats something else first is
+/// used instead (`Consumable.canConsume`), and so is one whose other use succeeds (a
+/// bow with arrows, a shield, a pearl: [`HudRecord::main_hand_uses`]).
 pub(super) fn saturation_held_food(h: &HudRecord) -> Option<Food> {
     let selected = usize::try_from(h.selected).unwrap_or(0).min(OFF_HAND - 1);
     for slot in [selected, OFF_HAND] {
         let stack = &h.slots[slot];
-        if stack.is_empty() || stack.c.consumable.is_none() {
+        if stack.is_empty() {
+            continue;
+        }
+        if stack.c.consumable.is_none() {
+            if slot == selected && h.main_hand_uses {
+                return None;
+            }
             continue;
         }
         match stack.c.food {
@@ -646,6 +652,13 @@ mod tests {
             }),
             ..steak
         };
+        assert_eq!(saturation_held_food(&hud), apple.c.food);
+        // Unless it takes the use itself (a bow with arrows, a shield): then nothing
+        // is eaten.
+        hud.main_hand_uses = true;
+        assert_eq!(saturation_held_food(&hud), None);
+        // (Said of the main hand: nothing in it, the off hand's food.)
+        hud.slots[3] = Stack::empty();
         assert_eq!(saturation_held_food(&hud), apple.c.food);
     }
 

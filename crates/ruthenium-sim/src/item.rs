@@ -1252,6 +1252,11 @@ impl ItemTags {
             .collect()
     }
 
+    /// Whether the server sent the tag `tag` (even with nothing in it).
+    pub fn knows(&self, tag: &str) -> bool {
+        self.all.contains_key(tag)
+    }
+
     /// Every tag's name.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.all.keys().map(String::as_str)

@@ -329,6 +329,8 @@ pub struct HudSprites {
     air: [SpriteInfo; 3],
     /// By kind, then by hardcore, half and blinking as bits 4, 2 and 1.
     hearts: [[SpriteInfo; 8]; 6],
+    /// A mount's: the container, full, half.
+    vehicle_hearts: [SpriteInfo; 3],
     experience_background: SpriteInfo,
     experience_progress: SpriteInfo,
     /// By the effect's registry id.
@@ -383,6 +385,8 @@ impl HudSprites {
             hearts: Heart::ALL.map(|kind| {
                 std::array::from_fn(|i| s(&kind.sprite(i & 4 != 0, i & 2 != 0, i & 1 != 0)))
             }),
+            vehicle_hearts: ["container", "full", "half"]
+                .map(|n| s(&format!("hud/heart/vehicle_{n}"))),
             experience_background: s("hud/experience_bar_background"),
             experience_progress: s("hud/experience_bar_progress"),
             effects: EFFECTS
@@ -727,6 +731,9 @@ impl HudLayout {
         }
         if view.hud.survival {
             self.player_health(sprites, view, health);
+        }
+        self.vehicle_health(sprites, view);
+        if view.hud.survival {
             self.experience(sprites, font, view);
         }
         let words = &mut Words {
@@ -1033,10 +1040,11 @@ impl HudLayout {
             }
         }
 
-        // extractFood. (A mount's hearts, which take its place, are not drawn yet.)
+        // extractFood, unless a mount's hearts take its place (`extractVehicleHealth`).
         let hungry = usize::from(has(HUNGER));
         let saturation = saturation::saturation_plan(v.options.saturation, h, v.partial);
-        for i in 0..10 {
+        let mount = h.vehicle_max_hearts();
+        for i in (0..10).filter(|_| mount == 0) {
             let mut y = base;
             if h.saturation <= 0.0 && h.ticks % (h.food * 3 + 1) == 0 {
                 y += random.next_int(3) - 1;
@@ -1057,11 +1065,13 @@ impl HudLayout {
             }
         }
 
-        // extractAirBubbles: a row above the food.
+        // extractAirBubbles: a row above the food, or above the mount's rows of hearts
+        // (`getAirBubbleYLine`).
         let max_air = h.max_air;
         let air = h.air.clamp(0, max_air);
         if h.eye_in_water || air < max_air {
-            let y = base - 10;
+            let rows = (mount as f32 / 10.0).ceil() as i32;
+            let y = base - 10 - (rows - 1).max(0) * 10;
             let bubble =
                 |offset: i32| ((((air + offset) * 10) as f32) / max_air as f32).ceil() as i32;
             let full = bubble(-2);
@@ -1083,6 +1093,34 @@ impl HudLayout {
                     self.over.blit(&s.air[2], t, x, y + wobble, 9, 9, WHITE);
                 }
             }
+        }
+    }
+
+    /// `extractVehicleHealth` (`Hud.java:996-1027`): the hearts of the mount the player
+    /// rides, in the food's place, ten a row going up, in any game mode.
+    fn vehicle_health(&mut self, s: &HudSprites, v: &HudView<'_>) {
+        let h = v.hud;
+        let mut hearts = h.vehicle_max_hearts();
+        let current = h.vehicle_health.ceil() as i32;
+        let (right, t) = (v.width / 2 + 91, s.texture);
+        let mut y = v.height - 39;
+        let mut base = 0;
+        while hearts > 0 {
+            let row = hearts.min(10);
+            hearts -= row;
+            for i in 0..row {
+                let x = right - i * 8 - 9;
+                let [container, full, half] = &s.vehicle_hearts;
+                self.over.blit(container, t, x, y, 9, 9, WHITE);
+                if i * 2 + 1 + base < current {
+                    self.over.blit(full, t, x, y, 9, 9, WHITE);
+                }
+                if i * 2 + 1 + base == current {
+                    self.over.blit(half, t, x, y, 9, 9, WHITE);
+                }
+            }
+            y -= 10;
+            base += 20;
         }
     }
 
@@ -1606,6 +1644,41 @@ mod tests {
     }
 
     #[test]
+    fn a_mounts_hearts_take_the_foods_place_in_rows_of_ten() {
+        // A horse of 53 health (26 hearts) at 25: twelve full, one half.
+        let hud = HudRecord {
+            vehicle_health: 25.0,
+            vehicle_max_health: 53.0,
+            air: 150,
+            eye_in_water: true,
+            ..survivor()
+        };
+        let l = lay(&hud);
+        assert!(l.of("hud/food").is_empty());
+        let count = |name: &str| l.of(name).iter().filter(|(n, _)| n == name).count();
+        assert_eq!(count("hud/heart/vehicle_container"), 26);
+        assert_eq!(count("hud/heart/vehicle_full"), 12);
+        assert_eq!(count("hud/heart/vehicle_half"), 1);
+        // Rows from the food's line up, right to left; the air above the last.
+        let rows: Vec<i32> = l
+            .of("hud/heart/vehicle_container")
+            .iter()
+            .map(|(_, at)| at[1])
+            .collect();
+        assert_eq!(rows.iter().filter(|y| **y == 201).count(), 10);
+        assert_eq!(rows.iter().filter(|y| **y == 181).count(), 6);
+        assert_eq!(l.of("hud/heart/vehicle_container")[0].1, [295, 201, 9, 9]);
+        assert!(l.of("hud/air").iter().all(|(_, at)| at[1] == 171));
+        // In creative too, without the player's own rows.
+        let creative = lay(&HudRecord {
+            survival: false,
+            ..hud
+        });
+        assert_eq!(creative.of("hud/heart/vehicle_container").len(), 26);
+        assert!(creative.of("hud/heart/container").is_empty());
+    }
+
+    #[test]
     fn hearts_blink_at_a_hurt_whose_health_came_before_set_health() {
         // Live on vanilla and Paper (2026-11-28): after `/damage` (and a player's hit)
         // the lower health comes first in the player's entity data, then the damage
@@ -1620,7 +1693,14 @@ mod tests {
         let mut record = HudRecord::default();
         let mut show = |p: &LocalPlayer, state: &mut HudState, millis: i64| {
             state.tick(p);
-            record.fill(state, p, false, false, false);
+            record.fill(
+                state,
+                p,
+                false,
+                false,
+                false,
+                &ruthenium_sim::item::ItemTags::new(),
+            );
             record.survival = true;
             lay_with(&record, &mut health, millis, HudOptions::default())
                 .of("hud/heart/container")

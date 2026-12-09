@@ -4684,7 +4684,14 @@ mod tests {
         p.attributes.get_mut("minecraft:armor").unwrap().base = 7.0;
         p.attributes.get_mut("minecraft:max_health").unwrap().base = 30.0;
         let mut record = crate::hud::HudRecord::default();
-        record.fill(&crate::hud::HudState::default(), &p, true, false, false);
+        record.fill(
+            &crate::hud::HudState::default(),
+            &p,
+            true,
+            false,
+            false,
+            &crate::item::ItemTags::new(),
+        );
         assert_eq!((record.armor, record.max_health), (7, 30.0));
         assert!(record.survival && record.hardcore && !record.spectator);
     }

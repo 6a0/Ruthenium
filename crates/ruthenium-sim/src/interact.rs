@@ -1054,6 +1054,56 @@ fn stack_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> Outcome {
     result
 }
 
+/// Whether a press of use (`Minecraft.startUseItem`, `Minecraft.java:1691`) would be
+/// taken by the main hand's `useItem` (`item_use`'s outcome a success), so that the off
+/// hand is not tried: for the Saturation module's Held Food. It does not change the
+/// player. What depends on where the player looks is taken as looking at nothing: a
+/// block or an entity in reach (a block item placed, an animal fed), a bucket's, a
+/// boat's or a bottle's ray, an ender eye at a portal frame, a riptide trident's water
+/// or rain.
+pub fn saturation_main_hand_takes_use(p: &LocalPlayer) -> bool {
+    let stack = p.hand(Hand::Main);
+    if stack.is_empty() || p.game_type() == play::SPECTATOR || p.cooldowns.is_on_cooldown(stack) {
+        return false;
+    }
+    let infinite = p.infinite_materials();
+    match stack.c.class {
+        // `plain_use`.
+        Class::Plain => {
+            if stack.c.consumable.is_some() {
+                return stack.c.food.is_none_or(|f| p.can_eat(f.can_always_eat));
+            }
+            if let Some(e) = stack.c.equippable
+                && e.swappable
+            {
+                let worn = p.inventory.get(p.inventory.slot_of(e.slot));
+                return !stack.same_item_same_components(worn);
+            }
+            stack.c.blocks_attacks || stack.c.spear.is_some()
+        }
+        Class::Bow => infinite || projectile(&p.inventory, stack).is_some(),
+        Class::Crossbow => stack.c.charged || infinite || projectile(&p.inventory, stack).is_some(),
+        Class::Trident => !stack.next_damage_will_break() && stack.c.spin_attack_strength <= 0.0,
+        Class::Instrument => stack.c.instrument.is_some(),
+        Class::Bundle
+        | Class::Spyglass
+        | Class::Throwable
+        | Class::EnderEye
+        | Class::FishingRod
+        | Class::Book
+        | Class::EmptyMap => true,
+        Class::FireworkRocket => p.fall_flying(),
+        Class::KnowledgeBook
+        | Class::FoodOnAStick
+        | Class::Unknown
+        | Class::PlaceOnWater
+        | Class::Bucket
+        | Class::Boat
+        | Class::SpawnEgg
+        | Class::Bottle => false,
+    }
+}
+
 /// `Item.use` and its overrides, on the client: the outcome and the stack the hand
 /// holds afterwards when it is a new one.
 fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Option<Stack>) {
@@ -1348,6 +1398,54 @@ mod tests {
         let mut parts = [[0.5, 30.0, 0.5]; 8];
         parts[0] = head;
         f.entities.place_dragon_parts(20, parts);
+    }
+
+    /// What the main hand takes a use for, looking at nothing: the Saturation module's
+    /// Held Food eats from the off hand only when it does not.
+    #[test]
+    fn the_main_hand_takes_a_use_when_its_item_would() {
+        use super::saturation_main_hand_takes_use as takes;
+        let Some(mut f) = Fixture::new() else {
+            return;
+        };
+        f.player.food = 20;
+        assert!(!takes(&f.player), "nothing held");
+        // A bow with nothing to shoot, then with arrows in the other hand.
+        f.hold(Hand::Main, "minecraft:bow", 1);
+        assert!(!takes(&f.player));
+        f.hold(Hand::Off, "minecraft:arrow", 5);
+        assert!(takes(&f.player));
+        f.hold(Hand::Off, "minecraft:bread", 5);
+        for (item, uses) in [
+            ("minecraft:shield", true),
+            ("minecraft:ender_pearl", true),
+            ("minecraft:potion", true),
+            ("minecraft:spyglass", true),
+            // Full: an apple is not eaten, a golden one always is.
+            ("minecraft:apple", false),
+            ("minecraft:golden_apple", true),
+            // Only where it is aimed.
+            ("minecraft:water_bucket", false),
+            ("minecraft:stone", false),
+            ("minecraft:wheat_seeds", false),
+        ] {
+            f.hold(Hand::Main, item, 1);
+            assert_eq!(takes(&f.player), uses, "{item}");
+        }
+        f.player.food = 10;
+        f.hold(Hand::Main, "minecraft:apple", 1);
+        assert!(takes(&f.player));
+        // A helmet goes on, unless the same one is worn.
+        f.hold(Hand::Main, "minecraft:iron_helmet", 1);
+        assert!(takes(&f.player));
+        let head = f.player.inventory.slot_of(crate::item::EquipmentSlot::Head);
+        let worn = f.stack("minecraft:iron_helmet", 1);
+        f.player.inventory.set(head, worn);
+        assert!(!takes(&f.player));
+        // A spectator uses nothing.
+        f.hold(Hand::Main, "minecraft:shield", 1);
+        f.player.set_game_type(play::SPECTATOR);
+        assert!(!takes(&f.player));
     }
 
     /// Hitting a dragon's part sends the attack for the part, by its own id; the part
