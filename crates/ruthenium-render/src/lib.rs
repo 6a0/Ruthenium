@@ -431,6 +431,8 @@ unsafe fn draw_world(
         // written; the texture is the renderer's own.
         unsafe { pass.draw(PipelineId::Gui.over_world().index(), &push, 6, 1) };
     }
+    // The debug screen's 3D crosshair, last of the world.
+    draw_marks(pass, frame_data, When::Last);
     // Glowing: the outline's picture over everything drawn of the world, the hands too
     // (`GameRenderer.render`: `blitEntityOutline` after `renderLevel`).
     if let Some(push) = outline {
@@ -729,6 +731,10 @@ pub struct Renderer {
     hitbox_style: Option<HitboxStyle>,
     /// F3 + G's chunk borders are drawn.
     chunk_borders: bool,
+    /// The debug screen's 3D crosshair is drawn.
+    debug_crosshair: bool,
+    /// The Block Overlay's fill tints each box alone (`--overlay-fill-each-box`).
+    overlay_fill_each_box: bool,
     /// F3 + F4's game mode switcher, while it is open over the world.
     game_mode_switcher: Option<ruthenium_ui::hud::GameModeSwitcherView>,
     /// Whether the player's own hands are drawn, and how its view moves with it.
@@ -902,6 +908,8 @@ impl Renderer {
             block_overlay: None,
             hitbox_style: None,
             chunk_borders: false,
+            debug_crosshair: false,
+            overlay_fill_each_box: false,
             game_mode_switcher: None,
             show_hand: true,
             view_options: ViewOptions::default(),
@@ -1141,6 +1149,7 @@ impl Renderer {
         marks.set_outline(self.block_outline);
         marks.set_high_contrast(self.high_contrast_outline);
         marks.set_overlay(self.block_overlay);
+        marks.fill_each_box_set(self.overlay_fill_each_box);
         self.marks = Some(marks);
         // Without its picture, water is in front of nothing.
         self.underwater = fresh.underwater;
@@ -1393,6 +1402,15 @@ impl Renderer {
         self.map_pictures = on;
     }
 
+    /// Whether the Block Overlay's fill tints each box of a shape alone, its inner faces
+    /// too (a development switch: the shape is tinted once unless said).
+    pub fn set_overlay_fill_each_box(&mut self, on: bool) {
+        self.overlay_fill_each_box = on;
+        if let Some(m) = &mut self.marks {
+            m.fill_each_box_set(on);
+        }
+    }
+
     /// Whether other players and mannequins are drawn (they are unless said otherwise).
     pub fn set_players(&mut self, on: bool) {
         self.show_players = on;
@@ -1463,6 +1481,13 @@ impl Renderer {
     /// Whether F3 + G's chunk borders are drawn (`DebugRenderer`'s `ChunkBorderRenderer`).
     pub fn set_chunk_borders(&mut self, on: bool) {
         self.chunk_borders = on;
+    }
+
+    /// The debug screen's 3D crosshair (`DebugScreenEntries.THREE_DIMENSIONAL_CROSSHAIR`
+    /// currently enabled, the camera in the eyes): drawn over the world while the HUD is
+    /// shown. Off unless said otherwise.
+    pub fn set_debug_crosshair(&mut self, on: bool) {
+        self.debug_crosshair = on;
     }
 
     /// F3 + F4's game mode switcher, drawn over the HUD while it is open.
@@ -2667,6 +2692,17 @@ impl Renderer {
                     b.gather(w.camera.position, forward, lines, on_top);
                 }
             });
+            // The debug screen's 3D crosshair, with the HUD (`!isHudHidden`).
+            let crosshair = w.hud.as_ref().filter(|_| self.debug_crosshair).map(|h| {
+                let scale = ruthenium_ui::scale::GuiScale::new(
+                    seen.size[0] as u32,
+                    seen.size[1] as u32,
+                    h.gui_scale,
+                    h.force_unicode,
+                );
+                (forward, scale.scale)
+            });
+            marks.debug_crosshair_set(crosshair);
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
         }
         if let (Some(w), Some(seen), Some(renderer), Some(models)) =

@@ -216,6 +216,8 @@ pub struct Options {
     pub block_entities: Option<bool>,
     /// Whether the maps a GUI shows are drawn (the default).
     pub map_pictures: Option<bool>,
+    /// The Block Overlay's fill tints each box of a shape alone (development).
+    pub overlay_fill_each_box: bool,
     pub players: Option<bool>,
     /// Whether dropped and thrown items, arrows, orbs and the like are drawn (the
     /// default).
@@ -353,6 +355,7 @@ impl Options {
             face_culling: None,
             block_entities: None,
             map_pictures: None,
+            overlay_fill_each_box: false,
             players: None,
             entities: None,
             gui_entities: None,
@@ -439,6 +442,7 @@ impl Options {
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
                 "--no-pipeline-cache" => o.pipeline_cache = false,
                 "--no-transfer-queue" => o.no_transfer_queue = true,
+                "--overlay-fill-each-box" => o.overlay_fill_each_box = true,
                 "--exercise-uploads" => o.exercise_uploads = true,
                 "--exercise-streaming" => o.exercise_streaming = true,
                 "--bench-out" => o.bench_out = Some(value("a file")?.into()),
@@ -1206,6 +1210,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.map_pictures {
         renderer.set_map_pictures(on);
+    }
+    if opts.overlay_fill_each_box {
+        renderer.set_overlay_fill_each_box(true);
     }
     if let Some(on) = opts.players {
         renderer.set_players(on);

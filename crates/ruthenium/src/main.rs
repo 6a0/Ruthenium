@@ -169,6 +169,9 @@ With no command, opens the game window. Options:
   --block-entities <on|off>
                          whether chests, shulker boxes, skulls and banners are drawn
                          (on, the default); off, to measure it against
+  --overlay-fill-each-box
+                         the Block Overlay's fill tints each box of a shape alone, the
+                         inner faces of stairs too (development: the old way)
   --map-pictures <on|off>
                          whether the maps a GUI shows (the cartography table's) are
                          drawn (on, the default); off, to measure it against

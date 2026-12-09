@@ -54,14 +54,18 @@ fn abgr(argb: u32) -> u32 {
 
 /// How the outline's edges are drawn, in order: a width and a colour for each time they
 /// are (with High Contrast Block Outlines, wide and black, then cyan; with the Block
-/// Overlay module, as it says, once or not at all).
+/// Overlay module, as it says, once or not at all). With both, the module's colour and
+/// width are the player's and stay; High Contrast adds its wide black under them, as
+/// much wider as the module's edges are (none under no edges).
 fn stroke_styles(
     width: f32,
     high_contrast: bool,
     overlay: Option<&BlockOverlay>,
 ) -> [Option<(f32, u32)>; 2] {
     if let Some(o) = overlay {
-        return [None, o.outline.map(|c| (width * o.width, abgr(c)))];
+        let under = (high_contrast && o.outline.is_some())
+            .then_some((UNDER_WIDTH * o.width, OUTLINE_UNDER));
+        return [under, o.outline.map(|c| (width * o.width, abgr(c)))];
     }
     let colour = if high_contrast {
         OUTLINE_HIGH_CONTRAST
@@ -126,6 +130,40 @@ pub(crate) enum When {
     BeforeTranslucent,
     /// After it: the outline of a block that is seen through.
     AfterTranslucent,
+    /// After everything of the world, the hands and the screen's effects: the debug
+    /// screen's 3D crosshair (`GameRenderer.renderLevel`'s last draw).
+    Last,
+}
+
+/// The debug screen's 3D crosshair (`DebugCrosshairRenderer`): the world's three axes
+/// from a point a block ahead of the eye (`translate(0, 0, -1)`, then the camera's turn,
+/// so the axes are the world's), as long as a hundredth of a block times the GUI scale:
+/// first all three black and 4 pixels wide, then over them east red, up green and south
+/// light blue, 2 pixels wide (`LINES`, then `LINES_DEPTH_BIAS`). `forward` is the
+/// direction the camera looks along.
+pub(crate) fn debug_crosshair_lines(
+    forward: [f32; 3],
+    gui_scale: u32,
+) -> [crate::hitboxes::ExtraLine; 6] {
+    let length = 0.01 * gui_scale as f32;
+    let axis = |i: usize| {
+        let mut to = forward;
+        to[i] += length;
+        [forward, to]
+    };
+    let line = |i: usize, width: f32, argb: u32| crate::hitboxes::ExtraLine {
+        ends: axis(i),
+        width,
+        abgr: abgr(argb),
+    };
+    [
+        line(0, 4.0, 0xFF00_0000),
+        line(1, 4.0, 0xFF00_0000),
+        line(2, 4.0, 0xFF00_0000),
+        line(0, 2.0, 0xFFFF_0000),
+        line(1, 2.0, 0xFF00_FF00),
+        line(2, 2.0, 0xFF7F_7FFF),
+    ]
 }
 
 /// What the last frame drew.
@@ -157,6 +195,11 @@ pub(crate) struct BlockMarks {
     /// World lines drawn over everything after the translucent terrain (F3 + G's
     /// section box, an always-on-top gizmo's).
     on_top_lines: Vec<crate::hitboxes::ExtraLine>,
+    /// The debug screen's 3D crosshair, while it shows ([`debug_crosshair_lines`]).
+    debug_crosshair: Option<[crate::hitboxes::ExtraLine; 6]>,
+    /// The Block Overlay's fill tints each box of a shape alone, its inner faces too (a
+    /// development switch: it tints the shape's surface once).
+    fill_each_box: bool,
     /// The boxes of its shape, each its two corners from the camera, while they are
     /// filled.
     boxes: Vec<[[f32; 3]; 2]>,
@@ -196,6 +239,8 @@ impl BlockMarks {
             lines: Vec::new(),
             extra_lines: Vec::new(),
             on_top_lines: Vec::new(),
+            debug_crosshair: None,
+            fill_each_box: false,
             boxes: Vec::new(),
             outline_translucent: false,
             width: 2.5,
@@ -233,6 +278,18 @@ impl BlockMarks {
     ) {
         self.on_top_lines.clear();
         gather(&mut self.extra_lines, &mut self.on_top_lines);
+    }
+
+    /// Whether the Block Overlay's fill tints each box of a shape alone, as before the
+    /// shape was tinted once (development: off unless said).
+    pub fn fill_each_box_set(&mut self, on: bool) {
+        self.fill_each_box = on;
+    }
+
+    /// The debug screen's 3D crosshair this frame: the camera's forward direction and
+    /// the GUI scale while it shows, else `None`.
+    pub fn debug_crosshair_set(&mut self, at: Option<([f32; 3], u32)>) {
+        self.debug_crosshair = at.map(|(forward, scale)| debug_crosshair_lines(forward, scale));
     }
 
     /// Mutable access to the extra depth-tested world lines for this frame.
@@ -390,6 +447,7 @@ impl BlockMarks {
             When::Solid => (Some(0), false),
             When::BeforeTranslucent => (Some(1), !late),
             When::AfterTranslucent => (None, late),
+            When::Last => (None, false),
         };
         let cracks = cracks.filter(|&of| !self.cracks[of].is_empty());
         let outline = outline && !(self.lines.is_empty() && self.boxes.is_empty());
@@ -422,7 +480,8 @@ impl BlockMarks {
     ) {
         let (cracks, outline, extra) = self.plan(when);
         let on_top = self.chunk_borders_on_top_at(when);
-        if cracks.is_none() && !outline && !extra && !on_top {
+        let crosshair = self.debug_crosshair.filter(|_| when == When::Last);
+        if cracks.is_none() && !outline && !extra && !on_top && crosshair.is_none() {
             return;
         }
         let records = match self.records {
@@ -508,9 +567,16 @@ impl BlockMarks {
                 } else {
                     PipelineId::OutlineFill
                 };
-                // SAFETY: the push constants are outline_fill.vert's (outline.vert's) and
-                // the records they point at were written just above.
-                unsafe { pass.draw(pipeline.index(), &push(first), 36, count as u32) };
+                // The fill's push constants say how many boxes there are: its fragments
+                // look at the others.
+                let mut fill_push = push(first);
+                // The top bit: each box alone (`outline_fill.frag`).
+                let words = count as u32 | if self.fill_each_box { 1 << 31 } else { 0 };
+                fill_push[12..16].copy_from_slice(&words.to_ne_bytes());
+                // SAFETY: the push constants are outline_fill.vert's and .frag's (as
+                // outline.vert's, the fourth word the count) and the records they point
+                // at were written just above.
+                unsafe { pass.draw(pipeline.index(), &fill_push, 36, count as u32) };
             }
             let styles = stroke_styles(self.width, self.high_contrast, self.overlay.as_ref());
             let strokes = self.lines.len() * styles.iter().flatten().count();
@@ -567,6 +633,24 @@ impl BlockMarks {
                     )
                 };
             }
+        }
+        if let Some(lines) = crosshair
+            && room(frame_data, LINE.bytes()) >= lines.len()
+            && let Some((first, bytes)) = frame_data.alloc(lines.len() as u32 * LINE.words(), 4)
+        {
+            for (line, record) in lines.iter().zip(bytes.as_chunks_mut::<32>().0) {
+                write_line(record, &line.ends, line.width, line.abgr);
+            }
+            // Without fog (`FogMode.NONE`), depth-tested and written: the coloured
+            // axes come after the black ones at the same depth, which the test keeps.
+            let mut push = [0u8; MODEL_PUSH_BYTES + 8];
+            push[..MODEL_PUSH_BYTES]
+                .copy_from_slice(&model_push([records.0, records.1, first, 1], &Fog::NONE));
+            push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&size[0].to_ne_bytes());
+            push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
+            // SAFETY: the push constants are outline.vert's and the records they point
+            // at were written just above.
+            unsafe { pass.draw(PipelineId::Outline.index(), &push, 6, lines.len() as u32) };
         }
     }
 }
@@ -719,6 +803,51 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_crosshair_is_the_worlds_axes_a_block_ahead() {
+        let forward = [0.0, -0.6, 0.8];
+        let lines = debug_crosshair_lines(forward, 3);
+        let s = 0.03;
+        // Black and 4 pixels wide first, then east red, up green, south light blue at 2.
+        let drawn: Vec<([f32; 3], f32, u32)> = lines
+            .iter()
+            .map(|l| {
+                assert_eq!(l.ends[0], forward);
+                (
+                    std::array::from_fn(|i| l.ends[1][i] - forward[i]),
+                    l.width,
+                    l.abgr,
+                )
+            })
+            .collect();
+        let d = |i: usize| -> [f32; 3] {
+            let mut v = [0.0; 3];
+            v[i] = s;
+            std::array::from_fn(|k| (forward[k] + v[k]) - forward[k])
+        };
+        assert_eq!(
+            drawn,
+            [
+                (d(0), 4.0, 0xFF00_0000),
+                (d(1), 4.0, 0xFF00_0000),
+                (d(2), 4.0, 0xFF00_0000),
+                (d(0), 2.0, 0xFF00_00FF),
+                (d(1), 2.0, 0xFF00_FF00),
+                (d(2), 2.0, 0xFFFF_7F7F),
+            ]
+        );
+        // Vanilla's colours as ints: -65536, -16711936, -8421377.
+        assert_eq!(-8421377i32 as u32, 0xFF7F_7FFF);
+        // Drawn last only, and only while set.
+        let mut marks = BlockMarks::new([None; STAGES]);
+        assert!(marks.debug_crosshair.is_none());
+        marks.debug_crosshair_set(Some((forward, 2)));
+        assert_eq!(marks.debug_crosshair.unwrap()[0].ends[1][0], 0.02);
+        assert_eq!(marks.plan(When::Last), (None, false, false));
+        marks.debug_crosshair_set(None);
+        assert!(marks.debug_crosshair.is_none());
+    }
+
+    #[test]
     fn the_overlay_takes_the_outlines_place() {
         let lines = [[[0.0; 3], [1.0, 0.0, 0.0]], [[0.0; 3], [0.0, 1.0, 0.0]]];
         let overlay = BlockOverlay {
@@ -727,21 +856,29 @@ mod tests {
             fill: Some(0x33FF_FFFF),
             through: false,
         };
-        // In its colour (red in the low byte), as wide as it says, once: not over High
-        // Contrast's black.
-        let strokes: Vec<(f32, u32)> =
-            outline_strokes(&lines, stroke_styles(2.5, true, Some(&overlay)))
+        // In its colour (red in the low byte), as wide as it says, once.
+        let strokes = |high_contrast, o: &BlockOverlay| -> Vec<(f32, u32)> {
+            outline_strokes(&lines, stroke_styles(2.5, high_contrast, Some(o)))
                 .map(|s| (s.1, s.2))
-                .collect();
-        assert_eq!(strokes, [(5.0, 0x805A_A0FF); 2]);
+                .collect()
+        };
+        assert_eq!(strokes(false, &overlay), [(5.0, 0x805A_A0FF); 2]);
+        // With High Contrast, over its black, as much wider as the module's edges are.
+        assert_eq!(
+            strokes(true, &overlay),
+            [
+                (14.0, 0xFF00_0000),
+                (14.0, 0xFF00_0000),
+                (5.0, 0x805A_A0FF),
+                (5.0, 0x805A_A0FF)
+            ]
+        );
         let bare = BlockOverlay {
             outline: None,
             ..overlay
         };
-        assert_eq!(
-            outline_strokes(&lines, stroke_styles(2.5, false, Some(&bare))).count(),
-            0
-        );
+        assert!(strokes(false, &bare).is_empty());
+        assert!(strokes(true, &bare).is_empty());
         // Over what is in front of it, it comes after the terrain seen through.
         let mut marks = BlockMarks::new([None; STAGES]);
         assert!(!marks.outline_late());

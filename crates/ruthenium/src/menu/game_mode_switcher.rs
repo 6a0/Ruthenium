@@ -98,6 +98,21 @@ impl Menu {
         }
     }
 
+    /// Whether the debug screen's 3D crosshair shows in place of the crosshair
+    /// (`render3dCrosshair` and `Hud.extractCrosshair`): its entry is on while the
+    /// debug screen is (the default profile's `IN_OVERLAY`; the debug screen is the frame
+    /// stats here) and the server has not reduced the debug info (`isAllowed`), with
+    /// the camera in the eyes and the HUD shown.
+    pub(super) fn debug_crosshair(&self) -> bool {
+        let Some(frame) = self.session.as_ref().and_then(|s| s.scene().frame()) else {
+            return false;
+        };
+        self.settings.settings.frame_stats
+            && !frame.hud.reduced_debug_info
+            && frame.camera_type.is_first_person()
+            && self.hud
+    }
+
     /// The frame's part: whether the renderer draws the chunk borders, and the switcher
     /// with the pointer's pick.
     pub(super) fn game_mode_switcher_frame(&mut self, renderer: &mut Renderer) {
@@ -105,6 +120,7 @@ impl Menu {
         let reduced = frame.as_ref().is_none_or(|f| f.hud.reduced_debug_info);
         let overlay = self.settings.settings.frame_stats;
         renderer.set_chunk_borders(self.chunk_borders.shown(overlay, reduced));
+        renderer.set_debug_crosshair(self.debug_crosshair());
         let pointer = self.gui_pointer();
         let Screen::GameModeSwitcher(s) = &mut self.screen else {
             renderer.set_game_mode_switcher(None);

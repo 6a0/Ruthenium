@@ -556,11 +556,12 @@ impl PipelineId {
                 cull_back: false,
             },
             PipelineId::OutlineThrough => over_world("outline_through", PipelineId::Outline),
-            // Seen from outside only, so that each point of a box is tinted once.
+            // Seen from outside only, so that each point of a box is tinted once, and
+            // each point of the shape's surface by one box only (outline_fill.frag).
             PipelineId::OutlineFill => GraphicsDesc {
                 name: "outline_fill",
                 vertex: shaders::OUTLINE_FILL_VERT.words(),
-                fragment: shaders::OUTLINE_FRAG.words(),
+                fragment: shaders::OUTLINE_FILL_FRAG.words(),
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 blend: Blend::Alpha,
                 vertex_input: None,

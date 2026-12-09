@@ -1094,7 +1094,8 @@ impl Menu {
             force_unicode: self.settings.settings.force_unicode_font,
             vignette: game.vignette,
             options: ruthenium_ui::hud::HudOptions {
-                crosshair: self.crosshair,
+                // Not with the debug screen's 3D crosshair (`Hud.extractCrosshair`).
+                crosshair: self.crosshair && !self.debug_crosshair(),
                 attack_indicator: game.attack_indicator,
                 chat: self.settings.settings.chat,
                 crosshair_style: self.crosshair_style(),
