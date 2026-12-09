@@ -106,6 +106,9 @@ pub struct GameOptions {
     /// How much the Darkness effect dims and pulses, in percent (vanilla's Darkness
     /// Pulsing, `darknessEffectScale`).
     pub darkness_effects: u32,
+    /// How much Nausea and nether portals warp the view, in percent (vanilla's
+    /// Distortion Effects, `screenEffectScale`).
+    pub distortion_effects: u32,
     /// How fast the glint over enchanted things moves and how strong it is, in percent
     /// (vanilla's Glint Speed and Glint Strength).
     pub glint_speed: u32,
@@ -152,6 +155,7 @@ impl Default for GameOptions {
             damage_tilt: 100,
             fov_effects: 100,
             darkness_effects: 100,
+            distortion_effects: 100,
             glint_speed: GLINT_SPEED,
             glint_strength: GLINT_STRENGTH,
             clouds: CloudMode::Fancy,
@@ -665,6 +669,7 @@ pub enum Row {
     DamageTilt,
     FovEffects,
     DarknessEffects,
+    DistortionEffects,
     GlintSpeed,
     GlintStrength,
     Clouds,
@@ -865,6 +870,7 @@ pub const GAME: [Group; 9] = [
             Row::ChatLineSpacing,
             Row::ChatDelay,
             Row::ViewBobbing,
+            Row::DistortionEffects,
             Row::FovEffects,
             Row::DarknessEffects,
             Row::DamageTilt,
@@ -975,6 +981,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::DamageTilt => "options.damageTiltStrength",
         Row::FovEffects => "options.fovEffectScale",
         Row::DarknessEffects => "options.darknessEffectScale",
+        Row::DistortionEffects => "options.screenEffectScale",
         Row::GlintSpeed => "options.glintSpeed",
         Row::GlintStrength => "options.glintStrength",
         Row::Clouds => "options.renderClouds",
@@ -1201,6 +1208,7 @@ impl Settings {
             damage_tilt: number("damage_tilt", 0..=100, g.damage_tilt),
             fov_effects: number("fov_effects", 0..=100, g.fov_effects),
             darkness_effects: number("darkness_effects", 0..=100, g.darkness_effects),
+            distortion_effects: number("distortion_effects", 0..=100, g.distortion_effects),
             glint_speed: number("glint_speed", 0..=100, g.glint_speed),
             glint_strength: number("glint_strength", 0..=100, g.glint_strength),
             clouds: get(game, "clouds")
@@ -1693,6 +1701,11 @@ impl Settings {
                 "How much Darkness dims and pulses",
                 Slider(percents_or_off()),
             ),
+            Row::DistortionEffects => (
+                "Distortion Effects",
+                "How Nausea and portals warp the view",
+                Slider(percents_or_off()),
+            ),
             // (`percentValueOrOffLabel`.)
             Row::GlintSpeed => (
                 "Glint Speed",
@@ -2043,6 +2056,7 @@ impl Settings {
             Row::DamageTilt => g.damage_tilt as usize,
             Row::FovEffects => g.fov_effects as usize,
             Row::DarknessEffects => g.darkness_effects as usize,
+            Row::DistortionEffects => g.distortion_effects as usize,
             Row::GlintSpeed => g.glint_speed as usize,
             Row::GlintStrength => g.glint_strength as usize,
             Row::Clouds => CLOUDS.iter().position(|c| c.0 == g.clouds).unwrap_or(2),
@@ -2162,6 +2176,7 @@ impl Settings {
             Row::DamageTilt => g.damage_tilt = percent,
             Row::FovEffects => g.fov_effects = percent,
             Row::DarknessEffects => g.darkness_effects = percent,
+            Row::DistortionEffects => g.distortion_effects = percent,
             Row::GlintSpeed => g.glint_speed = percent,
             Row::GlintStrength => g.glint_strength = percent,
             Row::Clouds => {
@@ -2311,6 +2326,7 @@ impl Settings {
              damage_tilt = {}\n\
              fov_effects = {}\n\
              darkness_effects = {}\n\
+             distortion_effects = {}\n\
              # Percent, 0: off (Glint Speed and Glint Strength).\n\
              glint_speed = {}\n\
              glint_strength = {}\n\
@@ -2372,6 +2388,7 @@ impl Settings {
             self.game.damage_tilt,
             self.game.fov_effects,
             self.game.darkness_effects,
+            self.game.distortion_effects,
             self.game.glint_speed,
             self.game.glint_strength,
             CLOUDS[self.get(Row::Clouds)].1,
@@ -2771,6 +2788,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("game", "darkness_effects", |v, s| {
         s.game.darkness_effects = percent_of(v.darkness_effects()?);
+        Some(())
+    }),
+    ("game", "distortion_effects", |v, s| {
+        s.game.distortion_effects = percent_of(v.unit("screenEffectScale")?);
         Some(())
     }),
     ("game", "glint_speed", |v, s| {
@@ -3191,6 +3212,7 @@ mod tests {
                 damage_tilt: 35,
                 fov_effects: 0,
                 darkness_effects: 40,
+                distortion_effects: 60,
                 glint_speed: 100,
                 glint_strength: 0,
                 clouds: CloudMode::Fast,
@@ -3934,7 +3956,7 @@ vsync = true
             mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
             glintSpeed:0.3\nrenderClouds:\"fast\"\nparticles:2\nattackIndicator:2\n\
             lastServer:example.org\nadvancedItemTooltips:true\npauseOnLostFocus:false\nguiScale:120\nbobView:false\n\
-            fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\n\
+            fovEffectScale:0.25\ndarknessEffectScale:0.5\ndamageTiltStrength:0.0\nscreenEffectScale:0.75\n\
             operatorItemsTab:true\nao:false\nchatLinks:false\nchatLinksPrompt:false\nonlyShowSecureChat:true\n\
             chatVisibility:4\nchatColors:false\nchatDelay:2.54\nmenuBackgroundBlurriness:2\n";
         f.import_vanilla(|| Some((VanillaOptions::read(vanilla), PathBuf::from("options.txt"))));
@@ -3962,6 +3984,7 @@ vsync = true
         assert_eq!((g.glint_speed, g.fov_effects, g.damage_tilt), (30, 25, 0));
         // Darkness Pulsing's file holds its slider's place: the square of it.
         assert_eq!(g.darkness_effects, 25);
+        assert_eq!(g.distortion_effects, 75);
         assert_eq!(
             (g.clouds, g.particles),
             (CloudMode::Fast, ParticleStatus::Minimal)
@@ -4074,7 +4097,12 @@ vsync = true
             [&sens[0], &sens[100], &sens[200]],
             ["*yawn*", "100%", "HYPERSPEED!!!"]
         );
-        for row in [Row::DamageTilt, Row::FovEffects, Row::DarknessEffects] {
+        for row in [
+            Row::DamageTilt,
+            Row::FovEffects,
+            Row::DarknessEffects,
+            Row::DistortionEffects,
+        ] {
             assert_eq!(labels(&s, row)[0], "OFF", "{row:?}");
         }
         // Vanilla's sections: View Bobbing is Accessibility's, the skin has its own.

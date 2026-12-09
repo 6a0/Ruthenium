@@ -55,6 +55,7 @@ const FOV_SPEED: usize = 3;
 const FOV_FLYING: usize = 4;
 const FOV_BOW: usize = 5;
 const FOV_SPYGLASS: usize = 6;
+const FOV_FLUID: usize = 7;
 
 /// The game's own range for the FOV option (`Options.fov`: 30 to 110). A field of view
 /// beyond it is not to be had.
@@ -72,7 +73,7 @@ impl HudModule for FovChanger {
         "FOV Changer"
     }
     fn about(&self) -> &'static str {
-        "Your field of view, and how much speed, flight and items change it"
+        "Your field of view, and how much speed, flight, items and water change it"
     }
     fn category(&self) -> Category {
         Category::View
@@ -87,7 +88,7 @@ impl HudModule for FovChanger {
         Placement::new(Anchor::TopLeft, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 7] = [
+        const SETTINGS: [SettingDef; 8] = [
             SettingDef::switch(
                 "own_fov",
                 "Own Field of View",
@@ -112,6 +113,11 @@ impl HudModule for FovChanger {
             share("flying", "Flying", "How much of its widening is kept"),
             share("bow", "Drawing a Bow", "How much of its narrowing is kept"),
             share("spyglass", "Spyglass", "How much of its narrowing is kept"),
+            share(
+                "fluid",
+                "Water and Lava",
+                "How much of their narrowing is kept",
+            ),
         ];
         &SETTINGS
     }
@@ -128,6 +134,8 @@ pub struct FovShares {
     pub flying: f32,
     pub bow: f32,
     pub spyglass: f32,
+    /// The eyes in water or lava (`Camera.modifyFovBasedOnDeathOrFluid`).
+    pub fluid: f32,
 }
 
 /// What the FOV Changer asks of the camera.
@@ -160,6 +168,7 @@ pub fn fov_change(profile: &Profile, gate: &Gate<'_>) -> Option<FovChange> {
             flying: share(FOV_FLYING),
             bow: share(FOV_BOW),
             spyglass: share(FOV_SPYGLASS),
+            fluid: share(FOV_FLUID),
         },
     })
 }
@@ -494,6 +503,7 @@ mod tests {
             flying: 1.0,
             bow: 1.0,
             spyglass: 1.0,
+            fluid: 1.0,
         };
         assert_eq!(
             fov_change(&p, &gate(&open)),
@@ -509,6 +519,7 @@ mod tests {
         values[FOV_DEGREES] = 60;
         values[FOV_SPRINT] = 10;
         values[FOV_BOW] = 0;
+        values[FOV_FLUID] = 5;
         let change = fov_change(&p, &gate(&open)).unwrap();
         assert_eq!(change.degrees, Some(90));
         assert_eq!(
@@ -516,6 +527,7 @@ mod tests {
             FovShares {
                 sprint: 0.5,
                 bow: 0.0,
+                fluid: 0.25,
                 ..whole
             }
         );
@@ -543,13 +555,14 @@ mod tests {
     fn view_settings_go_through_the_file_and_back() {
         let (mut p, fov) = on("fov");
         let zoom = by_id("zoom").unwrap();
-        p.state_mut(fov).values = vec![1, 15, 0, 7, 20, 3, 12];
+        p.state_mut(fov).values = vec![1, 15, 0, 7, 20, 3, 12, 4];
         p.state_mut(zoom).enabled = true;
         let n = p.state(zoom).values.len();
         p.state_mut(zoom).values[n - 6..].copy_from_slice(&[8, 0, 0, 1, 1, 0]);
         let text = p.to_toml();
         assert!(text.contains("degrees = 45"), "{text}");
         assert!(text.contains("speed = 35"), "{text}");
+        assert!(text.contains("fluid = 20"), "{text}");
         assert!(text.contains("factor = 10"), "{text}");
         assert!(text.contains("cinematic = true"), "{text}");
         assert_eq!(Profile::parse(&text), Ok(p));

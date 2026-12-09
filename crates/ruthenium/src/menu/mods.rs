@@ -2175,16 +2175,19 @@ impl Menu {
             )
         });
         renderer.set_hitbox_style(hitbox_style);
+        // The FOV Changer's share of the narrowing in water and lava.
+        renderer.view_set_fluid_fov_share(
+            view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),
+        );
         // Fullbright, Time Changer, Weather Changer: what the world is drawn with only.
         let world_look = ruthenium_mods::world_look(profile, &world_gate);
         renderer.set_look_overrides(ruthenium_render::LookOverrides {
             fullbright: world_look.fullbright,
             time_of_day: world_look.time_of_day,
-            weather: world_look.weather.map(|w| {
-                let [rain, thunder] = w.levels();
-                ruthenium_render::DrawnWeather { rain, thunder }
-            }),
+            time_runs: world_look.time_runs,
         });
+        // The weather drawn fades in the session, which makes its splashes and sounds.
+        session.weather_set_goal(world_look.weather.map(|w| w.levels()));
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, extras, layout);
             if view.editing {

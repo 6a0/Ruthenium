@@ -874,6 +874,7 @@ fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptio
     air.brightness = game.brightness as f32;
     air.darkness_effects = game.darkness_effects as f32 / 100.0;
     renderer.set_atmosphere_options(air);
+    renderer.set_distortion_effects(game.distortion_effects as f32 / 100.0);
     renderer.set_biome_blend(game.biome_blend as u8);
     renderer.set_smooth_lighting(game.smooth_lighting);
     renderer.set_chunk_fade_ms((game.chunk_fade * 1000.0).round() as u32);

@@ -118,11 +118,14 @@ fn rain_splashes_and_sounds_as_vanillas_weather_tick_does() {
                 placed.push([x, h - 1, z]);
             }
         }
-        f.level.weather = Weather {
+        // The weather drawn is the sky's (the Weather Changer's when it is on); the
+        // level's, the server's, is left clear: only the sky's may count.
+        let drawn = Weather {
             rain,
             thunder: 0.0,
             possible: true,
         };
+        f.level.weather = Weather { rain: 0.0, ..drawn };
         let mut ambient = Ambient::new();
         ambient.weather_radius = radius;
         ambient.rain_sound_time = cases.below(4);
@@ -152,6 +155,7 @@ fn rain_splashes_and_sounds_as_vanillas_weather_tick_does() {
             let around = Around {
                 sky: Sky {
                     level,
+                    weather: drawn,
                     blocks,
                     tags,
                 },

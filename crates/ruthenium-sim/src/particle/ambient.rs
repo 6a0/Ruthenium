@@ -561,7 +561,7 @@ impl ParticleEngine {
         let Some(env) = &world.env else {
             return;
         };
-        let rain = around.sky.level.weather.rain;
+        let rain = around.sky.weather.rain;
         if rain <= 0.0 || !self.enabled() {
             return;
         }

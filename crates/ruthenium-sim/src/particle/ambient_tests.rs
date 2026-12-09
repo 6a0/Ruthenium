@@ -263,6 +263,7 @@ fn animate_ticks_ask_for_what_vanillas_do() {
         let around = Around {
             sky: Sky {
                 level,
+                weather: level.weather,
                 blocks,
                 tags,
             },
@@ -624,6 +625,7 @@ fn ambient_particles_fill_the_air_but_not_the_stone() {
         let around = Around {
             sky: Sky {
                 level,
+                weather: level.weather,
                 blocks,
                 tags,
             },
@@ -695,6 +697,7 @@ fn rain_splashes_on_the_tops_around_the_camera() {
     let around = Around {
         sky: Sky {
             level,
+            weather: level.weather,
             blocks,
             tags,
         },

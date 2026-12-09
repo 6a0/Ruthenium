@@ -36,7 +36,7 @@ pub mod weather;
 mod weather_golden;
 
 pub use atmosphere::{
-    AtmosphereOptions, DrawnWeather, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
+    AtmosphereOptions, Fog, FogInputs, LookOverrides, Medium, fog, rain_fog_target,
 };
 pub use backdrop::Veil;
 pub use block_entity::nametag::NametagStyle;
@@ -442,6 +442,35 @@ unsafe fn draw_world(
     }
 }
 
+/// `view` (the view's sway, in its own space) with the warp of Nausea or a nether
+/// portal after it (`GameRenderer.renderLevel`): the stronger of the two times the
+/// square of the Distortion Effects option, `scale`; at that intensity `i` the view is
+/// squeezed across by `(5 / (i² + 5) - i / 25)²` along a direction that turns with the
+/// spin about the axis between up and back. Unchanged with neither.
+pub(crate) fn screen_warp(
+    view: Affine,
+    warp: &ruthenium_sim::effect::ScreenWarp,
+    partial: f32,
+    scale: f32,
+) -> Affine {
+    let (portal, nausea, angle) = warp.at(partial);
+    let intensity = portal.max(nausea) * (scale * scale);
+    if intensity.is_nan() || intensity <= 0.0 {
+        return view;
+    }
+    let mut skew = 5.0 / (intensity * intensity + 5.0) - intensity * 0.04;
+    skew *= skew;
+    let axis = [
+        0.0,
+        std::f32::consts::SQRT_2 / 2.0,
+        std::f32::consts::SQRT_2 / 2.0,
+    ];
+    let angle = angle * (std::f32::consts::PI / 180.0);
+    view.rotate_axis(angle, axis)
+        .scale([1.0 / skew, 1.0, 1.0])
+        .rotate_axis(-angle, axis)
+}
+
 /// Bytes of `shape.frag`'s push constants.
 pub(crate) const SHAPE_PUSH: usize = 32;
 
@@ -667,6 +696,10 @@ pub struct Renderer {
     animate: bool,
     /// The FOV Effects option, 0 to 1.
     fov_effects: f32,
+    /// The FOV Changer's share of the narrowing in water and lava, 0 to 1 (1: vanilla's).
+    view_fluid_fov_share: f32,
+    /// The Distortion Effects option, 0 to 1 (`screenEffectScale`).
+    distortion_effects: f32,
     /// The picture of water before a player whose eyes are in it.
     underwater: Option<TextureId>,
     sky_order: SkyOrder,
@@ -872,6 +905,8 @@ impl Renderer {
             face_culling: true,
             animate: true,
             fov_effects: 1.0,
+            view_fluid_fov_share: 1.0,
+            distortion_effects: 1.0,
             underwater: None,
             sky_order: SkyOrder::default(),
             atmosphere_options: AtmosphereOptions::default(),
@@ -1361,6 +1396,19 @@ impl Renderer {
 
     pub fn fov_effects(&self) -> f32 {
         self.fov_effects
+    }
+
+    /// The Distortion Effects option (`screenEffectScale`), 0 to 1 (1 unless said
+    /// otherwise): how much Nausea and a nether portal warp the view, by its square.
+    pub fn set_distortion_effects(&mut self, scale: f32) {
+        self.distortion_effects = scale.clamp(0.0, 1.0);
+    }
+
+    /// The FOV Changer module's share of the narrowing in water and lava, 0 to 1 (1,
+    /// vanilla's, unless said otherwise): the FOV Effects option is multiplied by it
+    /// there, so at 1 the field of view is vanilla's to the bit.
+    pub fn view_set_fluid_fov_share(&mut self, share: f32) {
+        self.view_fluid_fov_share = share.clamp(0.0, 1.0);
     }
 
     /// Whether the terrain's translucent layer (water, stained glass, ice) is drawn: it
@@ -2454,7 +2502,7 @@ impl Renderer {
                 let size = [s.extent.width as f32, s.extent.height.max(1) as f32];
                 let aspect = size[0] / size[1];
                 let medium = renderer.medium_at(w.scene, &w.camera, w.fov_option, aspect);
-                let fov_scale = medium.fov_scale(self.fov_effects);
+                let fov_scale = medium.fov_scale(self.fov_effects * self.view_fluid_fov_share);
                 let mut camera = w.camera;
                 camera.fov *= fov_scale;
                 let look = self.atmosphere.update(
@@ -2488,8 +2536,7 @@ impl Renderer {
                         camera: camera.position,
                         radius: self.weather_radius as i32,
                         intensity: if self.show_weather {
-                            atmosphere::weather_levels(w.frame, &self.atmosphere_options.overrides)
-                                .0
+                            atmosphere::weather_levels(w.frame, w.partial_tick).0
                         } else {
                             0.0
                         },
@@ -2557,6 +2604,13 @@ impl Renderer {
                     Affine::IDENTITY,
                     &w.frame.player.first_person,
                     w.unfrozen_partial_tick,
+                );
+                // Nausea's and a portal's warp, under the sway (`renderLevel`).
+                let bob = screen_warp(
+                    bob,
+                    &w.frame.player.screen_warp,
+                    w.partial_tick,
+                    self.distortion_effects,
                 );
                 let hand = CameraPose {
                     fov: HAND_FOV * fov_scale,
@@ -3386,6 +3440,149 @@ impl Drop for Renderer {
 
 #[cfg(test)]
 mod tests {
+
+    /// Vanilla's warp of the view (`GameRenderer.renderLevel`, run through JOML by a
+    /// private generator): by intensity and angle in degrees, the matrix's rows.
+    const WARP_GOLDEN: &[(f32, f32, [[f32; 4]; 3])] = &[
+        (
+            0.0125,
+            0.0,
+            [
+                [1.0010635, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        ),
+        (
+            0.25,
+            7.0,
+            [
+                [1.0455484, 0.0039546136, -0.0039546117, 0.0],
+                [0.003954606, 1.0003433, -3.4333742E-4, 0.0],
+                [-0.0039546043, -3.4333742E-4, 1.0003433, 0.0],
+            ],
+        ),
+        (
+            0.5,
+            45.0,
+            [
+                [1.0751528, 0.053141028, -0.053141028, 0.0],
+                [0.053140998, 1.0375763, -0.037576348, 0.0],
+                [-0.053140998, -0.037576348, 1.0375763, 0.0],
+            ],
+        ),
+        (
+            1.0,
+            90.0,
+            [
+                [0.99999994, 0.0, 0.0, 0.0],
+                [0.0, 1.2944354, -0.29443553, 0.0],
+                [0.0, -0.29443553, 1.2944354, 0.0],
+            ],
+        ),
+        (
+            1.0,
+            200.0,
+            [
+                [1.519986, 0.13382669, -0.13382667, 0.0],
+                [0.13382669, 1.0344423, -0.034442537, 0.0],
+                [-0.13382667, -0.034442537, 1.0344423, 0.0],
+            ],
+        ),
+        (
+            0.75,
+            1234.5,
+            [
+                [1.2644366, -0.089187324, 0.08918733, 0.0],
+                [-0.089187354, 1.0300803, -0.03008068, 0.0],
+                [0.08918736, -0.03008068, 1.0300803, 0.0],
+            ],
+        ),
+        (
+            0.36,
+            -30.0,
+            [
+                [1.0632346, -0.025815465, 0.025815457, 0.0],
+                [-0.025815465, 1.010539, -0.010539118, 0.0],
+                [0.025815457, -0.010539118, 1.010539, 0.0],
+            ],
+        ),
+        (
+            0.0625,
+            3600.25,
+            [
+                [1.0065935, 2.0341291E-5, -2.034125E-5, 0.0],
+                [2.0341524E-5, 1.0, -4.344929E-8, 0.0],
+                [-2.0341482E-5, -4.344929E-8, 1.0, 0.0],
+            ],
+        ),
+    ];
+
+    /// Nausea's and a portal's warp is vanilla's matrix: the stronger of the two, by the
+    /// square of Distortion Effects; nothing with neither or the option off.
+    #[test]
+    fn the_screen_warp_is_vanillas() {
+        use ruthenium_sim::effect::{Blend, ScreenWarp, Spinning};
+        let warp = |portal: f32, nausea: f32, angle: f32| ScreenWarp {
+            portal: [portal; 2],
+            nausea: (nausea > 0.0).then_some(Blend {
+                previous: nausea,
+                factor: nausea,
+            }),
+            spinning: Spinning {
+                time: angle,
+                speed: 0.0,
+            },
+        };
+        let near = |a: Affine, b: &[[f32; 4]; 3], case: &str| {
+            for (r, row) in b.iter().enumerate() {
+                for (c, v) in row.iter().enumerate() {
+                    assert!((a.0[r][c] - v).abs() < 2e-6, "{case}: {:?} vs {b:?}", a.0);
+                }
+            }
+        };
+        for &(intensity, angle, m) in WARP_GOLDEN {
+            near(
+                screen_warp(Affine::IDENTITY, &warp(intensity, 0.0, angle), 0.0, 1.0),
+                &m,
+                "portal",
+            );
+            near(
+                screen_warp(Affine::IDENTITY, &warp(0.0, intensity, angle), 0.5, 1.0),
+                &m,
+                "nausea",
+            );
+            // The stronger counts; the option scales by its square.
+            near(
+                screen_warp(
+                    Affine::IDENTITY,
+                    &warp(intensity, intensity / 3.0, angle),
+                    0.0,
+                    1.0,
+                ),
+                &m,
+                "both",
+            );
+            near(
+                screen_warp(
+                    Affine::IDENTITY,
+                    &warp(intensity * 4.0, 0.0, angle),
+                    0.0,
+                    0.5,
+                ),
+                &m,
+                "half",
+            );
+        }
+        assert_eq!(
+            screen_warp(Affine::IDENTITY, &warp(0.0, 0.0, 30.0), 0.0, 1.0),
+            Affine::IDENTITY
+        );
+        assert_eq!(
+            screen_warp(Affine::IDENTITY, &warp(1.0, 1.0, 30.0), 0.0, 0.0),
+            Affine::IDENTITY
+        );
+    }
     use super::*;
 
     #[test]

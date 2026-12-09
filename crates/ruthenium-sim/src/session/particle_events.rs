@@ -185,6 +185,7 @@ impl Game {
                         || [feet, top].into_iter().any(|at| {
                             crate::weather::Sky {
                                 level: env.level,
+                                weather: env.level.weather,
                                 blocks: env.blocks,
                                 tags: env.tags,
                             }

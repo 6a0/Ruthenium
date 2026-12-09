@@ -872,6 +872,8 @@ pub struct LocalPlayer {
     /// What the portal did at the start of the last `aiStep`; the session takes it
     /// (a screen not allowed in portals closes).
     pub portal_tick: crate::portal::PortalTick,
+    /// How the view spins under Nausea or in a portal (`tickSpinningEffect`).
+    pub spinning: crate::effect::Spinning,
 }
 
 /// Where the vehicle the player controls is, for `ServerboundMoveVehiclePacket`
@@ -1069,6 +1071,7 @@ impl LocalPlayer {
             first_person: crate::first_person::FirstPerson::default(),
             portal: crate::portal::PortalState::default(),
             portal_tick: crate::portal::PortalTick::default(),
+            spinning: crate::effect::Spinning::default(),
         }
     }
 
@@ -1363,6 +1366,7 @@ impl LocalPlayer {
     pub fn is_in_rain(&self, env: &Env<'_>) -> bool {
         let sky = crate::weather::Sky {
             level: env.level,
+            weather: env.level.weather,
             blocks: env.blocks,
             tags: env.tags,
         };
@@ -2450,6 +2454,12 @@ impl LocalPlayer {
         if self.portal_tick.trigger_sound {
             self.sound(crate::sound::PlayerSound::PortalTrigger);
         }
+        // `tickSpinningEffect` (LocalPlayer.java:790, 984), by Nausea's blend as of
+        // this tick.
+        let nausea = self
+            .effects
+            .blend_factor(ruthenium_data::v26_3::registries::MobEffect::Nausea, 1.0);
+        self.spinning.tick(self.portal.effect_intensity, nausea);
         let was_jumping = self.keys.jump;
         let was_shift = self.keys.shift;
         let had_forward = self.has_forward_impulse();

@@ -371,6 +371,9 @@ struct FrameInput {
     /// The FOV Changer module's shares of the causes (`None`: the module is off), when
     /// they were set this frame.
     fov_causes: Option<Option<fov::FovCauses>>,
+    /// The Weather Changer's rain and thunder (`None`: the module is off), when they
+    /// were set this frame.
+    weather_goal: Option<Option<[f32; 2]>>,
     /// The Advanced Tooltips option and the tooltips' development switch, when they
     /// were set this frame; and the option as the debug key changed it.
     tooltip_options: Option<(bool, bool)>,
@@ -958,6 +961,14 @@ impl Session {
         lock(&self.input).fov_causes = Some(causes);
     }
 
+    /// The Weather Changer module's rain and thunder levels, 0 to 1 (`None`: the module
+    /// is off, and the server's weather is drawn), from the next tick on: the frame's
+    /// [`Frame::drawn_weather`] fades to them a hundredth a tick, and the rain's
+    /// splashes and sound, drips and sparks follow it.
+    pub fn weather_set_goal(&self, goal: Option<[f32; 2]>) {
+        lock(&self.input).weather_goal = Some(goal);
+    }
+
     /// The Particles option (All, Decreased, Minimal), and whether particles are made at
     /// all (a development switch), from the next tick on.
     pub fn set_particles(&self, status: ruthenium_protocol::packets::ParticleStatus, on: bool) {
@@ -1278,6 +1289,8 @@ struct Game {
     fov_effects: f32,
     /// The FOV Changer module's shares of the causes, while it is on.
     fov_causes: Option<fov::FovCauses>,
+    /// The Weather Changer's weather as drawn (the server's while it is off).
+    weather_look: crate::weather::WeatherLook,
     /// The tooltip options, and the tooltip last made.
     tooltips: tooltips::Tooltips,
     sounds: crate::sound::GameSounds,
@@ -1401,6 +1414,9 @@ struct World {
     /// The item a totem's pop holds up before the eyes: the level's, so it stays
     /// through a respawn.
     item_activation: first_person::ItemActivation,
+    /// The effects of the other living entities, by id, as the server sends them for a
+    /// spectating camera's sight (`LivingEntity.activeEffects` on the client).
+    entity_effects: HashMap<i32, crate::effect::Effects>,
     /// The maps the server sent (`ClientLevel.mapData`): the level's, taken along into
     /// another dimension by a respawn, gone with the next login.
     maps: crate::map::Maps,
@@ -1426,6 +1442,21 @@ impl World {
     /// under way), the border moves and the game time and the world clocks go on by one
     /// (`ClientLevel.tick`, ClientLevel.java:299-303, `tickTime`).
     fn tick_time(&mut self) {
+        // The other entities' effects count down and blend (`tickEffects`, a part of
+        // each one's tick: not of a frozen one's); those of entities gone go with them.
+        if !self.entity_effects.is_empty() {
+            let runs_normally = self.tick_rate_manager.runs_normally();
+            let entities = &self.entities;
+            self.entity_effects.retain(|&id, effects| {
+                if entities.get(id).is_none_or(|e| e.removed) {
+                    return false;
+                }
+                if !entities.tick_entity_frozen(id, runs_normally) {
+                    effects.tick();
+                }
+                true
+            });
+        }
         if self.tick_rate_manager.runs_normally() {
             self.level.border.tick();
             self.game_time += 1;
@@ -1469,6 +1500,7 @@ impl World {
             destruction: Destruction::default(),
             forgotten_while_dead: Vec::new(),
             item_activation: first_person::ItemActivation::new(now ^ 0x5DEE_CE66),
+            entity_effects: HashMap::new(),
             maps: crate::map::Maps::default(),
         }
     }
@@ -1564,6 +1596,7 @@ impl Game {
             camera_eye: EyeEase::default(),
             fov_effects: 1.0,
             fov_causes: None,
+            weather_look: crate::weather::WeatherLook::default(),
             tooltips: tooltips::Tooltips::default(),
             sounds: crate::sound::GameSounds::default(),
             commands: CommandTree::default(),
@@ -2044,6 +2077,19 @@ impl Game {
         let (teams, scoreboard) = (&self.teams, &self.scoreboard);
         let (own_name, list, faces) = (&self.name, self.player_list, self.online_mode);
         let (fov, camera_eye) = (self.fov, self.camera_eye);
+        let drawn_weather = self.weather_look.levels();
+        // A spectated entity's effects are what the camera sees by (none of a thing
+        // that does not live, or lives without any).
+        let camera_sight = self
+            .camera_state
+            .entity
+            .filter(|id| w.entities.get(*id).is_some_and(|e| !e.removed))
+            .map(|id| {
+                w.entity_effects
+                    .get(&id)
+                    .map(crate::effect::Effects::sight)
+                    .unwrap_or_default()
+            });
         let camera_state = &self.camera_state;
         // Highlight Players: a spectator's outlines of every player.
         let highlight_players = w.player.spectator && camera_state.outlines_down;
@@ -2093,6 +2139,8 @@ impl Game {
                 w.clocks.samples(&mut f.clocks);
                 f.rain = w.level.weather.rain;
                 f.thunder = w.level.weather.thunder;
+                f.drawn_weather = drawn_weather;
+                f.camera_sight = camera_sight;
                 if !Arc::ptr_eq(&f.dimension, &w.dimension_name) {
                     f.dimension = w.dimension_name.clone();
                 }
@@ -2137,6 +2185,13 @@ impl Game {
                 s.effects
                     .extend(p.effects.iter().map(|e| (e.id, e.amplifier, e.duration)));
                 s.sight = p.effects.sight();
+                s.screen_warp = crate::effect::ScreenWarp {
+                    portal: [p.portal.o_effect_intensity, p.portal.effect_intensity],
+                    nausea: p
+                        .effects
+                        .blend(ruthenium_data::v26_3::registries::MobEffect::Nausea),
+                    spinning: p.spinning,
+                };
                 s.tick_count = p.tick_count();
                 s.vehicle = p.riding.as_ref().map(|r| r.vehicle);
                 s.placements = w.placements;
@@ -2338,6 +2393,9 @@ impl Game {
         }
         if let Some(causes) = input.fov_causes {
             self.fov_causes = causes;
+        }
+        if let Some(goal) = input.weather_goal {
+            self.weather_look.set_goal(goal);
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         self.game_mode_switcher_input(input.game_mode_switch, &input.debug_feedback);
@@ -3088,6 +3146,7 @@ impl Game {
                 ..UseKeys::default()
             };
             w.tick_time();
+            self.weather_look.tick(&w.level.weather);
             self.event_tick();
             self.particle_tick();
             self.connection.send(play::client_tick_end());
@@ -3232,8 +3291,9 @@ impl Game {
                 self.connection.send(p);
             }
         }
-        // `level.tick`: the world border, then the game time.
+        // `level.tick`: the world border, then the game time; and the weather drawn.
         w.tick_time();
+        self.weather_look.tick(&w.level.weather);
         // Then the particles, as `Minecraft.tick` has them after the level's tick.
         self.event_tick();
         self.particle_tick();
@@ -3431,6 +3491,7 @@ impl Game {
                     self.busy_until = Some(now + self.login_busy_ms);
                 }
                 let (level, biome_bits) = self.new_level(&login.spawn);
+                self.weather_look.restart();
                 self.simulation_distance = login.simulation_distance;
                 let entities = self.new_entities(login.player_id);
                 let environment = self.environment(login.spawn.dimension_type);
@@ -3475,6 +3536,7 @@ impl Game {
                 self.particle_level_changed();
                 self.event_level_changed();
                 let (level, biome_bits) = self.new_level(&spawn);
+                self.weather_look.restart();
                 let id = self
                     .world
                     .as_ref()
@@ -4354,23 +4416,35 @@ impl Game {
                 duration,
                 flags,
             } => {
-                // Other entities' effects don't move them on the client.
-                if let Some(w) = &mut self.world
-                    && entity_id == w.player.entity_id
-                {
-                    w.player.update_effect(Effect {
-                        id: effect,
-                        amplifier,
-                        duration,
-                        flags,
-                    });
+                // Other entities' effects don't move them on the client; a spectating
+                // camera sees through their eyes (`FogRenderer`'s camera entity).
+                let effect = Effect {
+                    id: effect,
+                    amplifier,
+                    duration,
+                    flags,
+                };
+                if let Some(w) = &mut self.world {
+                    if entity_id == w.player.entity_id {
+                        w.player.update_effect(effect);
+                    } else if w.entities.get(entity_id).is_some() {
+                        w.entity_effects
+                            .entry(entity_id)
+                            .or_default()
+                            .update(effect);
+                    }
                 }
             }
             play::Clientbound::RemoveMobEffect { entity_id, effect } => {
-                if let Some(w) = &mut self.world
-                    && entity_id == w.player.entity_id
-                {
-                    w.player.remove_effect(effect);
+                if let Some(w) = &mut self.world {
+                    if entity_id == w.player.entity_id {
+                        w.player.remove_effect(effect);
+                    } else if let Some(e) = w.entity_effects.get_mut(&entity_id) {
+                        e.remove(effect);
+                        if e.is_empty() {
+                            w.entity_effects.remove(&entity_id);
+                        }
+                    }
                 }
             }
             // The connection thread answers these.
@@ -6718,6 +6792,89 @@ mod tests {
             "{}",
             f.player.fov.now
         );
+    }
+
+    /// `PlayerState::sight` is the player's effects as the frame has them, and a
+    /// spectated entity's effects are published beside them for the camera.
+    #[test]
+    fn the_players_sight_and_a_spectated_entitys_are_published() {
+        use crate::effect::{Blend, Sight};
+        use ruthenium_data::v26_3::registries::{EntityType, MobEffect};
+        use ruthenium_protocol::packets::play::EFFECT_BLEND;
+        let mut r = rig(None);
+        r.packet(login());
+        let f = r.frame(50);
+        assert_eq!((f.player.sight, f.camera_sight), (Sight::default(), None));
+        let effect =
+            |entity_id, effect: MobEffect, duration, flags| play::Clientbound::UpdateMobEffect {
+                entity_id,
+                effect: effect.id() as i32,
+                amplifier: 0,
+                duration,
+                flags,
+            };
+        let whole = Some(Blend {
+            previous: 1.0,
+            factor: 1.0,
+        });
+        r.packet(effect(7, MobEffect::Blindness, 100, 0));
+        r.packet(effect(7, MobEffect::Darkness, -1, 0));
+        r.packet(effect(7, MobEffect::NightVision, -1, 0));
+        r.packet(effect(7, MobEffect::ConduitPower, 300, 0));
+        let s = r.frame(50).player.sight;
+        assert!(s.blindness.is_some());
+        assert_eq!((s.darkness, s.night_vision), (whole, Some(-1)));
+        assert!(s.conduit_power);
+        r.packet(play::Clientbound::RemoveMobEffect {
+            entity_id: 7,
+            effect: MobEffect::Blindness.id() as i32,
+        });
+        let own = r.frame(50).player.sight;
+        assert_eq!(own.blindness, None);
+        // (With the prepared game: entities of a type.)
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let own = r.frame(50).player.sight;
+        // An entity's effects before it is there are not kept.
+        r.packet(effect(900, MobEffect::Blindness, -1, 0));
+        r.packet(play::Clientbound::AddEntity(Box::new(play::AddEntity {
+            entity_id: 900,
+            uuid: 900,
+            entity_type: EntityType::from_name("minecraft:creeper").unwrap().id() as i32,
+            position: [8.5, 1.0, 10.5],
+            movement: [0.0; 3],
+            x_rot: 0,
+            y_rot: 0,
+            y_head_rot: 0,
+            data: 0,
+        })));
+        r.packet(play::Clientbound::SetCamera { camera_id: 900 });
+        let f = r.frame(50);
+        assert_eq!(f.camera_entity, Some(900));
+        assert_eq!(f.camera_sight, Some(Sight::default()));
+        // Its Darkness eases in a 22nd a tick, as the player's would; the player's
+        // own sight stays.
+        r.packet(effect(900, MobEffect::Darkness, 100, EFFECT_BLEND));
+        let first = r.frame(50).camera_sight.unwrap().darkness.unwrap();
+        let next = r.frame(50);
+        let second = next.camera_sight.unwrap().darkness.unwrap();
+        assert!(
+            first.factor > 0.0 && second.factor > first.factor,
+            "{first:?} {second:?}"
+        );
+        assert_eq!(second.previous, first.factor);
+        assert_eq!(next.player.sight, own);
+        r.packet(play::Clientbound::RemoveMobEffect {
+            entity_id: 900,
+            effect: MobEffect::Darkness.id() as i32,
+        });
+        assert_eq!(r.frame(50).camera_sight, Some(Sight::default()));
+        // Back in the player's eyes: its own.
+        r.packet(effect(900, MobEffect::Blindness, -1, 0));
+        r.packet(play::Clientbound::SetCamera { camera_id: 7 });
+        assert_eq!(r.frame(50).camera_sight, None);
     }
 
     #[test]

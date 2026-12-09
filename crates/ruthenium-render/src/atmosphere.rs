@@ -424,6 +424,10 @@ pub fn rain_fog_target(rain: f32, sky_light: u8, precipitation: bool) -> f32 {
     rain * open * if precipitation { 1.0 } else { 0.5 }
 }
 
+/// What a running time's shift was worked out for: the time chosen, the clock it
+/// shifts and the level it was in.
+type TimeShiftKey = (i64, Option<i32>, u64);
+
 /// What a caller chooses about the air.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtmosphereOptions {
@@ -472,17 +476,11 @@ pub struct LookOverrides {
     /// (6000 is noon): the dimension's clock at that time of its current day
     /// ([`drawn_clocks`]).
     pub time_of_day: Option<i64>,
-    /// The rain and thunder drawn, where the level can have weather
-    /// ([`weather_levels`]).
-    pub weather: Option<DrawnWeather>,
-}
-
-/// Rain and thunder levels as the level keeps them (`Level.rainLevel`,
-/// `thunderLevel`), 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DrawnWeather {
-    pub rain: f32,
-    pub thunder: f32,
+    /// The time drawn runs on from [`Self::time_of_day`] as the server's clock does
+    /// (its rate, a frozen game, its daylight cycle and `/time` alike): the server's
+    /// clock shifted by what lay between the two when the time was chosen
+    /// ([`running_clocks`]). Otherwise it stands still.
+    pub time_runs: bool,
 }
 
 /// The light map's brightness factor (`LightmapRenderStateExtractor.java:67-70`): the
@@ -529,21 +527,45 @@ pub fn drawn_clocks(
     }
 }
 
+/// `clocks` with the dimension's `clock` running `offset` ticks ahead of the server's
+/// (its partial tick and rate as they are), into `out` (emptied first). Without that
+/// clock in `clocks` (the server never set it) they are copied as they are.
+pub fn running_clocks(
+    clocks: &[ClockSample],
+    clock: Option<i32>,
+    offset: i64,
+    out: &mut Vec<ClockSample>,
+) {
+    out.clear();
+    out.extend_from_slice(clocks);
+    if let Some(c) = out.iter_mut().find(|c| Some(c.clock) == clock) {
+        c.total_ticks += offset;
+    }
+}
+
+/// What the Time Changer's running time is ahead of the dimension's `clock` in
+/// `clocks` (behind, if less than 0) when it is `time_of_day`: the chosen time of the
+/// server's current day less the server's time. `None` without that clock.
+pub fn running_offset(clocks: &[ClockSample], clock: Option<i32>, time_of_day: i64) -> Option<i64> {
+    let c = clocks.iter().find(|c| Some(c.clock) == clock)?;
+    Some(time_of_day.rem_euclid(24_000) - c.total_ticks.rem_euclid(24_000))
+}
+
 /// `Level.canHaveWeather`: a dimension with sky light, no ceiling, not the End.
 fn can_have_weather(frame: &Frame) -> bool {
     let environment = &frame.environment;
     environment.has_skylight && !environment.has_ceiling && &*frame.dimension != "minecraft:the_end"
 }
 
-/// The rain level and the thunder level drawn (`getRainLevel`, `getThunderLevel`:
-/// thunder counts as far as it rains): the server's, or the Weather Changer's where the
-/// level can have weather.
-pub fn weather_levels(frame: &Frame, overrides: &LookOverrides) -> (f32, f32) {
-    let (rain, thunder) = match overrides.weather {
-        Some(w) if can_have_weather(frame) => (w.rain, w.thunder),
-        _ => (frame.rain, frame.thunder),
-    };
-    (rain, thunder * rain)
+/// The rain level and the thunder level drawn `partial` of the way through the tick
+/// (`getRainLevel`, `getThunderLevel`: thunder counts as far as it rains): the
+/// server's, or the Weather Changer's as the session fades it, where the level can have
+/// weather.
+pub fn weather_levels(frame: &Frame, partial: f32) -> (f32, f32) {
+    match frame.drawn_weather {
+        Some(drawn) if can_have_weather(frame) => drawn.at(partial),
+        _ => (frame.rain, frame.thunder * frame.rain),
+    }
 }
 
 /// What a frame looks like for the air it is seen through.
@@ -604,6 +626,9 @@ pub(crate) struct Atmosphere {
     lightmap: LightmapInputs,
     /// The clocks as the Time Changer has them (kept for their room).
     clocks: Vec<ClockSample>,
+    /// A running time's shift from the server's clock, and the time chosen, the clock
+    /// and the level it was taken for.
+    time_shift: Option<(TimeShiftKey, i64)>,
 }
 
 impl Atmosphere {
@@ -621,6 +646,7 @@ impl Atmosphere {
             random: 0x9E37_79B9_7F4A_7C15,
             lightmap: LightmapInputs::default(),
             clocks: Vec::new(),
+            time_shift: None,
         }
     }
 
@@ -671,9 +697,33 @@ impl Atmosphere {
         let block = camera.position.map(|c| c.floor() as i32);
         let dims = scene.with_terrain(|t| t.dims());
         let overrides = &options.overrides;
-        let (rain, thunder) = weather_levels(frame, overrides);
-        let clocks = match overrides.time_of_day {
-            Some(time) => {
+        let (rain, thunder) = weather_levels(frame, partial);
+        let clock = environment.default_clock;
+        // A running time keeps the shift it had while the time chosen, the clock and the
+        // level stay.
+        let running = overrides
+            .time_of_day
+            .filter(|_| overrides.time_runs)
+            .and_then(|time| {
+                let key = (time, clock, frame.epoch);
+                match self.time_shift {
+                    Some((k, offset)) if k == key => Some(offset),
+                    _ => {
+                        let offset = running_offset(&frame.clocks, clock, time)?;
+                        self.time_shift = Some((key, offset));
+                        Some(offset)
+                    }
+                }
+            });
+        if running.is_none() {
+            self.time_shift = None;
+        }
+        let clocks = match (running, overrides.time_of_day) {
+            (Some(offset), _) => {
+                running_clocks(&frame.clocks, clock, offset, &mut self.clocks);
+                &self.clocks[..]
+            }
+            (None, Some(time)) => {
                 drawn_clocks(
                     &frame.clocks,
                     environment.default_clock,
@@ -682,7 +732,7 @@ impl Atmosphere {
                 );
                 &self.clocks[..]
             }
-            None => &frame.clocks[..],
+            (None, None) => &frame.clocks[..],
         };
         let ticked = self.tick != Some(frame.ticks);
         if ticked && let Some(system) = &self.system {
@@ -719,7 +769,14 @@ impl Atmosphere {
         }
         let read = |a: Attribute| self.probe.value(a, partial);
         let player = &frame.player;
+        // The light map is the player's (`LightmapRenderStateExtractor` reads
+        // `minecraft.player`); the fog and the sky the camera entity's (`FogRenderer`,
+        // `Camera.extractRenderState`), a spectated one's when there is one.
         let effects = EffectSight::of(&player.sight, partial);
+        let seen_by = EffectSight::of(
+            frame.camera_sight.as_ref().unwrap_or(&player.sight),
+            partial,
+        );
         if ticked {
             // `LightmapRenderStateExtractor.extract`, at the frame that follows a tick.
             let darkness =
@@ -797,9 +854,9 @@ impl Atmosphere {
                 .iter()
                 .any(|e| e.0 == MobEffect::FireResistance.id() as i32),
             water_vision: frame.player.water_vision,
-            effects,
+            effects: seen_by,
         });
-        let cloud_fog_end = match effect_fog(medium, view_distance, &effects) {
+        let cloud_fog_end = match effect_fog(medium, view_distance, &seen_by) {
             Some([.., clouds]) => clouds,
             None => cloud_fog_end(
                 medium,
@@ -813,7 +870,7 @@ impl Atmosphere {
             fog.render_distance = Fog::NONE.render_distance;
         }
         let sky = match environment.skybox.trim_start_matches("minecraft:") {
-            _ if medium.hides_sky() || effects.hides_sky() => Sky::None,
+            _ if medium.hides_sky() || seen_by.hides_sky() => Sky::None,
             "none" => Sky::None,
             "end" => Sky::End,
             _ => {
@@ -1527,6 +1584,7 @@ mod tests {
 
     #[test]
     fn the_weather_changer_draws_its_weather_where_the_level_can_have_any() {
+        use ruthenium_sim::weather::WeatherLevels;
         let env = day_and_night(false);
         let none = LookOverrides::default();
         let storm = |f: &mut Frame| {
@@ -1537,37 +1595,122 @@ mod tests {
         let stormy = drawn(&env, 6000, none, storm);
         assert_ne!(clear, stormy);
         assert!(stormy.sky_darken > clear.sky_darken);
-        let drawn_storm = LookOverrides {
-            weather: Some(DrawnWeather {
-                rain: 1.0,
-                thunder: 1.0,
-            }),
-            ..none
+        let levels = |rain: f32, thunder: f32| WeatherLevels {
+            rain: [rain; 2],
+            thunder: [thunder; 2],
         };
-        let drawn_clear = LookOverrides {
-            weather: Some(DrawnWeather {
-                rain: 0.0,
-                thunder: 0.0,
-            }),
-            ..none
+        let drawn_storm = |f: &mut Frame| f.drawn_weather = Some(levels(1.0, 1.0));
+        let drawn_clear = |f: &mut Frame| {
+            storm(f);
+            f.drawn_weather = Some(levels(0.0, 0.0));
         };
-        assert_eq!(drawn(&env, 6000, drawn_storm, |_| {}), stormy);
-        assert_eq!(drawn(&env, 6000, drawn_clear, storm), clear);
+        assert_eq!(drawn(&env, 6000, none, drawn_storm), stormy);
+        assert_eq!(drawn(&env, 6000, none, drawn_clear), clear);
         // Under a ceiling there is no weather to draw: the server's stands.
         let roofed = day_and_night(true);
         assert_eq!(
-            drawn(&roofed, 6000, drawn_storm, |_| {}),
+            drawn(&roofed, 6000, none, drawn_storm),
             drawn(&roofed, 6000, none, |_| {})
         );
         // The frame keeps the server's weather for the rest of the game.
         let mut frame = Frame::new(Instant::now(), env.clone(), Arc::from("minecraft:the_end"));
         frame.rain = 0.5;
-        assert_eq!(weather_levels(&frame, &drawn_storm), (0.5, 0.0));
+        drawn_storm(&mut frame);
+        assert_eq!(weather_levels(&frame, 1.0), (0.5, 0.0));
         frame.dimension = Arc::from("minecraft:overworld");
-        assert_eq!(weather_levels(&frame, &drawn_storm), (1.0, 1.0));
+        assert_eq!(weather_levels(&frame, 1.0), (1.0, 1.0));
+        // A fade drawn between its ticks.
+        frame.drawn_weather = Some(WeatherLevels {
+            rain: [0.5, 0.51],
+            thunder: [0.0, 0.01],
+        });
+        let (rain, thunder) = weather_levels(&frame, 0.5);
+        assert_eq!(rain, 0.505);
+        assert_eq!(thunder, 0.005 * 0.505);
+        frame.drawn_weather = None;
         frame.thunder = 0.5;
-        assert_eq!(weather_levels(&frame, &none), (0.5, 0.25));
+        assert_eq!(weather_levels(&frame, 0.5), (0.5, 0.25));
         assert_eq!(frame.rain, 0.5);
+    }
+
+    #[test]
+    fn a_running_time_is_the_servers_clock_shifted_to_the_time_chosen() {
+        let clock = |total: i64| ClockSample {
+            clock: 0,
+            total_ticks: total,
+            partial_tick: 0.25,
+            rate: 1.0,
+        };
+        // Chosen noon (6000) at the server's 3 days and 1000 ticks: 5000 ahead.
+        let at = [clock(3 * 24_000 + 1000), clock(7)];
+        let at = [at[0], ClockSample { clock: 1, ..at[1] }];
+        assert_eq!(running_offset(&at, Some(0), 6000), Some(5000));
+        assert_eq!(running_offset(&at, Some(0), 0), Some(-1000));
+        assert_eq!(running_offset(&at, Some(2), 6000), None);
+        assert_eq!(running_offset(&at, None, 6000), None);
+        // From there it runs with the server's clock, its partial tick and rate kept.
+        let mut out = Vec::new();
+        let later = [clock(3 * 24_000 + 1500), at[1]];
+        running_clocks(&later, Some(0), 5000, &mut out);
+        assert_eq!(out, [clock(3 * 24_000 + 6500), at[1]]);
+        running_clocks(&later, None, 5000, &mut out);
+        assert_eq!(out, later);
+        // Drawn: chosen at the server's midnight, then as the server's day goes on, the
+        // sky of noon and as far again.
+        let env = day_and_night(false);
+        let days = 3 * 24_000;
+        let none = LookOverrides::default();
+        let running = LookOverrides {
+            time_of_day: Some(6000),
+            time_runs: true,
+            ..none
+        };
+        assert_eq!(
+            drawn(&env, days + 18_000, running, |_| {}),
+            drawn(&env, days + 6000, none, |_| {})
+        );
+        let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
+        world.publish();
+        let mut frame = Frame::new(
+            Instant::now(),
+            env.clone(),
+            Arc::from("minecraft:overworld"),
+        );
+        frame.player.position = [8.5, 70.0, 8.5];
+        frame.clocks = vec![clock(days + 18_000)];
+        let camera = CameraPose {
+            position: [8.5, 71.62, 8.5],
+            y_rot: 64.0,
+            x_rot: 0.0,
+            fov: 70.0,
+        };
+        let options = AtmosphereOptions {
+            overrides: running,
+            ..AtmosphereOptions::default()
+        };
+        let mut air = Atmosphere::new();
+        let look = |air: &mut Atmosphere, frame: &Frame| {
+            air.update(
+                frame,
+                1.0,
+                &camera,
+                Medium::Air,
+                &world.scene,
+                12,
+                Instant::now(),
+                &options,
+            );
+            air.time_shift.map(|s| s.1)
+        };
+        assert_eq!(look(&mut air, &frame), Some(-12_000));
+        // The server's clock moves on 4000 ticks: the shift stays.
+        frame.clocks = vec![clock(days + 22_000)];
+        frame.ticks = 1;
+        assert_eq!(look(&mut air, &frame), Some(-12_000));
+        assert_eq!(air.clocks[0].total_ticks, days + 10_000);
+        // A new level takes a new shift.
+        frame.epoch += 1;
+        assert_eq!(look(&mut air, &frame), Some(-16_000));
     }
 
     #[test]
@@ -1822,6 +1965,44 @@ mod tests {
             (l.lightmap.night_vision_factor, l.lightmap.darkness_scale),
             (0.0, 0.0)
         );
+    }
+
+    /// Spectating: the fog and the sky are the camera entity's; the light map stays the
+    /// player's.
+    #[test]
+    fn a_spectated_entitys_effects_are_what_the_camera_sees_by() {
+        use ruthenium_sim::effect::Sight;
+        let blind = Sight {
+            blindness: Some(INFINITE),
+            ..Sight::default()
+        };
+        // A blind entity, seen through by a player who isn't.
+        let (l, _) = look(Medium::Air, 0.0, |f| f.camera_sight = Some(blind));
+        assert_eq!(l.sky, Sky::None);
+        assert_eq!((l.fog.environmental, l.cloud_fog_end), ([1.25, 5.0], 4.0));
+        // A blind player spectating an entity without effects sees clearly.
+        let (clear, _) = look(Medium::Air, 0.0, |_| {});
+        let (l, _) = look(Medium::Air, 0.0, |f| {
+            f.player.sight = blind;
+            f.camera_sight = Some(Sight::default());
+        });
+        assert_eq!(l, clear);
+        // Night Vision: the entity's lifts the fog's colour, not the light map; the
+        // player's lights the light map even through another's eyes.
+        let nv = Sight {
+            night_vision: Some(INFINITE),
+            ..Sight::default()
+        };
+        let (l, _) = look(Medium::Air, 0.0, |f| f.camera_sight = Some(nv));
+        assert_eq!(l.lightmap.night_vision_factor, 0.0);
+        let (own, _) = look(Medium::Air, 0.0, |f| f.player.sight = nv);
+        assert_eq!(l.fog.colour, own.fog.colour);
+        let (l, _) = look(Medium::Air, 0.0, |f| {
+            f.player.sight = nv;
+            f.camera_sight = Some(Sight::default());
+        });
+        assert_eq!(l.lightmap.night_vision_factor, 1.0);
+        assert_eq!(l.fog.colour, clear.fog.colour);
     }
 
     #[test]

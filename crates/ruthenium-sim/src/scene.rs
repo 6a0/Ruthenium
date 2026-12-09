@@ -665,6 +665,8 @@ pub struct PlayerState {
     pub effects: Vec<(i32, i32, i32)>,
     /// The effects on the player that change how the world looks.
     pub sight: crate::effect::Sight,
+    /// The view's warp under Nausea or in a nether portal.
+    pub screen_warp: crate::effect::ScreenWarp,
     /// The ticks the player has been in the level for (`tickCount`).
     pub tick_count: i32,
     /// The entity the player rides.
@@ -740,6 +742,15 @@ pub struct Frame {
     /// Rain and thunder, 0 to 1 (the client keeps no earlier value to blend from).
     pub rain: f32,
     pub thunder: f32,
+    /// The Weather Changer's rain and thunder as drawn, while they are not the server's
+    /// ([`crate::weather::WeatherLook`]); the drawing reads these in place of the two
+    /// above.
+    pub drawn_weather: Option<crate::weather::WeatherLevels>,
+    /// The effects of the entity the camera follows when it is not the player
+    /// ([`Frame::camera_entity`]): what its fog and sky are seen by (`FogRenderer`
+    /// reads the camera's entity), while the light map stays the player's. `None`: the
+    /// player's own ([`PlayerState::sight`]).
+    pub camera_sight: Option<crate::effect::Sight>,
     pub dimension: Arc<str>,
     pub environment: Arc<Environment>,
     pub player: PlayerState,
@@ -796,6 +807,8 @@ impl Frame {
             clocks: Vec::new(),
             rain: 0.0,
             thunder: 0.0,
+            drawn_weather: None,
+            camera_sight: None,
             dimension,
             environment,
             player: PlayerState {
@@ -822,6 +835,7 @@ impl Frame {
                 breaking: None,
                 effects: Vec::new(),
                 sight: crate::effect::Sight::default(),
+                screen_warp: crate::effect::ScreenWarp::default(),
                 tick_count: 0,
                 vehicle: None,
                 placements: 0,

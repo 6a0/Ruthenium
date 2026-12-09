@@ -179,9 +179,91 @@ pub struct Sight {
     pub conduit_power: bool,
 }
 
+/// How the view spins and stretches under Nausea or in a nether portal
+/// (`LocalPlayer.spinningEffectTime`, `spinningEffectSpeed`): ticked after the
+/// portal's effect each tick (`aiStep`, `tickSpinningEffect`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Spinning {
+    /// Degrees turned so far, and a tick's turn.
+    pub time: f32,
+    pub speed: f32,
+}
+
+impl Spinning {
+    /// `tickSpinningEffect` with the portal effect's intensity and Nausea's blend factor
+    /// as of the tick: 20 degrees a tick in a portal, 7 under Nausea, weighed by the two;
+    /// still without either.
+    pub fn tick(&mut self, portal: f32, nausea: f32) {
+        if portal <= 0.0 && nausea <= 0.0 {
+            self.speed = 0.0;
+        } else {
+            self.speed = (portal * 20.0 + nausea * 7.0) / (portal + nausea);
+            self.time += self.speed;
+        }
+    }
+
+    /// `getSpinningEffectAngle`: degrees, `partial` of the way to the next tick.
+    pub fn angle(&self, partial: f32) -> f32 {
+        self.time + partial * self.speed
+    }
+}
+
+/// What the view's warp under Nausea or in a nether portal is made from, for the
+/// drawing (`PlayerRenderState.portalEffectIntensity`, `nauseaEffectIntensity`,
+/// `spinningEffectAngle`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScreenWarp {
+    /// The portal effect's intensity as of the tick before and of the tick.
+    pub portal: [f32; 2],
+    /// How far Nausea has eased in, if it is on.
+    pub nausea: Option<Blend>,
+    pub spinning: Spinning,
+}
+
+impl ScreenWarp {
+    /// The portal's intensity, Nausea's and the angle in degrees, `partial` of the way
+    /// through the tick (`LevelExtractor.extractPlayerState`).
+    pub fn at(&self, partial: f32) -> (f32, f32, f32) {
+        let portal = ruthenium_javamath::mth::lerp(partial, self.portal[0], self.portal[1]);
+        let nausea = self.nausea.map_or(0.0, |b| b.at(partial));
+        (portal, nausea, self.spinning.angle(partial))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_spins_faster_in_a_portal_than_under_nausea() {
+        let mut s = Spinning::default();
+        s.tick(0.0, 0.0);
+        assert_eq!(s, Spinning::default());
+        // Nausea alone: 7 degrees a tick; a portal alone, 20; both, weighed.
+        s.tick(0.0, 0.5);
+        assert_eq!((s.time, s.speed), (7.0, 7.0));
+        s.tick(1.0, 0.0);
+        assert_eq!((s.time, s.speed), (27.0, 20.0));
+        s.tick(0.5, 0.5);
+        assert_eq!((s.time, s.speed), (40.5, 13.5));
+        assert_eq!(s.angle(0.5), 40.5 + 6.75);
+        // Neither: it stops where it was.
+        s.tick(0.0, 0.0);
+        assert_eq!((s.time, s.speed, s.angle(0.9)), (40.5, 0.0, 40.5));
+        let warp = ScreenWarp {
+            portal: [0.2, 0.4],
+            nausea: Some(Blend {
+                previous: 0.0,
+                factor: 0.5,
+            }),
+            spinning: Spinning {
+                time: 10.0,
+                speed: 2.0,
+            },
+        };
+        assert_eq!(warp.at(0.5), (0.3, 0.25, 11.0));
+        assert_eq!(ScreenWarp::default().at(0.5), (0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn durations_count_down_and_stop_at_zero() {

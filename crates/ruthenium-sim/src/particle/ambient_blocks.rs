@@ -1209,8 +1209,7 @@ impl ParticleEngine {
     /// `LightningRodBlock`: in a thunderstorm, sparks along a rod at the top of its column,
     /// more often as the game time nears a multiple of 200 (the level's generator).
     fn lightning_rod(&mut self, t: &AnimateTick<'_, '_>, state: u32, pos: [i32; 3]) {
-        let level = t.env.level;
-        if !level.weather.is_thundering()
+        if !t.sky.weather.is_thundering()
             || i64::from(self.level_random.next_int(200)) > t.game_time.rem_euclid(200)
             || pos[1] != world_surface(t, pos[0], pos[2]) - 1
         {

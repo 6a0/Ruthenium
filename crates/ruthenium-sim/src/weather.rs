@@ -3,7 +3,10 @@
 //! above that dampens light or closes the face between it and the next), with nothing
 //! above in the motion-blocking heightmap, in a biome warm enough for rain.
 //!
-//! Only movement reads it: a riptide trident needs water or rain.
+//! Movement reads the server's: a riptide trident needs water or rain. What the client
+//! makes of the weather for itself (the rain's splashes and sound, drips, a lightning
+//! rod's sparks) follows the weather drawn: the Weather Changer's, faded in and out
+//! ([`WeatherLook`]), or the server's.
 
 use crate::biome::Precipitation;
 use crate::blocks::{BlockTags, Blocks};
@@ -59,6 +62,96 @@ impl Weather {
     }
 }
 
+/// The rain and thunder levels drawn ([`WeatherLook`]) as of the tick before and the
+/// tick (`oRainLevel`, `rainLevel`, `oThunderLevel`, `thunderLevel`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeatherLevels {
+    pub rain: [f32; 2],
+    pub thunder: [f32; 2],
+}
+
+impl WeatherLevels {
+    /// The rain level and the thunder level `partial` of the way through the tick
+    /// (`getRainLevel`, `getThunderLevel`: thunder counts as far as it rains).
+    pub fn at(&self, partial: f32) -> (f32, f32) {
+        let rain = ruthenium_javamath::mth::lerp(partial, self.rain[0], self.rain[1]);
+        let thunder = ruthenium_javamath::mth::lerp(partial, self.thunder[0], self.thunder[1]);
+        (rain, thunder * rain)
+    }
+}
+
+/// How far a drawn level moves in a tick: the server's own step as its weather
+/// changes (`ServerLevel.advanceWeatherCycle`, ServerLevel.java:761-771).
+pub const WEATHER_STEP: f32 = 0.01;
+
+/// The Weather Changer's rain and thunder as the client draws them: the levels it asks
+/// for (its goal), reached a hundredth a tick from wherever the drawn levels stand, as
+/// the server's own weather comes and goes; turned off, the drawn levels go back the
+/// same way to the server's, and from there are the server's again. A new level starts
+/// at the goal. Where the level can have no weather it is the server's.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WeatherLook {
+    /// Rain and thunder asked for, 0 to 1; none: the server's.
+    goal: Option<[f32; 2]>,
+    /// The levels drawn while they are not the server's.
+    levels: Option<WeatherLevels>,
+}
+
+impl WeatherLook {
+    /// What the Weather Changer asks for now (none while it is off).
+    pub fn set_goal(&mut self, goal: Option<[f32; 2]>) {
+        self.goal = goal.map(|g| g.map(clamp));
+    }
+
+    /// A new level: drawn at the goal from its first tick, or as the server has it.
+    pub fn restart(&mut self) {
+        self.levels = self.goal.map(|[rain, thunder]| WeatherLevels {
+            rain: [rain; 2],
+            thunder: [thunder; 2],
+        });
+    }
+
+    /// One tick of the level whose weather the server has as `server`.
+    pub fn tick(&mut self, server: &Weather) {
+        if !server.possible || (self.goal.is_none() && self.levels.is_none()) {
+            self.levels = None;
+            return;
+        }
+        let theirs = [server.rain, server.thunder];
+        let goal = self.goal.unwrap_or(theirs);
+        let now = self.levels.map_or(theirs, |l| [l.rain[1], l.thunder[1]]);
+        let step = |from: f32, to: f32| {
+            if (to - from).abs() <= WEATHER_STEP {
+                to
+            } else {
+                from + WEATHER_STEP.copysign(to - from)
+            }
+        };
+        let next = [step(now[0], goal[0]), step(now[1], goal[1])];
+        self.levels = (self.goal.is_some() || next != theirs).then_some(WeatherLevels {
+            rain: [now[0], next[0]],
+            thunder: [now[1], next[1]],
+        });
+    }
+
+    /// The levels drawn while they are not the server's.
+    pub fn levels(&self) -> Option<WeatherLevels> {
+        self.levels
+    }
+
+    /// `server` with the levels drawn as of the tick.
+    pub fn applied(&self, server: Weather) -> Weather {
+        match self.levels {
+            Some(l) => Weather {
+                rain: l.rain[1],
+                thunder: l.thunder[1],
+                ..server
+            },
+            None => server,
+        }
+    }
+}
+
 /// `Mth.clamp` to 0..1 (NaN stays NaN).
 fn clamp(v: f32) -> f32 {
     if v < 0.0 { 0.0 } else { v.min(1.0) }
@@ -68,6 +161,9 @@ fn clamp(v: f32) -> f32 {
 #[derive(Debug, Clone, Copy)]
 pub struct Sky<'a> {
     pub level: &'a Level,
+    /// The weather it rains by: the level's (the server's), or for what the client makes
+    /// of it for itself, the one drawn ([`WeatherLook::applied`]).
+    pub weather: Weather,
     pub blocks: &'a Blocks,
     pub tags: &'a BlockTags,
 }
@@ -80,7 +176,7 @@ impl Sky<'_> {
 
     /// `Level.precipitationAt`.
     pub fn precipitation_at(&self, pos: [i32; 3]) -> Precipitation {
-        if !self.level.weather.is_raining()
+        if !self.weather.is_raining()
             || !self.can_see_sky(pos)
             || self.motion_blocking_height(pos[0], pos[2]) > pos[1]
         {
@@ -243,6 +339,7 @@ mod tests {
         let at = |level: &Level, blocks: &Blocks, tags: &BlockTags, y: i32| {
             Sky {
                 level,
+                weather: level.weather,
                 blocks,
                 tags,
             }
@@ -265,5 +362,59 @@ mod tests {
         assert!(at(&level, &blocks, &tags, 60));
         level.weather.rain = 0.19;
         assert!(!at(&level, &blocks, &tags, 60));
+    }
+
+    #[test]
+    fn the_drawn_weather_fades_a_hundredth_a_tick_and_back_to_the_servers() {
+        let mut server = Weather::new(true, false, "minecraft:overworld");
+        let mut look = WeatherLook::default();
+        // Nothing asked: the server's, untouched.
+        look.tick(&server);
+        assert_eq!(look.levels(), None);
+        assert_eq!(look.applied(server), server);
+        // A storm asked for under a clear sky: both levels climb a hundredth a tick, the
+        // tick before kept for the frames between.
+        look.set_goal(Some([1.0, 1.0]));
+        look.tick(&server);
+        let l = look.levels().unwrap();
+        assert_eq!((l.rain, l.thunder), ([0.0, 0.01], [0.0, 0.01]));
+        assert_eq!(l.at(0.5), (0.005, 0.005 * 0.005));
+        look.tick(&server);
+        assert_eq!(look.levels().unwrap().rain, [0.01, 0.02]);
+        for _ in 0..200 {
+            look.tick(&server);
+        }
+        let l = look.levels().unwrap();
+        assert_eq!((l.rain, l.thunder), ([1.0; 2], [1.0; 2]));
+        assert_eq!(look.applied(server).rain, 1.0);
+        assert!(look.applied(server).is_thundering());
+        // Rain without thunder: only the thunder goes, from where it stands.
+        look.set_goal(Some([1.0, 0.0]));
+        look.tick(&server);
+        assert_eq!(look.levels().unwrap().thunder, [1.0, 0.99]);
+        // Turned off: back to the server's (it rains a little meanwhile), then the
+        // server's from there on.
+        look.set_goal(None);
+        server.rain = 0.5;
+        let mut ticks = 0;
+        while look.levels().is_some() {
+            look.tick(&server);
+            ticks += 1;
+            assert!(ticks < 200);
+        }
+        // (The thunder's 99 hundredths, and a last step for the floats' rounding.)
+        assert_eq!(ticks, 100);
+        assert_eq!(look.applied(server), server);
+        // A new level starts at the goal; without one, at the server's.
+        look.set_goal(Some([1.0, 0.0]));
+        look.restart();
+        assert_eq!(look.levels().unwrap().rain, [1.0, 1.0]);
+        look.set_goal(None);
+        look.restart();
+        assert_eq!(look.levels(), None);
+        // Where there can be no weather, none is drawn.
+        look.set_goal(Some([1.0, 1.0]));
+        look.tick(&Weather::new(true, false, "minecraft:the_end"));
+        assert_eq!(look.levels(), None);
     }
 }

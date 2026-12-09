@@ -185,14 +185,22 @@ impl HudModule for TimeChanger {
         Placement::new(Anchor::Centre, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 1] = [SettingDef {
-            key: "time",
-            label: "Time of Day",
-            detail: "The sky and the daylight are drawn at this time",
-            kind: Kind::Choice(TIMES),
-            // Noon.
-            default: 24,
-        }];
+        const SETTINGS: [SettingDef; 2] = [
+            SettingDef {
+                key: "time",
+                label: "Time of Day",
+                detail: "The sky and the daylight are drawn at this time",
+                kind: Kind::Choice(TIMES),
+                // Noon.
+                default: 24,
+            },
+            SettingDef::choice(
+                "mode",
+                "Clock",
+                "Running: from that time on as fast as the server's day",
+                &[("still", "Still"), ("running", "Running")],
+            ),
+        ];
         &SETTINGS
     }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
@@ -206,6 +214,11 @@ pub fn time_of_day(values: &[usize]) -> i64 {
     let half_hours = world_value(&TimeChanger, values, 0) as i64;
     // Half an hour is 500 ticks, and the day's tick 0 is six in the morning.
     (half_hours * 500 - 6000).rem_euclid(24_000)
+}
+
+/// Whether the Time Changer's time runs on (with the server's clock) or stands still.
+pub fn time_runs(values: &[usize]) -> bool {
+    world_value(&TimeChanger, values, 1) == 1
 }
 
 /// The weather the Weather Changer draws.
@@ -287,6 +300,8 @@ pub struct WorldLook {
     pub fullbright: Option<f32>,
     /// The time of day drawn, in ticks of the day ([`time_of_day`]).
     pub time_of_day: Option<i64>,
+    /// The time drawn runs on from there as the server's does ([`time_runs`]).
+    pub time_runs: bool,
     pub weather: Option<WorldWeather>,
 }
 
@@ -297,6 +312,8 @@ pub fn world_look(profile: &Profile, gate: &Gate<'_>) -> WorldLook {
         fullbright: world_active("fullbright", profile, gate)
             .map(|i| fullbright_strength(values(i))),
         time_of_day: world_active("time_changer", profile, gate).map(|i| time_of_day(values(i))),
+        time_runs: world_active("time_changer", profile, gate)
+            .is_some_and(|i| time_runs(values(i))),
         weather: world_active("weather_changer", profile, gate).map(|i| world_weather(values(i))),
     }
 }
@@ -339,6 +356,7 @@ mod tests {
         let all = WorldLook {
             fullbright: Some(10.0),
             time_of_day: Some(6000),
+            time_runs: false,
             weather: Some(WorldWeather::Clear),
         };
         assert_eq!(world_look(&profile, &gate(&server)), all);
@@ -397,6 +415,10 @@ mod tests {
         assert_eq!(tick("23:30"), 17_500);
         assert_eq!(time_of_day(&[]), 6000);
         assert_eq!(time_of_day(&[48]), 6000);
+        // Still at first; running as asked.
+        assert!(!time_runs(&[24]));
+        assert!(time_runs(&[24, 1]));
+        assert!(!time_runs(&[24, 2]));
         for (i, (key, label)) in TIMES.iter().enumerate() {
             assert!(label.starts_with(key), "{label}");
             assert!(TIMES[..i].iter().all(|t| t.0 != *key), "{key} once");
@@ -421,12 +443,13 @@ mod tests {
         p.state_mut(f).enabled = true;
         p.state_mut(f).values = vec![3];
         p.state_mut(t).enabled = true;
-        p.state_mut(t).values = vec![37];
+        p.state_mut(t).values = vec![37, 1];
         p.state_mut(w).enabled = true;
         p.state_mut(w).values = vec![2];
         let text = p.to_toml();
         assert!(text.contains("strength = 300\n"), "{text}");
         assert!(text.contains("time = \"18:30\"\n"), "{text}");
+        assert!(text.contains("mode = \"running\"\n"), "{text}");
         assert!(text.contains("weather = \"thunder\"\n"), "{text}");
         assert_eq!(Profile::parse(&text), Ok(p));
     }

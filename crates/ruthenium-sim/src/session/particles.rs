@@ -512,7 +512,10 @@ impl Game {
         }
         self.creature_tick();
         let uuid = self.uuid;
+        // What the level makes of its weather for itself follows the weather drawn.
+        let look = self.weather_look;
         self.particle_with(|p, world, w| {
+            let weather = look.applied(w.level.weather);
             let Particles {
                 engine,
                 followed,
@@ -601,11 +604,11 @@ impl Game {
                 .then_some(world.env)
                 .flatten();
             if let Some(env) = level_ticks {
-                ambient_level_tick(engine, ambient, world, w, env, uuid, player_type);
+                ambient_level_tick(engine, ambient, world, w, env, weather, uuid, player_type);
             }
             engine.tick_explosions(world);
             if let Some(env) = level_ticks {
-                ambient_animate(engine, ambient, world, w, env);
+                ambient_animate(engine, ambient, world, w, env, weather);
             }
             if w.tick_rate_manager.runs_normally() {
                 engine.tick(world, &|id| spot_of(w, id));
@@ -641,8 +644,8 @@ impl Game {
 }
 
 /// The sky's darkness, `getSkyDarken`: 15 less the dimension's sky light level now.
-fn ambient_sky_darken(ambient: &mut AmbientTicks, w: &World) -> i32 {
-    let possible = w.level.weather.possible;
+fn ambient_sky_darken(ambient: &mut AmbientTicks, w: &World, weather: Weather) -> i32 {
+    let possible = weather.possible;
     let fresh = ambient
         .attributes
         .as_ref()
@@ -655,7 +658,6 @@ fn ambient_sky_darken(ambient: &mut AmbientTicks, w: &World) -> i32 {
     let Some((_, _, system)) = &ambient.attributes else {
         return 0;
     };
-    let weather = w.level.weather;
     let sample = Sample {
         clocks: &ambient.clocks,
         rain: weather.rain,
@@ -687,12 +689,14 @@ fn ambient_foliage(w: &World, pos: [i32; 3]) -> i32 {
 
 /// The level's ticks with particles before the explosions': block entities' client
 /// ticks (with the game time before this tick's) and the rain's splashes.
+#[allow(clippy::too_many_arguments)]
 fn ambient_level_tick(
     engine: &mut ParticleEngine,
     ambient: &mut AmbientTicks,
     world: &ParticleWorld<'_>,
     w: &World,
     env: crate::player::Env<'_>,
+    weather: Weather,
     uuid: u128,
     player_type: i32,
 ) {
@@ -720,11 +724,12 @@ fn ambient_level_tick(
         players: &players,
     };
     engine.tick_block_entities(world, &mut ambient.ambient, &tick);
-    let sky_darken = ambient_sky_darken(ambient, w);
+    let sky_darken = ambient_sky_darken(ambient, w, weather);
     let foliage = |pos: [i32; 3]| ambient_foliage(w, pos);
     let around = Around {
         sky: crate::weather::Sky {
             level: env.level,
+            weather,
             blocks: env.blocks,
             tags: env.tags,
         },
@@ -744,6 +749,7 @@ fn ambient_animate(
     world: &ParticleWorld<'_>,
     w: &World,
     env: crate::player::Env<'_>,
+    weather: Weather,
 ) {
     use ruthenium_data::v26_3::registries::{Block, Item};
     let player = &w.player;
@@ -759,11 +765,12 @@ fn ambient_animate(
     } else {
         None
     };
-    let sky_darken = ambient_sky_darken(ambient, w);
+    let sky_darken = ambient_sky_darken(ambient, w, weather);
     let foliage = |pos: [i32; 3]| ambient_foliage(w, pos);
     let around = Around {
         sky: crate::weather::Sky {
             level: env.level,
+            weather,
             blocks: env.blocks,
             tags: env.tags,
         },
