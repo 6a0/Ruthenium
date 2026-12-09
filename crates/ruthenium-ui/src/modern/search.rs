@@ -236,6 +236,8 @@ pub struct SearchField {
     scroll: f32,
     /// The words changed since they were shaped.
     stale: bool,
+    /// The left button went down in the field and is held to drag-select.
+    dragging: bool,
     blink: f32,
 }
 
@@ -256,6 +258,7 @@ impl SearchField {
             stops: vec![(0, 0.0)],
             scroll: 0.0,
             stale: false,
+            dragging: false,
             blink: 0.0,
         };
         f.layout(scale, fonts, f.rect, hint);
@@ -280,6 +283,16 @@ impl SearchField {
     /// The words typed.
     pub fn value(&self) -> &str {
         self.field.value()
+    }
+
+    /// The underlying text field (its caret and selection).
+    pub fn field(&self) -> &TextField {
+        &self.field
+    }
+
+    /// Whether a pointer drag-selection is under way.
+    pub fn dragging(&self) -> bool {
+        self.dragging
     }
 
     /// Where the words show: after the magnifier, and before the clear button while
@@ -340,6 +353,33 @@ impl SearchField {
         self.field.move_to(at, select);
         self.blink = 0.0;
         self.keep_caret_in_sight();
+    }
+
+    /// The left button went down in the field at `x` (UI units): places the caret
+    /// (`select` extends the selection) and begins a drag-selection.
+    pub fn pointer_down(&mut self, x: f32, select: bool) {
+        self.place_caret(x, select);
+        self.dragging = true;
+    }
+
+    /// The pointer moved to `x` (UI units): while dragging, extends the selection to `x`.
+    /// Returns whether a drag-selection is under way.
+    pub fn pointer_move(&mut self, x: f32) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        self.place_caret(x, true);
+        true
+    }
+
+    /// The left button went up: ends any drag-selection, returning whether one was under way.
+    pub fn pointer_up(&mut self) -> bool {
+        std::mem::take(&mut self.dragging)
+    }
+
+    /// Drops any drag-selection (the window lost focus, or another view took over).
+    pub fn cancel(&mut self) {
+        self.dragging = false;
     }
 
     /// Shapes the words again if they changed.
@@ -652,5 +692,89 @@ mod tests {
         // caret.
         assert_eq!(shapes.shapes().len(), 1 + 1 + 1 + 7 + 1 + 1);
         assert!(shapes.shapes()[0].glass);
+    }
+
+    #[test]
+    fn pointer_click_and_drag_select_in_the_search_field() {
+        let fonts = Fonts::new(&super::super::WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let mut f = SearchField::new(scale, &fonts, "Search modules");
+        let rect = Rect {
+            x: 100.0,
+            y: 20.0,
+            w: 220.0,
+            h: 40.0,
+        };
+        f.layout(scale, &fonts, rect, "Search modules");
+        f.edit(|t| t.insert("fullbright"));
+        f.prepare(&fonts);
+        let x_of = |f: &SearchField, byte: usize| {
+            let px = f.stops.iter().find(|s| s.0 == byte).unwrap().1;
+            f.words_rect().x + (px - f.scroll) / f.scale.px
+        };
+
+        // Drag left-to-right selects "bright".
+        let x_start = x_of(&f, 4);
+        let x_end = x_of(&f, 10);
+        f.pointer_down(x_start, false);
+        assert!(f.dragging() && f.field().selection().is_empty() && f.field().caret() == 4);
+        assert!(f.pointer_move(x_end));
+        assert_eq!(f.field().selected_text(), "bright");
+        assert!(f.pointer_up());
+        assert!(!f.dragging());
+        assert_eq!(f.field().selected_text(), "bright");
+        // Moving after mouse_up does nothing.
+        assert!(!f.pointer_move(x_of(&f, 0)));
+        assert_eq!(f.field().selected_text(), "bright");
+
+        // Click without drag places the caret and clears the selection.
+        let x_mid = x_of(&f, 6);
+        f.pointer_down(x_mid, false);
+        assert!(f.pointer_up());
+        assert_eq!(f.field().caret(), 6);
+        assert!(f.field().selection().is_empty());
+
+        // Drag right-to-left selects "llbr".
+        f.pointer_down(x_of(&f, 6), false);
+        assert!(f.pointer_move(x_of(&f, 2)));
+        assert!(f.pointer_up());
+        assert_eq!(f.field().selected_text(), "llbr");
+        assert_eq!(f.field().caret(), 2);
+
+        // Shift+click extends selection from the existing anchor (6 -> 0).
+        f.pointer_down(x_of(&f, 0), true);
+        assert!(f.pointer_up());
+        assert_eq!(f.field().selected_text(), "fullbr");
+
+        // Dragging past the left and right edges clamps to start and end.
+        f.pointer_down(x_of(&f, 4), false);
+        f.pointer_move(rect.x - 100.0);
+        assert_eq!(f.field().selected_text(), "full");
+        assert_eq!(f.field().caret(), 0);
+        f.pointer_move(rect.x + rect.w + 200.0);
+        assert_eq!(f.field().selected_text(), "bright");
+        assert_eq!(f.field().caret(), 10);
+        assert!(f.pointer_up());
+
+        // Typing replaces the dragged selection.
+        assert!(f.edit(|t| t.insert(" screen")));
+        f.prepare(&fonts);
+        assert_eq!(f.value(), "full screen");
+        assert!(f.field().selection().is_empty());
+
+        // Dragging and deleting removes the selected range.
+        f.pointer_down(x_of(&f, 4), false);
+        f.pointer_move(rect.x + rect.w + 200.0);
+        f.pointer_up();
+        assert_eq!(f.field().selected_text(), " screen");
+        assert!(f.edit(|t| t.backspace(false)));
+        f.prepare(&fonts);
+        assert_eq!(f.value(), "full");
+
+        // Cancel stops a drag.
+        f.pointer_down(x_of(&f, 1), false);
+        assert!(f.dragging());
+        f.cancel();
+        assert!(!f.dragging());
     }
 }

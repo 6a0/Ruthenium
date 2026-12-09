@@ -892,7 +892,7 @@ impl Menu {
                 (
                     "This window".into(),
                     "Right Shift opens it in the world and closes it again, while no key \
-                     binding is on Right Shift."
+                     binding is on Right Shift. Ctrl+F searches the modules from any tab."
                         .into(),
                 ),
                 ("HUD profiles".into(), kept),
@@ -1164,11 +1164,12 @@ impl Menu {
     /// The left button went down or up on Ruthenium Options, the pointer at `(ux, uy)`
     /// in UI units.
     pub(super) fn hub_button(&mut self, down: bool, ux: f32, uy: f32) {
+        let shift = self.held_any(&SHIFT);
         let Some(hub) = &mut self.mods.hub else {
             return;
         };
         let e = if down {
-            hub.mouse_down(ux, uy)
+            hub.mouse_down_with(ux, uy, shift)
         } else {
             hub.mouse_up(ux, uy, &self.fonts)
         };
@@ -1861,6 +1862,10 @@ impl Menu {
     /// and a module held follows the pointer. Returns the screen the modules stand on.
     fn mods_before_frame(&mut self, pixel_size: (u32, u32), window_size: (u32, u32)) -> View {
         self.profile_for_server();
+        let held = self.held_item();
+        if let Some(hub) = &mut self.mods.hub {
+            hub.set_held_item(held);
+        }
         self.mods.sizes = Some((pixel_size, window_size));
         let editing = matches!(self.screen, Screen::HudEditor);
         // (A container, the death screen, the session's end; not the form for a
@@ -3824,6 +3829,69 @@ mod tests {
                 assert_eq!(hub.shown_modules().len(), 80);
             }
         }
+    }
+
+    #[test]
+    fn ctrl_f_works_from_the_info_tab_and_is_described_there() {
+        let mut m = menu();
+        // The Info tab describes Ctrl+F under "This window".
+        let spec = m.hub_spec();
+        let this_window = spec
+            .info
+            .iter()
+            .find(|(heading, _)| heading == "This window")
+            .map(|(_, body)| body.as_str())
+            .unwrap();
+        assert!(this_window.contains("Ctrl+F"), "{this_window}");
+
+        // Open on Info tab directly: Ctrl+F turns to Modules, focuses search, and enables text input.
+        m.screen = Screen::Paused;
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Info);
+        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Info);
+        assert!(!m.wants_text_input());
+        key(&mut m, SCANCODE_F, false, true);
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.tab(), HubTab::Modules);
+        assert!(hub.searching() && m.wants_text_input());
+        m.text_input("ping");
+        assert_eq!(
+            m.mods.hub.as_ref().unwrap().shown_modules().first(),
+            by_id("ping").as_ref()
+        );
+
+        // Open a module, switch to Info via Page Down, then press Ctrl+F with physical Ctrl held.
+        let ping = by_id("ping").unwrap();
+        m.mods
+            .hub
+            .as_mut()
+            .unwrap()
+            .open_module(Some(ping), &m.fonts);
+        for _ in 0..3 {
+            key(&mut m, SCANCODE_PAGE_DOWN, false, false);
+        }
+        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Info);
+        assert!(!m.wants_text_input());
+        m.key(CTRL[0], true, false, false, false, &NoClipboard);
+        key(&mut m, SCANCODE_F, false, false);
+        m.key(CTRL[0], false, false, false, false, &NoClipboard);
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.tab(), HubTab::Modules);
+        assert!(hub.open().is_none() && hub.searching() && m.wants_text_input());
+        // Typing replaces the selected query ("ping").
+        m.text_input("fps");
+        assert_eq!(m.mods.hub.as_ref().unwrap().query(), "fps");
+
+        // In a narrow window where the search field lives over the lanes (not in the header),
+        // Ctrl+F from the Info tab still turns to Modules and focuses the field.
+        m.settings.settings.menu_size = crate::settings::MenuSize::Larger;
+        m.layout((1024, 768));
+        m.mods.hub.as_mut().unwrap().show_tab(HubTab::Info);
+        assert!(!m.wants_text_input());
+        key(&mut m, SCANCODE_F, false, true);
+        let hub = m.mods.hub.as_ref().unwrap();
+        assert_eq!(hub.tab(), HubTab::Modules);
+        assert!(hub.searching() && m.wants_text_input());
     }
 
     #[test]

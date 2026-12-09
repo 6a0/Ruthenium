@@ -326,7 +326,8 @@ impl ItemPicker {
         let right = self.panel.x + self.panel.w - PAD;
         let (x, w) = match b {
             HELD => (left, HELD_W),
-            CLEAR => (left + HELD_W + 10.0, CLEAR_W),
+            CLEAR if self.held.is_some() => (left + HELD_W + 10.0, CLEAR_W),
+            CLEAR => (left, CLEAR_W),
             _ => (right - DONE_W, DONE_W),
         };
         Rect {
@@ -886,8 +887,8 @@ mod tests {
         p.scroll_target = 0.0;
         p.wheel(-2.0);
         assert!(p.scroll_target > 0.0);
-        // Without a held item there is no such button.
-        let (p, _fonts) = picker(None, None);
+        // Without a held item there is no such button, and None sits at the left edge.
+        let (mut p, _fonts) = picker(None, None);
         assert_eq!(
             p.parts(),
             [
@@ -897,5 +898,22 @@ mod tests {
                 ItemPart::Done
             ]
         );
+        let left = p.panel().x + PAD;
+        let right = p.panel().x + p.panel().w - PAD;
+        assert_eq!(p.button_rect(CLEAR).x, left);
+        assert_eq!(p.button_rect(CLEAR).x, p.search_rect().x);
+        assert_eq!(p.button_rect(DONE).x + p.button_rect(DONE).w, right);
+        let (x, y) = centre(p.button_rect(CLEAR));
+        assert_eq!(p.mouse_down(x, y), None);
+        assert_eq!(p.mouse_up(x, y), Some(ItemPickerEvent::Picked(None)));
+        // The space to the right of None where it used to float takes nothing.
+        let stale_x = left + HELD_W + 10.0 + 0.5 * CLEAR_W;
+        assert_eq!(p.mouse_down(stale_x, y), None);
+        assert_eq!(p.mouse_up(stale_x, y), None);
+        // With a held item, Held Item sits at the left edge and None follows it.
+        let (with_held, _fonts) = picker(None, Some(4));
+        let left = with_held.panel().x + PAD;
+        assert_eq!(with_held.button_rect(HELD).x, left);
+        assert_eq!(with_held.button_rect(CLEAR).x, left + HELD_W + 10.0);
     }
 }

@@ -809,6 +809,12 @@ impl HubScreen {
         self.enable();
     }
 
+    /// Updates the item held in the main hand (so opening the item picker uses what is
+    /// held now, not what was held when the window opened).
+    pub fn set_held_item(&mut self, held: Option<i32>) {
+        self.spec.held_item = held;
+    }
+
     /// The modules are these now (another profile is in use): their slabs show them.
     pub fn set_modules(&mut self, modules: Vec<ModuleSpec>, fonts: &Fonts) {
         if modules.len() != self.spec.modules.len() {
@@ -1736,6 +1742,7 @@ impl HubScreen {
             return;
         }
         self.tab = tab;
+        self.search.cancel();
         if tab != HubTab::Modules && self.states.focused() == Some(SEARCH) {
             self.states.set_focus(None, false);
         }
@@ -1775,6 +1782,7 @@ impl HubScreen {
     pub fn open_module(&mut self, m: Option<usize>, fonts: &Fonts) {
         let m = m.filter(|&m| m < self.spec.modules.len());
         let was = self.open.filter(|_| self.tab == HubTab::Modules);
+        self.search.cancel();
         if m.is_some() && self.states.focused() == Some(SEARCH) {
             let visible = self.states.focus_visible();
             self.states.set_focus(None, visible);
@@ -1825,6 +1833,7 @@ impl HubScreen {
     pub fn open_profile(&mut self, p: Option<usize>, fonts: &Fonts) {
         let p = p.filter(|&p| p < self.spec.profiles.len());
         let was = self.open_profile.filter(|_| self.tab == HubTab::Profiles);
+        self.search.cancel();
         self.tab = HubTab::Profiles;
         self.open = None;
         self.open_profile = p;
@@ -1922,6 +1931,7 @@ impl HubScreen {
         );
         picker.set_reduce_motion(self.still);
         picker.set_focus(super::item_picker::ItemPart::Search, keyboard);
+        self.search.cancel();
         self.states.hover(None);
         if let Some(d) = &mut self.detail {
             d.cancel();
@@ -2025,8 +2035,8 @@ impl HubScreen {
         }
     }
 
-    /// The pointer moved to `(x, y)` (UI units), or left (`None`); a slider being
-    /// dragged follows it.
+    /// The pointer moved to `(x, y)` (UI units), or left (`None`); a slider or search
+    /// selection being dragged follows it.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> Option<HubEvent> {
         self.pointer = at;
         if let Some(picker) = &mut self.item_picker {
@@ -2039,6 +2049,13 @@ impl HubScreen {
             let e = picker.pointer(at)?;
             return self.picker_event(e);
         }
+        if self.search.dragging() {
+            if let Some((x, _)) = at {
+                self.search.pointer_move(x);
+            }
+            self.states.hover(Some(SEARCH));
+            return None;
+        }
         self.states.hover(at.and_then(|(x, y)| self.hit(x, y)));
         let e = self.rows()?.pointer(at)?;
         self.rows_event(e, None, false)
@@ -2046,6 +2063,11 @@ impl HubScreen {
 
     /// The left button went down at `(x, y)`.
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Option<HubEvent> {
+        self.mouse_down_with(x, y, false)
+    }
+
+    /// The left button went down at `(x, y)` (`shift` held extends a search selection).
+    pub fn mouse_down_with(&mut self, x: f32, y: f32, shift: bool) -> Option<HubEvent> {
         if let Some(picker) = &mut self.item_picker {
             let e = picker.mouse_down(x, y)?;
             return self.item_picker_event(e);
@@ -2054,10 +2076,15 @@ impl HubScreen {
             let e = picker.mouse_down(x, y)?;
             return self.picker_event(e);
         }
+        let was_searching = self.searching();
         let hit = self.hit(x, y);
         self.states.mouse_down(hit);
         if hit == Some(SEARCH) {
-            self.search.place_caret(x, false);
+            if let Some(rows) = self.rows() {
+                rows.cancel();
+            }
+            self.search.pointer_down(x, shift && was_searching);
+            return None;
         }
         let e = self.rows()?.mouse_down(x, y)?;
         self.rows_event(e, None, false)
@@ -2072,6 +2099,18 @@ impl HubScreen {
         if let Some((_, picker)) = &mut self.picker {
             let e = picker.mouse_up(x, y)?;
             return self.picker_event(e);
+        }
+        if self.search.pointer_up() {
+            self.search.place_caret(x, true);
+            let _ = self.states.mouse_up(None);
+            if let Some(rows) = self.rows() {
+                rows.cancel();
+            }
+            let turned = !self.listing();
+            self.show_lanes(fonts);
+            self.states.set_focus(Some(SEARCH), false);
+            self.states.hover(self.hit(x, y));
+            return turned.then_some(HubEvent::Turned);
         }
         let hit = self.hit(x, y);
         if let Some(i) = self.states.mouse_up(hit) {
@@ -2385,9 +2424,10 @@ impl HubScreen {
         None
     }
 
-    /// Whether a slider, or a colour picker's square or strip, is being dragged.
+    /// Whether a slider, search selection, or colour picker's square or strip is being dragged.
     pub fn dragging(&self) -> bool {
-        self.detail.as_ref().is_some_and(SettingsScreen::dragging)
+        self.search.dragging()
+            || self.detail.as_ref().is_some_and(SettingsScreen::dragging)
             || self.settings.dragging()
             || self.picker.as_ref().is_some_and(|p| p.1.dragging())
     }
@@ -2428,6 +2468,7 @@ impl HubScreen {
         );
         picker.set_reduce_motion(self.still);
         picker.set_focus(Part::Square, keyboard);
+        self.search.cancel();
         self.states.hover(None);
         if let Some(d) = &mut self.detail {
             d.cancel();
@@ -2513,6 +2554,7 @@ impl HubScreen {
 
     /// Drops a press or a drag (the window lost focus).
     pub fn cancel(&mut self) {
+        self.search.cancel();
         self.states.cancel();
         self.settings.cancel();
         if let Some(d) = &mut self.detail {
@@ -4078,5 +4120,125 @@ mod tests {
         );
         hub.show_tab(HubTab::Profiles);
         assert_eq!(hub.header(), [0, 1, 2, 3, EDIT, DONE]);
+    }
+
+    #[test]
+    fn dragging_in_the_search_field_selects_and_edits_and_clamps_past_edges() {
+        let (mut hub, fonts) = named();
+        hub.find(&fonts);
+        hub.text_input("fullbright", &fonts);
+        assert_eq!(hub.shown_modules(), [4]);
+        let r = hub.search_rect();
+        let cy = r.y + 0.5 * r.h;
+        // Measure character boundary positions inside the search field.
+        let px = hub.scale.px;
+        let style = TextStyle {
+            size: 15.0 * px,
+            weight: Weight::MEDIUM,
+            tracking: 0.0,
+        };
+        let words_x = r.x + 13.0 + 15.0 + 10.0;
+        let x_of = |prefix: &str| words_x + fonts.shape(prefix, style).width / px;
+
+        // Drag left-to-right over "bright" and delete it with Backspace.
+        let x4 = x_of("full");
+        let x10 = x_of("fullbright");
+        hub.pointer(Some((x4, cy)));
+        hub.mouse_down(x4, cy);
+        assert!(hub.dragging());
+        hub.pointer(Some((x10, cy)));
+        assert_eq!(hub.search.field().selected_text(), "bright");
+        assert_eq!(hub.mouse_up(x10, cy, &fonts), None);
+        assert!(!hub.dragging() && hub.searching());
+        assert_eq!(hub.search.field().selected_text(), "bright");
+        // Backspace deletes the dragged selection ("full" remains, matching Full Bright and Crosshair).
+        hub.key(HubKey::Erase, true, &fonts);
+        assert_eq!(hub.query(), "full");
+        assert_eq!(hub.shown_modules(), [4, 3]);
+
+        // Drag right-to-left past the left edge (over the Info tab) clamps to 0 and does
+        // not switch tabs on release.
+        let info = hub.tab_rect(HubTab::Info);
+        let x2 = x_of("fu");
+        hub.pointer(Some((x2, cy)));
+        hub.mouse_down(x2, cy);
+        hub.pointer(Some((info.x + 4.0, info.y + 4.0)));
+        assert_eq!(hub.search.field().selected_text(), "fu");
+        assert_eq!(hub.mouse_up(info.x + 4.0, info.y + 4.0, &fonts), None);
+        assert_eq!(hub.tab(), HubTab::Modules);
+        assert!(hub.searching());
+        assert_eq!(hub.search.field().selected_text(), "fu");
+        // Typing replaces the dragged selection.
+        hub.text_input("pi", &fonts);
+        assert_eq!(hub.query(), "pill");
+
+        // Drag left-to-right past the right edge (over Done) clamps to the end and does
+        // not close the window on release.
+        let done = hub.done_rect();
+        hub.set_query("ping pong", &fonts);
+        hub.find(&fonts);
+        let x_space = x_of("ping");
+        hub.pointer(Some((x_space, cy)));
+        hub.mouse_down(x_space, cy);
+        hub.pointer(Some((done.x + 4.0, done.y + 4.0)));
+        assert_eq!(hub.search.field().selected_text(), " pong");
+        assert_eq!(hub.mouse_up(done.x + 4.0, done.y + 4.0, &fonts), None);
+        assert!(hub.searching());
+        hub.key(HubKey::Delete, true, &fonts);
+        assert_eq!(hub.query(), "ping");
+        assert_eq!(hub.shown_modules(), [1]);
+
+        // Click without drag places the caret and clears any selection.
+        hub.find(&fonts);
+        assert_eq!(hub.search.field().selected_text(), "ping");
+        let x_p = x_of("p");
+        hub.mouse_down(x_p, cy);
+        hub.mouse_up(x_p, cy, &fonts);
+        assert_eq!(hub.search.field().caret(), 1);
+        assert!(hub.search.field().selection().is_empty());
+
+        // Shift+click extends the selection from the caret to the clicked boundary.
+        let x_pin = x_of("pin");
+        hub.mouse_down_with(x_pin, cy, true);
+        hub.mouse_up(x_pin, cy, &fonts);
+        assert_eq!(hub.search.field().selected_text(), "in");
+
+        // Cancel drops an active drag.
+        hub.mouse_down(x_p, cy);
+        assert!(hub.dragging());
+        hub.cancel();
+        assert!(!hub.dragging());
+    }
+
+    #[test]
+    fn set_held_item_updates_what_the_item_picker_opens_with() {
+        let (mut hub, fonts) = hub(&[1]);
+        hub.open_profile(Some(0), &fonts);
+        // Clear held item before opening the picker: no Held Item button.
+        hub.set_held_item(None);
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_ICON),
+            Some(HubEvent::Turned)
+        );
+        let picker = hub.item_picker().unwrap();
+        assert_eq!(
+            picker.button_rect(1).x,
+            picker.search_rect().x,
+            "None sits at the left edge when nothing is held"
+        );
+        hub.key(HubKey::Back, true, &fonts);
+        // Hold item 5, open again: Held Item picks 5.
+        hub.set_held_item(Some(5));
+        assert_eq!(
+            press_row(&mut hub, &fonts, ROW_ICON),
+            Some(HubEvent::Turned)
+        );
+        let picker = hub.item_picker().unwrap();
+        let held_btn = picker.button_rect(0);
+        let (x, y) = (held_btn.x + 0.5 * held_btn.w, held_btn.y + 0.5 * held_btn.h);
+        assert_eq!(
+            click(&mut hub, &fonts, x, y),
+            Some(HubEvent::Profile(ProfileAction::Icon(0, Some(5))))
+        );
     }
 }
