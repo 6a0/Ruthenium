@@ -672,7 +672,8 @@ impl Painter<'_> {
 
     /// A stack as the hotbar draws it, 16 units square from `(x, y)`: the item, then
     /// over it what `itemDecorations` adds (`GuiGraphicsExtractor.java:930`): how worn
-    /// it is and how many there are, or `count` instead of its own count. Anything
+    /// it is, how much of its cooldown is left, and how many there are, or `count`
+    /// instead of its own count. Anything
     /// the module drew before its first item is under the items, the rest over them.
     pub fn item(&mut self, stack: &Stack, x: f32, y: f32, count: Option<&str>) {
         if stack.is_empty() {
@@ -684,6 +685,7 @@ impl Painter<'_> {
             self.fill(x + 2.0, y + 13.0, 13.0, 2.0, 0xFF00_0000);
             self.fill(x + 2.0, y + 13.0, width as f32, 1.0, colour);
         }
+        self.out.item_cooldown(stack, x, y);
         // itemCount.
         let own;
         let amount = match count {

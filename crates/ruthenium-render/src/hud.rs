@@ -850,6 +850,7 @@ impl Hud {
                     y: m.y,
                     scale: m.size / 16.0,
                     at: 0,
+                    opacity: None,
                 })
                 .collect();
             models.gather_extra_items(&items, 1.0, block_atlas, textures);

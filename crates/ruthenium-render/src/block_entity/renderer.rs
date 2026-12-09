@@ -683,6 +683,21 @@ fn order(sorted: &mut [(f32, std::ops::Range<usize>)], instances: &mut [Instance
     }
 }
 
+/// An item a module draws, shown faintly (the HUD editor's modules that do not show):
+/// its parts drawn through, their colour's alpha times `opacity`. What is cut out
+/// is blended as an item's translucent parts are.
+fn extra_items_fade(instances: &mut [Instance], opacity: f32) {
+    for i in instances {
+        i.batch.0 = match i.batch.0 {
+            SOLID | CUTOUT => ITEM_SORTED,
+            CUTOUT_FACES | SKIN => SKIN_SORTED,
+            layer => layer,
+        };
+        let alpha = ((i.colour >> 24) as f32 * opacity.clamp(0.0, 1.0)).round() as u32;
+        i.colour = alpha << 24 | i.colour & 0x00FF_FFFF;
+    }
+}
+
 /// The models' vertices, four per quad.
 fn vertices(models: &ModelSet) -> Vec<u8> {
     let mut out = Vec::with_capacity(models.quads().len() * 4 * VERTEX_BYTES);
@@ -4716,6 +4731,9 @@ impl BlockEntityRenderer {
             };
             if let Some(side_lit) = self.add_held_at(&item.stack, at, how, light, atlases, textures)
             {
+                if let Some(opacity) = item.opacity {
+                    extra_items_fade(&mut self.instances, opacity);
+                }
                 self.gui[usize::from(side_lit)].append(&mut self.instances);
             }
             self.instances.clear();
@@ -5786,6 +5804,40 @@ pub(crate) fn model_push(words: [u32; 4], fog: &Fog) -> [u8; MODEL_PUSH_BYTES] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_faint_item_is_blended_at_its_strength() {
+        let part = |layer, colour| Instance {
+            batch: (layer, 0, 0),
+            quads: 1,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source: 0,
+        };
+        let mut parts = [
+            part(SOLID, 0xFF20_4060),
+            part(CUTOUT, 0x80FF_FFFF),
+            part(CUTOUT_FACES, 0xFFFF_FFFF),
+            part(SKIN, 0xFFFF_FFFF),
+            part(ITEM_SORTED, 0xFFFF_FFFF),
+        ];
+        extra_items_fade(&mut parts, 0.4);
+        let got: Vec<(u8, u32)> = parts.iter().map(|p| (p.batch.0, p.colour)).collect();
+        assert_eq!(
+            got,
+            [
+                (ITEM_SORTED, 0x6620_4060),
+                (ITEM_SORTED, 0x33FF_FFFF),
+                (SKIN_SORTED, 0x66FF_FFFF),
+                (SKIN_SORTED, 0x66FF_FFFF),
+                (ITEM_SORTED, 0x66FF_FFFF),
+            ]
+        );
+    }
 
     #[test]
     fn the_models_fog_is_pushed_as_lines() {

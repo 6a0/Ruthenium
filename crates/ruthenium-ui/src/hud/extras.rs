@@ -27,7 +27,8 @@ pub struct ExtraText {
     pub at: usize,
 }
 
-/// One of the game's GUI sprites the extras can draw (stretched over their rectangle).
+/// One of the game's GUI sprites the extras can draw, over their rectangle as its
+/// `gui` metadata says (stretched, tiled or in nine slices).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudSprite {
     /// An effect's icon (`Hud.getMobEffectSprite`: `mob_effect/<name>`), by its
@@ -58,6 +59,9 @@ pub struct ExtraItem {
     pub scale: f32,
     /// How many of the extras' quads were laid out before it.
     pub at: usize,
+    /// How opaque it is drawn (`None`: as it is): the HUD editor shows the items of a
+    /// module that does not show faintly, as the rest of it.
+    pub opacity: Option<f32>,
 }
 
 /// A sprite's quad until the HUD's sprites are known: its texture says so, and the
@@ -73,8 +77,13 @@ pub struct HudExtras {
     used: usize,
     /// The game's own parts that modules move and change.
     pub parts: HudParts,
-    /// The sprites of the quads marked [`SPRITE_QUAD`].
-    sprites: Vec<HudSprite>,
+    /// The sprites of the quads marked [`SPRITE_QUAD`], and how large each was drawn
+    /// (before the layout scaled it): a sprite that tiles or has nine slices is laid
+    /// out at that size.
+    sprites: Vec<(HudSprite, [f32; 2])>,
+    /// The player's item cooldowns this frame: each group, and how much of it is left
+    /// (0 to 1).
+    cooldowns: Vec<(String, f32)>,
     items: Vec<ExtraItem>,
     /// Runs of `quads` (`from, to`, in order) that go under the items.
     under: Vec<[usize; 2]>,
@@ -93,6 +102,7 @@ impl HudExtras {
         self.used = 0;
         self.parts = HudParts::default();
         self.sprites.clear();
+        self.cooldowns.clear();
         self.items.clear();
         self.under.clear();
         self.effects_hide_vanilla = false;
@@ -124,7 +134,8 @@ impl HudExtras {
             q.texture = SPRITE_QUAD;
             q.uv = [self.sprites.len() as f32, 0.0, 0.0, 0.0];
         }
-        self.sprites.push(sprite);
+        self.sprites
+            .push((sprite, [(x1 - x0).abs(), (y1 - y0).abs()]));
     }
 
     /// A picture of the client's own, stretched over a rectangle between two corners and
@@ -139,9 +150,41 @@ impl HudExtras {
 
     /// The sprite a quad marked [`SPRITE_QUAD`] stands for.
     pub fn sprite_of(&self, quad: &Quad) -> Option<HudSprite> {
+        self.sprite_drawn(quad).map(|(sprite, _)| sprite)
+    }
+
+    /// The sprite a quad marked [`SPRITE_QUAD`] stands for, and how large it was drawn
+    /// before the layout moved and scaled it.
+    pub fn sprite_drawn(&self, quad: &Quad) -> Option<(HudSprite, [f32; 2])> {
         (quad.texture == SPRITE_QUAD)
             .then(|| self.sprites.get(quad.uv[0] as usize).copied())
             .flatten()
+    }
+
+    /// The player's item cooldowns for this frame: each group (`ItemCooldowns`) and how
+    /// much of it is left (`getCooldownPercent`).
+    pub fn set_cooldowns<'a>(&mut self, cooldowns: impl Iterator<Item = (&'a str, f32)>) {
+        self.cooldowns.clear();
+        self.cooldowns
+            .extend(cooldowns.map(|(group, left)| (group.to_owned(), left)));
+    }
+
+    /// `GuiGraphicsExtractor.itemCooldown` (`GuiGraphicsExtractor.java:956`): over an
+    /// item drawn 16 units square from `(x, y)`, as much of it as its cooldown has left,
+    /// from the bottom up, in translucent white.
+    pub fn item_cooldown(&mut self, stack: &Stack, x: f32, y: f32) {
+        if self.cooldowns.is_empty() || stack.is_empty() {
+            return;
+        }
+        let group = stack.cooldown_group();
+        let Some(&(_, left)) = self.cooldowns.iter().find(|(g, _)| *g == group) else {
+            return;
+        };
+        if left > 0.0 {
+            let top = y + (16.0 * (1.0 - left)).floor();
+            let bottom = top + (16.0 * left).ceil();
+            self.fill(x, top, x + 16.0, bottom, super::COOLDOWN_COLOUR);
+        }
     }
 
     /// An item, `scale` times 16 units square from `(x, y)`, over everything added
@@ -153,6 +196,7 @@ impl HudExtras {
             y,
             scale,
             at: self.quads.quads().len(),
+            opacity: None,
         });
     }
 

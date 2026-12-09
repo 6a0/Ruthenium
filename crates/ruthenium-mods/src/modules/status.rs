@@ -13,15 +13,16 @@ use crate::module::{
 };
 use crate::place::{Anchor, Placement};
 
-/// What `effect.duration.infinite` says (`en_us.json:3647`).
+/// What `effect.duration.infinite` says in English (`en_us.json:3647`).
 const INFINITE: &str = "\u{221E}";
 
-/// `MobEffectUtil.formatDuration` at a scale of 1 (`MobEffectUtil.java:16`): `∞` for an
-/// effect that does not end, else `StringUtil.formatTickDuration` (`StringUtil.java:14`):
+/// `MobEffectUtil.formatDuration` at a scale of 1 (`MobEffectUtil.java:16`):
+/// `effect.duration.infinite` in the menus' language (`∞`) for an effect that does not
+/// end, else `StringUtil.formatTickDuration` (`StringUtil.java:14`):
 /// minutes and seconds, each of two digits, and the hours before them if there are any.
 pub(crate) fn effects_duration(ticks: i32, tick_rate: f32) -> String {
     if ticks == -1 {
-        return INFINITE.into();
+        return ruthenium_ui::lang::tr("effect.duration.infinite", INFINITE).into_owned();
     }
     let seconds = (ticks as f32 / tick_rate.max(1.0)).floor() as i32;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -589,6 +590,12 @@ mod tests {
         assert_eq!(effects_duration(72_000, 20.0), "01:00:00");
         assert_eq!(effects_duration(20 * 36_125, 20.0), "10:02:05");
         assert_eq!(effects_duration(-1, 20.0), "\u{221E}");
+        // In the game's language (`effect.duration.infinite`).
+        let lang = [("effect.duration.infinite".to_owned(), "forever".to_owned())];
+        ruthenium_ui::lang::set(Some(std::sync::Arc::new(lang.into_iter().collect())));
+        let words = effects_duration(-1, 20.0);
+        ruthenium_ui::lang::set(None);
+        assert_eq!(words, "forever");
         // At another tick rate the seconds are its ticks.
         assert_eq!(effects_duration(200, 10.0), "00:20");
         assert_eq!(effects_duration(200, 0.0), "03:20");

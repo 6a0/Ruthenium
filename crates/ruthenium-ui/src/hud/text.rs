@@ -731,30 +731,38 @@ impl HudLayout {
 
     /// Ruthenium's own ([`super::HudExtras`]), over what is laid out so far: what is
     /// sunk under the items after the quads under them, the rest over all of it, the
-    /// sprites where the HUD's sprites are.
+    /// sprites where the HUD's sprites are, as their `gui` metadata lays them out.
     pub(super) fn extras(&mut self, sprites: &super::HudSprites, extras: &super::HudExtras) {
-        let base = self.over.quads().len();
-        for (i, q) in extras.quads().iter().enumerate() {
-            let mut q = *q;
-            if let Some(sprite) = extras.sprite_of(&q) {
-                q.texture = sprites.texture;
-                q.uv = sprites.extra(sprite).uv;
+        let quads = extras.quads();
+        let mut texts = extras.texts().iter().peekable();
+        for i in 0..=quads.len() {
+            // The texts written before quad `i`, over what is over so far.
+            while let Some(e) = texts.next_if(|e| e.at <= i) {
+                // (As `styled`: nothing for what is not seen at all.)
+                if e.color >> 24 == 0 || e.text.is_empty() {
+                    continue;
+                }
+                let at = self.over.quads().len();
+                let t = self.next_text();
+                t.text.push_str(&e.text);
+                (t.x, t.y, t.scale, t.color, t.shadow) = (e.x, e.y, e.scale, e.color, e.shadow);
+                t.at = at;
             }
-            if extras.is_under(i) {
-                self.under.extend(&[q]);
+            let Some(&q) = quads.get(i) else {
+                break;
+            };
+            let list = if extras.is_under(i) {
+                &mut self.under
             } else {
-                self.over.extend(&[q]);
+                &mut self.over
+            };
+            match extras.sprite_drawn(&q) {
+                Some((sprite, drawn)) => {
+                    let info = sprites.extra(sprite);
+                    extras_sprite(list, info, sprites.texture, q, drawn);
+                }
+                None => list.extend(&[q]),
             }
-        }
-        for e in extras.texts() {
-            // (As `styled`: nothing for what is not seen at all.)
-            if e.color >> 24 == 0 || e.text.is_empty() {
-                continue;
-            }
-            let t = self.next_text();
-            t.text.push_str(&e.text);
-            (t.x, t.y, t.scale, t.color, t.shadow) = (e.x, e.y, e.scale, e.color, e.shadow);
-            t.at = base + extras.over_before(e.at);
         }
     }
 
@@ -1948,6 +1956,37 @@ pub(super) fn chat_tag_bar(
     Some(([-4, entry_bottom - entry, -2, entry_bottom], text))
 }
 
+/// One of the extras' sprites over its quad `q` (already moved and scaled by the layout),
+/// as its `gui` metadata lays it out: stretched over it, or tiled or in nine slices as
+/// they would be at the size the module drew it (`drawn`, rounded to whole units),
+/// scaled with the rest of the module.
+fn extras_sprite(
+    list: &mut crate::draw::DrawList,
+    info: &crate::draw::SpriteInfo,
+    texture: u32,
+    mut q: crate::draw::Quad,
+    drawn: [f32; 2],
+) {
+    use ruthenium_assets::meta::GuiScaling;
+    q.texture = texture;
+    q.uv = info.uv;
+    let [w, h] = drawn.map(|v| v.round() as i32);
+    if matches!(info.scaling, GuiScaling::Stretch) || w <= 0 || h <= 0 {
+        list.extend(&[q]);
+        return;
+    }
+    let mut laid = crate::draw::DrawList::new();
+    laid.blit(info, texture, 0, 0, w, h, q.color);
+    let [x0, y0, x1, y1] = q.rect;
+    let (sx, sy) = ((x1 - x0) / w as f32, (y1 - y0) / h as f32);
+    for part in laid.quads() {
+        let mut part = *part;
+        let [a, b, c, d] = part.rect;
+        part.rect = [x0 + a * sx, y0 + b * sy, x0 + c * sx, y0 + d * sy];
+        list.extend(&[part]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1963,6 +2002,65 @@ mod tests {
     use super::super::{HudHealth, HudOptions};
     use super::*;
     use crate::draw::SpriteInfo;
+
+    #[test]
+    fn an_extras_sprite_in_nine_slices_keeps_its_corners_at_the_modules_scale() {
+        let nine = SpriteInfo {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            width: 16,
+            height: 16,
+            scaling: GuiScaling::NineSlice {
+                width: 16,
+                height: 16,
+                border: ruthenium_assets::meta::Border {
+                    left: 4,
+                    top: 4,
+                    right: 4,
+                    bottom: 4,
+                },
+                stretch_inner: true,
+            },
+        };
+        // Drawn 32 by 24 by the module, laid out twice as large.
+        let q = crate::draw::Quad {
+            rect: [10.0, 20.0, 74.0, 68.0],
+            uv: [0.0; 4],
+            color: 0xFFFF_FFFF,
+            texture: 0,
+            slant: [0.0; 2],
+        };
+        let mut list = crate::draw::DrawList::new();
+        extras_sprite(&mut list, &nine, 3, q, [32.0, 24.0]);
+        let parts = list.quads();
+        assert_eq!(parts.len(), 9);
+        assert!(parts.iter().all(|p| p.texture == 3));
+        // The top left corner 4 units of the drawn size, so 8 here, from the corner;
+        // the parts fill the quad and no more.
+        let corner = parts.iter().find(|p| p.rect[..2] == [10.0, 20.0]).unwrap();
+        assert_eq!(corner.rect, [10.0, 20.0, 18.0, 28.0]);
+        assert_eq!(corner.uv, [0.0, 0.0, 0.25, 0.25]);
+        let area: f32 = parts
+            .iter()
+            .map(|p| (p.rect[2] - p.rect[0]) * (p.rect[3] - p.rect[1]))
+            .sum();
+        assert_eq!(area, 64.0 * 48.0);
+        assert!(parts.iter().all(|p| p.rect[0] >= 10.0
+            && p.rect[1] >= 20.0
+            && p.rect[2] <= 74.0
+            && p.rect[3] <= 68.0));
+        // Stretched: the one quad.
+        let mut list = crate::draw::DrawList::new();
+        let stretch = SpriteInfo {
+            scaling: GuiScaling::Stretch,
+            ..nine
+        };
+        extras_sprite(&mut list, &stretch, 3, q, [32.0, 24.0]);
+        assert_eq!(list.quads().len(), 1);
+        assert_eq!(
+            (list.quads()[0].rect, list.quads()[0].uv),
+            (q.rect, nine.uv)
+        );
+    }
 
     /// Every character six wide, a space four.
     fn font() -> Font {

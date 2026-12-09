@@ -770,7 +770,8 @@ mod tests {
                 .iter()
                 .all(|q| q.module != chat && q.module != board)
         );
-        // Hidden with the HUD, a part is the game's (which hides it too).
+        // Hidden with the HUD, a part stays where its module puts it: what the game
+        // still shows of it (an open chat's lines) stands there.
         let names = KeyNames::default();
         let cx = HudCtx {
             hud_parts: shown,
@@ -783,8 +784,13 @@ mod tests {
             server: &server,
         };
         let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+        p.state_mut(bosses).placement = Placement::new(Anchor::Bottom, 0.0, -60.0);
+        let placed = lay(&p, shown, VIEW).0.parts.bosses;
+        assert!(placed.is_some_and(|b| b.place.is_some()));
         lay_out(&p, &cx, &gate, VIEW, &Sixes, &mut out, &mut layout);
-        assert!(!out.parts.off.bosses && out.parts.bosses.is_none());
+        assert!(!out.parts.off.bosses);
+        assert_eq!(out.parts.bosses, placed);
+        assert!(out.parts.off.chat);
     }
 
     #[test]

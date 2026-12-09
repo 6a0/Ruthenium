@@ -61,12 +61,20 @@ pub fn lay_out(
     layout.screen = view.screen;
     layout.placed.clear();
     out.parts.px = view.px;
+    // (What the items modules draw show of their cooldowns.)
+    out.set_cooldowns(
+        cx.cooldowns
+            .iter()
+            .map(|c| (c.group.as_str(), c.cooldown.percent(cx.partial_tick))),
+    );
     for (i, module) in MODULES.iter().enumerate() {
         let state = profile.state(i);
         let why = hidden(*module, state.enabled, gate);
-        // (A part's module where it starts is the part where the game puts it.)
+        // (A part's module where it starts is the part where the game puts it.) The HUD
+        // hidden, what the game still shows of a part (an open chat's lines) stands where
+        // its module put it.
         let unmoved = state.placement == module.default_placement();
-        if why.is_none() {
+        if matches!(why, None | Some(Hidden::HudHidden)) {
             let p = state.placement;
             let place = (!unmoved).then(|| PartPlace {
                 unit: p.anchor.unit(),
@@ -109,11 +117,11 @@ pub fn lay_out(
             t.scale *= scale;
             t.color = fade(t.color, k);
         }
-        // (Items are drawn as they are, even faintly shown modules'.)
         for item in &mut out.items_mut()[items..] {
             item.x = rect.x + item.x * scale;
             item.y = rect.y + item.y * scale;
             item.scale *= scale;
+            item.opacity = why.is_some().then_some(FAINT);
         }
         // What it drew before its first item is under the items.
         if let Some(first) = out.items().get(items).map(|i| i.at) {
@@ -315,6 +323,63 @@ mod tests {
         };
         assert!(!lay(&p, editing, true).effects_hide_vanilla);
         assert!(lay(&p, editing, false).effects_hide_vanilla);
+        // Its items at their own strength while it shows, at the rest's in the editor
+        // while it does not.
+        assert_eq!(lay(&p, VIEW, false).items()[0].opacity, None);
+        assert_eq!(lay(&p, editing, true).items()[0].opacity, Some(FAINT));
+        // A helmet whose group is cooling down, half of it left: the top half of the
+        // item clear, the bottom half whitened, over the item, at the module's scale.
+        let cooling = [ruthenium_sim::hud::ActiveCooldown {
+            group: helmet.cooldown_group(),
+            stack: helmet.clone(),
+            cooldown: ruthenium_sim::hud::Cooldown {
+                left: 10.0,
+                of: 20.0,
+            },
+        }];
+        let cooled = HudCtx {
+            cooldowns: &cooling,
+            ..cx
+        };
+        let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+        lay_out(
+            &p,
+            &cooled,
+            &gate(false),
+            VIEW,
+            &Sixes,
+            &mut out,
+            &mut layout,
+        );
+        let white = |out: &HudExtras| {
+            out.quads()
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.color == 0x7FFF_FFFF)
+                .map(|(i, q)| (q.rect, out.is_under(i)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(white(&out), [([16.0, 40.0, 48.0, 56.0], false)]);
+        // None for an item of another group, nor once it is over.
+        let other = [ruthenium_sim::hud::ActiveCooldown {
+            group: "minecraft:ender_pearl".to_owned(),
+            ..cooling[0].clone()
+        }];
+        let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+        let cx_other = HudCtx {
+            cooldowns: &other,
+            ..cx
+        };
+        lay_out(
+            &p,
+            &cx_other,
+            &gate(false),
+            VIEW,
+            &Sixes,
+            &mut out,
+            &mut layout,
+        );
+        assert!(white(&out).is_empty());
     }
 
     #[test]
