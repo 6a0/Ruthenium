@@ -57,6 +57,7 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 pub use mods::HubView;
 
+mod book;
 mod chat;
 mod chat_click;
 mod closing;
@@ -372,6 +373,8 @@ enum Screen {
     GameModeSwitcher(Box<ruthenium_sim::game_mode_switcher::GameModeSwitcher>),
     /// A server's dialog over the world, or a screen it opened ([`dialog`]).
     Dialog,
+    /// A handheld book screen (`BookViewScreen`, `BookEditScreen`, `BookSignScreen`; [`book`]).
+    Book,
     /// The HUD editor over the world ([`mods`]).
     HudEditor,
     /// Ruthenium Options over the Game Menu's veil ([`mods`]).
@@ -448,6 +451,7 @@ pub struct Menu {
     settings_changed: Option<Instant>,
     /// Buttons pressed since the client last asked (each one clicks).
     clicks: u32,
+    page_turns: u32,
     /// The Settings screen, while it shows.
     settings_screen: Option<SettingsScreen>,
     settings_of: SettingsOf,
@@ -557,6 +561,7 @@ pub struct Menu {
     secure_toast: Option<Instant>,
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
+    books: book::Books,
     /// The HUD modules: their profile, what they read, and the HUD editor.
     mods: mods::Mods,
     /// What the debug keys keep between frames.
@@ -725,6 +730,7 @@ impl Menu {
             settings,
             settings_changed: None,
             clicks: 0,
+            page_turns: 0,
             settings_screen: None,
             settings_of: SettingsOf::Title,
             chat_return: None,
@@ -779,6 +785,7 @@ impl Menu {
             language_seen: 0,
             secure_toast: None,
             dialogs: dialog::Dialogs::default(),
+            books: book::Books::default(),
             mods: mods::Mods::new(),
             debug: debug_keys::DebugKeys::default(),
         };
@@ -1787,6 +1794,12 @@ impl Menu {
                 SessionEvent::Respawned if !self.leaving => self.respawned(),
                 SessionEvent::ShowDialog(d) if !self.leaving => self.dialog_open(d),
                 SessionEvent::ClearDialog => self.dialog_clear(),
+                SessionEvent::OpenBookView { pages } if !self.leaving => {
+                    self.book_open_view(pages);
+                }
+                SessionEvent::OpenBookEdit { hand, pages, owner } if !self.leaving => {
+                    self.book_open_edit(hand, pages, owner);
+                }
                 SessionEvent::Reconfiguring if !self.leaving => {
                     self.connecting_form(NetStage::Joining);
                 }
@@ -1799,6 +1812,7 @@ impl Menu {
                     self.playtime_save(true);
                     self.session = None;
                     self.dialog_session_over();
+                    self.book_session_over();
                     self.chat_return = None;
                     self.bed = false;
                     self.death = None;
@@ -1816,6 +1830,7 @@ impl Menu {
                                     | Screen::Chat(_)
                                     | Screen::Container
                                     | Screen::Dialog
+                                    | Screen::Book
                                     | Screen::HudEditor
                                     | Screen::Paused
                                     | Screen::Form(
@@ -1878,6 +1893,9 @@ impl Menu {
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_moved();
         }
+        if matches!(self.screen, Screen::Book) {
+            self.book_moved();
+        }
         if matches!(self.screen, Screen::Chat(_)) {
             self.chat_click_dragged();
         }
@@ -1915,6 +1933,11 @@ impl Menu {
     /// How many buttons were pressed since the last call: each plays the click.
     pub fn take_clicks(&mut self) -> u32 {
         std::mem::take(&mut self.clicks)
+    }
+
+    /// How many book pages were turned since the last call: each plays `item.book.page_turn`.
+    pub fn take_page_turns(&mut self) -> u32 {
+        std::mem::take(&mut self.page_turns)
     }
 
     /// The settings as they are now (the client applies them).
@@ -2073,6 +2096,7 @@ impl Menu {
         matches!(&self.screen, Screen::Form(_, form, _) if form.focused_field().is_some())
             || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
+            || self.book_wants_text()
             || self.hub_wants_text()
             || self.hud_editor_wants_text()
             || self.packs_wants_text()
@@ -2781,6 +2805,12 @@ impl Menu {
                 }
                 return None;
             }
+            Screen::Book => {
+                if down {
+                    self.book_key(scancode, shift, shortcut, clipboard);
+                }
+                return None;
+            }
             Screen::HudEditor => {
                 self.hud_editor_key(scancode, down, repeat, shift, shortcut);
                 return None;
@@ -2811,6 +2841,7 @@ impl Menu {
             | Screen::Chat(_)
             | Screen::Container
             | Screen::Dialog
+            | Screen::Book
             | Screen::HudEditor
             | Screen::Hub
             | Screen::Packs
@@ -3044,6 +3075,9 @@ impl Menu {
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_text(text);
         }
+        if matches!(self.screen, Screen::Book) {
+            self.book_text(text);
+        }
         if matches!(self.screen, Screen::Hub) {
             self.hub_text(text);
         }
@@ -3132,6 +3166,10 @@ impl Menu {
             let shift = self.shift_held();
             self.dialog_button(button, down, shift);
         }
+        if matches!(self.screen, Screen::Book) {
+            let shift = self.shift_held();
+            self.book_button(button, down, shift);
+        }
     }
 
     /// The left mouse button went down or up at `(x, y)` (window coordinates): the action
@@ -3154,6 +3192,10 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Dialog) {
             self.dialog_button(1, down, shift);
+            return None;
+        }
+        if matches!(self.screen, Screen::Book) {
+            self.book_button(1, down, shift);
             return None;
         }
         // `ChatScreen.mouseClicked`: the suggestions' list first, then the chat's text and
@@ -3199,7 +3241,7 @@ impl Menu {
                 self.language_button(down, ux, uy);
                 None
             }
-            Screen::Dialog => None,
+            Screen::Dialog | Screen::Book => None,
             // The bed screen's Leave Bed.
             Screen::Chat(chat) if chat.in_bed() => {
                 let b = self.bed_button.as_mut()?;
@@ -3729,7 +3771,7 @@ impl Menu {
                     p.draw(&mut self.shapes, &mut self.text, atlas, logo);
                 }
             }
-            Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Dialog => {
+            Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Dialog | Screen::Book => {
                 let drawn = renderer.world_ready();
                 let debug = self.settings.settings.frame_stats;
                 // Over a drawn world the readout only shows with the statistics: its

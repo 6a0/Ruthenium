@@ -141,6 +141,22 @@ impl MultiField {
         self.anchor = self.cursor;
     }
 
+    /// `setValue(value, true)`: sets the text up to `char_limit` without refusing text
+    /// that wraps past `line_limit` (`BookEditScreen.updatePageContent`).
+    pub fn set_value_allow_overflow(&mut self, value: &str, font: &Font) {
+        let mut v = String::new();
+        for c in value.chars() {
+            if units(&v) + c.len_utf16() > self.char_limit {
+                break;
+            }
+            v.push(c);
+        }
+        self.value = v;
+        self.relayout(font);
+        self.cursor = self.value.len();
+        self.anchor = self.cursor;
+    }
+
     /// `insertText`: over the selection, as much as the character limit leaves room
     /// for, if the lines stay within their limit.
     pub fn insert(&mut self, text: &str, font: &Font) {

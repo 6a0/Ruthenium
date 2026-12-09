@@ -4372,6 +4372,8 @@ mod tests {
                 font: &font,
                 lang: &(),
                 background: Some(3),
+                book_texture: None,
+                nick: None,
                 layers,
             };
             m.dialog_draw_frame((400, 300), &mut frame);

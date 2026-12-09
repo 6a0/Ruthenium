@@ -164,6 +164,10 @@ pub struct World<'a> {
     /// What clicks changed of the mounts clicked, for the caller to put back
     /// ([`World::take_mount_changes`]).
     mount_changes: MountChanges,
+    /// `LocalPlayer.openItemGui`: a writable book was used this tick in this hand, so
+    /// the client opens `BookEditScreen` (`WritableBookItem.java:17`,
+    /// `LocalPlayer.java:673-678`).
+    pub open_book_edit: Option<Hand>,
 }
 
 /// What clicks on mounts changed of them on the client (their health, chest, age lock,
@@ -212,6 +216,7 @@ impl<'a> World<'a> {
             sounds: Vec::new(),
             environment: None,
             mount_changes: MountChanges::default(),
+            open_book_edit: None,
         }
     }
 
@@ -1188,7 +1193,13 @@ fn item_use(p: &mut LocalPlayer, w: &mut World<'_>, hand: Hand) -> (Outcome, Opt
             p.start_using_item(hand);
             consume
         }
-        Class::FishingRod | Class::Book | Class::EmptyMap => ok,
+        Class::FishingRod | Class::EmptyMap => ok,
+        Class::Book => {
+            if stack.c.writable_book {
+                w.open_book_edit = Some(hand);
+            }
+            ok
+        }
         Class::FireworkRocket => {
             if p.fall_flying() {
                 ok

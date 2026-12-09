@@ -8,6 +8,7 @@
 //! (which inverts what is behind it), the quads under the hotbar's items, the items, and
 //! the quads over them, with the texts and the faces each between two of those quads.
 
+pub mod book;
 mod chat_hits;
 #[cfg(test)]
 mod chat_hits_golden;

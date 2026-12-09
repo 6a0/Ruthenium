@@ -615,8 +615,12 @@ impl Game {
 }
 
 /// `BookViewScreen.BookAccess.fromItem`: a written book's pages (unfiltered), else a
-/// book and quill's as plain text; none for anything else.
-pub fn book_pages(book: &Stack) -> Vec<Arc<Tag>> {
+/// book and quill's as plain text; `None` for an item with neither component
+/// (`BookViewScreen.java:266-275`).
+pub fn book_access(book: &Stack) -> Option<Vec<Arc<Tag>>> {
+    if book.is_empty() {
+        return None;
+    }
     let raw = |kind: K| {
         book.patch.added.iter().find_map(|(k, c)| match c {
             ruthenium_protocol::item::Component::Other { data, .. } if *k == kind.id() as i32 => {
@@ -626,12 +630,66 @@ pub fn book_pages(book: &Stack) -> Vec<Arc<Tag>> {
         })
     };
     if let Some(data) = raw(K::WrittenBookContent) {
-        return written_pages(data).unwrap_or_default();
+        return Some(written_pages(data).unwrap_or_default());
     }
     if let Some(data) = raw(K::WritableBookContent) {
-        return writable_pages(data).unwrap_or_default();
+        return Some(writable_pages(data).unwrap_or_default());
     }
-    Vec::new()
+    if book.c.writable_book {
+        return Some(Vec::new());
+    }
+    None
+}
+
+/// `BookViewScreen.BookAccess.fromItem`: a written book's pages (unfiltered), else a
+/// book and quill's as plain text; empty for anything else.
+pub fn book_pages(book: &Stack) -> Vec<Arc<Tag>> {
+    book_access(book).unwrap_or_default()
+}
+
+/// `WritableBookContent.getPages(false)` from `book`, or `None` if it has no
+/// `minecraft:writable_book_content` component (`LocalPlayer.java:673-678`).
+pub fn writable_book_pages(book: &Stack) -> Option<Vec<String>> {
+    if book.is_empty() {
+        return None;
+    }
+    let raw = book.patch.added.iter().find_map(|(k, c)| match c {
+        ruthenium_protocol::item::Component::Other { data, .. }
+            if *k == K::WritableBookContent.id() as i32 =>
+        {
+            Some(data.as_slice())
+        }
+        _ => None,
+    });
+    if let Some(data) = raw {
+        return Some(writable_strings(data).unwrap_or_default());
+    }
+    if book.c.writable_book {
+        return Some(Vec::new());
+    }
+    None
+}
+
+/// Updates a local stack's `minecraft:writable_book_content` component with unfiltered
+/// `pages` (`BookEditScreen.updateLocalCopy`, `BookEditScreen.java:178-180`).
+pub fn set_writable_book_pages(book: &mut Stack, pages: &[String]) {
+    let mut data = Vec::new();
+    ruthenium_protocol::wire::write_varint(&mut data, pages.len() as i32);
+    for page in pages {
+        ruthenium_protocol::wire::write_string(&mut data, page);
+        // `Filterable.passThrough`: no filtered string.
+        data.push(0);
+    }
+    let kind = K::WritableBookContent.id() as i32;
+    let patch = Arc::make_mut(&mut book.patch);
+    patch.removed.retain(|&k| k != kind);
+    let comp = ruthenium_protocol::item::Component::Other { kind, data };
+    if let Some((_, slot)) = patch.added.iter_mut().find(|(k, _)| *k == kind) {
+        *slot = comp;
+    } else {
+        patch.added.push((kind, comp));
+    }
+    Arc::make_mut(&mut book.c).writable_book = true;
 }
 
 /// `Filterable`: the raw value, then the filtered one if there is one.
@@ -661,14 +719,24 @@ fn written_pages(data: &[u8]) -> Option<Vec<Arc<Tag>>> {
     Some(pages)
 }
 
-/// `WritableBookContent.STREAM_CODEC`'s pages, each `Component.literal`.
-fn writable_pages(data: &[u8]) -> Option<Vec<Arc<Tag>>> {
+/// `WritableBookContent.STREAM_CODEC`'s pages as raw strings.
+fn writable_strings(data: &[u8]) -> Option<Vec<String>> {
     let mut r = ruthenium_protocol::wire::Reader::new(data);
     let n = r.count(100).ok()?;
     let mut pages = Vec::with_capacity(n);
     for _ in 0..n {
         let text = skip_filtered(&mut r, |r| r.string(1024).ok().map(str::to_owned))?;
-        pages.push(Arc::new(Tag::String(text)));
+        pages.push(text);
     }
     Some(pages)
+}
+
+/// `WritableBookContent.STREAM_CODEC`'s pages, each `Component.literal`.
+fn writable_pages(data: &[u8]) -> Option<Vec<Arc<Tag>>> {
+    Some(
+        writable_strings(data)?
+            .into_iter()
+            .map(|text| Arc::new(Tag::String(text)))
+            .collect(),
+    )
 }

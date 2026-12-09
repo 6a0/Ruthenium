@@ -567,6 +567,9 @@ pub struct Components {
     pub potion_name: Option<Arc<str>>,
     /// `written_book_content`'s title.
     pub book_title: Option<Arc<str>>,
+    /// `writable_book_content`: present on `minecraft:writable_book` by default unless
+    /// removed by the patch (or added by a patch).
+    pub writable_book: bool,
     /// `cooking_fuel`: a furnace burns it.
     pub cooking_fuel: bool,
     /// One of its enchantments has `prevent_armor_change` (curse of binding).
@@ -770,6 +773,7 @@ impl Components {
                 Some(Kind::Rarity) => self.rarity = 0,
                 Some(Kind::LodestoneTracker) => self.lodestone = false,
                 Some(Kind::WrittenBookContent) => self.book_title = None,
+                Some(Kind::WritableBookContent) => self.writable_book = false,
                 Some(Kind::BaseColor) => self.base_color = None,
                 Some(Kind::BannerPatterns) => self.banner_patterns = None,
                 Some(Kind::Profile) => self.profile = None,
@@ -1012,6 +1016,7 @@ impl Components {
                             .map(Arc::from);
                     }
                 }
+                Some(Kind::WritableBookContent) => self.writable_book = true,
                 _ => {}
             }
         }
@@ -1830,6 +1835,7 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
         .map(|i| i as u8);
     c.work = Arc::new(crate::menu::work::ItemFacts::from_defaults(v));
     c.blocks_attacks = has("minecraft:blocks_attacks");
+    c.writable_book = has("minecraft:writable_book_content");
     c.spear = v.get("minecraft:kinetic_weapon").map(|w| {
         let ticks = |field: &str| w.pointer(field).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         SpearTiming {

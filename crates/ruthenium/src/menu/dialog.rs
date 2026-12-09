@@ -41,6 +41,8 @@ pub(super) enum Back {
     GameMenu,
     /// A container screen, which the session keeps open meanwhile.
     Container,
+    /// A handheld book screen (`Menu::books`).
+    Book,
     /// The connecting screen: a dialog during the configuration.
     Connecting,
 }
@@ -79,6 +81,7 @@ enum Role {
 enum ClickFrom {
     Dialog(Target),
     Chat,
+    Book { closed: bool },
 }
 
 /// What a dialog's action shows after (`runAction`'s `screenToActivate`).
@@ -138,7 +141,7 @@ pub(super) enum ScreenBackground {
 /// What a text's hover event shows (`GuiGraphicsExtractor.componentHoverEffect`):
 /// `show_text`'s text, `show_item`'s item tooltip, `show_entity`'s lines with advanced
 /// tooltips only (F3 + H).
-fn hover_tooltip(
+pub(super) fn hover_tooltip(
     active: &Active,
     session: Option<&Session>,
     advanced: bool,
@@ -211,7 +214,7 @@ impl Menu {
             } else {
                 self.settings.settings.game.menu_background_blur
             }),
-            Screen::Container => ScreenBackground::Darkened,
+            Screen::Container | Screen::Book => ScreenBackground::Darkened,
             Screen::Game | Screen::Chat(_) => ScreenBackground::Nothing,
             _ => ScreenBackground::Own,
         }
@@ -277,6 +280,7 @@ impl Menu {
         match self.screen {
             Screen::Paused => Back::GameMenu,
             Screen::Container => Back::Container,
+            Screen::Book => Back::Book,
             Screen::Form(super::FormKind::Connecting, ..) => Back::Connecting,
             Screen::Chat(_) => Back::Chat,
             _ => Back::World,
@@ -444,6 +448,13 @@ impl Menu {
             Back::Container => {
                 self.screen = Screen::Container;
             }
+            Back::Book => {
+                if self.books.screen.is_some() {
+                    self.screen = Screen::Book;
+                } else {
+                    self.enter_game();
+                }
+            }
             Back::Connecting => self.connecting_form(ruthenium_net::connection::Stage::Joining),
             Back::Chat => match self.dialogs.chat.take() {
                 Some(mut chat) => {
@@ -486,12 +497,19 @@ impl Menu {
         self.click_run(event, ClickFrom::Chat);
     }
 
+    /// A click on a book's text (`BookViewScreen.handleClickEvent`): if `closed` is true
+    /// (`run_command`), the book was closed first so any confirmation returns to the world;
+    /// otherwise any confirmation returns to the book.
+    pub(super) fn book_click_run(&mut self, event: ClickEvent, closed: bool) {
+        self.click_run(event, ClickFrom::Book { closed });
+    }
+
     /// `Screen.defaultHandleGameClickEvent` and `defaultHandleClickEvent` from `from`.
     fn click_run(&mut self, event: ClickEvent, from: ClickFrom) {
         // (Where what the event opens goes back to.)
         let then = match from {
             ClickFrom::Dialog(target) => target,
-            ClickFrom::Chat => Target::Base,
+            ClickFrom::Chat | ClickFrom::Book { .. } => Target::Base,
         };
         // A dialog's action goes on to its target; the chat stays as it is
         // (`screen() != activeScreen` only then).
@@ -572,13 +590,26 @@ impl Menu {
         }
     }
 
-    /// The chat screen, when a click on its text opens a screen over it: put away under
-    /// the dialogs' screens (`removed`), to come back after them.
+    /// The chat or book screen, when a click on its text opens a screen over it: put away
+    /// under the dialogs' screens (`removed`), to come back after them.
     fn click_over_chat(&mut self, from: ClickFrom) {
-        if from == ClickFrom::Chat && matches!(self.screen, Screen::Chat(_)) {
-            self.dialogs.stack.clear();
-            self.dialogs.base = Back::Chat;
-            self.dialog_enter();
+        match from {
+            ClickFrom::Chat if matches!(self.screen, Screen::Chat(_)) => {
+                self.dialogs.stack.clear();
+                self.dialogs.base = Back::Chat;
+                self.dialog_enter();
+            }
+            ClickFrom::Book { closed: false } if matches!(self.screen, Screen::Book) => {
+                self.dialogs.stack.clear();
+                self.dialogs.base = Back::Book;
+                self.dialog_enter();
+            }
+            ClickFrom::Book { closed: true } => {
+                self.dialogs.stack.clear();
+                self.dialogs.base = Back::World;
+                self.dialog_enter();
+            }
+            _ => {}
         }
     }
 
@@ -850,6 +881,25 @@ impl Menu {
         renderer: &mut ruthenium_render::Renderer,
         pixel_size: (u32, u32),
     ) {
+        if !self.dialog_showing() && self.book_showing() {
+            let gui = ruthenium_ui::GuiScale::new(
+                pixel_size.0,
+                pixel_size.1,
+                self.settings.settings.game.gui_scale,
+                self.settings.settings.force_unicode_font,
+            );
+            let size = [gui.width as i32, gui.height as i32];
+            let outcomes = renderer.dialog_frame(|frame| {
+                let Some(mut f) = frame else {
+                    return Vec::new();
+                };
+                self.book_draw_frame(&mut f, size)
+            });
+            for o in outcomes {
+                self.book_outcome(o);
+            }
+            return;
+        }
         let outcomes = renderer.dialog_frame(|frame| match frame {
             Some(mut f) => self.dialog_draw_frame(pixel_size, &mut f),
             None => {

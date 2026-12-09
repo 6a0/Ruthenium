@@ -970,21 +970,38 @@ impl Hud {
         }
     }
 
-    /// What a dialog's screen is drawn with, once the GUI atlas is there: its sprites, its
-    /// layers to fill, and the in-world menu background's texture.
+    /// What a dialog's or book's screen is drawn with, once the GUI atlas is there: its
+    /// sprites, its layers to fill, the in-world menu background's texture, the book's
+    /// texture (`textures/gui/book.png`), and the active Nick Hider swap.
+    #[allow(clippy::type_complexity)]
     pub fn dialog_parts(
         &mut self,
         textures: &TextureTable,
-    ) -> Option<(&HudSprites, &mut DialogLayers, Option<u32>)> {
-        let background = self
-            .containers
-            .iter()
-            .find(|(n, _)| n == ruthenium_ui::hud::MENU_BACKGROUND)
-            .map(|(_, t)| *t)
-            .filter(|t| textures.is_ready(*t))
-            .map(TextureId::index);
+    ) -> Option<(
+        &HudSprites,
+        &mut DialogLayers,
+        Option<u32>,
+        Option<u32>,
+        Option<&ruthenium_protocol::text::nick::NickSwap>,
+    )> {
+        let find_tex = |name: &str| {
+            self.containers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, t)| *t)
+                .filter(|t| textures.is_ready(*t))
+                .map(TextureId::index)
+        };
+        let background = find_tex(ruthenium_ui::hud::MENU_BACKGROUND);
+        let book_texture = find_tex("book");
         let (_, sprites) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0))?;
-        Some((sprites, &mut self.dialog, background))
+        Some((
+            sprites,
+            &mut self.dialog,
+            background,
+            book_texture,
+            self.memory.nick(),
+        ))
     }
 
     /// The dialog's layers made ready to draw: their items gathered, their texts made

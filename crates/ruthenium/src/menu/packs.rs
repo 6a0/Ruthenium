@@ -279,6 +279,7 @@ impl Menu {
                     Screen::Game
                         | Screen::Chat(_)
                         | Screen::Container
+                        | Screen::Book
                         | Screen::HudEditor
                         | Screen::Paused
                 ) || self.game_menu_open()

@@ -22,7 +22,7 @@
 pub mod layout;
 #[cfg(test)]
 mod layout_golden;
-mod multiline;
+pub(in crate::hud) mod multiline;
 mod widgets;
 
 pub(in crate::hud) use widgets::DialogSprites;

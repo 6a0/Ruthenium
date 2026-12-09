@@ -972,6 +972,16 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                     println!("{t:7.3}s  container screen closed");
                     session.set_portal_screen(ruthenium_sim::session::PortalScreen::Stays);
                 }
+                SessionEvent::OpenBookView { pages } => {
+                    println!("{t:7.3}s  book view open ({} pages)", pages.len());
+                }
+                SessionEvent::OpenBookEdit { hand, pages, .. } => {
+                    println!(
+                        "{t:7.3}s  book edit open ({}, {} pages)",
+                        hand.name(),
+                        pages.len()
+                    );
+                }
                 SessionEvent::ScreenClosed => println!("{t:7.3}s  the server closed the screen"),
                 SessionEvent::PortalClosedScreen => {
                     println!("{t:7.3}s  a portal closed the screen")

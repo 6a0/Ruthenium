@@ -21,15 +21,13 @@ use ruthenium_sim::session::{Button, ButtonKind, StationView};
 
 use super::super::text::{HudMemory, TextLine, Wrap};
 use super::super::{HudLayout, HudSprites, WHITE, text_width};
-use super::{ContainerDraw, PICTURE};
+use super::ContainerDraw;
 use crate::draw::SpriteInfo;
 
 /// `BrewingStandScreen.BUBBLELENGTHS`.
 const BUBBLES: [i32; 7] = [29, 24, 20, 16, 11, 6, 0];
 /// The beacon's labels' colour (`-2039584`).
 const BEACON_LABEL: u32 = 0xFFE0_E0E0;
-/// A book's text (`PAGE_TEXT_STYLE`: black, no shadow).
-const PAGE_TEXT: u32 = 0xFF00_0000;
 
 /// `EnchantmentNames.words`.
 const WORDS: &[&str] = &[
@@ -118,9 +116,9 @@ pub(in crate::hud) struct StationSprites {
     /// nautilus armour.
     icons: [SpriteInfo; 7],
     /// A book's page buttons: forward, highlighted; backward, highlighted.
-    pages: [SpriteInfo; 4],
+    pub(in crate::hud) pages: [SpriteInfo; 4],
     /// `Button`: plain, disabled, highlighted.
-    button: [SpriteInfo; 3],
+    pub(in crate::hud) button: [SpriteInfo; 3],
 }
 
 impl StationSprites {
@@ -614,7 +612,7 @@ impl HudLayout {
     }
 
     /// The lectern's book screen (`BookViewScreen.extractBackground`,
-    /// `extractRenderState`).
+    /// `extractRenderState`), sharing book rendering with [`crate::hud::book`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lectern(
         &mut self,
@@ -624,22 +622,11 @@ impl HudLayout {
         memory: &mut HudMemory,
         d: &ContainerDraw<'_>,
     ) {
-        let s = &sprites.container.station;
-        let t = sprites.texture;
-        let (left, top) = ((d.width - 192) / 2, 2);
-        if let Some(book) = d.background {
-            self.under.blit_part(
-                &PICTURE,
-                book,
-                [256, 256],
-                [0, 0],
-                left,
-                top,
-                192,
-                192,
-                WHITE,
-            );
-        }
+        let (left, top) = (
+            super::super::book::book_left(d.width),
+            super::super::book::BOOK_TOP,
+        );
+        self.book_picture(d.background, left, top);
         let Some(st) = &d.view.station else {
             return;
         };
@@ -648,69 +635,41 @@ impl HudLayout {
             let hovered = b.contains(mx, my);
             match b.kind {
                 ButtonKind::PageForward | ButtonKind::PageBack => {
-                    let back = usize::from(b.kind == ButtonKind::PageBack) * 2;
-                    let sprite = &s.pages[back + usize::from(hovered)];
-                    self.under.blit(sprite, t, b.x, b.y, 23, 13, WHITE);
+                    self.book_page_button(
+                        sprites,
+                        b.kind == ButtonKind::PageForward,
+                        b.x,
+                        b.y,
+                        hovered,
+                    );
                 }
                 ButtonKind::Done | ButtonKind::TakeBook => {
-                    let sprite = match (b.active, hovered || b.focused) {
-                        (false, _) => &s.button[1],
-                        (true, false) => &s.button[0],
-                        (true, true) => &s.button[2],
-                    };
-                    self.under
-                        .blit(sprite, t, b.x, b.y, b.width, b.height, WHITE);
                     let label = if b.kind == ButtonKind::Done {
                         &*DONE
                     } else {
                         &*TAKE_BOOK
                     };
-                    let line = Self::line(memory, label, font, lang);
-                    // `acceptScrollingWithDefaultCenter` of a label that fits.
-                    let (l, r) = (b.x + 2, b.x + b.width - 2);
-                    let x = ((l + r) / 2).clamp(l + line.width / 2, r - line.width / 2);
-                    let y = (b.y + b.y + b.height - 9) / 2 + 1;
-                    let colour = if b.active { WHITE } else { 0xFFA0_A0A0 };
-                    self.styled(&line, [0, 0], 1, x - line.width / 2, y, colour, true);
+                    self.book_button(
+                        sprites,
+                        font,
+                        lang,
+                        memory,
+                        [b.x, b.y, b.width, b.height],
+                        label,
+                        b.active,
+                        hovered || b.focused,
+                    );
                 }
                 _ => {}
             }
         }
         // `getPageNumberMessage`, right-aligned; then the page's lines.
-        let count = st.pages.len() as i32;
-        let indicator = Arc::new(translated_with(
-            "book.pageIndicator",
-            vec![
-                Tag::String((st.page + 1).to_string()),
-                Tag::String(count.max(1).to_string()),
-            ],
-            None,
-        ));
-        let line = memory.lines(&indicator, Wrap::Single, font, lang)[0].clone();
-        self.styled(
-            &line,
-            [0, 0],
-            1,
-            left + 148 - line.width,
-            top + 16,
-            PAGE_TEXT,
-            false,
-        );
+        let page_idx = usize::try_from(st.page).unwrap_or(0);
+        self.book_page_indicator(font, lang, memory, left, top, page_idx, st.pages.len());
         let Some(page) = usize::try_from(st.page).ok().and_then(|p| st.pages.get(p)) else {
             return;
         };
-        let lines = memory.lines(page, Wrap::Split(114), font, lang);
-        for (i, line) in lines.iter().take(128 / 9).enumerate() {
-            self.styled(
-                line,
-                [0, 0],
-                1,
-                left + 36,
-                top + 30 + i as i32 * 9,
-                PAGE_TEXT,
-                false,
-            );
-        }
+        self.book_page_lines(font, lang, memory, left, top, page, None);
     }
 }
 
@@ -1700,6 +1659,100 @@ mod tests {
         }
         let (l, _) = draw(&names, &v, (0, 0));
         assert_eq!(texts(&l).iter().filter(|t| t.1 == bl + 36).count(), 14);
+    }
+
+    #[test]
+    fn lectern_book_screen_applies_nick_hider_dynamically_and_preserves_styles() {
+        use ruthenium_protocol::text::nick::NickSwap;
+        let names = Names(RefCell::new(Vec::new()));
+        let sprites = names.sprites();
+        let font = font();
+        let bl = (320 - 192) / 2;
+
+        let mut page = Compound::new();
+        page.put("text", Tag::String("Welcome Developer and AltNick".into()));
+        page.put("color", Tag::String("dark_green".into()));
+        let st = StationView {
+            pages: vec![Arc::new(Tag::Compound(page))].into(),
+            page: 0,
+            ..station()
+        };
+        let v = view(Kind::Lectern, vec![1], Some(st));
+        let mut memory = HudMemory::default();
+        let nick = NickSwap::of(&["Developer", "AltNick"], "You").unwrap();
+        memory.nick_set(Some(&nick));
+
+        let draw_once = |memory: &mut HudMemory| {
+            let mut l = HudLayout::new();
+            let mut front = HudLayout::new();
+            let mut stacks = Vec::new();
+            l.container(
+                &sprites,
+                &font,
+                &(),
+                memory,
+                &ContainerDraw {
+                    view: &v,
+                    width: 320,
+                    height: 240,
+                    mouse: (0, 0),
+                    background: Some(3),
+                    recipe_book_background: None,
+                    partial: 0.0,
+                    alt_font: None,
+                    preview: None,
+                    map_pictures: None,
+                    gui_banner_pictures: None,
+                },
+                &mut stacks,
+                &mut front,
+            );
+            l
+        };
+
+        let l = draw_once(&mut memory);
+        let page_lines: Vec<_> = l.texts[..l.texts_used]
+            .iter()
+            .filter(|t| t.x as i32 == bl + 36)
+            .collect();
+        let shown: String = page_lines
+            .iter()
+            .map(|t| {
+                t.line
+                    .as_ref()
+                    .unwrap()
+                    .chars
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(shown, "Welcome You and You");
+        for t in &page_lines {
+            for &(_, s) in &t.line.as_ref().unwrap().chars {
+                assert_eq!(s.color, Some(0x00AA00));
+            }
+        }
+
+        // Clearing Nick Hider restores the original page text immediately.
+        memory.nick_set(None);
+        let l2 = draw_once(&mut memory);
+        let shown2: String = l2.texts[..l2.texts_used]
+            .iter()
+            .filter(|t| t.x as i32 == bl + 36)
+            .map(|t| {
+                t.line
+                    .as_ref()
+                    .unwrap()
+                    .chars
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(shown2, "Welcome Developer and AltNick");
     }
 
     #[test]

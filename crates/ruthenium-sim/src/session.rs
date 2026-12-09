@@ -118,7 +118,10 @@ pub use packs::{
 };
 pub use recipe_book::RecipeBookDraw;
 use ruthenium_protocol::profile::ResolvableProfile;
-pub use stations::{BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_pages};
+pub use stations::{
+    BEACON_EFFECTS, Button, ButtonKind, EnchantClue, StationView, book_access, book_pages,
+    set_writable_book_pages, writable_book_pages,
+};
 pub use suggest::{SuggestAnswer, SuggestData};
 pub use tooltips::ItemTooltip;
 pub use transfer::Transfer;
@@ -275,6 +278,18 @@ pub enum SessionEvent {
     ShowDialog(Arc<ruthenium_protocol::dialog::Dialog>),
     /// The server took its dialog away (`handleClearDialog`).
     ClearDialog,
+    /// `ClientPacketListener.handleOpenBook`: the server asked to open the book held in
+    /// a hand (`BookViewScreen.BookAccess.fromItem` was non-null).
+    OpenBookView {
+        pages: Arc<[Arc<ruthenium_protocol::nbt::Tag>]>,
+    },
+    /// `LocalPlayer.openItemGui`: the player used an item with `writable_book_content`
+    /// in `hand`, opening `BookEditScreen` client-side.
+    OpenBookEdit {
+        hand: crate::inventory::Hand,
+        pages: Vec<String>,
+        owner: String,
+    },
     /// The last event.
     Closed(Closed),
 }
@@ -305,6 +320,12 @@ enum Command {
     /// A question for the server about a command's suggestions
     /// (`ServerboundCommandSuggestionPacket`): its id and the command as typed.
     Suggest(i32, String),
+    /// `ServerboundEditBookPacket`: saves or signs the writable book held in `hand`.
+    EditBook {
+        hand: crate::inventory::Hand,
+        pages: Vec<String>,
+        title: Option<String>,
+    },
 }
 
 /// The death screen as the session keeps it.
@@ -1100,6 +1121,19 @@ impl Session {
         lock(&self.input).screen_inputs.push(e);
     }
 
+    /// Saves or signs the writable book held in `hand` (`BookEditScreen.saveChanges` /
+    /// `BookSignScreen.saveChanges`): updates the local stack when unsigned and sends
+    /// `ServerboundEditBookPacket`.
+    pub fn edit_book(
+        &self,
+        hand: crate::inventory::Hand,
+        pages: Vec<String>,
+        title: Option<String>,
+    ) {
+        self.handoff
+            .push_control(Command::EditBook { hand, pages, title });
+    }
+
     /// Where the pointer is over a screen as the frame ends, in GUI units, on a GUI of
     /// that size; `drag`: it moved this frame with a button held.
     pub fn set_pointer(&self, pointer: Pointer, drag: bool) {
@@ -1747,7 +1781,38 @@ impl Game {
                     self.connection.send(play::command_suggestion(id, &text));
                 }
             }
+            Command::EditBook { hand, pages, title } => self.edit_book(hand, pages, title),
         }
+    }
+
+    /// `BookEditScreen.saveChanges` / `BookSignScreen.saveChanges`: when `title` is
+    /// `None` (Done), updates the local item copy's `writable_book_content`; always
+    /// sends `ServerboundEditBookPacket` with the hotbar slot (`0..=8`) or off-hand
+    /// (`40`).
+    fn edit_book(
+        &mut self,
+        hand: crate::inventory::Hand,
+        pages: Vec<String>,
+        title: Option<String>,
+    ) {
+        if self.phase != Phase::Play {
+            return;
+        }
+        let Some(w) = &mut self.world else {
+            return;
+        };
+        let slot = match hand {
+            crate::inventory::Hand::Main => w.player.inventory.selected,
+            crate::inventory::Hand::Off => crate::inventory::SLOT_OFFHAND as i32,
+        };
+        if title.is_none() {
+            let held = w.player.inventory.hand_mut(hand);
+            if !held.is_empty() {
+                stations::set_writable_book_pages(held, &pages);
+            }
+        }
+        self.connection
+            .send(play::edit_book(slot, &pages, title.as_deref()));
     }
 
     /// `ClientPacketListener.sendChat` and `sendCommand`, in play.
@@ -3237,6 +3302,7 @@ impl Game {
             for s in world.sounds.drain(..) {
                 self.sounds.block(s, &physics.blocks);
             }
+            let open_book_edit = world.open_book_edit.take();
             world.take_mount_changes().apply(&mut w.entities);
             // The attacks sent wait for their sounds (the Combo Counter's stronger hits).
             for target in w.game_mode.attacked.drain(..) {
@@ -3246,6 +3312,14 @@ impl Game {
             self.connection.check(|c| c.set_selected(selected));
             for p in out.drain(..) {
                 self.connection.send(p);
+            }
+            if let Some(hand) = open_book_edit
+                && let Some(pages) = stations::writable_book_pages(w.player.hand(hand))
+            {
+                let owner = self.name.clone();
+                let _ = self
+                    .events
+                    .send(SessionEvent::OpenBookEdit { hand, pages, owner });
             }
         }
         // The cracks of the block the player is breaking, as the breaking last told
@@ -4433,6 +4507,20 @@ impl Game {
                 menu_type,
                 title,
             } => self.open_screen(container_id, menu_type, title),
+            play::Clientbound::OpenBook { hand } => {
+                let hand = if hand == 0 {
+                    crate::inventory::Hand::Main
+                } else {
+                    crate::inventory::Hand::Off
+                };
+                if let Some(w) = &self.world
+                    && let Some(pages) = stations::book_access(w.player.hand(hand))
+                {
+                    self.report(SessionEvent::OpenBookView {
+                        pages: pages.into(),
+                    });
+                }
+            }
             play::Clientbound::ContainerClose { container_id } => {
                 eprintln!("[menu] the server closed container {container_id}");
                 self.server_close_screen();

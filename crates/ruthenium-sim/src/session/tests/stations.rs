@@ -522,3 +522,282 @@ fn a_mounts_inventory_opens_with_its_slots() {
         11
     );
 }
+
+fn writable_book_stack(pages: Option<&[&str]>) -> crate::item::Stack {
+    use ruthenium_data::v26_3::registries::DataComponentType as K;
+    use ruthenium_protocol::wire::{write_string, write_varint};
+    let mut patch = ruthenium_protocol::item::ComponentPatch::default();
+    if let Some(pages) = pages {
+        let mut d = Vec::new();
+        write_varint(&mut d, pages.len() as i32);
+        for p in pages {
+            write_string(&mut d, p);
+            d.push(0);
+        }
+        patch.added.push((
+            K::WritableBookContent.id() as i32,
+            ruthenium_protocol::item::Component::Other {
+                kind: K::WritableBookContent.id() as i32,
+                data: d,
+            },
+        ));
+    }
+    let mut stack = crate::item::Items::default().stack(&ruthenium_protocol::item::ItemStack {
+        item: Item::WritableBook.id() as i32,
+        count: 1,
+        patch,
+    });
+    let c = Arc::make_mut(&mut stack.c);
+    c.class = crate::item::Class::Book;
+    c.writable_book = true;
+    stack
+}
+
+#[test]
+fn handheld_open_book_packet_opens_written_and_writable_books_only() {
+    let mut r = start(None);
+    let _ = r.events.try_iter().count();
+
+    // Main hand holds a written book -> OpenBook(0) emits OpenBookView.
+    let w = r.game.world.as_mut().unwrap();
+    w.player.inventory.selected = 0;
+    w.player.inventory.items[0] = written_book(&["First page", "Second page"]);
+    r.packet(play::Clientbound::OpenBook { hand: 0 });
+    r.frame(1);
+    let evs: Vec<_> = r.events.try_iter().collect();
+    assert_eq!(
+        evs,
+        vec![SessionEvent::OpenBookView {
+            pages: vec![
+                Arc::new(Tag::String("First page".into())),
+                Arc::new(Tag::String("Second page".into())),
+            ]
+            .into(),
+        }]
+    );
+
+    // Off hand holds a fresh writable book (default component, no patch) -> OpenBook(1)
+    // emits OpenBookView with empty pages.
+    r.game
+        .world
+        .as_mut()
+        .unwrap()
+        .player
+        .inventory
+        .set_hand(crate::inventory::Hand::Off, writable_book_stack(None));
+    r.packet(play::Clientbound::OpenBook { hand: 1 });
+    r.frame(1);
+    let evs: Vec<_> = r.events.try_iter().collect();
+    assert_eq!(
+        evs,
+        vec![SessionEvent::OpenBookView {
+            pages: Vec::new().into(),
+        }]
+    );
+
+    // Off hand holds a patched writable book -> pages decoded as literal Tag::String.
+    r.game.world.as_mut().unwrap().player.inventory.set_hand(
+        crate::inventory::Hand::Off,
+        writable_book_stack(Some(&["Draft 1", "Draft 2"])),
+    );
+    r.packet(play::Clientbound::OpenBook { hand: 1 });
+    r.frame(1);
+    let evs: Vec<_> = r.events.try_iter().collect();
+    assert_eq!(
+        evs,
+        vec![SessionEvent::OpenBookView {
+            pages: vec![
+                Arc::new(Tag::String("Draft 1".into())),
+                Arc::new(Tag::String("Draft 2".into())),
+            ]
+            .into(),
+        }]
+    );
+
+    // Non-book item in main hand -> OpenBook(0) emits nothing.
+    r.game.world.as_mut().unwrap().player.inventory.items[0] = crate::item::Stack::empty();
+    r.packet(play::Clientbound::OpenBook { hand: 0 });
+    r.frame(1);
+    assert!(r.events.try_iter().next().is_none());
+}
+
+#[test]
+fn using_writable_book_opens_edit_screen_and_saving_updates_local_copy_and_sends_packet() {
+    use crate::inventory::Hand;
+    let empty_physics = Physics {
+        blocks: Arc::new(Blocks::new(&ruthenium_prepare::exporters::BlockPhysics {
+            shapes: vec![ruthenium_prepare::exporters::ShapeData {
+                coords: [vec![0.0, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
+                full: vec![false],
+            }],
+            states: vec![ruthenium_prepare::exporters::StatePhysics {
+                shape: 0,
+                flags: 0,
+                friction: 0.6,
+                speed_factor: 1.0,
+                jump_factor: 1.0,
+                bounce: 0.0,
+                fluid: 0,
+                sturdy: 0,
+                offset: None,
+                outline: 0,
+                interaction_shape: 0,
+                interaction: 0,
+                destroy_time: 0.0,
+                light_dampening: 0,
+                light_emission: 0,
+                light_shape: false,
+                occlusion: [0; 6],
+            }],
+        })),
+        entity_types: Arc::new(EntityTypes::new(&[])),
+        dimension_types: HashMap::new(),
+        items: Arc::new(Items::default()),
+        block_transformers: Arc::default(),
+        enchantments: Arc::default(),
+        biomes: HashMap::new(),
+        registries: Arc::default(),
+    };
+    let mut r = start(Some(empty_physics));
+    r.game.phase = Phase::Play;
+    r.game.name = "Developer".into();
+    // Advance one tick so the player enters the world (`Loaded`) and keybinds run.
+    r.frame(50);
+    let _ = r.events.try_iter().count();
+
+    // Hold a writable book in hotbar slot 3 and right-click.
+    {
+        let w = r.game.world.as_mut().unwrap();
+        w.player.inventory.selected = 3;
+        w.player.inventory.items[3] = writable_book_stack(Some(&["Old page"]));
+    }
+    let _ = r.remote.sent();
+    r.frame_with(
+        50,
+        FrameInput {
+            use_clicks: 1,
+            use_down: true,
+            ..FrameInput::default()
+        },
+    );
+    let evs: Vec<_> = r.events.try_iter().collect();
+    assert!(
+        evs.contains(&SessionEvent::OpenBookEdit {
+            hand: Hand::Main,
+            pages: vec!["Old page".into()],
+            owner: "Developer".into(),
+        }),
+        "expected OpenBookEdit event, got {evs:?}"
+    );
+    let sent_packets: Vec<Vec<u8>> = r
+        .remote
+        .sent()
+        .into_iter()
+        .filter_map(|s| match s {
+            Sent::Packet(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent_packets
+            .iter()
+            .any(|p| p[0] == pl::Serverbound::UseItem.id() as u8),
+        "using a writable book should still send UseItem"
+    );
+
+    // Save unsigned edits: sends ServerboundEditBookPacket(slot=3, pages, None) and
+    // updates local item copy.
+    r.game.control(Command::EditBook {
+        hand: Hand::Main,
+        pages: vec!["New page 1".into(), "By Developer".into()],
+        title: None,
+    });
+    let edit_packets: Vec<Vec<u8>> = r
+        .remote
+        .sent()
+        .into_iter()
+        .filter_map(|s| match s {
+            Sent::Packet(p) if p[0] == pl::Serverbound::EditBook.id() as u8 => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edit_packets,
+        vec![play::edit_book(
+            3,
+            &["New page 1".into(), "By Developer".into()],
+            None
+        )]
+    );
+    let updated = &r.game.world.as_ref().unwrap().player.inventory.items[3];
+    assert_eq!(
+        crate::session::writable_book_pages(updated),
+        Some(vec!["New page 1".into(), "By Developer".into()])
+    );
+
+    // Using a written book does NOT emit OpenBookEdit locally, only sends UseItem.
+    {
+        let mut book = written_book(&["Signed"]);
+        Arc::make_mut(&mut book.c).class = crate::item::Class::Book;
+        let w = r.game.world.as_mut().unwrap();
+        w.player.inventory.items[3] = book;
+        w.game_mode.right_click_delay = 0;
+    }
+    let _ = r.events.try_iter().count();
+    let _ = r.remote.sent();
+    r.frame_with(
+        50,
+        FrameInput {
+            use_clicks: 1,
+            use_down: true,
+            ..FrameInput::default()
+        },
+    );
+    let evs: Vec<_> = r.events.try_iter().collect();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SessionEvent::OpenBookEdit { .. })),
+        "written book should not open BookEditScreen locally: {evs:?}"
+    );
+    assert!(r.remote.sent().into_iter().any(|s| matches!(
+        s,
+        Sent::Packet(p) if p[0] == pl::Serverbound::UseItem.id() as u8
+    )));
+}
+
+#[test]
+fn signing_writable_book_in_offhand_sends_slot_40_without_mutating_text() {
+    use crate::inventory::Hand;
+    let mut r = start(None);
+    r.game.phase = Phase::Play;
+    r.game
+        .world
+        .as_mut()
+        .unwrap()
+        .player
+        .inventory
+        .set_hand(Hand::Off, writable_book_stack(Some(&["Hello Developer"])));
+    let _ = r.remote.sent();
+    r.game.control(Command::EditBook {
+        hand: Hand::Off,
+        pages: vec!["Hello Developer".into()],
+        title: Some("Developer Log".into()),
+    });
+    let edit_packets: Vec<Vec<u8>> = r
+        .remote
+        .sent()
+        .into_iter()
+        .filter_map(|s| match s {
+            Sent::Packet(p) if p[0] == pl::Serverbound::EditBook.id() as u8 => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        edit_packets,
+        vec![play::edit_book(
+            40,
+            &["Hello Developer".into()],
+            Some("Developer Log"),
+        )]
+    );
+}

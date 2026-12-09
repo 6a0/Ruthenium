@@ -54,6 +54,17 @@ pub fn click(sound: &SoundHandle, seed: i64) {
     ));
 }
 
+/// `PageButton.playDownSound`: `item.book.page_turn` for the UI at pitch 1
+/// (`PageButton.java:43`, `SimpleSoundInstance.forUI` default volume 0.25).
+pub fn page_turn(sound: &SoundHandle, seed: i64) {
+    sound.play(SoundInstance::ui(
+        "minecraft:item.book.page_turn",
+        1.0,
+        0.25,
+        seed,
+    ));
+}
+
 /// What a category's slider plays while it moves outside a world
 /// (`SoundPreviewHandler.preview`).
 fn preview_event(source: SoundSource) -> Option<&'static str> {

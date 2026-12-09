@@ -63,7 +63,7 @@ pub(super) struct ContainerSprites {
     tooltip_styles: tooltip::TooltipStyles,
     creative: creative::CreativeSprites,
     recipe_book: recipe_book::RecipeBookSprites,
-    station: stations::StationSprites,
+    pub(in crate::hud) station: stations::StationSprites,
     work: work::WorkSprites,
 }
 
@@ -242,7 +242,7 @@ static NOT_YET: LazyLock<[Arc<Tag>; 2]> = LazyLock::new(|| {
 });
 
 /// A whole 256 by 256 picture (`blit` with a texture size).
-const PICTURE: SpriteInfo = SpriteInfo {
+pub(in crate::hud) const PICTURE: SpriteInfo = SpriteInfo {
     uv: [0.0, 0.0, 1.0, 1.0],
     width: 256,
     height: 256,
@@ -251,7 +251,15 @@ const PICTURE: SpriteInfo = SpriteInfo {
 
 impl HudLayout {
     /// `fillGradient` from top to bottom, one quad for each step of the colour.
-    fn gradient(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, top: u32, bottom: u32) {
+    pub(in crate::hud) fn gradient(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        top: u32,
+        bottom: u32,
+    ) {
         let h = y1 - y0;
         if h <= 0 {
             return;

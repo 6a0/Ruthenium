@@ -1576,6 +1576,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         for _ in 0..menu.take_clicks() {
             crate::sound::click(&audio.handle(), started.elapsed().as_nanos() as i64);
         }
+        for _ in 0..menu.take_page_turns() {
+            crate::sound::page_turn(&audio.handle(), started.elapsed().as_nanos() as i64);
+        }
         // Outside a session nothing else ticks the music and the sounds
         // (`Minecraft.tick`): the menus' music.
         if menu.session_stats().is_none() && sound_ticked.elapsed() >= Duration::from_millis(50) {
@@ -1846,8 +1849,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         let hud = menu.hud_params();
         renderer.set_key_bindings(menu.bound_keys());
-        // What a dialog's screen copied (the frame before), to the window's clipboard.
+        // What a dialog's or book's screen copied (the frame before), to the window's clipboard.
         if let Some(text) = menu.dialog_take_clipboard() {
+            window.set_clipboard_text(&text);
+        }
+        if let Some(text) = menu.book_take_clipboard() {
             window.set_clipboard_text(&text);
         }
         // What a debug key copied (F3 + C, F3 + I).

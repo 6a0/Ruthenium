@@ -27,6 +27,7 @@ impl Menu {
                 self.screen,
                 Screen::Chat(_)
                     | Screen::Dialog
+                    | Screen::Book
                     | Screen::HudEditor
                     | Screen::GameModeSwitcher(_)
                     | Screen::Form(FormKind::Restrictions, ..)
@@ -69,6 +70,7 @@ impl Menu {
         self.chat_removed(ExitReason::Interrupted);
         // (A chat screen under the dialogs was put away as they opened.)
         self.dialog_session_over();
+        self.book_session_over();
         match self.screen {
             Screen::HudEditor => self.hud_editor_gone(),
             Screen::Packs => self.closing_packs_dropped(),
@@ -228,5 +230,36 @@ mod tests {
         m.screen = switcher();
         m.closing_server_closed();
         assert!(matches!(m.screen, Screen::Game));
+    }
+
+    #[test]
+    fn book_screen_closes_on_server_close_stays_in_portal_and_tracks_page_turns() {
+        let mut m = menu();
+        m.book_open_view(vec![Arc::new(Tag::String("Hello".into()))].into());
+        assert!(matches!(m.screen, Screen::Book));
+        assert!(!m.wants_text_input());
+        // Book screens inherit Screen.isPauseScreen() == true -> allowed in portals.
+        assert_eq!(m.closing_portal_screen(), PortalScreen::Stays);
+        m.closing_portal();
+        assert!(matches!(m.screen, Screen::Book));
+        // PageTurn outcome increments page_turns counter.
+        m.book_outcome(ruthenium_ui::hud::book::BookOutcome::PageTurn);
+        assert_eq!(m.take_page_turns(), 1);
+        assert_eq!(m.take_page_turns(), 0);
+        // Server ContainerClose closes the book screen back to world.
+        m.closing_server_closed();
+        assert!(matches!(m.screen, Screen::Game) && m.books.screen.is_none());
+
+        // Edit mode requests text input; RunCommand closes the book screen.
+        m.book_open_edit(
+            ruthenium_sim::inventory::Hand::Main,
+            vec!["Draft".into()],
+            "Developer".into(),
+        );
+        assert!(matches!(m.screen, Screen::Book) && m.wants_text_input());
+        m.book_outcome(ruthenium_ui::hud::book::BookOutcome::ClickEvent(
+            ruthenium_protocol::dialog::ClickEvent::RunCommand("/say hi".into()),
+        ));
+        assert!(matches!(m.screen, Screen::Game) && m.books.screen.is_none());
     }
 }

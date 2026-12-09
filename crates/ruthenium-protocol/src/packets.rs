@@ -1785,6 +1785,11 @@ pub mod play {
             menu_type: i32,
             title: Tag,
         },
+        /// `ClientboundOpenBookPacket`: opens the book held in `hand` (0: main, 1: off;
+        /// `ClientboundOpenBookPacket.java:9-12`).
+        OpenBook {
+            hand: i32,
+        },
         /// `ClientboundContainerClosePacket`.
         ContainerClose {
             container_id: i32,
@@ -2569,6 +2574,13 @@ pub mod play {
                     menu_type: r.varint()?,
                     title: text(&mut r)?,
                 },
+                C::OpenBook => {
+                    let hand = r.varint()?;
+                    if hand != 0 && hand != 1 {
+                        return Err(WireError::Invalid("interaction hand"));
+                    }
+                    Clientbound::OpenBook { hand }
+                }
                 C::ContainerClose => Clientbound::ContainerClose {
                     container_id: r.varint()?,
                 },
@@ -3141,6 +3153,25 @@ pub mod play {
         wire::packet(pl::Serverbound::ContainerButtonClick.id(), |o| {
             wire::write_varint(o, container_id);
             wire::write_varint(o, button_id);
+        })
+    }
+
+    /// `ServerboundEditBookPacket`: saves or signs a writable book in inventory `slot`
+    /// (selected hotbar `0..=8`, or `40` for off-hand; `ServerboundEditBookPacket.java:11-20`).
+    pub fn edit_book(slot: i32, pages: &[String], title: Option<&str>) -> Vec<u8> {
+        wire::packet(pl::Serverbound::EditBook.id(), |o| {
+            wire::write_varint(o, slot);
+            wire::write_varint(o, pages.len() as i32);
+            for page in pages {
+                wire::write_string(o, page);
+            }
+            match title {
+                Some(title) => {
+                    o.push(1);
+                    wire::write_string(o, title);
+                }
+                None => o.push(0),
+            }
         })
     }
 
@@ -5134,6 +5165,41 @@ mod tests {
         };
         assert_eq!((container_id, menu_type), (3, 2));
         assert_eq!(title, Tag::String("Chest".into()));
+        assert_eq!(
+            decode(pl::Clientbound::OpenBook, &[0]),
+            play::Clientbound::OpenBook { hand: 0 }
+        );
+        assert_eq!(
+            decode(pl::Clientbound::OpenBook, &[1]),
+            play::Clientbound::OpenBook { hand: 1 }
+        );
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::OpenBook.id(), &[2]),
+            Err(WireError::Invalid("interaction hand"))
+        );
+        assert_eq!(
+            play::Clientbound::decode(pl::Clientbound::OpenBook.id(), &[0, 0]),
+            Err(WireError::TrailingBytes(1))
+        );
+        // ServerboundEditBookPacket: unsigned save on hotbar slot 3, then signed on off-hand 40.
+        let unsigned = play::edit_book(3, &["Hello".into(), "Page 2".into()], None);
+        let mut r = wire::Reader::new(&unsigned);
+        assert_eq!(r.varint().unwrap(), pl::Serverbound::EditBook.id() as i32);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.string(1024).unwrap(), "Hello");
+        assert_eq!(r.string(1024).unwrap(), "Page 2");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.remaining(), 0);
+        let signed = play::edit_book(40, &["Only page".into()], Some("My Book"));
+        let mut r = wire::Reader::new(&signed);
+        assert_eq!(r.varint().unwrap(), pl::Serverbound::EditBook.id() as i32);
+        assert_eq!(r.varint().unwrap(), 40);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(1024).unwrap(), "Only page");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.string(32).unwrap(), "My Book");
+        assert_eq!(r.remaining(), 0);
         assert_eq!(
             decode(pl::Clientbound::ContainerClose, &[7]),
             play::Clientbound::ContainerClose { container_id: 7 }

@@ -47,7 +47,7 @@ pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
 pub use hud::{HudParams, HudStats, MenuItem};
 
-/// What a dialog's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
+/// What a dialog's or book's screen is laid out and drawn with ([`Renderer::dialog_frame`]).
 #[allow(missing_debug_implementations)]
 pub struct DialogFrame<'a> {
     pub sprites: &'a ruthenium_ui::hud::HudSprites,
@@ -55,6 +55,10 @@ pub struct DialogFrame<'a> {
     pub lang: &'a dyn ruthenium_protocol::text::Lang,
     /// The in-world menu background's texture, once it is there.
     pub background: Option<u32>,
+    /// `textures/gui/book.png`, once it is there.
+    pub book_texture: Option<u32>,
+    /// Active Nick Hider swap, if any.
+    pub nick: Option<&'a ruthenium_protocol::text::nick::NickSwap>,
     pub layers: &'a mut ruthenium_ui::hud::dialog::DialogLayers,
 }
 pub use overlay::{LINES as OVERLAY_LINES, Overlay, OverlayStats};
@@ -1944,7 +1948,7 @@ impl Renderer {
         let keys = self.key_bindings.clone();
         match (self.hud.as_mut(), self.block_entities.as_ref()) {
             (Some(hud), Some(models)) => match hud.dialog_parts(&self.textures) {
-                Some((sprites, layers, background)) => {
+                Some((sprites, layers, background, book_texture, nick)) => {
                     let lang = ruthenium_protocol::text::WithKeys {
                         lang: models.lang(),
                         keys: &keys,
@@ -1954,6 +1958,8 @@ impl Renderer {
                         font: models.font(),
                         lang: &lang,
                         background,
+                        book_texture,
+                        nick,
                         layers,
                     }))
                 }

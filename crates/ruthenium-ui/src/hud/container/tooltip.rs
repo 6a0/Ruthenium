@@ -632,4 +632,150 @@ mod tests {
         // The top is not kept from.
         assert_eq!(place((100, 2), screen, (50, 30)), (112, -10));
     }
+
+    #[test]
+    fn written_book_tooltip_applies_nick_hider_to_title_and_author() {
+        use ruthenium_assets::font::Glyph;
+        use ruthenium_assets::meta::GuiScaling;
+        use ruthenium_protocol::nbt::{Compound, Tag};
+        use ruthenium_protocol::text::nick::NickSwap;
+        use std::collections::HashMap;
+
+        let font = Font::of_glyphs((' '..='~').map(|c| {
+            (
+                c,
+                Glyph {
+                    advance: 6.0,
+                    ..Glyph::MISSING
+                },
+            )
+        }));
+        let lang: HashMap<String, String> = [
+            ("book.byAuthor", "by %1$s"),
+            ("book.generation.0", "Original"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let sprites = HudSprites::with(1, |_| SpriteInfo {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            width: 16,
+            height: 16,
+            scaling: GuiScaling::Stretch,
+        });
+
+        let mut author = Compound::new();
+        author.put("translate", Tag::String("book.byAuthor".into()));
+        author.put("with", Tag::List(vec![Tag::String("Developer".into())]));
+        author.put("color", Tag::String("gray".into()));
+        let mut generation = Compound::new();
+        generation.put("translate", Tag::String("book.generation.0".into()));
+        generation.put("color", Tag::String("gray".into()));
+
+        let tip = ItemTooltip {
+            slot: 0,
+            lines: vec![
+                Arc::new(Tag::String("Developer's Journal".into())),
+                Arc::new(Tag::Compound(author)),
+                Arc::new(Tag::Compound(generation)),
+            ],
+            style: None,
+            bundle: None,
+            contents: None,
+        };
+        let mut memory = HudMemory::default();
+        let nick = NickSwap::new("Developer", "You").unwrap();
+        memory.nick_set(Some(&nick));
+
+        let view = ruthenium_sim::session::ContainerView {
+            serial: 1,
+            kind: ruthenium_sim::menu::Kind::Inventory,
+            title: Some(Arc::new(Tag::String(String::new()))),
+            image_width: 176,
+            image_height: 166,
+            slots: Vec::new(),
+            stacks: Vec::new(),
+            carried: Stack::empty(),
+            data: Vec::new(),
+            screen: ruthenium_sim::menu::screen::View {
+                left: 0,
+                top: 0,
+                hovered: None,
+                quick_craft: None,
+            },
+            tooltip: None,
+            cooldowns: Vec::new(),
+            creative: None,
+            recipe_book: None,
+            station: None,
+            work: None,
+        };
+        let draw = ContainerDraw {
+            view: &view,
+            width: 320,
+            height: 240,
+            mouse: (40, 40),
+            background: None,
+            recipe_book_background: None,
+            partial: 0.0,
+            alt_font: None,
+            preview: None,
+            map_pictures: None,
+            gui_banner_pictures: None,
+        };
+
+        let mut layout = HudLayout::new();
+        let mut stacks = Vec::new();
+        layout.tooltip_item(
+            &sprites,
+            &font,
+            &lang,
+            &mut memory,
+            &draw,
+            &mut stacks,
+            &tip,
+        );
+        let shown: Vec<String> = layout.texts[..layout.texts_used]
+            .iter()
+            .map(|t| {
+                t.line
+                    .as_ref()
+                    .unwrap()
+                    .chars
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(shown, vec!["You's Journal", "by You", "Original"]);
+
+        // Turning Nick Hider off immediately restores the original title and author.
+        memory.nick_set(None);
+        layout.clear();
+        layout.tooltip_item(
+            &sprites,
+            &font,
+            &lang,
+            &mut memory,
+            &draw,
+            &mut stacks,
+            &tip,
+        );
+        let shown_off: Vec<String> = layout.texts[..layout.texts_used]
+            .iter()
+            .map(|t| {
+                t.line
+                    .as_ref()
+                    .unwrap()
+                    .chars
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            shown_off,
+            vec!["Developer's Journal", "by Developer", "Original"]
+        );
+    }
 }
