@@ -1560,6 +1560,9 @@ pub(crate) struct BlockEntityRenderer {
     /// the flat ones, and those lit from the side as blocks are.
     gui: [Vec<Instance>; 2],
     parts: Vec<PartDraw>,
+    /// Item Physics: the points of the last stack's ground model, all and a flat
+    /// picture's edges (`ground_bounds`).
+    ground_points: [Vec<[f32; 3]>; 2],
     christmas: bool,
     stats: BlockEntityStats,
 }
@@ -1786,6 +1789,7 @@ impl BlockEntityRenderer {
             activation_view: None,
             gui: [Vec::new(), Vec::new()],
             parts: Vec::new(),
+            ground_points: [Vec::new(), Vec::new()],
             textures: ids,
             mob_textures_waiting: assets.mob_textures.into_iter().collect(),
             mob_textures_wanted: Vec::new(),

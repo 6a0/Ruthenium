@@ -198,12 +198,15 @@ const SETTLED_CLEAR: f32 = 1.0 / 64.0;
 /// [`tumble::columns`]) about the middle of its pile, all its copies as one (`places`,
 /// [`scatter`]'s), and its lowest point, of whichever copy, just clear of the ground at
 /// `base` (where the entity stands), as it rolls and as it lies. `bounds` is its model's
-/// lowest and highest corners in the item's own space. Each copy is drawn at this
-/// translated by its place.
+/// lowest and highest corners in the item's own space, `outline` the points of it that
+/// can be lowest (a flat picture's edges, not the corners of its frame where nothing is
+/// drawn; none: the corners of `bounds`). Each copy is drawn at this translated by its
+/// place.
 fn item_tumbled(
     base: Affine,
     turn: [[f32; 3]; 3],
     (lowest, highest): ([f32; 3], [f32; 3]),
+    outline: &[[f32; 3]],
     places: &[[f32; 3]],
 ) -> Affine {
     let mut pile = None;
@@ -216,20 +219,29 @@ fn item_tumbled(
     };
     let middle: [f32; 3] = std::array::from_fn(|i| (low[i] + high[i]) / 2.0);
     let turned = Affine::basis(turn[0], turn[1], turn[2]);
-    let mut bottom = f32::MAX;
-    for at in places {
-        for corner in 0..8 {
-            let p = std::array::from_fn(|i| {
-                let c = if corner >> i & 1 == 0 {
-                    lowest[i]
-                } else {
-                    highest[i]
-                };
-                c + at[i] - middle[i]
-            });
-            bottom = bottom.min(turned.point(p)[1]);
-        }
-    }
+    // How high a point of the item's own space is, turned: the lowest of the model's,
+    // and of the copies' places about the middle.
+    let height = |p: [f32; 3]| turn[0][1] * p[0] + turn[1][1] * p[1] + turn[2][1] * p[2];
+    let model = if outline.is_empty() {
+        (0..8)
+            .map(|corner: u32| {
+                height(std::array::from_fn(|i| {
+                    if corner >> i & 1 == 0 {
+                        lowest[i]
+                    } else {
+                        highest[i]
+                    }
+                }))
+            })
+            .fold(f32::MAX, f32::min)
+    } else {
+        outline.iter().map(|p| height(*p)).fold(f32::MAX, f32::min)
+    };
+    let pile = places
+        .iter()
+        .map(|at| height(std::array::from_fn(|i| at[i] - middle[i])))
+        .fold(f32::MAX, f32::min);
+    let bottom = model + pile;
     base.translate([0.0, SETTLED_CLEAR - bottom, 0.0])
         .then_inner(turned)
         .translate(middle.map(|c| -c))
@@ -1064,7 +1076,8 @@ impl BlockEntityRenderer {
                             tumble::Shape::Flat
                         };
                         let turn = self.item_physics_turn(e, *bob, shape, clock);
-                        item_tumbled(base, turn, (lowest, highest), places)
+                        let outline = self.ground_outline(shape);
+                        item_tumbled(base, turn, (lowest, highest), outline, places)
                     } else {
                         item_lying(base, age, *bob, lowest[1])
                     };
@@ -2201,6 +2214,9 @@ impl BlockEntityRenderer {
         let mut include = |p: [f32; 3]| include(&mut bounds, p);
         let mut any = false;
         let (models, parts) = (&self.models, &mut self.parts);
+        let [all, edges] = &mut self.ground_points;
+        all.clear();
+        edges.clear();
         items.resolve_each(id, &held, &mut |leaf| {
             any = true;
             let (mesh, transformation, special) = match leaf {
@@ -2223,10 +2239,22 @@ impl BlockEntityRenderer {
                 .then_inner(Affine(*transformation));
             match special {
                 None => {
+                    // A flat picture's sides (all but its front and back, which face
+                    // north and south) are around what it shows.
+                    let first = edges.len();
                     for quad in &model.quads {
+                        let side = !matches!(quad.direction, 2 | 3);
                         for p in quad.positions {
-                            include(placed.point(p));
+                            let p = placed.point(p);
+                            include(p);
+                            all.push(p);
+                            if side {
+                                edges.push(p);
+                            }
                         }
+                    }
+                    if edges.len() == first {
+                        edges.extend_from_slice(&all[all.len() - 4 * model.quads.len()..]);
                     }
                 }
                 // The game's own model of it, as [`Self::add_special`] places it.
@@ -2241,7 +2269,10 @@ impl BlockEntityRenderer {
                             part.first_quad as usize..(part.first_quad + part.quads) as usize;
                         for face in &models.quads()[quads] {
                             for [x, y, z, ..] in face.corners {
-                                include(to.point([x / 16.0, y / 16.0, z / 16.0]));
+                                let p = to.point([x / 16.0, y / 16.0, z / 16.0]);
+                                include(p);
+                                all.push(p);
+                                edges.push(p);
                             }
                         }
                     }
@@ -2251,6 +2282,16 @@ impl BlockEntityRenderer {
         self.items = Some(items);
         // (A model without a corner is a box of no size at the origin.)
         any.then(|| bounds.unwrap_or(([0.0; 3], [0.0; 3])))
+    }
+
+    /// The points of the last [`Self::ground_bounds`]'s model that can be its lowest as it
+    /// tumbles: a flat picture's edges, a thick model's corners.
+    fn ground_outline(&self, shape: tumble::Shape) -> &[[f32; 3]] {
+        let [all, edges] = &self.ground_points;
+        match shape {
+            tumble::Shape::Flat => edges,
+            _ => all,
+        }
     }
 
     /// Adds the shadow of an entity at `here` (`from` the camera), as the players' are
@@ -2848,7 +2889,7 @@ pub(super) mod tests {
             };
             let what = format!("item {n}");
             let rest = tumble::columns(tumble::rest(*bob, shape));
-            let settled = item_tumbled(Affine::IDENTITY, rest, (low, high), &places);
+            let settled = item_tumbled(Affine::IDENTITY, rest, (low, high), &[], &places);
             let least = lowest(settled);
             assert!((least - SETTLED_CLEAR).abs() < 1e-5, "{what}: {least}");
             if depth > FLAT {
@@ -2878,7 +2919,7 @@ pub(super) mod tests {
             // Its yaw is its own: another turns it, nothing else does.
             let other = tumble::columns(tumble::rest(*bob + 1.0, shape));
             assert_ne!(
-                item_tumbled(Affine::IDENTITY, other, (low, high), &places),
+                item_tumbled(Affine::IDENTITY, other, (low, high), &[], &places),
                 settled,
                 "{what}"
             );
@@ -2905,6 +2946,7 @@ pub(super) mod tests {
                         at([0.0, 0.0, 1.0]),
                     ],
                     (low, high),
+                    &[],
                     &places,
                 );
                 assert!(lowest(pose) >= SETTLED_CLEAR - 1e-5, "{what}, turn {k}");
@@ -2913,6 +2955,49 @@ pub(super) mod tests {
             }
         }
         assert!(flat > 0 && thick > 0, "{flat} flat, {thick} thick");
+    }
+
+    /// A flat picture that shows nothing in its frame's corners (a diamond) rests on
+    /// what it shows when it stands on a corner of its frame: the frame's corner would
+    /// lift it by a quarter of its width and more.
+    #[test]
+    fn a_tumbled_picture_rests_on_what_it_shows_not_its_frame() {
+        let z = 1.0 / 32.0;
+        let bounds = ([0.0, 0.0, -z], [1.0, 1.0, z]);
+        let mut outline = Vec::new();
+        for p in [[0.5, 0.0], [1.0, 0.5], [0.5, 1.0], [0.0, 0.5]] {
+            outline.extend([[p[0], p[1], -z], [p[0], p[1], z]]);
+        }
+        // Up on the frame's corner, turned an eighth about its front.
+        let turn = Affine::IDENTITY.rotate_z(std::f32::consts::FRAC_PI_4);
+        let at = |v: [f32; 3]| turn.point(v);
+        let turn = [
+            at([1.0, 0.0, 0.0]),
+            at([0.0, 1.0, 0.0]),
+            at([0.0, 0.0, 1.0]),
+        ];
+        let lowest = |pose: Affine| {
+            outline
+                .iter()
+                .map(|p| pose.point(*p)[1])
+                .fold(f32::MAX, f32::min)
+        };
+        let pose = item_tumbled(Affine::IDENTITY, turn, bounds, &outline, &[[0.0; 3]]);
+        assert!(
+            (lowest(pose) - SETTLED_CLEAR).abs() < 1e-5,
+            "{}",
+            lowest(pose)
+        );
+        let framed = item_tumbled(Affine::IDENTITY, turn, bounds, &[], &[[0.0; 3]]);
+        assert!(lowest(framed) - SETTLED_CLEAR > 0.2, "{}", lowest(framed));
+        // A pile is as one: the lowest copy's point on the ground.
+        let places = [[0.0; 3], [0.1, -0.2, 0.0625]];
+        let pose = item_tumbled(Affine::IDENTITY, turn, bounds, &outline, &places);
+        let least = places
+            .iter()
+            .map(|at| lowest(pose.translate(*at)))
+            .fold(f32::MAX, f32::min);
+        assert!((least - SETTLED_CLEAR).abs() < 1e-5, "{least}");
     }
 
     #[test]
