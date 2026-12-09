@@ -1036,6 +1036,7 @@ mod tests {
             | "fullscreen"
             | "operatorItemsTab"
             | "highContrastBlockOutline"
+            | "hideLightningFlashes"
             | "toggleAttack"
             | "toggleUse"
             | "autoJump"
@@ -1088,6 +1089,7 @@ mod tests {
         "fullscreen",
         "operatorItemsTab",
         "highContrastBlockOutline",
+        "hideLightningFlashes",
         "toggleAttack",
         "toggleUse",
         "autoJump",

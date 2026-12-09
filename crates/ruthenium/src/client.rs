@@ -883,6 +883,7 @@ fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptio
     let mut air = renderer.atmosphere_options();
     air.brightness = game.brightness as f32;
     air.darkness_effects = game.darkness_effects as f32 / 100.0;
+    air.hide_lightning_flashes = game.hide_lightning_flashes;
     renderer.set_atmosphere_options(air);
     renderer.set_distortion_effects(game.distortion_effects as f32 / 100.0);
     renderer.set_biome_blend(game.biome_blend as u8);

@@ -2188,6 +2188,7 @@ impl Menu {
         });
         // The weather drawn fades in the session, which makes its splashes and sounds.
         session.weather_set_goal(world_look.weather.map(|w| w.levels()));
+        session.weather_set_strikes(world_look.weather_strikes);
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, extras, layout);
             if view.editing {

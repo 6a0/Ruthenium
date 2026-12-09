@@ -11,6 +11,7 @@
 use crate::biome::Precipitation;
 use crate::blocks::{BlockTags, Blocks};
 use crate::world::Level;
+use ruthenium_javamath::mth;
 
 /// `ClientboundGameEventPacket` events that set the weather.
 pub const START_RAINING: u8 = 1;
@@ -155,6 +156,176 @@ impl WeatherLook {
 /// `Mth.clamp` to 0..1 (NaN stays NaN).
 fn clamp(v: f32) -> f32 {
     if v < 0.0 { 0.0 } else { v.min(1.0) }
+}
+
+/// The chance a thunderstorm strikes a chunk the server ticks, each tick: one in this
+/// many (`ServerLevel.tickThunder`, ServerLevel.java:553).
+pub const THUNDER_CHANCE: i32 = 100_000;
+/// The chunks thunder strikes in around a player: within this many chunks
+/// (`DistanceManager.naturalSpawnChunkCounter`, a `FixedPlayerDistanceChunkTracker(8)`),
+/// and among those, ones whose middle is nearer than 128 blocks
+/// (`ChunkMap.playerIsCloseEnoughForSpawning`).
+const THUNDER_CHUNKS: i32 = 8;
+const THUNDER_REACH_SQR: f64 = 16384.0;
+
+/// The chunks around `position` in which the server's storm would strike
+/// (`ServerChunkCache.tickSpawningChunk` → `tickThunder`): those its spawning counts
+/// (within 8 chunks either way, the middle nearer than 128 blocks) that are also in the
+/// simulation distance (`inEntityTickingRange`), in rows; none around a spectator.
+pub fn thunder_chunks(position: [f64; 3], simulation_distance: i32) -> Vec<(i32, i32)> {
+    let reach = THUNDER_CHUNKS.min(simulation_distance.max(0));
+    let (cx, cz) = (mth::floor(position[0]) >> 4, mth::floor(position[2]) >> 4);
+    let mut out = Vec::new();
+    for z in cz - reach..=cz + reach {
+        for x in cx - reach..=cx + reach {
+            // `euclideanDistanceSquared`: from the chunk's middle (block 8).
+            let dx = f64::from(x * 16 + 8) - position[0];
+            let dz = f64::from(z * 16 + 8) - position[2];
+            if dx * dx + dz * dz < THUNDER_REACH_SQR {
+                out.push((x, z));
+            }
+        }
+    }
+    out
+}
+
+/// The sky's flashes (`ClientLevel.skyFlashTime`), and the lightning the Weather
+/// Changer's storm makes for itself where the server's sky has none.
+///
+/// What is drawn of a flash follows the weather drawn: a storm the server has, drawn as
+/// clear or rain, does not flash (its bolts stay: they are the world's, and set fire). A
+/// storm drawn where the server has none strikes about as often as the server's would
+/// around the player: each tick, one chance in 100000 per chunk the server would strike
+/// in ([`thunder_chunks`]). Such a bolt is the client's alone: it flashes, sounds its
+/// thunder and is drawn, and nothing is sent or changed in the level.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lightning {
+    /// `skyFlashTime`.
+    sky_flash: i32,
+    /// The drawn storm's own bolts, where they struck.
+    bolts: Vec<([f64; 3], crate::entity::lightning::Bolt)>,
+    random: ruthenium_javamath::random::JavaRandom,
+    /// The drawn storm strikes by itself (the Weather Changer's Lightning setting).
+    pub drawn_strikes: bool,
+}
+
+impl Default for Lightning {
+    fn default() -> Lightning {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        Lightning::new(seed)
+    }
+}
+
+impl Lightning {
+    pub fn new(seed: i64) -> Lightning {
+        Lightning {
+            sky_flash: 0,
+            bolts: Vec::new(),
+            random: ruthenium_javamath::random::JavaRandom::new(seed),
+            drawn_strikes: true,
+        }
+    }
+
+    /// A bolt flashed (`setSkyFlashTime(2)`).
+    pub fn flash(&mut self) {
+        self.sky_flash = crate::entity::lightning::SKY_FLASH_TICKS;
+    }
+
+    /// `ClientLevel.tick`: the flash runs down (ClientLevel.java:306-308), frozen or not.
+    pub fn level_tick(&mut self) {
+        if self.sky_flash > 0 {
+            self.sky_flash -= 1;
+        }
+    }
+
+    /// A new level: no flash, no bolts of its own.
+    pub fn restart(&mut self) {
+        self.sky_flash = 0;
+        self.bolts.clear();
+    }
+
+    /// `skyFlashTime` as drawn: none while a storm the server has is drawn as no storm
+    /// (`server` is the server's weather, `drawn` the one drawn).
+    pub fn shown(&self, server: &Weather, drawn: &Weather) -> i32 {
+        if server.is_thundering() && !drawn.is_thundering() {
+            0
+        } else {
+            self.sky_flash
+        }
+    }
+
+    /// The drawn storm's own bolts as `tickEntities` would tick them, into `out` (their
+    /// flashes are taken here), then a new strike where the storm is drawn and the
+    /// server has none (`tickThunder` for each of `chunks`, the chunks around the player
+    /// it would strike in; rain must fall where it strikes, `isRainingAt` by the drawn
+    /// weather). The new bolt ticks from the next tick, as a bolt the server sends.
+    pub fn drawn_tick(
+        &mut self,
+        sky: &Sky<'_>,
+        server: &Weather,
+        chunks: impl FnOnce() -> Vec<(i32, i32)>,
+        out: &mut Vec<crate::entity::lightning::BoltEvent>,
+    ) {
+        let mut flashed = false;
+        self.bolts.retain_mut(|(position, bolt)| {
+            let tick = bolt.tick(false);
+            flashed |= tick.flash;
+            if tick.sounds.is_some() || tick.flash {
+                out.push(crate::entity::lightning::BoltEvent {
+                    position: *position,
+                    tick,
+                });
+            }
+            !tick.discard
+        });
+        if flashed {
+            self.flash();
+        }
+        if !self.drawn_strikes || server.is_thundering() || !sky.weather.is_thundering() {
+            return;
+        }
+        // One draw for all the chunks: below their number, it names the one struck.
+        let draw = self.random.next_int(THUNDER_CHANCE);
+        if draw as usize >= ((2 * THUNDER_CHUNKS + 1) * (2 * THUNDER_CHUNKS + 1)) as usize {
+            return;
+        }
+        let chunks = chunks();
+        let Some(&(cx, cz)) = chunks.get(draw as usize) else {
+            return;
+        };
+        // `getBlockRandomPos`'s place in the chunk, then `findLightningTargetAround`:
+        // the top of the column (lightning rods and the living in it aside).
+        let x = cx * 16 + self.random.next_int(16);
+        let z = cz * 16 + self.random.next_int(16);
+        if !sky.level.has_chunk(cx, cz) {
+            return;
+        }
+        let mut y = sky.motion_blocking_height(x, z);
+        if y == sky.level.min_y() - 1 {
+            y += 2;
+        }
+        if !sky.is_raining_at([x, y, z]) {
+            return;
+        }
+        let seed =
+            (i64::from(self.random.next(32)) << 32).wrapping_add(i64::from(self.random.next(32)));
+        // `Vec3.atBottomCenterOf`.
+        let position = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
+        self.bolts
+            .push((position, crate::entity::lightning::Bolt::new(seed)));
+    }
+
+    /// The drawn storm's bolts, to draw.
+    pub fn bolt_records(&self) -> impl Iterator<Item = crate::entity::lightning::BoltRecord> + '_ {
+        self.bolts
+            .iter()
+            .map(|(position, bolt)| crate::entity::lightning::BoltRecord {
+                position: *position,
+                seed: bolt.seed(),
+            })
+    }
 }
 
 /// The blocks and tags weather reads.
@@ -362,6 +533,157 @@ mod tests {
         assert!(at(&level, &blocks, &tags, 60));
         level.weather.rain = 0.19;
         assert!(!at(&level, &blocks, &tags, 60));
+    }
+
+    #[test]
+    fn thunder_strikes_in_the_chunks_the_server_would_strike_in() {
+        // Within 8 chunks either way, the middle nearer than 128 blocks: from a chunk's
+        // middle, the 193 chunks less than 8 away; the simulation distance narrows it.
+        let middle = [8.0, 64.0, 8.0];
+        assert_eq!(thunder_chunks(middle, 12).len(), 193);
+        assert_eq!(thunder_chunks(middle, 8).len(), 193);
+        assert_eq!(thunder_chunks(middle, 2).len(), 25);
+        assert_eq!(thunder_chunks(middle, 0), vec![(0, 0)]);
+        // Off the middle the circle moves with the player, the square with its chunk.
+        let edge = thunder_chunks([15.9, 64.0, -0.1], 12);
+        assert!(
+            edge.contains(&(8, 0)) && !edge.contains(&(-8, 0)),
+            "{edge:?}"
+        );
+        assert!(
+            edge.iter()
+                .all(|&(x, z)| x.abs() <= 8 && (z + 1).abs() <= 8)
+        );
+    }
+
+    #[test]
+    fn the_sky_flashes_as_the_weather_drawn_lets_it() {
+        let mut l = Lightning::new(1);
+        let clear = Weather::new(true, false, "minecraft:overworld");
+        let storm = Weather {
+            rain: 1.0,
+            thunder: 1.0,
+            ..clear
+        };
+        let rain = Weather {
+            thunder: 0.0,
+            ..storm
+        };
+        assert_eq!(l.shown(&clear, &clear), 0);
+        // A bolt's flash: two ticks of the level's.
+        l.flash();
+        assert_eq!(l.shown(&clear, &clear), 2);
+        l.level_tick();
+        assert_eq!(l.shown(&clear, &clear), 1);
+        // The server's storm drawn as clear or rain: no flash; drawn as a storm, or a bolt
+        // under the server's clear sky: the flash.
+        assert_eq!(l.shown(&storm, &clear), 0);
+        assert_eq!(l.shown(&storm, &rain), 0);
+        assert_eq!(l.shown(&storm, &storm), 1);
+        assert_eq!(l.shown(&clear, &storm), 1);
+        assert_eq!(l.shown(&rain, &clear), 1);
+        l.level_tick();
+        l.level_tick();
+        assert_eq!(l.shown(&storm, &storm), 0);
+        l.flash();
+        l.restart();
+        assert_eq!(l.shown(&clear, &clear), 0);
+    }
+
+    #[test]
+    fn a_storm_drawn_under_a_clear_sky_strikes_by_itself_as_often_as_the_servers() {
+        let (mut level, blocks, tags) = world();
+        level.set_block(3, 70, 5, 1);
+        level.weather.rain = 0.0;
+        let server = level.weather;
+        let drawn = Weather {
+            rain: 1.0,
+            thunder: 1.0,
+            ..server
+        };
+        let sky = |weather| Sky {
+            level: &level,
+            weather,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        // As many chunks as there can be, all the one loaded: one chance in 100000 for
+        // each, a tick.
+        let all = || vec![(0, 0); 17 * 17];
+        let run = |l: &mut Lightning, sky: &Sky<'_>, server: &Weather, ticks: u32| {
+            let (mut strikes, mut flashed, mut sounds) = (Vec::new(), 0, 0);
+            for _ in 0..ticks {
+                let mut out = Vec::new();
+                l.drawn_tick(sky, server, all, &mut out);
+                strikes.extend(l.bolts.iter().filter(|b| b.1.is_new()).map(|b| b.0));
+                sounds += out.iter().filter(|e| e.tick.sounds.is_some()).count();
+                if l.shown(server, &sky.weather) > 0 {
+                    flashed += 1;
+                }
+                l.level_tick();
+            }
+            (strikes, flashed, sounds)
+        };
+        let mut l = Lightning::new(7);
+        let (strikes, flashed, sounds) = run(&mut l, &sky(drawn), &server, 100_000);
+        // 289 in 100000 a tick: about 289 strikes in 100000 ticks.
+        assert!((240..340).contains(&strikes.len()), "{}", strikes.len());
+        // Each sounds once, from its first tick on (the last may not have ticked yet).
+        let unticked = l.bolts.iter().filter(|b| b.1.is_new()).count();
+        assert_eq!(sounds + unticked, strikes.len());
+        assert!(flashed >= 2 * sounds, "{flashed} ticks flashed");
+        // Where it struck: in the chunk, on top of what is there (the stone at 3, 70, 5),
+        // at a block's bottom middle.
+        for p in &strikes {
+            assert!(
+                (0.0..16.0).contains(&p[0]) && (0.0..16.0).contains(&p[2]),
+                "{p:?}"
+            );
+            assert_eq!(p[0].fract(), 0.5);
+            let want = if (p[0], p[2]) == (3.5, 5.5) {
+                71.0
+            } else {
+                -64.0
+            };
+            assert_eq!(p[1], want, "{p:?}");
+        }
+        // Not where the server has a storm of its own, nor where none is drawn, nor when
+        // told not to, nor where no rain falls (a desert).
+        let mut l = Lightning::new(7);
+        assert_eq!(run(&mut l, &sky(drawn), &drawn, 20_000).0.len(), 0);
+        assert_eq!(run(&mut l, &sky(server), &server, 20_000).0.len(), 0);
+        let rain = Weather {
+            thunder: 0.0,
+            ..drawn
+        };
+        assert_eq!(run(&mut l, &sky(rain), &server, 20_000).0.len(), 0);
+        l.drawn_strikes = false;
+        assert_eq!(run(&mut l, &sky(drawn), &server, 20_000).0.len(), 0);
+        let mut desert = level.clone();
+        // (Its neighbours too: the biome a block is in can be a neighbour's.)
+        for (x, z) in [
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ] {
+            desert.add_empty_chunk(x, z);
+        }
+        desert.biomes.climates =
+            std::sync::Arc::new(vec![crate::biome::Climate::new(false, 2.0, None)]);
+        let dry = Sky {
+            level: &desert,
+            weather: drawn,
+            blocks: &blocks,
+            tags: &tags,
+        };
+        let mut l = Lightning::new(7);
+        let (strikes, flashed, _) = run(&mut l, &dry, &server, 20_000);
+        assert_eq!((strikes.len(), flashed), (0, 0));
     }
 
     #[test]

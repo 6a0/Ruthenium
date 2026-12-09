@@ -48,6 +48,7 @@ use crate::shape::Aabb;
 use crate::vehicle::{Body, Controller, RideKind};
 
 mod fishing_hook;
+pub mod lightning;
 pub mod look;
 pub mod mob;
 mod projectile;
@@ -944,6 +945,8 @@ pub struct Entity {
     pub(crate) projectile: Option<Box<ProjectileState>>,
     /// A fishing hook: what the client keeps of it.
     pub(crate) hook: Option<Box<fishing_hook::Hook>>,
+    /// A lightning bolt: its flashes and the seed of its shape.
+    pub(crate) bolt: Option<Box<lightning::Bolt>>,
     interpolation: Interpolation,
     /// A remote player that is a spectator goes through everything (`noPhysics`).
     pub(crate) no_physics: bool,
@@ -1129,6 +1132,12 @@ impl Entity {
             projectile: info.flight.map(|_| Box::default()),
             hook: (info.loose == Some(crate::vehicle::Loose::FishingHook))
                 .then(|| Box::new(fishing_hook::Hook::new(p.uuid))),
+            bolt: (info.key == "minecraft:lightning_bolt").then(|| {
+                Box::new(lightning::Bolt::new(lightning::bolt_seed(
+                    p.uuid,
+                    p.entity_id,
+                )))
+            }),
             interpolation,
             no_physics: info.player,
             scoreboard_name: player.map_or_else(|| uuid_string(p.uuid), |i| i.name.clone()),
@@ -2299,6 +2308,8 @@ pub struct Entities {
     /// `ClientLevel.dragonParts`: the ender dragons whose parts are in the level, in the
     /// order they came (`onTrackingStart`, whether their chunk ticks or not).
     dragons: Vec<i32>,
+    /// What lightning bolts sounded and flashed in their ticks, for the level to take.
+    bolt_events: Vec<lightning::BoltEvent>,
 }
 
 /// One thing `Level.getEntities` finds: an entity, or one of an ender dragon's parts.
@@ -4254,6 +4265,10 @@ impl Entities {
         };
         if e.info.flight.is_some() {
             self.projectile_tick(id, cx, player);
+            return;
+        }
+        if e.bolt.is_some() {
+            self.bolt_tick(id);
             return;
         }
         if let Some(kind) = e.info.loose {

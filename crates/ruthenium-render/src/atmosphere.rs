@@ -446,6 +446,9 @@ pub struct AtmosphereOptions {
     /// What modules change about the light, the time and the weather drawn (none unless
     /// said otherwise).
     pub overrides: LookOverrides,
+    /// The Hide Lightning Flashes option (`hideLightningFlashes`): the sky never flashes
+    /// (`ClientLevel.getSkyFlashTime` is 0); the bolts are still drawn.
+    pub hide_lightning_flashes: bool,
 }
 
 impl Default for AtmosphereOptions {
@@ -457,6 +460,7 @@ impl Default for AtmosphereOptions {
             cloud_range: 128,
             darkness_effects: 1.0,
             overrides: LookOverrides::default(),
+            hide_lightning_flashes: false,
         }
     }
 }
@@ -747,7 +751,9 @@ impl Atmosphere {
                     t.biome_cell(block.map(|c| c >> 2)).unwrap_or(plains),
                 )
             });
-            self.probe.tick(
+            // The client level's own layers: the sky flashes for lightning.
+            let flashing = frame.sky_flash > 0 && !options.hide_lightning_flashes;
+            self.probe.tick_flashing(
                 system,
                 &Sample {
                     clocks,
@@ -756,6 +762,7 @@ impl Atmosphere {
                     biomes: Some(&weights),
                     biome: Some(biome),
                 },
+                flashing,
             );
             // As many steps of the flicker as ticks went by (a few at most count).
             let steps = self
@@ -1505,6 +1512,20 @@ mod tests {
         overrides: LookOverrides,
         change: impl Fn(&mut Frame),
     ) -> Look {
+        let options = AtmosphereOptions {
+            overrides,
+            ..AtmosphereOptions::default()
+        };
+        drawn_with(environment, ticks, options, change)
+    }
+
+    /// [`drawn`] with `options`.
+    fn drawn_with(
+        environment: &Arc<Environment>,
+        ticks: i64,
+        options: AtmosphereOptions,
+        change: impl Fn(&mut Frame),
+    ) -> Look {
         let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
         world.publish();
         let mut frame = Frame::new(
@@ -1528,10 +1549,6 @@ mod tests {
             fov: 70.0,
         };
         let mut air = Atmosphere::new();
-        let options = AtmosphereOptions {
-            overrides,
-            ..AtmosphereOptions::default()
-        };
         let now = Instant::now();
         let mut look = None;
         for k in 0..3u32 {
@@ -1556,6 +1573,32 @@ mod tests {
             Sky::Overworld(s) => s.colour,
             other => panic!("no overworld sky: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lightning_flashes_the_sky_and_its_light_unless_flashes_are_hidden() {
+        let env = day_and_night(false);
+        let options = AtmosphereOptions::default();
+        let midnight = 3 * 24_000 + 18_000;
+        let dark = drawn_with(&env, midnight, options, |_| {});
+        let flash = |f: &mut Frame| f.sky_flash = 1;
+        let lit = drawn_with(&env, midnight, options, flash);
+        // ClientLevel.java:268-271: the sky 0.22 of the way to (0.8, 0.8, 1), the light
+        // map's sky at full strength.
+        let night = sky_colour(&dark);
+        let towards = [0.8f32, 0.8, 1.0];
+        let expected: [f32; 3] = std::array::from_fn(|i| (towards[i] - night[i]) * 0.22 + night[i]);
+        assert_eq!(sky_colour(&lit), expected);
+        assert!(dark.lightmap.sky_factor < 1.0);
+        assert_eq!(lit.lightmap.sky_factor, 1.0);
+        // The fog takes the sky's colour in: it is lighter too.
+        assert!(lit.fog.colour[2] > dark.fog.colour[2], "{:?}", lit.fog);
+        // Hide Lightning Flashes: as if there were none.
+        let hidden = AtmosphereOptions {
+            hide_lightning_flashes: true,
+            ..options
+        };
+        assert_eq!(drawn_with(&env, midnight, hidden, flash), dark);
     }
 
     #[test]

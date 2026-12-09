@@ -270,12 +270,20 @@ impl HudModule for WeatherChanger {
         Placement::new(Anchor::Centre, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 1] = [SettingDef::choice(
-            "weather",
-            "Weather",
-            "Rain is snow where it is cold",
-            &[("clear", "Clear"), ("rain", "Rain"), ("thunder", "Thunder")],
-        )];
+        const SETTINGS: [SettingDef; 2] = [
+            SettingDef::choice(
+                "weather",
+                "Weather",
+                "Rain is snow where it is cold",
+                &[("clear", "Clear"), ("rain", "Rain"), ("thunder", "Thunder")],
+            ),
+            SettingDef::switch(
+                "lightning",
+                "Lightning",
+                "A storm shown over a clear sky flashes and thunders on its own",
+                true,
+            ),
+        ];
         &SETTINGS
     }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
@@ -292,6 +300,12 @@ pub fn world_weather(values: &[usize]) -> WorldWeather {
     }
 }
 
+/// Whether the storm the Weather Changer's `values` draw where the server has none
+/// strikes by itself: the sky's flash, the thunder and the bolt are the client's alone.
+pub fn weather_strikes(values: &[usize]) -> bool {
+    world_value(&WeatherChanger, values, 1) == 1
+}
+
 /// What the world modules change about the world drawn; `None` for each that is off
 /// or not allowed (and then the game's own picture).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -303,6 +317,8 @@ pub struct WorldLook {
     /// The time drawn runs on from there as the server's does ([`time_runs`]).
     pub time_runs: bool,
     pub weather: Option<WorldWeather>,
+    /// A storm drawn where the server has none strikes by itself ([`weather_strikes`]).
+    pub weather_strikes: bool,
 }
 
 /// The world modules' look this frame.
@@ -315,6 +331,8 @@ pub fn world_look(profile: &Profile, gate: &Gate<'_>) -> WorldLook {
         time_runs: world_active("time_changer", profile, gate)
             .is_some_and(|i| time_runs(values(i))),
         weather: world_active("weather_changer", profile, gate).map(|i| world_weather(values(i))),
+        weather_strikes: world_active("weather_changer", profile, gate)
+            .is_some_and(|i| weather_strikes(values(i))),
     }
 }
 
@@ -358,6 +376,7 @@ mod tests {
             time_of_day: Some(6000),
             time_runs: false,
             weather: Some(WorldWeather::Clear),
+            weather_strikes: true,
         };
         assert_eq!(world_look(&profile, &gate(&server)), all);
         // The HUD hidden, or the debug information reduced, change nothing.
@@ -430,6 +449,9 @@ mod tests {
         assert_eq!(WorldWeather::Rain.levels(), [1.0, 0.0]);
         assert_eq!(WorldWeather::Thunder.levels(), [1.0, 1.0]);
         assert_eq!(WorldWeather::Clear.levels(), [0.0, 0.0]);
+        // Its storm strikes by itself unless told not to.
+        assert!(weather_strikes(&[]) && weather_strikes(&[2]) && weather_strikes(&[2, 1]));
+        assert!(!weather_strikes(&[2, 0]));
     }
 
     #[test]
@@ -445,12 +467,13 @@ mod tests {
         p.state_mut(t).enabled = true;
         p.state_mut(t).values = vec![37, 1];
         p.state_mut(w).enabled = true;
-        p.state_mut(w).values = vec![2];
+        p.state_mut(w).values = vec![2, 0];
         let text = p.to_toml();
         assert!(text.contains("strength = 300\n"), "{text}");
         assert!(text.contains("time = \"18:30\"\n"), "{text}");
         assert!(text.contains("mode = \"running\"\n"), "{text}");
         assert!(text.contains("weather = \"thunder\"\n"), "{text}");
+        assert!(text.contains("lightning = false\n"), "{text}");
         assert_eq!(Profile::parse(&text), Ok(p));
     }
 

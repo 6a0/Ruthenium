@@ -135,6 +135,8 @@ pub struct GameOptions {
     pub chunk_fade: f64,
     /// The block outline drawn cyan over black (`highContrastBlockOutline`).
     pub high_contrast_outline: bool,
+    /// The sky never flashes for lightning (`hideLightningFlashes`); bolts are drawn.
+    pub hide_lightning_flashes: bool,
     /// Smooth Lighting (`ao`): blocks lit corner by corner, or a face at a time.
     pub smooth_lighting: bool,
     /// Menu Background Blur (`menuBackgroundBlurriness`, 0 to 10): how far the world is
@@ -168,6 +170,7 @@ impl Default for GameOptions {
             entity_distance: 1.0,
             chunk_fade: 0.75,
             high_contrast_outline: false,
+            hide_lightning_flashes: false,
             smooth_lighting: true,
             menu_background_blur: MENU_BLUR_DEFAULT,
         }
@@ -698,6 +701,7 @@ pub enum Row {
     EntityDistance,
     ChunkFade,
     HighContrastOutline,
+    HideLightningFlashes,
     SmoothLighting,
     ToggleAttack,
     ToggleUse,
@@ -876,6 +880,7 @@ pub const GAME: [Group; 9] = [
             Row::DamageTilt,
             Row::GlintSpeed,
             Row::GlintStrength,
+            Row::HideLightningFlashes,
             Row::HighContrastOutline,
             Row::ReduceMotion,
         ],
@@ -1000,6 +1005,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::EntityDistance => "options.entityDistanceScaling",
         Row::ChunkFade => "options.chunkFade",
         Row::HighContrastOutline => "options.accessibility.high_contrast_block_outline",
+        Row::HideLightningFlashes => "options.hideLightningFlashes",
         Row::SmoothLighting => "options.ao",
         Row::AutoJump => "options.autoJump",
         Row::SprintWindow => "options.sprintWindow",
@@ -1251,6 +1257,7 @@ impl Settings {
                 .filter(|s| (0.0..=f64::from(CHUNK_FADE_STEPS)).contains(s))
                 .map_or(g.chunk_fade, |s| s / 20.0),
             high_contrast_outline: flag(game, "high_contrast_outline", g.high_contrast_outline),
+            hide_lightning_flashes: flag(game, "hide_lightning_flashes", g.hide_lightning_flashes),
             smooth_lighting: flag(game, "smooth_lighting", g.smooth_lighting),
             menu_background_blur: number(
                 "menu_background_blur",
@@ -1801,6 +1808,11 @@ impl Settings {
                 "Enhances the block outline contrast of the targeted block.",
                 Switch,
             ),
+            Row::HideLightningFlashes => (
+                "Hide Sky Flashes",
+                "Lightning does not make the sky flash; the bolts still show",
+                Switch,
+            ),
             Row::ToggleAttack | Row::ToggleUse => (
                 if row == Row::ToggleAttack {
                     "Attack/Destroy"
@@ -2100,6 +2112,7 @@ impl Settings {
                 .abs_diff(ENTITY_DISTANCE_STEPS.0) as usize,
             Row::ChunkFade => ((g.chunk_fade * 20.0).round() as u32).min(CHUNK_FADE_STEPS) as usize,
             Row::HighContrastOutline => g.high_contrast_outline.into(),
+            Row::HideLightningFlashes => g.hide_lightning_flashes.into(),
             Row::SmoothLighting => g.smooth_lighting.into(),
             Row::ToggleAttack => self.toggle_attack.into(),
             Row::ToggleUse => self.toggle_use.into(),
@@ -2224,6 +2237,7 @@ impl Settings {
                 g.chunk_fade = f64::from((value as u32).min(CHUNK_FADE_STEPS)) / 20.0;
             }
             Row::HighContrastOutline => g.high_contrast_outline = value != 0,
+            Row::HideLightningFlashes => g.hide_lightning_flashes = value != 0,
             Row::SmoothLighting => g.smooth_lighting = value != 0,
             Row::ToggleAttack => self.toggle_attack = value != 0,
             Row::ToggleUse => self.toggle_use = value != 0,
@@ -2561,6 +2575,7 @@ impl Settings {
              # Seconds, 0 to 2 in twentieths.\n\
              chunk_fade = {:?}\n\
              high_contrast_outline = {}\n\
+             hide_lightning_flashes = {}\n\
              smooth_lighting = {}\n\
              # Menu Background Blur under a server's dialogs, 0 (off) to {MENU_BLUR_MAX}.\n\
              menu_background_blur = {}\n",
@@ -2570,6 +2585,7 @@ impl Settings {
             g.entity_distance,
             g.chunk_fade,
             g.high_contrast_outline,
+            g.hide_lightning_flashes,
             g.smooth_lighting,
             g.menu_background_blur,
         )
@@ -2845,6 +2861,10 @@ const IMPORTS: &[(&str, &str, ImportFn)] = &[
     }),
     ("game", "high_contrast_outline", |v, s| {
         s.game.high_contrast_outline = v.boolean("highContrastBlockOutline")?;
+        Some(())
+    }),
+    ("game", "hide_lightning_flashes", |v, s| {
+        s.game.hide_lightning_flashes = v.boolean("hideLightningFlashes")?;
         Some(())
     }),
     ("game", "menu_background_blur", |v, s| {
@@ -3225,6 +3245,7 @@ mod tests {
                 entity_distance: 3.25,
                 chunk_fade: 1.35,
                 high_contrast_outline: true,
+                hide_lightning_flashes: true,
                 smooth_lighting: false,
                 menu_background_blur: 0,
             },
@@ -3951,6 +3972,7 @@ vsync = true
         let mut f = SettingsFile::load(path.clone());
         let vanilla = "version:4671\nfov:0.5\nrenderDistance:20\ngamma:1.0\nbiomeBlendRadius:5\n\
             entityDistanceScaling:2.5\nchunkSectionFadeInTime:0.25\nhighContrastBlockOutline:true\n\
+            hideLightningFlashes:true\n\
             toggleAttack:true\ntoggleUse:true\nsprintWindow:0\nautoJump:true\nmouseWheelSensitivity:2.0\n\
             discrete_mouse_scroll:true\nmodelPart_hat:false\nmodelPart_cape:false\n\
             mainHand:\"left\"\nallowServerListing:false\nmaxFps:260\nenableVsync:false\n\
@@ -3980,6 +4002,7 @@ vsync = true
             (20, 1.0, 5, 2.5, 0.25)
         );
         assert!(g.high_contrast_outline && !g.view_bobbing && !g.smooth_lighting);
+        assert!(g.hide_lightning_flashes);
         assert_eq!(g.menu_background_blur, 2);
         assert_eq!((g.glint_speed, g.fov_effects, g.damage_tilt), (30, 25, 0));
         // Darkness Pulsing's file holds its slider's place: the square of it.

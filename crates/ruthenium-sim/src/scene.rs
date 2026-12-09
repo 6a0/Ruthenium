@@ -746,6 +746,12 @@ pub struct Frame {
     /// ([`crate::weather::WeatherLook`]); the drawing reads these in place of the two
     /// above.
     pub drawn_weather: Option<crate::weather::WeatherLevels>,
+    /// The sky's flash as drawn (`ClientLevel.skyFlashTime`, ticks left, as the weather
+    /// drawn lets it show; [`crate::weather::Lightning::shown`]). Hide Lightning Flashes
+    /// is the drawing's to apply.
+    pub sky_flash: i32,
+    /// The lightning bolts to draw: the level's and the drawn storm's own.
+    pub bolts: Vec<crate::entity::lightning::BoltRecord>,
     /// The effects of the entity the camera follows when it is not the player
     /// ([`Frame::camera_entity`]): what its fog and sky are seen by (`FogRenderer`
     /// reads the camera's entity), while the light map stays the player's. `None`: the
@@ -808,6 +814,8 @@ impl Frame {
             rain: 0.0,
             thunder: 0.0,
             drawn_weather: None,
+            sky_flash: 0,
+            bolts: Vec::new(),
             camera_sight: None,
             dimension,
             environment,

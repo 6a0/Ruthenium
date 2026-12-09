@@ -374,6 +374,8 @@ struct FrameInput {
     /// The Weather Changer's rain and thunder (`None`: the module is off), when they
     /// were set this frame.
     weather_goal: Option<Option<[f32; 2]>>,
+    /// Whether the Weather Changer's storm strikes by itself, when set this frame.
+    weather_strikes: Option<bool>,
     /// The Advanced Tooltips option and the tooltips' development switch, when they
     /// were set this frame; and the option as the debug key changed it.
     tooltip_options: Option<(bool, bool)>,
@@ -969,6 +971,12 @@ impl Session {
         lock(&self.input).weather_goal = Some(goal);
     }
 
+    /// Whether a storm the Weather Changer draws where the server has none strikes by
+    /// itself (flashes, thunder and bolts of the client's own; [`crate::weather::Lightning`]).
+    pub fn weather_set_strikes(&self, on: bool) {
+        lock(&self.input).weather_strikes = Some(on);
+    }
+
     /// The Particles option (All, Decreased, Minimal), and whether particles are made at
     /// all (a development switch), from the next tick on.
     pub fn set_particles(&self, status: ruthenium_protocol::packets::ParticleStatus, on: bool) {
@@ -1291,6 +1299,8 @@ struct Game {
     fov_causes: Option<fov::FovCauses>,
     /// The Weather Changer's weather as drawn (the server's while it is off).
     weather_look: crate::weather::WeatherLook,
+    /// The sky's flashes, and the drawn storm's own lightning.
+    lightning: crate::weather::Lightning,
     /// The tooltip options, and the tooltip last made.
     tooltips: tooltips::Tooltips,
     sounds: crate::sound::GameSounds,
@@ -1597,6 +1607,7 @@ impl Game {
             fov_effects: 1.0,
             fov_causes: None,
             weather_look: crate::weather::WeatherLook::default(),
+            lightning: crate::weather::Lightning::default(),
             tooltips: tooltips::Tooltips::default(),
             sounds: crate::sound::GameSounds::default(),
             commands: CommandTree::default(),
@@ -2078,6 +2089,11 @@ impl Game {
         let (own_name, list, faces) = (&self.name, self.player_list, self.online_mode);
         let (fov, camera_eye) = (self.fov, self.camera_eye);
         let drawn_weather = self.weather_look.levels();
+        let sky_flash = (self.lightning).shown(
+            &w.level.weather,
+            &self.weather_look.applied(w.level.weather),
+        );
+        let lightning = &self.lightning;
         // A spectated entity's effects are what the camera sees by (none of a thing
         // that does not live, or lives without any).
         let camera_sight = self
@@ -2140,6 +2156,10 @@ impl Game {
                 f.rain = w.level.weather.rain;
                 f.thunder = w.level.weather.thunder;
                 f.drawn_weather = drawn_weather;
+                f.sky_flash = sky_flash;
+                f.bolts.clear();
+                f.bolts
+                    .extend(w.entities.bolt_records().chain(lightning.bolt_records()));
                 f.camera_sight = camera_sight;
                 if !Arc::ptr_eq(&f.dimension, &w.dimension_name) {
                     f.dimension = w.dimension_name.clone();
@@ -2396,6 +2416,9 @@ impl Game {
         }
         if let Some(goal) = input.weather_goal {
             self.weather_look.set_goal(goal);
+        }
+        if let Some(on) = input.weather_strikes {
+            self.lightning.drawn_strikes = on;
         }
         self.tooltip_input(input.tooltip_options, input.tooltip_announce);
         self.game_mode_switcher_input(input.game_mode_switch, &input.debug_feedback);
@@ -3163,6 +3186,7 @@ impl Game {
             };
             w.tick_time();
             self.weather_look.tick(&w.level.weather);
+            self.lightning.level_tick();
             self.event_tick();
             self.particle_tick();
             self.connection.send(play::client_tick_end());
@@ -3311,8 +3335,60 @@ impl Game {
                 self.connection.send(p);
             }
         }
-        // `level.tick`: the world border, then the game time; and the weather drawn.
+        // The lightning bolts' thunder and flashes (`LightningBolt.tick`), and the drawn
+        // storm's own bolts, which tick and strike as the server's would.
+        let mut bolts = w.entities.take_bolt_events();
+        if bolts.iter().any(|b| b.tick.flash) {
+            self.lightning.flash();
+        }
+        if w.tick_rate_manager.runs_normally() {
+            let sky = crate::weather::Sky {
+                level: &w.level,
+                weather: self.weather_look.applied(w.level.weather),
+                blocks: &physics.blocks,
+                tags: &self.tags,
+            };
+            let (position, spectator) = (w.player.position, w.player.spectator);
+            let distance = self.simulation_distance;
+            let chunks = || {
+                if spectator {
+                    Vec::new()
+                } else {
+                    crate::weather::thunder_chunks(position, distance)
+                }
+            };
+            self.lightning
+                .drawn_tick(&sky, &w.level.weather, chunks, &mut bolts);
+        }
+        for b in &bolts {
+            if let Some((thunder, impact)) = b.tick.sounds {
+                use crate::entity::lightning as bolt;
+                if ruthenium_audio::trace() {
+                    eprintln!("[sound] lightning strikes at {:?}", b.position);
+                }
+                let weather = ruthenium_audio::SoundSource::Weather;
+                (self.sounds).local_at(
+                    bolt::THUNDER,
+                    weather,
+                    bolt::THUNDER_VOLUME,
+                    thunder,
+                    b.position,
+                    false,
+                );
+                (self.sounds).local_at(
+                    bolt::IMPACT,
+                    weather,
+                    bolt::IMPACT_VOLUME,
+                    impact,
+                    b.position,
+                    false,
+                );
+            }
+        }
+        // `level.tick`: the world border, then the game time, the sky's flash; and the
+        // weather drawn.
         w.tick_time();
+        self.lightning.level_tick();
         self.weather_look.tick(&w.level.weather);
         // Then the particles, as `Minecraft.tick` has them after the level's tick.
         self.event_tick();
@@ -3512,6 +3588,7 @@ impl Game {
                 }
                 let (level, biome_bits) = self.new_level(&login.spawn);
                 self.weather_look.restart();
+                self.lightning.restart();
                 self.simulation_distance = login.simulation_distance;
                 let entities = self.new_entities(login.player_id);
                 let environment = self.environment(login.spawn.dimension_type);
@@ -3557,6 +3634,7 @@ impl Game {
                 self.event_level_changed();
                 let (level, biome_bits) = self.new_level(&spawn);
                 self.weather_look.restart();
+                self.lightning.restart();
                 let id = self
                     .world
                     .as_ref()
@@ -7109,6 +7187,90 @@ mod tests {
         r.packet(effect(900, MobEffect::Blindness, -1, 0));
         r.packet(play::Clientbound::SetCamera { camera_id: 7 });
         assert_eq!(r.frame(50).camera_sight, None);
+    }
+
+    /// A lightning bolt's tick flashes the sky for two of the level's ticks (one is
+    /// counted off by the time the frame is published) and it is drawn until it leaves
+    /// by itself; a storm the server has, drawn clear by the Weather Changer, does not
+    /// flash, and drawn as a storm again it does.
+    #[test]
+    fn lightning_flashes_the_sky_as_the_weather_drawn_lets_it() {
+        use crate::entity::lightning::{Bolt, bolt_seed};
+        use ruthenium_data::v26_3::registries::EntityType;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let bolt = |id: i32| {
+            play::Clientbound::AddEntity(Box::new(play::AddEntity {
+                entity_id: id,
+                uuid: id as u128,
+                entity_type: EntityType::from_name("minecraft:lightning_bolt")
+                    .unwrap()
+                    .id() as i32,
+                position: [8.5, 1.0, 10.5],
+                movement: [0.0; 3],
+                x_rot: 0,
+                y_rot: 0,
+                y_head_rot: 0,
+                data: 0,
+            }))
+        };
+        // What the bolt does from its seed, with the level counting the flash down:
+        // per tick the flash published and whether the bolt is still there.
+        let expected = |id: i32, shown: bool| {
+            let mut b = Bolt::new(bolt_seed(id as u128, id));
+            let (mut time, mut out) = (0, Vec::new());
+            loop {
+                let t = b.tick(false);
+                if t.flash {
+                    time = 2;
+                }
+                time = (time - 1).max(0);
+                out.push((if shown { time } else { 0 }, !t.discard));
+                if t.discard {
+                    return out;
+                }
+            }
+        };
+        let run = |r: &mut Rig, id: i32, shown: bool| {
+            r.packet(bolt(id));
+            let want = expected(id, shown);
+            let got: Vec<(i32, bool)> = (want.iter())
+                .map(|_| {
+                    let f = r.frame(50);
+                    (f.sky_flash, !f.bolts.is_empty())
+                })
+                .collect();
+            assert_eq!(got, want, "bolt {id}");
+            assert_eq!((r.frame(50).sky_flash, r.frame(50).bolts.len()), (0, 0));
+        };
+        run(&mut r, 900, true);
+        assert!(expected(900, true).iter().filter(|w| w.0 > 0).count() >= 2);
+        // The server's storm, drawn clear: the bolt is there, the sky does not flash.
+        r.packet(play::Clientbound::GameEvent {
+            event: crate::weather::RAIN_LEVEL_CHANGE,
+            param: 1.0,
+        });
+        r.packet(play::Clientbound::GameEvent {
+            event: crate::weather::THUNDER_LEVEL_CHANGE,
+            param: 1.0,
+        });
+        let goal = |levels: [f32; 2]| FrameInput {
+            weather_goal: Some(Some(levels)),
+            ..FrameInput::default()
+        };
+        r.frame_with(50, goal([0.0, 0.0]));
+        for _ in 0..10 {
+            r.frame(50);
+        }
+        run(&mut r, 901, false);
+        // Drawn as a storm again (faded back in): it flashes.
+        r.frame_with(50, goal([1.0, 1.0]));
+        for _ in 0..100 {
+            r.frame(50);
+        }
+        run(&mut r, 902, true);
     }
 
     #[test]

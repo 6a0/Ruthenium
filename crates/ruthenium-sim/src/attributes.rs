@@ -1377,6 +1377,23 @@ impl AttributeSystem {
     }
 }
 
+/// The colour the sky goes towards while it flashes.
+const FLASH_COLOUR: [f32; 3] = [0.8, 0.8, 1.0];
+
+/// The client level's own layers, over every other (`ClientLevel.addEnvironmentAttributeLayers`,
+/// ClientLevel.java:265-272), while the sky flashes for lightning (`getSkyFlashTime() > 0`):
+/// the sky's colour 0.22 of the way to a pale blue (`ARGB.srgbLerp` of vectors, JOML's
+/// `lerp` without a fused multiply-add), and the light map's sky at full strength.
+pub fn sky_flash(attribute: Attribute, value: Value) -> Value {
+    match (attribute, value) {
+        (Attribute::SkyColor, Value::Rgb(c)) => Value::Rgb(std::array::from_fn(|i| {
+            (FLASH_COLOUR[i] - c[i]) * 0.22 + c[i]
+        })),
+        (Attribute::SkyLightFactor, Value::Float(_)) => Value::Float(1.0),
+        _ => value,
+    }
+}
+
 /// What the camera keeps of the attributes from one client tick to the next
 /// (`EnvironmentAttributeProbe`), so that drawing can move from the last tick's values
 /// to this one's with the part of the tick that has passed.
@@ -1394,9 +1411,19 @@ impl Probe {
     /// A client tick: the new values become the last ones, and `sample` gives the new.
     /// The first tick makes both the same.
     pub fn tick(&mut self, system: &AttributeSystem, sample: &Sample) {
+        self.tick_flashing(system, sample, false);
+    }
+
+    /// [`Probe::tick`] in a client level, whose sky may flash for lightning
+    /// ([`sky_flash`]).
+    pub fn tick_flashing(&mut self, system: &AttributeSystem, sample: &Sample, flashing: bool) {
         let before = self.ticks;
         self.ticks = Some(std::array::from_fn(|i| {
-            let new = system.value(Attribute::ALL[i], sample);
+            let attribute = Attribute::ALL[i];
+            let mut new = system.value(attribute, sample);
+            if flashing {
+                new = sky_flash(attribute, new);
+            }
             (before.map_or(new, |ticks| ticks[i].1), new)
         }));
     }
