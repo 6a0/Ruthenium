@@ -243,6 +243,9 @@ pub struct Options {
     pub tooltip_details: Option<bool>,
     /// `--glint-speed`: the Glint Speed option, in percent.
     pub gui_glint_speed: Option<u32>,
+    /// `--text-background`: Text Background Opacity, in percent, for everything (Text
+    /// Background: Everywhere) for this run.
+    pub text_background: Option<u32>,
     /// Whether the frame's corners darken in the dark (the default).
     pub vignette: Option<bool>,
     /// Where sound goes: the device (the default), nowhere, or a WAV file.
@@ -369,6 +372,7 @@ impl Options {
             gui_book: None,
             tooltip_details: None,
             gui_glint_speed: None,
+            text_background: None,
             vignette: None,
             sound: crate::sound::SoundMode::Device,
             game_menu: None,
@@ -705,6 +709,12 @@ impl Options {
                     o.gui_glint_speed =
                         Some(percent.ok_or(format!("--glint-speed: not 0 to 100: {v}"))?);
                 }
+                "--text-background" => {
+                    let v = value("percent from 0 to 100")?;
+                    let percent = v.parse::<u32>().ok().filter(|p| *p <= 100);
+                    o.text_background =
+                        Some(percent.ok_or(format!("--text-background: not 0 to 100: {v}"))?);
+                }
                 "--chunk-fade" => {
                     let v = value("seconds from 0 to 1.5")?;
                     let seconds: f64 = v
@@ -952,6 +962,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if opts.overlay {
         settings.settings.frame_stats = true;
+    }
+    if let Some(percent) = opts.text_background {
+        settings.settings.chat.background_everywhere = true;
+        settings.settings.chat.background = f64::from(percent) / 100.0;
     }
     let game = &mut settings.settings.game;
     game.vignette = opts.vignette.unwrap_or(game.vignette);

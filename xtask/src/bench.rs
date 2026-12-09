@@ -216,6 +216,12 @@ pub(crate) fn options(backend: &str, render_distance: u32) -> Vec<(&'static str,
     if let Ok(speed) = std::env::var("RUTHENIUM_BENCH_GLINT_SPEED") {
         o.push(("glintSpeed", speed));
     }
+    // For pictures of the grounds behind text: Text Background Opacity, 0 to 1, for
+    // everything (Text Background: Everywhere), as Ruthenium's `[chat]` has it.
+    if let Ok(opacity) = std::env::var("RUTHENIUM_BENCH_TEXT_BACKGROUND") {
+        o.push(("backgroundForChatOnly", "false".into()));
+        o.push(("textBackgroundOpacity", opacity));
+    }
     o.extend([
         ("version", "5023".into()),
         ("graphicsPreset", "\"custom\"".into()),
