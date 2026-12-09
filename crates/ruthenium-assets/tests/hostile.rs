@@ -2245,6 +2245,7 @@ fn block_multipart_and_item_resolved_models_are_bounded() {
         trim_material: None,
         block_state: &[],
         has_component: &|_, _| false,
+        local_time: None,
     };
     let mut out = Vec::new();
     im.resolve("minecraft:stone", &held, &mut out);

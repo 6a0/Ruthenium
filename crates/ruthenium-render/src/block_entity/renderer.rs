@@ -10,16 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ruthenium_assets::Font;
 use ruthenium_assets::font::Glyph;
 use ruthenium_assets::item::{
-    ChestHalf, Drawn, HeadKind, Held, ItemMesh, ItemModels, ItemTransform, Special, Tint,
+    ChestHalf, CopperGolemPose, Drawn, EndCubeEffect, HeadKind, Held, ItemMesh, ItemModels,
+    ItemTransform, LocalTime, Special, Tint,
 };
-use ruthenium_data::v26_3::registries::DataComponentType;
+use ruthenium_data::v26_3::registries::{DataComponentType, Item as ItemRegistry};
 use ruthenium_gpu::{
     Arrival, BufferPool, Error, FrameData, Gpu, Pass, PoolConfig, RangeHandle, TextureDesc,
     TextureId, TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput, vk,
 };
+use ruthenium_protocol::item::{Component, ItemStack};
 use ruthenium_protocol::nbt;
 use ruthenium_protocol::profile::ResolvableProfile;
 use ruthenium_protocol::text::{Style, StyledText};
+use ruthenium_protocol::wire::Reader;
 use ruthenium_shaders::interface::{GLINT, GLYPH, LINE, LIT_QUAD, MODEL_PART, SHADOW, SIGN};
 use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource};
 use ruthenium_sim::environment::CardinalLight;
@@ -192,6 +195,63 @@ const KEPT_TRIMS: usize = super::trims::KEPT_TRIMS;
 const ITEM_PAGE: u64 = 4 << 20;
 /// The picture of a trident's own model, below `textures/entity`.
 const TRIDENT: &str = "trident/trident";
+/// Model layers and textures for the remaining special item renderers.
+const CONDUIT_LAYER: &str = "minecraft:conduit#shell";
+const CONDUIT_TEXTURE: &str = "conduit/base";
+const DECORATED_POT_BASE_LAYER: &str = "minecraft:decorated_pot_base#main";
+const DECORATED_POT_SIDES_LAYER: &str = "minecraft:decorated_pot_sides#main";
+const DECORATED_POT_BASE_TEXTURE: &str = "decorated_pot/decorated_pot_base";
+const DECORATED_POT_SIDE_TEXTURE: &str = "decorated_pot/decorated_pot_side";
+const BELL_LAYER: &str = "minecraft:bell#main";
+const BELL_TEXTURE: &str = "bell/bell_body";
+const END_PORTAL_TEXTURE: &str = "end_portal/end_portal";
+/// Vanilla's 23 decorated pot pattern ids (`DecoratedPotPatterns.java`), in registry order.
+const POTTERY_PATTERNS: [&str; 23] = [
+    "angler",
+    "archer",
+    "arms_up",
+    "blade",
+    "brewer",
+    "burn",
+    "danger",
+    "explorer",
+    "flow",
+    "friend",
+    "guster",
+    "heart",
+    "heartbreak",
+    "howl",
+    "miner",
+    "mourner",
+    "plenty",
+    "prize",
+    "scrape",
+    "sheaf",
+    "shelter",
+    "skull",
+    "snort",
+];
+/// `rendertype_end_portal.fsh`'s `COLORS`: 15 layers for `end_portal`, 16 for `end_gateway`.
+const END_PORTAL_COLORS: [[f32; 3]; 16] = [
+    [0.022_087, 0.098_399, 0.110_818],
+    [0.011_892, 0.095_924, 0.089_485],
+    [0.027_636, 0.101_689, 0.100_326],
+    [0.046_564, 0.109_883, 0.114_838],
+    [0.064_901, 0.117_696, 0.097_189],
+    [0.063_761, 0.086_895, 0.123_646],
+    [0.084_817, 0.111_994, 0.166_380],
+    [0.097_489, 0.154_120, 0.091_064],
+    [0.106_152, 0.131_144, 0.195_191],
+    [0.097_721, 0.110_188, 0.187_229],
+    [0.133_516, 0.138_278, 0.148_582],
+    [0.070_006, 0.243_332, 0.235_792],
+    [0.196_766, 0.142_899, 0.214_696],
+    [0.047_281, 0.315_338, 0.321_970],
+    [0.204_675, 0.390_010, 0.302_066],
+    [0.080_955, 0.314_821, 0.661_491],
+];
+/// `BookSpecialRenderer`: degrees to radians (`0.017453292F`).
+const BOOK_DEGREES: f32 = 0.017_453_292;
 
 /// A trim's picture and the palette it is coloured by.
 type TrimKey = (String, Option<String>);
@@ -386,6 +446,7 @@ fn held<'a>(
     how: HeldHow,
     context: ItemContext,
     has_component: &'a dyn Fn(&str, bool) -> bool,
+    local_time: Option<LocalTime>,
 ) -> Held<'a> {
     let c = &stack.c;
     Held {
@@ -411,7 +472,23 @@ fn held<'a>(
             .filter(|m| !m.is_empty()),
         block_state: c.block_state.as_deref().map_or(&[][..], Vec::as_slice),
         has_component,
+        local_time,
     }
+}
+
+/// Reads the player's local wall-clock time from `ruthenium_platform::local_now`.
+fn read_local_time() -> Option<LocalTime> {
+    let dt = ruthenium_platform::local_now()?;
+    Some(LocalTime {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+        weekday: dt.weekday,
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+        utc_offset: dt.utc_offset,
+    })
 }
 
 /// Where an item's model is from the hand that holds it (`ItemTransform.apply`): moved,
@@ -566,6 +643,12 @@ pub fn texture_paths() -> Vec<String> {
     out.extend(SKULLS.map(|s| skull_texture(s).to_owned()));
     out.push(TRIDENT.to_owned());
     out.push(book::TEXTURE.to_owned());
+    out.push(CONDUIT_TEXTURE.to_owned());
+    out.push(BELL_TEXTURE.to_owned());
+    out.push(END_PORTAL_TEXTURE.to_owned());
+    out.push(DECORATED_POT_BASE_TEXTURE.to_owned());
+    out.push(DECORATED_POT_SIDE_TEXTURE.to_owned());
+    out.extend(POTTERY_PATTERNS.map(|p| format!("decorated_pot/{p}_pottery_pattern")));
     out.extend(entities::TEXTURES.map(str::to_owned));
     out.extend(vehicles::texture_paths());
     for i in 0..DEFAULT_SKINS {
@@ -645,8 +728,204 @@ fn special_parts(special: Special) -> [Option<(Model, Pose)>; 2] {
             kind, animation, ..
         } => one(Model::Skull(skull_of(kind)), Pose::Skull(animation)),
         Special::PlayerHead => one(Model::Skull(Skull::Player), Pose::Skull(0.0)),
-        Special::Other => [None, None],
+        Special::EndCube { .. } => one(Model::EndCube, Pose::Rest),
+        Special::Conduit
+        | Special::DecoratedPot
+        | Special::CopperGolemStatue { .. }
+        | Special::Bell
+        | Special::Book { .. }
+        | Special::Other => [None, None],
     }
+}
+
+/// The model layer name for a copper golem statue pose (`CopperGolemStatueSpecialRenderer`).
+fn copper_golem_statue_layer(pose: CopperGolemPose) -> &'static str {
+    match pose {
+        CopperGolemPose::Standing => "minecraft:copper_golem#main",
+        CopperGolemPose::Sitting => "minecraft:copper_golem_sitting#main",
+        CopperGolemPose::Running => "minecraft:copper_golem_running#main",
+        CopperGolemPose::Star => "minecraft:copper_golem_star#main",
+    }
+}
+
+/// `CopperGolemStatueModel.setupAnim`: zeroes the root's y offset and rotates it by PI about z.
+fn copper_golem_statue_pose(name: &str, m: &mut Moved) -> bool {
+    if name.is_empty() {
+        m.position[1] = 0.0;
+        m.rotation[2] = std::f32::consts::PI;
+    }
+    true
+}
+
+/// Draws every posed model part of a special item model into `out` (used for ground
+/// bounding boxes and tumbling outlines as well as unit tests).
+pub(super) fn draw_special_parts(models: &ModelSet, special: Special, out: &mut Vec<PartDraw>) {
+    match special {
+        Special::Conduit => {
+            models.draw_layer(CONDUIT_LAYER, out, |_, _| true);
+        }
+        Special::DecoratedPot => {
+            models.draw_layer(DECORATED_POT_BASE_LAYER, out, |_, _| true);
+            models.draw_layer(DECORATED_POT_SIDES_LAYER, out, |_, _| true);
+        }
+        Special::CopperGolemStatue { pose, .. } => {
+            models.draw_layer(
+                copper_golem_statue_layer(pose),
+                out,
+                copper_golem_statue_pose,
+            );
+        }
+        Special::Bell => {
+            models.draw_layer(BELL_LAYER, out, |_, _| true);
+        }
+        Special::Book {
+            open_angle,
+            page1,
+            page2,
+        } => {
+            let state = BookState {
+                openness: open_angle * BOOK_DEGREES,
+                page_flip1: page1,
+                page_flip2: page2,
+            };
+            models.draw_layer(book::LAYER, out, |name, m| state.pose(name, m));
+        }
+        other => {
+            for (model, pose) in special_parts(other).into_iter().flatten() {
+                models.draw(model, pose, out);
+            }
+        }
+    }
+}
+
+/// Maps a vanilla pottery sherd item id to its pattern name (`DecoratedPotPatterns.java`).
+fn sherd_pattern(item_id: i32) -> Option<&'static str> {
+    let item = u32::try_from(item_id)
+        .ok()
+        .and_then(ItemRegistry::from_id)?;
+    let idx = match item {
+        ItemRegistry::AnglerPotterySherd => 0,
+        ItemRegistry::ArcherPotterySherd => 1,
+        ItemRegistry::ArmsUpPotterySherd => 2,
+        ItemRegistry::BladePotterySherd => 3,
+        ItemRegistry::BrewerPotterySherd => 4,
+        ItemRegistry::BurnPotterySherd => 5,
+        ItemRegistry::DangerPotterySherd => 6,
+        ItemRegistry::ExplorerPotterySherd => 7,
+        ItemRegistry::FlowPotterySherd => 8,
+        ItemRegistry::FriendPotterySherd => 9,
+        ItemRegistry::GusterPotterySherd => 10,
+        ItemRegistry::HeartPotterySherd => 11,
+        ItemRegistry::HeartbreakPotterySherd => 12,
+        ItemRegistry::HowlPotterySherd => 13,
+        ItemRegistry::MinerPotterySherd => 14,
+        ItemRegistry::MournerPotterySherd => 15,
+        ItemRegistry::PlentyPotterySherd => 16,
+        ItemRegistry::PrizePotterySherd => 17,
+        ItemRegistry::ScrapePotterySherd => 18,
+        ItemRegistry::SheafPotterySherd => 19,
+        ItemRegistry::ShelterPotterySherd => 20,
+        ItemRegistry::SkullPotterySherd => 21,
+        ItemRegistry::SnortPotterySherd => 22,
+        _ => return None,
+    };
+    Some(POTTERY_PATTERNS[idx])
+}
+
+/// Resolves the pottery pattern of one side's item template (`DecoratedPotRenderer.getSideSprite`):
+/// checks an explicit `provides_pottery_pattern` patch first, else the item's default sherd.
+fn side_pattern(side: &ItemStack) -> Option<&'static str> {
+    let pat_kind = DataComponentType::ProvidesPotteryPattern.id() as i32;
+    if side.patch.removed.contains(&pat_kind) {
+        return None;
+    }
+    if let Some((_, Component::Other { data, .. })) =
+        side.patch.added.iter().find(|(k, _)| *k == pat_kind)
+    {
+        let mut r = Reader::new(data);
+        let idx = usize::try_from(r.varint().ok()?).ok()?;
+        return POTTERY_PATTERNS.get(idx).copied();
+    }
+    sherd_pattern(side.item)
+}
+
+/// Decodes `minecraft:pot_decorations` from `stack`'s component patch into `[back, left,
+/// right, front]` pattern names (`None` = blank side).
+fn pot_decorations(stack: &Stack) -> [Option<&'static str>; 4] {
+    let pot_kind = DataComponentType::PotDecorations.id() as i32;
+    let Some((_, Component::Other { data, .. })) =
+        stack.patch.added.iter().find(|(k, _)| *k == pot_kind)
+    else {
+        return [None; 4];
+    };
+    let mut r = Reader::new(data);
+    let mut out = [None; 4];
+    for slot in &mut out {
+        let Ok(present) = r.bool() else {
+            return [None; 4];
+        };
+        if present {
+            let Ok(template) = ItemStack::read_template(&mut r) else {
+                return [None; 4];
+            };
+            *slot = side_pattern(&template);
+        }
+    }
+    out
+}
+
+/// Adds decoded special-model textures from [`ItemModels`] into the lazy upload map
+/// unless a texture with the same key is already uploaded or queued.
+fn merge_special_textures(
+    waiting: &mut HashMap<String, SkyImage>,
+    uploaded: &HashMap<String, TextureId>,
+    special: Vec<(String, ruthenium_assets::Image)>,
+) {
+    for (path, img) in special {
+        if !uploaded.contains_key(&path) && !waiting.contains_key(&path) {
+            waiting.insert(
+                path,
+                SkyImage {
+                    width: img.width,
+                    height: img.height,
+                    rgba: img.to_rgba8(),
+                },
+            );
+        }
+    }
+}
+
+/// Packs normalized linear `[r, g, b]` into a `MODEL_PART` ABGR colour (opaque).
+fn pack_portal_rgb([r, g, b]: [f32; 3]) -> u32 {
+    let ch = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    0xFF00_0000 | (ch(b) << 16) | (ch(g) << 8) | ch(r)
+}
+
+/// Builds the opaque base + additive scrolling starfield layers for `EndCubeSpecialRenderer`
+/// (15 portal layers for `Portal`, 16 for `Gateway`, matching `rendertype_end_portal.fsh`).
+fn end_cube_layers(
+    effect: EndCubeEffect,
+    texture: TextureId,
+    elapsed_secs: f32,
+) -> Vec<(u8, TextureId, u32, Glint)> {
+    let count = match effect {
+        EndCubeEffect::Portal => 15,
+        EndCubeEffect::Gateway => 16,
+    };
+    let mut layers = Vec::with_capacity(1 + count);
+    layers.push((
+        SOLID,
+        texture,
+        pack_portal_rgb(END_PORTAL_COLORS[0]),
+        Glint::None,
+    ));
+    for (i, &rgb) in END_PORTAL_COLORS[..count].iter().enumerate() {
+        let layer = (i + 1) as f32;
+        let u = (17.0 / layer).rem_euclid(1.0);
+        let v = ((2.0 + layer / 1.5) * elapsed_secs * 0.005).rem_euclid(1.0);
+        layers.push((PORTAL, texture, pack_portal_rgb(rgb), Glint::Scroll(u, v)));
+    }
+    layers
 }
 
 /// The skull model of a kind of head.
@@ -962,10 +1241,12 @@ const EYES: u8 = 9;
 /// Directionally shaded translucent emissive (`RenderTypes.entityTranslucentEmissive`:
 /// breeze eyes, warden bioluminescent layers), alpha-cutout and translucent without depth write.
 const EMISSIVE: u8 = 10;
+/// Additive starfield layers for `EndCubeSpecialRenderer`.
+const PORTAL: u8 = 11;
 /// What only leaves its depth (`RenderTypes.waterMask`: a boat's water patch), drawn
 /// apart, just before the translucent terrain ([`BlockEntityRenderer::draw_water_mask`]).
-const WATER_MASK: u8 = 11;
-const LAYERS: [PipelineId; 12] = [
+const WATER_MASK: u8 = 12;
+const LAYERS: [PipelineId; 13] = [
     PipelineId::ModelSolid,
     PipelineId::ModelCutout,
     PipelineId::ModelCutoutFaces,
@@ -977,6 +1258,7 @@ const LAYERS: [PipelineId; 12] = [
     PipelineId::ModelRepeatTranslucent,
     PipelineId::ModelEyes,
     PipelineId::ModelEmissive,
+    PipelineId::ModelPortal,
     PipelineId::ModelWaterMask,
 ];
 
@@ -1567,6 +1849,9 @@ pub(crate) struct BlockEntityRenderer {
     /// picture's edges (`ground_bounds`).
     ground_points: [Vec<[f32; 3]>; 2],
     christmas: bool,
+    /// Cached wall-clock local time (`LocalTime.java`: refreshed once per second).
+    local_time: Option<LocalTime>,
+    local_time_at: std::time::Instant,
     stats: BlockEntityStats,
 }
 
@@ -1697,9 +1982,18 @@ impl BlockEntityRenderer {
         let p = pictures;
         let (ids, chests, shulkers, skulls, shadow_picture, glint_pictures) =
             (p.ids, p.chests, p.shulkers, p.skulls, p.shadow, p.glints);
+        let mut mob_textures_waiting: HashMap<String, SkyImage> =
+            assets.mob_textures.into_iter().collect();
         // (Their atlas is too large to stage at once: it is streamed, from `stage` on.)
         let (items, item_atlas_waiting) = match assets.items {
-            Some(i) => (Some(i.models), Some(i.atlas)),
+            Some(mut i) => {
+                merge_special_textures(
+                    &mut mob_textures_waiting,
+                    &ids,
+                    i.models.take_special_textures(),
+                );
+                (Some(i.models), Some(i.atlas))
+            }
             None => (None, None),
         };
         let (painting_sprites, painting_missing, painting_atlas_waiting) = match assets.paintings {
@@ -1795,10 +2089,12 @@ impl BlockEntityRenderer {
             parts: Vec::new(),
             ground_points: [Vec::new(), Vec::new()],
             textures: ids,
-            mob_textures_waiting: assets.mob_textures.into_iter().collect(),
+            mob_textures_waiting,
             mob_textures_wanted: Vec::new(),
             villager_hats: assets.villager_hats.into_iter().collect(),
             christmas: is_christmas(SystemTime::now()),
+            local_time: read_local_time(),
+            local_time_at: std::time::Instant::now(),
             stats: BlockEntityStats::default(),
         })
     }
@@ -1983,7 +2279,14 @@ impl BlockEntityRenderer {
         self.glint_pictures = p.glints;
         self.gui_glint_shield = assets.gui_glint_shield;
         (self.items, self.item_atlas_waiting) = match assets.items {
-            Some(i) => (Some(i.models), Some(i.atlas)),
+            Some(mut i) => {
+                merge_special_textures(
+                    &mut self.mob_textures_waiting,
+                    &self.textures,
+                    i.models.take_special_textures(),
+                );
+                (Some(i.models), Some(i.atlas))
+            }
             None => (None, None),
         };
         (
@@ -3946,6 +4249,16 @@ impl BlockEntityRenderer {
         self.add_stack_in_context(stack, hand, how, context, light, atlases, textures)
     }
 
+    /// Returns the player's local time, refreshed at most once per second (`LocalTime.java`).
+    fn current_local_time(&mut self) -> Option<LocalTime> {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.local_time_at) >= std::time::Duration::from_secs(1) {
+            self.local_time = read_local_time();
+            self.local_time_at = now;
+        }
+        self.local_time
+    }
+
     /// Draws a stack's item definition in an explicit `ItemDisplayContext` (`head`,
     /// `fixed`, `ground`, `gui`, hands, `on_shelf`, `none`).
     #[allow(clippy::too_many_arguments)]
@@ -3961,12 +4274,13 @@ impl BlockEntityRenderer {
     ) -> Option<bool> {
         let c = &stack.c;
         let id = c.item_model.as_deref().filter(|_| !stack.is_empty())?;
+        let local_time = self.current_local_time();
         // (Taken out for as long as its leaves are read.)
         let items = self.items.take()?;
         let mut side_lit = None;
         let left = context.is_left();
         let has_component = |name: &str, _ignore_default: bool| has_component(stack, name);
-        let held = held(stack, how, context, &has_component);
+        let held = held(stack, how, context, &has_component, local_time);
         {
             // Without strength there is nothing of it to draw.
             let glints = c.glints()
@@ -4011,7 +4325,7 @@ impl BlockEntityRenderer {
                     ),
                     Drawn::Special { special, .. } => {
                         self.add_special(
-                            &items, special, placed, c, light, glints, how.gui, textures,
+                            &items, special, placed, stack, light, glints, how.gui, textures,
                         );
                     }
                 }
@@ -4091,18 +4405,13 @@ impl BlockEntityRenderer {
         items: &ItemModels,
         special: Special,
         placed: Affine,
-        c: &Components,
+        stack: &Stack,
         light: u32,
         glints: bool,
         gui: bool,
         textures: &TextureTable,
     ) {
-        let usable = |r: &Self, path: &str| {
-            r.textures
-                .get(path)
-                .copied()
-                .filter(|t| textures.is_ready(*t))
-        };
+        let c = &stack.c;
         let parts = special_parts(special);
         let plain = |layer, texture| (layer, texture, WHITE, Glint::None);
         match special {
@@ -4111,7 +4420,7 @@ impl BlockEntityRenderer {
             }
             // (`ChestSpecialRenderer`, `ShulkerBoxSpecialRenderer`: never a glint.)
             Special::Chest { texture, .. } | Special::ShulkerBox { texture, .. } => {
-                let Some(t) = usable(self, items.name(texture)) else {
+                let Some(t) = self.mob_texture(items.name(texture), textures) else {
                     return;
                 };
                 let layer = if matches!(special, Special::Chest { .. }) {
@@ -4126,7 +4435,7 @@ impl BlockEntityRenderer {
             // `BannerRenderer.submitSpecial`: the pole and the cloth, the cloth's ground
             // dyed, then its patterns in their order.
             Special::Banner { colour, .. } => {
-                let Some(cloth) = usable(self, "banner/banner_base") else {
+                let Some(cloth) = self.mob_texture("banner/banner_base", textures) else {
                     return;
                 };
                 let [Some(pole), Some(flag)] = parts else {
@@ -4136,13 +4445,13 @@ impl BlockEntityRenderer {
                 let dyed = |dye: u8| record_colour(DYE_COLOURS[usize::from(dye.min(15))]);
                 let mut layers = [plain(SOLID, cloth); 2 + MAX_PATTERNS];
                 let mut count = 1;
-                if let Some(ground) = usable(self, "banner/base") {
+                if let Some(ground) = self.mob_texture("banner/base", textures) {
                     layers[count] = (PATTERN, ground, dyed(colour), Glint::None);
                     count += 1;
                 }
                 let patterns = c.banner_patterns.as_deref().unwrap_or(&[]);
                 for (asset, dye) in patterns.iter().take(MAX_PATTERNS) {
-                    if let Some(pattern) = usable(self, &pattern_texture(asset)) {
+                    if let Some(pattern) = self.mob_texture(&pattern_texture(asset), textures) {
                         layers[count] = (PATTERN, pattern, dyed(*dye), Glint::None);
                         count += 1;
                     }
@@ -4152,7 +4461,7 @@ impl BlockEntityRenderer {
             // `SkullSpecialRenderer`: `entityCutoutZOffset`, so nearer than it is.
             Special::Head { kind, texture, .. } => {
                 let t = match texture {
-                    Some(name) => usable(self, items.name(name)),
+                    Some(name) => self.mob_texture(items.name(name), textures),
                     None => self.skulls[skull_of(kind) as usize].filter(|t| textures.is_ready(*t)),
                 };
                 let Some(t) = t else {
@@ -4183,8 +4492,179 @@ impl BlockEntityRenderer {
                     self.add_model_layers(model, pose, placed, light, &[plain(layer, t)], false);
                 }
             }
+            // `ConduitSpecialRenderer`: `ModelLayers.CONDUIT_SHELL` with `entitySolid`.
+            Special::Conduit => {
+                let Some(t) = self.mob_texture(CONDUIT_TEXTURE, textures) else {
+                    return;
+                };
+                self.add_layer_parts(
+                    CONDUIT_LAYER,
+                    placed,
+                    light,
+                    SOLID,
+                    t,
+                    WHITE,
+                    Glint::None,
+                    |_, _| true,
+                );
+            }
+            // `DecoratedPotSpecialRenderer`: base (`neck`, `top`, `bottom`) + 4 sides
+            // textured from `pot_decorations` (`[back, left, right, front]`).
+            Special::DecoratedPot => {
+                if let Some(base_tex) = self.mob_texture(DECORATED_POT_BASE_TEXTURE, textures) {
+                    self.add_layer_parts(
+                        DECORATED_POT_BASE_LAYER,
+                        placed,
+                        light,
+                        SOLID,
+                        base_tex,
+                        WHITE,
+                        Glint::None,
+                        |_, _| true,
+                    );
+                }
+                let sides = pot_decorations(stack);
+                for (part_name, pat) in [
+                    ("back", sides[0]),
+                    ("left", sides[1]),
+                    ("right", sides[2]),
+                    ("front", sides[3]),
+                ] {
+                    let tex = pat
+                        .and_then(|p| {
+                            self.mob_texture(
+                                &format!("decorated_pot/{p}_pottery_pattern"),
+                                textures,
+                            )
+                        })
+                        .or_else(|| self.mob_texture(DECORATED_POT_SIDE_TEXTURE, textures));
+                    if let Some(t) = tex {
+                        self.add_layer_parts(
+                            DECORATED_POT_SIDES_LAYER,
+                            placed,
+                            light,
+                            SOLID,
+                            t,
+                            WHITE,
+                            Glint::None,
+                            |name, _| name.is_empty() || name == part_name,
+                        );
+                    }
+                }
+            }
+            // `CopperGolemStatueSpecialRenderer`: `CopperGolemStatueModel` (`entityCutout`,
+            // root y=0, zRot=PI).
+            Special::CopperGolemStatue { texture, pose } => {
+                let Some(t) = self.mob_texture(items.name(texture), textures) else {
+                    return;
+                };
+                self.add_layer_parts(
+                    copper_golem_statue_layer(pose),
+                    placed,
+                    light,
+                    CUTOUT,
+                    t,
+                    WHITE,
+                    Glint::None,
+                    copper_golem_statue_pose,
+                );
+            }
+            // `BellSpecialRenderer`: `ModelLayers.BELL` at rest (`entitySolid`).
+            Special::Bell => {
+                let Some(t) = self.mob_texture(BELL_TEXTURE, textures) else {
+                    return;
+                };
+                self.add_layer_parts(
+                    BELL_LAYER,
+                    placed,
+                    light,
+                    SOLID,
+                    t,
+                    WHITE,
+                    Glint::None,
+                    |_, _| true,
+                );
+            }
+            // `BookSpecialRenderer`: `ModelLayers.BOOK` posed by `open_angle` (deg),
+            // `page1`, `page2` (`entitySolid`).
+            Special::Book {
+                open_angle,
+                page1,
+                page2,
+            } => {
+                let Some(t) = self.mob_texture(book::TEXTURE, textures) else {
+                    return;
+                };
+                let state = BookState {
+                    openness: open_angle * BOOK_DEGREES,
+                    page_flip1: page1,
+                    page_flip2: page2,
+                };
+                self.add_layer_parts(
+                    book::LAYER,
+                    placed,
+                    light,
+                    SOLID,
+                    t,
+                    WHITE,
+                    Glint::None,
+                    |name, m| state.pose(name, m),
+                );
+            }
+            // `EndCubeSpecialRenderer`: unit cube with unshaded base + additive scrolling
+            // starfield layers (`end_portal`: 15 layers, `end_gateway`: 16 layers).
+            Special::EndCube { effect } => {
+                let Some(t) = self.mob_texture(END_PORTAL_TEXTURE, textures) else {
+                    return;
+                };
+                let elapsed = self.started.elapsed().as_secs_f32();
+                let layers = end_cube_layers(effect, t, elapsed);
+                let portal_light = entities::UNSHADED | record_light(15, 15);
+                self.add_model_layers(
+                    Model::EndCube,
+                    Pose::Rest,
+                    placed,
+                    portal_light,
+                    &layers,
+                    false,
+                );
+            }
             Special::Other => {}
         }
+    }
+
+    /// Emits all posed parts of a named `model_layers.bin` layer for a special item model.
+    #[allow(clippy::too_many_arguments)]
+    fn add_layer_parts(
+        &mut self,
+        layer_name: &str,
+        placed: Affine,
+        light: u32,
+        render_layer: u8,
+        texture: TextureId,
+        colour: u32,
+        glint: Glint,
+        moves: impl FnMut(&str, &mut Moved) -> bool,
+    ) {
+        self.parts.clear();
+        if !self.models.draw_layer(layer_name, &mut self.parts, moves) {
+            return;
+        }
+        let first = self.instances.len();
+        for p in &self.parts {
+            self.instances.push(Instance {
+                batch: (render_layer, u32::from(p.over), p.first_quad),
+                quads: p.quads,
+                transform: placed.then_inner(p.transform),
+                light,
+                colour,
+                texture,
+                hurt: false,
+                glint,
+                source: 0,
+            });
+        }
+        self.sort(first, render_layer);
     }
 
     /// Adds a block entity's model posed so where `placed` puts it, once in each of
@@ -6578,6 +7058,12 @@ mod tests {
             [(Model::Skull(Skull::Player), Pose::Skull(0.0))]
         );
         assert_eq!(parts(Special::Shield), [(Model::Shield, Pose::Rest)]);
+        assert_eq!(
+            parts(Special::EndCube {
+                effect: EndCubeEffect::Portal
+            }),
+            [(Model::EndCube, Pose::Rest)]
+        );
         assert!(parts(Special::Other).is_empty());
         // Each kind of head is its own skull, with its picture where the skulls' are.
         for (kind, skull) in [
@@ -6595,6 +7081,276 @@ mod tests {
     }
 
     #[test]
+    fn remaining_special_models_pose_and_emit_expected_parts() {
+        use ruthenium_prepare::exporters::{ModelFace, ModelPart as LayerPart};
+        let empty = LayerPart {
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: [1.0; 3],
+            faces: Vec::new(),
+            children: Vec::new(),
+        };
+        let quad = ModelFace {
+            normal: [0.0, 0.0, 1.0],
+            corners: [[0.0; 5]; 4],
+        };
+        let leaf = LayerPart {
+            faces: vec![quad],
+            ..empty.clone()
+        };
+        let mut layers: std::collections::BTreeMap<String, LayerPart> = Model::ALL
+            .into_iter()
+            .map(|m| (m.layer().to_owned(), empty.clone()))
+            .collect();
+        layers.insert(CONDUIT_LAYER.to_owned(), leaf.clone());
+        layers.insert(BELL_LAYER.to_owned(), leaf.clone());
+        layers.insert(
+            DECORATED_POT_BASE_LAYER.to_owned(),
+            LayerPart {
+                children: vec![
+                    ("neck".into(), leaf.clone()),
+                    ("top".into(), leaf.clone()),
+                    ("bottom".into(), leaf.clone()),
+                ],
+                ..empty.clone()
+            },
+        );
+        layers.insert(
+            DECORATED_POT_SIDES_LAYER.to_owned(),
+            LayerPart {
+                children: vec![
+                    ("back".into(), leaf.clone()),
+                    ("left".into(), leaf.clone()),
+                    ("right".into(), leaf.clone()),
+                    ("front".into(), leaf.clone()),
+                ],
+                ..empty.clone()
+            },
+        );
+        for pose in [
+            CopperGolemPose::Standing,
+            CopperGolemPose::Sitting,
+            CopperGolemPose::Running,
+            CopperGolemPose::Star,
+        ] {
+            // Standing layer starts with root y = 24.0 (`CopperGolemModel.createBodyLayer`);
+            // `CopperGolemStatueModel.setupAnim` must zero y and set zRot = PI.
+            layers.insert(
+                copper_golem_statue_layer(pose).to_owned(),
+                LayerPart {
+                    position: [0.0, 24.0, 0.0],
+                    children: vec![("body".into(), leaf.clone())],
+                    ..empty.clone()
+                },
+            );
+        }
+        layers.insert(
+            book::LAYER.to_owned(),
+            LayerPart {
+                children: vec![
+                    ("left_lid".into(), leaf.clone()),
+                    ("right_lid".into(), leaf.clone()),
+                    ("left_pages".into(), leaf.clone()),
+                    ("right_pages".into(), leaf.clone()),
+                    ("flip_page1".into(), leaf.clone()),
+                    ("flip_page2".into(), leaf.clone()),
+                ],
+                ..empty.clone()
+            },
+        );
+        let set = ModelSet::new(&layers.into_iter().collect()).unwrap();
+
+        let mut out = Vec::new();
+        draw_special_parts(&set, Special::Conduit, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        draw_special_parts(&set, Special::Bell, &mut out);
+        assert_eq!(out.len(), 1);
+
+        out.clear();
+        draw_special_parts(&set, Special::DecoratedPot, &mut out);
+        assert_eq!(out.len(), 7); // 3 base + 4 sides
+
+        // Copper golem statue: root y zeroed (not 24/16 = 1.5!) and rotated by PI about z.
+        for pose in [
+            CopperGolemPose::Standing,
+            CopperGolemPose::Sitting,
+            CopperGolemPose::Running,
+            CopperGolemPose::Star,
+        ] {
+            out.clear();
+            draw_special_parts(
+                &set,
+                Special::CopperGolemStatue {
+                    texture: ruthenium_assets::item::Name(0),
+                    pose,
+                },
+                &mut out,
+            );
+            assert_eq!(out.len(), 1, "{pose:?}");
+            // Root translation is (0, 0, 0) and zRot = PI => x' = -x, y' = -y, z' = z.
+            assert!(out[0].transform.0[1][3].abs() < 1e-6, "{pose:?}");
+            assert!((out[0].transform.0[0][0] + 1.0).abs() < 1e-5, "{pose:?}");
+            assert!((out[0].transform.0[1][1] + 1.0).abs() < 1e-5, "{pose:?}");
+        }
+
+        // Book: open_angle in degrees converts to radians and moves left_pages off spine.
+        out.clear();
+        draw_special_parts(
+            &set,
+            Special::Book {
+                open_angle: 90.0,
+                page1: 0.25,
+                page2: 0.75,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 6);
+        let expected_off = ruthenium_javamath::mth::sin(f64::from(90.0 * BOOK_DEGREES)) / 16.0;
+        assert!((out[2].transform.0[0][3] - expected_off).abs() < 1e-5);
+
+        // End cube: 6 outward faces spanning [0, 1]^3.
+        out.clear();
+        draw_special_parts(
+            &set,
+            Special::EndCube {
+                effect: EndCubeEffect::Gateway,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].quads, 6);
+        let first = out[0].first_quad as usize;
+        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for f in &set.quads()[first..first + 6] {
+            for [x, y, z, ..] in f.corners {
+                for i in 0..3 {
+                    let c = [x, y, z][i] / 16.0;
+                    min[i] = min[i].min(c);
+                    max[i] = max[i].max(c);
+                }
+            }
+        }
+        assert_eq!((min, max), ([0.0; 3], [1.0; 3]));
+    }
+
+    #[test]
+    fn decorated_pot_sherds_decode_from_pot_decorations_patch() {
+        use ruthenium_protocol::wire::{write_bool, write_varint};
+        let write_template =
+            |w: &mut Vec<u8>, item: ItemRegistry, added: &[(i32, &[u8])], removed: &[i32]| {
+                write_varint(w, item.id() as i32);
+                write_varint(w, 1); // count
+                write_varint(w, added.len() as i32);
+                write_varint(w, removed.len() as i32);
+                for &(k, data) in added {
+                    write_varint(w, k);
+                    w.extend_from_slice(data);
+                }
+                for &k in removed {
+                    write_varint(w, k);
+                }
+            };
+        let mut w = Vec::new();
+        // back: angler pottery sherd (default pattern)
+        write_bool(&mut w, true);
+        write_template(&mut w, ItemRegistry::AnglerPotterySherd, &[], &[]);
+        // left: brick with explicit `provides_pottery_pattern` override -> index 21 (skull)
+        write_bool(&mut w, true);
+        let mut pat_bytes = Vec::new();
+        write_varint(&mut pat_bytes, 21);
+        write_template(
+            &mut w,
+            ItemRegistry::Brick,
+            &[(
+                DataComponentType::ProvidesPotteryPattern.id() as i32,
+                &pat_bytes,
+            )],
+            &[],
+        );
+        // right: sherd whose `provides_pottery_pattern` was removed -> blank
+        write_bool(&mut w, true);
+        write_template(
+            &mut w,
+            ItemRegistry::BurnPotterySherd,
+            &[],
+            &[DataComponentType::ProvidesPotteryPattern.id() as i32],
+        );
+        // front: absent -> blank
+        write_bool(&mut w, false);
+
+        let mut stack = Stack::default();
+        Arc::make_mut(&mut stack.patch).added.push((
+            DataComponentType::PotDecorations.id() as i32,
+            Component::Other {
+                kind: DataComponentType::PotDecorations.id() as i32,
+                data: w,
+            },
+        ));
+        assert_eq!(
+            pot_decorations(&stack),
+            [Some("angler"), Some("skull"), None, None]
+        );
+        // Empty patch -> all 4 sides blank.
+        assert_eq!(pot_decorations(&Stack::default()), [None; 4]);
+    }
+
+    #[test]
+    fn end_cube_layers_distinguish_portal_and_gateway_and_scroll_over_time() {
+        let portal_t0 = end_cube_layers(EndCubeEffect::Portal, TextureId::MISSING, 0.0);
+        let portal_t1 = end_cube_layers(EndCubeEffect::Portal, TextureId::MISSING, 10.0);
+        let gateway_t0 = end_cube_layers(EndCubeEffect::Gateway, TextureId::MISSING, 0.0);
+        // 1 solid base + 15/16 additive portal layers.
+        assert_eq!(portal_t0.len(), 16);
+        assert_eq!(gateway_t0.len(), 17);
+        assert_eq!(portal_t0[0].0, SOLID);
+        assert_eq!(portal_t0[0].3, Glint::None);
+        assert!(portal_t0[1..].iter().all(|l| l.0 == PORTAL));
+        assert!(gateway_t0[1..].iter().all(|l| l.0 == PORTAL));
+        // Gateway's 16th layer carries the royal-blue colour from `COLORS[15]`.
+        assert_eq!(gateway_t0[16].2, pack_portal_rgb(END_PORTAL_COLORS[15]));
+        // Scrolling advances `v` over time and keeps `u` distinct across layers.
+        assert_ne!(portal_t0[1].3, portal_t1[1].3);
+        assert_ne!(portal_t0[1].3, portal_t0[2].3);
+    }
+
+    #[test]
+    fn custom_special_textures_merge_for_lazy_upload_without_overwriting_existing() {
+        let mut waiting = HashMap::new();
+        waiting.insert(
+            "copper_golem/copper_golem".to_owned(),
+            SkyImage {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            },
+        );
+        let mut uploaded = HashMap::new();
+        uploaded.insert("chest/normal".to_owned(), TextureId::MISSING);
+        let mk_img = |argb: u32| ruthenium_assets::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![argb],
+        };
+        merge_special_textures(
+            &mut waiting,
+            &uploaded,
+            vec![
+                ("chest/normal".to_owned(), mk_img(0xFFFF_0000)),
+                ("copper_golem/copper_golem".to_owned(), mk_img(0xFF00_FF00)),
+                ("mypack:boss/skull".to_owned(), mk_img(0xFF11_2233)),
+            ],
+        );
+        // Already-uploaded texture is not duplicated into waiting.
+        assert!(!waiting.contains_key("chest/normal"));
+        // Existing waiting texture keeps its original pixels.
+        assert_eq!(waiting["copper_golem/copper_golem"].rgba, [1, 2, 3, 255]);
+        // New custom head texture override is queued for lazy upload with RGBA bytes.
+        assert_eq!(waiting["mypack:boss/skull"].rgba, [0x11, 0x22, 0x33, 0xFF]);
+    }
+
+    #[test]
     fn every_chest_has_its_pictures() {
         let paths = texture_paths();
         for p in [
@@ -6605,17 +7361,24 @@ mod tests {
             "chest/ender",
             "shulker/shulker_light_gray",
             "player/slim/steve",
+            "conduit/base",
+            "bell/bell_body",
+            "end_portal/end_portal",
+            "decorated_pot/decorated_pot_base",
+            "decorated_pot/decorated_pot_side",
+            "decorated_pot/angler_pottery_pattern",
+            "decorated_pot/snort_pottery_pattern",
         ] {
             assert!(paths.iter().any(|q| q == p), "{p}");
         }
         assert!(!paths.iter().any(|p| p == "chest/ender_left"));
         // 22 chests, 17 shulker boxes, 7 skulls, 18 skins (one of which a skull has),
-        // the trident, the enchanting table's book, the other entities', and the boats'
-        // and minecarts'.
+        // the trident, the enchanting table's book, conduit, bell, end portal, 2+23
+        // decorated pot textures, the other entities', and the boats' and minecarts'.
         let vehicles = vehicles::texture_paths().count();
         assert_eq!(
             paths.len(),
-            22 + 17 + 7 + 17 + 1 + 1 + entities::TEXTURES.len() + vehicles
+            22 + 17 + 7 + 17 + 1 + 1 + 1 + 1 + 1 + 2 + 23 + entities::TEXTURES.len() + vehicles
         );
         assert!(paths.iter().any(|p| p == "chest_boat/pale_oak"));
         assert!(paths.iter().any(|p| p == TRIDENT));

@@ -70,13 +70,16 @@ pub enum Model {
     },
     /// A fishing bobber: one square turned to the camera (`FishingHookRenderer`).
     FishingHook,
+    /// A unit cube `[0, 1]^3` for end portal and end gateway special item renderers
+    /// (`AbstractEndPortalRenderer`).
+    EndCube,
 }
 
 /// The pictures an experience orb has.
 pub const ORBS: u8 = 11;
 
 impl Model {
-    pub const ALL: [Model; 57] = [
+    pub const ALL: [Model; 58] = [
         Model::Chest,
         Model::ChestLeft,
         Model::ChestRight,
@@ -182,6 +185,7 @@ impl Model {
         Model::Elytra { baby: false },
         Model::Elytra { baby: true },
         Model::FishingHook,
+        Model::EndCube,
     ];
 
     /// The game's model layer.
@@ -235,6 +239,8 @@ impl Model {
             Model::Elytra { baby: true } => "minecraft:elytra_baby#main",
             // (Made here: see [`Model::made`].)
             Model::FishingHook => "ruthenium:fishing_hook#main",
+            // (Made here: see [`Model::made`].)
+            Model::EndCube => "ruthenium:end_cube#main",
             Model::Armour { slim, piece } => {
                 const WIDE: [&str; 4] = [
                     "minecraft:player#helmet",
@@ -292,6 +298,76 @@ impl Model {
                         [-8.0, 8.0, 0.0, 0.0, 0.0],
                     ],
                 }],
+                children: Vec::new(),
+            }),
+            // `AbstractEndPortalRenderer.FACES` (`FaceInfo`): unit cube `[0, 16]^3` in
+            // sixteenths of a block, outward CCW faces.
+            Model::EndCube => Some(ModelPart {
+                position: [0.0; 3],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+                faces: vec![
+                    // DOWN (-Y)
+                    ModelFace {
+                        normal: [0.0, -1.0, 0.0],
+                        corners: [
+                            [0.0, 0.0, 16.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 1.0],
+                            [16.0, 0.0, 0.0, 1.0, 1.0],
+                            [16.0, 0.0, 16.0, 1.0, 0.0],
+                        ],
+                    },
+                    // UP (+Y)
+                    ModelFace {
+                        normal: [0.0, 1.0, 0.0],
+                        corners: [
+                            [0.0, 16.0, 0.0, 0.0, 0.0],
+                            [0.0, 16.0, 16.0, 0.0, 1.0],
+                            [16.0, 16.0, 16.0, 1.0, 1.0],
+                            [16.0, 16.0, 0.0, 1.0, 0.0],
+                        ],
+                    },
+                    // NORTH (-Z)
+                    ModelFace {
+                        normal: [0.0, 0.0, -1.0],
+                        corners: [
+                            [16.0, 16.0, 0.0, 0.0, 0.0],
+                            [16.0, 0.0, 0.0, 0.0, 1.0],
+                            [0.0, 0.0, 0.0, 1.0, 1.0],
+                            [0.0, 16.0, 0.0, 1.0, 0.0],
+                        ],
+                    },
+                    // SOUTH (+Z)
+                    ModelFace {
+                        normal: [0.0, 0.0, 1.0],
+                        corners: [
+                            [0.0, 16.0, 16.0, 0.0, 0.0],
+                            [0.0, 0.0, 16.0, 0.0, 1.0],
+                            [16.0, 0.0, 16.0, 1.0, 1.0],
+                            [16.0, 16.0, 16.0, 1.0, 0.0],
+                        ],
+                    },
+                    // WEST (-X)
+                    ModelFace {
+                        normal: [-1.0, 0.0, 0.0],
+                        corners: [
+                            [0.0, 16.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 1.0],
+                            [0.0, 0.0, 16.0, 1.0, 1.0],
+                            [0.0, 16.0, 16.0, 1.0, 0.0],
+                        ],
+                    },
+                    // EAST (+X)
+                    ModelFace {
+                        normal: [1.0, 0.0, 0.0],
+                        corners: [
+                            [16.0, 16.0, 16.0, 0.0, 0.0],
+                            [16.0, 0.0, 16.0, 0.0, 1.0],
+                            [16.0, 0.0, 0.0, 1.0, 1.0],
+                            [16.0, 16.0, 0.0, 1.0, 0.0],
+                        ],
+                    },
+                ],
                 children: Vec::new(),
             }),
             _ => None,

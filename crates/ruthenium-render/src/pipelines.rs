@@ -55,6 +55,9 @@ pub enum PipelineId {
     ModelRepeatTranslucent,
     ModelEyes,
     ModelEmissive,
+    /// Additive repeating starfield layers of an end portal or end gateway cube
+    /// (`EndCubeSpecialRenderer`), drawn over its opaque base cube.
+    ModelPortal,
     /// What only leaves its depth (`RenderPipelines.WATER_MASK`: a boat's water patch,
     /// which keeps the water out of the boat).
     ModelWaterMask,
@@ -133,7 +136,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 66] = [
+    pub const ALL: [PipelineId; 67] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -161,6 +164,7 @@ impl PipelineId {
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
+        PipelineId::ModelPortal,
         PipelineId::ModelWaterMask,
         PipelineId::LitQuadSolid,
         PipelineId::LitQuadCutout,
@@ -466,6 +470,13 @@ impl PipelineId {
                 Blend::Alpha,
                 Depth::Test,
                 false,
+            ),
+            PipelineId::ModelPortal => model(
+                "model_portal",
+                &shaders::MODEL_REPEAT_FRAG,
+                Blend::Glow,
+                Depth::Test,
+                true,
             ),
             // (Depth tested and written, the back culled: `DepthStencilState.DEFAULT` and
             // the pipeline's own culling; its colour target's write mask is none.)

@@ -481,7 +481,9 @@ fn block_models_bake_from_the_game() {
 
 #[test]
 fn item_models_bake_from_the_game() {
-    use ruthenium_assets::item::{ChestHalf, Drawn, HeadKind, Held, ItemModels, Special, Tint};
+    use ruthenium_assets::item::{
+        ChestHalf, CopperGolemPose, Drawn, HeadKind, Held, ItemModels, LocalTime, Special, Tint,
+    };
     let Some(res) = vanilla() else {
         eprintln!("RUTHENIUM_GAME_DIR not set; skipped");
         return;
@@ -516,6 +518,7 @@ fn item_models_bake_from_the_game() {
         trim_material: None,
         block_state: &[],
         has_component: &none,
+        local_time: None,
     };
     let resolve = |id: &str, held: &Held<'_>| {
         let mut out = Vec::new();
@@ -668,7 +671,54 @@ fn item_models_bake_from_the_game() {
         }
     );
     assert_eq!(special("minecraft:player_head"), Special::PlayerHead);
-    assert_eq!(special("minecraft:conduit"), Special::Other);
+    assert_eq!(special("minecraft:conduit"), Special::Conduit);
+    assert_eq!(special("minecraft:decorated_pot"), Special::DecoratedPot);
+    let Special::CopperGolemStatue {
+        texture,
+        pose: CopperGolemPose::Standing,
+    } = special("minecraft:copper_golem_statue")
+    else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "copper_golem/copper_golem");
+    let sitting_state = [("copper_golem_pose".to_owned(), "sitting".to_owned())];
+    let sitting = Held {
+        block_state: &sitting_state,
+        ..held
+    };
+    let Special::CopperGolemStatue {
+        texture,
+        pose: CopperGolemPose::Sitting,
+    } = resolve("minecraft:oxidized_copper_golem_statue", &sitting)[0]
+        .2
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "copper_golem/copper_golem_oxidized");
+    // Christmas chest via local_time (Dec 24-26).
+    let xmas = Held {
+        local_time: Some(LocalTime {
+            year: 2026,
+            month: 12,
+            day: 25,
+            weekday: 5,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            utc_offset: 0,
+        }),
+        ..held
+    };
+    let Special::Chest { texture, .. } = resolve("minecraft:chest", &xmas)[0].2.unwrap() else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "chest/christmas");
+    let Special::Chest { texture, .. } = resolve("minecraft:trapped_chest", &xmas)[0].2.unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(models.name(texture), "chest/christmas");
     assert_eq!(transformation[2], [0.0, 0.0, -1.0, 0.0]);
     // On the ground it is a flat one.
     let dropped = Held {

@@ -2225,9 +2225,10 @@ impl BlockEntityRenderer {
             .item_model
             .as_deref()
             .filter(|_| !stack.is_empty())?;
+        let local_time = self.current_local_time();
         let items = self.items.take()?;
         let has = |name: &str, _ignore_default: bool| has_component(stack, name);
-        let held = held(stack, UNHELD, ItemContext::Ground, &has);
+        let held = held(stack, UNHELD, ItemContext::Ground, &has, local_time);
         let mut bounds: Option<([f32; 3], [f32; 3])> = None;
         let mut include = |p: [f32; 3]| include(&mut bounds, p);
         let mut any = false;
@@ -2278,9 +2279,7 @@ impl BlockEntityRenderer {
                 // The game's own model of it, as [`Self::add_special`] places it.
                 Some(special) => {
                     parts.clear();
-                    for (model, pose) in super::special_parts(special).into_iter().flatten() {
-                        models.draw(model, pose, parts);
-                    }
+                    super::draw_special_parts(models, special, parts);
                     for part in parts.iter() {
                         let to = placed.then_inner(part.transform);
                         let quads =

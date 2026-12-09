@@ -6,6 +6,7 @@
 //! stack is and what its holder does. [`ItemModels::resolve`] walks it for one stack and
 //! gives the leaves to draw.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -276,13 +277,36 @@ pub enum Special {
     },
     /// A player's head with the skin of the stack's profile (`PlayerHeadSpecialRenderer`).
     PlayerHead,
-    /// One that is not drawn yet (a conduit, a decorated pot, a copper golem statue, a
-    /// bell, a book, the end's cube), or one the game would not read.
+    /// A conduit's shell (`ConduitSpecialRenderer`).
+    Conduit,
+    /// A decorated pot (`DecoratedPotSpecialRenderer`), its sides from the stack's
+    /// `pot_decorations` component.
+    DecoratedPot,
+    /// A copper golem statue (`CopperGolemStatueSpecialRenderer`).
+    CopperGolemStatue {
+        texture: Name,
+        pose: CopperGolemPose,
+    },
+    /// A bell (`BellSpecialRenderer`).
+    Bell,
+    /// An enchanting table's book (`BookSpecialRenderer`): `open_angle` in degrees,
+    /// `page1` and `page2` how far each loose leaf has turned.
+    Book {
+        open_angle: f32,
+        page1: f32,
+        page2: f32,
+    },
+    /// An end portal or end gateway cube (`EndCubeSpecialRenderer`).
+    EndCube {
+        effect: EndCubeEffect,
+    },
+    /// One the game would not read.
     Other,
 }
 
 /// A picture a special model names, as its path below `textures/entity` (`chest/normal`;
-/// another namespace's with it in front, `ns:chest/x`): read with [`ItemModels::name`].
+/// another namespace's with it in front, `ns:chest/x`) or its full texture id when outside
+/// `textures/entity/`: read with [`ItemModels::name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Name(pub u32);
 
@@ -304,6 +328,42 @@ pub enum HeadKind {
     Creeper,
     Piglin,
     Dragon,
+}
+
+/// The poses of a copper golem statue (`CopperGolemStatueBlock.Pose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopperGolemPose {
+    Standing,
+    Sitting,
+    Running,
+    Star,
+}
+
+/// Which effect an end cube draws (`EndCubeSpecialRenderer.Type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EndCubeEffect {
+    Portal,
+    Gateway,
+}
+
+/// A wall-clock date and time for `local_time` select properties (`LocalTime.java`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTime {
+    pub year: i32,
+    /// 1 to 12.
+    pub month: u8,
+    /// 1 to 31.
+    pub day: u8,
+    /// 0 (Sunday) to 6 (Saturday).
+    pub weekday: u8,
+    /// 0 to 23.
+    pub hour: u8,
+    /// 0 to 59.
+    pub minute: u8,
+    /// 0 to 60.
+    pub second: u8,
+    /// Seconds local time is ahead of UTC (negative west of Greenwich).
+    pub utc_offset: i32,
 }
 
 /// The dyes' names, in `DyeColor`'s order.
@@ -348,6 +408,12 @@ pub enum Select {
     ChargeType,
     TrimMaterial,
     BlockState(String),
+    /// `LocalTime`: formats the player's local time (shifted to `tz_offset` seconds east
+    /// of UTC if a `time_zone` was given) with an ICU `SimpleDateFormat` `pattern`.
+    LocalTime {
+        pattern: String,
+        tz_offset: Option<i32>,
+    },
     /// One whose answer is not known here: no case is taken.
     Unknown,
 }
@@ -433,6 +499,8 @@ pub struct Held<'a> {
     /// Whether it has a component of this name; with `true`, one that is not its
     /// item's own.
     pub has_component: &'a dyn Fn(&str, bool) -> bool,
+    /// The player's local wall-clock time, for `local_time` select properties.
+    pub local_time: Option<LocalTime>,
 }
 
 impl std::fmt::Debug for Held<'_> {
@@ -525,19 +593,26 @@ impl Node {
                 cases,
                 fallback,
             } => {
-                let value: Option<&str> = match property {
-                    Select::DisplayContext => Some(held.context),
-                    Select::MainHand => Some(if held.left_handed { "left" } else { "right" }),
-                    Select::ChargeType => Some(held.charge),
-                    Select::TrimMaterial => held.trim_material,
+                let value: Option<Cow<'_, str>> = match property {
+                    Select::DisplayContext => Some(Cow::Borrowed(held.context)),
+                    Select::MainHand => Some(Cow::Borrowed(if held.left_handed {
+                        "left"
+                    } else {
+                        "right"
+                    })),
+                    Select::ChargeType => Some(Cow::Borrowed(held.charge)),
+                    Select::TrimMaterial => held.trim_material.map(Cow::Borrowed),
                     Select::BlockState(name) => held
                         .block_state
                         .iter()
                         .find(|(k, _)| k == name)
-                        .map(|(_, v)| v.as_str()),
+                        .map(|(_, v)| Cow::Borrowed(v.as_str())),
+                    Select::LocalTime { pattern, tz_offset } => held
+                        .local_time
+                        .map(|dt| Cow::Owned(format_local_time(pattern, dt, *tz_offset))),
                     Select::Unknown => None,
                 };
-                let chosen = value.and_then(|v| {
+                let chosen = value.as_deref().and_then(|v| {
                     cases
                         .iter()
                         .find(|(when, _)| when.iter().any(|w| w == v))
@@ -610,7 +685,17 @@ pub struct ItemModels {
     pub warnings: Vec<String>,
     /// The pictures special models name ([`Name`]).
     names: Vec<String>,
+    /// Pictures referenced by special item models (head texture overrides, custom chests,
+    /// shulker boxes, copper golem statues), decoded from the pack stack so the renderer
+    /// can upload any picture not already preloaded.
+    special_textures: Vec<(String, Image)>,
 }
+
+/// At most this many distinct special-model textures are decoded during item baking so an
+/// untrusted pack cannot exhaust memory or texture slots.
+const MAX_SPECIAL_TEXTURES: usize = 256;
+/// Maximum side length for special-model textures loaded during item baking.
+const MAX_SPECIAL_TEXTURE_SIDE: u32 = 4096;
 
 /// The parent of the models the game makes of an item's pictures.
 const GENERATED: &str = "minecraft:builtin/generated";
@@ -644,6 +729,8 @@ struct Baker<'a> {
     /// The pictures special models name, each once ([`Name`]).
     names: Vec<String>,
     named: HashMap<String, u32>,
+    /// `(key, resource_id)` pairs for special-model textures to load from [`Resources`].
+    special_files: Vec<(String, Id)>,
 }
 
 fn colour(v: Option<&Value>, default: u32) -> u32 {
@@ -685,6 +772,7 @@ impl<'a> Baker<'a> {
             transparency: TransparencyCache::default(),
             names: Vec::new(),
             named: HashMap::new(),
+            special_files: Vec::new(),
         }
     }
 
@@ -979,11 +1067,18 @@ impl<'a> Baker<'a> {
     }
 
     /// A special model (`SpecialModelRenderers`' codecs): what one says that the game
-    /// would not read is [`Special::Other`], as is one not drawn yet.
+    /// would not read is [`Special::Other`].
     fn special(&mut self, m: &Value) -> Special {
         let number = |key: &str| match m.get(key) {
             None => Some(0.0),
-            Some(n) => n.as_f64().map(|n| n as f32),
+            Some(n) => {
+                let v = n.as_f64()? as f32;
+                v.is_finite().then_some(v)
+            }
+        };
+        let required_number = |key: &str| {
+            let v = m.get(key)?.as_f64()? as f32;
+            v.is_finite().then_some(v)
         };
         let picture = |b: &mut Self, key: &str, folder: &str| {
             let id = Id::parse(m.get(key)?.as_str()?)?;
@@ -992,7 +1087,25 @@ impl<'a> Baker<'a> {
             } else {
                 format!("{}:{folder}{}", id.namespace(), id.path())
             };
-            Some(b.name(path))
+            let file = Id::parse(&format!(
+                "{}:textures/entity/{folder}{}.png",
+                id.namespace(),
+                id.path()
+            ))?;
+            Some(b.name_with_file(path, file))
+        };
+        let full_picture = |b: &mut Self, key: &str| {
+            let id = Id::parse(m.get(key)?.as_str()?)?;
+            let path = match id
+                .path()
+                .strip_prefix("textures/entity/")
+                .and_then(|p| p.strip_suffix(".png"))
+            {
+                Some(sub) if id.namespace() == "minecraft" => sub.to_owned(),
+                Some(sub) => format!("{}:{sub}", id.namespace()),
+                None => id.to_string(),
+            };
+            Some(b.name_with_file(path, id))
         };
         let special = match kind(m, "type").as_str() {
             "shield" => Some(Special::Shield),
@@ -1050,19 +1163,54 @@ impl<'a> Baker<'a> {
                 })
             })(),
             "player_head" => Some(Special::PlayerHead),
+            "conduit" => Some(Special::Conduit),
+            "decorated_pot" => Some(Special::DecoratedPot),
+            "copper_golem_statue" => (|| {
+                let pose = match m.get("pose")?.as_str()? {
+                    "standing" => CopperGolemPose::Standing,
+                    "sitting" => CopperGolemPose::Sitting,
+                    "running" => CopperGolemPose::Running,
+                    "star" => CopperGolemPose::Star,
+                    _ => return None,
+                };
+                Some(Special::CopperGolemStatue {
+                    texture: full_picture(self, "texture")?,
+                    pose,
+                })
+            })(),
+            "bell" => Some(Special::Bell),
+            "book" => (|| {
+                Some(Special::Book {
+                    open_angle: required_number("open_angle")?,
+                    page1: required_number("page1")?,
+                    page2: required_number("page2")?,
+                })
+            })(),
+            "end_cube" => (|| {
+                let effect = match m.get("effect")?.as_str()? {
+                    "portal" => EndCubeEffect::Portal,
+                    "gateway" => EndCubeEffect::Gateway,
+                    _ => return None,
+                };
+                Some(Special::EndCube { effect })
+            })(),
             _ => None,
         };
         special.unwrap_or(Special::Other)
     }
 
-    /// The picture `path` as a [`Name`], kept once.
-    fn name(&mut self, path: String) -> Name {
+    /// The picture `path` as a [`Name`], kept once, remembering its resource `file` so
+    /// [`ItemModels::bake`] can decode custom textures from the pack stack.
+    fn name_with_file(&mut self, path: String, file: Id) -> Name {
         if let Some(&i) = self.named.get(&path) {
             return Name(i);
         }
         let i = self.names.len() as u32;
         self.names.push(path.clone());
-        self.named.insert(path, i);
+        self.named.insert(path.clone(), i);
+        if self.special_files.len() < MAX_SPECIAL_TEXTURES {
+            self.special_files.push((path, file));
+        }
         Name(i)
     }
 
@@ -1210,6 +1358,7 @@ impl<'a> Baker<'a> {
                                 .unwrap_or("")
                                 .to_owned(),
                         ),
+                        "local_time" => parse_local_time_select(v),
                         _ => Select::Unknown,
                     },
                     cases,
@@ -1254,6 +1403,422 @@ impl<'a> Baker<'a> {
             _ => Node::Empty,
         }
     }
+}
+
+/// Parses a `local_time` select property (`LocalTime.java`): requires a valid `pattern`,
+/// optional string `locale`, and optional valid `time_zone`. Anything invalid becomes
+/// [`Select::Unknown`].
+fn parse_local_time_select(v: &Value) -> Select {
+    let Some(pattern) = v.get("pattern").and_then(Value::as_str) else {
+        return Select::Unknown;
+    };
+    if !validate_time_pattern(pattern) {
+        return Select::Unknown;
+    }
+    if let Some(locale) = v.get("locale")
+        && !locale.is_string()
+    {
+        return Select::Unknown;
+    }
+    let tz_offset = match v.get("time_zone") {
+        None => None,
+        Some(tz) => {
+            let Some(offset) = tz.as_str().and_then(parse_time_zone) else {
+                return Select::Unknown;
+            };
+            Some(offset)
+        }
+    };
+    Select::LocalTime {
+        pattern: pattern.to_owned(),
+        tz_offset,
+    }
+}
+
+/// Returns whether `pattern` is a syntactically valid ICU `SimpleDateFormat` pattern
+/// accepted by [`format_local_time`]: quotes must be balanced and every unquoted ASCII
+/// letter must be a known pattern symbol.
+fn validate_time_pattern(pattern: &str) -> bool {
+    let mut in_quote = false;
+    for ch in pattern.chars() {
+        if ch == '\'' {
+            in_quote = !in_quote;
+        } else if !in_quote
+            && ch.is_ascii_alphabetic()
+            && !matches!(
+                ch,
+                'y' | 'Y'
+                    | 'u'
+                    | 'M'
+                    | 'L'
+                    | 'd'
+                    | 'D'
+                    | 'H'
+                    | 'k'
+                    | 'h'
+                    | 'K'
+                    | 'm'
+                    | 's'
+                    | 'S'
+                    | 'a'
+                    | 'E'
+                    | 'e'
+                    | 'c'
+                    | 'Q'
+                    | 'q'
+                    | 'G'
+                    | 'Z'
+                    | 'X'
+                    | 'x'
+                    | 'O'
+            )
+        {
+            return false;
+        }
+    }
+    !in_quote
+}
+
+/// Parses UTC/GMT and fixed-offset timezone IDs (`UTC`, `GMT`, `Z`, `Etc/GMT±N`,
+/// `UTC±HH:MM`, `GMT±HH`, `±HH:MM`, `±HHMM`) into seconds east of UTC.
+fn parse_time_zone(s: &str) -> Option<i32> {
+    if matches!(
+        s,
+        "UTC"
+            | "GMT"
+            | "UT"
+            | "Z"
+            | "Etc/UTC"
+            | "Etc/GMT"
+            | "Etc/GMT0"
+            | "Etc/GMT+0"
+            | "Etc/GMT-0"
+            | "Etc/Universal"
+            | "Etc/Zulu"
+            | "Universal"
+            | "Zulu"
+    ) {
+        return Some(0);
+    }
+    if let Some(rest) = s.strip_prefix("Etc/GMT") {
+        // POSIX/IANA `Etc/GMT+N` is N hours WEST of Greenwich (inverted sign).
+        let (sign, digits) = match rest.as_bytes().first()? {
+            b'+' => (-1, &rest[1..]),
+            b'-' => (1, &rest[1..]),
+            _ => return None,
+        };
+        let hours: i32 = digits.parse().ok()?;
+        return (0..=14).contains(&hours).then_some(sign * hours * 3600);
+    }
+    let rest = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("GMT"))
+        .or_else(|| s.strip_prefix("UT"))
+        .unwrap_or(s);
+    let (sign, body) = match rest.as_bytes().first()? {
+        b'+' => (1, &rest[1..]),
+        b'-' => (-1, &rest[1..]),
+        _ => return None,
+    };
+    let (h, m, sec) = if body.contains(':') {
+        let mut parts = body.split(':');
+        let h: i32 = parts.next()?.parse().ok()?;
+        let m: i32 = parts.next()?.parse().ok()?;
+        let sec: i32 = match parts.next() {
+            None => 0,
+            Some(s) if parts.next().is_none() => s.parse().ok()?,
+            Some(_) => return None,
+        };
+        (h, m, sec)
+    } else if body.bytes().all(|b| b.is_ascii_digit()) {
+        match body.len() {
+            1 | 2 => (body.parse().ok()?, 0, 0),
+            4 => (body[..2].parse().ok()?, body[2..].parse().ok()?, 0),
+            6 => (
+                body[..2].parse().ok()?,
+                body[2..4].parse().ok()?,
+                body[4..].parse().ok()?,
+            ),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    if h > 18 || m >= 60 || sec >= 60 {
+        return None;
+    }
+    let total = h * 3600 + m * 60 + sec;
+    (total <= 18 * 3600).then_some(sign * total)
+}
+
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u8, d as u8)
+}
+
+/// Shifts `dt` from its own `utc_offset` to `target_offset` seconds east of UTC.
+fn shift_local_time(dt: LocalTime, target_offset: i32) -> LocalTime {
+    let delta = i64::from(target_offset) - i64::from(dt.utc_offset);
+    if delta == 0 {
+        return dt;
+    }
+    let days = days_from_civil(dt.year, dt.month, dt.day);
+    let secs = days * 86_400
+        + i64::from(dt.hour) * 3600
+        + i64::from(dt.minute) * 60
+        + i64::from(dt.second)
+        + delta;
+    let new_days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(new_days);
+    LocalTime {
+        year,
+        month,
+        day,
+        weekday: (new_days + 4).rem_euclid(7) as u8,
+        hour: (rem / 3600) as u8,
+        minute: ((rem % 3600) / 60) as u8,
+        second: (rem % 60) as u8,
+        utc_offset: target_offset,
+    }
+}
+
+/// Formats `dt` (shifted to `tz_offset` if set) using an ICU `SimpleDateFormat` `pattern`
+/// (`LocalTime.java`).
+pub fn format_local_time(pattern: &str, dt: LocalTime, tz_offset: Option<i32>) -> String {
+    use std::fmt::Write as _;
+
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MONTHS_FULL: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTHS_NARROW: [&str; 12] = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+    const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const DAYS_FULL: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const DAYS_NARROW: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+    const QUARTERS_FULL: [&str; 4] = ["1st quarter", "2nd quarter", "3rd quarter", "4th quarter"];
+
+    let dt = match tz_offset {
+        Some(off) => shift_local_time(dt, off),
+        None => dt,
+    };
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+                continue;
+            }
+            while let Some(lit) = chars.next() {
+                if lit == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        out.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    out.push(lit);
+                }
+            }
+            continue;
+        }
+        if !ch.is_ascii_alphabetic() {
+            out.push(ch);
+            continue;
+        }
+        let mut count = 1usize;
+        while chars.peek() == Some(&ch) {
+            chars.next();
+            count += 1;
+        }
+        let month_idx = usize::from(dt.month.saturating_sub(1).min(11));
+        let day_idx = usize::from(dt.weekday.min(6));
+        match ch {
+            'y' | 'Y' | 'u' => {
+                if count == 2 {
+                    let _ = write!(out, "{:02}", dt.year.rem_euclid(100));
+                } else if dt.year < 0 {
+                    let _ = write!(out, "-{:0width$}", dt.year.unsigned_abs(), width = count);
+                } else {
+                    let _ = write!(out, "{:0width$}", dt.year, width = count);
+                }
+            }
+            'M' | 'L' => match count {
+                1 => {
+                    let _ = write!(out, "{}", dt.month);
+                }
+                2 => {
+                    let _ = write!(out, "{:02}", dt.month);
+                }
+                3 => out.push_str(MONTHS_SHORT[month_idx]),
+                4 => out.push_str(MONTHS_FULL[month_idx]),
+                _ => out.push_str(MONTHS_NARROW[month_idx]),
+            },
+            'd' => {
+                let _ = write!(out, "{:0width$}", dt.day, width = count);
+            }
+            'D' => {
+                let doy =
+                    days_from_civil(dt.year, dt.month, dt.day) - days_from_civil(dt.year, 1, 1) + 1;
+                let _ = write!(out, "{doy:0count$}");
+            }
+            'H' => {
+                let _ = write!(out, "{:0width$}", dt.hour, width = count);
+            }
+            'k' => {
+                let h = if dt.hour == 0 { 24 } else { dt.hour };
+                let _ = write!(out, "{h:0count$}");
+            }
+            'h' => {
+                let h = match dt.hour % 12 {
+                    0 => 12,
+                    h => h,
+                };
+                let _ = write!(out, "{h:0count$}");
+            }
+            'K' => {
+                let _ = write!(out, "{:0width$}", dt.hour % 12, width = count);
+            }
+            'm' => {
+                let _ = write!(out, "{:0width$}", dt.minute, width = count);
+            }
+            's' => {
+                let _ = write!(out, "{:0width$}", dt.second, width = count);
+            }
+            'S' => {
+                for _ in 0..count {
+                    out.push('0');
+                }
+            }
+            'a' => out.push_str(if dt.hour < 12 { "AM" } else { "PM" }),
+            'E' => match count {
+                1..=3 => out.push_str(DAYS_SHORT[day_idx]),
+                4 => out.push_str(DAYS_FULL[day_idx]),
+                _ => out.push_str(DAYS_NARROW[day_idx]),
+            },
+            'e' | 'c' => match count {
+                1 => {
+                    let _ = write!(out, "{}", dt.weekday + 1);
+                }
+                2 => {
+                    let _ = write!(out, "{:02}", dt.weekday + 1);
+                }
+                3 => out.push_str(DAYS_SHORT[day_idx]),
+                4 => out.push_str(DAYS_FULL[day_idx]),
+                _ => out.push_str(DAYS_NARROW[day_idx]),
+            },
+            'Q' | 'q' => {
+                let q = month_idx / 3;
+                match count {
+                    1 => {
+                        let _ = write!(out, "{}", q + 1);
+                    }
+                    2 => {
+                        let _ = write!(out, "{:02}", q + 1);
+                    }
+                    3 => {
+                        let _ = write!(out, "Q{}", q + 1);
+                    }
+                    _ => out.push_str(QUARTERS_FULL[q]),
+                }
+            }
+            'G' => out.push_str(if dt.year > 0 { "AD" } else { "BC" }),
+            'Z' | 'X' | 'x' | 'O' => {
+                let off = dt.utc_offset;
+                let sign = if off < 0 { '-' } else { '+' };
+                let abs = off.unsigned_abs();
+                let oh = abs / 3600;
+                let om = (abs % 3600) / 60;
+                match ch {
+                    'Z' => match count {
+                        1..=3 => {
+                            let _ = write!(out, "{sign}{oh:02}{om:02}");
+                        }
+                        4 => {
+                            let _ = write!(out, "GMT{sign}{oh:02}:{om:02}");
+                        }
+                        _ if off == 0 => out.push('Z'),
+                        _ => {
+                            let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                        }
+                    },
+                    'X' if off == 0 => out.push('Z'),
+                    'X' | 'x' => match count {
+                        1 => {
+                            if om == 0 {
+                                let _ = write!(out, "{sign}{oh:02}");
+                            } else {
+                                let _ = write!(out, "{sign}{oh:02}{om:02}");
+                            }
+                        }
+                        2 => {
+                            let _ = write!(out, "{sign}{oh:02}{om:02}");
+                        }
+                        _ => {
+                            let _ = write!(out, "{sign}{oh:02}:{om:02}");
+                        }
+                    },
+                    'O' => {
+                        if count < 4 {
+                            if om == 0 {
+                                let _ = write!(out, "GMT{sign}{oh}");
+                            } else {
+                                let _ = write!(out, "GMT{sign}{oh}:{om:02}");
+                            }
+                        } else {
+                            let _ = write!(out, "GMT{sign}{oh:02}:{om:02}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `GrassColor.get`: the grass colour map at a temperature and a downfall.
@@ -1480,6 +2045,17 @@ impl ItemModels {
             baker.bake_definition(&item_id, &text, &mut out, &mut swap_scales);
         }
         let frame_meshes = bake_frame_meshes(&mut baker);
+        let special_textures = baker
+            .special_files
+            .into_iter()
+            .filter_map(|(key, file)| {
+                if resources.cancelled() {
+                    return None;
+                }
+                let image = resources.get(&file)?.image(MAX_SPECIAL_TEXTURE_SIDE).ok()?;
+                Some((key, image))
+            })
+            .collect();
         ItemModels {
             definitions: out,
             swap_scales,
@@ -1488,6 +2064,7 @@ impl ItemModels {
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
             names: baker.names,
+            special_textures,
         }
     }
 
@@ -1518,6 +2095,7 @@ impl ItemModels {
             max_resolved: baker.limits.item_resolved_models,
             warnings: baker.warnings,
             names: baker.names,
+            special_textures: Vec::new(),
         }
     }
 
@@ -1542,9 +2120,21 @@ impl ItemModels {
         self.meshes.get(index as usize)
     }
 
-    /// The picture a special model names: its path below `textures/entity`.
+    /// The picture a special model names: its path below `textures/entity` (or full
+    /// texture id when outside `textures/entity/`).
     pub fn name(&self, name: Name) -> &str {
         self.names.get(name.0 as usize).map_or("", String::as_str)
+    }
+
+    /// Pictures referenced by special item models, decoded during [`ItemModels::bake`].
+    pub fn special_textures(&self) -> &[(String, Image)] {
+        &self.special_textures
+    }
+
+    /// Takes the decoded special-model textures so the renderer can keep them for lazy
+    /// GPU upload without duplicating CPU memory.
+    pub fn take_special_textures(&mut self) -> Vec<(String, Image)> {
+        std::mem::take(&mut self.special_textures)
     }
 
     /// `swapAnimationScale` of the definition `id`: 1 unless it says otherwise.
@@ -1723,6 +2313,7 @@ mod tests {
             trim_material: None,
             block_state: &[],
             has_component: has,
+            local_time: None,
         }
     }
 
@@ -2090,7 +2681,60 @@ mod tests {
             }
         );
         assert_eq!(special(r#"{"type": "player_head"}"#).0, Special::PlayerHead);
-        // What the game would not read, and what is not drawn yet.
+        assert_eq!(special(r#"{"type": "conduit"}"#).0, Special::Conduit);
+        assert_eq!(
+            special(r#"{"type": "decorated_pot"}"#).0,
+            Special::DecoratedPot
+        );
+        assert_eq!(special(r#"{"type": "bell"}"#).0, Special::Bell);
+        assert_eq!(
+            special(r#"{"type": "book", "open_angle": 45.0, "page1": 0.25, "page2": 0.75}"#).0,
+            Special::Book {
+                open_angle: 45.0,
+                page1: 0.25,
+                page2: 0.75
+            }
+        );
+        assert_eq!(
+            special(r#"{"type": "end_cube", "effect": "portal"}"#).0,
+            Special::EndCube {
+                effect: EndCubeEffect::Portal
+            }
+        );
+        assert_eq!(
+            special(r#"{"type": "end_cube", "effect": "gateway"}"#).0,
+            Special::EndCube {
+                effect: EndCubeEffect::Gateway
+            }
+        );
+        for (pose_name, expected_pose) in [
+            ("standing", CopperGolemPose::Standing),
+            ("sitting", CopperGolemPose::Sitting),
+            ("running", CopperGolemPose::Running),
+            ("star", CopperGolemPose::Star),
+        ] {
+            let (statue, name) = special(&format!(
+                r#"{{"type": "copper_golem_statue", "pose": "{pose_name}", "texture": "minecraft:textures/entity/copper_golem/copper_golem_oxidized.png"}}"#
+            ));
+            let Special::CopperGolemStatue { texture, pose } = statue else {
+                panic!("{statue:?}");
+            };
+            assert_eq!(pose, expected_pose);
+            assert_eq!(name(texture), "copper_golem/copper_golem_oxidized");
+        }
+        // Copper golem statue texture outside `textures/entity/` keeps its full id.
+        let (statue, name) = special(
+            r#"{"type": "copper_golem_statue", "pose": "star", "texture": "other:textures/statues/bronze.png"}"#,
+        );
+        let Special::CopperGolemStatue {
+            texture,
+            pose: CopperGolemPose::Star,
+        } = statue
+        else {
+            panic!("{statue:?}");
+        };
+        assert_eq!(name(texture), "other:textures/statues/bronze.png");
+        // What the game would not read.
         for other in [
             r#"{"type": "chest"}"#,
             r#"{"type": "chest", "texture": "normal", "chest_type": "middle"}"#,
@@ -2101,12 +2745,204 @@ mod tests {
             r#"{"type": "banner", "color": "red", "attachment": "ceiling"}"#,
             r#"{"type": "head", "kind": "goat"}"#,
             r#"{"type": "head", "kind": "zombie", "texture": 3}"#,
-            r#"{"type": "conduit"}"#,
-            r#"{"type": "decorated_pot"}"#,
-            r#"{"type": "copper_golem_statue", "pose": "star", "texture": "x"}"#,
+            r#"{"type": "copper_golem_statue", "pose": "dancing", "texture": "minecraft:textures/entity/copper_golem/copper_golem.png"}"#,
+            r#"{"type": "copper_golem_statue", "pose": "star"}"#,
+            r#"{"type": "book", "open_angle": 10.0, "page1": 0.0}"#,
+            r#"{"type": "book", "open_angle": "open", "page1": 0.0, "page2": 0.0}"#,
+            r#"{"type": "end_cube"}"#,
+            r#"{"type": "end_cube", "effect": "void"}"#,
+            r#"{"type": "unknown_special"}"#,
         ] {
             assert_eq!(special(other).0, Special::Other, "{other}");
         }
+    }
+
+    #[test]
+    fn local_time_select_matches_christmas_and_general_patterns() {
+        let chest_def = r#"{"model": {
+            "type": "minecraft:select",
+            "property": "minecraft:local_time",
+            "pattern": "MM-dd",
+            "cases": [{
+                "when": ["12-24", "12-25", "12-26"],
+                "model": {"type": "special", "base": "item/dot",
+                    "model": {"type": "chest", "texture": "minecraft:christmas"}}
+            }],
+            "fallback": {"type": "special", "base": "item/dot",
+                "model": {"type": "chest", "texture": "minecraft:normal"}}
+        }}"#;
+        let utc_def = r#"{"model": {
+            "type": "minecraft:select",
+            "property": "minecraft:local_time",
+            "pattern": "MM-dd",
+            "time_zone": "UTC",
+            "cases": [{
+                "when": ["12-24"],
+                "model": {"type": "special", "base": "item/dot",
+                    "model": {"type": "chest", "texture": "minecraft:christmas"}}
+            }],
+            "fallback": {"type": "special", "base": "item/dot",
+                "model": {"type": "chest", "texture": "minecraft:normal"}}
+        }}"#;
+        let bad_pattern = r#"{"model": {
+            "type": "minecraft:select",
+            "property": "minecraft:local_time",
+            "pattern": "MM-'unclosed",
+            "cases": [{"when": "12-25", "model": {"type": "model", "model": "item/cube"}}],
+            "fallback": {"type": "model", "model": "item/dot"}
+        }}"#;
+        let bad_tz = r#"{"model": {
+            "type": "minecraft:select",
+            "property": "minecraft:local_time",
+            "pattern": "MM-dd",
+            "time_zone": "Not/ATimezone",
+            "cases": [{"when": "12-25", "model": {"type": "model", "model": "item/cube"}}],
+            "fallback": {"type": "model", "model": "item/dot"}
+        }}"#;
+        let models = bake(&[
+            ("a:chest", chest_def),
+            ("a:utc_chest", utc_def),
+            ("a:bad_pat", bad_pattern),
+            ("a:bad_tz", bad_tz),
+        ]);
+        let resolve_tex = |id: &str, dt: Option<LocalTime>| {
+            let h = Held {
+                local_time: dt,
+                ..held(NONE)
+            };
+            let mut out = Vec::new();
+            models.resolve(id, &h, &mut out);
+            match out[0] {
+                Drawn::Special {
+                    special: Special::Chest { texture, .. },
+                    ..
+                } => models.name(texture).to_owned(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mk = |year, month, day, weekday, hour, minute, second, utc_offset| LocalTime {
+            year,
+            month,
+            day,
+            weekday,
+            hour,
+            minute,
+            second,
+            utc_offset,
+        };
+        // No local time -> fallback.
+        assert_eq!(resolve_tex("a:chest", None), "chest/normal");
+        // Dec 23..27 -> Christmas strictly on 24, 25, 26.
+        for (day, want) in [
+            (23, "chest/normal"),
+            (24, "chest/christmas"),
+            (25, "chest/christmas"),
+            (26, "chest/christmas"),
+            (27, "chest/normal"),
+        ] {
+            let dt = mk(2026, 12, day, 4, 10, 0, 0, 0);
+            assert_eq!(resolve_tex("a:chest", Some(dt)), want, "day {day}");
+        }
+        // Dec 23 22:00 at UTC-05:00 is Dec 24 03:00 in UTC -> matches UTC case!
+        let eve_west = mk(2026, 12, 23, 3, 22, 0, 0, -5 * 3600);
+        assert_eq!(resolve_tex("a:chest", Some(eve_west)), "chest/normal");
+        assert_eq!(
+            resolve_tex("a:utc_chest", Some(eve_west)),
+            "chest/christmas"
+        );
+        // Invalid pattern or timezone falls back rather than matching.
+        let xmas = Held {
+            local_time: Some(mk(2026, 12, 25, 5, 12, 0, 0, 0)),
+            ..held(NONE)
+        };
+        let dot = model(&models, "a:bad_pat", &xmas);
+        assert_eq!(dot, model(&models, "a:bad_tz", &xmas));
+        assert_eq!(models.mesh(dot[0]).unwrap().quads.len(), 6);
+        // General ICU SimpleDateFormat tokens and timezone arithmetic.
+        let dt = mk(2024, 3, 1, 5, 15, 7, 9, 2 * 3600);
+        assert_eq!(
+            format_local_time("yyyy-MM-dd HH:mm:ss 'at' hh:mm a", dt, None),
+            "2024-03-01 15:07:09 at 03:07 PM"
+        );
+        // 2024 is a leap year: Mar 1 is day 61 of the year; Friday = 5 -> e=6.
+        assert_eq!(
+            format_local_time("yy/M/d D EEEE MMM QQQ G XXX ''", dt, None),
+            "24/3/1 61 Friday Mar Q1 AD +02:00 '"
+        );
+        // Midnight 00:00 -> h=12 AM, K=0, k=24.
+        let mid = mk(2026, 1, 1, 4, 0, 0, 0, 0);
+        assert_eq!(
+            format_local_time("H k h K a ZZZZZ", mid, None),
+            "0 24 12 0 AM Z"
+        );
+        // POSIX Etc/GMT+5 is UTC-05:00: 2026-01-01 02:00 UTC -> 2025-12-31 21:00 (Wed).
+        let jan1 = mk(2026, 1, 1, 4, 2, 0, 0, 0);
+        assert_eq!(
+            format_local_time(
+                "yyyy-MM-dd HH:mm EEE OOOO",
+                jan1,
+                parse_time_zone("Etc/GMT+5")
+            ),
+            "2025-12-31 21:00 Wed GMT-05:00"
+        );
+        assert_eq!(parse_time_zone("Etc/GMT-2"), Some(7200));
+        assert_eq!(parse_time_zone("UTC+05:30"), Some(5 * 3600 + 1800));
+        assert_eq!(parse_time_zone("GMT-0400"), Some(-4 * 3600));
+        assert_eq!(parse_time_zone("Mars/Olympus"), None);
+    }
+
+    #[test]
+    fn custom_head_and_statue_textures_are_loaded_during_bake() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        // Minimal valid 1x1 red PNG.
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        write("pack.mcmeta", br#"{"pack": {"description": "test"}}"#);
+        write("assets/minecraft/models/item/base.json", br#"{}"#);
+        write(
+            "assets/minecraft/items/custom_head.json",
+            br#"{"model": {"type": "special", "base": "item/base",
+                "model": {"type": "head", "kind": "zombie", "texture": "mypack:boss/skull"}}}"#,
+        );
+        write(
+            "assets/minecraft/items/custom_statue.json",
+            br#"{"model": {"type": "special", "base": "item/base",
+                "model": {"type": "copper_golem_statue", "pose": "star",
+                          "texture": "mypack:textures/statues/bronze.png"}}}"#,
+        );
+        write("assets/mypack/textures/entity/boss/skull.png", &png);
+        write("assets/mypack/textures/statues/bronze.png", &png);
+        let pack = crate::Pack::open(dir.path()).unwrap();
+        let res = Resources::new(vec![pack]);
+        let mut models = ItemModels::bake(&res, &blocks(), &items(), None);
+        let mut keys: Vec<String> = models
+            .special_textures()
+            .iter()
+            .map(|(k, img)| {
+                assert_eq!((img.width, img.height), (1, 1));
+                assert_eq!(img.pixels, [0xFFFF_0000]);
+                k.clone()
+            })
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["mypack:boss/skull", "mypack:textures/statues/bronze.png"]
+        );
+        let taken = models.take_special_textures();
+        assert_eq!(taken.len(), 2);
+        assert!(models.special_textures().is_empty());
     }
 
     #[test]
