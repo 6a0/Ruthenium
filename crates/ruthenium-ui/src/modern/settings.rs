@@ -1428,6 +1428,25 @@ impl SettingsScreen {
         }
     }
 
+    /// The first or last enabled row on the current page.
+    pub fn edge_row(&self, first: bool) -> Option<usize> {
+        let mut enabled = (0..self.rows.len()).filter(|&i| self.states.enabled(i));
+        if first {
+            enabled.next()
+        } else {
+            enabled.next_back()
+        }
+    }
+
+    /// The next or previous enabled row after `from` on the current page, without wrapping.
+    pub fn step_row(&self, from: usize, forwards: bool) -> Option<usize> {
+        if forwards {
+            (from + 1..self.rows.len()).find(|&i| self.states.enabled(i))
+        } else {
+            (0..from).rev().find(|&i| self.states.enabled(i))
+        }
+    }
+
     /// Whether a slider is being dragged.
     pub fn dragging(&self) -> bool {
         self.dragging.is_some()
@@ -1828,13 +1847,24 @@ impl SettingsScreen {
                     .label
                     .left_in(text, atlas, s, Rect { x, ..r }, WHITE_TEXT),
             }
-        } else {
+        } else if row.detail.line.width > 0.0 || !row.more.is_empty() {
             row.label.draw_at(text, atlas, s, x, r.y + 30.0, WHITE_TEXT);
             row.detail.draw_at(text, atlas, s, x, r.y + 51.0, SOFT);
             for (k, more) in row.more.iter().enumerate() {
                 let y = r.y + 51.0 + DETAIL_LINE * (k + 1) as f32;
                 more.draw_at(text, atlas, s, x, y, SOFT);
             }
+        } else {
+            let label_band = Rect {
+                x,
+                h: if row.stacked {
+                    self.band(i, r).y - r.y
+                } else {
+                    r.h
+                },
+                ..r
+            };
+            row.label.left_in(text, atlas, s, label_band, WHITE_TEXT);
         }
         text.set_clip(clip);
     }
@@ -2588,5 +2618,123 @@ mod tests {
         let right = (frame.x + frame.w - PAD) * s.scale.px;
         assert!((all[at].rect[2] - right).abs() < 1e-3);
         assert!(s.cut_off().is_empty());
+    }
+
+    #[test]
+    fn row_labels_without_detail_are_vertically_centred() {
+        use crate::text::GlyphAtlas;
+        let fonts = Fonts::new(&WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let steps: Vec<String> = (0..5).map(|k| format!("{k}")).collect();
+        let spec = vec![SectionSpec {
+            title: String::new(),
+            settings: vec![
+                SettingSpec {
+                    label: "AA".into(),
+                    detail: String::new(),
+                    control: ControlSpec::Switch,
+                    value: 0,
+                },
+                SettingSpec {
+                    label: "AA".into(),
+                    detail: "With detail".into(),
+                    control: ControlSpec::Switch,
+                    value: 0,
+                },
+                SettingSpec {
+                    label: "AA".into(),
+                    detail: String::new(),
+                    control: ControlSpec::Slider(steps.clone()),
+                    value: 2,
+                },
+                SettingSpec {
+                    label: "AA".into(),
+                    detail: "Slider detail".into(),
+                    control: ControlSpec::Slider(steps),
+                    value: 2,
+                },
+            ],
+        }];
+        let mut atlas = GlyphAtlas::new(512);
+        let sample = Text::new(&fonts, "AA", &scale, 17.0, Weight::SEMIBOLD, 0.0);
+        let keys: Vec<_> = sample.line.glyphs.iter().map(|g| g.key()).collect();
+        assert!(atlas.add_many(&fonts, &keys));
+
+        // Helper: draw one row's label alone to get its exact glyph Y top (`rect[1]`)
+        // at a given baseline in UI units.
+        let glyph_top_for_baseline = |baseline_y: f32| -> f32 {
+            let mut tl = TextList::new();
+            sample.draw_at(&mut tl, &atlas, &scale, 0.0, baseline_y, WHITE_TEXT);
+            tl.quads()[0].rect[1]
+        };
+        let label_top_in_row = |sc: &SettingsScreen, row_idx: usize| -> f32 {
+            let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+            sc.draw(&mut shapes, &mut text, Some(&atlas));
+            let r = sc.row_rect(row_idx);
+            let y0 = r.y * sc.scale.px;
+            let y1 = (r.y + r.h) * sc.scale.px;
+            let x_expected = (r.x + PAD) * sc.scale.px;
+            text.quads()
+                .iter()
+                .find(|q| {
+                    q.color == WHITE_TEXT
+                        && q.rect[1] >= y0 - 1.0
+                        && q.rect[3] <= y1 + 1.0
+                        && (q.rect[0] - x_expected).abs() < 4.0
+                })
+                .expect("row label glyph")
+                .rect[1]
+        };
+
+        // Normal (wide) mode: unstacked rows centre in the full row when detail is empty,
+        // and stay at r.y + 30.0 when detail is present.
+        let frame = Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 620.0,
+            h: 500.0,
+        };
+        let sc = SettingsScreen::framed(scale, &fonts, frame, spec.clone());
+        let r0 = sc.row_rect(0);
+        let r1 = sc.row_rect(1);
+        let r2 = sc.row_rect(2);
+        let r3 = sc.row_rect(3);
+        let cap_ui = sample.cap / scale.px;
+        let want_centred =
+            |box_y: f32, box_h: f32| glyph_top_for_baseline(box_y + 0.5 * box_h + 0.5 * cap_ui);
+        assert!((label_top_in_row(&sc, 0) - want_centred(r0.y, r0.h)).abs() < 1e-3);
+        assert!((label_top_in_row(&sc, 1) - glyph_top_for_baseline(r1.y + 30.0)).abs() < 1e-3);
+        assert!((label_top_in_row(&sc, 2) - want_centred(r2.y, r2.h)).abs() < 1e-3);
+        assert!((label_top_in_row(&sc, 3) - glyph_top_for_baseline(r3.y + 30.0)).abs() < 1e-3);
+        // Centred single-line label sits lower than a two-line row's top-aligned label.
+        assert!(
+            label_top_in_row(&sc, 0) - r0.y * scale.px > label_top_in_row(&sc, 1) - r1.y * scale.px
+        );
+
+        // Narrow mode: switch (unstacked) centres in full row; slider (stacked) centres
+        // in the label band above its control band; rows with detail stay at r.y + 30.0.
+        let narrow_frame = Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 320.0,
+            h: 600.0,
+        };
+        let mut sc_narrow = SettingsScreen::framed(scale, &fonts, narrow_frame, spec);
+        sc_narrow.set_narrow(true, &fonts);
+        assert!(!sc_narrow.rows[0].stacked && sc_narrow.rows[2].stacked);
+        let nr0 = sc_narrow.row_rect(0);
+        let nr1 = sc_narrow.row_rect(1);
+        let nr2 = sc_narrow.row_rect(2);
+        let nr3 = sc_narrow.row_rect(3);
+        let band2_h = sc_narrow.band(2, nr2).y - nr2.y;
+        assert!((band2_h - (nr2.h - BAND_BOTTOM - BAND_H)).abs() < 1e-3);
+        assert!((label_top_in_row(&sc_narrow, 0) - want_centred(nr0.y, nr0.h)).abs() < 1e-3);
+        assert!(
+            (label_top_in_row(&sc_narrow, 1) - glyph_top_for_baseline(nr1.y + 30.0)).abs() < 1e-3
+        );
+        assert!((label_top_in_row(&sc_narrow, 2) - want_centred(nr2.y, band2_h)).abs() < 1e-3);
+        assert!(
+            (label_top_in_row(&sc_narrow, 3) - glyph_top_for_baseline(nr3.y + 30.0)).abs() < 1e-3
+        );
     }
 }

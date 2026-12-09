@@ -783,6 +783,21 @@ pub trait HudModule: std::fmt::Debug + Sync {
     }
 }
 
+/// Draws `module` at its natural size with `cx` and `values` into `out`, returning
+/// its size in GUI units (or `None` when it is not on the HUD or has nothing to show).
+pub fn draw_preview(
+    module: &dyn HudModule,
+    cx: &HudCtx<'_>,
+    values: &[usize],
+    measure: &dyn Measure,
+    out: &mut HudExtras,
+) -> Option<[f32; 2]> {
+    if !module.on_hud() {
+        return None;
+    }
+    module.draw(cx, values, &mut Painter { measure, out })
+}
+
 /// Every module there is, in the order they are drawn and listed. A module's place here
 /// is not kept anywhere (profiles name modules by id), so new ones go where they fit.
 pub static MODULES: &[&dyn HudModule] = &[

@@ -59,7 +59,9 @@ use super::{
     px_rect,
 };
 use crate::Clip;
+use crate::hud::{HudExtras, HudSprite};
 use crate::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
+use crate::{NO_TEXTURE, Quad};
 
 const WINDOW_W: f32 = 1000.0;
 /// (Three lanes show whole, and the top of a fourth.)
@@ -101,6 +103,23 @@ const NAME_Y: f32 = 74.0;
 const HINT_Y: f32 = 99.0;
 /// How much of a symbol shows while its module is off and the pointer elsewhere.
 const SYMBOL_OFF: f32 = 0.55;
+/// A module slab's preview well: left of the switch, padded inside, scaled cleanly up to
+/// this factor so one-line modules stay legible without dwarfing the slab.
+const PREVIEW_GAP: f32 = 10.0;
+const PREVIEW_W: f32 = SLAB_W - 2.0 * SLAB_PAD - SWITCH_W - PREVIEW_GAP;
+const PREVIEW_PAD: f32 = 5.0;
+const PREVIEW_RADIUS: f32 = 6.0;
+const PREVIEW_MAX_SCALE: f32 = 1.45;
+const PREVIEW_TEXT_SIZE: f32 = 10.0;
+const PREVIEW_GLYPH_H: f32 = 8.0;
+const PREVIEW_OFF: f32 = 0.72;
+const PREVIEW_WELL: [f32; 4] = [0.02, 0.03, 0.08, 0.36];
+const PREVIEW_RING: [f32; 4] = [0.85, 0.88, 1.0, 0.09];
+const PREVIEW_SLOT: [f32; 4] = [0.85, 0.88, 1.0, 0.14];
+const PREVIEW_SLOT_MARK: [f32; 4] = [0.85, 0.88, 1.0, 0.28];
+/// How far the pointer must move horizontally on a lane before a carousel drag starts
+/// (leaving normal slab and switch clicks unaffected).
+const LANE_DRAG_THRESHOLD: f32 = 7.0;
 /// A lane's title, over its slabs; from a lane to the next; over the first lane and
 /// under the last.
 const LANE_TITLE_H: f32 = 40.0;
@@ -150,14 +169,226 @@ const LABEL_DISABLED: [f32; 4] = [0.85, 0.87, 1.0, 0.25];
 /// Over the window while a colour picker shows.
 const PICKER_VEIL: [f32; 4] = [0.02, 0.025, 0.06, 0.55];
 
+/// A filled rectangle inside a module slab's preview (in module GUI units, `0..size`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewFill {
+    pub rect: [f32; 4],
+    pub color: [f32; 4],
+    /// Corner radius in module GUI units (0 for sharp rectangles).
+    pub radius: f32,
+}
+
+/// A line of text inside a module slab's preview (in module GUI units).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewText {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub color: [f32; 4],
+    pub shadow: bool,
+}
+
+/// An item icon inside a module slab's preview (16 GUI units square at scale 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewItem {
+    pub item: i32,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+}
+
+/// A client texture (such as a server icon) inside a module slab's preview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewImage {
+    pub rect: [f32; 4],
+    pub texture: u32,
+    pub color: [f32; 4],
+}
+
+/// A live or sample drawing of a HUD module, rendered scaled and clipped on its slab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabPreview {
+    /// Natural bounds in module GUI units (`[width, height]`, both positive).
+    pub size: [f32; 2],
+    pub fills: Vec<PreviewFill>,
+    pub images: Vec<PreviewImage>,
+    pub items: Vec<PreviewItem>,
+    pub texts: Vec<PreviewText>,
+}
+
+fn argb_to_rgba(c: u32) -> [f32; 4] {
+    [
+        ((c >> 16) & 0xFF) as f32 / 255.0,
+        ((c >> 8) & 0xFF) as f32 / 255.0,
+        (c & 0xFF) as f32 / 255.0,
+        ((c >> 24) & 0xFF) as f32 / 255.0,
+    ]
+}
+
+fn effect_badge_colour(id: i32) -> [f32; 4] {
+    match id {
+        0 => [0.20, 0.92, 1.0, 0.88],   // Speed
+        1 => [0.35, 0.42, 0.51, 0.88],  // Slowness
+        2 => [0.85, 0.75, 0.26, 0.88],  // Haste
+        4 => [1.0, 0.78, 0.15, 0.88],   // Strength
+        9 => [0.80, 0.36, 0.67, 0.88],  // Regeneration
+        10 => [0.57, 0.27, 0.23, 0.88], // Resistance
+        11 => [1.0, 0.60, 0.0, 0.88],   // Fire Resistance
+        12 => [0.18, 0.32, 0.60, 0.88], // Water Breathing
+        15 => [0.36, 0.43, 0.88, 0.88], // Night Vision
+        18 => [0.31, 0.58, 0.19, 0.88], // Poison
+        _ => [0.55, 0.68, 1.0, 0.85],
+    }
+}
+
+fn shape_quad_fill(q: &Quad) -> Option<PreviewFill> {
+    let corners = q.corners();
+    let (mut x0, mut y0) = (f32::INFINITY, f32::INFINITY);
+    let (mut x1, mut y1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for [x, y] in corners {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let sa = q.shape_alpha();
+    let avg = ((sa & 0xFF) + ((sa >> 8) & 0xFF) + ((sa >> 16) & 0xFF) + ((sa >> 24) & 0xFF)) as f32
+        / (4.0 * 255.0);
+    let mut color = argb_to_rgba(q.color);
+    color[3] *= avg;
+    (color[3] > 0.002).then_some(PreviewFill {
+        rect: [x0, y0, x1, y1],
+        color,
+        radius: 0.5 * (x1 - x0).min(y1 - y0),
+    })
+}
+
+impl SlabPreview {
+    /// Captures what a HUD module drew into `extras` at natural size `size`.
+    /// Returns `None` if `size` is empty or nothing was drawn.
+    pub fn from_extras(size: [f32; 2], extras: &HudExtras) -> Option<SlabPreview> {
+        if !size[0].is_finite() || !size[1].is_finite() || size[0] <= 0.0 || size[1] <= 0.0 {
+            return None;
+        }
+        let mut fills = Vec::new();
+        let mut images = Vec::new();
+        for q in extras.quads() {
+            if q.texture == NO_TEXTURE {
+                let [x0, y0, x1, y1] = q.rect;
+                if x1 > x0 && y1 > y0 {
+                    fills.push(PreviewFill {
+                        rect: q.rect,
+                        color: argb_to_rgba(q.color),
+                        radius: 0.0,
+                    });
+                }
+            } else if q.is_shape() {
+                if let Some(fill) = shape_quad_fill(q) {
+                    fills.push(fill);
+                }
+            } else if let Some(sprite) = extras.sprite_of(q) {
+                let [x0, y0, x1, y1] = q.rect;
+                let (w, h) = (x1 - x0, y1 - y0);
+                if w <= 0.0 || h <= 0.0 {
+                    continue;
+                }
+                let alpha = argb_to_rgba(q.color)[3];
+                match sprite {
+                    HudSprite::Effect(id) => {
+                        let mut c = effect_badge_colour(id);
+                        c[3] *= alpha;
+                        fills.push(PreviewFill {
+                            rect: q.rect,
+                            color: c,
+                            radius: 0.25 * w.min(h),
+                        });
+                        let inset = 0.28 * w.min(h);
+                        fills.push(PreviewFill {
+                            rect: [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                            color: [1.0, 1.0, 1.0, 0.55 * alpha],
+                            radius: 0.5 * (w - 2.0 * inset).max(0.0),
+                        });
+                    }
+                    HudSprite::EmptySlot(_) => {
+                        let mut outer = PREVIEW_SLOT;
+                        outer[3] *= alpha;
+                        let mut inner = PREVIEW_SLOT_MARK;
+                        inner[3] *= alpha;
+                        fills.push(PreviewFill {
+                            rect: q.rect,
+                            color: outer,
+                            radius: 2.0,
+                        });
+                        let inset = 0.28 * w.min(h);
+                        fills.push(PreviewFill {
+                            rect: [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                            color: inner,
+                            radius: 1.5,
+                        });
+                    }
+                }
+            } else {
+                let [x0, y0, x1, y1] = q.rect;
+                if x1 > x0 && y1 > y0 {
+                    images.push(PreviewImage {
+                        rect: q.rect,
+                        texture: q.texture,
+                        color: argb_to_rgba(q.color),
+                    });
+                }
+            }
+        }
+        let items: Vec<PreviewItem> = extras
+            .items()
+            .iter()
+            .filter(|i| !i.stack.is_empty())
+            .map(|i| PreviewItem {
+                item: i.stack.item,
+                x: i.x,
+                y: i.y,
+                scale: i.scale,
+            })
+            .collect();
+        let texts: Vec<PreviewText> = extras
+            .texts()
+            .iter()
+            .filter(|t| !t.text.is_empty())
+            .map(|t| PreviewText {
+                text: t.text.clone(),
+                x: t.x,
+                y: t.y,
+                scale: t.scale,
+                color: argb_to_rgba(t.color),
+                shadow: t.shadow,
+            })
+            .collect();
+        if fills.is_empty() && images.is_empty() && items.is_empty() && texts.is_empty() {
+            return None;
+        }
+        Some(SlabPreview {
+            size,
+            fills,
+            images,
+            items,
+            texts,
+        })
+    }
+}
+
 /// A module on the Modules tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleSpec {
     pub name: String,
     /// Its id (in the profile's files): searched as its name is.
     pub id: String,
-    /// What its slab shows for it.
+    /// What its slab shows for it when it has no HUD preview.
     pub symbol: Symbol,
+    /// A live or sample drawing of the HUD module (`None` for non-HUD modules).
+    pub preview: Option<SlabPreview>,
     /// A line saying what it shows: under Show, among its settings.
     pub about: String,
     /// Its place in [`HubSpec::categories`].
@@ -203,7 +434,7 @@ pub enum ProfileAction {
 }
 
 /// What the window shows.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct HubSpec {
     /// The lanes' titles, in their order; one without modules has no lane.
     pub categories: Vec<String>,
@@ -327,6 +558,8 @@ struct Slab {
     /// How many settings it has; or why it does not show though it is on; or, found by
     /// the search through one of its settings, which (`why`).
     hint: Text,
+    /// Shaped text lines for this module's [`SlabPreview`], at the scaled preview size.
+    preview_texts: Vec<Text>,
     why: Option<usize>,
     lane: usize,
     /// Its place in the lane.
@@ -335,6 +568,15 @@ struct Slab {
     hidden: bool,
     /// Where the switch's knob shows (eased towards on or off).
     knob: Ease,
+}
+
+/// A horizontal pointer drag on a category lane's carousel.
+#[derive(Debug, Clone, Copy)]
+struct LaneDrag {
+    lane: usize,
+    start: (f32, f32),
+    start_scroll: f32,
+    active: bool,
 }
 
 /// A profile's slab.
@@ -476,6 +718,8 @@ pub struct HubScreen {
     item_picker: Option<ItemPicker>,
     /// Delete was pressed once on the open profile's page.
     delete_armed: bool,
+    /// An active or pending horizontal carousel drag on a category lane.
+    lane_drag: Option<LaneDrag>,
     pointer: Option<(f32, f32)>,
     /// How far what is under the header has come, from 0 to 1.
     shown: f32,
@@ -541,6 +785,7 @@ impl HubScreen {
             profiles_h: 0.0,
             item_picker: None,
             delete_armed: false,
+            lane_drag: None,
             pointer: None,
             shown: 1.0,
             still: false,
@@ -828,6 +1073,103 @@ impl HubScreen {
         self.enable();
     }
 
+    /// Updates each module's server-policy note in place without resetting scrolling,
+    /// active tab, search query, open module page, or row focus.
+    pub fn set_module_notes(&mut self, notes: &[Option<String>], fonts: &Fonts) {
+        let count = notes.len().min(self.spec.modules.len());
+        for (m, note) in notes.iter().take(count).enumerate() {
+            if self.spec.modules[m].note == *note {
+                continue;
+            }
+            self.spec.modules[m].note = note.clone();
+            if m < self.slabs.len() {
+                self.shape_hint(m, fonts);
+            }
+            if self.tab == HubTab::Modules && self.open == Some(m) {
+                self.name_detail(m, fonts);
+            }
+        }
+    }
+
+    /// Replaces module `m`'s slab preview (for example after one of its settings changes).
+    pub fn set_module_preview(&mut self, m: usize, preview: Option<SlabPreview>, fonts: &Fonts) {
+        let Some(module) = self.spec.modules.get_mut(m) else {
+            return;
+        };
+        module.preview = preview;
+        if m < self.slabs.len() {
+            self.shape_preview(m, fonts);
+        }
+    }
+
+    /// The current policy/hidden note shown on module `m`'s slab, if any.
+    pub fn module_note(&self, m: usize) -> Option<&str> {
+        self.spec.modules.get(m)?.note.as_deref()
+    }
+
+    /// The policy/hidden notice banner currently shown on the open module's settings page.
+    pub fn detail_note(&self) -> Option<&str> {
+        let m = self.open.filter(|_| self.tab == HubTab::Modules)?;
+        self.detail_note
+            .as_ref()
+            .and(self.spec.modules.get(m)?.note.as_deref())
+    }
+
+    /// Measures `text` at the base preview text size so a HUD module's preview layout
+    /// matches the Nunito glyphs rendered on its slab.
+    pub fn preview_measure(fonts: &Fonts, text: &str) -> f32 {
+        fonts
+            .shape(
+                text,
+                TextStyle {
+                    size: PREVIEW_TEXT_SIZE,
+                    weight: Weight::SEMIBOLD,
+                    tracking: 0.0,
+                },
+            )
+            .width
+    }
+
+    /// Computes `(origin_x, origin_y, scale)` fitting a preview of natural `size` inside
+    /// `inner`, centred and clamped to [`PREVIEW_MAX_SCALE`].
+    fn preview_fit(inner: Rect, size: [f32; 2]) -> (f32, f32, f32) {
+        let w = size[0].max(1.0);
+        let h = size[1].max(1.0);
+        let k = (inner.w / w).min(inner.h / h).min(PREVIEW_MAX_SCALE);
+        let (dw, dh) = (w * k, h * k);
+        (
+            inner.x + 0.5 * (inner.w - dw),
+            inner.y + 0.5 * (inner.h - dh),
+            k,
+        )
+    }
+
+    /// Shapes the scaled text lines for module `m`'s slab preview.
+    fn shape_preview(&mut self, m: usize, fonts: &Fonts) {
+        let s = &self.scale;
+        let inner = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: (PREVIEW_W - 2.0 * PREVIEW_PAD).max(1.0),
+            h: (SYMBOL - 2.0 * PREVIEW_PAD).max(1.0),
+        };
+        let shaped = match &self.spec.modules[m].preview {
+            Some(preview) => {
+                let (_, _, k) = Self::preview_fit(inner, preview.size);
+                preview
+                    .texts
+                    .iter()
+                    .map(|t| {
+                        let size = (PREVIEW_TEXT_SIZE * t.scale * k).max(1.0);
+                        Text::new(fonts, &t.text, s, size, Weight::SEMIBOLD, 0.0)
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        self.slabs[m].preview_texts = shaped;
+    }
+
     /// The lanes and their slabs, for the modules as they are (and the search).
     fn lay_out_lanes(&mut self, fonts: &Fonts) {
         let scale = self.scale;
@@ -853,6 +1195,7 @@ impl HubScreen {
             self.slabs.push(Slab {
                 name: Text::new(fonts, &module.name, s, 17.0, Weight::SEMIBOLD, 0.0),
                 hint: Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
+                preview_texts: Vec::new(),
                 why: None,
                 lane: 0,
                 place: 0,
@@ -862,6 +1205,7 @@ impl HubScreen {
         }
         for m in 0..self.slabs.len() {
             self.shape_hint(m, fonts);
+            self.shape_preview(m, fonts);
         }
         self.place_lanes();
     }
@@ -927,6 +1271,7 @@ impl HubScreen {
     /// the categories' order; or only those found, best first in each lane and the lane
     /// with the best first, under the line saying how many.
     fn place_lanes(&mut self) {
+        self.lane_drag = None;
         let old = std::mem::take(&mut self.lanes);
         let n = self.spec.modules.len();
         let searching = self.query.is_some();
@@ -1415,15 +1760,55 @@ impl HubScreen {
         self.item_picker.as_ref()
     }
 
-    /// Where the window wants items drawn: the profiles' icons, or the item picker's
-    /// items while it shows. Over a colour picker, none.
+    /// Where the window wants items drawn: the profiles' icons, module slab preview items,
+    /// or the item picker's items while it shows. Over a colour picker, none.
     pub fn icons(&self) -> Vec<HubIcon> {
         let mut out = Vec::new();
         if let Some(picker) = &self.item_picker {
             picker.icons(&mut out);
             return out;
         }
-        if self.picker.is_some() || self.tab != HubTab::Profiles {
+        if self.picker.is_some() {
+            return out;
+        }
+        if self.listing() && !self.spec.items.is_empty() {
+            let view = self.view;
+            for (l, lane) in self.lanes.iter().enumerate() {
+                let y = self.lane_top(l);
+                if y + LANE_TITLE_H + SLAB_H < view.y || y > view.y + view.h {
+                    continue;
+                }
+                for &m in &lane.modules {
+                    let Some(preview) = &self.spec.modules[m].preview else {
+                        continue;
+                    };
+                    if preview.items.is_empty() {
+                        continue;
+                    }
+                    let inner = self.preview_inner_rect(m);
+                    let clip = intersect_rect(inner, view);
+                    if clip.w <= 0.0 || clip.h <= 0.0 {
+                        continue;
+                    }
+                    let (ox, oy, k) = Self::preview_fit(inner, preview.size);
+                    for item in &preview.items {
+                        let side = 16.0 * item.scale * k;
+                        out.push(HubIcon {
+                            item: item.item,
+                            rect: Rect {
+                                x: ox + item.x * k,
+                                y: oy + item.y * k,
+                                w: side,
+                                h: side,
+                            },
+                            clip,
+                        });
+                    }
+                }
+            }
+            return out;
+        }
+        if self.tab != HubTab::Profiles {
             return out;
         }
         match self.open_profile {
@@ -1502,9 +1887,21 @@ impl HubScreen {
         (n * PITCH - SLAB_GAP - self.view.w).max(0.0)
     }
 
-    /// Where lane `l` comes to rest: on a slab's edge, or at its end.
+    /// Where lane `l` comes to rest: on the nearest slab edge, or at its end.
     fn lane_target(&self, l: usize) -> f32 {
-        ((self.lanes[l].wish / PITCH).round() * PITCH).clamp(0.0, self.lane_max(l))
+        let max = self.lane_max(l);
+        let wish = self.lanes[l].wish.clamp(0.0, max);
+        let snapped = ((wish / PITCH).round() * PITCH).clamp(0.0, max);
+        if (max - wish).abs() < (snapped - wish).abs() {
+            max
+        } else {
+            snapped
+        }
+    }
+
+    /// Lane `l`'s current horizontal scroll offset (UI units).
+    pub fn lane_scroll(&self, l: usize) -> f32 {
+        self.lanes.get(l).map_or(0.0, |lane| lane.scroll)
     }
 
     /// How far lane `l` fades at its left and right ends (UI units): as far as a slab
@@ -1554,6 +1951,22 @@ impl HubScreen {
             w: SWITCH_W,
             h: SWITCH_H,
         }
+    }
+
+    /// The preview well on module `m`'s slab (to the left of its switch).
+    pub fn preview_rect(&self, m: usize) -> Rect {
+        let r = self.slab_rect(m);
+        Rect {
+            x: r.x + SLAB_PAD,
+            y: r.y + SLAB_TOP,
+            w: PREVIEW_W,
+            h: SYMBOL,
+        }
+    }
+
+    /// The padded inner area inside module `m`'s preview well.
+    pub fn preview_inner_rect(&self, m: usize) -> Rect {
+        self.preview_rect(m).outset(-PREVIEW_PAD)
     }
 
     /// The button that turns lane `l` back or on.
@@ -1671,6 +2084,17 @@ impl HubScreen {
         })
     }
 
+    /// The lane whose slabs strip contains `(x, y)` (excluding the title and chevrons).
+    fn lane_slabs_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.view.contains(x, y) {
+            return None;
+        }
+        (0..self.lanes.len()).find(|&l| {
+            let top = self.lane_top(l) + LANE_TITLE_H;
+            y >= top && y < top + SLAB_H
+        })
+    }
+
     /// What takes the pointer and the focus: the header always, the way back over a
     /// module's settings, the slabs and the lanes' buttons while the lanes show (a
     /// button only while its lane has more that way).
@@ -1743,6 +2167,7 @@ impl HubScreen {
         }
         self.tab = tab;
         self.search.cancel();
+        self.lane_drag = None;
         if tab != HubTab::Modules && self.states.focused() == Some(SEARCH) {
             self.states.set_focus(None, false);
         }
@@ -1782,8 +2207,13 @@ impl HubScreen {
     pub fn open_module(&mut self, m: Option<usize>, fonts: &Fonts) {
         let m = m.filter(|&m| m < self.spec.modules.len());
         let was = self.open.filter(|_| self.tab == HubTab::Modules);
+        let detail_visible = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.states.focus_visible());
         self.search.cancel();
-        if m.is_some() && self.states.focused() == Some(SEARCH) {
+        self.lane_drag = None;
+        if m.is_some() {
             let visible = self.states.focus_visible();
             self.states.set_focus(None, visible);
         }
@@ -1816,7 +2246,7 @@ impl HubScreen {
         match m {
             Some(m) => self.name_detail(m, fonts),
             None => {
-                let visible = self.states.focus_visible();
+                let visible = self.states.focus_visible() || detail_visible;
                 let slab = was.map(|m| self.slab(m));
                 self.states.set_focus(slab, visible && slab.is_some());
             }
@@ -1833,7 +2263,16 @@ impl HubScreen {
     pub fn open_profile(&mut self, p: Option<usize>, fonts: &Fonts) {
         let p = p.filter(|&p| p < self.spec.profiles.len());
         let was = self.open_profile.filter(|_| self.tab == HubTab::Profiles);
+        let detail_visible = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.states.focus_visible());
         self.search.cancel();
+        self.lane_drag = None;
+        if p.is_some() {
+            let visible = self.states.focus_visible();
+            self.states.set_focus(None, visible);
+        }
         self.tab = HubTab::Profiles;
         self.open = None;
         self.open_profile = p;
@@ -1849,7 +2288,7 @@ impl HubScreen {
         match p {
             Some(p) => self.name_profile(p, fonts),
             None => {
-                let visible = self.states.focus_visible();
+                let visible = self.states.focus_visible() || detail_visible;
                 let slab = was.map(|p| self.profile_slab(p));
                 self.states.set_focus(slab, visible && slab.is_some());
             }
@@ -2035,8 +2474,8 @@ impl HubScreen {
         }
     }
 
-    /// The pointer moved to `(x, y)` (UI units), or left (`None`); a slider or search
-    /// selection being dragged follows it.
+    /// The pointer moved to `(x, y)` (UI units), or left (`None`); a slider, lane
+    /// carousel, or search selection being dragged follows it.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> Option<HubEvent> {
         self.pointer = at;
         if let Some(picker) = &mut self.item_picker {
@@ -2056,6 +2495,28 @@ impl HubScreen {
             self.states.hover(Some(SEARCH));
             return None;
         }
+        if let Some(mut drag) = self.lane_drag {
+            if !self.listing() || drag.lane >= self.lanes.len() {
+                self.lane_drag = None;
+            } else if let Some((x, _)) = at {
+                let dx = x - drag.start.0;
+                if !drag.active && dx.abs() >= LANE_DRAG_THRESHOLD {
+                    drag.active = true;
+                    self.states.cancel();
+                    self.states.hover(None);
+                }
+                if drag.active {
+                    let max = self.lane_max(drag.lane);
+                    let next = (drag.start_scroll - dx).clamp(0.0, max);
+                    self.lanes[drag.lane].scroll = next;
+                    self.lanes[drag.lane].wish = next;
+                    self.lane_drag = Some(drag);
+                    self.enable();
+                    return None;
+                }
+                self.lane_drag = Some(drag);
+            }
+        }
         self.states.hover(at.and_then(|(x, y)| self.hit(x, y)));
         let e = self.rows()?.pointer(at)?;
         self.rows_event(e, None, false)
@@ -2068,6 +2529,7 @@ impl HubScreen {
 
     /// The left button went down at `(x, y)` (`shift` held extends a search selection).
     pub fn mouse_down_with(&mut self, x: f32, y: f32, shift: bool) -> Option<HubEvent> {
+        self.lane_drag = None;
         if let Some(picker) = &mut self.item_picker {
             let e = picker.mouse_down(x, y)?;
             return self.item_picker_event(e);
@@ -2079,12 +2541,28 @@ impl HubScreen {
         let was_searching = self.searching();
         let hit = self.hit(x, y);
         self.states.mouse_down(hit);
+        if hit.is_some()
+            && let Some(rows) = self.rows()
+        {
+            rows.states.set_focus(None, false);
+        }
         if hit == Some(SEARCH) {
             if let Some(rows) = self.rows() {
                 rows.cancel();
             }
             self.search.pointer_down(x, shift && was_searching);
             return None;
+        }
+        if self.listing()
+            && let Some(l) = self.lane_slabs_at(x, y)
+            && self.lane_max(l) > 0.0
+        {
+            self.lane_drag = Some(LaneDrag {
+                lane: l,
+                start: (x, y),
+                start_scroll: self.lanes[l].scroll,
+                active: false,
+            });
         }
         let e = self.rows()?.mouse_down(x, y)?;
         self.rows_event(e, None, false)
@@ -2099,6 +2577,21 @@ impl HubScreen {
         if let Some((_, picker)) = &mut self.picker {
             let e = picker.mouse_up(x, y)?;
             return self.picker_event(e);
+        }
+        if let Some(drag) = self.lane_drag.take()
+            && drag.active
+        {
+            if drag.lane < self.lanes.len() {
+                let target = self.lane_target(drag.lane);
+                self.lanes[drag.lane].wish = target;
+                if self.still {
+                    self.lanes[drag.lane].scroll = target;
+                }
+            }
+            self.states.cancel();
+            self.states.hover(self.hit(x, y));
+            self.enable();
+            return None;
         }
         if self.search.pointer_up() {
             self.search.place_caret(x, true);
@@ -2217,7 +2710,11 @@ impl HubScreen {
     /// there), then the slabs lane by lane (after the search field where it stands over
     /// them).
     fn order(&self) -> Vec<usize> {
-        let mut order = self.header();
+        let mut order: Vec<usize> = self
+            .header()
+            .into_iter()
+            .filter(|&i| self.states.enabled(i))
+            .collect();
         if self.listing() {
             if !self.search_in_header {
                 order.push(SEARCH);
@@ -2231,6 +2728,20 @@ impl HubScreen {
             order.extend((0..n).map(|p| self.profile_slab(p)));
         }
         order
+    }
+
+    /// Enabled chrome controls above a rows page: header controls, then Back on a
+    /// module or profile page.
+    fn row_chrome(&self) -> Vec<usize> {
+        let mut chrome: Vec<usize> = self
+            .header()
+            .into_iter()
+            .filter(|&i| self.states.enabled(i))
+            .collect();
+        if self.paged() && self.states.enabled(BACK) {
+            chrome.push(BACK);
+        }
+        chrome
     }
 
     /// Moves the focus to control `i`, its ring showing.
@@ -2383,14 +2894,113 @@ impl HubScreen {
             HubKey::Erase | HubKey::Delete | HubKey::Home | HubKey::End => return None,
             _ => {}
         }
-        if let Some(rows) = self.rows() {
-            let e = match key {
-                HubKey::Next | HubKey::Down => rows.key(Key::Next, down),
-                HubKey::Previous | HubKey::Up => rows.key(Key::Previous, down),
-                HubKey::Left if down => rows.adjust(-1),
-                HubKey::Right if down => rows.adjust(1),
-                HubKey::Activate => rows.key(Key::Activate, down),
-                _ => None,
+        if self.rows().is_some() {
+            let chrome = self.row_chrome();
+            let chrome_at = self
+                .states
+                .focused()
+                .filter(|&f| (self.states.focus_visible() || f == SEARCH) && chrome.contains(&f));
+            match key {
+                HubKey::Next | HubKey::Previous => {
+                    if !down {
+                        return None;
+                    }
+                    let forward = key == HubKey::Next;
+                    if let Some(c) = chrome_at {
+                        let idx = chrome.iter().position(|&h| h == c).unwrap_or(0);
+                        if forward && idx + 1 < chrome.len() {
+                            if let Some(rows) = self.rows() {
+                                rows.states.set_focus(None, false);
+                            }
+                            self.focus(chrome[idx + 1]);
+                        } else if !forward && idx > 0 {
+                            if let Some(rows) = self.rows() {
+                                rows.states.set_focus(None, false);
+                            }
+                            self.focus(chrome[idx - 1]);
+                        } else if let Some(edge) =
+                            self.rows().and_then(|rows| rows.edge_row(forward))
+                        {
+                            self.states.set_focus(None, false);
+                            if let Some(rows) = self.rows() {
+                                rows.focus(Some(edge));
+                            }
+                        } else if !chrome.is_empty() {
+                            let wrap = if forward { 0 } else { chrome.len() - 1 };
+                            self.focus(chrome[wrap]);
+                        }
+                        return None;
+                    }
+                    let current = self.rows().and_then(|rows| rows.focused());
+                    let next_row = match current {
+                        Some(r) => self.rows().and_then(|rows| rows.step_row(r, forward)),
+                        None => self.rows().and_then(|rows| rows.edge_row(forward)),
+                    };
+                    if let Some(target) = next_row {
+                        self.states.set_focus(None, false);
+                        if let Some(rows) = self.rows() {
+                            rows.focus(Some(target));
+                        }
+                    } else if !chrome.is_empty() {
+                        if let Some(rows) = self.rows() {
+                            rows.states.set_focus(None, false);
+                        }
+                        let idx = if forward { 0 } else { chrome.len() - 1 };
+                        self.focus(chrome[idx]);
+                    }
+                    return None;
+                }
+                HubKey::Activate if chrome_at.is_some() => {
+                    let i = self.states.key(Key::Activate, down)?;
+                    return self.act(i, None, fonts);
+                }
+                HubKey::Left | HubKey::Right if chrome_at.is_some() => {
+                    if down && let Some(c) = chrome_at.filter(|&c| c != BACK) {
+                        let header: Vec<usize> = self
+                            .header()
+                            .into_iter()
+                            .filter(|&i| self.states.enabled(i))
+                            .collect();
+                        if let Some(k) = header.iter().position(|&h| h == c) {
+                            let dx = if key == HubKey::Right { 1isize } else { -1 };
+                            let to = (k as isize + dx).clamp(0, header.len() as isize - 1) as usize;
+                            self.focus(header[to]);
+                        }
+                    }
+                    return None;
+                }
+                HubKey::Down if chrome_at.is_some() => {
+                    if down {
+                        if chrome_at != Some(BACK) && self.paged() && self.states.enabled(BACK) {
+                            self.focus(BACK);
+                        } else if let Some(first) = self.rows().and_then(|rows| rows.edge_row(true))
+                        {
+                            self.states.set_focus(None, false);
+                            if let Some(rows) = self.rows() {
+                                rows.focus(Some(first));
+                            }
+                        }
+                    }
+                    return None;
+                }
+                HubKey::Up if chrome_at.is_some() => {
+                    if down && chrome_at == Some(BACK) {
+                        self.focus(self.tab as usize);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+            let e = {
+                let rows = self.rows()?;
+                match key {
+                    HubKey::Down => rows.key(Key::Next, down),
+                    HubKey::Up => rows.key(Key::Previous, down),
+                    HubKey::Left if down => rows.adjust(-1),
+                    HubKey::Right if down => rows.adjust(1),
+                    HubKey::Activate => rows.key(Key::Activate, down),
+                    _ => None,
+                }
             };
             return self.rows_event(e?, Some(fonts), true);
         }
@@ -2424,9 +3034,11 @@ impl HubScreen {
         None
     }
 
-    /// Whether a slider, search selection, or colour picker's square or strip is being dragged.
+    /// Whether a slider, lane carousel, search selection, or colour picker's square or
+    /// strip is being dragged.
     pub fn dragging(&self) -> bool {
         self.search.dragging()
+            || self.lane_drag.is_some_and(|d| d.active)
             || self.detail.as_ref().is_some_and(SettingsScreen::dragging)
             || self.settings.dragging()
             || self.picker.as_ref().is_some_and(|p| p.1.dragging())
@@ -2555,6 +3167,12 @@ impl HubScreen {
     /// Drops a press or a drag (the window lost focus).
     pub fn cancel(&mut self) {
         self.search.cancel();
+        if let Some(drag) = self.lane_drag.take()
+            && drag.active
+            && drag.lane < self.lanes.len()
+        {
+            self.lanes[drag.lane].wish = self.lane_target(drag.lane);
+        }
         self.states.cancel();
         self.settings.cancel();
         if let Some(d) = &mut self.detail {
@@ -2593,6 +3211,9 @@ impl HubScreen {
             }
         }
         for l in 0..self.lanes.len() {
+            if self.lane_drag.is_some_and(|d| d.active && d.lane == l) {
+                continue;
+            }
             let target = self.lane_target(l);
             towards(&mut self.lanes[l].scroll, target, LANE_TAU, self.still);
         }
@@ -2869,12 +3490,13 @@ impl HubScreen {
             for &m in &lane.modules {
                 let r = self.slab_rect(m);
                 if r.x + r.w > self.view.x - 8.0 && r.x < self.view.x + self.view.w + 8.0 {
-                    self.draw_slab(shapes, text, atlas, symbols, m, r);
+                    self.draw_slab(shapes, text, atlas, symbols, m, r, clip);
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_slab(
         &self,
         shapes: &mut ShapeList,
@@ -2883,6 +3505,7 @@ impl HubScreen {
         symbols: Option<u32>,
         m: usize,
         r: Rect,
+        lane_clip: Clip,
     ) {
         let s = &self.scale;
         let (slab, module) = (&self.slabs[m], &self.spec.modules[m]);
@@ -2907,8 +3530,93 @@ impl HubScreen {
             h: d,
         };
         shapes.rounded(s, knob, 0.5 * d, KNOB);
-        // Its symbol: whole while the module is on or the pointer over the slab.
-        if let Some(symbols) = symbols {
+        // Live/sample HUD preview in a clipped well when the module draws on the HUD;
+        // otherwise its Ruthenium-styled symbol.
+        if let Some(preview) = &module.preview {
+            let well = self.preview_rect(m);
+            shapes.rounded(s, well, PREVIEW_RADIUS, PREVIEW_WELL);
+            shapes.ring(s, well, PREVIEW_RADIUS, 1.0, PREVIEW_RING);
+            let inner = well.outset(-PREVIEW_PAD);
+            let (ox, oy, k) = Self::preview_fit(inner, preview.size);
+            let shown = PREVIEW_OFF + (1.0 - PREVIEW_OFF) * on.max(lit);
+            let preview_clip = intersect_clip(lane_clip, px_rect(s, inner), shown);
+            shapes.set_clip(preview_clip);
+            text.set_clip(preview_clip);
+            for fill in &preview.fills {
+                let rect = Rect {
+                    x: ox + fill.rect[0] * k,
+                    y: oy + fill.rect[1] * k,
+                    w: (fill.rect[2] - fill.rect[0]) * k,
+                    h: (fill.rect[3] - fill.rect[1]) * k,
+                };
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    shapes.rounded(s, rect, fill.radius * k, fill.color);
+                }
+            }
+            for image in &preview.images {
+                let rect = Rect {
+                    x: ox + image.rect[0] * k,
+                    y: oy + image.rect[1] * k,
+                    w: (image.rect[2] - image.rect[0]) * k,
+                    h: (image.rect[3] - image.rect[1]) * k,
+                };
+                if rect.w > 0.0 && rect.h > 0.0 {
+                    shapes.image_part(s, rect, image.texture, [0.0, 0.0, 1.0, 1.0], image.color[3]);
+                }
+            }
+            for item in &preview.items {
+                let side = 16.0 * item.scale * k;
+                let rect = Rect {
+                    x: ox + item.x * k,
+                    y: oy + item.y * k,
+                    w: side,
+                    h: side,
+                };
+                shapes.rounded(s, rect, 2.0 * k, PREVIEW_SLOT);
+                if self.spec.items.is_empty() {
+                    let inset = 0.25 * side;
+                    shapes.rounded(
+                        s,
+                        Rect {
+                            x: rect.x + inset,
+                            y: rect.y + inset,
+                            w: (side - 2.0 * inset).max(0.5),
+                            h: (side - 2.0 * inset).max(0.5),
+                        },
+                        1.5 * k,
+                        PREVIEW_SLOT_MARK,
+                    );
+                }
+            }
+            if let Some(atlas) = atlas {
+                for (pt, shaped) in preview.texts.iter().zip(&slab.preview_texts) {
+                    let line_x = ox + pt.x * k;
+                    let line_rect = Rect {
+                        x: line_x,
+                        y: oy + pt.y * k,
+                        w: (inner.x + inner.w - line_x).max(1.0),
+                        h: PREVIEW_GLYPH_H * pt.scale * k,
+                    };
+                    if pt.shadow {
+                        let off = (0.75 * k).max(0.5);
+                        shaped.left_in(
+                            text,
+                            atlas,
+                            s,
+                            Rect {
+                                x: line_rect.x + off,
+                                y: line_rect.y + off,
+                                ..line_rect
+                            },
+                            [0.0, 0.0, 0.0, 0.55 * pt.color[3]],
+                        );
+                    }
+                    shaped.left_in(text, atlas, s, line_rect, pt.color);
+                }
+            }
+            shapes.set_clip(lane_clip);
+            text.set_clip(lane_clip);
+        } else if let Some(symbols) = symbols {
             let at = Rect {
                 x: r.x + SLAB_PAD,
                 y: r.y + SLAB_TOP,
@@ -3107,6 +3815,33 @@ impl HubScreen {
     }
 }
 
+/// Intersects two UI rectangles, returning zero width/height if disjoint.
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+/// Tightens `base`'s clip rectangle to `rect` (pixels) and multiplies its opacity by `opacity`.
+fn intersect_clip(base: Clip, rect: [f32; 4], opacity: f32) -> Clip {
+    let x0 = base.rect[0].max(rect[0]);
+    let y0 = base.rect[1].max(rect[1]);
+    let x1 = base.rect[2].min(rect[2]).max(x0);
+    let y1 = base.rect[3].min(rect[3]).max(y0);
+    Clip {
+        rect: [x0, y0, x1, y1],
+        opacity: base.opacity * opacity,
+        ..base
+    }
+}
+
 /// A button of the window: a glass slab with its label, lit, pressed and focused as
 /// `look` says; a disabled one is dim and still.
 #[allow(clippy::too_many_arguments)]
@@ -3154,6 +3889,7 @@ mod tests {
                     name: format!("Module {c}.{k}"),
                     id: format!("module_{c}_{k}"),
                     symbol: Symbol::ALL[k % Symbol::ALL.len()],
+                    preview: None,
                     about: "What it shows".into(),
                     category: c,
                     enabled: false,
@@ -3884,6 +4620,7 @@ mod tests {
                 name: name.into(),
                 id: name.to_lowercase().replace(' ', ""),
                 symbol: Symbol::Gauge,
+                preview: None,
                 about: about.into(),
                 category,
                 enabled: false,
@@ -4240,5 +4977,333 @@ mod tests {
             click(&mut hub, &fonts, x, y),
             Some(HubEvent::Profile(ProfileAction::Icon(0, Some(5))))
         );
+    }
+
+    #[test]
+    fn module_previews_scale_and_clip_inside_the_slab() {
+        use crate::hud::{HudExtras, HudSprite};
+        use crate::text::GlyphAtlas;
+        use ruthenium_sim::item::Stack;
+
+        // Empty extras or non-positive size produce no preview.
+        let empty = HudExtras::new();
+        assert_eq!(SlabPreview::from_extras([48.0, 12.0], &empty), None);
+        assert_eq!(SlabPreview::from_extras([0.0, 12.0], &empty), None);
+
+        // Build a rich preview containing fills, shape quad, sprites, item, and text.
+        let mut extras = HudExtras::new();
+        extras.fill(0.0, 0.0, 320.0, 120.0, 0x8000_0000);
+        extras.shape(
+            [[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]],
+            0xFFFF_5555,
+            [255, 255, 128, 128],
+        );
+        extras.sprite(HudSprite::Effect(0), 4.0, 4.0, 22.0, 22.0, 0xFFFF_FFFF);
+        extras.sprite(HudSprite::EmptySlot(0), 26.0, 4.0, 42.0, 20.0, 0xFFFF_FFFF);
+        extras.item(
+            &Stack {
+                item: 7,
+                count: 1,
+                ..Stack::empty()
+            },
+            48.0,
+            4.0,
+            1.0,
+        );
+        extras.text(format_args!("240 FPS"), 4.0, 40.0, 0xFFFF_FFFF, true);
+        let big = SlabPreview::from_extras([320.0, 120.0], &extras).expect("preview built");
+        assert!(big.fills.len() >= 4);
+        assert_eq!(big.items.len(), 1);
+        assert_eq!(big.texts.len(), 1);
+
+        // A small one-line preview (tests max-scale clamping).
+        let mut small_extras = HudExtras::new();
+        small_extras.fill(0.0, 0.0, 36.0, 12.0, 0x8000_0000);
+        small_extras.text(format_args!("20 ms"), 3.0, 2.0, 0xFFFF_FFFF, false);
+        let small = SlabPreview::from_extras([36.0, 12.0], &small_extras).expect("small preview");
+
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut s = spec(&[3]);
+        s.modules[0].preview = Some(big);
+        s.modules[1].preview = Some(small);
+        // Module 2 has no preview -> keeps its styled Symbol.
+        s.modules[2].preview = None;
+
+        let mut atlas = GlyphAtlas::new(1024);
+        let sample = Text::new(
+            &fonts,
+            "240 FPS ms",
+            &UiScale::new(1600, 900),
+            12.0,
+            Weight::SEMIBOLD,
+            0.0,
+        );
+        let keys: Vec<_> = sample.line.glyphs.iter().map(|g| g.key()).collect();
+        assert!(atlas.add_many(&fonts, &keys));
+
+        for factor in [0.9, 1.0, 1.15, 1.3] {
+            for (w, h) in [(1600, 900), (1024, 768)] {
+                let scale = UiScale::sized(w, h, factor);
+                let hub = HubScreen::new(scale, &fonts, s.clone());
+                let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+                hub.draw(&mut shapes, &mut text, Some(&atlas), Some(3), Some(4));
+
+                // Only module 2 (preview == None) draws from the symbol sheet (texture 4).
+                let sym_count = shapes
+                    .shapes()
+                    .iter()
+                    .filter(|sh| sh.image.is_some_and(|i| i.texture == 4))
+                    .count();
+                assert_eq!(sym_count, 1);
+
+                // Every preview well stays inside its slab and clear of the switch.
+                for m in [0, 1] {
+                    let slab = hub.slab_rect(m);
+                    let well = hub.preview_rect(m);
+                    let inner = hub.preview_inner_rect(m);
+                    assert!(inside(slab, well), "{well:?} not inside {slab:?}");
+                    assert!(well.x + well.w < hub.switch_rect(m).x);
+                    let preview = hub.spec.modules[m].preview.as_ref().unwrap();
+                    let (ox, oy, k) = HubScreen::preview_fit(inner, preview.size);
+                    assert!(k <= PREVIEW_MAX_SCALE + 1e-6);
+                    let fitted = Rect {
+                        x: ox,
+                        y: oy,
+                        w: preview.size[0] * k,
+                        h: preview.size[1] * k,
+                    };
+                    assert!(
+                        fitted.x >= inner.x - 1e-3
+                            && fitted.y >= inner.y - 1e-3
+                            && fitted.x + fitted.w <= inner.x + inner.w + 1e-3
+                            && fitted.y + fitted.h <= inner.y + inner.h + 1e-3,
+                        "fitted {fitted:?} overflows inner {inner:?}"
+                    );
+                }
+
+                // Preview item icon is emitted inside module 0's inner box and clipped to it.
+                let icons = hub.icons();
+                assert_eq!(icons.len(), 1);
+                assert_eq!(icons[0].item, 7);
+                let inner0 = hub.preview_inner_rect(0);
+                assert!(inside(inner0, icons[0].rect));
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_a_lane_scrolls_clamps_and_suppresses_click() {
+        let (mut hub, fonts) = hub(&[9, 2]);
+        let max = hub.lane_max(0);
+        assert!(max > PITCH);
+        assert_eq!(hub.lane_max(1), 0.0);
+
+        // Small pointer jitter below threshold does NOT drag; normal slab click still opens.
+        let r0 = hub.slab_rect(0);
+        let (x0, y0) = (r0.x + 20.0, r0.y + 40.0);
+        hub.pointer(Some((x0, y0)));
+        hub.mouse_down(x0, y0);
+        hub.pointer(Some((x0 - (LANE_DRAG_THRESHOLD - 2.0), y0)));
+        assert!(!hub.dragging());
+        assert_eq!(
+            hub.mouse_up(x0 - (LANE_DRAG_THRESHOLD - 2.0), y0, &fonts),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.open(), Some(0));
+        hub.open_module(None, &fonts);
+
+        // Normal switch click with sub-threshold jitter still toggles the module.
+        let sw = hub.switch_rect(1);
+        let (sx, sy) = (sw.x + 0.5 * sw.w, sw.y + 0.5 * sw.h);
+        hub.pointer(Some((sx, sy)));
+        hub.mouse_down(sx, sy);
+        hub.pointer(Some((sx + 2.0, sy)));
+        assert_eq!(
+            hub.mouse_up(sx + 2.0, sy, &fonts),
+            Some(HubEvent::Enabled {
+                module: 1,
+                on: true
+            })
+        );
+
+        // Horizontal drag past threshold scrolls the lane 1:1 and suppresses click on release.
+        let start_x = r0.x + 120.0;
+        let start_y = r0.y + 60.0;
+        hub.pointer(Some((start_x, start_y)));
+        hub.mouse_down(start_x, start_y);
+        // Drag left by 260 units -> scroll advances by 260.
+        hub.pointer(Some((start_x - 260.0, start_y)));
+        assert!(hub.dragging());
+        assert!((hub.lane_scroll(0) - 260.0).abs() < 1e-3);
+        // While dragging, update() does not snap the lane away from the pointer.
+        hub.update(0.5);
+        assert!((hub.lane_scroll(0) - 260.0).abs() < 1e-3);
+        // Drag far past the end -> clamped to max.
+        hub.pointer(Some((start_x - 5000.0, start_y)));
+        assert_eq!(hub.lane_scroll(0), max);
+        // Drag back to 240 units and release -> click suppressed (no module opened!).
+        hub.pointer(Some((start_x - 240.0, start_y)));
+        assert_eq!(hub.mouse_up(start_x - 240.0, start_y, &fonts), None);
+        assert!(!hub.dragging());
+        assert_eq!(hub.open(), None);
+        // Settling after release snaps to the nearest slab edge (1 * PITCH = 218.0).
+        hub.update(10.0);
+        assert!((hub.lane_scroll(0) - PITCH).abs() < 1e-3);
+
+        // Dragging past 0 clamps at 0.0; Reduce Motion snaps immediately on mouse_up.
+        hub.set_reduce_motion(true);
+        let r_mid = hub.slab_rect(2);
+        hub.pointer(Some((r_mid.x + 20.0, r_mid.y + 40.0)));
+        hub.mouse_down(r_mid.x + 20.0, r_mid.y + 40.0);
+        hub.pointer(Some((r_mid.x + 500.0, r_mid.y + 40.0)));
+        assert_eq!(hub.lane_scroll(0), 0.0);
+        hub.pointer(Some((r_mid.x - 10.0, r_mid.y + 40.0)));
+        // Dragged slightly from PITCH -> PITCH + 30 -> snaps immediately back to PITCH on release.
+        assert_eq!(hub.mouse_up(r_mid.x - 10.0, r_mid.y + 40.0, &fonts), None);
+        assert!((hub.lane_scroll(0) - PITCH).abs() < 1e-3);
+
+        // Non-scrollable lane (lane 1, only 2 slabs) does not start a drag.
+        let r_short = hub.slab_rect(9);
+        hub.pointer(Some((r_short.x + 20.0, r_short.y + 40.0)));
+        hub.mouse_down(r_short.x + 20.0, r_short.y + 40.0);
+        hub.pointer(Some((r_short.x - 80.0, r_short.y + 40.0)));
+        assert!(!hub.dragging());
+        assert_eq!(hub.lane_scroll(1), 0.0);
+        hub.mouse_up(r_short.x - 80.0, r_short.y + 40.0, &fonts);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_reach_header_from_module_profile_and_settings_rows() {
+        let (mut hub, fonts) = hub(&[2]);
+        let tab = |hub: &mut HubScreen, next: bool| {
+            hub.key(
+                if next { HubKey::Next } else { HubKey::Previous },
+                true,
+                &fonts,
+            )
+        };
+
+        // 1. Module settings page: 2 rows (Show = 0, Background = 1).
+        hub.open_module(Some(0), &fonts);
+        // First Tab focuses row 0 (Show), second Tab focuses row 1 (Background).
+        tab(&mut hub, true);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
+        assert_eq!(hub.states.focused(), None);
+        tab(&mut hub, true);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+        // Tab past the last row reaches header tab 0 (Modules), then traverses header -> BACK -> row 0.
+        let expected_chrome = [0, 1, 2, 3, SEARCH, EDIT, DONE, BACK];
+        for &ctrl in &expected_chrome {
+            tab(&mut hub, true);
+            assert_eq!(hub.states.focused(), Some(ctrl), "expected chrome {ctrl}");
+            assert_eq!(hub.module_rows().unwrap().focused(), None);
+        }
+        // Tab past BACK returns cleanly to row 0.
+        tab(&mut hub, true);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
+        assert_eq!(hub.states.focused(), None);
+
+        // Shift+Tab from row 0 reaches BACK, then traverses header backwards -> last row (1).
+        for &ctrl in expected_chrome.iter().rev() {
+            tab(&mut hub, false);
+            assert_eq!(hub.states.focused(), Some(ctrl), "reverse chrome {ctrl}");
+            assert_eq!(hub.module_rows().unwrap().focused(), None);
+        }
+        tab(&mut hub, false);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+        assert_eq!(hub.states.focused(), None);
+
+        // Activating a focused header control (BACK) returns to the lanes!
+        tab(&mut hub, false); // row 0
+        tab(&mut hub, false); // BACK
+        assert_eq!(hub.states.focused(), Some(BACK));
+        hub.key(HubKey::Activate, true, &fonts);
+        assert_eq!(
+            hub.key(HubKey::Activate, false, &fonts),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.open(), None);
+
+        // With Edit HUD disabled (e.g. Title screen), Tab skips EDIT.
+        hub.set_edit_hud(false);
+        hub.open_module(Some(0), &fonts);
+        tab(&mut hub, true); // row 0
+        tab(&mut hub, true); // row 1
+        let mut visited = Vec::new();
+        for _ in 0..7 {
+            tab(&mut hub, true);
+            visited.push(hub.states.focused().unwrap());
+        }
+        assert_eq!(visited, [0, 1, 2, 3, SEARCH, DONE, BACK]);
+        hub.set_edit_hud(true);
+
+        // 2. Profile page: Tab past last row reaches header and cycles through BACK -> row 0.
+        hub.open_profile(Some(1), &fonts);
+        let last_profile_row = hub.detail.as_ref().unwrap().edge_row(false).unwrap();
+        hub.detail.as_mut().unwrap().focus(Some(last_profile_row));
+        tab(&mut hub, true);
+        assert_eq!(hub.states.focused(), Some(0));
+        assert_eq!(hub.detail.as_ref().unwrap().focused(), None);
+        // Header on Profiles tab has no SEARCH: [0, 1, 2, 3, EDIT, DONE, BACK].
+        for &ctrl in &[1, 2, 3, EDIT, DONE, BACK] {
+            tab(&mut hub, true);
+            assert_eq!(hub.states.focused(), Some(ctrl));
+        }
+        tab(&mut hub, true);
+        assert_eq!(hub.detail.as_ref().unwrap().focused(), Some(0));
+        assert_eq!(hub.states.focused(), None);
+
+        // 3. Settings tab: Tab past last row reaches header -> DONE -> row 0 (no BACK).
+        hub.show_tab(HubTab::Settings);
+        tab(&mut hub, true); // row 0 (only row in test spec)
+        assert_eq!(hub.settings().focused(), Some(0));
+        for &ctrl in &[0, 1, 2, 3, EDIT, DONE] {
+            tab(&mut hub, true);
+            assert_eq!(hub.states.focused(), Some(ctrl));
+            assert_eq!(hub.settings().focused(), None);
+        }
+        // Activating DONE from keyboard closes the window.
+        hub.key(HubKey::Activate, true, &fonts);
+        assert_eq!(
+            hub.key(HubKey::Activate, false, &fonts),
+            Some(HubEvent::Done)
+        );
+        // Tab wraps back to row 0.
+        tab(&mut hub, true);
+        assert_eq!(hub.settings().focused(), Some(0));
+    }
+
+    #[test]
+    fn set_module_notes_updates_slabs_and_open_page_without_resetting_state() {
+        let (mut hub, fonts) = hub(&[9, 1, 1, 1, 1]);
+        hub.turn_lane(0, 1.0);
+        hub.scroll_target = 36.0;
+        hub.update(10.0);
+        let (lane_before, scroll_before) = (hub.lane_scroll(0), hub.scroll);
+        hub.set_query("module 0", &fonts);
+        assert_eq!(hub.query(), "module 0");
+
+        let mut notes = vec![None; hub.spec.modules.len()];
+        notes[0] = Some("Not allowed on this server".into());
+        hub.set_module_notes(&notes, &fonts);
+        assert_eq!(hub.module_note(0), Some("Not allowed on this server"));
+        assert_eq!(hub.query(), "module 0");
+        assert_eq!(hub.tab(), HubTab::Modules);
+        // Clear search and verify browse scroll/lane positions survived intact.
+        hub.set_query("", &fonts);
+        assert_eq!(
+            (hub.lane_scroll(0), hub.scroll),
+            (lane_before, scroll_before)
+        );
+
+        // On an open module's settings page, note banner updates without losing row focus.
+        hub.open_module(Some(0), &fonts);
+        hub.detail.as_mut().unwrap().focus(Some(1));
+        assert_eq!(hub.detail_note(), Some("Not allowed on this server"));
+        notes[0] = None;
+        hub.set_module_notes(&notes, &fonts);
+        assert_eq!(hub.open(), Some(0));
+        assert_eq!(hub.detail_note(), None);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
     }
 }

@@ -3160,6 +3160,9 @@ impl Menu {
             let shift = self.shift_held();
             self.hud_editor_button(button, down, ux, uy, shift);
         }
+        if matches!(self.screen, Screen::Hub) {
+            self.hub_other_button();
+        }
         if matches!(self.screen, Screen::Container) {
             self.container_button(button, down);
         }

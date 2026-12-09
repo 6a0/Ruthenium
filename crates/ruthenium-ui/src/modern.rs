@@ -28,7 +28,10 @@ pub use accounts::{AccountView, AccountsScreen};
 pub use bed::BedScreen;
 pub use colour_picker::{ColourPicker, PickerEvent, PickerKey};
 pub use form::{Centre, Field, FormButton, FormScreen, FormSpec, TextField};
-pub use hub::{HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec};
+pub use hub::{
+    HubEvent, HubKey, HubScreen, HubSpec, HubTab, ModuleSpec, PreviewFill, PreviewImage,
+    PreviewItem, PreviewText, SlabPreview,
+};
 pub use hud_editor::{HudEditorBar, HudEditorButton};
 pub use hud_panel::{Arrange, GRID_SIZES, HudPanel, HudPanelEvent, HudPanelSpec, PanelModule};
 pub use item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};

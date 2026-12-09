@@ -38,7 +38,8 @@ use ruthenium_sim::keybinds::{Action, key_display};
 use ruthenium_ui::modern::{
     Arrange, ControlSpec, Ease, GRID_SIZES, HubEvent, HubKey, HubScreen, HubSpec, HubTab,
     HudEditorBar, HudEditorButton, HudPanel, HudPanelEvent, HudPanelSpec, Key as MenuKey,
-    ModuleSpec, PanelModule, SectionSpec, SettingSpec, SettingsEvent, ShapeList, Symbol, UiScale,
+    ModuleSpec, PanelModule, SectionSpec, SettingSpec, SettingsEvent, ShapeList, SlabPreview,
+    Symbol, UiScale,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{GlyphAtlas, TextList};
@@ -71,6 +72,24 @@ const SCANCODE_Z: u32 = 29;
 const ALT: [u32; 2] = [226, 230];
 const CTRL: [u32; 2] = [224, 228];
 const SHIFT: [u32; 2] = [225, 229];
+
+/// Whether `scancode` is one of SDL's modifier keys (Left/Right Ctrl, Shift, Alt, GUI).
+/// When Ruthenium Options or the HUD editor is bound to a modifier key (by default Right
+/// Shift), holding it for chords like Shift+wheel or Shift+Tab must not close the window;
+/// only a solo tap (press + release with no other key, wheel, click, or text) closes it.
+fn is_modifier_scancode(scancode: u32) -> bool {
+    (224..=231).contains(&scancode)
+}
+
+/// Measures text at [`HubScreen`]'s preview scale so module previews lay out their boxes
+/// for the exact Nunito glyphs rendered on each slab.
+struct PreviewMeasure<'a>(&'a ruthenium_ui::text::Fonts);
+
+impl ruthenium_mods::Measure for PreviewMeasure<'_> {
+    fn width(&self, text: &str) -> f32 {
+        HubScreen::preview_measure(self.0, text)
+    }
+}
 
 /// How near, in pixels, a dragged module's lines come to another's before they meet.
 const SNAP_PIXELS: f32 = 8.0;
@@ -189,6 +208,14 @@ pub(super) struct Mods {
     editor_text: Option<ModuleState>,
     /// Ruthenium Options, while it is open.
     hub: Option<HubScreen>,
+    /// A modifier-only close binding (such as Right Shift) pressed while Ruthenium Options
+    /// is open, awaiting an uninterrupted release to close it.
+    hub_close_armed: Option<u32>,
+    /// A modifier-only close binding pressed while the HUD editor is open, awaiting an
+    /// uninterrupted release to close it.
+    editor_close_armed: Option<u32>,
+    /// The server policy and `reducedDebugInfo` flag that the open `hub` currently shows.
+    hub_policy_seen: Option<(std::sync::Arc<ServerPolicy>, bool)>,
     /// Its key opened it from the world (not its button on the Game Menu): it closes
     /// into the world.
     hub_over_world: bool,
@@ -272,6 +299,9 @@ impl Mods {
             gui: [1.0, 1.0],
             editor_text: None,
             hub: None,
+            hub_close_armed: None,
+            editor_close_armed: None,
+            hub_policy_seen: None,
             hub_over_world: false,
             hub_from_title: false,
             hub_query: String::new(),
@@ -549,6 +579,7 @@ fn crowd(spec: &mut HubSpec) {
             name: format!("Module {}", k + 1),
             id: format!("stand_in_{}", k + 1),
             symbol: Symbol::ALL[k % Symbol::ALL.len()],
+            preview: None,
             about: "A stand-in to see the window full".into(),
             category: k % categories,
             enabled: k % 5 == 0,
@@ -732,6 +763,8 @@ impl Menu {
     /// The window lost the focus: a module held goes back where it was picked up.
     pub(super) fn mods_cancel(&mut self) {
         let m = &mut self.mods;
+        m.hub_close_armed = None;
+        m.editor_close_armed = None;
         m.editor.cancel(&mut m.profile);
         if let Some(bar) = &mut m.bar {
             bar.states.cancel();
@@ -797,14 +830,197 @@ impl Menu {
         self.mods.names = names;
     }
 
+    /// Whether the current session's server has `reducedDebugInfo` enabled.
+    fn reduced_debug_info(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.scene().frame().is_some_and(|f| f.hud.reduced_debug_info))
+    }
+
+    /// Builds a scaled/clipped slab preview for HUD module `i` using live context where
+    /// available and sample data (`HudCtx::preview`) otherwise. Non-HUD modules return `None`.
+    pub(super) fn module_preview(&self, i: usize) -> Option<SlabPreview> {
+        let module = *MODULES.get(i)?;
+        if !module.on_hud() {
+            return None;
+        }
+        let state = self.mods.profile.state(i);
+        let frame = self.session.as_ref().and_then(|s| s.scene().frame());
+        let local = ruthenium_platform::local_now();
+        let clock = local.map(|t| LocalTime {
+            year: t.year,
+            month: t.month,
+            day: t.day,
+            weekday: t.weekday,
+            hour: t.hour,
+            minute: t.minute,
+            second: t.second,
+        });
+        let utc_offset = self
+            .mods
+            .utc_offset
+            .map_or_else(|| local.map_or(0, |t| t.utc_offset), |(_, o)| o);
+        let joined = (!self.leaving && !self.server_address.is_empty()).then_some(JoinedServer {
+            name: &self.server_name,
+            address: &self.server_address,
+        });
+        let biome = frame.as_ref().and_then(|f| {
+            let id = f.hud.biome?;
+            Some(f.environment.biomes.get(usize::from(id))?.id.as_str())
+        });
+        let place = frame.as_ref().map(|f| Whereabouts {
+            position: f.player.position,
+            yaw: f.player.y_rot,
+            biome: biome.and(self.mods.biome.as_ref().map(|(_, name)| name.as_str())),
+        });
+        let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
+            f.hud
+                .effects
+                .iter()
+                .map(|&effect| StatusEffect {
+                    effect,
+                    name: self
+                        .mods
+                        .effects_names
+                        .iter()
+                        .find(|(id, amp, _)| (*id, *amp) == (effect.id, effect.amplifier))
+                        .map_or("", |(.., n)| n.as_str()),
+                })
+                .collect()
+        });
+        let equipment = frame.as_ref().map(|f| {
+            let h = &f.hud;
+            let selected = usize::try_from(h.selected).unwrap_or(0).min(8);
+            Equipment {
+                armour: [&h.armour[0], &h.armour[1], &h.armour[2], &h.armour[3]],
+                hands: [&h.slots[selected], &h.slots[ruthenium_sim::hud::OFF_HAND]],
+                held_counts: h.held_counts,
+            }
+        });
+        let keys = self.game.mod_keys();
+        let toggles = frame.as_ref().map(|f| {
+            let (sprint_toggle, sneak_toggle) = self.game.toggle_modes();
+            ruthenium_mods::ToggleState {
+                sprint_toggle,
+                sneak_toggle,
+                sprint_active: keys.sprint,
+                sneak_active: keys.sneak,
+                sprinting: f.player.sprinting,
+                sneaking: f.player.pose == ruthenium_sim::player::Pose::Crouching,
+                flying: f.player.flying,
+            }
+        });
+        let playtime = self
+            .mods
+            .playtime_since
+            .filter(|(known, _)| *known == self.packs.session_number)
+            .map(|(_, start)| start.elapsed());
+        let cx = HudCtx {
+            fps: self.mods.fps,
+            ping: frame.as_ref().and_then(|f| f.hud.ping),
+            keys,
+            key_names: &self.mods.names,
+            place,
+            zoom: self.mods.zoom.shown(),
+            clock,
+            clock_locale: clock_locale(ruthenium_platform::clock_locale()),
+            joined,
+            playtime,
+            playtime_all: None,
+            server_icon: None,
+            // Leave trackpad None so Mouse Movement always displays its sample dot & trail.
+            trackpad: None,
+            effects: &effects,
+            tick_rate: frame.as_ref().map_or(20.0, |f| f.hud.tick_rate),
+            partial_tick: 0.0,
+            equipment,
+            cooldowns: frame
+                .as_ref()
+                .map_or(&[][..], |f| f.hud.active_cooldowns.as_slice()),
+            kit: frame.as_ref().map(|f| f.hud.kit.as_slice()),
+            toggles,
+            nourishment: frame
+                .as_ref()
+                .filter(|f| f.hud.survival && !f.hud.vehicle_hearts)
+                .map(|f| ruthenium_mods::Nourishment {
+                    food: f.hud.food,
+                    saturation: f.hud.saturation,
+                }),
+            hits: frame.as_ref().map(|f| ruthenium_mods::Hits {
+                log: f.hud.hits,
+                ticks: f.hud.ticks,
+            }),
+            preview: true,
+            // Default PartsShown so interface modules always render their sample sketches.
+            hud_parts: Default::default(),
+            utc_offset,
+            memory: None,
+            tps: frame.as_ref().map(|f| f.hud.tps),
+            precise_ping: frame.as_ref().and_then(|f| f.hud.precise_ping),
+            packs: (!self.leaving && self.session.is_some())
+                .then_some(self.packs.readout_names.as_slice()),
+            local_packs: if self.leaving {
+                &[]
+            } else {
+                self.packs.readout_local.as_slice()
+            },
+        };
+        let mut out = ruthenium_ui::hud::HudExtras::new();
+        let size = ruthenium_mods::draw_preview(
+            module,
+            &cx,
+            &state.values,
+            &PreviewMeasure(&self.fonts),
+            &mut out,
+        )?;
+        SlabPreview::from_extras(size, &out)
+    }
+
+    /// Recomputes every module's policy note and updates the open Ruthenium Options window
+    /// in place without resetting scrolling, active tab, search query, or row focus.
+    fn refresh_hub_notes(&mut self, reduced_debug_info: bool) {
+        if self.mods.hub.is_none() {
+            return;
+        }
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info,
+            server: &self.mods.server,
+        };
+        let notes: Vec<Option<String>> = MODULES
+            .iter()
+            .enumerate()
+            .map(|(i, module)| {
+                let state = self.mods.profile.state(i);
+                ruthenium_mods::module_note(*module, &state.values, &gate)
+            })
+            .collect();
+        if let Some(hub) = &mut self.mods.hub {
+            hub.set_module_notes(&notes, &self.fonts);
+        }
+        self.mods.hub_policy_seen = Some((self.mods.server.clone(), reduced_debug_info));
+    }
+
+    /// Live-updates the open Ruthenium Options window whenever the server policy or
+    /// `reducedDebugInfo` changes.
+    pub(super) fn sync_hub_policy(&mut self) {
+        if self.mods.hub.is_none() {
+            return;
+        }
+        let reduced_debug_info = self.reduced_debug_info();
+        let same = self.mods.hub_policy_seen.as_ref().is_some_and(|(s, r)| {
+            std::sync::Arc::ptr_eq(s, &self.mods.server) && *r == reduced_debug_info
+        });
+        if !same {
+            self.refresh_hub_notes(reduced_debug_info);
+        }
+    }
+
     /// What Ruthenium Options shows: every module under its category, as the profile
     /// has it and with what keeps it hidden on this server; the settings that are not
     /// a module's; and what this is.
     pub(super) fn hub_spec(&self) -> HubSpec {
-        let reduced_debug_info = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.scene().frame().is_some_and(|f| f.hud.reduced_debug_info));
+        let reduced_debug_info = self.reduced_debug_info();
         let gate = Gate {
             hud_hidden: false,
             reduced_debug_info,
@@ -820,6 +1036,7 @@ impl Menu {
                     name: module.name().into(),
                     id: module.id().into(),
                     symbol: module.symbol(),
+                    preview: self.module_preview(i),
                     about: module.about().into(),
                     category: Category::ALL
                         .iter()
@@ -983,8 +1200,11 @@ impl Menu {
             HubView::Module(m) => hub.open_module(Some(m), &self.fonts),
             HubView::Profiles => hub.show_tab(HubTab::Profiles),
         }
+        let reduced_debug_info = self.reduced_debug_info();
         self.transition.change_screen();
         self.mods.hub = Some(hub);
+        self.mods.hub_close_armed = None;
+        self.mods.hub_policy_seen = Some((self.mods.server.clone(), reduced_debug_info));
         self.mods.hub_over_world = false;
         self.screen = Screen::Hub;
     }
@@ -1008,6 +1228,8 @@ impl Menu {
     /// Ruthenium Options is put away (it closed, or another screen took its place), and
     /// the profile saved.
     pub(super) fn hub_gone(&mut self) {
+        self.mods.hub_close_armed = None;
+        self.mods.hub_policy_seen = None;
         // (A colour picker open as it goes: its colour counts as picked.)
         let used = self.mods.hub.as_mut().and_then(HubScreen::close_picker);
         if let Some(HubEvent::ColourUsed(c)) = used {
@@ -1062,6 +1284,12 @@ impl Menu {
                 let value = value.min(def.kind.values().saturating_sub(1));
                 self.mods.profile.state_mut(module).values[setting] = value;
                 self.mods.changed = Some(Instant::now());
+                let preview = self.module_preview(module);
+                if let Some(hub) = &mut self.mods.hub {
+                    hub.set_module_preview(module, preview, &self.fonts);
+                }
+                let reduced_debug_info = self.reduced_debug_info();
+                self.refresh_hub_notes(reduced_debug_info);
             }
             HubEvent::EditHud | HubEvent::Setting(SettingsEvent::Pressed { setting: EDIT_ROW })
                 if !self.mods.hub_from_title =>
@@ -1098,12 +1326,24 @@ impl Menu {
         shortcut: bool,
         clipboard: &dyn super::Clipboard,
     ) {
-        // Its own key closes it, whatever shows in it.
+        // Its own key closes it, whatever shows in it. When bound to a modifier key
+        // (Right Shift by default), arm on down and close on release only if no other
+        // key, wheel, click, or text arrived in between — so Right Shift+wheel,
+        // Right Shift+Tab, and uppercase typing keep the window open.
         if self.options_key(scancode) {
-            if down && !repeat {
+            if is_modifier_scancode(scancode) {
+                if down && !repeat {
+                    self.mods.hub_close_armed = Some(scancode);
+                } else if !down && self.mods.hub_close_armed.take() == Some(scancode) {
+                    self.close_hub();
+                }
+            } else if down && !repeat {
                 self.close_hub();
             }
             return;
+        }
+        if down {
+            self.mods.hub_close_armed = None;
         }
         // (A script's keys come without the shortcut flag: Control held counts too.)
         let shortcut = shortcut || self.held_any(&CTRL);
@@ -1164,6 +1404,7 @@ impl Menu {
     /// The left button went down or up on Ruthenium Options, the pointer at `(ux, uy)`
     /// in UI units.
     pub(super) fn hub_button(&mut self, down: bool, ux: f32, uy: f32) {
+        self.mods.hub_close_armed = None;
         let shift = self.held_any(&SHIFT);
         let Some(hub) = &mut self.mods.hub else {
             return;
@@ -1181,8 +1422,15 @@ impl Menu {
         }
     }
 
+    /// Another mouse button went down or up on Ruthenium Options: cancels a pending
+    /// modifier-only close tap (e.g. Right Shift + right-click).
+    pub(super) fn hub_other_button(&mut self) {
+        self.mods.hub_close_armed = None;
+    }
+
     /// Typed text on Ruthenium Options: for a picker's field or the search.
     pub(super) fn hub_text(&mut self, text: &str) {
+        self.mods.hub_close_armed = None;
         let e = self
             .mods
             .hub
@@ -1202,6 +1450,7 @@ impl Menu {
 
     /// The wheel on Ruthenium Options: `notches` up, `sideways` to the right.
     pub(super) fn hub_wheel(&mut self, notches: f32, sideways: f32) {
+        self.mods.hub_close_armed = None;
         let shift = self.held_any(&SHIFT);
         if let Some(hub) = &mut self.mods.hub {
             hub.wheel(notches, sideways, shift);
@@ -1276,6 +1525,7 @@ impl Menu {
         m.context = None;
         m.bar_fade = Ease { value: 1.0 };
         m.editor_text = None;
+        m.editor_close_armed = None;
         m.wheel = 0.0;
         self.screen = Screen::HudEditor;
     }
@@ -1339,6 +1589,7 @@ impl Menu {
         m.panel_pressed = false;
         m.context = None;
         m.editor_text = None;
+        m.editor_close_armed = None;
         m.save();
     }
 
@@ -1397,6 +1648,17 @@ impl Menu {
         shortcut: bool,
     ) {
         let own_key = self.options_key(scancode) || self.hud_editor_key_is(scancode);
+        if own_key && is_modifier_scancode(scancode) {
+            if down && !repeat {
+                self.mods.editor_close_armed = Some(scancode);
+            } else if !down && self.mods.editor_close_armed.take() == Some(scancode) {
+                self.close_hud_editor();
+            }
+            return;
+        }
+        if down && !own_key {
+            self.mods.editor_close_armed = None;
+        }
         if !own_key && self.hud_editor_menu_key(scancode, down, repeat, shift) {
             return;
         }
@@ -1620,6 +1882,7 @@ impl Menu {
     /// pointer (else the selected ones) grows or shrinks a step a notch, a finer one with
     /// Control.
     pub(super) fn hud_editor_wheel(&mut self, notches: f32) {
+        self.mods.editor_close_armed = None;
         // (The menu goes, and the wheel does nothing else.)
         if self.mods.context.take().is_some() {
             return;
@@ -1665,6 +1928,7 @@ impl Menu {
         uy: f32,
         shift: bool,
     ) {
+        self.mods.editor_close_armed = None;
         if button == 1 && self.hud_editor_menu_button(down, ux, uy) {
             return;
         }
@@ -1736,6 +2000,7 @@ impl Menu {
 
     /// Typed text in the editor: for the panel's search or a colour picker's hex field.
     pub(super) fn hud_editor_text(&mut self, text: &str) {
+        self.mods.editor_close_armed = None;
         let e = self
             .mods
             .panel
@@ -1869,6 +2134,7 @@ impl Menu {
     /// and a module held follows the pointer. Returns the screen the modules stand on.
     fn mods_before_frame(&mut self, pixel_size: (u32, u32), window_size: (u32, u32)) -> View {
         self.profile_for_server();
+        self.sync_hub_policy();
         let held = self.held_item();
         if let Some(hub) = &mut self.mods.hub {
             hub.set_held_item(held);
@@ -1924,16 +2190,24 @@ impl Menu {
         window_size: (u32, u32),
     ) {
         let view = self.mods_before_frame(pixel_size, window_size);
-        let Some(session) = &self.session else {
+        if let Some(session) = &self.session {
+            if let Some(f) = session.scene().frame()
+                && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
+            {
+                self.mods.server = f.hud.server_policy.clone();
+            }
+            self.sync_hub_policy();
+        } else {
             self.mods.server_icon.forget(renderer);
-            self.mods.server = Default::default();
+            if *self.mods.server != ServerPolicy::default() {
+                self.mods.server = Default::default();
+            }
+            self.sync_hub_policy();
+            return;
+        }
+        let Some(session) = &self.session else {
             return;
         };
-        if let Some(f) = session.scene().frame()
-            && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
-        {
-            self.mods.server = f.hud.server_policy.clone();
-        }
         let item_physics = view_mods::item_physics_on(
             &self.mods.profile,
             &Gate {
@@ -4784,5 +5058,335 @@ mod tests {
         run_script(&mut h, "ctrl+a@10 type=fps@0");
         let hub = h.mods.hub.as_ref().expect("hub open");
         assert_eq!(hub.query(), "fps");
+    }
+
+    #[test]
+    fn right_shift_chords_keep_options_open_while_solo_tap_closes() {
+        let mut m = menu();
+        // Open Ruthenium Options from the world with Right Shift down; releasing that
+        // opening press must NOT immediately close the window.
+        m.key(SCANCODE_RIGHT_SHIFT, true, false, true, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub) && m.mods.hub_over_world);
+        m.key(
+            SCANCODE_RIGHT_SHIFT,
+            false,
+            false,
+            false,
+            false,
+            &NoClipboard,
+        );
+        assert!(matches!(m.screen, Screen::Hub));
+
+        // Find a category lane that scrolls (Interface has 7+ modules, or open Crowd).
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Crowd);
+        m.mods.hub_over_world = true;
+        let slab0 = m.mods.hub.as_ref().unwrap().slab_rect(0);
+        let pointer = (slab0.x + 20.0, slab0.y + 40.0);
+        m.mods.hub.as_mut().unwrap().pointer(Some(pointer));
+        assert_eq!(m.mods.hub.as_ref().unwrap().lane_scroll(0), 0.0);
+
+        // 1. Hold Right Shift + wheel -> turns the lane; releasing Right Shift keeps Hub open!
+        m.key(SCANCODE_RIGHT_SHIFT, true, false, true, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub));
+        // Key repeats while holding Right Shift must not close the window either.
+        m.key(SCANCODE_RIGHT_SHIFT, true, true, true, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub));
+        m.wheel(-1.0, (0.0, -1.0));
+        m.mods.hub.as_mut().unwrap().update(10.0);
+        let after_rshift = m.mods.hub.as_ref().unwrap().lane_scroll(0);
+        assert!(after_rshift > 0.0, "Right Shift+wheel should turn the lane");
+        m.key(
+            SCANCODE_RIGHT_SHIFT,
+            false,
+            false,
+            false,
+            false,
+            &NoClipboard,
+        );
+        assert!(
+            matches!(m.screen, Screen::Hub),
+            "releasing Right Shift after Shift+wheel must keep window open"
+        );
+
+        // 2. Hold Left Shift + wheel -> also turns the lane!
+        m.key(SHIFT[0], true, false, true, false, &NoClipboard);
+        m.wheel(-1.0, (0.0, -1.0));
+        m.mods.hub.as_mut().unwrap().update(10.0);
+        assert!(m.mods.hub.as_ref().unwrap().lane_scroll(0) > after_rshift);
+        m.key(SHIFT[0], false, false, false, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub));
+
+        // 3. Hold Right Shift + Tab (Shift+Tab) -> keeps window open on release!
+        m.key(SCANCODE_RIGHT_SHIFT, true, false, true, false, &NoClipboard);
+        m.key(SCANCODE_TAB, true, false, true, false, &NoClipboard);
+        m.key(SCANCODE_TAB, false, false, true, false, &NoClipboard);
+        m.key(
+            SCANCODE_RIGHT_SHIFT,
+            false,
+            false,
+            false,
+            false,
+            &NoClipboard,
+        );
+        assert!(matches!(m.screen, Screen::Hub));
+
+        // 4. Solo Right Shift tap (with repeats ignored) cleanly closes into the world.
+        m.key(SCANCODE_RIGHT_SHIFT, true, false, true, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub));
+        m.key(SCANCODE_RIGHT_SHIFT, true, true, true, false, &NoClipboard);
+        assert!(matches!(m.screen, Screen::Hub));
+        m.key(
+            SCANCODE_RIGHT_SHIFT,
+            false,
+            false,
+            false,
+            false,
+            &NoClipboard,
+        );
+        assert!(matches!(m.screen, Screen::Game) && m.mods.hub.is_none());
+
+        // 5. Same care in HUD Editor: Right Shift + arrow nudge stays open; solo tap closes.
+        m.open_hud_editor();
+        let fps = by_id("fps").unwrap();
+        m.mods.profile.state_mut(fps).enabled = true;
+        frame(&mut m);
+        m.mods.editor.select(&[fps]);
+        let before_x = m.mods.profile.state(fps).placement.offset[0];
+        m.key(SCANCODE_RIGHT_SHIFT, true, false, true, false, &NoClipboard);
+        m.key(SCANCODE_RIGHT, true, false, true, false, &NoClipboard);
+        m.key(SCANCODE_RIGHT, false, false, true, false, &NoClipboard);
+        m.key(
+            SCANCODE_RIGHT_SHIFT,
+            false,
+            false,
+            false,
+            false,
+            &NoClipboard,
+        );
+        assert!(matches!(m.screen, Screen::HudEditor));
+        assert!(m.mods.profile.state(fps).placement.offset[0] > before_x);
+        // Solo Right Shift tap closes HUD Editor.
+        key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
+        assert!(matches!(m.screen, Screen::Game));
+    }
+
+    #[test]
+    fn hud_modules_render_scaled_previews_and_non_hud_keep_symbols() {
+        let mut m = menu();
+        m.set_fps(144.0, 110.0);
+        let spec = m.hub_spec();
+        assert_eq!(spec.modules.len(), MODULES.len());
+
+        let mut with_preview = 0;
+        let mut without_preview = 0;
+        for (i, module) in MODULES.iter().enumerate() {
+            let preview = &spec.modules[i].preview;
+            if module.on_hud() {
+                let p = preview
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("HUD module {} should have a preview", module.id()));
+                assert!(p.size[0] > 0.0 && p.size[1] > 0.0, "{}", module.id());
+                assert!(
+                    !p.fills.is_empty()
+                        || !p.texts.is_empty()
+                        || !p.items.is_empty()
+                        || !p.images.is_empty(),
+                    "{}",
+                    module.id()
+                );
+                with_preview += 1;
+            } else {
+                assert!(
+                    preview.is_none(),
+                    "non-HUD module {} should keep its symbol",
+                    module.id()
+                );
+                without_preview += 1;
+            }
+        }
+        assert!(with_preview > 15 && without_preview > 5);
+
+        // Across menu sizes and resolutions, every preview well stays inside its slab
+        // and no text is cut off.
+        for factor in [0.9, 1.0, 1.15, 1.3] {
+            for (w, h) in [(1600, 900), (1024, 768)] {
+                let scale = UiScale::sized(w, h, factor);
+                let hub = HubScreen::new(scale, &m.fonts, spec.clone());
+                assert!(hub.cut_off().is_empty(), "{:?}", hub.cut_off());
+                for (i, module) in MODULES.iter().enumerate() {
+                    let slab = hub.slab_rect(i);
+                    let well = hub.preview_rect(i);
+                    assert!(
+                        well.x >= slab.x
+                            && well.y >= slab.y
+                            && well.x + well.w <= slab.x + slab.w
+                            && well.y + well.h <= slab.y + slab.h
+                            && well.x + well.w < hub.switch_rect(i).x,
+                        "preview well out of bounds for {}",
+                        module.id()
+                    );
+                }
+                let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+                hub.draw(&mut shapes, &mut text, None, Some(3), Some(4));
+                assert!(!shapes.shapes().is_empty());
+            }
+        }
+
+        // Changing a module's setting while Hub is open refreshes its slab preview live.
+        let fps = by_id("fps").unwrap();
+        let lows_idx = MODULES[fps]
+            .settings()
+            .iter()
+            .position(|s| s.key == "lows")
+            .unwrap();
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Modules);
+        let before = m.module_preview(fps).unwrap();
+        assert_eq!(before.texts[0].text, "144 FPS");
+        m.hub_event(HubEvent::ModuleSetting {
+            module: fps,
+            setting: lows_idx,
+            value: 1,
+        });
+        let after = m.module_preview(fps).unwrap();
+        assert!(after.texts[0].text.contains("1%"), "{:?}", after.texts);
+    }
+
+    #[test]
+    fn server_policy_changes_live_update_open_ruthenium_options() {
+        let mut m = menu();
+        let zoom = by_id("zoom").unwrap();
+        let ping = by_id("ping").unwrap();
+        let ping_mode = MODULES[ping]
+            .settings()
+            .iter()
+            .position(|s| s.key == "mode")
+            .unwrap();
+
+        // 1. Open on Modules lanes with an active search query: policy change updates
+        // Zoom's slab note without resetting search query or tab.
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Modules);
+        m.mods.hub.as_mut().unwrap().set_query("zoom", &m.fonts);
+        assert_eq!(m.mods.hub.as_ref().unwrap().module_note(zoom), None);
+
+        m.mods.server = std::sync::Arc::new(ServerPolicy::disabling(&["zoom"]));
+        m.mods_before_frame(SIZE, SIZE);
+        {
+            let hub = m.mods.hub.as_ref().unwrap();
+            assert_eq!(hub.tab(), HubTab::Modules);
+            assert_eq!(hub.query(), "zoom");
+            assert_eq!(hub.module_note(zoom), Some("Not allowed on this server"));
+        }
+
+        // Policy reset clears the note live.
+        m.mods.server = std::sync::Arc::new(ServerPolicy::default());
+        m.mods_before_frame(SIZE, SIZE);
+        assert_eq!(m.mods.hub.as_ref().unwrap().module_note(zoom), None);
+        assert_eq!(m.mods.hub.as_ref().unwrap().query(), "zoom");
+
+        // 2. Open Zoom's settings page and focus a row: policy change updates the notice
+        // banner live without losing row focus or leaving the page.
+        m.mods
+            .hub
+            .as_mut()
+            .unwrap()
+            .open_module(Some(zoom), &m.fonts);
+        key(&mut m, SCANCODE_DOWN, false, false);
+        key(&mut m, SCANCODE_DOWN, false, false);
+        assert_eq!(
+            m.mods
+                .hub
+                .as_ref()
+                .unwrap()
+                .module_rows()
+                .unwrap()
+                .focused(),
+            Some(1)
+        );
+        assert_eq!(m.mods.hub.as_ref().unwrap().detail_note(), None);
+
+        m.mods.server = std::sync::Arc::new(ServerPolicy::disabling(&["zoom"]));
+        m.mods_before_frame(SIZE, SIZE);
+        {
+            let hub = m.mods.hub.as_ref().unwrap();
+            assert_eq!(hub.open(), Some(zoom));
+            assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+            assert_eq!(hub.detail_note(), Some("Not allowed on this server"));
+            assert_eq!(hub.module_note(zoom), Some("Not allowed on this server"));
+        }
+
+        // 3. Open Ping's settings page in Precise mode: disabling `precise_ping` updates
+        // the notice banner and slab live while keeping row focus; toggling Mode updates
+        // the notice immediately too.
+        m.mods.server = std::sync::Arc::new(ServerPolicy::default());
+        m.mods_before_frame(SIZE, SIZE);
+        m.mods
+            .hub
+            .as_mut()
+            .unwrap()
+            .open_module(Some(ping), &m.fonts);
+        m.hub_event(HubEvent::ModuleSetting {
+            module: ping,
+            setting: ping_mode,
+            value: 1,
+        });
+        key(&mut m, SCANCODE_DOWN, false, false);
+        assert_eq!(
+            m.mods
+                .hub
+                .as_ref()
+                .unwrap()
+                .module_rows()
+                .unwrap()
+                .focused(),
+            Some(0)
+        );
+        assert_eq!(m.mods.hub.as_ref().unwrap().detail_note(), None);
+
+        m.mods.server = std::sync::Arc::new(ServerPolicy::disabling(&["precise_ping"]));
+        m.mods_before_frame(SIZE, SIZE);
+        {
+            let hub = m.mods.hub.as_ref().unwrap();
+            assert_eq!(hub.open(), Some(ping));
+            assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
+            assert_eq!(
+                hub.detail_note(),
+                Some("Precise mode not allowed on this server")
+            );
+            assert_eq!(
+                hub.module_note(ping),
+                Some("Precise mode not allowed on this server")
+            );
+        }
+
+        // Switching Mode back to Player List while policy still disallows precise_ping
+        // clears the notice; switching back to Precise restores it.
+        m.hub_event(HubEvent::ModuleSetting {
+            module: ping,
+            setting: ping_mode,
+            value: 0,
+        });
+        assert_eq!(m.mods.hub.as_ref().unwrap().detail_note(), None);
+        m.hub_event(HubEvent::ModuleSetting {
+            module: ping,
+            setting: ping_mode,
+            value: 1,
+        });
+        assert_eq!(
+            m.mods.hub.as_ref().unwrap().detail_note(),
+            Some("Precise mode not allowed on this server")
+        );
+
+        // Server allows precise_ping again: notice clears while keeping focus on Ping.
+        m.mods.server = std::sync::Arc::new(ServerPolicy::default());
+        m.mods_before_frame(SIZE, SIZE);
+        {
+            let hub = m.mods.hub.as_ref().unwrap();
+            assert_eq!(hub.open(), Some(ping));
+            assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
+            assert_eq!(hub.detail_note(), None);
+        }
     }
 }

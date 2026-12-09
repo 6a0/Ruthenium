@@ -36,7 +36,7 @@ pub use module::Hits;
 pub use module::{
     Category, DataReq, Equipment, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind,
     MODULES, Measure, Nourishment, Painter, Policy, ServerPolicy, SettingDef, StatusEffect,
-    ToggleState, Whereabouts,
+    ToggleState, Whereabouts, draw_preview,
 };
 pub use module::{ClockLocale, DateOrder, JoinedServer, LocalTime, search_modules};
 pub use module::{ShownWhen, module_conditions, module_note, setting_conditions, setting_shown};
