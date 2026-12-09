@@ -539,7 +539,7 @@ fn an_items_tooltip_shows_container_preview_while_it_is_on() {
             slots,
             columns: 9,
             lines: 1..2,
-            more: None,
+            ..Default::default()
         })),
         ..Default::default()
     });
@@ -570,7 +570,7 @@ fn an_items_tooltip_shows_container_preview_while_it_is_on() {
     };
     // Off: the game's lines alone; on: a row of nine slots, the stone in one.
     assert_eq!(slots_drawn(None), (0, 0));
-    let on = crate::hud::ContainerPreviewStyle { lines: false };
+    let on = crate::hud::ContainerPreviewStyle::default();
     assert_eq!(slots_drawn(Some(on)), (9, 1));
 }
 

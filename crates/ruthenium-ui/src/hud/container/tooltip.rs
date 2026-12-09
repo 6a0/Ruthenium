@@ -111,6 +111,29 @@ fn arrange(sizes: &[(i32, i32)]) -> ((i32, i32), Vec<i32>) {
     ((w, h), tops)
 }
 
+/// How Container Preview's Tint by Dye colours a dyed shulker box's slots: the slot's
+/// sprite multiplied by its dye's `textureDiffuseColor` brought halfway to white. The
+/// dye at full strength would leave a black, blue or brown box's slots almost black
+/// (the sprite's grey 0x8B times the black dye's 0x1D is 0x10), its bevel and dark items
+/// lost in them; halfway keeps every slot at least half its own grey, so what it holds
+/// reads as in a window, while the colour still names the box.
+fn dye_tint(dye: u32) -> u32 {
+    let half = |shift: u32| (255 + ((dye >> shift) & 0xFF)).div_ceil(2) << shift;
+    0xFF00_0000 | half(16) | half(8) | half(0)
+}
+
+/// How Container Preview's Compact mode writes a merged stack's count where the game's
+/// number would not fit a slot: up to three digits (18 units, a slot's width) as the
+/// game writes counts; from a thousand, thousands with one decimal, rounded down so it
+/// never says more than there is ("1.7k" for 1728, "12k" past ten thousand).
+fn short_count(n: i32) -> Option<String> {
+    match n {
+        ..1000 => None,
+        1000..10_000 => Some(format!("{}.{}k", n / 1000, n % 1000 / 100)),
+        _ => Some(format!("{}k", n / 1000)),
+    }
+}
+
 /// How large Container Preview's slots are in a tooltip: a row of `columns` each
 /// slot's height, and two units under them, as under a line.
 fn slots_size(slots: usize, columns: usize) -> (i32, i32) {
@@ -271,13 +294,22 @@ impl HudLayout {
             .filter(|(i, _)| preview.lines || !contents.lines.contains(i))
             .map(|(_, l)| Part::Line(line(l)))
             .collect();
+        let (grid, more) = if preview.compact {
+            (&contents.merged, &contents.merged_more)
+        } else {
+            (&contents.slots, &contents.more)
+        };
         // (`setTooltipForNextFrame` puts a tooltip's picture second, under the name.)
         let at = parts.len().min(1);
         parts.insert(at, Part::Slots);
-        if let Some(more) = &contents.more {
+        if let Some(more) = more {
             parts.insert(at + 1, Part::Line(line(more)));
         }
-        let slots = slots_size(contents.slots.len(), contents.columns);
+        let slots = slots_size(grid.len(), contents.columns);
+        let slot_colour = match contents.dye {
+            Some(dye) if preview.tint => dye_tint(dye),
+            _ => WHITE,
+        };
         let sizes: Vec<(i32, i32)> = (parts.iter())
             .map(|p| match p {
                 Part::Line(l) => (l.width, LINE),
@@ -302,16 +334,30 @@ impl HudLayout {
             match part {
                 Part::Line(l) => self.styled(l, [0, 0], 1, x, y + top, WHITE, true),
                 Part::Slots => {
-                    for (i, stack) in contents.slots.iter().enumerate() {
+                    for (i, stack) in grid.iter().enumerate() {
                         let column = (i % contents.columns.max(1)) as i32;
                         let row = (i / contents.columns.max(1)) as i32;
                         let (sx, sy) = (x + column * SLOT, y + top + row * SLOT);
                         self.under
-                            .blit(&s.slot, sprites.texture, sx, sy, SLOT, SLOT, WHITE);
-                        if !stack.is_empty() {
-                            self.decorations(font, stack, sx + 1, sy + 1, None, 0.0);
-                            self.item(stacks, stack.clone(), sx + 1, sy + 1, 0.0);
+                            .blit(&s.slot, sprites.texture, sx, sy, SLOT, SLOT, slot_colour);
+                        if stack.is_empty() {
+                            continue;
                         }
+                        match short_count(stack.count) {
+                            None => self.decorations(font, stack, sx + 1, sy + 1, None, 0.0),
+                            Some(count) => {
+                                // The bars as the game's; the count where it writes it.
+                                let one = Stack {
+                                    count: 1,
+                                    ..stack.clone()
+                                };
+                                self.decorations(font, &one, sx + 1, sy + 1, None, 0.0);
+                                let width = super::super::text_width(font, &count);
+                                let (cx, cy) = (sx + 1 + 19 - 2 - width, sy + 1 + 6 + 3);
+                                self.text(format_args!("{count}"), cx, cy, WHITE, true);
+                            }
+                        }
+                        self.item(stacks, stack.clone(), sx + 1, sy + 1, 0.0);
                     }
                 }
             }
@@ -455,6 +501,30 @@ mod tests {
         assert_eq!(
             arrange(&[(30, LINE), slots_size(5, 5)]),
             ((90, 30), vec![0, 12])
+        );
+    }
+
+    #[test]
+    fn container_preview_tints_gently_and_shortens_large_counts() {
+        // Halfway to white: white stays white, black a mid grey.
+        assert_eq!(dye_tint(0xFFFFFF), 0xFFFF_FFFF);
+        assert_eq!(dye_tint(0x1D1D21), 0xFF8E_8E90);
+        assert_eq!(dye_tint(0x3C44AA), 0xFF9E_A2D5);
+        // Up to three digits as the game writes them; then thousands, rounded down.
+        let counts = [1, 99, 999, 1000, 1728, 1999, 9999, 10_000, 25_344];
+        assert_eq!(
+            counts.map(short_count),
+            [
+                None,
+                None,
+                None,
+                Some("1.0k".to_owned()),
+                Some("1.7k".to_owned()),
+                Some("1.9k".to_owned()),
+                Some("9.9k".to_owned()),
+                Some("10k".to_owned()),
+                Some("25k".to_owned())
+            ]
         );
     }
 

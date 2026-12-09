@@ -227,7 +227,7 @@ pub const CONTENTS_ROWS: usize = 6;
 /// What a container item holds, for a picture of it in its tooltip (Ruthenium's
 /// Container Preview): its slots, a row of `columns` after another, empty ones
 /// included, as the block's window has them.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Contents {
     pub slots: Vec<Stack>,
     pub columns: usize,
@@ -237,6 +237,50 @@ pub struct Contents {
     /// For more slots than [`CONTENTS_ROWS`] rows hold: a line saying how many of the
     /// stacks left out (`item.container.more_items`, as the game's list ends).
     pub more: Option<std::sync::Arc<Tag>>,
+    /// A dyed shulker box's dye, its `textureDiffuseColor` (0xRRGGBB): Container
+    /// Preview's Tint by Dye tints the slots with it.
+    pub dye: Option<u32>,
+    /// Container Preview's Compact mode: equal stacks (the same item and components)
+    /// as one each, its count the sum of theirs, in the order they first come; whole
+    /// rows of `columns`, at most [`CONTENTS_ROWS`], the empty slots of the last
+    /// row filled.
+    pub merged: Vec<Stack>,
+    /// As [`Contents::more`], for the merged stacks past those rows.
+    pub merged_more: Option<std::sync::Arc<Tag>>,
+}
+
+/// A dyed shulker box's dye (`minecraft:red_shulker_box`), its `textureDiffuseColor`;
+/// none for the plain one or any other item.
+fn shulker_dye(name: &str) -> Option<u32> {
+    let path = name.strip_prefix("minecraft:")?;
+    let dye = path.strip_suffix("_shulker_box")?;
+    let i = crate::item::DYE_NAMES.iter().position(|d| *d == dye)?;
+    Some(crate::item::DYE_COLOURS[i])
+}
+
+/// Equal stacks of `slots` (the same item and components) as one each, with the sum of
+/// their counts, in the order they first come.
+fn merged_stacks(slots: &[ItemStack]) -> Vec<ItemStack> {
+    let mut merged: Vec<ItemStack> = Vec::new();
+    for s in slots.iter().filter(|s| !s.is_empty()) {
+        match merged
+            .iter_mut()
+            .find(|m| m.item == s.item && m.patch == s.patch)
+        {
+            Some(m) => m.count = m.count.saturating_add(s.count),
+            None => merged.push(s.clone()),
+        }
+    }
+    merged
+}
+
+/// The line that counts the `left_out` stacks a picture has no room for
+/// (`item.container.more_items`, italic as the game's list ends), if any are.
+fn more_line(left_out: usize) -> Option<std::sync::Arc<Tag>> {
+    (left_out > 0).then(|| {
+        let line = tr("item.container.more_items", vec![number(left_out)]);
+        std::sync::Arc::new(flagged(line, "italic"))
+    })
 }
 
 /// How many slots a container item's block has, and in how many columns its window shows
@@ -292,10 +336,17 @@ pub fn lines_and_contents(stack: &Stack, cx: &Context<'_>) -> (Vec<Tag>, Option<
         let (columns, size) = contents_grid(stack.c.name, slots.len());
         let shown = size.min(CONTENTS_ROWS * columns);
         let left_out = slots.iter().skip(shown).filter(|s| !s.is_empty()).count();
-        let more = (left_out > 0).then(|| {
-            let line = tr("item.container.more_items", vec![number(left_out)]);
-            std::sync::Arc::new(flagged(line, "italic"))
-        });
+        let more = more_line(left_out);
+        let merged = merged_stacks(slots);
+        let merged_shown = merged.len().min(CONTENTS_ROWS * columns);
+        let merged_more = more_line(merged.len() - merged_shown);
+        let merged = (0..merged_shown.div_ceil(columns) * columns)
+            .map(|i| {
+                merged
+                    .get(i)
+                    .map_or_else(Stack::empty, |s| cx.items.stack(s))
+            })
+            .collect();
         let slots = (0..shown)
             .map(|i| {
                 slots
@@ -308,6 +359,9 @@ pub fn lines_and_contents(stack: &Stack, cx: &Context<'_>) -> (Vec<Tag>, Option<
             columns,
             lines,
             more,
+            dye: shulker_dye(stack.c.name),
+            merged,
+            merged_more,
         })
     });
     (out, contents)

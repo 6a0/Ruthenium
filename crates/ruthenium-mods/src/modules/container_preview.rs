@@ -19,6 +19,9 @@ use crate::profile::Profile;
 
 /// Its settings, in order.
 const PREVIEW_LINES: usize = 0;
+const PREVIEW_TINT: usize = 1;
+const PREVIEW_COMPACT: usize = 2;
+const PREVIEW_SHIFT: usize = 3;
 
 #[derive(Debug)]
 pub(crate) struct ContainerPreview;
@@ -49,12 +52,32 @@ impl HudModule for ContainerPreview {
         Placement::new(Anchor::TopLeft, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; PREVIEW_LINES + 1] = [SettingDef::switch(
-            "lines",
-            "Item List",
-            "The game's list of what it holds stays under the slots",
-            false,
-        )];
+        const SETTINGS: [SettingDef; PREVIEW_SHIFT + 1] = [
+            SettingDef::switch(
+                "lines",
+                "Item List",
+                "The game's list of what it holds stays under the slots",
+                false,
+            ),
+            SettingDef::switch(
+                "tint",
+                "Tint by Dye",
+                "A dyed shulker box's slots take its colour",
+                false,
+            ),
+            SettingDef::switch(
+                "compact",
+                "Compact",
+                "Equal stacks shown as one with their total, in fewer rows",
+                false,
+            ),
+            SettingDef::switch(
+                "shift",
+                "Shift to Show",
+                "The slots show only while Shift is held, the game's list otherwise",
+                false,
+            ),
+        ];
         &SETTINGS
     }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
@@ -63,11 +86,13 @@ impl HudModule for ContainerPreview {
 }
 
 /// How container items' tooltips show what they hold while the module is on and
-/// allowed; `None`: as the game shows it. The HUD being hidden (F1) does not matter:
-/// a container screen draws its tooltips all the same.
+/// allowed (with Shift to Show, while `shift` is held too); `None`: as the game shows
+/// it. The HUD being hidden (F1) does not matter: a container screen draws its tooltips
+/// all the same.
 pub fn container_preview_style(
     profile: &Profile,
     gate: &Gate<'_>,
+    shift: bool,
 ) -> Option<ContainerPreviewStyle> {
     let i = by_id(ContainerPreview.id())?;
     let state = profile.state(i);
@@ -80,8 +105,13 @@ pub fn container_preview_style(
     }
     let settings = ContainerPreview.settings();
     let value = |k: usize| state.values.get(k).copied().unwrap_or(settings[k].default);
+    if value(PREVIEW_SHIFT) != 0 && !shift {
+        return None;
+    }
     Some(ContainerPreviewStyle {
         lines: value(PREVIEW_LINES) != 0,
+        tint: value(PREVIEW_TINT) != 0,
+        compact: value(PREVIEW_COMPACT) != 0,
     })
 }
 
@@ -103,42 +133,71 @@ mod tests {
             }
         }
         assert_eq!(
-            container_preview_style(&profile, &gate(&open, false)),
+            container_preview_style(&profile, &gate(&open, false), false),
             None,
             "off at first"
         );
         profile.state_mut(i).enabled = true;
-        let plain = ContainerPreviewStyle { lines: false };
+        let plain = ContainerPreviewStyle::default();
         assert_eq!(
-            container_preview_style(&profile, &gate(&open, false)),
+            container_preview_style(&profile, &gate(&open, false), false),
             Some(plain)
         );
         // F1 hides the HUD, not a container screen's tooltips; less debug information
         // hides nothing here.
         assert_eq!(
-            container_preview_style(&profile, &gate(&open, true)),
+            container_preview_style(&profile, &gate(&open, true), false),
             Some(plain)
         );
         let reduced = Gate {
             reduced_debug_info: true,
             ..gate(&open, false)
         };
-        assert_eq!(container_preview_style(&profile, &reduced), Some(plain));
+        assert_eq!(
+            container_preview_style(&profile, &reduced, false),
+            Some(plain)
+        );
         // A server turns it off by its id, or with everything it may.
         for strict in [
             ServerPolicy::disabling(&["container_preview"]),
             ServerPolicy::read(br#"{"version":1,"disable":["*"]}"#).unwrap(),
         ] {
             assert_eq!(
-                container_preview_style(&profile, &gate(&strict, false)),
+                container_preview_style(&profile, &gate(&strict, false), false),
                 None
             );
         }
         // The game's list kept under the slots.
         profile.state_mut(i).values[PREVIEW_LINES] = 1;
         assert_eq!(
-            container_preview_style(&profile, &gate(&open, false)),
-            Some(ContainerPreviewStyle { lines: true })
+            container_preview_style(&profile, &gate(&open, false), false),
+            Some(ContainerPreviewStyle {
+                lines: true,
+                ..plain
+            })
+        );
+        // Tint by Dye and Compact are passed on as they are.
+        profile.state_mut(i).values[PREVIEW_TINT] = 1;
+        profile.state_mut(i).values[PREVIEW_COMPACT] = 1;
+        let all = ContainerPreviewStyle {
+            lines: true,
+            tint: true,
+            compact: true,
+        };
+        let style = |shift| container_preview_style(&profile, &gate(&open, false), shift);
+        assert_eq!(style(false), Some(all));
+        // Shift held or not makes no difference until Shift to Show is on; then the
+        // game's list shows until it is held.
+        assert_eq!(style(true), Some(all));
+        profile.state_mut(i).values[PREVIEW_SHIFT] = 1;
+        let style = |shift| container_preview_style(&profile, &gate(&open, false), shift);
+        assert_eq!(style(false), None);
+        assert_eq!(style(true), Some(all));
+        // Never against the server's word.
+        let strict = ServerPolicy::disabling(&["container_preview"]);
+        assert_eq!(
+            container_preview_style(&profile, &gate(&strict, false), true),
+            None
         );
         assert!(!ContainerPreview.on_hud());
     }

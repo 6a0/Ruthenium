@@ -145,10 +145,14 @@ pub struct HudOptions {
 
 /// How Ruthenium's Container Preview draws what a container item holds in its tooltip:
 /// its slots as its block's window has them, under its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContainerPreviewStyle {
     /// The game's lines that list what it holds stay under the slots.
     pub lines: bool,
+    /// A dyed shulker box's slots are tinted by its dye.
+    pub tint: bool,
+    /// Equal stacks merged into one each, fewer rows (`Contents::merged`).
+    pub compact: bool,
 }
 
 impl Default for HudOptions {

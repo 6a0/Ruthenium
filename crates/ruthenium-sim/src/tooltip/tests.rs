@@ -310,6 +310,11 @@ fn made_up() -> Items {
         class("minecraft:stick", &["Item"]),
         class("minecraft:potion", &["PotionItem", "Item"]),
         class("minecraft:firework_rocket", &["FireworkRocketItem", "Item"]),
+        class("minecraft:shulker_box", &["BlockItem", "Item"]),
+        class("minecraft:red_shulker_box", &["BlockItem", "Item"]),
+        class("minecraft:black_shulker_box", &["BlockItem", "Item"]),
+        class("minecraft:light_blue_shulker_box", &["BlockItem", "Item"]),
+        class("minecraft:chest", &["BlockItem", "Item"]),
     ];
     let mut reports = std::collections::HashMap::new();
     let name = |key: &str| serde_json::json!({"translate": key});
@@ -492,6 +497,95 @@ fn a_containers_contents_beyond_six_rows_are_counted_and_an_empty_one_has_none()
     // Slots with nothing in them: no lines, nothing to show.
     let (lines, contents) = lines_and_contents(&holding(vec![ItemStack::EMPTY; 3]), &cx);
     assert_eq!((lines.len(), contents), (1, None));
+}
+
+#[test]
+fn a_containers_equal_stacks_merge_and_a_dyed_shulker_box_has_its_dye() {
+    let items = made_up();
+    let cx = Context::new(&items);
+    let of = |name: &str, count| ItemStack {
+        item: Item::from_name(name).unwrap().id() as i32,
+        count,
+        patch: ComponentPatch::default(),
+    };
+    // A stick without its rarity: another stack's components, not merged with sticks.
+    let odd_stick = ItemStack {
+        patch: ComponentPatch {
+            removed: vec![Kind::Rarity.id() as i32],
+            ..Default::default()
+        },
+        ..of("minecraft:stick", 2)
+    };
+    let holding = |name: &str, slots| {
+        with(
+            &items,
+            name,
+            vec![(Kind::Container, Component::Container(slots))],
+        )
+    };
+    let mut slots = vec![ItemStack::EMPTY; 27];
+    (slots[3], slots[5], slots[8], slots[20], slots[26]) = (
+        of("minecraft:stick", 64),
+        of("minecraft:diamond_sword", 1),
+        of("minecraft:stick", 7),
+        odd_stick.clone(),
+        of("minecraft:stick", 64),
+    );
+    let c = lines_and_contents(&holding("minecraft:red_shulker_box", slots), &cx)
+        .1
+        .unwrap();
+    // In the order they first come, a whole row, the rest of it empty.
+    assert_eq!(c.merged.len(), 9);
+    let merged: Vec<(i32, i32)> = (c.merged.iter())
+        .take_while(|s| !s.is_empty())
+        .map(|s| (s.item, s.count))
+        .collect();
+    let id = |name| Item::from_name(name).unwrap().id() as i32;
+    assert_eq!(
+        merged,
+        [
+            (id("minecraft:stick"), 135),
+            (id("minecraft:diamond_sword"), 1),
+            (id("minecraft:stick"), 2)
+        ]
+    );
+    assert!(c.merged[3..].iter().all(Stack::is_empty));
+    assert_eq!(*c.merged[2].patch, odd_stick.patch);
+    assert_eq!(c.merged_more, None);
+    // The red dye's `textureDiffuseColor`; none for the plain box or a chest.
+    assert_eq!(c.dye, Some(0xB02E26));
+    let one = || vec![of("minecraft:stick", 1)];
+    for (name, dye) in [
+        ("minecraft:black_shulker_box", Some(0x1D1D21)),
+        ("minecraft:light_blue_shulker_box", Some(0x3AB3DA)),
+        ("minecraft:shulker_box", None),
+        ("minecraft:chest", None),
+    ] {
+        let c = lines_and_contents(&holding(name, one()), &cx).1.unwrap();
+        assert_eq!(c.dye, dye, "{name}");
+    }
+    // More kinds than six rows hold: the kinds past them counted.
+    let kinds: Vec<ItemStack> = (0..60)
+        .map(|i| ItemStack {
+            patch: ComponentPatch {
+                added: vec![(
+                    Kind::MaxStackSize.id() as i32,
+                    Component::MaxStackSize(i + 1),
+                )],
+                ..Default::default()
+            },
+            ..of("minecraft:stick", 1)
+        })
+        .collect();
+    let c = lines_and_contents(&holding("minecraft:stick", kinds), &cx)
+        .1
+        .unwrap();
+    assert_eq!(c.merged.len(), 54);
+    let more = c.merged_more.as_deref().map(flat);
+    assert_eq!(
+        more.as_deref(),
+        Some("<-:i>[item.container.more_items (6)]")
+    );
 }
 
 #[test]

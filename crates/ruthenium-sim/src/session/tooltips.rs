@@ -284,7 +284,7 @@ mod tests {
                 slots: Vec::new(),
                 columns: 9,
                 lines: 1..2,
-                more: None,
+                ..Default::default()
             };
             let (tags, tabs) = (tags.into_iter(), titles.iter());
             creative_lines(&mut lines, Some(&mut contents), selected, own, tags, tabs);

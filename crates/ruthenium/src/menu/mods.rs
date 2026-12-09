@@ -923,7 +923,7 @@ impl Menu {
             reduced_debug_info: false,
             server: &self.mods.server,
         };
-        ruthenium_mods::container_preview_style(&self.mods.profile, &gate)
+        ruthenium_mods::container_preview_style(&self.mods.profile, &gate, self.shift_held())
     }
 
     /// How the Hit Indicator module marks the player's hits (`None`: it is off).

@@ -867,6 +867,16 @@ mod tests {
             })
         }
 
+        /// The colour each quad of a sprite named `name` is drawn in.
+        fn colours(&self, list: &DrawList, name: &str) -> Vec<u32> {
+            let names = self.0.borrow();
+            list.quads()
+                .iter()
+                .filter(|q| q.texture == 7 && names[q.uv[0].floor() as usize] == name)
+                .map(|q| q.color)
+                .collect()
+        }
+
         /// Each quad of a sprite named `name`: left, top, width, height.
         fn of(&self, list: &DrawList, name: &str) -> Vec<[i32; 4]> {
             let names = self.0.borrow();
@@ -1037,6 +1047,113 @@ mod tests {
     }
 
     #[test]
+    fn container_preview_tints_a_dyed_box_and_merges_stacks_when_asked() {
+        use crate::hud::ContainerPreviewStyle;
+        use ruthenium_sim::session::ItemTooltip;
+        let names = Names(RefCell::new(Vec::new()));
+        let held = |count| Stack {
+            identity: 1,
+            item: 1,
+            count,
+            ..Stack::empty()
+        };
+        let mut slots = vec![Stack::empty(); 27];
+        (slots[0], slots[4], slots[26]) = (held(64), held(1), held(7));
+        // Merged: 1728 of one, 5 of another, the rest of the row empty.
+        let mut merged = vec![Stack::empty(); 9];
+        (merged[0], merged[1]) = (held(1728), held(5));
+        let line = |s: &str| Arc::new(Tag::String(s.into()));
+        let contents = ruthenium_sim::tooltip::Contents {
+            slots,
+            columns: 9,
+            lines: 1..2,
+            dye: Some(0xB02E26),
+            merged,
+            ..Default::default()
+        };
+        let mut v = view(Kind::Inventory, Vec::new(), None);
+        v.stacks[9] = held(1);
+        let with = |contents: &ruthenium_sim::tooltip::Contents| {
+            Some(Arc::new(ItemTooltip {
+                slot: 9,
+                lines: vec![line("Box"), line("stacks"), line("Lore")],
+                contents: Some(Arc::new(contents.clone())),
+                ..Default::default()
+            }))
+        };
+        v.tooltip = with(&contents);
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        let mouse = (corner.0 + v.slots[9].0 + 1, corner.1 + v.slots[9].1 + 1);
+        let (x, y) = (mouse.0 + 12, mouse.1 - 12);
+        let said = |l: &HudLayout| -> Vec<(String, i32, i32)> {
+            texts(l).into_iter().map(|t| (t.0, t.1, t.2)).collect()
+        };
+        let slot = "container/slot";
+        // Plain: every slot as the sprite is.
+        let plain = ContainerPreviewStyle::default();
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(plain));
+        assert_eq!(names.colours(&front.under, slot), [WHITE; 27]);
+        // Tinted: the red dye halfway to white, (255 + 0xB0) / 2 and so on, rounded up.
+        let tinted = ContainerPreviewStyle {
+            tint: true,
+            ..plain
+        };
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(tinted));
+        assert_eq!(names.colours(&front.under, slot), [0xFFD8_9793; 27]);
+        // A box with no dye: as it is.
+        let undyed = ruthenium_sim::tooltip::Contents {
+            dye: None,
+            ..contents.clone()
+        };
+        v.tooltip = with(&undyed);
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(tinted));
+        assert_eq!(names.colours(&front.under, slot), [WHITE; 27]);
+        // Compact: the merged stacks' one row, the lines after it nearer; a count that
+        // would not fit written short where the game writes counts.
+        v.tooltip = with(&contents);
+        let compact = ContainerPreviewStyle {
+            compact: true,
+            ..plain
+        };
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(compact));
+        let drawn = names.of(&front.under, slot);
+        assert_eq!(drawn.len(), 9);
+        assert_eq!(drawn[8], [x + 8 * 18, y + 12, 18, 18]);
+        let items: Vec<(i32, i32)> = front.items.iter().map(|i| (i.x, i.y)).collect();
+        assert_eq!(items, [(x + 1, y + 13), (x + 18 + 1, y + 13)]);
+        let lines = said(&front);
+        assert!(
+            lines.contains(&("Lore".into(), x, y + 12 + 20)),
+            "{lines:?}"
+        );
+        // "1.7k", four characters six wide: its right edge where "64" ends.
+        let short = ("1.7k".into(), x + 1 + 19 - 2 - 24, y + 13 + 9);
+        assert!(lines.contains(&short), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.0 == "1728"), "{lines:?}");
+        assert!(lines.contains(&("5".into(), x + 18 + 1 + 19 - 2 - 6, y + 13 + 9)));
+        // Past six rows of kinds: the merged line that counts them right under.
+        let crowded = ruthenium_sim::tooltip::Contents {
+            more: Some(line("and 2 more")),
+            merged_more: Some(line("and 1 more")),
+            ..contents.clone()
+        };
+        v.tooltip = with(&crowded);
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(compact));
+        let lines = said(&front);
+        assert!(
+            lines.contains(&("and 1 more".into(), x, y + 32)),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.0 == "and 2 more"), "{lines:?}");
+        let (_, front, _) = draw_preview(&names, &v, mouse, Some(plain));
+        let lines = said(&front);
+        assert!(
+            lines.contains(&("and 2 more".into(), x, y + 68)),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn container_preview_draws_a_containers_slots_in_its_tooltip() {
         use crate::hud::ContainerPreviewStyle;
         use ruthenium_sim::session::ItemTooltip;
@@ -1067,7 +1184,7 @@ mod tests {
                 slots,
                 columns: 9,
                 lines: 1..4,
-                more: None,
+                ..Default::default()
             })),
             ..Default::default()
         }));
@@ -1083,7 +1200,7 @@ mod tests {
         assert_eq!(names.of(&front.over, "tooltip/background").len(), 1);
         assert_eq!(said(&front).len(), 5);
         // On: the name, the slots under it (its gap, then 18 a row), then the rest.
-        let on = ContainerPreviewStyle { lines: false };
+        let on = ContainerPreviewStyle::default();
         let (_, front, _) = draw_preview(&names, &v, mouse, Some(on));
         let (x, y) = (mouse.0 + 12, mouse.1 - 12);
         // 162 wide; 10 + 3 rows and 2 + 10 high: 12 around it.
@@ -1116,7 +1233,7 @@ mod tests {
         );
         assert!(!lines.iter().any(|l| l.0.contains(" x ")), "{lines:?}");
         // With the game's list kept: under the slots, before the rest.
-        let kept = ContainerPreviewStyle { lines: true };
+        let kept = ContainerPreviewStyle { lines: true, ..on };
         let (_, front, _) = draw_preview(&names, &v, mouse, Some(kept));
         let lines = said(&front);
         assert!(
