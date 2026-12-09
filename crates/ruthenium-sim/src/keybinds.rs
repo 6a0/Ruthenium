@@ -690,7 +690,8 @@ const MAPPINGS: [Mapping; COUNT] = [
         K(27),
         "Improved Transparency",
     ),
-    // C, as zoom mods have it (no vanilla binding is on it by default).
+    // C, as zoom mods have it. Vanilla's Save Hotbar Activator is on C too (it acts only
+    // with a number key in creative), and two defaults sharing a key aren't marked.
     m("key.ruthenium.zoom", C::Ruthenium, K(6), "Zoom"),
     // Right Shift, as mod menus have it.
     m(
