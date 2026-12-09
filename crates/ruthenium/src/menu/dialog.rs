@@ -801,6 +801,7 @@ impl Menu {
             _ => 0,
         };
         let advanced = self.settings.settings.advanced_tooltips;
+        let container_preview = self.container_preview_style();
         let session = self.session.as_ref();
         let queued = std::mem::take(&mut self.dialogs.queued);
         let outcomes = renderer.dialog_frame(|frame| {
@@ -830,6 +831,7 @@ impl Menu {
                 millis,
                 background: f.background,
                 blur,
+                container_preview,
             };
             top.screen.draw(f.layers, &cx);
             out

@@ -1641,6 +1641,7 @@ impl DialogScreen {
             lang: cx.lang,
             memory: &mut memory,
             millis: cx.millis,
+            container_preview: cx.container_preview,
         };
         let [w, h] = self.laid.size;
         p.layers.layer(None);
@@ -1934,6 +1935,20 @@ impl DialogScreen {
             _ => None,
         };
         let [sw, sh] = self.laid.size;
+        let (mx, my) = (self.pointer.0.floor() as i32, self.pointer.1.floor() as i32);
+        // An item's with a picture (a bundle's, Container Preview's slots), as a container
+        // screen draws it (`setTooltipForNextFrame` of the stack).
+        if let (Some((Tooltip::Item(t), ..)), _) | (None, Some(ChatTooltip::Item(t))) =
+            (&widget_tip, &text_tip)
+        {
+            let (layout, stacks) = p.layers.current_and_stacks();
+            let at = ((mx, my), (sw, sh));
+            let (sprites, font, lang) = (p.sprites, p.font, p.lang);
+            let preview = p.container_preview;
+            if layout.tooltip_with_picture(sprites, font, lang, p.memory, stacks, t, preview, at) {
+                return;
+            }
+        }
         // (`extraSpaceAfterFirstLine`: an item's tooltip has two more units under its name.)
         let (lines, style, extra) = match (&widget_tip, &text_tip) {
             (Some((Tooltip::Text(t), ..)), _) => (
@@ -1981,7 +1996,6 @@ impl DialogScreen {
         // without the extra space.
         let tw = lines.iter().map(|l| l.width).max().unwrap_or(0);
         let th = 10 * lines.len() as i32 - if extra && lines.len() != 1 { 0 } else { 2 };
-        let (mx, my) = (self.pointer.0.floor() as i32, self.pointer.1.floor() as i32);
         let (x, y) = match widget_tip {
             Some((Tooltip::Text(_), w, true)) => {
                 menu_tooltip(self.rect(&w), sw, sh, mx, my, tw, th)
@@ -2263,6 +2277,9 @@ pub struct DrawContext<'a> {
     /// Menu Background Blur (`menuBackgroundBlurriness`): how far the world under the
     /// screen is blurred (`Screen.extractBlurredBackground`), none below 1.
     pub blur: u32,
+    /// Ruthenium's Container Preview, while it is on: an item's tooltip shows a
+    /// container's slots, as in a container screen.
+    pub container_preview: Option<crate::hud::ContainerPreviewStyle>,
 }
 
 struct Painter<'a, 'b> {
@@ -2272,6 +2289,7 @@ struct Painter<'a, 'b> {
     lang: &'b dyn Lang,
     memory: &'a mut HudMemory,
     millis: i64,
+    container_preview: Option<crate::hud::ContainerPreviewStyle>,
 }
 
 impl Painter<'_, '_> {

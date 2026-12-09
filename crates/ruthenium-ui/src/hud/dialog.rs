@@ -90,6 +90,15 @@ impl DialogLayers {
         &mut self.layers[self.used - 1].layout
     }
 
+    /// The last layer, and the stacks the layers' items show (an item's tooltip lays out
+    /// its own).
+    pub(crate) fn current_and_stacks(&mut self) -> (&mut HudLayout, &mut Vec<Stack>) {
+        if self.used == 0 {
+            self.layer(None);
+        }
+        (&mut self.layers[self.used - 1].layout, &mut self.stacks)
+    }
+
     pub(crate) fn current_clip(&self) -> Option<[i32; 4]> {
         self.used.checked_sub(1).and_then(|i| self.layers[i].clip)
     }

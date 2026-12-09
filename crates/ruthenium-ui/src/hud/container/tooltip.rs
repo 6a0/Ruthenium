@@ -189,14 +189,8 @@ impl HudLayout {
         if tooltip.lines.is_empty() {
             return;
         }
-        if let Some(b) = tooltip.bundle.as_deref() {
-            self.tooltip_bundle(sprites, font, lang, memory, d, stacks, tooltip, b);
-            return;
-        }
-        if let (Some(preview), Some(contents)) = (d.preview, tooltip.contents.as_deref()) {
-            self.tooltip_contents(
-                sprites, font, lang, memory, d, stacks, tooltip, preview, contents,
-            );
+        let at = (d.mouse, (d.width, d.height));
+        if self.tooltip_with_picture(sprites, font, lang, memory, stacks, tooltip, d.preview, at) {
             return;
         }
         // (Laid out once and kept: asking again costs nothing.)
@@ -222,6 +216,38 @@ impl HudLayout {
         }
     }
 
+    /// An item's tooltip with a picture under its name, at the pointer `at.0` on a screen
+    /// `at.1` large: a bundle's (`ClientBundleTooltip`), or a container's slots with
+    /// Container Preview (`preview`) on. Whether it had one (else nothing is drawn): a
+    /// container screen's and a dialog's items both come here.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::hud) fn tooltip_with_picture(
+        &mut self,
+        sprites: &HudSprites,
+        font: &Font,
+        lang: &dyn Lang,
+        memory: &mut HudMemory,
+        stacks: &mut Vec<Stack>,
+        tooltip: &ItemTooltip,
+        preview: Option<super::super::ContainerPreviewStyle>,
+        at: ((i32, i32), (i32, i32)),
+    ) -> bool {
+        if tooltip.lines.is_empty() {
+            return false;
+        }
+        if let Some(b) = tooltip.bundle.as_deref() {
+            self.tooltip_bundle(sprites, font, lang, memory, at, stacks, tooltip, b);
+            return true;
+        }
+        if let (Some(preview), Some(contents)) = (preview, tooltip.contents.as_deref()) {
+            self.tooltip_contents(
+                sprites, font, lang, memory, at, stacks, tooltip, preview, contents,
+            );
+            return true;
+        }
+        false
+    }
+
     /// A container item's tooltip with Container Preview: its name, its slots with what
     /// they hold under it, then the rest of its lines. The ground and the slots go under
     /// the items, their counts and the text over them.
@@ -232,7 +258,7 @@ impl HudLayout {
         font: &Font,
         lang: &dyn Lang,
         memory: &mut HudMemory,
-        d: &ContainerDraw<'_>,
+        (mouse, screen): ((i32, i32), (i32, i32)),
         stacks: &mut Vec<Stack>,
         tooltip: &ItemTooltip,
         preview: super::super::ContainerPreviewStyle,
@@ -259,7 +285,7 @@ impl HudLayout {
             })
             .collect();
         let ((w, h), tops) = arrange(&sizes);
-        let (x, y) = place(d.mouse, (d.width, d.height), (w, h));
+        let (x, y) = place(mouse, screen, (w, h));
         let s = &sprites.container;
         let (background, frame) = tooltip
             .style
@@ -303,7 +329,7 @@ impl HudLayout {
         font: &Font,
         lang: &dyn Lang,
         memory: &mut HudMemory,
-        d: &ContainerDraw<'_>,
+        (mouse, screen): ((i32, i32), (i32, i32)),
         stacks: &mut Vec<Stack>,
         tooltip: &ItemTooltip,
         b: &ruthenium_sim::tooltip::bundle::Bundle,
@@ -328,7 +354,7 @@ impl HudLayout {
             })
             .collect();
         let ((w, h), tops) = arrange(&sizes);
-        let (x, y) = place(d.mouse, (d.width, d.height), (w, h));
+        let (x, y) = place(mouse, screen, (w, h));
         let s = &sprites.container;
         let (background, frame) = tooltip
             .style
@@ -389,7 +415,7 @@ impl HudLayout {
                     let line = memory.lines(name, Wrap::Single, font, lang)[0].clone();
                     let style = b.selected_style.as_deref();
                     let at = (cx - line.width / 2, ny);
-                    self.tooltip_text(sprites, &[line], false, style, at, (d.width, d.height));
+                    self.tooltip_text(sprites, &[line], false, style, at, screen);
                 }
             }
         }

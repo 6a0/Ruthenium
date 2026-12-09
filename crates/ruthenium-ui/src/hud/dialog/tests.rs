@@ -492,6 +492,7 @@ fn drawing_clips_the_body_to_its_scissor() {
             millis: 0,
             background: Some(3),
             blur: 0,
+            container_preview: None,
         },
     );
     assert!(layers.shown);
@@ -504,6 +505,73 @@ fn drawing_clips_the_body_to_its_scissor() {
         all.iter()
             .any(|l| l.clip == Some([r[0], r[1], r[0] + r[2], r[1] + r[3]]))
     );
+}
+
+#[test]
+fn an_items_tooltip_shows_container_preview_while_it_is_on() {
+    use ruthenium_sim::item::Stack;
+    use ruthenium_sim::session::ItemTooltip;
+    let f = font();
+    // The slot sprite told apart by its texture coordinates.
+    let sprites = HudSprites::with(7, |id| SpriteInfo {
+        uv: [
+            f32::from(u8::from(id.path() == "container/slot")),
+            0.0,
+            1.0,
+            1.0,
+        ],
+        width: 18,
+        height: 18,
+        scaling: ruthenium_assets::meta::GuiScaling::Stretch,
+    });
+    let held = Stack {
+        identity: 1,
+        item: 1,
+        count: 3,
+        ..Stack::empty()
+    };
+    let mut slots = vec![Stack::empty(); 9];
+    slots[2] = held;
+    let line = |s: &str| Arc::new(Tag::String(s.into()));
+    let tooltip = Arc::new(ItemTooltip {
+        lines: vec![line("Box"), line("3 x Stone")],
+        contents: Some(Arc::new(ruthenium_sim::tooltip::Contents {
+            slots,
+            columns: 9,
+            lines: 1..2,
+            more: None,
+        })),
+        ..Default::default()
+    });
+    let l = lang();
+    let slots_drawn = |preview| {
+        let mut s = form_screen();
+        s.pointer(2.0, 2.0);
+        s.set_text_tooltip(Some(crate::hud::ChatTooltip::Item(tooltip.clone())));
+        let mut layers = DialogLayers::default();
+        let cx = DrawContext {
+            sprites: &sprites,
+            font: &f,
+            lang: &l,
+            millis: 0,
+            background: Some(3),
+            blur: 0,
+            container_preview: preview,
+        };
+        s.draw(&mut layers, &cx);
+        let all = layers.layers();
+        let slots = all
+            .iter()
+            .flat_map(|l| l.layout.under.quads().iter().chain(l.layout.over.quads()))
+            .filter(|q| q.uv[0] == 1.0)
+            .count();
+        let items: usize = all.iter().map(|l| l.layout.items.len()).sum();
+        (slots, items)
+    };
+    // Off: the game's lines alone; on: a row of nine slots, the stone in one.
+    assert_eq!(slots_drawn(None), (0, 0));
+    let on = crate::hud::ContainerPreviewStyle { lines: false };
+    assert_eq!(slots_drawn(Some(on)), (9, 1));
 }
 
 #[test]
@@ -745,6 +813,7 @@ fn the_screen_says_how_far_to_blur_under_it() {
             millis: 0,
             background: Some(3),
             blur,
+            container_preview: None,
         };
         s.draw(&mut layers, &cx);
         assert_eq!(layers.blur, blur);
