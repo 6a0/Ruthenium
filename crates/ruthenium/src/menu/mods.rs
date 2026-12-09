@@ -171,7 +171,11 @@ pub fn hud_profile_path(data_dir: &Path) -> PathBuf {
 }
 
 /// See the module docs.
+/// How often an open module page's preview is drawn anew.
+const PREVIEW_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[derive(Debug)]
+
 pub(super) struct Mods {
     profile: Profile,
     /// The profile's file (`None`: nothing is read or written).
@@ -181,6 +185,8 @@ pub(super) struct Mods {
     /// When the profile last changed, while that change may not be saved.
     changed: Option<Instant>,
     editor: Editor,
+    /// The module whose page last had its preview drawn anew, and when.
+    preview_at: Option<(usize, Instant)>,
     /// Where the last frame laid the modules out.
     layout: Layout,
     /// The editor's card and panel, while the editor is open.
@@ -286,6 +292,7 @@ impl Mods {
             saved: Profile::default(),
             changed: None,
             editor: Editor::new(),
+            preview_at: None,
             layout: Layout::default(),
             bar: None,
             panel: None,
@@ -837,7 +844,30 @@ impl Menu {
             .is_some_and(|s| s.scene().frame().is_some_and(|f| f.hud.reduced_debug_info))
     }
 
-    /// Builds a scaled/clipped slab preview for HUD module `i` using live context where
+    /// The open module's page shows its preview live: drawn anew as the page opens and
+    /// then [`PREVIEW_EVERY`] (what it shows, a frame rate, worn armour, changes while
+    /// the window is open).
+    pub(super) fn refresh_open_preview(&mut self) {
+        let Some(m) = self.mods.hub.as_ref().and_then(HubScreen::shown_module) else {
+            self.mods.preview_at = None;
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .mods
+            .preview_at
+            .is_some_and(|(at_m, at)| at_m == m && now.duration_since(at) < PREVIEW_EVERY)
+        {
+            return;
+        }
+        self.mods.preview_at = Some((m, now));
+        let preview = self.module_preview(m);
+        if let Some(hub) = &mut self.mods.hub {
+            hub.set_module_preview(m, preview, &self.fonts);
+        }
+    }
+
+    /// Builds a module page's preview for HUD module `i` using live context where
     /// available and sample data (`HudCtx::preview`) otherwise. Non-HUD modules return `None`.
     pub(super) fn module_preview(&self, i: usize) -> Option<SlabPreview> {
         let module = *MODULES.get(i)?;
@@ -5172,7 +5202,7 @@ mod tests {
     }
 
     #[test]
-    fn hud_modules_render_scaled_previews_and_non_hud_keep_symbols() {
+    fn slabs_keep_symbols_and_hud_modules_preview_on_their_page() {
         let mut m = menu();
         m.set_fps(144.0, 110.0);
         let spec = m.hub_spec();
@@ -5207,33 +5237,35 @@ mod tests {
         }
         assert!(with_preview > 15 && without_preview > 5);
 
-        // Across menu sizes and resolutions, every preview well stays inside its slab
-        // and no text is cut off.
+        // Across menu sizes and resolutions: the slabs show symbols only, and a HUD
+        // module's page shows its preview in a well over its rows; nothing is cut off.
         for factor in [0.9, 1.0, 1.15, 1.3] {
             for (w, h) in [(1600, 900), (1024, 768)] {
                 let scale = UiScale::sized(w, h, factor);
-                let hub = HubScreen::new(scale, &m.fonts, spec.clone());
+                let mut hub = HubScreen::new(scale, &m.fonts, spec.clone());
                 assert!(hub.cut_off().is_empty(), "{:?}", hub.cut_off());
-                for (i, module) in MODULES.iter().enumerate() {
-                    let slab = hub.slab_rect(i);
-                    let well = hub.preview_rect(i);
-                    assert!(
-                        well.x >= slab.x
-                            && well.y >= slab.y
-                            && well.x + well.w <= slab.x + slab.w
-                            && well.y + well.h <= slab.y + slab.h
-                            && well.x + well.w < hub.switch_rect(i).x,
-                        "preview well out of bounds for {}",
-                        module.id()
-                    );
-                }
+                assert!(hub.icons().is_empty());
                 let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
                 hub.draw(&mut shapes, &mut text, None, Some(3), Some(4));
-                assert!(!shapes.shapes().is_empty());
+                let symbols = shapes
+                    .shapes()
+                    .iter()
+                    .filter(|sh| sh.image.is_some_and(|i| i.texture == 4))
+                    .count();
+                assert!(symbols > 0);
+                for (i, module) in MODULES.iter().enumerate() {
+                    hub.open_module(Some(i), &m.fonts);
+                    let well = hub.preview_rect();
+                    assert_eq!(well.is_some(), module.on_hud(), "{}", module.id());
+                    if let Some(well) = well {
+                        let rows = hub.module_rows().unwrap().frame().unwrap();
+                        assert!(well.y + well.h <= rows.y, "{}", module.id());
+                    }
+                }
             }
         }
 
-        // Changing a module's setting while Hub is open refreshes its slab preview live.
+        // Changing a module's setting while Hub is open refreshes its preview live.
         let fps = by_id("fps").unwrap();
         let lows_idx = MODULES[fps]
             .settings()

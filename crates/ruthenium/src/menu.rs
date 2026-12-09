@@ -3650,6 +3650,9 @@ impl Menu {
         {
             self.save_settings();
         }
+        if matches!(self.screen, Screen::Hub) {
+            self.refresh_open_preview();
+        }
         let face_of = |skin: Option<&String>| {
             self.faces
                 .iter()

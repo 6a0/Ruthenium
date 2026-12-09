@@ -103,13 +103,20 @@ const NAME_Y: f32 = 74.0;
 const HINT_Y: f32 = 99.0;
 /// How much of a symbol shows while its module is off and the pointer elsewhere.
 const SYMBOL_OFF: f32 = 0.55;
-/// A module slab's preview well: left of the switch, padded inside, scaled cleanly up to
-/// this factor so one-line modules stay legible without dwarfing the slab.
-const PREVIEW_GAP: f32 = 10.0;
-const PREVIEW_W: f32 = SLAB_W - 2.0 * SLAB_PAD - SWITCH_W - PREVIEW_GAP;
-const PREVIEW_PAD: f32 = 5.0;
-const PREVIEW_RADIUS: f32 = 6.0;
-const PREVIEW_MAX_SCALE: f32 = 1.45;
+/// A HUD module's page: a well with its live (or sample) picture between the bar with
+/// the way back and its rows, padded inside, scaled up to this factor so a one-line
+/// module reads well without filling the well; shown only while the rows keep room.
+/// The well is as tall as the module at [`PREVIEW_NATURAL`] UI units a GUI unit, within
+/// [`PREVIEW_MIN_H`] and [`PREVIEW_MAX_H`] (a tall module such as Armour Status is not
+/// squeezed into a one-line module's well).
+const PREVIEW_NATURAL: f32 = 1.25;
+const PREVIEW_MIN_H: f32 = 72.0;
+const PREVIEW_MAX_H: f32 = 150.0;
+const PREVIEW_GAP: f32 = 12.0;
+const PREVIEW_PAD: f32 = 10.0;
+const PREVIEW_RADIUS: f32 = 10.0;
+const PREVIEW_MAX_SCALE: f32 = 2.5;
+const PREVIEW_MIN_ROWS: f32 = 220.0;
 const PREVIEW_TEXT_SIZE: f32 = 10.0;
 const PREVIEW_GLYPH_H: f32 = 8.0;
 const PREVIEW_OFF: f32 = 0.72;
@@ -558,8 +565,6 @@ struct Slab {
     /// How many settings it has; or why it does not show though it is on; or, found by
     /// the search through one of its settings, which (`why`).
     hint: Text,
-    /// Shaped text lines for this module's [`SlabPreview`], at the scaled preview size.
-    preview_texts: Vec<Text>,
     why: Option<usize>,
     lane: usize,
     /// Its place in the lane.
@@ -697,6 +702,8 @@ pub struct HubScreen {
     detail: Option<SettingsScreen>,
     detail_name: Option<Text>,
     detail_note: Option<Text>,
+    /// The open HUD module's preview's lines, shaped at the well's scale.
+    detail_preview: Vec<Text>,
     /// Each module's rows that show only while another of its settings has some values
     /// ([`Self::set_module_conditions`]).
     module_conditions: Vec<Vec<super::settings::RowWhen>>,
@@ -772,6 +779,7 @@ impl HubScreen {
             detail: None,
             detail_name: None,
             detail_note: None,
+            detail_preview: Vec::new(),
             module_conditions: Vec::new(),
             settings,
             info: Vec::new(),
@@ -910,12 +918,14 @@ impl HubScreen {
         };
         self.settings.set_frame(self.settings_frame);
         self.settings.layout(scale, fonts);
+        let detail_frame = self.detail_frame();
         if let Some(d) = &mut self.detail {
-            d.set_frame(self.module_frame);
+            d.set_frame(detail_frame);
             d.layout(scale, fonts);
         }
         if let Some(m) = self.open {
             self.name_detail(m, fonts);
+            self.frame_detail(fonts);
         }
         if let Some(p) = self.open_profile {
             self.name_profile(p, fonts);
@@ -1097,8 +1107,8 @@ impl HubScreen {
             return;
         };
         module.preview = preview;
-        if m < self.slabs.len() {
-            self.shape_preview(m, fonts);
+        if self.open == Some(m) && self.tab == HubTab::Modules {
+            self.frame_detail(fonts);
         }
     }
 
@@ -1144,18 +1154,57 @@ impl HubScreen {
         )
     }
 
-    /// Shapes the scaled text lines for module `m`'s slab preview.
-    fn shape_preview(&mut self, m: usize, fonts: &Fonts) {
+    /// The module whose page shows, if one does.
+    pub fn shown_module(&self) -> Option<usize> {
+        self.open.filter(|_| self.tab == HubTab::Modules)
+    }
+
+    /// The open module's preview, when it has one and its page shows it.
+    fn open_preview(&self) -> Option<&SlabPreview> {
+        let m = self.open.filter(|_| self.tab == HubTab::Modules)?;
+        self.spec.modules.get(m)?.preview.as_ref()
+    }
+
+    /// The well with the open module's preview over its rows, if it has one and the rows
+    /// keep [`PREVIEW_MIN_ROWS`] under it.
+    pub fn preview_rect(&self) -> Option<Rect> {
+        let preview = self.open_preview()?;
+        let f = self.module_frame;
+        let h = (preview.size[1] * PREVIEW_NATURAL + 2.0 * PREVIEW_PAD)
+            .clamp(PREVIEW_MIN_H, PREVIEW_MAX_H);
+        (f.h - h - PREVIEW_GAP >= PREVIEW_MIN_ROWS).then_some(Rect { h, ..f })
+    }
+
+    /// The open module's rows' frame: under its preview's well where it has one.
+    fn detail_frame(&self) -> Rect {
+        match self.preview_rect() {
+            Some(well) => {
+                let f = self.module_frame;
+                let down = well.h + PREVIEW_GAP;
+                Rect {
+                    y: f.y + down,
+                    h: f.h - down,
+                    ..f
+                }
+            }
+            None => self.module_frame,
+        }
+    }
+
+    /// Puts the open module's rows in their frame and shapes its preview's lines (after
+    /// the module opens, the window is laid out or its preview changes).
+    fn frame_detail(&mut self, fonts: &Fonts) {
+        let frame = self.detail_frame();
+        if let (Some(_), Some(d)) = (self.open, &mut self.detail)
+            && d.frame() != Some(frame)
+        {
+            d.set_frame(frame);
+            d.layout(self.scale, fonts);
+        }
         let s = &self.scale;
-        let inner = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: (PREVIEW_W - 2.0 * PREVIEW_PAD).max(1.0),
-            h: (SYMBOL - 2.0 * PREVIEW_PAD).max(1.0),
-        };
-        let shaped = match &self.spec.modules[m].preview {
-            Some(preview) => {
-                let (_, _, k) = Self::preview_fit(inner, preview.size);
+        self.detail_preview = match (self.open_preview(), self.preview_rect()) {
+            (Some(preview), Some(well)) => {
+                let (_, _, k) = Self::preview_fit(well.outset(-PREVIEW_PAD), preview.size);
                 preview
                     .texts
                     .iter()
@@ -1165,9 +1214,8 @@ impl HubScreen {
                     })
                     .collect()
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
-        self.slabs[m].preview_texts = shaped;
     }
 
     /// The lanes and their slabs, for the modules as they are (and the search).
@@ -1195,7 +1243,6 @@ impl HubScreen {
             self.slabs.push(Slab {
                 name: Text::new(fonts, &module.name, s, 17.0, Weight::SEMIBOLD, 0.0),
                 hint: Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
-                preview_texts: Vec::new(),
                 why: None,
                 lane: 0,
                 place: 0,
@@ -1205,7 +1252,6 @@ impl HubScreen {
         }
         for m in 0..self.slabs.len() {
             self.shape_hint(m, fonts);
-            self.shape_preview(m, fonts);
         }
         self.place_lanes();
     }
@@ -1760,8 +1806,9 @@ impl HubScreen {
         self.item_picker.as_ref()
     }
 
-    /// Where the window wants items drawn: the profiles' icons, module slab preview items,
-    /// or the item picker's items while it shows. Over a colour picker, none.
+    /// Where the window wants items drawn: the profiles' icons, the items in an open
+    /// module's preview, or the item picker's items while it shows. Over a colour
+    /// picker, none.
     pub fn icons(&self) -> Vec<HubIcon> {
         let mut out = Vec::new();
         if let Some(picker) = &self.item_picker {
@@ -1771,40 +1818,24 @@ impl HubScreen {
         if self.picker.is_some() {
             return out;
         }
-        if self.listing() && !self.spec.items.is_empty() {
-            let view = self.view;
-            for (l, lane) in self.lanes.iter().enumerate() {
-                let y = self.lane_top(l);
-                if y + LANE_TITLE_H + SLAB_H < view.y || y > view.y + view.h {
-                    continue;
-                }
-                for &m in &lane.modules {
-                    let Some(preview) = &self.spec.modules[m].preview else {
-                        continue;
-                    };
-                    if preview.items.is_empty() {
-                        continue;
-                    }
-                    let inner = self.preview_inner_rect(m);
-                    let clip = intersect_rect(inner, view);
-                    if clip.w <= 0.0 || clip.h <= 0.0 {
-                        continue;
-                    }
-                    let (ox, oy, k) = Self::preview_fit(inner, preview.size);
-                    for item in &preview.items {
-                        let side = 16.0 * item.scale * k;
-                        out.push(HubIcon {
-                            item: item.item,
-                            rect: Rect {
-                                x: ox + item.x * k,
-                                y: oy + item.y * k,
-                                w: side,
-                                h: side,
-                            },
-                            clip,
-                        });
-                    }
-                }
+        if let (Some(preview), Some(well)) = (self.open_preview(), self.preview_rect()) {
+            if self.spec.items.is_empty() {
+                return out;
+            }
+            let inner = well.outset(-PREVIEW_PAD);
+            let (ox, oy, k) = Self::preview_fit(inner, preview.size);
+            for item in &preview.items {
+                let side = 16.0 * item.scale * k;
+                out.push(HubIcon {
+                    item: item.item,
+                    rect: Rect {
+                        x: ox + item.x * k,
+                        y: oy + item.y * k,
+                        w: side,
+                        h: side,
+                    },
+                    clip: inner,
+                });
             }
             return out;
         }
@@ -1951,22 +1982,6 @@ impl HubScreen {
             w: SWITCH_W,
             h: SWITCH_H,
         }
-    }
-
-    /// The preview well on module `m`'s slab (to the left of its switch).
-    pub fn preview_rect(&self, m: usize) -> Rect {
-        let r = self.slab_rect(m);
-        Rect {
-            x: r.x + SLAB_PAD,
-            y: r.y + SLAB_TOP,
-            w: PREVIEW_W,
-            h: SYMBOL,
-        }
-    }
-
-    /// The padded inner area inside module `m`'s preview well.
-    pub fn preview_inner_rect(&self, m: usize) -> Rect {
-        self.preview_rect(m).outset(-PREVIEW_PAD)
     }
 
     /// The button that turns lane `l` back or on.
@@ -2222,6 +2237,7 @@ impl HubScreen {
         self.open_profile = None;
         self.picker = None;
         self.item_picker = None;
+        let frame = self.detail_frame();
         self.detail = m.map(|m| {
             let module = &self.spec.modules[m];
             let mut rows = vec![SettingSpec {
@@ -2235,14 +2251,14 @@ impl HubScreen {
                 title: String::new(),
                 settings: rows,
             };
-            let mut screen =
-                SettingsScreen::framed(self.scale, fonts, self.module_frame, vec![section]);
+            let mut screen = SettingsScreen::framed(self.scale, fonts, frame, vec![section]);
             screen.set_reduce_motion(self.still);
             if let Some(c) = self.module_conditions.get(m) {
                 screen.set_conditions(super::settings::RowWhen::shifted(c, 1));
             }
             screen
         });
+        self.frame_detail(fonts);
         match m {
             Some(m) => self.name_detail(m, fonts),
             None => {
@@ -3367,6 +3383,13 @@ impl HubScreen {
                         note.left_in(text, atlas, s, r, CONFLICT_TEXT);
                     }
                 }
+                if let (Some(preview), Some(well), Some(m)) =
+                    (self.open_preview(), self.preview_rect(), self.open)
+                {
+                    let on = self.slabs.get(m).map_or(1.0, |slab| slab.knob.value);
+                    let shown = PREVIEW_OFF + (1.0 - PREVIEW_OFF) * on;
+                    self.draw_preview(shapes, text, atlas, preview, well, page, shown);
+                }
                 // (Under a picker the rows' card is put away: its edges showed just
                 // beside the picker's, a card on a card.)
                 if self.picker.is_none() && self.item_picker.is_none() {
@@ -3490,7 +3513,7 @@ impl HubScreen {
             for &m in &lane.modules {
                 let r = self.slab_rect(m);
                 if r.x + r.w > self.view.x - 8.0 && r.x < self.view.x + self.view.w + 8.0 {
-                    self.draw_slab(shapes, text, atlas, symbols, m, r, clip);
+                    self.draw_slab(shapes, text, atlas, symbols, m, r);
                 }
             }
         }
@@ -3505,7 +3528,6 @@ impl HubScreen {
         symbols: Option<u32>,
         m: usize,
         r: Rect,
-        lane_clip: Clip,
     ) {
         let s = &self.scale;
         let (slab, module) = (&self.slabs[m], &self.spec.modules[m]);
@@ -3530,93 +3552,7 @@ impl HubScreen {
             h: d,
         };
         shapes.rounded(s, knob, 0.5 * d, KNOB);
-        // Live/sample HUD preview in a clipped well when the module draws on the HUD;
-        // otherwise its Ruthenium-styled symbol.
-        if let Some(preview) = &module.preview {
-            let well = self.preview_rect(m);
-            shapes.rounded(s, well, PREVIEW_RADIUS, PREVIEW_WELL);
-            shapes.ring(s, well, PREVIEW_RADIUS, 1.0, PREVIEW_RING);
-            let inner = well.outset(-PREVIEW_PAD);
-            let (ox, oy, k) = Self::preview_fit(inner, preview.size);
-            let shown = PREVIEW_OFF + (1.0 - PREVIEW_OFF) * on.max(lit);
-            let preview_clip = intersect_clip(lane_clip, px_rect(s, inner), shown);
-            shapes.set_clip(preview_clip);
-            text.set_clip(preview_clip);
-            for fill in &preview.fills {
-                let rect = Rect {
-                    x: ox + fill.rect[0] * k,
-                    y: oy + fill.rect[1] * k,
-                    w: (fill.rect[2] - fill.rect[0]) * k,
-                    h: (fill.rect[3] - fill.rect[1]) * k,
-                };
-                if rect.w > 0.0 && rect.h > 0.0 {
-                    shapes.rounded(s, rect, fill.radius * k, fill.color);
-                }
-            }
-            for image in &preview.images {
-                let rect = Rect {
-                    x: ox + image.rect[0] * k,
-                    y: oy + image.rect[1] * k,
-                    w: (image.rect[2] - image.rect[0]) * k,
-                    h: (image.rect[3] - image.rect[1]) * k,
-                };
-                if rect.w > 0.0 && rect.h > 0.0 {
-                    shapes.image_part(s, rect, image.texture, [0.0, 0.0, 1.0, 1.0], image.color[3]);
-                }
-            }
-            for item in &preview.items {
-                let side = 16.0 * item.scale * k;
-                let rect = Rect {
-                    x: ox + item.x * k,
-                    y: oy + item.y * k,
-                    w: side,
-                    h: side,
-                };
-                shapes.rounded(s, rect, 2.0 * k, PREVIEW_SLOT);
-                if self.spec.items.is_empty() {
-                    let inset = 0.25 * side;
-                    shapes.rounded(
-                        s,
-                        Rect {
-                            x: rect.x + inset,
-                            y: rect.y + inset,
-                            w: (side - 2.0 * inset).max(0.5),
-                            h: (side - 2.0 * inset).max(0.5),
-                        },
-                        1.5 * k,
-                        PREVIEW_SLOT_MARK,
-                    );
-                }
-            }
-            if let Some(atlas) = atlas {
-                for (pt, shaped) in preview.texts.iter().zip(&slab.preview_texts) {
-                    let line_x = ox + pt.x * k;
-                    let line_rect = Rect {
-                        x: line_x,
-                        y: oy + pt.y * k,
-                        w: (inner.x + inner.w - line_x).max(1.0),
-                        h: PREVIEW_GLYPH_H * pt.scale * k,
-                    };
-                    if pt.shadow {
-                        let off = (0.75 * k).max(0.5);
-                        shaped.left_in(
-                            text,
-                            atlas,
-                            s,
-                            Rect {
-                                x: line_rect.x + off,
-                                y: line_rect.y + off,
-                                ..line_rect
-                            },
-                            [0.0, 0.0, 0.0, 0.55 * pt.color[3]],
-                        );
-                    }
-                    shaped.left_in(text, atlas, s, line_rect, pt.color);
-                }
-            }
-            shapes.set_clip(lane_clip);
-            text.set_clip(lane_clip);
-        } else if let Some(symbols) = symbols {
+        if let Some(symbols) = symbols {
             let at = Rect {
                 x: r.x + SLAB_PAD,
                 y: r.y + SLAB_TOP,
@@ -3648,6 +3584,103 @@ impl HubScreen {
             mix(FAINT, SOFT, lit)
         };
         slab.hint.left_in(text, atlas, s, hint, colour);
+    }
+
+    /// The open module's live (or sample) picture in its well over its rows, scaled to
+    /// fit and clipped to the well; `shown` dims it while the module is off.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_preview(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        preview: &SlabPreview,
+        well: Rect,
+        page: Clip,
+        shown: f32,
+    ) {
+        let s = &self.scale;
+        shapes.rounded(s, well, PREVIEW_RADIUS, PREVIEW_WELL);
+        shapes.ring(s, well, PREVIEW_RADIUS, 1.0, PREVIEW_RING);
+        let inner = well.outset(-PREVIEW_PAD);
+        let (ox, oy, k) = Self::preview_fit(inner, preview.size);
+        let preview_clip = intersect_clip(page, px_rect(s, inner), shown);
+        shapes.set_clip(preview_clip);
+        text.set_clip(preview_clip);
+        for fill in &preview.fills {
+            let rect = Rect {
+                x: ox + fill.rect[0] * k,
+                y: oy + fill.rect[1] * k,
+                w: (fill.rect[2] - fill.rect[0]) * k,
+                h: (fill.rect[3] - fill.rect[1]) * k,
+            };
+            if rect.w > 0.0 && rect.h > 0.0 {
+                shapes.rounded(s, rect, fill.radius * k, fill.color);
+            }
+        }
+        for image in &preview.images {
+            let rect = Rect {
+                x: ox + image.rect[0] * k,
+                y: oy + image.rect[1] * k,
+                w: (image.rect[2] - image.rect[0]) * k,
+                h: (image.rect[3] - image.rect[1]) * k,
+            };
+            if rect.w > 0.0 && rect.h > 0.0 {
+                shapes.image_part(s, rect, image.texture, [0.0, 0.0, 1.0, 1.0], image.color[3]);
+            }
+        }
+        for item in &preview.items {
+            let side = 16.0 * item.scale * k;
+            let rect = Rect {
+                x: ox + item.x * k,
+                y: oy + item.y * k,
+                w: side,
+                h: side,
+            };
+            shapes.rounded(s, rect, 2.0 * k, PREVIEW_SLOT);
+            if self.spec.items.is_empty() {
+                let inset = 0.25 * side;
+                shapes.rounded(
+                    s,
+                    Rect {
+                        x: rect.x + inset,
+                        y: rect.y + inset,
+                        w: (side - 2.0 * inset).max(0.5),
+                        h: (side - 2.0 * inset).max(0.5),
+                    },
+                    1.5 * k,
+                    PREVIEW_SLOT_MARK,
+                );
+            }
+        }
+        if let Some(atlas) = atlas {
+            for (pt, shaped) in preview.texts.iter().zip(&self.detail_preview) {
+                let line_x = ox + pt.x * k;
+                let line_rect = Rect {
+                    x: line_x,
+                    y: oy + pt.y * k,
+                    w: (inner.x + inner.w - line_x).max(1.0),
+                    h: PREVIEW_GLYPH_H * pt.scale * k,
+                };
+                if pt.shadow {
+                    let off = (0.75 * k).max(0.5);
+                    shaped.left_in(
+                        text,
+                        atlas,
+                        s,
+                        Rect {
+                            x: line_rect.x + off,
+                            y: line_rect.y + off,
+                            ..line_rect
+                        },
+                        [0.0, 0.0, 0.0, 0.55 * pt.color[3]],
+                    );
+                }
+                shaped.left_in(text, atlas, s, line_rect, pt.color);
+            }
+        }
+        shapes.set_clip(page);
+        text.set_clip(page);
     }
 
     /// The search field, lit while it has the keys or the pointer.
@@ -3816,19 +3849,6 @@ impl HubScreen {
 }
 
 /// Intersects two UI rectangles, returning zero width/height if disjoint.
-fn intersect_rect(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.w).min(b.x + b.w);
-    let y1 = (a.y + a.h).min(b.y + b.h);
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0).max(0.0),
-        h: (y1 - y0).max(0.0),
-    }
-}
-
 /// Tightens `base`'s clip rectangle to `rect` (pixels) and multiplies its opacity by `opacity`.
 fn intersect_clip(base: Clip, rect: [f32; 4], opacity: f32) -> Clip {
     let x0 = base.rect[0].max(rect[0]);
@@ -4980,7 +5000,7 @@ mod tests {
     }
 
     #[test]
-    fn module_previews_scale_and_clip_inside_the_slab() {
+    fn module_previews_show_on_their_page_and_slabs_keep_symbols() {
         use crate::hud::{HudExtras, HudSprite};
         use crate::text::GlyphAtlas;
         use ruthenium_sim::item::Stack;
@@ -5026,7 +5046,7 @@ mod tests {
         let mut s = spec(&[3]);
         s.modules[0].preview = Some(big);
         s.modules[1].preview = Some(small);
-        // Module 2 has no preview -> keeps its styled Symbol.
+        // Module 2 has no preview (it draws nothing on the HUD).
         s.modules[2].preview = None;
 
         let mut atlas = GlyphAtlas::new(1024);
@@ -5040,29 +5060,43 @@ mod tests {
         );
         let keys: Vec<_> = sample.line.glyphs.iter().map(|g| g.key()).collect();
         assert!(atlas.add_many(&fonts, &keys));
+        let symbol_count = |shapes: &ShapeList| {
+            shapes
+                .shapes()
+                .iter()
+                .filter(|sh| sh.image.is_some_and(|i| i.texture == 4))
+                .count()
+        };
 
         for factor in [0.9, 1.0, 1.15, 1.3] {
             for (w, h) in [(1600, 900), (1024, 768)] {
                 let scale = UiScale::sized(w, h, factor);
-                let hub = HubScreen::new(scale, &fonts, s.clone());
+                let mut hub = HubScreen::new(scale, &fonts, s.clone());
+
+                // The lanes: every slab shows its symbol, previews or not, and no
+                // preview items are asked for.
                 let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
                 hub.draw(&mut shapes, &mut text, Some(&atlas), Some(3), Some(4));
+                assert_eq!(symbol_count(&shapes), 3);
+                assert!(hub.icons().is_empty());
+                assert_eq!(hub.preview_rect(), None);
 
-                // Only module 2 (preview == None) draws from the symbol sheet (texture 4).
-                let sym_count = shapes
-                    .shapes()
-                    .iter()
-                    .filter(|sh| sh.image.is_some_and(|i| i.texture == 4))
-                    .count();
-                assert_eq!(sym_count, 1);
-
-                // Every preview well stays inside its slab and clear of the switch.
+                // A module's page: its preview in a well under the bar, over the rows.
                 for m in [0, 1] {
-                    let slab = hub.slab_rect(m);
-                    let well = hub.preview_rect(m);
-                    let inner = hub.preview_inner_rect(m);
-                    assert!(inside(slab, well), "{well:?} not inside {slab:?}");
-                    assert!(well.x + well.w < hub.switch_rect(m).x);
+                    hub.open_module(Some(m), &fonts);
+                    let well = hub
+                        .preview_rect()
+                        .expect("a page with a preview has its well");
+                    let rows = hub.module_rows().unwrap().frame().unwrap();
+                    assert!(inside(hub.window, well));
+                    assert!(
+                        well.y >= hub.back.y + hub.back.h,
+                        "{well:?} under {:?}",
+                        hub.back
+                    );
+                    assert!(well.y + well.h <= rows.y, "{well:?} over {rows:?}");
+                    assert!(rows.h >= PREVIEW_MIN_ROWS);
+                    let inner = well.outset(-PREVIEW_PAD);
                     let preview = hub.spec.modules[m].preview.as_ref().unwrap();
                     let (ox, oy, k) = HubScreen::preview_fit(inner, preview.size);
                     assert!(k <= PREVIEW_MAX_SCALE + 1e-6);
@@ -5079,16 +5113,46 @@ mod tests {
                             && fitted.y + fitted.h <= inner.y + inner.h + 1e-3,
                         "fitted {fitted:?} overflows inner {inner:?}"
                     );
+                    assert_eq!(hub.detail_preview.len(), preview.texts.len());
+                    let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+                    hub.draw(&mut shapes, &mut text, Some(&atlas), Some(3), Some(4));
+                    assert_eq!(symbol_count(&shapes), 0);
+                    assert!(!text.quads().is_empty());
+                    // Its item is drawn inside the well and clipped to it.
+                    let icons = hub.icons();
+                    if m == 0 {
+                        assert_eq!(icons.len(), 1);
+                        assert_eq!(icons[0].item, 7);
+                        assert!(inside(inner, icons[0].rect));
+                        assert_eq!(icons[0].clip, inner);
+                    } else {
+                        assert!(icons.is_empty());
+                    }
                 }
 
-                // Preview item icon is emitted inside module 0's inner box and clipped to it.
-                let icons = hub.icons();
-                assert_eq!(icons.len(), 1);
-                assert_eq!(icons[0].item, 7);
-                let inner0 = hub.preview_inner_rect(0);
-                assert!(inside(inner0, icons[0].rect));
+                // A module without one: no well, its rows right under the bar.
+                hub.open_module(Some(2), &fonts);
+                assert_eq!(hub.preview_rect(), None);
+                assert_eq!(hub.module_rows().unwrap().frame(), Some(hub.module_frame));
+                assert!(hub.icons().is_empty());
+
+                // Back on the lanes: symbols again.
+                hub.open_module(None, &fonts);
+                assert_eq!(hub.preview_rect(), None);
             }
         }
+
+        // A window too short to keep the rows' room under a well shows none.
+        let scale = UiScale::sized(1024, 300, 1.3);
+        let mut hub = HubScreen::new(scale, &fonts, s.clone());
+        hub.open_module(Some(0), &fonts);
+        assert_eq!(hub.preview_rect(), None);
+        assert_eq!(hub.module_rows().unwrap().frame(), Some(hub.module_frame));
+
+        // Growing the window brings it back, the rows moving under it.
+        hub.layout(UiScale::sized(1600, 900, 1.0), &fonts);
+        let well = hub.preview_rect().expect("room again");
+        assert!(well.y + well.h <= hub.module_rows().unwrap().frame().unwrap().y);
     }
 
     #[test]

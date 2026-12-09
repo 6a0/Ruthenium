@@ -488,6 +488,11 @@ impl SettingsScreen {
         self.frame = Some(frame);
     }
 
+    /// The frame it is laid out in, if it was given one.
+    pub fn frame(&self) -> Option<Rect> {
+        self.frame
+    }
+
     /// The page that shows fades in again (the screen came back into view).
     pub fn fade_in(&mut self) {
         if !self.still {
