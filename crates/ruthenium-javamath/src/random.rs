@@ -56,6 +56,22 @@ impl JavaRandom {
     }
 }
 
+/// `RandomSupport.generateUniqueSeed`: a number stepped on by a large odd one each
+/// time, mixed with the clock (what `RandomSource.create()` is seeded with: the seed
+/// does not matter, only that two randoms made one after the other differ).
+pub fn unique_seed() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static UNIQUIFIER: AtomicI64 = AtomicI64::new(8_682_522_807_148_012);
+    let step = |x: i64| x.wrapping_mul(1_181_783_497_276_652_981);
+    let next = UNIQUIFIER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(step(x)))
+        .map_or(0, step);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    next ^ nanos
+}
+
 /// Vanilla's `LegacyRandomSource`: `java.util.Random`'s generator with vanilla's own
 /// draws on top (`BitRandomSource`) and its bell curve (`MarsagliaPolarGaussian`, which
 /// keeps the second value of each pair for the next call).

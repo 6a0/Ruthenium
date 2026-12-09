@@ -20,7 +20,7 @@ use ruthenium_protocol::packets::play::{ChunkBlockEntity, LIGHT_BYTES, LightData
 use ruthenium_protocol::wire::WireError;
 
 use crate::biome::Climate;
-use crate::block_entity::{BlockEntities, BlockEntityShape, Kind, kind_of};
+use crate::block_entity::{BlockEntities, BlockEntityShape, Kind, kind_of, made_on_load};
 use crate::blocks::Blocks;
 use crate::direction::Direction;
 use crate::light::{self, BlockSource, LightEngine, LightTable, SkySources};
@@ -700,21 +700,21 @@ impl Level {
         }
         // `replaceWithPacketData`: the chunk's block entities go, and the ones the
         // packet lists are made again (`getBlockEntity` with IMMEDIATE). The server lists
-        // every shulker box's, so a box is all it takes.
+        // every shulker box's and enchanting table's, so the block is all it takes.
         self.block_entities.clear_chunk(x, z);
         for (i, section) in self.chunks[&(x, z)].sections.iter().enumerate() {
             let y0 = self.min_y + i as i32 * 16;
             let mut found = Vec::new();
             match &section.blocks {
                 BlockPlane::Uniform(s) => {
-                    if kind_of(u32::from(*s)) == Some(Kind::ShulkerBox) {
+                    if made_on_load(u32::from(*s)) {
                         found.extend((0..4096).map(|c| (c, *s)));
                     }
                 }
                 BlockPlane::Dense(a) => found.extend(
                     a.iter()
                         .enumerate()
-                        .filter(|(_, s)| kind_of(u32::from(**s)) == Some(Kind::ShulkerBox))
+                        .filter(|(_, s)| made_on_load(u32::from(**s)))
                         .map(|(c, s)| (c, *s)),
                 ),
             }

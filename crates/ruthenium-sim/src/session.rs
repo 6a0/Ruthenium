@@ -2388,6 +2388,7 @@ impl Game {
                 }
                 w.destruction.stages(&mut f.breaking);
                 w.level.block_entities.lids(&mut f.lids);
+                w.level.block_entities.enchant_tables(&mut f.enchant_tables);
                 f.entities.clear();
                 f.entities_dropped = 0;
                 for e in w.entities.iter() {

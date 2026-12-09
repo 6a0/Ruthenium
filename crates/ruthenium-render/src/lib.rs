@@ -739,6 +739,8 @@ pub struct Renderer {
     show_gui_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
+    /// Whether enchanting tables' books are drawn (`--table-book`).
+    enchant_book_shown: bool,
     /// The Item Physics module: dropped items tumble and come to rest on a side; and how
     /// strongly they tumble.
     item_physics: bool,
@@ -932,6 +934,7 @@ impl Renderer {
             show_entities: true,
             show_gui_entities: true,
             entity_shadows: true,
+            enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
             overlay_tweaks: OverlayTweaks::default(),
@@ -1184,6 +1187,7 @@ impl Renderer {
         };
         if let Some(b) = &mut self.block_entities {
             b.set_shadows(self.entity_shadows);
+            b.enchant_set_book_shown(self.enchant_book_shown);
             b.set_gui_glint_options(self.gui_glint_options);
             b.item_physics_set(self.item_physics);
             b.item_physics_tumble_set(self.item_physics_tumble);
@@ -1296,6 +1300,7 @@ impl Renderer {
                         .ok();
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
+                    b.enchant_set_book_shown(self.enchant_book_shown);
                     b.set_gui_glint_options(self.gui_glint_options);
                     b.item_physics_set(self.item_physics);
                     b.item_physics_tumble_set(self.item_physics_tumble);
@@ -1664,6 +1669,19 @@ impl Renderer {
 
     pub fn entity_shadows(&self) -> bool {
         self.entity_shadows
+    }
+
+    /// Whether enchanting tables' books are drawn over them (they are unless said
+    /// otherwise: `--table-book`).
+    pub fn enchant_set_book_shown(&mut self, on: bool) {
+        self.enchant_book_shown = on;
+        if let Some(b) = &mut self.block_entities {
+            b.enchant_set_book_shown(on);
+        }
+    }
+
+    pub fn enchant_book_shown(&self) -> bool {
+        self.enchant_book_shown
     }
 
     /// Whether dropped items tumble as they fly and come to rest on a side, drawn only

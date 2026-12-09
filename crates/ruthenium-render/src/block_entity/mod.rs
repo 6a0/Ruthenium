@@ -1,5 +1,5 @@
-//! Block entities drawn from models (chests, shulker boxes, skulls and banners), the text
-//! on signs, players, and the player's own hands.
+//! Block entities drawn from models (chests, shulker boxes, skulls, banners and the
+//! enchanting table's book), the text on signs, players, and the player's own hands.
 
 pub(crate) mod activation;
 pub mod affine;
@@ -55,8 +55,8 @@ mod tests {
                 Kind::Chest(_) => vec![(chest_half(state).0, Pose::Chest(p))],
                 Kind::Shulker(_) => vec![(Model::Shulker, Pose::Shulker(p))],
                 Kind::Skull { skull, .. } => vec![(Model::Skull(skull), Pose::Skull(p))],
-                // Its text has no model.
-                Kind::Sign { .. } => continue,
+                // Its text has no model; the book is `book.rs`'s.
+                Kind::Sign { .. } | Kind::EnchantingTable => continue,
                 Kind::Banner { wall: false, .. } => vec![
                     (Model::StandingBanner, Pose::Rest),
                     (Model::StandingFlag, Pose::Flag(p)),

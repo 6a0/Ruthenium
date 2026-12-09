@@ -1,9 +1,9 @@
 //! Vanilla's `BookModel`, the enchanting table's book, posed (`BookModel.State`,
 //! `setupAnim`), and where the enchanting table's screen draws it
-//! (`GuiBookModelRenderer` inside `PictureInPictureRenderer.prepare`'s pose). The model
-//! is the game's layer [`LAYER`], its picture [`TEXTURE`]. The block's own renderer
-//! (`EnchantTableRenderer`, not drawn yet) poses the same model by [`BookState::turned`]
-//! with the table's time.
+//! (`GuiBookModelRenderer` inside `PictureInPictureRenderer.prepare`'s pose) and where
+//! the table's own renderer does (`EnchantTableRenderer`: [`table_transform`], posed by
+//! [`BookState::turned`] with the table's time). The model is the game's layer
+//! [`LAYER`], its picture [`TEXTURE`].
 
 use std::f32::consts::PI;
 
@@ -123,9 +123,27 @@ pub fn gui_transform(rect: [i32; 4], gui_scale: f32, open: f32) -> Affine {
         .rotate_x(180.0 * DEGREES)
 }
 
+/// Where the enchanting table's own renderer draws its book, in the block's space (its
+/// corner at the origin), `time` ticks into the table's life and facing `y_rot`
+/// radians (`EnchantTableRenderer.submit`): three quarters of a block over the middle of
+/// the table and a tenth more, bobbing a hundredth of a block, turned the other way about
+/// the vertical and tipped on its back edge 80 degrees.
+pub fn table_transform(time: f32, y_rot: f32) -> Affine {
+    let bob = 0.1 + mth::sin(f64::from(time * 0.1)) * 0.01;
+    Affine::IDENTITY
+        .translate([0.5, 0.75, 0.5])
+        .translate([0.0, bob, 0.0])
+        .rotate_y(-y_rot)
+        .rotate_z(80.0 * DEGREES)
+}
+
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod golden;
+
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod table_golden;
 
 #[cfg(test)]
 mod tests {
@@ -201,6 +219,35 @@ mod tests {
                 "{what}"
             );
             let at = gui_transform([0, 0, 38, 31], *gs as f32, *open);
+            close(at, pose, &what);
+            let drawn = set.layer_drawn_parts(LAYER, |_, name, m| got.pose(name, m));
+            assert_eq!(drawn.len(), parts.len(), "{what}");
+            for (path, want) in *parts {
+                let (_, t) = drawn
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .unwrap_or_else(|| panic!("{what}: no {path}"));
+                close(at.then_inner(*t), want, &format!("{what}, {path}"));
+            }
+        }
+    }
+
+    /// The table's book against vanilla's own renderer and model (`EnchantTableGolden`),
+    /// for states the table's ticks reach: the state it poses the model with, the pose it
+    /// gives it in the block, and each part's place.
+    #[test]
+    fn the_tables_book_is_where_vanillas_is() {
+        let set = models();
+        assert!(table_golden::WORLD.len() > 20);
+        for ([flip, open, time, y_rot], state, pose, parts) in table_golden::WORLD {
+            let what = format!("flip {flip}, open {open}, time {time}, y_rot {y_rot}");
+            let got = BookState::turned(*time, *flip, *open);
+            assert_eq!(
+                [got.openness, got.page_flip1, got.page_flip2].map(f32::to_bits),
+                state.map(f32::to_bits),
+                "{what}"
+            );
+            let at = table_transform(*time, *y_rot);
             close(at, pose, &what);
             let drawn = set.layer_drawn_parts(LAYER, |_, name, m| got.pose(name, m));
             assert_eq!(drawn.len(), parts.len(), "{what}");

@@ -1,8 +1,9 @@
 //! Block entities as the client level keeps them, for the two kinds that move players:
 //! moving pistons (`PistonMovingBlockEntity`: a block on its way, with the shape it has
 //! part of the way there) and shulker boxes (`ShulkerBoxBlockEntity`: the lid, which
-//! changes the box's shape as it opens). Other block entities don't change how anything
-//! collides, so they aren't kept.
+//! changes the box's shape as it opens); and enchanting tables, whose book the client
+//! ticks itself (`EnchantingTableBlockEntity.bookAnimationTick`) for drawing. Other
+//! block entities don't change how anything collides, so they aren't kept.
 //!
 //! Where they live and tick follows `LevelChunk` and `Level`: setting a block removes
 //! the block entity of the block it replaced and makes a new one for a block that has
@@ -15,6 +16,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use ruthenium_javamath::mth;
+use ruthenium_javamath::random::{LegacyRandom, unique_seed};
+
 use crate::direction::Direction;
 use crate::shape::{Aabb, Axis, Shape};
 
@@ -25,6 +29,7 @@ pub type Pos = [i32; 3];
 pub enum Kind {
     MovingPiston,
     ShulkerBox,
+    EnchantingTable,
 }
 
 /// The kind of block entity a state's block has, of those kept.
@@ -39,6 +44,8 @@ pub fn kind_of(state: u32) -> Option<Kind> {
                     1
                 } else if name.ends_with("shulker_box") {
                     2
+                } else if name == "minecraft:enchanting_table" {
+                    3
                 } else {
                     0
                 }
@@ -48,8 +55,18 @@ pub fn kind_of(state: u32) -> Option<Kind> {
     match kinds.get(state as usize) {
         Some(1) => Some(Kind::MovingPiston),
         Some(2) => Some(Kind::ShulkerBox),
+        Some(3) => Some(Kind::EnchantingTable),
         _ => None,
     }
+}
+
+/// Whether a block of `state` has a block entity kept here made for it as soon as the
+/// block is there (a moving piston's comes from its piston).
+pub fn made_on_load(state: u32) -> bool {
+    matches!(
+        kind_of(state),
+        Some(Kind::ShulkerBox | Kind::EnchantingTable)
+    )
 }
 
 /// `PistonMovingBlockEntity`.
@@ -248,11 +265,154 @@ pub struct LidRecord {
     pub now: f32,
 }
 
+/// `EnchantingTableBlockEntity`: the book over the table, as its client ticker moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EnchantTable {
+    /// Its ticks (`time`), which the book breathes and bobs by.
+    pub time: i32,
+    /// How far the pages have turned (`flip`, `oFlip`), where they are turning to
+    /// (`flipT`) and how fast (`flipA`).
+    pub flip: f32,
+    pub o_flip: f32,
+    pub flip_t: f32,
+    pub flip_a: f32,
+    /// How far the book is open, 0 to 1 (`open`, `oOpen`).
+    pub open: f32,
+    pub o_open: f32,
+    /// Which way it faces, in radians (`rot`, `oRot`), and where it turns to (`tRot`).
+    pub rot: f32,
+    pub o_rot: f32,
+    pub t_rot: f32,
+}
+
+/// `3.1415927F` and `6.2831855F` (the same floats), as `bookAnimationTick` keeps its
+/// angles within them.
+const HALF_TURN: f32 = std::f32::consts::PI;
+const TURN: f32 = std::f32::consts::TAU;
+
+/// `Mth.clamp(float, float, float)`.
+fn clamp(value: f32, min: f32, max: f32) -> f32 {
+    if value < min { min } else { value.min(max) }
+}
+
+/// An angle brought within a half turn either way (the loops of `bookAnimationTick`).
+fn wrap(mut angle: f32) -> f32 {
+    while angle >= HALF_TURN {
+        angle -= TURN;
+    }
+    while angle < -HALF_TURN {
+        angle += TURN;
+    }
+    angle
+}
+
+impl EnchantTable {
+    /// `EnchantingTableBlockEntity.bookAnimationTick` for the table at `pos`, with where
+    /// the nearest player within 3 blocks stands, if one does ([`nearest_player`]), and
+    /// the tables' shared random (`RANDOM`). With a player near, the book turns to face
+    /// it and opens a tenth a tick, and while it is less than half open, or one tick in
+    /// forty, the pages are sent somewhere else; with none, it turns slowly round and
+    /// shuts. It turns four tenths of the way to where it faces, and the pages turn as
+    /// the screen's do.
+    pub fn tick(&mut self, pos: Pos, nearest: Option<[f64; 3]>, random: &mut LegacyRandom) {
+        self.o_open = self.open;
+        self.o_rot = self.rot;
+        if let Some(p) = nearest {
+            let xd = p[0] - (f64::from(pos[0]) + 0.5);
+            let zd = p[2] - (f64::from(pos[2]) + 0.5);
+            self.t_rot = mth::atan2(zd, xd) as f32;
+            self.open += 0.1;
+            if self.open < 0.5 || random.next_int(40) == 0 {
+                let old = self.flip_t;
+                loop {
+                    self.flip_t += (random.next_int(4) - random.next_int(4)) as f32;
+                    if old != self.flip_t {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.t_rot += 0.02;
+            self.open -= 0.1;
+        }
+        self.rot = wrap(self.rot);
+        self.t_rot = wrap(self.t_rot);
+        let rot_dir = wrap(self.t_rot - self.rot);
+        self.rot += rot_dir * 0.4;
+        self.open = clamp(self.open, 0.0, 1.0);
+        self.time += 1;
+        self.o_flip = self.flip;
+        let diff = clamp((self.flip_t - self.flip) * 0.4, -0.2, 0.2);
+        self.flip_a += (diff - self.flip_a) * 0.9;
+        self.flip += self.flip_a;
+    }
+}
+
+/// `getNearestPlayer(x + 0.5, y + 0.5, z + 0.5, 3.0, false)` for the table at `pos`:
+/// of `players` (where each stands, and whether it is a spectator), in the level's
+/// order, the first nearest of those not spectating that are nearer than 3 blocks to the
+/// middle of the block.
+pub fn nearest_player(
+    pos: Pos,
+    players: impl IntoIterator<Item = ([f64; 3], bool)>,
+) -> Option<[f64; 3]> {
+    let at = pos.map(|c| f64::from(c) + 0.5);
+    let mut best = -1.0;
+    let mut found = None;
+    for (p, spectator) in players {
+        if spectator {
+            continue;
+        }
+        // `Entity.distanceToSqr(x, y, z)`.
+        let (xd, yd, zd) = (p[0] - at[0], p[1] - at[1], p[2] - at[2]);
+        let dist = xd * xd + yd * yd + zd * zd;
+        if dist < 3.0 * 3.0 && (best == -1.0 || dist < best) {
+            best = dist;
+            found = Some(p);
+        }
+    }
+    found
+}
+
+/// An enchanting table's book for drawing: the table's state after the last tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnchantTableRecord {
+    pub pos: Pos,
+    pub table: EnchantTable,
+}
+
+impl EnchantTableRecord {
+    /// `EnchantTableRenderer.extractRenderState`: the pages' turn and how far open,
+    /// `partial` of the way from the last tick to this one, the ticks with the partial
+    /// one, and which way it faces, turned the short way round from the last tick's.
+    /// As `(time, flip, open, y_rot)`.
+    pub fn at(&self, partial: f32) -> (f32, f32, f32, f32) {
+        let t = &self.table;
+        let flip = mth::lerp(partial, t.o_flip, t.flip);
+        let open = mth::lerp(partial, t.o_open, t.open);
+        let time = t.time as f32 + partial;
+        let turn = wrap(t.rot - t.o_rot);
+        (time, flip, open, t.o_rot + turn * partial)
+    }
+}
+
+/// The enchanting tables' random (`EnchantingTableBlockEntity.RANDOM`, one for all of
+/// them, `RandomSource.create()`).
+#[derive(Debug, Clone)]
+struct TableRandom(LegacyRandom);
+
+impl Default for TableRandom {
+    fn default() -> TableRandom {
+        TableRandom(LegacyRandom::new(unique_seed()))
+    }
+}
+
 /// A block entity's own state.
 #[derive(Debug, Clone)]
 pub enum Data {
     Piston(MovingPiston),
     Shulker(ShulkerBox),
+    EnchantingTable(EnchantTable),
 }
 
 impl Data {
@@ -260,6 +420,7 @@ impl Data {
         match self {
             Data::Piston(_) => Kind::MovingPiston,
             Data::Shulker(_) => Kind::ShulkerBox,
+            Data::EnchantingTable(_) => Kind::EnchantingTable,
         }
     }
 }
@@ -298,6 +459,7 @@ pub struct BlockEntities {
     tickers: Vec<u64>,
     pending: Vec<u64>,
     ticking: bool,
+    table_random: TableRandom,
 }
 
 impl BlockEntities {
@@ -358,6 +520,28 @@ impl BlockEntities {
         });
     }
 
+    /// `bookAnimationTick` of the enchanting table at `pos`, with where the nearest
+    /// player near enough stands ([`nearest_player`]).
+    pub(crate) fn tick_enchanting_table(&mut self, pos: Pos, nearest: Option<[f64; 3]>) {
+        if let Some(Entry {
+            data: Data::EnchantingTable(t),
+            ..
+        }) = self.entries.get_mut(&pos)
+        {
+            t.tick(pos, nearest, &mut self.table_random.0);
+        }
+    }
+
+    /// Every enchanting table's book, by position.
+    pub fn enchant_tables(&self, out: &mut Vec<EnchantTableRecord>) {
+        out.clear();
+        out.extend(self.entries.iter().filter_map(|(&pos, e)| match &e.data {
+            Data::EnchantingTable(table) => Some(EnchantTableRecord { pos, table: *table }),
+            _ => None,
+        }));
+        out.sort_unstable_by_key(|t| t.pos);
+    }
+
     /// Every lid that is not shut, by position.
     pub fn lids(&self, out: &mut Vec<LidRecord>) {
         out.clear();
@@ -395,7 +579,7 @@ impl BlockEntities {
         self.update_ticker(pos, id);
     }
 
-    /// `updateBlockEntityTicker` (both kinds tick).
+    /// `updateBlockEntityTicker` (every kind kept ticks).
     fn update_ticker(&mut self, pos: Pos, id: u64) {
         if let Some(&t) = self.tickers_at.get(&pos) {
             self.bound.insert(t, Some((pos, id)));
@@ -438,7 +622,7 @@ impl BlockEntities {
 
     /// `LevelChunk.setBlockState`'s part for block entities, after the block at `pos`
     /// went from `old` to `new`: a different block loses the old one's block entity;
-    /// a block that has one gets one if it has none (shulker boxes; a moving piston waits
+    /// a block that has one gets one if it has none (shulker boxes, enchanting tables; a moving piston waits
     /// for its piston) or keeps it with the new state.
     pub fn on_block_changed(&mut self, pos: Pos, old: u32, new: u32) {
         let block_changed = crate::blocks::block_of(old) != crate::blocks::block_of(new);
@@ -469,6 +653,9 @@ impl BlockEntities {
                     let facing =
                         crate::block::state::get_dir(new, "facing").unwrap_or(Direction::Up);
                     self.add(pos, Data::Shulker(ShulkerBox::new(facing)));
+                }
+                if kind == Kind::EnchantingTable {
+                    self.add(pos, Data::EnchantingTable(EnchantTable::default()));
                 }
             }
         }
@@ -540,8 +727,98 @@ pub(crate) fn shape_max(shape: &Shape, axis: Axis) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod table_golden;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every case of vanilla's own `bookAnimationTick` and `extractRenderState`
+    /// (`EnchantTableGolden`), tick by tick, to the bit: the same random from the same
+    /// seed, the same players in the same places.
+    #[test]
+    fn enchanting_tables_tick_as_vanillas() {
+        let (mut near, mut alone, mut turned, mut extracted) = (0, 0, 0, 0);
+        for (seed, pos, ticks) in table_golden::TICKS {
+            let mut random = LegacyRandom::new(*seed);
+            let mut t = EnchantTable::default();
+            for (i, (players, time, want, extract)) in ticks.iter().enumerate() {
+                let nearest = nearest_player(*pos, players.iter().copied());
+                if nearest.is_some() {
+                    near += 1;
+                } else {
+                    alone += 1;
+                }
+                let target = t.flip_t;
+                t.tick(*pos, nearest, &mut random);
+                turned += usize::from(t.flip_t != target);
+                let got = [
+                    t.flip, t.o_flip, t.flip_t, t.flip_a, t.open, t.o_open, t.rot, t.o_rot, t.t_rot,
+                ];
+                assert_eq!(
+                    (t.time, got.map(f32::to_bits)),
+                    (*time, want.map(f32::to_bits)),
+                    "seed {seed}, tick {i}: {got:?} against {want:?}"
+                );
+                if let Some((partial, want)) = extract {
+                    let record = EnchantTableRecord {
+                        pos: *pos,
+                        table: t,
+                    };
+                    let (time, flip, open, y_rot) = record.at(*partial);
+                    let got = [flip, open, time, y_rot];
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        want.map(f32::to_bits),
+                        "seed {seed}, tick {i} at {partial}: {got:?} against {want:?}"
+                    );
+                    extracted += 1;
+                }
+            }
+        }
+        // (The cases have players near and none, and the pages are sent on often.)
+        assert!(near > 200 && alone > 200, "{near} {alone}");
+        assert!(turned > 60 && extracted > 150, "{turned} {extracted}");
+    }
+
+    #[test]
+    fn the_nearest_player_is_the_first_nearest_not_spectating() {
+        let pos = [0, 64, 0];
+        let a = [0.5, 64.5, 2.0];
+        let b = [2.0, 64.5, 0.5];
+        // Of two as near, the first; a spectator is never near.
+        assert_eq!(nearest_player(pos, [(a, false), (b, false)]), Some(a));
+        assert_eq!(nearest_player(pos, [(a, true), (b, false)]), Some(b));
+        assert_eq!(nearest_player(pos, [(a, true)]), None);
+        // Three blocks from the middle is too far, a bit less is not.
+        assert_eq!(nearest_player(pos, [([3.5, 64.5, 0.5], false)]), None);
+        let close = [3.49, 64.5, 0.5];
+        assert_eq!(nearest_player(pos, [(close, false)]), Some(close));
+    }
+
+    #[test]
+    fn a_table_gets_its_book_when_set_and_loses_it_when_broken() {
+        use ruthenium_data::v26_3::blocks::{BlockState, STATE_COUNT};
+        let state = (0..STATE_COUNT as u32)
+            .find(|&s| {
+                BlockState::from_id(s).unwrap().block().name() == "minecraft:enchanting_table"
+            })
+            .unwrap();
+        assert!(made_on_load(state));
+        let mut b = BlockEntities::default();
+        b.on_block_changed([1, 2, 3], 0, state);
+        let mut out = Vec::new();
+        b.enchant_tables(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pos, [1, 2, 3]);
+        b.tick_enchanting_table([1, 2, 3], Some([1.5, 2.0, 4.5]));
+        b.enchant_tables(&mut out);
+        assert_eq!((out[0].table.time, out[0].table.open), (1, 0.1));
+        b.on_block_changed([1, 2, 3], state, 0);
+        b.enchant_tables(&mut out);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn lids_sweep_like_shulkers() {

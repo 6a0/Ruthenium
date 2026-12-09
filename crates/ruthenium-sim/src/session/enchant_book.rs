@@ -3,9 +3,7 @@
 //! Drawing reads [`EnchantBook`] through [`super::StationView`] and poses vanilla's
 //! `BookModel` from it, between the last two ticks by the frame's partial tick.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-
-use ruthenium_javamath::random::LegacyRandom;
+use ruthenium_javamath::random::{LegacyRandom, unique_seed};
 
 use crate::item::Stack;
 
@@ -92,20 +90,6 @@ impl ScreenBook {
         }
         self.book.tick(changed, offered, &mut self.random);
     }
-}
-
-/// `RandomSupport.generateUniqueSeed`: a number stepped on by a large odd one each
-/// time, mixed with the clock.
-fn unique_seed() -> i64 {
-    static UNIQUIFIER: AtomicI64 = AtomicI64::new(8_682_522_807_148_012);
-    let step = |x: i64| x.wrapping_mul(1_181_783_497_276_652_981);
-    let next = UNIQUIFIER
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(step(x)))
-        .map_or(0, step);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64);
-    next ^ nanos
 }
 
 #[cfg(test)]

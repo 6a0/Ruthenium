@@ -14,7 +14,9 @@
 
 use crate::block::state;
 use crate::block::{Class, Pos};
-use crate::block_entity::{Data, Lid, MovingPiston, progress_delta_aabb, shape_max};
+use crate::block_entity::{
+    Data, Lid, MovingPiston, nearest_player, progress_delta_aabb, shape_max,
+};
 use crate::blocks::AIR;
 use crate::direction::Direction;
 use crate::entity::{Entities, Entity, PlayerInfos};
@@ -129,6 +131,28 @@ struct OtherEntities<'e> {
     vehicle: Option<i32>,
 }
 
+/// `ClientLevel.players()` as block entities tick, each where it stands and whether it
+/// spectates: the local player, then the other players among the level's entities, in
+/// their order (vanilla's list is in the order they joined the level, the local player
+/// first from login; the order only decides between players exactly as far away).
+fn level_players<'a>(
+    targets: &'a [(Pushed<'_>, &[Aabb])],
+    others: Option<&'a OtherEntities<'_>>,
+) -> impl Iterator<Item = ([f64; 3], bool)> + 'a {
+    let local = targets.iter().find_map(|(p, _)| match p {
+        Pushed::Player(p) => Some((p.position, p.spectator)),
+        _ => None,
+    });
+    let player = ruthenium_data::v26_3::registries::EntityType::Player as i32;
+    let remote = others.into_iter().flat_map(move |o| {
+        o.entities
+            .iter()
+            .filter(move |e| e.entity_type == player && !e.removed)
+            .map(|e| (e.position, e.is_spectator(o.players)))
+    });
+    local.into_iter().chain(remote)
+}
+
 impl World<'_> {
     /// `ClientLevel.blockEvent`: the event goes to whatever block is at `pos` now
     /// (pistons and shulker boxes are the ones that move anything).
@@ -214,6 +238,12 @@ impl World<'_> {
                 }
                 Some(Data::Shulker(_)) if self.blocks.is_class(s, Class::ShulkerBoxBlock) => {
                     self.tick_shulker_box(pos, s, &mut targets, &mut others, game_time)
+                }
+                Some(Data::EnchantingTable(_)) if state::is(s, "minecraft:enchanting_table") => {
+                    let nearest = nearest_player(pos, level_players(&targets, others.as_ref()));
+                    self.level
+                        .block_entities
+                        .tick_enchanting_table(pos, nearest);
                 }
                 _ => {}
             }

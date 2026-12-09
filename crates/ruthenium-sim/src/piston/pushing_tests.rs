@@ -196,3 +196,86 @@ fn a_lid_lifts_a_mob_but_not_a_shulker() {
     assert!(at(&f, 10)[1] > -59.0);
     assert_eq!(at(&f, 11)[1], -59.0);
 }
+
+/// The enchanting table's book at `pos`.
+fn book(f: &Fixture, pos: Pos) -> crate::block_entity::EnchantTable {
+    match f.level.block_entities.get(pos) {
+        Some(Data::EnchantingTable(t)) => *t,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_enchanting_tables_book_ticks_towards_the_nearest_player() {
+    let Some(mut f) = fixture() else {
+        return;
+    };
+    let pos = [0, -60, 0];
+    f.set(pos, "minecraft:enchanting_table");
+    // Nobody near: it turns slowly round and stays shut.
+    tick(&mut f, 3);
+    let b = book(&f, pos);
+    assert_eq!((b.time, b.open), (3, 0.0));
+    assert!((b.t_rot - 0.06).abs() < 1e-6, "{}", b.t_rot);
+    // Another player two blocks east (in the player list, so in the level): it opens
+    // and faces east.
+    let infos = |game_mode| {
+        let mut infos = PlayerInfos::default();
+        let entry = play::PlayerInfoEntry {
+            uuid: 1011,
+            name: Some("Other".into()),
+            game_mode: Some(game_mode),
+            ..play::PlayerInfoEntry::default()
+        };
+        infos.update(
+            play::PLAYER_INFO_ADD | play::PLAYER_INFO_GAME_MODE,
+            &[entry],
+        );
+        infos
+    };
+    let p = play::AddEntity {
+        entity_id: 11,
+        uuid: 1011,
+        entity_type: EntityType::Player as i32,
+        position: [2.5, -60.0, 0.5],
+        movement: [0.0; 3],
+        x_rot: 0,
+        y_rot: 0,
+        y_head_rot: 0,
+        data: 0,
+    };
+    let survival = infos(play::SURVIVAL);
+    f.entities.add(&p, types().unwrap(), &survival);
+    let tick_with = |f: &mut Fixture, infos: &PlayerInfos| {
+        let (blocks, tags) = (f.blocks(), f.tags());
+        let unread = Entities::default();
+        World::new(
+            &mut f.level,
+            &mut f.predictions,
+            blocks,
+            tags,
+            &unread,
+            &f.fluid_shapes,
+        )
+        .tick_block_entities_with(&mut f.player, &mut f.entities, infos, 1);
+    };
+    tick_with(&mut f, &survival);
+    let b = book(&f, pos);
+    assert_eq!((b.t_rot, b.open), (0.0, 0.1));
+    // The local player a block north is nearer: it faces it.
+    f.player.position = [0.5, -60.0, -0.5];
+    tick_with(&mut f, &survival);
+    let b = book(&f, pos);
+    assert!(
+        (b.t_rot + std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+        "{}",
+        b.t_rot
+    );
+    assert_eq!(b.open, 0.2);
+    // A spectating local player doesn't count, nor a spectating other one.
+    f.player.spectator = true;
+    tick_with(&mut f, &survival);
+    assert_eq!(book(&f, pos).t_rot, 0.0);
+    tick_with(&mut f, &infos(play::SPECTATOR));
+    assert!((book(&f, pos).open - 0.2).abs() < 1e-6);
+}

@@ -17,6 +17,9 @@ use ruthenium_sim::entity::look::{
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::scene::EntityRecord;
 
+use super::display_block::display_light;
+#[cfg(test)]
+use super::display_block::display_models;
 use super::*;
 use crate::block_entity::model::{Moved, ORBS};
 use crate::terrain::BiomeTints;
@@ -728,29 +731,6 @@ fn fishing_hand_pos(
     ])
 }
 
-/// The block entity models a block display shows for a state of `kind`, with their poses
-/// (`BuiltInBlockModels`): a chest shut, a shulker box closed, a skull still and a
-/// banner's cloth hanging as at the start of its wave. None for a player's head, which
-/// would need its owner's skin, or a sign, whose text is not part of its model.
-fn display_models(kind: Kind, state: u32) -> Vec<(Model, Pose)> {
-    match kind {
-        Kind::Chest(_) => vec![(place::chest_half(state).0, Pose::Rest)],
-        Kind::Shulker(_) => vec![(Model::Shulker, Pose::Shulker(0.0))],
-        Kind::Skull { skull, .. } if skull != Skull::Player => {
-            vec![(Model::Skull(skull), Pose::Skull(0.0))]
-        }
-        Kind::Banner { wall: false, .. } => vec![
-            (Model::StandingBanner, Pose::Rest),
-            (Model::StandingFlag, Pose::Flag(0.0)),
-        ],
-        Kind::Banner { wall: true, .. } => vec![
-            (Model::WallBanner, Pose::Rest),
-            (Model::WallFlag, Pose::Flag(0.0)),
-        ],
-        Kind::Skull { .. } | Kind::Sign { .. } => Vec::new(),
-    }
-}
-
 /// Word-wraps styled characters into lines no wider than `max_width` pixels, each with
 /// its width (`Font.split`, `StringSplitter.splitLines`): a line ends at a newline, or
 /// where a character would take it past the width, at the last space before that
@@ -1242,23 +1222,10 @@ impl BlockEntityRenderer {
                     shadow = Some(super::vehicles::MINECART_SHADOW);
                 }
                 Look::Tnt { fuse, state } => {
-                    let Some((id, mesh)) = self.block_mesh(*state, MODEL_SEED, table, atlas_size)
-                    else {
-                        continue;
-                    };
                     let fuse = *fuse as f32 - partial + 1.0;
                     let light = light | if flashes(fuse) { FLASH } else { 0 };
-                    let tints = table.state(*state).tints;
-                    self.add_item(
-                        id,
-                        &mesh,
-                        tnt_at(base, fuse),
-                        |tint| block_tint(table, tints, tint),
-                        light,
-                        Glint::None,
-                        atlases,
-                        textures,
-                    );
+                    let at = tnt_at(base, fuse);
+                    self.add_entity_block(*state, at, light, table, atlases, atlas_size, textures);
                     shadow = Some(BLOCK_SHADOW);
                 }
                 Look::FallingBlock { state, start } => {
@@ -1695,44 +1662,13 @@ impl BlockEntityRenderer {
                     }
                     match &d.sub {
                         DisplaySub::Block { state } => {
-                            let info = table.state(*state);
-                            // (`BlockModelRenderState.submit`: the display's light, or the
-                            // block's own where that is more.)
-                            let bl = light_pair.0.max(info.light_emission);
-                            let sl = if info.flags & StateInfo::EMISSIVE != 0 {
-                                15
-                            } else {
-                                light_pair.1
-                            };
-                            let bl = if info.flags & StateInfo::EMISSIVE != 0 {
-                                15
-                            } else {
-                                bl
-                            };
-                            // A block drawn as a block entity (a chest) shows that model,
-                            // which its block model (a particle picture) has no faces for.
-                            self.add_display_block_entity(
-                                *state,
-                                at,
-                                record_light(bl, sl),
-                                textures,
+                            // Its block model and what it shows beside it (a chest's model,
+                            // which its block model, a particle picture, has no faces for),
+                            // in the display's light or the block's own where that is more.
+                            let light = record_light(light_pair.0, light_pair.1);
+                            self.add_block_at(
+                                *state, at, light, table, atlases, atlas_size, textures,
                             );
-                            if info.flags & StateInfo::DRAWN != 0
-                                && let Some((id, mesh)) =
-                                    self.block_mesh(*state, MODEL_SEED, table, atlas_size)
-                            {
-                                let tints = info.tints;
-                                self.add_item(
-                                    id,
-                                    &mesh,
-                                    at,
-                                    |tint| block_tint(table, tints, tint),
-                                    record_light(bl, sl) | AS_BLOCK,
-                                    Glint::None,
-                                    atlases,
-                                    textures,
-                                );
-                            }
                         }
                         DisplaySub::Item { stack, display } => {
                             if !stack.is_empty() {
@@ -1990,78 +1926,10 @@ impl BlockEntityRenderer {
         tumble::columns(t.turn())
     }
 
-    /// Adds the block entity model a block display shows for `state` at `at` (the block's
-    /// corner), if it has one (`BlockDisplayRenderer`, `SpecialBlockModelWrapper`): drawn in
-    /// `light`, without the lid's opening, a banner's patterns or a skull's owner.
-    pub(super) fn add_display_block_entity(
-        &mut self,
-        state: u32,
-        at: Affine,
-        light: u32,
-        textures: &TextureTable,
-    ) {
-        let Some(kind) = Kind::of(state) else {
-            return;
-        };
-        let models = display_models(kind, state);
-        // The picture and layer the models are drawn with, as `Self::gather` draws them.
-        let (layer, texture) = match kind {
-            Kind::Chest(chest) => {
-                let half = place::chest_half(state).1;
-                let half = HALVES.iter().position(|h| *h == half).unwrap_or(0);
-                let texture = self.chests.get(&(chest, self.christmas, half)).copied();
-                (CUTOUT, texture)
-            }
-            Kind::Shulker(dye) => (
-                CUTOUT_FACES,
-                self.shulkers[dye.map_or(0, |d| usize::from(d) + 1)],
-            ),
-            Kind::Skull { skull, .. } => {
-                let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
-                (CUTOUT_FACES, self.skulls[i])
-            }
-            Kind::Banner { .. } => (SOLID, self.textures.get("banner/banner_base").copied()),
-            Kind::Sign { .. } => return,
-        };
-        let usable = |t: Option<TextureId>| t.filter(|t| textures.is_ready(*t));
-        let Some(texture) = usable(texture) else {
-            return;
-        };
-        // A banner's flag has its dye's colour over it (its base pattern).
-        let ground = match kind {
-            Kind::Banner { dye, .. } => usable(self.textures.get("banner/base").copied())
-                .map(|t| (t, record_colour(DYE_COLOURS[usize::from(dye)]))),
-            _ => None,
-        };
-        let outer = at.then_inner(place::transform(kind, state));
-        for (model, pose) in models {
-            let flag = matches!(model, Model::StandingFlag | Model::WallFlag);
-            self.parts.clear();
-            self.models.draw(model, pose, &mut self.parts);
-            for p in &self.parts {
-                let base = Some((layer, texture, WHITE));
-                let over = ground.filter(|_| flag).map(|(t, c)| (PATTERN, t, c));
-                for (layer, texture, colour) in [base, over].into_iter().flatten() {
-                    self.instances.push(Instance {
-                        batch: (layer, u32::from(p.over), p.first_quad),
-                        quads: p.quads,
-                        transform: outer.then_inner(p.transform),
-                        light,
-                        colour,
-                        texture,
-                        hurt: false,
-                        glint: Glint::None,
-                        source: 0,
-                    });
-                }
-            }
-        }
-    }
-
-    /// The model of a block state made into an item's, and the number it is kept under:
-    /// the parts the state is drawn from with `seed`, all their faces. Nothing when no
-    /// more are kept.
-    /// Draws one block state `state` at `at` (enderman carried block, snow golem pumpkin).
+    /// Draws one block state `state` at `at` as a mob carries or wears it (an enderman's
+    /// carried block, a snow golem's pumpkin: `BlockModelRenderState.submit`), its faces
+    /// shaded as the level's blocks are: its block model, then the model it shows beside
+    /// it, if any (`display_block.rs`), in `light` or the block's own where that is more.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_block_at(
         &mut self,
@@ -2074,6 +1942,8 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
     ) {
         let info = table.state(state);
+        let light = display_light(light, info);
+        self.add_display_block_entity(state, at, light, textures);
         if info.flags & StateInfo::DRAWN == 0 {
             return;
         }
@@ -2095,7 +1965,8 @@ impl BlockEntityRenderer {
 
     /// Draws one block state at `at` as primed TNT's is drawn and what a minecart carries
     /// (`BlockModelRenderState.submit` from their renderers): its faces shaded as an
-    /// entity's are, not as the level's blocks.
+    /// entity's are, not as the level's blocks; then the model it shows beside them, if
+    /// any (`display_block.rs`); in `light` or the block's own where that is more.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_entity_block(
         &mut self,
@@ -2108,6 +1979,8 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
     ) {
         let info = table.state(state);
+        let light = display_light(light, info);
+        self.add_display_block_entity(state, at, light, textures);
         if info.flags & StateInfo::DRAWN == 0 {
             return;
         }

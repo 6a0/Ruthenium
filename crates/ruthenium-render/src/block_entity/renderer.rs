@@ -54,6 +54,7 @@ use crate::terrain::table::BlockTable;
 use crate::terrain::world::{VANILLA_HURT_COLOUR, write_world, write_world_with_hurt};
 use crate::terrain::{CameraPose, View};
 
+mod display_block;
 mod entities;
 mod gui_entity;
 pub mod lightning;
@@ -64,6 +65,9 @@ mod spit_bullet;
 mod vehicles;
 pub use mobs::{MOB_EQUIPMENT_DIRS, VillagerHat, mob_texture_paths, villager_hat_paths};
 // (The game's numbers as it writes them, in the shapes its cases have.)
+#[cfg(test)]
+#[allow(clippy::approx_constant, clippy::excessive_precision)]
+mod display_golden;
 #[cfg(test)]
 #[allow(clippy::approx_constant, clippy::type_complexity)]
 mod entity_golden;
@@ -1788,6 +1792,8 @@ pub(crate) struct BlockEntityRenderer {
     block_mesh_ids: HashMap<u64, u32>,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
+    /// Whether enchanting tables' books are drawn (`--table-book`).
+    enchant_book_shown: bool,
     /// The Item Physics module: dropped items tumble and come to rest on a side.
     item_physics: bool,
     /// How strongly they tumble (1: as made), each one's tumble by its entity, and the
@@ -2056,6 +2062,7 @@ impl BlockEntityRenderer {
             block_mesh_ids: HashMap::new(),
             shadow_picture,
             show_shadows: true,
+            enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
             tumbles: HashMap::new(),
@@ -2154,6 +2161,12 @@ impl BlockEntityRenderer {
     /// Whether entities cast shadows (the game's Entity Shadows option).
     pub fn set_shadows(&mut self, on: bool) {
         self.show_shadows = on;
+    }
+
+    /// Whether enchanting tables' books are drawn (`--table-book`; they are unless said
+    /// otherwise).
+    pub fn enchant_set_book_shown(&mut self, on: bool) {
+        self.enchant_book_shown = on;
     }
 
     /// Whether dropped items tumble and come to rest on a side (the Item Physics module).
@@ -2674,6 +2687,17 @@ impl BlockEntityRenderer {
                     self.sort(first, layer);
                 }
                 Kind::Sign { .. } => {}
+                Kind::EnchantingTable => {
+                    let at = frame
+                        .enchant_tables
+                        .binary_search_by_key(&pos, |t| t.pos)
+                        .map(|i| frame.enchant_tables[i]);
+                    let book = usable(self.textures.get(book::TEXTURE).copied());
+                    let (Ok(at), Some(book), true) = (at, book, self.enchant_book_shown) else {
+                        continue;
+                    };
+                    self.add_enchant_book(at.at(partial), place, book);
+                }
                 Kind::Banner { dye, wall } => {
                     let (pole, flag) = if wall {
                         (Model::WallBanner, Model::WallFlag)
@@ -3779,6 +3803,41 @@ impl BlockEntityRenderer {
                 transform,
                 light: place.light,
                 colour,
+                texture,
+                hurt: false,
+                glint: Glint::None,
+                source: 0,
+            });
+        }
+    }
+
+    /// Adds an enchanting table's book (`EnchantTableRenderer.submit`) as the table's
+    /// render state has it (`(time, flip, open, y_rot)`, [`EnchantTableRecord::at`]):
+    /// `BookModel` posed by [`BookState::turned`] where [`book::table_transform`] puts
+    /// it, `entitySolid` in the table's light.
+    ///
+    /// [`EnchantTableRecord::at`]: ruthenium_sim::block_entity::EnchantTableRecord::at
+    fn add_enchant_book(
+        &mut self,
+        (time, flip, open, y_rot): (f32, f32, f32, f32),
+        place: Placed,
+        texture: TextureId,
+    ) {
+        let state = BookState::turned(time, flip, open);
+        let mut outer = book::table_transform(time, y_rot);
+        for (row, origin) in outer.0.iter_mut().zip(place.origin) {
+            row[3] += origin;
+        }
+        self.parts.clear();
+        self.models
+            .draw_layer(book::LAYER, &mut self.parts, |name, m| state.pose(name, m));
+        for p in &self.parts {
+            self.instances.push(Instance {
+                batch: (SOLID, u32::from(p.over), p.first_quad),
+                quads: p.quads,
+                transform: outer.then_inner(p.transform),
+                light: place.light,
+                colour: WHITE,
                 texture,
                 hurt: false,
                 glint: Glint::None,

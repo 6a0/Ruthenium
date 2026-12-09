@@ -239,6 +239,8 @@ pub struct Options {
     pub gui_glint: Option<bool>,
     /// `--gui-book`: whether the enchanting table screen's book is drawn.
     pub gui_book: Option<bool>,
+    /// `--table-book`: whether enchanting tables' books are drawn in the world.
+    pub table_book: Option<bool>,
     /// `--tooltip-details`: whether an item's tooltip says more than its name.
     pub tooltip_details: Option<bool>,
     /// `--glint-speed`: the Glint Speed option, in percent.
@@ -370,6 +372,7 @@ impl Options {
             hud: None,
             gui_glint: None,
             gui_book: None,
+            table_book: None,
             tooltip_details: None,
             gui_glint_speed: None,
             text_background: None,
@@ -665,7 +668,8 @@ impl Options {
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
                 | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--dialog-blur" | "--gui-entities" | "--map-pictures" | "--item-components" => {
+                | "--dialog-blur" | "--gui-entities" | "--map-pictures" | "--item-components"
+                | "--table-book" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -689,6 +693,7 @@ impl Options {
                         "--hud" => o.hud = Some(on),
                         "--gui-glint" => o.gui_glint = Some(on),
                         "--gui-book" => o.gui_book = Some(on),
+                        "--table-book" => o.table_book = Some(on),
                         "--tooltip-details" => o.tooltip_details = Some(on),
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
@@ -1245,6 +1250,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.gui_book {
         renderer.set_gui_book_shown(on);
+    }
+    if let Some(on) = opts.table_book {
+        renderer.enchant_set_book_shown(on);
     }
     if let Some(on) = opts.hand {
         renderer.set_hand(on);
@@ -2149,6 +2157,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 "entity_shadows": renderer.entity_shadows(),
                 "gui_glint": renderer.gui_glint_options().gui,
                 "gui_book": renderer.gui_book_shown(),
+                "table_book": renderer.enchant_book_shown(),
                 "hand": renderer.hand(),
                 "block_outline": renderer.block_outline(),
                 "view_bobbing": renderer.view_options().bobbing,

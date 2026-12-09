@@ -769,6 +769,8 @@ pub struct Frame {
     pub hud: crate::hud::HudRecord,
     /// The lids of chests and shulker boxes that are not shut, by position.
     pub lids: Vec<crate::block_entity::LidRecord>,
+    /// The enchanting tables' books, by position.
+    pub enchant_tables: Vec<crate::block_entity::EnchantTableRecord>,
     /// The blocks being broken, by the player or by others, and how far: a stage from
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
@@ -862,6 +864,7 @@ impl Frame {
             },
             hud: crate::hud::HudRecord::default(),
             lids: Vec::new(),
+            enchant_tables: Vec::new(),
             breaking: Vec::new(),
             entities: Vec::new(),
             post_effects: Vec::new(),

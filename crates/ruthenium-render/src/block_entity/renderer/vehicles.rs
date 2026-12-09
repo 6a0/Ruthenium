@@ -381,14 +381,11 @@ impl BlockEntityRenderer {
     ) {
         let s = CartPose::of(e, m, at, partial);
         let (model_at, block_at, white) = minecart_at(base, &s);
-        // What it carries: a block entity's model (a chest), or the block's.
+        // What it carries: the block's model and what it shows beside it (a chest's
+        // model), flashing with a TNT minecart (`TntMinecartRenderer.submitMinecartContents`).
         let state = m.display_block();
-        if Kind::of(state).is_some() {
-            self.add_display_block_entity(state, block_at, light, textures);
-        } else {
-            let light = light | if white { FLASH } else { 0 };
-            self.add_entity_block(state, block_at, light, table, atlases, atlas_size, textures);
-        }
+        let light = light | if white { FLASH } else { 0 };
+        self.add_entity_block(state, block_at, light, table, atlases, atlas_size, textures);
         if let Some(texture) = self
             .textures
             .get(MINECART)
