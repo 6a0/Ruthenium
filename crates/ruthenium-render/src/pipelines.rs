@@ -63,6 +63,9 @@ pub enum PipelineId {
     LitQuadCutout,
     LitQuadCutoutRepeat,
     LitQuadTranslucent,
+    /// Lightning bolts: coloured quads that add their light to what is behind them
+    /// (`RenderPipelines.LIGHTNING`, `BlendFunction.LIGHTNING`), faded out by the fog.
+    Lightning,
     /// The text on signs, and what surrounds it where it glows.
     SignText,
     SignOutline,
@@ -130,7 +133,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 65] = [
+    pub const ALL: [PipelineId; 66] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -163,6 +166,7 @@ impl PipelineId {
         PipelineId::LitQuadCutout,
         PipelineId::LitQuadCutoutRepeat,
         PipelineId::LitQuadTranslucent,
+        PipelineId::Lightning,
         PipelineId::SignText,
         PipelineId::SignOutline,
         PipelineId::NameTag,
@@ -511,6 +515,17 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+            },
+            // (`LIGHTNING_SNIPPET`: the default depth test and write, and culling.)
+            PipelineId::Lightning => GraphicsDesc {
+                name: "lightning",
+                vertex: shaders::LIGHTNING_VERT.words(),
+                fragment: shaders::LIGHTNING_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::Glow,
+                vertex_input: None,
+                depth: Depth::TestAndWrite,
+                cull_back: true,
             },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
             PipelineId::SignOutline => sign(

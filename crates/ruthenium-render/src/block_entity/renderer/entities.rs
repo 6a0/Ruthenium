@@ -864,6 +864,24 @@ impl BlockEntityRenderer {
                 }
             })
             .collect();
+        // Lightning bolts, near enough (`LightningBolt.shouldRenderAtSqrDistance`), wherever
+        // the view looks.
+        let reach = super::lightning::BOLT_REACH * view_scale;
+        for bolt in &frame.bolts {
+            let from = std::array::from_fn::<f64, 3, _>(|i| bolt.position[i] - camera[i]);
+            let away: f64 = from.iter().map(|d| d * d).sum();
+            if away.is_nan() || away >= reach * reach {
+                continue;
+            }
+            let start = self.bolt_quads.len();
+            super::lightning::bolt_quads(bolt.seed, &mut self.bolt_quads);
+            let origin = from.map(|d| d as f32);
+            for corner in self.bolt_quads[start..].iter_mut().flatten() {
+                for i in 0..3 {
+                    corner[i] += origin[i];
+                }
+            }
+        }
         for e in frame.entities.iter().chain(&flying) {
             // The camera's own entity is not seen from inside (a spectated one,
             // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the

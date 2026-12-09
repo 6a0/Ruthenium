@@ -53,6 +53,7 @@ use crate::terrain::{CameraPose, View};
 
 mod entities;
 mod gui_entity;
+pub mod lightning;
 mod mob_anims;
 mod mobs;
 mod outline;
@@ -1525,6 +1526,8 @@ pub(crate) struct BlockEntityRenderer {
     outline_marks: Vec<(usize, Option<u32>)>,
     /// Dynamic per-corner lit quads (end crystal beams, smoothly lit falling blocks).
     lit_quads: [Vec<LitQuad>; 4],
+    /// The lightning bolts' quads, from the camera ([`lightning::bolt_quads`]).
+    bolt_quads: Vec<[[f32; 3]; 4]>,
     /// World-space screen-width lines (fishing hook lines).
     world_lines: Vec<WorldLine>,
     /// Gathered `TextDisplay` runs for this frame, and the see-through draw deferred to
@@ -1771,6 +1774,7 @@ impl BlockEntityRenderer {
             instances: Vec::new(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            bolt_quads: Vec::new(),
             world_lines: Vec::new(),
             display_texts: Vec::new(),
             over_displays: None,
@@ -2202,6 +2206,7 @@ impl BlockEntityRenderer {
         self.instances.clear();
         self.outline_marks.clear();
         self.lit_quads.iter_mut().for_each(Vec::clear);
+        self.bolt_quads.clear();
         self.world_lines.clear();
         self.display_texts.clear();
         self.over_displays = None;
@@ -4474,6 +4479,8 @@ impl BlockEntityRenderer {
         // SAFETY: the caller's.
         unsafe { self.draw_lit_quads(pass, frame_data, view, fog, lightmap) };
         // SAFETY: the caller's.
+        unsafe { self.draw_bolts(pass, frame_data, view, fog, lightmap) };
+        // SAFETY: the caller's.
         unsafe { self.draw_world_lines(pass, frame_data, view, fog, lightmap, screen) };
         // Over the boards the mesher drew.
         // SAFETY: the caller's.
@@ -5144,6 +5151,59 @@ impl BlockEntityRenderer {
             unsafe { pass.draw(pipeline.index(), &push, 6, count as u32) };
             self.stats.draws += 1;
         }
+    }
+
+    /// Draws the lightning bolts gathered ([`lightning`]): their colour added to what is
+    /// behind, faded by the fog.
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    unsafe fn draw_bolts(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        fog: &Fog,
+        lightmap: TextureId,
+    ) {
+        if self.bolt_quads.is_empty() {
+            return;
+        }
+        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+            self.stats.overflowed += self.bolt_quads.len() as u64;
+            return;
+        };
+        let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
+            / u64::from(LIT_QUAD.bytes());
+        let count = self.bolt_quads.len().min(room as usize);
+        self.stats.overflowed += (self.bolt_quads.len() - count) as u64;
+        if count == 0 {
+            return;
+        }
+        let Some((first, bytes)) = frame_data.alloc(count as u32 * LIT_QUAD.words(), 4) else {
+            self.stats.overflowed += count as u64;
+            return;
+        };
+        // `ARGB.colorFromFloat`: each channel's 255ths, rounded down.
+        let [r, g, b, a] = lightning::BOLT_COLOUR.map(|c| (c * 255.0).floor() as u32);
+        let colour = r | (g << 8) | (b << 16) | (a << 24);
+        for (corners, record) in self.bolt_quads[..count]
+            .iter()
+            .zip(bytes.as_chunks_mut::<LIT_QUAD_BYTES>().0)
+        {
+            let q = LitQuad {
+                corners: *corners,
+                uvs: [[0.0; 2]; 4],
+                colours: [colour; 4],
+                lights: [0; 4],
+                texture: lightmap,
+            };
+            write_lit_quad(record, &q);
+        }
+        let push = model_push([world, matrix, first, 1], fog);
+        // SAFETY: push constants match lightning.vert and records were written above.
+        unsafe { pass.draw(PipelineId::Lightning.index(), &push, 6, count as u32) };
+        self.stats.draws += 1;
     }
 
     /// Draws the frame's world-space lines (fishing hook lines) using the Outline pipeline.

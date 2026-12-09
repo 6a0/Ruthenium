@@ -28,6 +28,12 @@ pub static GUI_FRAG: Spirv = crate::spirv!("gui.frag");
 /// `glsl/gui.vert`
 pub static GUI_VERT: Spirv = crate::spirv!("gui.vert");
 
+/// `glsl/lightning.frag`
+pub static LIGHTNING_FRAG: Spirv = crate::spirv!("lightning.frag");
+
+/// `glsl/lightning.vert`
+pub static LIGHTNING_VERT: Spirv = crate::spirv!("lightning.vert");
+
 /// `glsl/lit_quad.vert`
 pub static LIT_QUAD_VERT: Spirv = crate::spirv!("lit_quad.vert");
 
@@ -167,6 +173,8 @@ pub static ALL: &[&Spirv] = &[
     &CRACK_VERT,
     &GUI_FRAG,
     &GUI_VERT,
+    &LIGHTNING_FRAG,
+    &LIGHTNING_VERT,
     &LIT_QUAD_VERT,
     &MODEL_VERT,
     &MODEL_CUTOUT_FRAG,
