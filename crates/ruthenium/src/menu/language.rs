@@ -102,8 +102,10 @@ impl Menu {
     /// Development: the Settings screen on its Language page (`--screen language-page`).
     pub fn open_language_page_named(&mut self, pixel_size: (u32, u32)) {
         self.open_settings_named(pixel_size, None);
-        if let Some(s) = &mut self.settings_screen {
-            s.turn_to(GAME.len() - 1);
+        if let Some(s) = &mut self.settings_screen
+            && let Some(page) = GAME.iter().position(|g| g.0 == "Language")
+        {
+            s.turn_to(page);
         }
     }
 

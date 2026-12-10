@@ -109,6 +109,10 @@ const BUTTON_H: f32 = 44.0;
 const BUTTON_GAP: f32 = 12.0;
 const FOOTER_MARGIN: f32 = 30.0;
 const TOP: f32 = 24.0;
+/// Inside a window's pane: the search's top, the lists' top, and between the lists.
+const FRAMED_SEARCH_Y: f32 = 12.0;
+const FRAMED_LISTS_Y: f32 = 110.0;
+const FRAMED_GAP: f32 = 24.0;
 
 const ROW_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.03];
 const ROW_HOVER: [f32; 4] = [0.90, 0.93, 1.0, 0.08];
@@ -392,6 +396,10 @@ pub struct PacksScreen {
     /// Seconds the screen has been updated for: with Reduce Motion, obfuscated text in
     /// the packs' names and descriptions changes by it.
     obf_time: f64,
+    /// Inside a window's pane (see [`Self::set_frame`]): where, and the line about
+    /// dropping files.
+    frame: Option<Rect>,
+    drop_line: Rect,
 }
 
 impl PacksScreen {
@@ -436,6 +444,8 @@ impl PacksScreen {
             pointer: None,
             folder_hover: 0.0,
             obf_time: 0.0,
+            frame: None,
+            drop_line: zero,
         };
         screen.layout(scale, fonts);
         screen
@@ -445,6 +455,74 @@ impl PacksScreen {
     /// is shaped again by the next [`Self::set_rows`].
     pub fn layout(&mut self, scale: UiScale, fonts: &Fonts) {
         self.scale = scale;
+        if let Some(frame) = self.frame {
+            self.layout_framed(scale, fonts, frame);
+        } else {
+            self.layout_screen(scale, fonts);
+        }
+        self.layout_words(scale, fonts);
+    }
+
+    /// Puts the screen inside `frame` (UI units), a window's pane under its title: no
+    /// title of its own, the search beside the pane's, the lists filling the width, the
+    /// buttons at the bottom; or back on the whole screen (`None`).
+    pub fn set_frame(&mut self, frame: Option<Rect>, fonts: &Fonts) {
+        if self.frame != frame {
+            // (In a pane the search waits for a click: the window has the keys first.)
+            if self.frame.is_none() && frame.is_some() && self.focus == Focus::Search {
+                self.focus = Focus::List(Side::Available);
+            }
+            self.frame = frame;
+            self.layout(self.scale, fonts);
+        }
+    }
+
+    pub fn frame(&self) -> Option<Rect> {
+        self.frame
+    }
+
+    /// See [`Self::set_frame`]: the search at the right of the pane's title line.
+    fn layout_framed(&mut self, scale: UiScale, fonts: &Fonts, a: Rect) {
+        let sw = SEARCH_W.min(0.45 * a.w);
+        let search = Rect {
+            x: a.x + a.w - sw - 2.0,
+            y: a.y + FRAMED_SEARCH_Y,
+            w: sw,
+            h: SEARCH_H,
+        };
+        self.search.layout(scale, fonts, search, SEARCH);
+        let top = a.y + FRAMED_LISTS_Y;
+        let y0 = a.y + a.h - BUTTON_H - 6.0;
+        self.drop_line = Rect {
+            x: a.x,
+            y: y0 - 36.0,
+            w: a.w,
+            h: 24.0,
+        };
+        let h = (self.drop_line.y - 8.0 - top).max(ROW_H);
+        let w = (0.5 * (a.w - FRAMED_GAP)).max(1.0);
+        for (k, list) in self.lists.iter_mut().enumerate() {
+            list.set_area(Rect {
+                x: a.x + k as f32 * (w + FRAMED_GAP),
+                y: top,
+                w,
+                h,
+            });
+        }
+        let cx = a.x + 0.5 * a.w;
+        let bw = BUTTON_W.min(0.5 * (a.w - BUTTON_GAP));
+        for (i, b) in self.buttons.iter_mut().enumerate() {
+            b.rect = Rect {
+                x: cx - bw - 0.5 * BUTTON_GAP + i as f32 * (bw + BUTTON_GAP),
+                y: y0,
+                w: bw,
+                h: BUTTON_H,
+            };
+        }
+    }
+
+    /// The screen of its own: the title, search and lists down the middle.
+    fn layout_screen(&mut self, scale: UiScale, fonts: &Fonts) {
         let cx = 0.5 * scale.width;
         let w = LIST_WIDTH
             .min(0.5 * (scale.width - LIST_GAP) - 32.0)
@@ -471,6 +549,12 @@ impl PacksScreen {
             w,
             h,
         });
+        self.drop_line = Rect {
+            x: 0.0,
+            y: TOP + 38.0,
+            w: scale.width,
+            h: 22.0,
+        };
         let bw = BUTTON_W.min(0.5 * (scale.width - 64.0 - BUTTON_GAP));
         for (i, b) in self.buttons.iter_mut().enumerate() {
             b.rect = Rect {
@@ -480,6 +564,10 @@ impl PacksScreen {
                 h: BUTTON_H,
             };
         }
+    }
+
+    /// The words that don't move with the packs: the buttons', the title, headers.
+    fn layout_words(&mut self, scale: UiScale, fonts: &Fonts) {
         self.labels = self
             .buttons
             .iter()
@@ -854,10 +942,12 @@ impl PacksScreen {
                 w: s.width,
                 h,
             };
-            self.title
-                .centred(text, atlas, s, line(TOP, 34.0), WHITE_TEXT);
+            if self.frame.is_none() {
+                self.title
+                    .centred(text, atlas, s, line(TOP, 34.0), WHITE_TEXT);
+            }
             self.drop_info
-                .centred(text, atlas, s, line(TOP + 38.0, 22.0), FAINT);
+                .centred(text, atlas, s, self.drop_line, FAINT);
             for (header, list) in self.headers.iter().zip(&self.lists) {
                 let r = Rect {
                     y: list.area.y - 34.0,

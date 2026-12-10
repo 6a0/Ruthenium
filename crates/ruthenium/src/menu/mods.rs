@@ -1623,7 +1623,7 @@ impl Menu {
         m.save();
     }
 
-    fn held_any(&self, scancodes: &[u32]) -> bool {
+    pub(super) fn held_any(&self, scancodes: &[u32]) -> bool {
         let held = self.keys.physical();
         scancodes.iter().any(|k| held.contains(&Key::scancode(*k)))
     }

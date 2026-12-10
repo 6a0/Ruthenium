@@ -91,8 +91,10 @@ pub(super) struct PackState {
         serde_json::Value,
         ruthenium_assets::pack_meta::Compatibility,
     )>,
-    /// The Resource Packs screen, while it shows.
+    /// The Resource Packs' lists, while the Options window's Resources section shows.
     pub view: Option<Box<super::packs_screen::PacksView>>,
+    /// The left button went down on them (its release goes to them too).
+    pub pressed: bool,
     /// Its icons, to be let go next frame.
     pub icons_to_free: Vec<ruthenium_gpu::TextureId>,
     /// When dropped packs failed to be copied, and into where (`pack.copyFailure`).

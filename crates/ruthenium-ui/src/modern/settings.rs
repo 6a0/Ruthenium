@@ -19,16 +19,24 @@
 //! back. Headings split such rows into cards, and a row may hold a button instead, or a
 //! colour's swatch (a click on the row, or Enter, asks for a colour picker).
 //!
+//! In a grid ([`SettingsScreen::set_grid`], the Options window's pane) each row is a slab
+//! of its own, two side by side where there is the room, under the page's title and the
+//! headings; a row shows only its label until the pointer rests on it (or it has the
+//! focus), when the line about it is typed out under the label. A slider's
+//! value stands in a box there, and a click on the box lets the player type a value
+//! ([`SettingsScreen::set_typed_values`]).
+//!
 //! The screen keeps layout, values, scrolling, focus and motion; the client keeps the
 //! settings themselves, applies each [`SettingsEvent::Changed`] and saves, and takes
 //! the keys pressed while a row awaits one.
 
+use super::form::TextField;
 use super::{
     Action, Button, ButtonLook, ButtonStates, Ease, FAINT, Key, Rect, SOFT, ShapeList, Text,
     UiScale, WHITE_TEXT, draw_button, draw_focus_ring, mix, px_rect,
 };
 use crate::Clip;
-use crate::text::{Fonts, GlyphAtlas, TextList, Weight};
+use crate::text::{Fonts, GlyphAtlas, Line, TextList, TextStyle, Weight};
 
 /// What a setting's control is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +193,71 @@ const NOTHING: &str = "Nothing here yet";
 /// keyboard.
 const SLIDE_TAU: f32 = 0.08;
 
+/// A grid's rows ([`SettingsScreen::set_grid`]): their heights (a key binding's, a
+/// heading's), the gap between them, their corners and padding; two columns from this
+/// width on; the page's title over them, and the room a heading has over it after rows.
+const GRID_ROW_H: f32 = 74.0;
+const GRID_KEY_H: f32 = 56.0;
+const GRID_HEADING_H: f32 = 40.0;
+const GRID_HEADING_GAP: f32 = 12.0;
+const GRID_GAP: f32 = 10.0;
+const GRID_RADIUS: f32 = 12.0;
+const GRID_PAD: f32 = 16.0;
+const GRID_TWO: f32 = 960.0;
+const GRID_TITLE_H: f32 = 66.0;
+const GRID_BOTTOM: f32 = 24.0;
+/// A grid's controls: the switch, the slider's track and its value's box, a choice's
+/// segments (as wide as their words and this much more), a key's pill and Reset.
+const GRID_SWITCH_W: f32 = 50.0;
+const GRID_SWITCH_H: f32 = 28.0;
+const GRID_TRACK_W: f32 = 170.0;
+const GRID_TRACK_MIN: f32 = 100.0;
+const GRID_TRACK_H: f32 = 4.0;
+const GRID_KNOB: f32 = 18.0;
+const GRID_BOX_W: f32 = 96.0;
+const GRID_BOX_H: f32 = 32.0;
+const GRID_BOX_GAP: f32 = 14.0;
+const GRID_SEG_H: f32 = 34.0;
+const GRID_SEG_PAD: f32 = 26.0;
+const GRID_SEG_INSET: f32 = 3.0;
+const GRID_KEY_W: f32 = 132.0;
+const GRID_KEY_PILL_H: f32 = 32.0;
+const GRID_RESET_W: f32 = 64.0;
+const GRID_ACTION_MIN: f32 = 110.0;
+/// A slider with no more steps than this has a tick under each.
+const GRID_TICKS: usize = 13;
+/// How far a page glides as it comes and goes (UI units).
+const GRID_GLIDE: f32 = 10.0;
+/// A row's line about it: how long the pointer rests before it opens, characters a
+/// second, how long the line takes to fade as it closes; its lines at most, and their
+/// spacing.
+const OPEN_WAIT: f32 = 0.07;
+const TYPE_RATE: f32 = 340.0;
+const INK_OUT: f32 = 0.11;
+const OPEN_LINES: usize = 1;
+const OPEN_LINE: f32 = 15.5;
+
+/// The logo's crimson and orange: a grid's switches, filled tracks and caret.
+pub(super) const CRIMSON: [f32; 4] = [0.812, 0.157, 0.275, 1.0];
+pub(super) const ORANGE: [f32; 4] = [1.0, 0.627, 0.353, 1.0];
+const GRID_SLAB: [f32; 4] = [1.0, 1.0, 1.0, 0.04];
+const GRID_SLAB_LIT: [f32; 4] = [1.0, 1.0, 1.0, 0.075];
+const GRID_RING: [f32; 4] = [1.0, 1.0, 1.0, 0.06];
+const GRID_OFF: [f32; 4] = [1.0, 1.0, 1.0, 0.14];
+const GRID_FIELD: [f32; 4] = [1.0, 1.0, 1.0, 0.07];
+const GRID_FIELD_LIT: [f32; 4] = [1.0, 1.0, 1.0, 0.11];
+const GRID_FIELD_RING: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
+const GRID_SEG_ON: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
+const GRID_TICK: [f32; 4] = [1.0, 1.0, 1.0, 0.22];
+pub(super) const HEADING_INK: [f32; 4] = [1.0, 0.745, 0.588, 0.72];
+const EDIT_RING: [f32; 4] = [1.0, 0.706, 0.51, 0.6];
+const EDIT_SELECTION: [f32; 4] = [1.0, 0.63, 0.35, 0.3];
+/// A key shared with another binding, in a grid: its words and its pill's ring.
+const KEY_CLASH_TEXT: [f32; 4] = [1.0, 0.706, 0.659, 1.0];
+const KEY_CLASH_RING: [f32; 4] = [1.0, 0.353, 0.353, 0.55];
+/// The most characters typed into a value's box.
+const TYPED_MAX: usize = 16;
+
 pub(super) const CARD_TINT: [f32; 4] = [0.85, 0.88, 1.0, 0.035];
 const CARD_FLAT: [f32; 4] = [0.85, 0.88, 1.0, 0.05];
 const ROW_HOVER: [f32; 4] = [0.92, 0.94, 1.0, 0.05];
@@ -310,6 +383,128 @@ struct Row {
     /// Its conditions do not hold ([`SettingsScreen::set_conditions`]): it takes no room
     /// and does not show.
     hidden: bool,
+    /// Its left and its width in the area (a grid's column; the whole area otherwise).
+    x: f32,
+    w: f32,
+    /// In a grid: the line about it, wrapped; how much of it shows, how many of its
+    /// glyphs are typed, and how long the pointer has rested on it.
+    lines: Vec<Text>,
+    ink: f32,
+    typed: f32,
+    wait: f32,
+    /// Words after its label (the section a search found it in).
+    tag: Option<Text>,
+}
+
+/// What a value's box has typed into it.
+#[derive(Debug, Clone)]
+struct ValueEdit {
+    row: usize,
+    field: TextField,
+    /// The words shaped, the caret's place and the selection's ends (pixels).
+    shaped: Text,
+    caret: f32,
+    selection: (f32, f32),
+}
+
+/// A key for a value's box being typed into ([`SettingsScreen::edit_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditKey {
+    Erase,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    SelectAll,
+    /// Enter: the value typed is set.
+    Commit,
+    /// Escape: it is left as it was.
+    Cancel,
+}
+
+/// The step of `words` (a slider's) that `typed` names: the one whose words it is (or
+/// starts, case aside), else the one nearest the number typed. A step's number is the
+/// first in its words; one without (Normal, Unlimited, OFF) stands between its
+/// neighbours' as its place does, or as far past the last as the steps go.
+pub fn step_for(words: &[String], typed: &str) -> Option<usize> {
+    let typed = typed.trim();
+    if typed.is_empty() || words.is_empty() {
+        return None;
+    }
+    let lower = typed.to_lowercase();
+    if let Some(i) = words.iter().position(|w| w.to_lowercase() == lower) {
+        return Some(i);
+    }
+    let number = first_number(typed);
+    if number.is_none()
+        && let Some(i) = words
+            .iter()
+            .position(|w| w.to_lowercase().starts_with(&lower))
+    {
+        return Some(i);
+    }
+    let number = number?;
+    let mut values: Vec<Option<f64>> = words.iter().map(|w| first_number(w)).collect();
+    let known: Vec<usize> = (0..values.len()).filter(|&i| values[i].is_some()).collect();
+    if known.is_empty() {
+        return None;
+    }
+    for i in 0..values.len() {
+        if values[i].is_some() {
+            continue;
+        }
+        let before = known.iter().rev().find(|&&k| k < i).copied();
+        let after = known.iter().find(|&&k| k > i).copied();
+        let at = |k: usize| values[k].expect("known");
+        values[i] = Some(match (before, after) {
+            (Some(a), Some(b)) => at(a) + (at(b) - at(a)) * (i - a) as f64 / (b - a) as f64,
+            (Some(a), None) => {
+                let step = known
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .map_or(1.0, |&p| (at(a) - at(p)) / (a - p) as f64);
+                at(a) + step * (i - a) as f64
+            }
+            (None, Some(b)) => {
+                let step = known
+                    .get(1)
+                    .map_or(1.0, |&n| (at(n) - at(b)) / (n - b) as f64);
+                at(b) - step * (b - i) as f64
+            }
+            (None, None) => unreachable!("some are known"),
+        });
+    }
+    (0..values.len()).min_by(|&a, &b| {
+        let d = |i: usize| (values[i].expect("all known") - number).abs();
+        d(a).total_cmp(&d(b))
+    })
+}
+
+/// The first number in `words` (`-` and a decimal point taken in), if any.
+fn first_number(words: &str) -> Option<f64> {
+    let start = words.find(|c: char| c.is_ascii_digit())?;
+    let negative = words[..start].ends_with('-');
+    let digits: String = words[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v: f64 = digits.trim_end_matches('.').parse().ok()?;
+    Some(if negative { -v } else { v })
+}
+
+/// The first `n` glyphs of `line`, and where the next would start (pixels).
+fn line_prefix(line: &Line, n: usize) -> (Line, f32) {
+    let n = n.min(line.glyphs.len());
+    let end = line.glyphs.get(n).map_or(line.width, |g| g.x);
+    let prefix = Line {
+        size: line.size,
+        glyphs: line.glyphs[..n].to_vec(),
+        width: end,
+        obf: Vec::new(),
+    };
+    (prefix, end)
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +644,31 @@ pub struct SettingsScreen {
     narrow: bool,
     /// When rows show: see [`Self::set_conditions`].
     conditions: Vec<RowWhen>,
+    /// A page a section, with or without the carousel.
+    paged: bool,
+    /// Rows as slabs in columns: see [`Self::set_grid`]; how many columns.
+    grid: bool,
+    columns: usize,
+    /// In a grid, each page's title and the line beside it; a screen of one page has
+    /// `title` for it.
+    titles: Vec<Option<(Text, Text)>>,
+    page_title: Option<(String, String)>,
+    /// The way the last turn went (1 on, -1 back): the pages glide that way.
+    turned: f32,
+    /// A click on a slider's value lets the player type one: see
+    /// [`Self::set_typed_values`]; the box being typed into.
+    typed_values: bool,
+    editing: Option<ValueEdit>,
+    /// The row the pointer is over.
+    hovered: Option<usize>,
+    /// A click anywhere on a switch's row flips it (else only on the switch).
+    switch_on_row: bool,
+    /// What a page without rows says, if not [`NOTHING`].
+    nothing_words: Option<String>,
+    /// The words after the rows' labels: see [`Self::set_tags`].
+    tags: Vec<Option<String>>,
+    /// What was typed into a value's box is to be shaped again ([`Self::prepare`]).
+    edit_stale: bool,
 }
 
 impl SettingsScreen {
@@ -459,7 +679,7 @@ impl SettingsScreen {
         name: &str,
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
-        SettingsScreen::with(scale, fonts, name, sections, false, None)
+        SettingsScreen::with(scale, fonts, name, sections, (false, false), None)
     }
 
     /// Only the rows, scrolling in `frame` (UI units): a part of another screen, which
@@ -470,7 +690,18 @@ impl SettingsScreen {
         frame: Rect,
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
-        SettingsScreen::with(scale, fonts, "", sections, false, Some(frame))
+        SettingsScreen::with(scale, fonts, "", sections, (false, false), Some(frame))
+    }
+
+    /// Framed, with a page for each section and no carousel: the owner turns the pages
+    /// ([`Self::turn_to`]).
+    pub fn framed_paged(
+        scale: UiScale,
+        fonts: &Fonts,
+        frame: Rect,
+        sections: Vec<SectionSpec>,
+    ) -> SettingsScreen {
+        SettingsScreen::with(scale, fonts, "", sections, (true, false), Some(frame))
     }
 
     /// Lays the rows out for a narrow frame (a side panel's): a slider, and a choice
@@ -507,7 +738,7 @@ impl SettingsScreen {
         name: &str,
         sections: Vec<SectionSpec>,
     ) -> SettingsScreen {
-        SettingsScreen::with(scale, fonts, name, sections, true, None)
+        SettingsScreen::with(scale, fonts, name, sections, (true, true), None)
     }
 
     fn with(
@@ -515,7 +746,7 @@ impl SettingsScreen {
         fonts: &Fonts,
         name: &str,
         sections: Vec<SectionSpec>,
-        paged: bool,
+        (paged, carousel): (bool, bool),
         frame: Option<Rect>,
     ) -> SettingsScreen {
         let n: usize = sections.iter().map(|s| s.settings.len()).sum();
@@ -524,7 +755,7 @@ impl SettingsScreen {
         let mut screen = SettingsScreen {
             scale,
             // The rows, Done, and the carousel.
-            states: ButtonStates::new(n + 1 + usize::from(paged)),
+            states: ButtonStates::new(n + 1 + usize::from(carousel)),
             done: Button {
                 rect: Rect {
                     x: 0.0,
@@ -548,7 +779,7 @@ impl SettingsScreen {
             },
             pages: vec![Page::default(); pages],
             page: 0,
-            tabs: paged.then(|| Tabs {
+            tabs: carousel.then(|| Tabs {
                 labels: Vec::new(),
                 states: ButtonStates::new(pages),
                 view: Rect {
@@ -574,6 +805,19 @@ impl SettingsScreen {
             frame,
             narrow: false,
             conditions: Vec::new(),
+            paged,
+            grid: false,
+            columns: 1,
+            titles: Vec::new(),
+            page_title: None,
+            turned: 1.0,
+            typed_values: false,
+            editing: None,
+            hovered: None,
+            switch_on_row: true,
+            nothing_words: None,
+            tags: Vec::new(),
+            edit_stale: false,
             sections,
         };
         screen.pages[0].shown = 1.0;
@@ -665,6 +909,11 @@ impl SettingsScreen {
         };
         if let Some(frame) = self.frame {
             self.area = frame;
+            self.columns = if self.grid && frame.w >= GRID_TWO {
+                2
+            } else {
+                1
+            };
             self.done.rect = Rect {
                 x: 0.0,
                 y: 0.0,
@@ -677,9 +926,10 @@ impl SettingsScreen {
         let old = std::mem::take(&mut self.rows);
         self.headers.clear();
         let sections = std::mem::take(&mut self.sections);
+        let grid = self.grid;
         for (k, section) in sections.iter().enumerate() {
-            let page = if self.tabs.is_some() { k } else { 0 };
-            if self.tabs.is_none() && !section.title.is_empty() {
+            let page = if self.paged { k } else { 0 };
+            if !self.paged && !section.title.is_empty() {
                 self.headers.push(Header {
                     text: Text::new(
                         fonts,
@@ -709,6 +959,8 @@ impl SettingsScreen {
                         Weight::EXTRABOLD,
                         0.08,
                     )
+                } else if grid {
+                    Text::new(fonts, &spec.label, s, 15.5, Weight::SEMIBOLD, 0.0)
                 } else {
                     Text::new(fonts, &spec.label, s, 17.0, Weight::SEMIBOLD, 0.0)
                 };
@@ -727,11 +979,24 @@ impl SettingsScreen {
                         }
                         _ => false,
                     };
-                let h = if stacked {
+                let h = if grid {
+                    match control {
+                        Control::Heading => GRID_HEADING_H,
+                        Control::Key { .. } => GRID_KEY_H,
+                        _ => GRID_ROW_H,
+                    }
+                } else if stacked {
                     ROW_H + STACK_H
                 } else {
                     control.height()
                 };
+                let tag = self
+                    .tags
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|t| Text::new(fonts, &t, s, 12.0, Weight::EXTRABOLD, 0.02));
+                let (ink, typed) = old.get(i).map_or((0.0, 0.0), |r| (r.ink, r.typed));
                 self.rows.push(Row {
                     label,
                     detail,
@@ -747,24 +1012,119 @@ impl SettingsScreen {
                     stacked,
                     more: Vec::new(),
                     hidden: false,
+                    x: 0.0,
+                    w: 0.0,
+                    lines: Vec::new(),
+                    ink,
+                    typed,
+                    wait: 0.0,
+                    tag,
                 });
                 self.wrap_detail(i, &spec.detail, fonts);
             }
         }
+        self.titles = if !grid {
+            Vec::new()
+        } else if self.paged {
+            sections
+                .iter()
+                .map(|sec| {
+                    (!sec.title.is_empty()).then(|| Self::title_texts(fonts, s, &sec.title, ""))
+                })
+                .collect()
+        } else {
+            vec![
+                self.page_title
+                    .as_ref()
+                    .map(|(t, sub)| Self::title_texts(fonts, s, t, sub)),
+            ]
+        };
+        if let Some(words) = &self.nothing_words {
+            self.nothing = Text::new(fonts, words, s, 15.0, Weight::MEDIUM, 0.0);
+        }
         self.sections = sections;
         self.hide_rows();
         self.stack();
+        if grid {
+            for i in 0..self.rows.len() {
+                self.wrap_lines(i, fonts);
+            }
+        }
         for page in 0..self.pages.len() {
             self.clamp_scroll(page);
             self.pages[page].scroll = self.pages[page].scroll_target;
         }
     }
 
+    /// A grid page's title and the line beside it.
+    fn title_texts(fonts: &Fonts, s: &UiScale, title: &str, sub: &str) -> (Text, Text) {
+        (
+            Text::new(fonts, title, s, 28.0, Weight::EXTRABOLD, 0.01),
+            Text::new(fonts, sub, s, 14.0, Weight::MEDIUM, 0.0),
+        )
+    }
+
+    /// Whether page `page` has a title at its top (in a grid).
+    fn has_title(&self, page: usize) -> bool {
+        self.titles.get(page).is_some_and(Option::is_some)
+    }
+
+    /// In a grid, row `i`'s line about it wrapped to the room beside its control, in at
+    /// most [`OPEN_LINES`] lines (the last cut short with an ellipsis).
+    fn wrap_lines(&mut self, i: usize, fonts: &Fonts) {
+        let Some(spec) = self.spec_of(i).cloned() else {
+            return;
+        };
+        let row = &self.rows[i];
+        if matches!(row.control, Control::Heading) {
+            self.rows[i].lines.clear();
+            return;
+        }
+        let s = self.scale;
+        let r = Rect {
+            x: self.area.x + row.x,
+            y: 0.0,
+            w: row.w,
+            h: row.h,
+        };
+        let room = (self.line_right(i, r) - (r.x + GRID_PAD)).max(40.0);
+        let style = TextStyle {
+            size: 12.5 * s.px,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        };
+        let mut lines = super::form::wrap_to(fonts, &spec.detail, style, room * s.px);
+        if lines.len() > OPEN_LINES {
+            lines.truncate(OPEN_LINES);
+            let last = lines.last_mut().expect("a line");
+            while !last.is_empty()
+                && fonts.shape(&format!("{last}\u{2026}"), style).width > room * s.px
+            {
+                last.pop();
+            }
+            last.push('\u{2026}');
+        }
+        self.rows[i].lines = lines
+            .iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| Text::new(fonts, l, &s, 12.5, Weight::REGULAR, 0.0))
+            .collect();
+    }
+
+    /// Setting `i`'s spec as the screen was given it.
+    fn spec_of(&self, i: usize) -> Option<&SettingSpec> {
+        self.sections.iter().flat_map(|s| &s.settings).nth(i)
+    }
+
     /// Puts the rows that show one under another on their pages, each titled section's
     /// header over its rows, and marks each card's first and last row (a heading ends one
     /// card and begins the next). A hidden row takes no room.
     fn stack(&mut self) {
-        let paged = self.tabs.is_some();
+        if self.grid {
+            self.stack_grid();
+            return;
+        }
+        let paged = self.paged;
         let (mut y, mut i, mut header) = (0.0, 0, 0);
         for k in 0..self.sections.len() {
             let page = if paged { k } else { 0 };
@@ -785,6 +1145,7 @@ impl SettingsScreen {
             for j in i..end {
                 let r = &mut self.rows[j];
                 (r.y, r.first, r.last) = (y, false, false);
+                (r.x, r.w) = (0.0, self.area.w);
                 if r.hidden {
                     continue;
                 }
@@ -803,6 +1164,68 @@ impl SettingsScreen {
             }
             i = end;
             self.pages[page].content_h = y;
+        }
+    }
+
+    /// The grid's [`Self::stack`]: slabs in rows of [`Self::columns`], under the page's
+    /// title; a heading begins a line of its own, across the area.
+    fn stack_grid(&mut self) {
+        let cols = self.columns.max(1);
+        let col_w = (self.area.w - GRID_GAP * (cols - 1) as f32) / cols as f32;
+        let (mut y, mut i, mut header) = (0.0, 0, 0);
+        for k in 0..self.sections.len() {
+            let page = if self.paged { k } else { 0 };
+            if self.paged || k == 0 {
+                y = if self.has_title(page) {
+                    GRID_TITLE_H
+                } else {
+                    0.0
+                };
+            } else {
+                y += SECTION_GAP;
+            }
+            if !self.paged && !self.sections[k].title.is_empty() {
+                if let Some(h) = self.headers.get_mut(header) {
+                    h.y = y;
+                }
+                header += 1;
+                y += HEADER_H;
+            }
+            let end = (i + self.sections[k].settings.len()).min(self.rows.len());
+            let (mut col, mut line_h, mut first) = (0usize, 0.0f32, true);
+            for j in i..end {
+                let r = &mut self.rows[j];
+                (r.first, r.last) = (true, true);
+                if r.hidden {
+                    (r.x, r.y, r.w) = (0.0, y, col_w);
+                    continue;
+                }
+                if matches!(r.control, Control::Heading) {
+                    if col > 0 {
+                        y += line_h + GRID_GAP;
+                        (col, line_h) = (0, 0.0);
+                    }
+                    if !first {
+                        y += GRID_HEADING_GAP;
+                    }
+                    (r.x, r.y, r.w) = (0.0, y, self.area.w);
+                    y += r.h;
+                    first = false;
+                    continue;
+                }
+                (r.x, r.y, r.w) = (col as f32 * (col_w + GRID_GAP), y, col_w);
+                line_h = line_h.max(r.h);
+                (col, first) = (col + 1, false);
+                if col == cols {
+                    y += line_h + GRID_GAP;
+                    (col, line_h) = (0, 0.0);
+                }
+            }
+            if col > 0 {
+                y += line_h + GRID_GAP;
+            }
+            i = end;
+            self.pages[page].content_h = y + GRID_BOTTOM;
         }
     }
 
@@ -938,7 +1361,9 @@ impl SettingsScreen {
         // (A narrow screen's row keeps its height: its detail is not wrapped again.)
         let narrow =
             self.narrow && std::mem::discriminant(&control) == std::mem::discriminant(&r.control);
-        if control.height() != r.h && !narrow {
+        let grid = self.grid;
+        let same = std::mem::discriminant(&control) == std::mem::discriminant(&r.control);
+        if (if grid { !same } else { control.height() != r.h }) && !narrow {
             return;
         }
         if matches!(control, Control::Heading) {
@@ -946,14 +1371,35 @@ impl SettingsScreen {
             r.label = Text::new(fonts, &caps, &s, 12.0, Weight::EXTRABOLD, 0.08);
             return;
         }
-        r.label = Text::new(fonts, &spec.label, &s, 17.0, Weight::SEMIBOLD, 0.0);
+        let size = if grid { 15.5 } else { 17.0 };
+        r.label = Text::new(fonts, &spec.label, &s, size, Weight::SEMIBOLD, 0.0);
         if !narrow {
             r.detail = Text::new(fonts, &spec.detail, &s, 13.5, Weight::REGULAR, 0.0);
         }
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
+        // (A grid's line about it is the spec's now: a key's "Also used by".)
+        if grid {
+            if let Some(k) = self.flat_section(i) {
+                let (sec, at) = k;
+                self.sections[sec].settings[at] = spec.clone();
+            }
+            self.wrap_lines(i, fonts);
+        }
         self.enable_rows();
         self.rows_changed();
+    }
+
+    /// Setting `i`'s section and its place there.
+    fn flat_section(&self, i: usize) -> Option<(usize, usize)> {
+        let mut left = i;
+        for (k, sec) in self.sections.iter().enumerate() {
+            if left < sec.settings.len() {
+                return Some((k, left));
+            }
+            left -= sec.settings.len();
+        }
+        None
     }
 
     /// Shows key binding row `i` awaiting a key (or none).
@@ -979,6 +1425,16 @@ impl SettingsScreen {
         self.page
     }
 
+    /// The page setting `i` is on.
+    pub fn row_page(&self, i: usize) -> Option<usize> {
+        self.rows.get(i).map(|r| r.page)
+    }
+
+    /// How many pages there are.
+    pub fn pages(&self) -> usize {
+        self.pages.len()
+    }
+
     /// Turns to page `to`.
     pub fn turn_to(&mut self, to: usize) {
         if to >= self.pages.len() {
@@ -990,8 +1446,10 @@ impl SettingsScreen {
         if to == self.page {
             return;
         }
+        self.turned = if to > self.page { 1.0 } else { -1.0 };
         self.page = to;
         self.dragging = None;
+        self.editing = None;
         // What had the focus on the page before has it no more.
         if self.states.focused().is_some_and(|f| f < self.rows.len()) {
             self.states.set_focus(None, false);
@@ -1057,23 +1515,43 @@ impl SettingsScreen {
 
     /// Row `i` where it shows now (UI units).
     pub fn row_rect(&self, i: usize) -> Rect {
+        let r = &self.rows[i];
         Rect {
-            x: self.area.x,
-            y: self.area.y + self.rows[i].y - self.pages[self.rows[i].page].scroll,
-            w: self.area.w,
-            h: self.rows[i].h,
+            x: self.area.x + r.x,
+            y: self.area.y + r.y - self.pages[r.page].scroll + self.glide(r.page),
+            w: r.w,
+            h: r.h,
         }
+    }
+
+    /// How far page `page` stands off its place as it comes or goes (a grid's).
+    fn glide(&self, page: usize) -> f32 {
+        if !self.grid {
+            return 0.0;
+        }
+        let away = 1.0 - smooth(self.pages[page].shown);
+        let way = if page == self.page { 1.0 } else { -1.0 };
+        way * self.turned * GRID_GLIDE * away
     }
 
     /// Scrolls so that row `i` shows whole, its section's header or the heading over it
     /// too when it is first.
     fn reveal(&mut self, i: usize) {
         let Some(r) = self.rows.get(i) else { return };
-        let header = if !r.first {
+        let header = if self.grid {
+            // The heading over it too, or the page's title when it comes first.
+            let before = (0..i).rev().find(|&j| !self.rows[j].hidden);
+            match before {
+                Some(j) if self.rows[j].page != r.page => r.y,
+                None => r.y,
+                Some(j) if matches!(self.rows[j].control, Control::Heading) => r.y - self.rows[j].y,
+                Some(_) => 0.0,
+            }
+        } else if !r.first {
             0.0
         } else if i > 0 && matches!(self.rows[i - 1].control, Control::Heading) {
             self.rows[i - 1].h
-        } else if self.tabs.is_none() {
+        } else if !self.paged {
             HEADER_H
         } else {
             0.0
@@ -1106,7 +1584,15 @@ impl SettingsScreen {
     }
 
     /// A key binding row's Reset pill.
-    fn reset_rect(r: Rect) -> Rect {
+    fn reset_rect(&self, r: Rect) -> Rect {
+        if self.grid {
+            return Rect {
+                x: r.x + r.w - GRID_PAD - GRID_RESET_W,
+                y: r.y + 0.5 * (r.h - GRID_KEY_PILL_H),
+                w: GRID_RESET_W,
+                h: GRID_KEY_PILL_H,
+            };
+        }
         Rect {
             x: r.x + r.w - PAD - RESET_W,
             y: r.y + 0.5 * (r.h - RESET_H),
@@ -1116,7 +1602,15 @@ impl SettingsScreen {
     }
 
     /// A key binding row's key pill.
-    fn key_rect(r: Rect) -> Rect {
+    fn key_rect(&self, r: Rect) -> Rect {
+        if self.grid {
+            return Rect {
+                x: r.x + r.w - GRID_PAD - GRID_RESET_W - 8.0 - GRID_KEY_W,
+                y: r.y + 0.5 * (r.h - GRID_KEY_PILL_H),
+                w: GRID_KEY_W,
+                h: GRID_KEY_PILL_H,
+            };
+        }
         Rect {
             x: r.x + r.w - PAD - RESET_W - KEY_GAP - KEY_W,
             y: r.y + 0.5 * (r.h - KEY_H),
@@ -1126,17 +1620,31 @@ impl SettingsScreen {
     }
 
     /// A colour row's swatch.
-    fn swatch_rect(r: Rect) -> Rect {
+    fn swatch_rect(&self, r: Rect) -> Rect {
+        let pad = if self.grid { GRID_PAD } else { PAD };
         Rect {
-            x: r.x + r.w - PAD - SWATCH_W,
+            x: r.x + r.w - pad - SWATCH_W,
             y: r.y + 0.5 * (r.h - SWATCH_H),
             w: SWATCH_W,
             h: SWATCH_H,
         }
     }
 
-    /// A button row's pill.
-    fn action_rect(r: Rect) -> Rect {
+    /// Row `i`'s button, the row being at `r`.
+    fn action_rect(&self, i: usize, r: Rect) -> Rect {
+        if self.grid {
+            let s = &self.scale;
+            let w = match &self.rows[i].control {
+                Control::Button { label, .. } => (label.width(s) + 36.0).max(GRID_ACTION_MIN),
+                _ => GRID_ACTION_MIN,
+            };
+            return Rect {
+                x: r.x + r.w - GRID_PAD - w,
+                y: r.y + 0.5 * (r.h - KEY_H),
+                w,
+                h: KEY_H,
+            };
+        }
         Rect {
             x: r.x + r.w - PAD - ACTION_W,
             y: r.y + 0.5 * (r.h - KEY_H),
@@ -1148,10 +1656,18 @@ impl SettingsScreen {
     /// Whether row `i` has a Reset pill and `(x, y)` is on it.
     fn on_reset(&self, i: usize, x: f32, y: f32) -> bool {
         matches!(self.rows[i].control, Control::Key { reset: true, .. })
-            && Self::reset_rect(self.row_rect(i)).contains(x, y)
+            && self.reset_rect(self.row_rect(i)).contains(x, y)
     }
 
-    fn switch_rect(r: Rect) -> Rect {
+    fn switch_rect(&self, r: Rect) -> Rect {
+        if self.grid {
+            return Rect {
+                x: r.x + r.w - GRID_PAD - GRID_SWITCH_W,
+                y: r.y + 0.5 * (r.h - GRID_SWITCH_H),
+                w: GRID_SWITCH_W,
+                h: GRID_SWITCH_H,
+            };
+        }
         Rect {
             x: r.x + r.w - PAD - SWITCH_W,
             y: r.y + 0.5 * (r.h - SWITCH_H),
@@ -1163,6 +1679,21 @@ impl SettingsScreen {
     /// Row `i`'s slider track, the row being at `r`: on the right of the row, or across
     /// its band.
     fn track_rect(&self, i: usize, r: Rect) -> Rect {
+        if self.grid {
+            // (Shorter beside a long name, down to GRID_TRACK_MIN.)
+            let row = &self.rows[i];
+            let s = &self.scale;
+            let tag = row.tag.as_ref().map_or(0.0, |t| 8.0 + t.width(s));
+            let words = r.x + GRID_PAD + row.label.width(s) + tag + CONTROL_GAP;
+            let right = r.x + r.w - GRID_PAD - GRID_BOX_W - GRID_BOX_GAP;
+            let w = (right - words - 0.5 * SLIDER_KNOB - 1.0).clamp(GRID_TRACK_MIN, GRID_TRACK_W);
+            return Rect {
+                x: right - w,
+                y: r.y + 0.5 * (r.h - GRID_TRACK_H),
+                w,
+                h: GRID_TRACK_H,
+            };
+        }
         if self.rows[i].stacked {
             let b = self.band(i, r);
             let x = b.x + PAD + 0.5 * SLIDER_KNOB;
@@ -1178,6 +1709,16 @@ impl SettingsScreen {
             y: r.y + 0.5 * (r.h - TRACK_H),
             w: TRACK_W,
             h: TRACK_H,
+        }
+    }
+
+    /// A grid slider's value box, the row being at `r`.
+    fn value_rect(&self, r: Rect) -> Rect {
+        Rect {
+            x: r.x + r.w - GRID_PAD - GRID_BOX_W,
+            y: r.y + 0.5 * (r.h - GRID_BOX_H),
+            w: GRID_BOX_W,
+            h: GRID_BOX_H,
         }
     }
 
@@ -1213,6 +1754,26 @@ impl SettingsScreen {
     /// The segments of a choice in row `r`.
     fn segments(&self, r: Rect, labels: &[Text]) -> Vec<Rect> {
         let s = &self.scale;
+        if self.grid {
+            // Each as wide as its words, side by side in a well, at the right.
+            let widths: Vec<f32> = labels.iter().map(|t| t.width(s) + GRID_SEG_PAD).collect();
+            let total: f32 = widths.iter().sum();
+            let mut x = r.x + r.w - GRID_PAD - GRID_SEG_INSET - total;
+            let y = r.y + 0.5 * (r.h - GRID_SEG_H) + GRID_SEG_INSET;
+            return widths
+                .iter()
+                .map(|&w| {
+                    let g = Rect {
+                        x,
+                        y,
+                        w,
+                        h: GRID_SEG_H - 2.0 * GRID_SEG_INSET,
+                    };
+                    x += w;
+                    g
+                })
+                .collect();
+        }
         let w = labels
             .iter()
             .map(|t| t.width(s) + SEGMENT_PAD)
@@ -1232,7 +1793,7 @@ impl SettingsScreen {
     /// Where row `i`'s control starts (UI units).
     fn control_left(&self, i: usize, r: Rect) -> f32 {
         match &self.rows[i].control {
-            Control::Switch => Self::switch_rect(r).x,
+            Control::Switch => self.switch_rect(r).x,
             // (Under the words: they have the row.)
             _ if self.rows[i].stacked => r.x + r.w - PAD + CONTROL_GAP,
             Control::Slider(_) => self.track_rect(i, r).x - 0.5 * SLIDER_KNOB,
@@ -1240,9 +1801,9 @@ impl SettingsScreen {
                 .row_segments(i, r, l)
                 .first()
                 .map_or(r.x + r.w, |s| s.x),
-            Control::Key { .. } => Self::key_rect(r).x,
-            Control::Button { .. } => Self::action_rect(r).x,
-            Control::Colour => Self::swatch_rect(r).x,
+            Control::Key { .. } => self.key_rect(r).x,
+            Control::Button { .. } => self.action_rect(i, r).x,
+            Control::Colour => self.swatch_rect(r).x,
             Control::Heading => r.x + r.w,
         }
     }
@@ -1253,6 +1814,12 @@ impl SettingsScreen {
         let s = &self.scale;
         let rows = self.rows.iter().enumerate().filter(|(i, row)| {
             let r = self.row_rect(*i);
+            if self.grid {
+                // (Its line about it is wrapped to the room, and typed when open.)
+                let room = self.control_left(*i, r) - CONTROL_GAP - (r.x + GRID_PAD);
+                let tag = row.tag.as_ref().map_or(0.0, |t| 8.0 + t.width(s));
+                return !matches!(row.control, Control::Heading) && row.label.width(s) + tag > room;
+            }
             let room = self.control_left(*i, r) - CONTROL_GAP - (r.x + PAD);
             let more = row.more.iter().map(|t| t.width(s));
             more.fold(row.label.width(s).max(row.detail.width(s)), f32::max) > room
@@ -1290,7 +1857,9 @@ impl SettingsScreen {
     /// dragged follows it.
     pub fn pointer(&mut self, at: Option<(f32, f32)>) -> Option<SettingsEvent> {
         self.pointer = at;
-        self.states.hover(at.and_then(|(x, y)| self.hit(x, y)));
+        let hit = at.and_then(|(x, y)| self.hit(x, y));
+        self.hovered = hit.filter(|&i| i < self.rows.len());
+        self.states.hover(hit);
         if let Some(tabs) = &mut self.tabs {
             let over = at.and_then(|(x, y)| tabs.hit(x, y));
             tabs.states.hover(over);
@@ -1301,9 +1870,33 @@ impl SettingsScreen {
         self.change(i, step)
     }
 
-    /// The left button went down at `(x, y)`: a slider's track grabs it.
+    /// The left button went down at `(x, y)`: a slider's track grabs it; a value's box
+    /// takes typing ([`Self::set_typed_values`]), and a click elsewhere sets what was
+    /// typed into one.
     pub fn mouse_down(&mut self, x: f32, y: f32) -> Option<SettingsEvent> {
         let hit = self.hit(x, y);
+        let on_box = hit.filter(|&i| {
+            self.typed_values
+                && self.grid
+                && i < self.rows.len()
+                && matches!(self.rows[i].control, Control::Slider(_))
+                && self.value_rect(self.row_rect(i)).contains(x, y)
+        });
+        if let Some(e) = self.editing.as_ref().map(|e| e.row) {
+            if on_box == Some(e) {
+                return None;
+            }
+            let changed = self.commit();
+            if on_box.is_none() {
+                self.states.mouse_down(hit);
+                return changed;
+            }
+        }
+        if let Some(i) = on_box {
+            self.states.mouse_down(hit);
+            self.begin_edit(i);
+            return None;
+        }
         self.states.mouse_down(hit);
         if let Some(tabs) = &mut self.tabs {
             let over = tabs.hit(x, y);
@@ -1345,6 +1938,7 @@ impl SettingsScreen {
         }
         let r = self.row_rect(i);
         match &self.rows[i].control {
+            Control::Switch if !self.switch_on_row && !self.switch_rect(r).contains(x, y) => None,
             Control::Switch => {
                 let v = 1 - self.rows[i].value.min(1);
                 self.change(i, v)
@@ -1365,7 +1959,7 @@ impl SettingsScreen {
                     (false, _) => Some(SettingsEvent::Pressed { setting: i }),
                 }
             }
-            Control::Button { enabled, .. } => (*enabled && Self::action_rect(r).contains(x, y))
+            Control::Button { enabled, .. } => (*enabled && self.action_rect(i, r).contains(x, y))
                 .then_some(SettingsEvent::Pressed { setting: i }),
             Control::Colour => Some(SettingsEvent::Pressed { setting: i }),
         }
@@ -1457,6 +2051,211 @@ impl SettingsScreen {
         self.dragging.is_some()
     }
 
+    /// Lays the rows out as slabs in columns (two where the frame is wide enough), each
+    /// row's line about it typed out as the pointer rests on it, under each page's title.
+    pub fn set_grid(&mut self, on: bool, fonts: &Fonts) {
+        if self.grid != on {
+            self.grid = on;
+            self.layout(self.scale, fonts);
+        }
+    }
+
+    /// Whether the rows are laid out as a grid.
+    pub fn grid(&self) -> bool {
+        self.grid
+    }
+
+    /// A click on a slider's value (in a grid) lets the player type one.
+    pub fn set_typed_values(&mut self, on: bool) {
+        self.typed_values = on;
+        if !on {
+            self.editing = None;
+        }
+    }
+
+    /// A one-page grid's title over its rows, and the line beside it.
+    pub fn set_title(&mut self, title: &str, sub: &str, fonts: &Fonts) {
+        self.page_title = Some((title.to_owned(), sub.to_owned()));
+        self.layout(self.scale, fonts);
+    }
+
+    /// What a page without rows says.
+    pub fn set_nothing(&mut self, words: &str, fonts: &Fonts) {
+        self.nothing_words = Some(words.to_owned());
+        self.nothing = Text::new(fonts, words, &self.scale, 15.0, Weight::MEDIUM, 0.0);
+    }
+
+    /// Words after the rows' labels, in order (a search's: the section each was found
+    /// in). A click on them is [`Self::tag_hit`]'s.
+    pub fn set_tags(&mut self, tags: Vec<Option<String>>, fonts: &Fonts) {
+        self.tags = tags;
+        self.layout(self.scale, fonts);
+    }
+
+    /// Whether a click anywhere on a switch's row flips it (it does at first); else only
+    /// a click on the switch does.
+    pub fn set_switch_on_row(&mut self, on: bool) {
+        self.switch_on_row = on;
+    }
+
+    /// Where row `i`'s label starts and how it stands (its baseline), as it shows now.
+    pub(super) fn label_at(&self, i: usize, r: Rect) -> (f32, f32) {
+        let row = &self.rows[i];
+        let middle = r.y + 0.5 * r.h + 0.5 * row.label.cap / self.scale.px;
+        (r.x + GRID_PAD, middle)
+    }
+
+    /// The row whose tag (see [`Self::set_tags`]) is at `(x, y)`.
+    pub fn tag_hit(&self, x: f32, y: f32) -> Option<usize> {
+        let s = &self.scale;
+        let i = self.hit(x, y).filter(|&i| i < self.rows.len())?;
+        let tag = self.rows[i].tag.as_ref()?;
+        let r = self.row_rect(i);
+        let (lx, base) = self.label_at(i, r);
+        let x0 = lx + self.rows[i].label.width(s) + 8.0;
+        let over = Rect {
+            x: x0 - 4.0,
+            y: base - 16.0,
+            w: tag.width(s) + 8.0,
+            h: 22.0,
+        };
+        over.contains(x, y).then_some(i)
+    }
+
+    /// The row whose words (not its control) are at `(x, y)`.
+    pub fn words_hit(&self, x: f32, y: f32) -> Option<usize> {
+        let i = self.hit(x, y).filter(|&i| i < self.rows.len())?;
+        let r = self.row_rect(i);
+        (x < self.control_left(i, r) - 0.5 * CONTROL_GAP).then_some(i)
+    }
+
+    /// Where the line about row `i` stops (the row being at `r`): short of its control,
+    /// or for a slider, of its value's box (the line runs under the track and knob,
+    /// which stand above it).
+    fn line_right(&self, i: usize, r: Rect) -> f32 {
+        match self.rows[i].control {
+            Control::Slider(_) if self.grid => self.value_rect(r).x - CONTROL_GAP,
+            _ => self.control_left(i, r) - CONTROL_GAP,
+        }
+    }
+
+    /// How much of row `i`'s line about it shows, the glyphs typed of it, and how many
+    /// it has.
+    #[cfg(test)]
+    pub(super) fn open_state(&self, i: usize) -> (f32, f32, usize) {
+        let r = &self.rows[i];
+        (
+            r.ink,
+            r.typed,
+            r.lines.iter().map(|l| l.line.glyphs.len()).sum(),
+        )
+    }
+
+    /// Whether a value's box is being typed into.
+    pub fn editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// The row whose value's box is being typed into.
+    pub fn editing_row(&self) -> Option<usize> {
+        self.editing.as_ref().map(|e| e.row)
+    }
+
+    /// Row `i`'s value's box takes typing, its value's words selected.
+    fn begin_edit(&mut self, i: usize) {
+        let Control::Slider(_) = &self.rows[i].control else {
+            return;
+        };
+        let words = self
+            .slider_words(i)
+            .and_then(|w| w.get(self.rows[i].value).cloned())
+            .unwrap_or_default();
+        let mut field = TextField::new(&words, TYPED_MAX);
+        field.select_all();
+        self.editing = Some(ValueEdit {
+            row: i,
+            field,
+            shaped: self.nothing.clone(),
+            caret: 0.0,
+            selection: (0.0, 0.0),
+        });
+        self.edit_stale = true;
+    }
+
+    /// Shapes what was typed into a value's box, if that is to be done.
+    pub fn prepare(&mut self, fonts: &Fonts) {
+        if self.edit_stale {
+            self.reshape(fonts);
+        }
+    }
+
+    /// Typed text into the value's box being typed into.
+    pub fn type_text(&mut self, text: &str, fonts: &Fonts) {
+        let Some(e) = &mut self.editing else { return };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        e.field.insert(&text);
+        self.reshape(fonts);
+    }
+
+    /// A key for the value's box being typed into: Enter sets what was typed (the event,
+    /// if the value changed), Escape leaves the value as it was.
+    pub fn edit_key(&mut self, key: EditKey, word: bool, fonts: &Fonts) -> Option<SettingsEvent> {
+        let e = self.editing.as_mut()?;
+        match key {
+            EditKey::Erase => e.field.backspace(word),
+            EditKey::Delete => e.field.delete(word),
+            EditKey::Left => e.field.step(false, word, false),
+            EditKey::Right => e.field.step(true, word, false),
+            EditKey::Home => e.field.home(false),
+            EditKey::End => e.field.end(false),
+            EditKey::SelectAll => e.field.select_all(),
+            EditKey::Commit => return self.commit(),
+            EditKey::Cancel => {
+                self.editing = None;
+                return None;
+            }
+        }
+        self.reshape(fonts);
+        None
+    }
+
+    /// Shapes the words typed into the value's box again, with the caret's and the
+    /// selection's places.
+    fn reshape(&mut self, fonts: &Fonts) {
+        let s = self.scale;
+        let Some(e) = &mut self.editing else { return };
+        let value = e.field.value().to_owned();
+        e.shaped = Text::new(fonts, &value, &s, 14.5, Weight::MEDIUM, 0.0);
+        let style = TextStyle {
+            size: 14.5 * s.px,
+            weight: Weight::MEDIUM,
+            tracking: 0.0,
+        };
+        let at = |i: usize| fonts.shape(&value[..i], style).width / s.px;
+        e.caret = at(e.field.caret());
+        let sel = e.field.selection();
+        e.selection = (at(sel.start), at(sel.end));
+        self.edit_stale = false;
+    }
+
+    /// Sets what was typed into the value's box: the step whose words it names, or the
+    /// one nearest the number typed.
+    fn commit(&mut self) -> Option<SettingsEvent> {
+        let e = self.editing.take()?;
+        let words = self.slider_words(e.row)?;
+        let step = step_for(&words, e.field.value())?;
+        self.rows[e.row].shown.value = step as f32;
+        self.change(e.row, step)
+    }
+
+    /// The words of slider `i`'s steps, as it was given them.
+    fn slider_words(&self, i: usize) -> Option<Vec<String>> {
+        match &self.spec_of(i)?.control {
+            ControlSpec::Slider(words) => Some(words.clone()),
+            _ => None,
+        }
+    }
+
     /// Drops a press or a drag (the window lost focus).
     pub fn cancel(&mut self) {
         self.states.cancel();
@@ -1465,6 +2264,7 @@ impl SettingsScreen {
         }
         self.dragging = None;
         self.reset_down = false;
+        self.hovered = None;
     }
 
     /// Advances scrolling and the controls' motion by `dt` seconds.
@@ -1492,6 +2292,9 @@ impl SettingsScreen {
         if let Some(tabs) = &mut self.tabs {
             tabs.update(dt, self.page, self.still);
         }
+        if self.grid {
+            self.open_rows(dt);
+        }
         for (i, r) in self.rows.iter_mut().enumerate() {
             // (A colour does not slide from one to the next.)
             if matches!(r.control, Control::Colour) {
@@ -1508,6 +2311,50 @@ impl SettingsScreen {
             }
         }
         self.states.update(dt);
+    }
+
+    /// In a grid, opens the row the pointer rests on, or that has the focus (or awaits a
+    /// key), and closes the others: the line under its label is typed out.
+    fn open_rows(&mut self, dt: f32) {
+        let focused = self
+            .states
+            .focused()
+            .filter(|_| self.states.focus_visible());
+        let (hovered, capturing, still) = (self.hovered, self.capturing, self.still);
+        for (i, r) in self.rows.iter_mut().enumerate() {
+            let has_words = !r.lines.is_empty() || capturing == Some(i);
+            let open = has_words
+                && r.page == self.page
+                && !r.hidden
+                && (hovered == Some(i) || focused == Some(i) || capturing == Some(i));
+            let glyphs: usize = if capturing == Some(i) {
+                self.capture_detail.line.glyphs.len()
+            } else {
+                r.lines.iter().map(|l| l.line.glyphs.len()).sum()
+            };
+            if open {
+                r.wait += dt;
+                if r.wait < OPEN_WAIT && !still {
+                    continue;
+                }
+                r.ink = 1.0;
+                r.typed = if still {
+                    glyphs as f32
+                } else {
+                    (r.typed + dt * TYPE_RATE).min(glyphs as f32)
+                };
+            } else {
+                r.wait = 0.0;
+                if still {
+                    (r.ink, r.typed) = (0.0, 0.0);
+                    continue;
+                }
+                r.ink = (r.ink - dt / INK_OUT).max(0.0);
+                if r.ink == 0.0 {
+                    r.typed = 0.0;
+                }
+            }
+        }
     }
 
     /// The clip for a page's cards, fading an edge while there is more beyond it.
@@ -1606,6 +2453,382 @@ impl SettingsScreen {
         );
     }
 
+    /// A grid's page: its title, the headings and the rows' slabs.
+    fn draw_grid_page(
+        &self,
+        page: usize,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+    ) {
+        let s = &self.scale;
+        let clip = self.clip(page);
+        shapes.set_clip(clip);
+        text.set_clip(clip);
+        let top = self.area.y - self.pages[page].scroll + self.glide(page);
+        let visible =
+            |y: f32, h: f32| y + h >= self.area.y - 8.0 && y <= self.area.y + self.area.h + 8.0;
+        if let (Some(atlas), Some(Some((title, sub)))) = (atlas, self.titles.get(page)) {
+            let base = top + 38.0;
+            title.draw_at(text, atlas, s, self.area.x + 2.0, base, WHITE_TEXT);
+            let x = self.area.x + 2.0 + title.width(s) + 14.0;
+            sub.draw_at(text, atlas, s, x, base, FAINT);
+        }
+        if let Some(atlas) = atlas {
+            for h in &self.headers {
+                let y = top + h.y;
+                if visible(y, HEADER_H) {
+                    let x = self.area.x + 2.0;
+                    h.text
+                        .draw_at(text, atlas, s, x, y + HEADER_H - 12.0, HEADING_INK);
+                }
+            }
+        }
+        let mut empty = true;
+        for i in 0..self.rows.len() {
+            if self.rows[i].page != page || self.rows[i].hidden {
+                continue;
+            }
+            empty = false;
+            let r = self.row_rect(i);
+            if visible(r.y, r.h) {
+                self.draw_grid_row(shapes, text, atlas, i, r, clip);
+            }
+        }
+        if let Some(atlas) = atlas.filter(|_| empty) {
+            let y = top
+                + if self.has_title(page) {
+                    GRID_TITLE_H
+                } else {
+                    0.0
+                };
+            self.nothing
+                .draw_at(text, atlas, s, self.area.x + 4.0, y + 24.0, SOFT);
+        }
+    }
+
+    /// A grid's row: its slab, its control, its label and the line about it under it, as
+    /// far as it is typed.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_grid_row(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        i: usize,
+        r: Rect,
+        clip: Clip,
+    ) {
+        let s = &self.scale;
+        let row = &self.rows[i];
+        if matches!(row.control, Control::Heading) {
+            if let Some(atlas) = atlas {
+                row.label
+                    .draw_at(text, atlas, s, r.x + 2.0, r.y + r.h - 12.0, HEADING_INK);
+            }
+            return;
+        }
+        let look = self.states.look(i);
+        let lit = look.hover.max(0.5 * look.focus);
+        shapes.rounded(s, r, GRID_RADIUS, mix(GRID_SLAB, GRID_SLAB_LIT, lit));
+        shapes.ring(s, r, GRID_RADIUS, 1.0, GRID_RING);
+        draw_focus_ring(shapes, s, r, GRID_RADIUS, look.focus);
+        let shown = row.shown.value;
+        match &row.control {
+            Control::Switch => {
+                let sw = self.switch_rect(r);
+                shapes.rounded(s, sw, 0.5 * sw.h, GRID_OFF);
+                if shown > 0.0 {
+                    let (mut a, mut b) = (CRIMSON, ORANGE);
+                    (a[3], b[3]) = (shown, shown);
+                    shapes.gradient(s, sw, 0.5 * sw.h, a, b, false);
+                }
+                let d = sw.h - 2.0 * KNOB_INSET;
+                let knob = Rect {
+                    x: sw.x + KNOB_INSET + shown * (sw.w - 2.0 * KNOB_INSET - d),
+                    y: sw.y + KNOB_INSET,
+                    w: d,
+                    h: d,
+                };
+                shapes.rounded(s, knob, 0.5 * d, KNOB);
+            }
+            Control::Slider(labels) => {
+                let t = self.track_rect(i, r);
+                let n = labels.len().max(2);
+                let f = (shown / (n - 1) as f32).clamp(0.0, 1.0);
+                shapes.rounded(s, t, 0.5 * t.h, GRID_OFF);
+                if f > 0.0 {
+                    let fill = Rect { w: t.w * f, ..t };
+                    shapes.gradient(s, fill, 0.5 * t.h, CRIMSON, ORANGE, false);
+                }
+                if labels.len() <= GRID_TICKS {
+                    for k in 0..labels.len() {
+                        let x = t.x + t.w * k as f32 / (n - 1) as f32;
+                        let tick = Rect {
+                            x: x - 1.0,
+                            y: t.y + t.h + 3.0,
+                            w: 2.0,
+                            h: 5.0,
+                        };
+                        shapes.rounded(s, tick, 1.0, GRID_TICK);
+                    }
+                }
+                let grow = if look.still {
+                    0.0
+                } else {
+                    0.15 * look.hover.max(look.press)
+                };
+                let d = GRID_KNOB * (1.0 + grow);
+                let knob = Rect {
+                    x: t.x + t.w * f - 0.5 * d,
+                    y: t.y + 0.5 * t.h - 0.5 * d,
+                    w: d,
+                    h: d,
+                };
+                shapes.rounded(s, knob, 0.5 * d, KNOB);
+                self.draw_value_box(shapes, text, atlas, i, r, labels);
+            }
+            Control::Key {
+                key,
+                conflict,
+                reset,
+            } => self.draw_grid_key(shapes, text, atlas, i, r, key, *conflict, *reset),
+            Control::Button { label, enabled } => {
+                super::hub::draw_slab_button(
+                    shapes,
+                    text,
+                    atlas,
+                    s,
+                    self.action_rect(i, r),
+                    label,
+                    ButtonLook { focus: 0.0, ..look },
+                    *enabled,
+                );
+            }
+            Control::Heading => {}
+            Control::Colour => {
+                let colour = row.value as u32;
+                let r = self.swatch_rect(r);
+                super::colour_picker::swatch(shapes, s, r, SWATCH_RADIUS, colour);
+            }
+            Control::Choice(labels) => {
+                let segs = self.row_segments(i, r, labels);
+                if let (Some(a), Some(b)) = (segs.first(), segs.last()) {
+                    let well = Rect {
+                        x: a.x - GRID_SEG_INSET,
+                        y: a.y - GRID_SEG_INSET,
+                        w: b.x + b.w - a.x + 2.0 * GRID_SEG_INSET,
+                        h: GRID_SEG_H,
+                    };
+                    shapes.rounded(s, well, 11.0, GRID_FIELD);
+                    shapes.ring(s, well, 11.0, 1.0, GRID_FIELD_RING);
+                    let hovered = self
+                        .pointer
+                        .filter(|_| look.hover > 0.0)
+                        .and_then(|(x, y)| segs.iter().position(|g| g.contains(x, y)));
+                    if let Some(h) = hovered.filter(|&h| h != row.value) {
+                        let mut c = SEGMENT_HOVER;
+                        c[3] *= look.hover;
+                        shapes.rounded(s, segs[h], 8.0, c);
+                    }
+                    // The highlight glides from segment to segment, taking each's width.
+                    let k0 = (shown.floor() as usize).min(segs.len() - 1);
+                    let k1 = (k0 + 1).min(segs.len() - 1);
+                    let t = shown - k0 as f32;
+                    let on = Rect {
+                        x: segs[k0].x + (segs[k1].x - segs[k0].x) * t,
+                        w: segs[k0].w + (segs[k1].w - segs[k0].w) * t,
+                        ..segs[k0]
+                    };
+                    shapes.rounded(s, on, 8.0, GRID_SEG_ON);
+                    if let Some(atlas) = atlas {
+                        for (k, (g, t)) in segs.iter().zip(labels).enumerate() {
+                            let c = if k == row.value { WHITE_TEXT } else { SOFT };
+                            t.centred(text, atlas, s, *g, c);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(atlas) = atlas else { return };
+        // The words stop short of the control, fading.
+        let right = self.control_left(i, r) - CONTROL_GAP;
+        text.set_clip(Clip {
+            rect: [clip.rect[0], clip.rect[1], right * s.px, clip.rect[3]],
+            fade_right: WORDS_FADE * s.px,
+            ..clip
+        });
+        let (x, base) = self.label_at(i, r);
+        row.label.draw_at(text, atlas, s, x, base, WHITE_TEXT);
+        if let Some(tag) = &row.tag {
+            let tx = x + row.label.width(s) + 8.0;
+            tag.draw_at(text, atlas, s, tx, base, HEADING_INK);
+        }
+        if row.ink > 0.0 {
+            text.set_clip(Clip {
+                rect: [
+                    clip.rect[0],
+                    clip.rect[1],
+                    self.line_right(i, r) * s.px,
+                    clip.rect[3],
+                ],
+                fade_right: WORDS_FADE * s.px,
+                ..clip
+            });
+            let capture = [self.capture_detail.clone()];
+            let lines: &[Text] = if self.capturing == Some(i) {
+                &capture
+            } else {
+                &row.lines
+            };
+            let mut left = row.typed as usize;
+            let total: usize = lines.iter().map(|l| l.line.glyphs.len()).sum();
+            let mut ink = SOFT;
+            ink[3] *= row.ink;
+            for (k, l) in lines.iter().enumerate() {
+                let n = left.min(l.line.glyphs.len());
+                left -= n;
+                let y = base + 18.0 + k as f32 * OPEN_LINE;
+                let (shown, end) = line_prefix(&l.line, n);
+                text.line(atlas, &shown, x * s.px, y * s.px, ink);
+                // The caret, at the end of what is typed so far.
+                let typing = (row.typed as usize) < total;
+                if typing && (n < l.line.glyphs.len() || left == 0) {
+                    let caret = Rect {
+                        x: x + end / s.px + 1.0,
+                        y: y - 1.0,
+                        w: 6.0,
+                        h: 2.0,
+                    };
+                    shapes.gradient(s, caret, 1.0, CRIMSON, ORANGE, false);
+                    break;
+                }
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        text.set_clip(clip);
+    }
+
+    /// A grid slider's value in its box; typed into, the words, the selection and the
+    /// caret.
+    fn draw_value_box(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        i: usize,
+        r: Rect,
+        labels: &[Text],
+    ) {
+        let s = &self.scale;
+        let b = self.value_rect(r);
+        let editing = self.editing.as_ref().filter(|e| e.row == i);
+        let over = self.typed_values
+            && self.pointer.is_some_and(|(x, y)| b.contains(x, y))
+            && self.hovered == Some(i);
+        let lit = if editing.is_some() || over { 1.0 } else { 0.0 };
+        shapes.rounded(s, b, 9.0, mix(GRID_FIELD, GRID_FIELD_LIT, lit));
+        let ring = if editing.is_some() {
+            EDIT_RING
+        } else {
+            GRID_FIELD_RING
+        };
+        shapes.ring(s, b, 9.0, 1.0, ring);
+        let Some(atlas) = atlas else { return };
+        if let Some(e) = editing {
+            let w = e.shaped.width(s);
+            let x0 = b.x + 0.5 * (b.w - w);
+            if e.selection.1 > e.selection.0 {
+                let sel = Rect {
+                    x: x0 + e.selection.0,
+                    y: b.y + 7.0,
+                    w: e.selection.1 - e.selection.0,
+                    h: b.h - 14.0,
+                };
+                shapes.rounded(s, sel, 2.0, EDIT_SELECTION);
+            }
+            let base = b.y + 0.5 * b.h + 0.5 * e.shaped.cap / s.px;
+            e.shaped.draw_at(text, atlas, s, x0, base, WHITE_TEXT);
+            let caret = Rect {
+                x: x0 + e.caret,
+                y: b.y + 8.0,
+                w: 1.5,
+                h: b.h - 16.0,
+            };
+            shapes.rounded(s, caret, 0.5, WHITE_TEXT);
+            return;
+        }
+        if let Some(v) = labels.get(self.rows[i].value) {
+            let k = ((b.w - 12.0) / v.width(s).max(1.0)).min(1.0);
+            v.centred_scaled(text, atlas, s, b, k, WHITE_TEXT);
+        }
+    }
+
+    /// A grid key binding's pill (awaiting a key, shared with another binding, or as it
+    /// is) and Reset while it is not the default.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_grid_key(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+        i: usize,
+        r: Rect,
+        key: &Text,
+        conflict: bool,
+        reset: bool,
+    ) {
+        let s = &self.scale;
+        let look = self.states.look(i);
+        let pill = self.key_rect(r);
+        let capturing = self.capturing == Some(i);
+        let over_reset = reset
+            && self
+                .pointer
+                .is_some_and(|(x, y)| self.reset_rect(r).contains(x, y));
+        let lit = if over_reset { 0.0 } else { look.hover };
+        shapes.rounded(s, pill, 8.0, mix(GRID_FIELD, GRID_FIELD_LIT, lit));
+        let ring = if capturing {
+            EDIT_RING
+        } else if conflict {
+            KEY_CLASH_RING
+        } else {
+            GRID_FIELD_RING
+        };
+        shapes.ring(s, pill, 8.0, 1.0, ring);
+        if let Some(atlas) = atlas {
+            let (label, colour) = if capturing {
+                (&self.capture_label, WHITE_TEXT)
+            } else if conflict {
+                (key, KEY_CLASH_TEXT)
+            } else {
+                (key, WHITE_TEXT)
+            };
+            let k = ((pill.w - 14.0) / label.width(s).max(1.0)).min(1.0);
+            label.centred_scaled(text, atlas, s, pill, k, colour);
+        }
+        if reset {
+            let look = ButtonLook {
+                hover: if over_reset { look.hover } else { 0.0 },
+                press: if self.reset_down { look.press } else { 0.0 },
+                focus: 0.0,
+                ..look
+            };
+            super::hub::draw_slab_button(
+                shapes,
+                text,
+                atlas,
+                s,
+                self.reset_rect(r),
+                &self.reset_label,
+                look,
+                true,
+            );
+        }
+    }
+
     /// Headers, one glass card under each section's rows, and the rows.
     fn draw_page(
         &self,
@@ -1614,6 +2837,10 @@ impl SettingsScreen {
         text: &mut TextList,
         atlas: Option<&GlyphAtlas>,
     ) {
+        if self.grid {
+            self.draw_grid_page(page, shapes, text, atlas);
+            return;
+        }
         let s = &self.scale;
         let clip = self.clip(page);
         shapes.set_clip(clip);
@@ -1721,7 +2948,7 @@ impl SettingsScreen {
         let shown = row.shown.value;
         match &row.control {
             Control::Switch => {
-                let sw = Self::switch_rect(r);
+                let sw = self.switch_rect(r);
                 shapes.rounded(s, sw, 0.5 * sw.h, mix(TRACK_OFF, ACCENT, shown));
                 let d = sw.h - 2.0 * KNOB_INSET;
                 let knob = Rect {
@@ -1772,7 +2999,7 @@ impl SettingsScreen {
                     text,
                     atlas,
                     s,
-                    Self::action_rect(r),
+                    self.action_rect(i, r),
                     label,
                     look,
                     *enabled,
@@ -1781,7 +3008,7 @@ impl SettingsScreen {
             Control::Heading => {}
             Control::Colour => {
                 let colour = row.value as u32;
-                let r = Self::swatch_rect(r);
+                let r = self.swatch_rect(r);
                 super::colour_picker::swatch(shapes, s, r, SWATCH_RADIUS, colour);
             }
             Control::Choice(labels) => {
@@ -1890,12 +3117,12 @@ impl SettingsScreen {
     ) {
         let s = &self.scale;
         let look = self.states.look(i);
-        let pill = Self::key_rect(r);
+        let pill = self.key_rect(r);
         let capturing = self.capturing == Some(i);
         let over_reset = reset
             && self
                 .pointer
-                .is_some_and(|(x, y)| Self::reset_rect(r).contains(x, y));
+                .is_some_and(|(x, y)| self.reset_rect(r).contains(x, y));
         let lit = if over_reset { 0.0 } else { look.hover };
         let tint = if capturing {
             CAPTURE_FILL
@@ -1929,7 +3156,7 @@ impl SettingsScreen {
                 text,
                 atlas,
                 s,
-                Self::reset_rect(r),
+                self.reset_rect(r),
                 &self.reset_label,
                 ButtonLook { focus: 0.0, ..look },
                 true,
@@ -2251,17 +3478,20 @@ mod tests {
             Some(SettingsEvent::Pressed { setting: 2 })
         );
         assert_eq!(
-            click(&mut sc, centre(SettingsScreen::key_rect(jump))),
+            {
+                let at = centre(sc.key_rect(jump));
+                click(&mut sc, at)
+            },
             Some(SettingsEvent::Pressed { setting: 2 })
         );
         // Its Reset only where there is one: elsewhere the same place asks for a key.
         let sneak = sc.row_rect(3);
-        let reset = centre(SettingsScreen::reset_rect(sneak));
+        let reset = centre(sc.reset_rect(sneak));
         assert_eq!(
             click(&mut sc, reset),
             Some(SettingsEvent::Reset { setting: 3 })
         );
-        let no_reset = centre(SettingsScreen::reset_rect(jump));
+        let no_reset = centre(sc.reset_rect(jump));
         assert_eq!(
             click(&mut sc, no_reset),
             Some(SettingsEvent::Pressed { setting: 2 })
@@ -2319,7 +3549,7 @@ mod tests {
             &fonts,
         );
         assert!(sc.states.enabled(0));
-        let (bx, by) = centre(SettingsScreen::action_rect(sc.row_rect(0)));
+        let (bx, by) = centre(sc.action_rect(0, sc.row_rect(0)));
         sc.mouse_down(bx, by);
         assert_eq!(
             sc.mouse_up(bx, by),

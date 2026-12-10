@@ -16,6 +16,7 @@ pub mod hud_panel;
 pub mod item_picker;
 pub mod language;
 pub mod list;
+pub mod options;
 pub mod packs;
 pub mod pause;
 pub mod search;
@@ -37,11 +38,15 @@ pub use hud_panel::{Arrange, GRID_SIZES, HudPanel, HudPanelEvent, HudPanelSpec, 
 pub use item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
 pub use language::{LanguageEvent, LanguageKey, LanguageScreen};
 pub use list::ScrollList;
+pub use options::{OptionsSpec, OptionsWindow};
 pub use packs::{Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Side};
 pub use pause::PauseScreen;
 pub use search::{Query, Rank, SearchField, Searched};
 pub use servers::{Ping, RowView, ServerListScreen};
-pub use settings::{ControlSpec, RowWhen, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen};
+pub use settings::{
+    ControlSpec, EditKey, RowWhen, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen,
+    step_for,
+};
 pub use symbol::{Symbol, SymbolSheet};
 pub use transition::{MenuLook, MenuTransition};
 

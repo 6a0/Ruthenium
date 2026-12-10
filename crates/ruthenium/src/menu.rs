@@ -32,9 +32,9 @@ use ruthenium_ui::logo::Logo;
 use ruthenium_ui::modern::form::ScrollKey;
 use ruthenium_ui::modern::servers::IconHit;
 use ruthenium_ui::modern::{
-    AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, Field, FormButton,
-    FormScreen, FormSpec, Key, MenuTransition, PauseScreen, Presence, SettingsEvent,
-    SettingsScreen, ShapeList, SymbolSheet, TitleScreen, UiScale, WEIGHTS,
+    AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, EditKey, Field,
+    FormButton, FormScreen, FormSpec, Key, MenuTransition, OptionsSpec, OptionsWindow, PauseScreen,
+    Presence, SettingsEvent, ShapeList, Symbol, SymbolSheet, TitleScreen, UiScale, WEIGHTS,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{
@@ -90,6 +90,7 @@ const SCANCODE_A: u32 = 4;
 const SCANCODE_C: u32 = 6;
 const SCANCODE_V: u32 = 25;
 const SCANCODE_X: u32 = 27;
+const SCANCODE_F: u32 = 9;
 const SCANCODE_RETURN: u32 = 40;
 const SCANCODE_ESCAPE: u32 = 41;
 const SCANCODE_BACKSPACE: u32 = 42;
@@ -352,6 +353,21 @@ struct DeathForm {
     quit_ready: bool,
 }
 
+/// A section of the Options window's symbol, by its name in [`GAME`].
+fn section_symbol(name: &str) -> Symbol {
+    match name {
+        "Video" => Symbol::Display,
+        "Sound" => Symbol::Sound,
+        "Controls" => Symbol::Keys,
+        "Chat" => Symbol::Chat,
+        "Accessibility" => Symbol::Person,
+        "Skin" => Symbol::Skin,
+        "Language" => Symbol::Language,
+        "Resources" => Symbol::Packs,
+        _ => Symbol::Globe,
+    }
+}
+
 /// Form button indices.
 const CONFIRM: usize = 0;
 const CYCLE: usize = 0;
@@ -382,8 +398,6 @@ enum Screen {
     HudEditor,
     /// Ruthenium Options over the Game Menu's veil ([`mods`]).
     Hub,
-    /// The Resource Packs screen, from MC Options ([`packs_screen`]).
-    Packs,
     /// The Language screen, from MC Options ([`language`]).
     Language,
     /// Respawn was pressed and the server answered: the level loads again under the
@@ -456,7 +470,7 @@ pub struct Menu {
     clicks: u32,
     page_turns: u32,
     /// The Settings screen, while it shows.
-    settings_screen: Option<SettingsScreen>,
+    settings_screen: Option<OptionsWindow>,
     settings_of: SettingsOf,
     /// The chat screen under the restrictions (or Chat Settings opened from them), to
     /// come back as it was.
@@ -1467,9 +1481,7 @@ impl Menu {
             | Screen::Form(FormKind::ModuleText { .. } | FormKind::ProfileText { .. }, ..) => {
                 !self.mods.hub_from_title
             }
-            Screen::Settings | Screen::Packs | Screen::Language => {
-                self.settings_of != SettingsOf::Title
-            }
+            Screen::Settings | Screen::Language => self.settings_of != SettingsOf::Title,
             _ => false,
         }
     }
@@ -2046,6 +2058,7 @@ impl Menu {
             }
             SettingsEvent::Pressed { .. } | SettingsEvent::Reset { .. } => self.key_row_event(e),
             SettingsEvent::Done => {
+                self.commit_packs();
                 self.settings_screen = None;
                 self.screen = if self.settings_of == SettingsOf::Title {
                     Screen::Title
@@ -2075,13 +2088,14 @@ impl Menu {
             self.transition.change_screen();
         }
         self.settings_of = of;
-        let mut screen = match of {
-            SettingsOf::Title => {
-                let title = ruthenium_ui::lang::tr("options.title", "Options");
-                SettingsScreen::paged(scale, fonts, &title, sections)
-            }
-            SettingsOf::Game => SettingsScreen::paged(scale, fonts, "MC Options", sections),
+        let symbols = GAME.iter().map(|g| section_symbol(g.0)).collect();
+        let spec = OptionsSpec {
+            sections,
+            symbols,
+            apart: crate::settings::GAME_APART,
         };
+        let mut screen = OptionsWindow::new(scale, fonts, spec);
+        screen.set_embedded(GAME.iter().position(|g| g.0 == "Resources"));
         screen.set_reduce_motion(self.settings.settings.reduce_motion);
         self.settings_screen = Some(screen);
         self.screen = Screen::Settings;
@@ -2116,7 +2130,13 @@ impl Menu {
 
     /// Whether a text field has focus (the client turns text input on for it).
     pub fn wants_text_input(&self) -> bool {
-        matches!(&self.screen, Screen::Form(_, form, _) if form.focused_field().is_some())
+        let options = matches!(self.screen, Screen::Settings)
+            && self
+                .settings_screen
+                .as_ref()
+                .is_some_and(OptionsWindow::wants_text);
+        options
+            || matches!(&self.screen, Screen::Form(_, form, _) if form.focused_field().is_some())
             || matches!(self.screen, Screen::Chat(_) | Screen::Dialog)
             || self.container_wants_text()
             || self.book_wants_text()
@@ -2850,10 +2870,6 @@ impl Menu {
                 self.hub_key(scancode, down, repeat, nav, shift, shortcut, clipboard);
                 return None;
             }
-            Screen::Packs => {
-                self.packs_key(scancode, down, repeat, shift, shortcut, nav, clipboard);
-                return None;
-            }
             Screen::Language => {
                 self.language_key(scancode, down, repeat, shift, shortcut, clipboard);
                 return None;
@@ -2876,7 +2892,6 @@ impl Menu {
             | Screen::Advancements
             | Screen::HudEditor
             | Screen::Hub
-            | Screen::Packs
             | Screen::Language
             | Screen::Respawning
             | Screen::GameModeSwitcher(_) => None,
@@ -2894,7 +2909,69 @@ impl Menu {
                 Some(screen.buttons[i].action)
             }
             Screen::Settings => {
+                // (A script's keys come without the shortcut flag: Control held counts too.)
+                let shortcut = shortcut || self.held_any(&[224, 228]);
+                // A question over the packs' lists has every key.
+                if self.packs_asking() {
+                    self.packs_key(scancode, down, repeat, shift, shortcut, nav, clipboard);
+                    return None;
+                }
+                let packs = self.packs_area().is_some();
+                let fonts = &self.fonts;
                 let screen = self.settings_screen.as_mut()?;
+                // Ctrl+F: the search.
+                if scancode == SCANCODE_F && shortcut {
+                    if down {
+                        screen.find(fonts);
+                    }
+                    return None;
+                }
+                // The search field, or a value's box, has the keys.
+                if screen.wants_text() {
+                    let edit = match scancode {
+                        SCANCODE_BACKSPACE => Some(EditKey::Erase),
+                        SCANCODE_DELETE => Some(EditKey::Delete),
+                        SCANCODE_LEFT => Some(EditKey::Left),
+                        SCANCODE_RIGHT => Some(EditKey::Right),
+                        SCANCODE_HOME => Some(EditKey::Home),
+                        SCANCODE_END => Some(EditKey::End),
+                        SCANCODE_A if shortcut => Some(EditKey::SelectAll),
+                        SCANCODE_RETURN | SCANCODE_KP_ENTER if !repeat => Some(EditKey::Commit),
+                        SCANCODE_ESCAPE if !repeat => Some(EditKey::Cancel),
+                        SCANCODE_V if shortcut => {
+                            if down && let Some(text) = clipboard.get() {
+                                let line = text.lines().next().unwrap_or_default().to_owned();
+                                screen.text_input(&line, fonts);
+                            }
+                            return None;
+                        }
+                        SCANCODE_DOWN | SCANCODE_TAB if screen.searching() => {
+                            if down {
+                                screen.into_rows();
+                            }
+                            return None;
+                        }
+                        // (Space types a space: its text comes on its own.)
+                        SCANCODE_SPACE => return None,
+                        _ => None,
+                    };
+                    if let Some(k) = edit {
+                        let e = if down {
+                            screen.edit_key(k, (shortcut, shift), fonts)
+                        } else {
+                            None
+                        };
+                        if let Some(e) = e {
+                            self.settings_event(e);
+                        }
+                        return None;
+                    }
+                }
+                // The packs' lists have the keys but Page Up and Down (the sections).
+                if packs && !matches!(scancode, SCANCODE_PAGE_UP | SCANCODE_PAGE_DOWN) {
+                    self.packs_key(scancode, down, repeat, shift, shortcut, nav, clipboard);
+                    return None;
+                }
                 let e = match scancode {
                     SCANCODE_ESCAPE if down && !repeat => Some(SettingsEvent::Done),
                     SCANCODE_DOWN => screen.key(Key::Next, down),
@@ -3113,8 +3190,12 @@ impl Menu {
         if matches!(self.screen, Screen::Hub) {
             self.hub_text(text);
         }
-        if matches!(self.screen, Screen::Packs) {
+        if self.packs_wants_text() {
             self.packs_text(text);
+        } else if matches!(self.screen, Screen::Settings)
+            && let Some(s) = &mut self.settings_screen
+        {
+            s.text_input(text, &self.fonts);
         }
         if matches!(self.screen, Screen::Language) {
             self.language_text(text);
@@ -3165,12 +3246,13 @@ impl Menu {
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
             (Screen::Hub, ..) => self.hub_wheel(notches, raw.0),
-            (Screen::Packs, ..) => self.packs_wheel(notches),
             (Screen::Language, ..) => self.language_wheel(notches),
             (Screen::Servers, Some(s), _) => s.screen.wheel(notches),
             (Screen::Accounts, _, Some(a)) => a.list.wheel(notches),
             (Screen::Settings, ..) => {
-                if let Some(s) = &mut self.settings_screen {
+                if self.packs_area().is_some() {
+                    self.packs_wheel(notches);
+                } else if let Some(s) = &mut self.settings_screen {
                     s.wheel(notches);
                 }
             }
@@ -3278,10 +3360,6 @@ impl Menu {
                 self.hub_button(down, ux, uy);
                 None
             }
-            Screen::Packs => {
-                self.packs_button(down, ux, uy);
-                None
-            }
             Screen::Language => {
                 self.language_button(down, ux, uy);
                 None
@@ -3315,11 +3393,30 @@ impl Menu {
                 }
             }
             Screen::Settings => {
+                // The packs' lists: a press on them (or a question over them), and its
+                // release; the window's search field lets go of the keys.
+                if let Some(area) = self.packs_area() {
+                    let theirs = if down {
+                        self.packs_asking() || area.contains(ux, uy)
+                    } else {
+                        self.packs.pressed
+                    };
+                    if theirs {
+                        self.packs.pressed = down;
+                        if let Some(s) = &mut self.settings_screen {
+                            s.leave_field();
+                        }
+                        self.packs_button(down, ux, uy);
+                        return None;
+                    }
+                }
+                let shift = self.held_any(&[225, 229]);
+                let fonts = &self.fonts;
                 let screen = self.settings_screen.as_mut()?;
                 let e = if down {
-                    screen.mouse_down(ux, uy)
+                    screen.mouse_down(ux, uy, shift)
                 } else {
-                    screen.mouse_up(ux, uy)
+                    screen.mouse_up(ux, uy, fonts)
                 };
                 let e = e?;
                 if !down {
@@ -3684,7 +3781,7 @@ impl Menu {
         let dragging = self
             .settings_screen
             .as_ref()
-            .is_some_and(SettingsScreen::dragging);
+            .is_some_and(OptionsWindow::dragging);
         if !dragging
             && self
                 .settings_changed
@@ -3736,7 +3833,7 @@ impl Menu {
         }
         let options = matches!(
             self.screen,
-            Screen::Settings | Screen::Hub | Screen::Packs | Screen::Language
+            Screen::Settings | Screen::Hub | Screen::Language
         );
         self.transition
             .step(self.game_menu_open() || self.death_veiled(), options, dt);
@@ -3785,14 +3882,6 @@ impl Menu {
                     symbols,
                     &mut self.shapes,
                     &mut self.text,
-                );
-            }
-            Screen::Packs => {
-                packs_screen::draw(
-                    self.packs.view.as_deref(),
-                    &mut self.shapes,
-                    &mut self.text,
-                    atlas,
                 );
             }
             Screen::Language => {
@@ -3881,8 +3970,16 @@ impl Menu {
             Screen::Settings => {
                 if let Some(s) = &mut self.settings_screen {
                     settings_ev = s.pointer(pointer);
-                    s.update(dt);
-                    s.draw(&mut self.shapes, &mut self.text, atlas);
+                    s.update(dt, &self.fonts);
+                    s.draw(&mut self.shapes, &mut self.text, atlas, logo, symbols);
+                }
+                if self.packs_area().is_some() {
+                    packs_screen::draw(
+                        self.packs.view.as_deref(),
+                        &mut self.shapes,
+                        &mut self.text,
+                        atlas,
+                    );
                 }
             }
             Screen::Accounts => {
@@ -4867,8 +4964,9 @@ mod tests {
         press(&mut m, SCANCODE_DOWN, false, false, &clip);
         press(&mut m, SCANCODE_LEFT, false, false, &clip);
         assert!(!m.settings().vsync);
-        // Menu Size, two rows on: the next layout is larger.
-        for _ in 0..2 {
+        // Menu Size, three rows on (past Fullscreen and GUI Scale): the next layout is
+        // larger.
+        for _ in 0..3 {
             press(&mut m, SCANCODE_DOWN, false, false, &clip);
         }
         press(&mut m, SCANCODE_RIGHT, false, false, &clip);
@@ -4926,7 +5024,7 @@ mod tests {
                 assert!(matches!(m.screen, Screen::Settings));
                 assert_eq!(m.settings_of, SettingsOf::Game);
                 let screen = m.settings_screen.as_ref().unwrap();
-                assert_eq!(screen.sections[0].title, "Video Settings");
+                assert_eq!(screen.sections()[0].title, "Video");
             }
             // They come as the menu did.
             assert!(m.transition.shows() && !m.transition.menu_shows());
@@ -4964,7 +5062,7 @@ mod tests {
         let screen = m.settings_screen.as_ref().unwrap();
         assert_eq!(screen.value(row(Row::Fullscreen)), Some(1));
         assert_eq!(
-            screen.value(0),
+            screen.value(row(Row::Fov)),
             Some(40),
             "the field of view's is as it was"
         );
@@ -4986,8 +5084,18 @@ mod tests {
         for factor in [0.9, 1.0, 1.15, 1.3] {
             let scale = UiScale::sized(1600, 900, factor);
             let sections = settings.sections(&GAME);
-            let screen = SettingsScreen::paged(scale, &fonts, "x", sections);
-            assert!(screen.cut_off().is_empty(), "{:?}", screen.cut_off());
+            let symbols = GAME.iter().map(|g| section_symbol(g.0)).collect();
+            let spec = OptionsSpec {
+                sections,
+                symbols,
+                apart: crate::settings::GAME_APART,
+            };
+            let screen = OptionsWindow::new(scale, &fonts, spec);
+            assert!(
+                screen.cut_off().is_empty(),
+                "{factor}: {:?}",
+                screen.cut_off()
+            );
         }
     }
 

@@ -686,8 +686,6 @@ pub enum Row {
     KeyHeading(Category),
     /// Reset Keys: every binding back to its default.
     ResetKeys,
-    /// Resource Packs...: the Resource Packs screen (`OptionsScreen`'s button).
-    ResourcePacks,
     /// A category's volume.
     Volume(SoundSource),
     ChatLinks,
@@ -732,23 +730,30 @@ pub enum Row {
     Language,
     ForceUnicodeFont,
     JapaneseGlyphVariants,
+    /// A heading over the rows after it, in Ruthenium's own words.
+    Group(&'static str),
 }
 
 /// The Controls page's rows before the key bindings: the mouse's (`MouseSettingsScreen`),
-/// then `ControlsScreen`'s, then Reset Keys.
-const CONTROLS_HEAD: [Row; 13] = [
+/// then `ControlsScreen`'s (what is held or toggled, then the rest), then Reset Keys, each
+/// group under its heading.
+const CONTROLS_HEAD: [Row; 17] = [
+    Row::Group("Mouse"),
     Row::Sensitivity,
     Row::WheelSensitivity,
     Row::DiscreteScroll,
     Row::InvertX,
     Row::InvertY,
+    Row::Group("Hold or Toggle"),
     Row::ToggleSneak,
     Row::ToggleSprint,
     Row::ToggleAttack,
     Row::ToggleUse,
+    Row::Group("Extras"),
     Row::AutoJump,
     Row::SprintWindow,
     Row::OperatorItemsTab,
+    Row::Group("Key Binds"),
     Row::ResetKeys,
 ];
 
@@ -829,65 +834,46 @@ impl KeyNaming<'_> {
 /// A titled group of rows.
 pub type Group = (&'static str, &'static [Row]);
 
-/// Every setting, under vanilla's headings and in the order of vanilla's screens (Video:
-/// FOV from the options screen itself, then `VideoSettingsScreen`'s display, quality
-/// and preferences), Ruthenium's own among them where a player would look for them
-/// (Menu Size beside GUI Scale, Frame Stats after the display's, Reduce Motion last on
-/// Accessibility). Those without any are to come.
+/// Every setting, in the Options window's sections and under their headings: Video
+/// (FOV from the options screen itself, then `VideoSettingsScreen`'s, by what they are
+/// about), Sound, Controls, Chat, Accessibility, Skin and Language, then the packs and
+/// online apart. Ruthenium's own are among them where a player would look for them (Menu
+/// Size beside GUI Scale, Frame Stats among the display's, Reduce Motion first on
+/// Accessibility). A few stand in two sections, as vanilla has them on two screens.
 pub const GAME: [Group; 9] = [
     (
         "Video",
         &[
+            Row::Group("Display"),
             Row::Fov,
             Row::MaxFps,
             Row::Vsync,
+            Row::Fullscreen,
             Row::GuiScale,
             Row::MenuSize,
-            Row::Fullscreen,
             Row::FrameStats,
-            Row::Brightness,
-            Row::BiomeBlend,
+            Row::Group("World"),
             Row::RenderDistance,
-            Row::SmoothLighting,
-            Row::Clouds,
-            Row::Particles,
-            Row::EntityShadows,
             Row::EntityDistance,
-            Row::MenuBackgroundBlur,
+            Row::Brightness,
+            Row::Clouds,
             Row::CloudDistance,
+            Row::Particles,
+            Row::BiomeBlend,
+            Row::SmoothLighting,
+            Row::EntityShadows,
             Row::WeatherRadius,
+            Row::ChunkFade,
+            Row::Group("Interface"),
             Row::Vignette,
             Row::AttackIndicator,
-            Row::ChunkFade,
-        ],
-    ),
-    ("Controls", &CONTROLS),
-    ("Online", &[Row::AllowServerListing]),
-    ("Resources", &[Row::ResourcePacks]),
-    (
-        "Accessibility",
-        &[
             Row::MenuBackgroundBlur,
-            Row::TextBackgroundOpacity,
-            Row::TextBackground,
-            Row::ChatOpacity,
-            Row::ChatLineSpacing,
-            Row::ChatDelay,
-            Row::ViewBobbing,
-            Row::DistortionEffects,
-            Row::FovEffects,
-            Row::DarknessEffects,
-            Row::DamageTilt,
-            Row::GlintSpeed,
-            Row::GlintStrength,
-            Row::HideLightningFlashes,
-            Row::HighContrastOutline,
-            Row::ReduceMotion,
         ],
     ),
     (
         "Sound",
         &[
+            Row::Group("Volume"),
             Row::Volume(SoundSource::Master),
             Row::Volume(SoundSource::Music),
             Row::Volume(SoundSource::Records),
@@ -899,17 +885,24 @@ pub const GAME: [Group; 9] = [
             Row::Volume(SoundSource::Ambient),
             Row::Volume(SoundSource::Voice),
             Row::Volume(SoundSource::Ui),
+            Row::Group("Music"),
             Row::MusicFrequency,
             Row::MusicToast,
         ],
     ),
+    ("Controls", &CONTROLS),
     (
         "Chat",
         &[
+            Row::Group("Chat"),
             Row::ChatVisibility,
             Row::ChatColors,
             Row::ChatLinks,
             Row::ChatLinksPrompt,
+            Row::AutoSuggestions,
+            Row::OnlyShowSecureChat,
+            Row::SaveChatDrafts,
+            Row::Group("Look"),
             Row::ChatOpacity,
             Row::TextBackgroundOpacity,
             Row::ChatScale,
@@ -918,14 +911,36 @@ pub const GAME: [Group; 9] = [
             Row::ChatWidth,
             Row::ChatHeightFocused,
             Row::ChatHeightUnfocused,
-            Row::AutoSuggestions,
-            Row::OnlyShowSecureChat,
-            Row::SaveChatDrafts,
+        ],
+    ),
+    (
+        "Accessibility",
+        &[
+            Row::Group("Motion"),
+            Row::ReduceMotion,
+            Row::ViewBobbing,
+            Row::DistortionEffects,
+            Row::FovEffects,
+            Row::DarknessEffects,
+            Row::DamageTilt,
+            Row::Group("Seeing"),
+            Row::HideLightningFlashes,
+            Row::HighContrastOutline,
+            Row::GlintSpeed,
+            Row::GlintStrength,
+            Row::MenuBackgroundBlur,
+            Row::Group("Text"),
+            Row::TextBackground,
+            Row::TextBackgroundOpacity,
+            Row::ChatOpacity,
+            Row::ChatLineSpacing,
+            Row::ChatDelay,
         ],
     ),
     (
         "Skin",
         &[
+            Row::Group("Shown Parts"),
             Row::ModelPart(0),
             Row::ModelPart(1),
             Row::ModelPart(2),
@@ -933,6 +948,7 @@ pub const GAME: [Group; 9] = [
             Row::ModelPart(4),
             Row::ModelPart(5),
             Row::ModelPart(6),
+            Row::Group("Hand"),
             Row::MainHand,
         ],
     ),
@@ -941,11 +957,19 @@ pub const GAME: [Group; 9] = [
         "Language",
         &[
             Row::Language,
+            Row::Group("Font"),
             Row::ForceUnicodeFont,
             Row::JapaneseGlyphVariants,
         ],
     ),
+    // (The packs' lists: the Options window draws them in the pane.)
+    ("Resources", &[]),
+    ("Online", &[Row::AllowServerListing]),
 ];
+
+/// Where the Options window's sections stand apart from the others under a line: the
+/// packs and online.
+pub const GAME_APART: usize = 7;
 
 /// The rows of some groups, in the order a screen counts them.
 pub fn rows_of(groups: &[Group]) -> Vec<Row> {
@@ -1057,8 +1081,8 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         | Row::ChatDelay
         | Row::Key(_)
         | Row::KeyHeading(_)
-        | Row::ResetKeys
-        | Row::ResourcePacks => return (None, None),
+        | Row::Group(_)
+        | Row::ResetKeys => return (None, None),
     };
     let detail = match row {
         Row::SaveChatDrafts => Some("options.chat.drafts.tooltip"),
@@ -1120,20 +1144,45 @@ fn value_key(row: Row, english: &str) -> Option<&'static str> {
     })
 }
 
-/// A page's title: the title of vanilla's screen it stands for, by its translation key
-/// (`None`: Ruthenium's own).
-fn group_key(name: &str) -> Option<(&'static str, &'static str)> {
+/// A page's title: the title of vanilla's screen it stands for, by its translation key,
+/// its English, and the short name the Options window gives it (`None`: Ruthenium's own).
+fn group_key(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match name {
-        "Video" => ("options.videoTitle", "Video Settings"),
-        "Controls" => ("controls.title", "Controls"),
-        "Online" => ("options.online.title", "Online Options"),
-        "Accessibility" => ("options.accessibility.title", "Accessibility Settings"),
-        "Sound" => ("options.sounds.title", "Music & Sound Options"),
-        "Chat" => ("options.chat.title", "Chat Settings"),
-        "Skin" => ("options.skinCustomisation.title", "Skin Customization"),
-        "Language" => ("options.language.title", "Language"),
+        "Video" => ("options.videoTitle", "Video Settings", "Video"),
+        "Controls" => ("controls.title", "Controls", "Controls"),
+        "Online" => ("options.online.title", "Online Options", "Online"),
+        "Accessibility" => (
+            "options.accessibility.title",
+            "Accessibility Settings",
+            "Accessibility",
+        ),
+        "Sound" => ("options.sounds.title", "Music & Sound Options", "Sound"),
+        "Chat" => ("options.chat.title", "Chat Settings", "Chat"),
+        "Skin" => (
+            "options.skinCustomisation.title",
+            "Skin Customization",
+            "Skin",
+        ),
+        "Language" => ("options.language.title", "Language", "Language"),
+        "Resources" => (
+            "resourcePack.title",
+            "Select Resource Packs",
+            "Resource Packs",
+        ),
         _ => return None,
     })
+}
+
+/// A section's title: its short name (Video, not Video Settings), unless the menus speak
+/// another language than English, where vanilla's title of the screen is taken.
+fn section_title(name: &str) -> String {
+    match group_key(name) {
+        Some((key, english, short)) => match ruthenium_ui::lang::lookup(key) {
+            Some(t) if t != english => t,
+            _ => short.to_owned(),
+        },
+        None => name.to_owned(),
+    }
 }
 
 impl Settings {
@@ -1458,8 +1507,7 @@ impl Settings {
         groups
             .iter()
             .map(|(title, rows)| SectionSpec {
-                title: group_key(title)
-                    .map_or_else(|| (*title).to_owned(), |(k, english)| own(k, english)),
+                title: section_title(title),
                 settings: rows
                     .iter()
                     .map(|&r| self.key_spec(r, names).unwrap_or_else(|| self.spec(r)))
@@ -1487,6 +1535,7 @@ impl Settings {
                 (names.action(a), detail, control)
             }
             Row::KeyHeading(c) => (names.category(c), String::new(), ControlSpec::Heading),
+            Row::Group(name) => (name.to_owned(), String::new(), ControlSpec::Heading),
             Row::ResetKeys => {
                 let changed = keys.changed();
                 let detail = match changed {
@@ -1499,28 +1548,6 @@ impl Settings {
                     enabled: changed > 0,
                 };
                 (own("controls.keybinds.title", "Key Binds"), detail, control)
-            }
-            Row::ResourcePacks => {
-                // The player's packs in use, the highest first (the game's own is
-                // left out).
-                let packs: Vec<&str> = self
-                    .resource_packs
-                    .packs
-                    .iter()
-                    .rev()
-                    .filter(|id| id.as_str() != crate::local_packs::VANILLA)
-                    .map(|id| id.strip_prefix("file/").unwrap_or(id))
-                    .collect();
-                let detail = if packs.is_empty() {
-                    "Only the game's own".to_owned()
-                } else {
-                    format!("In use: {}", packs.join(", "))
-                };
-                let control = ControlSpec::Button {
-                    label: own("options.resourcepack", "Resource Packs..."),
-                    enabled: true,
-                };
-                ("Resource Packs".to_owned(), detail, control)
             }
             // (`OptionsScreen`'s Language... button; the language chosen beside it.)
             Row::Language => {
@@ -1964,11 +1991,9 @@ impl Settings {
                 ),
             ),
             // Above.
-            Row::Key(_)
-            | Row::KeyHeading(_)
-            | Row::ResetKeys
-            | Row::ResourcePacks
-            | Row::Language => ("", "", Switch),
+            Row::Key(_) | Row::KeyHeading(_) | Row::Group(_) | Row::ResetKeys | Row::Language => {
+                ("", "", Switch)
+            }
             // (`FontOptionsScreen`'s.)
             Row::ForceUnicodeFont => (
                 "Force Unicode Font",
@@ -2001,7 +2026,7 @@ impl Settings {
             ),
             Row::MusicToast => (
                 "Music Toast",
-                "Where the song playing is named",
+                "Where songs are named",
                 Choice(
                     MusicToast::ALL
                         .iter()
@@ -2086,7 +2111,7 @@ impl Settings {
                 .abs_diff(weather::MIN_RADIUS) as usize,
             Row::MenuBackgroundBlur => g.menu_background_blur.min(MENU_BLUR_MAX) as usize,
             // Not values: they act (see `SettingsEvent::Pressed`).
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => 0,
+            Row::Key(_) | Row::KeyHeading(_) | Row::Group(_) | Row::ResetKeys => 0,
             // (Vanilla's own may lie between two steps: the nearest shows.)
             Row::Volume(s) => (self.sound.volumes[s.index()] * 100.0).round() as usize,
             Row::ChatLinks => self.chat_links.into(),
@@ -2209,7 +2234,7 @@ impl Settings {
                 g.weather_radius = (weather::MIN_RADIUS + value as u32).min(weather::MAX_RADIUS);
             }
             Row::MenuBackgroundBlur => g.menu_background_blur = (value as u32).min(MENU_BLUR_MAX),
-            Row::Key(_) | Row::KeyHeading(_) | Row::ResetKeys | Row::ResourcePacks => {}
+            Row::Key(_) | Row::KeyHeading(_) | Row::Group(_) | Row::ResetKeys => {}
             Row::Volume(s) => self.sound.volumes[s.index()] = f64::from(percent) / 100.0,
             Row::ChatLinks => self.chat_links = value != 0,
             Row::ChatLinksPrompt => self.chat_links_prompt = value != 0,
@@ -3374,11 +3399,7 @@ vsync = true
         for r in rows_of(&GAME) {
             if !matches!(
                 r,
-                Row::Key(_)
-                    | Row::KeyHeading(_)
-                    | Row::ResetKeys
-                    | Row::ResourcePacks
-                    | Row::Language
+                Row::Key(_) | Row::KeyHeading(_) | Row::Group(_) | Row::ResetKeys | Row::Language
             ) && !rows.contains(&r)
             {
                 rows.push(r);
@@ -3482,7 +3503,10 @@ vsync = true
         // motion with what makes the game easier to look at.
         let in_group = |g: &str| GAME.iter().find(|x| x.0 == g).unwrap().1;
         assert!(in_group("Video").contains(&Row::FrameStats));
-        assert_eq!(in_group("Accessibility").last(), Some(&Row::ReduceMotion));
+        assert_eq!(
+            in_group("Accessibility")[..2],
+            [Row::Group("Motion"), Row::ReduceMotion]
+        );
         for row in [Row::MenuSize, Row::Vsync, Row::MaxFps, Row::Fullscreen] {
             assert!(game.contains(&row));
         }
@@ -3508,8 +3532,20 @@ vsync = true
             assert!(twice.iter().all(|r| rows.contains(r)), "{g}");
         }
         let titles: Vec<&str> = GAME.iter().map(|g| g.0).collect();
-        let first = ["Video", "Controls", "Online", "Resources", "Accessibility"];
-        assert_eq!(titles[..5], first);
+        // (The Options window's rail, top to bottom; the last two after a line.)
+        let order = [
+            "Video",
+            "Sound",
+            "Controls",
+            "Chat",
+            "Accessibility",
+            "Skin",
+            "Language",
+            "Resources",
+            "Online",
+        ];
+        assert_eq!(titles, order);
+        assert_eq!(titles[GAME_APART], "Resources");
     }
 
     #[test]
@@ -3551,8 +3587,9 @@ vsync = true
         // Vanilla's mouse settings, then its controls screen's options.
         assert_eq!(rows[..start], CONTROLS_HEAD[..CONTROLS_HEAD.len() - 1]);
         assert_eq!(
-            &rows[..5],
+            &rows[..6],
             [
+                Row::Group("Mouse"),
                 Row::Sensitivity,
                 Row::WheelSensitivity,
                 Row::DiscreteScroll,
@@ -3734,8 +3771,15 @@ vsync = true
         let mut s = Settings::default();
         let page = GAME.iter().find(|g| g.0 == "Accessibility").unwrap().1;
         let at = page.iter().position(|r| *r == Row::TextBackground).unwrap();
-        // (After Text Background Opacity, as on `AccessibilityOptionsScreen`.)
-        assert_eq!(page[at - 1], Row::TextBackgroundOpacity);
+        // (Over its opacity, under the Text heading.)
+        assert_eq!(
+            page[at - 1..=at + 1],
+            [
+                Row::Group("Text"),
+                Row::TextBackground,
+                Row::TextBackgroundOpacity
+            ]
+        );
         assert_eq!(s.spec(Row::TextBackground).label, "Text Background");
         s.set(Row::TextBackgroundOpacity, 80);
         assert_eq!(
@@ -3789,17 +3833,22 @@ vsync = true
     #[test]
     fn save_unsent_chats_is_imported_once_and_is_the_chat_pages() {
         let chat = GAME.iter().find(|g| g.0 == "Chat").unwrap();
-        assert_eq!(chat.1.last(), Some(&Row::SaveChatDrafts));
-        // Chat and Colors, then Web Links and Prompt on Links first, as on vanilla's Chat
-        // Settings; Chat Delay after the line spacing.
+        // Its switches and choices first, Save Unsent Chats last of them; then how it
+        // looks, Chat Delay after the line spacing.
+        let look = chat
+            .1
+            .iter()
+            .position(|r| *r == Row::Group("Look"))
+            .unwrap();
+        assert_eq!(chat.1[look - 1], Row::SaveChatDrafts);
         assert_eq!(
             chat.1[..5],
             [
+                Row::Group("Chat"),
                 Row::ChatVisibility,
                 Row::ChatColors,
                 Row::ChatLinks,
                 Row::ChatLinksPrompt,
-                Row::ChatOpacity
             ]
         );
         let spacing = chat
@@ -3812,16 +3861,16 @@ vsync = true
         assert_eq!(d.spec(Row::ChatLinks).label, "Web Links");
         assert_eq!(d.spec(Row::ChatLinksPrompt).label, "Prompt on Links");
         assert!(d.chat_links && d.chat_links_prompt);
-        // (After the heights, as in `ChatOptionsScreen`.)
+        // (In `ChatOptionsScreen`'s order, among the switches.)
         let at = chat
             .1
             .iter()
             .position(|r| *r == Row::AutoSuggestions)
             .unwrap();
         assert_eq!(
-            chat.1[at - 1..],
+            chat.1[at - 1..look],
             [
-                Row::ChatHeightUnfocused,
+                Row::ChatLinksPrompt,
                 Row::AutoSuggestions,
                 Row::OnlyShowSecureChat,
                 Row::SaveChatDrafts
@@ -4132,7 +4181,13 @@ vsync = true
         let in_group = |title| GAME.iter().find(|g| g.0 == title).unwrap().1;
         assert!(in_group("Accessibility").contains(&Row::ViewBobbing));
         assert!(!in_group("Video").contains(&Row::ViewBobbing));
-        assert_eq!(in_group("Skin").len(), 8);
+        let shown = |g| {
+            in_group(g)
+                .iter()
+                .filter(|r| !matches!(r, Row::Group(_)))
+                .count()
+        };
+        assert_eq!(shown("Skin"), 8);
         assert_eq!(in_group("Online"), [Row::AllowServerListing]);
     }
 
@@ -4168,12 +4223,17 @@ vsync = true
             ..KeyNaming::PLAIN
         };
         let page = Settings::default().sections_named(&GAME, &names);
-        let language = page.last().unwrap();
+        let language = page.iter().find(|p| p.title == "Language").unwrap();
         assert_eq!(language.title, "Language");
         let labels: Vec<&str> = language.settings.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["Language", "Force Unicode Font", "Japanese Glyph Variants"]
+            [
+                "Language",
+                "Font",
+                "Force Unicode Font",
+                "Japanese Glyph Variants"
+            ]
         );
         assert_eq!(language.settings[0].detail, "Deutsch (Deutschland)");
         assert!(matches!(

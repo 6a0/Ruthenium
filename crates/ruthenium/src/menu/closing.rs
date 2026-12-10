@@ -72,9 +72,10 @@ impl Menu {
         // (A chat screen under the dialogs was put away as they opened.)
         self.dialog_session_over();
         self.book_session_over();
+        // (The packs' lists go uncommitted, as vanilla's `setScreen(null)`.)
+        self.closing_packs_dropped();
         match self.screen {
             Screen::HudEditor => self.hud_editor_gone(),
-            Screen::Packs => self.closing_packs_dropped(),
             Screen::Language => self.language_screen = None,
             _ => {}
         }

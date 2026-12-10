@@ -1,11 +1,11 @@
-//! The Resource Packs screen's client side (`PackSelectionScreen` and its
-//! `PackSelectionModel`): the model of the packs listed and chosen, the lists the
-//! screen shows of it (filtered by the search), the packs' icons, the watch on the packs
-//! folder (the lists are made again a second after it changes, as vanilla's 20 ticks),
-//! files dropped on the window, and vanilla's questions on the way (`ConfirmScreen`,
-//! `AlertScreen`, the symlink warning). Done or Escape commits the model; the settings
-//! keep the choice, and the resources are made again if it changed
-//! (`Options.updateResourcePacks`).
+//! The Resource Packs' client side (`PackSelectionScreen` and its
+//! `PackSelectionModel`), shown in the Options window's Resources section: the model of
+//! the packs listed and chosen, the lists shown of it (filtered by the search), the packs'
+//! icons, the watch on the packs folder (the lists are made again a second after it
+//! changes, as vanilla's 20 ticks), files dropped on the window, and vanilla's questions on
+//! the way (`ConfirmScreen`, `AlertScreen`, the symlink warning). Leaving the section,
+//! Done or Escape commits the model (vanilla's screen closing); the settings keep the
+//! choice, and the resources are made again if it changed (`Options.updateResourcePacks`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,8 +15,8 @@ use ruthenium_gpu::{Arrival, TextureDesc, TextureId};
 use ruthenium_protocol::text::{Lang, StyledText};
 use ruthenium_render::Renderer;
 use ruthenium_ui::modern::{
-    Action, FormScreen, FormSpec, Key, Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Side,
-    UiScale,
+    Action, FormScreen, FormSpec, Key, Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Rect,
+    SettingsEvent, Side, UiScale,
 };
 
 use super::{
@@ -203,15 +203,6 @@ impl PacksView {
     fn id(&self, side: Side, i: usize) -> Option<String> {
         self.shown[side as usize].get(i).cloned()
     }
-
-    /// Lets the icons go.
-    fn forget_icons(&mut self, renderer: &mut Renderer) {
-        for (_, icon) in self.icons.drain() {
-            if let Icon::Ready(t) = icon {
-                renderer.destroy_texture(t);
-            }
-        }
-    }
 }
 
 /// Draws the screen, or the question over it.
@@ -257,19 +248,51 @@ fn question_form(
 }
 
 impl Menu {
-    /// Development: opens the Resource Packs screen (over MC Options on the title
-    /// screen) for a screenshot.
+    /// Development: the title's Options at its Resources section, for a screenshot.
     pub fn open_packs_screen(&mut self, pixel_size: (u32, u32)) {
         let scale = self.layout(pixel_size);
         if !matches!(self.screen, Screen::Settings) {
             self.open_settings(scale, SettingsOf::Title);
         }
-        self.open_packs(scale);
+        let page = crate::settings::GAME
+            .iter()
+            .position(|g| g.0 == "Resources");
+        if let (Some(s), Some(page)) = (&mut self.settings_screen, page) {
+            s.turn_to(page);
+        }
+        self.packs_follow_window();
     }
 
-    /// Opens the Resource Packs screen over MC Options: the packs are listed again
-    /// (`PackSelectionScreen.reload`, `findNewPacks`).
-    pub(super) fn open_packs(&mut self, scale: UiScale) {
+    /// Where the packs' lists show: the Options window's Resources pane, while it shows.
+    pub(super) fn packs_area(&self) -> Option<Rect> {
+        if !matches!(self.screen, Screen::Settings) {
+            return None;
+        }
+        self.settings_screen.as_ref()?.embedded_area()
+    }
+
+    /// The lists come with the Resources section and go (committed) with it, and follow
+    /// the pane's place.
+    pub(super) fn packs_follow_window(&mut self) {
+        let area = self.packs_area();
+        match (area, &mut self.packs.view) {
+            (Some(a), None) => {
+                if let Some(scale) = self.scale {
+                    self.open_packs(scale, a);
+                }
+            }
+            (Some(a), Some(view)) if view.ui.frame() != Some(a) => {
+                view.ui.set_frame(Some(a), &self.fonts);
+                view.stale = true;
+            }
+            (None, Some(_)) => self.commit_packs(),
+            _ => {}
+        }
+    }
+
+    /// Lists the packs in `area`: they are listed again (`PackSelectionScreen.reload`,
+    /// `findNewPacks`).
+    fn open_packs(&mut self, scale: UiScale, area: Rect) {
         // (Before the first frame, from `--packs-screen`: what was chosen is read first.)
         self.local_packs_start();
         let available = self.discover_packs();
@@ -279,6 +302,7 @@ impl Menu {
         r.reload(available);
         let repository = r.clone();
         let mut ui = PacksScreen::new(scale, &self.fonts);
+        ui.set_frame(Some(area), &self.fonts);
         ui.states
             .set_reduce_motion(self.settings.settings.reduce_motion);
         if let Some(f) = &self.packs.folder {
@@ -287,11 +311,10 @@ impl Menu {
         }
         let view = PacksView::new(ui, Model::new(repository), self.packs.folder.as_deref());
         self.packs.view = Some(Box::new(view));
-        self.transition.change_screen();
-        self.screen = Screen::Packs;
+        self.packs.pressed = false;
     }
 
-    /// The screen goes without `onClose` (`setScreen(null)`, as a server's close does):
+    /// The lists go without `onClose` (`setScreen(null)`, as a server's close does):
     /// nothing is committed, the icons are let go.
     pub(super) fn closing_packs_dropped(&mut self) {
         let Some(mut view) = self.packs.view.take() else {
@@ -305,9 +328,9 @@ impl Menu {
             }));
     }
 
-    /// Done or Escape (`onClose`): the model is committed, the choice saved, and the
-    /// resources made again if it changed; MC Options shows again.
-    fn close_packs(&mut self) {
+    /// Leaving the section, Done or Escape (`onClose`): the model is committed, the
+    /// choice saved, and the resources made again if it changed.
+    pub(super) fn commit_packs(&mut self) {
         let Some(mut view) = self.packs.view.take() else {
             return;
         };
@@ -331,8 +354,6 @@ impl Menu {
         if changed {
             self.reload_resource_packs();
         }
-        self.transition.change_screen();
-        self.screen = Screen::Settings;
     }
 
     /// The text the lists are in: the game's language once it is read (with the packs'
@@ -358,13 +379,11 @@ impl Menu {
         pointer: Option<(f32, f32)>,
         dt: f32,
     ) {
+        self.packs_follow_window();
         for t in self.packs.icons_to_free.drain(..) {
             renderer.destroy_texture(t);
         }
-        if !matches!(self.screen, Screen::Packs) {
-            if let Some(mut v) = self.packs.view.take() {
-                v.forget_icons(renderer);
-            }
+        if self.packs_area().is_none() {
             return;
         }
         let now = Instant::now();
@@ -559,7 +578,8 @@ impl Menu {
                     }
                 }
             }
-            PacksEvent::Done => self.close_packs(),
+            // (The window's Done: the lists are committed as it closes.)
+            PacksEvent::Done => self.settings_event(SettingsEvent::Done),
         }
     }
 
@@ -646,11 +666,10 @@ impl Menu {
         }
     }
 
-    /// Files were dropped on the window: only the Resource Packs screen takes them
+    /// Files were dropped on the window: only the packs' lists take them
     /// (`Screen.onFilesDrop`), asking first.
     pub fn files_dropped(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || !matches!(self.screen, Screen::Packs) || self.packs.folder.is_none()
-        {
+        if paths.is_empty() || self.packs_area().is_none() || self.packs.folder.is_none() {
             return;
         }
         let Some(view) = &mut self.packs.view else {
@@ -805,14 +824,28 @@ impl Menu {
         }
     }
 
-    /// Whether the screen takes typed text (its search has the keys).
+    /// Whether the lists take typed text (their search has the keys, not the window's).
     pub(super) fn packs_wants_text(&self) -> bool {
-        matches!(self.screen, Screen::Packs)
+        self.packs_area().is_some()
+            && !self
+                .settings_screen
+                .as_ref()
+                .is_some_and(|s| s.wants_text())
             && self
                 .packs
                 .view
                 .as_ref()
                 .is_some_and(|v| v.question.is_none() && v.ui.searching())
+    }
+
+    /// Whether one of vanilla's questions is over the lists.
+    pub(super) fn packs_asking(&self) -> bool {
+        self.packs_area().is_some()
+            && self
+                .packs
+                .view
+                .as_ref()
+                .is_some_and(|v| v.question.is_some())
     }
 }
 
@@ -842,7 +875,7 @@ mod tests {
         let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
         m.set_pack_folder(Some(folder.to_owned()));
         m.open_packs_screen((1600, 900));
-        assert!(matches!(m.screen, Screen::Packs));
+        assert!(matches!(m.screen, Screen::Settings) && m.packs.view.is_some());
         m
     }
 
@@ -883,8 +916,9 @@ mod tests {
         assert_eq!(lists(&m)[1], ["file/b", "file/a", "vanilla"]);
         assert!(m.settings.settings.resource_packs.packs.is_empty());
         assert!(m.packs.wanted.is_empty());
+        // Done is the window's: it closes, the lists committed.
         m.packs_event(PacksEvent::Done);
-        assert!(matches!(m.screen, Screen::Settings));
+        assert!(matches!(m.screen, Screen::Title) && m.packs.view.is_none());
         assert_eq!(
             m.settings.settings.resource_packs.packs,
             ["vanilla", "file/a", "file/b"]
@@ -894,9 +928,24 @@ mod tests {
         let ids: Vec<&str> = r.local.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["vanilla", "file/a", "file/b"]);
         m.packs.wanted.clear();
-        m.open_packs(m.scale.unwrap());
+        m.open_packs_screen((1600, 900));
         m.packs_event(PacksEvent::Done);
         assert!(m.packs.wanted.is_empty(), "nothing changed");
+        // Another section: the lists go, committed as by Done; back, they come again.
+        m.open_packs_screen((1600, 900));
+        refresh(&mut m);
+        // (The top one, b, goes.)
+        m.packs_event(PacksEvent::Unselect(0));
+        m.settings_screen.as_mut().unwrap().turn_to(0);
+        m.packs_follow_window();
+        assert!(m.packs.view.is_none() && matches!(m.screen, Screen::Settings));
+        assert_eq!(
+            m.settings.settings.resource_packs.packs,
+            ["vanilla", "file/a"]
+        );
+        assert!(!m.packs.wanted.is_empty());
+        m.open_packs_screen((1600, 900));
+        assert!(m.packs.view.is_some());
     }
 
     /// An incompatible pack is asked about first; No leaves it, Yes takes it in; the

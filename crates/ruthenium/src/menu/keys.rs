@@ -219,11 +219,6 @@ impl Menu {
                     self.settings.settings.keys.reset_all();
                     self.keys_changed();
                 }
-                Some(Row::ResourcePacks) => {
-                    if let Some(scale) = self.scale {
-                        self.open_packs(scale);
-                    }
-                }
                 Some(Row::Language) => {
                     if let Some(scale) = self.scale {
                         self.open_language(scale);

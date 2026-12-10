@@ -97,6 +97,18 @@ pub enum Symbol {
     /// A box's lid over a grid of its slots, one of them holding something: a
     /// container's contents.
     ContainerPreview,
+    /// A screen on its stand: the Video options.
+    Display,
+    /// A speaker and the sound coming from it, fainter the further: the Sound options.
+    Sound,
+    /// A figure with its arms held out: the Accessibility options.
+    Person,
+    /// A player's head, body, arms and legs: the Skin options.
+    Skin,
+    /// Two speech bubbles, the second behind and lighter: the Language options.
+    Language,
+    /// A globe, a ring with its meridian and equator: the Online options.
+    Globe,
 }
 
 /// The sheet is this many cells wide and high.
@@ -121,6 +133,8 @@ enum Shape {
     Line([f32; 2], [f32; 2], f32),
     /// The upper half of a ring about a centre: its middle radius and its thickness.
     HalfRing([f32; 2], f32, f32),
+    /// A whole ring about a centre: its middle radius and its thickness.
+    Ring([f32; 2], f32, f32),
 }
 
 /// A shape and how opaque it is.
@@ -156,6 +170,9 @@ impl Shape {
             Shape::HalfRing(c, radius, width) => {
                 let ring = ((p[0] - c[0]).hypot(p[1] - c[1]) - radius).abs() - 0.5 * width;
                 ring.max(p[1] - c[1])
+            }
+            Shape::Ring(c, radius, width) => {
+                ((p[0] - c[0]).hypot(p[1] - c[1]) - radius).abs() - 0.5 * width
             }
         }
     }
@@ -205,6 +222,12 @@ impl Symbol {
         Symbol::Tps,
         Symbol::Packs,
         Symbol::ContainerPreview,
+        Symbol::Display,
+        Symbol::Sound,
+        Symbol::Person,
+        Symbol::Skin,
+        Symbol::Language,
+        Symbol::Globe,
     ];
 
     /// Where the symbol is in the sheet: `u0, v0, u1, v1`.
@@ -626,6 +649,41 @@ impl Symbol {
                 }
                 v
             }
+            Symbol::Display => vec![
+                bar(0.125, 0.2, 0.875, 0.7, leaf(0.125)),
+                (Shape::Bar([0.375, 0.75, 0.625, 0.85], leaf(0.05)), 0.6),
+            ],
+            Symbol::Sound => vec![
+                // The speaker and three waves, each taller and lighter than the last.
+                bar(0.12, 0.36, 0.32, 0.64, leaf(0.075)),
+                bar(0.38, 0.24, 0.52, 0.76, leaf(0.05)),
+                (Shape::Bar([0.58, 0.14, 0.72, 0.86], leaf(0.05)), 0.7),
+                (Shape::Bar([0.78, 0.32, 0.9, 0.68], leaf(0.05)), 0.45),
+            ],
+            Symbol::Person => vec![
+                bar(0.4, 0.1, 0.6, 0.3, leaf(0.1)),
+                bar(0.15, 0.35, 0.85, 0.5, leaf(0.075)),
+                bar(0.4, 0.5, 0.6, 0.7, leaf(0.05)),
+                (Shape::Bar([0.3, 0.7, 0.45, 0.92], leaf(0.07)), 0.55),
+                (Shape::Bar([0.55, 0.7, 0.7, 0.92], leaf(0.07)), 0.55),
+            ],
+            Symbol::Skin => vec![
+                bar(0.325, 0.1, 0.675, 0.4, leaf(0.1)),
+                bar(0.25, 0.45, 0.75, 0.75, leaf(0.075)),
+                (Shape::Bar([0.1, 0.45, 0.22, 0.75], leaf(0.05)), 0.6),
+                (Shape::Bar([0.78, 0.45, 0.9, 0.75], leaf(0.05)), 0.6),
+                (Shape::Bar([0.3, 0.78, 0.47, 0.93], leaf(0.05)), 0.5),
+                (Shape::Bar([0.53, 0.78, 0.7, 0.93], leaf(0.05)), 0.5),
+            ],
+            Symbol::Language => vec![
+                bar(0.12, 0.17, 0.57, 0.55, leaf(0.125)),
+                (Shape::Bar([0.43, 0.45, 0.88, 0.83], leaf(0.125)), 0.6),
+            ],
+            Symbol::Globe => vec![
+                (Shape::Ring([0.5, 0.5], 0.3, 0.1), 1.0),
+                (Shape::Line([0.5, 0.24], [0.5, 0.76], 0.08), 0.55),
+                (Shape::Line([0.24, 0.5], [0.76, 0.5], 0.08), 0.55),
+            ],
         }
     }
 
