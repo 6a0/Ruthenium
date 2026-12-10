@@ -162,6 +162,7 @@ pub fn background_path(name: &str) -> String {
         "book" => "textures/gui/book.png".into(),
         RECIPE_BOOK => "textures/gui/recipe_book.png".into(),
         MENU_BACKGROUND => "textures/gui/inworld_menu_background.png".into(),
+        n if n.starts_with("advancements/") => format!("textures/gui/{n}.png"),
         n => format!("textures/gui/container/{n}.png"),
     }
 }
@@ -225,6 +226,13 @@ pub const BACKGROUNDS: &[&str] = &[
     work::BACKGROUNDS[6],
     // F3 + F4's game mode switcher's.
     super::GAME_MODE_SWITCHER_BACKGROUND,
+    // The advancements screen's window and its tabs' backgrounds.
+    super::advancements::ADVANCEMENT_PICTURES[0],
+    super::advancements::ADVANCEMENT_PICTURES[1],
+    super::advancements::ADVANCEMENT_PICTURES[2],
+    super::advancements::ADVANCEMENT_PICTURES[3],
+    super::advancements::ADVANCEMENT_PICTURES[4],
+    super::advancements::ADVANCEMENT_PICTURES[5],
 ];
 
 fn translated(key: &str) -> Arc<Tag> {

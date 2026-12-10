@@ -4686,6 +4686,7 @@ mod tests {
                 book_texture: None,
                 nick: None,
                 layers,
+                advancement_textures: Default::default(),
             };
             m.dialog_draw_frame((400, 300), &mut frame);
             let slots = layers

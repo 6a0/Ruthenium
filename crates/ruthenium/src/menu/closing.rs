@@ -28,6 +28,7 @@ impl Menu {
                 Screen::Chat(_)
                     | Screen::Dialog
                     | Screen::Book
+                    | Screen::Advancements
                     | Screen::HudEditor
                     | Screen::GameModeSwitcher(_)
                     | Screen::Form(FormKind::Restrictions, ..)

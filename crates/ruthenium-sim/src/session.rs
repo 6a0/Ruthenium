@@ -83,6 +83,7 @@ use crate::scoreboard::Scoreboard;
 use crate::weather::Weather;
 use crate::world::{BiomeInfo, ChunkPacket, Level, global_bits};
 
+mod advancements;
 mod camera;
 mod containers;
 mod creative;
@@ -290,6 +291,18 @@ pub enum SessionEvent {
         pages: Vec<String>,
         owner: String,
     },
+    /// `ClientAdvancements.update` earned a toast (`AdvancementToast`): the advancement's
+    /// display.
+    AdvancementToast(Arc<crate::advancements::Display>),
+    /// `RecipeToast.addOrUpdate`: the server notified of a recipe; what it is made at
+    /// and what it makes.
+    RecipeToast {
+        station: crate::item::Stack,
+        result: crate::item::Stack,
+    },
+    /// `handleSelectAdvancementsTab`: the tab to show (its root's id; `None` for none
+    /// or one the tree doesn't have), without telling the server.
+    AdvancementsSelectTab(Option<Arc<str>>),
     /// The last event.
     Closed(Closed),
 }
@@ -320,6 +333,8 @@ enum Command {
     /// A question for the server about a command's suggestions
     /// (`ServerboundCommandSuggestionPacket`): its id and the command as typed.
     Suggest(i32, String),
+    /// `ServerboundSeenAdvancementsPacket`: the advancements screen opened a tab or closed.
+    SeenAdvancements(ruthenium_protocol::advancement::SeenAdvancements),
     /// `ServerboundEditBookPacket`: saves or signs the writable book held in `hand`.
     EditBook {
         hand: crate::inventory::Hand,
@@ -519,6 +534,8 @@ pub struct Session {
     dialogs: dialogs::SharedDialogs,
     /// What the command suggestions read, and the connection's question ids.
     suggest: Arc<Mutex<suggest::Shared>>,
+    /// The advancements as the game thread last published them.
+    advancements: advancements::SharedAdvancements,
     suggest_asks: Mutex<crate::command::suggest::Asks>,
     /// The prepared game's blocks, which a detached camera stops at
     /// ([`Session::perspective_place`]).
@@ -567,6 +584,28 @@ impl Session {
         )
     }
 
+    /// A session on a connection with nothing on the other end but the returned
+    /// [`Remote`](ruthenium_net::connection::Remote), for other crates' tests of what the
+    /// menus do with a session (the advancements screen's keys).
+    #[doc(hidden)]
+    pub fn advancement_test_session() -> (Session, ruthenium_net::connection::Remote) {
+        let (connection, remote) = Connection::detached();
+        let session = Session::with_connection(
+            connection,
+            Vec::new(),
+            None,
+            ClientInformation::default(),
+            (String::from("Player"), 0),
+            crate::sound::GameSounds::default(),
+            None,
+            None,
+            ServerPackSetup::default(),
+            HashMap::new(),
+        )
+        .expect("a detached session");
+        (session, remote)
+    }
+
     /// A session on a connection that is already open.
     #[allow(clippy::too_many_arguments)]
     fn with_connection(
@@ -598,6 +637,8 @@ impl Session {
         let game_dialogs = dialogs.clone();
         let suggest = Arc::new(Mutex::new(suggest::Shared::default()));
         let game_suggest = suggest.clone();
+        let advancements = advancements::SharedAdvancements::default();
+        let game_advancements = advancements.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
@@ -616,6 +657,7 @@ impl Session {
                 game.cookies = cookies;
                 game.dialogs = game_dialogs;
                 game.suggest.shared = game_suggest;
+                game.advancements_shared = game_advancements;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -632,6 +674,7 @@ impl Session {
             suggest,
             suggest_asks: Mutex::default(),
             blocks,
+            advancements,
         })
     }
 
@@ -1169,6 +1212,18 @@ impl Session {
     pub fn container_view(&self) -> Option<Arc<ContainerView>> {
         lock(&self.container_view).clone()
     }
+
+    /// The advancements' tree and progress as the game thread last published them
+    /// (`ClientAdvancements`).
+    pub fn advancements(&self) -> Arc<crate::advancements::AdvancementsView> {
+        self.advancements.get()
+    }
+
+    /// Sends `ServerboundSeenAdvancementsPacket` (the advancements screen opened a tab,
+    /// or closed).
+    pub fn advancement_seen(&self, action: ruthenium_protocol::advancement::SeenAdvancements) {
+        self.handoff.push_control(Command::SeenAdvancements(action));
+    }
 }
 
 impl Drop for Session {
@@ -1264,6 +1319,9 @@ struct Game {
     held_ticks: u32,
     /// The rest of a bundle a login held up.
     held_bundle: VecDeque<play::Clientbound>,
+    /// `ClientAdvancements`, and where it is published for the screen.
+    advancements: crate::advancements::ClientAdvancements,
+    advancements_shared: advancements::SharedAdvancements,
     view: Arc<Mutex<Option<PlayerView>>>,
     /// The container screen, its menus' packets, and what is drawn of it.
     containers: containers::Containers,
@@ -1636,6 +1694,8 @@ impl Game {
             login_busy_ms: LOGIN_BUSY_MS,
             held_ticks: 0,
             held_bundle: VecDeque::new(),
+            advancements: Default::default(),
+            advancements_shared: Default::default(),
             view: Arc::default(),
             containers: containers::Containers::default(),
             container_view: Arc::default(),
@@ -1809,6 +1869,7 @@ impl Game {
                 }
             }
             Command::EditBook { hand, pages, title } => self.edit_book(hand, pages, title),
+            Command::SeenAdvancements(action) => self.advancements_seen(action),
         }
     }
 
@@ -3808,6 +3869,8 @@ impl Game {
                 self.drop_screen(false);
                 // `handleLogin`: the new player's recipe book is a new one.
                 self.recipe_books.reset();
+                // A new listener's advancements (`ClientPacketListener`'s constructor).
+                self.advancements_reset();
                 // The channels again, now that the player is in a level: a plugin that
                 // only hears of them once the player has joined still does.
                 self.connection
@@ -4181,6 +4244,8 @@ impl Game {
                 self.recipe_book_add(entries, replace);
             }
             play::Clientbound::RecipeBookRemove { recipes } => self.recipe_book_remove(&recipes),
+            play::Clientbound::UpdateAdvancements(p) => self.advancements_update(*p),
+            play::Clientbound::SelectAdvancementsTab { tab } => self.advancements_select(tab),
             play::Clientbound::RecipeBookSettings(s) => self.recipe_book_settings(s),
             play::Clientbound::PlaceGhostRecipe {
                 container_id,
@@ -9347,5 +9412,118 @@ mod tests {
             std::mem::take(&mut shared.lock().unwrap().answers),
             [answer]
         );
+    }
+
+    /// `handleUpdateAdvancementsPacket`: the tree and progress are published for the
+    /// screen; a finished advancement that shows a toast is reported, but not from a
+    /// reset; the server's tab is looked up in the tree; `seen_advancements` goes out as
+    /// the screen asks; a new login starts a new tree.
+    #[test]
+    fn advancements_are_published_and_their_toasts_reported() {
+        use ruthenium_protocol::advancement::{
+            Advancement, AdvancementType, DisplayInfo, PositionedAdvancement, SeenAdvancements,
+            UpdateAdvancements,
+        };
+        let mut r = start(None);
+        let adv = |id: &str, parent: Option<&str>| PositionedAdvancement {
+            advancement: Advancement {
+                id: id.into(),
+                parent: parent.map(Into::into),
+                display: Some(DisplayInfo {
+                    title: Tag::String(id.into()),
+                    description: Tag::String("d".into()),
+                    icon: ruthenium_protocol::item::ItemStack::default(),
+                    frame: AdvancementType::Goal,
+                    background: parent
+                        .is_none()
+                        .then(|| "minecraft:gui/advancements/backgrounds/stone".into()),
+                    show_toast: true,
+                    hidden: false,
+                }),
+                requirements: vec![vec!["c".into()]],
+                sends_telemetry_event: false,
+            },
+            x: 1.0,
+            y: 0.5,
+        };
+        let done = |id: &str| (id.to_owned(), vec![("c".to_owned(), Some(1))]);
+        let toasts = |r: &Rig| {
+            r.events
+                .try_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::AdvancementToast(d) => Some(d.frame),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        r.packet(play::Clientbound::UpdateAdvancements(Box::new(
+            UpdateAdvancements {
+                reset: true,
+                added: vec![adv("m:root", None), adv("m:child", Some("m:root"))],
+                removed: Vec::new(),
+                progress: vec![done("m:root")],
+                show_advancements: true,
+            },
+        )));
+        r.frame(10);
+        assert_eq!(toasts(&r), [], "a reset shows no toast");
+        let v = r.game.advancements_shared.get();
+        let ids: Vec<&str> = v.nodes.iter().map(|n| &*n.id).collect();
+        assert_eq!(ids, ["m:root", "m:child"]);
+        assert!(v.progress["m:root"].done && !v.progress.contains_key("m:child"));
+        let (generation, resets) = (v.generation, v.resets);
+        r.packet(play::Clientbound::UpdateAdvancements(Box::new(
+            UpdateAdvancements {
+                progress: vec![done("m:child")],
+                show_advancements: true,
+                ..Default::default()
+            },
+        )));
+        r.frame(10);
+        assert_eq!(toasts(&r), [AdvancementType::Goal]);
+        let v = r.game.advancements_shared.get();
+        assert_eq!((v.generation, v.resets), (generation + 1, resets));
+        let tabs = |r: &Rig| {
+            r.events
+                .try_iter()
+                .filter_map(|e| match e {
+                    SessionEvent::AdvancementsSelectTab(t) => Some(t.map(|t| t.to_string())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for tab in [Some("m:root"), Some("m:nothing"), None] {
+            r.packet(play::Clientbound::SelectAdvancementsTab {
+                tab: tab.map(Into::into),
+            });
+        }
+        r.frame(10);
+        assert_eq!(tabs(&r), [Some("m:root".to_owned()), None, None]);
+        r.remote.sent();
+        // Only in play (the rig skips the configuration).
+        r.game
+            .control(Command::SeenAdvancements(SeenAdvancements::ClosedScreen));
+        assert_eq!(r.remote.sent(), []);
+        r.game.phase = Phase::Play;
+        r.game
+            .control(Command::SeenAdvancements(SeenAdvancements::OpenedTab(
+                "m:root".into(),
+            )));
+        r.game
+            .control(Command::SeenAdvancements(SeenAdvancements::ClosedScreen));
+        assert_eq!(
+            r.remote.sent(),
+            [
+                Sent::Packet(play::seen_advancements(&SeenAdvancements::OpenedTab(
+                    "m:root".into()
+                ))),
+                Sent::Packet(play::seen_advancements(&SeenAdvancements::ClosedScreen)),
+            ]
+        );
+        r.packet(login());
+        r.frame(10);
+        let v = r.game.advancements_shared.get();
+        assert!(v.nodes.is_empty() && v.progress.is_empty());
+        assert_eq!(v.resets, resets + 1);
     }
 }

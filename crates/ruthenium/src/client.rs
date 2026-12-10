@@ -241,6 +241,8 @@ pub struct Options {
     pub gui_book: Option<bool>,
     /// `--table-book`: whether enchanting tables' books are drawn in the world.
     pub table_book: Option<bool>,
+    /// `--advancements`: whether the advancements screen opens and toasts show.
+    pub advancements: Option<bool>,
     /// `--tooltip-details`: whether an item's tooltip says more than its name.
     pub tooltip_details: Option<bool>,
     /// `--glint-speed`: the Glint Speed option, in percent.
@@ -373,6 +375,7 @@ impl Options {
             gui_glint: None,
             gui_book: None,
             table_book: None,
+            advancements: None,
             tooltip_details: None,
             gui_glint_speed: None,
             text_background: None,
@@ -668,8 +671,8 @@ impl Options {
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
                 | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--dialog-blur" | "--gui-entities" | "--map-pictures" | "--item-components"
-                | "--table-book" => {
+                | "--advancements" | "--dialog-blur" | "--gui-entities" | "--map-pictures"
+                | "--item-components" | "--table-book" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -694,6 +697,7 @@ impl Options {
                         "--gui-glint" => o.gui_glint = Some(on),
                         "--gui-book" => o.gui_book = Some(on),
                         "--table-book" => o.table_book = Some(on),
+                        "--advancements" => o.advancements = Some(on),
                         "--tooltip-details" => o.tooltip_details = Some(on),
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
@@ -1038,6 +1042,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.dialog_blur {
         menu.set_dialog_blur(on);
+    }
+    if let Some(on) = opts.advancements {
+        menu.advancement_set_enabled(on);
     }
     if let Some(on) = opts.item_components {
         menu.set_item_components(on);
@@ -1591,6 +1598,13 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         for _ in 0..menu.take_page_turns() {
             crate::sound::page_turn(&audio.handle(), started.elapsed().as_nanos() as i64);
+        }
+        for s in menu.take_toast_sounds() {
+            crate::sound::toast(
+                &audio.handle(),
+                s.event(),
+                started.elapsed().as_nanos() as i64,
+            );
         }
         // Outside a session nothing else ticks the music and the sounds
         // (`Minecraft.tick`): the menus' music.

@@ -34,6 +34,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advancements;
 pub mod attributes;
 pub mod avatar;
 pub mod biome;

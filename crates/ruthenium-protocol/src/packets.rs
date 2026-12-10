@@ -2026,6 +2026,14 @@ pub mod play {
         },
         /// `ClientboundMapItemDataPacket`: a map's data, its decorations and colours.
         MapItemData(Box<crate::map::MapItemData>),
+        /// `ClientboundUpdateAdvancementsPacket`: advancements added and removed, and
+        /// their progress.
+        UpdateAdvancements(Box<crate::advancement::UpdateAdvancements>),
+        /// `ClientboundSelectAdvancementsTabPacket`: the tab (its root's id) the
+        /// advancements screen is to show, or none.
+        SelectAdvancementsTab {
+            tab: Option<String>,
+        },
         /// Any other packet, not read yet.
         Other(pl::Clientbound),
     }
@@ -2806,6 +2814,13 @@ pub mod play {
                 }
                 C::ClearDialog => Clientbound::ClearDialog,
                 C::ShowDialog => Clientbound::ShowDialog(crate::dialog::read_holder(&mut r)?),
+                C::UpdateAdvancements => Clientbound::UpdateAdvancements(Box::new(
+                    crate::advancement::UpdateAdvancements::read(&mut r)?,
+                )),
+                // `readNullable(readIdentifier)`.
+                C::SelectAdvancementsTab => Clientbound::SelectAdvancementsTab {
+                    tab: optional(&mut r, |r| r.identifier())?,
+                },
                 C::PostEffects => {
                     Clientbound::PostEffects(configuration::read_post_effects(&mut r)?)
                 }
@@ -3153,6 +3168,19 @@ pub mod play {
         wire::packet(pl::Serverbound::ContainerButtonClick.id(), |o| {
             wire::write_varint(o, container_id);
             wire::write_varint(o, button_id);
+        })
+    }
+
+    /// `ServerboundSeenAdvancementsPacket`: the action's ordinal (`writeEnum`), then the
+    /// tab's id for `OPENED_TAB`.
+    pub fn seen_advancements(action: &crate::advancement::SeenAdvancements) -> Vec<u8> {
+        use crate::advancement::SeenAdvancements as A;
+        wire::packet(pl::Serverbound::SeenAdvancements.id(), |o| match action {
+            A::OpenedTab(tab) => {
+                wire::write_varint(o, 0);
+                wire::write_string(o, tab);
+            }
+            A::ClosedScreen => wire::write_varint(o, 1),
         })
     }
 

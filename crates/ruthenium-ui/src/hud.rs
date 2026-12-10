@@ -8,6 +8,7 @@
 //! (which inverts what is behind it), the quads under the hotbar's items, the items, and
 //! the quads over them, with the texts and the faces each between two of those quads.
 
+pub mod advancements;
 pub mod book;
 mod chat_hits;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod parts;
 mod saturation;
 mod spectator;
 mod text;
+pub mod toast;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -365,6 +367,8 @@ pub struct HudSprites {
     saturation_rim: SaturationRim,
     container: self::container::ContainerSprites,
     dialog: self::dialog::DialogSprites,
+    /// The advancements screen's and the toasts'.
+    advancement: self::advancements::AdvancementSprites,
     /// F3 + F4's switcher's slot and its frame.
     game_mode_switcher: [SpriteInfo; 2],
     /// The spectator menu's items ([`spectator::SPRITES`]'s order).
@@ -431,6 +435,7 @@ impl HudSprites {
             saturation_rim: SaturationRim::default(),
             container: self::container::ContainerSprites::with(&s),
             dialog: self::dialog::DialogSprites::with(&s),
+            advancement: self::advancements::AdvancementSprites::with(&s),
             game_mode_switcher: self::game_mode_switcher::SPRITES.map(s),
             spectator: self::spectator::SPRITES.map(s),
         }

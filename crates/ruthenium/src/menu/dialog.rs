@@ -209,11 +209,14 @@ impl Menu {
     /// ([`ScreenBackground`]).
     pub(super) fn screen_background(&self) -> ScreenBackground {
         match self.screen {
-            Screen::Dialog => ScreenBackground::Blurred(if self.dialog_blur_off {
-                0
-            } else {
-                self.settings.settings.game.menu_background_blur
-            }),
+            // (`AdvancementsScreen` isn't in-game UI either.)
+            Screen::Dialog | Screen::Advancements => {
+                ScreenBackground::Blurred(if self.dialog_blur_off {
+                    0
+                } else {
+                    self.settings.settings.game.menu_background_blur
+                })
+            }
             Screen::Container | Screen::Book => ScreenBackground::Darkened,
             Screen::Game | Screen::Chat(_) => ScreenBackground::Nothing,
             _ => ScreenBackground::Own,

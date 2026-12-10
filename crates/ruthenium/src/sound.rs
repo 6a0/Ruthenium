@@ -54,6 +54,12 @@ pub fn click(sound: &SoundHandle, seed: i64) {
     ));
 }
 
+/// A toast's sound (`ToastManager`: `SimpleSoundInstance.forUI(sound, 1, 1)`, pitch 1 at
+/// full volume).
+pub fn toast(sound: &SoundHandle, event: &'static str, seed: i64) {
+    sound.play(SoundInstance::ui(event, 1.0, 1.0, seed));
+}
+
 /// `PageButton.playDownSound`: `item.book.page_turn` for the UI at pitch 1
 /// (`PageButton.java:43`, `SimpleSoundInstance.forUI` default volume 0.25).
 pub fn page_turn(sound: &SoundHandle, seed: i64) {

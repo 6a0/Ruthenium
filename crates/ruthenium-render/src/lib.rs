@@ -60,6 +60,8 @@ pub struct DialogFrame<'a> {
     /// Active Nick Hider swap, if any.
     pub nick: Option<&'a ruthenium_protocol::text::nick::NickSwap>,
     pub layers: &'a mut ruthenium_ui::hud::dialog::DialogLayers,
+    /// The advancements screen's window and backgrounds, those there are.
+    pub advancement_textures: ruthenium_ui::hud::advancements::AdvancementTextures,
 }
 pub use overlay::{LINES as OVERLAY_LINES, Overlay, OverlayStats};
 pub use particles::ParticleStats;
@@ -1983,24 +1985,28 @@ impl Renderer {
     pub fn dialog_frame<R>(&mut self, f: impl FnOnce(Option<DialogFrame<'_>>) -> R) -> R {
         let keys = self.key_bindings.clone();
         match (self.hud.as_mut(), self.block_entities.as_ref()) {
-            (Some(hud), Some(models)) => match hud.dialog_parts(&self.textures) {
-                Some((sprites, layers, background, book_texture, nick)) => {
-                    let lang = ruthenium_protocol::text::WithKeys {
-                        lang: models.lang(),
-                        keys: &keys,
-                    };
-                    f(Some(DialogFrame {
-                        sprites,
-                        font: models.font(),
-                        lang: &lang,
-                        background,
-                        book_texture,
-                        nick,
-                        layers,
-                    }))
+            (Some(hud), Some(models)) => {
+                let advancement_textures = hud.advancement_textures(&self.textures);
+                match hud.dialog_parts(&self.textures) {
+                    Some((sprites, layers, background, book_texture, nick)) => {
+                        let lang = ruthenium_protocol::text::WithKeys {
+                            lang: models.lang(),
+                            keys: &keys,
+                        };
+                        f(Some(DialogFrame {
+                            sprites,
+                            font: models.font(),
+                            lang: &lang,
+                            background,
+                            book_texture,
+                            nick,
+                            layers,
+                            advancement_textures,
+                        }))
+                    }
+                    None => f(None),
                 }
-                None => f(None),
-            },
+            }
             _ => f(None),
         }
     }

@@ -1004,6 +1004,27 @@ impl Hud {
         ))
     }
 
+    /// The advancements screen's pictures, those there are
+    /// ([`ruthenium_ui::hud::advancements::ADVANCEMENT_PICTURES`]).
+    pub fn advancement_textures(
+        &self,
+        textures: &TextureTable,
+    ) -> ruthenium_ui::hud::advancements::AdvancementTextures {
+        use ruthenium_ui::hud::advancements::ADVANCEMENT_PICTURES;
+        let mut out = ruthenium_ui::hud::advancements::AdvancementTextures::default();
+        for (name, t) in &self.containers {
+            if !ADVANCEMENT_PICTURES.contains(&name.as_str()) || !textures.is_ready(*t) {
+                continue;
+            }
+            if name == ADVANCEMENT_PICTURES[0] {
+                out.window = Some(t.index());
+            } else {
+                out.backgrounds.push((name.clone(), t.index()));
+            }
+        }
+        out
+    }
+
     /// The dialog's layers made ready to draw: their items gathered, their texts made
     /// quads, all of it clipped to each layer's scissor.
     fn gather_dialog(

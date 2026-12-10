@@ -989,6 +989,19 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 SessionEvent::DebugClipboard(text) => {
                     println!("{t:7.3}s  a debug key copied {text:?}")
                 }
+                SessionEvent::AdvancementToast(d) => {
+                    println!(
+                        "{t:7.3}s  advancement toast ({}): {}",
+                        d.frame.name(),
+                        plain_text(&d.title, &data.lang)
+                    );
+                }
+                SessionEvent::RecipeToast { result, .. } => {
+                    println!("{t:7.3}s  recipe toast ({})", result.item);
+                }
+                SessionEvent::AdvancementsSelectTab(tab) => {
+                    println!("{t:7.3}s  the server selected advancements tab {tab:?}");
+                }
                 SessionEvent::Transfer(to) => {
                     println!("{t:7.3}s  transferred to {}", to.to);
                     transfer = Some(to.clone());

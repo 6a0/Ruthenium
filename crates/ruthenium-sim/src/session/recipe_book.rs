@@ -314,13 +314,22 @@ impl Game {
             book.clear();
         }
         let n = entries.len();
+        let mut toasts = Vec::new();
         for e in entries {
             let (id, highlight) = (e.contents.id, e.highlight());
+            // `RecipeToast.addOrUpdate` for each the server notifies of.
+            if e.notification() {
+                toasts.push(e.contents.display.clone());
+            }
             book.add(e.contents);
             if highlight {
                 book.add_highlight(id);
             }
         }
+        for display in &toasts {
+            self.advancements_recipe_toast(display);
+        }
+        let book = &self.recipe_books.book;
         if crate::menu::log_enabled() {
             eprintln!(
                 "[recipe book] got recipe_book_add: {n} recipes, replace {replace}; {} known",

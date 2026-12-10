@@ -57,6 +57,7 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 pub use mods::HubView;
 
+mod advancements;
 mod book;
 mod chat;
 mod chat_click;
@@ -375,6 +376,8 @@ enum Screen {
     Dialog,
     /// A handheld book screen (`BookViewScreen`, `BookEditScreen`, `BookSignScreen`; [`book`]).
     Book,
+    /// The advancements screen (`AdvancementsScreen`; [`advancements`]).
+    Advancements,
     /// The HUD editor over the world ([`mods`]).
     HudEditor,
     /// Ruthenium Options over the Game Menu's veil ([`mods`]).
@@ -562,6 +565,8 @@ pub struct Menu {
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
     books: book::Books,
+    /// The advancements screen, the client's selected tab, and the toasts.
+    advancements: advancements::Advancements,
     /// The HUD modules: their profile, what they read, and the HUD editor.
     mods: mods::Mods,
     /// What the debug keys keep between frames.
@@ -786,6 +791,7 @@ impl Menu {
             secure_toast: None,
             dialogs: dialog::Dialogs::default(),
             books: book::Books::default(),
+            advancements: advancements::Advancements::default(),
             mods: mods::Mods::new(),
             debug: debug_keys::DebugKeys::default(),
         };
@@ -1813,6 +1819,7 @@ impl Menu {
                     self.session = None;
                     self.dialog_session_over();
                     self.book_session_over();
+                    self.advancement_session_over();
                     self.chat_return = None;
                     self.bed = false;
                     self.death = None;
@@ -1831,6 +1838,7 @@ impl Menu {
                                     | Screen::Container
                                     | Screen::Dialog
                                     | Screen::Book
+                                    | Screen::Advancements
                                     | Screen::HudEditor
                                     | Screen::Paused
                                     | Screen::Form(
@@ -1874,6 +1882,11 @@ impl Menu {
                     }
                     return;
                 }
+                SessionEvent::AdvancementToast(d) => self.advancement_toast(d),
+                SessionEvent::RecipeToast { station, result } => {
+                    self.advancement_recipe_toast(station, result);
+                }
+                SessionEvent::AdvancementsSelectTab(tab) => self.advancement_select(tab),
                 SessionEvent::LoggedIn { name } => self.mods.nick_logged_in(name),
                 SessionEvent::Renamed { name } => self.mods.nick_renamed(name),
                 _ => {}
@@ -1895,6 +1908,9 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Book) {
             self.book_moved();
+        }
+        if matches!(self.screen, Screen::Advancements) {
+            self.advancement_moved();
         }
         if matches!(self.screen, Screen::Chat(_)) {
             self.chat_click_dragged();
@@ -2781,6 +2797,10 @@ impl Menu {
                         self.open_chat(ChatMethod::Command);
                     } else if actions.contains(&ruthenium_sim::keybinds::Action::QuickActions) {
                         self.dialog_quick_actions();
+                    } else if !repeat
+                        && actions.contains(&ruthenium_sim::keybinds::Action::Advancements)
+                    {
+                        self.advancement_open();
                     }
                 }
                 return None;
@@ -2809,6 +2829,10 @@ impl Menu {
                 if down {
                     self.book_key(scancode, shift, shortcut, clipboard);
                 }
+                return None;
+            }
+            Screen::Advancements => {
+                self.advancement_key(scancode, down, repeat);
                 return None;
             }
             Screen::HudEditor => {
@@ -2842,6 +2866,7 @@ impl Menu {
             | Screen::Container
             | Screen::Dialog
             | Screen::Book
+            | Screen::Advancements
             | Screen::HudEditor
             | Screen::Hub
             | Screen::Packs
@@ -3128,6 +3153,7 @@ impl Menu {
                 }
             }
             (Screen::Container, ..) => self.container_wheel(y),
+            (Screen::Advancements, ..) => self.advancement_wheel(y),
             // A dialog is one of vanilla's screens: the wheel options scale it too.
             (Screen::Dialog, ..) => self.dialog_wheel(chat_notches),
             (Screen::HudEditor, ..) => self.hud_editor_wheel(notches),
@@ -3174,6 +3200,10 @@ impl Menu {
             let shift = self.shift_held();
             self.book_button(button, down, shift);
         }
+        if matches!(self.screen, Screen::Advancements) {
+            let shift = self.shift_held();
+            self.advancement_button(button, down, shift);
+        }
     }
 
     /// The left mouse button went down or up at `(x, y)` (window coordinates): the action
@@ -3200,6 +3230,10 @@ impl Menu {
         }
         if matches!(self.screen, Screen::Book) {
             self.book_button(1, down, shift);
+            return None;
+        }
+        if matches!(self.screen, Screen::Advancements) {
+            self.advancement_button(1, down, shift);
             return None;
         }
         // `ChatScreen.mouseClicked`: the suggestions' list first, then the chat's text and
@@ -3245,7 +3279,7 @@ impl Menu {
                 self.language_button(down, ux, uy);
                 None
             }
-            Screen::Dialog | Screen::Book => None,
+            Screen::Dialog | Screen::Book | Screen::Advancements => None,
             // The bed screen's Leave Bed.
             Screen::Chat(chat) if chat.in_bed() => {
                 let b = self.bed_button.as_mut()?;
@@ -3597,6 +3631,7 @@ impl Menu {
         self.container_frame(renderer, pixel_size, window_size);
         self.game_mode_switcher_frame(renderer);
         self.dialog_frame(renderer, pixel_size);
+        self.advancement_frame(renderer, pixel_size);
         self.mods_frame(renderer, pixel_size, window_size);
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
@@ -3778,7 +3813,12 @@ impl Menu {
                     p.draw(&mut self.shapes, &mut self.text, atlas, logo);
                 }
             }
-            Screen::Game | Screen::Chat(_) | Screen::Container | Screen::Dialog | Screen::Book => {
+            Screen::Game
+            | Screen::Chat(_)
+            | Screen::Container
+            | Screen::Dialog
+            | Screen::Book
+            | Screen::Advancements => {
                 let drawn = renderer.world_ready();
                 let debug = self.settings.settings.frame_stats;
                 // Over a drawn world the readout only shows with the statistics: its

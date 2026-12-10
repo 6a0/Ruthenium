@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod advancement;
 pub mod chunk;
 pub mod commands;
 pub mod dialog;
