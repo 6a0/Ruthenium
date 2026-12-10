@@ -883,6 +883,32 @@ fn take_trim_texels(left: &mut u64, width: u32, height: u32) -> bool {
     }
 }
 
+/// The longest side a camera overlay's picture may have (vanilla's are 256).
+const OVERLAY_MAX_SIDE: u32 = 2048;
+
+/// A camera overlay's picture from `resources` (see [`Joiner::overlay_picture`]): read
+/// while the game plays, not from a load's budget.
+fn overlay_picture(resources: &Resources, file: &str) -> Option<ruthenium_render::OverlayImage> {
+    let r = resources.get(&Id::parse(file)?)?;
+    let png = r.read_on_demand().ok()?;
+    let side = |at: usize| Some(u32::from_be_bytes(png.get(at..at + 4)?.try_into().ok()?));
+    let (width, height) = (side(16)?, side(20)?);
+    if width == 0 || height == 0 || width > OVERLAY_MAX_SIDE || height > OVERLAY_MAX_SIDE {
+        return None;
+    }
+    let image = ruthenium_assets::image::Image::decode_png(&png).ok()?;
+    let meta = r.metadata().ok().and_then(|m| m.texture().ok().flatten());
+    Some(ruthenium_render::OverlayImage {
+        image: SkyImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.to_rgba8(),
+        },
+        blur: meta.is_some_and(|t| t.blur),
+        clamp: meta.is_some_and(|t| t.clamp),
+    })
+}
+
 /// The game's language as [`Joiner`] keeps it.
 #[derive(Debug, Default)]
 struct LanguageState {
@@ -1017,6 +1043,18 @@ impl Joiner {
             s.set_resources(resources.clone());
         }
         self.skin_resources = Some(resources);
+    }
+
+    /// A camera overlay's picture (a file such as
+    /// `minecraft:textures/misc/spyglass_scope.png`), read from the packs the last
+    /// resource reload put in use (vanilla's until there is one), with its `.mcmeta`'s
+    /// `blur` and `clamp`; `None` where the packs have none.
+    pub fn overlay_picture(&self, file: &str) -> Option<ruthenium_render::OverlayImage> {
+        let resources = match &self.skin_resources {
+            Some(r) => r.clone(),
+            None => crate::game_files::vanilla(self.game.as_deref()?).ok()?,
+        };
+        overlay_picture(&resources, file)
     }
 
     /// The imported game's folder.
@@ -1458,6 +1496,64 @@ pub fn left_on_purpose(c: &Closed) -> bool {
 mod tests {
     use super::*;
     use ruthenium_protocol::nbt::Tag;
+
+    /// A camera overlay's picture is the packs' (a server's scope over vanilla's, an
+    /// item's own in its namespace), sampled as its `.mcmeta` says; one the packs lack,
+    /// or one too large, is none.
+    #[test]
+    fn camera_overlays_are_read_from_the_packs_in_use() {
+        use ruthenium_assets::image::argb;
+        let dir = std::env::temp_dir().join(format!("ruthenium-overlays-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |w, h, c| {
+            let mut i = Image::new(w, h);
+            i.set(0, 0, c);
+            i.encode_png()
+        };
+        let zip = dir.join("pack.zip");
+        std::fs::write(
+            &zip,
+            crate::test_zip::zip(&[
+                (
+                    "pack.mcmeta",
+                    br#"{"pack":{"description":"t","min_format":97,"max_format":97}}"#,
+                ),
+                (
+                    "assets/minecraft/textures/misc/spyglass_scope.png",
+                    &png(4, 4, argb(255, 40, 50, 60)),
+                ),
+                (
+                    "assets/custom/textures/item/mask.png",
+                    &png(8, 8, argb(128, 1, 2, 3)),
+                ),
+                (
+                    "assets/custom/textures/item/mask.png.mcmeta",
+                    br#"{"texture":{"blur":true,"clamp":true}}"#,
+                ),
+                (
+                    "assets/custom/textures/item/huge.png",
+                    &png(OVERLAY_MAX_SIDE + 1, 1, 0),
+                ),
+            ]),
+        )
+        .unwrap();
+        let pack =
+            ruthenium_assets::Pack::open_untrusted(&zip, &ruthenium_assets::Limits::untrusted())
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let resources = Resources::new(vec![pack]);
+        let scope =
+            overlay_picture(&resources, "minecraft:textures/misc/spyglass_scope.png").unwrap();
+        assert_eq!((scope.image.width, scope.image.height), (4, 4));
+        assert_eq!(scope.image.rgba[..4], [40, 50, 60, 255]);
+        assert!(!scope.blur && !scope.clamp);
+        let mask = overlay_picture(&resources, "custom:textures/item/mask.png").unwrap();
+        assert_eq!(mask.image.rgba[..4], [1, 2, 3, 128]);
+        assert!(mask.blur && mask.clamp);
+        assert!(overlay_picture(&resources, "custom:textures/item/huge.png").is_none());
+        assert!(overlay_picture(&resources, "custom:textures/item/none.png").is_none());
+        assert!(overlay_picture(&resources, "not an id").is_none());
+    }
 
     /// A server's trims may be as large as its pictures may be (vanilla puts them in an
     /// atlas, of any size it takes), and together no more than the trims' room: of a pack

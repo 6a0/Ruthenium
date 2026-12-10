@@ -3512,6 +3512,20 @@ impl Game {
             runs_normally: w.tick_rate_manager.runs_normally(),
             game_time: w.game_time,
         };
+        // `LivingEntity.canFreeze`'s armour: `EquipmentSlotGroup.ARMOR` (feet, legs,
+        // chest, head and body).
+        w.player.freeze_immune_wearer = {
+            use crate::item::EquipmentSlot as E;
+            let inv = &w.player.inventory;
+            [E::Feet, E::Legs, E::Chest, E::Head, E::Body]
+                .into_iter()
+                .any(|slot| {
+                    (self.item_tags).is(
+                        inv.get(inv.slot_of(slot)),
+                        "minecraft:freeze_immune_wearables",
+                    )
+                })
+        };
         let (loaded, keys) = (w.loaded, self.keys);
         w.entities
             .tick(&cx, &mut w.player, |player, entities, colliders| {
@@ -7394,6 +7408,82 @@ mod tests {
             },
         );
         assert_eq!(r.frame(50).camera_type, CameraType::ThirdPersonFront);
+    }
+
+    /// In powder snow the client counts the ticks frozen up itself, one a tick, to 140
+    /// (`InsideBlockEffectType.FREEZE`), until leather worn keeps the cold out
+    /// (`canFreeze`, the server's `#freeze_immune_wearables`); the frame's HUD takes the
+    /// share frozen. What is worn in its own slot names its camera overlay: a carved
+    /// pumpkin's blur on the head, nothing from the hand.
+    #[test]
+    fn powder_snow_freezes_and_a_pumpkin_lays_its_blur_over_the_view() {
+        use ruthenium_data::v26_3::registries::{Block, Item};
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let mut f = r.frame(50);
+        for _ in 0..80 {
+            f = r.frame(50);
+        }
+        assert!(f.player.on_ground);
+        let feet = f.player.position.map(|c| c.floor() as i32);
+        let ticks_frozen = |r: &Rig| r.game.world.as_ref().unwrap().player.data.ticks_frozen;
+        assert_eq!(ticks_frozen(&r), 0);
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: feet,
+            state: Block::PowderSnow.default_state().id(),
+        });
+        r.frame(50);
+        let start_at = ticks_frozen(&r);
+        assert!(start_at > 0);
+        for n in 1..=5 {
+            f = r.frame(50);
+            assert_eq!(ticks_frozen(&r), start_at + n);
+        }
+        assert_eq!(f.hud.frozen, (start_at + 5) as f32 / 140.0);
+        for _ in 0..200 {
+            r.frame(50);
+        }
+        assert_eq!(ticks_frozen(&r), 140, "no more than it takes to freeze");
+        // A pumpkin in the hand lays nothing over the view; on the head, its blur.
+        let stack = |name: &str| ruthenium_protocol::item::ItemStack {
+            item: Item::from_name(name).unwrap().id() as i32,
+            count: 1,
+            ..Default::default()
+        };
+        r.packet(play::Clientbound::SetPlayerInventory {
+            slot: 0,
+            item: stack("minecraft:carved_pumpkin"),
+        });
+        assert!(r.frame(50).hud.camera_overlays.is_empty());
+        r.packet(play::Clientbound::SetPlayerInventory {
+            slot: 39,
+            item: stack("minecraft:carved_pumpkin"),
+        });
+        assert_eq!(
+            r.frame(50).hud.camera_overlays,
+            [Arc::<str>::from("minecraft:misc/pumpkinblur")]
+        );
+        // Leather on the head keeps the cold out, once the server's tag says so.
+        r.game.world.as_mut().unwrap().player.data.ticks_frozen = 0;
+        r.packet(play::Clientbound::SetPlayerInventory {
+            slot: 39,
+            item: stack("minecraft:leather_helmet"),
+        });
+        r.frame(50);
+        assert_eq!(ticks_frozen(&r), 1, "not without the tag");
+        r.packet(play::Clientbound::UpdateTags(vec![RegistryTags {
+            registry: "minecraft:item".into(),
+            tags: vec![(
+                "minecraft:freeze_immune_wearables".into(),
+                vec![Item::from_name("minecraft:leather_helmet").unwrap().id() as i32],
+            )],
+        }]));
+        for _ in 0..5 {
+            r.frame(50);
+        }
+        assert_eq!(ticks_frozen(&r), 1);
     }
 
     /// A spyglass narrows the view only from the eyes

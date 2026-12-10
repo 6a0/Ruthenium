@@ -26,7 +26,7 @@ const HIGHLIGHT_TICKS: i32 = 40;
 const POP_TICKS: i32 = 5;
 /// `Entity.getMaxAirSupply` and `getTicksRequiredToFreeze`.
 const MAX_AIR: i32 = 300;
-const TICKS_TO_FREEZE: i32 = 140;
+pub(crate) const TICKS_TO_FREEZE: i32 = 140;
 
 /// `ClientboundUpdateMobEffectPacket`'s flags.
 const EFFECT_AMBIENT: u8 = 1;
@@ -362,6 +362,10 @@ pub struct HudRecord {
     /// The spectator menu while it is open (`SpectatorGui`), drawn in place of the
     /// hotbar while the local game mode is spectator.
     pub spectator_menu: Option<crate::spectator_menu::SpectatorMenuRecord>,
+    /// The pictures what the player wears lays over the view (`equippable`'s
+    /// `camera_overlay` of a stack worn in its own slot, `minecraft:misc/pumpkinblur`),
+    /// in `EquipmentSlot`'s order ([`overlay_worn`]).
+    pub camera_overlays: Vec<std::sync::Arc<str>>,
 }
 
 impl Default for HudRecord {
@@ -414,6 +418,37 @@ impl Default for HudRecord {
             tps: crate::tps::TpsReading::default(),
             precise_ping: None,
             spectator_menu: None,
+            camera_overlays: Vec::new(),
+        }
+    }
+}
+
+/// `EquipmentSlot.values()`, in the enum's own order (`Hud.extractCameraOverlays` goes
+/// through them so).
+const OVERLAY_SLOTS: [crate::item::EquipmentSlot; 8] = {
+    use crate::item::EquipmentSlot as S;
+    [
+        S::MainHand,
+        S::OffHand,
+        S::Feet,
+        S::Legs,
+        S::Chest,
+        S::Head,
+        S::Body,
+        S::Saddle,
+    ]
+};
+
+/// The camera overlays of what `player` wears (Hud.java:284-290): each slot's stack
+/// whose `equippable` is for that slot and names one, in [`OVERLAY_SLOTS`]' order.
+pub fn overlay_worn(player: &LocalPlayer, out: &mut Vec<std::sync::Arc<str>>) {
+    out.clear();
+    for slot in OVERLAY_SLOTS {
+        let stack = player.inventory.get(player.inventory.slot_of(slot));
+        if let (Some(e), Some(overlay)) = (&stack.c.equippable, &stack.c.camera_overlay)
+            && e.slot == slot
+        {
+            out.push(overlay.clone());
         }
     }
 }
@@ -472,6 +507,7 @@ impl HudRecord {
         self.eye_in_water = p.is_eye_in_water();
         self.fully_frozen = p.data.ticks_frozen >= TICKS_TO_FREEZE;
         self.frozen = p.data.ticks_frozen.min(TICKS_TO_FREEZE) as f32 / TICKS_TO_FREEZE as f32;
+        overlay_worn(p, &mut self.camera_overlays);
         self.experience_progress = p.experience_progress;
         self.experience_level = p.experience_level;
         self.effects.clear();

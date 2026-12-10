@@ -68,6 +68,9 @@ pub struct InGame {
     zoom_turned: Option<Instant>,
     /// The motion that turned the camera since Mouse Movement's pad last took it.
     trackpad_motion: [f64; 2],
+    /// The player looks through a spyglass with the camera in its eyes, as of the last
+    /// tick: the mouse turns the view slower (`MouseHandler.turnPlayer`).
+    scope_turn: bool,
 }
 
 /// The longest frame the smooth camera eases over (a frame after a screen closed is
@@ -98,6 +101,7 @@ impl Default for InGame {
             zoom_smooth: [SmoothDouble::default(); 2],
             zoom_turned: None,
             trackpad_motion: [0.0; 2],
+            scope_turn: false,
         }
     }
 }
@@ -416,6 +420,10 @@ impl InGame {
             s.set_player_list(true);
         }
         let (dx, dy) = self.motion.take();
+        // `isFirstPerson() && player.isScoping()`, as of the latest frame.
+        self.scope_turn = session
+            .and_then(|s| s.scene().frame())
+            .is_some_and(|f| f.hud.first_person && f.player.first_person.scoping);
         if self.focused && !self.scripted {
             // What turns the camera, for Mouse Movement's pad.
             self.trackpad_motion[0] += dx;
@@ -457,7 +465,11 @@ impl InGame {
         if !self.focused || self.scripted || (dx == 0.0 && dy == 0.0) {
             return None;
         }
-        let (xo, yo) = input::turn_amount(dx, dy, mouse);
+        let (xo, yo) = if self.scope_turn {
+            input::scope_turn_amount(dx, dy, mouse)
+        } else {
+            input::turn_amount(dx, dy, mouse)
+        };
         if self.zoom_scale == 1.0 {
             return Some((xo, yo));
         }
@@ -1006,6 +1018,27 @@ mod tests {
         assert!(g.zoom_held());
         g.release(None);
         assert!(!g.zoom_held());
+    }
+
+    /// Through a spyglass in first person the view turns an eighth as fast; the smooth
+    /// camera, which vanilla asks first, is not slowed.
+    #[test]
+    fn a_spyglass_slows_the_turn() {
+        let mouse = MouseOptions::default();
+        let mut g = InGame::default();
+        let game = input::turn_amount(12.5, -3.0, &mouse);
+        g.scope_turn = true;
+        let scoped = g.zoom_turn_amount(12.5, -3.0, 0.016, &mouse).unwrap();
+        assert_eq!(scoped, input::scope_turn_amount(12.5, -3.0, &mouse));
+        assert_eq!(scoped, (game.0 / 8.0, game.1 / 8.0));
+        g.zoom_set_turn(1.0, true);
+        let smooth = g.zoom_turn_amount(12.5, 0.0, 0.016, &mouse).unwrap();
+        let mut fresh = InGame::default();
+        fresh.zoom_set_turn(1.0, true);
+        assert_eq!(
+            fresh.zoom_turn_amount(12.5, 0.0, 0.016, &mouse),
+            Some(smooth)
+        );
     }
 
     #[test]

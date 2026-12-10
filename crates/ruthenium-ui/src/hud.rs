@@ -10,6 +10,10 @@
 
 pub mod advancements;
 pub mod book;
+pub mod camera_overlays;
+#[cfg(test)]
+#[allow(clippy::approx_constant)]
+mod camera_overlays_golden;
 mod chat_hits;
 #[cfg(test)]
 mod chat_hits_golden;

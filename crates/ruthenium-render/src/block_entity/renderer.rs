@@ -138,6 +138,14 @@ const MAX_SHADOW_PIECES: usize = 1 << 16;
 const UNLIT: u32 = 1 << 31;
 /// How near the player has to be for glowing text to have its outline, in blocks.
 const OUTLINE_DISTANCE: f64 = 16.0;
+
+/// `AbstractSignRenderer.isOutlineVisible` (AbstractSignRenderer.java:87), for a sign
+/// `distance_sqr` from the player: seen through a spyglass in first person, glowing
+/// text has its outline at any distance; else only within [`OUTLINE_DISTANCE`].
+fn scope_sign_outline_visible(distance_sqr: f64, frame: &Frame) -> bool {
+    frame.hud.first_person && frame.player.first_person.scoping
+        || distance_sqr < OUTLINE_DISTANCE * OUTLINE_DISTANCE
+}
 /// Bytes of the frame's data left for what is drawn after block entities.
 const RESERVED: u64 = 512 << 10;
 /// Bytes of it glyphs take at most.
@@ -3703,9 +3711,7 @@ impl BlockEntityRenderer {
                 pos,
                 back: i == 1,
                 outline: record_colour(side.text.outline()),
-                outlined: side
-                    .text
-                    .outlined(near < OUTLINE_DISTANCE * OUTLINE_DISTANCE),
+                outlined: side.text.outlined(scope_sign_outline_visible(near, frame)),
                 transform,
                 light: if side.text.glowing {
                     record_light(15, 15)
@@ -6405,6 +6411,24 @@ pub(crate) fn model_push(words: [u32; 4], fog: &Fog) -> [u8; MODEL_PUSH_BYTES] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Through a spyglass, in first person only, glowing text keeps its outline at any
+    /// distance (AbstractSignRenderer.java:90).
+    #[test]
+    fn a_spyglass_shows_glowing_texts_outline_from_afar() {
+        let mut frame = Frame::new(
+            std::time::Instant::now(),
+            Arc::new(ruthenium_sim::environment::Environment::default()),
+            Arc::from("minecraft:overworld"),
+        );
+        let far = 17.0 * 17.0;
+        assert!(scope_sign_outline_visible(15.0 * 15.0, &frame));
+        assert!(!scope_sign_outline_visible(far, &frame));
+        frame.player.first_person.scoping = true;
+        assert!(scope_sign_outline_visible(far, &frame));
+        frame.hud.first_person = false;
+        assert!(!scope_sign_outline_visible(far, &frame));
+    }
 
     #[test]
     fn a_faint_item_is_blended_at_its_strength() {

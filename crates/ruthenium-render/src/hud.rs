@@ -442,6 +442,8 @@ pub(crate) struct Hud {
     vignette: Vignette,
     /// The frame's vignette, over the whole GUI.
     vignette_quad: Option<Quad>,
+    /// The camera overlays over it: the scope, what is worn, frost, a portal, Nausea.
+    camera_overlays: crate::camera_overlays::CameraOverlays,
     layout: HudLayout,
     health: HudHealth,
     memory: HudMemory,
@@ -690,6 +692,7 @@ impl Hud {
                 at: None,
             },
             vignette_quad: None,
+            camera_overlays: crate::camera_overlays::CameraOverlays::new(),
             layout: HudLayout::new(),
             health: HudHealth::default(),
             memory: HudMemory::default(),
@@ -1086,6 +1089,7 @@ impl Hud {
                 Err(_) => {}
             }
         }
+        self.camera_overlays.stage(textures, uploads);
         if let Some(image) = self.vignette_waiting.take() {
             let whole = image.rgba.len() == image.width as usize * image.height as usize * 4;
             if whole {
@@ -1137,6 +1141,7 @@ impl Hud {
     pub fn continue_from(&mut self, old: &Hud) {
         self.vignette = old.vignette;
         self.health = old.health;
+        self.camera_overlays.continue_from(&old.camera_overlays);
     }
 
     /// Nick Hider's swap of the player's own name in every text the HUD and its screens
@@ -1150,6 +1155,7 @@ impl Hud {
 
     /// Destroys its textures (a resource reload makes a new HUD).
     pub fn destroy(self, textures: &mut TextureTable) {
+        self.camera_overlays.destroy(textures);
         let ids = self
             .atlas
             .map(|(id, _)| id)
@@ -1177,7 +1183,56 @@ impl Hud {
         self.menu_drawn.clear();
         self.scale = 0;
         self.vignette_quad = None;
+        self.camera_overlays.drawn.clear();
         self.stats = HudStats::default();
+    }
+
+    /// The camera overlays' files wanted since the last call
+    /// ([`crate::Renderer::camera_overlays_wanted`]).
+    pub fn camera_overlays_wanted(&mut self) -> Vec<String> {
+        self.camera_overlays.wanted()
+    }
+
+    /// The answer for one of them.
+    pub fn camera_overlay_found(
+        &mut self,
+        path: &str,
+        image: Option<crate::camera_overlays::OverlayImage>,
+    ) {
+        self.camera_overlays.found(path, image);
+    }
+
+    /// Whether the camera overlays are drawn (`--camera-overlays`).
+    pub fn set_camera_overlays_shown(&mut self, on: bool) {
+        self.camera_overlays.shown = on;
+    }
+
+    /// Lays out the frame's camera overlays (`Hud.extractCameraOverlays`), for a target
+    /// of `size` pixels as [`Self::gather`] lays out the rest. `distortion` is the
+    /// Distortion Effects option; `portal` the block atlas with the nether portal's
+    /// sprite in it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_camera_overlays(
+        &mut self,
+        frame: &Frame,
+        partial: f32,
+        size: [u32; 2],
+        params: &HudParams,
+        distortion: f32,
+        portal: Option<(TextureId, [f32; 4])>,
+        textures: &TextureTable,
+    ) {
+        let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode);
+        let gui = [scale.width as i32, scale.height as i32];
+        (self.camera_overlays).gather(
+            frame,
+            partial,
+            gui,
+            params.millis,
+            distortion,
+            portal,
+            textures,
+        );
     }
 
     /// Lays out the frame's HUD for a target of `size` pixels and hands its items and
@@ -1549,6 +1604,21 @@ impl Hud {
                 push[12..16].copy_from_slice(&first.to_ne_bytes());
                 // SAFETY: as the quads below; its picture has arrived.
                 unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, 1) };
+            }
+            // The camera overlays over the vignette and under the crosshair
+            // (`Hud.extractCameraOverlays`), each sampled as its picture says.
+            for (quad, sampler, pipeline) in &self.camera_overlays.drawn {
+                let Some((first, bytes)) = frame_data.alloc(1, gui::QUAD_BYTES) else {
+                    break;
+                };
+                gui::write_quad_with(*quad, *sampler, bytes);
+                let mut push = [0u8; 16];
+                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                push[12..16].copy_from_slice(&first.to_ne_bytes());
+                // SAFETY: as the quads below; its picture has arrived (or it has none).
+                unsafe { pass.draw(pipeline.index(), &push, 6, 1) };
             }
             quads(
                 pass,

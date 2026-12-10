@@ -2081,6 +2081,12 @@ impl WorldRenderer {
         self.atlas
     }
 
+    /// Where a block state's particle sprite lies in the block atlas
+    /// (`getParticleMaterial`): `[u0, v0, u1, v1]`.
+    pub(crate) fn overlay_particle_uv(&self, state: u32) -> [f32; 4] {
+        self.table.models.particle(state).uv
+    }
+
     pub fn gather_hand(
         &self,
         renderer: &mut BlockEntityRenderer,

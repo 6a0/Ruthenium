@@ -109,6 +109,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
                 Blend::Darken => 5,
                 Blend::Premultiplied => 6,
                 Blend::DepthOnly => 7,
+                Blend::Add => 8,
             })
             .u32(match d.depth {
                 Depth::None => 0,
@@ -352,6 +353,9 @@ pub enum Blend {
     /// Light added to what is there: `src.a * src + dst`; the target's alpha becomes
     /// the source's (vanilla's blend of the sun, the moon and the stars).
     Glow,
+    /// The source added to what is there, alpha and all: `src + dst`
+    /// (`BlendFunction.ADDITIVE`, vanilla's blend of Nausea's overlay).
+    Add,
     /// What is there multiplied by the source, twice: `2 * src * dst`, so that a source
     /// of half grey leaves it as it is, a darker one darkens and a lighter one lightens
     /// it; the target's alpha becomes the source's (vanilla's blend of the cracks in a
@@ -907,6 +911,15 @@ fn build_one(
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
             .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        Blend::Add => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA),
         Blend::Multiply => vk::PipelineColorBlendAttachmentState::default()

@@ -360,11 +360,13 @@ pub enum Component {
         mob_factor: f32,
     },
     /// `slot` is the `EquipmentSlot` id and `asset` what it looks like worn
-    /// (`minecraft:diamond`); the sounds, the camera overlay and the allowed entities are
+    /// (`minecraft:diamond`); `camera_overlay` the picture over the view while it is
+    /// worn (`minecraft:misc/pumpkinblur`, `Hud.extractCameraOverlays`); the sounds are
     /// skipped.
     Equippable {
         slot: i32,
         asset: Option<String>,
+        camera_overlay: Option<String>,
         /// The entities that may wear it (`allowedEntities`): any, without it.
         allowed_entities: Option<HolderSet>,
         swappable: bool,
@@ -504,12 +506,13 @@ fn read_component(r: &mut Reader<'_>, kind: i32, depth: u32) -> Result<Component
             sound(r)?;
             // The asset id, the camera overlay, the entities that may wear it.
             let asset = opt(r, |r| r.identifier())?;
-            opt(r, |r| r.identifier())?;
+            let camera_overlay = opt(r, |r| r.identifier())?;
             let allowed_entities = opt(r, read_holder_set)?;
             let _dispensable = r.bool()?;
             let c = Component::Equippable {
                 slot,
                 asset,
+                camera_overlay,
                 allowed_entities,
                 swappable: r.bool()?,
                 damage_on_hurt: r.bool()?,
@@ -889,6 +892,7 @@ fn write_into(c: &Component, o: &mut Vec<u8>) -> Result<(), &'static str> {
         Component::Equippable {
             slot,
             asset,
+            camera_overlay,
             allowed_entities,
             swappable,
             damage_on_hurt,
@@ -898,7 +902,7 @@ fn write_into(c: &Component, o: &mut Vec<u8>) -> Result<(), &'static str> {
             write_varint(o, *slot);
             write_varint(o, sound_id("minecraft:item.armor.equip_generic") + 1);
             write_opt(o, asset, |o, a| write_string(o, a));
-            write_bool(o, false);
+            write_opt(o, camera_overlay, |o, a| write_string(o, a));
             write_opt(o, allowed_entities, write_holder_set);
             write_bool(o, true);
             for b in [swappable, damage_on_hurt, equip_on_interact, can_be_sheared] {
@@ -1739,6 +1743,7 @@ mod tests {
             Some(Component::Equippable {
                 slot: 4,
                 asset: Some("minecraft:iron".into()),
+                camera_overlay: None,
                 allowed_entities: Some(HolderSet::Tag("minecraft:skeletons".into())),
                 swappable: true,
                 damage_on_hurt: false,
@@ -2104,6 +2109,7 @@ mod tests {
         let c = Component::Equippable {
             slot: 6,
             asset: Some("minecraft:iron".into()),
+            camera_overlay: None,
             allowed_entities: Some(HolderSet::Tag("minecraft:can_wear_horse_armor".into())),
             swappable: true,
             damage_on_hurt: false,
@@ -2115,6 +2121,7 @@ mod tests {
         let other = Component::Equippable {
             slot: 6,
             asset: Some("minecraft:iron".into()),
+            camera_overlay: None,
             allowed_entities: Some(HolderSet::Ids(vec![79, 138])),
             swappable: true,
             damage_on_hurt: false,
@@ -2124,6 +2131,19 @@ mod tests {
         let bytes = write_value(&other).unwrap();
         assert!(reads_as(Kind::Equippable, &bytes, &other));
         assert!(!reads_as(Kind::Equippable, &bytes, &c));
+        // The camera overlay is read and written (a carved pumpkin's blur).
+        let pumpkin = Component::Equippable {
+            slot: 4,
+            asset: None,
+            camera_overlay: Some("minecraft:misc/pumpkinblur".into()),
+            allowed_entities: None,
+            swappable: true,
+            damage_on_hurt: true,
+            equip_on_interact: false,
+            can_be_sheared: false,
+        };
+        let bytes = write_value(&pumpkin).unwrap();
+        assert!(reads_as(Kind::Equippable, &bytes, &pumpkin));
     }
 
     #[test]

@@ -243,6 +243,9 @@ pub struct Options {
     pub table_book: Option<bool>,
     /// `--advancements`: whether the advancements screen opens and toasts show.
     pub advancements: Option<bool>,
+    /// `--camera-overlays`: whether vanilla's camera overlays are drawn (the spyglass's
+    /// scope, a carved pumpkin's blur, frost, a portal's swirl, Nausea's glow).
+    pub camera_overlays: Option<bool>,
     /// `--tooltip-details`: whether an item's tooltip says more than its name.
     pub tooltip_details: Option<bool>,
     /// `--glint-speed`: the Glint Speed option, in percent.
@@ -376,6 +379,7 @@ impl Options {
             gui_book: None,
             table_book: None,
             advancements: None,
+            camera_overlays: None,
             tooltip_details: None,
             gui_glint_speed: None,
             text_background: None,
@@ -671,8 +675,8 @@ impl Options {
                 | "--crosshair" | "--hud" | "--vignette" | "--player-list" | "--weather"
                 | "--face-culling" | "--gui-glint" | "--tooltip-details" | "--particles"
                 | "--local-packs" | "--post-effects" | "--chat-hover" | "--gui-book"
-                | "--advancements" | "--dialog-blur" | "--gui-entities" | "--map-pictures"
-                | "--item-components" | "--table-book" => {
+                | "--advancements" | "--camera-overlays" | "--dialog-blur" | "--gui-entities"
+                | "--map-pictures" | "--item-components" | "--table-book" => {
                     let on = match value("on or off")?.as_str() {
                         "on" => true,
                         "off" => false,
@@ -698,6 +702,7 @@ impl Options {
                         "--gui-book" => o.gui_book = Some(on),
                         "--table-book" => o.table_book = Some(on),
                         "--advancements" => o.advancements = Some(on),
+                        "--camera-overlays" => o.camera_overlays = Some(on),
                         "--tooltip-details" => o.tooltip_details = Some(on),
                         "--vignette" => o.vignette = Some(on),
                         "--player-list" => o.player_list = Some(on),
@@ -1260,6 +1265,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     }
     if let Some(on) = opts.table_book {
         renderer.enchant_set_book_shown(on);
+    }
+    if let Some(on) = opts.camera_overlays {
+        renderer.set_camera_overlays_shown(on);
     }
     if let Some(on) = opts.hand {
         renderer.set_hand(on);
@@ -2172,6 +2180,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 "gui_glint": renderer.gui_glint_options().gui,
                 "gui_book": renderer.gui_book_shown(),
                 "table_book": renderer.enchant_book_shown(),
+                "camera_overlays": renderer.camera_overlays_shown(),
                 "hand": renderer.hand(),
                 "block_outline": renderer.block_outline(),
                 "view_bobbing": renderer.view_options().bobbing,

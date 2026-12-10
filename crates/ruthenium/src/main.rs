@@ -272,6 +272,10 @@ With no command, opens the game window. Options:
                          default), to measure its cost against
   --table-book <on|off>  whether enchanting tables draw their books over them in the
                          world (on, the default), to measure their cost against
+  --camera-overlays <on|off>
+                         whether vanilla's camera overlays are drawn: the spyglass's
+                         scope, a carved pumpkin's blur, powder snow's frost, a nether
+                         portal's swirl and Nausea's glow (on, the default)
   --particles <on|off>   whether particles are made and drawn (on, the default)
   --local-packs <on|off> whether the packs in the data folder's resourcepacks folder
                          are listed and used (on, the default); off, the resources are

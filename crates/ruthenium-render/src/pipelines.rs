@@ -115,6 +115,8 @@ pub enum PipelineId {
     /// darkens it.
     Crosshair,
     Vignette,
+    /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
+    NauseaOverlay,
     /// A menu's layer laid over the world behind it.
     Layer,
     /// Particles: those drawn with the world's solid things, and those blended over
@@ -136,7 +138,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 67] = [
+    pub const ALL: [PipelineId; 68] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -196,6 +198,7 @@ impl PipelineId {
         PipelineId::WorldOverlay,
         PipelineId::Crosshair,
         PipelineId::Vignette,
+        PipelineId::NauseaOverlay,
         PipelineId::Layer,
         PipelineId::ParticleOpaque,
         PipelineId::ParticleTranslucent,
@@ -640,6 +643,10 @@ impl PipelineId {
             PipelineId::Vignette => GraphicsDesc {
                 blend: Blend::Darken,
                 ..over_world("vignette", PipelineId::Gui)
+            },
+            PipelineId::NauseaOverlay => GraphicsDesc {
+                blend: Blend::Add,
+                ..over_world("nausea_overlay", PipelineId::Gui)
             },
             PipelineId::Background => GraphicsDesc::flat(
                 "background",

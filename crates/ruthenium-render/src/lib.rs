@@ -7,6 +7,7 @@ mod atmosphere;
 mod backdrop;
 pub mod block_entity;
 mod block_marks;
+mod camera_overlays;
 mod check_pass;
 pub mod chunk_borders;
 pub mod clouds;
@@ -42,6 +43,7 @@ pub use backdrop::Veil;
 pub use block_entity::nametag::NametagStyle;
 pub use block_entity::renderer::{OverlayTweaks, ViewOptions};
 pub use block_marks::{BlockOverlay, MarkStats, STAGES as CRACK_STAGES};
+pub use camera_overlays::OverlayImage;
 pub use colour_check::ColourCheckReport;
 pub use gui::GuiFrame;
 pub use hitboxes::HitboxStyle;
@@ -785,6 +787,8 @@ pub struct Renderer {
     hud: Option<hud::Hud>,
     /// Whether the enchanting table screen's book is drawn (`--gui-book`).
     gui_book_shown: bool,
+    /// Whether the camera overlays are drawn (`--camera-overlays`).
+    camera_overlays_shown: bool,
     /// The chat screen, while it is open.
     chat_input: Option<ruthenium_ui::hud::ChatInput>,
     /// The container screen drawn over the HUD, and the pointer in GUI units.
@@ -959,6 +963,7 @@ impl Renderer {
             view_options: ViewOptions::default(),
             hud: None,
             gui_book_shown: true,
+            camera_overlays_shown: true,
             chat_input: None,
             container_screen: None,
             key_bindings: Arc::default(),
@@ -1206,6 +1211,7 @@ impl Renderer {
             hud.map_decorations_set(rest.map_decorations);
             hud.nick_set(self.nick.as_ref());
             hud.set_gui_book_shown(self.gui_book_shown);
+            hud.set_camera_overlays_shown(self.camera_overlays_shown);
             hud
         });
         let mut marks = BlockMarks::new(fresh.cracks);
@@ -1323,6 +1329,7 @@ impl Renderer {
             }
             hud.nick_set(self.nick.as_ref());
             hud.set_gui_book_shown(self.gui_book_shown);
+            hud.set_camera_overlays_shown(self.camera_overlays_shown);
             hud
         });
         if let Some(old) = old {
@@ -1738,6 +1745,36 @@ impl Renderer {
 
     pub fn gui_book_shown(&self) -> bool {
         self.gui_book_shown
+    }
+
+    /// Whether vanilla's camera overlays are drawn: the spyglass's scope, a carved
+    /// pumpkin's blur, frost, a portal's swirl and Nausea's glow (they are unless said
+    /// otherwise: a development switch).
+    pub fn set_camera_overlays_shown(&mut self, on: bool) {
+        self.camera_overlays_shown = on;
+        if let Some(h) = &mut self.hud {
+            h.set_camera_overlays_shown(on);
+        }
+    }
+
+    pub fn camera_overlays_shown(&self) -> bool {
+        self.camera_overlays_shown
+    }
+
+    /// The camera overlays' files (`minecraft:textures/misc/spyglass_scope.png`) that are
+    /// wanted and have not been asked for: each is to be read from the packs in use and
+    /// handed back with [`Self::camera_overlay_found`].
+    pub fn camera_overlays_wanted(&mut self) -> Vec<String> {
+        self.hud
+            .as_mut()
+            .map_or_else(Vec::new, hud::Hud::camera_overlays_wanted)
+    }
+
+    /// The answer to one of [`Self::camera_overlays_wanted`]: its picture, or none.
+    pub fn camera_overlay_found(&mut self, path: &str, image: Option<OverlayImage>) {
+        if let Some(h) = &mut self.hud {
+            h.camera_overlay_found(path, image);
+        }
     }
 
     /// The skins that are wanted for what is in view and have not been asked for.
@@ -2925,6 +2962,21 @@ impl Renderer {
                     self.container_screen
                         .as_ref()
                         .map(|(v, pointer)| (&**v, *pointer)),
+                );
+                // The nether portal's sprite, which a portal's swirl is drawn from.
+                let portal = ruthenium_data::v26_3::registries::Block::NetherPortal.default_state();
+                let portal = (
+                    renderer.block_atlas(),
+                    renderer.overlay_particle_uv(portal.id()),
+                );
+                hud.gather_camera_overlays(
+                    w.frame,
+                    w.partial_tick,
+                    [s.extent.width, s.extent.height],
+                    params,
+                    self.distortion_effects,
+                    Some(portal),
+                    &self.textures,
                 );
             }
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;

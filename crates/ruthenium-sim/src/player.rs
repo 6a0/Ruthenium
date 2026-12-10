@@ -849,6 +849,10 @@ pub struct LocalPlayer {
     /// the tick began).
     in_powder_snow: bool,
     was_in_powder_snow: bool,
+    /// Something of `#minecraft:freeze_immune_wearables` is worn (`LivingEntity.canFreeze`
+    /// reads the armour slots): the session says before each tick, from the server's
+    /// item tags.
+    pub freeze_immune_wearer: bool,
     /// `autoSpinAttackTicks`: a riptide spin's ticks left.
     pub auto_spin_attack_ticks: i32,
     /// `autoSpinAttackDmg`: the damage of the last spin started here (the client never
@@ -1061,6 +1065,7 @@ impl LocalPlayer {
             piston_deltas_game_time: 0,
             in_powder_snow: false,
             was_in_powder_snow: false,
+            freeze_immune_wearer: false,
             auto_spin_attack_ticks: 0,
             auto_spin_attack_dmg: 0.0,
             riding: None,
@@ -2871,11 +2876,22 @@ impl LocalPlayer {
     /// for a move that asked for one (at most 16 steps a move, then where it ended),
     /// each block's effect at most once a tick. Only the effects that move the
     /// player are ported (fire, freezing damage and the rest are the server's), and
-    /// powder snow's freezing only as far as `isInPowderSnow`.
+    /// powder snow's freezing as far as `isInPowderSnow` and the ticks frozen, which
+    /// the client counts up too until the server's next word (the powder snow overlay
+    /// and the frozen hearts read them).
     fn check_inside_blocks(&mut self, env: &Env<'_>, movements: &[Movement]) {
         // InsideBlockEffectType.FREEZE, applied once the walk is done (if alive).
         if check_inside_blocks(self, env, movements) && self.health > 0.0 {
             self.in_powder_snow = true;
+            // `canFreeze` (LivingEntity.java:3972): not a spectator, nothing worn that
+            // keeps the cold out; then one more tick, at most `getTicksRequiredToFreeze`.
+            if !self.spectator && !self.freeze_immune_wearer {
+                self.data.ticks_frozen = self
+                    .data
+                    .ticks_frozen
+                    .wrapping_add(1)
+                    .min(crate::hud::TICKS_TO_FREEZE);
+            }
         }
     }
 
@@ -4799,6 +4815,7 @@ mod tests {
                         Component::Equippable {
                             slot: 3,
                             asset: None,
+                            camera_overlay: None,
                             allowed_entities: None,
                             swappable: true,
                             damage_on_hurt: true,

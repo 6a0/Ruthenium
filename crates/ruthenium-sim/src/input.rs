@@ -52,6 +52,20 @@ pub fn turn_amount(dx: f64, dy: f64, o: &MouseOptions) -> (f64, f64) {
     )
 }
 
+/// `MouseHandler.turnPlayer` looking through a spyglass in first person (and without the
+/// smooth camera, which comes first): the sensitivity cubed alone, without the usual
+/// times eight (MouseHandler.java:330-334), so the scope turns an eighth as fast.
+pub fn scope_turn_amount(dx: f64, dy: f64, o: &MouseOptions) -> (f64, f64) {
+    let ss = o.sensitivity * 0.6000000238418579 + 0.20000000298023224;
+    let sensitivity_mod = ss * ss * ss;
+    let xo = dx * sensitivity_mod;
+    let yo = dy * sensitivity_mod;
+    (
+        if o.invert_x { -xo } else { xo },
+        if o.invert_y { -yo } else { yo },
+    )
+}
+
 /// `SmoothDouble`: the cinematic camera's easing of one axis of the turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SmoothDouble {

@@ -539,6 +539,9 @@ pub struct Components {
     pub item_model: Option<Arc<str>>,
     /// `equippable`'s asset: what it looks like worn (`minecraft:diamond`).
     pub equipment_asset: Option<Arc<str>>,
+    /// `equippable`'s `camera_overlay`: the picture over the view while it is worn in
+    /// its slot (`minecraft:misc/pumpkinblur`, read as `textures/misc/pumpkinblur.png`).
+    pub camera_overlay: Option<Arc<str>>,
     /// `dyed_color`, 0xRRGGBB.
     pub dyed_color: Option<u32>,
     /// `enchantment_glint_override`.
@@ -787,6 +790,7 @@ impl Components {
         // (A removed equippable takes its asset along.)
         if self.equippable.is_none() {
             self.equipment_asset = None;
+            self.camera_overlay = None;
             self.equip_allowed = None;
         }
         for (_, c) in &patch.added {
@@ -847,6 +851,7 @@ impl Components {
                     slot,
                     swappable,
                     asset,
+                    camera_overlay,
                     allowed_entities,
                     equip_on_interact,
                     can_be_sheared,
@@ -859,6 +864,7 @@ impl Components {
                         can_be_sheared: *can_be_sheared,
                     });
                     self.equipment_asset = asset.as_deref().map(Arc::from);
+                    self.camera_overlay = camera_overlay.as_deref().map(Arc::from);
                     self.equip_allowed = allowed_entities.clone().map(Arc::new);
                 }
                 Component::ItemModel(id) => self.item_model = Some(id.as_str().into()),
@@ -1507,6 +1513,7 @@ mod menu_tag_tests {
                     Component::Equippable {
                         slot: 6,
                         asset: None,
+                        camera_overlay: None,
                         allowed_entities: Some(HolderSet::Ids(vec![wolf])),
                         swappable: true,
                         damage_on_hurt: true,
@@ -1780,6 +1787,10 @@ fn read_defaults(c: &mut Components, v: &serde_json::Value) {
         });
         c.equipment_asset = o
             .get("asset_id")
+            .and_then(|a| a.as_str())
+            .map(|a| full_identifier(a).into());
+        c.camera_overlay = o
+            .get("camera_overlay")
             .and_then(|a| a.as_str())
             .map(|a| full_identifier(a).into());
         c.equip_allowed = o.get("allowed_entities").map(|a| Arc::new(entity_set(a)));

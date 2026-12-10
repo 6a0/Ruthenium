@@ -1158,6 +1158,13 @@ impl Menu {
         {
             renderer.set_language(lang);
         }
+        // The camera overlays' pictures the HUD wants, from the packs in use.
+        if let Some(j) = &self.joiner {
+            for file in renderer.camera_overlays_wanted() {
+                let image = j.overlay_picture(&file);
+                renderer.camera_overlay_found(&file, image);
+            }
+        }
         let Some(joiner) = self.joiner.as_mut().filter(|_| self.session.is_some()) else {
             return;
         };
