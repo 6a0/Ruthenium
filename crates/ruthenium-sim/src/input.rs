@@ -168,6 +168,13 @@ impl ScrollWheel {
     /// no discrete scrolling, sensitivity 1): the notches to scroll the hotbar by, if
     /// any (`wheelY`, or `-wheelX` without vertical motion).
     pub fn scrolled(&mut self, x: f64, y: f64) -> Option<i32> {
+        self.scrolled_xy(x, y)
+            .map(|(wheel_x, wheel_y)| if wheel_y == 0 { -wheel_x } else { wheel_y })
+    }
+
+    /// The same event's whole notches across and up (`wheelXY`), if any: a spectator's
+    /// flying speed goes by the vertical ones alone.
+    pub fn scrolled_xy(&mut self, x: f64, y: f64) -> Option<(i32, i32)> {
         let (x, y) = (x * 1.0, y * 1.0);
         if self.x != 0.0 && signum(x) != signum(self.x) {
             self.x = 0.0;
@@ -184,7 +191,7 @@ impl ScrollWheel {
         }
         self.x -= f64::from(wheel_x);
         self.y -= f64::from(wheel_y);
-        Some(if wheel_y == 0 { -wheel_x } else { wheel_y })
+        Some((wheel_x, wheel_y))
     }
 }
 

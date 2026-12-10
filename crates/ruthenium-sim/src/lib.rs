@@ -92,6 +92,7 @@ pub mod server_pack;
 pub mod session;
 pub mod shape;
 pub mod sound;
+pub mod spectator_menu;
 pub mod tooltip;
 pub mod tps;
 pub mod transform;

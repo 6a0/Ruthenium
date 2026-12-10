@@ -3386,6 +3386,14 @@ pub mod play {
         })
     }
 
+    /// `ServerboundTeleportToEntityPacket`: a spectator asks to be taken to the entity
+    /// with this id (the spectator menu's `PlayerMenuItem`), written as two longs.
+    pub fn teleport_to_entity(uuid: u128) -> Vec<u8> {
+        wire::packet(pl::Serverbound::TeleportToEntity.id(), |o| {
+            wire::write_uuid(o, uuid);
+        })
+    }
+
     /// `ServerboundAttackPacket`: attacking an entity.
     pub fn attack(entity_id: i32) -> Vec<u8> {
         wire::packet(pl::Serverbound::Attack.id(), |o| {
@@ -4947,6 +4955,16 @@ mod tests {
             play::spectator_action(Some(4)),
             [id(pl::Serverbound::SpectatorAction), 5]
         );
+        // The body 26.3's `ServerboundTeleportToEntityPacket.STREAM_CODEC` writes for
+        // `new UUID(0x0123456789abcdefL, 0xfedcba9876543210L)` (SpectatorMenuGolden
+        // packet), after the id 64.
+        let p = play::teleport_to_entity(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        let vanilla = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        assert_eq!((p[0], &p[1..]), (64, &vanilla[..]));
+        assert_eq!(p[0], id(pl::Serverbound::TeleportToEntity));
         // Interacting at the entity's feet: a zero vector is one byte.
         assert_eq!(
             play::interact(7, play::MAIN_HAND, [0.0; 3], true),

@@ -133,13 +133,14 @@ mod rank {
     /// `gameMode.tick` (the held slot), the listener's tick (`player_loaded`, the chat
     /// session), `Gui.tick` (a respawn request, a screen's close).
     pub const START: u8 = 0;
-    /// The hotbar keys (a spectator's teleport) and the inventory key.
+    /// The hotbar keys (a spectator's teleport from the menu) and the inventory key.
     pub const HOTBAR: u8 = 1;
     pub const SWAP: u8 = 2;
     pub const DROP: u8 = 3;
     /// The release of a used item, or the attack clicks.
     pub const ATTACK: u8 = 4;
     pub const USE: u8 = 5;
+    /// Pick block, then Select On Hotbar (a spectator's teleport from the menu).
     pub const PICK: u8 = 6;
     /// The use key held (`rightClickDelay` run out).
     pub const HELD_USE: u8 = 7;
@@ -1093,7 +1094,9 @@ impl PacketChecker {
                 return;
             }
             S::PlayerLoaded | S::ClientCommand | S::ChatSessionUpdate => &[START],
-            S::TeleportToEntity => &[HOTBAR],
+            // (`onHotbarSelected` with the hotbar keys, `onHotbarActionKeyPressed` after
+            // the pick block presses, Minecraft.java:1894-1897, 1958-1962.)
+            S::TeleportToEntity => &[HOTBAR, PICK],
             S::PlayerCommand => match sub {
                 OPEN_INVENTORY => &[HOTBAR],
                 START_SPRINTING | STOP_SPRINTING => &[SPRINT, VEHICLE_SPRINT],
@@ -2178,6 +2181,28 @@ mod tests {
             c.end_tick();
             assert_eq!(broken(&c), ["INV-C11"], "{p:02x?}");
         }
+    }
+
+    /// A spectator's teleport from the menu goes with the hotbar keys, or with Select On
+    /// Hotbar after the pick block presses.
+    #[test]
+    fn a_teleport_goes_with_the_hotbar_keys_or_after_the_picks() {
+        let teleport = play::teleport_to_entity(5);
+        let pick = play::pick_item_from_entity(7, false);
+        let mut c = joined();
+        let keys = [
+            teleport.clone(),
+            action(ACTION_SWAP, 0),
+            pick.clone(),
+            teleport.clone(),
+        ];
+        tick(&mut c, 1, &keys);
+        assert_eq!(broken(&c), Vec::<&str>::new());
+        // Not after `continueAttack`.
+        let mut c = joined();
+        let finish = play::player_action(ACTION_STOP, [1, 2, 3], 1, 1);
+        tick(&mut c, 1, &[pick, finish, teleport]);
+        assert_eq!(broken(&c), ["INV-O2"]);
     }
 
     #[test]

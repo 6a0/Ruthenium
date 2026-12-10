@@ -68,6 +68,12 @@ pub struct UseKeys {
     /// Either Ctrl key is held (`Minecraft.hasControlDown`, read as the tick runs): a
     /// drop takes the whole stack, a pick takes the block's data.
     pub control_down: bool,
+    /// Presses of Select On Hotbar (`keySpectatorHotbar`, the middle button as pick
+    /// block is), and those `handleKeybinds` took for the spectator menu this tick
+    /// (`onHotbarActionKeyPressed`, the caller's to hand on). A player who is not a
+    /// spectator, or is using an item, leaves them for later, as vanilla's do.
+    pub spectator_hotbar_clicks: u32,
+    pub spectator_hotbar_taken: u32,
 }
 
 /// What the client's item use, attacks and block breaking keep between ticks:
@@ -389,6 +395,9 @@ impl GameMode {
             while keys.pick_clicks > 0 {
                 keys.pick_clicks -= 1;
                 pick_block_or_entity(hit, keys.control_down, out);
+            }
+            if p.spectator {
+                keys.spectator_hotbar_taken += std::mem::take(&mut keys.spectator_hotbar_clicks);
             }
         }
         if keys.use_down && self.right_click_delay == 0 && !p.is_using_item() {

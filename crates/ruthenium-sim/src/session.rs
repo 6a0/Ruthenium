@@ -371,6 +371,8 @@ struct FrameInput {
     drop_clicks: u32,
     pick_clicks: u32,
     control_down: bool,
+    /// Presses of Select On Hotbar (the spectator menu's key, the middle button).
+    spectator_hotbar_clicks: u32,
     /// A screen is open over the world (keys and clicks aren't read).
     screen_open: bool,
     /// What a portal does to the screen shown, when the main thread said this frame.
@@ -383,8 +385,10 @@ struct FrameInput {
     spectator_outlines: bool,
     /// The game was paused this frame (`pauseGame`): breaking stops.
     paused: bool,
-    /// Scroll-wheel notches, in order.
+    /// Scroll-wheel notches, in order, and each event's vertical notches (what a
+    /// spectator's flying speed reads), as long as [`Self::scrolls`].
     scrolls: Vec<i32>,
+    scroll_ys: Vec<i32>,
     /// The frame's turn of the camera (`Entity.turn`'s amounts), after its ticks.
     turns: Vec<(f64, f64)>,
     /// The FOV Effects option, when it was set this frame.
@@ -889,6 +893,12 @@ impl Session {
         lock(&self.input).pick_clicks += 1;
     }
 
+    /// A press of Select On Hotbar (`keySpectatorHotbar`, the middle button too): a
+    /// spectator's menu opens, or uses its selected slot.
+    pub fn spectator_hotbar_key(&self) {
+        lock(&self.input).spectator_hotbar_clicks += 1;
+    }
+
     /// Whether either Ctrl key is held (`Minecraft.hasControlDown`).
     pub fn set_control_down(&self, down: bool) {
         lock(&self.input).control_down = down;
@@ -1094,7 +1104,20 @@ impl Session {
     /// Scroll-wheel notches (from [`crate::input::ScrollWheel`]): the selected slot moves
     /// before the frame's ticks.
     pub fn scroll(&self, wheel: i32) {
-        lock(&self.input).scrolls.push(wheel);
+        let mut input = lock(&self.input);
+        input.scrolls.push(wheel);
+        input.scroll_ys.push(wheel);
+    }
+
+    /// A wheel event's notches across and up (`MouseHandler.onScroll`'s `wheelXY`):
+    /// the hotbar or the spectator menu go by `wheelY`, or `-wheelX` without it; a
+    /// spectator's flying speed by `wheelY` alone.
+    pub fn spectator_scroll(&self, wheel_x: i32, wheel_y: i32) {
+        let mut input = lock(&self.input);
+        input
+            .scrolls
+            .push(if wheel_y == 0 { -wheel_x } else { wheel_y });
+        input.scroll_ys.push(wheel_y);
     }
 
     /// The local player as of the last tick (`None` outside a level).
@@ -1262,6 +1285,9 @@ struct Game {
     hotbar_clicks: [u32; 9],
     /// The use-related keys not yet read.
     use_keys: UseKeys,
+    /// The spectator menu (`Hud.spectatorGui`), which the hotbar keys, Select On
+    /// Hotbar and the wheel work while spectating.
+    spectator: crate::spectator_menu::SpectatorGui,
     /// A screen is open over the world.
     screen_open: bool,
     /// What a portal does to the screen the main thread shows ([`PortalScreen`]).
@@ -1621,6 +1647,7 @@ impl Game {
             keys: Keys::default(),
             hotbar_clicks: [0; 9],
             use_keys: UseKeys::default(),
+            spectator: Default::default(),
             screen_open: false,
             portal_screen: PortalScreen::Stays,
             death_screen: None,
@@ -1983,10 +2010,27 @@ impl Game {
         if self.container_screen_open() {
             self.container_frame(input.drag);
         }
+        self.spectator_frame(Instant::now());
         self.publish();
         self.update_view();
         self.dialog_frame();
         true
+    }
+
+    /// The spectator menu as the frame's HUD draws it (`SpectatorGui.extractHotbar`):
+    /// its players' game modes as the list has them now, and a menu that has faded out
+    /// closes. Only while the hotbar is the spectator's (the local game mode), the HUD
+    /// is not hidden (F1) and the level has loaded, as only then does vanilla draw it.
+    fn spectator_frame(&mut self, now: Instant) {
+        let Some(w) = &self.world else {
+            return;
+        };
+        let players = &self.players;
+        self.spectator
+            .refresh(|id| players.get(id).map(|p| p.game_mode));
+        if w.player.game_type() == play::SPECTATOR && !self.hud_hidden && w.loaded {
+            self.spectator.frame(now);
+        }
     }
 
     /// Publishes the level's changes and the frame for drawing (vanilla's extract, on
@@ -2210,6 +2254,7 @@ impl Game {
             (name, outline)
         });
         let (uuid, hud_hidden) = (self.uuid, self.hud_hidden);
+        let spectator_menu = self.spectator.record(w.player.spectator);
         self.publisher.publish_frame(
             || Frame::new(now, w.environment.clone(), w.dimension_name.clone()),
             |f| {
@@ -2349,6 +2394,7 @@ impl Game {
                 f.hud.vehicle_hearts = f.hud.vehicle_max_hearts() > 0;
                 f.hud.tps = tps;
                 f.hud.precise_ping = precise_ping;
+                f.hud.spectator_menu = spectator_menu;
                 hud_text.fill(
                     &mut f.hud.texts,
                     hud.highlight(),
@@ -2469,6 +2515,7 @@ impl Game {
             self.use_keys.attack_clicks += input.attack_clicks;
             self.use_keys.drop_clicks += input.drop_clicks;
             self.use_keys.pick_clicks += input.pick_clicks;
+            self.use_keys.spectator_hotbar_clicks += input.spectator_hotbar_clicks;
         }
         self.keys = input.keys;
         self.bed_screen_keys = input.bed_screen_keys;
@@ -2588,6 +2635,20 @@ impl Game {
             for &wheel in &input.scrolls {
                 let inv = &mut w.player.inventory;
                 inv.selected = next_scroll_selection(f64::from(wheel), inv.selected, 9);
+            }
+        }
+        // A spectator's wheel moves the menu's selection while it is open, else changes
+        // the flying speed by its vertical notches (MouseHandler.java:190-196).
+        if w.player.spectator && !under_screen {
+            let now = Instant::now();
+            let ys = input.scroll_ys.iter().copied();
+            for (&wheel, wheel_y) in input.scrolls.iter().zip(ys.chain(std::iter::repeat(0))) {
+                if self.spectator.is_menu_active() {
+                    self.spectator.on_mouse_scrolled(-wheel, now);
+                } else {
+                    let a = &mut w.player.abilities;
+                    a.flying_speed = (a.flying_speed + wheel_y as f32 * 0.005).clamp(0.0, 0.2);
+                }
             }
         }
         if under_screen {
@@ -3202,8 +3263,8 @@ impl Game {
         }
         self.container_tick();
         // `pick`, then `handleKeybinds` unless a screen is open (the level-loading screen
-        // or another): one press per hotbar key per tick (spectators' hotbar keys open
-        // the spectator menu instead, which isn't there yet), then the inventory key
+        // or another): one press per hotbar key per tick (spectators' hotbar keys work
+        // the spectator menu instead, Minecraft.java:1894-1897), then the inventory key
         // (whose screen lets go of the keys the rest of it reads), then the hands. A
         // screen makes attacks wait for the attack key to be let go.
         let keybinds = self.physics.is_some()
@@ -3245,6 +3306,18 @@ impl Game {
                         saved_hotbars.push(slot);
                     } else if !w.player.spectator {
                         w.player.inventory.selected = slot as i32;
+                    } else {
+                        // `spectatorGui.onHotbarSelected`.
+                        let (players, teams) = (&self.players, &self.teams);
+                        self.spectator
+                            .refresh(|id| players.get(id).map(|p| p.game_mode));
+                        let open = |random: &mut _| spectator_open(players, teams, random);
+                        let chosen =
+                            self.spectator
+                                .on_hotbar_selected(slot as i32, Instant::now(), open);
+                        if let Some(id) = chosen {
+                            self.connection.send(play::teleport_to_entity(id));
+                        }
                     }
                 }
             }
@@ -3298,6 +3371,20 @@ impl Game {
                 &mut self.use_keys,
                 &mut out,
             );
+            // Select On Hotbar's presses `handleKeybinds` took after the picks:
+            // `spectatorGui.onHotbarActionKeyPressed`.
+            for _ in 0..std::mem::take(&mut self.use_keys.spectator_hotbar_taken) {
+                let (players, teams) = (&self.players, &self.teams);
+                self.spectator
+                    .refresh(|id| players.get(id).map(|p| p.game_mode));
+                let open = |random: &mut _| spectator_open(players, teams, random);
+                if let Some(id) = self
+                    .spectator
+                    .on_hotbar_action_key_pressed(Instant::now(), open)
+                {
+                    out.push(play::teleport_to_entity(id));
+                }
+            }
             self.particles
                 .note_blocks(&world.sounds, w.game_mode.particle_destroy_face());
             for s in world.sounds.drain(..) {
@@ -5083,6 +5170,18 @@ pub fn pick_target(
         player.attributes.block_interaction_range.value(),
         player.attributes.entity_interaction_range.value(),
     )
+}
+
+/// `new SpectatorMenu`: the players the list shows and the scoreboard's teams as
+/// they are now.
+fn spectator_open(
+    players: &PlayerInfos,
+    teams: &Teams,
+    random: &mut ruthenium_javamath::random::JavaRandom,
+) -> crate::spectator_menu::SpectatorMenu {
+    use crate::spectator_menu as menu;
+    let listed = menu::spectator_listed(players);
+    menu::SpectatorMenu::new(&listed, menu::spectator_teams(teams, players, random))
 }
 
 /// Milliseconds since 1970 began, by the system's clock (`Instant.now` in the chat's
@@ -7866,6 +7965,178 @@ mod tests {
         assert!(!sent.contains(&drop_one) && !sent.contains(&drop_all));
         let pick = play::pick_item_from_block([8, -1, 8], false);
         assert!(!sent.contains(&pick), "{sent:02x?}");
+    }
+
+    /// A spectator's hotbar keys, Select On Hotbar and the wheel work the spectator menu
+    /// (`Minecraft.handleKeybinds`, `MouseHandler.onScroll`): to the players' page, a
+    /// player chosen, then a teleport to them; the menu in the frame while it is open.
+    /// Not a spectator, the keys pick a slot and the middle button only picks.
+    #[test]
+    fn a_spectators_keys_work_the_menu_and_teleport() {
+        use ruthenium_data::v26_3::packets::play as pl;
+        let Some(physics) = physics() else {
+            return;
+        };
+        let mut r = start(Some(physics));
+        let teleports = |r: &mut Rig| -> Vec<Vec<u8>> {
+            r.remote
+                .sent()
+                .into_iter()
+                .filter_map(|s| match s {
+                    Sent::Packet(p) if p[0] == pl::Serverbound::TeleportToEntity.id() as u8 => {
+                        Some(p)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Two others listed: one in survival, one spectating (left out).
+        const LISTED: u8 = 1 << 3;
+        let uuid = r.game.uuid;
+        let entry = |uuid, name: &str, game_mode| play::PlayerInfoEntry {
+            uuid,
+            name: Some(name.into()),
+            game_mode: Some(game_mode),
+            listed: Some(true),
+            ..Default::default()
+        };
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD | play::PLAYER_INFO_GAME_MODE | LISTED,
+            entries: vec![
+                entry(uuid, "Me", play::SURVIVAL),
+                entry(0x51, "Alex", play::SURVIVAL),
+                entry(0x52, "Ghost", play::SPECTATOR),
+            ],
+        });
+        // And one the list doesn't show (left out too).
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_ADD | play::PLAYER_INFO_GAME_MODE | LISTED,
+            entries: vec![play::PlayerInfoEntry {
+                listed: Some(false),
+                ..entry(0x50, "Hidden", play::SURVIVAL)
+            }],
+        });
+        let keys = |slot: Option<usize>, action: u32| {
+            let mut hotbar_clicks = [0; 9];
+            if let Some(slot) = slot {
+                hotbar_clicks[slot] = 1;
+            }
+            FrameInput {
+                hotbar_clicks,
+                spectator_hotbar_clicks: action,
+                ..FrameInput::default()
+            }
+        };
+        // In survival: a hotbar key picks its slot; Select On Hotbar's press waits, as
+        // vanilla's `clickCount` does until a screen lets go of the keys.
+        r.frame_with(50, keys(Some(4), 1));
+        let f = r.frame(50);
+        assert_eq!(f.player.selected_slot, 4);
+        assert!(f.hud.spectator_menu.is_none());
+        assert_eq!(r.game.use_keys.spectator_hotbar_clicks, 1);
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 3.0,
+        });
+        r.packet(play::Clientbound::PlayerInfoUpdate {
+            actions: play::PLAYER_INFO_GAME_MODE,
+            entries: vec![entry(uuid, "Me", play::SPECTATOR)],
+        });
+        // A spectator now, the waiting press opens the menu; its close item (the ninth
+        // key, chosen then used) shuts it.
+        assert!(r.frame(50).hud.spectator_menu.is_some());
+        r.frame_with(50, keys(Some(8), 0));
+        r.frame_with(50, keys(Some(8), 0));
+        assert!(r.frame(50).hud.spectator_menu.is_none());
+        // The wheel with the menu closed changes the flying speed by its vertical
+        // notches, a hundred and twentieth of a block a notch, at most 0.2.
+        let speed = |r: &Rig| r.game.world.as_ref().unwrap().player.abilities.flying_speed;
+        let before = speed(&r);
+        r.frame_with(
+            50,
+            FrameInput {
+                scrolls: vec![1, -1, 2],
+                scroll_ys: vec![1, 0, 2],
+                ..FrameInput::default()
+            },
+        );
+        assert_eq!(speed(&r), before + 0.005 + 0.01);
+        for _ in 0..50 {
+            r.game.take_input(&FrameInput {
+                scrolls: vec![1],
+                scroll_ys: vec![1],
+                ..FrameInput::default()
+            });
+        }
+        assert_eq!(speed(&r), 0.2);
+        // Select On Hotbar (the middle button) opens it on the root page; the first
+        // hotbar key opens the players' page, then picks Alex, then again takes us.
+        r.frame_with(50, keys(None, 1));
+        let f = r.frame(50);
+        let menu = f.hud.spectator_menu.as_ref().expect("open");
+        assert_eq!(menu.selected, -1);
+        // (No teams: teleporting to one can't be chosen.)
+        assert!(menu.line_shown && menu.slots[0].enabled && !menu.slots[1].enabled);
+        assert_eq!(r.game.world.as_ref().unwrap().player.inventory.selected, 4);
+        // (The first press chooses the item, the second uses it.)
+        r.frame_with(50, keys(Some(0), 0));
+        r.frame_with(50, keys(Some(0), 0));
+        let f = r.frame(50);
+        let menu = f.hud.spectator_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, -1);
+        assert_eq!(
+            menu.slots[0].icon,
+            crate::spectator_menu::SpectatorIcon::Player(Arc::new(
+                crate::avatar::SkinSource::Player {
+                    id: 0x51,
+                    textures: None
+                }
+            ),)
+        );
+        r.frame_with(50, keys(Some(0), 0));
+        let f = r.frame(50);
+        let menu = f.hud.spectator_menu.as_ref().unwrap();
+        assert_eq!(menu.selected, 0);
+        assert_eq!(*menu.line, Tag::String("Alex".into()));
+        assert_eq!(
+            menu.slots[1].icon,
+            crate::spectator_menu::SpectatorIcon::Empty
+        );
+        assert!(teleports(&mut r).is_empty());
+        r.frame_with(50, keys(None, 1));
+        assert_eq!(teleports(&mut r), [play::teleport_to_entity(0x51)]);
+        // The menu stays (`PlayerMenuItem.selectItem` only sends); its close item shuts
+        // it.
+        assert!(r.frame(50).hud.spectator_menu.is_some());
+        r.frame_with(50, keys(Some(8), 0));
+        r.frame_with(50, keys(Some(8), 0));
+        assert!(r.frame(50).hud.spectator_menu.is_none());
+        // Opened again, the wheel moves through what can be chosen.
+        r.frame_with(50, keys(Some(3), 0));
+        r.frame_with(
+            50,
+            FrameInput {
+                scrolls: vec![-1],
+                scroll_ys: vec![-1],
+                ..FrameInput::default()
+            },
+        );
+        let f = r.frame(50);
+        assert_eq!(f.hud.spectator_menu.as_ref().unwrap().selected, 0);
+        assert_eq!(speed(&r), 0.2);
+        // Five seconds on it has faded, and the next frame closes it.
+        // (Not while the HUD is hidden: vanilla draws no hotbar then.)
+        let later = Instant::now() + Duration::from_secs(5);
+        r.game.hud_hidden = true;
+        r.game.spectator_frame(later);
+        assert!(r.game.spectator.is_menu_active());
+        r.game.hud_hidden = false;
+        r.game.spectator_frame(later);
+        assert!(!r.game.spectator.is_menu_active());
+        // A screen letting go of the keys forgets the presses (`KeyMapping.releaseAll`).
+        r.game.use_keys.spectator_hotbar_clicks = 2;
+        r.game.release_all();
+        assert_eq!(r.game.use_keys.spectator_hotbar_clicks, 0);
     }
 
     /// The server's particles are in the frame from the tick after their packet, stay

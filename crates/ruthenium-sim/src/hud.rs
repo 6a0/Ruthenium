@@ -359,6 +359,9 @@ pub struct HudRecord {
     /// The round trips the Precise Ping module's requests measured (`None`: it is off,
     /// the server turned it off, or no echo has come yet).
     pub precise_ping: Option<crate::precise_ping::PingReading>,
+    /// The spectator menu while it is open (`SpectatorGui`), drawn in place of the
+    /// hotbar while the local game mode is spectator.
+    pub spectator_menu: Option<crate::spectator_menu::SpectatorMenuRecord>,
 }
 
 impl Default for HudRecord {
@@ -410,6 +413,7 @@ impl Default for HudRecord {
             hits: crate::hits::HitLog::default(),
             tps: crate::tps::TpsReading::default(),
             precise_ping: None,
+            spectator_menu: None,
         }
     }
 }

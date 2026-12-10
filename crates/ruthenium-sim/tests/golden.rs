@@ -1109,6 +1109,7 @@ fn replay_from(name: &str, d: &Data, reminder: i32) -> Result<usize, (i64, Strin
             drop_clicks: clicks("key.drop"),
             // (The traces don't record Ctrl; none drops or picks in the world.)
             control_down: false,
+            ..UseKeys::default()
         };
         let mut world = interact::World::new(
             &mut cl.level,

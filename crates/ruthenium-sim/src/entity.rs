@@ -2036,6 +2036,8 @@ fn section_chunk(key: i64) -> (i32, i32) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Team {
     pub name: String,
+    /// What it is called (`PlayerTeam.getDisplayName`; the spectator menu shows it).
+    pub display_name: Tag,
     pub collision_rule: i32,
     /// Its members see those of it who are invisible.
     pub see_invisible: bool,
@@ -2064,6 +2066,8 @@ pub struct Teams {
     teams: HashMap<String, Team>,
     members: HashMap<String, String>,
     rev: u64,
+    /// The order the scoreboard's map keeps the teams in (`getPlayerTeams`).
+    spectator_order: crate::spectator_menu::TeamOrder,
 }
 
 impl Teams {
@@ -2079,8 +2083,10 @@ impl Teams {
         if method == 0 {
             // `addPlayerTeam` (an existing name is refused by vanilla's scoreboard,
             // which keeps the old team).
+            self.spectator_order.put(name);
             self.teams.entry(name.to_owned()).or_insert(Team {
                 name: name.to_owned(),
+                display_name: Tag::String(name.to_owned()),
                 collision_rule: rule::ALWAYS,
                 see_invisible: true,
                 friendly_fire: true,
@@ -2096,6 +2102,7 @@ impl Teams {
             && let Some(t) = self.teams.get_mut(name)
         {
             // Unknown ids read as the first rule.
+            t.display_name = p.display_name.clone();
             t.friendly_fire = p.options & 1 != 0;
             t.see_invisible = p.options & 2 != 0;
             t.prefix = p.prefix.clone();
@@ -2129,8 +2136,24 @@ impl Teams {
         }
         if method == 1 {
             self.teams.remove(name);
+            self.spectator_order.remove(name);
             self.members.retain(|_, t| t != name);
         }
+    }
+
+    /// The teams in the order the scoreboard's map keeps them (`getPlayerTeams`).
+    pub fn spectator_ordered(&self) -> impl Iterator<Item = &Team> {
+        self.spectator_order
+            .iter()
+            .filter_map(|name| self.teams.get(name))
+    }
+
+    /// The scoreboard names on team `name` (`PlayerTeam.getPlayers`).
+    pub fn spectator_members<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.members
+            .iter()
+            .filter(move |(_, team)| *team == name)
+            .map(|(player, _)| player.as_str())
     }
 
     /// `getPlayersTeam`.

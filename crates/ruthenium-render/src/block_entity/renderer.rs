@@ -1600,7 +1600,7 @@ fn face_quads(face: &HudFace, texture: u32) -> impl Iterator<Item = Quad> {
         Quad {
             rect: [x, y, x + size, y + size],
             uv: [left, top, left + 8.0, bottom].map(|c| c / 64.0),
-            color: 0xFFFF_FFFF,
+            color: face.color,
             texture,
             slant: [0.0; 2],
         }
@@ -6597,13 +6597,14 @@ mod tests {
             hat,
             flipped,
             at: 0,
+            color: 0x80FF_FFFF,
         };
         let q: Vec<Quad> = face_quads(&face(true, false), 4).collect();
         assert_eq!(q.len(), 2);
-        assert!(
-            q.iter()
-                .all(|q| q.rect == [10.0, 20.0, 18.0, 28.0] && q.texture == 4)
-        );
+        // (Tinted as the face says: the spectator menu's fade them.)
+        assert!(q.iter().all(|q| q.rect == [10.0, 20.0, 18.0, 28.0]
+            && q.texture == 4
+            && q.color == 0x80FF_FFFF));
         assert_eq!(q[0].uv, [0.125, 0.125, 0.25, 0.25]);
         assert_eq!(q[1].uv, [0.625, 0.125, 0.75, 0.25]);
         let q: Vec<Quad> = face_quads(&face(false, true), 4).collect();
@@ -6628,6 +6629,7 @@ mod tests {
             hat: false,
             flipped: false,
             at,
+            color: 0xFFFF_FFFF,
         };
         layout.faces = vec![face(0), face(2), face(3)];
         let mut out = Vec::new();

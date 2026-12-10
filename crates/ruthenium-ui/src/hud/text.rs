@@ -469,6 +469,8 @@ pub struct HudFace {
     pub flipped: bool,
     /// How many of the layout's `over` are under it.
     pub at: usize,
+    /// What it is tinted by (`0xAARRGGBB`; white: as the skin has it).
+    pub color: u32,
 }
 
 /// What the texts are laid out with.
@@ -481,7 +483,7 @@ pub(super) struct Words<'a, 'v> {
 }
 
 impl Words<'_, '_> {
-    fn line(&mut self, text: &Arc<Tag>) -> Arc<TextLine> {
+    pub(super) fn line(&mut self, text: &Arc<Tag>) -> Arc<TextLine> {
         self.memory
             .lines(text, Wrap::Single, self.font, self.lang)
             .first()
@@ -803,7 +805,7 @@ impl HudLayout {
     /// is for the chat only) as clear as the words' `color` (`ARGB.multiply`), two units
     /// round them. Where it went (`x, y, w, h`), if anywhere.
     #[allow(clippy::too_many_arguments)]
-    fn backdrop(
+    pub(super) fn backdrop(
         &mut self,
         ground: u32,
         origin: [i32; 2],
@@ -1395,6 +1397,7 @@ impl HudLayout {
                     hat: p.show_hat,
                     flipped: p.flipped,
                     at: self.over.quads().len(),
+                    color: WHITE,
                 });
                 x += face;
             }

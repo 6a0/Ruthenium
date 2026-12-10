@@ -20,6 +20,7 @@ mod game_mode_switcher;
 mod hit_marker;
 mod parts;
 mod saturation;
+mod spectator;
 mod text;
 
 use std::sync::Arc;
@@ -366,6 +367,8 @@ pub struct HudSprites {
     dialog: self::dialog::DialogSprites,
     /// F3 + F4's switcher's slot and its frame.
     game_mode_switcher: [SpriteInfo; 2],
+    /// The spectator menu's items ([`spectator::SPRITES`]'s order).
+    spectator: [SpriteInfo; 5],
 }
 
 impl HudSprites {
@@ -429,6 +432,7 @@ impl HudSprites {
             container: self::container::ContainerSprites::with(&s),
             dialog: self::dialog::DialogSprites::with(&s),
             game_mode_switcher: self::game_mode_switcher::SPRITES.map(s),
+            spectator: self::spectator::SPRITES.map(s),
         }
     }
 
@@ -743,6 +747,15 @@ impl HudLayout {
         self.crosshair(sprites, view);
         if !view.hud.spectator {
             self.hotbar(sprites, font, view);
+        } else {
+            // `spectatorGui.extractHotbar` in the hotbar's place.
+            self.spectator_hotbar(&mut Words {
+                sprites,
+                font,
+                lang,
+                view,
+                memory: &mut *memory,
+            });
         }
         if view.hud.survival {
             self.player_health(sprites, view, health);
@@ -760,6 +773,8 @@ impl HudLayout {
         };
         if !view.hud.spectator {
             self.selected_name(words);
+        } else {
+            self.spectator_action(words);
         }
         if !view.extras.is_some_and(|e| e.effects_hide_vanilla) {
             self.effects(sprites, view);

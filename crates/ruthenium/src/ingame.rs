@@ -308,6 +308,7 @@ impl InGame {
                     Click::SwapHands => s.swap_hands_key(),
                     Click::Drop => s.drop_key(),
                     Click::PickItem => s.pick_key(),
+                    Click::SpectatorHotbar => s.spectator_hotbar_key(),
                     Click::Inventory => s.inventory_key(),
                     Click::Hotbar(slot) => s.hotbar_key(slot),
                     Click::SpectatorEffect => s.toggle_spectator_effect(),
@@ -387,10 +388,10 @@ impl InGame {
     /// The wheel, as SDL reports it (no natural-scrolling flip, as vanilla reads it) and
     /// the wheel options scale it.
     pub fn wheel(&mut self, x: f64, y: f64, session: Option<&Session>) {
-        if let Some(w) = self.wheel.scrolled(x, y)
+        if let Some((wheel_x, wheel_y)) = self.wheel.scrolled_xy(x, y)
             && let Some(s) = session.filter(|_| !self.scripted)
         {
-            s.scroll(w);
+            s.spectator_scroll(wheel_x, wheel_y);
         }
     }
 
@@ -472,6 +473,8 @@ enum Click {
     SwapHands,
     Drop,
     PickItem,
+    /// Select On Hotbar: the spectator menu's key.
+    SpectatorHotbar,
     Inventory,
     Hotbar(u8),
     /// Toggle Spectator Shader Effects.
@@ -488,6 +491,7 @@ fn clicks(binds: &KeyBinds, key: Key) -> impl Iterator<Item = Click> + '_ {
         Action::SwapOffhand => Some(Click::SwapHands),
         Action::Drop => Some(Click::Drop),
         Action::PickItem => Some(Click::PickItem),
+        Action::SpectatorHotbar => Some(Click::SpectatorHotbar),
         Action::Inventory => Some(Click::Inventory),
         Action::ToggleSpectatorShaderEffects => Some(Click::SpectatorEffect),
         Action::TogglePerspective => Some(Click::Perspective),
@@ -1063,10 +1067,13 @@ mod tests {
         assert_eq!(of(&b, Key::Keyboard(32)), [Click::Hotbar(2)]);
         assert_eq!(of(&b, Key::Keyboard(9)), [Click::SwapHands]);
         assert_eq!(of(&b, Key::Keyboard(26)), []);
-        // Q drops, the middle button picks (the spectator menu's binding on it isn't
-        // ported).
+        // Q drops, the middle button picks and works the spectator menu (Select On
+        // Hotbar), in the bindings' order.
         assert_eq!(of(&b, Key::Keyboard(20)), [Click::Drop]);
-        assert_eq!(of(&b, Key::Mouse(2)), [Click::PickItem]);
+        assert_eq!(
+            of(&b, Key::Mouse(2)),
+            [Click::PickItem, Click::SpectatorHotbar]
+        );
         // Rebound: attack on a key, use on a side button, the hotbar on letters, and
         // two bindings on one key both click.
         b.set(Action::Attack, Key::Keyboard(13));

@@ -694,6 +694,7 @@ impl Game {
         self.use_keys.attack_clicks = 0;
         self.use_keys.drop_clicks = 0;
         self.use_keys.pick_clicks = 0;
+        self.use_keys.spectator_hotbar_clicks = 0;
         self.containers.inventory_clicks = 0;
     }
 
