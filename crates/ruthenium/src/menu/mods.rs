@@ -257,6 +257,8 @@ pub(super) struct Mods {
     playtime_book: super::playtime::PlaytimeBook,
     /// The icon of the server the player is on.
     server_icon: super::server_icon::ServerIcon,
+    /// The favicons shown for profiles without an item, while Ruthenium Options is open.
+    favicons: profiles::Favicons,
     /// Effects' names in words by their id and level, in the language they were
     /// named in.
     effects_names: Vec<(i32, i32, String)>,
@@ -284,8 +286,9 @@ pub(super) struct Mods {
     icons_sent: bool,
     /// The modules in the space look this frame: their slabs and words in window
     /// pixels, for the renderer.
-    space_shapes: Vec<ruthenium_ui::modern::Shape>,
-    space_text: TextList,
+    /// The space look's slabs and words: the modules', then the top layer's.
+    space_shapes: [Vec<ruthenium_ui::modern::Shape>; 2],
+    space_text: [TextList; 2],
 }
 
 impl Mods {
@@ -331,9 +334,10 @@ impl Mods {
             playtime_since: None,
             playtime_book: super::playtime::PlaytimeBook::default(),
             server_icon: super::server_icon::ServerIcon::default(),
+            favicons: profiles::Favicons::default(),
             effects_names: Vec::new(),
-            space_shapes: Vec::new(),
-            space_text: TextList::new(),
+            space_shapes: [Vec::new(), Vec::new()],
+            space_text: [TextList::new(), TextList::new()],
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
@@ -1236,6 +1240,7 @@ impl Menu {
     pub(super) fn open_hub(&mut self, scale: UiScale, view: HubView) {
         self.ensure_items();
         self.mods.listed = self.profile_specs().1;
+        self.want_favicons();
         let mut spec = self.hub_spec();
         if view == HubView::Crowd {
             crowd(&mut spec);
@@ -2289,6 +2294,7 @@ impl Menu {
         window_size: (u32, u32),
     ) {
         let view = self.mods_before_frame(pixel_size, window_size);
+        self.profile_favicons_frame(renderer);
         if let Some(session) = &self.session {
             if let Some(f) = session.scene().frame()
                 && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
@@ -2636,17 +2642,26 @@ impl Menu {
         let fonts = &self.fonts;
         renderer.hud_extras(|font, extras| {
             lay_out(profile, &cx, &gate, view, font, space, extras, layout);
+            // (The editor's label is in the space look too.)
+            if view.editing {
+                let measure = space.unwrap_or(font);
+                editor.draw(layout, view.px, measure, space.is_some(), extras);
+            }
             if let Some((atlas, _)) = glyphs {
                 space_layer(extras, view.px, fonts, atlas, space_shapes, space_text);
-            }
-            if view.editing {
-                editor.draw(layout, view.px, font, extras);
             }
         });
         let mut missing = Vec::new();
         if let Some((_, texture)) = glyphs {
-            renderer.hud_space(space_shapes, space_text.quads(), texture);
-            missing = space_text.take_missing();
+            let [shapes, top_shapes] = &*space_shapes;
+            let [words, top_words] = &mut *space_text;
+            renderer.hud_space(
+                [shapes, top_shapes],
+                [words.quads(), top_words.quads()],
+                texture,
+            );
+            missing = words.take_missing();
+            missing.extend(top_words.take_missing());
         }
         // The Chat module's history and stacking, or the game's.
         let (messages, stack) = ruthenium_mods::chat_keep(profile);
@@ -2701,20 +2716,25 @@ fn rgba(c: u32) -> [f32; 4] {
 }
 
 /// The modules' slabs and words in the space look, laid out in `extras` in GUI units,
-/// as shapes and glyphs in window pixels (`px` to a GUI unit).
+/// as shapes and glyphs in window pixels (`px` to a GUI unit): the modules' into
+/// `shapes[0]` and `text[0]`, the top layer's into the others.
 fn space_layer(
     extras: &ruthenium_ui::hud::HudExtras,
     px: f32,
     fonts: &ruthenium_ui::text::Fonts,
     atlas: &GlyphAtlas,
-    shapes: &mut Vec<ruthenium_ui::modern::Shape>,
-    text: &mut TextList,
+    shapes: &mut [Vec<ruthenium_ui::modern::Shape>; 2],
+    text: &mut [TextList; 2],
 ) {
     use ruthenium_ui::modern::Shape;
     use ruthenium_ui::text::{TextStyle, Weight};
-    shapes.clear();
-    text.clear();
-    for s in extras.slabs() {
+    for (s, t) in shapes.iter_mut().zip(text.iter_mut()) {
+        s.clear();
+        t.clear();
+    }
+    let [top_slab, top_text] = extras.space_top();
+    for (i, s) in extras.slabs().iter().enumerate() {
+        let shapes = &mut shapes[usize::from(i >= top_slab)];
         let fill = rgba(s.color);
         let slab = Shape {
             rect: s.rect.map(|v| v * px),
@@ -2738,7 +2758,8 @@ fn space_layer(
             });
         }
     }
-    for t in extras.space_texts() {
+    for (i, t) in extras.space_texts().iter().enumerate() {
+        let text = &mut text[usize::from(i >= top_text)];
         let style = TextStyle {
             size: SPACE_TEXT_SIZE * t.scale * px,
             weight: Weight::SEMIBOLD,
@@ -2865,6 +2886,36 @@ mod tests {
     use ruthenium_ui::hud::HudExtras;
     use ruthenium_ui::modern::Action as Button;
     use ruthenium_ui::text::Fonts;
+
+    #[test]
+    fn the_space_looks_top_layer_comes_apart_from_the_modules() {
+        use ruthenium_ui::text::GlyphAtlas;
+        let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let atlas = GlyphAtlas::new(1024);
+        let mut extras = HudExtras::new();
+        // A module's ground and words, then the editor's label over them.
+        extras.slab(0.0, 0.0, 40.0, 10.0, 3.0, 0xA00C_0F1C);
+        extras.space_text(format_args!("12 ms"), 2.0, 2.0, 0x40FF_FFFF, false);
+        extras.begin_space_top();
+        extras.slab(0.0, 8.0, 40.0, 18.0, 3.0, 0xE80C_0F1C);
+        extras.space_text(format_args!("Ping"), 2.0, 10.0, 0xFFFF_FFFF, false);
+        let mut shapes = [Vec::new(), Vec::new()];
+        let mut text = [TextList::new(), TextList::new()];
+        space_layer(&extras, 2.0, &fonts, &atlas, &mut shapes, &mut text);
+        // Each slab with its rim, in pixels, in its own layer.
+        assert_eq!(shapes.each_ref().map(Vec::len), [2, 2]);
+        assert_eq!(shapes[0][0].rect, [0.0, 0.0, 80.0, 20.0]);
+        assert_eq!(shapes[1][0].rect, [0.0, 16.0, 80.0, 36.0]);
+        // Each line in its own (the atlas has none of their glyphs yet: asked for).
+        let [low, top] = text.each_mut().map(TextList::take_missing);
+        assert!(!low.is_empty() && !top.is_empty());
+        assert_ne!(low, top);
+        // Nothing on the top layer: all in the first.
+        let mut extras = HudExtras::new();
+        extras.slab(0.0, 0.0, 40.0, 10.0, 3.0, 0xA00C_0F1C);
+        space_layer(&extras, 2.0, &fonts, &atlas, &mut shapes, &mut text);
+        assert_eq!(shapes.each_ref().map(Vec::len), [2, 0]);
+    }
 
     use super::super::SCANCODE_TAB;
     use super::*;
@@ -5001,7 +5052,8 @@ mod tests {
             mods.layout
                 .placed
                 .retain(|p| p.module == fps || p.module == ping);
-            mods.editor.draw(&mods.layout, view.px, &Sixes, &mut out);
+            mods.editor
+                .draw(&mods.layout, view.px, &Sixes, false, &mut out);
             out
         };
         let move_to = |m: &mut Menu, x: f32, y: f32| -> HudExtras {

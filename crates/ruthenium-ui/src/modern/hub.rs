@@ -428,6 +428,9 @@ pub struct ProfileSpec {
     pub icon: Option<i32>,
     /// That item's name in words, or "None".
     pub icon_name: String,
+    /// Where it has no item: the favicon of (the first of) its servers in the server
+    /// list, as a texture index, once the renderer has it.
+    pub favicon: Option<u32>,
     /// Its servers in one line ("" for none).
     pub servers: String,
     /// The player chose it.
@@ -1081,6 +1084,14 @@ impl HubScreen {
         }
         self.ensure_states();
         self.enable();
+    }
+
+    /// The profiles' servers' favicons, in their slabs' order (a texture index each, or
+    /// none): they show where a profile has no item for its icon.
+    pub fn set_favicons(&mut self, favicons: &[Option<u32>]) {
+        for (p, favicon) in self.spec.profiles.iter_mut().zip(favicons) {
+            p.favicon = *favicon;
+        }
     }
 
     /// Updates the item held in the main hand (so opening the item picker uses what is
@@ -3486,8 +3497,18 @@ impl HubScreen {
                     &self.back_label
                 };
                 button(shapes, text, BACK, self.back, back);
-                // (A profile's icon shows before its name.)
-                let iconed = profile.is_some_and(|p| self.spec.profiles[p].icon.is_some());
+                // (A profile's icon, or its server's favicon, shows before its name.)
+                let iconed = profile.is_some_and(|p| {
+                    let p = &self.spec.profiles[p];
+                    p.icon.is_some() || p.favicon.is_some()
+                });
+                if let Some(texture) = profile.and_then(|p| {
+                    let p = &self.spec.profiles[p];
+                    p.favicon.filter(|_| p.icon.is_none())
+                }) {
+                    let radius = CORNER * TITLE_ICON / SYMBOL;
+                    shapes.image_rounded(s, self.title_icon_rect(), radius, texture);
+                }
                 if let (Some(atlas), Some(name)) = (atlas, &self.detail_name) {
                     let r = Rect {
                         x: self.back.x
@@ -3904,10 +3925,15 @@ impl HubScreen {
                 colour[3] *= full;
                 shapes.rounded(s, inner, 0.5 * d, colour);
             }
-            // Its icon is the renderer's to draw; without one, its initial.
+            // Its icon is the renderer's to draw; without one, its server's favicon, else
+            // its initial.
             shapes.rounded(s, icon, CORNER, mix(SLAB_TINT, SLAB_HOVER, 0.5 + 0.5 * lit));
+            let favicon = profile.favicon.filter(|_| profile.icon.is_none());
+            if let Some(texture) = favicon {
+                shapes.image_rounded(s, icon, CORNER, texture);
+            }
             let Some(atlas) = atlas else { continue };
-            if profile.icon.is_none() {
+            if profile.icon.is_none() && favicon.is_none() {
                 slab.initial
                     .centred(text, atlas, s, icon, mix(SOFT, WHITE_TEXT, on.max(lit)));
             }
@@ -4067,6 +4093,7 @@ mod tests {
                     name: "Default".into(),
                     icon: None,
                     icon_name: "None".into(),
+                    favicon: None,
                     servers: String::new(),
                     chosen: true,
                     in_use: true,
@@ -4076,6 +4103,7 @@ mod tests {
                     name: "PvP".into(),
                     icon: Some(7),
                     icon_name: "Diamond Sword".into(),
+                    favicon: None,
                     servers: "*.example.org".into(),
                     chosen: false,
                     in_use: false,
@@ -4625,6 +4653,48 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_without_an_item_shows_its_servers_favicon() {
+        let (mut hub, fonts) = hub(&[2]);
+        hub.show_tab(HubTab::Profiles);
+        hub.update(1.0);
+        // The Default profile has no item, the PvP one has: only the first's shows.
+        hub.set_favicons(&[Some(9), Some(10)]);
+        let drawn = |hub: &HubScreen| {
+            let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+            hub.draw(&mut shapes, &mut text, None, Some(3), Some(4));
+            shapes
+                .shapes()
+                .iter()
+                .filter_map(|s| Some((s.image?.texture, s.rect)))
+                .filter(|(t, _)| *t == 9 || *t == 10)
+                .collect::<Vec<_>>()
+        };
+        let px = hub.scale.px;
+        let [(texture, [x0, y0, x1, y1])] = drawn(&hub)[..] else {
+            panic!("{:?}", drawn(&hub))
+        };
+        let icon = hub.icon_rect(0);
+        assert_eq!(texture, 9);
+        assert!((x0 - icon.x * px).abs() < 1e-3 && (y1 - (icon.y + icon.h) * px).abs() < 1e-3);
+        assert!((x1 - x0 - SYMBOL * px).abs() < 1e-3 && (y1 - y0 - SYMBOL * px).abs() < 1e-3);
+        // The item is still the renderer's to draw, as before.
+        assert_eq!(hub.icons().iter().map(|i| i.item).collect::<Vec<_>>(), [7]);
+        // On its page it stands before the name.
+        let r = hub.profile_rect(0);
+        click(&mut hub, &fonts, r.x + 20.0, r.y + r.h - 10.0);
+        assert_eq!(hub.open_profile_page(), Some(0));
+        hub.update(1.0);
+        let title = hub.title_icon_rect();
+        let [(9, [x0, _, x1, _])] = drawn(&hub)[..] else {
+            panic!("{:?}", drawn(&hub))
+        };
+        assert!((x0 - title.x * px).abs() < 1e-3 && (x1 - x0 - TITLE_ICON * px).abs() < 1e-3);
+        // Without one (none in the list, or not uploaded yet), the initial again.
+        hub.set_favicons(&[None, None]);
+        assert!(drawn(&hub).is_empty());
+    }
+
+    #[test]
     fn profiles_coming_and_going_keep_the_controls_counted() {
         let (mut hub, fonts) = hub(&[3]);
         hub.show_tab(HubTab::Profiles);
@@ -4633,6 +4703,7 @@ mod tests {
             more.push(ProfileSpec {
                 name: format!("A profile with a very long name {k}"),
                 icon_name: "None".into(),
+                favicon: None,
                 ..ProfileSpec::default()
             });
         }

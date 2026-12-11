@@ -92,6 +92,9 @@ pub struct HudExtras {
     slabs: Vec<ExtraSlab>,
     space_texts: Vec<ExtraText>,
     space_used: usize,
+    /// From which slab and which line the space look's are on its top layer, over all
+    /// the modules' words (the HUD editor's label), if any are.
+    space_top: Option<[usize; 2]>,
     /// The game's own parts that modules move and change.
     pub parts: HudParts,
     /// The sprites of the quads marked [`SPRITE_QUAD`], and how large each was drawn
@@ -119,6 +122,7 @@ impl HudExtras {
         self.used = 0;
         self.slabs.clear();
         self.space_used = 0;
+        self.space_top = None;
         self.parts = HudParts::default();
         self.sprites.clear();
         self.cooldowns.clear();
@@ -301,6 +305,19 @@ impl HudExtras {
         t.text.clear();
         let _ = t.text.write_fmt(text);
         (t.x, t.y, t.scale, t.color, t.shadow, t.at) = (x, y, 1.0, color, shadow, 0);
+    }
+
+    /// The slabs and lines in the space look from here on are on its top layer: over
+    /// all the words before them, not under the HUD's own parts.
+    pub fn begin_space_top(&mut self) {
+        self.space_top
+            .get_or_insert([self.slabs.len(), self.space_used]);
+    }
+
+    /// From which slab and which line the space look's are on its top layer.
+    pub fn space_top(&self) -> [usize; 2] {
+        self.space_top
+            .unwrap_or([self.slabs.len(), self.space_used])
     }
 
     pub fn slabs(&self) -> &[ExtraSlab] {

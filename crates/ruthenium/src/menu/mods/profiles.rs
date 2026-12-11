@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ruthenium_gpu::{Arrival, TextureDesc, TextureId};
 use ruthenium_mods::Profile;
 use ruthenium_mods::profile::{
     NAME_MAX, file_stem, item_id_clean, servers_from_line, servers_line, text_clean, unique_name,
 };
+use ruthenium_net::server_list::ServerList;
 use ruthenium_render::{MenuItem, Renderer};
 use ruthenium_sim::item::{Items, Stack};
 use ruthenium_ui::modern::hub::{ProfileAction, ProfileSpec};
@@ -30,6 +32,85 @@ pub fn profile_stem_ok(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The favicons Ruthenium Options shows for profiles without an item for their icon
+/// ([`Menu::want_favicons`]): each made into a texture once, however many profiles show
+/// it, and let go when no profile does or the window closes.
+#[derive(Debug, Default)]
+pub(super) struct Favicons {
+    /// Each profile's (PNG), in the slabs' order.
+    wanted: Vec<Option<Arc<[u8]>>>,
+    /// The textures made of them, by their PNG (none: it is not a favicon).
+    made: Vec<(Arc<[u8]>, Option<TextureId>)>,
+    /// What the window was given last.
+    shown: Option<Vec<Option<u32>>>,
+}
+
+impl Favicons {
+    /// The profiles want these now (the window is given them again).
+    pub fn want(&mut self, wanted: Vec<Option<Vec<u8>>>) {
+        self.wanted = wanted.into_iter().map(|w| w.map(Arc::from)).collect();
+        self.shown = None;
+    }
+
+    /// Makes the textures wanted and lets the others go; the texture index each profile
+    /// shows, when that changed since the window was given it.
+    pub fn frame(&mut self, renderer: &mut Renderer) -> Option<Vec<Option<u32>>> {
+        let wanted = &self.wanted;
+        self.made.retain(|(png, texture)| {
+            let keep = wanted.iter().flatten().any(|w| w == png);
+            if !keep && let Some(t) = texture {
+                renderer.destroy_texture(*t);
+            }
+            keep
+        });
+        for png in wanted.iter().flatten() {
+            if self.made.iter().any(|(p, _)| p == png) {
+                continue;
+            }
+            let Some(rgba) = crate::servers::decode_icon(png) else {
+                self.made.push((png.clone(), None));
+                continue;
+            };
+            match renderer.create_texture(TextureDesc::rgba8(64, 64), &[&rgba], Arrival::NextFrame)
+            {
+                Ok(t) => self.made.push((png.clone(), Some(t))),
+                // (Again next frame.)
+                Err(e) if e.try_again() => {}
+                Err(e) => {
+                    eprintln!("[ruthenium] profile favicon upload: {e}");
+                    self.made.push((png.clone(), None));
+                }
+            }
+        }
+        let shown: Vec<Option<u32>> = wanted
+            .iter()
+            .map(|w| {
+                let w = w.as_ref()?;
+                let (_, texture) = self.made.iter().find(|(p, _)| p == w)?;
+                texture
+                    .filter(|t| renderer.texture_ready(*t))
+                    .map(|t| t.index())
+            })
+            .collect();
+        if self.shown.as_ref() == Some(&shown) {
+            return None;
+        }
+        self.shown = Some(shown.clone());
+        Some(shown)
+    }
+
+    /// Lets every texture go (the window closed).
+    pub fn forget(&mut self, renderer: &mut Renderer) {
+        for (_, texture) in self.made.drain(..) {
+            if let Some(t) = texture {
+                renderer.destroy_texture(t);
+            }
+        }
+        self.wanted.clear();
+        self.shown = None;
+    }
 }
 
 /// A profile found in the folder.
@@ -295,6 +376,7 @@ impl Menu {
                     name: l.profile.name.clone(),
                     icon,
                     icon_name,
+                    favicon: None,
                     servers: servers_line(&l.profile.servers),
                     chosen: l.stem == m.chosen,
                     in_use: l.stem == m.stem,
@@ -337,11 +419,49 @@ impl Menu {
         }
     }
 
+    /// Each profile without an item for its icon shows the favicon of (the first of) its
+    /// servers that the server list keeps, in the Profiles tab's order.
+    pub(super) fn want_favicons(&mut self) {
+        let listed = self.profiles_listed();
+        let wants = |l: &Listed| l.profile.icon.is_none() && !l.profile.servers.is_empty();
+        let loaded;
+        let list = match (&self.servers, &self.servers_path) {
+            (Some(s), _) => Some(&s.list),
+            (None, Some(path)) if listed.iter().any(wants) => {
+                loaded = ServerList::load(path);
+                Some(&loaded)
+            }
+            _ => None,
+        };
+        let wanted = listed
+            .iter()
+            .map(|l| {
+                let list = list.filter(|_| wants(l))?;
+                crate::servers::profile_favicon(list, &l.profile.servers)
+            })
+            .collect();
+        self.mods.favicons.want(wanted);
+    }
+
+    /// The favicons made for Ruthenium Options while it is open (and let go when it
+    /// closes), given to it as they come.
+    pub(super) fn profile_favicons_frame(&mut self, renderer: &mut Renderer) {
+        let m = &mut self.mods;
+        let Some(hub) = &mut m.hub else {
+            m.favicons.forget(renderer);
+            return;
+        };
+        if let Some(shown) = m.favicons.frame(renderer) {
+            hub.set_favicons(&shown);
+        }
+    }
+
     /// Ruthenium Options shows the profiles as they are now (and the modules of the one
     /// in use).
     fn refresh_profiles(&mut self) {
         let (specs, stems) = self.profile_specs();
         self.mods.listed = stems;
+        self.want_favicons();
         let held = self.held_item();
         let modules = self.hub_spec().modules;
         if let Some(hub) = &mut self.mods.hub {

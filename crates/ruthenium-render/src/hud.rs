@@ -435,6 +435,9 @@ pub(crate) enum HudPart {
 struct SpaceLayer {
     shapes: Vec<ruthenium_ui::modern::Shape>,
     glyphs: Vec<ruthenium_ui::text::GlyphQuad>,
+    /// Its top layer, over the words (the HUD editor's label).
+    top_shapes: Vec<ruthenium_ui::modern::Shape>,
+    top_glyphs: Vec<ruthenium_ui::text::GlyphQuad>,
     atlas: Option<TextureId>,
 }
 
@@ -442,6 +445,8 @@ impl SpaceLayer {
     fn clear(&mut self) {
         self.shapes.clear();
         self.glyphs.clear();
+        self.top_shapes.clear();
+        self.top_glyphs.clear();
     }
 }
 
@@ -919,20 +924,22 @@ impl Hud {
         &mut self.extras
     }
 
-    /// The next frame's modules in the space look: `shapes` (their slabs) go under the
-    /// HUD's own parts, `glyphs` (their words, from the glyph atlas texture `atlas`) over
-    /// all of the HUD; both under a container screen. In window pixels.
+    /// The next frame's modules in the space look: `shapes[0]` (their slabs) go under the
+    /// HUD's own parts, `glyphs[0]` (their words, from the glyph atlas texture `atlas`)
+    /// over all of the HUD, and the top layer's `shapes[1]` then `glyphs[1]` over those;
+    /// all under a container screen. In window pixels.
     pub fn set_space(
         &mut self,
-        shapes: &[ruthenium_ui::modern::Shape],
-        glyphs: &[ruthenium_ui::text::GlyphQuad],
+        shapes: [&[ruthenium_ui::modern::Shape]; 2],
+        glyphs: [&[ruthenium_ui::text::GlyphQuad]; 2],
         atlas: TextureId,
     ) {
         let next = &mut self.space_next;
-        next.shapes.clear();
-        next.shapes.extend_from_slice(shapes);
-        next.glyphs.clear();
-        next.glyphs.extend_from_slice(glyphs);
+        next.clear();
+        next.shapes.extend_from_slice(shapes[0]);
+        next.glyphs.extend_from_slice(glyphs[0]);
+        next.top_shapes.extend_from_slice(shapes[1]);
+        next.top_glyphs.extend_from_slice(glyphs[1]);
         next.atlas = Some(atlas);
     }
 
@@ -1304,6 +1311,7 @@ impl Hud {
         self.space_next.clear();
         if !self.space.atlas.is_some_and(|a| textures.is_ready(a)) {
             self.space.glyphs.clear();
+            self.space.top_glyphs.clear();
         }
         let Some((_, sprites)) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0)) else {
             self.extras.clear();
@@ -1704,17 +1712,25 @@ impl Hud {
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
             quads(pass, frame_data, PipelineId::WorldGui, &self.over);
-            // The space look's words over all of the HUD.
-            // SAFETY: as the quads'; their atlas has arrived (see `gather`).
+            // The space look's words over all of the HUD, and its top layer over them.
+            // SAFETY: as the quads'; their atlas has arrived (see `gather`), the slabs
+            // sample no texture.
             unsafe {
-                crate::draw_glyphs(
-                    pass,
-                    frame_data,
-                    size,
-                    &self.space.glyphs,
-                    self.space.atlas.map_or(0, TextureId::index),
-                    PipelineId::WorldText.index(),
-                );
+                let atlas = self.space.atlas.map_or(0, TextureId::index);
+                let text = PipelineId::WorldText.index();
+                crate::draw_glyphs(pass, frame_data, size, &self.space.glyphs, atlas, text);
+                if !self.space.top_shapes.is_empty() || !self.space.top_glyphs.is_empty() {
+                    crate::draw_shapes(
+                        pass,
+                        frame_data,
+                        size,
+                        &self.space.top_shapes,
+                        None,
+                        [1.0; 2],
+                        PipelineId::WorldShape.index(),
+                    );
+                    crate::draw_glyphs(pass, frame_data, size, &self.space.top_glyphs, atlas, text);
+                }
             }
             // A container screen over all of the HUD, its items over its own quads.
             if let Some(s) = self.screen.as_mut().filter(|s| s.shown) {

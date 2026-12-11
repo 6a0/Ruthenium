@@ -2121,12 +2121,14 @@ impl Renderer {
     }
 
     /// The modules in Ruthenium's space look over the next frame's HUD, in window
-    /// pixels: `shapes` (their slabs) under the HUD's own parts, `glyphs` (their words,
-    /// from the menus' glyph atlas texture `atlas`) over them. Drawn in that frame alone.
+    /// pixels: `shapes[0]` (their slabs) under the HUD's own parts, `glyphs[0]` (their
+    /// words, from the menus' glyph atlas texture `atlas`) over them, and the top layer
+    /// (`shapes[1]`, then `glyphs[1]`: the HUD editor's label) over those. Drawn in that
+    /// frame alone.
     pub fn hud_space(
         &mut self,
-        shapes: &[ruthenium_ui::modern::Shape],
-        glyphs: &[ruthenium_ui::text::GlyphQuad],
+        shapes: [&[ruthenium_ui::modern::Shape]; 2],
+        glyphs: [&[ruthenium_ui::text::GlyphQuad]; 2],
         atlas: TextureId,
     ) {
         if let Some(hud) = self.hud.as_mut() {

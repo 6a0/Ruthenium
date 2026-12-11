@@ -611,6 +611,19 @@ pub fn listed_icon(
         })
 }
 
+/// The favicon (PNG) of a HUD profile that lists `patterns` and has no item for its
+/// icon: the first of its servers' that the list keeps, each pattern in its order
+/// looked for among the entries (shown ones before hidden ones, as [`listed_icon`]).
+pub fn profile_favicon(list: &ServerList, patterns: &[String]) -> Option<Vec<u8>> {
+    patterns.iter().find_map(|pattern| {
+        list.servers
+            .iter()
+            .chain(&list.hidden)
+            .filter(|e| ruthenium_mods::profile::server_matches(pattern, &e.ip))
+            .find_map(|e| e.icon.clone())
+    })
+}
+
 /// Whether `ip` would parse to a real address (the Done and Join buttons).
 pub fn valid_address(ip: &str) -> bool {
     ServerAddress::is_valid(ip)
@@ -672,6 +685,44 @@ mod tests {
             listed_icon(None, Some(&path), "x", "mc.example.org:25570").unwrap(),
             b"port"
         );
+    }
+
+    #[test]
+    fn a_profile_shows_the_favicon_of_the_first_of_its_servers_the_list_has() {
+        let with = |name: &str, ip: &str, icon: &[u8]| ServerEntry {
+            icon: Some(icon.to_vec()),
+            ..ServerEntry::new(name, ip)
+        };
+        let list = ServerList {
+            servers: vec![
+                ServerEntry::new("Bare", "bare.example.org"),
+                with("Hub", "hub.example.net", b"hub"),
+                with("Lobby", "lobby.example.net", b"lobby"),
+                with("Other Port", "mc.example.org:25570", b"port"),
+            ],
+            hidden: vec![with("Minecraft Server", "hidden.example.org", b"hidden")],
+        };
+        let favicon = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            profile_favicon(&list, &patterns)
+        };
+        // The first pattern's entry, though a later one's comes earlier in the list.
+        assert_eq!(
+            favicon(&["lobby.example.net", "hub.example.net"]).unwrap(),
+            b"lobby"
+        );
+        // A domain takes the first entry under it that has an icon.
+        assert_eq!(favicon(&["*.example.net"]).unwrap(), b"hub");
+        // A server the list keeps without one (or not at all) lets the next pattern
+        // speak; hidden entries count; a port must agree.
+        assert_eq!(
+            favicon(&["bare.example.org", "x.org", "hidden.example.org"]).unwrap(),
+            b"hidden"
+        );
+        assert_eq!(favicon(&["mc.example.org:25570"]).unwrap(), b"port");
+        assert_eq!(favicon(&["mc.example.org:25565"]), None);
+        assert_eq!(favicon(&["bare.example.org"]), None);
+        assert_eq!(favicon(&[]), None);
     }
 
     #[test]

@@ -26,7 +26,7 @@
 use ruthenium_ui::hud::HudExtras;
 
 use crate::layout::{Layout, Placed};
-use crate::module::{MODULES, Measure};
+use crate::module::{MODULES, Measure, SPACE_RADIUS};
 use crate::place::{Placement, Rect, SCALE_MIN, clamp_scale};
 use crate::profile::{ModuleState, Profile};
 use crate::snap::{Guide, snap};
@@ -174,6 +174,9 @@ const MARQUEE_FILL: u32 = 0x1CD1_DEFF;
 const LABEL: u32 = 0xFFFF_FFFF;
 const LABEL_FAINT: u32 = 0xFFAA_AAAA;
 const LABEL_GROUND: u32 = 0xC000_0000;
+/// The label's glass in the space look: as the modules' grounds, but nearly opaque, so the
+/// faint words of a module that is off under it do not show through.
+const SPACE_LABEL_GROUND: u32 = 0xE80C_0F1C;
 const HANDLE_GROUND: u32 = 0xE01A_1E2E;
 
 /// See the module docs.
@@ -1007,8 +1010,17 @@ impl Editor {
     /// around each module (brighter under the pointer and around the selected ones), the
     /// lines a dragged one lines up with, the marquee, and the selected module's name and
     /// size (and why it does not show, if so) when it is the only one. `px` is the GUI
-    /// scale: lines are a pixel or two wide.
-    pub fn draw(&self, layout: &Layout, px: f32, measure: &dyn Measure, out: &mut HudExtras) {
+    /// scale: lines are a pixel or two wide. `space`: the label is in Ruthenium's space
+    /// look (a slab of dark glass and Nunito, which `measure` measures), as the modules
+    /// are while their Space Style is on.
+    pub fn draw(
+        &self,
+        layout: &Layout,
+        px: f32,
+        measure: &dyn Measure,
+        space: bool,
+        out: &mut HudExtras,
+    ) {
         let line = if px >= 3.0 {
             2.0 / px
         } else {
@@ -1112,16 +1124,31 @@ impl Editor {
         } else {
             (p.rect.bottom() + line + 1.0).min((layout.screen[1] - height).max(0.0))
         };
-        out.fill(x, y, x + width, y + height, LABEL_GROUND);
-        out.text(format_args!("{label}"), x + 2.0, y + 2.0, LABEL, false);
-        if let Some(reason) = reason {
-            out.text(
-                format_args!("{reason}"),
-                x + 2.0,
-                y + 11.0,
-                LABEL_FAINT,
-                false,
+        let words = |out: &mut HudExtras, text: &str, dy: f32, colour: u32| {
+            let text = format_args!("{text}");
+            if space {
+                out.space_text(text, x + 2.0, y + dy, colour, false);
+            } else {
+                out.text(text, x + 2.0, y + dy, colour, false);
+            }
+        };
+        if space {
+            // (Over the words of the modules under it, which are drawn after all slabs.)
+            out.begin_space_top();
+            out.slab(
+                x,
+                y,
+                x + width,
+                y + height,
+                SPACE_RADIUS,
+                SPACE_LABEL_GROUND,
             );
+        } else {
+            out.fill(x, y, x + width, y + height, LABEL_GROUND);
+        }
+        words(out, &label, 2.0, LABEL);
+        if let Some(reason) = reason {
+            words(out, reason, 11.0, LABEL_FAINT);
         }
     }
 }
@@ -1264,7 +1291,7 @@ mod tests {
         e.pointer_up(&p);
         // Drawn while one is selected: a square at the corner.
         let mut marks = HudExtras::new();
-        e.draw(&layout(&p), 2.0, &Sixes, &mut marks);
+        e.draw(&layout(&p), 2.0, &Sixes, false, &mut marks);
         assert!(marks.quads().iter().any(|q| q.color == HANDLE_GROUND));
     }
 
@@ -1310,7 +1337,7 @@ mod tests {
         assert_eq!((r.x, r.y), (300.0, 212.0));
         assert_eq!(e.guides.len(), 2);
         let mut marks = HudExtras::new();
-        e.draw(&layout(&p), 2.0, &Sixes, &mut marks);
+        e.draw(&layout(&p), 2.0, &Sixes, false, &mut marks);
         let guides = marks.quads().iter().filter(|q| q.color == GUIDE).count();
         assert_eq!(guides, 2);
         // Held free, it is where it is held.
@@ -1416,7 +1443,7 @@ mod tests {
         e.pointer_down([105.0, 8.0], false, &p, &l);
         e.pointer_up(&p);
         let mut marks = HudExtras::new();
-        e.draw(&l, 2.0, &Sixes, &mut marks);
+        e.draw(&l, 2.0, &Sixes, false, &mut marks);
         let fps = by_id("fps").unwrap();
         assert_eq!(fps, 0);
         // Four sides around the other, four around this one, its handle (two), and the
@@ -1428,6 +1455,30 @@ mod tests {
         assert_eq!(texts, ["FPS 150%", "Off"]);
         // No room over it at the top of the screen: under it.
         assert!(marks.texts()[0].y > l.placed[0].rect.bottom());
+        assert!(marks.slabs().is_empty() && marks.space_texts().is_empty());
+        // In the space look: the same words over a slab of glass, none in the game's font.
+        let mut space = HudExtras::new();
+        e.draw(&l, 2.0, &Sixes, true, &mut space);
+        assert_eq!(space.quads().len(), 10);
+        assert!(space.texts().is_empty());
+        let texts: Vec<(&str, f32)> = space
+            .space_texts()
+            .iter()
+            .map(|t| (t.text.as_str(), t.y))
+            .collect();
+        let y = marks.texts()[0].y;
+        assert_eq!(texts, [("FPS 150%", y), ("Off", y + 9.0)]);
+        let [slab] = space.slabs() else {
+            panic!("{:?}", space.slabs())
+        };
+        assert_eq!(
+            (slab.color, slab.radius),
+            (SPACE_LABEL_GROUND, SPACE_RADIUS)
+        );
+        assert_eq!(slab.rect[1], y - 2.0);
+        // On the top layer: over the modules' words.
+        assert_eq!(space.space_top(), [0, 0]);
+        assert_eq!(marks.space_top(), [0, 0]);
     }
 
     #[test]
@@ -1674,7 +1725,7 @@ mod tests {
         // It is drawn while it is on: a line every 8 units, 59 across and 33 down.
         let count = |e: &Editor, p: &Profile, color| {
             let mut marks = HudExtras::new();
-            e.draw(&layout(p), 2.0, &Sixes, &mut marks);
+            e.draw(&layout(p), 2.0, &Sixes, false, &mut marks);
             marks.quads().iter().filter(|q| q.color == color).count()
         };
         assert_eq!(count(&e, &p, GRID), 0);
@@ -1755,7 +1806,7 @@ mod tests {
         assert!(e.selection().is_empty() && !e.dragging());
         e.pointer_up(&p);
         let mut marks = HudExtras::new();
-        e.draw(&l, 2.0, &Sixes, &mut marks);
+        e.draw(&l, 2.0, &Sixes, false, &mut marks);
         // Only the 3 modules' outlines (4 sides each = 12 quads), never vanilla parts.
         assert_eq!(marks.quads().len(), 12);
 
@@ -1777,7 +1828,7 @@ mod tests {
         assert_eq!((r.x, r.y), (149.0, 219.0));
         assert_eq!(e.guides.len(), 2);
         let mut marks = HudExtras::new();
-        e.draw(&with_vanilla(&p, 3), 2.0, &Sixes, &mut marks);
+        e.draw(&with_vanilla(&p, 3), 2.0, &Sixes, false, &mut marks);
         assert_eq!(marks.quads().iter().filter(|q| q.color == GUIDE).count(), 2);
 
         // Middle-to-middle alignment with health (health centre x = 189.5, y = 235.5).
