@@ -17,8 +17,8 @@ use ruthenium_net::server_list::PackStatus;
 use ruthenium_protocol::nbt::Tag;
 use ruthenium_render::Renderer;
 use ruthenium_sim::session::{DownloadProgress, PackPrompt, PackToast, ResourceReload};
-use ruthenium_ui::modern::{Action, Rect};
-use ruthenium_ui::text::{TextStyle, Weight};
+use ruthenium_ui::hud::toast::SystemToastId;
+use ruthenium_ui::modern::Action;
 
 use super::{FormKind, Menu, Screen, button};
 use crate::local_packs::{LocalStack, Repository, is_vanilla, same_stack, stack_of};
@@ -31,10 +31,6 @@ pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const MAX_PROMPT_LINES: usize = 40;
 /// Message lines the prompt shows at once; the wheel scrolls the rest.
 const PROMPT_WINDOW: usize = 9;
-/// How long the warning that chat can't be verified stays (`UNSECURE_SERVER_WARNING`).
-const SECURE_TOAST_MS: u128 = 10_000;
-/// How long the toast stays after it last changed (`SystemToast`'s 5000 ms).
-const TOAST_MS: u128 = 5000;
 
 /// The menus' part of the server's packs.
 #[derive(Debug, Default)]
@@ -48,7 +44,6 @@ pub(super) struct PackState {
     pub session_number: u64,
     /// The prompt shows: whether it is over the world, and whether it is required.
     pub prompt: Option<(bool, bool)>,
-    pub toast: Option<(PackToast, Instant)>,
     /// The packs the sound and the language were last given (none: vanilla's).
     pub given: Vec<(u128, PathBuf)>,
     /// Development: every server's setting is this (`--server-packs`).
@@ -65,8 +60,6 @@ pub(super) struct PackState {
     /// The session (its number) in which a build of vanilla's own resources last
     /// failed: not tried again until the next session starts (see `reload_failed`).
     pub vanilla_failed: Option<u64>,
-    /// When a reload last failed for good: vanilla's `resourcePack.load_fail` toast.
-    pub load_failed: Option<Instant>,
     /// Reloads built and not yet put in place, oldest first: the first one's world
     /// assets wait for room in the upload ring (see [`InstallRetry`]).
     pub reload_installs: VecDeque<Built>,
@@ -97,8 +90,6 @@ pub(super) struct PackState {
     pub pressed: bool,
     /// Its icons, to be let go next frame.
     pub icons_to_free: Vec<ruthenium_gpu::TextureId>,
-    /// When dropped packs failed to be copied, and into where (`pack.copyFailure`).
-    pub copy_failed: Option<(Instant, String)>,
 }
 
 /// A reload as built, waiting its turn to be put in place.
@@ -418,7 +409,7 @@ impl Menu {
         let number = self.packs.session_number;
         self.packs.wanted.retain(|r| r.session != number);
         self.packs.prompt = None;
-        self.packs.toast = None;
+        self.system_toast_hide(SystemToastId::PackDownload);
         let max = self.packs.max_texture.unwrap_or(16384);
         if let Some(reloader) = &mut self.packs.reloader {
             reloader.cancel_session(number, max);
@@ -836,7 +827,7 @@ impl Menu {
             r.set_selected(&[]);
         }
         self.packs.local = crate::local_packs::vanilla_stack();
-        self.packs.load_failed = Some(Instant::now());
+        self.packs_load_failed_toast();
         if again {
             let mut request = Request::new(self.packs.given.clone(), 0, self.packs.local.clone());
             request.force = true;
@@ -855,7 +846,7 @@ impl Menu {
     /// starts, at most once per session, instead of every frame while they are missing.
     fn vanilla_reload_failed(&mut self) {
         self.packs.vanilla_failed = Some(self.packs.session_number);
-        self.packs.load_failed = Some(Instant::now());
+        self.packs_load_failed_toast();
         if self.session.is_some() {
             eprintln!("[ruthenium] vanilla's resources didn't build: leaving the server");
             self.leave();
@@ -867,103 +858,13 @@ impl Menu {
             .retain(|r| !(r.session == 0 && r.packs.is_empty()));
     }
 
-    /// What the toast says now: a failed reload's, else the download's.
-    pub(super) fn toast_text(&self) -> Option<(String, Option<String>)> {
-        if self.packs.load_failed.is_some() {
-            return Some(("Resource reload failed".into(), None));
-        }
-        if let Some((_, folder)) = &self.packs.copy_failed {
-            return Some(("Failed to copy packs".into(), Some(folder.clone())));
-        }
-        self.packs
-            .toast
-            .as_ref()
-            .and_then(|(t, _)| toast_lines(t))
-            .or_else(|| {
-                // `SystemToast.SystemToastId.UNSECURE_SERVER_WARNING` (10 s), under the
-                // packs' (vanilla stacks them).
-                let shown = self.secure_toast?.elapsed().as_millis() < SECURE_TOAST_MS;
-                shown.then(|| {
-                    (
-                        "Chat messages can't be verified".into(),
-                        Some(
-                            "Messages sent on this server may be modified and might not \
-                             reflect the original message"
-                                .into(),
-                        ),
-                    )
-                })
-            })
-    }
-
-    /// Drops the toast once it has been up long enough.
-    pub(super) fn expire_pack_toast(&mut self) {
-        if self
-            .packs
-            .toast
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed().as_millis() > TOAST_MS)
-        {
-            self.packs.toast = None;
-        }
-        if self
-            .packs
-            .load_failed
-            .is_some_and(|at| at.elapsed().as_millis() > TOAST_MS)
-        {
-            self.packs.load_failed = None;
-        }
-        if self
-            .packs
-            .copy_failed
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed().as_millis() > TOAST_MS)
-        {
-            self.packs.copy_failed = None;
-        }
-    }
-}
-
-/// The packs' toast (its lines, from [`Menu::toast_text`]), top right, while it is up.
-pub(super) fn draw_pack_toast(
-    lines: Option<(String, Option<String>)>,
-    scale: &ruthenium_ui::modern::UiScale,
-    fonts: &ruthenium_ui::text::Fonts,
-    atlas: Option<&ruthenium_ui::text::GlyphAtlas>,
-    shapes: &mut ruthenium_ui::modern::ShapeList,
-    text: &mut ruthenium_ui::text::TextList,
-) {
-    let (Some((title, message)), Some(atlas)) = (lines, atlas) else {
-        return;
-    };
-    {
-        let style = |size: f32, weight| TextStyle {
-            size: size * scale.px,
-            weight,
-            tracking: 0.0,
-        };
-        let title = fonts.shape(&title, style(15.0, Weight::SEMIBOLD));
-        let message = message.map(|m| fonts.shape(&m, style(14.0, Weight::REGULAR)));
-        let width = title.width.max(message.as_ref().map_or(0.0, |m| m.width)) / scale.px;
-        let h = if message.is_some() { 56.0 } else { 36.0 };
-        let r = Rect {
-            x: scale.width - width - 48.0,
-            y: 16.0,
-            w: width + 32.0,
-            h,
-        };
-        shapes.rounded(scale, r, 14.0, [0.06, 0.07, 0.12, 0.78]);
-        let x = (r.x + 16.0) * scale.px;
-        text.line(
-            atlas,
-            &title,
-            x,
-            (r.y + 23.0) * scale.px,
-            [1.0, 1.0, 1.0, 0.95],
+    /// `addResourcePackLoadFailToast` (`resourcePack.load_fail`).
+    fn packs_load_failed_toast(&mut self) {
+        self.system_toast_update(
+            SystemToastId::PackLoadFailure,
+            "Resource reload failed",
+            None,
         );
-        if let Some(m) = &message {
-            text.line(atlas, m, x, (r.y + 44.0) * scale.px, [0.85, 0.87, 1.0, 0.8]);
-        }
     }
 }
 
@@ -1118,26 +1019,76 @@ mod tests {
         assert!(m.packs.stale);
     }
 
-    /// The warning that the server's chat can't be verified shows for ten seconds, behind
-    /// the packs' toasts (vanilla's `UNSECURE_SERVER_WARNING`).
+    /// The notices are system toasts (`SystemToast`): the warning that the server's chat
+    /// can't be verified stays ten seconds and takes two slots, so a toast after it
+    /// stacks under it; the download's toast is updated in place and told to go; the
+    /// server's notices go with the session, a failed reload's stays.
     #[test]
-    fn the_unverified_chat_warning_shows_for_ten_seconds() {
+    fn the_notices_are_toasts_that_stack_and_go_with_the_session() {
         use crate::account::Accounts;
         use crate::settings::SettingsFile;
-        use std::time::Duration;
+        use ruthenium_ui::hud::toast::SystemText;
         let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
-        assert_eq!(m.toast_text(), None);
-        m.secure_toast = Some(Instant::now() - Duration::from_millis(9_900));
-        let title = m.toast_text().map(|t| t.0);
-        assert_eq!(title.as_deref(), Some("Chat messages can't be verified"));
-        m.packs.load_failed = Some(Instant::now());
-        assert_eq!(
-            m.toast_text(),
-            Some(("Resource reload failed".to_owned(), None))
+        assert!(m.toast_titles().is_empty());
+        m.system_toast(
+            SystemToastId::UnsecureServerWarning,
+            "Chat messages can't be verified",
+            Some("Messages sent on this server may be modified and might not reflect the original message"),
         );
-        m.packs.load_failed = None;
-        m.secure_toast = Some(Instant::now() - Duration::from_millis(10_001));
-        assert_eq!(m.toast_text(), None);
+        m.system_toast_update(
+            SystemToastId::PackDownload,
+            "Downloading resource pack 1/1",
+            None,
+        );
+        m.system_toast_update(
+            SystemToastId::PackDownload,
+            "Downloading resource pack 1/1",
+            Some("Progress: 50%"),
+        );
+        assert_eq!(
+            m.toast_titles(),
+            [
+                "Chat messages can't be verified",
+                "Downloading resource pack 1/1"
+            ]
+        );
+        // Placed as they are drawn at a GUI scale of 2: the warning in slots 0 and 1, the
+        // download under it.
+        let fonts = ruthenium_ui::text::Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let slots =
+            |t: &SystemText| ruthenium_ui::modern::toast::system_toast_slots(&fonts, t, 2.0);
+        let toasts = &mut m.advancements.toasts;
+        toasts.update_measured(0, 1.0, &slots);
+        toasts.update_measured(0, 1.0, &slots);
+        toasts.update_measured(600, 1.0, &slots);
+        let placed: Vec<(usize, f32)> = toasts
+            .system_toasts()
+            .iter()
+            .map(|t| (t.slot, t.portion))
+            .collect();
+        assert_eq!(placed, [(0, 1.0), (2, 1.0)]);
+        // The download is told to go; the warning stays its ten seconds.
+        m.system_toast_hide(SystemToastId::PackDownload);
+        let toasts = &mut m.advancements.toasts;
+        toasts.update_measured(601, 1.0, &slots);
+        toasts.update_measured(1202, 1.0, &slots);
+        assert_eq!(toasts.system_toasts().len(), 1);
+        toasts.update_measured(10_599, 1.0, &slots);
+        assert_eq!(toasts.system_toasts()[0].portion, 1.0);
+        toasts.update_measured(10_601, 1.0, &slots);
+        toasts.update_measured(10_901, 1.0, &slots);
+        assert_eq!(toasts.system_toasts()[0].portion, 0.75, "sliding out");
+        // A new download after one told to go is a toast of its own.
+        m.system_toast_update(
+            SystemToastId::PackDownload,
+            "Downloading resource pack 1/2",
+            None,
+        );
+        assert_eq!(m.toast_titles().len(), 2);
+        // The session ends: its notices go, a failed reload's stays.
+        m.packs_load_failed_toast();
+        m.advancement_session_over();
+        assert_eq!(m.toast_titles(), ["Resource reload failed"]);
     }
 
     /// Vanilla's own resources that fail to build are not asked for again every frame
@@ -1163,13 +1114,10 @@ mod tests {
             .filter(|_| m.vanilla_wanted(true, true, false) || m.vanilla_wanted(true, false, false))
             .count();
         assert_eq!(asked, 0, "asked again in the session it failed in");
-        assert_eq!(
-            m.toast_text(),
-            Some(("Resource reload failed".to_owned(), None))
-        );
-        m.packs.load_failed = Some(Instant::now() - std::time::Duration::from_millis(6000));
-        m.expire_pack_toast();
-        assert_eq!(m.toast_text(), None);
+        assert_eq!(m.toast_titles(), ["Resource reload failed"]);
+        // Once more: the toast showing says it again (`addOrUpdate`).
+        m.vanilla_reload_failed();
+        assert_eq!(m.toast_titles(), ["Resource reload failed"]);
         // The next session tries once more.
         m.packs.session_number = 4;
         assert!(m.vanilla_wanted(true, true, false));
@@ -1243,10 +1191,7 @@ mod tests {
         m.packs.wanted.clear();
         m.local_packs_failed(true);
         assert!(m.settings.settings.resource_packs.packs.is_empty());
-        assert_eq!(
-            m.toast_text(),
-            Some(("Resource reload failed".to_owned(), None))
-        );
+        assert_eq!(m.toast_titles(), ["Resource reload failed"]);
         let [r] = m.packs.wanted.as_slice() else {
             panic!("{:?}", m.packs.wanted)
         };

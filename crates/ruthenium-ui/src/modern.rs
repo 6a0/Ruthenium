@@ -23,6 +23,7 @@ pub mod search;
 pub mod servers;
 pub mod settings;
 pub mod symbol;
+pub mod toast;
 pub mod transition;
 
 pub use accounts::{AccountView, AccountsScreen};

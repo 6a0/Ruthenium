@@ -42,6 +42,7 @@ use ruthenium_ui::text::{
 };
 
 use ruthenium_ui::face::Face;
+use ruthenium_ui::hud::toast::SystemToastId;
 
 use ruthenium_net::connection::Stage as NetStage;
 use ruthenium_sim::chat_abilities::ChatAbilities;
@@ -574,8 +575,6 @@ pub struct Menu {
     language_screen: Option<Box<ruthenium_ui::modern::LanguageScreen>>,
     /// The game's language the menus last took in (`Joiner::language_generation`).
     language_seen: u64,
-    /// When the server's warning that chat can't be verified came (its toast's start).
-    secure_toast: Option<Instant>,
     /// The server's dialogs showing, and their input.
     dialogs: dialog::Dialogs,
     books: book::Books,
@@ -802,7 +801,6 @@ impl Menu {
             packs: packs::PackState::default(),
             language_screen: None,
             language_seen: 0,
-            secure_toast: None,
             dialogs: dialog::Dialogs::default(),
             books: book::Books::default(),
             advancements: advancements::Advancements::default(),
@@ -1782,13 +1780,22 @@ impl Menu {
                     }
                 }
                 SessionEvent::PackStatus(s) => self.pack_status_changed(s),
-                SessionEvent::UnsecureServer => self.secure_toast = Some(Instant::now()),
-                SessionEvent::PackToast(t) => {
-                    self.packs.toast = match t {
-                        ruthenium_sim::session::PackToast::Hide => None,
-                        t => Some((t, Instant::now())),
-                    };
-                }
+                SessionEvent::UnsecureServer => self.system_toast(
+                    SystemToastId::UnsecureServerWarning,
+                    "Chat messages can't be verified",
+                    Some(
+                        "Messages sent on this server may be modified and might not reflect \
+                         the original message",
+                    ),
+                ),
+                SessionEvent::PackToast(t) => match toast_lines(&t) {
+                    Some((title, message)) => self.system_toast_update(
+                        SystemToastId::PackDownload,
+                        &title,
+                        message.as_deref(),
+                    ),
+                    None => self.system_toast_hide(SystemToastId::PackDownload),
+                },
                 // (Also once the session is over: the client goes back to vanilla's.)
                 SessionEvent::ReloadResources(r) => self.reload_asked(r),
                 SessionEvent::ContainerOpened if !self.leaving => self.container_opened(),
@@ -3718,7 +3725,6 @@ impl Menu {
         let scale = self.layout(pixel_size);
         self.poll_session();
         self.check_pack_prompt();
-        self.expire_pack_toast();
         let now_playing = self.now_playing_frame();
         // The chat screen, as the HUD draws it.
         let shown = renderer.chat_shown();
@@ -3997,14 +4003,21 @@ impl Menu {
                 form.draw(&mut self.shapes, &mut self.text, atlas);
             }
         }
-        packs::draw_pack_toast(
-            self.toast_text(),
-            &scale,
-            &self.fonts,
-            atlas,
-            &mut self.shapes,
-            &mut self.text,
-        );
+        // The system toasts, where the toast manager has them.
+        if let Some(atlas) = atlas
+            && self.hud
+        {
+            let gui = self.gui_scale_for(pixel_size).scale as f32;
+            ruthenium_ui::modern::toast::draw_system_toasts(
+                &self.advancements.toasts.system_toasts(),
+                &scale,
+                gui,
+                &self.fonts,
+                atlas,
+                &mut self.shapes,
+                &mut self.text,
+            );
+        }
         if let (Some((title, portion, note, top)), Some(atlas)) = (&now_playing, atlas) {
             now_playing::draw(
                 (title, *portion, *note, *top),

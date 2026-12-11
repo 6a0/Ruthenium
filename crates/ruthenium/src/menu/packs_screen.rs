@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ruthenium_gpu::{Arrival, TextureDesc, TextureId};
 use ruthenium_protocol::text::{Lang, StyledText};
 use ruthenium_render::Renderer;
+use ruthenium_ui::hud::toast::SystemToastId;
 use ruthenium_ui::modern::{
     Action, FormScreen, FormSpec, Key, Moves, PackRowView, PacksEvent, PacksKey, PacksScreen, Rect,
     SettingsEvent, Side, UiScale,
@@ -645,7 +646,12 @@ impl Menu {
             let _ = std::fs::create_dir_all(&folder);
             if !local_packs::copy_packs(&packs, &folder) {
                 // (`SystemToast.onPackCopyFailure`.)
-                self.packs.copy_failed = Some((Instant::now(), folder.display().to_string()));
+                let folder = folder.display().to_string();
+                self.system_toast(
+                    SystemToastId::PackCopyFailure,
+                    "Failed to copy packs",
+                    Some(&folder),
+                );
             }
             self.packs_reload_lists();
         }

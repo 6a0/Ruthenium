@@ -1,8 +1,12 @@
 //! Vanilla's toasts (`ToastManager`, ToastManager.java:23-272): up to five slots of 32
 //! units down the right edge, each toast sliding in, staying, and sliding out again,
-//! the rest waiting their turn. Two kinds so far: `AdvancementToast` (an advancement
-//! done) and `RecipeToast` (recipes unlocked). The music's "now playing" toast and the
-//! server pack's toast are Ruthenium's own and are drawn elsewhere.
+//! the rest waiting their turn: `AdvancementToast` (an advancement done),
+//! `RecipeToast` (recipes unlocked) and `SystemToast` (a notice: chat that can't be
+//! verified, a server pack's download, packs that failed). A system toast keeps
+//! vanilla's places and times but is drawn by the client as a glass slab
+//! ([`ToastManager::system_toasts`], `modern::toast`), so it shows on the menus too,
+//! before the game's own pictures are loaded. The music's "now playing" toast is drawn
+//! elsewhere.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
@@ -66,6 +70,56 @@ impl Visibility {
     }
 }
 
+/// `SystemToast.SystemToastId`: which notice a system toast is (one of each at a time,
+/// for `addOrUpdate`), and how long it stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SystemToastId {
+    /// `PACK_LOAD_FAILURE`: a reload of the resources failed.
+    PackLoadFailure,
+    /// `PACK_COPY_FAILURE`: packs dropped on the window weren't copied.
+    PackCopyFailure,
+    /// The server packs' download (`DownloadedPackSource.createDownloadNotifier`'s own
+    /// id).
+    PackDownload,
+    /// `UNSECURE_SERVER_WARNING`: the server's chat can't be verified.
+    UnsecureServerWarning,
+}
+
+impl SystemToastId {
+    /// Whether it is about the server, and goes when its session does.
+    fn of_session(self) -> bool {
+        matches!(
+            self,
+            SystemToastId::PackDownload | SystemToastId::UnsecureServerWarning
+        )
+    }
+
+    /// `SystemToastId.displayTime`.
+    pub fn display_ms(self) -> f64 {
+        match self {
+            SystemToastId::UnsecureServerWarning => 10_000.0,
+            _ => 5000.0,
+        }
+    }
+}
+
+/// What a system toast says: its title and the line under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemText {
+    pub title: String,
+    pub message: Option<String>,
+}
+
+/// A system toast where it shows ([`ToastManager::system_toasts`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShownSystemToast<'a> {
+    pub text: &'a SystemText,
+    /// Its first slot (of [`TOAST_SLOTS`], each [`TOAST_HEIGHT`] units).
+    pub slot: usize,
+    /// How much of it is in view: 0 out, 1 in (eased as the others slide).
+    pub portion: f32,
+}
+
 /// One toast: what it shows, and what it wants.
 #[derive(Debug, Clone)]
 enum Toast {
@@ -81,6 +135,15 @@ enum Toast {
         changed: bool,
         wanted: Visibility,
         shown: usize,
+    },
+    /// `SystemToast`.
+    System {
+        id: SystemToastId,
+        text: SystemText,
+        last_changed: i64,
+        changed: bool,
+        force_hide: bool,
+        wanted: Visibility,
     },
 }
 
@@ -118,12 +181,40 @@ impl Toast {
                 let each = (TOAST_DISPLAY_MS * multiplier / n as f64).max(1.0);
                 *shown = ((fully_visible_for as f64 / each) as i64 % n as i64) as usize;
             }
+            // SystemToast.java:65-74.
+            Toast::System {
+                id,
+                last_changed,
+                changed,
+                force_hide,
+                wanted,
+                ..
+            } => {
+                if *changed {
+                    *last_changed = fully_visible_for;
+                    *changed = false;
+                }
+                let stayed = (fully_visible_for - *last_changed) as f64;
+                *wanted = if !*force_hide && stayed < id.display_ms() * multiplier {
+                    Visibility::Show
+                } else {
+                    Visibility::Hide
+                };
+            }
         }
+    }
+
+    /// A system toast with this id that still wants to show (`getToast`; one told to
+    /// hide is on its way out, and a new one of the id is another toast).
+    fn is_system(&self, of: SystemToastId) -> bool {
+        matches!(self, Toast::System { id, force_hide: false, .. } if *id == of)
     }
 
     fn wanted(&self) -> Visibility {
         match self {
-            Toast::Advancement { wanted, .. } | Toast::Recipe { wanted, .. } => *wanted,
+            Toast::Advancement { wanted, .. }
+            | Toast::Recipe { wanted, .. }
+            | Toast::System { wanted, .. } => *wanted,
         }
     }
 
@@ -289,7 +380,91 @@ impl ToastManager {
         }
     }
 
-    /// `clear` (`Hud.onDisconnected`).
+    /// `SystemToast.add`: a new toast, even if one of the id shows.
+    pub fn add_system(&mut self, id: SystemToastId, text: SystemText) {
+        self.queued.push_back(Toast::System {
+            id,
+            text,
+            last_changed: 0,
+            changed: false,
+            force_hide: false,
+            wanted: Visibility::Hide,
+        });
+    }
+
+    /// `SystemToast.addOrUpdate`: the toast of the id showing or waiting says this now
+    /// and stays its time again from now (`reset`), else a new one.
+    pub fn add_or_update_system(&mut self, id: SystemToastId, new: SystemText) {
+        match self.system_mut(id) {
+            Some(Toast::System { text, changed, .. }) => {
+                *text = new;
+                *changed = true;
+            }
+            _ => self.add_system(id, new),
+        }
+    }
+
+    /// `SystemToast.forceHide`: the toast of the id goes.
+    pub fn hide_system(&mut self, id: SystemToastId) {
+        if let Some(Toast::System { force_hide, .. }) = self.system_mut(id) {
+            *force_hide = true;
+        }
+    }
+
+    /// `getToast(SystemToast.class, id)`: the visible first, then the waiting.
+    fn system_mut(&mut self, id: SystemToastId) -> Option<&mut Toast> {
+        self.visible
+            .iter_mut()
+            .map(|i| &mut i.toast)
+            .chain(self.queued.iter_mut())
+            .find(|t| t.is_system(id))
+    }
+
+    /// The system toasts in view, for the client to draw.
+    pub fn system_toasts(&self) -> Vec<ShownSystemToast<'_>> {
+        self.visible
+            .iter()
+            .filter(|t| !t.finished)
+            .filter_map(|t| match &t.toast {
+                Toast::System { text, .. } => Some(ShownSystemToast {
+                    text,
+                    slot: t.slot,
+                    portion: t.visible_portion,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What every system toast showing or waiting says (tests).
+    pub fn system_texts(&self) -> Vec<(SystemToastId, &SystemText)> {
+        self.visible
+            .iter()
+            .map(|i| &i.toast)
+            .chain(self.queued.iter())
+            .filter_map(|t| match t {
+                Toast::System { id, text, .. } => Some((*id, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `clear` when a session ends (`Hud.onDisconnected`), but for the notices that
+    /// are not the server's (packs that failed): vanilla raises the failed reload's
+    /// after it clears, and here the session's end can be heard a frame after it.
+    pub fn clear_session(&mut self) {
+        let keep = |t: &Toast| matches!(t, Toast::System { id, .. } if !id.of_session());
+        self.queued.retain(keep);
+        self.visible.retain(|i| keep(&i.toast));
+        self.occupied = [false; TOAST_SLOTS];
+        for i in &self.visible {
+            for s in &mut self.occupied[i.slot..i.slot + i.slots] {
+                *s = true;
+            }
+        }
+    }
+
+    /// `clear`.
     pub fn clear(&mut self) {
         self.occupied = [false; TOAST_SLOTS];
         self.visible.clear();
@@ -324,10 +499,21 @@ impl ToastManager {
         None
     }
 
+    /// [`Self::update_measured`] with each system toast one slot tall.
+    pub fn update(&mut self, now: i64, multiplier: f64) -> Vec<ToastSound> {
+        self.update_measured(now, multiplier, &|_| 1)
+    }
+
     /// `update` (each frame, `Gui.update`) at `now` ms: the toasts slide and come and
     /// go; what comes back is the sounds to play, in order. `multiplier` is the
-    /// Notification Time option.
-    pub fn update(&mut self, now: i64, multiplier: f64) -> Vec<ToastSound> {
+    /// Notification Time option; `slots_of` says how many slots a system toast takes
+    /// as it would be drawn now (`occcupiedSlotCount`, taken when it is placed).
+    pub fn update_measured(
+        &mut self,
+        now: i64,
+        multiplier: f64,
+        slots_of: &dyn Fn(&SystemText) -> usize,
+    ) -> Vec<ToastSound> {
         let mut sounds = Vec::new();
         let mut changed_sound = false;
         let occupied = &mut self.occupied;
@@ -351,8 +537,12 @@ impl ToastManager {
             let mut played = Vec::new();
             let mut left = VecDeque::new();
             while let Some(toast) = self.queued.pop_front() {
-                // `occcupiedSlotCount`: every toast here is one slot tall.
-                let n = 1;
+                // `occcupiedSlotCount`: a system toast's from its lines (at most every
+                // slot: vanilla's taller one would wait for ever), the others one.
+                let n = match &toast {
+                    Toast::System { text, .. } => slots_of(text).clamp(1, TOAST_SLOTS),
+                    _ => 1,
+                };
                 let Some(slot) = self.free_run(n) else {
                     left.push_back(toast);
                     continue;
@@ -391,7 +581,8 @@ impl ToastManager {
     /// already (drawn last, `Gui.extractRenderState`), on a screen `size` large. The
     /// caller leaves it out while the HUD is hidden.
     pub fn draw(&mut self, layers: &mut DialogLayers, cx: &ToastDrawContext<'_>, size: [i32; 2]) {
-        if self.visible.is_empty() {
+        let drawn = |t: &&Instance| !t.finished && !matches!(t.toast, Toast::System { .. });
+        if !self.visible.iter().any(|t| drawn(&t)) {
             return;
         }
         self.memory.begin();
@@ -401,10 +592,7 @@ impl ToastManager {
         }
         let width = layers.size[0];
         let sprites = &cx.sprites.advancement;
-        for t in &self.visible {
-            if t.finished {
-                continue;
-            }
+        for t in self.visible.iter().filter(drawn) {
             let (x, y) = (
                 toast_x(width, t.visible_portion),
                 t.slot as i32 * TOAST_HEIGHT,
@@ -522,6 +710,8 @@ impl ToastManager {
                         }
                     }
                 }
+                // (Drawn by the client: `system_toasts`.)
+                Toast::System { .. } => {}
             }
         }
     }
@@ -616,6 +806,83 @@ mod tests {
         assert!(m.queued.is_empty());
         m.clear();
         assert!(m.is_empty() && m.free_slots() == TOAST_SLOTS);
+    }
+
+    fn system(title: &str) -> SystemText {
+        SystemText {
+            title: title.into(),
+            message: None,
+        }
+    }
+
+    /// `SystemToast`: it stays its id's time from when it last changed; `addOrUpdate`
+    /// changes the one showing and starts its stay again, `add` makes another;
+    /// `forceHide` sends it out, and the id's next is a new toast; it takes the slots
+    /// its lines need, and the toasts after it stack under it.
+    #[test]
+    fn system_toasts_stay_their_time_change_in_place_and_take_their_slots() {
+        let mut m = ToastManager::default();
+        let tall = |t: &SystemText| if t.title == "tall" { 2 } else { 1 };
+        m.add_system(SystemToastId::UnsecureServerWarning, system("tall"));
+        m.add_advancement(display(AdvancementType::Task));
+        m.update_measured(0, 1.0, &tall);
+        assert_eq!(m.update_measured(0, 1.0, &tall), [ToastSound::In]);
+        let slots: Vec<(usize, usize)> = m.visible.iter().map(|t| (t.slot, t.slots)).collect();
+        assert_eq!(slots, [(0, 2), (2, 1)]);
+        m.update_measured(600, 1.0, &tall);
+        // Ten seconds for the warning; the advancement's five are over first.
+        m.update_measured(5600, 1.0, &tall);
+        m.update_measured(6201, 1.0, &tall);
+        assert_eq!(m.visible.len(), 1);
+        assert_eq!(m.system_toasts()[0].portion, 1.0);
+        m.update_measured(10_599, 1.0, &tall);
+        assert_eq!(m.system_toasts()[0].portion, 1.0);
+        assert_eq!(m.update_measured(10_600, 1.0, &tall), [ToastSound::Out]);
+
+        let mut m = ToastManager::default();
+        let id = SystemToastId::PackDownload;
+        m.add_or_update_system(id, system("1/2"));
+        m.add_or_update_system(id, system("2/2"));
+        assert_eq!(m.system_texts(), [(id, &system("2/2"))]);
+        m.update(0, 1.0);
+        m.update(0, 1.0);
+        m.update(600, 1.0);
+        // Changed at 4000 ms in full view: five seconds more from there.
+        m.update(4600, 1.0);
+        m.add_or_update_system(id, system("failed"));
+        m.update(4601, 1.0);
+        assert_eq!(m.update(9599, 1.0), []);
+        assert_eq!(m.update(9601, 1.0), [ToastSound::Out]);
+        // Told to go: out at once, and a new one of the id is another toast.
+        let mut m = ToastManager::default();
+        m.add_or_update_system(id, system("a"));
+        m.update(0, 1.0);
+        m.update(0, 1.0);
+        m.hide_system(id);
+        assert_eq!(m.update(1, 1.0), [ToastSound::Out]);
+        m.add_or_update_system(id, system("b"));
+        assert_eq!(m.system_texts().len(), 2);
+        // `add` makes another even while one shows.
+        m.add_system(SystemToastId::PackCopyFailure, system("c"));
+        m.add_system(SystemToastId::PackCopyFailure, system("c"));
+        assert_eq!(m.system_texts().len(), 4);
+        // The session's end takes the server's notices and keeps the rest, in their slots.
+        m.add_or_update_system(SystemToastId::PackLoadFailure, system("d"));
+        m.add_advancement(display(AdvancementType::Goal));
+        m.update(2, 1.0);
+        m.clear_session();
+        let kept: Vec<&str> = m
+            .system_texts()
+            .iter()
+            .map(|(_, t)| t.title.as_str())
+            .collect();
+        assert_eq!(kept, ["c", "c", "d"]);
+        assert_eq!(m.free_slots(), TOAST_SLOTS - m.visible.len());
+        assert!(
+            m.visible
+                .iter()
+                .all(|t| matches!(t.toast, Toast::System { .. }))
+        );
     }
 
     /// `RecipeToast.addOrUpdate`: a second recipe joins the toast that shows and starts

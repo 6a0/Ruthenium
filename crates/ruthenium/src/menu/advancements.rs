@@ -9,7 +9,10 @@ use ruthenium_ui::hud::advancements::{
     AdvancementDrawContext, AdvancementOutcome, AdvancementTabChoice, AdvancementsScreen,
 };
 use ruthenium_ui::hud::dialog::UiEvent;
-use ruthenium_ui::hud::toast::{ToastDrawContext, ToastManager, ToastSound};
+use ruthenium_ui::hud::toast::{
+    SystemText, SystemToastId, ToastDrawContext, ToastManager, ToastSound,
+};
+use ruthenium_ui::modern::toast::system_toast_slots;
 
 use super::chat::ExitReason;
 use super::{Menu, Screen};
@@ -90,12 +93,52 @@ impl Menu {
     }
 
     /// The session ended: the screen, the selected tab and the toasts go
-    /// (`Hud.onDisconnected`: `toastManager().clear()`).
+    /// (`Hud.onDisconnected`: `toastManager().clear()`), but a failed reload's notice.
     pub(super) fn advancement_session_over(&mut self) {
         self.advancements.screen = None;
         self.advancements.queued.clear();
         self.advancements.choice = AdvancementTabChoice::default();
-        self.advancements.toasts.clear();
+        self.advancements.toasts.clear_session();
+    }
+
+    /// A system toast (`SystemToast.add`), whatever `--advancements` says.
+    pub(super) fn system_toast(&mut self, id: SystemToastId, title: &str, message: Option<&str>) {
+        self.advancements
+            .toasts
+            .add_system(id, system_text(title, message));
+    }
+
+    /// `SystemToast.addOrUpdate`.
+    pub(super) fn system_toast_update(
+        &mut self,
+        id: SystemToastId,
+        title: &str,
+        message: Option<&str>,
+    ) {
+        let text = system_text(title, message);
+        self.advancements.toasts.add_or_update_system(id, text);
+    }
+
+    /// `SystemToast.forceHide`.
+    pub(super) fn system_toast_hide(&mut self, id: SystemToastId) {
+        self.advancements.toasts.hide_system(id);
+    }
+
+    /// The system toasts' titles, showing or waiting.
+    #[cfg(test)]
+    pub(super) fn toast_titles(&self) -> Vec<String> {
+        let texts = self.advancements.toasts.system_texts();
+        texts.into_iter().map(|(_, t)| t.title.clone()).collect()
+    }
+
+    /// The GUI's scale for a window `pixel_size` large.
+    pub(super) fn gui_scale_for(&self, pixel_size: (u32, u32)) -> ruthenium_ui::GuiScale {
+        ruthenium_ui::GuiScale::new(
+            pixel_size.0,
+            pixel_size.1,
+            self.settings.settings.game.gui_scale,
+            self.settings.settings.force_unicode_font,
+        )
     }
 
     /// `handleSelectAdvancementsTab`: `setSelectedTab(tab, false)`, which an open screen
@@ -200,12 +243,7 @@ impl Menu {
         if self.advancements.screen.is_some() && !self.advancement_showing() {
             self.advancement_removed();
         }
-        let gui = ruthenium_ui::GuiScale::new(
-            pixel_size.0,
-            pixel_size.1,
-            self.settings.settings.game.gui_scale,
-            self.settings.settings.force_unicode_font,
-        );
+        let gui = self.gui_scale_for(pixel_size);
         let size = [gui.width as i32, gui.height as i32];
         let millis = self.started.elapsed().as_millis() as i64;
         if self.advancement_showing() {
@@ -217,8 +255,13 @@ impl Menu {
             });
             self.advancement_outcomes(out);
         }
-        // `ToastManager.update`, each frame.
-        let sounds = self.advancements.toasts.update(millis, 1.0);
+        // `ToastManager.update`, each frame; a system toast's slots as it is drawn now.
+        let (fonts, factor) = (&self.fonts, gui.scale as f32);
+        let slots = |t: &SystemText| system_toast_slots(fonts, t, factor);
+        let sounds = self
+            .advancements
+            .toasts
+            .update_measured(millis, 1.0, &slots);
         self.advancements.sounds.extend(sounds);
         if !self.advancements.toasts.is_empty() && self.hud {
             let toasts = &mut self.advancements.toasts;
@@ -275,6 +318,14 @@ impl Menu {
         };
         screen.draw(f.layers, &cx);
         out
+    }
+}
+
+/// A system toast's words.
+fn system_text(title: &str, message: Option<&str>) -> SystemText {
+    SystemText {
+        title: title.to_owned(),
+        message: message.map(str::to_owned),
     }
 }
 
