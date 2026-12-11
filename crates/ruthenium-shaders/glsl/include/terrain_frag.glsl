@@ -33,12 +33,13 @@ layout(push_constant) uniform Push {
     float texel_scale_log2;
 } pc;
 
+// As terrain_vert.glsl passes them on.
+#ifdef TERRAIN_PLAIN
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_uv;
-#ifndef TERRAIN_PLAIN
-layout(location = 2) in float v_spherical;
-layout(location = 3) in float v_cylindrical;
-layout(location = 4) in float v_fade;
+#else
+layout(location = 0) in vec4 v_color_fade;
+layout(location = 1) in vec4 v_uv_fog;
 #endif
 layout(location = 0) out vec4 o_color;
 
@@ -175,12 +176,19 @@ vec4 sample_atlas(vec2 uv) {
 #endif
 
 void main() {
+#ifdef TERRAIN_PLAIN
     vec4 color = sample_atlas(v_uv) * v_color;
-#ifndef TERRAIN_PLAIN
+#else
+    // The fade, 0 to 1, and 2 more for every 255th the vertex's alpha is short of
+    // opaque: a quarter either way is far more than a triangle's interpolation is off.
+    float short_of_opaque = floor(v_color_fade.a * 0.5 + 0.25);
+    float fade = v_color_fade.a - 2.0 * short_of_opaque;
+    vec4 lit = vec4(v_color_fade.rgb, (255.0 - short_of_opaque) / 255.0);
+    vec4 color = sample_atlas(v_uv_fog.xy) * lit;
     vec4 fog = pc.fog_color;
     // A section that has just appeared comes out of the fog's colour, with the holes
     // of its texels kept.
-    color = mix(fog * vec4(1.0, 1.0, 1.0, color.a), color, v_fade);
+    color = mix(fog * vec4(1.0, 1.0, 1.0, color.a), color, fade);
 #endif
 #ifdef ALPHA_CUTOUT
     if (color.a < ALPHA_CUTOUT) {
@@ -190,8 +198,8 @@ void main() {
 #ifndef TERRAIN_PLAIN
     // The stronger of the place's fog and the fog at the edge of the view.
     float amount = max(
-        fog_amount(v_spherical, pc.fog_environmental),
-        fog_amount(v_cylindrical, pc.fog_render_distance));
+        fog_amount(v_uv_fog.z, pc.fog_environmental),
+        fog_amount(v_uv_fog.w, pc.fog_render_distance));
     color.rgb = mix(color.rgb, fog.rgb, amount * fog.a);
 #endif
     o_color = color;

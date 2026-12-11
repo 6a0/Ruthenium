@@ -57,6 +57,10 @@ With no command, opens the game window. Options:
   --frame-log <file>     write a CSV line per frame at exit: its number, when input
                          was sampled, where its main-thread time went, its acquire
                          and its GPU time
+  --frame-parts <on|off> keep the world's time by what it was spent on, on the
+                         render thread and (by timestamps around its draws) on
+                         the GPU, for the frame log and the run summary
+                         (default: off; measuring costs a little of both)
   --frames-ahead <0|1>   frames the GPU may still be working on when the next one
                          samples input (default: 0 without VSync, 1 with it)
   --gpu-spin <µs>        how long before the GPU is expected to finish a frame the

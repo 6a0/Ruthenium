@@ -21,6 +21,7 @@ mod mods;
 mod moltenvk;
 mod pin_version;
 mod routes;
+mod scenes;
 mod server;
 mod shaders;
 mod trace;

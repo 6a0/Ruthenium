@@ -6,7 +6,9 @@
 //!
 //! What the scene holds, a block (8 x 8 pixels) or two for each:
 //! - **Colour**: a mid-grey texel drawn unlit must come back as the byte that went in;
-//!   times a shade and times a tint it is the product of the stored bytes.
+//!   times a shade and times a tint it is the product of the stored bytes. A vertex's
+//!   own alpha below opaque (a tint's, which the shaders hand on beside the fade) is
+//!   its quad's: written as it is, blended by, and kept where a section fades in.
 //! - **Light**: the two lights are read as whole numbers from 0 to 240 and looked up at
 //!   the light map's texel centres: both ends, a level in between, half way between two
 //!   levels, and a value beyond 240 (which stays on the last texel).
@@ -607,6 +609,30 @@ impl Scene {
             1,
         );
         probe("a pane behind solid terrain", cell(9, 4), SOLID, 1);
+        // A vertex's own alpha: a tint that is not opaque makes its quad so. The
+        // translucent layer blends by it; the solid layer writes it as it is.
+        let glassy = [255, 255, 255, 128];
+        translucent.push(Quad {
+            colour: glassy,
+            ..Quad::texel(cell(10, 4), [2, 0])
+        });
+        probe(
+            "a half opaque vertex colour over nothing",
+            cell(10, 4),
+            blended(times(SOLID, glassy), CLEAR),
+            1,
+        );
+        let faint = [204, 204, 204, 102];
+        solid[0].push(Quad {
+            colour: faint,
+            ..Quad::texel(cell(11, 4), [2, 0])
+        });
+        probe(
+            "a vertex colour's alpha in the solid layer",
+            cell(11, 4),
+            times(SOLID, faint),
+            1,
+        );
 
         // Order: the nearer quad's vertices come first, the indices draw the farther
         // one first. Drawn in the vertices' order the nearer quad's depth would keep
@@ -689,7 +715,14 @@ impl Scene {
             SOLID,
             0,
         );
-        for x in [5, 8, 11] {
+        // One more of them with a vertex colour that is not opaque: the fade and the
+        // alpha reach the fragments together.
+        solid[3].push(Quad {
+            z: -3.5,
+            colour: [255, 255, 255, 153],
+            ..Quad::texel(cell(10, 0), [2, 0])
+        });
+        for x in [5, 8, 10, 11] {
             probes.push(Probe {
                 what: "a fading section's quad",
                 rect: pixels(cell(x, 0)),
@@ -760,17 +793,11 @@ impl Scene {
         // Nothing else is drawn.
         probe("between the fading quads", [1.0, 0.0, 5.0, 1.0], CLEAR, 0);
         probe("between the fading quads", [6.0, 0.0, 8.0, 1.0], CLEAR, 0);
-        probe("between the fading quads", [9.0, 0.0, 11.0, 1.0], CLEAR, 0);
+        probe("between the fading quads", [9.0, 0.0, 10.0, 1.0], CLEAR, 0);
         probe("the empty row", [1.0, 1.0, 2.0, 2.0], CLEAR, 0);
         probe("the empty row", [4.0, 1.0, 5.0, 2.0], CLEAR, 0);
         probe("the empty row", [7.0, 1.0, 12.0, 2.0], CLEAR, 0);
         probe("between the translucent quads", cell(4, 4), CLEAR, 0);
-        probe(
-            "right of the translucent quads",
-            [10.0, 4.0, 12.0, 5.0],
-            CLEAR,
-            0,
-        );
         probe("right of the border quads", [8.0, 3.0, 12.0, 4.0], CLEAR, 0);
         probe("right of the cutout quad", [8.0, 6.0, 12.0, 7.0], CLEAR, 0);
         probe("left of the turned square", [0.0, 5.0, 3.0, 6.0], CLEAR, 0);

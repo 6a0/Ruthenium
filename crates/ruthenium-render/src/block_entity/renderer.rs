@@ -25,6 +25,7 @@ use ruthenium_protocol::text::{Style, StyledText};
 use ruthenium_protocol::wire::Reader;
 use ruthenium_shaders::interface::{GLINT, GLYPH, LINE, LIT_QUAD, MODEL_PART, SHADOW, SIGN};
 use ruthenium_sim::avatar::{AvatarRecord, DEFAULT_SKINS, SkinSource};
+use ruthenium_sim::entity::look::DisplayState;
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_sim::item::{Components, DYE_COLOURS, EquipmentSlot, Stack, Trim};
 use ruthenium_sim::scene::{Frame, SectionKey, Terrain};
@@ -128,6 +129,8 @@ const KEPT_PATTERNS: usize = 4096;
 const KEPT_SIGNS: usize = 4096;
 const KEPT_HEADS: usize = 4096;
 const KEPT_NAMES: usize = 4096;
+/// Text displays whose laid-out text is kept: once there are as many, all are forgotten.
+const KEPT_DISPLAY_TEXTS: usize = 4096;
 /// How far a player's shadow reaches from its middle, for a player of the usual size, and
 /// how strong it is (`AvatarRenderer`'s shadow radius, `EntityRenderer.shadowStrength`).
 const PLAYER_SHADOW: f32 = 0.5;
@@ -964,6 +967,163 @@ fn is_nearer(kind: Kind, layer: u8) -> bool {
     matches!(kind, Kind::Skull { .. }) && layer == CUTOUT_FACES
 }
 
+/// A part's place among those drawn: what parts are sorted into draws by, and which
+/// part it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DrawKey {
+    /// The layer and the part's place in it; then where its vertices are and its first
+    /// quad. Parts with the same are one draw.
+    batch: (u64, u64),
+    /// The part's number among the gathered, which keeps those alike in their order.
+    part: u32,
+}
+
+impl DrawKey {
+    fn of(part: usize, i: &Instance) -> DrawKey {
+        DrawKey {
+            batch: (
+                u64::from(i.batch.0) << 32 | u64::from(i.batch.1),
+                u64::from(i.source) << 32 | u64::from(i.batch.2),
+            ),
+            part: part as u32,
+        }
+    }
+
+    fn layer(&self) -> u8 {
+        (self.batch.0 >> 32) as u8
+    }
+
+    fn source(&self) -> u32 {
+        (self.batch.1 >> 32) as u32
+    }
+
+    fn first_quad(&self) -> u32 {
+        self.batch.1 as u32
+    }
+
+    fn part(&self) -> usize {
+        self.part as usize
+    }
+}
+
+/// Hashes a draw's batch: fast, for keys that are few and far apart.
+#[derive(Default)]
+struct BatchHasher(u64);
+
+impl std::hash::Hasher for BatchHasher {
+    fn finish(&self) -> u64 {
+        // (The table goes by the low bits and the high ones, which the product mixes least
+        // and most.)
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// What [`draw_order`] works with, kept for its room.
+#[derive(Default)]
+struct DrawOrder {
+    /// The number of each batch among those met.
+    numbers: HashMap<(u64, u64), u32, std::hash::BuildHasherDefault<BatchHasher>>,
+    /// Each batch met with its number, then in their order; and by number, where its
+    /// next part goes.
+    batches: Vec<((u64, u64), u32)>,
+    next: Vec<u32>,
+    /// The number of each part's batch.
+    of: Vec<u32>,
+}
+
+/// The order `instances` are drawn in, into `drawn`: by layer, place in it, vertices and
+/// first quad, and those alike as they were gathered. The parts are of far fewer
+/// batches than they are, so they are not sorted but put into their batches, which are.
+fn draw_order(instances: &[Instance], drawn: &mut Vec<DrawKey>, work: &mut DrawOrder) {
+    let DrawOrder {
+        numbers,
+        batches,
+        next,
+        of,
+    } = work;
+    numbers.clear();
+    batches.clear();
+    next.clear();
+    of.clear();
+    for (n, i) in instances.iter().enumerate() {
+        let batch = DrawKey::of(n, i).batch;
+        let number = *numbers.entry(batch).or_insert_with(|| {
+            batches.push((batch, next.len() as u32));
+            next.push(0);
+            next.len() as u32 - 1
+        });
+        // (How many parts it has, until the batches are in their order.)
+        next[number as usize] += 1;
+        of.push(number);
+    }
+    batches.sort_unstable();
+    let mut first = 0;
+    for &(_, number) in batches.iter() {
+        let parts = std::mem::replace(&mut next[number as usize], first);
+        first += parts;
+    }
+    // Back to each batch by its number.
+    batches.sort_unstable_by_key(|b| b.1);
+    drawn.clear();
+    drawn.resize(
+        instances.len(),
+        DrawKey {
+            batch: (0, 0),
+            part: 0,
+        },
+    );
+    for (n, &number) in of.iter().enumerate() {
+        let at = &mut next[number as usize];
+        drawn[*at as usize] = DrawKey {
+            batch: batches[number as usize].0,
+            part: n as u32,
+        };
+        *at += 1;
+    }
+}
+
+/// The patterns kept for the banner at `pos`, brought up to date: `tag` (its data as
+/// its chunk holds it now) is asked for only when `stamp`, that of the chunk's block
+/// entities, is not the one they were kept with, and `read` only when the data is then
+/// another.
+fn kept_patterns(
+    kept: &mut HashMap<[i32; 3], Patterns>,
+    pos: [i32; 3],
+    stamp: (u64, u64),
+    tag: impl FnOnce() -> Option<Arc<nbt::Tag>>,
+    read: impl FnOnce(&nbt::Tag) -> Vec<(TextureId, u32)>,
+) -> &[(TextureId, u32)] {
+    if kept.get(&pos).is_none_or(|p| p.stamp != stamp) {
+        let tag = tag();
+        let same = |p: &Patterns| match (&p.tag, &tag) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        match kept.get_mut(&pos) {
+            Some(p) if same(p) => p.stamp = stamp,
+            _ => {
+                if kept.len() >= KEPT_PATTERNS {
+                    kept.clear();
+                }
+                let layers = tag.as_deref().map(read).unwrap_or_default();
+                kept.insert(pos, Patterns { stamp, tag, layers });
+            }
+        }
+    }
+    kept.get(&pos).map_or(&[], |p| &p.layers)
+}
+
 /// Gives what is drawn from back to front its place among the others, each one's second
 /// layer over its first.
 fn order(sorted: &mut [(f32, std::ops::Range<usize>)], instances: &mut [Instance]) {
@@ -1315,7 +1475,36 @@ struct DisplayTextRun {
     light: (u8, u8),
     see_through: bool,
     away: f32,
-    glyphs: Vec<[u32; GLYPH_WORDS]>,
+    /// Its text's ([`LaidDisplayText::glyphs`]).
+    glyphs: Arc<[[u32; GLYPH_WORDS]]>,
+}
+
+/// A text display's text as last laid out: kept while what it was laid out from stays.
+struct LaidDisplayText {
+    /// The state it was laid out from, which is another once any of it changes.
+    state: Arc<DisplayState>,
+    /// The ground behind it (ARGB) and how much of 255 its characters cover, which
+    /// change while it goes from one state to the next.
+    background: i32,
+    opacity: u8,
+    /// How wide and how high its lines are, in the text's pixels.
+    size: [f32; 2],
+    /// Records as [`sign::records`] makes them, and the newest picture they need.
+    glyphs: Arc<[[u32; GLYPH_WORDS]]>,
+    newest: u64,
+    /// Some of its characters change every frame.
+    obfuscated: bool,
+}
+
+impl LaidDisplayText {
+    /// Whether it is what a display with this state shows on this ground with this
+    /// opacity: laid out from the same state (not one like it: any of a display's data
+    /// makes another), and with no character that changes every frame.
+    fn shows(&self, state: &Arc<DisplayState>, background: i32, opacity: u8) -> bool {
+        Arc::ptr_eq(&self.state, state)
+            && (self.background, self.opacity) == (background, opacity)
+            && !self.obfuscated
+    }
 }
 
 /// One screen-width world-space line (fishing lines).
@@ -1329,7 +1518,9 @@ struct WorldLine {
 
 /// A banner's patterns as last read from its data: their textures and colours.
 struct Patterns {
-    tag: Arc<nbt::Tag>,
+    /// As a sign's.
+    stamp: (u64, u64),
+    tag: Option<Arc<nbt::Tag>>,
     layers: Vec<(TextureId, u32)>,
 }
 
@@ -1746,6 +1937,10 @@ pub(crate) struct BlockEntityRenderer {
     /// The resting parts of a state in its block's space.
     resting: HashMap<u32, Vec<PartDraw>>,
     patterns: HashMap<[i32; 3], Patterns>,
+    /// The patterns of the banner being gathered ([`Self::read_patterns`]).
+    banner_layers: Vec<(TextureId, u32)>,
+    /// The pictures of a banner's cloth and of its ground, once looked up.
+    banner_pictures: Option<[Option<TextureId>; 2]>,
     font: Font,
     alt_font: Font,
     lang: Arc<HashMap<String, String>>,
@@ -1817,6 +2012,9 @@ pub(crate) struct BlockEntityRenderer {
     /// State of the numbers obfuscated text is picked by.
     random: u64,
     instances: Vec<Instance>,
+    /// The order they were last drawn in ([`draw_order`]): kept for its room.
+    drawn: Vec<DrawKey>,
+    draw_order: DrawOrder,
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
@@ -1829,6 +2027,8 @@ pub(crate) struct BlockEntityRenderer {
     /// Gathered `TextDisplay` runs for this frame, and the see-through draw deferred to
     /// [`Self::draw_over`].
     display_texts: Vec<DisplayTextRun>,
+    /// The text displays' texts as last laid out, by their entities' ids.
+    display_laid: HashMap<i32, LaidDisplayText>,
     over_displays: Option<([u8; MODEL_PUSH_BYTES], u32)>,
     /// The boats' water patches, drawn apart.
     water_mask: Option<WaterMask>,
@@ -2026,6 +2226,8 @@ impl BlockEntityRenderer {
             skulls,
             resting: HashMap::new(),
             patterns: HashMap::new(),
+            banner_layers: Vec::new(),
+            banner_pictures: None,
             font: assets.font,
             alt_font: assets.alt_font,
             lang: Arc::new(assets.lang),
@@ -2081,11 +2283,14 @@ impl BlockEntityRenderer {
             runs: Vec::new(),
             random: 0x9E37_79B9_7F4A_7C15,
             instances: Vec::new(),
+            drawn: Vec::new(),
+            draw_order: DrawOrder::default(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bolt_quads: Vec::new(),
             world_lines: Vec::new(),
             display_texts: Vec::new(),
+            display_laid: HashMap::new(),
             over_displays: None,
             water_mask: None,
             hand: Vec::new(),
@@ -2220,7 +2425,7 @@ impl BlockEntityRenderer {
     }
 
     /// How dark the default ground behind text displays is, 0 to 1 (vanilla's
-    /// `getBackgroundOpacity(0.25F)`); they are laid out every frame.
+    /// `getBackgroundOpacity(0.25F)`); one drawn on another ground is laid out again.
     pub fn nametag_set_text_background(&mut self, opacity: f32) {
         self.text_background = opacity;
     }
@@ -2231,6 +2436,7 @@ impl BlockEntityRenderer {
         if self.nick.as_ref() != nick {
             self.nick = nick.cloned();
             self.names.clear();
+            self.display_laid.clear();
             self.signs.clear();
         }
     }
@@ -2290,6 +2496,7 @@ impl BlockEntityRenderer {
         }));
         self.skins.forget_patched();
         self.textures = p.ids;
+        self.banner_pictures = None;
         self.mob_textures_waiting = assets.mob_textures.into_iter().collect();
         self.mob_textures_wanted.clear();
         self.villager_hats = assets.villager_hats.into_iter().collect();
@@ -2337,7 +2544,9 @@ impl BlockEntityRenderer {
         self.patterns.clear();
         self.signs.clear();
         self.names.clear();
+        self.display_laid.clear();
         self.name_runs.clear();
+        self.display_texts.clear();
         self.runs.clear();
     }
 
@@ -2406,6 +2615,7 @@ impl BlockEntityRenderer {
             ) {
                 Ok(id) => {
                     self.textures.insert(path, id);
+                    self.banner_pictures = None;
                 }
                 Err(e) if e.try_again() => {
                     self.mob_textures_waiting.insert(path.clone(), i);
@@ -2712,23 +2922,28 @@ impl BlockEntityRenderer {
                     } else {
                         (Model::StandingBanner, Model::StandingFlag)
                     };
-                    let picture = |r: &Self, path: &str| usable(r.textures.get(path).copied());
-                    let Some(cloth) = picture(self, "banner/banner_base") else {
+                    // The cloth's two pictures are looked up once.
+                    let [cloth, base] = *self.banner_pictures.get_or_insert_with(|| {
+                        ["banner/banner_base", "banner/base"]
+                            .map(|path| self.textures.get(path).copied())
+                    });
+                    let Some(cloth) = usable(cloth) else {
                         continue;
                     };
                     let wave = Pose::Flag(place::banner_phase(pos, frame.game_time, partial));
                     self.add(kind, state, pole, Pose::Rest, place, SOLID, cloth, WHITE);
-                    self.add(kind, state, flag, wave, place, SOLID, cloth, WHITE);
+                    // The flag is posed once for its cloth and all that is on it.
+                    self.pose_parts(kind, state, flag, wave);
+                    self.add_posed(kind, place, SOLID, cloth, WHITE);
                     let ground = record_colour(DYE_COLOURS[usize::from(dye)]);
-                    if let Some(base) = picture(self, "banner/base") {
-                        self.add(kind, state, flag, wave, place, PATTERN, base, ground);
+                    if let Some(base) = usable(base) {
+                        self.add_posed(kind, place, PATTERN, base, ground);
                     }
-                    for i in 0.. {
-                        let Some((texture, colour)) = self.pattern(terrain, pos, i) else {
-                            break;
-                        };
+                    self.read_patterns(terrain, pos);
+                    for n in 0..self.banner_layers.len() {
+                        let (texture, colour) = self.banner_layers[n];
                         if textures.is_ready(texture) {
-                            self.add(kind, state, flag, wave, place, PATTERN, texture, colour);
+                            self.add_posed(kind, place, PATTERN, texture, colour);
                         }
                     }
                 }
@@ -2914,7 +3129,7 @@ impl BlockEntityRenderer {
         self.parts.clear();
         if !r.hidden {
             self.models
-                .draw_by(model, &mut self.parts, |name, m| figure.place(name, m));
+                .draw_quads_by(model, &mut self.parts, |name, m| figure.place(name, m));
         }
         for p in &self.parts {
             self.instances.push(Instance {
@@ -2946,7 +3161,7 @@ impl BlockEntityRenderer {
             // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
             // worn in the head slot.
             if !r.worn[0].is_empty()
-                && let Some(on_head) = self.models.part_transform(model, "head", |name, m| {
+                && let Some(on_head) = self.models.part_transform_of(model, "head", |name, m| {
                     figure.place_worn(name, m);
                 })
             {
@@ -2988,7 +3203,7 @@ impl BlockEntityRenderer {
         {
             self.parts.clear();
             self.models
-                .draw_by(Model::Cape, &mut self.parts, |name, m| {
+                .draw_quads_by(Model::Cape, &mut self.parts, |name, m| {
                     figure.place_cape(name, m)
                 });
             let place = figure.cape_transform();
@@ -3723,35 +3938,34 @@ impl BlockEntityRenderer {
         }
     }
 
-    /// The `i`th pattern of the banner at `pos`.
-    fn pattern(&mut self, terrain: &Terrain, pos: [i32; 3], i: usize) -> Option<(TextureId, u32)> {
-        if i == 0 {
-            let tag = terrain
-                .column(pos[0] >> 4, pos[2] >> 4)?
-                .block_entities()
-                .iter()
-                .find(|e| e.pos == pos)?
-                .tag
-                .as_ref()?;
-            if !self
-                .patterns
-                .get(&pos)
-                .is_some_and(|p| Arc::ptr_eq(&p.tag, tag))
-            {
-                if self.patterns.len() >= KEPT_PATTERNS {
-                    self.patterns.clear();
-                }
-                let layers = listed_patterns(tag)
+    /// Reads the patterns of the banner at `pos` into [`Self::banner_layers`]
+    /// ([`kept_patterns`]).
+    fn read_patterns(&mut self, terrain: &Terrain, pos: [i32; 3]) {
+        self.banner_layers.clear();
+        let Some(column) = terrain.column(pos[0] >> 4, pos[2] >> 4) else {
+            return;
+        };
+        let stamp = (column.generation(), column.block_entities_rev());
+        let textures = &self.textures;
+        let layers = kept_patterns(
+            &mut self.patterns,
+            pos,
+            stamp,
+            || {
+                let entities = column.block_entities();
+                let entity = entities.iter().find(|e| e.pos == pos)?;
+                entity.tag.clone()
+            },
+            |tag| {
+                listed_patterns(tag)
                     .filter_map(|(id, dye)| {
-                        let texture = *self.textures.get(&pattern_texture(id))?;
+                        let texture = *textures.get(&pattern_texture(id))?;
                         Some((texture, record_colour(DYE_COLOURS[usize::from(dye)])))
                     })
-                    .collect();
-                let tag = tag.clone();
-                self.patterns.insert(pos, Patterns { tag, layers });
-            }
-        }
-        self.patterns.get(&pos)?.layers.get(i).copied()
+                    .collect()
+            },
+        );
+        self.banner_layers.extend_from_slice(layers);
     }
 
     /// Adds a model's parts.
@@ -3767,6 +3981,12 @@ impl BlockEntityRenderer {
         texture: TextureId,
         colour: u32,
     ) {
+        self.pose_parts(kind, state, model, pose);
+        self.add_posed(kind, place, layer, texture, colour);
+    }
+
+    /// Poses a model's parts for [`Self::add_posed`], where its block has them.
+    fn pose_parts(&mut self, kind: Kind, state: u32, model: Model, pose: Pose) {
         let outer = place::transform(kind, state);
         self.parts.clear();
         // What does not move is worked out once for each state. (No state has two models
@@ -3793,6 +4013,11 @@ impl BlockEntityRenderer {
                 p.transform = outer.then_inner(p.transform);
             }
         }
+    }
+
+    /// Adds the parts last posed ([`Self::pose_parts`]) at `place`, drawn so: a banner's
+    /// flag is drawn once for its cloth and once for each of its patterns.
+    fn add_posed(&mut self, kind: Kind, place: Placed, layer: u8, texture: TextureId, colour: u32) {
         // (A head with a skin of its own is where it is.)
         let nearer = is_nearer(kind, layer);
         for p in &self.parts {
@@ -3989,7 +4214,7 @@ impl BlockEntityRenderer {
             && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
         let trimmed = c.trim.is_some();
         self.parts.clear();
-        self.models.draw_by(model, &mut self.parts, moves);
+        self.models.draw_quads_by(model, &mut self.parts, moves);
         for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
             let glint = if glints && (trimmed || n == 0) {
                 Glint::Armour
@@ -4254,7 +4479,7 @@ impl BlockEntityRenderer {
         } else {
             Model::Player
         };
-        let on_arm = self.models.part_transform(model, arm, |name, m| {
+        let on_arm = self.models.part_transform_of(model, arm, |name, m| {
             figure.place_worn(name, m);
             if slim && name == arm {
                 m.position[0] += if left { -0.5 } else { 0.5 };
@@ -5177,8 +5402,9 @@ impl BlockEntityRenderer {
             return false;
         }
         self.lang = lang;
-        // (Names laid out in the old one are laid out again.)
+        // (Names and texts laid out in the old one are laid out again.)
         self.names.clear();
+        self.display_laid.clear();
         true
     }
 
@@ -5498,9 +5724,37 @@ impl BlockEntityRenderer {
         }
         // From back to front, each one's second layer over its first.
         order(&mut self.sorted, &mut self.instances);
-        // Stable: the patterns of a banner stay in their order.
-        self.instances
-            .sort_by_key(|i| (i.batch.0, i.batch.1, i.source, i.batch.2));
+        // The order they are drawn in: by layer, place, vertices and first quad, those
+        // alike as they were gathered (the patterns of a banner stay in their order).
+        // Their keys are sorted, not the parts themselves, which are several times a key.
+        let mut drawn = std::mem::take(&mut self.drawn);
+        draw_order(&self.instances, &mut drawn, &mut self.draw_order);
+        // SAFETY: the caller's.
+        unsafe {
+            self.draw_models_in(
+                pass, frame_data, view, fog, lights, lightmap, indices, vertices, &drawn,
+            );
+        }
+        self.drawn = drawn;
+    }
+
+    /// [`Self::draw_models`] with the parts' order: `drawn`, from [`draw_order`].
+    ///
+    /// # Safety
+    /// As [`Self::draw`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_models_in(
+        &mut self,
+        pass: &mut Pass<'_>,
+        frame_data: &mut FrameData,
+        view: &View,
+        fog: &Fog,
+        lights: u32,
+        lightmap: TextureId,
+        indices: (vk::Buffer, u64),
+        vertices: (vk::Buffer, u64),
+        drawn: &[DrawKey],
+    ) {
         let Some((world, matrix)) =
             write_world_with_hurt(frame_data, view, [1.0; 2], lightmap, self.hurt_colour)
         else {
@@ -5517,8 +5771,8 @@ impl BlockEntityRenderer {
         // The glints' records first: the parts they lie over name them.
         let mut glints = [0u32; GLINTS.len()];
         let mut used = [false; GLINTS.len()];
-        for i in &self.instances[..count] {
-            if let Some(n) = i.glint.record() {
+        for key in &drawn[..count] {
+            if let Some(n) = self.instances[key.part()].glint.record() {
                 used[n] = true;
             }
         }
@@ -5543,23 +5797,24 @@ impl BlockEntityRenderer {
             self.stats.overflowed += count as u64;
             return;
         };
-        for (i, record) in self.instances[..count]
+        for (key, record) in drawn[..count]
             .iter()
             .zip(bytes.as_chunks_mut::<PART_BYTES>().0)
         {
-            write_part(record, i, glints);
+            write_part(record, &self.instances[key.part()], glints);
         }
         let push = model_push([world, matrix, first, lights], fog);
         self.stats.parts = count as u32;
         // Shadows lie under what is seen through: they are drawn before the skins.
         let shadows = self.write_shadows(frame_data, [world, matrix], fog);
-        let before_skins = self.instances[..count].partition_point(|i| i.batch.0 < SKIN);
+        let before_skins = drawn[..count].partition_point(|k| k.layer() < SKIN);
         let mut shadows_at = shadows.map(|s| (before_skins, s));
         // The water patches come last, and wait for their own time.
-        let masks = self.instances[..count].partition_point(|i| i.batch.0 < WATER_MASK);
+        let masks = drawn[..count].partition_point(|k| k.layer() < WATER_MASK);
         self.water_mask = (masks < count).then(|| {
             let mut runs: Vec<(u32, u32, u32, u32)> = Vec::new();
-            for (n, i) in self.instances[masks..count].iter().enumerate() {
+            for (n, key) in drawn[masks..count].iter().enumerate() {
+                let i = &self.instances[key.part()];
                 let n = (masks + n) as u32;
                 match runs.last_mut() {
                     Some(r) if r.0 == i.batch.2 && r.2 + r.3 == n => r.3 += 1,
@@ -5590,15 +5845,12 @@ impl BlockEntityRenderer {
                     self.stats.draws += 1;
                     pushed = false;
                 }
-                let Instance {
-                    batch,
-                    quads,
-                    source,
-                    ..
-                } = self.instances[at];
-                let run = self.instances[at..count]
+                let key = drawn[at];
+                let (layer, source, first_quad) = (key.layer(), key.source(), key.first_quad());
+                let quads = self.instances[key.part()].quads;
+                let run = drawn[at..count]
                     .iter()
-                    .take_while(|i| i.batch == batch && i.source == source)
+                    .take_while(|k| k.batch == key.batch)
                     .count();
                 if source != bound {
                     // An item's model is ready, or it was not gathered.
@@ -5626,11 +5878,11 @@ impl BlockEntityRenderer {
                 while done < quads {
                     let piece = (quads - done).min(QUADS_PER_DRAW);
                     pass.draw_indexed_instances(
-                        LAYERS[usize::from(batch.0)].index(),
+                        LAYERS[usize::from(layer)].index(),
                         if pushed { &[] } else { &push },
                         piece * 6,
                         0,
-                        ((batch.2 + done) * 4) as i32,
+                        ((first_quad + done) * 4) as i32,
                         at as u32,
                         run as u32,
                     );
@@ -5860,10 +6112,9 @@ impl BlockEntityRenderer {
                 .as_chunks_mut::<GLYPH_RECORD_BYTES>()
                 .0
                 .iter_mut();
-            let page =
-                |g: &[u32; GLYPH_WORDS]| textures[g[GLYPH.offset("texture") as usize] as usize];
+            let page = |g: &[u32; GLYPH_WORDS]| textures[g[GLYPH_PAGE] as usize];
             for (n, &idx) in runs.iter().enumerate() {
-                for g in &self.display_texts[idx].glyphs {
+                for g in self.display_texts[idx].glyphs.iter() {
                     if let Some(record) = out.next() {
                         write_glyph(record, g, page(g), n as u32);
                     }
@@ -6114,8 +6365,7 @@ impl BlockEntityRenderer {
         for (n, run) in self.runs.iter().enumerate() {
             let side = self.side(run).map_or(&[][..], |s| &s.glyphs);
             for (glyph, out) in side.iter().zip(&mut records) {
-                let page = glyph[GLYPH.offset("texture") as usize] as usize;
-                write_glyph(out, glyph, textures[page], n as u32);
+                write_glyph(out, glyph, textures[glyph[GLYPH_PAGE] as usize], n as u32);
             }
         }
         self.stats.texts = kept as u32;
@@ -6278,6 +6528,10 @@ fn write_glyph(
     }
 }
 
+/// The word of a glyph's record that holds its page's number until it is written for a
+/// frame ([`sign::records`]).
+const GLYPH_PAGE: usize = GLYPH.offset("texture") as usize;
+
 /// Bytes of one part's record.
 const PART_BYTES: usize = MODEL_PART.bytes() as usize;
 const LIT_QUAD_BYTES: usize = LIT_QUAD.bytes() as usize;
@@ -6359,9 +6613,13 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
     let mut put = |word: usize, value: [u8; 4]| {
         bytes[word * 4..word * 4 + 4].copy_from_slice(&value);
     };
-    let rows = MODEL_PART.offset("row_x") as usize;
+    const ROWS: usize = MODEL_PART.offset("row_x") as usize;
+    const OVERLAY: usize = MODEL_PART.offset("overlay") as usize;
+    const LIGHT: usize = MODEL_PART.offset("light") as usize;
+    const COLOUR: usize = MODEL_PART.offset("colour") as usize;
+    const TEXTURE: usize = MODEL_PART.offset("texture") as usize;
     for (n, c) in i.transform.0.as_flattened().iter().enumerate() {
-        put(rows + n, c.to_ne_bytes());
+        put(ROWS + n, c.to_ne_bytes());
     }
     let (light, overlay_hi) = match i.glint {
         Glint::Scroll(u, v) => {
@@ -6371,16 +6629,10 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
         }
         other => (i.light, other.record().map_or(0, |n| glints[n])),
     };
-    put(
-        MODEL_PART.offset("overlay") as usize,
-        (u32::from(i.hurt) | overlay_hi << 8).to_ne_bytes(),
-    );
-    put(MODEL_PART.offset("light") as usize, light.to_ne_bytes());
-    put(MODEL_PART.offset("colour") as usize, i.colour.to_ne_bytes());
-    put(
-        MODEL_PART.offset("texture") as usize,
-        i.texture.index().to_ne_bytes(),
-    );
+    put(OVERLAY, (u32::from(i.hurt) | overlay_hi << 8).to_ne_bytes());
+    put(LIGHT, light.to_ne_bytes());
+    put(COLOUR, i.colour.to_ne_bytes());
+    put(TEXTURE, i.texture.index().to_ne_bytes());
 }
 
 /// The push constants of a frame's models, or of its signs' text: the four words the
@@ -7002,6 +7254,104 @@ mod tests {
     }
 
     #[test]
+    fn parts_are_drawn_by_layer_place_vertices_and_quad_and_else_as_gathered() {
+        let part = |layer: u8, place: u32, source: u32, quad: u32, colour: u32| Instance {
+            batch: (layer, place, quad),
+            quads: 6,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint: Glint::None,
+            source,
+        };
+        let instances = vec![
+            part(SKIN, 0, 0, 12, 0),
+            part(PATTERN, 0, 0, 40, 1),
+            part(SOLID, 0, 3, 0, 2),
+            part(PATTERN, 0, 0, 40, 3),
+            part(SOLID, 0, 0, 90, 4),
+            part(SKIN_SORTED, 2, 0, 12, 5),
+            part(SKIN_SORTED, 1, 0, 99, 6),
+            part(SOLID, 0, 0, 7, 7),
+            part(PATTERN, 0, 0, 40, 8),
+        ];
+        let mut drawn = vec![DrawKey::of(77, &instances[0])];
+        let mut work = DrawOrder::default();
+        // (Twice: what the first left in its working room does not show in the second.)
+        draw_order(&instances[..4], &mut drawn, &mut work);
+        draw_order(&instances, &mut drawn, &mut work);
+        let order: Vec<u32> = drawn.iter().map(|k| instances[k.part()].colour).collect();
+        assert_eq!(order, [7, 4, 2, 1, 3, 8, 0, 6, 5]);
+        // The same order as a stable sort of the parts by what they are batched by.
+        let mut sorted: Vec<&Instance> = instances.iter().collect();
+        sorted.sort_by_key(|i| (i.batch.0, i.batch.1, i.source, i.batch.2));
+        let sorted: Vec<u32> = sorted.iter().map(|i| i.colour).collect();
+        assert_eq!(order, sorted);
+        let key = drawn[2];
+        assert_eq!((key.layer(), key.source(), key.first_quad()), (SOLID, 3, 0));
+        // Those of one draw have the same batch, and only those.
+        assert_eq!(drawn[3].batch, drawn[4].batch);
+        assert_ne!(drawn[2].batch, drawn[3].batch);
+        // Many parts of many batches, gathered in no order: as a sort has them.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) % below) as u32
+        };
+        let many: Vec<Instance> = (0..5000)
+            .map(|n| part(pick(13) as u8, pick(3) * pick(40), pick(4), pick(60) * 6, n))
+            .collect();
+        draw_order(&many, &mut drawn, &mut work);
+        let mut keys: Vec<DrawKey> = many
+            .iter()
+            .enumerate()
+            .map(|(n, i)| DrawKey::of(n, i))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(drawn, keys);
+        draw_order(&[], &mut drawn, &mut work);
+        assert!(drawn.is_empty());
+    }
+
+    #[test]
+    fn a_display_text_is_laid_out_again_only_when_what_it_shows_changed() {
+        use ruthenium_sim::entity::look::DisplaySub;
+        let state = |line_width| {
+            Arc::new(DisplayState::new(DisplaySub::Text {
+                text: nbt::Tag::String("Hello".into()),
+                line_width,
+                background: 0x4000_0000,
+                prev_background: 0x4000_0000,
+                opacity: -1,
+                prev_opacity: -1,
+                flags: 0,
+            }))
+        };
+        let shown = state(200);
+        let laid = |obfuscated| LaidDisplayText {
+            state: shown.clone(),
+            background: 0x4000_0000,
+            opacity: 255,
+            size: [29.0, 9.0],
+            glyphs: Vec::new().into(),
+            newest: 0,
+            obfuscated,
+        };
+        assert!(laid(false).shows(&shown, 0x4000_0000, 255));
+        // Its ground or its opacity on the way to another; its data changed (another
+        // state, even one that is the same); characters that change every frame.
+        assert!(!laid(false).shows(&shown, 0x3000_0000, 255));
+        assert!(!laid(false).shows(&shown, 0x4000_0000, 254));
+        assert!(!laid(false).shows(&state(100), 0x4000_0000, 255));
+        assert!(!laid(false).shows(&state(200), 0x4000_0000, 255));
+        assert!(!laid(true).shows(&shown, 0x4000_0000, 255));
+    }
+
+    #[test]
     fn skins_have_their_layers() {
         let look = |blended| Look {
             body: TextureId::MISSING,
@@ -7030,6 +7380,61 @@ mod tests {
         ));
         let back = i.translate([0.0, 0.0, -5.0]).rotate_y(std::f32::consts::PI);
         assert!(!faces_camera(&back));
+    }
+
+    #[test]
+    fn a_banners_patterns_are_read_again_only_when_its_data_is_another() {
+        use std::cell::Cell;
+        let mut kept = HashMap::new();
+        let (asked, read) = (Cell::new(0), Cell::new(0));
+        let layer = |n: u32| vec![(TextureId::MISSING, n)];
+        let ask = |kept: &mut HashMap<[i32; 3], Patterns>,
+                   pos: [i32; 3],
+                   stamp: (u64, u64),
+                   tag: &Option<Arc<nbt::Tag>>,
+                   n: u32| {
+            let found = kept_patterns(
+                kept,
+                pos,
+                stamp,
+                || {
+                    asked.set(asked.get() + 1);
+                    tag.clone()
+                },
+                |_| {
+                    read.set(read.get() + 1);
+                    layer(n)
+                },
+            );
+            (found.to_vec(), asked.get(), read.get())
+        };
+        let data = |s: &str| Some(Arc::new(nbt::Tag::String(s.into())));
+        let (here, first) = ([1, 2, 3], data("a"));
+        assert_eq!(ask(&mut kept, here, (1, 1), &first, 7), (layer(7), 1, 1));
+        // The chunk's block entities are as they were: nothing is looked for.
+        assert_eq!(ask(&mut kept, here, (1, 1), &first, 8), (layer(7), 1, 1));
+        // Another of them changed: the banner's data is looked for, and is the same.
+        assert_eq!(ask(&mut kept, here, (1, 2), &first, 8), (layer(7), 2, 1));
+        assert_eq!(ask(&mut kept, here, (1, 2), &first, 8), (layer(7), 2, 1));
+        // Its own changed (data alike is another all the same), or its chunk came again.
+        let second = data("a");
+        assert_eq!(ask(&mut kept, here, (1, 3), &second, 9), (layer(9), 3, 2));
+        assert_eq!(ask(&mut kept, here, (2, 3), &second, 5), (layer(9), 4, 2));
+        // The banner's data is gone, and stays gone.
+        assert_eq!(ask(&mut kept, here, (2, 4), &None, 5), (Vec::new(), 5, 2));
+        assert_eq!(ask(&mut kept, here, (2, 5), &None, 5), (Vec::new(), 6, 2));
+        assert_eq!(ask(&mut kept, here, (2, 6), &first, 4), (layer(4), 7, 3));
+        // Another banner has its own.
+        assert_eq!(
+            ask(&mut kept, [9, 2, 3], (2, 6), &second, 6),
+            (layer(6), 8, 4)
+        );
+        assert_eq!(ask(&mut kept, here, (2, 6), &first, 0), (layer(4), 8, 4));
+        // No more are kept than may be: those there are make room.
+        for x in 0..KEPT_PATTERNS as i32 {
+            ask(&mut kept, [x, 0, 100], (0, 0), &None, 0);
+        }
+        assert!(kept.len() <= KEPT_PATTERNS && !kept.contains_key(&here));
     }
 
     #[test]

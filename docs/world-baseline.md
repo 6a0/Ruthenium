@@ -10,7 +10,7 @@ The laptop of the vanilla baseline, in Discrete GPU mode: NVIDIA GeForce RTX 406
 
 **The desktop is streamed on this machine**, as in the vanilla baseline. The task now records the GPU's video encoding sessions before and after every run. In the first set of runs below a viewer was connected for about half of them, and those runs have 1% lows 12 to 16% under the others of the same variant (idle 1082 against 1289 FPS, fly 1351 and 1367 against 1580). The second set ran with no session throughout. Whether a viewer was connected during the vanilla runs was not recorded.
 
-The Intel iGPU needs the laptop's Hybrid mode. Nothing here ran on it, on AMD or on a Mac.
+The Intel iGPU needs the laptop's Hybrid mode. Only [the crowded scenes](#crowded-scenes-and-the-integrated-gpu) ran on it (`--gpu intel`); nothing ran on AMD or on a Mac.
 
 ## Method
 
@@ -575,11 +575,52 @@ Three things were found with the per-frame log (`--frame-log`) on the fly route 
 
 Two runs before those fixes also showed frames waiting 2.5 ms for the GPU about 26 times a second while its own work took 0.15 ms; later runs did not. The cause was not found. It may be a viewer on the streamed desktop, which is why the task records the encoding sessions now.
 
+## Crowded scenes and the integrated GPU
+
+Short runs on 2026-12-11 (20 s after a 5 s warm-up, one each, 1920 × 1080 pixels) of four built scenes, `--scene blocks,crowd,lobby,base`: two made up to find costs (over 1,300 block entities in view; 400 players in trimmed and enchanted armour, each under a hologram, half of them walking) and two meant to be what a player meets (a server's hub with sixty players, holograms, signs, particles, a sidebar, a boss bar and chat; a survival base with a storage wall, animals, villagers and other players). Both clients join the same server, so a scene is the same commands for both. What a frame's time goes to is counted with `--frame-parts on`: nineteen parts of the main thread's work, and the GPU's time for each part of the world pass. It is off by default.
+
+**On the RTX 4060 a frame of these scenes was the main thread's.** Four things took most of it, and none of them drew anything:
+
+- **A text display was parsed, wrapped and laid out every frame.** It is now laid out when what it shows changes (the crowd's holograms: 2.36 to 0.10 ms a frame).
+- **Every part of every model was sorted every frame** by layer, texture and place. The parts belong to a few dozen batches, so they are now put into their batches, and the batches are sorted: the same order.
+- **A skin was looked up by hashing all of its profile**, a signed texture property of a thousand characters among it, for every player every frame. It is hashed by its id and name.
+- **A banner searched its chunk's block entities for its patterns every frame**, and posed its cloth once for each pattern. A player's body moved all of its model's parts to find the few that are drawn.
+
+| Scene | Before | After | Main thread before → after | Vanilla |
+|---|---:|---:|---:|---:|
+| blocks | 685 (1% low 439) | 883 to 916 (579 to 584) | 0.93 → 0.62 ms | 157 (91) |
+| crowd | 153 (110) | 430 to 448 (312 to 328) | 4.83 → 1.49 ms | 58 (48) |
+| lobby | 786 (466) | 1427 to 1634 (767 to 810) | 0.85 → 0.31 ms | 494 (237) |
+| base | 1656 to 1721 (819 to 869) | 1552 to 1714 (750 to 844) | 0.25 → 0.25 ms | 991 (445) |
+
+FPS and 1% lows; "before" is the same build with those changes taken out, in the same session. The base had nothing of the kind in it: its figures are the spread of its runs, two before and five after.
+
+**On the Intel UHD (ADL-S GT0.5, Mesa 26.2.8, the laptop's Hybrid mode) a frame is the GPU's**: 5 to 12 ms of it against 0.8 to 2.4 ms of main-thread work. And it is not bound by its pixels there, as was expected: at a quarter of the pixels the terrain's pass took four fifths of the time (4.8 to 3.9 ms in the base). It is bound by its vertices, and of a vertex's cost a large part is what the vertex stage passes on to the fragment stage, whatever either stage computes:
+
+- drawing the terrain's quads that face away as well, which the GPU then throws away, cost 17 ns each, nearly what one that is drawn costs;
+- reading the camera's matrix twice in the vertex stage cost 4%, and leaving the light map's sample out saved nothing;
+- RGSS filtering against plain nearest sampling: 0.17 of 4.75 ms;
+- but the terrain's pass with five vectors passed on took 4.75 ms, with three 4.06 ms and with two 3.38 ms.
+
+So the terrain's vertex stage now passes on two vectors instead of five (the lit colour with the fade in its alpha, and the texture coordinates with the fog's two distances), and the models' five instead of ten. A vertex colour that is not opaque (a tint with an alpha, which vanilla multiplies in) still is: its alpha's distance from opaque rides on the fade in whole steps, which leaves the fade exactly what it was for every opaque vertex. `--exercise-terrain` draws such quads since, in the translucent layer, in the solid one and in a section that fades in, and reads no wrong pixel on either GPU; a frozen scene of players, armour, mobs, a chest and a name tag is the same picture bit for bit before and after the models' change, but for a banner that waves in both.
+
+| Scene, Intel UHD | Before | After | Vanilla | Terrain pass | Models |
+|---|---:|---:|---:|---:|---:|
+| base | 129 (1% low 103) | 160 (114) | 95 (70) | 4.57 → 3.43 ms | 0.43 → 0.36 ms |
+| blocks | 91 (75) | 116 (96) | 75 (62) | 6.44 → 4.54 ms | 2.03 → 1.87 ms |
+| crowd | 69 (64) | 79 (73) | 51 (41) | 5.96 → 4.57 ms | 5.15 → 4.63 ms |
+| lobby | 138 (90) | 157 (98) | 102 (74) | 2.89 → 2.26 ms | 1.70 → 1.60 ms |
+
+"Before" here already has the main thread's changes. The translucent layer went from 1.1 to 0.7 ms and the first-person hand from 0.46 to 0.29 ms with them. What is left of a frame there, in the base: the terrain 3.4 ms, the translucent layer 0.7, the vignette 0.54 (one quad over the whole screen; the rest of the HUD is 0.18), the hand 0.29, the sky 0.24, the clouds 0.18. In the crowd about half of the models' time is pixels (before the change 5.4 ms, and 3.3 ms at a quarter of them): hologram backgrounds over one another.
+
+No scene reaches twice vanilla's 1% lows on this GPU (1.3 to 1.8 times), with KWin compositing on the same GPU.
+
 ## Not measured yet
 
-- **The Intel iGPU, AMD and Macs.** Every number here is one discrete NVIDIA GPU's. Which way of drawing is fastest, and whether a frame ahead pays, may differ where the GPU is slow and memory is shared.
+- **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).
 - **The whole picture.** Everything [still left out](#what-ruthenium-draws-and-what-it-does-not) has yet to be drawn, and no ratio here is a result until it is. Stationary comparisons cover three times of day at spawn and six views with fluids and glass. [Time of day](#the-two-pictures) · [Fluids and glass](#pictures-at-rest).
-- **The shader's variants and the sky's order on the Intel iGPU**, where a frame is bound by its pixels: what RGSS, the shorter RGSS, fog and fade and the sky drawn late each cost there is what the options of [what it costs](#what-it-costs) are for.
+- **The sky's order on the Intel iGPU.** The shader's variants were measured there: [a frame is bound by its vertices](#crowded-scenes-and-the-integrated-gpu), not its pixels, and RGSS costs next to nothing.
+- **Fewer vertices on the Intel iGPU**: what is left of the terrain's pass there is some 11 ns a quad, drawn or thrown away.
 - **Whether vanilla draws the same sections.** Cave culling follows vanilla's rules, but the vanilla runs did not record how many sections they drew, and the walk's order of work differs once meshes arrive.
 - **The picture in motion with cave culling.** The pictures compared are of scenes at rest. What a moving camera can miss is a section between being reached and having its mesh, 5 to 6 ms at P99 on these routes.
 - **The walk on a slow processor**, where its 4 ms would be longer, and whether meshing what is inside the view first would show.
@@ -604,6 +645,13 @@ cargo xtask bench dedicated --accept-eula --client ruthenium \
     --baseline cache/bench/results/<the vanilla runs>       # cave culling against the frustum alone
 cargo xtask bench dedicated --accept-eula --client ruthenium,headless --scene dig
 cargo xtask bench report <folder> --baseline <folder>       # the tables again
+```
+
+```sh
+# The crowded scenes, with what each part of a frame costs; on the integrated GPU with --gpu intel
+cargo xtask bench dedicated --accept-eula --client vanilla,ruthenium --scene blocks,crowd,lobby,base \
+    --reps 1 --warmup 5 --duration 20 --variant ruthenium --variant 'parts=--frame-parts on'
+cargo xtask fixtures [--gpu intel]                           # the terrain's pixels among them
 ```
 
 ```sh

@@ -30,7 +30,9 @@ pub const PRESENT: usize = 10;
 pub const WORK: usize = 11;
 pub const WORLD_STAGE: usize = 12;
 pub const WORLD_DRAW: usize = 13;
-pub const PHASE_COUNT: usize = 14;
+/// The first of the world's parts (`ruthenium_render::part`), which follow in its order.
+pub const WORLD_PARTS: usize = 14;
+pub const PHASE_COUNT: usize = WORLD_PARTS + ruthenium_render::part::COUNT;
 
 /// Their names in the summary and the frame log:
 /// - `limiter`: sleeping to the frame limiter's deadline;
@@ -44,8 +46,23 @@ pub const PHASE_COUNT: usize = 14;
 /// - `work`: events, game, GUI, record and submit: the thread's own work, without waits;
 /// - `world_stage`, `world_draw`: the terrain's part of `record`: taking in what
 ///   changed and the finished meshes and staging their uploads; and choosing the
-///   sections in view and recording their draws.
-pub const PHASE_NAMES: [&str; PHASE_COUNT] = [
+///   sections in view and recording their draws;
+/// - `stage_…`, `gather_…`, `draw_…`: those two by what they were spent on
+///   (`ruthenium_render::part`), with `--frame-parts on`; zeros without.
+pub const PHASE_NAMES: [&str; PHASE_COUNT] = {
+    let mut names = [""; PHASE_COUNT];
+    let mut i = 0;
+    while i < WORLD_PARTS {
+        names[i] = MAIN_PHASES[i];
+        i += 1;
+    }
+    while i < PHASE_COUNT {
+        names[i] = ruthenium_render::part::NAMES[i - WORLD_PARTS];
+        i += 1;
+    }
+    names
+};
+const MAIN_PHASES: [&str; WORLD_PARTS] = [
     "limiter",
     "governor",
     "events",
@@ -86,7 +103,7 @@ pub struct Marks {
 }
 
 /// One frame.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FrameSample {
     pub frame: u64,
     /// When input was sampled, since the process started.
@@ -101,6 +118,22 @@ pub struct FrameSample {
     pub acquired: Acquired,
     pub presented: bool,
     pub swapchains: u32,
+}
+
+impl Default for FrameSample {
+    fn default() -> FrameSample {
+        FrameSample {
+            frame: 0,
+            input_ns: 0,
+            cpu_ns: 0,
+            interval_ns: 0,
+            gpu_ns: 0,
+            phases: [0; PHASE_COUNT],
+            acquired: Acquired::default(),
+            presented: false,
+            swapchains: 0,
+        }
+    }
 }
 
 fn ns(d: Duration) -> u64 {
@@ -118,6 +151,7 @@ impl FrameSample {
         let mut phases = [0u64; PHASE_COUNT];
         phases[WORLD_STAGE] = world.stage_ns;
         phases[WORLD_DRAW] = world.draw_ns;
+        phases[WORLD_PARTS..].copy_from_slice(&world.parts);
         phases[LIMITER] = ns(m.governor - m.limiter);
         phases[GOVERNOR] = ns(m.input - m.governor);
         phases[EVENTS] = ns(m.game - m.input);
@@ -391,6 +425,16 @@ impl Telemetry {
             "cpu": series(&self.cpu.summary()),
             "gpu_time": series(&self.gpu.summary()),
             "phases": phases,
+            // A frame's mean: a zone drawn twice in a frame counts both times.
+            "gpu_zones": run.gpu_zones.iter().map(|z| {
+                let frames = self.interval.summary().samples.max(1) as f64;
+                json!({
+                    "name": z.name,
+                    "zones": z.zones,
+                    "mean_ms": z.total_ns as f64 / 1e6 / frames,
+                    "max_ms": z.max_ns as f64 / 1e6,
+                })
+            }).collect::<Vec<_>>(),
             "acquire": {
                 "images": c.images,
                 "suboptimal": c.suboptimal,
@@ -537,6 +581,8 @@ pub struct RunInfo<'a> {
     pub route_run: Option<Value>,
     /// Measured frames that were held back because the window was hidden or covered.
     pub throttled_frames: u64,
+    /// The GPU's time by zone over the measured frames, with `--frame-parts on`.
+    pub gpu_zones: &'a [ruthenium_gpu::ZoneStat],
 }
 
 /// What `--adapter-report` writes: everything Ruthenium asked the GPU and what it chose
@@ -712,15 +758,23 @@ mod tests {
 
     #[test]
     fn a_frame_splits_into_its_phases() {
-        let world = WorldTimes {
+        let mut world = WorldTimes {
             stage_ns: 7_000,
             draw_ns: 90_000,
+            ..WorldTimes::default()
         };
+        world.parts[ruthenium_render::part::DRAW_MODELS] = 1_234;
         let s = FrameSample::new(&marks(Instant::now()), &timings(), world, true, 600_000);
         assert_eq!(
             (s.phases[WORLD_STAGE], s.phases[WORLD_DRAW]),
             (7_000, 90_000)
         );
+        let models = PHASE_NAMES
+            .iter()
+            .position(|n| *n == "draw_models")
+            .unwrap();
+        assert_eq!(s.phases[models], 1_234);
+        assert_eq!(PHASE_NAMES[WORLD_DRAW], "world_draw");
         assert_eq!(s.frame, 7);
         assert_eq!(s.input_ns, 1_400_000);
         assert_eq!(s.cpu_ns, 600_000);
@@ -824,6 +878,7 @@ mod tests {
             world: Some(json!({ "draws": "mdi" })),
             route_run: None,
             throttled_frames: 0,
+            gpu_zones: &[],
         });
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["device"]["texture_table"], "ordinary");

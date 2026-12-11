@@ -40,9 +40,10 @@ use crate::bench::{self, Row};
 use crate::game;
 use crate::gpu::Gpu;
 use crate::routes::{self, Checked, Route};
+use crate::scenes;
 use crate::server::{self, Server};
 
-const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
+const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
 /// The view and simulation distance of the server and the render distance of the
 /// clients, as in the integrated-server scenes.
 const VIEW_DISTANCE: i32 = 12;
@@ -293,7 +294,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     } else if !o.windowed {
         return Err("--variant is for the windowed client: add ruthenium to --client".into());
     }
-    let known = |s: &str| routes::SCENES.contains(&s) || s == routes::DIG;
+    let known =
+        |s: &str| routes::SCENES.contains(&s) || s == routes::DIG || scenes::NAMES.contains(&s);
     if let Some(s) = o
         .scenes
         .iter()
@@ -301,9 +303,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         .find(|s| !known(s))
     {
         return Err(format!(
-            "unknown scene {s:?} ({}, {})",
+            "unknown scene {s:?} ({}, {}, {})",
             routes::SCENES.join(", "),
-            routes::DIG
+            routes::DIG,
+            scenes::NAMES.join(", ")
         ));
     }
     if o.vanilla && o.scenes.iter().any(|s| s == routes::DIG) {
@@ -338,6 +341,9 @@ struct Trial {
     server: Server,
     /// Console commands to run once the player is at the route's start.
     setup: Vec<String>,
+    /// A built scene's blocks that must be loaded before its `bench:setup` runs, which
+    /// is before those commands.
+    built: Option<Vec<[i32; 3]>>,
     /// Whether the controller has put the player at the route's start.
     placed: bool,
     last_health: Instant,
@@ -375,8 +381,9 @@ fn world_id(dir: &Path) -> Result<String, String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Writes a data pack into a world that runs `commands` every tick.
-fn write_tick_pack(world: &Path, commands: &[String]) -> Result<(), String> {
+/// Writes a data pack into a world that runs `tick` every tick and holds `setup` as
+/// the function `bench:setup`, for the controller to run once.
+fn write_pack(world: &Path, tick: &[String], setup: &[String]) -> Result<(), String> {
     let pack = world.join("datapacks/bench");
     let format = json!({"pack": {"description": "bench", "min_format": 121, "max_format": 121}});
     let tag = json!({"values": ["bench:tick"]});
@@ -385,7 +392,11 @@ fn write_tick_pack(world: &Path, commands: &[String]) -> Result<(), String> {
         ("data/minecraft/tags/function/tick.json", tag.to_string()),
         (
             "data/bench/function/tick.mcfunction",
-            commands.join("\n") + "\n",
+            tick.join("\n") + "\n",
+        ),
+        (
+            "data/bench/function/setup.mcfunction",
+            setup.join("\n") + "\n",
         ),
     ] {
         let path = pack.join(path);
@@ -425,7 +436,12 @@ fn fix_world(server: &mut Server, spawn: [f64; 3], time: u32) -> Result<(), Stri
 /// The controller's setup of the player once it has joined: on the team, at the route's
 /// start, and in creative mode last, which is what the clients wait for. A player
 /// switched from spectator to creative in the air stays flying.
-fn place_player(server: &mut Server, route: &Route, setup: &[String]) -> Result<(), String> {
+fn place_player(
+    server: &mut Server,
+    route: &Route,
+    built: Option<&[[i32; 3]]>,
+    setup: &[String],
+) -> Result<(), String> {
     let [x, y, z] = route.position;
     // With their decimal points: a whole number sideways means the block's middle.
     let teleport = format!(
@@ -433,10 +449,30 @@ fn place_player(server: &mut Server, route: &Route, setup: &[String]) -> Result<
         route.yaw, route.pitch
     );
     server.command(&format!("team join {TEAM} {PLAYER}"), "Added")?;
-    if route.flying {
+    // (A built scene's floor is not there yet: its player waits in the air too.)
+    if route.flying || built.is_some() {
         server.command(&format!("gamemode spectator {PLAYER}"), "Spectator")?;
     }
     server.command(&teleport, "Teleported")?;
+    if let Some(probes) = built {
+        // The scene's function, once every corner of it is loaded: a command of a
+        // function that meets an unloaded chunk does nothing and says nothing.
+        let loaded: String = probes
+            .iter()
+            .map(|[x, y, z]| format!(" if loaded {x} {y} {z}"))
+            .collect();
+        let test = format!("execute{loaded}");
+        let mut tries = 0;
+        while !server.command(&test, "")?.contains("passed") {
+            tries += 1;
+            if tries > 120 {
+                return Err(format!("the scene's chunks never loaded ({test:?})"));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        // Once: a second run would stand a second scene in the first.
+        server.command("function bench:setup", "Running function")?;
+    }
     // The chunks around the player's new place load over the next ticks: a command
     // that changes blocks there is asked again until they have.
     for command in setup {
@@ -464,13 +500,18 @@ fn place_player(server: &mut Server, route: &Route, setup: &[String]) -> Result<
 
 impl Harness<'_> {
     fn route(&self, scene: &str) -> Result<Route, String> {
+        let built = scenes::scene(scene, self.spawn);
         let route = Route::new(
-            scene,
+            built.as_ref().map_or(scene, |b| b.motion),
             self.spawn,
             self.o.warmup,
             self.o.duration,
             VIEW_DISTANCE,
         )?;
+        let route = match &built {
+            Some(b) => route.built(b.name, b.start, b.yaw, b.pitch, b.hover),
+            None => route,
+        };
         let route = match self.o.at {
             Some((position, yaw, pitch)) => route.at(position, yaw, pitch),
             None => route,
@@ -487,8 +528,13 @@ impl Harness<'_> {
         let world = server_dir.join("world");
         bench::copy_dir(&self.template, &world)?;
         let id = world_id(&world)?;
-        if !self.o.tick.is_empty() {
-            write_tick_pack(&world, &self.o.tick)?;
+        let built = scenes::scene(scene, self.spawn);
+        let (mut tick, setup) = built
+            .as_ref()
+            .map_or_else(Default::default, |b| (b.tick.clone(), b.setup.clone()));
+        tick.extend(self.o.tick.iter().cloned());
+        if !tick.is_empty() || !setup.is_empty() {
+            write_pack(&world, &tick, &setup)?;
         }
         let route_file = dir.join("route.json");
         std::fs::write(&route_file, route.json().to_string())
@@ -517,6 +563,7 @@ impl Harness<'_> {
             }),
             server,
             setup: self.o.setup.clone(),
+            built: built.map(|b| b.probes),
             placed: false,
             last_health: Instant::now(),
             health: Vec::new(),
@@ -537,7 +584,12 @@ impl Trial {
             ));
         }
         if !self.placed && self.server.players()?.iter().any(|p| p == PLAYER) {
-            place_player(&mut self.server, &self.route, &self.setup)?;
+            place_player(
+                &mut self.server,
+                &self.route,
+                self.built.as_deref(),
+                &self.setup,
+            )?;
             self.placed = true;
         }
         self.samples.push(self.server.sample());

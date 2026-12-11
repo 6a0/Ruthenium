@@ -411,6 +411,8 @@ struct Part {
     over: bool,
     first_quad: u32,
     quads: u32,
+    /// It has quads, or a part it carries has: one that has not is in no draw.
+    drawn: bool,
 }
 
 /// Where a part is put on what carries it.
@@ -692,11 +694,14 @@ impl ModelSet {
             over: super::avatar::is_layer(name),
             first_quad: self.quads.len() as u32,
             quads: from.faces.len() as u32,
+            drawn: false,
         });
         self.quads.extend_from_slice(&from.faces);
         for (name, child) in &from.children {
             self.add(name, child, Some(index), to);
         }
+        // (What it carries, and what those carry, follow it.)
+        to[index].drawn = to[index..].iter().any(|p| p.quads > 0);
     }
 
     pub fn quads(&self) -> &[ModelFace] {
@@ -735,6 +740,64 @@ impl ModelSet {
         found
     }
 
+    /// [`Self::part_transform`] for a `moves` that does nothing but move the part it is
+    /// given: only the part and those that carry it are moved.
+    pub fn part_transform_of(
+        &self,
+        model: Model,
+        name: &str,
+        moves: impl Fn(&str, &mut Moved),
+    ) -> Option<Affine> {
+        let parts = &self.models[model.index()];
+        let part = parts.iter().position(|p| p.name == name)?;
+        // The parts that carry it, from the outermost: each is before what it carries.
+        let mut chain = [0usize; 16];
+        let mut length = 0;
+        let mut at = Some(part);
+        while let Some(i) = at {
+            if length == chain.len() {
+                return self.part_transform(model, name, moves);
+            }
+            chain[length] = i;
+            length += 1;
+            at = parts[i].parent;
+        }
+        let mut transform = Affine::IDENTITY;
+        for &i in chain[..length].iter().rev() {
+            let part = &parts[i];
+            let mut moved = Moved::of(part);
+            moves(&part.name, &mut moved);
+            transform = moved.on(transform);
+        }
+        Some(transform)
+    }
+
+    /// [`Self::draw_by`] for a `moves` that does nothing but move the part it is given
+    /// and say whether it is shown: the parts that are in no draw (they have no quads,
+    /// nor has any part they carry) are not moved.
+    pub fn draw_quads_by(
+        &self,
+        model: Model,
+        out: &mut Vec<PartDraw>,
+        moves: impl Fn(&str, &mut Moved) -> bool,
+    ) {
+        self.place_some(
+            model.index(),
+            |part| part.drawn,
+            moves,
+            |part, transform| {
+                if part.quads > 0 {
+                    out.push(PartDraw {
+                        first_quad: part.first_quad,
+                        quads: part.quads,
+                        transform,
+                        over: part.over,
+                    });
+                }
+            },
+        );
+    }
+
     /// The same, with each part moved by `moves`, which says whether it and what it
     /// carries are shown. Parts are given in the model's order, each after the one that
     /// carries it.
@@ -769,6 +832,18 @@ impl ModelSet {
     fn place_index(
         &self,
         index: usize,
+        moves: impl FnMut(&str, &mut Moved) -> bool,
+        each: impl FnMut(&Part, Affine),
+    ) {
+        self.place_some(index, |_| true, moves, each);
+    }
+
+    /// Places the parts of a model that are `wanted` and shown: one that is not wanted
+    /// is not moved, and neither it nor what it carries is placed.
+    fn place_some(
+        &self,
+        index: usize,
+        wanted: impl Fn(&Part) -> bool,
         mut moves: impl FnMut(&str, &mut Moved) -> bool,
         mut each: impl FnMut(&Part, Affine),
     ) {
@@ -785,40 +860,56 @@ impl ModelSet {
             &mut many
         };
         for (i, part) in parts.iter().enumerate() {
-            let mut moved = Moved {
-                position: part.position,
-                rotation: part.rotation,
-                scale: part.scale,
-                skip_draw: false,
-                then: Affine::IDENTITY,
-            };
+            if !wanted(part) {
+                continue;
+            }
+            let mut moved = Moved::of(part);
             let shown = moves(&part.name, &mut moved);
             let parent = part.parent.map_or(Some(Affine::IDENTITY), |p| placed[p]);
             let Some(parent) = parent.filter(|_| shown) else {
                 continue;
             };
-            let mut transform = parent.translate(moved.position.map(|c| c / 16.0));
-            let [x, y, z] = moved.rotation;
-            if z != 0.0 {
-                transform = transform.rotate_z(z);
-            }
-            if y != 0.0 {
-                transform = transform.rotate_y(y);
-            }
-            if x != 0.0 {
-                transform = transform.rotate_x(x);
-            }
-            if moved.then != Affine::IDENTITY {
-                transform = transform.then_inner(moved.then);
-            }
-            if moved.scale != [1.0; 3] {
-                transform = transform.scale(moved.scale);
-            }
+            let transform = moved.on(parent);
             placed[i] = Some(transform);
             if !moved.skip_draw {
                 each(part, transform);
             }
         }
+    }
+}
+
+impl Moved {
+    /// A part where its model has it.
+    fn of(part: &Part) -> Moved {
+        Moved {
+            position: part.position,
+            rotation: part.rotation,
+            scale: part.scale,
+            skip_draw: false,
+            then: Affine::IDENTITY,
+        }
+    }
+
+    /// Where a part put so is, on what carries it at `parent`.
+    fn on(&self, parent: Affine) -> Affine {
+        let mut transform = parent.translate(self.position.map(|c| c / 16.0));
+        let [x, y, z] = self.rotation;
+        if z != 0.0 {
+            transform = transform.rotate_z(z);
+        }
+        if y != 0.0 {
+            transform = transform.rotate_y(y);
+        }
+        if x != 0.0 {
+            transform = transform.rotate_x(x);
+        }
+        if self.then != Affine::IDENTITY {
+            transform = transform.then_inner(self.then);
+        }
+        if self.scale != [1.0; 3] {
+            transform = transform.scale(self.scale);
+        }
+        transform
     }
 }
 
@@ -849,5 +940,142 @@ fn move_part(pose: Pose, name: &str, position: &mut [f32; 3], rotation: &mut [f3
             rotation[2] = ((ticks * PI * 0.2).cos() + 2.5) * 0.2;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// A model whose parts are named for whether they have a quad (`q…`) or not (`e…`):
+    /// some that have none carry one that has, some carry nothing that has.
+    fn set() -> ModelSet {
+        let part = |position: [f32; 3], rotation: [f32; 3], quads: usize, children| ModelPart {
+            position,
+            rotation,
+            scale: [1.0; 3],
+            faces: vec![
+                ModelFace {
+                    corners: [[0.0; 5]; 4],
+                    normal: [0.0, 1.0, 0.0],
+                };
+                quads
+            ],
+            children,
+        };
+        let leaf =
+            |at: f32, quads| part([at, 2.0 * at, -at], [0.1 * at, 0.0, 0.3], quads, Vec::new());
+        let root = part(
+            [0.0, 24.0, 0.0],
+            [0.0; 3],
+            0,
+            vec![
+                (
+                    "q_head".into(),
+                    part(
+                        [0.0, 1.0, 0.0],
+                        [0.2, 0.0, 0.0],
+                        2,
+                        vec![("q_hat".into(), leaf(1.0, 1))],
+                    ),
+                ),
+                (
+                    "e_body".into(),
+                    part(
+                        [1.0, 0.0, 3.0],
+                        [0.0, 0.4, 0.0],
+                        0,
+                        vec![("q_jacket".into(), leaf(2.0, 3))],
+                    ),
+                ),
+                (
+                    "e_arm".into(),
+                    part(
+                        [5.0, 2.0, 0.0],
+                        [0.0, 0.0, 0.7],
+                        0,
+                        vec![("e_hand".into(), leaf(3.0, 0))],
+                    ),
+                ),
+                ("q_leg".into(), leaf(4.0, 1)),
+                ("e_tail".into(), leaf(5.0, 0)),
+            ],
+        );
+        let layers: Vec<(String, ModelPart)> = Model::ALL
+            .iter()
+            .map(|m| (m.layer().to_owned(), root.clone()))
+            .collect();
+        ModelSet::new(&layers.into_iter().collect()).unwrap()
+    }
+
+    /// Turns every part by its name, and hides the leg.
+    fn moves(name: &str, m: &mut Moved) -> bool {
+        m.rotation[0] += name.len() as f32 * 0.11;
+        m.position[1] -= name.len() as f32;
+        if name == "e_body" {
+            m.scale = [1.5, 1.0, 0.5];
+        }
+        name != "q_leg"
+    }
+
+    #[test]
+    fn parts_in_no_draw_are_not_moved_and_the_rest_are_drawn_the_same() {
+        let set = set();
+        let (mut all, mut lean) = (Vec::new(), Vec::new());
+        set.draw_by(Model::Player, &mut all, moves);
+        let asked = RefCell::new(Vec::new());
+        set.draw_quads_by(Model::Player, &mut lean, |name, m| {
+            asked.borrow_mut().push(name.to_owned());
+            moves(name, m)
+        });
+        let draws = |parts: &[PartDraw]| -> Vec<(u32, u32, Affine, bool)> {
+            parts
+                .iter()
+                .map(|p| (p.first_quad, p.quads, p.transform, p.over))
+                .collect()
+        };
+        // The head, its hat and the jacket: the leg is hidden.
+        assert_eq!(all.len(), 3);
+        assert_eq!(draws(&lean), draws(&all));
+        // The root and the body carry quads; the arm, its hand and the tail do not.
+        assert_eq!(
+            *asked.borrow(),
+            ["", "q_head", "q_hat", "e_body", "q_jacket", "q_leg"]
+        );
+    }
+
+    #[test]
+    fn a_part_alone_is_where_it_is_among_all() {
+        let set = set();
+        let turn = |name: &str, m: &mut Moved| {
+            moves(name, m);
+        };
+        for name in [
+            "q_head", "q_hat", "e_body", "q_jacket", "e_arm", "e_hand", "q_leg", "e_tail",
+        ] {
+            let among = set.part_transform(Model::Player, name, turn);
+            let asked = RefCell::new(Vec::new());
+            let alone = set.part_transform_of(Model::Player, name, |part, m| {
+                asked.borrow_mut().push(part.to_owned());
+                turn(part, m);
+            });
+            assert!(among.is_some(), "{name}");
+            assert_eq!(alone, among, "{name}");
+            // Only it and what carries it were moved, from the outermost.
+            assert_eq!(
+                asked.borrow().first().map(String::as_str),
+                Some(""),
+                "{name}"
+            );
+            assert_eq!(
+                asked.borrow().last().map(String::as_str),
+                Some(name),
+                "{name}"
+            );
+            assert!(asked.borrow().len() <= 3, "{name}");
+        }
+        assert_eq!(set.part_transform_of(Model::Player, "none", turn), None);
     }
 }

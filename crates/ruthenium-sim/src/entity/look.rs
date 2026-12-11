@@ -392,7 +392,8 @@ pub fn argb_lerp(t: f32, a: i32, b: i32) -> i32 {
 }
 
 impl DisplayState {
-    fn new(sub: DisplaySub) -> DisplayState {
+    /// A display entity as it is before any of its data has come.
+    pub fn new(sub: DisplaySub) -> DisplayState {
         DisplayState {
             raw_start_delta: 0,
             raw_interp_duration: 0,

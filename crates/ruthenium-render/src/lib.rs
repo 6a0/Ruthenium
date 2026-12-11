@@ -167,6 +167,114 @@ pub struct WorldTimes {
     pub stage_ns: u64,
     /// Choosing the sections in view, writing their records and recording their draws.
     pub draw_ns: u64,
+    /// The two above by what they were spent on (see [`part`]), if the renderer was
+    /// asked to keep that ([`Renderer::set_frame_parts`]); zeros otherwise.
+    pub parts: [u64; part::COUNT],
+}
+
+/// The parts [`WorldTimes::parts`] splits the world's time on the render thread into.
+/// Those that record draws are GPU zones of the same names too (see
+/// [`ruthenium_gpu::FrameLoop::zone_stats`]).
+pub mod part {
+    /// The sky's look, the clouds' and the weather's meshes.
+    pub const STAGE_SKY: usize = 0;
+    /// The terrain: animated textures, what changed in the level, finished meshes, jobs.
+    pub const STAGE_TERRAIN: usize = 1;
+    /// The particles: taking the game's, placing and lighting them.
+    pub const STAGE_PARTICLES: usize = 2;
+    /// Models', the HUD's and maps' uploads, and putting arrived meshes in place.
+    pub const STAGE_OTHER: usize = 3;
+    /// The block outline, hit boxes, chunk borders.
+    pub const GATHER_MARKS: usize = 4;
+    pub const GATHER_BLOCK_ENTITIES: usize = 5;
+    pub const GATHER_PLAYERS: usize = 6;
+    pub const GATHER_ENTITIES: usize = 7;
+    pub const GATHER_HAND: usize = 8;
+    pub const GATHER_HUD: usize = 9;
+    pub const DRAW_SKY: usize = 10;
+    /// The solid and the cutout terrain.
+    pub const DRAW_TERRAIN: usize = 11;
+    /// Block entities, players, entities: sorting and writing their parts, their draws.
+    pub const DRAW_MODELS: usize = 12;
+    pub const DRAW_PARTICLES: usize = 13;
+    /// The translucent terrain.
+    pub const DRAW_TRANSLUCENT: usize = 14;
+    /// The clouds and the weather.
+    pub const DRAW_CLOUDS: usize = 15;
+    /// What is seen through everything: names over heads, see-through text.
+    pub const DRAW_NAMES: usize = 16;
+    /// The player's own hands and what is in front of the world.
+    pub const DRAW_HAND: usize = 17;
+    pub const DRAW_HUD: usize = 18;
+    pub const COUNT: usize = 19;
+    /// The first of the parts that record draws.
+    pub const FIRST_DRAW: usize = DRAW_SKY;
+    pub const NAMES: [&str; COUNT] = [
+        "stage_sky",
+        "stage_terrain",
+        "stage_particles",
+        "stage_other",
+        "gather_marks",
+        "gather_block_entities",
+        "gather_players",
+        "gather_entities",
+        "gather_hand",
+        "gather_hud",
+        "draw_sky",
+        "draw_terrain",
+        "draw_models",
+        "draw_particles",
+        "draw_translucent",
+        "draw_clouds",
+        "draw_names",
+        "draw_hand",
+        "draw_hud",
+    ];
+}
+
+/// Splits a stretch of the render thread's time into [`part`]s as it goes, if asked to.
+struct Lap(Option<std::time::Instant>);
+
+impl Lap {
+    fn start(on: bool) -> Lap {
+        Lap(on.then(std::time::Instant::now))
+    }
+
+    /// The time since the start, or since the last call, was `part`'s.
+    fn was(&mut self, times: &mut WorldTimes, part: usize) {
+        if let Some(last) = &mut self.0 {
+            let now = std::time::Instant::now();
+            times.parts[part] += (now - *last).as_nanos() as u64;
+            *last = now;
+        }
+    }
+}
+
+/// Measures the parts of the world's draws, if asked to: the render thread's time for
+/// each into [`WorldTimes::parts`], and a GPU zone around its commands.
+struct Probe<'a> {
+    on: bool,
+    frames: &'a mut FrameLoop,
+    ctx: &'a ruthenium_gpu::FrameCtx,
+    times: &'a mut WorldTimes,
+}
+
+impl Probe<'_> {
+    fn begin(&mut self, part: usize) -> Option<(std::time::Instant, ruthenium_gpu::GpuZone)> {
+        self.on.then(|| {
+            (
+                std::time::Instant::now(),
+                self.frames.zone_begin(self.ctx, part::NAMES[part]),
+            )
+        })
+    }
+
+    fn end(&mut self, part: usize, begun: Option<(std::time::Instant, ruthenium_gpu::GpuZone)>) {
+        if let Some((started, zone)) = begun {
+            self.frames.zone_end(self.ctx, zone);
+            self.times.parts[part] += started.elapsed().as_nanos() as u64;
+        }
+    }
 }
 
 /// The world as one frame draws it.
@@ -286,6 +394,7 @@ unsafe fn draw_world(
     size: [f32; 2],
     overhead: Overhead<'_>,
     outline: Option<&[u8; post::PUSH]>,
+    probe: &mut Probe<'_>,
 ) {
     let mut sky = sky.filter(|_| order != SkyOrder::Off && look.sky != Sky::None);
     let mut draw_sky = |pass: &mut ruthenium_gpu::Pass<'_>, frame_data: &mut FrameData, behind| {
@@ -306,18 +415,24 @@ unsafe fn draw_world(
         }
     };
     if order == SkyOrder::First {
+        let begun = probe.begin(part::DRAW_SKY);
         draw_sky(pass, frame_data, false);
+        probe.end(part::DRAW_SKY, begun);
     }
+    let begun = probe.begin(part::DRAW_TERRAIN);
     // SAFETY: the caller's.
     unsafe { world.draw(pass, frame_data, view, &look.fog) };
+    probe.end(part::DRAW_TERRAIN, begun);
     let mut models = models.zip(world.shared());
     if let Some(((models, cardinal), (lightmap, indices))) = &mut models {
+        let begun = probe.begin(part::DRAW_MODELS);
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
             models.draw(
                 pass, frame_data, view, &look.fog, *cardinal, *lightmap, *indices, size,
             );
         }
+        probe.end(part::DRAW_MODELS, begun);
     }
     let mut draw_marks = |pass: &mut ruthenium_gpu::Pass<'_>, frame_data: &mut FrameData, when| {
         if let Some(m) = &mut marks {
@@ -326,6 +441,7 @@ unsafe fn draw_world(
         }
     };
     // The particles that are not blended, with the world's solid things.
+    let begun = probe.begin(part::DRAW_PARTICLES);
     let mut particles = overhead
         .particles
         .zip(world.shared())
@@ -342,11 +458,15 @@ unsafe fn draw_world(
             )
         };
     }
+    probe.end(part::DRAW_PARTICLES, begun);
     draw_marks(pass, frame_data, When::Solid);
     if order == SkyOrder::Late {
+        let begun = probe.begin(part::DRAW_SKY);
         draw_sky(pass, frame_data, true);
+        probe.end(part::DRAW_SKY, begun);
     }
     draw_marks(pass, frame_data, When::BeforeTranslucent);
+    let begun = probe.begin(part::DRAW_TRANSLUCENT);
     if let Some(((models, _), _)) = &mut models {
         // SAFETY: the caller's; `draw` has run for this frame just above.
         unsafe { models.draw_water_mask(pass) };
@@ -354,18 +474,22 @@ unsafe fn draw_world(
     // What is seen through comes last: over the opaque world and the sky.
     // SAFETY: the caller's.
     unsafe { world.draw_translucent(pass, frame_data) };
+    probe.end(part::DRAW_TRANSLUCENT, begun);
     draw_marks(pass, frame_data, When::AfterTranslucent);
     // The particles that are blended, after the translucent terrain as vanilla has them.
     if let Some((p, camera, records)) = &mut particles {
+        let begun = probe.begin(part::DRAW_PARTICLES);
         // SAFETY: the caller's; the records were written with the solid ones'.
         unsafe {
             p.draw(
                 pass, frame_data, *records, textures, &look.fog, camera, true,
             )
         };
+        probe.end(part::DRAW_PARTICLES, begun);
     }
     // Then the clouds and the weather, as vanilla draws them after the translucent
     // terrain.
+    let begun = probe.begin(part::DRAW_CLOUDS);
     if let Some(clouds) = overhead.clouds {
         // SAFETY: the caller's.
         unsafe {
@@ -393,14 +517,18 @@ unsafe fn draw_world(
             )
         };
     }
+    probe.end(part::DRAW_CLOUDS, begun);
     // What is seen through everything (names over heads, see-through text displays)
     // last, over the clouds and the weather: vanilla's see-through pass comes after its
     // main pass (`LevelRenderer.addMainPass`, `executeSeeThrough` after
     // `executeClassicTransparency`, which draws the clouds and the weather).
     if let Some(((models, _), _)) = &mut models {
+        let begun = probe.begin(part::DRAW_NAMES);
         // SAFETY: the caller's; `draw` has run for this frame just above.
         unsafe { models.draw_over(pass) };
+        probe.end(part::DRAW_NAMES, begun);
     }
+    let begun = probe.begin(part::DRAW_HAND);
     // The player's own hands, before everything: the depths of the world are gone
     // first, and they are seen with a field of view of their own.
     if let (Some(hand), Some(((models, cardinal), (lightmap, indices)))) = (hand, &mut models) {
@@ -439,6 +567,7 @@ unsafe fn draw_world(
         // written; the texture is the renderer's own.
         unsafe { pass.draw(PipelineId::Gui.over_world().index(), &push, 6, 1) };
     }
+    probe.end(part::DRAW_HAND, begun);
     // The debug screen's 3D crosshair, last of the world.
     draw_marks(pass, frame_data, When::Last);
     // Glowing: the outline's picture over everything drawn of the world, the hands too
@@ -856,6 +985,8 @@ pub struct Renderer {
     key_bindings: Arc<ruthenium_protocol::text::BoundKeys>,
     /// The terrain's part of the last frame.
     world_times: WorldTimes,
+    /// Whether a frame's time is kept by its parts (see [`Self::set_frame_parts`]).
+    frame_parts: bool,
     /// The number of the last frame recorded.
     last_frame: u64,
     frame_data: FrameData,
@@ -1027,6 +1158,7 @@ impl Renderer {
             container_screen: None,
             key_bindings: Arc::default(),
             world_times: WorldTimes::default(),
+            frame_parts: false,
             last_frame: 0,
             frame_data,
             overlay: Overlay::new(),
@@ -2004,6 +2136,23 @@ impl Renderer {
         self.world_times
     }
 
+    /// Whether the world's time is kept by what it was spent on: the render thread's in
+    /// [`WorldTimes::parts`], and the GPU's by zone ([`Self::gpu_zones`]). Measuring
+    /// costs a little of both, so nothing is kept unless asked for.
+    pub fn set_frame_parts(&mut self, on: bool) {
+        self.frame_parts = on;
+        self.frames.set_zone_stats(on);
+    }
+
+    /// The GPU's time by zone since [`Self::reset_gpu_zones`], if it is kept.
+    pub fn gpu_zones(&self) -> &[ruthenium_gpu::ZoneStat] {
+        self.frames.zone_stats()
+    }
+
+    pub fn reset_gpu_zones(&mut self) {
+        self.frames.reset_zone_stats();
+    }
+
     /// From a change to the frame that shows it, for the meshes installed since the
     /// last [`Self::reset_world_latencies`].
     pub fn world_latencies(&self) -> Option<WorldLatencies> {
@@ -2697,6 +2846,7 @@ impl Renderer {
         let view = match (&world, surface, &mut self.world) {
             (Some(w), Some(s), Some(renderer)) => {
                 let started = std::time::Instant::now();
+                let mut lap = Lap::start(self.frame_parts);
                 let size = [s.extent.width as f32, s.extent.height.max(1) as f32];
                 let aspect = size[0] / size[1];
                 let medium = renderer.medium_at(w.scene, &w.camera, w.fov_option, aspect);
@@ -2745,6 +2895,7 @@ impl Renderer {
                     w.scene
                         .with_terrain(|t| weather.prepare(t, environment, stamp, moment));
                 }
+                lap.was(&mut self.world_times, part::STAGE_SKY);
                 renderer.set_environment(&w.frame.environment);
                 renderer.animate(w.frame, &mut self.textures, &mut self.uploads);
                 renderer.update(
@@ -2756,12 +2907,14 @@ impl Renderer {
                     look.lightmap,
                     ctx.number,
                 );
+                lap.was(&mut self.world_times, part::STAGE_TERRAIN);
                 if let Some(sky) = &mut self.sky {
                     sky.stage(&mut self.uploads);
                 }
                 if let Some(models) = &mut self.block_entities {
                     models.stage(&mut self.textures, &mut self.uploads);
                 }
+                lap.was(&mut self.world_times, part::STAGE_OTHER);
                 if let Some(p) = &mut self.particles {
                     let items = self
                         .block_entities
@@ -2775,6 +2928,7 @@ impl Renderer {
                         &self.textures,
                     );
                 }
+                lap.was(&mut self.world_times, part::STAGE_PARTICLES);
                 if let Some(hud) = &mut self.hud {
                     hud.stage(&mut self.textures, &mut self.uploads);
                     let shown = (self.container_screen.as_ref())
@@ -2787,6 +2941,7 @@ impl Renderer {
                         &mut self.uploads,
                     );
                 }
+                lap.was(&mut self.world_times, part::STAGE_OTHER);
                 self.world_times.stage_ns = started.elapsed().as_nanos() as u64;
                 let front = match (&look.water, self.underwater) {
                     (Some(water), Some(texture)) if self.textures.is_ready(texture) => {
@@ -2886,7 +3041,11 @@ impl Renderer {
             if let Some(models) = &mut self.block_entities {
                 models.note_ready(&self.uploads);
             }
-            self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
+            let spent = started.elapsed().as_nanos() as u64;
+            self.world_times.stage_ns += spent;
+            if self.frame_parts {
+                self.world_times.parts[part::STAGE_OTHER] += spent;
+            }
         }
         if dialog_alone
             && world.is_none()
@@ -2955,13 +3114,18 @@ impl Renderer {
                 (forward, scale.scale)
             });
             marks.debug_crosshair_set(crosshair);
-            self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
+            let spent = started.elapsed().as_nanos() as u64;
+            self.world_times.stage_ns += spent;
+            if self.frame_parts {
+                self.world_times.parts[part::GATHER_MARKS] += spent;
+            }
         }
         if let (Some(w), Some(seen), Some(renderer), Some(models)) =
             (&world, &view, &mut self.world, &mut self.block_entities)
         {
             let (view, look) = (&seen.view, &seen.look);
             let started = std::time::Instant::now();
+            let mut lap = Lap::start(self.frame_parts);
             models.begin();
             if let Some(hud) = &mut self.hud {
                 hud.begin();
@@ -2990,6 +3154,7 @@ impl Renderer {
                     &self.textures,
                 );
             }
+            lap.was(&mut self.world_times, part::GATHER_BLOCK_ENTITIES);
             let seen = PlayerView {
                 camera: &w.camera,
                 fov_option: w.fov_option,
@@ -3003,9 +3168,11 @@ impl Renderer {
             if self.show_players {
                 renderer.gather_players(models, w.scene, w.frame, &seen, &self.textures);
             }
+            lap.was(&mut self.world_times, part::GATHER_PLAYERS);
             if self.show_entities {
                 renderer.gather_entities(models, w.scene, w.frame, &seen, &self.textures);
             }
+            lap.was(&mut self.world_times, part::GATHER_ENTITIES);
             if self.show_hand {
                 renderer.gather_hand(
                     models,
@@ -3016,6 +3183,7 @@ impl Renderer {
                     self.view_options,
                 );
             }
+            lap.was(&mut self.world_times, part::GATHER_HAND);
             if let (Some(hud), Some(params), Some(s)) = (&mut self.hud, &w.hud, surface) {
                 // The light at the eyes, as the vignette takes it.
                 let light = w
@@ -3054,6 +3222,7 @@ impl Renderer {
                     &self.textures,
                 );
             }
+            lap.was(&mut self.world_times, part::GATHER_HUD);
             self.world_times.stage_ns += started.elapsed().as_nanos() as u64;
         } else if let (None, Some(hud), Some(models)) =
             (&view, &mut self.hud, &mut self.block_entities)
@@ -3175,6 +3344,12 @@ impl Renderer {
                         particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                     },
                     outline_push.as_ref(),
+                    &mut Probe {
+                        on: self.frame_parts,
+                        frames: &mut self.frames,
+                        ctx: &ctx,
+                        times: &mut self.world_times,
+                    },
                 );
             }
             pass.finish();
@@ -3271,6 +3446,12 @@ impl Renderer {
                                             .map(|p| (p, seen.particles)),
                                     },
                                     outline_push.as_ref(),
+                                    &mut Probe {
+                                        on: self.frame_parts,
+                                        frames: &mut self.frames,
+                                        ctx: &ctx,
+                                        times: &mut self.world_times,
+                                    },
                                 );
                             }
                             // The HUD stays under a menu, and is blurred with the world.
@@ -3508,11 +3689,24 @@ impl Renderer {
                                     particles: self.particles.as_mut().map(|p| (p, seen.particles)),
                                 },
                                 outline_push.as_ref(),
+                                &mut Probe {
+                                    on: self.frame_parts,
+                                    frames: &mut self.frames,
+                                    ctx: &ctx,
+                                    times: &mut self.world_times,
+                                },
                             );
                         }
                         // The HUD, over the world and the hands.
                         if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities)
                         {
+                            let mut probe = Probe {
+                                on: self.frame_parts,
+                                frames: &mut self.frames,
+                                ctx: &ctx,
+                                times: &mut self.world_times,
+                            };
+                            let begun = probe.begin(part::DRAW_HUD);
                             hud.draw(
                                 &mut pass,
                                 &mut self.frame_data,
@@ -3521,6 +3715,7 @@ impl Renderer {
                                 renderer.shared(),
                                 hud_part,
                             );
+                            probe.end(part::DRAW_HUD, begun);
                         }
                         self.world_times.draw_ns = started.elapsed().as_nanos() as u64;
                     }

@@ -26,14 +26,21 @@ layout(location = 1) in vec4 a_color;
 // In eighths of a texel of the atlas.
 layout(location = 2) in uvec2 a_uv;
 
+// A vertex passes on as few vectors as it can: on an integrated GPU the terrain's
+// draws cost by how many there are (every one of the five there were cost a fifteenth
+// of the pass on Intel's), whatever the shaders do with them.
+#ifdef TERRAIN_PLAIN
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_uv;
-#ifndef TERRAIN_PLAIN
-// From the camera in a straight line, and sideways or in height, whichever is more.
-layout(location = 2) out float v_spherical;
-layout(location = 3) out float v_cylindrical;
-// 0: the fog's colour. 1: the vertex as it is.
-layout(location = 4) out float v_fade;
+#else
+// rgb: the lit colour. a: how far the vertex has faded in, from 0 (the fog's colour) to
+// 1 (as it is), and 2 more for every 255th its own alpha is short of opaque: a quad's
+// vertices have one alpha, nearly always opaque, so it rides on the fade (which is
+// then exactly what it would be alone) instead of taking a vector of its own.
+layout(location = 0) out vec4 v_color_fade;
+// xy: the atlas's coordinates. z and w: how far from the camera in a straight line,
+// and sideways or in height, whichever is more.
+layout(location = 1) out vec4 v_uv_fog;
 
 // Within this many blocks of the camera a section is all there whatever its fade; over
 // as many again its fade comes to count in full.
@@ -47,12 +54,12 @@ invariant gl_Position;
 void main() {
     if (pc.enabled == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+#ifdef TERRAIN_PLAIN
         v_color = vec4(0.0);
         v_uv = vec2(0.0);
-#ifndef TERRAIN_PLAIN
-        v_spherical = 0.0;
-        v_cylindrical = 0.0;
-        v_fade = 1.0;
+#else
+        v_color_fade = vec4(0.0, 0.0, 0.0, 1.0);
+        v_uv_fog = vec4(0.0);
 #endif
         return;
     }
@@ -64,13 +71,18 @@ void main() {
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
     vec2 light = vec2(a_position_light.w & 0xFFu, a_position_light.w >> 8u);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    v_color = a_color * textureLod(
+    vec4 lit = a_color * textureLod(
         sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
-    v_uv = vec2(a_uv) / (8.0 * world_atlas_size(pc.world));
-#ifndef TERRAIN_PLAIN
-    v_spherical = length(position);
-    v_cylindrical = max(length(position.xz), abs(position.y));
-    v_fade = mix(1.0, section_visibility(section), clamp((v_spherical - FADE_FREE) / FADE_FREE, 0.0, 1.0));
+    vec2 uv = vec2(a_uv) / (8.0 * world_atlas_size(pc.world));
+#ifdef TERRAIN_PLAIN
+    v_color = lit;
+    v_uv = uv;
+#else
+    float spherical = length(position);
+    float cylindrical = max(length(position.xz), abs(position.y));
+    float fade = mix(1.0, section_visibility(section), clamp((spherical - FADE_FREE) / FADE_FREE, 0.0, 1.0));
+    v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
+    v_uv_fog = vec4(uv, spherical, cylindrical);
 #endif
 }

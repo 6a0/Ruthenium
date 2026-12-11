@@ -68,10 +68,29 @@ struct Entry {
     used: u64,
 }
 
+/// A source as its entry is found by. Every skin in view is looked up every frame, and
+/// what a source holds can be long (a signed property is a thousand characters), so it
+/// is hashed by its id and its name alone; sources that differ in the rest are told
+/// apart when they are compared, which is not needed for one that is the same object.
+#[derive(Debug, PartialEq, Eq)]
+struct Wanted(Arc<SkinSource>);
+
+impl std::hash::Hash for Wanted {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match &*self.0 {
+            SkinSource::Player { id, .. } => id.hash(state),
+            SkinSource::Profile(p) => {
+                p.id.hash(state);
+                p.name.hash(state);
+            }
+        }
+    }
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(super) struct Skins {
-    entries: HashMap<Arc<SkinSource>, Entry>,
+    entries: HashMap<Wanted, Entry>,
     requests: Vec<Arc<SkinSource>>,
     /// Something was found that is not on the GPU yet.
     found: bool,
@@ -123,7 +142,7 @@ impl Skins {
         };
         let old = &mut self.old;
         self.entries.retain(|source, e| {
-            if !patched(source) {
+            if !patched(&source.0) {
                 return true;
             }
             if let State::Kept { body, cape, .. } = &e.state {
@@ -141,7 +160,7 @@ impl Skins {
     /// The answer to a request, or a better one to one that was answered.
     pub fn found(&mut self, source: &Arc<SkinSource>, skin: LoadedSkin) {
         // Not wanted any more: let go of.
-        if let Some(e) = self.entries.get_mut(source) {
+        if let Some(e) = self.entries.get_mut(&Wanted(source.clone())) {
             if let State::Kept { body, cape, .. } = &e.state {
                 self.old.extend(body.iter().map(|b| b.0).chain(*cape));
             }
@@ -189,7 +208,7 @@ impl Skins {
                     body,
                     cape,
                     slim: skin.slim,
-                    default: default_skin(skin.id.unwrap_or_else(|| source.id())),
+                    default: default_skin(skin.id.unwrap_or_else(|| source.0.id())),
                 };
             }
             self.found = later;
@@ -203,7 +222,7 @@ impl Skins {
                 .iter()
                 .min_by_key(|(_, e)| e.used)
                 .filter(|(_, e)| e.used < self.frame)
-                .map(|(s, _)| s.clone());
+                .map(|(s, _)| Wanted(s.0.clone()));
             let Some(oldest) = oldest else {
                 break;
             };
@@ -229,7 +248,8 @@ impl Skins {
         source: &Arc<SkinSource>,
         ready: &dyn Fn(TextureId) -> bool,
     ) -> Option<Look> {
-        if let Some(e) = self.entries.get_mut(source) {
+        let wanted = Wanted(source.clone());
+        if let Some(e) = self.entries.get_mut(&wanted) {
             e.used = self.frame;
             if let State::Kept {
                 body,
@@ -255,7 +275,7 @@ impl Skins {
         } else {
             self.requests.push(source.clone());
             self.entries.insert(
-                source.clone(),
+                wanted,
                 Entry {
                     state: State::Asked,
                     used: self.frame,
@@ -298,6 +318,42 @@ mod tests {
     }
 
     #[test]
+    fn sources_with_the_same_id_and_name_are_told_apart() {
+        use ruthenium_protocol::packets::Property;
+        use ruthenium_protocol::profile::ResolvableProfile;
+        let profile = |value: &str| {
+            Arc::new(SkinSource::Profile(ResolvableProfile {
+                id: Some(7),
+                name: Some("Seven".into()),
+                properties: vec![Property {
+                    name: "textures".into(),
+                    value: value.into(),
+                    signature: None,
+                }],
+                ..ResolvableProfile::default()
+            }))
+        };
+        let mut s = skins();
+        let ready = |_| true;
+        let (a, b) = (profile("a"), profile("b"));
+        s.look_by(&a, &ready);
+        s.look_by(&b, &ready);
+        // The same again, as another object: no other skin.
+        s.look_by(&profile("a"), &ready);
+        assert_eq!(s.take_requests(), [a.clone(), b.clone()]);
+        // Each answer goes to its own.
+        s.found(
+            &b,
+            LoadedSkin {
+                slim: Some(true),
+                ..LoadedSkin::default()
+            },
+        );
+        assert!(matches!(s.entries[&Wanted(a)].state, State::Asked));
+        assert!(matches!(s.entries[&Wanted(b)].state, State::Found(_)));
+    }
+
+    #[test]
     fn a_skin_is_asked_for_once_and_shows_its_default() {
         let mut s = skins();
         let ready = |_| true;
@@ -321,10 +377,10 @@ mod tests {
             slim,
             default,
         };
-        s.entries.get_mut(&source(9)).unwrap().state = kept(Some(true), 9);
+        s.entries.get_mut(&Wanted(source(9))).unwrap().state = kept(Some(true), 9);
         let look = s.look_by(&source(9), &|_| true).unwrap();
         assert!(look.slim && look.blended && look.cape.is_some());
-        s.entries.get_mut(&source(9)).unwrap().state = kept(None, 3);
+        s.entries.get_mut(&Wanted(source(9))).unwrap().state = kept(None, 3);
         assert!(s.look_by(&source(9), &|_| true).unwrap().slim);
         // On its way: the default until it has arrived.
         let asked = std::cell::Cell::new(0);
@@ -339,7 +395,7 @@ mod tests {
         assert_eq!(s.take_requests().len(), 1);
         // An answer nobody waits for is dropped.
         s.found(&source(77), LoadedSkin::default());
-        assert!(!s.found && !s.entries.contains_key(&source(77)));
+        assert!(!s.found && !s.entries.contains_key(&Wanted(source(77))));
     }
 
     /// After a reload, profiles with pictures of their own in the packs are asked for
@@ -358,7 +414,7 @@ mod tests {
         let mut s = skins();
         for src in [&source(1), &npc, &caped, &plain] {
             s.look_by(src, &|_| true);
-            s.entries.get_mut(src).unwrap().state = State::Kept {
+            s.entries.get_mut(&Wanted(src.clone())).unwrap().state = State::Kept {
                 body: Some((TextureId::MISSING, false)),
                 cape: None,
                 slim: None,
@@ -368,8 +424,14 @@ mod tests {
         s.take_requests();
         s.forget_patched();
         assert_eq!(s.old.len(), 2, "the patched ones' textures go");
-        assert!(s.entries.contains_key(&source(1)) && s.entries.contains_key(&plain));
-        assert!(!s.entries.contains_key(&npc) && !s.entries.contains_key(&caped));
+        assert!(
+            s.entries.contains_key(&Wanted(source(1)))
+                && s.entries.contains_key(&Wanted(plain.clone()))
+        );
+        assert!(
+            !s.entries.contains_key(&Wanted(npc.clone()))
+                && !s.entries.contains_key(&Wanted(caped.clone()))
+        );
         s.look_by(&npc, &|_| true);
         assert_eq!(s.take_requests(), [npc]);
     }

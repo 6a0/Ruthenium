@@ -134,6 +134,28 @@ impl Route {
         self
     }
 
+    /// The same motion as a built scene's route (see [`crate::scenes`]): under the scene's
+    /// name, begun at `position` looking with `yaw` and `pitch`, hovering there in
+    /// creative flight or standing there in survival mode.
+    pub fn built(
+        mut self,
+        name: &str,
+        position: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        hover: bool,
+    ) -> Route {
+        self.name = name.into();
+        self.position = position;
+        self.yaw = yaw;
+        self.pitch = pitch;
+        self.flying = hover;
+        self.survival = !hover;
+        self.id.clear();
+        self.id = fnv1a(&self.json().to_string());
+        self
+    }
+
     /// The same route begun in survival mode, on the ground: for pictures of the HUD.
     pub fn survival(mut self) -> Route {
         self.survival = true;

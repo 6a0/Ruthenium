@@ -17,17 +17,8 @@ layout(push_constant) uniform Push {
     uint signs;  // of the first SIGN record; 0: draw nothing (the start-up warm-up)
 } pc;
 
-// What model_frag.glsl takes.
-layout(location = 0) out vec4 v_front;
-layout(location = 1) out vec4 v_back;
-layout(location = 2) out vec2 v_uv;
-layout(location = 3) out float v_spherical;
-layout(location = 4) out float v_cylindrical;
-layout(location = 5) flat out uint v_texture;
-layout(location = 6) flat out vec3 v_added;
-layout(location = 7) out vec2 v_glint_uv;
-layout(location = 8) flat out uint v_glint_texture;
-layout(location = 9) flat out float v_glint_strength;
+#define MODEL_VERTEX_STAGE
+#include "model_varyings.glsl"
 
 // How far inside the edge of its texels a glyph's picture is sampled, in texels.
 const float INSIDE = 0.01;
@@ -35,18 +26,9 @@ const float INSIDE = 0.01;
 const uint UNLIT = 0x80000000u;
 
 void main() {
-    v_added = vec3(0.0);
-    v_glint_uv = vec2(0.0);
-    v_glint_texture = 0u;
-    v_glint_strength = 0.0;
     if (pc.signs == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_front = vec4(0.0);
-        v_back = vec4(0.0);
-        v_uv = vec2(0.0);
-        v_spherical = 0.0;
-        v_cylindrical = 0.0;
-        v_texture = 0u;
+        model_plain(vec4(0.0), vec2(0.0), vec3(0.0), 0u);
         return;
     }
 #ifdef OUTLINE
@@ -91,7 +73,7 @@ void main() {
     vec2 to = from + vec2(size & 0xFFFFu, size >> 16u);
     vec2 page = vec2(textureSize(
         sampler2D(u_textures[nonuniformEXT(texture_index)], u_samplers[SAMPLER_NEAREST_CLAMP]), 0));
-    v_uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) / page;
+    vec2 uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) / page;
 
     uint packed_light = sign_light(sign);
     vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
@@ -100,9 +82,5 @@ void main() {
     vec4 lit = (packed_light & UNLIT) != 0u ? vec4(1.0) : textureLod(
         sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
-    v_front = unpackUnorm4x8(colour) * lit;
-    v_back = v_front;
-    v_spherical = length(position);
-    v_cylindrical = max(length(position.xz), abs(position.y));
-    v_texture = texture_index;
+    model_plain(unpackUnorm4x8(colour) * lit, uv, position, texture_index);
 }

@@ -214,6 +214,8 @@ pub struct Options {
     pub face_culling: Option<bool>,
     /// Whether block entities (chests, skulls, banners, the text of signs) are drawn (the default).
     pub block_entities: Option<bool>,
+    /// Whether the world's time is kept by its parts, on the render thread and on the GPU.
+    pub frame_parts: bool,
     /// Whether the maps a GUI shows are drawn (the default).
     pub map_pictures: Option<bool>,
     /// The Block Overlay's fill tints each box of a shape alone (development).
@@ -364,6 +366,7 @@ impl Options {
             translucent: None,
             face_culling: None,
             block_entities: None,
+            frame_parts: false,
             map_pictures: None,
             overlay_fill_each_box: false,
             players: None,
@@ -454,6 +457,11 @@ impl Options {
                 }
                 "--empty-window" => o.empty_window = true,
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
+                "--frame-parts" => match value("on or off")?.as_str() {
+                    "on" => o.frame_parts = true,
+                    "off" => o.frame_parts = false,
+                    v => return Err(format!("--frame-parts takes on or off, not {v:?}")),
+                },
                 "--no-pipeline-cache" => o.pipeline_cache = false,
                 "--no-transfer-queue" => o.no_transfer_queue = true,
                 "--overlay-fill-each-box" => o.overlay_fill_each_box = true,
@@ -1238,6 +1246,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     if let Some(on) = opts.face_culling {
         renderer.set_face_culling(on);
     }
+    renderer.set_frame_parts(opts.frame_parts);
     if let Some(on) = opts.block_entities {
         renderer.set_block_entities(on);
     }
@@ -1682,6 +1691,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 capture[usize::from(!capturing)] = Some(capture_state(&renderer));
                 if capturing {
                     renderer.reset_world_latencies();
+                    renderer.reset_gpu_zones();
                 }
             }
         }
@@ -2206,6 +2216,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             world,
             route_run,
             throttled_frames: throttled,
+            gpu_zones: renderer.gpu_zones(),
             scene: match menu.route() {
                 Some(r) => r.route().name.as_str(),
                 None if opts.empty_window => "empty",

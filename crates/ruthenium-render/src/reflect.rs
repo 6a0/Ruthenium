@@ -286,21 +286,13 @@ mod tests {
         for (vertex, fragment) in terrain_stages() {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            // The lit colour and the coordinates; with fog, its two distances and the
-            // fade.
+            // The lit colour and the coordinates; with fog, its two distances beside
+            // the coordinates and the fade in the colour's alpha: two vectors either
+            // way, as every one more costs an integrated GPU by the vertex.
             if vertex.name == shaders::TERRAIN_PLAIN_VERT.name {
                 assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
             } else {
-                assert_eq!(
-                    outputs,
-                    vec![
-                        (0, &vec(4)),
-                        (1, &vec(2)),
-                        (2, &float),
-                        (3, &float),
-                        (4, &float)
-                    ]
-                );
+                assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
             }
             let frag = interface(fragment.words());
             assert_eq!(

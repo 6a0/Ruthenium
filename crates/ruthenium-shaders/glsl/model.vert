@@ -25,16 +25,8 @@ layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_normal;
 
-layout(location = 0) out vec4 v_front;
-layout(location = 1) out vec4 v_back;
-layout(location = 2) out vec2 v_uv;
-layout(location = 3) out float v_spherical;
-layout(location = 4) out float v_cylindrical;
-layout(location = 5) flat out uint v_texture;
-layout(location = 6) flat out vec3 v_added;
-layout(location = 7) out vec2 v_glint_uv;
-layout(location = 8) flat out uint v_glint_texture;
-layout(location = 9) flat out float v_glint_strength;
+#define MODEL_VERTEX_STAGE
+#include "model_varyings.glsl"
 
 // A banner's patterns lie in its cloth's plane: their depths have to come out the same.
 invariant gl_Position;
@@ -84,16 +76,7 @@ float block_shade(vec3 n, bool nether) {
 void main() {
     if (pc.lights == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_front = vec4(0.0);
-        v_back = vec4(0.0);
-        v_uv = vec2(0.0);
-        v_spherical = 0.0;
-        v_cylindrical = 0.0;
-        v_texture = 0u;
-        v_added = vec3(0.0);
-        v_glint_uv = vec2(0.0);
-        v_glint_texture = 0u;
-        v_glint_strength = 0.0;
+        model_plain(vec4(0.0), vec2(0.0), vec3(0.0), 0u);
         return;
     }
     uint part = pc.parts + uint(gl_InstanceIndex) * MODEL_PART_WORDS;
@@ -136,32 +119,31 @@ void main() {
     vec2 uv_offset = uv_scroll
         ? vec2(float((effects >> 8u) & 0xFFFu), float((effects >> 20u) & 0xFFFu)) / 4096.0
         : vec2(0.0);
+    float glint_picture = 0.0;
+    float strength = 0.0;
     if (glint != 0u) {
         float decal = glint_decal(glint);
         vec3 uv = vec3(decal == 0.0 ? a_uv : decal_uv(a_position, a_normal.xyz) * decal, 1.0);
         v_glint_uv = vec2(dot(glint_row_u(glint), uv), dot(glint_row_v(glint), uv));
-        v_glint_texture = glint_texture(glint);
-        v_glint_strength = glint_strength(glint);
+        glint_picture = float(glint_texture(glint));
+        strength = glint_strength(glint);
     } else {
         v_glint_uv = vec2(0.0);
-        v_glint_texture = 0u;
-        v_glint_strength = 0.0;
     }
     bool flash = (packed_light & LIGHT_FLASH) != 0u;
     vec4 hurt_tint = unpackUnorm4x8(world_hurt_colour(pc.world));
     float hurt_keeps = 1.0 - hurt_tint.a;
     color.rgb *= hurt ? hurt_keeps : flash ? FLASH_KEEPS : 1.0;
-    v_added = hurt ? hurt_tint.rgb * hurt_tint.a * lit.rgb
+    vec3 added = hurt ? hurt_tint.rgb * hurt_tint.a * lit.rgb
         : flash ? vec3(1.0 - FLASH_KEEPS) * lit.rgb : vec3(0.0);
+    v_added_glint = vec4(added, strength);
     bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
     bool unshaded = (packed_light & LIGHT_UNSHADED) != 0u;
     bool nether = pc.lights == 2u;
     float front_shade = unshaded ? 1.0 : (as_block ? block_shade(n, nether) : shade(facing));
     float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
-    v_front = vec4(color.rgb * front_shade, color.a);
-    v_back = vec4(color.rgb * back_shade, color.a);
-    v_uv = a_uv + uv_offset;
-    v_spherical = length(position);
-    v_cylindrical = max(length(position.xz), abs(position.y));
-    v_texture = model_part_texture(part);
+    // A part has one colour and a face one shade: the fragment stage multiplies them.
+    v_color = color;
+    v_shades_pictures = vec4(front_shade, back_shade, float(model_part_texture(part)), glint_picture);
+    v_uv_fog = vec4(a_uv + uv_offset, length(position), max(length(position.xz), abs(position.y)));
 }

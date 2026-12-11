@@ -1633,8 +1633,8 @@ impl BlockEntityRenderer {
                         }
                     }
                 }
-                Look::Display(d) => {
-                    let d: &DisplayState = d;
+                Look::Display(shared) => {
+                    let d: &DisplayState = shared;
                     if !d.has_state {
                         continue;
                     }
@@ -1692,24 +1692,6 @@ impl BlockEntityRenderer {
                             prev_opacity,
                             flags,
                         } => {
-                            let mut styled: Vec<(char, Style)> =
-                                StyledText::from_nbt_in(text, &*self.lang)
-                                    .spans
-                                    .iter()
-                                    .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
-                                    .collect();
-                            // (Nick Hider: a hologram that names the player.)
-                            if let Some(nick) = &self.nick {
-                                nick.apply(&mut styled);
-                            }
-                            let lines = wrap_text(&styled, (*line_width).max(1) as f32, &self.font);
-                            let width =
-                                lines.iter().map(|(_, w)| *w).fold(0.0_f32, f32::max).ceil();
-                            let height = (lines.len() as f32) * 10.0 - 1.0;
-                            let text_at = at
-                                .rotate_y(std::f32::consts::PI)
-                                .scale([-0.025, -0.025, -0.025])
-                                .translate([1.0 - width / 2.0, -height, 0.0]);
                             // (`(int)(backgroundAlpha * 255.0F) << 24`.)
                             let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
                                 let alpha = (self.text_background.clamp(0.0, 1.0) * 255.0) as u32;
@@ -1717,78 +1699,43 @@ impl BlockEntityRenderer {
                             } else {
                                 argb_lerp(prog, *prev_background, *background)
                             };
-                            let bg_alpha = ((bg as u32) >> 24) as u8;
-                            let bg_rgb = (bg as u32) & 0xFF_FFFF;
                             let op = (i32::from(*prev_opacity)
                                 + (prog * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32)
                                     .floor() as i32) as i8
                                 as u8;
-                            let has_shadow = *flags & text_display::SHADOW != 0;
-                            let see_through = *flags & text_display::SEE_THROUGH != 0;
-                            let mut quads = Vec::new();
-                            if bg_alpha > 0 {
-                                quads.push(sign::TextQuad {
-                                    place: [-1.0, -1.0, width, height],
-                                    slant: [0.0; 2],
-                                    nearer: -0.01,
-                                    colour: bg_rgb,
-                                    alpha: bg_alpha,
-                                    ink: sign::Ink::Bar,
-                                    around: 0.0,
-                                });
-                            }
-                            let mut obfuscated = false;
-                            let random = &mut self.random;
-                            let mut pick = |below: usize| next_random(random, below);
-                            for (row, (line, line_w)) in lines.iter().enumerate() {
-                                let x_off = if *flags & text_display::ALIGN_LEFT != 0 {
-                                    0.0
-                                } else if *flags & text_display::ALIGN_RIGHT != 0 {
-                                    width - *line_w
-                                } else {
-                                    (width - *line_w) * 0.5
-                                };
-                                let y_off = (row * 10) as f32;
-                                let mut layout = sign::TextLayout::default();
-                                sign::line(
-                                    &mut layout,
-                                    line,
-                                    &self.font,
-                                    &mut pick,
-                                    [x_off, y_off],
-                                    0xFF_FFFF,
+                            // Its lines are laid out when its state, its ground or its
+                            // opacity is another than it was last drawn with, and every
+                            // frame while some of its characters change.
+                            let known = self
+                                .display_laid
+                                .get(&e.id)
+                                .is_some_and(|l| l.shows(shared, bg, op));
+                            if !known {
+                                if self.display_laid.len() >= KEPT_DISPLAY_TEXTS {
+                                    self.display_laid.clear();
+                                }
+                                let laid = self.lay_out_display_text(
+                                    shared,
+                                    (text, *line_width, *flags),
+                                    bg,
+                                    op,
                                 );
-                                obfuscated |= layout.obfuscated;
-                                if has_shadow {
-                                    for q in &layout.text {
-                                        quads.push(sign::TextQuad {
-                                            place: [
-                                                q.place[0] + 1.0,
-                                                q.place[1] + 1.0,
-                                                q.place[2] + 1.0,
-                                                q.place[3] + 1.0,
-                                            ],
-                                            nearer: -0.005,
-                                            colour: (q.colour >> 2) & 0x3F_3F3F,
-                                            alpha: op,
-                                            ..*q
-                                        });
-                                    }
-                                }
-                                for mut q in layout.text {
-                                    q.alpha = op;
-                                    quads.push(q);
-                                }
+                                self.display_laid.insert(e.id, laid);
                             }
-                            let (glyphs, newest) =
-                                sign::records(&quads, &mut self.pages, &self.font, obfuscated);
-                            if self.pages.arrived(newest) && !glyphs.is_empty() {
+                            if let Some(laid) = self.display_laid.get(&e.id)
+                                && self.pages.arrived(laid.newest)
+                                && !laid.glyphs.is_empty()
+                            {
+                                let text_at = at
+                                    .rotate_y(std::f32::consts::PI)
+                                    .scale([-0.025, -0.025, -0.025])
+                                    .translate([1.0 - laid.size[0] / 2.0, -laid.size[1], 0.0]);
                                 self.display_texts.push(DisplayTextRun {
                                     transform: text_at,
                                     light: light_pair,
-                                    see_through,
+                                    see_through: *flags & text_display::SEE_THROUGH != 0,
                                     away: away as f32,
-                                    glyphs,
+                                    glyphs: laid.glyphs.clone(),
                                 });
                             }
                         }
@@ -1808,6 +1755,98 @@ impl BlockEntityRenderer {
         // The tumbles of items that are gone go with them.
         let mark = self.tumble_mark;
         self.tumbles.retain(|_, t| t.seen == mark);
+    }
+
+    /// Lays out a text display's lines (`TextDisplayRenderer`, `TextDisplay.splitLines`)
+    /// on a ground of `background` (ARGB) with its characters `opacity` of 255 opaque,
+    /// and makes its records.
+    fn lay_out_display_text(
+        &mut self,
+        state: &Arc<DisplayState>,
+        (text, line_width, flags): (&nbt::Tag, i32, u8),
+        background: i32,
+        opacity: u8,
+    ) -> LaidDisplayText {
+        let mut styled: Vec<(char, Style)> = StyledText::from_nbt_in(text, &*self.lang)
+            .spans
+            .iter()
+            .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
+            .collect();
+        // (Nick Hider: a hologram that names the player.)
+        if let Some(nick) = &self.nick {
+            nick.apply(&mut styled);
+        }
+        let lines = wrap_text(&styled, line_width.max(1) as f32, &self.font);
+        let width = lines.iter().map(|(_, w)| *w).fold(0.0_f32, f32::max).ceil();
+        let height = (lines.len() as f32) * 10.0 - 1.0;
+        let bg_alpha = ((background as u32) >> 24) as u8;
+        let has_shadow = flags & text_display::SHADOW != 0;
+        let mut quads = Vec::new();
+        if bg_alpha > 0 {
+            quads.push(sign::TextQuad {
+                place: [-1.0, -1.0, width, height],
+                slant: [0.0; 2],
+                nearer: -0.01,
+                colour: (background as u32) & 0xFF_FFFF,
+                alpha: bg_alpha,
+                ink: sign::Ink::Bar,
+                around: 0.0,
+            });
+        }
+        let mut obfuscated = false;
+        let random = &mut self.random;
+        let mut pick = |below: usize| next_random(random, below);
+        for (row, (line, line_w)) in lines.iter().enumerate() {
+            let x_off = if flags & text_display::ALIGN_LEFT != 0 {
+                0.0
+            } else if flags & text_display::ALIGN_RIGHT != 0 {
+                width - *line_w
+            } else {
+                (width - *line_w) * 0.5
+            };
+            let y_off = (row * 10) as f32;
+            let mut layout = sign::TextLayout::default();
+            sign::line(
+                &mut layout,
+                line,
+                &self.font,
+                &mut pick,
+                [x_off, y_off],
+                0xFF_FFFF,
+            );
+            obfuscated |= layout.obfuscated;
+            if has_shadow {
+                for q in &layout.text {
+                    quads.push(sign::TextQuad {
+                        place: [
+                            q.place[0] + 1.0,
+                            q.place[1] + 1.0,
+                            q.place[2] + 1.0,
+                            q.place[3] + 1.0,
+                        ],
+                        nearer: -0.005,
+                        colour: (q.colour >> 2) & 0x3F_3F3F,
+                        alpha: opacity,
+                        ..*q
+                    });
+                }
+            }
+            for mut q in layout.text {
+                q.alpha = opacity;
+                quads.push(q);
+            }
+        }
+        // What changes every frame does not wait for its pictures.
+        let (glyphs, newest) = sign::records(&quads, &mut self.pages, &self.font, obfuscated);
+        LaidDisplayText {
+            state: state.clone(),
+            background,
+            opacity,
+            size: [width, height],
+            glyphs: glyphs.into(),
+            newest,
+            obfuscated,
+        }
     }
 
     /// How a dropped item is turned now with the Item Physics module on (where it takes

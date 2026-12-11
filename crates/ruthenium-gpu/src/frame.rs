@@ -34,7 +34,7 @@ pub const DEFAULT_GPU_SPIN: Duration = Duration::from_micros(250);
 const MAX_GPU_POLL: Duration = Duration::from_millis(2);
 
 /// Named GPU zones one frame can record (see [`FrameLoop::zone_begin`]); more are ignored.
-pub const MAX_GPU_ZONES: usize = 16;
+pub const MAX_GPU_ZONES: usize = 32;
 /// Timestamp queries per frame slot: the frame's start and end, then two per zone.
 const QUERIES_PER_SLOT: u32 = 2 + 2 * MAX_GPU_ZONES as u32;
 
@@ -49,6 +49,9 @@ struct Slot {
     /// When that frame was submitted.
     submitted: Option<Instant>,
     timed: bool,
+    /// Zones recorded in the slot's frame for [`FrameLoop::zone_stats`], and their names.
+    stat_zones: u32,
+    stat_names: [&'static str; MAX_GPU_ZONES],
     /// Zones recorded in the slot's frame.
     #[cfg(feature = "tracy")]
     zones: u32,
@@ -253,6 +256,19 @@ pub struct GpuZone {
     /// Query index of its start; the end is the next one. None: not recorded.
     #[cfg(feature = "tracy")]
     query: Option<u32>,
+    /// The same for a zone recorded for [`FrameLoop::zone_stats`].
+    stat: Option<u32>,
+}
+
+/// The GPU time of the zones of one name over the frames that recorded it (see
+/// [`FrameLoop::set_zone_stats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneStat {
+    pub name: &'static str,
+    /// Zones of this name that were read back, their time together, and the longest.
+    pub zones: u64,
+    pub total_ns: u64,
+    pub max_ns: u64,
 }
 
 /// What happened to a submitted frame.
@@ -297,6 +313,8 @@ pub struct FrameLoop {
     /// The frame being recorded, or the last one submitted.
     timings: FrameTimings,
     counters: FrameCounters,
+    /// The zones' GPU times by name, if they are kept (see [`Self::set_zone_stats`]).
+    zone_stats: Option<Vec<ZoneStat>>,
     /// The graphics queue's GPU context in Tracy, if the profiler is running.
     #[cfg(feature = "tracy")]
     tracy: Option<tracy_client::GpuContext>,
@@ -342,6 +360,8 @@ impl FrameLoop {
                 frame: 0,
                 submitted: None,
                 timed: false,
+                stat_zones: 0,
+                stat_names: [""; MAX_GPU_ZONES],
                 #[cfg(feature = "tracy")]
                 zones: 0,
                 #[cfg(feature = "tracy")]
@@ -370,6 +390,7 @@ impl FrameLoop {
             stale: true,
             timings: FrameTimings::default(),
             counters: FrameCounters::default(),
+            zone_stats: None,
             #[cfg(feature = "tracy")]
             tracy: None,
         };
@@ -581,6 +602,7 @@ impl FrameLoop {
         if let Some(t) = gpu_time {
             self.last_gpu = Duration::from_nanos(t.nanos);
         }
+        self.collect_zone_stats(slot_index);
         #[cfg(feature = "tracy")]
         self.upload_zones(slot_index);
         self.reap()?;
@@ -597,6 +619,7 @@ impl FrameLoop {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             d.begin_command_buffer(cmd, &begin)
                 .ctx("vkBeginCommandBuffer")?;
+            slot.stat_zones = 0;
             #[cfg(feature = "tracy")]
             {
                 slot.zones = 0;
@@ -936,13 +959,105 @@ impl FrameLoop {
                 t.begin_span_alloc(name, "gpu", at.file(), at.line(), q as u16);
                 slot.events[slot.event_count] = q as u16;
                 slot.event_count += 1;
-                return GpuZone { query: Some(q) };
+                return GpuZone {
+                    query: Some(q),
+                    stat: None,
+                };
+            }
+        }
+        if self.zone_stats.is_some() {
+            let slot = &mut self.slots[ctx.slot];
+            if slot.timed && (slot.stat_zones as usize) < MAX_GPU_ZONES {
+                let q = QUERIES_PER_SLOT * ctx.slot as u32 + 2 + 2 * slot.stat_zones;
+                slot.stat_names[slot.stat_zones as usize] = name;
+                slot.stat_zones += 1;
+                // SAFETY: ctx.cmd is recording; the query was reset at the frame's start.
+                unsafe {
+                    self.gpu.cmd_write_timestamp2(
+                        ctx.cmd,
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        self.query_pool,
+                        q,
+                    )
+                };
+                return GpuZone {
+                    #[cfg(feature = "tracy")]
+                    query: None,
+                    stat: Some(q),
+                };
             }
         }
         let _ = (ctx, name);
         GpuZone {
             #[cfg(feature = "tracy")]
             query: None,
+            stat: None,
+        }
+    }
+
+    /// Whether the zones' GPU times are kept by name, for [`Self::zone_stats`]: each zone
+    /// then writes two timestamps of its own, in a frame's command buffer and inside its
+    /// passes, which is not free on every driver. Not with the Tracy profiler running,
+    /// which takes the zones' queries itself. Turning it on or off forgets what was kept.
+    pub fn set_zone_stats(&mut self, on: bool) {
+        #[cfg(feature = "tracy")]
+        let on = on && self.tracy.is_none();
+        self.zone_stats = (on && !self.query_pool.is_null()).then(Vec::new);
+    }
+
+    /// The zones' GPU times so far, in the order their names first appeared.
+    pub fn zone_stats(&self) -> &[ZoneStat] {
+        self.zone_stats.as_deref().unwrap_or(&[])
+    }
+
+    /// Forgets the zones' times kept so far (at the start of what is measured).
+    pub fn reset_zone_stats(&mut self) {
+        if let Some(stats) = &mut self.zone_stats {
+            stats.clear();
+        }
+    }
+
+    /// Adds the slot's finished frame's zones to the statistics.
+    fn collect_zone_stats(&mut self, slot_index: usize) {
+        let slot = &self.slots[slot_index];
+        let zones = slot.stat_zones as usize;
+        let Some(stats) = &mut self.zone_stats else {
+            return;
+        };
+        if zones == 0 || !slot.timed {
+            return;
+        }
+        let mut ticks = [0u64; QUERIES_PER_SLOT as usize];
+        let used = 2 + 2 * zones;
+        // SAFETY: the slot's frame has finished, so every query it wrote is available.
+        let read = unsafe {
+            self.gpu.device.get_query_pool_results(
+                self.query_pool,
+                QUERIES_PER_SLOT * slot_index as u32,
+                &mut ticks[..used],
+                vk::QueryResultFlags::TYPE_64,
+            )
+        };
+        if read.is_err() {
+            return;
+        }
+        let caps = self.gpu.caps();
+        for (k, name) in slot.stat_names[..zones].iter().enumerate() {
+            let elapsed = elapsed_ticks(ticks[2 + 2 * k], ticks[3 + 2 * k], caps.timestamp_bits);
+            let ns = (elapsed as f64 * f64::from(caps.timestamp_period_ns)) as u64;
+            match stats.iter_mut().find(|s| s.name == *name) {
+                Some(s) => {
+                    s.zones += 1;
+                    s.total_ns += ns;
+                    s.max_ns = s.max_ns.max(ns);
+                }
+                None => stats.push(ZoneStat {
+                    name,
+                    zones: 1,
+                    total_ns: ns,
+                    max_ns: ns,
+                }),
+            }
         }
     }
 
@@ -964,7 +1079,18 @@ impl FrameLoop {
             slot.events[slot.event_count] = (q + 1) as u16;
             slot.event_count += 1;
         }
-        let _ = (ctx, zone);
+        if let Some(q) = zone.stat {
+            // SAFETY: as in zone_begin.
+            unsafe {
+                self.gpu.cmd_write_timestamp2(
+                    ctx.cmd,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    self.query_pool,
+                    q + 1,
+                )
+            };
+        }
+        let _ = ctx;
     }
 
     /// Sends the slot's finished frame's timestamps to Tracy, in GPU-time order (as it
