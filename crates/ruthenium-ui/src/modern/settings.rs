@@ -61,6 +61,10 @@ pub enum ControlSpec {
     /// A colour (the value: `0xAARRGGBB`), shown as a swatch; a click on the row (or
     /// Enter) presses it, for a colour picker.
     Colour,
+    /// One of these, side by side as a choice's are, each a tile with its picture: the
+    /// units it fills about a middle one, as a shape on the HUD does. The chosen one's
+    /// name is the row's line under its label.
+    Pictures(Vec<(String, Vec<[i32; 2]>)>),
 }
 
 /// One setting as the screen starts with it.
@@ -146,6 +150,11 @@ const GRAB: f32 = 14.0;
 const SEGMENT_H: f32 = 34.0;
 const SEGMENT_MIN: f32 = 64.0;
 const SEGMENT_PAD: f32 = 28.0;
+/// A pictured choice's tiles: their width, the room about a picture in one, and the
+/// most a picture's unit takes.
+const PICTURE_W: f32 = 46.0;
+const PICTURE_PAD: f32 = 3.0;
+const PICTURE_UNIT: f32 = 4.0;
 /// Key binding rows: their height, the key's pill, the Reset pill and the gap between,
 /// and a button row's pill.
 const KEY_ROW_H: f32 = 56.0;
@@ -315,6 +324,10 @@ impl Control {
             ControlSpec::Switch => Control::Switch,
             ControlSpec::Slider(l) => Control::Slider(texts(l)),
             ControlSpec::Choice(l) => Control::Choice(texts(l)),
+            ControlSpec::Pictures(p) => {
+                let names: Vec<String> = p.iter().map(|(n, _)| n.clone()).collect();
+                Control::Choice(texts(&names))
+            }
             ControlSpec::Key {
                 key,
                 conflict,
@@ -395,6 +408,66 @@ struct Row {
     wait: f32,
     /// Words after its label (the section a search found it in).
     tag: Option<Text>,
+    /// A choice's pictures, one a segment ([`ControlSpec::Pictures`]); none for words.
+    pictures: Vec<Vec<[i32; 2]>>,
+}
+
+/// Draws a choice's pictures in its tiles `segs`, the chosen one's (`value`) brighter:
+/// all at one size, the largest that lets the widest fit, each unit a square of whole
+/// pixels about the tile's middle pixel.
+fn draw_pictures(
+    shapes: &mut ShapeList,
+    s: &UiScale,
+    segs: &[Rect],
+    pictures: &[Vec<[i32; 2]>],
+    value: usize,
+) {
+    let reach = pictures
+        .iter()
+        .flatten()
+        .map(|[x, y]| x.abs().max(y.abs()))
+        .max()
+        .unwrap_or(0);
+    let Some(tile) = segs.first() else { return };
+    let room = (tile.w.min(tile.h) - 2.0 * PICTURE_PAD) * s.px;
+    let unit = (room / (2 * reach + 1) as f32)
+        .min(PICTURE_UNIT * s.px)
+        .floor()
+        .max(1.0);
+    for (k, (g, units)) in segs.iter().zip(pictures).enumerate() {
+        let c = if k == value { WHITE_TEXT } else { SOFT };
+        // The middle unit's top left, on a whole pixel.
+        let (mx, my) = (
+            ((g.x + 0.5 * g.w) * s.px - 0.5 * unit).round(),
+            ((g.y + 0.5 * g.h) * s.px - 0.5 * unit).round(),
+        );
+        // Each row's runs of units, one rectangle each.
+        let mut n = 0;
+        while n < units.len() {
+            let [x0, y] = units[n];
+            let mut x1 = x0;
+            n += 1;
+            while n < units.len() && units[n] == [x1 + 1, y] {
+                x1 += 1;
+                n += 1;
+            }
+            let r = Rect {
+                x: (mx + x0 as f32 * unit) / s.px,
+                y: (my + y as f32 * unit) / s.px,
+                w: (x1 - x0 + 1) as f32 * unit / s.px,
+                h: unit / s.px,
+            };
+            shapes.rounded(s, r, 0.0, c);
+        }
+    }
+}
+
+/// The pictures of a control's choices, if it has them.
+fn pictures_of(spec: &ControlSpec) -> Vec<Vec<[i32; 2]>> {
+    match spec {
+        ControlSpec::Pictures(p) => p.iter().map(|(_, units)| units.clone()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What a value's box has typed into it.
@@ -975,7 +1048,11 @@ impl SettingsScreen {
                                 w: self.area.w,
                                 ..self.area
                             };
-                            let left = self.segments(wide, l).first().map_or(0.0, |g| g.x);
+                            let pictured = matches!(spec.control, ControlSpec::Pictures(_));
+                            let left = self
+                                .segments(wide, l, pictured)
+                                .first()
+                                .map_or(0.0, |g| g.x);
                             words > left - CONTROL_GAP - (wide.x + PAD)
                         }
                         _ => false,
@@ -1020,6 +1097,7 @@ impl SettingsScreen {
                     typed,
                     wait: 0.0,
                     tag,
+                    pictures: pictures_of(&spec.control),
                 });
                 self.wrap_detail(i, &spec.detail, fonts);
             }
@@ -1379,6 +1457,7 @@ impl SettingsScreen {
         }
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
+        r.pictures = pictures_of(&spec.control);
         // (A grid's line about it is the spec's now: a key's "Also used by".)
         if grid {
             if let Some(k) = self.flat_section(i) {
@@ -1482,6 +1561,11 @@ impl SettingsScreen {
     /// Setting `i`'s value.
     pub fn value(&self, i: usize) -> Option<usize> {
         self.rows.get(i).map(|r| r.value)
+    }
+
+    /// Row `i`'s pictures, one a choice (none for words).
+    pub fn pictures(&self, i: usize) -> &[Vec<[i32; 2]>] {
+        self.rows.get(i).map_or(&[], |r| &r.pictures)
     }
 
     /// Shows a value changed elsewhere (F3, F11, the window manager).
@@ -1750,7 +1834,8 @@ impl SettingsScreen {
     /// The segments of row `i`'s choice, the row being at `r`: on its band they share
     /// its width.
     fn row_segments(&self, i: usize, r: Rect, labels: &[Text]) -> Vec<Rect> {
-        let mut segs = self.segments(self.band(i, r), labels);
+        let pictured = !self.rows[i].pictures.is_empty();
+        let mut segs = self.segments(self.band(i, r), labels, pictured);
         if self.rows[i].stacked && !labels.is_empty() {
             let b = self.band(i, r);
             let w = ((b.w - 2.0 * PAD) / labels.len() as f32).max(segs[0].w);
@@ -1762,12 +1847,19 @@ impl SettingsScreen {
         segs
     }
 
-    /// The segments of a choice in row `r`.
-    fn segments(&self, r: Rect, labels: &[Text]) -> Vec<Rect> {
+    /// The segments of a choice in row `r` (`pictured`: tiles of one width).
+    fn segments(&self, r: Rect, labels: &[Text], pictured: bool) -> Vec<Rect> {
         let s = &self.scale;
+        let width = |t: &Text, pad: f32| {
+            if pictured {
+                PICTURE_W
+            } else {
+                t.width(s) + pad
+            }
+        };
         if self.grid {
             // Each as wide as its words, side by side in a well, at the right.
-            let widths: Vec<f32> = labels.iter().map(|t| t.width(s) + GRID_SEG_PAD).collect();
+            let widths: Vec<f32> = labels.iter().map(|t| width(t, GRID_SEG_PAD)).collect();
             let total: f32 = widths.iter().sum();
             let mut x = r.x + r.w - GRID_PAD - GRID_SEG_INSET - total;
             let y = r.y + 0.5 * (r.h - GRID_SEG_H) + GRID_SEG_INSET;
@@ -1785,10 +1877,14 @@ impl SettingsScreen {
                 })
                 .collect();
         }
-        let w = labels
-            .iter()
-            .map(|t| t.width(s) + SEGMENT_PAD)
-            .fold(SEGMENT_MIN, f32::max);
+        let w = if pictured {
+            PICTURE_W
+        } else {
+            labels
+                .iter()
+                .map(|t| width(t, SEGMENT_PAD))
+                .fold(SEGMENT_MIN, f32::max)
+        };
         let n = labels.len() as f32;
         let x0 = r.x + r.w - PAD - n * w;
         (0..labels.len())
@@ -2655,7 +2751,9 @@ impl SettingsScreen {
                         ..segs[k0]
                     };
                     shapes.rounded(s, on, 8.0, GRID_SEG_ON);
-                    if let Some(atlas) = atlas {
+                    if !row.pictures.is_empty() {
+                        draw_pictures(shapes, s, &segs, &row.pictures, row.value);
+                    } else if let Some(atlas) = atlas {
                         for (k, (g, t)) in segs.iter().zip(labels).enumerate() {
                             let c = if k == row.value { WHITE_TEXT } else { SOFT };
                             t.centred(text, atlas, s, *g, c);
@@ -3051,7 +3149,9 @@ impl SettingsScreen {
                     }
                     .outset(-3.0);
                     shapes.rounded(s, on, 0.5 * on.h, SEGMENT_ON);
-                    if let Some(atlas) = atlas {
+                    if !row.pictures.is_empty() {
+                        draw_pictures(shapes, s, &segs, &row.pictures, row.value);
+                    } else if let Some(atlas) = atlas {
                         for (k, (g, t)) in segs.iter().zip(labels).enumerate() {
                             let c = if k == row.value { WHITE_TEXT } else { SOFT };
                             t.centred(text, atlas, s, *g, c);
@@ -3221,6 +3321,61 @@ mod tests {
         (r.x + 0.5 * r.w, r.y + 0.5 * r.h)
     }
 
+    /// A pictured choice is a row of tiles of one width; a click on one picks it; each
+    /// picture is drawn about its tile's middle in whole pixels, the chosen one brighter;
+    /// a new spec brings new pictures.
+    #[test]
+    fn a_pictured_choice_is_tiles_with_their_pictures() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let dot = vec![[0, 0]];
+        let bar = vec![[-1, 0], [0, 0], [1, 0]];
+        let spec = |value, second: &Vec<[i32; 2]>| SettingSpec {
+            label: "Shape".into(),
+            detail: "Dot".into(),
+            control: ControlSpec::Pictures(vec![
+                ("Dot".into(), dot.clone()),
+                ("Bar".into(), second.clone()),
+            ]),
+            value,
+        };
+        let sections = vec![SectionSpec {
+            title: String::new(),
+            settings: vec![spec(0, &bar)],
+        }];
+        let s = UiScale::new(1600, 900);
+        let mut sc = SettingsScreen::new(s, &fonts, "Settings", sections);
+        let r = sc.row_rect(0);
+        let Control::Choice(l) = &sc.rows[0].control else {
+            panic!("a choice")
+        };
+        let segs = sc.row_segments(0, r, l);
+        assert!(segs.iter().all(|g| g.w == PICTURE_W) && segs.len() == 2);
+        let (x, y) = centre(segs[1]);
+        sc.mouse_down(x, y);
+        assert_eq!(
+            sc.mouse_up(x, y),
+            Some(SettingsEvent::Changed {
+                setting: 0,
+                value: 1
+            })
+        );
+        // Drawn: the dot one square, the bar one rectangle three units wide, brighter.
+        let mut shapes = ShapeList::new();
+        draw_pictures(&mut shapes, &s, &segs, &sc.rows[0].pictures, 1);
+        let drawn = shapes.shapes();
+        assert_eq!(drawn.len(), 2);
+        let w = |k: usize| drawn[k].rect[2] - drawn[k].rect[0];
+        assert!((w(1) - 3.0 * w(0)).abs() < 1e-2, "{} {}", w(0), w(1));
+        assert_eq!((drawn[0].fill, drawn[1].fill), (SOFT, WHITE_TEXT));
+        // The unit is whole pixels, at most PICTURE_UNIT units.
+        let unit = w(0);
+        assert!((unit - unit.round()).abs() < 1e-2, "{unit}");
+        assert!(unit <= PICTURE_UNIT * s.px + 1e-3);
+        // The client's new pictures replace the old.
+        sc.set_spec(0, &spec(1, &dot), &fonts);
+        assert_eq!(sc.rows[0].pictures, [dot.clone(), dot]);
+    }
+
     #[test]
     fn clicks_flip_switches_pick_segments_and_drag_sliders() {
         let mut sc = screen(1600, 900);
@@ -3244,7 +3399,7 @@ mod tests {
         let Control::Choice(l) = &sc.rows[2].control else {
             panic!()
         };
-        let (sx, sy) = centre(sc.segments(r, l)[2]);
+        let (sx, sy) = centre(sc.segments(r, l, false)[2]);
         sc.mouse_down(sx, sy);
         assert_eq!(
             sc.mouse_up(sx, sy),

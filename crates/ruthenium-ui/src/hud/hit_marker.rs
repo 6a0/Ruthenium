@@ -1,8 +1,8 @@
 //! Ruthenium's Hit Indicator: a brief mark about the crosshair's middle when the server
 //! has taken one of the player's own hits (its damage event, `ruthenium_sim::hits`), in
-//! another colour when the target died of it. Four short diagonal strokes of whole GUI
-//! units about the middle unit of the game's crosshair (Hud.java:447), blended over
-//! what is behind them, fading out.
+//! another colour when the target died of it. A shape of whole GUI units about the
+//! middle unit of the game's crosshair (Hud.java:447): four short diagonal strokes, four
+//! straight ones, a ring or a diamond; blended over what is behind it, fading out.
 //!
 //! It shows where the crosshair would (the caller decides that), whatever draws the
 //! crosshair.
@@ -10,9 +10,24 @@
 use super::HudView;
 use crate::draw::DrawList;
 
+/// What the mark is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitMarkerShape {
+    /// Four diagonal strokes.
+    #[default]
+    X,
+    /// Four strokes up, down and to the sides.
+    Plus,
+    /// A ring as far out as the strokes reach.
+    Circle,
+    /// A diamond whose corners are as far out as the strokes reach.
+    Diamond,
+}
+
 /// How the Hit Indicator module draws its mark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HitMarkerStyle {
+    pub shape: HitMarkerShape,
     /// GUI units between the middle unit and each stroke, diagonally.
     pub gap: i32,
     /// Each stroke's length in units, diagonally.
@@ -41,6 +56,7 @@ impl Default for HitMarkerStyle {
     /// kill.
     fn default() -> HitMarkerStyle {
         HitMarkerStyle {
+            shape: HitMarkerShape::X,
             gap: 2,
             length: 4,
             thickness: 1,
@@ -76,6 +92,45 @@ pub(super) fn colour(style: &HitMarkerStyle, v: &HudView<'_>) -> Option<u32> {
     (alpha > 0).then_some((alpha << 24) | (colour & 0x00FF_FFFF))
 }
 
+/// The units the mark of `style` fills, from the middle one, row by row (each once).
+pub fn hit_marker_units(style: &HitMarkerStyle) -> Vec<[i32; 2]> {
+    let near = style.gap.clamp(0, HIT_MARKER_MAX_GAP) + 1;
+    let far = near + style.length.clamp(1, HIT_MARKER_MAX_LENGTH) - 1;
+    let t = style.thickness.clamp(1, HIT_MARKER_MAX_THICKNESS);
+    let across = t - 1;
+    let mut units = Vec::new();
+    for y in -far..=far {
+        for x in -far..=far {
+            let (ax, ay) = (x.abs(), y.abs());
+            let on = match style.shape {
+                // Within `across` of the diagonal, and within the stroke's square.
+                HitMarkerShape::X => {
+                    (near..=far).contains(&ax)
+                        && (near..=far).contains(&ay)
+                        && (ax - ay).abs() <= across
+                }
+                // As the crosshair's arms: an even thickness leans right and down.
+                HitMarkerShape::Plus => {
+                    let (lo, hi) = (-(t - 1) / 2, t / 2);
+                    let beside = |v: i32| (lo..=hi).contains(&v);
+                    ((near..=far).contains(&ax) && beside(y))
+                        || ((near..=far).contains(&ay) && beside(x))
+                }
+                // Its outer edge at the strokes' far end, `t` thick inwards.
+                HitMarkerShape::Circle => {
+                    let middle = far as f32 - 0.5 * (t - 1) as f32;
+                    ((x as f32).hypot(y as f32) - middle).abs() <= 0.5 * t as f32 + 1e-3
+                }
+                HitMarkerShape::Diamond => (far - t + 1..=far).contains(&(ax + ay)),
+            };
+            if on {
+                units.push([x, y]);
+            }
+        }
+    }
+    units
+}
+
 /// Draws the mark into `over` if a hit is to be marked now.
 pub(super) fn draw(style: &HitMarkerStyle, v: &HudView<'_>, over: &mut DrawList) {
     let Some(colour) = colour(style, v) else {
@@ -83,22 +138,18 @@ pub(super) fn draw(style: &HitMarkerStyle, v: &HudView<'_>, over: &mut DrawList)
     };
     // The middle unit: the crosshair sprite's eighth column and row (Hud.java:447).
     let (cx, cy) = ((v.width - 15) / 2 + 7, (v.height - 15) / 2 + 7);
-    let near = style.gap.clamp(0, HIT_MARKER_MAX_GAP) + 1;
-    let far = near + style.length.clamp(1, HIT_MARKER_MAX_LENGTH) - 1;
-    let across = style.thickness.clamp(1, HIT_MARKER_MAX_THICKNESS) - 1;
-    // Each quadrant's rows: the units `x` of row `y` (both from the middle, outwards)
-    // within `across` of the diagonal, and within the stroke's square.
-    for y in near..=far {
-        let (x0, x1) = ((y - across).max(near), (y + across).min(far));
-        for (sx, sy) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
-            let (left, right) = if sx > 0 {
-                (cx + x0, cx + x1 + 1)
-            } else {
-                (cx - x1, cx - x0 + 1)
-            };
-            let top = cy + sy * y;
-            over.fill(left, top, right, top + 1, colour);
+    // Each row's runs of units, one fill each.
+    let units = hit_marker_units(style);
+    let mut k = 0;
+    while k < units.len() {
+        let [x0, y] = units[k];
+        let mut x1 = x0;
+        k += 1;
+        while k < units.len() && units[k] == [x1 + 1, y] {
+            x1 += 1;
+            k += 1;
         }
+        over.fill(cx + x0, cy + y, cx + x1 + 1, cy + y + 1, colour);
     }
 }
 
@@ -319,6 +370,61 @@ mod tests {
         // Not before the hit (a record from before it), nor with no hit at all.
         assert_eq!(at(&record(99, true, false), 0.5, style), None);
         assert_eq!(at(&HudRecord::default(), 0.0, style), None);
+    }
+
+    /// The straight strokes, the ring and the diamond reach as far as the diagonal strokes
+    /// do (here two out from the middle, two long), one unit thick.
+    #[test]
+    fn the_other_shapes_reach_as_far_as_the_strokes() {
+        let shaped = |shape| {
+            let style = HitMarkerStyle {
+                shape,
+                gap: 1,
+                length: 2,
+                fade: false,
+                ..HitMarkerStyle::default()
+            };
+            picture(&marked(&record(100, true, false), 0.0, Some(style)), 3)
+        };
+        assert_eq!(
+            shaped(HitMarkerShape::Plus),
+            [
+                "...#...", "...#...", ".......", "##...##", ".......", "...#...", "...#..."
+            ]
+        );
+        assert_eq!(
+            shaped(HitMarkerShape::Circle),
+            [
+                "..###..", ".#...#.", "#.....#", "#.....#", "#.....#", ".#...#.", "..###.."
+            ]
+        );
+        assert_eq!(
+            shaped(HitMarkerShape::Diamond),
+            [
+                "...#...", "..#.#..", ".#...#.", "#.....#", ".#...#.", "..#.#..", "...#..."
+            ]
+        );
+        // Thicker: inwards for the ring and the diamond, beside the line for the strokes.
+        let thick = |shape| {
+            hit_marker_units(&HitMarkerStyle {
+                shape,
+                gap: 1,
+                length: 2,
+                thickness: 2,
+                ..HitMarkerStyle::default()
+            })
+        };
+        let diamond = thick(HitMarkerShape::Diamond);
+        assert!(
+            diamond
+                .iter()
+                .all(|[x, y]| (2..=3).contains(&(x.abs() + y.abs())))
+        );
+        assert_eq!(diamond.len(), 4 * 2 + 4 * 3);
+        let plus = thick(HitMarkerShape::Plus);
+        // (An even thickness leans right and down, as the crosshair's arms do.)
+        assert!(plus.contains(&[2, 1]) && plus.contains(&[1, 3]));
+        assert!(!plus.contains(&[2, -1]) && !plus.contains(&[-1, 3]));
     }
 
     #[test]

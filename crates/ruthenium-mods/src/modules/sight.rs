@@ -5,7 +5,7 @@
 
 use ruthenium_ui::hud::{
     CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
-    CrosshairStyle, IndicatorStyle,
+    CrosshairStyle, IndicatorStyle, crosshair_units,
 };
 use ruthenium_ui::modern::Symbol;
 
@@ -130,6 +130,15 @@ impl HudModule for Crosshair {
         ];
         &SETTINGS
     }
+    fn pictures(&self, setting: usize, values: &[usize]) -> Option<Vec<Vec<[i32; 2]>>> {
+        (setting == CROSSHAIR_SHAPE).then(|| {
+            let style = crosshair_style_of(values);
+            CROSSHAIR_SHAPES
+                .iter()
+                .map(|&shape| crosshair_units(&CrosshairStyle { shape, ..style }))
+                .collect()
+        })
+    }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
         None
     }
@@ -147,11 +156,15 @@ fn shown<'a>(module: &dyn HudModule, profile: &'a Profile, gate: &Gate<'_>) -> O
 /// How the crosshair is drawn while the Crosshair module is on; `None`: as the game draws
 /// it.
 pub fn crosshair_style(profile: &Profile, gate: &Gate<'_>) -> Option<CrosshairStyle> {
-    let values = shown(&Crosshair, profile, gate)?;
+    shown(&Crosshair, profile, gate).map(crosshair_style_of)
+}
+
+/// The crosshair the Crosshair module's `values` make.
+fn crosshair_style_of(values: &[usize]) -> CrosshairStyle {
     let value = |i: usize| values.get(i).copied().unwrap_or(0);
     let at = |i: usize, min: i32| min + i32::try_from(value(i)).unwrap_or(0);
     let colour = |i: usize| u32::try_from(value(i)).unwrap_or(u32::MAX);
-    Some(CrosshairStyle {
+    CrosshairStyle {
         shape: CROSSHAIR_SHAPES[value(CROSSHAIR_SHAPE).min(CROSSHAIR_SHAPES.len() - 1)],
         gap: at(CROSSHAIR_GAP, 0),
         length: at(CROSSHAIR_LENGTH, 1),
@@ -164,7 +177,7 @@ pub fn crosshair_style(profile: &Profile, gate: &Gate<'_>) -> Option<CrosshairSt
             1 => IndicatorStyle::Tinted,
             _ => IndicatorStyle::Hidden,
         },
-    })
+    }
 }
 
 #[derive(Debug)]
@@ -323,6 +336,18 @@ mod tests {
             ..gate(&server)
         };
         assert_eq!(crosshair_style(&p, &f1), None);
+    }
+
+    /// Its Shape is pictured, the game's own as the default arms; nothing else is.
+    #[test]
+    fn the_crosshairs_shapes_are_pictured_as_set() {
+        let values: Vec<usize> = Crosshair.settings().iter().map(|s| s.default).collect();
+        let pictures = Crosshair.pictures(CROSSHAIR_SHAPE, &values).unwrap();
+        assert_eq!(pictures.len(), CROSSHAIR_SHAPE_NAMES.len());
+        assert_eq!(pictures[0], crosshair_units(&CrosshairStyle::default()));
+        assert_eq!(pictures[5], pictures[0], "the game's picture's shape");
+        assert_eq!(pictures[1].len(), 1, "the dot");
+        assert!(Crosshair.pictures(CROSSHAIR_GAP, &values).is_none());
     }
 
     #[test]

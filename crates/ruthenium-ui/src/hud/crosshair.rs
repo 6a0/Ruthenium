@@ -223,6 +223,23 @@ fn shape(style: &CrosshairStyle, cells: &mut Cells) {
     }
 }
 
+/// The units the crosshair of `style` fills, from the middle one, row by row: for a
+/// picture of it. The game's picture (`Sprite`) is pictured by its shape, the default
+/// style's arms.
+pub fn crosshair_units(style: &CrosshairStyle) -> Vec<[i32; 2]> {
+    let mut cells = Cells::new();
+    if style.shape == CrosshairShape::Sprite {
+        shape(&CrosshairStyle::default(), &mut cells);
+    } else {
+        shape(style, &mut cells);
+    }
+    cells
+        .runs()
+        .into_iter()
+        .flat_map(|(x, y, w, _)| (x..x + w).map(move |x| [x, y]))
+        .collect()
+}
+
 /// Draws the crosshair of `style` where the game's goes: what inverts into `invert`
 /// (the game's crosshair's list), the rest into `over` (blended, drawn after it).
 /// Returns whether the game's own attack indicator is still to be drawn (where the
@@ -686,5 +703,29 @@ mod tests {
         };
         let (layout, _) = lay(&survivor(), off);
         assert!(units(&layout.under).keys().all(|(_, y)| *y > 50));
+    }
+
+    /// A picture's units are the shape's: the cross with its middle, the dot as wide as
+    /// the arms are thick, the game's picture as the default arms.
+    #[test]
+    fn its_units_are_the_shapes() {
+        let style = |shape| CrosshairStyle {
+            shape,
+            length: 2,
+            ..CrosshairStyle::default()
+        };
+        let cross = crosshair_units(&style(CrosshairShape::Cross));
+        assert_eq!(cross.len(), 9);
+        assert!(cross.contains(&[0, 0]) && cross.contains(&[-2, 0]) && cross.contains(&[0, 2]));
+        let t = crosshair_units(&style(CrosshairShape::T));
+        assert!(!t.contains(&[0, -1]) && t.len() == 7);
+        let dot = crosshair_units(&CrosshairStyle {
+            thickness: 3,
+            ..style(CrosshairShape::Dot)
+        });
+        assert_eq!(dot.len(), 9);
+        let sprite = crosshair_units(&style(CrosshairShape::Sprite));
+        assert_eq!(sprite, crosshair_units(&CrosshairStyle::default()));
+        assert_eq!(sprite.len(), 17);
     }
 }

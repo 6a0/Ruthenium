@@ -745,6 +745,12 @@ pub trait HudModule: std::fmt::Debug + Sync {
     fn settings(&self) -> &'static [SettingDef] {
         &[]
     }
+    /// Pictures of setting `setting`'s choices as they would be drawn with `values` (its
+    /// values now), one a choice: the units each fills about a middle one, as the HUD
+    /// draws them. A setting with pictures is shown as tiles of them, not words.
+    fn pictures(&self, _setting: usize, _values: &[usize]) -> Option<Vec<Vec<[i32; 2]>>> {
+        None
+    }
     /// Its settings that show only while another of its settings has some values; see
     /// [`ShownWhen`].
     fn shown_when(&self) -> &'static [ShownWhen] {

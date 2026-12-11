@@ -46,14 +46,15 @@ pub use self::container::{
 pub use self::container::{MapDecorationSprites, MapPictures, shown_map};
 pub use self::crosshair::{
     CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
-    CrosshairStyle, IndicatorStyle,
+    CrosshairStyle, IndicatorStyle, crosshair_units,
 };
 pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
 pub use self::game_mode_switcher::{
     GAME_MODE_SWITCHER_BACKGROUND, GameModeSwitcherDraw, GameModeSwitcherView,
 };
 pub use self::hit_marker::{
-    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
+    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerShape,
+    HitMarkerStyle, hit_marker_units,
 };
 pub use self::parts::{
     ActionBarPart, BossPart, ChatPart, ChatStamps, HudParts, ListPart, ListPing, PartPlace,

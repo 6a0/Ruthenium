@@ -5,7 +5,8 @@
 
 use ruthenium_sim::hits::{COMBO_TIMEOUTS, HitSounds};
 use ruthenium_ui::hud::{
-    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerStyle,
+    HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerShape,
+    HitMarkerStyle, hit_marker_units,
 };
 use ruthenium_ui::modern::Symbol;
 
@@ -112,16 +113,31 @@ impl HudModule for ComboCounter {
 pub(crate) struct HitIndicator;
 
 /// Its settings, in order.
-const MARKER_GAP: usize = 0;
-const MARKER_LENGTH: usize = 1;
-const MARKER_THICKNESS: usize = 2;
-const MARKER_COLOUR: usize = 3;
-const MARKER_KILLS: usize = 4;
-const MARKER_KILL_COLOUR: usize = 5;
-const MARKER_DURATION: usize = 6;
-const MARKER_FADE: usize = 7;
-const MARKER_RANGED: usize = 8;
-const MARKER_SOUND: usize = 9;
+const MARKER_SHAPE: usize = 0;
+const MARKER_GAP: usize = 1;
+const MARKER_LENGTH: usize = 2;
+const MARKER_THICKNESS: usize = 3;
+const MARKER_COLOUR: usize = 4;
+const MARKER_KILLS: usize = 5;
+const MARKER_KILL_COLOUR: usize = 6;
+const MARKER_DURATION: usize = 7;
+const MARKER_FADE: usize = 8;
+const MARKER_RANGED: usize = 9;
+const MARKER_SOUND: usize = 10;
+
+/// The shapes, as the settings name them, and what each is.
+const MARKER_SHAPE_NAMES: &[(&str, &str)] = &[
+    ("x", "X"),
+    ("plus", "Plus"),
+    ("circle", "Circle"),
+    ("diamond", "Diamond"),
+];
+const MARKER_SHAPES: [HitMarkerShape; 4] = [
+    HitMarkerShape::X,
+    HitMarkerShape::Plus,
+    HitMarkerShape::Circle,
+    HitMarkerShape::Diamond,
+];
 
 /// How long it shows, in milliseconds (a tick is 50).
 const MARKER_DURATIONS: Kind = Kind::Slider {
@@ -167,7 +183,8 @@ impl HudModule for HitIndicator {
         Placement::new(Anchor::Centre, 0.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 10] = [
+        const SETTINGS: [SettingDef; 11] = [
+            SettingDef::choice("shape", "Shape", "", MARKER_SHAPE_NAMES),
             SettingDef {
                 key: "gap",
                 label: "Gap",
@@ -178,7 +195,7 @@ impl HudModule for HitIndicator {
             SettingDef {
                 key: "length",
                 label: "Length",
-                detail: "How long each stroke is",
+                detail: "How long each stroke is, and how far a ring reaches",
                 kind: marker_units(1, HIT_MARKER_MAX_LENGTH),
                 default: 3,
             },
@@ -230,6 +247,15 @@ impl HudModule for HitIndicator {
         ];
         &SETTINGS
     }
+    fn pictures(&self, setting: usize, values: &[usize]) -> Option<Vec<Vec<[i32; 2]>>> {
+        (setting == MARKER_SHAPE).then(|| {
+            let style = hit_marker_style_of(values);
+            MARKER_SHAPES
+                .iter()
+                .map(|&shape| hit_marker_units(&HitMarkerStyle { shape, ..style }))
+                .collect()
+        })
+    }
     fn draw(&self, _: &HudCtx<'_>, _: &[usize], _: &mut Painter<'_>) -> Option<[f32; 2]> {
         None
     }
@@ -242,14 +268,20 @@ pub fn hit_marker_style(profile: &Profile, gate: &Gate<'_>) -> Option<HitMarkerS
     if hidden(&HitIndicator, state.enabled, gate).is_some() {
         return None;
     }
-    let value = |i: usize| state.values.get(i).copied().unwrap_or(0);
+    Some(hit_marker_style_of(&state.values))
+}
+
+/// The mark the Hit Indicator's `values` make.
+fn hit_marker_style_of(values: &[usize]) -> HitMarkerStyle {
+    let value = |i: usize| values.get(i).copied().unwrap_or(0);
     let at = |i: usize, min: i32| min + i32::try_from(value(i)).unwrap_or(0);
     let colour = |i: usize| u32::try_from(value(i)).unwrap_or(u32::MAX);
     let Kind::Slider { min, step, .. } = MARKER_DURATIONS else {
         unreachable!("a slider")
     };
     let millis = min + step * i32::try_from(value(MARKER_DURATION)).unwrap_or(0);
-    Some(HitMarkerStyle {
+    HitMarkerStyle {
+        shape: MARKER_SHAPES[value(MARKER_SHAPE).min(MARKER_SHAPES.len() - 1)],
         gap: at(MARKER_GAP, 0),
         length: at(MARKER_LENGTH, 1),
         thickness: at(MARKER_THICKNESS, 1),
@@ -258,7 +290,7 @@ pub fn hit_marker_style(profile: &Profile, gate: &Gate<'_>) -> Option<HitMarkerS
         duration: millis as f32 / 50.0,
         fade: value(MARKER_FADE) != 0,
         melee_only: value(MARKER_RANGED) == 0,
-    })
+    }
 }
 
 /// Which hits the Hit Indicator sounds while it is on (none while it is off or the
@@ -370,10 +402,11 @@ mod tests {
             hit_marker_style(&p, &gate(&open)),
             Some(HitMarkerStyle::default())
         );
-        p.state_mut(i).values = vec![10, 9, 2, 0x8011_2233, 0, 0xFF00_FF00, 18, 0, 0];
+        p.state_mut(i).values = vec![3, 10, 9, 2, 0x8011_2233, 0, 0xFF00_FF00, 18, 0, 0];
         assert_eq!(
             hit_marker_style(&p, &gate(&open)),
             Some(HitMarkerStyle {
+                shape: HitMarkerShape::Diamond,
                 gap: HIT_MARKER_MAX_GAP,
                 length: HIT_MARKER_MAX_LENGTH,
                 thickness: HIT_MARKER_MAX_THICKNESS,
@@ -422,6 +455,22 @@ mod tests {
         assert_eq!(hit_sounds(&p, &gate(&strict)), HitSounds::default());
         p.state_mut(i).enabled = false;
         assert_eq!(hit_sounds(&p, &gate(&open)), HitSounds::default());
+    }
+
+    /// Its Shape is pictured: each shape as it would be drawn with the gap, length and
+    /// thickness set now; no other setting is.
+    #[test]
+    fn the_hit_indicators_shapes_are_pictured_as_set() {
+        let mut values = defaults(&HitIndicator);
+        let pictures = HitIndicator.pictures(MARKER_SHAPE, &values).unwrap();
+        assert_eq!(pictures.len(), MARKER_SHAPE_NAMES.len());
+        let style = HitMarkerStyle::default();
+        assert_eq!(pictures[0], hit_marker_units(&style));
+        values[MARKER_GAP] = 0;
+        let near = HitIndicator.pictures(MARKER_SHAPE, &values).unwrap();
+        let reach = |units: &Vec<[i32; 2]>| units.iter().map(|[x, y]| x.abs().max(y.abs())).max();
+        assert_eq!(reach(&near[2]), Some(reach(&pictures[2]).unwrap() - 2));
+        assert!(HitIndicator.pictures(MARKER_GAP, &values).is_none());
     }
 
     #[test]

@@ -3491,6 +3491,7 @@ vsync = true
                 ControlSpec::Slider(l) | ControlSpec::Choice(l) => l.len(),
                 ControlSpec::Key { .. } | ControlSpec::Heading | ControlSpec::Button { .. } => 1,
                 ControlSpec::Colour => u32::MAX as usize + 1,
+                ControlSpec::Pictures(p) => p.len(),
             };
             assert!(spec.value < steps && !spec.label.is_empty(), "{row:?}");
         }

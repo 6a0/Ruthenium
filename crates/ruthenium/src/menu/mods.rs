@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ruthenium_mods::HudModule;
 use ruthenium_mods::module::by_id;
 use ruthenium_mods::place::{SCALE_FINE_STEP, SCALE_STEP};
 use ruthenium_mods::view::{self as view_mods, ZoomState};
@@ -567,6 +568,35 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize, text: &str) -> S
     }
 }
 
+/// A module's settings as its pages show them: a choice the module pictures
+/// ([`ruthenium_mods::HudModule::pictures`]) as tiles of its pictures, with the chosen
+/// one's name for the line under its label.
+fn module_setting_specs(module: &dyn HudModule, state: &ModuleState) -> Vec<SettingSpec> {
+    let settings = module.settings().iter().zip(&state.values).enumerate();
+    settings
+        .map(|(k, (def, &value))| {
+            let mut spec = setting_spec(def, value, state.text(k));
+            if let (Kind::Choice(options), Some(pictures)) =
+                (def.kind, module.pictures(k, &state.values))
+                && pictures.len() == options.len()
+            {
+                if def.detail.is_empty() {
+                    spec.detail = options.get(value).map_or("", |o| o.1).to_owned();
+                }
+                let names = options.iter().map(|o| o.1.to_owned());
+                spec.control = ControlSpec::Pictures(names.zip(pictures).collect());
+            }
+            spec
+        })
+        .collect()
+}
+
+/// Whether a module has a setting it pictures (its page is made again as it changes).
+fn has_pictures(module: &dyn HudModule) -> bool {
+    let values: Vec<usize> = module.settings().iter().map(|s| s.default).collect();
+    (0..values.len()).any(|k| module.pictures(k, &values).is_some())
+}
+
 /// The place of the grid's size `size` (GUI pixels) in [`GRID_SIZES`] (8's, for one
 /// it cannot have).
 fn grid_place(size: u32) -> usize {
@@ -1072,13 +1102,7 @@ impl Menu {
                         .unwrap_or(0),
                     enabled: state.enabled,
                     note: ruthenium_mods::module_note(*module, &state.values, &gate),
-                    settings: module
-                        .settings()
-                        .iter()
-                        .zip(&state.values)
-                        .enumerate()
-                        .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
-                        .collect(),
+                    settings: module_setting_specs(*module, state),
                 }
             })
             .collect();
@@ -1298,8 +1322,16 @@ impl Menu {
                 self.mods.profile.state_mut(module).values[setting] = value;
                 self.mods.changed = Some(Instant::now());
                 let preview = self.module_preview(module);
+                // (Its pictures are of its settings as they are now, and the chosen one
+                // names itself.)
+                let pictured = has_pictures(MODULES[module]);
+                let state = self.mods.profile.state(module);
+                let settings = pictured.then(|| module_setting_specs(MODULES[module], state));
                 if let Some(hub) = &mut self.mods.hub {
                     hub.set_module_preview(module, preview, &self.fonts);
+                    if let Some(settings) = settings {
+                        hub.set_module_settings(module, settings, &self.fonts);
+                    }
                 }
                 let reduced_debug_info = self.reduced_debug_info();
                 self.refresh_hub_notes(reduced_debug_info);
@@ -1327,13 +1359,7 @@ impl Menu {
                     self.mods.changed = Some(Instant::now());
                 }
                 let state = self.mods.profile.state(module);
-                let settings = MODULES[module]
-                    .settings()
-                    .iter()
-                    .zip(&state.values)
-                    .enumerate()
-                    .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
-                    .collect();
+                let settings = module_setting_specs(MODULES[module], state);
                 let preview = self.module_preview(module);
                 if let Some(hub) = &mut self.mods.hub {
                     hub.set_module_settings(module, settings, &self.fonts);
@@ -1598,13 +1624,7 @@ impl Menu {
             about: module.about().into(),
             enabled: state.enabled,
             note: ruthenium_mods::module_note(module, &state.values, &gate),
-            settings: module
-                .settings()
-                .iter()
-                .zip(&state.values)
-                .enumerate()
-                .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
-                .collect(),
+            settings: module_setting_specs(module, state),
         }
     }
 
@@ -5216,6 +5236,58 @@ mod tests {
         // Solo Right Shift tap closes HUD Editor.
         key(&mut m, SCANCODE_RIGHT_SHIFT, false, false);
         assert!(matches!(m.screen, Screen::Game));
+    }
+
+    /// The Crosshair's and the Hit Indicator's Shape are tiles of pictures, the chosen
+    /// one named under the label; a change to the gap draws them again.
+    #[test]
+    fn shapes_are_pictured_and_follow_the_other_settings() {
+        let mut m = menu();
+        let marker = by_id("hit_indicator").unwrap();
+        let spec = m.hub_spec();
+        let shape = &spec.modules[marker].settings[0];
+        let ControlSpec::Pictures(pictures) = &shape.control else {
+            panic!("{:?}", shape.control)
+        };
+        let names: Vec<&str> = pictures.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(names, ["X", "Plus", "Circle", "Diamond"]);
+        assert_eq!(shape.detail, "X");
+        let crosshair = by_id("crosshair").unwrap();
+        assert!(matches!(
+            spec.modules[crosshair].settings[0].control,
+            ControlSpec::Pictures(_)
+        ));
+        // Other choices are words still.
+        assert!(matches!(
+            spec.modules[marker].settings.last().unwrap().control,
+            ControlSpec::Choice(_)
+        ));
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Module(marker));
+        let reach = |m: &Menu| {
+            let rows = m.mods.hub.as_ref().unwrap().module_rows().unwrap();
+            rows.pictures(1)
+                .iter()
+                .flatten()
+                .map(|[x, _]| x.abs())
+                .max()
+        };
+        let before = reach(&m);
+        m.hub_event(HubEvent::ModuleSetting {
+            module: marker,
+            setting: 1,
+            value: 5,
+        });
+        assert_eq!(reach(&m), before.map(|r| r + 3), "gap 2 to 5");
+        m.hub_event(HubEvent::ModuleSetting {
+            module: marker,
+            setting: 0,
+            value: 2,
+        });
+        let rows = m.mods.hub.as_ref().unwrap().module_rows().unwrap();
+        assert_eq!(rows.value(1), Some(2));
+        let specs = module_setting_specs(MODULES[marker], m.mods.profile.state(marker));
+        assert_eq!(specs[0].detail, "Circle");
     }
 
     #[test]
