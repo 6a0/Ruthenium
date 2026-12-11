@@ -1,5 +1,6 @@
 //! Combat status modules: active item cooldowns and modern PvP kit consumable counts.
 
+use crate::module::SPACE_STYLE;
 use std::sync::OnceLock;
 
 use ruthenium_sim::hud::{KIT_COUNT, icon_stack};
@@ -7,7 +8,7 @@ use ruthenium_sim::item::Stack;
 use ruthenium_ui::hud::HudSprite;
 use ruthenium_ui::modern::Symbol;
 
-use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour};
+use super::{BACKGROUND, COLOUR, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour};
 use crate::module::{Category, GLYPH_HEIGHT, HudCtx, HudModule, Kind, Painter, Policy, SettingDef};
 use crate::place::{Anchor, Placement};
 
@@ -101,7 +102,7 @@ impl HudModule for ItemCooldowns {
         Placement::new(Anchor::Left, 4.0, 48.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -123,6 +124,7 @@ impl HudModule for ItemCooldowns {
                 "Show time left to a tenth of a second",
                 true,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -197,7 +199,7 @@ impl HudModule for ItemCooldowns {
         };
         let size = [inner[0] + 2.0 * PAD_X, inner[1] + 2.0 * PAD_Y];
         if value(0) != 0 {
-            p.fill(0.0, 0.0, size[0], size[1], GROUND);
+            p.ground(0.0, 0.0, size[0], size[1]);
         }
         let shadow = value(1) != 0;
         let text_colour = colour(values, 2);
@@ -232,10 +234,10 @@ impl HudModule for ItemCooldowns {
             }
             p.text(format_args!("{}", row.words), tx, ty, text_colour, shadow);
             if show_bar {
-                p.fill(bx, by, bw, BAR_H, BAR_TRACK);
+                p.slab(bx, by, bw, BAR_H, BAR_TRACK);
                 let fill_w = (bw * row.fraction).clamp(0.0, bw);
                 if fill_w > 0.0 {
-                    p.fill(bx, by, fill_w, BAR_H, text_colour);
+                    p.slab(bx, by, fill_w, BAR_H, text_colour);
                 }
             }
 
@@ -324,7 +326,7 @@ impl HudModule for KitCounter {
         Placement::new(Anchor::TopRight, -4.0, 4.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 5] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 5 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -360,6 +362,7 @@ impl HudModule for KitCounter {
                 default: 2,
             },
             SettingDef::colour("warn_color", "Warning Colour", "", 0xFFFF_5555),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -431,7 +434,7 @@ impl HudModule for KitCounter {
         };
         let size = [inner[0] + 2.0 * PAD_X, inner[1] + 2.0 * PAD_Y];
         if value(0) != 0 {
-            p.fill(0.0, 0.0, size[0], size[1], GROUND);
+            p.ground(0.0, 0.0, size[0], size[1]);
         }
         let shadow = value(1) != 0;
 
@@ -497,6 +500,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         (size, out)

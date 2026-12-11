@@ -282,6 +282,10 @@ pub(super) struct Mods {
     items: Option<profiles::ItemList>,
     /// Items were handed to the renderer to draw over the menu.
     icons_sent: bool,
+    /// The modules in the space look this frame: their slabs and words in window
+    /// pixels, for the renderer.
+    space_shapes: Vec<ruthenium_ui::modern::Shape>,
+    space_text: TextList,
 }
 
 impl Mods {
@@ -328,6 +332,8 @@ impl Mods {
             playtime_book: super::playtime::PlaytimeBook::default(),
             server_icon: super::server_icon::ServerIcon::default(),
             effects_names: Vec::new(),
+            space_shapes: Vec::new(),
+            space_text: TextList::new(),
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
@@ -635,6 +641,7 @@ fn crowd(spec: &mut HubSpec) {
 const EDIT_ROW: usize = 0;
 const GRID_ROW: usize = 1;
 const GRID_SIZE_ROW: usize = 2;
+const SPACE_ROW: usize = 3;
 
 /// A key's name as short as a key of the Keystrokes module has room for: mouse buttons
 /// by their letters, a name of several words by its initials (`Left Shift`: `LS`,
@@ -1029,6 +1036,7 @@ impl Menu {
             &cx,
             &state.values,
             &PreviewMeasure(&self.fonts),
+            self.settings.settings.mods_space,
             &mut out,
         )?;
         SlabPreview::from_extras(size, &out)
@@ -1125,6 +1133,12 @@ impl Menu {
             grid_options.grid,
             grid_place(grid_options.grid_size),
         ));
+        hud_settings.push(SettingSpec {
+            label: "Space Style".into(),
+            detail: "Modules on dark glass in Ruthenium's font; each can opt out".into(),
+            control: ControlSpec::Switch,
+            value: usize::from(self.settings.settings.mods_space),
+        });
         HubSpec {
             categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),
             modules,
@@ -1351,6 +1365,10 @@ impl Menu {
                 setting: GRID_SIZE_ROW,
                 value,
             }) => self.hud_editor_grid(None, Some(value)),
+            HubEvent::Setting(SettingsEvent::Changed {
+                setting: SPACE_ROW,
+                value,
+            }) => self.mods_space_set(value != 0),
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
@@ -1834,6 +1852,27 @@ impl Menu {
 
     /// The grid turned on or off, or its lines set so far apart (by the place in
     /// [`GRID_SIZES`]): kept in the settings, and the editor's drags and the panel follow.
+    /// The modules' Space Style (Ruthenium Options' Settings tab) turned on or off: kept,
+    /// and the modules' previews drawn anew.
+    fn mods_space_set(&mut self, on: bool) {
+        if self.settings.settings.mods_space == on {
+            return;
+        }
+        self.settings.settings.mods_space = on;
+        self.settings.save();
+        if self.mods.hub.is_some() {
+            for module in 0..MODULES.len() {
+                let preview = self.module_preview(module);
+                if let Some(hub) = &mut self.mods.hub {
+                    hub.set_module_preview(module, preview, &self.fonts);
+                }
+            }
+        }
+        if let Some(hub) = &mut self.mods.hub {
+            hub.set_setting(SPACE_ROW, usize::from(on));
+        }
+    }
+
     fn hud_editor_grid(&mut self, on: Option<bool>, size: Option<usize>) {
         let options = &mut self.settings.settings.hud_editor;
         if let Some(on) = on {
@@ -2428,6 +2467,8 @@ impl Menu {
             effects_names,
             nick_own,
             nick_renamed,
+            space_shapes,
+            space_text,
             ..
         } = &mut self.mods;
         let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
@@ -2584,12 +2625,29 @@ impl Menu {
         // The weather drawn fades in the session, which makes its splashes and sounds.
         session.weather_set_goal(world_look.weather.map(|w| w.levels()));
         session.weather_set_strikes(world_look.weather_strikes);
+        // The space look (with the menus' glyphs: until they are there, the game's).
+        let glyphs = match &self.atlas {
+            super::Atlas::Ready { atlas, texture, .. } => Some((atlas, *texture)),
+            _ => None,
+        };
+        let nunito = PreviewMeasure(&self.fonts);
+        let space = (self.settings.settings.mods_space && glyphs.is_some())
+            .then_some(&nunito as &dyn ruthenium_mods::Measure);
+        let fonts = &self.fonts;
         renderer.hud_extras(|font, extras| {
-            lay_out(profile, &cx, &gate, view, font, extras, layout);
+            lay_out(profile, &cx, &gate, view, font, space, extras, layout);
+            if let Some((atlas, _)) = glyphs {
+                space_layer(extras, view.px, fonts, atlas, space_shapes, space_text);
+            }
             if view.editing {
                 editor.draw(layout, view.px, font, extras);
             }
         });
+        let mut missing = Vec::new();
+        if let Some((_, texture)) = glyphs {
+            renderer.hud_space(space_shapes, space_text.quads(), texture);
+            missing = space_text.take_missing();
+        }
         // The Chat module's history and stacking, or the game's.
         let (messages, stack) = ruthenium_mods::chat_keep(profile);
         session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
@@ -2625,6 +2683,76 @@ impl Menu {
         if view.editing {
             self.hud_editor_sync_tab();
         }
+        self.take_in_glyphs(missing);
+    }
+}
+
+/// Nunito's size, in GUI units, for the modules' words in the space look: as
+/// [`HubScreen::preview_measure`] measures them, so its caps are about as high as the
+/// game's font's (7 units); and their baseline under the top of their line.
+const SPACE_TEXT_SIZE: f32 = 10.0;
+const SPACE_BASELINE: f32 = 7.0;
+/// A slab at least this high (GUI units) has a faint rim, as the menus' glass does.
+const SPACE_RIM_FROM: f32 = 6.0;
+
+/// `0xAARRGGBB` as straight-alpha RGBA.
+fn rgba(c: u32) -> [f32; 4] {
+    [16, 8, 0, 24].map(|shift| ((c >> shift) & 0xFF) as f32 / 255.0)
+}
+
+/// The modules' slabs and words in the space look, laid out in `extras` in GUI units,
+/// as shapes and glyphs in window pixels (`px` to a GUI unit).
+fn space_layer(
+    extras: &ruthenium_ui::hud::HudExtras,
+    px: f32,
+    fonts: &ruthenium_ui::text::Fonts,
+    atlas: &GlyphAtlas,
+    shapes: &mut Vec<ruthenium_ui::modern::Shape>,
+    text: &mut TextList,
+) {
+    use ruthenium_ui::modern::Shape;
+    use ruthenium_ui::text::{TextStyle, Weight};
+    shapes.clear();
+    text.clear();
+    for s in extras.slabs() {
+        let fill = rgba(s.color);
+        let slab = Shape {
+            rect: s.rect.map(|v| v * px),
+            fill,
+            radius: s.radius * px,
+            glass: false,
+            highlight: 0.0,
+            refraction: 0.0,
+            bevel: 0.0,
+            image: None,
+            ring: 0.0,
+            paint: None,
+            clip: ruthenium_ui::Clip::NONE,
+        };
+        shapes.push(slab);
+        if s.rect[3] - s.rect[1] >= SPACE_RIM_FROM {
+            shapes.push(Shape {
+                fill: [1.0, 1.0, 1.0, 0.1 * fill[3]],
+                ring: (0.5 * px).max(1.0),
+                ..slab
+            });
+        }
+    }
+    for t in extras.space_texts() {
+        let style = TextStyle {
+            size: SPACE_TEXT_SIZE * t.scale * px,
+            weight: Weight::SEMIBOLD,
+            tracking: 0.0,
+        };
+        let line = fonts.shape(&t.text, style);
+        let (x, y) = (t.x * px, (t.y + SPACE_BASELINE * t.scale) * px);
+        let colour = rgba(t.color);
+        if t.shadow {
+            let off = (0.75 * t.scale * px).max(1.0);
+            let shadow = [0.0, 0.0, 0.0, 0.55 * colour[3]];
+            text.line(atlas, &line, x + off, y + off, shadow);
+        }
+        text.line(atlas, &line, x, y, colour);
     }
 }
 
@@ -2863,6 +2991,7 @@ mod tests {
             &gate,
             view,
             &Sixes,
+            None,
             &mut out,
             &mut mods.layout,
         );
@@ -4256,12 +4385,16 @@ mod tests {
         m.open_hub(scale, HubView::Settings);
 
         // The Settings tab's HUD section has HUD Editor, Grid and Grid Size matching the
-        // HUD editor panel's rows.
+        // HUD editor panel's rows, then the modules' Space Style.
         let spec = m.hub_spec();
         assert_eq!(spec.settings.len(), 1);
         assert_eq!(spec.settings[0].title, "HUD");
         let rows = &spec.settings[0].settings;
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            (rows[SPACE_ROW].label.as_str(), rows[SPACE_ROW].value),
+            ("Space Style", 1)
+        );
         assert_eq!(rows[EDIT_ROW].label, "HUD Editor");
         assert_eq!(
             rows[GRID_ROW..=GRID_SIZE_ROW],
@@ -4323,6 +4456,33 @@ mod tests {
         let parsed = crate::settings::Settings::parse(&saved).unwrap();
         assert!(!parsed.hud_editor.grid);
         assert_eq!(parsed.hud_editor.grid_size, 4);
+
+        // Space Style: on at first, the previews' grounds rounded slabs; clicked off, it is
+        // kept and the previews are the game's look again.
+        let fps = by_id("fps").unwrap();
+        let rounded = |m: &Menu| {
+            let preview = m.module_preview(fps).unwrap();
+            preview.fills.iter().any(|f| f.radius > 0.0)
+        };
+        assert_eq!(hub.settings().value(SPACE_ROW), Some(1));
+        assert!(rounded(&m));
+        let space_row = m.mods.hub.as_ref().unwrap().settings().row_rect(SPACE_ROW);
+        click_hub(&mut m, space_row);
+        assert!(!m.settings.settings.mods_space);
+        assert_eq!(
+            m.mods.hub.as_ref().unwrap().settings().value(SPACE_ROW),
+            Some(0)
+        );
+        assert!(!rounded(&m));
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(!crate::settings::Settings::parse(&saved).unwrap().mods_space);
+        // A module's own Space Style off keeps it in the game's look with the switch on.
+        click_hub(&mut m, space_row);
+        assert!(m.settings.settings.mods_space && rounded(&m));
+        let k = MODULES[fps].settings().len() - 1;
+        assert_eq!(MODULES[fps].settings()[k].key, "space_style");
+        m.mods.profile.state_mut(fps).values[k] = 0;
+        assert!(!rounded(&m));
     }
 
     #[test]
@@ -4832,6 +4992,7 @@ mod tests {
                 &gate,
                 view,
                 &Sixes,
+                None,
                 &mut out,
                 &mut mods.layout,
             );

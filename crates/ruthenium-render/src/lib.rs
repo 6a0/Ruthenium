@@ -522,33 +522,92 @@ unsafe fn draw_gui(
             push[12..16].copy_from_slice(&first.to_ne_bytes());
             pass.draw(pipeline(PipelineId::Gui), &push, 6, g.quads.len() as u32);
         }
-        if !g.shapes.is_empty()
-            && let Some((first, bytes)) = frame_data.alloc(g.shapes.len() as u32, gui::SHAPE_BYTES)
-        {
-            gui::write_shapes(g.shapes, bytes);
-            let (scene, blurred) = backdrop.unwrap_or((TextureId::MISSING, TextureId::MISSING));
-            let [saturation, brightness] = g.veil.map_or([1.0; 2], |v| v.grade());
-            let mut push = [0u8; SHAPE_PUSH];
-            push[0..8].copy_from_slice(&screen);
-            push[8..12].copy_from_slice(&scene.index().to_ne_bytes());
-            push[12..16].copy_from_slice(&blurred.index().to_ne_bytes());
-            push[16..20].copy_from_slice(&first.to_ne_bytes());
-            push[20..24].copy_from_slice(&u32::from(backdrop.is_some()).to_ne_bytes());
-            push[24..28].copy_from_slice(&saturation.to_ne_bytes());
-            push[28..32].copy_from_slice(&brightness.to_ne_bytes());
-            pass.draw(pipeline(PipelineId::Shape), &push, 6, g.shapes.len() as u32);
-        }
-        if !g.glyphs.is_empty()
-            && let Some((first, bytes)) = frame_data.alloc(g.glyphs.len() as u32, gui::GLYPH_BYTES)
-        {
-            gui::write_glyphs(g.glyphs, bytes);
-            let mut push = [0u8; 16];
-            push[0..8].copy_from_slice(&screen);
-            push[8..12].copy_from_slice(&g.font_atlas.to_ne_bytes());
-            push[12..16].copy_from_slice(&first.to_ne_bytes());
-            pass.draw(pipeline(PipelineId::Text), &push, 6, g.glyphs.len() as u32);
-        }
+        let grade = g.veil.map_or([1.0; 2], |v| v.grade());
+        draw_shapes(
+            pass,
+            frame_data,
+            size,
+            g.shapes,
+            backdrop,
+            grade,
+            pipeline(PipelineId::Shape),
+        );
+        draw_glyphs(
+            pass,
+            frame_data,
+            size,
+            g.glyphs,
+            g.font_atlas,
+            pipeline(PipelineId::Text),
+        );
     }
+}
+
+/// Draws `shapes` (the menus' rounded rectangles) with `pipeline` (`Shape` or, in a
+/// pass with depth, `WorldShape`) on a target of `size` pixels: glass samples
+/// `backdrop` (scene, blurred) where there is one, graded by `[saturation, brightness]`.
+///
+/// # Safety
+/// As [`draw_gui`].
+pub(crate) unsafe fn draw_shapes(
+    pass: &mut ruthenium_gpu::Pass<'_>,
+    frame_data: &mut FrameData,
+    size: [f32; 2],
+    shapes: &[ruthenium_ui::modern::Shape],
+    backdrop: Option<(TextureId, TextureId)>,
+    [saturation, brightness]: [f32; 2],
+    pipeline: usize,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let Some((first, bytes)) = frame_data.alloc(shapes.len() as u32, gui::SHAPE_BYTES) else {
+        return;
+    };
+    gui::write_shapes(shapes, bytes);
+    let (scene, blurred) = backdrop.unwrap_or((TextureId::MISSING, TextureId::MISSING));
+    let mut push = [0u8; SHAPE_PUSH];
+    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+    push[8..12].copy_from_slice(&scene.index().to_ne_bytes());
+    push[12..16].copy_from_slice(&blurred.index().to_ne_bytes());
+    push[16..20].copy_from_slice(&first.to_ne_bytes());
+    push[20..24].copy_from_slice(&u32::from(backdrop.is_some()).to_ne_bytes());
+    push[24..28].copy_from_slice(&saturation.to_ne_bytes());
+    push[28..32].copy_from_slice(&brightness.to_ne_bytes());
+    // SAFETY: the push constants are laid out as shape.vert/frag declare them, and the
+    // shapes were just written; the rest is the caller's.
+    unsafe { pass.draw(pipeline, &push, 6, shapes.len() as u32) };
+}
+
+/// Draws `glyphs` (the menus' distance-field text) from the glyph atlas texture
+/// `atlas` with `pipeline` (`Text` or `WorldText`) on a target of `size` pixels.
+///
+/// # Safety
+/// As [`draw_gui`]; `atlas` has arrived.
+pub(crate) unsafe fn draw_glyphs(
+    pass: &mut ruthenium_gpu::Pass<'_>,
+    frame_data: &mut FrameData,
+    size: [f32; 2],
+    glyphs: &[ruthenium_ui::text::GlyphQuad],
+    atlas: u32,
+    pipeline: usize,
+) {
+    if glyphs.is_empty() {
+        return;
+    }
+    let Some((first, bytes)) = frame_data.alloc(glyphs.len() as u32, gui::GLYPH_BYTES) else {
+        return;
+    };
+    gui::write_glyphs(glyphs, bytes);
+    let mut push = [0u8; 16];
+    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+    push[8..12].copy_from_slice(&atlas.to_ne_bytes());
+    push[12..16].copy_from_slice(&first.to_ne_bytes());
+    // SAFETY: the push constants are laid out as text.vert/frag declare them, and the
+    // glyphs were just written; the rest is the caller's.
+    unsafe { pass.draw(pipeline, &push, 6, glyphs.len() as u32) };
 }
 
 /// Staging ring size (research 04 §4.3: 8 MiB on the lowest tier, 16 MiB by default).
@@ -2059,6 +2118,20 @@ impl Renderer {
         let extras = hud.extras_mut();
         extras.clear();
         Some(f(models.font(), extras))
+    }
+
+    /// The modules in Ruthenium's space look over the next frame's HUD, in window
+    /// pixels: `shapes` (their slabs) under the HUD's own parts, `glyphs` (their words,
+    /// from the menus' glyph atlas texture `atlas`) over them. Drawn in that frame alone.
+    pub fn hud_space(
+        &mut self,
+        shapes: &[ruthenium_ui::modern::Shape],
+        glyphs: &[ruthenium_ui::text::GlyphQuad],
+        atlas: TextureId,
+    ) {
+        if let Some(hud) = self.hud.as_mut() {
+            hud.set_space(shapes, glyphs, atlas);
+        }
     }
 
     pub fn set_chat_input(&mut self, input: Option<ruthenium_ui::hud::ChatInput>) {

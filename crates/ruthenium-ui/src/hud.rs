@@ -48,7 +48,9 @@ pub use self::crosshair::{
     CROSSHAIR_MAX_GAP, CROSSHAIR_MAX_LENGTH, CROSSHAIR_MAX_THICKNESS, CrosshairShape,
     CrosshairStyle, IndicatorStyle, crosshair_units,
 };
-pub use self::extras::{ExtraItem, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD};
+pub use self::extras::{
+    ExtraItem, ExtraSlab, ExtraText, HudExtras, HudImage, HudSprite, SPRITE_QUAD,
+};
 pub use self::game_mode_switcher::{
     GAME_MODE_SWITCHER_BACKGROUND, GameModeSwitcherDraw, GameModeSwitcherView,
 };

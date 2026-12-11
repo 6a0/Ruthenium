@@ -429,6 +429,22 @@ pub(crate) enum HudPart {
     Screen,
 }
 
+/// The modules in Ruthenium's space look for one frame: their slabs and their words in
+/// window pixels, and the glyph atlas texture the words are drawn from.
+#[derive(Debug, Default)]
+struct SpaceLayer {
+    shapes: Vec<ruthenium_ui::modern::Shape>,
+    glyphs: Vec<ruthenium_ui::text::GlyphQuad>,
+    atlas: Option<TextureId>,
+}
+
+impl SpaceLayer {
+    fn clear(&mut self) {
+        self.shapes.clear();
+        self.glyphs.clear();
+    }
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct Hud {
@@ -476,6 +492,11 @@ pub(crate) struct Hud {
     extras: HudExtras,
     /// This frame's extras have items, gathered with the hotbar's.
     extra_items: bool,
+    /// The modules in Ruthenium's space look, as the client drew them for the next
+    /// frame ([`crate::Renderer::hud_space`]), and this frame's: each frame's
+    /// [`Self::gather`] takes them.
+    space_next: SpaceLayer,
+    space: SpaceLayer,
     /// The items a menu shows over the world ([`crate::Renderer::set_menu_items`]), and
     /// this frame's, gathered by the rectangles they are cut to.
     menu: Vec<MenuItem>,
@@ -710,6 +731,8 @@ impl Hud {
             dialog_alone: false,
             extras: HudExtras::new(),
             extra_items: false,
+            space_next: SpaceLayer::default(),
+            space: SpaceLayer::default(),
             menu: Vec::new(),
             menu_drawn: Vec::new(),
             gui_book_shown: true,
@@ -894,6 +917,23 @@ impl Hud {
     /// The next frame's extras, to fill.
     pub fn extras_mut(&mut self) -> &mut HudExtras {
         &mut self.extras
+    }
+
+    /// The next frame's modules in the space look: `shapes` (their slabs) go under the
+    /// HUD's own parts, `glyphs` (their words, from the glyph atlas texture `atlas`) over
+    /// all of the HUD; both under a container screen. In window pixels.
+    pub fn set_space(
+        &mut self,
+        shapes: &[ruthenium_ui::modern::Shape],
+        glyphs: &[ruthenium_ui::text::GlyphQuad],
+        atlas: TextureId,
+    ) {
+        let next = &mut self.space_next;
+        next.shapes.clear();
+        next.shapes.extend_from_slice(shapes);
+        next.glyphs.clear();
+        next.glyphs.extend_from_slice(glyphs);
+        next.atlas = Some(atlas);
     }
 
     /// Whether a dialog's screen was laid out for this frame.
@@ -1258,8 +1298,16 @@ impl Hud {
         }
         // (Whether or not it is drawn: `Hud.tick`.)
         self.vignette.update(frame.epoch, frame.ticks, light);
+        // The space look's modules, as the client drew them for this frame (and only
+        // where their words' atlas has arrived).
+        std::mem::swap(&mut self.space, &mut self.space_next);
+        self.space_next.clear();
+        if !self.space.atlas.is_some_and(|a| textures.is_ready(a)) {
+            self.space.glyphs.clear();
+        }
         let Some((_, sprites)) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0)) else {
             self.extras.clear();
+            self.space.clear();
             return;
         };
         let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode);
@@ -1626,6 +1674,19 @@ impl Hud {
                 PipelineId::Crosshair,
                 self.layout.crosshair.quads(),
             );
+            // The space look's slabs, under the rest of the HUD.
+            // SAFETY: as the quads'; they sample no texture (they are flat).
+            unsafe {
+                crate::draw_shapes(
+                    pass,
+                    frame_data,
+                    size,
+                    &self.space.shapes,
+                    None,
+                    [1.0; 2],
+                    PipelineId::WorldShape.index(),
+                );
+            }
             quads(
                 pass,
                 frame_data,
@@ -1643,6 +1704,18 @@ impl Hud {
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
             quads(pass, frame_data, PipelineId::WorldGui, &self.over);
+            // The space look's words over all of the HUD.
+            // SAFETY: as the quads'; their atlas has arrived (see `gather`).
+            unsafe {
+                crate::draw_glyphs(
+                    pass,
+                    frame_data,
+                    size,
+                    &self.space.glyphs,
+                    self.space.atlas.map_or(0, TextureId::index),
+                    PipelineId::WorldText.index(),
+                );
+            }
             // A container screen over all of the HUD, its items over its own quads.
             if let Some(s) = self.screen.as_mut().filter(|s| s.shown) {
                 quads(

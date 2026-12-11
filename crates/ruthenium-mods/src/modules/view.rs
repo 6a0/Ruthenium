@@ -11,6 +11,7 @@
 //! while it does.
 
 use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
+use crate::module::SPACE_STYLE;
 use crate::module::{
     Category, Gate, HudCtx, HudModule, Kind, MODULES, Painter, Policy, SettingDef, by_id, hidden,
 };
@@ -217,7 +218,7 @@ impl HudModule for Zoom {
         Placement::new(Anchor::Centre, 0.0, 24.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 6] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 6 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -264,6 +265,7 @@ impl HudModule for Zoom {
                 "\"Zoom 4.0x\" on the HUD while you zoom",
                 false,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -485,6 +487,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         (size, out.texts().iter().map(|t| t.text.clone()).collect())
@@ -558,7 +561,7 @@ mod tests {
         p.state_mut(fov).values = vec![1, 15, 0, 7, 20, 3, 12, 4];
         p.state_mut(zoom).enabled = true;
         let n = p.state(zoom).values.len();
-        p.state_mut(zoom).values[n - 6..].copy_from_slice(&[8, 0, 0, 1, 1, 0]);
+        p.state_mut(zoom).values[n - 7..n - 1].copy_from_slice(&[8, 0, 0, 1, 1, 0]);
         let text = p.to_toml();
         assert!(text.contains("degrees = 45"), "{text}");
         assert!(text.contains("speed = 35"), "{text}");

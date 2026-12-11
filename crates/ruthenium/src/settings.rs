@@ -331,6 +331,10 @@ pub struct Settings {
     /// The HUD editor's grid and panel. Kept here, not in a HUD profile: they are how
     /// the player likes to edit, whatever profile is in use.
     pub hud_editor: HudEditorOptions,
+    /// The modules are drawn in Ruthenium's space look (glass slabs and Nunito) where
+    /// their own Space Style is on too (Ruthenium Options' Settings tab). Kept here: the
+    /// player's look, whatever profile is in use.
+    pub mods_space: bool,
     /// The resource packs chosen on the packs screen (vanilla's `resourcePacks` and
     /// `incompatibleResourcePacks`; never imported from the launcher's `options.txt`).
     pub resource_packs: crate::local_packs::Selection,
@@ -641,6 +645,7 @@ impl Default for Settings {
             recent_colours: Vec::new(),
             hud_profile: ruthenium_mods::profile::DEFAULT_STEM.into(),
             hud_editor: HudEditorOptions::default(),
+            mods_space: true,
             resource_packs: crate::local_packs::Selection::default(),
             language: ruthenium_assets::lang::DEFAULT_CODE.to_owned(),
             force_unicode_font: false,
@@ -1438,6 +1443,9 @@ impl Settings {
                 .unwrap_or(ruthenium_mods::profile::DEFAULT_STEM)
                 .to_owned(),
             hud_editor: HudEditorOptions::parse(section("hud_editor")),
+            mods_space: get(section("modules"), "space_style")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(d.mods_space),
             resource_packs: crate::local_packs::Selection::parse(section("resource_packs")),
             language: get(section("language"), "code")
                 .and_then(toml::Value::as_str)
@@ -2457,6 +2465,13 @@ impl Settings {
             + &self.colour_picker_toml()
             + &self.profiles_toml()
             + &self.hud_editor.toml_section()
+            + &format!(
+                "\n[modules]\n\
+                 # The modules drawn on dark glass in Ruthenium's font where their own Space\n\
+                 # Style is on too; off, all of them as the game draws its HUD.\n\
+                 space_style = {}\n",
+                self.mods_space
+            )
             + &self.resource_packs.toml_section()
             + &self.language_toml()
     }
@@ -3342,6 +3357,7 @@ mod tests {
                 grid_size: 16,
                 panel: false,
             },
+            mods_space: false,
             resource_packs: crate::local_packs::Selection {
                 packs: vec!["file/Old \"quoted\" \u{e9}.zip".into(), "vanilla".into()],
                 incompatible: vec!["file/Old \"quoted\" \u{e9}.zip".into()],
@@ -3955,6 +3971,24 @@ vsync = true
         );
         assert_eq!(r.packs, ["vanilla", "file/x"]);
         assert!(r.incompatible.is_empty());
+    }
+
+    /// The modules' Space Style starts on, and is kept off once turned off; a value of
+    /// the wrong type reads as on.
+    #[test]
+    fn the_modules_space_style_is_kept() {
+        let s = Settings::default();
+        assert!(s.mods_space);
+        assert!(s.to_toml().contains("[modules]\n"));
+        let off = Settings {
+            mods_space: false,
+            ..s.clone()
+        };
+        assert_eq!(Settings::parse(&off.to_toml()), Ok(off));
+        let read = |t: &str| Settings::parse(t).unwrap().mods_space;
+        assert!(!read("[modules]\nspace_style = false\n"));
+        assert!(read("[modules]\nspace_style = 0\n"));
+        assert!(read(""));
     }
 
     #[test]

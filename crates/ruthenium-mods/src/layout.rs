@@ -2,7 +2,7 @@
 
 use ruthenium_ui::hud::{HudExtras, PartPlace};
 
-use crate::module::{Gate, Hidden, HudCtx, MODULES, Measure, Painter, hidden};
+use crate::module::{Gate, Hidden, HudCtx, MODULES, Measure, Painter, hidden, space_style};
 use crate::place::{Rect, on_pixel};
 use crate::profile::Profile;
 
@@ -51,13 +51,17 @@ fn fade(color: u32, k: f32) -> u32 {
 /// Lays the profile's modules out on `view` into `out`, each where its placement puts
 /// it, moved onto the screen if that is off it; `layout` is told where each came to
 /// stand. Outside the editor only modules that show ([`hidden`]) and have something to
-/// show are laid out.
+/// show are laid out. `measure` measures the game's font; `space` measures Nunito
+/// while the modules' Space Style is on (`None`: every module in the game's look), and
+/// a module whose own Space Style is on is then drawn in the space look.
+#[allow(clippy::too_many_arguments)]
 pub fn lay_out(
     profile: &Profile,
     cx: &HudCtx<'_>,
     gate: &Gate<'_>,
     view: View,
     measure: &dyn Measure,
+    space: Option<&dyn Measure>,
     out: &mut HudExtras,
     layout: &mut Layout,
 ) {
@@ -99,8 +103,18 @@ pub fn lay_out(
             continue;
         }
         let (quads, texts, items) = (out.quads().len(), out.texts().len(), out.items().len());
+        let (slabs, space_texts) = (out.slabs().len(), out.space_texts().len());
         let hides_effects = out.effects_hide_vanilla;
-        let drawn = module.draw(cx, &state.values, &mut Painter { measure, out });
+        let (measure, space) = match space {
+            Some(m) if space_style(*module, &state.values) => (m, true),
+            _ => (measure, false),
+        };
+        let painter = &mut Painter {
+            measure,
+            out,
+            space,
+        };
+        let drawn = module.draw(cx, &state.values, painter);
         // A module that does not show hides nothing of the game's.
         if why.is_some() {
             out.effects_hide_vanilla = hides_effects;
@@ -120,11 +134,26 @@ pub fn lay_out(
             q.place([0.0, 0.0], [rect.x, rect.y], scale);
             q.color = fade(q.color, k);
         }
-        for t in &mut out.texts_mut()[texts..] {
+        let place_text = |t: &mut ruthenium_ui::hud::ExtraText| {
             t.x = rect.x + t.x * scale;
             t.y = rect.y + t.y * scale;
             t.scale *= scale;
             t.color = fade(t.color, k);
+        };
+        out.texts_mut()[texts..].iter_mut().for_each(place_text);
+        out.space_texts_mut()[space_texts..]
+            .iter_mut()
+            .for_each(place_text);
+        for s in &mut out.slabs_mut()[slabs..] {
+            let [x0, y0, x1, y1] = s.rect;
+            s.rect = [
+                rect.x + x0 * scale,
+                rect.y + y0 * scale,
+                rect.x + x1 * scale,
+                rect.y + y1 * scale,
+            ];
+            s.radius *= scale;
+            s.color = fade(s.color, k);
         }
         for item in &mut out.items_mut()[items..] {
             item.x = rect.x + item.x * scale;
@@ -169,8 +198,90 @@ mod tests {
             server: &server,
         };
         let (mut out, mut layout) = (HudExtras::new(), Layout::default());
-        lay_out(profile, &cx, &gate, view, &Sixes, &mut out, &mut layout);
+        lay_out(
+            profile,
+            &cx,
+            &gate,
+            view,
+            &Sixes,
+            None,
+            &mut out,
+            &mut layout,
+        );
         (out, layout)
+    }
+
+    /// With the space look on, a module whose own Space Style is on draws its ground as
+    /// a slab and its words for Nunito, placed and scaled as the rest; with its own off,
+    /// or the look off, as the game draws.
+    #[test]
+    fn the_space_look_draws_slabs_and_nunitos_words_where_both_switches_are_on() {
+        let names = KeyNames::default();
+        let cx = HudCtx {
+            fps: Some(Fps {
+                average: 120.0,
+                low_1: 90.0,
+            }),
+            ..HudCtx::empty(&names)
+        };
+        let server = ServerPolicy::default();
+        let gate = Gate {
+            hud_hidden: false,
+            reduced_debug_info: false,
+            server: &server,
+        };
+        /// Every character five units wide: not the game's six.
+        struct Fives;
+        impl Measure for Fives {
+            fn width(&self, text: &str) -> f32 {
+                5.0 * text.chars().count() as f32
+            }
+        }
+        let fps = by_id("fps").unwrap();
+        let mut p = Profile::default();
+        p.state_mut(fps).enabled = true;
+        p.state_mut(fps).placement = Placement {
+            anchor: Anchor::TopLeft,
+            offset: [10.0, 20.0],
+            scale: 2.0,
+        };
+        let lay = |p: &Profile, space: Option<&dyn Measure>| {
+            let (mut out, mut layout) = (HudExtras::new(), Layout::default());
+            lay_out(p, &cx, &gate, VIEW, &Sixes, space, &mut out, &mut layout);
+            (out, layout)
+        };
+        let (out, layout) = lay(&p, Some(&Fives));
+        assert!(out.quads().is_empty() && out.texts().is_empty());
+        // "120 FPS" is 35 units wide in Fives, with 3 either side; 2 down and up.
+        let [slab] = out.slabs() else {
+            panic!("{:?}", out.slabs())
+        };
+        assert_eq!(
+            slab.rect,
+            [10.0, 20.0, 10.0 + 2.0 * 41.0, 20.0 + 2.0 * 12.0]
+        );
+        assert_eq!(slab.radius, 2.0 * crate::module::SPACE_RADIUS);
+        assert_eq!(slab.color, crate::module::SPACE_GROUND);
+        let [t] = out.space_texts() else {
+            panic!("{:?}", out.space_texts())
+        };
+        assert_eq!(
+            (t.text.as_str(), t.x, t.y, t.scale),
+            ("120 FPS", 16.0, 24.0, 2.0)
+        );
+        assert_eq!(layout.placed[0].size, [41.0, 12.0]);
+        // Its own switch off: the game's look, measured in the game's font.
+        let k = p.state(fps).values.len() - 1;
+        p.state_mut(fps).values[k] = 0;
+        let (out, layout) = lay(&p, Some(&Fives));
+        assert!(out.slabs().is_empty() && out.space_texts().is_empty());
+        assert_eq!(out.texts().len(), 1);
+        assert_eq!(layout.placed[0].size, [6.0 * 7.0 + 6.0, 12.0]);
+        // The look off: the same.
+        p.state_mut(fps).values[k] = 1;
+        let (out, _) = lay(&p, None);
+        assert!(out.slabs().is_empty() && out.space_texts().is_empty());
+        assert_eq!(out.texts().len(), 1);
     }
 
     const VIEW: View = View {
@@ -308,6 +419,7 @@ mod tests {
                 &gate(hud_hidden),
                 view,
                 &Sixes,
+                None,
                 &mut out,
                 &mut layout,
             );
@@ -357,6 +469,7 @@ mod tests {
             &gate(false),
             VIEW,
             &Sixes,
+            None,
             &mut out,
             &mut layout,
         );
@@ -385,6 +498,7 @@ mod tests {
             &gate(false),
             VIEW,
             &Sixes,
+            None,
             &mut out,
             &mut layout,
         );
@@ -451,7 +565,7 @@ mod tests {
             reduced_debug_info: false,
             server: &server,
         };
-        lay_out(&p, &cx, &gate, editing, &Sixes, &mut out, &mut layout);
+        lay_out(&p, &cx, &gate, editing, &Sixes, None, &mut out, &mut layout);
         assert_eq!(
             layout.snap_targets,
             [
@@ -480,6 +594,7 @@ mod tests {
             &hidden_gate,
             editing,
             &Sixes,
+            None,
             &mut out,
             &mut layout,
         );

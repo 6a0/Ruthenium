@@ -4,10 +4,11 @@
 //! debug screen keeps its memory and tick lines then: `DebugEntryMemory.isAllowed`,
 //! DebugEntryMemory.java:43-45, `DebugEntryTps.isAllowed`, DebugEntryTps.java:68-70).
 
+use crate::module::SPACE_STYLE;
 use ruthenium_sim::tps::TpsReading;
 use ruthenium_ui::modern::Symbol;
 
-use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line, lines};
+use super::{BACKGROUND, COLOUR, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line, lines};
 use crate::module::{Category, GLYPH_HEIGHT, HudCtx, HudModule, Painter, SettingDef, by_id};
 use crate::place::{Anchor, Placement};
 use crate::profile::Profile;
@@ -115,7 +116,7 @@ impl HudModule for Memory {
         Placement::new(Anchor::TopRight, -4.0, 60.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -132,6 +133,7 @@ impl HudModule for Memory {
                 "The graphics memory Ruthenium has allocated, on a line of its own",
                 false,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -223,7 +225,7 @@ impl HudModule for Tps {
         Placement::new(Anchor::TopRight, -4.0, 84.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -239,6 +241,7 @@ impl HudModule for Tps {
                 "Green near the target, gold under 90% of it, red under 75%",
                 true,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -255,7 +258,7 @@ impl HudModule for Tps {
         let width: f32 = parts.iter().map(|(t, _)| p.width(t)).sum();
         let size = [width + 2.0 * PAD_X, GLYPH_HEIGHT + 2.0 * PAD_Y];
         if value(values, 0) != 0 {
-            p.fill(0.0, 0.0, size[0], size[1], GROUND);
+            p.ground(0.0, 0.0, size[0], size[1]);
         }
         let shadow = value(values, 1) != 0;
         let mut x = PAD_X;
@@ -386,7 +389,7 @@ impl HudModule for ResourcePacks {
         Placement::new(Anchor::TopRight, -4.0, 98.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 5] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 5 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -415,6 +418,7 @@ impl HudModule for ResourcePacks {
                 &[("description", "Description"), ("title", "Title")],
             ),
             SettingDef::switch("label", "Label", "\"Resource Packs:\" before them", true),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -457,6 +461,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         let texts: Vec<(String, u32)> = out

@@ -8,6 +8,7 @@
 //! Both hide where the game does not draw the row: out of survival and adventure, and
 //! riding something alive (its hearts take the row's place).
 
+use crate::module::SPACE_STYLE;
 use ruthenium_ui::hud::SaturationStyle;
 use ruthenium_ui::modern::Symbol;
 
@@ -65,7 +66,7 @@ impl HudModule for Saturation {
         Placement::new(Anchor::Bottom, 170.0, -28.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; SATURATION_LINE + 3] = [
+        const SETTINGS: [SettingDef; SATURATION_LINE + 3 + 1] = [
             SettingDef::switch(
                 "rim",
                 "On the Food Bar",
@@ -91,6 +92,7 @@ impl HudModule for Saturation {
             BACKGROUND,
             SHADOW,
             COLOUR,
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -165,6 +167,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         (size, out.texts().iter().map(|t| t.text.clone()).collect())

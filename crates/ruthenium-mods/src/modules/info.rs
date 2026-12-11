@@ -2,9 +2,10 @@
 //! on the player's own clock, and how long the player has been on the server. None of
 //! them is about the world, so none hides when a server reduces the debug information.
 
+use crate::module::SPACE_STYLE;
 use std::time::Duration;
 
-use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line};
+use super::{BACKGROUND, COLOUR, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour, line};
 use crate::module::{
     Category, ClockLocale, DateOrder, GLYPH_HEIGHT, HudCtx, HudModule, JoinedServer, LocalTime,
     Painter, SettingDef,
@@ -59,7 +60,7 @@ fn icon_line(
         GLYPH_HEIGHT + 2.0 * PAD_Y,
     ];
     if value(values, 0) != 0 {
-        p.fill(0.0, 0.0, size[0], size[1], GROUND);
+        p.ground(0.0, 0.0, size[0], size[1]);
     }
     p.image(icon, PAD_X, PAD_Y, GLYPH_HEIGHT, GLYPH_HEIGHT);
     p.text(
@@ -122,7 +123,7 @@ impl HudModule for ServerAddress {
         Placement::new(Anchor::TopLeft, 4.0, 90.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -138,6 +139,7 @@ impl HudModule for ServerAddress {
                 "The server's icon before the text, as your server list shows it",
                 true,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -203,7 +205,7 @@ impl HudModule for Clock {
         Placement::new(Anchor::TopLeft, 4.0, 104.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -214,6 +216,7 @@ impl HudModule for Clock {
                 &[("auto", "Automatic"), ("24", "24-Hour"), ("12", "12-Hour")],
             ),
             SettingDef::switch("seconds", "Seconds", "", false),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -325,7 +328,7 @@ impl HudModule for Date {
         Placement::new(Anchor::TopLeft, 4.0, 118.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 2] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 2 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -348,6 +351,7 @@ impl HudModule for Date {
                 "The day's name before the date",
                 false,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -403,7 +407,7 @@ impl HudModule for Playtime {
         Placement::new(Anchor::TopLeft, 4.0, 132.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -420,6 +424,7 @@ impl HudModule for Playtime {
                 "Since you joined, or all your time in the world on this server",
                 &[("session", "This Session"), ("all", "All Time Here")],
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -461,6 +466,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         let texts: Vec<String> = out.texts().iter().map(|t| t.text.clone()).collect();
@@ -767,6 +773,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             );
             (size.unwrap(), out)

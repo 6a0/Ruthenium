@@ -625,6 +625,37 @@ impl Measure for ruthenium_assets::Font {
 pub struct Painter<'a> {
     pub(crate) measure: &'a dyn Measure,
     pub(crate) out: &'a mut HudExtras,
+    /// The module is drawn in Ruthenium's space look: its grounds are rounded slabs of
+    /// dark glass and its words are in Nunito (`measure` measures those).
+    pub(crate) space: bool,
+}
+
+/// The ground under a module's words: half-clear black, as under the chat's lines.
+pub(crate) const GROUND: u32 = 0x8000_0000;
+
+/// A module's ground in the space look: deep blue-black glass, a little more opaque than
+/// the game's half-clear black so the rounded edge reads; its corners' radius at most.
+pub const SPACE_GROUND: u32 = 0xA00C_0F1C;
+pub const SPACE_RADIUS: f32 = 3.0;
+
+/// The setting that keeps a module out of the space look (its key in a profile): only
+/// modules with one are drawn in it, and only while it and Ruthenium Options' Space
+/// Style are on.
+pub const SPACE_STYLE: SettingDef = SettingDef::switch(
+    "space_style",
+    "Space Style",
+    "Glass and Ruthenium's font, while Space Style is on in Settings",
+    true,
+);
+
+/// Whether `module` is drawn in the space look with `values`, the space look being on
+/// for the modules (Ruthenium Options' Space Style).
+pub fn space_style(module: &dyn HudModule, values: &[usize]) -> bool {
+    module
+        .settings()
+        .iter()
+        .position(|s| s.key == SPACE_STYLE.key)
+        .is_some_and(|i| values.get(i).is_some_and(|v| *v != 0))
 }
 
 /// The height of a line of text's glyphs, and of a line.
@@ -632,6 +663,32 @@ pub const GLYPH_HEIGHT: f32 = 8.0;
 pub const LINE_HEIGHT: f32 = 9.0;
 
 impl Painter<'_> {
+    /// Whether the module is drawn in the space look.
+    pub fn space(&self) -> bool {
+        self.space
+    }
+
+    /// The ground under the module's words from `(x, y)`, `w` by `h`: half-clear black,
+    /// as under the chat's lines, or in the space look a slab of dark glass.
+    pub fn ground(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if self.space {
+            self.slab(x, y, w, h, SPACE_GROUND);
+        } else {
+            self.fill(x, y, w, h, GROUND);
+        }
+    }
+
+    /// A rectangle in `color` that is rounded in the space look (a key, a box), with
+    /// corners as round as the ground's at most.
+    pub fn slab(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        if self.space {
+            let radius = SPACE_RADIUS.min(0.5 * w.min(h));
+            self.out.slab(x, y, x + w, y + h, radius, color);
+        } else {
+            self.fill(x, y, w, h, color);
+        }
+    }
+
     /// A rectangle from `(x, y)`, `w` by `h`, in `0xAARRGGBB`.
     pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
         self.out.fill(x, y, x + w, y + h, color);
@@ -652,7 +709,11 @@ impl Painter<'_> {
         color: u32,
         shadow: bool,
     ) {
-        self.out.text(text, x, y, color, shadow);
+        if self.space {
+            self.out.space_text(text, x, y, color, shadow);
+        } else {
+            self.out.text(text, x, y, color, shadow);
+        }
     }
 
     pub fn width(&self, text: &str) -> f32 {
@@ -790,18 +851,29 @@ pub trait HudModule: std::fmt::Debug + Sync {
 }
 
 /// Draws `module` at its natural size with `cx` and `values` into `out`, returning
-/// its size in GUI units (or `None` when it is not on the HUD or has nothing to show).
+/// its size in GUI units (or `None` when it is not on the HUD or has nothing to show);
+/// in the space look where `space` (the modules' Space Style) and its own say so.
 pub fn draw_preview(
     module: &dyn HudModule,
     cx: &HudCtx<'_>,
     values: &[usize],
     measure: &dyn Measure,
+    space: bool,
     out: &mut HudExtras,
 ) -> Option<[f32; 2]> {
     if !module.on_hud() {
         return None;
     }
-    module.draw(cx, values, &mut Painter { measure, out })
+    let space = space && space_style(module, values);
+    module.draw(
+        cx,
+        values,
+        &mut Painter {
+            measure,
+            out,
+            space,
+        },
+    )
 }
 
 /// Every module there is, in the order they are drawn and listed. A module's place here
@@ -1046,7 +1118,9 @@ pub(crate) mod tests {
                 .filter(|&i| setting_shown(ping, i, values))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(rows(&values), (0..=mode).collect::<Vec<_>>());
+        // (And Space Style, the last.)
+        let last = values.len() - 1;
+        assert_eq!(rows(&values), (0..=mode).chain([last]).collect::<Vec<_>>());
         values[mode] = 1;
         assert_eq!(rows(&values), (0..values.len()).collect::<Vec<_>>());
         assert_eq!(

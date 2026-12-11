@@ -4,7 +4,7 @@
 //! reaching it, so a slow turn moves it a little and a flick throws it almost to the
 //! edge. Only the player's own input: nothing about the world.
 
-use super::GROUND;
+use crate::module::SPACE_STYLE;
 use crate::module::{Category, HudCtx, HudModule, Kind, Painter, SettingDef, by_id};
 use crate::place::{Anchor, Placement};
 use crate::profile::Profile;
@@ -439,7 +439,7 @@ impl HudModule for MouseMovement {
         Placement::new(Anchor::BottomRight, -4.0, -74.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 8] = [
+        const SETTINGS: [SettingDef; 9] = [
             SettingDef {
                 // 58 units: as wide as the keystrokes.
                 default: 13,
@@ -497,6 +497,7 @@ impl HudModule for MouseMovement {
                     default: 0,
                 }
             },
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -508,7 +509,7 @@ impl HudModule for MouseMovement {
         // width's is.)
         let h = 2.0 * (0.5 * w / aspect(value(MOUSE_SHAPE).unwrap_or(0))).round();
         let colour = value(MOUSE_DOT).map_or(0xFFFF_A05A, |c| c as u32);
-        p.fill(0.0, 0.0, w, h, GROUND);
+        p.ground(0.0, 0.0, w, h);
         let mid = [0.5 * w, 0.5 * h];
         let pointer = match value(MOUSE_POINTER).unwrap_or(0) {
             0 => Pointer::Square,
@@ -555,6 +556,7 @@ fn index() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::GROUND;
     use crate::module::tests::Sixes;
     use crate::module::{KeyNames, MODULES};
     use ruthenium_ui::Quad;
@@ -569,6 +571,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         (size, out.quads().to_vec())
@@ -733,7 +736,7 @@ mod tests {
         let mut p = Profile::default();
         let s = p.state_mut(index());
         s.enabled = true;
-        s.values = vec![20, 0x80CF_2846, 0, 35, 0, 1, 1, 6];
+        s.values = vec![20, 0x80CF_2846, 0, 35, 0, 1, 1, 6, 1];
         let text = p.to_toml();
         assert!(
             text.contains(

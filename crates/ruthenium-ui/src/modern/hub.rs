@@ -284,7 +284,17 @@ impl SlabPreview {
         if !size[0].is_finite() || !size[1].is_finite() || size[0] <= 0.0 || size[1] <= 0.0 {
             return None;
         }
-        let mut fills = Vec::new();
+        // The space look's slabs, under all the rest as on the HUD.
+        let mut fills: Vec<PreviewFill> = extras
+            .slabs()
+            .iter()
+            .filter(|s| s.rect[2] > s.rect[0] && s.rect[3] > s.rect[1])
+            .map(|s| PreviewFill {
+                rect: s.rect,
+                color: argb_to_rgba(s.color),
+                radius: s.radius,
+            })
+            .collect();
         let mut images = Vec::new();
         for q in extras.quads() {
             if q.texture == NO_TEXTURE {
@@ -366,6 +376,7 @@ impl SlabPreview {
         let texts: Vec<PreviewText> = extras
             .texts()
             .iter()
+            .chain(extras.space_texts())
             .filter(|t| !t.text.is_empty())
             .map(|t| PreviewText {
                 text: t.text.clone(),

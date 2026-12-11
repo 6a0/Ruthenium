@@ -1,5 +1,6 @@
 //! The player's own state: its effects, and what it wears and holds.
 
+use crate::module::SPACE_STYLE;
 use std::cmp::Ordering;
 
 use ruthenium_sim::hud::HudEffect;
@@ -7,7 +8,7 @@ use ruthenium_sim::item::Stack;
 use ruthenium_ui::hud::{HudSprite, effect_alpha, effect_order};
 use ruthenium_ui::modern::Symbol;
 
-use super::{BACKGROUND, COLOUR, GROUND, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour};
+use super::{BACKGROUND, COLOUR, LINE_SETTINGS, PAD_X, PAD_Y, SHADOW, colour};
 use crate::module::{
     Category, GLYPH_HEIGHT, HudCtx, HudModule, Kind, LINE_HEIGHT, Painter, SettingDef, StatusEffect,
 };
@@ -135,7 +136,7 @@ impl HudModule for PotionEffects {
         Placement::new(Anchor::Left, 4.0, 0.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 8] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 8 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -172,6 +173,7 @@ impl HudModule for PotionEffects {
                 false,
             ),
             SettingDef::colour("time_color", "Time Colour", "", TIME_GREY),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -244,7 +246,7 @@ impl HudModule for PotionEffects {
         };
         let size = [inner[0] + 2.0 * PAD_X, inner[1] + 2.0 * PAD_Y];
         if value(0) != 0 {
-            p.fill(0.0, 0.0, size[0], size[1], GROUND);
+            p.ground(0.0, 0.0, size[0], size[1]);
         }
         let shadow = value(1) != 0;
         let (name_colour, time_colour) = (colour(values, 2), value(EFFECTS_TIME_COLOUR) as u32);
@@ -361,7 +363,7 @@ impl HudModule for ArmourStatus {
         Placement::new(Anchor::BottomRight, -66.0, -4.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 8] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 8 + 1] = [
             SettingDef {
                 default: 0,
                 ..BACKGROUND
@@ -400,6 +402,7 @@ impl HudModule for ArmourStatus {
                 default: 2,
             },
             SettingDef::colour("warn_color", "Warning Colour", "", 0xFFFF_5555),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -480,7 +483,7 @@ impl HudModule for ArmourStatus {
         };
         let size = [inner[0] + 2.0 * PAD_X, inner[1] + 2.0 * PAD_Y];
         if value(0) != 0 {
-            p.fill(0.0, 0.0, size[0], size[1], GROUND);
+            p.ground(0.0, 0.0, size[0], size[1]);
         }
         let shadow = value(1) != 0;
         let (mut x, mut y) = (PAD_X, PAD_Y);
@@ -525,6 +528,8 @@ impl HudModule for ArmourStatus {
 mod tests {
     use std::sync::Arc;
 
+    use crate::module::GROUND;
+
     use ruthenium_sim::item::Components;
     use ruthenium_ui::hud::HudExtras;
 
@@ -548,6 +553,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         (size, out)

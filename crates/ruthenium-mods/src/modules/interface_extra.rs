@@ -318,6 +318,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             ),
             None
@@ -340,6 +341,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             ),
             Some([84.0, 9.0])
@@ -358,6 +360,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         let expected_w = 6.0 * AB_SAMPLE.len() as f32;
@@ -375,6 +378,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert_eq!(size, Some([expected_w + 6.0, 12.0]));
@@ -444,6 +448,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             ),
             None
@@ -466,6 +471,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             ),
             Some([120.0, 68.0])
@@ -484,6 +490,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert!(size_with_sub.is_some());
@@ -500,6 +507,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert!(size_no_sub.unwrap()[1] < size_with_sub.unwrap()[1]);

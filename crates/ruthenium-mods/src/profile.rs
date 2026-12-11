@@ -668,8 +668,8 @@ mod tests {
                 offset: [-12.5, -3.0],
                 scale: 1.35,
             },
-            values: vec![0, 0, 0xFFFF_FF55, 1],
-            texts: vec![String::new(); 4],
+            values: vec![0, 0, 0xFFFF_FF55, 1, 0],
+            texts: vec![String::new(); 5],
         };
         let keys = by_id("keystrokes").unwrap();
         p.state_mut(keys).enabled = true;
@@ -677,7 +677,7 @@ mod tests {
         let text = p.to_toml();
         assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");
         assert!(text.contains(
-            "[hud.fps]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-12.5, -3.0], scale = 1.35 }\nbackground = false\nshadow = false\ncolor = \"#FFFF55\"\nlows = true\n"
+            "[hud.fps]\nenabled = true\nplace = { anchor = \"bottom_right\", offset = [-12.5, -3.0], scale = 1.35 }\nbackground = false\nshadow = false\ncolor = \"#FFFF55\"\nlows = true\nspace_style = false\n"
         ), "{text}");
         assert!(text.contains("anchor = \"center\""));
     }
@@ -697,8 +697,8 @@ mod tests {
             "{text}"
         );
         p.state_mut(effects).enabled = true;
-        p.state_mut(effects).values = vec![0, 1, 3, 1, 0, 1, 0, 2, 0, 1, 0x80AB_CDEF];
-        p.state_mut(armour).values = vec![1, 0, 0, 1, 1, 0, 1, 2, 1, 10, 0xFF12_3456];
+        p.state_mut(effects).values = vec![0, 1, 3, 1, 0, 1, 0, 2, 0, 1, 0x80AB_CDEF, 1];
+        p.state_mut(armour).values = vec![1, 0, 0, 1, 1, 0, 1, 2, 1, 10, 0xFF12_3456, 0];
         let text = p.to_toml();
         assert_eq!(Profile::parse(&text), Ok(p.clone()), "{text}");
         assert!(text.contains("sort = \"name\""), "{text}");
@@ -710,7 +710,7 @@ mod tests {
         // Out of range: the default.
         let p =
             Profile::parse("[hud.armour_status]\nwarn_below = 55\nwarn_color = \"red\"\n").unwrap();
-        assert_eq!(p.state(armour).values[9..], [2, 0xFFFF_5555]);
+        assert_eq!(p.state(armour).values[9..11], [2, 0xFFFF_5555]);
     }
 
     #[test]

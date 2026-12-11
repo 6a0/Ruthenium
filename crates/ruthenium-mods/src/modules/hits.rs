@@ -3,6 +3,7 @@
 //! Neither guesses a hit from the player's clicks, and neither does anything: they only
 //! show what the server said.
 
+use crate::module::SPACE_STYLE;
 use ruthenium_sim::hits::{COMBO_TIMEOUTS, HitSounds};
 use ruthenium_ui::hud::{
     HIT_MARKER_MAX_GAP, HIT_MARKER_MAX_LENGTH, HIT_MARKER_MAX_THICKNESS, HitMarkerShape,
@@ -51,7 +52,7 @@ impl HudModule for ComboCounter {
         Placement::new(Anchor::TopLeft, 4.0, 146.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -88,6 +89,7 @@ impl HudModule for ComboCounter {
                 ]),
                 default: 1,
             },
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -330,6 +332,7 @@ mod tests {
         let mut painter = Painter {
             measure: &crate::module::tests::Sixes,
             out: &mut out,
+            space: false,
         };
         ComboCounter.draw(cx, values, &mut painter)?;
         Some(out.texts().iter().map(|t| t.text.as_str()).collect())
@@ -485,6 +488,7 @@ mod tests {
         let mut painter = Painter {
             measure: &crate::module::tests::Sixes,
             out: &mut out,
+            space: false,
         };
         let values = defaults(&HitIndicator);
         assert_eq!(HitIndicator.draw(&preview, &values, &mut painter), None);

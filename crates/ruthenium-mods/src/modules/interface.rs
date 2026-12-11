@@ -651,7 +651,16 @@ mod tests {
             server: &server,
         };
         let (mut out, mut layout) = (HudExtras::new(), Layout::default());
-        lay_out(profile, &cx, &gate, view, &Sixes, &mut out, &mut layout);
+        lay_out(
+            profile,
+            &cx,
+            &gate,
+            view,
+            &Sixes,
+            None,
+            &mut out,
+            &mut layout,
+        );
         (out, layout)
     }
 
@@ -787,7 +796,7 @@ mod tests {
         p.state_mut(bosses).placement = Placement::new(Anchor::Bottom, 0.0, -60.0);
         let placed = lay(&p, shown, VIEW).0.parts.bosses;
         assert!(placed.is_some_and(|b| b.place.is_some()));
-        lay_out(&p, &cx, &gate, VIEW, &Sixes, &mut out, &mut layout);
+        lay_out(&p, &cx, &gate, VIEW, &Sixes, None, &mut out, &mut layout);
         assert!(!out.parts.off.bosses);
         assert_eq!(out.parts.bosses, placed);
         assert!(out.parts.off.chat);
@@ -907,6 +916,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert_eq!(size, Some(CHAT_BOX));
@@ -933,6 +943,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert!(out.quads().is_empty());
@@ -955,6 +966,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             );
             (size.unwrap(), out)
@@ -988,6 +1000,7 @@ mod tests {
         let p = &mut Painter {
             measure: &Sixes,
             out: &mut out,
+            space: false,
         };
         assert_eq!(board.draw(&plain, &[1, 1, 0, 0], p), None);
     }
@@ -1008,6 +1021,7 @@ mod tests {
                 &mut Painter {
                     measure: &Sixes,
                     out: &mut out,
+                    space: false,
                 },
             );
             (size.unwrap(), out)

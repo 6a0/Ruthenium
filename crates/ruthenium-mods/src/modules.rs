@@ -2,6 +2,7 @@
 //! where the player is. Each shows the player only what the client knows of its own
 //! doing.
 
+use crate::module::SPACE_STYLE;
 use crate::module::{
     Category, DataReq, GLYPH_HEIGHT, HudCtx, HudModule, LINE_HEIGHT, Painter, SettingDef,
     Whereabouts, by_id,
@@ -41,8 +42,8 @@ fn colour(values: &[usize], i: usize) -> u32 {
     values.get(i).map_or(WHITE, |&v| v as u32)
 }
 
-/// The ground under a module's text: half-clear black, as under the chat's lines.
-const GROUND: u32 = 0x8000_0000;
+#[cfg(test)]
+use crate::module::GROUND;
 /// The room between a line of text and the edges of its ground.
 const PAD_X: f32 = 3.0;
 const PAD_Y: f32 = 2.0;
@@ -62,7 +63,7 @@ fn line(p: &mut Painter<'_>, text: &str, values: &[usize]) -> [f32; 2] {
     let value = |i: usize| values.get(i).copied().unwrap_or(0);
     let size = [p.width(text) + 2.0 * PAD_X, GLYPH_HEIGHT + 2.0 * PAD_Y];
     if value(0) != 0 {
-        p.fill(0.0, 0.0, size[0], size[1], GROUND);
+        p.ground(0.0, 0.0, size[0], size[1]);
     }
     p.text(
         format_args!("{text}"),
@@ -97,7 +98,7 @@ impl HudModule for FpsCounter {
         Placement::new(Anchor::TopLeft, 4.0, 4.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 1] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 1 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -107,6 +108,7 @@ impl HudModule for FpsCounter {
                 "The rate of the slowest hundredth of the frames, beside the average",
                 false,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -185,7 +187,7 @@ impl HudModule for Ping {
         Placement::new(Anchor::TopLeft, 4.0, 18.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 3] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 3 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -207,6 +209,7 @@ impl HudModule for Ping {
                 "How much one round trip differs from the next",
                 false,
             ),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -281,11 +284,12 @@ impl HudModule for Keystrokes {
         Placement::new(Anchor::BottomRight, -4.0, -4.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; 4] = [
+        const SETTINGS: [SettingDef; 5] = [
             SHADOW,
             COLOUR,
             SettingDef::switch("buttons", "Mouse Buttons", "A row for attack and use", true),
             SettingDef::switch("jump", "Jump Bar", "A bar for the jump key", true),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -293,7 +297,11 @@ impl HudModule for Keystrokes {
         let value = |i: usize| values.get(i).copied().unwrap_or(0);
         let (shadow, text) = (value(0) != 0, colour(values, 1));
         let key = |p: &mut Painter<'_>, x: f32, y: f32, w: f32, h: f32, name: &str, held: bool| {
-            p.fill(x, y, w, h, if held { HELD_GROUND } else { GROUND });
+            if held {
+                p.slab(x, y, w, h, HELD_GROUND);
+            } else {
+                p.ground(x, y, w, h);
+            }
             // On whole units, as the game's text is.
             let tx = (x + 0.5 * (w - p.width(name))).floor();
             let ty = (y + 0.5 * (h - GLYPH_HEIGHT)).ceil();
@@ -318,15 +326,13 @@ impl HudModule for Keystrokes {
         }
         if value(3) != 0 {
             let held = k.jump;
-            p.fill(
-                0.0,
-                y,
-                Self::WIDTH,
-                JUMP_H,
-                if held { HELD_GROUND } else { GROUND },
-            );
+            if held {
+                p.slab(0.0, y, Self::WIDTH, JUMP_H, HELD_GROUND);
+            } else {
+                p.ground(0.0, y, Self::WIDTH, JUMP_H);
+            }
             let bar = if held { HELD_TEXT } else { text };
-            p.fill(0.25 * Self::WIDTH, y + 4.0, 0.5 * Self::WIDTH, 2.0, bar);
+            p.slab(0.25 * Self::WIDTH, y + 4.0, 0.5 * Self::WIDTH, 2.0, bar);
             y += JUMP_H + GAP;
         }
         Some([Self::WIDTH, y - GAP])
@@ -344,7 +350,7 @@ fn lines(p: &mut Painter<'_>, texts: &[String], values: &[usize]) -> [f32; 2] {
         GLYPH_HEIGHT + (rows - 1.0) * LINE_HEIGHT + 2.0 * PAD_Y,
     ];
     if value(0) != 0 {
-        p.fill(0.0, 0.0, size[0], size[1], GROUND);
+        p.ground(0.0, 0.0, size[0], size[1]);
     }
     for (i, text) in texts.iter().enumerate() {
         let y = PAD_Y + i as f32 * LINE_HEIGHT;
@@ -403,7 +409,7 @@ impl HudModule for Coordinates {
         Placement::new(Anchor::TopLeft, 4.0, 46.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 4] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 4 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -438,6 +444,7 @@ impl HudModule for Coordinates {
                 )
             },
             SettingDef::switch("biome", "Biome", "The biome you stand in", false),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -512,6 +519,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         let fills = out

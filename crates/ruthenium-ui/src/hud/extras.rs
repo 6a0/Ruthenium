@@ -27,6 +27,18 @@ pub struct ExtraText {
     pub at: usize,
 }
 
+/// A rounded slab among the extras: a module's ground in Ruthenium's space look. The
+/// client draws the slabs with the menus' shapes, under the rest of the HUD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtraSlab {
+    /// `x0, y0, x1, y1` in GUI units.
+    pub rect: [f32; 4],
+    /// Its corners' radius, in GUI units.
+    pub radius: f32,
+    /// `0xAARRGGBB`.
+    pub color: u32,
+}
+
 /// One of the game's GUI sprites the extras can draw, over their rectangle as its
 /// `gui` metadata says (stretched, tiled or in nine slices).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +87,11 @@ pub struct HudExtras {
     texts: Vec<ExtraText>,
     /// How many of `texts` this frame uses: the rest keep their room for later.
     used: usize,
+    /// Modules in Ruthenium's space look: their slabs, and their lines in Nunito (the
+    /// client draws both, the game's font none of them; `at` says nothing there).
+    slabs: Vec<ExtraSlab>,
+    space_texts: Vec<ExtraText>,
+    space_used: usize,
     /// The game's own parts that modules move and change.
     pub parts: HudParts,
     /// The sprites of the quads marked [`SPRITE_QUAD`], and how large each was drawn
@@ -100,6 +117,8 @@ impl HudExtras {
     pub fn clear(&mut self) {
         self.quads.clear();
         self.used = 0;
+        self.slabs.clear();
+        self.space_used = 0;
         self.parts = HudParts::default();
         self.sprites.clear();
         self.cooldowns.clear();
@@ -111,6 +130,8 @@ impl HudExtras {
     pub fn is_empty(&self) -> bool {
         self.quads.quads().is_empty()
             && self.used == 0
+            && self.slabs.is_empty()
+            && self.space_used == 0
             && self.items.is_empty()
             && !self.effects_hide_vanilla
             && !self.parts.any()
@@ -250,6 +271,52 @@ impl HudExtras {
         t.text.clear();
         let _ = t.text.write_fmt(text);
         (t.x, t.y, t.scale, t.color, t.shadow, t.at) = (x, y, 1.0, color, shadow, at);
+    }
+
+    /// A rounded slab between two corners (Ruthenium's space look).
+    pub fn slab(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, color: u32) {
+        self.slabs.push(ExtraSlab {
+            rect: [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)],
+            radius,
+            color,
+        });
+    }
+
+    /// A line of text from `(x, y)` in Ruthenium's space look: in Nunito, its caps as
+    /// high as the game's font's, over the slabs and all of the HUD.
+    pub fn space_text(
+        &mut self,
+        text: std::fmt::Arguments<'_>,
+        x: f32,
+        y: f32,
+        color: u32,
+        shadow: bool,
+    ) {
+        use std::fmt::Write;
+        if self.space_used == self.space_texts.len() {
+            self.space_texts.push(ExtraText::default());
+        }
+        let t = &mut self.space_texts[self.space_used];
+        self.space_used += 1;
+        t.text.clear();
+        let _ = t.text.write_fmt(text);
+        (t.x, t.y, t.scale, t.color, t.shadow, t.at) = (x, y, 1.0, color, shadow, 0);
+    }
+
+    pub fn slabs(&self) -> &[ExtraSlab] {
+        &self.slabs
+    }
+
+    pub fn slabs_mut(&mut self) -> &mut [ExtraSlab] {
+        &mut self.slabs
+    }
+
+    pub fn space_texts(&self) -> &[ExtraText] {
+        &self.space_texts[..self.space_used]
+    }
+
+    pub fn space_texts_mut(&mut self) -> &mut [ExtraText] {
+        &mut self.space_texts[..self.space_used]
     }
 
     pub fn quads(&self) -> &[Quad] {

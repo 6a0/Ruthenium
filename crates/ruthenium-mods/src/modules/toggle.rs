@@ -1,5 +1,6 @@
 //! Toggle Status module: shows when Sprint or Sneak is toggled or held, or when flying.
 
+use crate::module::SPACE_STYLE;
 use ruthenium_ui::modern::Symbol;
 
 use super::{BACKGROUND, COLOUR, LINE_SETTINGS, SHADOW, line};
@@ -97,7 +98,7 @@ impl HudModule for ToggleStatus {
         Placement::new(Anchor::TopLeft, 4.0, 32.0)
     }
     fn settings(&self) -> &'static [SettingDef] {
-        const SETTINGS: [SettingDef; LINE_SETTINGS + 5] = [
+        const SETTINGS: [SettingDef; LINE_SETTINGS + 5 + 1] = [
             BACKGROUND,
             SHADOW,
             COLOUR,
@@ -120,6 +121,7 @@ impl HudModule for ToggleStatus {
                 true,
             ),
             SettingDef::switch("show_flying", "Flying", "Show when flying", true),
+            SPACE_STYLE,
         ];
         &SETTINGS
     }
@@ -157,6 +159,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         size.map(|_| out.texts()[0].text.clone())
@@ -175,7 +178,7 @@ mod tests {
             Placement::new(Anchor::TopLeft, 4.0, 32.0)
         );
         let defs = defaults();
-        assert_eq!(defs, [1, 1, 0xFFFF_FFFF, 0, 1, 1, 1, 1]);
+        assert_eq!(defs, [1, 1, 0xFFFF_FFFF, 0, 1, 1, 1, 1, 1]);
     }
 
     #[test]
@@ -356,6 +359,7 @@ mod tests {
             &mut Painter {
                 measure: &Sixes,
                 out: &mut out,
+                space: false,
             },
         );
         assert_eq!(size, Some([6.0 * 6.0 + 6.0, 12.0]));

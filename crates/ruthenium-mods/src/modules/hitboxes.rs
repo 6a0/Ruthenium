@@ -214,6 +214,7 @@ mod tests {
         let mut painter = Painter {
             measure: &crate::module::tests::Sixes,
             out: &mut out,
+            space: false,
         };
         assert_eq!(Hitboxes.draw(&preview, &defaults(), &mut painter), None);
         assert!(out.is_empty());

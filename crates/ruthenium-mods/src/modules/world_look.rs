@@ -489,6 +489,7 @@ mod tests {
             let mut painter = Painter {
                 measure: &crate::module::tests::Sixes,
                 out: &mut out,
+                space: false,
             };
             let values: Vec<usize> = m.settings().iter().map(|s| s.default).collect();
             assert_eq!(m.draw(&preview, &values, &mut painter), None);
