@@ -634,8 +634,9 @@ mod tests {
         };
         assert_eq!(drawn("fps", &preview, &[1, 1, 0, 0]).2[0].0, "240 FPS");
         assert_eq!(drawn("ping", &preview, &[1, 1, 0]).2[0].0, "20 ms");
-        // Every module that draws a part of the HUD shows something there.
-        for &m in MODULES.iter().filter(|m| m.on_hud()) {
+        // Every module that draws a part of the HUD shows something there (but Zoom,
+        // whose text is off until asked for).
+        for &m in MODULES.iter().filter(|m| m.on_hud() && m.id() != "zoom") {
             assert!(
                 drawn(m.id(), &preview, &defaults(m)).0.is_some(),
                 "{}",

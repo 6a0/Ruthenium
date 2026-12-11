@@ -109,7 +109,7 @@ impl HudModule for Nametags {
                 detail: "Names drawn larger or smaller",
                 kind: Kind::Slider {
                     min: 50,
-                    max: 200,
+                    max: 100,
                     step: 10,
                     suffix: "%",
                 },
@@ -315,19 +315,21 @@ mod tests {
             }
         );
         // Each setting reaches the style; what is out of range is its default.
-        p.state_mut(i).values = vec![0, 0, 1, 15];
+        p.state_mut(i).values = vec![0, 0, 1, 4];
         assert_eq!(
             nametag_style(&p, &gate(&open)).unwrap(),
             NametagStyle {
                 own: false,
                 background: 0.0,
                 shadow: true,
-                scale: 2.0,
+                scale: 0.9,
             }
         );
         assert_eq!(nametag_style_from(&[1, 20, 0, 0]).background, 1.0);
         assert_eq!(nametag_style_from(&[1, 21, 0, 16]), nametag_style_from(&[]));
         assert_eq!(nametag_style_from(&[1, 3, 0, 0]).scale, 0.5);
+        // At most the game's size: a larger one (from before) is the default.
+        assert_eq!(nametag_style_from(&[1, 3, 0, 6]).scale, 1.0);
         assert_eq!(nametag_style_from(&[1, 3, 0, 0]).background, 0.15);
     }
 

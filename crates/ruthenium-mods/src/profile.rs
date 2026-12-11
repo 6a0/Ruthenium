@@ -467,6 +467,17 @@ impl Profile {
         self.states[module].placement = MODULES[module].default_placement();
     }
 
+    /// Every setting of a module back to its default (whether it is on and where it
+    /// stands are kept); whether anything changed.
+    pub fn reset_settings(&mut self, module: usize) -> bool {
+        let fresh = ModuleState::default_of(MODULES[module]);
+        let state = &mut self.states[module];
+        let changed = state.values != fresh.values || state.texts != fresh.texts;
+        state.values = fresh.values;
+        state.texts = fresh.texts;
+        changed
+    }
+
     /// How many modules it has on.
     pub fn modules_on(&self) -> usize {
         self.states.iter().filter(|s| s.enabled).count()
@@ -624,6 +635,24 @@ pub fn unique_name<'a>(base: &str, names: impl Iterator<Item = &'a str> + Clone)
 mod tests {
     use super::*;
     use crate::module::by_id;
+
+    #[test]
+    fn reset_settings_keeps_whether_a_module_is_on_and_where_it_stands() {
+        let mut p = Profile::default();
+        let nick = by_id("nick_hider").unwrap();
+        let fresh = p.state(nick).clone();
+        let s = p.state_mut(nick);
+        s.enabled = !fresh.enabled;
+        s.placement = Placement::new(Anchor::Centre, 3.0, 4.0);
+        s.values.iter_mut().for_each(|v| *v = 1);
+        s.texts[0] = "Someone".into();
+        let (enabled, placement) = (s.enabled, s.placement);
+        assert!(p.reset_settings(nick));
+        let s = p.state(nick);
+        assert_eq!((&s.values, &s.texts), (&fresh.values, &fresh.texts));
+        assert_eq!((s.enabled, s.placement), (enabled, placement));
+        assert!(!p.reset_settings(nick), "nothing left to change");
+    }
 
     #[test]
     fn a_profile_comes_back_from_its_file_as_it_was() {

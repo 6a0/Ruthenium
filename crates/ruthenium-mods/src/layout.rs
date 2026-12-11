@@ -401,7 +401,11 @@ mod tests {
             ..VIEW
         };
         let (out, layout) = lay(&p, editing, false);
-        let on_hud = MODULES.iter().filter(|m| m.on_hud()).count();
+        // (Zoom's text is off until asked for: nothing of it to place.)
+        let on_hud = MODULES
+            .iter()
+            .filter(|m| m.on_hud() && m.id() != "zoom")
+            .count();
         assert_eq!(layout.placed.len(), on_hud);
         assert_eq!(layout.placed[fps].hidden, None);
         let ping = by_id("ping").unwrap();

@@ -23,8 +23,8 @@
 //! of its own, two side by side where there is the room, under the page's title and the
 //! headings; a row shows only its label until the pointer rests on it (or it has the
 //! focus), when the line about it is typed out under the label. A slider's
-//! value stands in a box there, and a click on the box lets the player type a value
-//! ([`SettingsScreen::set_typed_values`]).
+//! value stands in a box there. With [`SettingsScreen::set_typed_values`] (in a grid or
+//! not) a click on a slider's value lets the player type one.
 //!
 //! The screen keeps layout, values, scrolling, focus and motion; the client keeps the
 //! settings themselves, applies each [`SettingsEvent::Changed`] and saves, and takes
@@ -139,6 +139,8 @@ const TRACK_W: f32 = 190.0;
 const TRACK_H: f32 = 6.0;
 const SLIDER_KNOB: f32 = 22.0;
 const VALUE_W: f32 = 84.0;
+/// A slider's value box's height, where the value can be typed (not in a grid).
+const VALUE_BOX_H: f32 = 32.0;
 /// How far beside the track a press still grabs the slider.
 const GRAB: f32 = 14.0;
 const SEGMENT_H: f32 = 34.0;
@@ -189,8 +191,7 @@ const PAGE_AFTER: f32 = 0.4;
 /// What a section without settings says.
 const NOTHING: &str = "Nothing here yet";
 
-/// Time constant of a switch's knob, a choice's highlight and a slider stepped from the
-/// keyboard.
+/// Time constant of a switch's knob, a choice's highlight and a slider's knob and fill.
 const SLIDE_TAU: f32 = 0.08;
 
 /// A grid's rows ([`SettingsScreen::set_grid`]): their heights (a key binding's, a
@@ -1712,13 +1713,23 @@ impl SettingsScreen {
         }
     }
 
-    /// A grid slider's value box, the row being at `r`.
-    fn value_rect(&self, r: Rect) -> Rect {
+    /// Row `i`'s slider's value box, the row being at `r`: a grid's, or where the value's
+    /// words stand beside the track.
+    pub(super) fn value_rect(&self, i: usize, r: Rect) -> Rect {
+        if self.grid {
+            return Rect {
+                x: r.x + r.w - GRID_PAD - GRID_BOX_W,
+                y: r.y + 0.5 * (r.h - GRID_BOX_H),
+                w: GRID_BOX_W,
+                h: GRID_BOX_H,
+            };
+        }
+        let b = self.band(i, r);
         Rect {
-            x: r.x + r.w - GRID_PAD - GRID_BOX_W,
-            y: r.y + 0.5 * (r.h - GRID_BOX_H),
-            w: GRID_BOX_W,
-            h: GRID_BOX_H,
+            x: b.x + b.w - PAD - VALUE_W,
+            y: b.y + 0.5 * (b.h - VALUE_BOX_H),
+            w: VALUE_W,
+            h: VALUE_BOX_H,
         }
     }
 
@@ -1866,7 +1877,6 @@ impl SettingsScreen {
         }
         let (i, (x, _)) = (self.dragging?, at?);
         let step = self.step_at(i, x);
-        self.rows[i].shown.value = step as f32;
         self.change(i, step)
     }
 
@@ -1877,10 +1887,9 @@ impl SettingsScreen {
         let hit = self.hit(x, y);
         let on_box = hit.filter(|&i| {
             self.typed_values
-                && self.grid
                 && i < self.rows.len()
                 && matches!(self.rows[i].control, Control::Slider(_))
-                && self.value_rect(self.row_rect(i)).contains(x, y)
+                && self.value_rect(i, self.row_rect(i)).contains(x, y)
         });
         if let Some(e) = self.editing.as_ref().map(|e| e.row) {
             if on_box == Some(e) {
@@ -1913,7 +1922,6 @@ impl SettingsScreen {
         }
         self.dragging = Some(i);
         let step = self.step_at(i, x);
-        self.rows[i].shown.value = step as f32;
         self.change(i, step)
     }
 
@@ -2065,7 +2073,7 @@ impl SettingsScreen {
         self.grid
     }
 
-    /// A click on a slider's value (in a grid) lets the player type one.
+    /// A click on a slider's value lets the player type one (drawn in a box).
     pub fn set_typed_values(&mut self, on: bool) {
         self.typed_values = on;
         if !on {
@@ -2134,7 +2142,7 @@ impl SettingsScreen {
     /// which stand above it).
     fn line_right(&self, i: usize, r: Rect) -> f32 {
         match self.rows[i].control {
-            Control::Slider(_) if self.grid => self.value_rect(r).x - CONTROL_GAP,
+            Control::Slider(_) if self.grid => self.value_rect(i, r).x - CONTROL_GAP,
             _ => self.control_left(i, r) - CONTROL_GAP,
         }
     }
@@ -2244,8 +2252,13 @@ impl SettingsScreen {
         let e = self.editing.take()?;
         let words = self.slider_words(e.row)?;
         let step = step_for(&words, e.field.value())?;
-        self.rows[e.row].shown.value = step as f32;
         self.change(e.row, step)
+    }
+
+    /// Sets what was typed into a value's box, as Enter does (a click elsewhere in the
+    /// window).
+    pub fn commit_edit(&mut self) -> Option<SettingsEvent> {
+        self.commit()
     }
 
     /// The words of slider `i`'s steps, as it was given them.
@@ -2295,13 +2308,14 @@ impl SettingsScreen {
         if self.grid {
             self.open_rows(dt);
         }
-        for (i, r) in self.rows.iter_mut().enumerate() {
+        for r in &mut self.rows {
             // (A colour does not slide from one to the next.)
             if matches!(r.control, Control::Colour) {
                 continue;
             }
             let target = r.value as f32;
-            if self.still || self.dragging == Some(i) {
+            // (A slider glides to its step as the pointer drags it, as a switch's knob.)
+            if self.still {
                 r.shown.value = target;
             } else {
                 r.shown.step(target, dt, SLIDE_TAU, SLIDE_TAU);
@@ -2723,7 +2737,7 @@ impl SettingsScreen {
         labels: &[Text],
     ) {
         let s = &self.scale;
-        let b = self.value_rect(r);
+        let b = self.value_rect(i, r);
         let editing = self.editing.as_ref().filter(|e| e.row == i);
         let over = self.typed_values
             && self.pointer.is_some_and(|(x, y)| b.contains(x, y))
@@ -2977,7 +2991,9 @@ impl SettingsScreen {
                     h: d,
                 };
                 shapes.rounded(s, knob, 0.5 * d, KNOB);
-                if let Some(atlas) = atlas
+                if self.typed_values {
+                    self.draw_value_box(shapes, text, atlas, i, r, labels);
+                } else if let Some(atlas) = atlas
                     && let Some(v) = labels.get(row.value)
                 {
                     let right = r.x + r.w - PAD;
@@ -3265,6 +3281,75 @@ mod tests {
         let (dx, dy) = centre(sc.done.rect);
         sc.mouse_down(dx, dy);
         assert_eq!(sc.mouse_up(dx, dy), Some(SettingsEvent::Done));
+    }
+
+    #[test]
+    fn a_dragged_slider_glides_to_its_step_and_a_typed_value_is_set_outside_a_grid() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut sc = screen(1600, 900);
+        // Dragged to its left end, the value is there at once and the knob glides.
+        let t = sc.track_rect(1, sc.row_rect(1));
+        let ty = t.y + 1.0;
+        sc.mouse_down(t.x + t.w, ty);
+        sc.pointer(Some((t.x, ty)));
+        assert_eq!(sc.value(1), Some(0));
+        sc.update(0.016);
+        let mid = sc.rows[1].shown.value;
+        assert!(mid > 0.0 && mid < 25.0, "{mid}");
+        for _ in 0..60 {
+            sc.update(0.016);
+        }
+        assert_eq!(sc.rows[1].shown.value, 0.0);
+        sc.mouse_up(t.x, ty);
+        // Not typed unless asked for: a click on the value is a click on the row.
+        let b = sc.value_rect(1, sc.row_rect(1));
+        let (bx, by) = centre(b);
+        assert!(b.x > t.x + t.w, "{b:?} {t:?}");
+        sc.mouse_down(bx, by);
+        sc.mouse_up(bx, by);
+        assert!(!sc.editing());
+        // Asked for: the value's box takes typing; Enter sets the step it names.
+        sc.set_typed_values(true);
+        sc.mouse_down(bx, by);
+        sc.mouse_up(bx, by);
+        assert_eq!(sc.editing_row(), Some(1));
+        sc.edit_key(EditKey::SelectAll, false, &fonts);
+        sc.type_text("12", &fonts);
+        assert_eq!(
+            sc.edit_key(EditKey::Commit, false, &fonts),
+            Some(SettingsEvent::Changed {
+                setting: 1,
+                value: 12
+            })
+        );
+        assert!(!sc.editing());
+        // It glides there too.
+        sc.update(0.016);
+        assert!(sc.rows[1].shown.value < 12.0);
+        // Escape leaves the value as it was; a click elsewhere sets what was typed.
+        sc.mouse_down(bx, by);
+        sc.type_text("3", &fonts);
+        assert_eq!(sc.edit_key(EditKey::Cancel, false, &fonts), None);
+        assert_eq!(sc.value(1), Some(12));
+        sc.mouse_down(bx, by);
+        sc.edit_key(EditKey::SelectAll, false, &fonts);
+        sc.type_text("3", &fonts);
+        let (x0, y0) = centre(sc.row_rect(0));
+        assert_eq!(
+            sc.mouse_down(x0, y0),
+            Some(SettingsEvent::Changed {
+                setting: 1,
+                value: 3
+            })
+        );
+        // The box is drawn where the value's words were.
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        sc.draw(&mut shapes, &mut text, None);
+        let px = sc.scale.px;
+        assert!(shapes.shapes().iter().any(|s| {
+            let [x0, y0, x1, y1] = s.rect;
+            (x0 - b.x * px).abs() < 0.5 && (x1 - (b.x + b.w) * px).abs() < 0.5 && y0 < y1
+        }));
     }
 
     #[test]

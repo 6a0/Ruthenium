@@ -493,7 +493,6 @@ impl Mods {
 pub enum HubView {
     Modules,
     Settings,
-    Info,
     /// A module's settings.
     Module(usize),
     /// The Profiles tab.
@@ -504,12 +503,11 @@ pub enum HubView {
 }
 
 impl HubView {
-    /// `modules`, `settings`, `info`, `crowd`, or a module's id.
+    /// `modules`, `settings`, `profiles`, `crowd`, or a module's id.
     pub fn parse(s: &str) -> Option<HubView> {
         match s {
             "modules" => Some(HubView::Modules),
             "settings" => Some(HubView::Settings),
-            "info" => Some(HubView::Info),
             "profiles" => Some(HubView::Profiles),
             "crowd" => Some(HubView::Crowd),
             id => by_id(id).map(HubView::Module),
@@ -1124,26 +1122,12 @@ impl Menu {
                 title: "HUD".into(),
                 settings: hud_settings,
             }],
-            info: vec![
-                (
-                    "Ruthenium".into(),
-                    concat!("Version ", env!("CARGO_PKG_VERSION")).into(),
+            footer: vec![
+                format!(
+                    "Ruthenium {} \u{b7} HUD profiles: {kept}",
+                    env!("CARGO_PKG_VERSION")
                 ),
-                (
-                    "Modules".into(),
-                    "Modules only show what the game already tells you. None of them presses \
-                     a key, sends anything to the server or changes how the game plays, and \
-                     a server may turn off the ones that are its to decide."
-                        .into(),
-                ),
-                (
-                    "This window".into(),
-                    "Right Shift opens it in the world and closes it again, while no key \
-                     binding is on Right Shift. Ctrl+F searches the modules from any tab."
-                        .into(),
-                ),
-                ("HUD profiles".into(), kept),
-                (String::new(), crate::DISCLAIMER.into()),
+                crate::DISCLAIMER.into(),
             ],
         }
     }
@@ -1226,7 +1210,6 @@ impl Menu {
         match view {
             HubView::Modules | HubView::Crowd => {}
             HubView::Settings => hub.show_tab(HubTab::Settings),
-            HubView::Info => hub.show_tab(HubTab::Info),
             HubView::Module(m) => hub.open_module(Some(m), &self.fonts),
             HubView::Profiles => hub.show_tab(HubTab::Profiles),
         }
@@ -1339,6 +1322,27 @@ impl Menu {
             HubEvent::Setting(_) | HubEvent::Turned => {}
             HubEvent::Done => self.close_hub(),
             HubEvent::ModulePressed { module, setting } => self.mod_text_open(module, setting),
+            HubEvent::ResetModule(module) if module < MODULES.len() => {
+                if self.mods.profile.reset_settings(module) {
+                    self.mods.changed = Some(Instant::now());
+                }
+                let state = self.mods.profile.state(module);
+                let settings = MODULES[module]
+                    .settings()
+                    .iter()
+                    .zip(&state.values)
+                    .enumerate()
+                    .map(|(k, (def, &value))| setting_spec(def, value, state.text(k)))
+                    .collect();
+                let preview = self.module_preview(module);
+                if let Some(hub) = &mut self.mods.hub {
+                    hub.set_module_settings(module, settings, &self.fonts);
+                    hub.set_module_preview(module, preview, &self.fonts);
+                }
+                let reduced_debug_info = self.reduced_debug_info();
+                self.refresh_hub_notes(reduced_debug_info);
+            }
+            HubEvent::ResetModule(_) => {}
             HubEvent::Profile(a) => self.profile_action(a),
         }
     }
@@ -1387,21 +1391,27 @@ impl Menu {
                 }
                 return;
             }
+            SCANCODE_A if shortcut && hub.editing_value() => {
+                if down {
+                    hub.select_all_value(&self.fonts);
+                }
+                return;
+            }
             SCANCODE_A if shortcut && hub.searching() => {
                 if down {
                     hub.find(&self.fonts);
                 }
                 return;
             }
-            SCANCODE_V if shortcut && hub.searching() => {
+            SCANCODE_V if shortcut && (hub.searching() || hub.editing_value()) => {
                 if down && let Some(text) = clipboard.get() {
                     let line = text.lines().next().unwrap_or_default().to_owned();
                     hub.text_input(&line, &self.fonts);
                 }
                 return;
             }
-            // (Space types a space into the search: its text comes on its own.)
-            SCANCODE_SPACE if hub.searching() => return,
+            // (Space types a space into the search or a value: its text comes on its own.)
+            SCANCODE_SPACE if hub.searching() || hub.editing_value() => return,
             _ => {}
         }
         let key = match scancode {
@@ -3486,7 +3496,11 @@ mod tests {
         assert!(matches!(m.screen, Screen::HudEditor) && !m.wants_mouse_grab());
         assert!(!m.in_world() && m.mods.bar.is_some());
         frame(&mut m);
-        let on_hud = MODULES.iter().filter(|m| m.on_hud()).count();
+        // (Zoom's text is off until asked for: nothing of it to place.)
+        let on_hud = MODULES
+            .iter()
+            .filter(|m| m.on_hud() && m.id() != "zoom")
+            .count();
         assert_eq!(m.mods.layout.placed.len(), on_hud);
         // The right button opens the menu for the module under the pointer: its first
         // row shows it (it is off at first).
@@ -3855,7 +3869,8 @@ mod tests {
             }
         }
         // What it opens on, for pictures.
-        assert_eq!(HubView::parse("info"), Some(HubView::Info));
+        assert_eq!(HubView::parse("settings"), Some(HubView::Settings));
+        assert_eq!(HubView::parse("info"), None);
         assert_eq!(HubView::parse("keystrokes"), Some(HubView::Module(2)));
         assert_eq!(HubView::parse("nothing"), None);
     }
@@ -4143,23 +4158,24 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_f_works_from_the_info_tab_and_is_described_there() {
+    fn ctrl_f_works_from_the_settings_tab_which_says_the_version_and_the_disclaimer() {
         let mut m = menu();
-        // The Info tab describes Ctrl+F under "This window".
+        // Under the Settings tab's rows: the version and where profiles are kept, then
+        // the disclaimer (the Minecraft Usage Guidelines' About screen).
         let spec = m.hub_spec();
-        let this_window = spec
-            .info
-            .iter()
-            .find(|(heading, _)| heading == "This window")
-            .map(|(_, body)| body.as_str())
-            .unwrap();
-        assert!(this_window.contains("Ctrl+F"), "{this_window}");
+        assert!(spec.footer[0].starts_with(concat!("Ruthenium ", env!("CARGO_PKG_VERSION"))));
+        assert!(
+            spec.footer[0].contains("HUD profiles: "),
+            "{}",
+            spec.footer[0]
+        );
+        assert_eq!(spec.footer[1], crate::DISCLAIMER);
 
-        // Open on Info tab directly: Ctrl+F turns to Modules, focuses search, and enables text input.
+        // Open on the Settings tab: Ctrl+F turns to Modules, focuses search, and enables text input.
         m.screen = Screen::Paused;
         let scale = m.scale.unwrap();
-        m.open_hub(scale, HubView::Info);
-        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Info);
+        m.open_hub(scale, HubView::Settings);
+        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Settings);
         assert!(!m.wants_text_input());
         key(&mut m, SCANCODE_F, false, true);
         let hub = m.mods.hub.as_ref().unwrap();
@@ -4171,7 +4187,7 @@ mod tests {
             by_id("ping").as_ref()
         );
 
-        // Open a module, switch to Info via Page Down, then press Ctrl+F with physical Ctrl held.
+        // Open a module, switch to Settings via Page Down, then press Ctrl+F with physical Ctrl held.
         let ping = by_id("ping").unwrap();
         m.mods
             .hub
@@ -4181,7 +4197,7 @@ mod tests {
         for _ in 0..3 {
             key(&mut m, SCANCODE_PAGE_DOWN, false, false);
         }
-        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Info);
+        assert_eq!(m.mods.hub.as_ref().unwrap().tab(), HubTab::Settings);
         assert!(!m.wants_text_input());
         m.key(CTRL[0], true, false, false, false, &NoClipboard);
         key(&mut m, SCANCODE_F, false, false);
@@ -4194,10 +4210,10 @@ mod tests {
         assert_eq!(m.mods.hub.as_ref().unwrap().query(), "fps");
 
         // In a narrow window where the search field lives over the lanes (not in the header),
-        // Ctrl+F from the Info tab still turns to Modules and focuses the field.
+        // Ctrl+F from the Settings tab still turns to Modules and focuses the field.
         m.settings.settings.menu_size = crate::settings::MenuSize::Larger;
         m.layout((1024, 768));
-        m.mods.hub.as_mut().unwrap().show_tab(HubTab::Info);
+        m.mods.hub.as_mut().unwrap().show_tab(HubTab::Settings);
         assert!(!m.wants_text_input());
         key(&mut m, SCANCODE_F, false, true);
         let hub = m.mods.hub.as_ref().unwrap();
@@ -5080,7 +5096,7 @@ mod tests {
         // 2. Hub (Ruthenium Options): Ctrl+F focuses search, typing fills it, Ctrl+A selects
         // all text in the search field so typing replaces it.
         let mut h = menu();
-        h.open_hub(h.scale.unwrap(), HubView::Info);
+        h.open_hub(h.scale.unwrap(), HubView::Settings);
         assert!(matches!(h.screen, Screen::Hub));
         run_script(&mut h, "ctrl+f@10 type=ping@0");
         let hub = h.mods.hub.as_ref().expect("hub open");
@@ -5203,6 +5219,34 @@ mod tests {
     }
 
     #[test]
+    fn reset_puts_a_modules_settings_back_and_its_page_shows_them() {
+        let mut m = menu();
+        let tags = by_id("nametags").unwrap();
+        let defaults: Vec<usize> = MODULES[tags].settings().iter().map(|s| s.default).collect();
+        let state = m.mods.profile.state_mut(tags);
+        state.enabled = true;
+        state.values = vec![1, 0, 1, 2];
+        let scale = m.scale.unwrap();
+        m.open_hub(scale, HubView::Module(tags));
+        m.mods.changed = None;
+        m.hub_event(HubEvent::ResetModule(tags));
+        // Its settings are the defaults; it stays on.
+        let state = m.mods.profile.state(tags);
+        assert_eq!(state.values, defaults);
+        assert!(state.enabled && m.mods.changed.is_some());
+        // Its page shows them (row 0 is its switch).
+        let rows = m.mods.hub.as_ref().unwrap().module_rows().unwrap();
+        for (k, &v) in defaults.iter().enumerate() {
+            assert_eq!(rows.value(k + 1), Some(v), "{k}");
+        }
+        assert_eq!(m.mods.hub.as_ref().unwrap().open(), Some(tags));
+        // Nothing left to put back: nothing to save.
+        m.mods.changed = None;
+        m.hub_event(HubEvent::ResetModule(tags));
+        assert!(m.mods.changed.is_none());
+    }
+
+    #[test]
     fn slabs_keep_symbols_and_hud_modules_preview_on_their_page() {
         let mut m = menu();
         m.set_fps(144.0, 110.0);
@@ -5213,6 +5257,10 @@ mod tests {
         let mut without_preview = 0;
         for (i, module) in MODULES.iter().enumerate() {
             let preview = &spec.modules[i].preview;
+            // (Zoom's text is off until asked for: no preview until then.)
+            if module.id() == "zoom" {
+                continue;
+            }
             if module.on_hud() {
                 let p = preview
                     .as_ref()
@@ -5257,7 +5305,8 @@ mod tests {
                 for (i, module) in MODULES.iter().enumerate() {
                     hub.open_module(Some(i), &m.fonts);
                     let well = hub.preview_rect();
-                    assert_eq!(well.is_some(), module.on_hud(), "{}", module.id());
+                    let shows = module.on_hud() && module.id() != "zoom";
+                    assert_eq!(well.is_some(), shows, "{}", module.id());
                     if let Some(well) = well {
                         let rows = hub.module_rows().unwrap().frame().unwrap();
                         assert!(well.y + well.h <= rows.y, "{}", module.id());

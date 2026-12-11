@@ -1,7 +1,6 @@
 //! Ruthenium Options: a glass window in the middle of the screen, over the veiled world.
 //!
-//! Its header has the logo, four tabs (Modules, Profiles, Settings, Info), Edit HUD and
-//! Done.
+//! Its header has the logo, three tabs (Modules, Profiles, Settings), Edit HUD and Done.
 //!
 //! **Modules** has a lane for each category, one under the other. A lane is a carousel
 //! of its modules, each a glass slab with the module's symbol (see [`Symbol`]) and its
@@ -31,8 +30,9 @@
 //! second press). The last slab makes a new profile. The icon is chosen on an
 //! [`ItemPicker`] over the page.
 //!
-//! **Settings** has what is Ruthenium's own and not a module's; **Info** says what this
-//! is. The rows of both, and of a module's settings, are a [`SettingsScreen`]'s.
+//! **Settings** has what is Ruthenium's own and not a module's, and under its rows a few
+//! faint lines: the version, where the profiles are kept and the disclaimer. Its rows,
+//! and a module's settings, are a [`SettingsScreen`]'s.
 //!
 //! The arrows move over the slabs as they stand (Left and Right along a lane, Up and
 //! Down between lanes, and up from the first to the search field), Tab goes through
@@ -54,9 +54,9 @@ use super::search::{Query, Rank, SearchField, Searched};
 use super::settings::{ACCENT, CONFLICT_TEXT, HAIRLINE, KNOB, SEGMENT_ON, TRACK_OFF, smooth};
 use super::symbol::Symbol;
 use super::{
-    ButtonLook, ButtonStates, ControlSpec, Ease, FAINT, Key, Rect, SOFT, SectionSpec, SettingSpec,
-    SettingsEvent, SettingsScreen, ShapeList, Text, UiScale, WHITE_TEXT, draw_focus_ring, mix,
-    px_rect,
+    ButtonLook, ButtonStates, ControlSpec, Ease, EditKey, FAINT, Key, Rect, SOFT, SectionSpec,
+    SettingSpec, SettingsEvent, SettingsScreen, ShapeList, Text, UiScale, WHITE_TEXT,
+    draw_focus_ring, mix, px_rect,
 };
 use crate::Clip;
 use crate::hud::{HudExtras, HudSprite};
@@ -150,6 +150,9 @@ const ROW_WORDS: usize = 28;
 
 /// A module's settings: the rows' width, and the bar over them with the way back.
 const ROWS_W: f32 = 680.0;
+/// The Settings tab's faint lines under its rows: their size and their pitch.
+const FOOTER_SIZE: f32 = 12.0;
+const FOOTER_LINE: f32 = 17.0;
 const BAR_H: f32 = 60.0;
 const BACK_W: f32 = 116.0;
 const BACK_H: f32 = 36.0;
@@ -448,8 +451,8 @@ pub struct HubSpec {
     pub modules: Vec<ModuleSpec>,
     /// The Settings tab.
     pub settings: Vec<SectionSpec>,
-    /// The Info tab: what each paragraph is about (or nothing), and the paragraph.
-    pub info: Vec<(String, String)>,
+    /// The faint lines under the Settings tab's rows (each wrapped to the rows' width).
+    pub footer: Vec<String>,
     /// The colours a colour picker offers first, by name.
     pub colour_presets: Vec<(String, u32)>,
     /// The colours picked last, newest first.
@@ -468,14 +471,12 @@ pub enum HubTab {
     Modules,
     Profiles,
     Settings,
-    Info,
 }
 
-const TABS: [(&str, HubTab); 4] = [
+const TABS: [(&str, HubTab); 3] = [
     ("Modules", HubTab::Modules),
     ("Profiles", HubTab::Profiles),
     ("Settings", HubTab::Settings),
-    ("Info", HubTab::Info),
 ];
 
 /// What the player did.
@@ -510,6 +511,8 @@ pub enum HubEvent {
     },
     /// A profile's slab or page asked for something.
     Profile(ProfileAction),
+    /// A module's Reset was pressed twice: all its settings back to their defaults.
+    ResetModule(usize),
 }
 
 /// The keys the window understands.
@@ -540,12 +543,12 @@ pub enum HubKey {
 /// then two buttons for each category's lane, then the modules' slabs, then the
 /// profiles' (and the new one's). The search field has the keys while it has the
 /// focus; the button that clears it takes only the pointer.
-const DONE: usize = 4;
-const EDIT: usize = 5;
-const BACK: usize = 6;
-const SEARCH: usize = 7;
-const CLEAR: usize = 8;
-const FIXED: usize = 9;
+const DONE: usize = 3;
+const EDIT: usize = 4;
+const BACK: usize = 5;
+const SEARCH: usize = 6;
+const CLEAR: usize = 7;
+const FIXED: usize = 8;
 
 #[derive(Debug, Clone)]
 struct Lane {
@@ -636,11 +639,18 @@ fn cut_words(s: &str) -> String {
     format!("{}\u{2026}", head.trim_end())
 }
 
-/// A paragraph of the Info tab.
-#[derive(Debug, Clone)]
-struct Info {
-    label: Text,
-    lines: Vec<Text>,
+/// The last row of a module's page: all its settings back to their defaults, on a
+/// second press (`armed`: pressed once).
+fn reset_row(armed: bool) -> SettingSpec {
+    SettingSpec {
+        label: "Reset Settings".into(),
+        detail: "Every setting here back to its default".into(),
+        control: ControlSpec::Button {
+            label: if armed { "Press Again" } else { "Reset" }.into(),
+            enabled: true,
+        },
+        value: 0,
+    }
 }
 
 const NO_RECT: Rect = Rect {
@@ -661,7 +671,7 @@ pub struct HubScreen {
     states: ButtonStates,
     window: Rect,
     logo: Rect,
-    tabs: [Rect; 4],
+    tabs: [Rect; 3],
     done: Rect,
     edit: Rect,
     back: Rect,
@@ -708,7 +718,8 @@ pub struct HubScreen {
     /// ([`Self::set_module_conditions`]).
     module_conditions: Vec<Vec<super::settings::RowWhen>>,
     settings: SettingsScreen,
-    info: Vec<Info>,
+    /// The Settings tab's faint lines under its rows.
+    footer: Vec<Text>,
     /// The colour picker over the open module's rows, and the row it is for.
     picker: Option<(usize, ColourPicker)>,
     /// The profile whose page shows, on the Profiles tab.
@@ -725,6 +736,8 @@ pub struct HubScreen {
     item_picker: Option<ItemPicker>,
     /// Delete was pressed once on the open profile's page.
     delete_armed: bool,
+    /// The open module's Reset was pressed once: the next press resets.
+    reset_armed: bool,
     /// An active or pending horizontal carousel drag on a category lane.
     lane_drag: Option<LaneDrag>,
     pointer: Option<(f32, f32)>,
@@ -739,7 +752,8 @@ impl HubScreen {
     pub fn new(scale: UiScale, fonts: &Fonts, spec: HubSpec) -> HubScreen {
         let blank = || Text::new(fonts, "", &scale, 12.0, Weight::REGULAR, 0.0);
         let lanes = spec.categories.len();
-        let settings = SettingsScreen::framed(scale, fonts, NO_RECT, spec.settings.clone());
+        let mut settings = SettingsScreen::framed(scale, fonts, NO_RECT, spec.settings.clone());
+        settings.set_typed_values(true);
         let mut hub = HubScreen {
             scale,
             tab: HubTab::Modules,
@@ -747,7 +761,7 @@ impl HubScreen {
             states: ButtonStates::new(FIXED + 2 * lanes + spec.modules.len()),
             window: NO_RECT,
             logo: NO_RECT,
-            tabs: [NO_RECT; 4],
+            tabs: [NO_RECT; 3],
             done: NO_RECT,
             edit: NO_RECT,
             edit_hud: true,
@@ -782,7 +796,7 @@ impl HubScreen {
             detail_preview: Vec::new(),
             module_conditions: Vec::new(),
             settings,
-            info: Vec::new(),
+            footer: Vec::new(),
             picker: None,
             open_profile: None,
             profile_slabs: Vec::new(),
@@ -793,6 +807,7 @@ impl HubScreen {
             profiles_h: 0.0,
             item_picker: None,
             delete_armed: false,
+            reset_armed: false,
             lane_drag: None,
             pointer: None,
             shown: 1.0,
@@ -874,7 +889,7 @@ impl HubScreen {
         self.profiles_view = self.view;
         // The search field: in the header between the tabs and Edit HUD where it has the
         // room, else in a bar over the lanes.
-        let tabs_end = self.tabs[3].x + TAB_W;
+        let tabs_end = self.tabs[2].x + TAB_W;
         let room = self.edit.x - tabs_end - 2.0 * SEARCH_GAP;
         self.search_in_header = room >= SEARCH_MIN;
         let field = if self.search_in_header {
@@ -910,11 +925,29 @@ impl HubScreen {
             w: rows_w,
             h: (body_h - BAR_H - 22.0).max(1.0),
         };
+        let column = rows_w * scale.px;
+        let small = TextStyle {
+            size: FOOTER_SIZE * scale.px,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        };
+        self.footer = self
+            .spec
+            .footer
+            .iter()
+            .flat_map(|l| wrap_to(fonts, l, small, column))
+            .map(|l| Text::new(fonts, &l, s, FOOTER_SIZE, Weight::REGULAR, 0.0))
+            .collect();
+        let footer_h = if self.footer.is_empty() {
+            0.0
+        } else {
+            self.footer.len() as f32 * FOOTER_LINE + 12.0
+        };
         self.settings_frame = Rect {
             x: rows_x,
             y: body_y + 6.0,
             w: rows_w,
-            h: (body_h - 28.0).max(1.0),
+            h: (body_h - 28.0 - footer_h).max(1.0),
         };
         self.settings.set_frame(self.settings_frame);
         self.settings.layout(scale, fonts);
@@ -941,31 +974,6 @@ impl HubScreen {
         self.lay_out_lanes(fonts);
         self.shape_found(fonts);
         self.lay_out_profiles(fonts);
-        let column = rows_w * scale.px;
-        let body = TextStyle {
-            size: 15.0 * scale.px,
-            weight: Weight::REGULAR,
-            tracking: 0.0,
-        };
-        self.info = self
-            .spec
-            .info
-            .iter()
-            .map(|(about, paragraph)| Info {
-                label: Text::new(
-                    fonts,
-                    &about.to_uppercase(),
-                    s,
-                    12.0,
-                    Weight::EXTRABOLD,
-                    0.08,
-                ),
-                lines: wrap_to(fonts, paragraph, body, column)
-                    .iter()
-                    .map(|l| Text::new(fonts, l, s, 15.0, Weight::REGULAR, 0.0))
-                    .collect(),
-            })
-            .collect();
         self.clamp_scroll();
         self.scroll = self.scroll_target;
         self.clamp_profile_scroll();
@@ -1081,6 +1089,26 @@ impl HubScreen {
         self.spec.modules = modules;
         self.lay_out_lanes(fonts);
         self.enable();
+    }
+
+    /// Module `m`'s settings are these now (put back to their defaults): its page shows
+    /// them where it is open.
+    pub fn set_module_settings(&mut self, m: usize, settings: Vec<SettingSpec>, fonts: &Fonts) {
+        let Some(module) = self.spec.modules.get_mut(m) else {
+            return;
+        };
+        if settings.len() != module.settings.len() {
+            return;
+        }
+        module.settings = settings;
+        if self.tab == HubTab::Modules
+            && self.open == Some(m)
+            && let Some(d) = &mut self.detail
+        {
+            for (k, s) in self.spec.modules[m].settings.iter().enumerate() {
+                d.set_spec(k + 1, s, fonts);
+            }
+        }
     }
 
     /// Updates each module's server-policy note in place without resetting scrolling,
@@ -1608,7 +1636,7 @@ impl HubScreen {
     /// The header's controls, left to right: the search field among them while it stands
     /// there and the lanes' tab shows.
     fn header(&self) -> Vec<usize> {
-        let mut header = vec![0, 1, 2, 3];
+        let mut header = vec![0, 1, 2];
         if self.search_in_header && self.tab == HubTab::Modules {
             header.push(SEARCH);
         }
@@ -2237,6 +2265,7 @@ impl HubScreen {
         self.open_profile = None;
         self.picker = None;
         self.item_picker = None;
+        self.reset_armed = false;
         let frame = self.detail_frame();
         self.detail = m.map(|m| {
             let module = &self.spec.modules[m];
@@ -2247,12 +2276,17 @@ impl HubScreen {
                 value: usize::from(module.enabled),
             }];
             rows.extend(module.settings.iter().cloned());
+            if !module.settings.is_empty() {
+                rows.push(reset_row(false));
+            }
             let section = SectionSpec {
                 title: String::new(),
                 settings: rows,
             };
             let mut screen = SettingsScreen::framed(self.scale, fonts, frame, vec![section]);
             screen.set_reduce_motion(self.still);
+            // (A click on a slider's value types one, as in the Options window.)
+            screen.set_typed_values(true);
             if let Some(c) = self.module_conditions.get(m) {
                 screen.set_conditions(super::settings::RowWhen::shifted(c, 1));
             }
@@ -2334,7 +2368,6 @@ impl HubScreen {
         match self.tab {
             HubTab::Modules | HubTab::Profiles => self.detail.as_mut(),
             HubTab::Settings => Some(&mut self.settings),
-            HubTab::Info => None,
         }
     }
 
@@ -2430,6 +2463,21 @@ impl HubScreen {
             return self.profile_event(e, fonts);
         }
         match (self.tab, self.open, e) {
+            (HubTab::Modules, Some(m), SettingsEvent::Pressed { setting })
+                if setting == self.spec.modules[m].settings.len() + 1 =>
+            {
+                // Reset: once arms it, again resets.
+                let armed = !self.reset_armed;
+                self.reset_armed = armed;
+                if let (Some(d), Some(fonts)) = (&mut self.detail, fonts) {
+                    d.set_spec(setting, &reset_row(armed), fonts);
+                }
+                Some(if armed {
+                    HubEvent::Turned
+                } else {
+                    HubEvent::ResetModule(m)
+                })
+            }
             (HubTab::Modules, Some(m), SettingsEvent::Pressed { setting }) => {
                 let k = setting.checked_sub(1)?;
                 if let Some(ControlSpec::Button { .. }) =
@@ -2556,6 +2604,17 @@ impl HubScreen {
         }
         let was_searching = self.searching();
         let hit = self.hit(x, y);
+        // A click on the window's own controls sets a value being typed, as a click
+        // elsewhere on the rows does.
+        let typed = if hit.is_some() && self.editing_value() {
+            self.rows().and_then(SettingsScreen::commit_edit)
+        } else {
+            None
+        };
+        if let Some(e) = typed {
+            self.states.mouse_down(hit);
+            return self.rows_event(e, None, false);
+        }
         self.states.mouse_down(hit);
         if hit.is_some()
             && let Some(rows) = self.rows()
@@ -2635,7 +2694,7 @@ impl HubScreen {
     /// Control `i` was pressed, with the pointer at `at` or by the keyboard.
     fn act(&mut self, i: usize, at: Option<(f32, f32)>, fonts: &Fonts) -> Option<HubEvent> {
         match i {
-            0..=3 => self.show_tab(TABS[i].1),
+            0..=2 => self.show_tab(TABS[i].1),
             DONE => return Some(HubEvent::Done),
             EDIT => return Some(HubEvent::EditHud),
             SEARCH => {
@@ -2869,6 +2928,30 @@ impl HubScreen {
             };
             let e = picker.key(key, down)?;
             return self.picker_event(e);
+        }
+        if self.editing_value() {
+            let edit = match key {
+                HubKey::Activate => Some(EditKey::Commit),
+                HubKey::Back => Some(EditKey::Cancel),
+                HubKey::Erase => Some(EditKey::Erase),
+                HubKey::Delete => Some(EditKey::Delete),
+                HubKey::Left => Some(EditKey::Left),
+                HubKey::Right => Some(EditKey::Right),
+                HubKey::Home => Some(EditKey::Home),
+                HubKey::End => Some(EditKey::End),
+                // (The focus moves on with what was typed set.)
+                _ => None,
+            };
+            if edit.is_some() && !down {
+                return None;
+            }
+            let e = self
+                .rows()
+                .and_then(|r| r.edit_key(edit.unwrap_or(EditKey::Commit), word, fonts));
+            let e = e.and_then(|e| self.rows_event(e, Some(fonts), true));
+            if edit.is_some() || e.is_some() {
+                return e;
+            }
         }
         if self.searching()
             && let Some(e) = self.search_key(key, down, (shift, word), fonts)
@@ -3152,6 +3235,12 @@ impl HubScreen {
             let e = picker.text(text)?;
             return self.picker_event(e);
         }
+        if self.editing_value() {
+            if let Some(rows) = self.rows() {
+                rows.type_text(text, fonts);
+            }
+            return None;
+        }
         if self.searching() {
             self.type_search(text, fonts);
         } else if self.listing() && text.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
@@ -3162,19 +3251,41 @@ impl HubScreen {
     }
 
     /// Whether typed text is wanted: the colour picker's hex field has the focus, an
-    /// item picker shows (typing searches it), the search field has the keys, or the
-    /// lanes show (typing starts a search).
+    /// item picker shows (typing searches it), a slider's value is being typed, the
+    /// search field has the keys, or the lanes show (typing starts a search).
     pub fn wants_text(&self) -> bool {
         self.item_picker.is_some()
             || self.picker.as_ref().is_some_and(|p| p.1.wants_text())
+            || self.editing_value()
             || self.searching()
             || self.listing()
+    }
+
+    /// Whether a slider's value on the page that shows is being typed.
+    pub fn editing_value(&self) -> bool {
+        let rows = match self.tab {
+            HubTab::Modules | HubTab::Profiles => self.detail.as_ref(),
+            HubTab::Settings => Some(&self.settings),
+        };
+        rows.is_some_and(SettingsScreen::editing)
+    }
+
+    /// Ctrl+A while a slider's value is being typed: all of it selected.
+    pub fn select_all_value(&mut self, fonts: &Fonts) {
+        if self.editing_value()
+            && let Some(rows) = self.rows()
+        {
+            rows.edit_key(EditKey::SelectAll, false, fonts);
+        }
     }
 
     /// Shapes what the item picker shows anew (its search, the name under its grid):
     /// before each frame's [`Self::draw`].
     pub fn prepare(&mut self, fonts: &Fonts) {
         self.search.prepare(fonts);
+        if let Some(rows) = self.rows() {
+            rows.prepare(fonts);
+        }
         if let Some(picker) = &mut self.item_picker {
             picker.prepare(fonts);
         }
@@ -3417,8 +3528,10 @@ impl HubScreen {
             }
             (HubTab::Modules, None) => self.draw_lanes(shapes, text, atlas, symbols),
             (HubTab::Profiles, None) => self.draw_profiles(shapes, text, atlas),
-            (HubTab::Settings, _) => self.settings.draw(shapes, text, atlas),
-            (HubTab::Info, _) => self.draw_info(text, atlas),
+            (HubTab::Settings, _) => {
+                self.settings.draw(shapes, text, atlas);
+                self.draw_footer(text, atlas);
+            }
         }
         shapes.set_clip(Clip::NONE);
         text.set_clip(Clip::NONE);
@@ -3822,28 +3935,19 @@ impl HubScreen {
         hint.left_in(text, atlas, s, under, hint_colour);
     }
 
-    /// The Info tab's paragraphs, one under the other.
-    fn draw_info(&self, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
+    /// The Settings tab's faint lines, under its rows.
+    fn draw_footer(&self, text: &mut TextList, atlas: Option<&GlyphAtlas>) {
         let Some(atlas) = atlas else { return };
         let s = &self.scale;
-        let clip = Clip {
-            rect: px_rect(s, self.settings_frame.outset(8.0)),
+        text.set_clip(Clip {
             opacity: smooth(self.shown),
             ..Clip::NONE
-        };
-        text.set_clip(clip);
+        });
         let x = self.settings_frame.x + 4.0;
-        let mut y = self.settings_frame.y + 22.0;
-        for info in &self.info {
-            if info.label.line.width > 0.0 {
-                info.label.draw_at(text, atlas, s, x, y + 12.0, FAINT);
-                y += 26.0;
-            }
-            for line in &info.lines {
-                line.draw_at(text, atlas, s, x, y + 14.0, SOFT);
-                y += 23.0;
-            }
-            y += 18.0;
+        let mut y = self.settings_frame.y + self.settings_frame.h + 12.0;
+        for line in &self.footer {
+            line.draw_at(text, atlas, s, x, y + FOOTER_SIZE, FAINT);
+            y += FOOTER_LINE;
         }
     }
 }
@@ -3940,7 +4044,7 @@ mod tests {
                     value: 0,
                 }],
             }],
-            info: vec![("About".into(), "A paragraph. ".repeat(30))],
+            footer: vec!["A faint line. ".repeat(30)],
             colour_presets: vec![
                 ("Crimson".into(), 0xFFCF_2846),
                 ("White".into(), 0xFFFF_FFFF),
@@ -4016,7 +4120,7 @@ mod tests {
         assert!(r.iter().all(|s| inside(w, *s)), "{r:?}");
         assert!(inside(r[4], hub.switch_rect(4)));
         // The header: the logo, the tabs, Edit HUD, Done, from the left.
-        let tabs = [HubTab::Modules, HubTab::Settings, HubTab::Info].map(|t| hub.tab_rect(t));
+        let tabs = [HubTab::Modules, HubTab::Profiles, HubTab::Settings].map(|t| hub.tab_rect(t));
         assert!(hub.logo.x + hub.logo.w < tabs[0].x && tabs[0].x + tabs[0].w <= tabs[1].x);
         assert!(tabs[2].x + tabs[2].w < hub.edit_rect().x);
         assert!(hub.edit_rect().x + hub.edit_rect().w < hub.done_rect().x);
@@ -4072,8 +4176,9 @@ mod tests {
                 on: true
             })
         );
+        // (Show, Background, Reset Settings.)
         let row = hub.detail.as_ref().unwrap().len();
-        assert_eq!(row, 2);
+        assert_eq!(row, 3);
         // (The click left the focus on the switch's row.)
         hub.key(HubKey::Down, true, &fonts);
         hub.key(HubKey::Activate, true, &fonts);
@@ -4255,22 +4360,30 @@ mod tests {
         let edit = HubEvent::Setting(SettingsEvent::Pressed { setting: 0 });
         assert_eq!(pressed, Some(edit));
         assert!(f.w <= ROWS_W && inside(hub.window(), f));
-        let info = hub.tab_rect(HubTab::Info);
-        assert_eq!(
-            click(&mut hub, &fonts, info.x + 4.0, info.y + 4.0),
-            Some(HubEvent::Turned)
-        );
-        assert_eq!(hub.tab(), HubTab::Info);
-        // The paragraph is broken into lines no wider than the rows.
-        let lines = &hub.info[0].lines;
+        // The last tab: Page Down stays there.
+        hub.key(HubKey::TabRight, true, &fonts);
+        assert_eq!(hub.tab(), HubTab::Settings);
+        // The faint lines are broken into lines no wider than the rows, and stand under
+        // them inside the window.
+        let lines = &hub.footer;
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|l| l.width(&hub.scale) <= f.w + 1e-3));
+        let under = f.y + f.h + 12.0 + lines.len() as f32 * FOOTER_LINE;
+        assert!(under <= hub.window().y + hub.window().h, "{under}");
+        // A click on a tab turns to it.
+        let modules = hub.tab_rect(HubTab::Modules);
+        assert_eq!(
+            click(&mut hub, &fonts, modules.x + 4.0, modules.y + 4.0),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.tab(), HubTab::Modules);
+        hub.show_tab(HubTab::Settings);
         // Page Up at the first tab stays there; Escape closes from any tab.
         for _ in 0..4 {
             hub.key(HubKey::TabLeft, true, &fonts);
         }
         assert_eq!(hub.tab(), HubTab::Modules);
-        hub.show_tab(HubTab::Info);
+        hub.show_tab(HubTab::Settings);
         assert_eq!(hub.key(HubKey::Back, true, &fonts), Some(HubEvent::Done));
         // The window draws: glass under everything, the slabs' too.
         hub.show_tab(HubTab::Modules);
@@ -4316,6 +4429,94 @@ mod tests {
         }
         hub.key(HubKey::Activate, true, fonts);
         hub.key(HubKey::Activate, false, fonts)
+    }
+
+    #[test]
+    fn a_modules_page_ends_with_reset_which_asks_for_a_second_press() {
+        let (mut hub, fonts) = hub(&[2]);
+        hub.open_module(Some(1), &fonts);
+        // Show, Background, Reset Settings.
+        let rows = hub.module_rows().unwrap();
+        assert_eq!(rows.len(), 3);
+        // Once: it says to press again and resets nothing; again: the module resets.
+        assert_eq!(press_row(&mut hub, &fonts, 2), Some(HubEvent::Turned));
+        assert_eq!(
+            press_row(&mut hub, &fonts, 2),
+            Some(HubEvent::ResetModule(1))
+        );
+        // Pressed once, then left: the next visit asks twice again.
+        press_row(&mut hub, &fonts, 2);
+        hub.open_module(None, &fonts);
+        hub.open_module(Some(1), &fonts);
+        assert_eq!(press_row(&mut hub, &fonts, 2), Some(HubEvent::Turned));
+        // The client puts the defaults back: the rows show them.
+        let mut settings = hub.spec.modules[1].settings.clone();
+        settings[0].value = 1;
+        hub.set_module_settings(1, settings, &fonts);
+        assert_eq!(hub.module_rows().unwrap().value(1), Some(1));
+        assert_eq!(hub.spec.modules[1].settings[0].value, 1);
+        // A module with nothing to set has no Reset.
+        hub.spec.modules[0].settings.clear();
+        hub.open_module(Some(0), &fonts);
+        assert_eq!(hub.module_rows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_sliders_value_on_a_modules_page_is_typed() {
+        let (_, fonts) = hub(&[1]);
+        let mut spec = spec(&[1]);
+        spec.modules[0].settings[0] = SettingSpec {
+            label: "Size".into(),
+            detail: String::new(),
+            control: ControlSpec::Slider((50..=200).step_by(10).map(|v| format!("{v}%")).collect()),
+            value: 5,
+        };
+        let mut hub = HubScreen::new(UiScale::new(1600, 900), &fonts, spec);
+        hub.open_module(Some(0), &fonts);
+        let rows = hub.module_rows().unwrap();
+        let b = rows.value_rect(1, rows.row_rect(1));
+        click(&mut hub, &fonts, b.x + 0.5 * b.w, b.y + 0.5 * b.h);
+        assert!(hub.editing_value() && hub.wants_text());
+        // Typing goes into the box, not into a search.
+        hub.select_all_value(&fonts);
+        hub.text_input("120", &fonts);
+        hub.prepare(&fonts);
+        assert!(!hub.searching());
+        assert_eq!(
+            hub.key(HubKey::Activate, true, &fonts),
+            Some(HubEvent::ModuleSetting {
+                module: 0,
+                setting: 0,
+                value: 7
+            })
+        );
+        assert_eq!(hub.key(HubKey::Activate, false, &fonts), None);
+        assert!(!hub.editing_value());
+        // Escape leaves it as it was and stays on the page.
+        click(&mut hub, &fonts, b.x + 0.5 * b.w, b.y + 0.5 * b.h);
+        hub.text_input("9", &fonts);
+        assert_eq!(hub.key(HubKey::Back, true, &fonts), None);
+        assert_eq!(hub.open(), Some(0));
+        assert_eq!(hub.module_rows().unwrap().value(1), Some(7));
+        // A click on Back sets what was typed before it goes back.
+        click(&mut hub, &fonts, b.x + 0.5 * b.w, b.y + 0.5 * b.h);
+        hub.select_all_value(&fonts);
+        hub.text_input("200", &fonts);
+        let back = hub.back;
+        hub.pointer(Some((back.x + 4.0, back.y + 4.0)));
+        assert_eq!(
+            hub.mouse_down(back.x + 4.0, back.y + 4.0),
+            Some(HubEvent::ModuleSetting {
+                module: 0,
+                setting: 0,
+                value: 15
+            })
+        );
+        assert_eq!(
+            hub.mouse_up(back.x + 4.0, back.y + 4.0, &fonts),
+            Some(HubEvent::Turned)
+        );
+        assert_eq!(hub.open(), None);
     }
 
     #[test]
@@ -4452,7 +4653,7 @@ mod tests {
         for _ in 0..12 {
             hub.key(HubKey::Up, true, &fonts);
         }
-        assert!(hub.states.focused().is_some_and(|f| f < 4));
+        assert!(hub.states.focused().is_some_and(|f| f < 3));
         hub.update(10.0);
         assert_eq!(hub.profile_scroll, 0.0);
         // Kept nowhere: no new profile's slab.
@@ -4731,7 +4932,7 @@ mod tests {
     fn the_search_field_has_the_keys_enter_opens_the_first_found_and_down_reaches_the_lanes() {
         let (mut hub, fonts) = named();
         // Ctrl+F from another tab: the lanes, the field with the keys.
-        hub.show_tab(HubTab::Info);
+        hub.show_tab(HubTab::Settings);
         assert!(!hub.wants_text());
         hub.find(&fonts);
         assert!(hub.tab() == HubTab::Modules && hub.searching());
@@ -4843,12 +5044,12 @@ mod tests {
         // In the header: between the tabs and Edit HUD, the profiles where the lanes are.
         let f = hub.search_rect();
         let w = hub.window();
-        let tabs = hub.tab_rect(HubTab::Info);
+        let tabs = hub.tab_rect(HubTab::Settings);
         assert!(hub.search_in_header && inside(Rect { h: HEADER_H, ..w }, f));
         assert!(tabs.x + tabs.w + SEARCH_GAP <= f.x && f.x + f.w + SEARCH_GAP <= hub.edit.x);
         assert_eq!(hub.view, hub.profiles_view);
         // In a narrow window with large menus, under the header over the lanes.
-        hub.layout(UiScale::sized(1024, 768, 1.3), &fonts);
+        hub.layout(UiScale::sized(1024, 768, 1.5), &fonts);
         let (f, w) = (hub.search_rect(), hub.window());
         assert!(!hub.search_in_header && inside(w, f), "{f:?} {w:?}");
         assert!(f.y >= w.y + HEADER_H && f.y + f.h <= hub.view.y);
@@ -4863,7 +5064,7 @@ mod tests {
         hub.key(HubKey::Up, true, &fonts);
         assert_eq!(hub.states.focused(), Some(0));
         let order = hub.order();
-        assert_eq!(order[..8], [0, 1, 2, 3, EDIT, DONE, SEARCH, hub.slab(0)]);
+        assert_eq!(order[..7], [0, 1, 2, EDIT, DONE, SEARCH, hub.slab(0)]);
         // Over another tab it does not show and takes nothing.
         hub.show_tab(HubTab::Profiles);
         hub.states.set_focus(Some(SEARCH), false);
@@ -4871,12 +5072,9 @@ mod tests {
         // In the header, the field is in the header's order while the lanes' tab shows.
         hub.layout(UiScale::new(1600, 900), &fonts);
         hub.show_tab(HubTab::Modules);
-        assert_eq!(
-            hub.order()[..8],
-            [0, 1, 2, 3, SEARCH, EDIT, DONE, hub.slab(0)]
-        );
+        assert_eq!(hub.order()[..7], [0, 1, 2, SEARCH, EDIT, DONE, hub.slab(0)]);
         hub.show_tab(HubTab::Profiles);
-        assert_eq!(hub.header(), [0, 1, 2, 3, EDIT, DONE]);
+        assert_eq!(hub.header(), [0, 1, 2, EDIT, DONE]);
     }
 
     #[test]
@@ -4913,9 +5111,9 @@ mod tests {
         assert_eq!(hub.query(), "full");
         assert_eq!(hub.shown_modules(), [4, 3]);
 
-        // Drag right-to-left past the left edge (over the Info tab) clamps to 0 and does
-        // not switch tabs on release.
-        let info = hub.tab_rect(HubTab::Info);
+        // Drag right-to-left past the left edge (over the Settings tab) clamps to 0 and
+        // does not switch tabs on release.
+        let info = hub.tab_rect(HubTab::Settings);
         let x2 = x_of("fu");
         hub.pointer(Some((x2, cy)));
         hub.mouse_down(x2, cy);
@@ -5247,16 +5445,18 @@ mod tests {
             )
         };
 
-        // 1. Module settings page: 2 rows (Show = 0, Background = 1).
+        // 1. Module settings page: 3 rows (Show = 0, Background = 1, Reset = 2).
         hub.open_module(Some(0), &fonts);
-        // First Tab focuses row 0 (Show), second Tab focuses row 1 (Background).
+        // Tab focuses row 0 (Show), then row 1 (Background), then row 2 (Reset).
         tab(&mut hub, true);
         assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
         assert_eq!(hub.states.focused(), None);
         tab(&mut hub, true);
         assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+        tab(&mut hub, true);
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(2));
         // Tab past the last row reaches header tab 0 (Modules), then traverses header -> BACK -> row 0.
-        let expected_chrome = [0, 1, 2, 3, SEARCH, EDIT, DONE, BACK];
+        let expected_chrome = [0, 1, 2, SEARCH, EDIT, DONE, BACK];
         for &ctrl in &expected_chrome {
             tab(&mut hub, true);
             assert_eq!(hub.states.focused(), Some(ctrl), "expected chrome {ctrl}");
@@ -5267,17 +5467,18 @@ mod tests {
         assert_eq!(hub.module_rows().unwrap().focused(), Some(0));
         assert_eq!(hub.states.focused(), None);
 
-        // Shift+Tab from row 0 reaches BACK, then traverses header backwards -> last row (1).
+        // Shift+Tab from row 0 reaches BACK, then traverses header backwards -> last row (2).
         for &ctrl in expected_chrome.iter().rev() {
             tab(&mut hub, false);
             assert_eq!(hub.states.focused(), Some(ctrl), "reverse chrome {ctrl}");
             assert_eq!(hub.module_rows().unwrap().focused(), None);
         }
         tab(&mut hub, false);
-        assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+        assert_eq!(hub.module_rows().unwrap().focused(), Some(2));
         assert_eq!(hub.states.focused(), None);
 
         // Activating a focused header control (BACK) returns to the lanes!
+        tab(&mut hub, false); // row 1
         tab(&mut hub, false); // row 0
         tab(&mut hub, false); // BACK
         assert_eq!(hub.states.focused(), Some(BACK));
@@ -5293,12 +5494,13 @@ mod tests {
         hub.open_module(Some(0), &fonts);
         tab(&mut hub, true); // row 0
         tab(&mut hub, true); // row 1
+        tab(&mut hub, true); // row 2
         let mut visited = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..6 {
             tab(&mut hub, true);
             visited.push(hub.states.focused().unwrap());
         }
-        assert_eq!(visited, [0, 1, 2, 3, SEARCH, DONE, BACK]);
+        assert_eq!(visited, [0, 1, 2, SEARCH, DONE, BACK]);
         hub.set_edit_hud(true);
 
         // 2. Profile page: Tab past last row reaches header and cycles through BACK -> row 0.
@@ -5308,8 +5510,8 @@ mod tests {
         tab(&mut hub, true);
         assert_eq!(hub.states.focused(), Some(0));
         assert_eq!(hub.detail.as_ref().unwrap().focused(), None);
-        // Header on Profiles tab has no SEARCH: [0, 1, 2, 3, EDIT, DONE, BACK].
-        for &ctrl in &[1, 2, 3, EDIT, DONE, BACK] {
+        // Header on Profiles tab has no SEARCH: [0, 1, 2, EDIT, DONE, BACK].
+        for &ctrl in &[1, 2, EDIT, DONE, BACK] {
             tab(&mut hub, true);
             assert_eq!(hub.states.focused(), Some(ctrl));
         }
@@ -5321,7 +5523,7 @@ mod tests {
         hub.show_tab(HubTab::Settings);
         tab(&mut hub, true); // row 0 (only row in test spec)
         assert_eq!(hub.settings().focused(), Some(0));
-        for &ctrl in &[0, 1, 2, 3, EDIT, DONE] {
+        for &ctrl in &[0, 1, 2, EDIT, DONE] {
             tab(&mut hub, true);
             assert_eq!(hub.states.focused(), Some(ctrl));
             assert_eq!(hub.settings().focused(), None);

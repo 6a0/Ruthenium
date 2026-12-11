@@ -49,6 +49,11 @@ pub fn parse_hex(s: &str) -> Option<u32> {
     }
 }
 
+/// The same red, green and blue, whatever the opacity.
+fn same_rgb(a: u32, b: u32) -> bool {
+    (a ^ b) & 0x00FF_FFFF == 0
+}
+
 /// `"#RRGGBB"` when opaque, else `"#AARRGGBB"`.
 pub fn format_hex(argb: u32) -> String {
     if argb >> 24 == 0xFF {
@@ -298,7 +303,7 @@ impl ColourPicker {
         picker.preset_at = picker
             .presets
             .iter()
-            .position(|&p| p == colour)
+            .position(|&p| same_rgb(p, colour))
             .unwrap_or(0);
         picker.layout(scale, fonts, area, label, presets);
         picker
@@ -404,6 +409,16 @@ impl ColourPicker {
             self.hsv = [h, sat, v];
         }
         self.colour = colour;
+    }
+
+    /// A preset's colour at the opacity the colour has now (a preset says no opacity:
+    /// the hit colour keeps vanilla's 30% unless the opacity strip moves), or the
+    /// preset's own where the colour is quite clear (it would not show).
+    fn keep_opacity(&self, preset: u32) -> u32 {
+        match self.colour >> 24 {
+            0 => preset,
+            a => a << 24 | preset & 0x00FF_FFFF,
+        }
     }
 
     /// Sets the colour (and the marks); the event if it changed.
@@ -637,7 +652,7 @@ impl ColourPicker {
         match pressed? {
             (Part::Done, _) => done.then_some(PickerEvent::Close),
             (Part::Square, _) => self.pick(self.original),
-            (Part::Presets, k) => self.pick(self.presets[k]),
+            (Part::Presets, k) => self.pick(self.keep_opacity(self.presets[k])),
             (Part::Recent, k) => self.pick(self.recent[k]),
             _ => None,
         }
@@ -675,7 +690,10 @@ impl ColourPicker {
             PickerKey::Activate => {
                 self.focus_visible = true;
                 return match self.focus {
-                    Part::Presets => self.pick(*self.presets.get(self.preset_at)?),
+                    Part::Presets => {
+                        let preset = *self.presets.get(self.preset_at)?;
+                        self.pick(self.keep_opacity(preset))
+                    }
                     Part::Recent => self.pick(*self.recent.get(self.recent_at)?),
                     // (Enter in the hex field leaves what it reads as the colour, written
                     // out.)
@@ -906,7 +924,7 @@ impl ColourPicker {
         let name = self
             .presets
             .iter()
-            .position(|&p| p == self.colour)
+            .position(|&p| same_rgb(p, self.colour))
             .and_then(|k| self.preset_names.get(k))
             .unwrap_or(&self.custom);
         name.draw_at(text, atlas, s, px, py + 44.0, SOFT);
@@ -1235,6 +1253,33 @@ mod tests {
             ((Part::Presets, true), "#80FF00AA")
         );
         assert!(!p.wants_text());
+    }
+
+    #[test]
+    fn a_preset_keeps_the_opacity_the_colour_has() {
+        // Vanilla's hit colour (30% red): Gold at 30%, not a full-strength flash.
+        let mut p = picker(0x4DFF_0000, &[]);
+        let r = p.preset_rect(2);
+        p.mouse_down(r.x + 3.0, r.y + 3.0);
+        let picked = p.mouse_up(r.x + 3.0, r.y + 3.0);
+        assert_eq!(
+            picked,
+            Some(PickerEvent::Changed(0x4D00_0000 | GOLD & 0x00FF_FFFF))
+        );
+        assert_eq!(p.hex_text(), "#4DFFAA00");
+        // A colour picked last is taken as it was; a quite clear colour takes the
+        // preset's own opacity.
+        let mut p = picker(0x0012_3456, &[0x8065_4321]);
+        let r = p.preset_rect(2);
+        p.mouse_down(r.x + 3.0, r.y + 3.0);
+        assert_eq!(
+            p.mouse_up(r.x + 3.0, r.y + 3.0),
+            Some(PickerEvent::Changed(GOLD))
+        );
+        let r = p.recent_rect(0);
+        p.mouse_down(r.x + 3.0, r.y + 3.0);
+        let recent = p.mouse_up(r.x + 3.0, r.y + 3.0);
+        assert_eq!(recent, Some(PickerEvent::Changed(0x8065_4321)));
     }
 
     #[test]

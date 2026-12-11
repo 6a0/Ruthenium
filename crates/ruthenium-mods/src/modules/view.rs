@@ -260,9 +260,9 @@ impl HudModule for Zoom {
             ),
             SettingDef::switch(
                 "readout",
-                "Show Zoom",
-                "How far you zoom, while you do",
-                true,
+                "Show Text",
+                "\"Zoom 4.0x\" on the HUD while you zoom",
+                false,
             ),
         ];
         &SETTINGS
@@ -601,6 +601,11 @@ mod tests {
         // The readout: only while zooming (and in the editor), on its ground.
         let names = KeyNames::default();
         let defaults: Vec<usize> = Zoom.settings().iter().map(|s| s.default).collect();
+        // Off unless asked for.
+        assert_eq!(defaults[ZOOM_READOUT], 0);
+        let mut shown = defaults.clone();
+        shown[ZOOM_READOUT] = 1;
+        let defaults = shown;
         let idle = HudCtx::empty(&names);
         assert_eq!(drawn("zoom", &idle, &defaults), (None, vec![]));
         let zooming = HudCtx {
