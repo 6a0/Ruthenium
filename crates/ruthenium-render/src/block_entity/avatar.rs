@@ -309,23 +309,42 @@ impl Limbs {
 
     /// Moves the part of the model called `name`.
     fn place(&self, name: &str, m: &mut Moved) {
-        let limb = match name {
-            "head" => &self.head,
-            "body" => &self.body,
-            "right_arm" => &self.right_arm,
-            "left_arm" => &self.left_arm,
-            "right_leg" => &self.right_leg,
-            "left_leg" => &self.left_leg,
+        self.place_limb(limb_index(name), m);
+    }
+
+    /// Moves a humanoid part by its precomputed [`limb_index`] (zero string comparisons).
+    #[inline]
+    pub(super) fn place_limb(&self, limb_idx: u8, m: &mut Moved) {
+        let limb = match limb_idx {
+            1 => &self.head,
+            2 => &self.body,
+            3 => &self.right_arm,
+            4 => &self.left_arm,
+            5 => &self.right_leg,
+            6 => &self.left_leg,
             _ => return,
         };
         if let Some((x, z)) = limb.at {
             m.position[0] = x;
             m.position[2] = z;
         }
-        for i in 0..3 {
-            m.position[i] += limb.add[i];
-        }
+        m.position[0] += limb.add[0];
+        m.position[1] += limb.add[1];
+        m.position[2] += limb.add[2];
         m.rotation = limb.turn;
+    }
+}
+
+/// Precomputed limb id for fast humanoid traversal (`0` for non-limb parts).
+pub(super) fn limb_index(name: &str) -> u8 {
+    match name {
+        "head" => 1,
+        "body" => 2,
+        "right_arm" => 3,
+        "left_arm" => 4,
+        "right_leg" => 5,
+        "left_leg" => 6,
+        _ => 0,
     }
 }
 
@@ -334,7 +353,7 @@ pub(super) fn is_layer(name: &str) -> bool {
     layer_bit(name).is_some()
 }
 
-fn layer_bit(name: &str) -> Option<u8> {
+pub(super) fn layer_bit(name: &str) -> Option<u8> {
     Some(match name {
         "hat" => part::HAT,
         "jacket" => part::JACKET,
@@ -424,7 +443,19 @@ pub(super) fn inventory_transform(
 }
 
 impl Figure {
+    #[cfg(test)]
     pub fn new(e: &EntityRecord, r: &AvatarRecord, at: Moment) -> Figure {
+        Figure::new_with_cape(e, r, at, true)
+    }
+
+    /// Same as [`Self::new`], skipping [`cape_pose`] trigonometry when the player has no
+    /// visible cape texture.
+    pub fn new_with_cape(
+        e: &EntityRecord,
+        r: &AvatarRecord,
+        at: Moment,
+        need_cape: bool,
+    ) -> Figure {
         let p = at.partial;
         let body_rot = mth::rot_lerp(p, r.body_rot.0, r.body_rot.1);
         let head_rot = mth::rot_lerp(p, r.head_rot.0, r.head_rot.1);
@@ -452,6 +483,7 @@ impl Figure {
             x_rot,
             r,
             p,
+            need_cape,
         )
     }
 
@@ -484,7 +516,7 @@ impl Figure {
         });
         let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
         Figure::build(
-            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial,
+            pose_id, passenger, here, [0.0; 3], body, body_rot, y_rot, x_rot, r, partial, true,
         )
     }
 
@@ -500,6 +532,7 @@ impl Figure {
         mut x_rot: f32,
         r: &AvatarRecord,
         p: f32,
+        need_cape: bool,
     ) -> Figure {
         if r.upside_down {
             x_rot = -x_rot;
@@ -557,14 +590,32 @@ impl Figure {
         Figure {
             transform: stand(pose_id, r, &anim, body, from, p),
             limbs: Limbs::new(&anim),
-            cape: cape_pose(r, here, body_rot, p),
+            cape: if need_cape {
+                cape_pose(r, here, body_rot, p)
+            } else {
+                CapePose::default()
+            },
             chest: r.chest,
             parts: r.parts,
             spectator: r.spectator,
         }
     }
 
+    /// Moves a humanoid player part using its precomputed `(limb_index, layer_bit)`.
+    #[inline]
+    pub fn place_fast(&self, limb: u8, layer_bit: u8, m: &mut Moved) -> bool {
+        self.limbs.place_limb(limb, m);
+        if limb >= 2 {
+            !self.spectator
+        } else if layer_bit != 0 {
+            self.parts & layer_bit != 0
+        } else {
+            true
+        }
+    }
+
     /// Moves a part of the player's model; whether it is shown.
+    #[cfg(test)]
     pub fn place(&self, name: &str, m: &mut Moved) -> bool {
         self.limbs.place(name, m);
         match name {

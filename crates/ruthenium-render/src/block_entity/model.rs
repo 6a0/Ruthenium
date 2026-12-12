@@ -409,6 +409,10 @@ struct Part {
     scale: [f32; 3],
     /// It is of a skin's second layer.
     over: bool,
+    /// Precomputed humanoid limb id (`avatar::limb_index`) and second-layer visibility
+    /// bit (`avatar::layer_bit`, 0 if none) for zero-string-match player/armour traversal.
+    limb: u8,
+    layer_bit: u8,
     first_quad: u32,
     quads: u32,
     /// It has quads, or a part it carries has: one that has not is in no draw.
@@ -692,6 +696,8 @@ impl ModelSet {
             rotation: from.rotation,
             scale: from.scale,
             over: super::avatar::is_layer(name),
+            limb: super::avatar::limb_index(name),
+            layer_bit: super::avatar::layer_bit(name).unwrap_or(0),
             first_quad: self.quads.len() as u32,
             quads: from.faces.len() as u32,
             drawn: false,
@@ -770,6 +776,49 @@ impl ModelSet {
             transform = moved.on(transform);
         }
         Some(transform)
+    }
+
+    /// Fast-path [`Self::draw_quads_by`] for humanoid players and worn armour: passes each
+    /// part's precomputed `(limb, layer_bit)` instead of string-matching `&part.name`.
+    pub fn draw_humanoid(
+        &self,
+        model: Model,
+        out: &mut Vec<PartDraw>,
+        mut moves: impl FnMut(u8, u8, &mut Moved) -> bool,
+    ) {
+        const FEW: usize = 32;
+        let parts = &self.models[model.index()];
+        debug_assert!(parts.len() <= FEW);
+        let mut few = [const { std::mem::MaybeUninit::<Affine>::uninit() }; FEW];
+        let mut present = 0u32;
+        for (i, part) in parts.iter().enumerate() {
+            if !part.drawn {
+                continue;
+            }
+            let mut moved = Moved::of(part);
+            if !moves(part.limb, part.layer_bit, &mut moved) {
+                continue;
+            }
+            let parent = match part.parent {
+                None => Affine::IDENTITY,
+                Some(p) if (present & (1u32 << p)) != 0 => {
+                    // SAFETY: bit `p` is set only after `few[p].write(...)`.
+                    unsafe { few[p].assume_init() }
+                }
+                Some(_) => continue,
+            };
+            let transform = moved.on(parent);
+            few[i].write(transform);
+            present |= 1u32 << i;
+            if part.quads > 0 && !moved.skip_draw {
+                out.push(PartDraw {
+                    first_quad: part.first_quad,
+                    quads: part.quads,
+                    transform,
+                    over: part.over,
+                });
+            }
+        }
     }
 
     /// [`Self::draw_by`] for a `moves` that does nothing but move the part it is given
@@ -913,8 +962,13 @@ impl Moved {
     }
 
     /// Where a part put so is, on what carries it at `parent`.
+    #[inline]
     fn on(&self, parent: Affine) -> Affine {
-        let mut transform = parent.translate(self.position.map(|c| c / 16.0));
+        let mut transform = if self.position != [0.0; 3] {
+            parent.translate(self.position.map(|c| c / 16.0))
+        } else {
+            parent
+        };
         let [x, y, z] = self.rotation;
         if z != 0.0 {
             transform = transform.rotate_z(z);

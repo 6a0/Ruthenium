@@ -61,6 +61,12 @@ pub static MODEL_CUTOUT_FACES_FRAG: Spirv = crate::spirv!("model_cutout_faces.fr
 /// `glsl/model_cutout_glint.frag`
 pub static MODEL_CUTOUT_GLINT_FRAG: Spirv = crate::spirv!("model_cutout_glint.frag");
 
+/// `glsl/model_cutout_mixed_glint.frag`
+pub static MODEL_CUTOUT_MIXED_GLINT_FRAG: Spirv = crate::spirv!("model_cutout_mixed_glint.frag");
+
+/// `glsl/model_cutout_mixed_plain.frag`
+pub static MODEL_CUTOUT_MIXED_PLAIN_FRAG: Spirv = crate::spirv!("model_cutout_mixed_plain.frag");
+
 /// `glsl/model_cutout_plain.frag`
 pub static MODEL_CUTOUT_PLAIN_FRAG: Spirv = crate::spirv!("model_cutout_plain.frag");
 
@@ -81,6 +87,18 @@ pub static MODEL_GLINT_VERT: Spirv = crate::spirv!("model_glint.vert");
 
 /// `glsl/model_glint_back.vert`
 pub static MODEL_GLINT_BACK_VERT: Spirv = crate::spirv!("model_glint_back.vert");
+
+/// `glsl/model_mixed_glint.vert`
+pub static MODEL_MIXED_GLINT_VERT: Spirv = crate::spirv!("model_mixed_glint.vert");
+
+/// `glsl/model_mixed_glint_back.vert`
+pub static MODEL_MIXED_GLINT_BACK_VERT: Spirv = crate::spirv!("model_mixed_glint_back.vert");
+
+/// `glsl/model_mixed_plain.vert`
+pub static MODEL_MIXED_PLAIN_VERT: Spirv = crate::spirv!("model_mixed_plain.vert");
+
+/// `glsl/model_mixed_plain_back.vert`
+pub static MODEL_MIXED_PLAIN_BACK_VERT: Spirv = crate::spirv!("model_mixed_plain_back.vert");
 
 /// `glsl/model_outline.frag`
 pub static MODEL_OUTLINE_FRAG: Spirv = crate::spirv!("model_outline.frag");
@@ -244,6 +262,8 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_CUTOUT_FRAG,
     &MODEL_CUTOUT_FACES_FRAG,
     &MODEL_CUTOUT_GLINT_FRAG,
+    &MODEL_CUTOUT_MIXED_GLINT_FRAG,
+    &MODEL_CUTOUT_MIXED_PLAIN_FRAG,
     &MODEL_CUTOUT_PLAIN_FRAG,
     &MODEL_FACES_PLAIN_FRAG,
     &MODEL_FACES_PLAIN_VERT,
@@ -251,6 +271,10 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_FACES_UNIFORM_VERT,
     &MODEL_GLINT_VERT,
     &MODEL_GLINT_BACK_VERT,
+    &MODEL_MIXED_GLINT_VERT,
+    &MODEL_MIXED_GLINT_BACK_VERT,
+    &MODEL_MIXED_PLAIN_VERT,
+    &MODEL_MIXED_PLAIN_BACK_VERT,
     &MODEL_OUTLINE_FRAG,
     &MODEL_OUTLINE_VERT,
     &MODEL_PLAIN_VERT,

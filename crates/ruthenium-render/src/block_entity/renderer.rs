@@ -1428,7 +1428,7 @@ const LAYERS: [PipelineId; 14] = [
     PipelineId::ModelCutoutFaces,
     PipelineId::ModelCutoutFaces,
     PipelineId::ModelPattern,
-    PipelineId::ModelTranslucent,
+    PipelineId::ModelCutoutFaces,
     PipelineId::ModelTranslucent,
     PipelineId::ModelTranslucentFront,
     PipelineId::ModelTranslucentFront,
@@ -2037,6 +2037,9 @@ pub(crate) struct BlockEntityRenderer {
     drawn: Vec<u32>,
     draw_order: DrawOrder,
     batch_runs: Vec<BatchRun>,
+    /// Visible players sorted nearest-first in `gather_players` so Early-Z rejects
+    /// occluded players behind nearer ones: `(away, entity_idx, partial, here)`.
+    player_order: Vec<(f64, usize, f32, [f64; 3])>,
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
@@ -2308,6 +2311,7 @@ impl BlockEntityRenderer {
             drawn: Vec::new(),
             draw_order: DrawOrder::default(),
             batch_runs: Vec::new(),
+            player_order: Vec::new(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bolt_quads: Vec::new(),
@@ -3015,27 +3019,22 @@ impl BlockEntityRenderer {
             .filter(|t| self.show_shadows && textures.is_ready(*t));
         // `Entity.getViewScale`.
         let scale = seen.view_scale();
-        let mut probes = terrain.probe_cache();
-        // The local player too while the camera is detached from its eyes (F5).
-        for e in frame.entities.iter().chain(&frame.own) {
-            // The camera's own entity is not seen from inside (a spectated one,
-            // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the
-            // parts of one that glows are marked with its outline's colour.
+        // Cull visible players and sort nearest-first so opaque armour and skins draw
+        // front-to-back for Early-Z rejection of occluded players behind nearer ones.
+        let mut order = std::mem::take(&mut self.player_order);
+        order.clear();
+        for (idx, e) in frame.entities.iter().chain(&frame.own).enumerate() {
             if frame.camera_hides(e.id) {
                 continue;
             }
-            self.outline_from(e.outline);
             let Some(r) = e.avatar.as_deref() else {
                 continue;
             };
-            // The game may be frozen: then only players, and what carries one, go on
-            // (`LevelExtractor`'s partial tick by `isEntityFrozen`, LevelExtractor.java:267).
             let partial = if frame.tick_entity_frozen(e.id) {
                 1.0
             } else {
                 partial
             };
-            let at = Moment { partial, camera };
             let here = avatar::position(e, partial);
             let [width, height] = r.size.map(f64::from);
             let reach = (width + height + width) / 3.0 * 10.0 * 64.0 * scale;
@@ -3056,6 +3055,20 @@ impl BlockEntityRenderer {
             {
                 continue;
             }
+            order.push((away, idx, partial, here));
+        }
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut probes = terrain.probe_cache();
+        let own_idx = frame.entities.len();
+        for &(away, idx, partial, here) in &order {
+            let e = if idx < own_idx {
+                &frame.entities[idx]
+            } else {
+                frame.own.as_ref().expect("own index present")
+            };
+            self.outline_from(e.outline);
+            let r = e.avatar.as_deref().expect("avatar checked");
+            let at = Moment { partial, camera };
             let Some(look) = self.skins.look(&r.skin, textures) else {
                 continue;
             };
@@ -3065,7 +3078,8 @@ impl BlockEntityRenderer {
                 .map_or((0, 15), |p| (p.block_light, p.sky_light));
             let levels = (if r.on_fire { 15 } else { light.0 }, light.1);
             let light = record_light(levels.0, levels.1);
-            let figure = Figure::new(e, r, at);
+            let need_cape = look.cape.is_some() && !r.invisible;
+            let figure = Figure::new_with_cape(e, r, at, need_cape);
             self.add_player_parts(
                 &figure,
                 r,
@@ -3122,6 +3136,7 @@ impl BlockEntityRenderer {
                 self.add_name(e.id, name, top, away, levels, axes);
             }
         }
+        self.player_order = order;
         self.outline_from(None);
     }
 
@@ -3154,7 +3169,9 @@ impl BlockEntityRenderer {
         self.parts.clear();
         if !r.hidden {
             self.models
-                .draw_quads_by(model, &mut self.parts, |name, m| figure.place(name, m));
+                .draw_humanoid(model, &mut self.parts, |limb, layer_bit, m| {
+                    figure.place_fast(limb, layer_bit, m)
+                });
         }
         for p in &self.parts {
             self.instances.push(Instance {
@@ -4128,14 +4145,33 @@ impl BlockEntityRenderer {
             piece: place as u8,
         };
         let wearer = (figure.transform, model);
-        self.add_worn_inner(
-            wearer,
-            |name, m| figure.place_worn(name, m),
+        self.add_worn_humanoid(wearer, &figure.limbs, place, stack, light, hurt, textures);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_worn_humanoid(
+        &mut self,
+        (transform, model): (Affine, Model),
+        limbs: &avatar::Limbs,
+        place: usize,
+        stack: &Stack,
+        light: u32,
+        hurt: bool,
+        textures: &TextureTable,
+    ) {
+        self.add_worn_with(
+            transform,
             place,
             stack,
             light,
             hurt,
             textures,
+            |models, parts| {
+                models.draw_humanoid(model, parts, |limb, _, m| {
+                    limbs.place_limb(limb, m);
+                    true
+                });
+            },
         );
     }
 
@@ -4150,27 +4186,29 @@ impl BlockEntityRenderer {
         light: u32,
         textures: &TextureTable,
     ) {
-        self.add_worn_inner(
-            wearer,
-            |name, m| moves(name, m),
+        self.add_worn_with(
+            wearer.0,
             place,
             stack,
             light,
             false,
             textures,
+            |models, parts| {
+                models.draw_quads_by(wearer.1, parts, |name, m| moves(name, m));
+            },
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_worn_inner(
+    fn add_worn_with(
         &mut self,
-        (transform, model): (Affine, Model),
-        moves: impl Fn(&str, &mut Moved) -> bool,
+        transform: Affine,
         place: usize,
         stack: &Stack,
         light: u32,
         hurt: bool,
         textures: &TextureTable,
+        gather_parts: impl FnOnce(&ModelSet, &mut Vec<PartDraw>),
     ) {
         const SLOTS: [EquipmentSlot; 4] = [
             EquipmentSlot::Head,
@@ -4263,7 +4301,7 @@ impl BlockEntityRenderer {
             && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
         let trimmed = c.trim.is_some();
         self.parts.clear();
-        self.models.draw_quads_by(model, &mut self.parts, moves);
+        gather_parts(&self.models, &mut self.parts);
         for p in &mut self.parts {
             // Worn things are drawn a little nearer than they are; compute once per part
             // rather than once per texture/trim layer.
@@ -6029,17 +6067,33 @@ impl BlockEntityRenderer {
                                 PipelineId::ModelCutoutPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
+                            (PipelineId::ModelCutout, false, None, _) => (
+                                PipelineId::ModelCutoutMixedPlain,
+                                [0, 0, first, lights_lm],
+                            ),
                             (PipelineId::ModelCutoutBacks, true, None, _) => (
                                 PipelineId::ModelCutoutBacksPlain,
                                 [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutBacks, false, None, _) => (
+                                PipelineId::ModelCutoutBacksMixedPlain,
+                                [0, 0, first, lights_lm],
                             ),
                             (PipelineId::ModelCutout, true, Some(gt), false) => (
                                 PipelineId::ModelCutoutGlint,
                                 [gt, r.first_tex, first, lights_lm],
                             ),
+                            (PipelineId::ModelCutout, false, Some(gt), false) => (
+                                PipelineId::ModelCutoutMixedGlint,
+                                [gt, 0, first, lights_lm],
+                            ),
                             (PipelineId::ModelCutoutBacks, true, Some(gt), false) => (
                                 PipelineId::ModelCutoutBacksGlint,
                                 [gt, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutBacks, false, Some(gt), false) => (
+                                PipelineId::ModelCutoutBacksMixedGlint,
+                                [gt, 0, first, lights_lm],
                             ),
                             (PipelineId::ModelCutoutFaces, true, None, _) => (
                                 PipelineId::ModelCutoutFacesPlain,
@@ -6891,19 +6945,23 @@ fn write_glint(
 }
 
 /// A part's record; `glints` are the word offsets of the records of the glints
-/// ([`GLINTS`]), 0 for one that is not there.
-fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
-    let mut put = |word: usize, value: [u8; 4]| {
-        bytes[word * 4..word * 4 + 4].copy_from_slice(&value);
-    };
+/// ([`GLINTS`]), 0 for one that is not there. Packed on the stack and copied in one
+/// contiguous 64-byte write so WC/BAR buffers burst a full cache line.
+#[inline]
+fn write_part(bytes: &mut [u8; PART_BYTES], i: &Instance, glints: [u32; GLINTS.len()]) {
     const ROWS: usize = MODEL_PART.offset("row_x") as usize;
     const OVERLAY: usize = MODEL_PART.offset("overlay") as usize;
     const LIGHT: usize = MODEL_PART.offset("light") as usize;
     const COLOUR: usize = MODEL_PART.offset("colour") as usize;
     const TEXTURE: usize = MODEL_PART.offset("texture") as usize;
-    for (n, c) in i.transform.0.as_flattened().iter().enumerate() {
-        put(ROWS + n, c.to_ne_bytes());
-    }
+    const _: () = {
+        assert!(ROWS == 0);
+        assert!(LIGHT == 12);
+        assert!(COLOUR == 13);
+        assert!(TEXTURE == 14);
+        assert!(OVERLAY == 15);
+        assert!(PART_BYTES == 64);
+    };
     let (light, overlay_hi) = match i.glint {
         Glint::Scroll(u, v) => {
             let uq = ((u.rem_euclid(1.0) * 4096.0).floor() as u32) & 0xFFF;
@@ -6912,10 +6970,28 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
         }
         other => (i.light, other.record().map_or(0, |n| glints[n])),
     };
-    put(OVERLAY, (u32::from(i.hurt) | overlay_hi << 8).to_ne_bytes());
-    put(LIGHT, light.to_ne_bytes());
-    put(COLOUR, i.colour.to_ne_bytes());
-    put(TEXTURE, i.texture.index().to_ne_bytes());
+    let t = &i.transform.0;
+    let words: [u32; 16] = [
+        t[0][0].to_bits(),
+        t[0][1].to_bits(),
+        t[0][2].to_bits(),
+        t[0][3].to_bits(),
+        t[1][0].to_bits(),
+        t[1][1].to_bits(),
+        t[1][2].to_bits(),
+        t[1][3].to_bits(),
+        t[2][0].to_bits(),
+        t[2][1].to_bits(),
+        t[2][2].to_bits(),
+        t[2][3].to_bits(),
+        light,
+        i.colour,
+        i.texture.index(),
+        u32::from(i.hurt) | overlay_hi << 8,
+    ];
+    for (dst, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *dst = w.to_ne_bytes();
+    }
 }
 
 /// The push constants of a frame's models, or of its signs' text: the four words the

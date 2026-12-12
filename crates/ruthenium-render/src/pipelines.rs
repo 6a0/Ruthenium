@@ -46,7 +46,9 @@ pub enum PipelineId {
     ModelSolidPlain,
     ModelCutout,
     ModelCutoutPlain,
+    ModelCutoutMixedPlain,
     ModelCutoutGlint,
+    ModelCutoutMixedGlint,
     ModelCutoutFaces,
     ModelCutoutFacesPlain,
     ModelCutoutFacesMixedPlain,
@@ -60,7 +62,9 @@ pub enum PipelineId {
     /// `ModelCutout` drew first.
     ModelCutoutBacks,
     ModelCutoutBacksPlain,
+    ModelCutoutBacksMixedPlain,
     ModelCutoutBacksGlint,
+    ModelCutoutBacksMixedGlint,
     /// Repeating cutout translucent (wind charge, energy swirl), unshaded emissive eyes
     /// (`RenderPipelines.EYES`: spider, enderman, phantom, copper golem, creaking), and
     /// directionally shaded translucent emissive (`RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`:
@@ -158,7 +162,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 81] = [
+    pub const ALL: [PipelineId; 85] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -181,7 +185,9 @@ impl PipelineId {
         PipelineId::ModelSolidPlain,
         PipelineId::ModelCutout,
         PipelineId::ModelCutoutPlain,
+        PipelineId::ModelCutoutMixedPlain,
         PipelineId::ModelCutoutGlint,
+        PipelineId::ModelCutoutMixedGlint,
         PipelineId::ModelCutoutFaces,
         PipelineId::ModelCutoutFacesPlain,
         PipelineId::ModelCutoutFacesMixedPlain,
@@ -193,7 +199,9 @@ impl PipelineId {
         PipelineId::ModelTranslucentFrontPlain,
         PipelineId::ModelCutoutBacks,
         PipelineId::ModelCutoutBacksPlain,
+        PipelineId::ModelCutoutBacksMixedPlain,
         PipelineId::ModelCutoutBacksGlint,
+        PipelineId::ModelCutoutBacksMixedGlint,
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
@@ -497,10 +505,26 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelCutoutMixedPlain => model_with(
+                "model_cutout_mixed_plain",
+                &shaders::MODEL_MIXED_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
             PipelineId::ModelCutoutGlint => model_with(
                 "model_cutout_glint",
                 &shaders::MODEL_GLINT_VERT,
                 &shaders::MODEL_CUTOUT_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelCutoutMixedGlint => model_with(
+                "model_cutout_mixed_glint",
+                &shaders::MODEL_MIXED_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 true,
@@ -594,12 +618,34 @@ impl PipelineId {
                     false,
                 )
             },
+            PipelineId::ModelCutoutBacksMixedPlain => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_mixed_plain",
+                    &shaders::MODEL_MIXED_PLAIN_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
             PipelineId::ModelCutoutBacksGlint => GraphicsDesc {
                 cull_front: true,
                 ..model_with(
                     "model_cutout_backs_glint",
                     &shaders::MODEL_GLINT_BACK_VERT,
                     &shaders::MODEL_CUTOUT_GLINT_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelCutoutBacksMixedGlint => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_mixed_glint",
+                    &shaders::MODEL_MIXED_GLINT_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
                     Blend::Opaque,
                     Depth::TestAndWrite,
                     false,

@@ -19,7 +19,10 @@ layout(push_constant) uniform Push {
 
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec4 v_uv_fog;
-#if defined(HAS_GLINT)
+#if defined(HAS_GLINT) && defined(MIXED_TEX)
+layout(location = 2) in vec3 v_glint;
+layout(location = 3) flat in uint v_picture;
+#elif defined(HAS_GLINT)
 layout(location = 2) in vec3 v_glint;
 #elif defined(PER_FACE) && defined(MIXED_TEX)
 layout(location = 2) flat in vec3 v_shades_picture;

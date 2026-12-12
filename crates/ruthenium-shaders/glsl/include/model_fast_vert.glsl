@@ -30,7 +30,10 @@ layout(location = 2) in vec4 a_normal;
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec4 v_uv_fog;
-#if defined(HAS_GLINT)
+#if defined(HAS_GLINT) && defined(MIXED_TEX)
+layout(location = 2) out vec3 v_glint;
+layout(location = 3) flat out uint v_picture;
+#elif defined(HAS_GLINT)
 layout(location = 2) out vec3 v_glint;
 #elif defined(PER_FACE) && defined(MIXED_TEX)
 layout(location = 2) flat out vec3 v_shades_picture;
@@ -79,7 +82,10 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         v_color = vec4(0.0);
         v_uv_fog = vec4(0.0);
-#if defined(HAS_GLINT)
+#if defined(HAS_GLINT) && defined(MIXED_TEX)
+        v_glint = vec3(0.0);
+        v_picture = 0u;
+#elif defined(HAS_GLINT)
         v_glint = vec3(0.0);
 #elif defined(PER_FACE) && defined(MIXED_TEX)
         v_shades_picture = vec3(1.0, 1.0, 0.0);
