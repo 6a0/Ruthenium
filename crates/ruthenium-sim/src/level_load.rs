@@ -4,8 +4,8 @@
 //! then the local player doesn't tick or send movement; the tick it is ready, the client
 //! sends `player_loaded`.
 //!
-//! Vanilla waits for the camera's section to be compiled for drawing; Ruthenium has no
-//! terrain meshes yet, so the chunk having arrived stands in for it.
+//! Vanilla waits for the camera's section to be compiled for drawing; here the chunk
+//! having arrived stands in for it.
 
 /// How long the client waits before letting the player in anyway (`CLIENT_WAIT_TIMEOUT_MS`).
 pub const CLIENT_WAIT_TIMEOUT_MS: i64 = 30_000;

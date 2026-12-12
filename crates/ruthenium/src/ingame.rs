@@ -528,6 +528,8 @@ pub struct WorldView {
     /// The same while the level is frozen too ([`Frame::tick_partial_unfrozen`]): what
     /// players, what carries one and the local player's own view go by.
     pub unfrozen_partial_tick: f32,
+    /// The level loading screen stands for the world: it is not drawn yet.
+    pub covered: bool,
 }
 
 /// The partial tick the camera goes by: its entity's (`getCameraEntityPartialTicks`,
@@ -602,6 +604,7 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
         frame: camera.frame.clone(),
         partial_tick,
         unfrozen_partial_tick,
+        covered: false,
     })
 }
 

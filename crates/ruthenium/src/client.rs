@@ -2013,6 +2013,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             partial_tick: w.partial_tick,
             unfrozen_partial_tick: w.unfrozen_partial_tick,
             hud,
+            covered: w.covered,
         });
         let report = renderer.render(&BACKGROUND, world, gui)?;
         if let Some(dir) = &opts.screenshot_burst

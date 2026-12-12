@@ -890,6 +890,12 @@ impl Menu {
         );
     }
 
+    /// Whether the level loading screen is up: the world is not drawn under it, as
+    /// vanilla's is not (the sky of a level with no terrain yet, and the HUD over it).
+    fn level_loading_shows(&self) -> bool {
+        matches!(self.screen, Screen::Form(FormKind::Playing, ..))
+    }
+
     /// A level starts loading (`startWaitingForNewLevel`): an open chat screen is put
     /// away, to come back once the player is in the world again.
     fn preserve_chat(&mut self) {
@@ -1152,6 +1158,7 @@ impl Menu {
         view.camera.fov /= self.zoom_divisor();
         // The Render Distance option, as the server is told it.
         view.view_distance = self.settings.settings.game.render_distance as i32;
+        view.covered = self.level_loading_shows();
         Some(view)
     }
 
@@ -4426,11 +4433,15 @@ mod tests {
         m.screen = Screen::Game;
         press(&mut m, 23, false, false, &clip);
         m.text_input("through the portal");
+        assert!(!m.level_loading_shows());
         m.level_loading();
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+        // (The world is not drawn under the level loading screen.)
+        assert!(m.level_loading_shows());
         // W held while it loads: not walked on while the chat is back.
         m.key(26, true, false, false, false, &clip);
         m.enter_game();
+        assert!(!m.level_loading_shows());
         assert_eq!(
             chat_shows(&m),
             Some(("through the portal".to_owned(), false))

@@ -3266,7 +3266,10 @@ impl Game {
         if let Some(load) = &mut w.load {
             let (cx, cz) = w.player.chunk();
             let chunk = w.level.has_chunk(cx, cz);
-            load.tick(now, chunk, w.player.spectator || !w.player.is_alive());
+            // (`LivingEntity.isAlive`: in the level and with health left. A player who
+            // logs in dead is sent no chunk before it respawns.)
+            let alive = w.player.is_alive() && !w.player.is_dead_or_dying();
+            load.tick(now, chunk, w.player.spectator || !alive);
             if load.is_ready(now) {
                 w.load = None;
                 if !w.loaded {
@@ -5954,6 +5957,47 @@ mod tests {
         assert!(r.game.frame(FrameInput::default()));
         r.remote.sent();
         r
+    }
+
+    /// A player who logs in dead gets no chunks until it respawns (the server took it
+    /// out of the level when it died): it is let in at once, to its death screen, and
+    /// not kept waiting for the chunk it stands in (`WaitingForPlayerChunk.isReady`).
+    #[test]
+    fn a_player_who_logs_in_dead_is_let_in_without_its_chunk() {
+        let join = |health: f32| {
+            let mut r = rig(None);
+            r.packet(login());
+            r.packet(play::Clientbound::PlayerPosition(play::PlayerPosition {
+                id: 1,
+                position: [8.5, 0.0, 8.5],
+                delta: [0.0; 3],
+                y_rot: 0.0,
+                x_rot: 0.0,
+                relatives: 0,
+            }));
+            r.packet(play::Clientbound::SetHealth {
+                health,
+                food: 20,
+                saturation: 5.0,
+            });
+            r.packet(play::Clientbound::GameEvent {
+                event: GAME_EVENT_LEVEL_CHUNKS_LOAD_START,
+                param: 0.0,
+            });
+            for _ in 0..4 {
+                r.frame(50);
+            }
+            let events: Vec<SessionEvent> = r.events.try_iter().collect();
+            let loaded = events.iter().any(|e| matches!(e, SessionEvent::Loaded));
+            let died = events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Died { .. }));
+            (loaded, died)
+        };
+        // Dead: in, and the death screen comes.
+        assert_eq!(join(0.0), (true, true));
+        // Alive, it waits for its chunk.
+        assert_eq!(join(20.0), (false, false));
     }
 
     /// The tick that wakes the player closes the bed screen and reads the keys physically

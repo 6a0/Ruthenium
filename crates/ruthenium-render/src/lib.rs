@@ -304,6 +304,9 @@ pub struct WorldFrame<'a> {
     pub unfrozen_partial_tick: f32,
     /// The HUD over it, unless it is hidden.
     pub hud: Option<HudParams>,
+    /// A screen stands for the world until it has loaded (the level loading screen):
+    /// the world is taken in and meshed, and not drawn.
+    pub covered: bool,
 }
 
 /// The colour the world's pass is cleared to: the fog's, as in vanilla. Where no sky is
@@ -3201,8 +3204,11 @@ impl Renderer {
             models.note_ready(&self.uploads);
         }
         // The world is drawn once everything its draws read has arrived.
+        let covered = world.as_ref().is_some_and(|w| w.covered);
         let view = view.filter(|_| {
-            self.depth.is_some() && self.world.as_ref().is_some_and(|w| w.ready(&self.textures))
+            !covered
+                && self.depth.is_some()
+                && self.world.as_ref().is_some_and(|w| w.ready(&self.textures))
         });
         let cardinal = world.as_ref().map_or(CardinalLight::Default, |w| {
             w.frame.environment.cardinal_light
