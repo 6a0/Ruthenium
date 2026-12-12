@@ -26,20 +26,40 @@ layout(push_constant) uniform Push {
     vec2 grade;    // how the window shows the backdrop: its saturation and brightness
 } pc;
 
-layout(location = 0) flat out uint v_index;
+// The shape itself, the same at every corner: the fragment stage reads its shape here
+// and not in the frame's data, where a read for every pixel costs an integrated GPU
+// several times what the rest of the shading does.
+layout(location = 0) flat out vec4 v_rect;
+layout(location = 1) flat out vec4 v_fill;
+layout(location = 2) flat out vec4 v_params;
+layout(location = 3) flat out vec4 v_uv;
+layout(location = 4) flat out uvec4 v_tex;
+layout(location = 5) flat out vec4 v_clip;
+layout(location = 6) flat out vec4 v_extra;
 
 void main() {
     // The warm-up draws every pipeline with zeroed push constants: draw nothing then.
     if (pc.screen.x == 0.0) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_index = 0u;
+        v_rect = vec4(0.0);
+        v_fill = vec4(0.0);
+        v_params = vec4(0.0);
+        v_uv = vec4(0.0);
+        v_tex = uvec4(0u);
+        v_clip = vec4(0.0);
+        v_extra = vec4(0.0);
         return;
     }
-    uint i = pc.first + gl_InstanceIndex;
-    Shape s = frame_data[i];
+    Shape s = frame_data[pc.first + gl_InstanceIndex];
     vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
     // One pixel of margin for the anti-aliased edge.
     vec2 pixel = mix(s.rect.xy - 1.0, s.rect.zw + 1.0, corner);
-    v_index = i;
+    v_rect = s.rect;
+    v_fill = s.fill;
+    v_params = s.params;
+    v_uv = s.uv;
+    v_tex = s.tex;
+    v_clip = s.clip;
+    v_extra = s.extra;
     gl_Position = vec4(pixel / pc.screen * 2.0 - 1.0, 0.0, 1.0);
 }

@@ -1178,16 +1178,16 @@ impl HubScreen {
     /// Measures `text` at the base preview text size so a HUD module's preview layout
     /// matches the Nunito glyphs rendered on its slab.
     pub fn preview_measure(fonts: &Fonts, text: &str) -> f32 {
-        fonts
-            .shape(
-                text,
-                TextStyle {
-                    size: PREVIEW_TEXT_SIZE,
-                    weight: Weight::SEMIBOLD,
-                    tracking: 0.0,
-                },
-            )
-            .width
+        fonts.shape(text, HubScreen::preview_style()).width
+    }
+
+    /// The style [`HubScreen::preview_measure`] measures in.
+    pub fn preview_style() -> TextStyle {
+        TextStyle {
+            size: PREVIEW_TEXT_SIZE,
+            weight: Weight::SEMIBOLD,
+            tracking: 0.0,
+        }
     }
 
     /// Computes `(origin_x, origin_y, scale)` fitting a preview of natural `size` inside

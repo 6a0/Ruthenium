@@ -19,7 +19,9 @@
 //! font ([`Fonts::obf_shape`], [`ObfGlyph`]), as vanilla's `Font.getGlyph` swaps in
 //! `FontSet.getRandomGlyph`'s pick of the same rounded-up advance.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -154,6 +156,82 @@ pub struct Line {
     /// The glyphs drawn obfuscated, in the order of `glyphs` (none but for
     /// [`Fonts::obf_shape`]).
     pub obf: Vec<ObfGlyph>,
+}
+
+/// Lines shaped in a frame, kept for the next: text drawn every frame, as the HUD's
+/// readouts are, is shaped when it or its style changes and not again each frame. A line
+/// is forgotten once a frame has gone by without it, and every line when a fallback font
+/// arrives ([`fallback::revision`]: the line may have a glyph now that it lacked). The
+/// lines are those of one [`Fonts`].
+#[derive(Debug, Default)]
+pub struct LineCache {
+    /// This frame's lines and the last frame's, by the hash of their text and style.
+    frames: RefCell<[HashMap<u64, Kept>; 2]>,
+    revision: Cell<u32>,
+}
+
+/// A line kept, with what it was shaped from: its style as bits (size, weight, tracking).
+#[derive(Debug)]
+struct Kept {
+    text: Box<str>,
+    style: (u32, u16, u32),
+    line: Arc<Line>,
+}
+
+impl LineCache {
+    pub fn new() -> LineCache {
+        LineCache::default()
+    }
+
+    /// `text` as [`Fonts::shape`] shapes it in `style`: shaped now only if it was not in
+    /// this frame or the last.
+    pub fn shape(&self, fonts: &Fonts, text: &str, style: TextStyle) -> Arc<Line> {
+        let mut frames = self.frames.borrow_mut();
+        let [now, last] = &mut *frames;
+        let revision = fallback::revision();
+        if self.revision.replace(revision) != revision {
+            now.clear();
+            last.clear();
+        }
+        let style_bits = (
+            style.size.to_bits(),
+            style.weight.0,
+            style.tracking.to_bits(),
+        );
+        let mut hasher = std::hash::DefaultHasher::new();
+        (text, style_bits).hash(&mut hasher);
+        let hash = hasher.finish();
+        // (Two lines of one hash take each other's place: shaped again, never mixed up.)
+        let same = |k: &Kept| *k.text == *text && k.style == style_bits;
+        if let Some(k) = now.get(&hash).filter(|k| same(k)) {
+            return k.line.clone();
+        }
+        let kept = last.remove(&hash).filter(same).unwrap_or_else(|| Kept {
+            text: text.into(),
+            style: style_bits,
+            line: Arc::new(fonts.shape(text, style)),
+        });
+        let line = kept.line.clone();
+        now.insert(hash, kept);
+        line
+    }
+
+    /// The frame is over: the lines it did not ask for are forgotten.
+    pub fn end_frame(&self) {
+        let mut frames = self.frames.borrow_mut();
+        let [now, last] = &mut *frames;
+        std::mem::swap(now, last);
+        now.clear();
+    }
+
+    /// How many lines are kept.
+    pub fn len(&self) -> usize {
+        self.frames.borrow().iter().map(HashMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl Fonts {
@@ -1526,6 +1604,45 @@ mod tests {
         let [a0, _, a1, _] = fonts.ink(&fonts.shape("HH", style)).unwrap();
         assert!((a0 - x0).abs() < 0.01 && a1 > x1 + 50.0);
         assert_eq!(fonts.ink(&fonts.shape(" ", style)), None);
+    }
+
+    #[test]
+    fn a_kept_line_is_shaped_once_and_forgotten_a_frame_after_its_last_use() {
+        let fonts = Fonts::nunito(&[Weight::REGULAR]);
+        let style = TextStyle {
+            size: 20.0,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        };
+        let lines = LineCache::new();
+        let first = lines.shape(&fonts, "12 ms", style);
+        assert_eq!(*first, fonts.shape("12 ms", style));
+        // Asked again in the frame, and in the next: the very line.
+        assert!(Arc::ptr_eq(&first, &lines.shape(&fonts, "12 ms", style)));
+        lines.end_frame();
+        assert!(Arc::ptr_eq(&first, &lines.shape(&fonts, "12 ms", style)));
+        // Other words, and the same at another size or tracking, are lines of their own.
+        let other = lines.shape(&fonts, "13 ms", style);
+        assert_eq!(*other, fonts.shape("13 ms", style));
+        let large = TextStyle {
+            size: 40.0,
+            ..style
+        };
+        assert_eq!(lines.shape(&fonts, "12 ms", large).width, 2.0 * first.width);
+        let tracked = TextStyle {
+            tracking: 0.1,
+            ..style
+        };
+        assert!(lines.shape(&fonts, "12 ms", tracked).width > first.width);
+        assert_eq!(lines.len(), 4);
+        // A frame that asks for one of them keeps it; the frame after has only that.
+        lines.end_frame();
+        assert_eq!(lines.len(), 4);
+        assert!(Arc::ptr_eq(&other, &lines.shape(&fonts, "13 ms", style)));
+        lines.end_frame();
+        assert_eq!(lines.len(), 1);
+        lines.end_frame();
+        assert!(lines.is_empty());
     }
 
     #[test]

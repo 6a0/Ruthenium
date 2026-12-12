@@ -12,6 +12,7 @@
 #include "clip.glsl"
 #include "grade.glsl"
 
+// A shape, as shape.vert describes its fields and hands it on.
 struct Shape {
     vec4 rect;
     vec4 fill;
@@ -21,8 +22,6 @@ struct Shape {
     vec4 clip;
     vec4 extra;
 };
-#define FRAME_ELEMENT Shape
-#include "frame.glsl"
 
 layout(push_constant) uniform Push {
     vec2 screen;
@@ -33,7 +32,13 @@ layout(push_constant) uniform Push {
     vec2 grade; // how the window shows the backdrop: its saturation and brightness
 } pc;
 
-layout(location = 0) flat in uint v_index;
+layout(location = 0) flat in vec4 v_rect;
+layout(location = 1) flat in vec4 v_fill;
+layout(location = 2) flat in vec4 v_params;
+layout(location = 3) flat in vec4 v_uv;
+layout(location = 4) flat in uvec4 v_tex;
+layout(location = 5) flat in vec4 v_clip;
+layout(location = 6) flat in vec4 v_extra;
 layout(location = 0) out vec4 o_color;
 
 // Signed distance to a rounded rectangle centred at the origin (negative inside).
@@ -43,7 +48,7 @@ float rounded_rect(vec2 p, vec2 half_size, float r) {
 }
 
 void main() {
-    Shape s = frame_data[v_index];
+    Shape s = Shape(v_rect, v_fill, v_params, v_uv, v_tex, v_clip, v_extra);
     vec2 p = gl_FragCoord.xy;
     vec2 centre = 0.5 * (s.rect.xy + s.rect.zw);
     vec2 half_size = 0.5 * (s.rect.zw - s.rect.xy);

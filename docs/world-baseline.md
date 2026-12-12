@@ -664,6 +664,25 @@ The vignette's 0.54 ms has no such cut: a tenth of its picture is clear, the res
 
 Checked by pictures of nine figures in six kinds of armour, four of them trimmed, an armour stand, a zombie and a skeleton in a frozen scene, and of a row of twenty mobs, a boat and a minecart: the same bytes as with the order as it was.
 
+### What the HUD's modules cost on the Intel GPU
+
+All forty modules on, in the space look, against the default four (Chat, Boss Bar, Player List, Scoreboard), the player standing with two effects, armour and a sword, 1920×1080, 15 s runs on 2026-12-12:
+
+| | Frame | GPU | Main thread |
+|---|---:|---:|---:|
+| as it was | +0.90 ms | +0.89 ms | +0.57 ms |
+| a slab's shape read once, by its corners | +0.40 ms | +0.37 ms | +0.53 ms |
+| and the words shaped only when they change | +0.40 ms | +0.37 ms | +0.08 ms |
+| all forty in the game's look | +0.22 ms | +0.21 ms | +0.06 ms |
+
+(Medians; the frame there waits for the GPU, so the main thread's saving shows only where it does not.)
+
+The slabs were three quarters of it. A slab is shaded by the shader of the menus' glass, which read the shape's 112 bytes from the frame's data for every pixel: on that GPU a pixel of a slab cost four times a pixel of the vignette. The vertex stage reads the shape now and hands it on as values that are the same over the whole shape. The pictures of the title screen and of Ruthenium Options over the world are the same bytes as before.
+
+The words were shaped twice a frame, once to measure them and once to draw them. They are kept from one frame to the next now (`LineCache`), and shaped when their text or size changes.
+
+What is left is close to what the pixels cost: the slabs cover a seventh of the screen and the words' quads an eighth, each blended over the world. Drawing each slab's rim with its fill, in one shape and not two, was tried and gained nothing that showed in the frame.
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).

@@ -92,6 +92,19 @@ impl ruthenium_mods::Measure for PreviewMeasure<'_> {
     }
 }
 
+/// As [`PreviewMeasure`] measures, for the HUD: its words are measured every frame, and
+/// shaped only when they change.
+struct HudMeasure<'a>(
+    &'a ruthenium_ui::text::Fonts,
+    &'a ruthenium_ui::text::LineCache,
+);
+
+impl ruthenium_mods::Measure for HudMeasure<'_> {
+    fn width(&self, text: &str) -> f32 {
+        self.1.shape(self.0, text, HubScreen::preview_style()).width
+    }
+}
+
 /// How near, in pixels, a dragged module's lines come to another's before they meet.
 const SNAP_PIXELS: f32 = 8.0;
 /// How much of the editor's card shows while modules are dragged, and how fast it fades.
@@ -289,6 +302,8 @@ pub(super) struct Mods {
     /// The space look's slabs and words: the modules', then the top layer's.
     space_shapes: [Vec<ruthenium_ui::modern::Shape>; 2],
     space_text: [TextList; 2],
+    /// The space look's words as they were shaped, from one frame to the next.
+    space_lines: ruthenium_ui::text::LineCache,
 }
 
 impl Mods {
@@ -338,6 +353,7 @@ impl Mods {
             effects_names: Vec::new(),
             space_shapes: [Vec::new(), Vec::new()],
             space_text: [TextList::new(), TextList::new()],
+            space_lines: ruthenium_ui::text::LineCache::new(),
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
@@ -2475,6 +2491,7 @@ impl Menu {
             nick_renamed,
             space_shapes,
             space_text,
+            space_lines,
             ..
         } = &mut self.mods;
         let effects: Vec<StatusEffect<'_>> = frame.as_ref().map_or_else(Vec::new, |f| {
@@ -2636,7 +2653,7 @@ impl Menu {
             super::Atlas::Ready { atlas, texture, .. } => Some((atlas, *texture)),
             _ => None,
         };
-        let nunito = PreviewMeasure(&self.fonts);
+        let nunito = HudMeasure(&self.fonts, space_lines);
         let space = (self.settings.settings.mods_space && glyphs.is_some())
             .then_some(&nunito as &dyn ruthenium_mods::Measure);
         let fonts = &self.fonts;
@@ -2648,9 +2665,17 @@ impl Menu {
                 editor.draw(layout, view.px, measure, space.is_some(), extras);
             }
             if let Some((atlas, _)) = glyphs {
-                space_layer(extras, view.px, fonts, atlas, space_shapes, space_text);
+                space_layer(
+                    extras,
+                    view.px,
+                    (fonts, space_lines),
+                    atlas,
+                    space_shapes,
+                    space_text,
+                );
             }
         });
+        space_lines.end_frame();
         let mut missing = Vec::new();
         if let Some((_, texture)) = glyphs {
             let [shapes, top_shapes] = &*space_shapes;
@@ -2717,11 +2742,12 @@ fn rgba(c: u32) -> [f32; 4] {
 
 /// The modules' slabs and words in the space look, laid out in `extras` in GUI units,
 /// as shapes and glyphs in window pixels (`px` to a GUI unit): the modules' into
-/// `shapes[0]` and `text[0]`, the top layer's into the others.
+/// `shapes[0]` and `text[0]`, the top layer's into the others. The words are shaped
+/// only if `lines` has not kept them from the frame before.
 fn space_layer(
     extras: &ruthenium_ui::hud::HudExtras,
     px: f32,
-    fonts: &ruthenium_ui::text::Fonts,
+    (fonts, lines): (&ruthenium_ui::text::Fonts, &ruthenium_ui::text::LineCache),
     atlas: &GlyphAtlas,
     shapes: &mut [Vec<ruthenium_ui::modern::Shape>; 2],
     text: &mut [TextList; 2],
@@ -2765,7 +2791,7 @@ fn space_layer(
             weight: Weight::SEMIBOLD,
             tracking: 0.0,
         };
-        let line = fonts.shape(&t.text, style);
+        let line = lines.shape(fonts, &t.text, style);
         let (x, y) = (t.x * px, (t.y + SPACE_BASELINE * t.scale) * px);
         let colour = rgba(t.color);
         if t.shadow {
@@ -2901,7 +2927,15 @@ mod tests {
         extras.space_text(format_args!("Ping"), 2.0, 10.0, 0xFFFF_FFFF, false);
         let mut shapes = [Vec::new(), Vec::new()];
         let mut text = [TextList::new(), TextList::new()];
-        space_layer(&extras, 2.0, &fonts, &atlas, &mut shapes, &mut text);
+        let lines = ruthenium_ui::text::LineCache::new();
+        space_layer(
+            &extras,
+            2.0,
+            (&fonts, &lines),
+            &atlas,
+            &mut shapes,
+            &mut text,
+        );
         // Each slab with its rim, in pixels, in its own layer.
         assert_eq!(shapes.each_ref().map(Vec::len), [2, 2]);
         assert_eq!(shapes[0][0].rect, [0.0, 0.0, 80.0, 20.0]);
@@ -2913,7 +2947,14 @@ mod tests {
         // Nothing on the top layer: all in the first.
         let mut extras = HudExtras::new();
         extras.slab(0.0, 0.0, 40.0, 10.0, 3.0, 0xA00C_0F1C);
-        space_layer(&extras, 2.0, &fonts, &atlas, &mut shapes, &mut text);
+        space_layer(
+            &extras,
+            2.0,
+            (&fonts, &lines),
+            &atlas,
+            &mut shapes,
+            &mut text,
+        );
         assert_eq!(shapes.each_ref().map(Vec::len), [2, 0]);
     }
 
