@@ -85,6 +85,34 @@ pub fn position_of(code: u16) -> f32 {
     f32::from(code) / POSITION_SCALE - POSITION_BIAS
 }
 
+/// Position codes in a sixteenth of a block, the grid models are drawn on.
+const SIXTEENTH: i32 = POSITION_SCALE as i32 / 16;
+/// How far from a code (in codes) a model's corner still counts as on it: what turning
+/// a model leaves in its numbers.
+const ON_CODE: f32 = 1.0 / 64.0;
+
+/// How many codes a model's corner is moved from the code it rounds to, to stay off a
+/// sixteenth it was drawn a hair away from. `within` is the corner in blocks from its
+/// block's corner.
+///
+/// A model sets a face a hair off a sixteenth so that it lies clear of what is on that
+/// sixteenth: the bars' edge strips are at 0.001 and 15.999, a thousandth of a sixteenth
+/// inside their block, over the top of the block below. A hair is less than half a
+/// code, so rounding alone would put the two in one plane, each showing through the
+/// other.
+pub fn hair(within: f32) -> i16 {
+    let codes = within * POSITION_SCALE;
+    let nearest = codes.round();
+    let off = codes - nearest;
+    if off.abs() <= ON_CODE || nearest as i32 % SIXTEENTH != 0 {
+        0
+    } else if off > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
 /// The code of a texture coordinate in texels of the atlas. `None` beyond 8191.875.
 pub fn uv_code(texels: f32) -> Option<u16> {
     let code = (texels * UV_SCALE).round();
@@ -150,6 +178,31 @@ mod tests {
         }
         let rotated = 0.5 + 0.5 * std::f32::consts::FRAC_1_SQRT_2;
         assert!((position_of(position_code(rotated).unwrap()) - rotated).abs() <= 1.0 / 4096.0);
+    }
+
+    #[test]
+    fn a_hair_off_a_sixteenth_is_kept_a_code_off_it() {
+        // The bars' edge strips: a thousandth of a sixteenth inside the block.
+        assert_eq!(hair(0.001 / 16.0), 1);
+        assert_eq!(hair(15.999 / 16.0), -1);
+        assert_eq!(hair(8.001 / 16.0), 1);
+        assert_eq!(hair(-0.001 / 16.0), -1);
+        // On a code, or as near as turning a model leaves it: nothing.
+        for sixteenth in -16..=32 {
+            assert_eq!(hair(sixteenth as f32 / 16.0), 0);
+        }
+        assert_eq!(hair(0.5 + 1.0e-6), 0);
+        assert_eq!(hair(1.0 - 1.0e-6), 0);
+        // What rounds to a code of its own keeps it: a hundredth of a sixteenth, and
+        // a corner a turned model puts between sixteenths.
+        assert_eq!(hair(0.01 / 16.0), 0);
+        assert_eq!(hair(0.5 + 0.5 * std::f32::consts::FRAC_1_SQRT_2), 0);
+        assert_eq!(hair(0.8 / 16.0), 0);
+        // The strip's code is the block face's and one more.
+        let face = position_code(6.0).unwrap();
+        let strip = position_code(6.0 + 0.001 / 16.0).unwrap();
+        assert_eq!(strip, face);
+        assert_eq!(strip.saturating_add_signed(hair(0.001 / 16.0)), face + 1);
     }
 
     #[test]

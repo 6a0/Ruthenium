@@ -31,7 +31,7 @@ use super::sort;
 use super::table::{BlockTable, ShapeKind, StateInfo, Tint, sticks_out};
 use super::tint::{BiomeColour, BiomeTints, TintScratch};
 use super::visibility::Connectivity;
-use crate::terrain_vertex::{Vertex, position_code, position_of, uv_code};
+use crate::terrain_vertex::{Vertex, hair, position_code, position_of, uv_code};
 
 /// The six directions' steps, by `Direction` ordinal: down, up, north, south, west,
 /// east.
@@ -487,11 +487,16 @@ impl Mesher {
                                 smooth::with_emission(lit.light[i], q.light_emission);
                             let mut position = [0u16; 3];
                             for a in 0..3 {
-                                let p = base[a] + q.positions[i][a];
-                                position[a] = position_code(p).unwrap_or_else(|| {
-                                    out.out_of_range += 1;
-                                    if p < 0.0 { 0 } else { u16::MAX }
-                                });
+                                let within = q.positions[i][a];
+                                let p = base[a] + within;
+                                position[a] = match position_code(p) {
+                                    // (A face a hair off a sixteenth stays off it.)
+                                    Some(c) => c.saturating_add_signed(hair(within)),
+                                    None => {
+                                        out.out_of_range += 1;
+                                        if p < 0.0 { 0 } else { u16::MAX }
+                                    }
+                                };
                                 let p = position_of(position[a]);
                                 min[a] = min[a].min(p);
                                 max[a] = max[a].max(p);
@@ -826,6 +831,36 @@ mod tests {
         // of them.
         assert_eq!(culled, [([153, 153, 153, 255], 0, 240); 4]);
         assert_eq!(culled, side(9.875));
+    }
+
+    #[test]
+    fn a_face_a_hair_inside_its_block_stays_clear_of_the_block_beside_it() {
+        // Bars between two blocks of stone: their edge strips are a thousandth of a
+        // sixteenth from the stone's faces, less than a position's code can say.
+        let mut world = World::new(&[(0, 0)]);
+        world.set(5, 5, 5, testing::stone());
+        world.set(5, 6, 5, testing::strips());
+        world.set(5, 7, 5, testing::stone());
+        let m = mesh(&mut world, [0, 0, 0]);
+        let heights = |facing_up: bool| {
+            let mut ys: Vec<f32> = quads(&m)
+                .iter()
+                .filter(|q| facing(q) == Some(if facing_up { 1 } else { 0 }))
+                .map(|q| {
+                    let c = corners(q);
+                    assert!(c.iter().all(|p| p[1] == c[0][1]));
+                    c[0][1]
+                })
+                .collect();
+            ys.sort_by(f32::total_cmp);
+            ys
+        };
+        let code = 1.0 / 2048.0;
+        // Looking up: the lower stone's top, then each strip a code inside the bars'
+        // block. Looking down: the lower stone's bottom, the strips, the upper stone's
+        // bottom.
+        assert_eq!(heights(true), [6.0, 6.0 + code, 7.0 - code, 8.0]);
+        assert_eq!(heights(false), [5.0, 6.0 + code, 7.0 - code, 7.0]);
     }
 
     #[test]

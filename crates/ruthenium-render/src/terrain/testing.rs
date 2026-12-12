@@ -104,6 +104,12 @@ pub(crate) fn cap() -> u32 {
     state("minecraft:chorus_flower", &[])
 }
 
+/// Two flat strips a hair inside the bottom and the top of their block, seen from both
+/// sides, as the edges of bars are.
+pub(crate) fn strips() -> u32 {
+    state("minecraft:iron_bars", &[])
+}
+
 /// A cube that gives off light 15.
 pub(crate) fn glowstone() -> u32 {
     state("minecraft:glowstone", &[])
@@ -226,6 +232,13 @@ fn cap_model(cullface: &str) -> String {
     )
 }
 
+/// The bars' edge strips (`iron_bars_side`): at 0.001 and 15.999.
+const STRIPS: &str = r##"{"ambientocclusion": false, "textures": {"t": "block/a"}, "elements": [
+    {"from": [7, 0.001, 0], "to": [9, 0.001, 7],
+     "faces": {"down": {"texture": "#t"}, "up": {"texture": "#t"}}},
+    {"from": [7, 15.999, 0], "to": [9, 15.999, 7],
+     "faces": {"down": {"texture": "#t"}, "up": {"texture": "#t"}}}]}"##;
+
 /// A table of nothing but these states, face shapes and fluids: no state has a model.
 pub(crate) fn bare_table(
     states: Vec<super::table::StateInfo>,
@@ -270,6 +283,7 @@ pub(crate) fn table() -> Arc<BlockTable> {
     block("tall_grass", "cross", CROSS.into());
     block("chorus_plant", "cap_up", cap_model(r#", "cullface": "up""#));
     block("chorus_flower", "cap", cap_model(""));
+    block("iron_bars", "strips", STRIPS.into());
     let atlas = atlas();
     let models = BlockModels::bake(&files, &atlas);
 
@@ -367,6 +381,7 @@ pub(crate) fn table() -> Arc<BlockTable> {
         (tall_grass(true), [0; 6], false),
         (cap_culled_up(), [0; 6], false),
         (cap(), [0; 6], false),
+        (strips(), [0; 6], false),
     ] {
         let r = &mut render.states[id as usize];
         r.flags = StateRender::MODEL;
