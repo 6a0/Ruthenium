@@ -847,30 +847,52 @@ impl ModelSet {
         mut moves: impl FnMut(&str, &mut Moved) -> bool,
         mut each: impl FnMut(&Part, Affine),
     ) {
-        /// As many parts as are placed without asking for memory.
+        /// As many parts as are placed on the stack without zero-initializing 1.6 KiB of
+        /// `Option<Affine>` on every call.
         const FEW: usize = 32;
         let parts = &self.models[index];
-        // None for those not shown.
-        let mut few = [None; FEW];
-        let mut many = Vec::new();
-        let placed: &mut [Option<Affine>] = if parts.len() <= FEW {
-            &mut few[..parts.len()]
-        } else {
-            many.resize(parts.len(), None);
-            &mut many
-        };
+        if parts.len() <= FEW {
+            let mut few = [const { std::mem::MaybeUninit::<Affine>::uninit() }; FEW];
+            let mut present = 0u32;
+            for (i, part) in parts.iter().enumerate() {
+                if !wanted(part) {
+                    continue;
+                }
+                let mut moved = Moved::of(part);
+                let shown = moves(&part.name, &mut moved);
+                if !shown {
+                    continue;
+                }
+                let parent = match part.parent {
+                    None => Affine::IDENTITY,
+                    Some(p) if (present & (1u32 << p)) != 0 => {
+                        // SAFETY: bit `p` is set only after `few[p].write(...)`.
+                        unsafe { few[p].assume_init() }
+                    }
+                    Some(_) => continue,
+                };
+                let transform = moved.on(parent);
+                few[i].write(transform);
+                present |= 1u32 << i;
+                if !moved.skip_draw {
+                    each(part, transform);
+                }
+            }
+            return;
+        }
+        let mut many = vec![None; parts.len()];
         for (i, part) in parts.iter().enumerate() {
             if !wanted(part) {
                 continue;
             }
             let mut moved = Moved::of(part);
             let shown = moves(&part.name, &mut moved);
-            let parent = part.parent.map_or(Some(Affine::IDENTITY), |p| placed[p]);
+            let parent = part.parent.map_or(Some(Affine::IDENTITY), |p| many[p]);
             let Some(parent) = parent.filter(|_| shown) else {
                 continue;
             };
             let transform = moved.on(parent);
-            placed[i] = Some(transform);
+            many[i] = Some(transform);
             if !moved.skip_draw {
                 each(part, transform);
             }

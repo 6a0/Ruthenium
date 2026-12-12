@@ -287,6 +287,9 @@ pub struct FrameLoop {
     timeline: vk::Semaphore,
     /// Number of the last frame begun.
     frame: u64,
+    /// Highest timeline value already proven complete on the GPU, avoiding redundant
+    /// `vkWaitSemaphores` / `vkGetSemaphoreCounterValue` calls in the same frame.
+    known_completed: std::cell::Cell<u64>,
     query_pool: vk::QueryPool,
     swapchain: Option<Swapchain>,
     /// The last frame that drew to the swapchain, and the images acquired from it.
@@ -372,6 +375,7 @@ impl FrameLoop {
             gpu,
             timeline,
             frame: 0,
+            known_completed: std::cell::Cell::new(0),
             query_pool,
             swapchain: None,
             drawn_frame: 0,
@@ -503,9 +507,17 @@ impl FrameLoop {
 
     /// Number of the last frame the GPU has finished.
     pub fn completed(&self) -> Result<u64, Error> {
+        let known = self.known_completed.get();
+        if known >= self.frame {
+            return Ok(known);
+        }
         // SAFETY: live timeline semaphore.
-        unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
-            .ctx("vkGetSemaphoreCounterValue")
+        let value = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }
+            .ctx("vkGetSemaphoreCounterValue")?;
+        if value > known {
+            self.known_completed.set(value);
+        }
+        Ok(value)
     }
 
     /// Blocks until at most `frames_ahead` submitted frames are unfinished on the GPU. The
@@ -555,6 +567,9 @@ impl FrameLoop {
 
     /// Waits at most `timeout` for the timeline to reach `value`; whether it did.
     fn wait_timeline_for(&self, value: u64, timeout: Duration) -> Result<bool, Error> {
+        if value <= self.known_completed.get() {
+            return Ok(true);
+        }
         let semaphores = [self.timeline];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
@@ -563,14 +578,17 @@ impl FrameLoop {
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         // SAFETY: live timeline semaphore; every waited value has been submitted.
         match unsafe { self.gpu.device.wait_semaphores(&info, nanos) } {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.known_completed.set(self.known_completed.get().max(value));
+                Ok(true)
+            }
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(e) => Err(e).ctx("vkWaitSemaphores"),
         }
     }
 
     fn wait_timeline(&self, value: u64) -> Result<(), Error> {
-        if value == 0 {
+        if value <= self.known_completed.get() {
             return Ok(());
         }
         let semaphores = [self.timeline];
@@ -579,7 +597,9 @@ impl FrameLoop {
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: live timeline semaphore; every waited value has been submitted.
-        unsafe { self.gpu.device.wait_semaphores(&info, u64::MAX) }.ctx("vkWaitSemaphores")
+        unsafe { self.gpu.device.wait_semaphores(&info, u64::MAX) }.ctx("vkWaitSemaphores")?;
+        self.known_completed.set(self.known_completed.get().max(value));
+        Ok(())
     }
 
     /// Starts recording the next frame. Waits until its slot's previous frame is done
@@ -627,7 +647,20 @@ impl FrameLoop {
             }
             if !self.query_pool.is_null() {
                 let q = QUERIES_PER_SLOT * slot_index as u32;
-                d.cmd_reset_query_pool(cmd, self.query_pool, q, QUERIES_PER_SLOT);
+                let reset_count = if self.zone_stats.is_some() {
+                    QUERIES_PER_SLOT
+                } else {
+                    #[cfg(feature = "tracy")]
+                    let count = if self.tracy.is_some() {
+                        QUERIES_PER_SLOT
+                    } else {
+                        2
+                    };
+                    #[cfg(not(feature = "tracy"))]
+                    let count = 2;
+                    count
+                };
+                d.cmd_reset_query_pool(cmd, self.query_pool, q, reset_count);
                 self.gpu.cmd_write_timestamp2(
                     cmd,
                     vk::PipelineStageFlags2::TOP_OF_PIPE,

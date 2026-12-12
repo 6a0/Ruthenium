@@ -15,7 +15,6 @@ use ruthenium_gpu::{
     TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput, vk,
 };
 use ruthenium_javamath::mth;
-use ruthenium_shaders::interface::SKY;
 
 use crate::Made;
 use crate::atmosphere::fog_line;
@@ -616,25 +615,27 @@ pub(crate) struct SkyRenderer {
     draws: Vec<Draw>,
 }
 
-/// Bytes of the sky's push constants.
-pub(crate) const SKY_PUSH_BYTES: usize = 60;
-/// Where they are, in bytes: two words the vertex stage reads (the word offset of the
-/// draw's record, and that the draw is a real one), then what every fragment reads:
-/// the kind of draw, its texture, its colour, the fog's colour and where the sky's fog
-/// is complete, the sampler, and one over that end as the scale of a fog line
-/// ([`fog_line`]). `sky.frag` declares the same block.
-pub(crate) const PUSH_KIND: usize = 8;
-pub(crate) const PUSH_TEXTURE: usize = 12;
-pub(crate) const PUSH_COLOUR: usize = 16;
-pub(crate) const PUSH_FOG_COLOUR: usize = 32;
-pub(crate) const PUSH_FOG_END: usize = 48;
-pub(crate) const PUSH_SAMPLER: usize = 52;
-pub(crate) const PUSH_FOG_SCALE: usize = 56;
+/// Bytes of the sky's push constants: `mat4 transform` followed by `enabled`, `kind`,
+/// `texture`, `sampler_id`, `color`, `fog_color`, `fog_end`, and `fog_scale`.
+pub(crate) const SKY_PUSH_BYTES: usize = 120;
+pub(crate) const PUSH_ENABLED: usize = 64;
+pub(crate) const PUSH_KIND: usize = 68;
+pub(crate) const PUSH_TEXTURE: usize = 72;
+pub(crate) const PUSH_SAMPLER: usize = 76;
+pub(crate) const PUSH_COLOUR: usize = 80;
+pub(crate) const PUSH_FOG_COLOUR: usize = 96;
+pub(crate) const PUSH_FOG_END: usize = 112;
+pub(crate) const PUSH_FOG_SCALE: usize = 116;
 
-/// The sky's push constants for one draw whose record is at `record`.
-fn sky_push_of(record: u32, draw: &Draw, fog: [f32; 4], fog_end: f32) -> [u8; SKY_PUSH_BYTES] {
+/// The sky's push constants for one draw with its combined `transform`.
+fn sky_push_of(
+    transform: &[f32; 16],
+    draw: &Draw,
+    fog: [f32; 4],
+    fog_end: f32,
+) -> [u8; SKY_PUSH_BYTES] {
     sky_push(
-        record,
+        transform,
         draw.kind,
         draw.texture,
         draw.sampler,
@@ -645,7 +646,7 @@ fn sky_push_of(record: u32, draw: &Draw, fog: [f32; 4], fog_end: f32) -> [u8; SK
 }
 
 pub(crate) fn sky_push(
-    record: u32,
+    transform: &[f32; 16],
     kind: u32,
     texture: TextureId,
     sampler: SamplerId,
@@ -655,16 +656,18 @@ pub(crate) fn sky_push(
 ) -> [u8; SKY_PUSH_BYTES] {
     let mut push = [0u8; SKY_PUSH_BYTES];
     let mut put = |at: usize, word: [u8; 4]| push[at..at + 4].copy_from_slice(&word);
-    put(0, record.to_ne_bytes());
-    put(4, 1u32.to_ne_bytes());
+    for (i, c) in transform.iter().enumerate() {
+        put(i * 4, c.to_ne_bytes());
+    }
+    put(PUSH_ENABLED, 1u32.to_ne_bytes());
     put(PUSH_KIND, kind.to_ne_bytes());
     put(PUSH_TEXTURE, texture.index().to_ne_bytes());
+    put(PUSH_SAMPLER, sampler.index().to_ne_bytes());
     for i in 0..4 {
         put(PUSH_COLOUR + i * 4, colour[i].to_ne_bytes());
         put(PUSH_FOG_COLOUR + i * 4, fog[i].to_ne_bytes());
     }
     put(PUSH_FOG_END, fog_end.to_ne_bytes());
-    put(PUSH_SAMPLER, sampler.index().to_ne_bytes());
     // The fog towards the dome's rim: from none at the camera to all at its end.
     put(PUSH_FOG_SCALE, fog_line([0.0, fog_end])[0].to_ne_bytes());
     push
@@ -853,21 +856,16 @@ impl SkyRenderer {
             ]
         };
         // SAFETY: the vertex buffer's copy can be read (`ready`), and every draw reads
-        // vertices inside what was copied; each record is written just before the draw
-        // that reads it; the textures are of the table and have arrived (`plan`).
+        // vertices inside what was copied; the textures are of the table and have arrived
+        // (`plan`).
+        let _ = frame_data;
         unsafe {
             pass.bind_vertex_buffer(range.buffer, range.offset);
             for d in &self.draws {
-                let Some((record, bytes)) = frame_data.alloc(SKY.words(), 4) else {
-                    return;
-                };
                 let transform = after(&view.view_projection, &d.model);
-                for (i, c) in transform.iter().enumerate() {
-                    bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_ne_bytes());
-                }
                 pass.draw_vertices(
                     pipelines[d.blend].index(),
-                    &sky_push_of(record, d, fog, fog_end),
+                    &sky_push_of(&transform, d, fog, fog_end),
                     d.piece.first,
                     d.piece.count,
                 );
@@ -1331,9 +1329,10 @@ mod tests {
         }
         assert_eq!(SkyOrder::default(), SkyOrder::Late);
         assert_eq!(SkyOrder::parse("never"), None);
-        // The push constants, where sky.frag's block has them.
+        // The push constants, where sky.vert and sky.frag declare them.
+        let m: [f32; 16] = std::array::from_fn(|i| i as f32 + 1.0);
         let push = sky_push(
-            7,
+            &m,
             TEXTURED,
             TextureId::MISSING,
             SamplerId::NearestRepeat,
@@ -1341,21 +1340,24 @@ mod tests {
             [0.5, 0.6, 0.7, 0.8],
             192.0,
         );
-        assert_eq!(push.len(), 60);
-        assert_eq!(push[..8], [7, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(push[8..12], TEXTURED.to_ne_bytes());
-        assert_eq!(push[12..16], TextureId::MISSING.index().to_ne_bytes());
+        assert_eq!(push.len(), 120);
         let float = |at: usize| f32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
+        for (i, &v) in m.iter().enumerate() {
+            assert_eq!(float(i * 4), v);
+        }
+        assert_eq!(push[64..68], 1u32.to_ne_bytes());
+        assert_eq!(push[68..72], TEXTURED.to_ne_bytes());
+        assert_eq!(push[72..76], TextureId::MISSING.index().to_ne_bytes());
+        assert_eq!(push[76..80], SamplerId::NearestRepeat.index().to_ne_bytes());
         assert_eq!(
-            [float(16), float(20), float(24), float(28)],
+            [float(80), float(84), float(88), float(92)],
             [0.1, 0.2, 0.3, 0.4]
         );
         assert_eq!(
-            [float(32), float(36), float(40), float(44)],
+            [float(96), float(100), float(104), float(108)],
             [0.5, 0.6, 0.7, 0.8]
         );
-        assert_eq!(float(48), 192.0);
-        assert_eq!(push[52..56], SamplerId::NearestRepeat.index().to_ne_bytes());
-        assert_eq!(float(56), 1.0 / 192.0);
+        assert_eq!(float(112), 192.0);
+        assert_eq!(float(116), 1.0 / 192.0);
     }
 }

@@ -11,10 +11,10 @@
 #include "world.glsl"
 
 layout(push_constant) uniform Push {
-    uint world;   // word offset of the frame's WORLD record
-    uint texture; // uniform font page TextureId for this glyph run
-    uint glyphs;  // of the first GLYPH record
-    uint signs;   // of the first SIGN record; 0: draw nothing (the start-up warm-up)
+    uint lightmap; // lightmap TextureId (avoids WORLD SSBO reads)
+    uint texture;  // uniform font page TextureId for this glyph run
+    uint glyphs;   // of the first GLYPH record
+    uint signs;    // of the first SIGN record; 0: draw nothing (the start-up warm-up)
     vec4 fog_color;
     vec2 fog_environmental;
     vec2 fog_render_distance;
@@ -26,6 +26,8 @@ layout(location = 1) out vec4 v_uv_fog;
 
 // How far inside the edge of its texels a glyph's picture is sampled, in texels.
 const float INSIDE = 0.01;
+// Inverse of GlyphPages::PAGE (always 512x512).
+const float INV_PAGE = 1.0 / 512.0;
 // The bit of a sign's light that says it is drawn in none.
 const uint UNLIT = 0x80000000u;
 
@@ -75,16 +77,14 @@ void main() {
     uint size = glyph_size(glyph);
     vec2 from = vec2(texels & 0xFFFFu, texels >> 16u);
     vec2 to = from + vec2(size & 0xFFFFu, size >> 16u);
-    vec2 page = vec2(textureSize(
-        sampler2D(u_textures[pc.texture], u_samplers[SAMPLER_NEAREST_CLAMP]), 0));
-    vec2 uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) / page;
+    vec2 uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) * INV_PAGE;
 
     uint packed_light = sign_light(sign);
     vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
     // What is seen through walls is drawn as it is.
     vec4 lit = (packed_light & UNLIT) != 0u ? vec4(1.0) : textureLod(
-        sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
+        sampler2D(u_textures[pc.lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
     v_color = unpackUnorm4x8(colour) * lit;
     v_uv_fog = vec4(uv, length(position), max(length(position.xz), abs(position.y)));

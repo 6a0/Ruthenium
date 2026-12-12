@@ -1062,6 +1062,11 @@ pub(crate) struct WorldRenderer {
     /// The block entities of the sections that have some, as last meshed.
     block_entities: HashMap<SectionKey, Box<SectionEntities>>,
     visible: Vec<Visible>,
+    /// Unsorted culling scratch and compact sort keys for [`Self::draw`], avoiding
+    /// in-place shuffling of 168-byte [`Visible`] structs during sorting.
+    visible_raw: Vec<Visible>,
+    visible_keys: Vec<(i64, u32, i64, u32, u32)>,
+    translucent_keys: Vec<(std::cmp::Reverse<i64>, [i32; 3], u32)>,
     /// Scratch of [`Self::draw`]: the visible sections whose translucent quads are to
     /// be sorted again, with their distance.
     unsorted: Vec<(i64, SectionKey)>,
@@ -1399,6 +1404,9 @@ impl WorldRenderer {
             removed: Vec::new(),
             block_entities: HashMap::new(),
             visible: Vec::new(),
+            visible_raw: Vec::new(),
+            visible_keys: Vec::new(),
+            translucent_keys: Vec::new(),
             unsorted: Vec::new(),
             drawn: None,
             translucent_order: Vec::new(),
@@ -2106,7 +2114,11 @@ impl WorldRenderer {
                 .max(p.since.elapsed().as_secs_f32() * 1e3);
             self.note_latency(p.urgent, p.first, p.known, frame);
             let key = p.stamp.section;
-            if let Some(old) = self.tracker.install(p.stamp, Some(mesh)) {
+            let bounds = mesh.bounds;
+            if let Some(old) = self
+                .tracker
+                .install_with_bounds(p.stamp, Some(mesh), bounds)
+            {
                 // Frames up to the one before this may have drawn it.
                 retire(&mut self.pool, &old, Users::until_frame(frame));
             }
@@ -2482,6 +2494,7 @@ impl WorldRenderer {
     ) {
         profiling::scope!("world_draw");
         self.visible.clear();
+        self.visible_raw.clear();
         self.unsorted.clear();
         self.drawn = None;
         self.tested = None;
@@ -2503,80 +2516,94 @@ impl WorldRenderer {
         // The solid and cutout quads in view, and those of them in sections whose
         // boxes were hidden.
         let (mut all_quads, mut hidden_quads) = (0u64, 0u64);
-        let mut tested = 0;
         let now = Instant::now();
         let fade_ms = self.fade_ms;
         let camera = self.camera;
-        for (key, mesh, since) in self.tracker.meshes_since() {
-            tested += 1;
-            let origin = [
-                (key[0] << 4) - view.block[0],
-                (key[1] << 4) - view.block[1],
-                (key[2] << 4) - view.block[2],
-            ];
-            let corner = |c: [f32; 3]| std::array::from_fn(|i| origin[i] as f32 + c[i]);
-            if !view.sees(corner(mesh.bounds[0]), corner(mesh.bounds[1])) {
-                continue;
-            }
-            // From the camera to the section's middle, in blocks.
-            let distance = origin
-                .iter()
-                .map(|c| i64::from(c + 8) * i64::from(c + 8))
-                .sum();
-            // The camera from the section's corner, in blocks.
-            let eye = std::array::from_fn(|i| view.eye[i] - origin[i] as f32);
-            let shown = if self.face_culling {
-                facing::shown(&mesh.facings.planes, eye)
-            } else {
-                0b11_1111
-            };
-            if let Some(t) = &mesh.translucent
-                && self.translucent
-                && !t.sorting
-                && sort::needs_sort(camera, key, t.sorted_at, t.sorted_from)
-            {
-                self.unsorted.push((distance, key));
-            }
-            // A section the camera is in or at is seen; another is as its box was
-            // when last drawn, and seen if it never was.
-            let near = (0..3).all(|i| {
-                eye[i] >= mesh.bounds[0][i] - OCCLUSION_NEAR
-                    && eye[i] <= mesh.bounds[1][i] + OCCLUSION_NEAR
-            });
-            let hidden = testing != Testing::No && !near && self.occluding.hidden(mesh.handle);
-            let quads = u64::from(mesh.solid_quads + mesh.cutout_quads);
-            all_quads += quads;
-            if hidden {
-                hidden_quads += quads;
-            }
-            self.visible.push(Visible {
-                distance,
-                origin,
-                visibility: visibility(now, since, fade_ms),
-                bounds: mesh.bounds,
-                buffer: mesh.buffer,
-                page: mesh.page,
-                first_vertex: mesh.first_vertex,
-                solid_quads: mesh.solid_quads,
-                cutout_quads: mesh.cutout_quads,
-                solid: mesh.facings.solid,
-                cutout: mesh.facings.cutout,
-                shown,
-                translucent: mesh
-                    .translucent
-                    .as_ref()
-                    .map(|t| (t.index_count, t.indices)),
-                slot: mesh.handle.slot(),
-                generation: mesh.handle.generation(),
-                first: testing != Testing::Hide || !hidden,
-                boxed: testing != Testing::No
-                    && !near
-                    && (hidden
-                        || self
-                            .occluding
-                            .turn(mesh.handle.slot(), rounds_apart(&mesh.bounds, eye))),
-            });
-        }
+        let face_culling = self.face_culling;
+        let can_sort = self.translucent && self.sorts_out + self.sorted.len() < MAX_SORTS;
+        let visible_raw = &mut self.visible_raw;
+        let unsorted = &mut self.unsorted;
+        let occluding = &mut self.occluding;
+        let tested = self.tracker.for_each_shown_in_view(
+            |key, bounds| {
+                let ox = ((key[0] << 4) - view.block[0]) as f32;
+                let oy = ((key[1] << 4) - view.block[1]) as f32;
+                let oz = ((key[2] << 4) - view.block[2]) as f32;
+                view.sees(
+                    [ox + bounds[0][0], oy + bounds[0][1], oz + bounds[0][2]],
+                    [ox + bounds[1][0], oy + bounds[1][1], oz + bounds[1][2]],
+                )
+            },
+            |key, mesh, since| {
+                let origin = [
+                    (key[0] << 4) - view.block[0],
+                    (key[1] << 4) - view.block[1],
+                    (key[2] << 4) - view.block[2],
+                ];
+                // From the camera to the section's middle, in blocks.
+                let dx = i64::from(origin[0] + 8);
+                let dy = i64::from(origin[1] + 8);
+                let dz = i64::from(origin[2] + 8);
+                let distance = dx * dx + dy * dy + dz * dz;
+                // The camera from the section's corner, in blocks.
+                let eye = [
+                    view.eye[0] - origin[0] as f32,
+                    view.eye[1] - origin[1] as f32,
+                    view.eye[2] - origin[2] as f32,
+                ];
+                let shown = if face_culling {
+                    facing::shown(&mesh.facings.planes, eye)
+                } else {
+                    0b11_1111
+                };
+                if can_sort
+                    && let Some(t) = &mesh.translucent
+                    && !t.sorting
+                    && sort::needs_sort(camera, key, t.sorted_at, t.sorted_from)
+                {
+                    unsorted.push((distance, key));
+                }
+                // A section the camera is in or at is seen; another is as its box was
+                // when last drawn, and seen if it never was.
+                let near = eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
+                    && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
+                    && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
+                    && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
+                    && eye[2] >= mesh.bounds[0][2] - OCCLUSION_NEAR
+                    && eye[2] <= mesh.bounds[1][2] + OCCLUSION_NEAR;
+                let hidden = testing != Testing::No && !near && occluding.hidden(mesh.handle);
+                let quads = u64::from(mesh.solid_quads + mesh.cutout_quads);
+                all_quads += quads;
+                if hidden {
+                    hidden_quads += quads;
+                }
+                visible_raw.push(Visible {
+                    distance,
+                    origin,
+                    visibility: visibility(now, since, fade_ms),
+                    bounds: mesh.bounds,
+                    buffer: mesh.buffer,
+                    page: mesh.page,
+                    first_vertex: mesh.first_vertex,
+                    solid_quads: mesh.solid_quads,
+                    cutout_quads: mesh.cutout_quads,
+                    solid: mesh.facings.solid,
+                    cutout: mesh.facings.cutout,
+                    shown,
+                    translucent: mesh
+                        .translucent
+                        .as_ref()
+                        .map(|t| (t.index_count, t.indices)),
+                    slot: mesh.handle.slot(),
+                    generation: mesh.handle.generation(),
+                    first: testing != Testing::Hide || !hidden,
+                    boxed: testing != Testing::No
+                        && !near
+                        && (hidden
+                            || occluding.turn(mesh.handle.slot(), rounds_apart(&mesh.bounds, eye))),
+                });
+            },
+        );
         // The sections in view whose translucent quads are in an order made for
         // another place: the nearest are sorted again first.
         if !self.unsorted.is_empty() {
@@ -2617,27 +2644,47 @@ impl WorldRenderer {
         self.stats.calls = 0;
         self.stats.binds = 0;
         self.stats.occluding = false;
+        // Sort compact keys instead of shuffling 168-byte `Visible` structs in place.
+        self.visible_keys.clear();
         match self.draws {
             // Nearest first: what is behind fails the depth test before it is shaded.
-            TerrainDraws::Direct => self
-                .visible
-                .sort_unstable_by_key(|v| (v.distance, v.page, v.first_vertex)),
+            TerrainDraws::Direct => {
+                self.visible_keys.extend(
+                    self.visible_raw
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (v.distance, v.page, 0, v.first_vertex, i as u32)),
+                );
+            }
             // A page at a time, the page with the nearest section first, and nearest
             // first within a page.
             TerrainDraws::Paged | TerrainDraws::Indirect => {
                 let nearest = &mut self.page_order;
                 nearest.clear();
-                for v in &self.visible {
+                for v in &self.visible_raw {
                     let page = v.page as usize;
                     if nearest.len() <= page {
                         nearest.resize(page + 1, i64::MAX);
                     }
                     nearest[page] = nearest[page].min(v.distance);
                 }
-                self.visible.sort_unstable_by_key(|v| {
-                    (nearest[v.page as usize], v.page, v.distance, v.first_vertex)
-                });
+                self.visible_keys.extend(
+                    self.visible_raw.iter().enumerate().map(|(i, v)| {
+                        (
+                            nearest[v.page as usize],
+                            v.page,
+                            v.distance,
+                            v.first_vertex,
+                            i as u32,
+                        )
+                    }),
+                );
             }
+        }
+        self.visible_keys.sort_unstable();
+        self.visible.reserve(self.visible_keys.len());
+        for &(_, _, _, _, i) in &self.visible_keys {
+            self.visible.push(self.visible_raw[i as usize]);
         }
         let (Some(lightmap), Some(indices)) = (self.lightmap, self.pool.resolve(self.indices))
         else {
@@ -3078,15 +3125,20 @@ impl WorldRenderer {
     /// they are drawn in: farthest first. `false` if there are none.
     fn order_translucent(&mut self, count: usize) -> bool {
         let visible = &self.visible[..count];
-        self.translucent_order.clear();
-        self.translucent_order
-            .extend((0..count as u32).filter(|&i| visible[i as usize].translucent.is_some()));
+        self.translucent_keys.clear();
+        self.translucent_keys.extend(
+            visible
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.translucent.is_some())
+                .map(|(i, v)| (std::cmp::Reverse(v.distance), v.origin, i as u32)),
+        );
         // Farthest first. Two sections as far are told apart by where they are, not by
         // where their meshes happen to be in memory: the same picture every run.
-        self.translucent_order.sort_unstable_by_key(|&i| {
-            let v = &visible[i as usize];
-            (std::cmp::Reverse(v.distance), v.origin)
-        });
+        self.translucent_keys.sort_unstable();
+        self.translucent_order.clear();
+        self.translucent_order
+            .extend(self.translucent_keys.iter().map(|&(_, _, i)| i));
         self.stats.translucent_sections = self.translucent_order.len() as u32;
         !self.translucent_order.is_empty()
     }

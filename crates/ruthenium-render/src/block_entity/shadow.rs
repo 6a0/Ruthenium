@@ -54,7 +54,7 @@ pub(crate) fn pieces(
     radius: f32,
     power: f32,
     ambient: f32,
-    ground: impl Fn([i32; 3]) -> Option<Ground>,
+    mut ground: impl FnMut([i32; 3]) -> Option<Ground>,
     out: &mut Vec<Piece>,
 ) {
     // (Neither holds for what is not a number.)
@@ -113,7 +113,7 @@ mod tests {
         at: [f64; 3],
         radius: f32,
         power: f32,
-        ground: impl Fn([i32; 3]) -> Option<Ground>,
+        ground: impl FnMut([i32; 3]) -> Option<Ground>,
     ) -> Vec<Piece> {
         let mut out = Vec::new();
         pieces(at, radius, power, 0.0, ground, &mut out);

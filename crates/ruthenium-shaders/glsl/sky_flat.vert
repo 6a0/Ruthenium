@@ -5,11 +5,17 @@
 // pixel covered by opaque terrain.
 
 #include "push.glsl"
-#include "world.glsl"
 
 layout(push_constant) uniform Push {
-    uint sky;     // word offset of the draw's SKY record
-    uint enabled; // 0: draw nothing (the start-up warm-up, with zeroed push constants)
+    mat4 transform; // view-projection times the piece's model matrix
+    uint enabled;   // 0: draw nothing (the start-up warm-up, with zeroed push constants)
+    uint kind;
+    uint texture;
+    uint sampler_id;
+    vec4 color;
+    vec4 fog_color;
+    float fog_end;
+    float fog_scale;
 } pc;
 
 layout(location = 0) in vec3 a_position;
@@ -25,7 +31,7 @@ void main() {
         v_fog = vec2(0.0);
         return;
     }
-    gl_Position = sky_transform(pc.sky) * vec4(a_position, 1.0);
+    gl_Position = pc.transform * vec4(a_position, 1.0);
     gl_Position.z = 0.0;
     if (abs(gl_Position.w) < 1e-5) {
         gl_Position.w = -1e-5;

@@ -2135,7 +2135,7 @@ impl BlockEntityRenderer {
             .item_model
             .as_deref()
             .filter(|_| !stack.is_empty())?;
-        let local_time = self.current_local_time();
+        let local_time = self.local_time;
         let items = self.items.take()?;
         let has = |name: &str, _ignore_default: bool| has_component(stack, name);
         let held = held(stack, UNHELD, ItemContext::Ground, &has, local_time);
@@ -2239,10 +2239,11 @@ impl BlockEntityRenderer {
         if !self.show_shadows || self.shadow_picture.is_none() {
             return;
         }
+        let mut probes = terrain.probe_cache();
         let ground = |pos: [i32; 3]| {
-            let below = terrain.probe([pos[0], pos[1] - 1, pos[2]])?;
+            let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
             let bounds = table.shadow_ground(u32::from(below.block))?;
-            let over = terrain.probe(pos)?;
+            let over = probes.probe(pos)?;
             let sky = i32::from(over.sky_light) - seen.sky_darken;
             Some(Ground {
                 bounds,

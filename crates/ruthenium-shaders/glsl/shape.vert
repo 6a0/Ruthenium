@@ -51,9 +51,23 @@ void main() {
         return;
     }
     Shape s = frame_data[pc.first + gl_InstanceIndex];
+    // One pixel of margin for the anti-aliased edge, clipped against the active clip rect
+    // so scrolled-out or transparent list rows emit degenerate triangles (zero fragments).
+    vec2 lo = max(s.rect.xy - 1.0, floor(s.clip.xy));
+    vec2 hi = min(s.rect.zw + 1.0, ceil(s.clip.zw));
+    if (s.extra.x <= 0.0 || lo.x >= hi.x || lo.y >= hi.y) {
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        v_rect = vec4(0.0);
+        v_fill = vec4(0.0);
+        v_params = vec4(0.0);
+        v_uv = vec4(0.0);
+        v_tex = uvec4(0u);
+        v_clip = vec4(0.0);
+        v_extra = vec4(0.0);
+        return;
+    }
     vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
-    // One pixel of margin for the anti-aliased edge.
-    vec2 pixel = mix(s.rect.xy - 1.0, s.rect.zw + 1.0, corner);
+    vec2 pixel = mix(lo, hi, corner);
     v_rect = s.rect;
     v_fill = s.fill;
     v_params = s.params;

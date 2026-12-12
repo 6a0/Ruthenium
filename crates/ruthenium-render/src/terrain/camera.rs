@@ -44,6 +44,39 @@ impl CameraPose {
     }
 }
 
+/// Pre-folded frustum plane for branchless AABB testing (`min` and `max` relative to
+/// `View::block`, with `View::offset` already folded into `two_d`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CullPlane {
+    n: [f32; 3],
+    abs_n: [f32; 3],
+    two_d: f32,
+}
+
+impl CullPlane {
+    fn from_plane(p: [f32; 4], offset: [f32; 3]) -> CullPlane {
+        let n = [p[0], p[1], p[2]];
+        let d = dot(n, offset) + p[3];
+        CullPlane {
+            n,
+            abs_n: [n[0].abs(), n[1].abs(), n[2].abs()],
+            two_d: 2.0 * d,
+        }
+    }
+}
+
+/// The frustum's near, left, right, bottom and top planes, pre-folded for branchless
+/// culling with the near plane tested first to reject behind-camera boxes immediately.
+fn cull_planes(planes: [[f32; 4]; 5], offset: [f32; 3]) -> [CullPlane; 5] {
+    [
+        CullPlane::from_plane(planes[4], offset),
+        CullPlane::from_plane(planes[0], offset),
+        CullPlane::from_plane(planes[1], offset),
+        CullPlane::from_plane(planes[2], offset),
+        CullPlane::from_plane(planes[3], offset),
+    ]
+}
+
 /// A camera for one frame and one target shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
@@ -58,9 +91,8 @@ pub struct View {
     pub eye: [f32; 3],
     /// From blocks relative to the eye to clip space, columns first.
     pub view_projection: [f32; 16],
-    /// The frustum's left, right, bottom, top and near planes: a point `p` (relative to
-    /// the eye) is inside when `n . p + d >= 0` for each `[n, d]`.
-    planes: [[f32; 4]; 5],
+    /// Pre-folded frustum planes (near plane first) for branchless [`Self::sees`].
+    planes: [CullPlane; 5],
 }
 
 /// A view that is not moved ([`View::moved`]).
@@ -142,18 +174,19 @@ impl View {
                 0.0,
             ]
         };
+        let planes = [
+            side(1.0, right, gx),
+            side(-1.0, right, gx),
+            side(1.0, up, g),
+            side(-1.0, up, g),
+            [forward[0], forward[1], forward[2], -NEAR_PLANE],
+        ];
         View {
             block,
             offset,
             eye,
             view_projection,
-            planes: [
-                side(1.0, right, gx),
-                side(-1.0, right, gx),
-                side(1.0, up, g),
-                side(-1.0, up, g),
-                [forward[0], forward[1], forward[2], -NEAR_PLANE],
-            ],
+            planes: cull_planes(planes, offset),
         }
     }
 
@@ -171,18 +204,19 @@ impl View {
             [0.0, 0.0, 0.0, NEAR_PLANE],
             [0.0, 0.0, -1.0, 0.0],
         ];
+        let planes = [
+            [gx, 0.0, -1.0, 0.0],
+            [-gx, 0.0, -1.0, 0.0],
+            [0.0, g, -1.0, 0.0],
+            [0.0, -g, -1.0, 0.0],
+            [0.0, 0.0, -1.0, -NEAR_PLANE],
+        ];
         View {
             block: [0; 3],
             offset: [0.0; 3],
             eye: [0.0; 3],
             view_projection: std::array::from_fn(|i| rows[i % 4][i / 4]),
-            planes: [
-                [gx, 0.0, -1.0, 0.0],
-                [-gx, 0.0, -1.0, 0.0],
-                [0.0, g, -1.0, 0.0],
-                [0.0, -g, -1.0, 0.0],
-                [0.0, 0.0, -1.0, -NEAR_PLANE],
-            ],
+            planes: cull_planes(planes, [0.0; 3]),
         }
     }
 
@@ -202,26 +236,34 @@ impl View {
             offset: [0.0; 3],
             eye: [0.0; 3],
             view_projection: std::array::from_fn(|i| rows[i % 4][i / 4]),
-            planes: [[0.0, 0.0, 0.0, 1.0]; 5],
+            planes: cull_planes([[0.0, 0.0, 0.0, 1.0]; 5], [0.0; 3]),
         }
     }
 
     /// Whether any of a box can be on screen. Its corners are in blocks from the
     /// camera's block. A box partly outside counts as seen.
+    #[inline]
     pub fn sees(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        let (min, max): ([f32; 3], [f32; 3]) = (
-            std::array::from_fn(|i| min[i] + self.offset[i]),
-            std::array::from_fn(|i| max[i] + self.offset[i]),
-        );
-        self.planes.iter().all(|p| {
-            // The corner furthest along the plane's normal.
-            let far = [
-                if p[0] >= 0.0 { max[0] } else { min[0] },
-                if p[1] >= 0.0 { max[1] } else { min[1] },
-                if p[2] >= 0.0 { max[2] } else { min[2] },
-            ];
-            dot([p[0], p[1], p[2]], far) + p[3] >= 0.0
-        })
+        let cx = min[0] + max[0];
+        let cy = min[1] + max[1];
+        let cz = min[2] + max[2];
+        let ex = max[0] - min[0];
+        let ey = max[1] - min[1];
+        let ez = max[2] - min[2];
+        for p in &self.planes {
+            if cx * p.n[0]
+                + cy * p.n[1]
+                + cz * p.n[2]
+                + ex * p.abs_n[0]
+                + ey * p.abs_n[1]
+                + ez * p.abs_n[2]
+                + p.two_d
+                < 0.0
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Where a point (in blocks from the eye) lands: x and y from -1 to 1 across the
@@ -298,13 +340,12 @@ mod tests {
                 camera.view_projection
             );
         }
-        for (a, b) in eye
-            .planes
-            .iter()
-            .flatten()
-            .zip(camera.planes.iter().flatten())
-        {
-            assert!(close(*a, *b), "{:?} vs {:?}", eye.planes, camera.planes);
+        for (a, b) in eye.planes.iter().zip(camera.planes.iter()) {
+            let av = [a.n[0], a.n[1], a.n[2], a.abs_n[0], a.abs_n[1], a.abs_n[2], a.two_d];
+            let bv = [b.n[0], b.n[1], b.n[2], b.abs_n[0], b.abs_n[1], b.abs_n[2], b.two_d];
+            for (x, y) in av.into_iter().zip(bv) {
+                assert!(close(x, y), "{:?} vs {:?}", eye.planes, camera.planes);
+            }
         }
         assert_eq!(
             (eye.block, eye.offset, eye.eye),

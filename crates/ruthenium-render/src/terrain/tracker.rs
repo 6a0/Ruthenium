@@ -140,8 +140,13 @@ pub(crate) struct Job {
 pub(crate) struct Tracker<M> {
     epoch: u64,
     sections: HashMap<SectionKey, Entry>,
-    /// Every mesh with its section, in no order: what a frame goes through.
+    /// Every mesh with its section: `[0..shown_count]` are reached (`shown == true`) and
+    /// `[shown_count..]` are cave-hidden (`shown == false`), kept in lockstep with `cull`.
     meshes: Vec<Slot<M>>,
+    /// Compact hot culling records `(key, bounds)` parallel to `meshes` (36 bytes each)
+    /// so frustum culling never touches cold `Slot<M>` metadata for rejected sections.
+    cull: Vec<(SectionKey, [[f32; 3]; 2])>,
+    shown_count: usize,
     /// Sections whose `dirty` is set and that are reached: the ones waiting for a job.
     dirty_count: usize,
     /// Sections that are reached.
@@ -199,6 +204,8 @@ impl<M> Tracker<M> {
             epoch: 0,
             sections: HashMap::new(),
             meshes: Vec::new(),
+            cull: Vec::new(),
+            shown_count: 0,
             dirty_count: 0,
             reached: 0,
             table,
@@ -247,19 +254,37 @@ impl<M> Tracker<M> {
 
     /// Every mesh to draw: those of reached sections.
     pub fn meshes(&self) -> impl Iterator<Item = (SectionKey, &M)> + '_ {
-        self.meshes
+        self.meshes[..self.shown_count]
             .iter()
-            .filter(|s| s.shown)
             .map(|s| (s.key, &s.mesh))
     }
 
     /// Every mesh to draw, with the moment its section first had one (or was first
     /// found to be air): what a section's fade into view counts from.
+    #[cfg(test)]
     pub fn meshes_since(&self) -> impl Iterator<Item = (SectionKey, &M, Instant)> + '_ {
-        self.meshes
+        self.meshes[..self.shown_count]
             .iter()
-            .filter(|s| s.shown)
             .map(|s| (s.key, &s.mesh, s.since))
+    }
+
+    /// Tests every reached mesh's compact `(key, bounds)` record in `[0..shown_count]`
+    /// and invokes `on_hit` only for meshes that pass `sees`, returning the count tested.
+    pub fn for_each_shown_in_view(
+        &self,
+        mut sees: impl FnMut(SectionKey, [[f32; 3]; 2]) -> bool,
+        mut on_hit: impl FnMut(SectionKey, &M, Instant),
+    ) -> u32 {
+        let shown = self.shown_count;
+        let cull = &self.cull[..shown];
+        let meshes = &self.meshes[..shown];
+        for (i, &(key, bounds)) in cull.iter().enumerate() {
+            if sees(key, bounds) {
+                let s = &meshes[i];
+                on_hit(key, &s.mesh, s.since);
+            }
+        }
+        shown as u32
     }
 
     /// Since when a section has had a result to draw, if it is one to draw; `None` also
@@ -319,9 +344,7 @@ impl<M> Tracker<M> {
                     continue;
                 }
                 e.reached = reached;
-                if let Some(index) = e.mesh {
-                    self.meshes[index as usize].shown = reached;
-                }
+                let mesh_index = e.mesh;
                 if reached {
                     self.reached += 1;
                 } else {
@@ -337,6 +360,9 @@ impl<M> Tracker<M> {
                     } else {
                         self.dirty_count -= 1;
                     }
+                }
+                if let Some(index) = mesh_index {
+                    self.set_mesh_shown(index as usize, reached);
                 }
             }
         }
@@ -364,14 +390,56 @@ impl<M> Tracker<M> {
         }
     }
 
+    /// Swaps two mesh slots (keeping `meshes`, `cull`, and `sections[..].mesh` in sync).
+    fn swap_slots(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        self.meshes.swap(a, b);
+        self.cull.swap(a, b);
+        let ka = self.meshes[a].key;
+        let kb = self.meshes[b].key;
+        if let Some(ea) = self.sections.get_mut(&ka) {
+            ea.mesh = Some(a as u32);
+        }
+        if let Some(eb) = self.sections.get_mut(&kb) {
+            eb.mesh = Some(b as u32);
+        }
+    }
+
+    /// Moves a mesh slot across the `shown_count` partition boundary when its reach changes.
+    fn set_mesh_shown(&mut self, index: usize, shown: bool) {
+        if self.meshes[index].shown == shown {
+            return;
+        }
+        self.meshes[index].shown = shown;
+        if shown {
+            let dst = self.shown_count;
+            self.shown_count += 1;
+            self.swap_slots(index, dst);
+        } else {
+            self.shown_count -= 1;
+            let dst = self.shown_count;
+            self.swap_slots(index, dst);
+        }
+    }
+
     /// Takes the mesh at `index` out; the mesh that takes its place is told where it
-    /// is now.
+    /// is now, preserving the `[0..shown_count]` partition.
     fn take_mesh(&mut self, index: u32) -> M {
-        let slot = self.meshes.swap_remove(index as usize);
-        if let Some(moved) = self.meshes.get(index as usize)
+        let mut at = index as usize;
+        if at < self.shown_count {
+            self.shown_count -= 1;
+            let dst = self.shown_count;
+            self.swap_slots(at, dst);
+            at = dst;
+        }
+        let slot = self.meshes.swap_remove(at);
+        self.cull.swap_remove(at);
+        if let Some(moved) = self.meshes.get(at)
             && let Some(e) = self.sections.get_mut(&moved.key)
         {
-            e.mesh = Some(index);
+            e.mesh = Some(at as u32);
         }
         slot.mesh
     }
@@ -418,6 +486,8 @@ impl<M> Tracker<M> {
     pub fn clear(&mut self, removed: &mut Vec<M>) {
         self.sections.clear();
         removed.extend(self.meshes.drain(..).map(|s| s.mesh));
+        self.cull.clear();
+        self.shown_count = 0;
         self.dirty_count = 0;
         self.reached = 0;
         // The graph is told of the level anew before anything else of it.
@@ -747,28 +817,50 @@ impl<M> Tracker<M> {
     /// is drawn from now on. Returns the mesh it replaces. A result for a section that
     /// is no longer tracked is handed back as it came.
     pub fn install(&mut self, stamp: Stamp, mesh: Option<M>) -> Option<M> {
+        self.install_with_bounds(stamp, mesh, [[0.0; 3]; 2])
+    }
+
+    /// Same as [`Self::install`], recording `bounds` into the compact hot culling array.
+    pub fn install_with_bounds(
+        &mut self,
+        stamp: Stamp,
+        mesh: Option<M>,
+        bounds: [[f32; 3]; 2],
+    ) -> Option<M> {
         let key = stamp.section;
         let Some(since) = self.settle(stamp) else {
             return mesh;
         };
         let e = self.sections.get_mut(&key).expect("a section just settled");
-        match (e.mesh, mesh) {
-            (Some(index), Some(mesh)) => Some(std::mem::replace(
-                &mut self.meshes[index as usize].mesh,
-                mesh,
-            )),
+        let existing = e.mesh;
+        let reached = e.reached;
+        match (existing, mesh) {
+            (Some(index), Some(mesh)) => {
+                self.cull[index as usize].1 = bounds;
+                Some(std::mem::replace(
+                    &mut self.meshes[index as usize].mesh,
+                    mesh,
+                ))
+            }
             (Some(index), None) => {
                 e.mesh = None;
                 Some(self.take_mesh(index))
             }
             (None, Some(mesh)) => {
-                e.mesh = Some(self.meshes.len() as u32);
+                let idx = self.meshes.len();
+                e.mesh = Some(idx as u32);
                 self.meshes.push(Slot {
                     key,
-                    shown: e.reached,
+                    shown: reached,
                     since,
                     mesh,
                 });
+                self.cull.push((key, bounds));
+                if reached {
+                    let dst = self.shown_count;
+                    self.shown_count += 1;
+                    self.swap_slots(idx, dst);
+                }
                 None
             }
             (None, None) => None,

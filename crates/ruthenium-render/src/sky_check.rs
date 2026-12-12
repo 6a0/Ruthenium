@@ -30,7 +30,6 @@ use ruthenium_gpu::{
     BufferPool, DepthTarget, Encoder, Error, FrameData, Gpu, Pipelines, PoolConfig, RangeHandle,
     Readback, SamplerId, TextureId, UploadRing, UploadTicket, vk,
 };
-use ruthenium_shaders::interface::SKY;
 
 use crate::clouds::{self, CELL_HEIGHT, CELL_SIZE, FACE_INSIDE, FACE_TOP_COLOUR, cloud_push};
 use crate::pipelines::PipelineId;
@@ -484,23 +483,14 @@ impl SkyCheck {
         } else {
             PipelineId::SkyFlat
         };
-        // Every draw's record, and its push constants: the sky's fogged squares, the
-        // coloured one, the ground, then the cloud faces.
+        // Every draw's push constants: the sky's fogged squares, the coloured one, the
+        // ground, then the cloud faces.
+        let _ = frame_data;
         let mut sky_draws = Vec::with_capacity(SKY_SQUARES.len() + 2);
-        let record = |frame_data: &mut FrameData, words: u32, m: [f32; 16]| {
-            let (at, bytes) = frame_data.alloc(words, 4)?;
-            for (i, c) in m.iter().enumerate() {
-                bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_ne_bytes());
-            }
-            Some(at)
-        };
         for (i, &[x, y, _]) in SKY_SQUARES.iter().enumerate() {
             let m = onto([0, 1], [-x, -y, x, y], square(i as u32, 0));
-            let Some(at) = record(frame_data, SKY.words(), m) else {
-                return Ok(());
-            };
             sky_draws.push(sky_push(
-                at,
+                &m,
                 sky::FOGGED,
                 TextureId::MISSING,
                 SamplerId::LinearClamp,
@@ -516,11 +506,8 @@ impl SkyCheck {
                 to[2] = WIDTH;
             }
             let m = onto([0, 1], [-1.0, -1.0, 1.0, 1.0], to);
-            let Some(at) = record(frame_data, SKY.words(), m) else {
-                return Ok(());
-            };
             sky_draws.push(sky_push(
-                at,
+                &m,
                 sky::COLOURED,
                 TextureId::MISSING,
                 SamplerId::LinearClamp,

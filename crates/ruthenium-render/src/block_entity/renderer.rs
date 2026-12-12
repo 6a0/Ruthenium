@@ -968,43 +968,42 @@ fn is_nearer(kind: Kind, layer: u8) -> bool {
     matches!(kind, Kind::Skull { .. }) && layer == CUTOUT_FACES
 }
 
-/// A part's place among those drawn: what parts are sorted into draws by, and which
-/// part it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct DrawKey {
-    /// The layer and the part's place in it; then where its vertices are and its first
-    /// quad. Parts with the same are one draw.
-    batch: (u64, u64),
-    /// The part's number among the gathered, which keeps those alike in their order.
-    part: u32,
+/// Per-batch metadata collected while writing `MODEL_PART` records into `FrameData`.
+struct BatchRun {
+    start: usize,
+    count: usize,
+    layer: u8,
+    source: u32,
+    first_quad: u32,
+    quads: u32,
+    first_tex: u32,
+    same_tex: bool,
+    has_special: bool,
+    glint_tex: Option<u32>,
+    mixed_glint: bool,
 }
 
-impl DrawKey {
-    fn of(part: usize, i: &Instance) -> DrawKey {
-        DrawKey {
-            batch: (
-                u64::from(i.batch.0) << 32 | u64::from(i.batch.1),
-                u64::from(i.source) << 32 | u64::from(i.batch.2),
-            ),
-            part: part as u32,
-        }
-    }
+#[inline]
+fn batch_key(i: &Instance) -> (u64, u64) {
+    (
+        u64::from(i.batch.0) << 32 | u64::from(i.batch.1),
+        u64::from(i.source) << 32 | u64::from(i.batch.2),
+    )
+}
 
-    fn layer(&self) -> u8 {
-        (self.batch.0 >> 32) as u8
-    }
+#[inline]
+fn batch_layer(batch: (u64, u64)) -> u8 {
+    (batch.0 >> 32) as u8
+}
 
-    fn source(&self) -> u32 {
-        (self.batch.1 >> 32) as u32
-    }
+#[inline]
+fn batch_source(batch: (u64, u64)) -> u32 {
+    (batch.1 >> 32) as u32
+}
 
-    fn first_quad(&self) -> u32 {
-        self.batch.1 as u32
-    }
-
-    fn part(&self) -> usize {
-        self.part as usize
-    }
+#[inline]
+fn batch_first_quad(batch: (u64, u64)) -> u32 {
+    batch.1 as u32
 }
 
 /// Hashes a draw's batch: fast, for keys that are few and far apart.
@@ -1034,61 +1033,61 @@ impl std::hash::Hasher for BatchHasher {
 struct DrawOrder {
     /// The number of each batch among those met.
     numbers: HashMap<(u64, u64), u32, std::hash::BuildHasherDefault<BatchHasher>>,
-    /// Each batch met with its number, then in their order; and by number, where its
-    /// next part goes.
+    /// Each batch met with its number, sorted once into draw order.
     batches: Vec<((u64, u64), u32)>,
+    /// By batch number: part count, then running write cursor into `drawn`.
     next: Vec<u32>,
     /// The number of each part's batch.
     of: Vec<u32>,
+    /// Sorted batches as `(batch_key, start_in_drawn, count)` — ready for `draw_models_in`.
+    runs: Vec<((u64, u64), u32, u32)>,
 }
 
-/// The order `instances` are drawn in, into `drawn`: by layer, place in it, vertices and
-/// first quad, and those alike as they were gathered. The parts are of far fewer
-/// batches than they are, so they are not sorted but put into their batches, which are.
-fn draw_order(instances: &[Instance], drawn: &mut Vec<DrawKey>, work: &mut DrawOrder) {
+/// The order `instances` are drawn in, into `drawn` (instance indices, 4 bytes each) and
+/// `work.runs` (contiguous sorted batch slices): by layer, place in it, vertices and first
+/// quad, and those alike as they were gathered.
+fn draw_order(instances: &[Instance], drawn: &mut Vec<u32>, work: &mut DrawOrder) {
     let DrawOrder {
         numbers,
         batches,
         next,
         of,
+        runs,
     } = work;
     numbers.clear();
     batches.clear();
     next.clear();
     of.clear();
-    for (n, i) in instances.iter().enumerate() {
-        let batch = DrawKey::of(n, i).batch;
+    runs.clear();
+    if instances.is_empty() {
+        drawn.clear();
+        return;
+    }
+    of.reserve(instances.len());
+    for i in instances {
+        let batch = batch_key(i);
         let number = *numbers.entry(batch).or_insert_with(|| {
-            batches.push((batch, next.len() as u32));
+            let id = next.len() as u32;
+            batches.push((batch, id));
             next.push(0);
-            next.len() as u32 - 1
+            id
         });
-        // (How many parts it has, until the batches are in their order.)
         next[number as usize] += 1;
         of.push(number);
     }
     batches.sort_unstable();
-    let mut first = 0;
-    for &(_, number) in batches.iter() {
+    runs.reserve(batches.len());
+    let mut first = 0u32;
+    for &(batch, number) in batches.iter() {
         let parts = std::mem::replace(&mut next[number as usize], first);
+        runs.push((batch, first, parts));
         first += parts;
     }
-    // Back to each batch by its number.
-    batches.sort_unstable_by_key(|b| b.1);
     drawn.clear();
-    drawn.resize(
-        instances.len(),
-        DrawKey {
-            batch: (0, 0),
-            part: 0,
-        },
-    );
+    drawn.resize(instances.len(), 0);
     for (n, &number) in of.iter().enumerate() {
         let at = &mut next[number as usize];
-        drawn[*at as usize] = DrawKey {
-            batch: batches[number as usize].0,
-            part: n as u32,
-        };
+        drawn[*at as usize] = n as u32;
         *at += 1;
     }
 }
@@ -2035,8 +2034,9 @@ pub(crate) struct BlockEntityRenderer {
     random: u64,
     instances: Vec<Instance>,
     /// The order they were last drawn in ([`draw_order`]): kept for its room.
-    drawn: Vec<DrawKey>,
+    drawn: Vec<u32>,
     draw_order: DrawOrder,
+    batch_runs: Vec<BatchRun>,
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
@@ -2307,6 +2307,7 @@ impl BlockEntityRenderer {
             instances: Vec::new(),
             drawn: Vec::new(),
             draw_order: DrawOrder::default(),
+            batch_runs: Vec::new(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bolt_quads: Vec::new(),
@@ -2776,6 +2777,7 @@ impl BlockEntityRenderer {
         self.activation_view = None;
         self.gui.iter_mut().for_each(Vec::clear);
         self.skins.begin();
+        self.refresh_local_time();
         self.runs.clear();
         self.name_runs.clear();
         self.shadows.clear();
@@ -3013,6 +3015,7 @@ impl BlockEntityRenderer {
             .filter(|t| self.show_shadows && textures.is_ready(*t));
         // `Entity.getViewScale`.
         let scale = seen.view_scale();
+        let mut probes = terrain.probe_cache();
         // The local player too while the camera is detached from its eyes (F5).
         for e in frame.entities.iter().chain(&frame.own) {
             // The camera's own entity is not seen from inside (a spectated one,
@@ -3057,7 +3060,7 @@ impl BlockEntityRenderer {
                 continue;
             };
             let eyes = [here[0], here[1] + f64::from(r.eye_height), here[2]];
-            let light = terrain
+            let light = probes
                 .probe(eyes.map(|c| c.floor() as i32))
                 .map_or((0, 15), |p| (p.block_light, p.sky_light));
             let levels = (if r.on_fire { 15 } else { light.0 }, light.1);
@@ -3079,9 +3082,9 @@ impl BlockEntityRenderer {
             if shadow_picture.is_some() && !r.invisible {
                 let radius = PLAYER_SHADOW * r.scale;
                 let ground = |pos: [i32; 3]| {
-                    let below = terrain.probe([pos[0], pos[1] - 1, pos[2]])?;
+                    let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
                     let bounds = table.shadow_ground(u32::from(below.block))?;
-                    let over = terrain.probe(pos)?;
+                    let over = probes.probe(pos)?;
                     let sky = i32::from(over.sky_light) - seen.sky_darken;
                     Some(Ground {
                         bounds,
@@ -3170,15 +3173,17 @@ impl BlockEntityRenderer {
         if !r.spectator {
             let armour_hurt = r.hurt && self.hurt_armour;
             for (place, stack) in r.worn.iter().enumerate() {
-                self.add_armour(
-                    figure,
-                    look.slim,
-                    place,
-                    stack,
-                    light,
-                    armour_hurt,
-                    textures,
-                );
+                if !stack.is_empty() {
+                    self.add_armour(
+                        figure,
+                        look.slim,
+                        place,
+                        stack,
+                        light,
+                        armour_hurt,
+                        textures,
+                    );
+                }
             }
             // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
             // worn in the head slot.
@@ -3747,11 +3752,11 @@ impl BlockEntityRenderer {
         {
             return;
         }
-        let known = self
-            .names
-            .get(&id)
-            .is_some_and(|n| Arc::ptr_eq(&n.text, &name.text) && n.offset == name.offset);
-        if !known {
+        let needs_rebuild = match self.names.get_mut(&id) {
+            Some(n) if Arc::ptr_eq(&n.text, &name.text) && n.offset == name.offset => false,
+            _ => true,
+        };
+        if needs_rebuild {
             if self.names.len() >= KEPT_NAMES {
                 self.names.clear();
             }
@@ -4125,7 +4130,7 @@ impl BlockEntityRenderer {
         let wearer = (figure.transform, model);
         self.add_worn_inner(
             wearer,
-            &|name, m| figure.place_worn(name, m),
+            |name, m| figure.place_worn(name, m),
             place,
             stack,
             light,
@@ -4145,14 +4150,22 @@ impl BlockEntityRenderer {
         light: u32,
         textures: &TextureTable,
     ) {
-        self.add_worn_inner(wearer, moves, place, stack, light, false, textures);
+        self.add_worn_inner(
+            wearer,
+            |name, m| moves(name, m),
+            place,
+            stack,
+            light,
+            false,
+            textures,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     fn add_worn_inner(
         &mut self,
         (transform, model): (Affine, Model),
-        moves: &dyn Fn(&str, &mut Moved) -> bool,
+        moves: impl Fn(&str, &mut Moved) -> bool,
         place: usize,
         stack: &Stack,
         light: u32,
@@ -4186,18 +4199,20 @@ impl BlockEntityRenderer {
         }
         // Its layers' pictures are looked up once.
         let pictures = &mut self.worn_pictures[usize::from(leggings)];
-        if !pictures.contains_key(asset) {
-            let found = layers
-                .iter()
-                .map(|l| {
-                    self.textures
-                        .get(&equipment::under(dir, &l.texture))
-                        .copied()
-                })
-                .collect();
-            pictures.insert(asset.to_owned(), found);
-        }
-        let pictures = &pictures[asset];
+        let pictures = match pictures.get(asset) {
+            Some(found) => found,
+            None => {
+                let found = layers
+                    .iter()
+                    .map(|l| {
+                        self.textures
+                            .get(&equipment::under(dir, &l.texture))
+                            .copied()
+                    })
+                    .collect();
+                pictures.entry(asset.to_owned()).or_insert(found)
+            }
+        };
         // What it is drawn with, in order: each layer's picture and colour, then the trim.
         let mut drawn = std::mem::take(&mut self.worn);
         drawn.clear();
@@ -4215,15 +4230,18 @@ impl BlockEntityRenderer {
                 std::ptr::from_ref(worn) as usize,
                 leggings,
             );
-            if !self.trim_keys.contains_key(&at) {
-                if self.trim_keys.len() >= KEPT_TRIMS {
-                    self.trim_keys.clear();
+            let trim_key = match self.trim_keys.get(&at) {
+                Some(entry) => &entry.1,
+                None => {
+                    if self.trim_keys.len() >= KEPT_TRIMS {
+                        self.trim_keys.clear();
+                    }
+                    let (picture, palette) = worn.trim_picture(trim);
+                    let key = equipment::trim_path(&picture, leggings).map(|base| (base, palette));
+                    &self.trim_keys.entry(at).or_insert((Arc::clone(trim), key)).1
                 }
-                let (picture, palette) = worn.trim_picture(trim);
-                let key = equipment::trim_path(&picture, leggings).map(|base| (base, palette));
-                self.trim_keys.insert(at, (Arc::clone(trim), key));
-            }
-            if let Some(key) = &self.trim_keys[&at].1
+            };
+            if let Some(key) = trim_key
                 && let Some(texture) = self.trims.get(
                     key,
                     self.trim_bases
@@ -4235,6 +4253,10 @@ impl BlockEntityRenderer {
                 drawn.push((texture, WHITE));
             }
         }
+        if drawn.is_empty() {
+            self.worn = drawn;
+            return;
+        }
         // Enchanted, its first layer glints; with a trim, all of it does.
         let glints = c.glints()
             && self.gui_glint_options.strength > 0.0
@@ -4242,6 +4264,15 @@ impl BlockEntityRenderer {
         let trimmed = c.trim.is_some();
         self.parts.clear();
         self.models.draw_quads_by(model, &mut self.parts, moves);
+        for p in &mut self.parts {
+            // Worn things are drawn a little nearer than they are; compute once per part
+            // rather than once per texture/trim layer.
+            let mut t = transform.then_inner(p.transform);
+            for row in &mut t.0 {
+                *row = row.map(|c| c * TOWARDS_CAMERA);
+            }
+            p.transform = t;
+        }
         for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
             let glint = if glints && (trimmed || n == 0) {
                 Glint::Armour
@@ -4249,15 +4280,10 @@ impl BlockEntityRenderer {
                 Glint::None
             };
             for p in &self.parts {
-                // Worn things are drawn a little nearer than they are.
-                let mut transform = transform.then_inner(p.transform);
-                for row in &mut transform.0 {
-                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                }
                 self.instances.push(Instance {
                     batch: (ARMOUR, 0, p.first_quad),
                     quads: p.quads,
-                    transform,
+                    transform: p.transform,
                     light,
                     colour,
                     texture,
@@ -4566,14 +4592,14 @@ impl BlockEntityRenderer {
         self.add_stack_in_context(stack, hand, how, context, light, atlases, textures)
     }
 
-    /// Returns the player's local time, refreshed at most once per second (`LocalTime.java`).
-    fn current_local_time(&mut self) -> Option<LocalTime> {
+    /// Refreshes the cached local time at most once per second (`LocalTime.java`), called
+    /// once per frame in [`Self::begin`] instead of on every held item.
+    fn refresh_local_time(&mut self) {
         let now = std::time::Instant::now();
         if now.duration_since(self.local_time_at) >= std::time::Duration::from_secs(1) {
             self.local_time = read_local_time();
             self.local_time_at = now;
         }
-        self.local_time
     }
 
     /// Draws a stack's item definition in an explicit `ItemDisplayContext` (`head`,
@@ -4591,7 +4617,7 @@ impl BlockEntityRenderer {
     ) -> Option<bool> {
         let c = &stack.c;
         let id = c.item_model.as_deref().filter(|_| !stack.is_empty())?;
-        let local_time = self.current_local_time();
+        let local_time = self.local_time;
         // (Taken out for as long as its leaves are read.)
         let items = self.items.take()?;
         let mut side_lit = None;
@@ -5775,16 +5801,18 @@ impl BlockEntityRenderer {
         // Their keys are sorted, not the parts themselves, which are several times a key.
         let mut drawn = std::mem::take(&mut self.drawn);
         draw_order(&self.instances, &mut drawn, &mut self.draw_order);
+        let runs = std::mem::take(&mut self.draw_order.runs);
         // SAFETY: the caller's.
         unsafe {
             self.draw_models_in(
-                pass, frame_data, view, fog, lights, lightmap, indices, vertices, &drawn,
+                pass, frame_data, view, fog, lights, lightmap, indices, vertices, &drawn, &runs,
             );
         }
+        self.draw_order.runs = runs;
         self.drawn = drawn;
     }
 
-    /// [`Self::draw_models`] with the parts' order: `drawn`, from [`draw_order`].
+    /// [`Self::draw_models`] with the parts' order: `drawn` and `runs`, from [`draw_order`].
     ///
     /// # Safety
     /// As [`Self::draw`].
@@ -5799,7 +5827,8 @@ impl BlockEntityRenderer {
         lightmap: TextureId,
         indices: (vk::Buffer, u64),
         vertices: (vk::Buffer, u64),
-        drawn: &[DrawKey],
+        drawn: &[u32],
+        runs: &[((u64, u64), u32, u32)],
     ) {
         let Some((world, matrix)) =
             write_world_with_hurt(frame_data, view, [1.0; 2], lightmap, self.hurt_colour)
@@ -5814,12 +5843,21 @@ impl BlockEntityRenderer {
         if count == 0 {
             return;
         }
-        // The glints' records first: the parts they lie over name them.
+        // The glints' records first: the parts they lie over name them. Scan sequentially
+        // in L1 order when all instances fit (the common case).
         let mut glints = [0u32; GLINTS.len()];
         let mut used = [false; GLINTS.len()];
-        for key in &drawn[..count] {
-            if let Some(n) = self.instances[key.part()].glint.record() {
-                used[n] = true;
+        if count == self.instances.len() {
+            for inst in &self.instances {
+                if let Some(n) = inst.glint.record() {
+                    used[n] = true;
+                }
+            }
+        } else {
+            for &part in &drawn[..count] {
+                if let Some(n) = self.instances[part as usize].glint.record() {
+                    used[n] = true;
+                }
             }
         }
         if used.contains(&true) {
@@ -5844,75 +5882,76 @@ impl BlockEntityRenderer {
             return;
         };
         const LIGHT_FLASH: u32 = 1 << 16;
-        struct BatchRun {
-            batch: (u64, u64),
-            start: usize,
-            count: usize,
-            layer: u8,
-            source: u32,
-            first_quad: u32,
-            quads: u32,
-            first_tex: u32,
-            same_tex: bool,
-            has_special: bool,
-            glint_tex: Option<u32>,
-            mixed_glint: bool,
-        }
-        // Build per-batch metadata in the same pass as `write_part` while each
-        // `Instance` is already in L1 cache (avoids a second pass over thousands of
-        // instances in crowded scenes).
-        let mut batch_runs: Vec<BatchRun> = Vec::with_capacity(128);
+        let mut batch_runs = std::mem::take(&mut self.batch_runs);
+        batch_runs.clear();
         let glint_tex_of = |g: Glint| -> Option<u32> {
             let n = g.record()?;
             (glints[n] != 0)
                 .then(|| self.glint_pictures[GLINTS[n].0].map(TextureId::index))
                 .flatten()
         };
-        for (idx, (key, record)) in drawn[..count]
-            .iter()
-            .zip(bytes.as_chunks_mut::<PART_BYTES>().0)
-            .enumerate()
-        {
-            let inst = &self.instances[key.part()];
-            write_part(record, inst, glints);
-            let layer = key.layer();
+        let records = bytes.as_chunks_mut::<PART_BYTES>().0;
+        let mut water_mask_start = count;
+        for &(batch, run_start, run_len) in runs {
+            let start = run_start as usize;
+            if start >= count {
+                break;
+            }
+            let take = (run_len as usize).min(count - start);
+            let layer = batch_layer(batch);
             if layer >= WATER_MASK {
+                water_mask_start = water_mask_start.min(start);
+                for (&part, record) in drawn[start..start + take]
+                    .iter()
+                    .zip(&mut records[start..start + take])
+                {
+                    write_part(record, &self.instances[part as usize], glints);
+                }
                 continue;
             }
-            let tex = inst.texture.index();
-            let special = inst.hurt
-                || (inst.light & LIGHT_FLASH) != 0
-                || matches!(inst.glint, Glint::Scroll(..));
-            let gt = glint_tex_of(inst.glint);
-            if let Some(last) = batch_runs.last_mut()
-                && last.batch == key.batch
+            let first_inst = &self.instances[drawn[start] as usize];
+            let first_tex = first_inst.texture.index();
+            let quads = first_inst.quads;
+            let mut same_tex = true;
+            let mut has_special = false;
+            let mut glint_tex = None;
+            let mut mixed_glint = false;
+            for (&part, record) in drawn[start..start + take]
+                .iter()
+                .zip(&mut records[start..start + take])
             {
-                last.count += 1;
-                if tex != last.first_tex {
-                    last.same_tex = false;
+                let inst = &self.instances[part as usize];
+                write_part(record, inst, glints);
+                if inst.texture.index() != first_tex {
+                    same_tex = false;
                 }
-                last.has_special |= special;
-                match (last.glint_tex, gt) {
-                    (None, Some(t)) => last.glint_tex = Some(t),
-                    (Some(a), Some(b)) if a != b => last.mixed_glint = true,
-                    _ => {}
+                if inst.hurt
+                    || (inst.light & LIGHT_FLASH) != 0
+                    || matches!(inst.glint, Glint::Scroll(..))
+                {
+                    has_special = true;
                 }
-            } else {
-                batch_runs.push(BatchRun {
-                    batch: key.batch,
-                    start: idx,
-                    count: 1,
-                    layer,
-                    source: key.source(),
-                    first_quad: key.first_quad(),
-                    quads: inst.quads,
-                    first_tex: tex,
-                    same_tex: true,
-                    has_special: special,
-                    glint_tex: gt,
-                    mixed_glint: false,
-                });
+                if let Some(gt) = glint_tex_of(inst.glint) {
+                    match glint_tex {
+                        None => glint_tex = Some(gt),
+                        Some(prev) if prev != gt => mixed_glint = true,
+                        _ => {}
+                    }
+                }
             }
+            batch_runs.push(BatchRun {
+                start,
+                count: take,
+                layer,
+                source: batch_source(batch),
+                first_quad: batch_first_quad(batch),
+                quads,
+                first_tex,
+                same_tex,
+                has_special,
+                glint_tex,
+                mixed_glint,
+            });
         }
         let push = model_push([world, matrix, first, lights], fog, &view.view_projection);
         self.stats.parts = count as u32;
@@ -5921,22 +5960,22 @@ impl BlockEntityRenderer {
         let before_skins = batch_runs.partition_point(|r| r.layer < SKIN);
         let mut shadows_at = shadows.map(|s| (before_skins, s));
         // The water patches come last, and wait for their own time.
-        let masks = drawn[..count].partition_point(|k| k.layer() < WATER_MASK);
+        let masks = water_mask_start;
         self.water_mask = (masks < count).then(|| {
-            let mut runs: Vec<(u32, u32, u32, u32)> = Vec::new();
-            for (n, key) in drawn[masks..count].iter().enumerate() {
-                let i = &self.instances[key.part()];
+            let mut wm_runs: Vec<(u32, u32, u32, u32)> = Vec::new();
+            for (n, &part) in drawn[masks..count].iter().enumerate() {
+                let i = &self.instances[part as usize];
                 let n = (masks + n) as u32;
-                match runs.last_mut() {
+                match wm_runs.last_mut() {
                     Some(r) if r.0 == i.batch.2 && r.2 + r.3 == n => r.3 += 1,
-                    _ => runs.push((i.batch.2, i.quads, n, 1)),
+                    _ => wm_runs.push((i.batch.2, i.quads, n, 1)),
                 }
             }
             WaterMask {
                 push,
                 indices,
                 vertices,
-                runs,
+                runs: wm_runs,
             }
         });
         let mut last_words: Option<[u32; 4]> = None;
@@ -6084,6 +6123,7 @@ impl BlockEntityRenderer {
                 self.stats.draws += 1;
             }
         }
+        self.batch_runs = batch_runs;
     }
 
     /// Draws the frame's dynamic per-corner lit quads (end crystal beams, smoothly lit
@@ -6254,9 +6294,7 @@ impl BlockEntityRenderer {
             return;
         }
         self.display_texts.sort_by(|a, b| b.away.total_cmp(&a.away));
-        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
-            return;
-        };
+        let lightmap = lightmap.index();
         for see_through in [false, true] {
             let runs: Vec<usize> = self
                 .display_texts
@@ -6315,7 +6353,7 @@ impl BlockEntityRenderer {
                     }
                 }
             }
-            let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
+            let mut push = model_push([lightmap, 0, first, signs], fog, &view.view_projection);
             if see_through {
                 self.over_displays = Some((push, first, tex_runs));
             } else {
@@ -6422,9 +6460,7 @@ impl BlockEntityRenderer {
                 seen_through += 1;
             }
         }
-        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
-            return;
-        };
+        let lightmap = lightmap.index();
         let records = (kept + seen_through) as u32;
         let Some((signs, bytes)) = frame_data.alloc(records * SIGN.words(), 4) else {
             return;
@@ -6493,7 +6529,7 @@ impl BlockEntityRenderer {
         self.stats.glyphs += (here + over) as u32;
         let words = GLYPH.words();
         if !here_runs.is_empty() {
-            let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
+            let mut push = model_push([lightmap, 0, first, signs], fog, &view.view_projection);
             for (tex, start, count) in here_runs {
                 push[4..8].copy_from_slice(&tex.to_ne_bytes());
                 push[8..12].copy_from_slice(&(first + start * words).to_ne_bytes());
@@ -6512,7 +6548,11 @@ impl BlockEntityRenderer {
             };
             let over_first = first + here as u32 * words;
             self.over = Some((
-                model_push([world, 0, over_first, signs], &clear, &view.view_projection),
+                model_push(
+                    [lightmap, 0, over_first, signs],
+                    &clear,
+                    &view.view_projection,
+                ),
                 over_first,
                 over_runs,
             ));
@@ -6542,9 +6582,7 @@ impl BlockEntityRenderer {
             .saturating_sub(self.runs.len() as u64 * u64::from(SIGN.bytes()))
             .min(GLYPH_BYTES)
             / record;
-        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
-            return;
-        };
+        let lightmap = lightmap.index();
         let (mut kept, mut glyphs) = (0, 0u64);
         for run in &self.runs {
             let count = self.side(run).map_or(0, |s| s.glyphs.len()) as u64;
@@ -6593,7 +6631,7 @@ impl BlockEntityRenderer {
         self.stats.texts = kept as u32;
         self.stats.glyphs = glyphs as u32;
         // The text lies over the outlines: it is drawn nearer.
-        let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
+        let mut push = model_push([lightmap, 0, first, signs], fog, &view.view_projection);
         if outlined > 0 {
             let outlined_u32 = outlined as u32;
             for &(tex, start, count) in &tex_runs {
@@ -7535,23 +7573,32 @@ mod tests {
             part(SOLID, 0, 0, 7, 7),
             part(PATTERN, 0, 0, 40, 8),
         ];
-        let mut drawn = vec![DrawKey::of(77, &instances[0])];
+        let mut drawn = vec![77u32];
         let mut work = DrawOrder::default();
         // (Twice: what the first left in its working room does not show in the second.)
         draw_order(&instances[..4], &mut drawn, &mut work);
         draw_order(&instances, &mut drawn, &mut work);
-        let order: Vec<u32> = drawn.iter().map(|k| instances[k.part()].colour).collect();
+        let order: Vec<u32> = drawn.iter().map(|&p| instances[p as usize].colour).collect();
         assert_eq!(order, [7, 4, 2, 1, 3, 8, 0, 6, 5]);
         // The same order as a stable sort of the parts by what they are batched by.
         let mut sorted: Vec<&Instance> = instances.iter().collect();
         sorted.sort_by_key(|i| (i.batch.0, i.batch.1, i.source, i.batch.2));
         let sorted: Vec<u32> = sorted.iter().map(|i| i.colour).collect();
         assert_eq!(order, sorted);
-        let key = drawn[2];
-        assert_eq!((key.layer(), key.source(), key.first_quad()), (SOLID, 3, 0));
+        let key = batch_key(&instances[drawn[2] as usize]);
+        assert_eq!(
+            (batch_layer(key), batch_source(key), batch_first_quad(key)),
+            (SOLID, 3, 0)
+        );
         // Those of one draw have the same batch, and only those.
-        assert_eq!(drawn[3].batch, drawn[4].batch);
-        assert_ne!(drawn[2].batch, drawn[3].batch);
+        assert_eq!(
+            batch_key(&instances[drawn[3] as usize]),
+            batch_key(&instances[drawn[4] as usize])
+        );
+        assert_ne!(
+            batch_key(&instances[drawn[2] as usize]),
+            batch_key(&instances[drawn[3] as usize])
+        );
         // Many parts of many batches, gathered in no order: as a sort has them.
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut pick = |below: u64| {
@@ -7564,15 +7611,17 @@ mod tests {
             .map(|n| part(pick(13) as u8, pick(3) * pick(40), pick(4), pick(60) * 6, n))
             .collect();
         draw_order(&many, &mut drawn, &mut work);
-        let mut keys: Vec<DrawKey> = many
+        let mut keys: Vec<((u64, u64), u32)> = many
             .iter()
             .enumerate()
-            .map(|(n, i)| DrawKey::of(n, i))
+            .map(|(n, i)| (batch_key(i), n as u32))
             .collect();
         keys.sort_unstable();
-        assert_eq!(drawn, keys);
+        let expected: Vec<u32> = keys.into_iter().map(|(_, n)| n).collect();
+        assert_eq!(drawn, expected);
         draw_order(&[], &mut drawn, &mut work);
         assert!(drawn.is_empty());
+        assert!(work.runs.is_empty());
     }
 
     #[test]

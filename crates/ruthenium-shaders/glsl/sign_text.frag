@@ -8,7 +8,7 @@
 #include "fog.glsl"
 
 layout(push_constant) uniform Push {
-    uint world;
+    uint lightmap;
     uint texture;
     uint glyphs;
     uint signs;

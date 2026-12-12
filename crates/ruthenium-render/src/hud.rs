@@ -74,6 +74,141 @@ impl EyeLight {
     }
 }
 
+/// Grid resolution per axis for vignette tile culling. Each cell stores the conservative
+/// maximum RGB channel reachable by bilinear (`LinearRepeat`) taps inside that cell, so
+/// empty interior tiles are never rasterised or texture-fetched.
+const VIGNETTE_GRID: usize = 32;
+/// Under `Blend::Darken` (`dst * (1 - src)`), a tile whose peak channel satisfies
+/// `tile_max * darkness <= 124` has `src <= 124 / 65025 < 0.49 / 255` everywhere — every
+/// fragment would be discarded by `vignette.frag` and leaves UNORM8 `dst` bit-identical.
+const VIGNETTE_DISCARD_PRODUCT: u32 = 124;
+
+/// Builds the conservative per-cell maximum RGB table for a `LinearRepeat` vignette image.
+fn vignette_tile_maxima(image: &SkyImage) -> [u8; VIGNETTE_GRID * VIGNETTE_GRID] {
+    let mut tiles = [255u8; VIGNETTE_GRID * VIGNETTE_GRID];
+    let (w, h) = (image.width as i32, image.height as i32);
+    if w <= 0 || h <= 0 || image.rgba.len() != image.width as usize * image.height as usize * 4 {
+        return tiles;
+    }
+    let n = VIGNETTE_GRID as f32;
+    for gy in 0..VIGNETTE_GRID {
+        // Conservative ±1 texel halo around the bilinear tap range for v in [gy/N, (gy+1)/N].
+        let ty0 = ((gy as f32 * h as f32 / n - 0.5).floor() as i32) - 1;
+        let ty1 = (((gy + 1) as f32 * h as f32 / n - 0.5).ceil() as i32) + 1;
+        for gx in 0..VIGNETTE_GRID {
+            let tx0 = ((gx as f32 * w as f32 / n - 0.5).floor() as i32) - 1;
+            let tx1 = (((gx + 1) as f32 * w as f32 / n - 0.5).ceil() as i32) + 1;
+            let mut peak = 0u8;
+            for ty in ty0..=ty1 {
+                let y = ty.rem_euclid(h) as usize;
+                let row = y * image.width as usize;
+                for tx in tx0..=tx1 {
+                    let x = tx.rem_euclid(w) as usize;
+                    let at = (row + x) * 4;
+                    let c = image.rgba[at]
+                        .max(image.rgba[at + 1])
+                        .max(image.rgba[at + 2]);
+                    if c > peak {
+                        peak = c;
+                        if peak == 255 {
+                            break;
+                        }
+                    }
+                }
+                if peak == 255 {
+                    break;
+                }
+            }
+            tiles[gy * VIGNETTE_GRID + gx] = peak;
+        }
+    }
+    tiles
+}
+
+/// Emits either 0 quads (fully no-op), up to 4 border quads around the largest empty
+/// interior rectangle (when that skips at least 25% of the screen), or 1 full-screen quad
+/// (avoiding internal strip seams when most of the screen is darkened).
+fn build_vignette_quads(
+    tiles: &[u8; VIGNETTE_GRID * VIGNETTE_GRID],
+    width: f32,
+    height: f32,
+    colour: u32,
+    texture: u32,
+    out: &mut Vec<Quad>,
+) {
+    out.clear();
+    let darkness = colour & 0xFF;
+    if darkness == 0 {
+        return;
+    }
+    let mut heights = [0usize; VIGNETTE_GRID];
+    let mut best_area = 0usize;
+    let mut best = [0usize; 4]; // x0, y0, x1, y1 in grid cells
+    for gy in 0..VIGNETTE_GRID {
+        let row = gy * VIGNETTE_GRID;
+        for gx in 0..VIGNETTE_GRID {
+            if u32::from(tiles[row + gx]) * darkness <= VIGNETTE_DISCARD_PRODUCT {
+                heights[gx] += 1;
+            } else {
+                heights[gx] = 0;
+            }
+        }
+        // Largest empty rectangle ending on row `gy`.
+        for x0 in 0..VIGNETTE_GRID {
+            let mut h = heights[x0];
+            if h == 0 {
+                continue;
+            }
+            for x1 in x0..VIGNETTE_GRID {
+                h = h.min(heights[x1]);
+                if h == 0 {
+                    break;
+                }
+                let area = (x1 - x0 + 1) * h;
+                if area > best_area {
+                    best_area = area;
+                    best = [x0, gy + 1 - h, x1 + 1, gy + 1];
+                }
+            }
+        }
+    }
+    let total = VIGNETTE_GRID * VIGNETTE_GRID;
+    if best_area == total {
+        return;
+    }
+    let quad = |u0: f32, v0: f32, u1: f32, v1: f32| Quad {
+        rect: [width * u0, height * v0, width * u1, height * v1],
+        uv: [u0, v0, u1, v1],
+        color: colour,
+        texture,
+        slant: [0.0; 2],
+    };
+    if best_area * 4 < total {
+        out.push(quad(0.0, 0.0, 1.0, 1.0));
+        return;
+    }
+    let inv = 1.0 / VIGNETTE_GRID as f32;
+    let [x0, y0, x1, y1] = best;
+    let (u0, v0, u1, v1) = (
+        x0 as f32 * inv,
+        y0 as f32 * inv,
+        x1 as f32 * inv,
+        y1 as f32 * inv,
+    );
+    if y0 > 0 {
+        out.push(quad(0.0, 0.0, 1.0, v0));
+    }
+    if y1 < VIGNETTE_GRID {
+        out.push(quad(0.0, v1, 1.0, 1.0));
+    }
+    if x0 > 0 {
+        out.push(quad(0.0, v0, u0, v1));
+    }
+    if x1 < VIGNETTE_GRID {
+        out.push(quad(u1, v0, 1.0, v1));
+    }
+}
+
 /// The vignette (`Hud.updateVignetteBrightness`, `extractVignette`): how dark it is, and
 /// the ticks it has taken in.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -415,6 +550,47 @@ mod tests {
         let inventory = make(Kind::Inventory, Vec::new());
         assert_eq!(gui_entity_preview(&inventory, 480, 270, (0.0, 0.0)), None);
     }
+
+    #[test]
+    fn vignette_tile_grid_skips_zero_interior_and_respects_halo() {
+        // 256x256 vignette: outer 16-texel ring has RGB=128, interior is 0.
+        let mut rgba = vec![0u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                let border = x < 16 || x >= 240 || y < 16 || y >= 240;
+                if border {
+                    let at = (y * 256 + x) * 4;
+                    rgba[at] = 128;
+                    rgba[at + 1] = 128;
+                    rgba[at + 2] = 128;
+                    rgba[at + 3] = 255;
+                }
+            }
+        }
+        let image = SkyImage {
+            width: 256,
+            height: 256,
+            rgba,
+        };
+        let tiles = vignette_tile_maxima(&image);
+        // Deep interior cells must be 0; outer 2 cells (16 texels) + 1 halo cell must be 128.
+        assert_eq!(tiles[16 * VIGNETTE_GRID + 16], 0);
+        assert_eq!(tiles[0], 128);
+        assert_eq!(tiles[2 * VIGNETTE_GRID + 2], 128);
+        assert_eq!(tiles[3 * VIGNETTE_GRID + 3], 0);
+        let mut quads = Vec::new();
+        build_vignette_quads(&tiles, 640.0, 360.0, 0xFFFF_FFFF, 7, &mut quads);
+        // Empty interior spans 26x26 cells (>65% of area), emitted as 4 border quads.
+        assert_eq!(quads.len(), 4);
+        let covered_area: f32 = quads
+            .iter()
+            .map(|q| (q.rect[2] - q.rect[0]) * (q.rect[3] - q.rect[1]))
+            .sum();
+        assert!(covered_area < 640.0 * 360.0 * 0.40);
+        // Zero darkness emits nothing.
+        build_vignette_quads(&tiles, 640.0, 360.0, 0xFF00_0000, 7, &mut quads);
+        assert!(quads.is_empty());
+    }
 }
 
 /// What of the HUD a draw puts down. Under a dialog vanilla draws the HUD, blurs it with
@@ -460,9 +636,13 @@ pub(crate) struct Hud {
     /// The vignette's picture, until it is staged and after, and how dark it is.
     vignette_waiting: Option<SkyImage>,
     vignette_picture: Option<TextureId>,
+    vignette_tiles: [u8; VIGNETTE_GRID * VIGNETTE_GRID],
     vignette: Vignette,
-    /// The frame's vignette, over the whole GUI.
-    vignette_quad: Option<Quad>,
+    /// Coalesced quads covering only the active vignette border cells, cached across frames
+    /// while `(colour, width, height, texture)` is unchanged.
+    vignette_quads: Vec<Quad>,
+    vignette_key: Option<(u32, u32, u32, u32)>,
+    vignette_active: bool,
     /// The camera overlays over it: the scope, what is worn, frost, a portal, Nausea.
     camera_overlays: crate::camera_overlays::CameraOverlays,
     layout: HudLayout,
@@ -715,12 +895,15 @@ impl Hud {
             atlas: None,
             vignette_waiting: vignette,
             vignette_picture: None,
+            vignette_tiles: [255; VIGNETTE_GRID * VIGNETTE_GRID],
             // As dark as it gets, until the first ticks in a level.
             vignette: Vignette {
                 darkness: 1.0,
                 at: None,
             },
-            vignette_quad: None,
+            vignette_quads: Vec::new(),
+            vignette_key: None,
+            vignette_active: false,
             camera_overlays: crate::camera_overlays::CameraOverlays::new(),
             layout: HudLayout::new(),
             health: HudHealth::default(),
@@ -1149,7 +1332,11 @@ impl Hud {
                     &[&image.rgba],
                     Arrival::Background,
                 ) {
-                    Ok(id) => self.vignette_picture = Some(id),
+                    Ok(id) => {
+                        self.vignette_tiles = vignette_tile_maxima(&image);
+                        self.vignette_key = None;
+                        self.vignette_picture = Some(id);
+                    }
                     Err(e) if e.try_again() => self.vignette_waiting = Some(image),
                     Err(_) => {}
                 }
@@ -1232,7 +1419,7 @@ impl Hud {
     pub fn begin(&mut self) {
         self.menu_drawn.clear();
         self.scale = 0;
-        self.vignette_quad = None;
+        self.vignette_active = false;
         self.camera_overlays.drawn.clear();
         self.stats = HudStats::default();
     }
@@ -1590,21 +1777,26 @@ impl Hud {
         }
         self.dialog_alone = false;
         self.gather_dialog(models, scale.scale as f32, block_atlas, textures);
-        self.vignette_quad = self
-            .vignette_picture
-            // (Fully faded, it would darken nothing.)
-            .filter(|t| {
-                params.vignette
-                    && self.vignette.colour() & 0x00FF_FFFF != 0
-                    && textures.is_ready(*t)
-            })
-            .map(|texture| Quad {
-                rect: [0.0, 0.0, scale.width as f32, scale.height as f32],
-                uv: [0.0, 0.0, 1.0, 1.0],
-                color: self.vignette.colour(),
-                texture: texture.index(),
-                slant: [0.0; 2],
-            });
+        let vignette_colour = self.vignette.colour();
+        if let Some(texture) = self.vignette_picture.filter(|t| {
+            params.vignette && vignette_colour & 0x00FF_FFFF != 0 && textures.is_ready(*t)
+        }) {
+            let key = (vignette_colour, scale.width, scale.height, texture.index());
+            if self.vignette_key != Some(key) {
+                build_vignette_quads(
+                    &self.vignette_tiles,
+                    scale.width as f32,
+                    scale.height as f32,
+                    vignette_colour,
+                    texture.index(),
+                    &mut self.vignette_quads,
+                );
+                self.vignette_key = Some(key);
+            }
+            self.vignette_active = !self.vignette_quads.is_empty();
+        } else {
+            self.vignette_active = false;
+        }
         self.scale = scale.scale;
     }
 
@@ -1655,18 +1847,19 @@ impl Hud {
         let mut screen_glyphs = 0;
         if part != HudPart::Screen {
             // Under everything else of the HUD: its picture is smooth, and darkens what is
-            // behind it.
-            if let Some(quad) = self.vignette_quad
-                && let Some((first, bytes)) = frame_data.alloc(1, gui::QUAD_BYTES)
-            {
-                gui::write_quad_with(quad, SamplerId::LinearRepeat, bytes);
-                let mut push = [0u8; 16];
-                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-                push[8..12].copy_from_slice(&scale.to_ne_bytes());
-                push[12..16].copy_from_slice(&first.to_ne_bytes());
-                // SAFETY: as the quads below; its picture has arrived.
-                unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, 1) };
+            // behind it. Only active border tiles are drawn so the zero interior is skipped.
+            if self.vignette_active && !self.vignette_quads.is_empty() {
+                let count = self.vignette_quads.len() as u32;
+                if let Some((first, bytes)) = frame_data.alloc(count, gui::QUAD_BYTES) {
+                    gui::write_quads_with(&self.vignette_quads, SamplerId::LinearRepeat, bytes);
+                    let mut push = [0u8; 16];
+                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                    push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                    push[12..16].copy_from_slice(&first.to_ne_bytes());
+                    // SAFETY: as the quads below; its picture has arrived.
+                    unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, count) };
+                }
             }
             // The camera overlays over the vignette and under the crosshair
             // (`Hud.extractCameraOverlays`), each sampled as its picture says.

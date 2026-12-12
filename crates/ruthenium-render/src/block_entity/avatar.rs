@@ -148,13 +148,15 @@ impl Limbs {
             l.right_arm.add[1] += 3.2;
         }
         // They are never quite still.
+        let bob_z = cos(a.age * 0.09) * 0.05 + 0.05;
+        let bob_x = sin(a.age * 0.067) * 0.05;
         for (arm, pose, way) in [
             (&mut l.right_arm, a.right_arm, 1.0),
             (&mut l.left_arm, a.left_arm, -1.0),
         ] {
             if pose != ArmPose::Spyglass {
-                arm.turn[2] += way * (cos(a.age * 0.09) * 0.05 + 0.05);
-                arm.turn[0] += way * (sin(a.age * 0.067) * 0.05);
+                arm.turn[2] += way * bob_z;
+                arm.turn[0] += way * bob_x;
             }
         }
         if a.swim > 0.0 {

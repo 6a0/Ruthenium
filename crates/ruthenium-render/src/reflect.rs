@@ -289,7 +289,6 @@ mod tests {
 
     #[test]
     fn the_stages_agree_on_what_passes_between_them() {
-        let float = Type::Float;
         for (vertex, fragment) in terrain_stages() {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
@@ -312,10 +311,7 @@ mod tests {
         }
         let vert = interface(shaders::SKY_VERT.words());
         let outputs = Interface::located(&vert.outputs);
-        assert_eq!(
-            outputs,
-            vec![(0, &vec(4)), (1, &vec(2)), (2, &float), (3, &float)]
-        );
+        assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
         let frag = interface(shaders::SKY_FRAG.words());
         assert_eq!(Interface::located(&frag.inputs), outputs);
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
@@ -444,22 +440,23 @@ mod tests {
             assert_eq!(pushed(vertex), terrain, "{}", vertex.name);
             assert_eq!(pushed(fragment), terrain, "{}", fragment.name);
         }
-        // For the sky: the record's offset and "enabled", then the fragments' values.
+        // For the sky: the transform matrix, then enabled/kind/texture/sampler and fog.
         assert!(s::SKY_PUSH_BYTES <= ruthenium_gpu::PUSH_CONSTANT_BYTES as usize);
-        let mut sky = words(2);
-        sky.extend([
+        let sky = vec![
+            (Type::Matrix(Box::new(vec(4)), 4), 0),
+            (Type::Uint, s::PUSH_ENABLED as u32),
             (Type::Uint, s::PUSH_KIND as u32),
             (Type::Uint, s::PUSH_TEXTURE as u32),
+            (Type::Uint, s::PUSH_SAMPLER as u32),
             (vec(4), s::PUSH_COLOUR as u32),
             (vec(4), s::PUSH_FOG_COLOUR as u32),
             (Type::Float, s::PUSH_FOG_END as u32),
-            (Type::Uint, s::PUSH_SAMPLER as u32),
             (Type::Float, s::PUSH_FOG_SCALE as u32),
-        ]);
+        ];
         assert_eq!(sky.last().unwrap().1 as usize + 4, s::SKY_PUSH_BYTES);
-        assert_eq!(pushed(&shaders::SKY_VERT), words(2));
+        assert_eq!(pushed(&shaders::SKY_VERT), sky);
         assert_eq!(pushed(&shaders::SKY_FRAG), sky);
-        assert_eq!(pushed(&shaders::SKY_FLAT_VERT), words(2));
+        assert_eq!(pushed(&shaders::SKY_FLAT_VERT), sky);
         assert_eq!(pushed(&shaders::SKY_FLAT_FRAG), sky);
         // For models: four words, then the fog, then the camera's view-projection matrix.
         use crate::block_entity::renderer as b;
@@ -499,13 +496,15 @@ mod tests {
         let samplers = Type::Array(Box::new(Type::Sampler), ruthenium_gpu::SAMPLER_COUNT);
         let textures = Type::RuntimeArray(Box::new(Type::Image), None);
         let mut vertex_stages = vec![
-            &shaders::SKY_VERT,
-            &shaders::SKY_FLAT_VERT,
             &shaders::MODEL_VERT,
             &shaders::SIGN_TEXT_VERT,
             &shaders::SIGN_OUTLINE_VERT,
             &shaders::SHADOW_VERT,
         ];
+        for sky_vert in [&shaders::SKY_VERT, &shaders::SKY_FLAT_VERT] {
+            let i = interface(sky_vert.words());
+            assert!(i.resources.is_empty(), "{}", sky_vert.name);
+        }
         let mut fragment_stages = vec![
             &shaders::SKY_FRAG,
             &shaders::SIGN_TEXT_FRAG,
@@ -529,12 +528,7 @@ mod tests {
             // The terrain's also samples the light map: samplers at binding 0,
             // textures at binding 1 of set 0. Nothing else is bound. (The sky and
             // shadows are in no light.)
-            let samples = ![
-                shaders::SKY_VERT.name,
-                shaders::SKY_FLAT_VERT.name,
-                shaders::SHADOW_VERT.name,
-            ]
-            .contains(&shader.name);
+            let samples = shader.name != shaders::SHADOW_VERT.name;
             if samples {
                 assert_eq!(i.resource(0, 0), Some(&samplers), "{}", shader.name);
                 assert_eq!(i.resource(0, 1), Some(&textures), "{}", shader.name);

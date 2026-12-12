@@ -2,6 +2,7 @@
 //! view, shown as their default until they are there.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use ruthenium_gpu::{Arrival, TextureDesc, TextureId, TextureTable, UploadRing};
@@ -71,19 +72,65 @@ struct Entry {
 /// A source as its entry is found by. Every skin in view is looked up every frame, and
 /// what a source holds can be long (a signed property is a thousand characters), so it
 /// is hashed by its id and its name alone; sources that differ in the rest are told
-/// apart when they are compared, which is not needed for one that is the same object.
-#[derive(Debug, PartialEq, Eq)]
+/// apart when they are compared, which short-circuits on pointer identity for the same
+/// `Arc<SkinSource>`.
+#[derive(Debug, Eq)]
 struct Wanted(Arc<SkinSource>);
 
-impl std::hash::Hash for Wanted {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match &*self.0 {
-            SkinSource::Player { id, .. } => id.hash(state),
-            SkinSource::Profile(p) => {
-                p.id.hash(state);
-                p.name.hash(state);
-            }
+impl PartialEq for Wanted {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+#[repr(transparent)]
+struct WantedRef(SkinSource);
+
+impl WantedRef {
+    #[inline]
+    fn from_ref(source: &SkinSource) -> &Self {
+        // SAFETY: `WantedRef` is `#[repr(transparent)]` over `SkinSource`.
+        unsafe { &*(source as *const SkinSource as *const Self) }
+    }
+}
+
+impl PartialEq for WantedRef {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.0 == other.0
+    }
+}
+
+impl Eq for WantedRef {}
+
+fn hash_source<H: std::hash::Hasher>(source: &SkinSource, state: &mut H) {
+    match source {
+        SkinSource::Player { id, .. } => id.hash(state),
+        SkinSource::Profile(p) => {
+            p.id.hash(state);
+            p.name.hash(state);
         }
+    }
+}
+
+impl std::hash::Hash for Wanted {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        hash_source(&self.0, state);
+    }
+}
+
+impl std::hash::Hash for WantedRef {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        hash_source(&self.0, state);
+    }
+}
+
+impl std::borrow::Borrow<WantedRef> for Wanted {
+    #[inline]
+    fn borrow(&self) -> &WantedRef {
+        WantedRef::from_ref(&self.0)
     }
 }
 
@@ -248,8 +295,7 @@ impl Skins {
         source: &Arc<SkinSource>,
         ready: &dyn Fn(TextureId) -> bool,
     ) -> Option<Look> {
-        let wanted = Wanted(source.clone());
-        if let Some(e) = self.entries.get_mut(&wanted) {
+        if let Some(e) = self.entries.get_mut(WantedRef::from_ref(source)) {
             e.used = self.frame;
             if let State::Kept {
                 body,
@@ -275,7 +321,7 @@ impl Skins {
         } else {
             self.requests.push(source.clone());
             self.entries.insert(
-                wanted,
+                Wanted(source.clone()),
                 Entry {
                     state: State::Asked,
                     used: self.frame,

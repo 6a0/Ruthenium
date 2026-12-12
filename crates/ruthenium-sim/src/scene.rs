@@ -258,6 +258,21 @@ impl Terrain {
     /// is published.
     pub fn probe(&self, pos: [i32; 3]) -> Option<Probe> {
         let c = self.column(pos[0] >> 4, pos[2] >> 4)?;
+        Some(self.probe_in(c, pos))
+    }
+
+    /// A single-column cache over [`Self::probe`] for spatially clustered queries (such
+    /// as entity eye-light and shadow footprint probes).
+    pub fn probe_cache(&self) -> ProbeCache<'_> {
+        ProbeCache {
+            terrain: self,
+            chunk: (i32::MIN, i32::MIN),
+            column: None,
+        }
+    }
+
+    #[inline]
+    fn probe_in(&self, c: &Column, pos: [i32; 3]) -> Probe {
         let i = (pos[1] >> 4) - self.dims.min_section;
         let (x, y, z) = (pos[0] & 15, pos[1] & 15, pos[2] & 15);
         let block = usize::try_from(i)
@@ -265,7 +280,7 @@ impl Terrain {
             .and_then(|i| c.sections().get(i))
             .map_or(0, |s| s.blocks.get(x, y, z));
         let light = usize::try_from(i + 1).ok().filter(|l| *l < c.light().len());
-        Some(Probe {
+        Probe {
             block,
             sky_light: match light {
                 Some(l) => c.sky_light(self.dims.has_skylight, l, x, y, z),
@@ -273,7 +288,7 @@ impl Terrain {
                 None => 0,
             },
             block_light: light.map_or(0, |l| c.block_light(l, x, y, z)),
-        })
+        }
     }
 
     /// The biome id at a block position, with the level's jitter (`BiomeManager`).
@@ -329,6 +344,27 @@ pub struct Probe {
     pub block: u16,
     pub sky_light: u8,
     pub block_light: u8,
+}
+
+/// One-column cache over [`Terrain::probe`], avoiding repeated chunk-map lookups for
+/// nearby queries in the same chunk.
+#[derive(Debug)]
+pub struct ProbeCache<'a> {
+    terrain: &'a Terrain,
+    chunk: (i32, i32),
+    column: Option<&'a Column>,
+}
+
+impl ProbeCache<'_> {
+    #[inline]
+    pub fn probe(&mut self, pos: [i32; 3]) -> Option<Probe> {
+        let chunk = (pos[0] >> 4, pos[2] >> 4);
+        if chunk != self.chunk {
+            self.chunk = chunk;
+            self.column = self.terrain.column(chunk.0, chunk.1).map(Arc::as_ref);
+        }
+        self.column.map(|c| self.terrain.probe_in(c, pos))
+    }
 }
 
 /// Counts of what a terrain holds ([`Terrain::summary`]).

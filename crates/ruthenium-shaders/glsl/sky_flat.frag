@@ -7,14 +7,14 @@
 #define SKY_FOGGED 0u
 
 layout(push_constant) uniform Push {
-    uint sky;
+    mat4 transform;
     uint enabled;
     uint kind;
     uint texture;
+    uint sampler_id;
     vec4 color;
     vec4 fog_color;
     float fog_end;
-    uint sampler_id;
     float fog_scale;
 } pc;
 

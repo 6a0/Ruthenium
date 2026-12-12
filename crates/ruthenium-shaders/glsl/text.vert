@@ -41,9 +41,26 @@ void main() {
         return;
     }
     Glyph g = frame_data[pc.first + gl_InstanceIndex];
+    vec2 lo = max(g.rect.xy, floor(g.clip.xy));
+    vec2 hi = min(g.rect.zw, ceil(g.clip.zw));
+    if (g.params.w <= 0.0 || lo.x >= hi.x || lo.y >= hi.y) {
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        v_uv = vec2(0.0);
+        v_color = vec4(0.0);
+        v_range = 1.0;
+        v_clip = vec4(0.0);
+        v_fade = vec4(0.0);
+        v_opacity = 0.0;
+        return;
+    }
     vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
-    vec2 pixel = mix(g.rect.xy, g.rect.zw, corner);
-    v_uv = mix(g.uv.xy, g.uv.zw, corner);
+    vec2 pixel = mix(lo, hi, corner);
+    if (lo == g.rect.xy && hi == g.rect.zw) {
+        v_uv = mix(g.uv.xy, g.uv.zw, corner);
+    } else {
+        vec2 span = max(g.rect.zw - g.rect.xy, vec2(1e-6));
+        v_uv = mix(g.uv.xy, g.uv.zw, (pixel - g.rect.xy) / span);
+    }
     v_color = g.color;
     v_range = g.params.x;
     v_clip = g.clip;
