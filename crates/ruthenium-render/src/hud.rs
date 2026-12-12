@@ -570,6 +570,9 @@ struct Screen {
     gui_entity: GuiPlayer,
     /// A loom's banner result.
     gui_banner: GuiBanner,
+    /// What lies under the items: the layout's quads there with its labels among them.
+    under: Vec<Quad>,
+    under_glyphs: u32,
     items: GuiItems,
     over: Vec<Quad>,
     glyphs: u32,
@@ -1509,6 +1512,8 @@ impl Hud {
                 textures,
             );
             s.items = models.take_gui_items();
+            s.under.clear();
+            s.under_glyphs = models.gui_under(&s.layout, &mut s.under);
             s.over.clear();
             s.glyphs = models.gui_over(&s.layout, textures, &mut s.over);
             models.gather_gui_items(
@@ -1574,6 +1579,8 @@ impl Hud {
                 textures,
             );
             s.items = models.take_gui_items();
+            s.under.clear();
+            s.under_glyphs = models.gui_under(&s.layout, &mut s.under);
             s.over.clear();
             s.glyphs = models.gui_over(&s.layout, textures, &mut s.over);
             s.front_items = GuiItems::default();
@@ -1734,12 +1741,7 @@ impl Hud {
             }
             // A container screen over all of the HUD, its items over its own quads.
             if let Some(s) = self.screen.as_mut().filter(|s| s.shown) {
-                quads(
-                    pass,
-                    frame_data,
-                    PipelineId::WorldGui,
-                    s.layout.under.quads(),
-                );
+                quads(pass, frame_data, PipelineId::WorldGui, &s.under);
                 if let Some((lightmap, indices)) = shared.filter(|_| !s.player.is_empty()) {
                     // SAFETY: the caller's.
                     unsafe {
@@ -1809,7 +1811,7 @@ impl Hud {
                     unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
                 }
                 quads(pass, frame_data, PipelineId::WorldGui, &s.front_over);
-                screen_glyphs = s.glyphs + s.front_glyphs;
+                screen_glyphs = s.under_glyphs + s.glyphs + s.front_glyphs;
             }
         }
         if part != HudPart::UnderScreen {

@@ -450,10 +450,13 @@ pub struct HudText {
     /// `0xAARRGGBB`: what has a colour of its own takes the alpha alone.
     pub color: u32,
     pub shadow: bool,
-    /// How many of the layout's `over` are under it.
+    /// How many of the layout's `over` are under it (of its `under`, for one that is
+    /// `under`).
     pub at: usize,
     /// It is in the `minecraft:alt` font (an enchanting table's words).
     pub alt: bool,
+    /// It lies under the items, among the layout's `under`: a container's labels.
+    pub under: bool,
 }
 
 /// A player's face (`PlayerFaceExtractor`): eight by eight units, unless its part was
@@ -669,7 +672,22 @@ impl HudLayout {
         t.scale = 1.0;
         t.at = at;
         t.alt = false;
+        t.under = false;
         t
+    }
+
+    /// A container's label (`extractLabels`): a styled line without a shadow, under
+    /// the items and over what is under them so far, as the game lays the labels out
+    /// before the slots. A server's title may be a picture as large as the window (a
+    /// glyph of its resource pack's font): the items in the slots show over it.
+    pub(super) fn label(&mut self, line: &Arc<TextLine>, x: i32, y: i32, color: u32) {
+        let before = self.texts_used;
+        self.styled(line, [0, 0], 1, x, y, color, false);
+        if self.texts_used > before {
+            let at = self.under.quads().len();
+            let t = &mut self.texts[before];
+            (t.under, t.at) = (true, at);
+        }
     }
 
     /// The text laid out last is in the `minecraft:alt` font.

@@ -1771,13 +1771,28 @@ enum Woven<'a> {
     Text(&'a HudText),
 }
 
-/// Adds a HUD's quads over its items to `out`, with `put` adding each face and text where
-/// it belongs between them.
-fn weave(layout: &HudLayout, out: &mut Vec<Quad>, mut put: impl FnMut(Woven<'_>, &mut Vec<Quad>)) {
-    let over = layout.over.quads();
+/// Adds a HUD's quads over its items to `out` (or those under them, for `under`), with
+/// `put` adding each face and text where it belongs between them. The faces are all over
+/// the items.
+fn weave(
+    layout: &HudLayout,
+    under: bool,
+    out: &mut Vec<Quad>,
+    mut put: impl FnMut(Woven<'_>, &mut Vec<Quad>),
+) {
+    let over = if under {
+        layout.under.quads()
+    } else {
+        layout.over.quads()
+    };
     let mut taken = 0;
-    let mut faces = layout.faces.iter().peekable();
-    let mut texts = layout.texts().iter().peekable();
+    let faces: &[HudFace] = if under { &[] } else { &layout.faces };
+    let mut faces = faces.iter().peekable();
+    let mut texts = layout
+        .texts()
+        .iter()
+        .filter(|t| t.under == under)
+        .peekable();
     loop {
         let face = faces.peek().map_or(usize::MAX, |f| f.at);
         let text = texts.peek().map_or(usize::MAX, |t| t.at);
@@ -5599,13 +5614,27 @@ impl BlockEntityRenderer {
         out: &mut Vec<Quad>,
     ) -> u32 {
         let mut glyphs = 0;
-        weave(layout, out, |piece, out| match piece {
+        weave(layout, false, out, |piece, out| match piece {
             Woven::Face(face) => {
                 if let Some(look) = self.skins.look(&face.skin, textures) {
                     out.extend(face_quads(face, look.body.index()));
                 }
             }
             Woven::Text(text) => {
+                let before = out.len();
+                self.gui_text(text, out);
+                glyphs += (out.len() - before) as u32;
+            }
+        });
+        glyphs
+    }
+
+    /// What a container screen draws under its items: its quads, with its labels each
+    /// where it belongs between them. Returns how many of the quads are glyphs'.
+    pub fn gui_under(&mut self, layout: &HudLayout, out: &mut Vec<Quad>) -> u32 {
+        let mut glyphs = 0;
+        weave(layout, true, out, |piece, out| {
+            if let Woven::Text(text) = piece {
                 let before = out.len();
                 self.gui_text(text, out);
                 glyphs += (out.len() - before) as u32;
@@ -6937,15 +6966,20 @@ mod tests {
         layout.faces = vec![face(0), face(2), face(3)];
         let mut out = Vec::new();
         let mut at = Vec::new();
-        weave(&layout, &mut out, |piece, out| {
+        weave(&layout, false, &mut out, |piece, out| {
             assert!(matches!(piece, Woven::Face(_)));
             at.push(out.len());
         });
         assert_eq!((at, out.len()), (vec![0, 2, 3], 3));
+        // Under the items: the quads there alone, the faces being over them.
+        layout.under.fill(0, 0, 1, 1, 0xFF00_0000);
+        out.clear();
+        weave(&layout, true, &mut out, |_, _| panic!());
+        assert_eq!(out.len(), 1);
         // Nothing between them: the quads alone.
         layout.faces.clear();
         out.clear();
-        weave(&layout, &mut out, |_, _| panic!());
+        weave(&layout, false, &mut out, |_, _| panic!());
         assert_eq!(out.len(), 3);
     }
 

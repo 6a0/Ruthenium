@@ -959,6 +959,45 @@ mod tests {
             .collect()
     }
 
+    /// `AbstractContainerScreen.extractContents`: the labels before the slots. A
+    /// server's title can be a picture over the whole window (a glyph of its pack's
+    /// font), and the items show over it.
+    #[test]
+    fn a_windows_labels_lie_under_its_items_and_their_counts_over_them() {
+        let names = Names(RefCell::new(Vec::new()));
+        let mut v = view(Kind::Chest(3), Vec::new(), None);
+        v.stacks[0] = Stack {
+            identity: 1,
+            item: 1,
+            count: 5,
+            ..Stack::empty()
+        };
+        let corner = ((400 - v.image_width) / 2, (300 - v.image_height) / 2);
+        let mouse = (corner.0 + v.slots[0].0 + 1, corner.1 + v.slots[0].1 + 1);
+        let (layout, _) = draw(&names, &v, mouse);
+        let placed = |what: &str| {
+            let t = layout.texts[..layout.texts_used]
+                .iter()
+                .find(|t| match &t.line {
+                    Some(line) => line.chars.iter().map(|(c, _)| *c).eq(what.chars()),
+                    None => t.text == what,
+                })
+                .unwrap_or_else(|| panic!("no {what}"));
+            (t.under, t.at)
+        };
+        // The title and the inventory's name: under the items, over the window's
+        // picture and under the hovered slot's highlight, which comes after them.
+        let back = names.of(&layout.under, "container/slot_highlight_back");
+        assert_eq!(back.len(), 1);
+        let under = layout.under.quads().len();
+        assert_eq!(placed("Title"), (true, under - 1));
+        // (No language here: the name is its key.)
+        assert_eq!(placed("container.inventory"), (true, under - 1));
+        assert_eq!(layout.items.len(), 1);
+        // The stack's count: over the items.
+        assert!(!placed("5").0);
+    }
+
     #[test]
     fn a_bundles_tooltip_shows_over_a_carried_stack() {
         use ruthenium_sim::session::ItemTooltip;

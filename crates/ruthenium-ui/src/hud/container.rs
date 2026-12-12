@@ -548,7 +548,7 @@ impl HudLayout {
             && !own_labels
             && let Some((x, y)) = title_at
         {
-            self.styled(&title, [0, 0], 1, left + x, top + y, LABEL, false);
+            self.label(&title, left + x, top + y, LABEL);
         }
         let shows_inventory = match v.kind {
             Kind::Inventory | Kind::Creative => false,
@@ -560,7 +560,7 @@ impl HudLayout {
         };
         if shows_inventory {
             let inventory = memory.lines(&INVENTORY, Wrap::Single, font, lang)[0].clone();
-            self.styled(&inventory, [0, 0], 1, left + 8, top + ih - 94, LABEL, false);
+            self.label(&inventory, left + 8, top + ih - 94, LABEL);
         }
         self.work_labels(font, lang, memory, d, left, top);
         // `getHoveredSlot`: the first slot within a unit of the pointer.
