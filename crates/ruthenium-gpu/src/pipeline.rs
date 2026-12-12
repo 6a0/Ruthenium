@@ -120,7 +120,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
                 Depth::Decal => 4,
                 Depth::TestDecal => 5,
             })
-            .u32(u32::from(d.cull_back));
+            .u32(u32::from(d.cull_back) | u32::from(d.cull_front) << 1);
         match &d.vertex_input {
             None => h.u32(0),
             Some(v) => {
@@ -432,6 +432,9 @@ pub struct GraphicsDesc {
     /// in the world does so on the target too, when the projection draws the world the
     /// right way up.)
     pub cull_back: bool,
+    /// Leave out triangles seen from the front instead: for a second pass that draws the
+    /// backs of what a first pass drew the fronts of.
+    pub cull_front: bool,
 }
 
 impl GraphicsDesc {
@@ -451,6 +454,7 @@ impl GraphicsDesc {
             vertex_input: None,
             depth: Depth::None,
             cull_back: false,
+            cull_front: false,
         }
     }
 }
@@ -873,10 +877,11 @@ fn build_one(
         .scissor_count(1);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(if d.cull_back {
-            vk::CullModeFlags::BACK
-        } else {
-            vk::CullModeFlags::NONE
+        .cull_mode(match (d.cull_back, d.cull_front) {
+            (false, false) => vk::CullModeFlags::NONE,
+            (true, false) => vk::CullModeFlags::BACK,
+            (false, true) => vk::CullModeFlags::FRONT,
+            (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
         })
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         // Depth is reversed: what is added brings a fragment nearer.

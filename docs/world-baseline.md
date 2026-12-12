@@ -643,6 +643,27 @@ The Intel GPU's 1% lows do not follow its averages in these runs (the blocks sce
 
 Checked by `--occlusion-probe`, which draws the terrain alone now and then and holds every section the GPU left out against those depths pixel by pixel (none wrongly left out in any of the six scenes), and by pictures of three scenes at rest, which are the same bytes with it and without.
 
+### Where the models' time goes on the Intel GPU
+
+The terrain there is bound by its vertices; what stands on it is not. On 2026-12-12 the crowd's frame of 8.3 ms of GPU time held 3.2 ms of terrain (337,000 quads) and 2.5 ms of models that are 32,000 quads: armour and skins lie over each other and over the players behind, and it is their pixels that cost. The holograms' text took another 1.2 ms and the names 0.9 ms. Two players a few blocks away cost the lobby 0.85 ms for 1,900 quads. (Found by leaving each part out in turn; the frame's parts count the block entities' draw as one.)
+
+What was tried, on the crowd and the lobby, 10 s runs:
+
+| | crowd, models | lobby, models | The picture |
+|---|---:|---:|---|
+| as it was | 5.43 ms | 1.93 ms | |
+| armour's fronts, then its backs | 5.25 ms | 1.51 ms | the same bytes |
+| the skins so too | 5.70 ms | 1.42 ms | the same bytes |
+| no backs at all | 4.44 ms | 1.21 ms | differs: backs show through armour's holes |
+
+(The models' column is the time of the block entities' whole draw with `--frame-parts on`, which itself costs: with the hologram text and the names in it.)
+
+Armour is seen from both sides, as in vanilla, and a box's faces come in the order of the model: a back is as often drawn before the front that covers it as after, and is then shaded for nothing. Drawn after all the fronts, the depth test leaves it out. That is kept for worn armour: in 20 s runs the lobby went from 112.7 to 115.0 FPS (the GPU's mean 4.20 to 4.00 ms) and the crowd from 77.9 to 78.5. It is not done for skins, whose second pass costs the crowd more in vertices than it saves in pixels, nor for everything seen from both sides: where a front and a back of two parts lie in one plane, as a minecart's boards do, the later drawn shows, and the order would change which. Leaving the backs out altogether would be worth 0.8 ms in the crowd and is not the same picture.
+
+The vignette's 0.54 ms has no such cut: a tenth of its picture is clear, the rest darkens what is behind it, and a quad over the whole screen costs there what its pixels cost.
+
+Checked by pictures of nine figures in six kinds of armour, four of them trimmed, an armour stand, a zombie and a skeleton in a frozen scene, and of a row of twenty mobs, a boat and a minecart: the same bytes as with the order as it was.
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).

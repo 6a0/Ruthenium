@@ -48,6 +48,9 @@ pub enum PipelineId {
     ModelPattern,
     ModelTranslucent,
     ModelTranslucentFront,
+    /// The backs alone of models with holes: a second pass over worn armour, whose fronts
+    /// `ModelCutout` drew first.
+    ModelCutoutBacks,
     /// Repeating cutout translucent (wind charge, energy swirl), unshaded emissive eyes
     /// (`RenderPipelines.EYES`: spider, enderman, phantom, copper golem, creaking), and
     /// directionally shaded translucent emissive (`RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`:
@@ -145,7 +148,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 70] = [
+    pub const ALL: [PipelineId; 71] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -170,6 +173,7 @@ impl PipelineId {
         PipelineId::ModelPattern,
         PipelineId::ModelTranslucent,
         PipelineId::ModelTranslucentFront,
+        PipelineId::ModelCutoutBacks,
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
@@ -322,6 +326,7 @@ impl PipelineId {
                 vertex_input: Some(crate::terrain_vertex::TERRAIN_VERTEX),
                 depth: Depth::TestAndWrite,
                 cull_back: true,
+                cull_front: false,
             };
         let over_world = |name, of: PipelineId| GraphicsDesc {
             name,
@@ -338,6 +343,7 @@ impl PipelineId {
             vertex_input: Some(crate::sky::SKY_VERTEX),
             depth,
             cull_back: false,
+            cull_front: false,
         };
         // The clouds are blended and write their depth, as vanilla's.
         let clouds = |name, cull_back| GraphicsDesc {
@@ -349,6 +355,7 @@ impl PipelineId {
             vertex_input: Some(crate::clouds::CLOUD_FACE),
             depth: Depth::TestAndWrite,
             cull_back,
+            cull_front: false,
         };
         if let Some((name, vertex, fragment)) = self.terrain_stages() {
             let blend = if self.is_translucent_terrain() {
@@ -367,6 +374,7 @@ impl PipelineId {
             vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
             depth,
             cull_back,
+            cull_front: false,
         };
         let sign = |name, vertex: &shaders::Spirv, depth| GraphicsDesc {
             name,
@@ -377,6 +385,7 @@ impl PipelineId {
             vertex_input: None,
             depth,
             cull_back: true,
+            cull_front: false,
         };
         // The squares face the camera whichever way they are wound.
         let particle = |name, blend| GraphicsDesc {
@@ -388,6 +397,7 @@ impl PipelineId {
             vertex_input: None,
             depth: Depth::TestAndWrite,
             cull_back: false,
+            cull_front: false,
         };
         // The shapes of what glows: no depth attachment, nothing blended.
         let glow_shape = |name, cull_back| GraphicsDesc {
@@ -399,6 +409,7 @@ impl PipelineId {
             vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
             depth: Depth::None,
             cull_back,
+            cull_front: false,
         };
         match self {
             PipelineId::ModelOutline => glow_shape("model_outline", true),
@@ -459,6 +470,16 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelCutoutBacks => GraphicsDesc {
+                cull_front: true,
+                ..model(
+                    "model_cutout_backs",
+                    &shaders::MODEL_CUTOUT_FACES_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
             PipelineId::ModelRepeatTranslucent => model(
                 "model_repeat_translucent",
                 &shaders::MODEL_REPEAT_FRAG,
@@ -508,6 +529,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: true,
+                cull_front: false,
             },
             PipelineId::LitQuadCutout => GraphicsDesc {
                 name: "lit_quad_cutout",
@@ -518,6 +540,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
             },
             PipelineId::LitQuadCutoutRepeat => GraphicsDesc {
                 name: "lit_quad_cutout_repeat",
@@ -528,6 +551,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
             },
             PipelineId::LitQuadTranslucent => GraphicsDesc {
                 name: "lit_quad_translucent",
@@ -538,6 +562,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
             },
             // (`LIGHTNING_SNIPPET`: the default depth test and write, and culling.)
             PipelineId::Lightning => GraphicsDesc {
@@ -549,6 +574,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: true,
+                cull_front: false,
             },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
             PipelineId::SignOutline => sign(
@@ -570,6 +596,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::Test,
                 cull_back: true,
+                cull_front: false,
             },
             // In the planes of the faces they are on, and a little nearer.
             PipelineId::Crack => GraphicsDesc {
@@ -581,6 +608,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestDecal,
                 cull_back: true,
+                cull_front: false,
             },
             // A line's strip faces whichever way its ends lie on the target.
             PipelineId::Outline => GraphicsDesc {
@@ -592,6 +620,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestAndWrite,
                 cull_back: false,
+                cull_front: false,
             },
             PipelineId::OutlineThrough => over_world("outline_through", PipelineId::Outline),
             // Seen from outside only, so that each point of a box is tinted once, and
@@ -605,6 +634,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestDecal,
                 cull_back: true,
+                cull_front: false,
             },
             PipelineId::OutlineFillThrough => {
                 over_world("outline_fill_through", PipelineId::OutlineFill)
@@ -627,6 +657,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestDecal,
                 cull_back: true,
+                cull_front: false,
             },
             PipelineId::CullWrite => GraphicsDesc {
                 name: "cull_write",
@@ -637,6 +668,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::TestDecal,
                 cull_back: false,
+                cull_front: false,
             },
             PipelineId::CloudsFancy => clouds("clouds_fancy", true),
             PipelineId::CloudsFast => clouds("clouds_fast", false),
@@ -650,6 +682,7 @@ impl PipelineId {
                 vertex_input: None,
                 depth: Depth::Test,
                 cull_back: false,
+                cull_front: false,
             },
             // Handled above.
             PipelineId::TerrainNearest

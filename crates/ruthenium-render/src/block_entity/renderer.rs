@@ -1142,7 +1142,7 @@ fn extra_items_fade(instances: &mut [Instance], opacity: f32) {
     for i in instances {
         i.batch.0 = match i.batch.0 {
             SOLID | CUTOUT => ITEM_SORTED,
-            CUTOUT_FACES | SKIN => SKIN_SORTED,
+            CUTOUT_FACES | ARMOUR | SKIN => SKIN_SORTED,
             layer => layer,
         };
         let alpha = ((i.colour >> 24) as f32 * opacity.clamp(0.0, 1.0)).round() as u32;
@@ -1397,30 +1397,35 @@ struct Instance {
 const SOLID: u8 = 0;
 const CUTOUT: u8 = 1;
 const CUTOUT_FACES: u8 = 2;
-const PATTERN: u8 = 3;
+/// Worn armour and its trims: as `CUTOUT_FACES`, with holes and seen from both sides,
+/// and apart from it so that all its fronts are drawn before its backs
+/// ([`BlockEntityRenderer::draw_models_in`]).
+const ARMOUR: u8 = 3;
+const PATTERN: u8 = 4;
 /// Skins: those whose texels are whole or clear, in any order; those with others, from back
 /// to front; and the invisible.
-const SKIN: u8 = 4;
-const SKIN_SORTED: u8 = 5;
-const SKIN_INVISIBLE: u8 = 6;
+const SKIN: u8 = 5;
+const SKIN_SORTED: u8 = 6;
+const SKIN_INVISIBLE: u8 = 7;
 /// What of held things is seen through, from back to front.
-const ITEM_SORTED: u8 = 7;
+const ITEM_SORTED: u8 = 8;
 /// Repeating cutout translucent (wind charge, energy swirl), sorted back to front.
-const REPEAT_TRANSLUCENT: u8 = 8;
+const REPEAT_TRANSLUCENT: u8 = 9;
 /// Emissive eyes (`RenderTypes.eyes`: spider, enderman, phantom, copper golem, creaking),
 /// blended as translucent without directional shading.
-const EYES: u8 = 9;
+const EYES: u8 = 10;
 /// Directionally shaded translucent emissive (`RenderTypes.entityTranslucentEmissive`:
 /// breeze eyes, warden bioluminescent layers), alpha-cutout and translucent without depth write.
-const EMISSIVE: u8 = 10;
+const EMISSIVE: u8 = 11;
 /// Additive starfield layers for `EndCubeSpecialRenderer`.
-const PORTAL: u8 = 11;
+const PORTAL: u8 = 12;
 /// What only leaves its depth (`RenderTypes.waterMask`: a boat's water patch), drawn
 /// apart, just before the translucent terrain ([`BlockEntityRenderer::draw_water_mask`]).
-const WATER_MASK: u8 = 12;
-const LAYERS: [PipelineId; 13] = [
+const WATER_MASK: u8 = 13;
+const LAYERS: [PipelineId; 14] = [
     PipelineId::ModelSolid,
     PipelineId::ModelCutout,
+    PipelineId::ModelCutoutFaces,
     PipelineId::ModelCutoutFaces,
     PipelineId::ModelPattern,
     PipelineId::ModelTranslucent,
@@ -4228,7 +4233,7 @@ impl BlockEntityRenderer {
                     *row = row.map(|c| c * TOWARDS_CAMERA);
                 }
                 self.instances.push(Instance {
-                    batch: (CUTOUT_FACES, 0, p.first_quad),
+                    batch: (ARMOUR, 0, p.first_quad),
                     quads: p.quads,
                     transform,
                     light,
@@ -5830,7 +5835,24 @@ impl BlockEntityRenderer {
         });
         let count = masks;
         let mut pushed = false;
-        let mut at = 0;
+        // Worn armour has its fronts drawn first and then its backs. A back is nearly
+        // always behind a front of its own piece: drawn after it, the depth test leaves
+        // it out before it costs a fragment, where in its place among a box's faces it
+        // is as often shaded first and covered afterwards. The picture is the same:
+        // nothing of the layer is blended, so only the nearest of its fragments stays
+        // whatever the order, and where two lie in one plane and look the same way (a
+        // trim on its armour) each pass keeps the order they came in. (Not so for all
+        // that is seen from both sides: where a front and a back of two parts lie in
+        // one plane, as a minecart's boards do, the later drawn shows, and vanilla's
+        // order is the parts'.)
+        let armour = drawn[..count].partition_point(|k| k.layer() < ARMOUR)
+            ..drawn[..count].partition_point(|k| k.layer() <= ARMOUR);
+        let stretches = [
+            (0..armour.start, None),
+            (armour.clone(), Some(PipelineId::ModelCutout)),
+            (armour.clone(), Some(PipelineId::ModelCutoutBacks)),
+            (armour.end..count, None),
+        ];
         // SAFETY: the push constants are model.vert's and the records they point at were
         // written just above; the vertices' copy can be read (`ready`), every draw reads
         // a part's own quads, and no part has more than the shared indices reach; the
@@ -5839,58 +5861,63 @@ impl BlockEntityRenderer {
             pass.bind_index_buffer(indices.0, indices.1);
             // The vertices bound: none yet.
             let mut bound = u32::MAX;
-            while at < count {
-                if let Some((_, (shadow_push, pieces))) = shadows_at.take_if(|s| s.0 == at) {
-                    pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
-                    self.stats.draws += 1;
-                    pushed = false;
+            for (stretch, side) in stretches {
+                let mut at = stretch.start;
+                while at < stretch.end {
+                    if let Some((_, (shadow_push, pieces))) = shadows_at.take_if(|s| s.0 == at) {
+                        pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
+                        self.stats.draws += 1;
+                        pushed = false;
+                    }
+                    let key = drawn[at];
+                    let (layer, source, first_quad) = (key.layer(), key.source(), key.first_quad());
+                    let quads = self.instances[key.part()].quads;
+                    let run = drawn[at..stretch.end]
+                        .iter()
+                        .take_while(|k| k.batch == key.batch)
+                        .count();
+                    let pipeline = side.unwrap_or(LAYERS[usize::from(layer)]);
+                    if source != bound {
+                        // An item's model is ready, or it was not gathered.
+                        let from = match source.checked_sub(1) {
+                            None => Some(vertices),
+                            Some(mesh) => match self.item_ranges.get(&mesh) {
+                                Some(ItemRange::Ready(handle)) => self
+                                    .item_pool
+                                    .resolve(*handle)
+                                    .map(|r| (r.buffer, r.offset)),
+                                _ => None,
+                            },
+                        };
+                        let Some((buffer, offset)) = from else {
+                            at += run;
+                            continue;
+                        };
+                        pass.bind_vertex_buffer(buffer, offset);
+                        bound = source;
+                    }
+                    // Chunk draws to the shared quad index buffer's capacity (16 384
+                    // quads) so a large model can never read out of bounds of the index
+                    // buffer.
+                    const QUADS_PER_DRAW: u32 = 1 << 14;
+                    let mut done = 0u32;
+                    while done < quads {
+                        let piece = (quads - done).min(QUADS_PER_DRAW);
+                        pass.draw_indexed_instances(
+                            pipeline.index(),
+                            if pushed { &[] } else { &push },
+                            piece * 6,
+                            0,
+                            ((first_quad + done) * 4) as i32,
+                            at as u32,
+                            run as u32,
+                        );
+                        pushed = true;
+                        self.stats.draws += 1;
+                        done += piece;
+                    }
+                    at += run;
                 }
-                let key = drawn[at];
-                let (layer, source, first_quad) = (key.layer(), key.source(), key.first_quad());
-                let quads = self.instances[key.part()].quads;
-                let run = drawn[at..count]
-                    .iter()
-                    .take_while(|k| k.batch == key.batch)
-                    .count();
-                if source != bound {
-                    // An item's model is ready, or it was not gathered.
-                    let from = match source.checked_sub(1) {
-                        None => Some(vertices),
-                        Some(mesh) => match self.item_ranges.get(&mesh) {
-                            Some(ItemRange::Ready(handle)) => self
-                                .item_pool
-                                .resolve(*handle)
-                                .map(|r| (r.buffer, r.offset)),
-                            _ => None,
-                        },
-                    };
-                    let Some((buffer, offset)) = from else {
-                        at += run;
-                        continue;
-                    };
-                    pass.bind_vertex_buffer(buffer, offset);
-                    bound = source;
-                }
-                // Chunk draws to the shared quad index buffer's capacity (16 384 quads)
-                // so a large model can never read out of bounds of the index buffer.
-                const QUADS_PER_DRAW: u32 = 1 << 14;
-                let mut done = 0u32;
-                while done < quads {
-                    let piece = (quads - done).min(QUADS_PER_DRAW);
-                    pass.draw_indexed_instances(
-                        LAYERS[usize::from(layer)].index(),
-                        if pushed { &[] } else { &push },
-                        piece * 6,
-                        0,
-                        ((first_quad + done) * 4) as i32,
-                        at as u32,
-                        run as u32,
-                    );
-                    pushed = true;
-                    self.stats.draws += 1;
-                    done += piece;
-                }
-                at += run;
             }
             // (Nothing but what is solid was drawn.)
             if let Some((_, (shadow_push, pieces))) = shadows_at {
