@@ -383,7 +383,7 @@ fn extent() -> vk::Extent2D {
 impl SkyCheck {
     pub fn new(gpu: Arc<Gpu>, format: vk::Format) -> Result<SkyCheck, Error> {
         let target = Readback::new(gpu.clone(), format, extent())?;
-        let depth = DepthTarget::new(gpu.clone(), extent())?;
+        let depth = DepthTarget::new(gpu.clone(), extent(), false)?;
         let page = 1 << 16;
         let mut pool = BufferPool::new(
             gpu.clone(),

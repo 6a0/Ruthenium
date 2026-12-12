@@ -64,6 +64,9 @@ pub(crate) struct Options {
     pub weather_time: Option<i64>,
     pub render_distance: u32,
     pub gpu: Gpu,
+    /// Vanilla fills its display (borderless), so that a compositor can hand its frames
+    /// to the display as they are.
+    pub fullscreen: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -88,6 +91,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         weather_time: None,
         render_distance: 12,
         gpu: Gpu::Auto,
+        fullscreen: false,
     };
     let list = |v: &str| v.split(',').map(str::to_owned).collect::<Vec<_>>();
     let mut it = args.iter();
@@ -190,7 +194,11 @@ pub(crate) fn bench_dir(root: &Path) -> PathBuf {
 /// (the plan's gates) instead of Fancy's 16. Otherwise only what a repeatable
 /// measurement needs: no VSync or frame cap, no pausing or throttling when the
 /// window loses focus, sound muted, no first-launch screens.
-pub(crate) fn options(backend: &str, render_distance: u32) -> Vec<(&'static str, String)> {
+pub(crate) fn options(
+    backend: &str,
+    render_distance: u32,
+    fullscreen: bool,
+) -> Vec<(&'static str, String)> {
     let fancy = [
         ("ao", "true"),
         ("biomeBlendRadius", "2"),
@@ -229,7 +237,7 @@ pub(crate) fn options(backend: &str, render_distance: u32) -> Vec<(&'static str,
         ("renderDistance", render_distance.to_string()),
         ("enableVsync", "false".into()),
         ("maxFps", "260".into()),
-        ("fullscreen", "false".into()),
+        ("fullscreen", fullscreen.to_string()),
         ("pauseOnLostFocus", "false".into()),
         ("inactivityFpsLimit", "\"minimized\"".into()),
         ("onboardAccessibility", "false".into()),
@@ -238,6 +246,10 @@ pub(crate) fn options(backend: &str, render_distance: u32) -> Vec<(&'static str,
         ("skipMultiplayerWarning", "true".into()),
         ("soundCategory_master", "0.0".into()),
     ]);
+    if fullscreen {
+        // The desktop's own mode: no other resolution is asked for.
+        o.push(("exclusiveFullscreen", "false".into()));
+    }
     o
 }
 
@@ -277,7 +289,10 @@ pub(crate) fn launch(
     run: &mut Run<'_>,
 ) -> Result<Value, String> {
     let game_dir = bench_dir(root).join("game");
-    game::write_options(&game_dir, &options(run.backend, o.render_distance))?;
+    game::write_options(
+        &game_dir,
+        &options(run.backend, o.render_distance, o.fullscreen),
+    )?;
     let _ = std::fs::remove_file(&run.out);
     let mut game_args = Vec::new();
     if run.quick_play {

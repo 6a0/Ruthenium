@@ -31,24 +31,26 @@ pub struct DepthTarget {
     image: Option<Image>,
     format: vk::Format,
     extent: vk::Extent2D,
+    read_back: bool,
 }
 
 impl DepthTarget {
     /// A depth image of `extent` in the device's depth format ([`Gpu::depth_format`]).
-    pub fn new(gpu: Arc<Gpu>, extent: vk::Extent2D) -> Result<DepthTarget, Error> {
+    /// With `read_back` its depths can be copied out (development: the occlusion
+    /// probe); not otherwise, as a driver may keep such an image in a slower form.
+    pub fn new(gpu: Arc<Gpu>, extent: vk::Extent2D, read_back: bool) -> Result<DepthTarget, Error> {
         let format = gpu.depth_format();
-        let image = Image::new_2d(
-            &gpu,
-            format,
-            extent,
-            1,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        )?;
+        let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        if read_back {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
+        let image = Image::new_2d(&gpu, format, extent, 1, usage)?;
         Ok(DepthTarget {
             gpu,
             image: Some(image),
             format,
             extent,
+            read_back,
         })
     }
 
@@ -58,6 +60,11 @@ impl DepthTarget {
 
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
+    }
+
+    /// Whether the depths can be copied out.
+    pub fn read_back(&self) -> bool {
+        self.read_back
     }
 
     /// Bytes of the image, as the format stores a texel.

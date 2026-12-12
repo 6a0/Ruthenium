@@ -17,6 +17,7 @@ mod colour_check;
 mod gui;
 pub mod hitboxes;
 mod hud;
+pub mod occlusion_probe;
 mod overlay;
 mod particles;
 mod pipelines;
@@ -74,8 +75,8 @@ pub use sky_check::SkyCheckReport;
 pub use stats::{FrameTimes, Summary};
 pub use table_check::TableCheckReport;
 pub use terrain::{
-    CameraPose, LatencySummary, TerrainDraws, TerrainShader, WorldAssets, WorldLatencies,
-    WorldStats,
+    CameraPose, LatencySummary, TerrainDraws, TerrainOcclusion, TerrainShader, WorldAssets,
+    WorldLatencies, WorldStats,
 };
 pub use terrain_check::TerrainCheckReport;
 pub use terrain_vertex::{TERRAIN_VERTEX_CANDIDATES, VertexCandidate};
@@ -85,8 +86,8 @@ use std::sync::Arc;
 
 use ruthenium_gpu::{
     Arrival, DepthTarget, Encoder, FrameData, FrameLoop, Gpu, GpuOptions, GpuTime, Instance,
-    InstanceDesc, PipelineCache, PipelineLayout, Pipelines, PoolStats, PresentPolicy, Presented,
-    Screenshot, StreamCheck, StreamCheckReport, SwapchainInfo, TextureDesc, TextureId,
+    InstanceDesc, Occlusion, PipelineCache, PipelineLayout, Pipelines, PoolStats, PresentPolicy,
+    Presented, Screenshot, StreamCheck, StreamCheckReport, SwapchainInfo, TextureDesc, TextureId,
     TextureTable, TextureTableStats, UploadCheck, UploadCheckReport, UploadPhase, UploadRing,
     UploadStats, Validation, vk,
 };
@@ -206,7 +207,9 @@ pub mod part {
     /// The player's own hands and what is in front of the world.
     pub const DRAW_HAND: usize = 17;
     pub const DRAW_HUD: usize = 18;
-    pub const COUNT: usize = 19;
+    /// The steps that test which of the terrain's sections are hidden behind others.
+    pub const DRAW_CULL: usize = 19;
+    pub const COUNT: usize = 20;
     /// The first of the parts that record draws.
     pub const FIRST_DRAW: usize = DRAW_SKY;
     pub const NAMES: [&str; COUNT] = [
@@ -229,6 +232,7 @@ pub mod part {
         "draw_names",
         "draw_hand",
         "draw_hud",
+        "draw_cull",
     ];
 }
 
@@ -395,6 +399,12 @@ unsafe fn draw_world(
     overhead: Overhead<'_>,
     outline: Option<&[u8; post::PUSH]>,
     probe: &mut Probe<'_>,
+    // Development: the solid and cutout terrain and nothing after it (the occlusion
+    // probe's frame).
+    terrain_alone: bool,
+    // What the frame may test with which of the terrain's sections are hidden behind
+    // others, to leave them out.
+    cull: Option<terrain::world::Cull<'_>>,
 ) {
     let mut sky = sky.filter(|_| order != SkyOrder::Off && look.sky != Sky::None);
     let mut draw_sky = |pass: &mut ruthenium_gpu::Pass<'_>, frame_data: &mut FrameData, behind| {
@@ -421,8 +431,44 @@ unsafe fn draw_world(
     }
     let begun = probe.begin(part::DRAW_TERRAIN);
     // SAFETY: the caller's.
-    unsafe { world.draw(pass, frame_data, view, &look.fog) };
+    unsafe { world.draw(pass, frame_data, view, &look.fog, cull) };
     probe.end(part::DRAW_TERRAIN, begun);
+    // A frame that tests which sections are hidden drew those last known to be seen:
+    // now the steps that test, then the rest that may be seen.
+    if let Some(steps) = world.cull_steps() {
+        let begun = probe.begin(part::DRAW_CULL);
+        // SAFETY: the caller's: the steps can be used (there are none otherwise),
+        // and `draw` wrote what they work on: the boxes, the results as they are
+        // before the boxes are drawn, and the commands that get them.
+        unsafe {
+            pass.draw(
+                PipelineId::CullBox.index(),
+                &steps.push,
+                ruthenium_gpu::CULL_BOX_VERTICES,
+                steps.boxes,
+            );
+            // Draw commands wait for what the boxes say: a triangle each, outside
+            // the picture, writes it.
+            if steps.commands > 0 {
+                pass.settle();
+                pass.draw(
+                    PipelineId::CullWrite.index(),
+                    &steps.push,
+                    steps.commands * ruthenium_gpu::CULL_WRITE_VERTICES,
+                    1,
+                );
+                pass.settle();
+            }
+        }
+        probe.end(part::DRAW_CULL, begun);
+        let begun = probe.begin(part::DRAW_TERRAIN);
+        // SAFETY: the caller's; the steps have run.
+        unsafe { world.draw_rest(pass, frame_data) };
+        probe.end(part::DRAW_TERRAIN, begun);
+    }
+    if terrain_alone {
+        return;
+    }
     let mut models = models.zip(world.shared());
     if let Some(((models, cardinal), (lightmap, indices))) = &mut models {
         let begun = probe.begin(part::DRAW_MODELS);
@@ -748,6 +794,9 @@ const UPLOAD_BUDGET_INTEGRATED: u64 = 3 << 19;
 /// Per-frame data each frame may write: GUI and overlay rectangles, and the records of
 /// sections, model parts and glyphs.
 const FRAME_DATA_BYTES: u64 = 4 << 20;
+/// How many of the terrain's sections a frame can test for being hidden behind others
+/// (a frame that draws more tests none).
+const CULL_SECTIONS: u32 = 1 << 15;
 
 /// A world's assets the renderer didn't take ([`Renderer::install_world`]), and why.
 pub struct WorldRefused {
@@ -875,6 +924,12 @@ pub struct Renderer {
     world: Option<WorldRenderer>,
     /// The depth image of the passes the world is drawn in, the size of the window.
     depth: Option<DepthTarget>,
+    /// The steps that test which of the terrain's sections are hidden behind others,
+    /// whether they are ready for the depth image, and whether the terrain is to use
+    /// them, for the world once it is loaded.
+    occlusion: Occlusion,
+    occlusion_ready: bool,
+    terrain_occlusion: TerrainOcclusion,
     /// How the terrain's sections are to be drawn, for the world once it is loaded.
     terrain_draws: TerrainDraws,
     terrain_culling: bool,
@@ -1013,6 +1068,21 @@ pub struct Renderer {
     /// The frame, swapchain and "first image of that swapchain" of the last screenshot
     /// recorded.
     screenshot_of: Option<(u64, u32, bool)>,
+    /// Development: the next frame that draws the world into the window draws its
+    /// terrain alone and keeps its depths; those of the last such frame with what it
+    /// drew, until its frame has finished.
+    occlusion_probe_requested: bool,
+    /// Whether the depth image has to be one whose depths can be copied out: once the
+    /// occlusion probe has been asked for.
+    depth_read_back: bool,
+    occlusion_probe: Option<(
+        ruthenium_gpu::DepthShot,
+        View,
+        Vec<occlusion_probe::DrawnSection>,
+        // Whether the frame tested on the GPU which sections are hidden: its results
+        // are then checked against the depths.
+        bool,
+    )>,
     /// The menus' backdrop, while frames draw shapes.
     backdrop: Option<backdrop::Backdrop>,
     /// What a menu over the world is drawn into while it comes or goes.
@@ -1082,10 +1152,15 @@ impl Renderer {
             }
         );
         let frame_data = FrameData::new(gpu.clone(), FRAME_DATA_BYTES)?;
-        let layout = PipelineLayout::new(gpu.clone(), &[textures.layout(), frame_data.layout()])?;
+        let occlusion = Occlusion::new(gpu.clone(), &frame_data, CULL_SECTIONS)?;
+        let layout = PipelineLayout::new(
+            gpu.clone(),
+            &[textures.layout(), frame_data.layout(), occlusion.layout()],
+        )?;
         let descs = pipelines::descs();
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
+        let occlusion_ready = occlusion.usable();
         let pipelines = Pipelines::build(gpu, &mut cache, &layout, &descs, frames.color_format()?)?;
         Ok(Renderer {
             frames,
@@ -1096,6 +1171,9 @@ impl Renderer {
             uploads,
             world: None,
             depth: None,
+            occlusion,
+            occlusion_ready,
+            terrain_occlusion: TerrainOcclusion::default(),
             terrain_draws: TerrainDraws::default(),
             terrain_culling: true,
             smooth_lighting: true,
@@ -1174,6 +1252,9 @@ impl Renderer {
             screenshot_requested: false,
             screenshot: None,
             screenshot_of: None,
+            occlusion_probe_requested: false,
+            depth_read_back: false,
+            occlusion_probe: None,
             backdrop: None,
             layer: None,
             icons: None,
@@ -1415,6 +1496,7 @@ impl Renderer {
         self.underwater = fresh.underwater;
         self.world = Some(world);
         self.set_terrain_draws(self.terrain_draws);
+        self.set_terrain_occlusion(self.terrain_occlusion);
         if let Some(w) = &mut self.world {
             w.set_smooth_lighting(self.smooth_lighting);
             w.set_biome_blend(self.biome_blend);
@@ -2123,6 +2205,20 @@ impl Renderer {
         }
     }
 
+    /// Asks for the terrain's sections that are hidden behind others to be left out,
+    /// or not. The picture is the same; a GPU that cannot draw several commands in one
+    /// call, or cannot read its depth image in a shader, leaves none out.
+    pub fn set_terrain_occlusion(&mut self, occlusion: TerrainOcclusion) {
+        self.terrain_occlusion = occlusion;
+        if let Some(w) = &mut self.world {
+            w.set_occlusion(occlusion);
+        }
+    }
+
+    pub fn terrain_occlusion(&self) -> TerrainOcclusion {
+        self.terrain_occlusion
+    }
+
     /// How the terrain's sections are drawn (what was asked for until a world is
     /// loaded).
     pub fn terrain_draws(&self) -> TerrainDraws {
@@ -2320,12 +2416,22 @@ impl Renderer {
 
     /// Makes the depth image the size of the target the world is drawn into.
     fn ensure_depth(&mut self, extent: vk::Extent2D) -> Result<(), ruthenium_gpu::Error> {
-        if self.depth.as_ref().is_some_and(|d| d.extent() == extent) {
+        // One whose depths can be copied out only once the occlusion probe asks.
+        let read_back = self.depth_read_back;
+        if self
+            .depth
+            .as_ref()
+            .is_some_and(|d| d.extent() == extent && (d.read_back() || !read_back))
+        {
             return Ok(());
         }
         // The old one first: it waits for the frames that used it.
         self.depth = None;
-        self.depth = Some(DepthTarget::new(self.frames.gpu().clone(), extent)?);
+        self.depth = Some(DepthTarget::new(
+            self.frames.gpu().clone(),
+            extent,
+            read_back,
+        )?);
         Ok(())
     }
 
@@ -2602,6 +2708,47 @@ impl Renderer {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Development: the next frame that draws the world straight into the window draws
+    /// its solid and cutout terrain alone, and what those depths hide of the sections
+    /// drawn is measured (see [`Self::take_occlusion_report`]).
+    pub fn request_occlusion_probe(&mut self) {
+        self.occlusion_probe_requested = true;
+        self.depth_read_back = true;
+    }
+
+    /// What a requested probe found, once its frame has finished.
+    pub fn take_occlusion_report(
+        &mut self,
+    ) -> Result<Option<occlusion_probe::OcclusionReport>, ruthenium_gpu::Error> {
+        match &self.occlusion_probe {
+            Some((shot, _, _, _)) if shot.done(&self.frames)? => {}
+            _ => return Ok(None),
+        }
+        // The frame's own results, if it tested: the world has them a frame or two
+        // after the frame has finished.
+        let mut results = None;
+        if let (Some((_, _, _, true)), Some(world)) = (&self.occlusion_probe, &mut self.world) {
+            results = world.take_kept_results();
+            if results.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(self
+            .occlusion_probe
+            .take()
+            .map(|(shot, view, sections, _)| {
+                let (width, height, depths) = shot.into_depths();
+                occlusion_probe::measure(
+                    width,
+                    height,
+                    &depths,
+                    &view,
+                    &sections,
+                    results.as_deref(),
+                )
+            }))
     }
 
     /// Which frame the last screenshot recorded was of, which swapchain it drew to
@@ -3262,12 +3409,28 @@ impl Renderer {
         let post_size = self.post.as_ref().map_or([1.0; 2], post::Targets::size);
         let outline_push = outline.map(|t| post::copy_push(t, post_size));
         self.frame_data.begin_frame(ctx.slot());
+        // Whether the world's pass may pause for the steps that test which of the
+        // terrain's sections are hidden: it keeps its depths for them then.
+        let culls = self.occlusion_ready
+            && self
+                .world
+                .as_ref()
+                .is_some_and(terrain::world::WorldRenderer::may_cull);
+        let cull_slot = ctx.slot();
         let gpu = self.frames.gpu().clone();
         // SAFETY: the layout was made of the texture table's and the frame data's set
         // layouts (Renderer::new); both have begun this frame; self.pipelines are only
         // ever built with it.
-        let mut encoder =
-            unsafe { Encoder::begin(&gpu, &ctx, &self.layout, &self.textures, &self.frame_data) };
+        let mut encoder = unsafe {
+            Encoder::begin(
+                &gpu,
+                &ctx,
+                &self.layout,
+                &self.textures,
+                &self.frame_data,
+                &self.occlusion,
+            )
+        };
         // First frame (and after a rebuild): draw once with every pipeline.
         if !self.pipelines.warmed_up() {
             let zone = self.frames.zone_begin(&ctx, "warm-up");
@@ -3319,6 +3482,7 @@ impl Renderer {
                 main,
                 depth,
                 clear_colour(&seen.look),
+                culls,
             );
             // SAFETY: as the world's other passes below.
             unsafe {
@@ -3350,6 +3514,12 @@ impl Renderer {
                         ctx: &ctx,
                         times: &mut self.world_times,
                     },
+                    false,
+                    culls.then_some(terrain::world::Cull {
+                        occlusion: &self.occlusion,
+                        slot: cull_slot,
+                        frame: number,
+                    }),
                 );
             }
             pass.finish();
@@ -3372,6 +3542,7 @@ impl Renderer {
                     swap,
                     depth,
                     [0.0; 4],
+                    false,
                 );
                 let copy = post::copy_push(main, post_size);
                 // SAFETY: as the window's pass, where the same is drawn over the world's
@@ -3413,6 +3584,7 @@ impl Renderer {
                             b.scene(),
                             depth,
                             clear_colour(&seen.look),
+                            culls,
                         );
                         // SAFETY: `view` is only kept once the world is ready, and this
                         // frame's uploads are recorded and its meshes installed.
@@ -3452,6 +3624,12 @@ impl Renderer {
                                         ctx: &ctx,
                                         times: &mut self.world_times,
                                     },
+                                    false,
+                                    culls.then_some(terrain::world::Cull {
+                                        occlusion: &self.occlusion,
+                                        slot: cull_slot,
+                                        frame: number,
+                                    }),
                                 );
                             }
                             // The HUD stays under a menu, and is blurred with the world.
@@ -3524,6 +3702,7 @@ impl Renderer {
                     icons.id(),
                     depth,
                     [0.0; 4],
+                    false,
                 );
                 if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities) {
                     // SAFETY: the world is ready (it was drawn into the backdrop this
@@ -3640,12 +3819,19 @@ impl Renderer {
                     id.index()
                 }
             };
+            // A probe's frame: the terrain alone, its depths kept.
+            let probing = self.occlusion_probe_requested
+                && self.occlusion_probe.is_none()
+                && in_window.is_some()
+                && self.world.is_some()
+                && post_copy.is_none();
             let mut pass = match in_window {
                 Some((seen, depth)) => encoder.window_pass_with_depth(
                     &self.pipelines,
                     &t,
                     depth,
                     clear_colour(&seen.look),
+                    probing || culls,
                 ),
                 None => encoder.window_pass(&self.pipelines, &t),
             };
@@ -3695,10 +3881,17 @@ impl Renderer {
                                     ctx: &ctx,
                                     times: &mut self.world_times,
                                 },
+                                probing,
+                                culls.then_some(terrain::world::Cull {
+                                    occlusion: &self.occlusion,
+                                    slot: cull_slot,
+                                    frame: number,
+                                }),
                             );
                         }
                         // The HUD, over the world and the hands.
-                        if let (Some(hud), Some(models)) = (&mut self.hud, &mut self.block_entities)
+                        if let (Some(hud), Some(models), false) =
+                            (&mut self.hud, &mut self.block_entities, probing)
                         {
                             let mut probe = Probe {
                                 on: self.frame_parts,
@@ -3808,7 +4001,17 @@ impl Renderer {
                 }
             }
             // Ready to present, after a copy of it if one is wanted.
-            let shot = if wanted_shot || checked {
+            let shot = if let (true, false, Some((seen, depth))) = (probing, checked, in_window) {
+                if let (Some(depths), Some(world)) =
+                    (pass.finish_with_depths(depth)?, &mut self.world)
+                {
+                    let tested = world.keep_results(cull_slot);
+                    self.occlusion_probe =
+                        Some((depths, seen.view, world.drawn_sections(), tested));
+                }
+                self.occlusion_probe_requested = false;
+                None
+            } else if wanted_shot || checked {
                 pass.finish_captured()?
             } else {
                 pass.finish();

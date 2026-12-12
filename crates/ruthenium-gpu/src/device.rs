@@ -364,6 +364,12 @@ pub struct OptionalFeatures {
     pub shader_draw_parameters: bool,
     /// `samplerAnisotropy`, up to [`DeviceCaps::max_sampler_anisotropy`].
     pub sampler_anisotropy: bool,
+    /// `fragmentStoresAndAtomics`: a fragment shader may write into a buffer (the
+    /// boxes that find terrain hidden behind terrain, [`crate::Occlusion`]).
+    pub fragment_stores_and_atomics: bool,
+    /// `vertexPipelineStoresAndAtomics`: a vertex shader may write into a buffer (the
+    /// boxes' answers, into the draw commands that wait for them).
+    pub vertex_pipeline_stores_and_atomics: bool,
 }
 
 impl DeviceCaps {
@@ -385,11 +391,14 @@ impl OptionalFeatures {
             draw_indirect_first_instance: f.core.draw_indirect_first_instance == vk::TRUE,
             shader_draw_parameters: f.shader_draw_parameters,
             sampler_anisotropy: f.core.sampler_anisotropy == vk::TRUE,
+            fragment_stores_and_atomics: f.core.fragment_stores_and_atomics == vk::TRUE,
+            vertex_pipeline_stores_and_atomics: f.core.vertex_pipeline_stores_and_atomics
+                == vk::TRUE,
         }
     }
 
     /// Each feature's Vulkan name and whether the device has it enabled.
-    pub fn named(&self) -> [(&'static str, bool); 4] {
+    pub fn named(&self) -> [(&'static str, bool); 6] {
         [
             ("multiDrawIndirect", self.multi_draw_indirect),
             (
@@ -398,6 +407,11 @@ impl OptionalFeatures {
             ),
             ("shaderDrawParameters", self.shader_draw_parameters),
             ("samplerAnisotropy", self.sampler_anisotropy),
+            ("fragmentStoresAndAtomics", self.fragment_stores_and_atomics),
+            (
+                "vertexPipelineStoresAndAtomics",
+                self.vertex_pipeline_stores_and_atomics,
+            ),
         ]
     }
 }
@@ -1228,7 +1242,9 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
     let core = vk::PhysicalDeviceFeatures::default()
         .multi_draw_indirect(optional.multi_draw_indirect)
         .draw_indirect_first_instance(optional.draw_indirect_first_instance)
-        .sampler_anisotropy(optional.sampler_anisotropy);
+        .sampler_anisotropy(optional.sampler_anisotropy)
+        .fragment_stores_and_atomics(optional.fragment_stores_and_atomics)
+        .vertex_pipeline_stores_and_atomics(optional.vertex_pipeline_stores_and_atomics);
     let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
         .shader_draw_parameters(optional.shader_draw_parameters);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default()

@@ -33,12 +33,12 @@ use std::time::{Duration, Instant};
 use ruthenium_assets::AtlasAnimations;
 use ruthenium_assets::animation::{Piece, Upload};
 use ruthenium_gpu::{
-    BufferPool, DRAW_COMMAND_BYTES, Error, FrameData, Gpu, ImageRegion, MAX_INDIRECT_DRAWS, Pass,
-    PoolConfig, PoolError, PoolStats, RangeHandle, Reservation, ReservationState, StagingWriter,
-    TextureDesc, TextureId, TextureTable, UploadError, UploadRing, UploadTicket, Urgency, Users,
-    vk,
+    BufferPool, CULL_PUSH_BYTES, DRAW_COMMAND_BYTES, Error, FrameData, Gpu, ImageRegion,
+    MAX_INDIRECT_DRAWS, Occlusion, Pass, PoolConfig, PoolError, PoolStats, RangeHandle,
+    Reservation, ReservationState, StagingWriter, TextureDesc, TextureId, TextureTable,
+    UploadError, UploadRing, UploadTicket, Urgency, Users, vk,
 };
-use ruthenium_shaders::interface::{SECTION, WORLD, WORLD_MATRIX};
+use ruthenium_shaders::interface::{CULL_BOX, SECTION, WORLD, WORLD_MATRIX};
 use ruthenium_sim::environment::Environment;
 use ruthenium_sim::scene::{Frame, Scene, SectionKey, Stamp};
 
@@ -131,6 +131,235 @@ impl TerrainDraws {
         .into_iter()
         .find(|d| d.name() == name)
     }
+}
+
+/// Whether sections behind other sections are left out, by a test on the GPU
+/// ([`ruthenium_gpu::Occlusion`]). The picture is the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerrainOcclusion {
+    Off,
+    /// Every frame.
+    On,
+    /// While the test hides enough to be worth its time: it is tried every so often,
+    /// and kept up while a fifth of the quads in view turn out hidden.
+    #[default]
+    Auto,
+}
+
+impl TerrainOcclusion {
+    pub fn name(self) -> &'static str {
+        match self {
+            TerrainOcclusion::Off => "off",
+            TerrainOcclusion::On => "on",
+            TerrainOcclusion::Auto => "auto",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<TerrainOcclusion> {
+        [
+            TerrainOcclusion::Off,
+            TerrainOcclusion::On,
+            TerrainOcclusion::Auto,
+        ]
+        .into_iter()
+        .find(|o| o.name() == name)
+    }
+}
+
+/// With [`TerrainOcclusion::Auto`]: the share of the quads in view that has to be in
+/// sections found hidden for sections to be left out, the share under which that counts
+/// as hiding too little, how many frames in a row have to say so for it to stop, and
+/// every how many frames boxes are drawn while it is stopped.
+const OCCLUSION_WORTH: f64 = 0.4;
+const OCCLUSION_LITTLE: f64 = 0.25;
+const OCCLUSION_PATIENCE: u32 = 30;
+const OCCLUSION_TRY_EVERY: u64 = 8;
+/// Of the sections taken to be seen, one in this many has its box drawn in a frame that
+/// tests, each in its turn: a box that is seen costs every one of its pixels, and such a
+/// section is drawn whatever its box says.
+const OCCLUSION_ROUND: u32 = 16;
+/// A box up to this many times as large as it is far from the camera has its turn every
+/// round; one larger waits twice as many rounds for each doubling, up to
+/// [`OCCLUSION_SLOWEST`]. A large box that is seen fills much of the picture, which an
+/// integrated GPU takes milliseconds over, and the turns only say when a section starts
+/// to be left out, never what the picture is.
+const OCCLUSION_SMALL: f32 = 0.25;
+const OCCLUSION_SLOWEST: u32 = 16;
+/// A section whose mesh's box the camera is in, or this near in blocks, is seen: its
+/// box would be cut off by the near plane, and what is cut off says nothing.
+const OCCLUSION_NEAR: f32 = 1.0;
+
+/// How many rounds lie between two turns of a section taken to be seen, by how large
+/// its mesh's box (`bounds`) is in the picture from `eye`: its diagonal against its
+/// distance, see [`OCCLUSION_SMALL`].
+fn rounds_apart(bounds: &[[f32; 3]; 2], eye: [f32; 3]) -> u32 {
+    let mut size = 0.0;
+    let mut distance = 0.0;
+    for i in 0..3 {
+        let away = (bounds[0][i] - eye[i]).max(eye[i] - bounds[1][i]).max(0.0);
+        distance += away * away;
+        size += (bounds[1][i] - bounds[0][i]).powi(2);
+    }
+    // Both are squares, so twice the size is four times the limit.
+    let mut limit = OCCLUSION_SMALL * OCCLUSION_SMALL * distance;
+    let mut apart = 1;
+    while size > limit && apart < OCCLUSION_SLOWEST {
+        apart *= 2;
+        limit *= 4.0;
+    }
+    apart
+}
+
+/// What a frame's draws hide sections with: the steps, and the frame's slot and number.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cull<'a> {
+    pub occlusion: &'a Occlusion,
+    pub slot: usize,
+    pub frame: u64,
+}
+
+/// What a frame does about sections hidden behind others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Testing {
+    /// Nothing.
+    No,
+    /// It draws boxes to learn which sections are hidden, and every section.
+    Look,
+    /// It draws boxes, and leaves out the sections whose boxes are hidden.
+    Hide,
+}
+
+/// A section whose box a frame drew.
+#[derive(Debug, Clone, Copy)]
+struct Boxed {
+    /// Its number in the frame: the word of the frame's results that is its.
+    section: u32,
+    /// Its mesh's slot and generation.
+    slot: u32,
+    generation: u32,
+    /// The solid and cutout quads its draws have in that frame.
+    quads: u32,
+    /// Whether the frame left its draws to what the box said.
+    waited: bool,
+}
+
+/// What is known of which sections are hidden behind others.
+#[derive(Debug, Default)]
+struct Occluding {
+    /// For each slot of the pool's ranges: the generation of the mesh there, plus one,
+    /// if its box was hidden when it was last drawn; anything else if it was seen or
+    /// never drawn.
+    hidden: Vec<u32>,
+    /// For each frame in flight, the sections whose boxes it drew, and how many
+    /// sections it had results for.
+    tested: Vec<(Vec<Boxed>, u32)>,
+    /// Scratch: a frame's results as they are read, and as they are set.
+    results: Vec<u32>,
+    initial: Vec<u32>,
+    /// With [`TerrainOcclusion::Auto`]: whether sections are left out, and how many
+    /// frames in a row found too little hidden.
+    active: bool,
+    little: u32,
+    /// How many frames have tested: whose turn it is among the sections taken to be seen.
+    round: u32,
+    /// Development (the occlusion probe): the slot of a frame whose results are to be
+    /// kept when they are read, and those kept.
+    keep: Option<usize>,
+    kept: Option<Vec<u32>>,
+}
+
+impl Occluding {
+    /// Whether the box of the mesh with `handle` was hidden when it was last drawn.
+    fn hidden(&self, handle: RangeHandle) -> bool {
+        self.hidden.get(handle.slot() as usize) == Some(&handle.generation().wrapping_add(1))
+    }
+
+    /// What frame `frame` does.
+    fn testing(&self, mode: TerrainOcclusion, frame: u64) -> Testing {
+        match mode {
+            TerrainOcclusion::Off => Testing::No,
+            TerrainOcclusion::On => Testing::Hide,
+            TerrainOcclusion::Auto if self.active => Testing::Hide,
+            TerrainOcclusion::Auto if frame.is_multiple_of(OCCLUSION_TRY_EVERY) => Testing::Look,
+            TerrainOcclusion::Auto => Testing::No,
+        }
+    }
+
+    /// Whether a section taken to be seen, whose mesh is in `slot`, has its box drawn
+    /// in the frame that tests now: once in `apart` rounds ([`rounds_apart`], a power
+    /// of two).
+    fn turn(&self, slot: u32, apart: u32) -> bool {
+        slot.wrapping_add(self.round)
+            .is_multiple_of(OCCLUSION_ROUND * apart)
+    }
+
+    /// Takes in a frame that tests: `hidden` of the `all` solid and cutout quads in
+    /// view are in sections found hidden.
+    fn judge(&mut self, hidden: u64, all: u64) {
+        self.round = self.round.wrapping_add(1);
+        let share = hidden as f64 / all.max(1) as f64;
+        if share >= OCCLUSION_WORTH {
+            self.active = true;
+            self.little = 0;
+        } else if share < OCCLUSION_LITTLE {
+            self.little += 1;
+            if self.little >= OCCLUSION_PATIENCE {
+                self.active = false;
+            }
+        } else {
+            self.little = 0;
+        }
+    }
+
+    /// Takes in a frame's results (`self.results`) for the sections whose boxes it
+    /// drew: the sections it left out for them, and their quads.
+    fn learn(&mut self, tested: &[Boxed]) -> (u32, u64) {
+        let (mut left_out, mut quads) = (0u32, 0u64);
+        for b in tested {
+            let Some(&seen) = self.results.get(b.section as usize) else {
+                continue;
+            };
+            let slot = b.slot as usize;
+            if self.hidden.len() <= slot {
+                self.hidden.resize(slot + 1, 0);
+            }
+            let mark = b.generation.wrapping_add(1);
+            if seen == 0 {
+                self.hidden[slot] = mark;
+                if b.waited {
+                    left_out += 1;
+                    quads += u64::from(b.quads);
+                }
+            } else if self.hidden[slot] == mark {
+                self.hidden[slot] = 0;
+            }
+        }
+        (left_out, quads)
+    }
+}
+
+/// What [`WorldRenderer::draw`] leaves of a frame that tests: the steps' push
+/// constants, how many boxes are drawn, whether sections wait for what they say, how
+/// many draw commands get the results, and where those commands start in the frame's
+/// data's buffer, in bytes.
+#[derive(Debug, Clone, Copy)]
+struct Tested {
+    push: [u8; CULL_PUSH_BYTES],
+    boxes: u32,
+    hides: bool,
+    commands: u32,
+    offset: u64,
+}
+
+/// What a frame that tests does between [`WorldRenderer::draw`] and
+/// [`WorldRenderer::draw_rest`]: it draws `boxes` boxes with `push`, and then, if
+/// draw commands wait for the results, as many triangles outside the picture as there
+/// are such `commands`, with `push` too, whose vertices write them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CullSteps {
+    pub push: [u8; CULL_PUSH_BYTES],
+    pub boxes: u32,
+    pub commands: u32,
 }
 
 /// How the terrain's texels are filtered, and with what besides.
@@ -659,6 +888,8 @@ struct Visible {
     origin: [i32; 3],
     /// How far it has faded in.
     visibility: f32,
+    /// Its mesh's box, in blocks from the section's corner.
+    bounds: [[f32; 3]; 2],
     buffer: vk::Buffer,
     page: u32,
     first_vertex: u32,
@@ -671,6 +902,14 @@ struct Visible {
     shown: u8,
     /// Its translucent quads and where their indices are.
     translucent: Option<(u32, IndexRange)>,
+    /// Its mesh's slot and generation in the pool, and whether it is drawn before the
+    /// frame's boxes are: its own box was not hidden when last drawn, the camera is
+    /// at it, or the frame leaves nothing out.
+    slot: u32,
+    generation: u32,
+    first: bool,
+    /// Whether the frame draws its box, to learn whether it is hidden behind others.
+    boxed: bool,
 }
 
 /// What the terrain is doing, for the debug text and the logs.
@@ -725,6 +964,11 @@ pub struct WorldStats {
     pub draws: u32,
     pub calls: u32,
     pub binds: u32,
+    /// Whether the last frame tested which sections are hidden behind others, and the
+    /// sections and quads (solid and cutout) the last results to arrive found hidden.
+    pub occluding: bool,
+    pub occluded: u32,
+    pub occluded_quads: u64,
     /// Sections a frame could not draw because its data had no room for their records.
     pub overflowed: u64,
     /// The bytes of the meshes there are: what the pool's payload comes to but for the
@@ -809,6 +1053,14 @@ pub(crate) struct WorldRenderer {
     /// How the sections are drawn, and whether the GPU can draw them indirectly.
     draws: TerrainDraws,
     indirect: bool,
+    /// Whether sections behind others are left out, and what is known of them; what
+    /// [`Self::draw`] leaves of a frame that tests, and the calls of
+    /// [`Self::draw_rest`] (the cutout layer's or the solid one's, a vertex buffer,
+    /// its first command and how many).
+    occlusion: TerrainOcclusion,
+    occluding: Occluding,
+    tested: Option<Tested>,
+    rest_calls: Vec<(bool, vk::Buffer, u32, u32)>,
     /// How their texels are filtered, and how long a section takes to fade in (0: it
     /// is there at once).
     shader: TerrainShader,
@@ -1137,6 +1389,10 @@ impl WorldRenderer {
                 let o = gpu.caps().optional;
                 o.multi_draw_indirect && o.draw_indirect_first_instance
             },
+            occlusion: TerrainOcclusion::default(),
+            occluding: Occluding::default(),
+            tested: None,
+            rest_calls: Vec::new(),
             shader: TerrainShader::default(),
             fade_ms: DEFAULT_FADE_MS,
             translucent: true,
@@ -1229,6 +1485,17 @@ impl WorldRenderer {
 
     pub fn draws(&self) -> TerrainDraws {
         self.draws
+    }
+
+    /// Asks for sections behind others to be left out or not. A GPU that cannot draw
+    /// several commands in one call leaves none out.
+    pub fn set_occlusion(&mut self, occlusion: TerrainOcclusion) {
+        self.occlusion = occlusion;
+    }
+
+    /// Whether a frame may test which sections are hidden ([`Self::draw`]'s `cull`).
+    pub(crate) fn may_cull(&self) -> bool {
+        self.indirect && self.occlusion != TerrainOcclusion::Off
     }
 
     /// The latencies of the meshes installed since the last reset.
@@ -2173,20 +2440,45 @@ impl WorldRenderer {
     /// the solid layer nearest first, then the cutout layer, in `fog`. Their translucent
     /// layer is [`Self::draw_translucent`]'s, after whatever else is opaque.
     ///
+    /// With `cull`, a frame may test which sections are hidden behind others: it then
+    /// draws only the sections that were seen when last tested, and leaves the rest
+    /// to [`Self::draw_rest`], after the steps of [`Self::cull_steps`] have run.
+    ///
     /// # Safety
     /// [`Self::ready`] holds for the frame being recorded, whose `UploadRing::record`
-    /// and [`Self::install_ready`] have run; `pass` is of that frame.
+    /// and [`Self::install_ready`] have run; `pass` is of that frame, and so is
+    /// `cull`: its slot is the frame's, given out by `FrameLoop::begin`.
     pub unsafe fn draw(
         &mut self,
         pass: &mut Pass<'_>,
         frame_data: &mut FrameData,
         view: &View,
         fog: &Fog,
+        cull: Option<Cull<'_>>,
     ) {
         profiling::scope!("world_draw");
         self.visible.clear();
         self.unsorted.clear();
         self.drawn = None;
+        self.tested = None;
+        self.rest_calls.clear();
+        // What the frame that had this slot last found hidden, and whether this one
+        // tests.
+        let cull = cull.filter(|_| self.may_cull());
+        let testing = match &cull {
+            Some(c) => {
+                // SAFETY: the caller's: the slot's last frame has finished.
+                unsafe { self.take_results(c) };
+                self.occluding.testing(self.occlusion, c.frame)
+            }
+            None => {
+                self.occluding.tested.clear();
+                Testing::No
+            }
+        };
+        // The solid and cutout quads in view, and those of them in sections whose
+        // boxes were hidden.
+        let (mut all_quads, mut hidden_quads) = (0u64, 0u64);
         let mut tested = 0;
         let now = Instant::now();
         let fade_ms = self.fade_ms;
@@ -2221,10 +2513,23 @@ impl WorldRenderer {
             {
                 self.unsorted.push((distance, key));
             }
+            // A section the camera is in or at is seen; another is as its box was
+            // when last drawn, and seen if it never was.
+            let near = (0..3).all(|i| {
+                eye[i] >= mesh.bounds[0][i] - OCCLUSION_NEAR
+                    && eye[i] <= mesh.bounds[1][i] + OCCLUSION_NEAR
+            });
+            let hidden = testing != Testing::No && !near && self.occluding.hidden(mesh.handle);
+            let quads = u64::from(mesh.solid_quads + mesh.cutout_quads);
+            all_quads += quads;
+            if hidden {
+                hidden_quads += quads;
+            }
             self.visible.push(Visible {
                 distance,
                 origin,
                 visibility: visibility(now, since, fade_ms),
+                bounds: mesh.bounds,
                 buffer: mesh.buffer,
                 page: mesh.page,
                 first_vertex: mesh.first_vertex,
@@ -2234,6 +2539,15 @@ impl WorldRenderer {
                 cutout: mesh.facings.cutout,
                 shown,
                 translucent: mesh.translucent.as_ref().map(|t| (t.quads, t.indices)),
+                slot: mesh.handle.slot(),
+                generation: mesh.handle.generation(),
+                first: testing != Testing::Hide || !hidden,
+                boxed: testing != Testing::No
+                    && !near
+                    && (hidden
+                        || self
+                            .occluding
+                            .turn(mesh.handle.slot(), rounds_apart(&mesh.bounds, eye))),
             });
         }
         // The sections in view whose translucent quads are in an order made for
@@ -2263,6 +2577,9 @@ impl WorldRenderer {
                 });
             }
         }
+        if testing != Testing::No {
+            self.occluding.judge(hidden_quads, all_quads);
+        }
         self.stats.tested = tested;
         self.stats.translucent_drawn = 0;
         self.stats.translucent_sections = 0;
@@ -2271,6 +2588,7 @@ impl WorldRenderer {
         self.stats.draws = 0;
         self.stats.calls = 0;
         self.stats.binds = 0;
+        self.stats.occluding = false;
         match self.draws {
             // Nearest first: what is behind fails the depth test before it is shaded.
             TerrainDraws::Direct => self
@@ -2328,6 +2646,21 @@ impl WorldRenderer {
         let [solid, with_holes, _] = self.shader.pipelines();
         self.stats.visible = count as u32;
         self.drawn = Some((push, count));
+        // The boxes that are drawn and, in a frame that leaves sections out, the
+        // commands of those that wait for what their boxes say and of every translucent
+        // draw. Without room for those, or with no box to draw, the frame tests nothing.
+        if let (true, Some(c)) = (testing != Testing::No, &cull) {
+            self.tested = self.write_tested(
+                frame_data,
+                c,
+                count,
+                world,
+                matrix,
+                testing == Testing::Hide,
+            );
+        }
+        let testing = self.tested.is_some_and(|t| t.hides);
+        self.stats.occluding = testing;
         let indirect = self.draws == TerrainDraws::Indirect;
         // SAFETY: the push constants are terrain.vert's and the records they point at
         // were written just above; the atlas and the light map are textures of the
@@ -2343,6 +2676,9 @@ impl WorldRenderer {
                 self.commands.clear();
                 self.calls.clear();
                 for (instance, v) in self.visible[..count].iter().enumerate() {
+                    if testing && !v.first {
+                        continue;
+                    }
                     let (groups, layer_first) = if cutout {
                         (&v.cutout, v.first_vertex + v.solid_quads * 4)
                     } else {
@@ -2426,104 +2762,418 @@ impl WorldRenderer {
             }
         }
     }
+
+    /// Takes in what the frame that last had `cull`'s slot found hidden.
+    ///
+    /// # Safety
+    /// That frame has finished.
+    unsafe fn take_results(&mut self, cull: &Cull<'_>) {
+        let o = &mut self.occluding;
+        if o.tested.len() <= cull.slot {
+            o.tested.resize_with(cull.slot + 1, Default::default);
+        }
+        let (mut tested, count) = std::mem::take(&mut o.tested[cull.slot]);
+        if !tested.is_empty() {
+            // SAFETY: the caller's; the frame set this many results with this slot.
+            unsafe {
+                cull.occlusion
+                    .read_results(cull.slot, count, &mut o.results);
+            }
+            (self.stats.occluded, self.stats.occluded_quads) = o.learn(&tested);
+            tested.clear();
+            if o.keep == Some(cull.slot) {
+                o.keep = None;
+                o.kept = Some(o.results.clone());
+            }
+        }
+        o.tested[cull.slot] = (tested, 0);
+    }
+
+    /// Writes what a frame that tests needs: into the frame's data the box of each of
+    /// the first `count` visible sections whose box is drawn and, if the frame
+    /// `hides`, the commands that get the boxes' answers, which are the solid and
+    /// cutout draws of the sections not drawn first and every translucent draw; and
+    /// into the steps' results what each section's is before its box is drawn.
+    /// `None`, with nothing written, if no box is drawn or there is no room.
+    fn write_tested(
+        &mut self,
+        frame_data: &mut FrameData,
+        cull: &Cull<'_>,
+        count: usize,
+        world: u32,
+        matrix: u32,
+        hides: bool,
+    ) -> Option<Tested> {
+        let boxes = self.visible[..count].iter().filter(|v| v.boxed).count() as u32;
+        if boxes == 0 || count as u32 > cull.occlusion.capacity() {
+            return None;
+        }
+        self.commands.clear();
+        let mut quads = 0u64;
+        for cutout in [false, true] {
+            let mut bound = None;
+            for (instance, v) in self.visible[..count].iter().enumerate() {
+                if v.first {
+                    continue;
+                }
+                let (groups, layer_first) = if cutout {
+                    (&v.cutout, v.first_vertex + v.solid_quads * 4)
+                } else {
+                    (&v.solid, v.first_vertex)
+                };
+                for (start, run) in facing::runs(groups, v.shown) {
+                    if bound != Some(v.page) {
+                        bound = Some(v.page);
+                        let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                        self.rest_calls.push((cutout, v.buffer, next, 0));
+                    }
+                    quads += u64::from(run);
+                    let (mut left, mut first_vertex) = (run, layer_first + start * 4);
+                    // More quads than 16-bit indices reach: in several draws.
+                    while left > 0 {
+                        let n = left.min(QUADS_PER_DRAW);
+                        self.commands.extend_from_slice(&draw_command(
+                            n * 6,
+                            0,
+                            first_vertex as i32,
+                            instance as u32,
+                        ));
+                        if let Some(call) = self.rest_calls.last_mut() {
+                            call.3 += 1;
+                        }
+                        left -= n;
+                        first_vertex += n * 4;
+                    }
+                }
+            }
+        }
+        let rest = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+        let translucent = if hides && self.translucent {
+            self.visible[..count]
+                .iter()
+                .filter(|v| v.translucent.is_some())
+                .count() as u32
+        } else {
+            0
+        };
+        // Room for all of it, and for where each part has to start.
+        let bytes = u64::from(boxes) * u64::from(CULL_BOX.bytes())
+            + u64::from(rest + translucent) * u64::from(DRAW_COMMAND_BYTES)
+            + 2 * u64::from(DRAW_COMMAND_BYTES);
+        if frame_data.used() + bytes > frame_data.capacity() {
+            self.rest_calls.clear();
+            return None;
+        }
+        if translucent > 0 {
+            self.translucent_commands(count);
+        } else if hides {
+            self.translucent_calls.clear();
+        }
+        let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+        let (first_box, bytes) = frame_data.alloc(boxes * CULL_BOX.words(), 4)?;
+        // What the results will be of, when they are read back, and what they are
+        // until a box's fragment says otherwise: hidden for a section whose box is
+        // drawn, seen for any other.
+        let o = &mut self.occluding;
+        if o.tested.len() <= cull.slot {
+            o.tested.resize_with(cull.slot + 1, Default::default);
+        }
+        let tested = &mut o.tested[cull.slot];
+        tested.0.clear();
+        tested.1 = count as u32;
+        o.initial.clear();
+        let mut records = bytes
+            .as_chunks_mut::<{ CULL_BOX.bytes() as usize }>()
+            .0
+            .iter_mut();
+        for (section, v) in self.visible[..count].iter().enumerate() {
+            o.initial.push(u32::from(!v.boxed));
+            if !v.boxed {
+                continue;
+            }
+            let Some(record) = records.next() else {
+                break;
+            };
+            for (i, corner) in v.bounds.iter().enumerate() {
+                for (axis, c) in corner.iter().enumerate() {
+                    let at = v.origin[axis] as f32 + c;
+                    put(record, (i * 3 + axis) * 4, at.to_ne_bytes());
+                }
+            }
+            put(record, 24, (section as u32).to_ne_bytes());
+            tested.0.push(Boxed {
+                section: section as u32,
+                slot: v.slot,
+                generation: v.generation,
+                // As many as its draws would have: those of the sides in view.
+                quads: facing::runs(&v.solid, v.shown)
+                    .chain(facing::runs(&v.cutout, v.shown))
+                    .map(|run| run.1)
+                    .sum(),
+                waited: !v.first,
+            });
+        }
+        // SAFETY: the slot's last frame has finished and its results were read
+        // (`take_results`, at this frame's start); `count` is within the capacity.
+        unsafe { cull.occlusion.set_results(cull.slot, &o.initial) };
+        let mut offset = 0;
+        if commands > 0 {
+            let (at, bytes) = frame_data.alloc_draw_commands(commands)?;
+            bytes.copy_from_slice(&self.commands);
+            offset = at;
+        }
+        self.stats.quads += quads;
+        self.stats.draws += rest;
+        // The steps' push constants (cull.glsl).
+        let mut push = [0u8; CULL_PUSH_BYTES];
+        let words = [
+            world,
+            matrix,
+            first_box,
+            cull.occlusion.results_word(cull.slot),
+            (offset / 4) as u32,
+            commands,
+            1,
+        ];
+        for (i, word) in words.iter().enumerate() {
+            put(&mut push, i * 4, word.to_ne_bytes());
+        }
+        Some(Tested {
+            push,
+            boxes,
+            hides,
+            commands,
+            offset,
+        })
+    }
+
+    /// Development (the occlusion probe): if the frame just drawn, which had `slot`,
+    /// tested which sections are hidden, keeps its results for
+    /// [`Self::take_kept_results`] when they are read back, and says so.
+    pub(crate) fn keep_results(&mut self, slot: usize) -> bool {
+        let tested = self
+            .occluding
+            .tested
+            .get(slot)
+            .is_some_and(|t| !t.0.is_empty());
+        self.occluding.kept = None;
+        self.occluding.keep = tested.then_some(slot);
+        tested
+    }
+
+    /// The results [`Self::keep_results`] asked for, once they are there: a word a
+    /// section the frame drew ([`Self::drawn_sections`]), 0 for hidden.
+    pub(crate) fn take_kept_results(&mut self) -> Option<Vec<u32>> {
+        self.occluding.kept.take()
+    }
+
+    /// The steps to run after [`Self::draw`] and before [`Self::draw_rest`], if the
+    /// frame tests which sections are hidden.
+    pub(crate) fn cull_steps(&self) -> Option<CullSteps> {
+        self.tested.map(|t| CullSteps {
+            push: t.push,
+            boxes: t.boxes,
+            commands: t.commands,
+        })
+    }
+
+    /// Draws the solid and the cutout layer of the sections [`Self::draw`] left to be
+    /// tested: those the steps found that may be seen.
+    ///
+    /// # Safety
+    /// As [`Self::draw`], which has run for this frame and this `pass`, and the steps
+    /// of [`Self::cull_steps`] after it.
+    pub unsafe fn draw_rest(&mut self, pass: &mut Pass<'_>, frame_data: &FrameData) {
+        let (Some(tested), Some((push, _))) = (self.tested.filter(|t| t.hides), &self.drawn) else {
+            return;
+        };
+        let Some(indices) = self.pool.resolve(self.indices) else {
+            return;
+        };
+        let [solid, with_holes, _] = self.shader.pipelines();
+        let buffer = frame_data.buffer();
+        let mut pushed = false;
+        // SAFETY: as in `draw`; the commands were written into this frame's data by
+        // `write_tested`, and their instance counts by the steps since.
+        unsafe {
+            pass.bind_index_buffer(indices.buffer, indices.offset);
+            for &(cutout, vertices, first_command, draws) in &self.rest_calls {
+                let pipeline = if cutout { with_holes } else { solid };
+                pass.bind_vertex_buffer(vertices, 0);
+                self.stats.binds += 1;
+                let mut done = 0;
+                while done < draws {
+                    let n = (draws - done).min(MAX_INDIRECT_DRAWS);
+                    pass.draw_indexed_indirect(
+                        pipeline.index(),
+                        if pushed { &[] } else { push },
+                        buffer,
+                        tested.offset
+                            + u64::from(first_command + done) * u64::from(DRAW_COMMAND_BYTES),
+                        n,
+                    );
+                    pushed = true;
+                    self.stats.calls += 1;
+                    done += n;
+                }
+            }
+        }
+    }
 }
 
 impl WorldRenderer {
-    /// Draws the translucent layer of the sections [`Self::draw`] drew, over what is in
-    /// `pass` by now: the farthest section first, each section's quads in the order
-    /// they were last sorted in. A fragment less than a tenth opaque is left out; the
-    /// others are blended over what is behind them, and write their depth.
-    ///
-    /// # Safety
-    /// As [`Self::draw`], which has run for this frame and this `pass`.
-    pub unsafe fn draw_translucent(&mut self, pass: &mut Pass<'_>, frame_data: &mut FrameData) {
-        profiling::scope!("world_draw_translucent");
-        let Some((push, count)) = self.drawn.take() else {
-            return;
-        };
-        if !self.translucent {
-            return;
-        }
+    /// The sections the last [`Self::draw`] drew, for the occlusion probe.
+    pub(crate) fn drawn_sections(&self) -> Vec<crate::occlusion_probe::DrawnSection> {
+        let count = self.drawn.as_ref().map_or(0, |d| d.1);
+        self.visible[..count]
+            .iter()
+            .map(|v| crate::occlusion_probe::DrawnSection {
+                min: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[0][i]),
+                max: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[1][i]),
+                quads: facing::runs(&v.solid, v.shown)
+                    .chain(facing::runs(&v.cutout, v.shown))
+                    .map(|run| run.1)
+                    .sum(),
+            })
+            .collect()
+    }
+
+    /// Puts the first `count` visible sections that have translucent quads in the order
+    /// they are drawn in: farthest first. `false` if there are none.
+    fn order_translucent(&mut self, count: usize) -> bool {
         let visible = &self.visible[..count];
         self.translucent_order.clear();
         self.translucent_order
             .extend((0..count as u32).filter(|&i| visible[i as usize].translucent.is_some()));
-        if self.translucent_order.is_empty() {
-            return;
-        }
         // Farthest first. Two sections as far are told apart by where they are, not by
         // where their meshes happen to be in memory: the same picture every run.
         self.translucent_order.sort_unstable_by_key(|&i| {
             let v = &visible[i as usize];
             (std::cmp::Reverse(v.distance), v.origin)
         });
-        let pipeline = self.shader.pipelines()[2];
-        let indirect = self.draws == TerrainDraws::Indirect;
-        self.commands.clear();
-        self.translucent_calls.clear();
         self.stats.translucent_sections = self.translucent_order.len() as u32;
+        !self.translucent_order.is_empty()
+    }
+
+    /// Adds the commands of the translucent draws to the scratch commands, in the order
+    /// they are drawn in, and notes the calls that read them.
+    fn translucent_commands(&mut self, count: usize) {
+        self.translucent_calls.clear();
+        if !self.order_translucent(count) {
+            return;
+        }
+        let visible = &self.visible[..count];
         let mut bound = None;
+        for &i in &self.translucent_order {
+            let v = &visible[i as usize];
+            let Some((quads, indices)) = v.translucent else {
+                continue;
+            };
+            let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
+            let buffers = (v.buffer, indices.buffer, indices.wide);
+            if bound != Some(buffers) {
+                bound = Some(buffers);
+                self.stats.binds += 1;
+                let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                self.translucent_calls.push((v.buffer, indices, next, 0));
+            }
+            self.stats.translucent_drawn += u64::from(quads);
+            self.stats.quads += u64::from(quads);
+            self.stats.draws += 1;
+            self.commands.extend_from_slice(&draw_command(
+                quads * 6,
+                indices.first,
+                first_vertex as i32,
+                i,
+            ));
+            if let Some(call) = self.translucent_calls.last_mut() {
+                call.3 += 1;
+            }
+        }
+    }
+
+    /// Draws the translucent layer of the sections [`Self::draw`] drew, over what is in
+    /// `pass` by now: the farthest section first, each section's quads in the order
+    /// they were last sorted in. A fragment less than a tenth opaque is left out; the
+    /// others are blended over what is behind them, and write their depth. In a frame
+    /// that tested which sections are hidden, those are left out.
+    ///
+    /// # Safety
+    /// As [`Self::draw`], which has run for this frame and this `pass`, and after it,
+    /// if the frame tests, the steps of [`Self::cull_steps`].
+    pub unsafe fn draw_translucent(&mut self, pass: &mut Pass<'_>, frame_data: &mut FrameData) {
+        profiling::scope!("world_draw_translucent");
+        // A frame that only looked wrote no commands of its own for this layer.
+        let tested = self.tested.take().filter(|t| t.hides);
+        let Some((push, count)) = self.drawn.take() else {
+            return;
+        };
+        if !self.translucent {
+            return;
+        }
+        let pipeline = self.shader.pipelines()[2];
         let mut pushed = false;
         // SAFETY: as in `draw`: the records and push constants are this frame's; every
         // mesh's indices were copied with its vertices, or into a range of their own
         // whose copy this frame may read (`install_ready`), and name only the mesh's
         // translucent vertices.
         unsafe {
-            for &i in &self.translucent_order {
-                let v = &visible[i as usize];
-                let Some((quads, indices)) = v.translucent else {
-                    continue;
-                };
-                let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
-                let buffers = (v.buffer, indices.buffer, indices.wide);
-                if bound != Some(buffers) {
-                    bound = Some(buffers);
-                    self.stats.binds += 1;
-                    if indirect {
-                        let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                        self.translucent_calls.push((v.buffer, indices, next, 0));
-                    } else {
-                        pass.bind_vertex_buffer(v.buffer, 0);
-                        pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+            let offset = match tested {
+                // Their commands were written with the tested sections', and have the
+                // tests' answers.
+                Some(t) => t.offset,
+                None if self.draws == TerrainDraws::Indirect => {
+                    self.commands.clear();
+                    self.translucent_commands(count);
+                    let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                    if commands == 0 {
+                        return;
                     }
+                    let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
+                        // No room for the layer's commands: it is not drawn this frame.
+                        self.stats.overflowed += u64::from(commands);
+                        self.stats.draws -= commands;
+                        return;
+                    };
+                    bytes.copy_from_slice(&self.commands);
+                    offset
                 }
-                self.stats.translucent_drawn += u64::from(quads);
-                self.stats.quads += u64::from(quads);
-                self.stats.draws += 1;
-                if indirect {
-                    self.commands.extend_from_slice(&draw_command(
-                        quads * 6,
-                        indices.first,
-                        first_vertex as i32,
-                        i,
-                    ));
-                    if let Some(call) = self.translucent_calls.last_mut() {
-                        call.3 += 1;
+                None => {
+                    if !self.order_translucent(count) {
+                        return;
                     }
-                } else {
-                    pass.draw_indexed(
-                        pipeline.index(),
-                        if pushed { &[] } else { &push },
-                        quads * 6,
-                        indices.first,
-                        first_vertex as i32,
-                        i,
-                    );
-                    pushed = true;
-                    self.stats.calls += 1;
+                    let visible = &self.visible[..count];
+                    let mut bound = None;
+                    for &i in &self.translucent_order {
+                        let v = &visible[i as usize];
+                        let Some((quads, indices)) = v.translucent else {
+                            continue;
+                        };
+                        let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
+                        let buffers = (v.buffer, indices.buffer, indices.wide);
+                        if bound != Some(buffers) {
+                            bound = Some(buffers);
+                            self.stats.binds += 1;
+                            pass.bind_vertex_buffer(v.buffer, 0);
+                            pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                        }
+                        self.stats.translucent_drawn += u64::from(quads);
+                        self.stats.quads += u64::from(quads);
+                        self.stats.draws += 1;
+                        pass.draw_indexed(
+                            pipeline.index(),
+                            if pushed { &[] } else { &push },
+                            quads * 6,
+                            indices.first,
+                            first_vertex as i32,
+                            i,
+                        );
+                        pushed = true;
+                        self.stats.calls += 1;
+                    }
+                    return;
                 }
-            }
-            if !indirect {
-                return;
-            }
-            let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-            let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
-                // No room for the layer's commands: it is not drawn this frame.
-                self.stats.overflowed += u64::from(commands);
-                self.stats.draws -= commands;
-                return;
             };
-            bytes.copy_from_slice(&self.commands);
             let buffer = frame_data.buffer();
             for &(vertices, indices, first_command, draws) in &self.translucent_calls {
                 pass.bind_vertex_buffer(vertices, 0);
@@ -2556,6 +3206,112 @@ impl Drop for WorldRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_leaves_sections_out_when_told_to_or_when_enough_are_hidden() {
+        let mut o = Occluding::default();
+        assert_eq!(o.testing(TerrainOcclusion::Off, 0), Testing::No);
+        assert_eq!(o.testing(TerrainOcclusion::On, 3), Testing::Hide);
+        // By itself it only looks, every so often, until enough is hidden.
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 0), Testing::Look);
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::No);
+        assert_eq!(
+            o.testing(TerrainOcclusion::Auto, OCCLUSION_TRY_EVERY),
+            Testing::Look
+        );
+        o.judge(39, 100);
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::No);
+        o.judge(40, 100);
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
+        // Between too little and enough it goes on as it is.
+        for _ in 0..3 * OCCLUSION_PATIENCE {
+            o.judge(25, 100);
+        }
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
+        // Too little stops it only after as many frames in a row.
+        for _ in 0..OCCLUSION_PATIENCE - 1 {
+            o.judge(24, 100);
+        }
+        o.judge(25, 100);
+        for _ in 0..OCCLUSION_PATIENCE - 1 {
+            o.judge(0, 0);
+        }
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
+        o.judge(24, 100);
+        assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::No);
+        assert_eq!(o.testing(TerrainOcclusion::On, 1), Testing::Hide);
+    }
+
+    #[test]
+    fn every_section_taken_to_be_seen_has_its_turn_once_in_its_rounds() {
+        let mut o = Occluding::default();
+        for apart in [1, 2, OCCLUSION_SLOWEST] {
+            for slot in [0u32, 5, 1000, u32::MAX] {
+                let mut turns = 0;
+                for _ in 0..OCCLUSION_ROUND * apart {
+                    turns += u32::from(o.turn(slot, apart));
+                    o.judge(0, 1);
+                }
+                assert_eq!(turns, 1, "slot {slot}, {apart} rounds apart");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_that_is_large_in_the_picture_waits_more_rounds_for_its_turn() {
+        // A whole section's box, its diagonal about 27.7 blocks, seen from along x.
+        let bounds = [[0.0; 3], [16.0; 3]];
+        let from = |away: f32| rounds_apart(&bounds, [16.0 + away, 8.0, 8.0]);
+        assert_eq!(from(200.0), 1);
+        assert_eq!(from(112.0), 1);
+        assert_eq!(from(100.0), 2);
+        assert_eq!(from(50.0), 4);
+        assert_eq!(from(20.0), 8);
+        assert_eq!(from(10.0), 16);
+        assert_eq!(from(1.0), OCCLUSION_SLOWEST);
+        // The distance is to the box, not to its middle, and none from inside it.
+        assert_eq!(rounds_apart(&bounds, [8.0; 3]), OCCLUSION_SLOWEST);
+        assert_eq!(rounds_apart(&bounds, [-50.0, -50.0, 8.0]), 2);
+        // A thin mesh is as large as its own box.
+        let slab = [[0.0, 3.0, 0.0], [4.0, 3.5, 4.0]];
+        assert_eq!(rounds_apart(&slab, [2.0, 30.0, 2.0]), 1);
+        assert_eq!(rounds_apart(&slab, [2.0, 20.0, 2.0]), 2);
+    }
+
+    #[test]
+    fn a_hidden_box_marks_its_mesh_until_its_box_is_seen() {
+        let mut o = Occluding::default();
+        let boxed = |section, slot, generation, waited| Boxed {
+            section,
+            slot,
+            generation,
+            quads: 10,
+            waited,
+        };
+        // Sections 0 and 2 are hidden; only 0 was left out for it.
+        o.results = vec![0, 1, 0];
+        let left_out = o.learn(&[
+            boxed(0, 7, 3, true),
+            boxed(1, 8, 0, true),
+            boxed(2, 2, 1, false),
+        ]);
+        assert_eq!(left_out, (1, 10));
+        assert_eq!((o.hidden[7], o.hidden[8], o.hidden[2]), (4, 0, 2));
+        // Seen again, the mark goes; a new mesh in a slot is marked for itself.
+        o.results = vec![1, 0];
+        assert_eq!(
+            o.learn(&[boxed(0, 7, 3, true), boxed(1, 2, 5, true)]),
+            (1, 10)
+        );
+        assert_eq!((o.hidden[7], o.hidden[2]), (0, 6));
+        // What an older mesh's box said does not unmark the newer one.
+        o.results = vec![1];
+        o.learn(&[boxed(0, 2, 1, true)]);
+        assert_eq!(o.hidden[2], 6);
+        // A section the results do not reach is left as it is.
+        assert_eq!(o.learn(&[boxed(9, 2, 5, true)]), (0, 0));
+        assert_eq!(o.hidden[2], 6);
+    }
 
     #[test]
     fn short_frames_share_a_ticks_animations() {

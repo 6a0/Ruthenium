@@ -98,6 +98,13 @@ pub enum PipelineId {
     SkyFlatBehind,
     SkyBlendBehind,
     SkyGlowBehind,
+    /// The boxes of the terrain's sections that are tested for being hidden behind
+    /// what was drawn: they write neither colour nor depth, and their fragments that
+    /// pass the depth test write that the section may be seen (`ruthenium_gpu::Occlusion`).
+    CullBox,
+    /// Triangles outside the picture, one for each draw command that waits for what
+    /// the boxes say: their vertices write it into the commands.
+    CullWrite,
     /// The clouds, blended over the world: Fancy cells seen from outside, and Fast
     /// squares seen from both sides.
     CloudsFancy,
@@ -138,7 +145,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 68] = [
+    pub const ALL: [PipelineId; 70] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -189,6 +196,8 @@ impl PipelineId {
         PipelineId::SkyFlatBehind,
         PipelineId::SkyBlendBehind,
         PipelineId::SkyGlowBehind,
+        PipelineId::CullBox,
+        PipelineId::CullWrite,
         PipelineId::CloudsFancy,
         PipelineId::CloudsFast,
         PipelineId::Weather,
@@ -606,6 +615,29 @@ impl PipelineId {
             PipelineId::SkyFlatBehind => sky("sky_flat_behind", Blend::Opaque, Depth::Test),
             PipelineId::SkyBlendBehind => sky("sky_blend_behind", Blend::Alpha, Depth::Test),
             PipelineId::SkyGlowBehind => sky("sky_glow_behind", Blend::Glow, Depth::Test),
+            // A little nearer than the box is, so that the last bit of a depth never
+            // hides a section whose mesh would have passed; only the faces towards
+            // the camera, which is outside every box that is drawn.
+            PipelineId::CullBox => GraphicsDesc {
+                name: "cull_box",
+                vertex: shaders::CULL_BOX_VERT.words(),
+                fragment: shaders::CULL_BOX_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::DepthOnly,
+                vertex_input: None,
+                depth: Depth::TestDecal,
+                cull_back: true,
+            },
+            PipelineId::CullWrite => GraphicsDesc {
+                name: "cull_write",
+                vertex: shaders::CULL_WRITE_VERT.words(),
+                fragment: shaders::CULL_WRITE_FRAG.words(),
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: Blend::DepthOnly,
+                vertex_input: None,
+                depth: Depth::TestDecal,
+                cull_back: false,
+            },
             PipelineId::CloudsFancy => clouds("clouds_fancy", true),
             PipelineId::CloudsFast => clouds("clouds_fast", false),
             // Tested against the world's depth, not written, as vanilla's.

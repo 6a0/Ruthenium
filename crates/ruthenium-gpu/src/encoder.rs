@@ -8,7 +8,8 @@
 //! attachment or without; draws that pull everything from push constants, the frame's
 //! data and the texture table; indexed draws from a vertex buffer; and many of those in
 //! one call, their commands read from the frame's data (multi-draw indirect, where the
-//! GPU has it).
+//! GPU has it); and a pause in a pass that lets what its draws wrote into buffers
+//! settle, for the steps that hide terrain behind terrain ([`Occlusion`]).
 
 use std::sync::Arc;
 
@@ -16,9 +17,11 @@ use ash::vk;
 
 use crate::Error;
 use crate::depth::{DEPTH_CLEAR, DEPTH_RANGE, DepthTarget};
+use crate::depth_shot::DepthShot;
 use crate::device::Gpu;
 use crate::frame::{FrameCtx, Target};
 use crate::frame_data::FrameData;
+use crate::occlusion::Occlusion;
 use crate::pipeline::{PUSH_CONSTANT_BYTES, PUSH_CONSTANT_STAGES, PipelineLayout, Pipelines};
 use crate::readback::Readback;
 use crate::screenshot::Screenshot;
@@ -55,7 +58,8 @@ impl<'f> Encoder<'f> {
     /// the texture table and the frame's data, which stay bound for every pass.
     ///
     /// # Safety
-    /// `layout` was made of `textures.layout()` and `frame_data.layout()`, in that order;
+    /// `layout` was made of `textures.layout()`, `frame_data.layout()` and
+    /// `occlusion.layout()`, in that order;
     /// `textures.begin_frame` and `frame_data.begin_frame` have run for this frame; every
     /// [`Pipelines`] this encoder is given was built with `layout`.
     pub unsafe fn begin(
@@ -64,12 +68,14 @@ impl<'f> Encoder<'f> {
         layout: &PipelineLayout,
         textures: &TextureTable,
         frame_data: &FrameData,
+        occlusion: &Occlusion,
     ) -> Encoder<'f> {
         // SAFETY: ctx is a frame being recorded (only FrameLoop::begin makes one, and
         // submitting consumes it); the rest is the caller's guarantee.
         unsafe {
             textures.bind(ctx.cmd, ctx.slot(), layout.raw());
             frame_data.bind(ctx.cmd, layout.raw());
+            occlusion.bind(ctx.cmd, layout.raw());
         }
         Encoder {
             gpu: gpu.clone(),
@@ -107,13 +113,16 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             None,
             None,
+            false,
             End::Window(*target),
         )
     }
 
     /// A pass over the whole window image, cleared to `clear` (a display-encoded
     /// colour), with `depth` as its depth attachment, cleared to the far distance and
-    /// not kept after the pass. Only pipelines built for a depth attachment draw in it.
+    /// not kept when the pass ends unless `keep_depth` says so (for [`Pass::settle`], and
+    /// in development for [`Pass::finish_with_depths`]). Only pipelines built for a
+    /// depth attachment draw in it.
     ///
     /// # Panics
     /// If `pipelines` were built for another format than the window's or the depth
@@ -124,6 +133,7 @@ impl<'f> Encoder<'f> {
         target: &Target,
         depth: &DepthTarget,
         clear: [f32; 4],
+        keep_depth: bool,
     ) -> Pass<'e> {
         assert_eq!(
             pipelines.format(),
@@ -138,6 +148,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             Some(clear),
             Some(depth),
+            keep_depth,
             End::Window(*target),
         )
     }
@@ -168,6 +179,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             None,
             None,
+            false,
             End::Sampled(image),
         )
     }
@@ -197,6 +209,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             Some(clear),
             None,
+            false,
             End::Sampled(image),
         )
     }
@@ -214,6 +227,7 @@ impl<'f> Encoder<'f> {
         id: TextureId,
         depth: &DepthTarget,
         clear: [f32; 4],
+        keep_depth: bool,
     ) -> Pass<'e> {
         let (image, view, desc) = textures.target(id);
         assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
@@ -229,6 +243,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::FRAGMENT_SHADER,
             Some(clear),
             Some(depth),
+            keep_depth,
             End::Sampled(image),
         )
     }
@@ -263,6 +278,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::COPY,
             Some([0.0; 4]),
             None,
+            false,
             End::Readback(target),
         )
     }
@@ -297,6 +313,7 @@ impl<'f> Encoder<'f> {
             vk::PipelineStageFlags2::COPY,
             Some([0.0; 4]),
             Some(depth),
+            false,
             End::Readback(target),
         )
     }
@@ -313,6 +330,9 @@ impl<'f> Encoder<'f> {
         // and every pixel is drawn.
         clear: Option<[f32; 4]>,
         depth: Option<&DepthTarget>,
+        // Whether the depths are kept when the pass ends (for [`Pass::settle`] and
+        // [`Pass::finish_with_depths`]).
+        keep_depth: bool,
         end: End<'e>,
     ) -> Pass<'e> {
         if let Some(depth) = depth {
@@ -371,7 +391,11 @@ impl<'f> Encoder<'f> {
                 .image_view(depth.image().1)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(if keep_depth {
+                    vk::AttachmentStoreOp::STORE
+                } else {
+                    vk::AttachmentStoreOp::DONT_CARE
+                })
                 .clear_value(vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
                         depth: DEPTH_CLEAR,
@@ -422,6 +446,9 @@ impl<'f> Encoder<'f> {
             pipelines,
             bound: None,
             depth: depth.is_some(),
+            colour: view,
+            depth_image: depth.map(DepthTarget::image),
+            keep_depth,
             extent,
             end: Some(end),
         }
@@ -449,6 +476,11 @@ pub struct Pass<'e> {
     bound: Option<usize>,
     /// The pass has a depth attachment.
     depth: bool,
+    /// The colour target's view; the depth attachment's image and view, and whether
+    /// its depths are kept when the pass ends.
+    colour: vk::ImageView,
+    depth_image: Option<(vk::Image, vk::ImageView)>,
+    keep_depth: bool,
     /// The target's size.
     extent: vk::Extent2D,
     /// `None` once finished.
@@ -496,6 +528,74 @@ impl Pass<'_> {
             self.gpu
                 .device
                 .cmd_clear_attachments(self.ctx.cmd, &[attachment], &[rect]);
+        }
+    }
+
+    /// Lets what the draws so far wrote into buffers settle, so that the draws after
+    /// this may read it: what the boxes' fragments wrote of their sections, for the
+    /// vertices that write it into draw commands, and what those wrote, for the draws
+    /// the commands are of ([`Occlusion`]). The pass is ended and begun again for it:
+    /// what was drawn stays, and the pass goes on as before.
+    ///
+    /// # Safety
+    /// The pass is being recorded, as for any draw.
+    ///
+    /// # Panics
+    /// If the pass has no depth attachment or does not keep its depths
+    /// ([`Encoder::window_pass_with_depth`]'s `keep_depth`).
+    pub unsafe fn settle(&mut self) {
+        let (_, depth_view) = self.depth_image.expect("a pass with a depth attachment");
+        assert!(self.keep_depth, "the pass keeps its depths");
+        let gpu = self.gpu;
+        let cmd = self.ctx.cmd;
+        // What was drawn is loaded again, and kept as the pass's start said.
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.colour)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: self.extent,
+        };
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&attachments)
+            .depth_attachment(&depth_attachment);
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.extent.width as f32,
+            height: self.extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        let written = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::VERTEX_SHADER | S::FRAGMENT_SHADER)
+            .src_access_mask(A::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER | S::FRAGMENT_SHADER)
+            .dst_access_mask(
+                A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+            )];
+        // SAFETY: inside the pass this value began, which is ended here and begun
+        // again on the same attachments, in the layouts it left them in.
+        unsafe {
+            gpu.cmd_end_rendering(cmd);
+            gpu.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&written),
+            );
+            gpu.cmd_begin_rendering(cmd, &rendering);
+            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            gpu.device.cmd_set_scissor(cmd, 0, &[area]);
         }
     }
 
@@ -833,18 +933,33 @@ impl Pass<'_> {
 
     /// Ends the pass and leaves its target as the pass's kind says.
     pub fn finish(mut self) {
-        let _ = self.end_with(false);
+        let _ = self.end_with(false, None);
     }
 
     /// Ends a window pass and copies the image before it is made ready to present:
     /// `None` if the swapchain cannot be read (or the pass is not a window's).
     pub fn finish_captured(mut self) -> Result<Option<Screenshot>, Error> {
-        self.end_with(true)
+        Ok(self.end_with(true, None)?.0)
     }
 
-    fn end_with(&mut self, capture: bool) -> Result<Option<Screenshot>, Error> {
+    /// Ends a window pass that kept its depths ([`Encoder::window_pass_with_depth`]) and
+    /// copies them (development): `None` if they are not 32-bit floats, or the pass is
+    /// not a window's.
+    ///
+    /// # Panics
+    /// In debug builds, if the pass did not keep the depths of `depth`.
+    pub fn finish_with_depths(mut self, depth: &DepthTarget) -> Result<Option<DepthShot>, Error> {
+        debug_assert!(self.depth, "the pass has a depth attachment");
+        Ok(self.end_with(false, Some(depth))?.1)
+    }
+
+    fn end_with(
+        &mut self,
+        capture: bool,
+        depths: Option<&DepthTarget>,
+    ) -> Result<(Option<Screenshot>, Option<DepthShot>), Error> {
         let Some(end) = self.end.take() else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let gpu = self.gpu;
         let cmd = self.ctx.cmd;
@@ -854,6 +969,11 @@ impl Pass<'_> {
             gpu.cmd_end_rendering(cmd);
             match end {
                 End::Window(target) => {
+                    let depths = match depths {
+                        // The pass kept them, in the layout it drew them in.
+                        Some(depth) => DepthShot::record(gpu, self.ctx, depth)?,
+                        None => None,
+                    };
                     let shot = if capture {
                         // Makes the transition to PRESENT_SRC itself when it copies.
                         Screenshot::record(gpu, self.ctx, &target)?
@@ -875,7 +995,7 @@ impl Pass<'_> {
                             &vk::DependencyInfo::default().image_memory_barriers(&to_present),
                         );
                     }
-                    return Ok(shot);
+                    return Ok((shot, depths));
                 }
                 End::Sampled(image) => {
                     let to_read = [vk::ImageMemoryBarrier2::default()
@@ -895,12 +1015,12 @@ impl Pass<'_> {
                 End::Readback(target) => target.record_copy(self.ctx),
             }
         }
-        Ok(None)
+        Ok((None, None))
     }
 }
 
 impl Drop for Pass<'_> {
     fn drop(&mut self) {
-        let _ = self.end_with(false);
+        let _ = self.end_with(false, None);
     }
 }

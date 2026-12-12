@@ -25,6 +25,6 @@ pub use table::BlockTable;
 pub use tint::{BiomeTints, ColourMaps, MAX_BLEND_RADIUS};
 pub use tracker::{CAUSES, TrackerStats};
 pub use world::{
-    DEFAULT_FADE_MS, LatencySummary, POOL_ENVELOPE, TerrainDraws, TerrainShader, WorldAssets,
-    WorldLatencies, WorldStats,
+    DEFAULT_FADE_MS, LatencySummary, POOL_ENVELOPE, TerrainDraws, TerrainOcclusion, TerrainShader,
+    WorldAssets, WorldLatencies, WorldStats,
 };

@@ -547,6 +547,12 @@ impl RangeHandle {
     pub fn generation(&self) -> u32 {
         self.generation
     }
+
+    /// The slot its range has in the pool: a small number that only one live range
+    /// has at a time, for keeping something beside each range in an array.
+    pub fn slot(&self) -> u32 {
+        self.index
+    }
 }
 
 /// Where a live range is.

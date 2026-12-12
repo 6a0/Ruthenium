@@ -17,7 +17,8 @@ use ruthenium_gpu::{
 };
 use ruthenium_platform::{DEFAULT_SIZE, Event, Platform, Sleeper, next_deadline};
 use ruthenium_render::{
-    Background, FrameTimes, OverlayStats, Renderer, Summary, TerrainDraws, WorldFrame, create_gpu,
+    Background, FrameTimes, OverlayStats, Renderer, Summary, TerrainDraws, TerrainOcclusion,
+    WorldFrame, create_gpu,
 };
 use ruthenium_ui::modern::Action;
 use serde_json::{Value, json};
@@ -65,6 +66,8 @@ pub enum AcquireWait {
 pub struct Options {
     /// VSync on or off for this run, over the saved setting.
     pub vsync: Option<bool>,
+    /// Fullscreen on or off for this run, over the saved setting.
+    pub fullscreen: Option<bool>,
     /// A frame limiter for this run, over the saved setting (until it changes).
     pub fps_cap: Option<f64>,
     pub gpu: Option<String>,
@@ -92,6 +95,9 @@ pub struct Options {
     pub exercise_streaming: bool,
     /// Development: write the window's contents to this PNG once the menus show, then quit.
     pub screenshot: Option<std::path::PathBuf>,
+    /// Development: while in a world, write a frame into this folder every so often,
+    /// numbered in order.
+    pub screenshot_burst: Option<std::path::PathBuf>,
     /// Development: wait this long after the menus show before the screenshot.
     pub screenshot_after: Duration,
     /// Ruthenium's data folder (default: the per-user one): accounts, servers.
@@ -189,6 +195,9 @@ pub struct Options {
     /// How the terrain's sections are drawn (default: one direct draw each, nearest
     /// first).
     pub terrain_draws: Option<TerrainDraws>,
+    /// Whether sections hidden behind others are left out (default: while that hides
+    /// enough).
+    pub terrain_occlusion: Option<TerrainOcclusion>,
     /// Whether only what can be seen from the camera is meshed and drawn (cave
     /// culling: the default) or everything loaded inside the view.
     pub terrain_culling: Option<bool>,
@@ -216,6 +225,9 @@ pub struct Options {
     pub block_entities: Option<bool>,
     /// Whether the world's time is kept by its parts, on the render thread and on the GPU.
     pub frame_parts: bool,
+    /// Development: every so often a frame draws the terrain alone, and what its depths
+    /// hide of the sections drawn is printed.
+    pub occlusion_probe: Option<Duration>,
     /// Whether the maps a GUI shows are drawn (the default).
     pub map_pictures: Option<bool>,
     /// The Block Overlay's fill tints each box of a shape alone (development).
@@ -299,6 +311,7 @@ impl Options {
     pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut o = Options {
             vsync: None,
+            fullscreen: None,
             fps_cap: None,
             gpu: std::env::var("RUTHENIUM_GPU").ok(),
             validation: match std::env::var("RUTHENIUM_VALIDATION").as_deref() {
@@ -317,6 +330,7 @@ impl Options {
             exercise_streaming: false,
             bench_out: None,
             screenshot: None,
+            screenshot_burst: None,
             screenshot_after: Duration::ZERO,
             data_dir: None,
             servers_file: None,
@@ -355,6 +369,7 @@ impl Options {
             route_out: None,
             expected: Expected::default(),
             terrain_draws: None,
+            terrain_occlusion: None,
             terrain_culling: None,
             smooth_lighting: None,
             biome_blend: None,
@@ -367,6 +382,7 @@ impl Options {
             face_culling: None,
             block_entities: None,
             frame_parts: false,
+            occlusion_probe: None,
             map_pictures: None,
             overlay_fill_each_box: false,
             players: None,
@@ -412,6 +428,11 @@ impl Options {
             match a.as_str() {
                 "--vsync" => o.vsync = Some(true),
                 "--no-vsync" => o.vsync = Some(false),
+                "--fullscreen" => match value("on or off")?.as_str() {
+                    "on" => o.fullscreen = Some(true),
+                    "off" => o.fullscreen = Some(false),
+                    v => return Err(format!("--fullscreen takes on or off, not {v:?}")),
+                },
                 "--fps-cap" => {
                     let v = value("a frame rate")?;
                     let fps: f64 = v
@@ -462,6 +483,13 @@ impl Options {
                     "off" => o.frame_parts = false,
                     v => return Err(format!("--frame-parts takes on or off, not {v:?}")),
                 },
+                "--occlusion-probe" => {
+                    let v = value("seconds between probes")?;
+                    let s: f64 = v
+                        .parse()
+                        .map_err(|_| format!("--occlusion-probe: {v:?} is not a number"))?;
+                    o.occlusion_probe = Some(Duration::from_secs_f64(s.clamp(0.1, 600.0)));
+                }
                 "--no-pipeline-cache" => o.pipeline_cache = false,
                 "--no-transfer-queue" => o.no_transfer_queue = true,
                 "--overlay-fill-each-box" => o.overlay_fill_each_box = true,
@@ -469,6 +497,7 @@ impl Options {
                 "--exercise-streaming" => o.exercise_streaming = true,
                 "--bench-out" => o.bench_out = Some(value("a file")?.into()),
                 "--screenshot" => o.screenshot = Some(value("a file")?.into()),
+                "--screenshot-burst" => o.screenshot_burst = Some(value("a folder")?.into()),
                 "--chat" => o.chat = Some(value("the text")?),
                 "--screenshot-after" => {
                     let v = value("a number of seconds")?;
@@ -645,6 +674,13 @@ impl Options {
                     o.terrain_draws = Some(
                         TerrainDraws::parse(&v)
                             .ok_or(format!("--terrain-draws: not direct, paged or mdi: {v}"))?,
+                    );
+                }
+                "--terrain-occlusion" => {
+                    let v = value("off, on or auto")?;
+                    o.terrain_occlusion = Some(
+                        TerrainOcclusion::parse(&v)
+                            .ok_or(format!("--terrain-occlusion: not off, on or auto: {v}"))?,
                     );
                 }
                 "--terrain-culling" => {
@@ -983,6 +1019,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     if let Some(v) = opts.vsync {
         settings.settings.vsync = v;
     }
+    if let Some(on) = opts.fullscreen {
+        settings.settings.fullscreen = on;
+    }
     if opts.overlay {
         settings.settings.frame_stats = true;
     }
@@ -1095,6 +1134,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let window = platform.create_window("Ruthenium", opts.window_size.0, opts.window_size.1)?;
     // A fullscreen request waiting for the window manager: what was asked, and when.
     let mut fullscreen_pending: Option<(bool, Instant)> = None;
+    // When the occlusion probe last asked for a frame.
+    let mut probed_at: Option<Instant> = None;
     if applied.fullscreen {
         window.set_fullscreen(true);
         fullscreen_pending = Some((true, Instant::now()));
@@ -1209,6 +1250,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     renderer.overlay_mut().set_visible(applied.frame_stats);
     if let Some(draws) = opts.terrain_draws {
         renderer.set_terrain_draws(draws);
+    }
+    if let Some(occlusion) = opts.terrain_occlusion {
+        renderer.set_terrain_occlusion(occlusion);
     }
     if let Some(culling) = opts.terrain_culling {
         renderer.set_terrain_culling(culling);
@@ -1391,6 +1435,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut text_input = false;
     let mut mouse_grabbed = false;
     let mut screenshot_requested = false;
+    // --screenshot-burst: when the last frame was asked for, and how many are written.
+    let mut burst: (Option<Instant>, u32) = (None, 0);
     let mut text_shown: Option<Instant> = None;
     let mut start_screen = opts.screen.clone();
     let mut packs_screen = opts.packs_screen;
@@ -1706,6 +1752,18 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 screenshot_requested = true;
             }
         }
+        if let Some(every) = opts.occlusion_probe {
+            if menu.in_world()
+                && renderer.world_ready()
+                && probed_at.is_none_or(|at| at.elapsed() >= every)
+            {
+                renderer.request_occlusion_probe();
+                probed_at = Some(Instant::now());
+            }
+            if let Some(report) = renderer.take_occlusion_report()? {
+                eprintln!("[ruthenium] occlusion probe: {report}");
+            }
+        }
         if std::mem::take(&mut toggle_overlay) {
             menu.toggle_frame_stats();
         }
@@ -1957,6 +2015,48 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             hud,
         });
         let report = renderer.render(&BACKGROUND, world, gui)?;
+        if let Some(dir) = &opts.screenshot_burst
+            && opts.screenshot.is_none()
+        {
+            if let Some((w, h, rgba)) = renderer.take_screenshot()? {
+                // Off the main thread: encoding a frame takes longer than a tick.
+                let path = dir.join(format!("{:04}.png", burst.1));
+                std::thread::spawn(move || {
+                    let png = ruthenium_assets::Image {
+                        width: w,
+                        height: h,
+                        pixels: rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|p| {
+                                ruthenium_assets::image::argb(
+                                    255,
+                                    p[0].into(),
+                                    p[1].into(),
+                                    p[2].into(),
+                                )
+                            })
+                            .collect(),
+                    }
+                    .encode_png();
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(path, png);
+                });
+                burst.1 += 1;
+            }
+            if menu.in_world()
+                && renderer.world_ready()
+                && burst
+                    .0
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(120))
+            {
+                renderer.request_screenshot();
+                burst.0 = Some(Instant::now());
+            }
+        }
         if opts.exercise_swapchain
             && opts.screenshot.is_none()
             && let Some((w, h, rgba)) = renderer.take_screenshot()?
@@ -2176,6 +2276,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             });
             json!({
                 "draws": renderer.terrain_draws().name(),
+                "occlusion": renderer.terrain_occlusion().name(),
                 "culling": if renderer.terrain_culling() { "graph" } else { "frustum" },
                 "smooth_lighting": renderer.smooth_lighting(),
                 "biome_blend": renderer.biome_blend(),
@@ -2442,6 +2543,9 @@ fn terrain_json(s: &ruthenium_render::WorldStats) -> Value {
         "translucent_sorts": s.sorts,
         "translucent_quads_drawn": s.translucent_drawn,
         "translucent_sections_drawn": s.translucent_sections,
+        "occluding": s.occluding,
+        "occluded_sections": s.occluded,
+        "occluded_quads": s.occluded_quads,
         "block_entities_drawn": s.block_entities.drawn,
         "players_drawn": s.block_entities.players,
         "names_drawn": s.block_entities.names,

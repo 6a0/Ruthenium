@@ -43,7 +43,7 @@ use crate::routes::{self, Checked, Route};
 use crate::scenes;
 use crate::server::{self, Server};
 
-const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
+const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--fullscreen] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
 /// The view and simulation distance of the server and the render distance of the
 /// clients, as in the integrated-server scenes.
 const VIEW_DISTANCE: i32 = 12;
@@ -91,6 +91,9 @@ struct Options {
     width: u32,
     height: u32,
     any_drawable: bool,
+    /// Both clients fill their display instead of opening a window of that size: the
+    /// drawable is then the display's, whatever it is.
+    fullscreen: bool,
     screenshot: bool,
     /// With the screenshots: vanilla draws no HUD, hand, vignette or clouds, for a
     /// picture of the world alone to hold Ruthenium's against. Not for times.
@@ -149,6 +152,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         width: DRAWABLE.0,
         height: DRAWABLE.1,
         any_drawable: false,
+        fullscreen: false,
         screenshot: false,
         bare: false,
         hand: false,
@@ -185,6 +189,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--player-list" => o.player_list = true,
             "--keep-worlds" => o.keep_worlds = true,
             "--any-drawable" => o.any_drawable = true,
+            "--fullscreen" => {
+                o.fullscreen = true;
+                o.any_drawable = true;
+            }
             _ => {
                 let value = it
                     .next()
@@ -708,7 +716,7 @@ impl Harness<'_> {
         let route = trial.route.clone();
         v["server"] = trial.finish(self)?;
         v["route"] = route.json();
-        v["settings"] = bench::options(backend, client.render_distance)
+        v["settings"] = bench::options(backend, client.render_distance, client.fullscreen)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), Value::String(v)))
             .collect::<serde_json::Map<_, _>>()
@@ -763,6 +771,7 @@ impl Harness<'_> {
             .arg("--window-size")
             .arg(format!("{}x{}", self.o.width, self.o.height))
             .args(["--no-vsync", "--no-validation"])
+            .args(["--fullscreen", if self.o.fullscreen { "on" } else { "off" }])
             .arg("--route")
             .arg(&trial.route_file)
             .arg("--route-out")
@@ -1227,6 +1236,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         weather_time: o.weather_time,
         render_distance: VIEW_DISTANCE as u32,
         gpu: o.gpu,
+        fullscreen: o.fullscreen,
     };
     let server_jar = server::find_jar(root, o.server_jar.as_deref())?;
     let (game, jar) = if o.vanilla {

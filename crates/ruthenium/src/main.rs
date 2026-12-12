@@ -44,6 +44,7 @@ usage: ruthenium [command]
 
 With no command, opens the game window. Options:
   --vsync | --no-vsync   VSync on or off (tearing, else mailbox) for this run
+  --fullscreen <on|off>  fullscreen on the window's display, or a window, for this run
   --fps-cap <fps>        frame limiter (sleep, then spin, to exact deadlines) for
                          this run, until Max Frame Rate changes
   --gpu <name>           prefer a GPU whose name contains <name> (or RUTHENIUM_GPU)
@@ -61,6 +62,10 @@ With no command, opens the game window. Options:
                          render thread and (by timestamps around its draws) on
                          the GPU, for the frame log and the run summary
                          (default: off; measuring costs a little of both)
+  --occlusion-probe <s>  every <s> seconds a frame draws the terrain alone, and how
+                         many of the sections drawn its depths hide is printed,
+                         with those a frame that leaves sections out
+                         (--terrain-occlusion) left out wrongly (development)
   --frames-ahead <0|1>   frames the GPU may still be working on when the next one
                          samples input (default: 0 without VSync, 1 with it)
   --gpu-spin <µs>        how long before the GPU is expected to finish a frame the
@@ -121,6 +126,9 @@ With no command, opens the game window. Options:
                          own unless --data-dir is given, reading only the game files
   --screenshot <file>    write the window to a PNG, then quit (development); runs
                          on the default settings unless --data-dir is given
+  --screenshot-burst <folder>
+                         in a world, write a frame into the folder several times a
+                         second, numbered in order (development)
   --screenshot-resize <WxH>
                          with --screenshot: resize the window first, and capture the
                          first frame at the new size
@@ -137,6 +145,11 @@ With no command, opens the game window. Options:
   --rejoins <n>          with --rejoin-after: leave and join again n times, that long
                          apart, logging the resident memory (development; default 1)
   --malloc-defaults      leave glibc's allocator untuned (development, for comparisons)
+  --terrain-occlusion <off|on|auto>
+                         whether sections hidden behind others are left out, found
+                         by drawing their boxes against the depths of what was
+                         drawn: never, every frame, or while enough of what is in
+                         view is hidden to be worth it (default)
   --terrain-draws <direct|paged|mdi>
                          how the world's sections are drawn: one draw each, nearest
                          first (default); one draw each, a buffer page at a time; or

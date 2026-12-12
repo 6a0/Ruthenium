@@ -56,6 +56,24 @@ float section_visibility(uint at) {
     return uintBitsToFloat(frame_words[at + 3u]);
 }
 
+// The box of a section that is tested: record number i from the offset in push constants, for the box's instance number i.
+#define CULL_BOX_WORDS 7u
+
+// The corner of its mesh's box with the least coordinates, in blocks from the camera's block.
+vec3 cull_box_min(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 0u]), uintBitsToFloat(frame_words[at + 1u]), uintBitsToFloat(frame_words[at + 2u]));
+}
+
+// The opposite corner.
+vec3 cull_box_max(uint at) {
+    return vec3(uintBitsToFloat(frame_words[at + 3u]), uintBitsToFloat(frame_words[at + 4u]), uintBitsToFloat(frame_words[at + 5u]));
+}
+
+// The section's number in the frame: its instance number in the terrain's draws, and the word of the results that is its.
+uint cull_box_section(uint at) {
+    return frame_words[at + 6u];
+}
+
 // One draw of the sky: the dome, the glow of a sunrise, the sun, the moon, the stars.
 #define SKY_WORDS 16u
 

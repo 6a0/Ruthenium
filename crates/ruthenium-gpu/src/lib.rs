@@ -13,12 +13,14 @@
 mod budget;
 mod buffer_pool;
 mod depth;
+mod depth_shot;
 mod device;
 mod encoder;
 mod frame;
 mod frame_data;
 mod instance;
 mod memory;
+mod occlusion;
 mod pipeline;
 mod pool;
 mod readback;
@@ -38,6 +40,7 @@ pub use ash::vk;
 pub use budget::{Pacing, PacingConfig, UploadPhase};
 pub use buffer_pool::{BufferPool, PooledBuffer};
 pub use depth::{DEPTH_CLEAR, DepthTarget};
+pub use depth_shot::DepthShot;
 pub use device::{
     DEFAULT_TEXTURE_SLOTS, DescriptorLimits, DeviceCaps, Gpu, GpuOptions, MAX_TEXTURE_SLOTS,
     MIN_TEXTURE_SLOTS, OptionalFeatures, PortabilitySubset, PretendSrgb, Rejected,
@@ -52,6 +55,7 @@ pub use frame::{
 pub use frame_data::{DRAW_COMMAND_BYTES, FRAME_DATA_SET, FrameData};
 pub use instance::{Instance, InstanceDesc, Validation, validation_messages};
 pub use memory::{HeapReport, MemoryReport, texel_bytes};
+pub use occlusion::{CULL_BOX_VERTICES, CULL_PUSH_BYTES, CULL_SET, CULL_WRITE_VERTICES, Occlusion};
 pub use pipeline::{
     Blend, Depth, GraphicsDesc, InterfaceHash, PUSH_CONSTANT_BYTES, PUSH_CONSTANT_STAGES,
     PipelineCache, PipelineLayout, Pipelines, VertexInput, interface_hash,

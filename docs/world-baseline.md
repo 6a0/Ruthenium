@@ -613,14 +613,42 @@ So the terrain's vertex stage now passes on two vectors instead of five (the lit
 
 "Before" here already has the main thread's changes. The translucent layer went from 1.1 to 0.7 ms and the first-person hand from 0.46 to 0.29 ms with them. What is left of a frame there, in the base: the terrain 3.4 ms, the translucent layer 0.7, the vignette 0.54 (one quad over the whole screen; the rest of the HUD is 0.18), the hand 0.29, the sky 0.24, the clouds 0.18. In the crowd about half of the models' time is pixels (before the change 5.4 ms, and 3.3 ms at a quarter of them): hologram backgrounds over one another.
 
-No scene reaches twice vanilla's 1% lows on this GPU (1.3 to 1.8 times), with KWin compositing on the same GPU.
+No scene reaches twice vanilla's 1% lows on this GPU (1.3 to 1.8 times). These runs cannot judge that target: in this session the desktop was composited on the NVIDIA GPU (`KWIN_DRM_DEVICES`), so every frame drawn on the Intel GPU crossed to the other one to be shown, for both clients. In the base scene before the vertex stages' change a frame came 7.76 ms after the last where the GPU's own time for it was 6.60 ms, and at 2560 × 1600, fullscreen (`--fullscreen`), 10.5 ms where it was 7.1 ms: fullscreen does not take the compositor out of the way there.
+
+### Terrain hidden behind terrain
+
+Cave culling leaves out what cannot be reached from the camera; what can be reached but is behind a wall or a hill was still drawn. Sections hidden behind other terrain are now left out (`--terrain-occlusion`, on by itself where it pays), and never one a pixel would show: a frame draws the sections it takes to be seen, then the boxes of the ones it tests against those depths, writing no colour and no depth. A fragment of a box that passes the depth test marks its section as seen, and the draw commands of the sections that waited get those marks before they run, in the same frame. A section last found hidden waits for its box every frame; one taken to be seen has its box drawn only now and then, to learn that it has become hidden, and less often the larger its box is in the picture. By itself the client only looks, every eighth frame, until two fifths of the quads in view are hidden, and stops leaving sections out when less than a quarter are.
+
+Runs of 20 s on 2026-12-12 at 1536 × 864, without it and with it by itself; FPS, and the GPU's time for a frame:
+
+| Scene | Quads hidden | Intel UHD | GPU | RTX 4060 | GPU |
+|---|---:|---:|---:|---:|---:|
+| base | 60% | 103 → 116 | 5.03 → 3.80 ms | 1192 → 1327 | 0.26 → 0.17 ms |
+| lobby | 63% | 102 → 111 | 4.78 → 3.92 ms | 1195 → 1272 | 0.22 → 0.18 ms |
+| blocks | 67% | 89 → 99 | 6.64 → 5.28 ms | 671 → 698 | 0.39 → 0.25 ms |
+| crowd | 60% | 70 → 78 | 9.60 → 8.18 ms | 372 → 384 | 0.55 → 0.44 ms |
+| walk | 48% | 87 → 88 | 6.64 → 6.38 ms | 1248 → 1199 | 0.32 → 0.33 ms |
+| fly | (not used) | 84 → 84 | 7.34 → 7.34 ms | 1248 → 1232 | 0.30 → 0.30 ms |
+
+Over open land little is hidden, and the client does not leave sections out there (the flight); on the walk it does, for a few percent of the GPU's time on the Intel GPU and against 0.03 ms more work on the main thread, which is 4% of a frame at 1200 FPS. Forced on in the flight it hides 5% of the quads and costs nothing that can be measured on the Intel GPU.
+
+Two things the Intel GPU decided, both measured there:
+
+- **The depths are tested against, never read.** The first version built a pyramid of farthest depths and read it in a compute shader. Reading the depth image in a shader took 3.4 ms a frame there (the image is kept in a compressed form that has to be undone), and an image that a shader may read at all drew 0.2 to 0.3 ms slower even when none did.
+- **Nothing is done in a compute shader.** The marks first got into the draw commands by a compute step between the draws. Going over to compute and back in the middle of a frame stalled that GPU for 4 ms in every third to tenth frame, whatever the scene: the median GPU time fell as it should and the frames came unevenly (9.3 ms at the 99th percentile against a median of 5.3 in the blocks scene). Triangles outside the picture, whose vertices write the commands, do the same work without it: 5.9 ms.
+
+A box that is seen costs a fragment shader's run for each of its pixels, which is why the boxes of sections taken to be seen are drawn in turns, and the large ones rarely. That is reasoned from what a quad over the whole screen costs there (the vignette's 0.54 ms), not measured: drawing the large boxes less often changed no figure in these scenes.
+
+The Intel GPU's 1% lows do not follow its averages in these runs (the blocks scene: 81 to 68). That is the way to the screen described above and not this change: under some 10.5 ms a frame, every tenth to twentieth frame comes about 4 ms late and the next as much early, with or without sections left out (the base scene without: 120 such frames of 2050).
+
+Checked by `--occlusion-probe`, which draws the terrain alone now and then and holds every section the GPU left out against those depths pixel by pixel (none wrongly left out in any of the six scenes), and by pictures of three scenes at rest, which are the same bytes with it and without.
 
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).
 - **The whole picture.** Everything [still left out](#what-ruthenium-draws-and-what-it-does-not) has yet to be drawn, and no ratio here is a result until it is. Stationary comparisons cover three times of day at spawn and six views with fluids and glass. [Time of day](#the-two-pictures) · [Fluids and glass](#pictures-at-rest).
 - **The sky's order on the Intel iGPU.** The shader's variants were measured there: [a frame is bound by its vertices](#crowded-scenes-and-the-integrated-gpu), not its pixels, and RGSS costs next to nothing.
-- **Fewer vertices on the Intel iGPU**: what is left of the terrain's pass there is some 11 ns a quad, drawn or thrown away.
+- **Fewer vertices on the Intel iGPU**: what is left of the terrain's pass there is some 11 ns a quad, drawn or thrown away. Sections behind other terrain are [left out](#terrain-hidden-behind-terrain) since; the quads of the sections that are seen remain.
 - **Whether vanilla draws the same sections.** Cave culling follows vanilla's rules, but the vanilla runs did not record how many sections they drew, and the walk's order of work differs once meshes arrive.
 - **The picture in motion with cave culling.** The pictures compared are of scenes at rest. What a moving camera can miss is a section between being reached and having its mesh, 5 to 6 ms at P99 on these routes.
 - **The walk on a slow processor**, where its 4 ms would be longer, and whether meshing what is inside the view first would show.
@@ -652,6 +680,15 @@ cargo xtask bench report <folder> --baseline <folder>       # the tables again
 cargo xtask bench dedicated --accept-eula --client vanilla,ruthenium --scene blocks,crowd,lobby,base \
     --reps 1 --warmup 5 --duration 20 --variant ruthenium --variant 'parts=--frame-parts on'
 cargo xtask fixtures [--gpu intel]                           # the terrain's pixels among them
+```
+
+```sh
+# Terrain hidden behind terrain: without, forced and by itself; then what it hides, checked
+cargo xtask bench dedicated --accept-eula --client ruthenium --scene base,lobby,blocks,crowd,fly,walk \
+    --reps 1 --warmup 5 --duration 20 --width 1536 --height 864 [--gpu intel] \
+    --variant 'off=--terrain-occlusion off' --variant 'on=--terrain-occlusion on' --variant auto
+cargo xtask bench dedicated --accept-eula --client ruthenium --scene base,blocks,walk --reps 1 --duration 10 \
+    --variant 'on=--terrain-occlusion on --occlusion-probe 0.7'   # "wrongly 0 sections" in client.log
 ```
 
 ```sh

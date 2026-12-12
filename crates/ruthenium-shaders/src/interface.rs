@@ -179,6 +179,29 @@ pub const SECTION: Record = Record {
     ],
 };
 
+/// A section's box, for the steps that hide terrain behind terrain (`glsl/include/cull.glsl`).
+pub const CULL_BOX: Record = Record {
+    name: "cull_box",
+    doc: "The box of a section that is tested: record number i from the offset in push constants, for the box's instance number i.",
+    fields: &[
+        Field {
+            name: "min",
+            ty: Ty::Vec3,
+            doc: "The corner of its mesh's box with the least coordinates, in blocks from the camera's block.",
+        },
+        Field {
+            name: "max",
+            ty: Ty::Vec3,
+            doc: "The opposite corner.",
+        },
+        Field {
+            name: "section",
+            ty: Ty::Uint,
+            doc: "The section's number in the frame: its instance number in the terrain's draws, and the word of the results that is its.",
+        },
+    ],
+};
+
 /// What one draw of the sky reads in its vertex stage.
 pub const SKY: Record = Record {
     name: "sky",
@@ -695,10 +718,11 @@ pub const PARTICLE: Record = Record {
 };
 
 /// Every record `world.glsl` has accessors for.
-pub const RECORDS: [&Record; 15] = [
+pub const RECORDS: [&Record; 16] = [
     &WORLD,
     &WORLD_MATRIX,
     &SECTION,
+    &CULL_BOX,
     &SKY,
     &MODEL_PART,
     &SIGN,

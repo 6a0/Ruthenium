@@ -22,6 +22,18 @@ pub static CLOUDS_VERT: Spirv = crate::spirv!("clouds.vert");
 /// `glsl/crack.vert`
 pub static CRACK_VERT: Spirv = crate::spirv!("crack.vert");
 
+/// `glsl/cull_box.frag`
+pub static CULL_BOX_FRAG: Spirv = crate::spirv!("cull_box.frag");
+
+/// `glsl/cull_box.vert`
+pub static CULL_BOX_VERT: Spirv = crate::spirv!("cull_box.vert");
+
+/// `glsl/cull_write.frag`
+pub static CULL_WRITE_FRAG: Spirv = crate::spirv!("cull_write.frag");
+
+/// `glsl/cull_write.vert`
+pub static CULL_WRITE_VERT: Spirv = crate::spirv!("cull_write.vert");
+
 /// `glsl/gui.frag`
 pub static GUI_FRAG: Spirv = crate::spirv!("gui.frag");
 
@@ -171,6 +183,10 @@ pub static ALL: &[&Spirv] = &[
     &CLOUDS_FRAG,
     &CLOUDS_VERT,
     &CRACK_VERT,
+    &CULL_BOX_FRAG,
+    &CULL_BOX_VERT,
+    &CULL_WRITE_FRAG,
+    &CULL_WRITE_VERT,
     &GUI_FRAG,
     &GUI_VERT,
     &LIGHTNING_FRAG,

@@ -96,6 +96,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
         .u32(PUSH_CONSTANT_STAGES.as_raw());
     textures.hash_interface(&mut h);
     crate::frame_data::hash_interface(&mut h);
+    crate::occlusion::hash_interface(&mut h);
     h.u32(descs.len() as u32);
     for d in descs {
         h.blob(d.name.as_bytes())
