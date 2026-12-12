@@ -127,6 +127,13 @@ fn solve(m: [[f32; 3]; 3], b: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 impl View {
+    /// Whether `other` has the exact same frustum planes, anchor block, and eye position
+    /// used for section culling, face-direction culling, and occlusion rounds.
+    #[inline]
+    pub(crate) fn same_cull(&self, other: &View) -> bool {
+        self.block == other.block && self.eye == other.eye && self.planes == other.planes
+    }
+
     /// `aspect` is the target's width over its height.
     pub fn new(pose: &CameraPose, aspect: f32) -> View {
         View::moved(pose, aspect, &UNMOVED)

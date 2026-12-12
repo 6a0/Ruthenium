@@ -1171,6 +1171,14 @@ impl Renderer {
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
         let occlusion_ready = occlusion.usable();
+        let terrain_draws = {
+            let opt = gpu.caps().optional;
+            if opt.multi_draw_indirect && opt.draw_indirect_first_instance {
+                TerrainDraws::Indirect
+            } else {
+                TerrainDraws::Direct
+            }
+        };
         let pipelines = Pipelines::build(gpu, &mut cache, &layout, &descs, frames.color_format()?)?;
         Ok(Renderer {
             frames,
@@ -1184,7 +1192,7 @@ impl Renderer {
             occlusion,
             occlusion_ready,
             terrain_occlusion: TerrainOcclusion::default(),
-            terrain_draws: TerrainDraws::default(),
+            terrain_draws,
             terrain_culling: true,
             smooth_lighting: true,
             biome_blend: 2,

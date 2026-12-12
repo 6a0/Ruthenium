@@ -179,6 +179,8 @@ pub(crate) struct Tracker<M> {
     stats: TrackerStats,
     /// The moment changes taken in now are known from.
     now: Since,
+    /// Monotonically incremented whenever the set or contents of shown meshes change.
+    revision: u64,
 }
 
 fn distance(a: SectionKey, b: SectionKey) -> i64 {
@@ -226,6 +228,7 @@ impl<M> Tracker<M> {
                 at: Instant::now(),
                 frame: 0,
             },
+            revision: 0,
         }
     }
 
@@ -306,9 +309,17 @@ impl<M> Tracker<M> {
         self.sections.contains_key(&key)
     }
 
+    /// Monotonic revision bumped whenever shown meshes are added, removed, replaced,
+    /// reach-toggled, or mutated via [`Self::mesh_mut`].
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The mesh drawn for a section, if it has one.
     pub fn mesh_mut(&mut self, key: SectionKey) -> Option<&mut M> {
         let index = self.sections.get(&key)?.mesh?;
+        self.revision = self.revision.wrapping_add(1);
         Some(&mut self.meshes[index as usize].mesh)
     }
 
@@ -412,6 +423,7 @@ impl<M> Tracker<M> {
         if self.meshes[index].shown == shown {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.meshes[index].shown = shown;
         if shown {
             let dst = self.shown_count;
@@ -427,6 +439,7 @@ impl<M> Tracker<M> {
     /// Takes the mesh at `index` out; the mesh that takes its place is told where it
     /// is now, preserving the `[0..shown_count]` partition.
     fn take_mesh(&mut self, index: u32) -> M {
+        self.revision = self.revision.wrapping_add(1);
         let mut at = index as usize;
         if at < self.shown_count {
             self.shown_count -= 1;
@@ -488,6 +501,7 @@ impl<M> Tracker<M> {
         removed.extend(self.meshes.drain(..).map(|s| s.mesh));
         self.cull.clear();
         self.shown_count = 0;
+        self.revision = self.revision.wrapping_add(1);
         self.dirty_count = 0;
         self.reached = 0;
         // The graph is told of the level anew before anything else of it.
@@ -836,6 +850,7 @@ impl<M> Tracker<M> {
         let reached = e.reached;
         match (existing, mesh) {
             (Some(index), Some(mesh)) => {
+                self.revision = self.revision.wrapping_add(1);
                 self.cull[index as usize].1 = bounds;
                 Some(std::mem::replace(
                     &mut self.meshes[index as usize].mesh,
@@ -847,6 +862,7 @@ impl<M> Tracker<M> {
                 Some(self.take_mesh(index))
             }
             (None, Some(mesh)) => {
+                self.revision = self.revision.wrapping_add(1);
                 let idx = self.meshes.len();
                 e.mesh = Some(idx as u32);
                 self.meshes.push(Slot {

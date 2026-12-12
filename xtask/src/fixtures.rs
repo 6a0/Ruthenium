@@ -151,7 +151,13 @@ fn run_inner(root: &Path, args: &[String]) -> Result<bool, String> {
     );
     check(
         "terrain pipeline",
-        launch(&binary, &o, "terrain", &o.seconds, &["--exercise-terrain"]),
+        launch(
+            &binary,
+            &o,
+            "terrain",
+            &o.seconds,
+            &["--exercise-terrain", "--terrain-draws", "direct"],
+        ),
     );
     // The same scene drawn as commands read from the frame's data (a GPU without
     // multi-draw indirect says so and draws it directly again).
