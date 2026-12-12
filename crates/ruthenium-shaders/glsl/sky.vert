@@ -33,6 +33,15 @@ void main() {
     // As far away as anything can be: behind everything that wrote its depth, and
     // never cut off by a near or a far plane.
     gl_Position.z = 0.0;
+    // A corner in the plane the camera is in has no place on the screen: the dome's
+    // middle, straight above, when the camera looks level. Its w is then a zero whose
+    // sign the turn about the camera decides, and a GPU that takes +0 for in front
+    // divides by it and loses the triangles on one side of the screen's middle. Just
+    // behind the camera instead, where the clipping deals with it as with every
+    // corner behind.
+    if (abs(gl_Position.w) < 1e-5) {
+        gl_Position.w = -1e-5;
+    }
     v_color = a_color;
     v_uv = a_uv;
     // The fog's distances are of the place in the draw's own space, as in vanilla.
