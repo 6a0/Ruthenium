@@ -1,13 +1,14 @@
 //! The skins of players, of heads' owners and of mannequins: asked for as they come into
 //! view, shown as their default until they are there.
 
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use ruthenium_gpu::{Arrival, TextureDesc, TextureId, TextureTable, UploadRing};
 use ruthenium_sim::avatar::{DEFAULT_SKINS, SkinSource, default_skin};
 
+use super::FastMap;
+use super::avatar;
 use crate::sky::SkyImage;
 
 /// Skins kept on the GPU, with their capes: 48 KiB each at most.
@@ -39,6 +40,109 @@ pub struct LoadedSkin {
     pub id: Option<u128>,
 }
 
+const ALL_OVERLAY_LAYERS: u8 = avatar::part::HAT
+    | avatar::part::JACKET
+    | avatar::part::LEFT_SLEEVE
+    | avatar::part::RIGHT_SLEEVE
+    | avatar::part::LEFT_PANTS
+    | avatar::part::RIGHT_PANTS;
+
+/// Per-skin alpha summary computed once when a skin texture is uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SkinAlpha {
+    /// Any texel has alpha in `26..255` (requires translucent blending).
+    pub blended: bool,
+    /// `[wide, slim]`: bitmask of `avatar::part::*` second-layer overlays that contain at
+    /// least one visible texel (`alpha >= 26`). Blank overlays are skipped completely.
+    pub visible_layers: [u8; 2],
+    /// `[wide, slim]`: bitmask (`1 << avatar::limb_index`, bits `1..=6`) of inner limbs
+    /// whose 6 cube faces are completely opaque (`alpha == 255`). Opaque closed cubes can
+    /// draw on the backface-culled Early-Z `SOLID` pipeline without `discard`.
+    pub opaque_inners: [u8; 2],
+}
+
+impl SkinAlpha {
+    pub const CONSERVATIVE: SkinAlpha = SkinAlpha {
+        blended: false,
+        visible_layers: [ALL_OVERLAY_LAYERS; 2],
+        opaque_inners: [0; 2],
+    };
+
+    /// Analyses a skin image's alpha channel for blending, non-empty outer overlays, and
+    /// fully opaque inner body limbs on both wide (`arm = 4`) and slim (`arm = 3`) models.
+    pub fn analyze(i: &SkyImage) -> SkinAlpha {
+        let is_blended = blended(i);
+        let (w, h) = (i.width as usize, i.height as usize);
+        if w != h || w < 64 || !w.is_multiple_of(64) || i.rgba.len() != w * h * 4 {
+            return SkinAlpha {
+                blended: is_blended,
+                ..SkinAlpha::CONSERVATIVE
+            };
+        }
+        let s = w / 64;
+        // Alpha `(min, max)` across the 6 UV face rectangles of a Minecraft cube
+        // `(u, v, bw, bh, bd)`: top/bottom `[u+bd .. u+bd+2*bw) x [v .. v+bd)` and
+        // sides `[u .. u+2*bd+2*bw) x [v+bd .. v+bd+bh)`.
+        let box_alpha = |u: usize, v: usize, bw: usize, bh: usize, bd: usize| -> (u8, u8) {
+            let mut mn = 255u8;
+            let mut mx = 0u8;
+            let mut scan = |x0: usize, y0: usize, x1: usize, y1: usize| {
+                for y in (y0 * s)..(y1 * s) {
+                    let row = y * w;
+                    for x in (x0 * s)..(x1 * s) {
+                        let a = i.rgba[(row + x) * 4 + 3];
+                        mn = mn.min(a);
+                        mx = mx.max(a);
+                    }
+                }
+            };
+            scan(u + bd, v, u + bd + 2 * bw, v + bd);
+            scan(u, v + bd, u + 2 * bd + 2 * bw, v + bd + bh);
+            (mn, mx)
+        };
+        let mut visible_layers = [0u8; 2];
+        let mut opaque_inners = [0u8; 2];
+        for (variant, bw) in [(0usize, 4usize), (1usize, 3usize)] {
+            let inners = [
+                (1u8, 0, 0, 8, 8, 8),     // head
+                (2u8, 16, 16, 8, 12, 4),  // body
+                (3u8, 40, 16, bw, 12, 4), // right_arm
+                (4u8, 32, 48, bw, 12, 4), // left_arm
+                (5u8, 0, 16, 4, 12, 4),   // right_leg
+                (6u8, 16, 48, 4, 12, 4),  // left_leg
+            ];
+            let mut op = 0u8;
+            for (limb, u, v, cw, ch, cd) in inners {
+                if box_alpha(u, v, cw, ch, cd).0 == 255 {
+                    op |= 1u8 << limb;
+                }
+            }
+            opaque_inners[variant] = op;
+
+            let outers = [
+                (avatar::part::HAT, 32, 0, 8, 8, 8),
+                (avatar::part::JACKET, 16, 32, 8, 12, 4),
+                (avatar::part::RIGHT_SLEEVE, 40, 32, bw, 12, 4),
+                (avatar::part::LEFT_SLEEVE, 48, 48, bw, 12, 4),
+                (avatar::part::RIGHT_PANTS, 0, 32, 4, 12, 4),
+                (avatar::part::LEFT_PANTS, 0, 48, 4, 12, 4),
+            ];
+            let mut vis = 0u8;
+            for (bit, u, v, cw, ch, cd) in outers {
+                if box_alpha(u, v, cw, ch, cd).1 >= 26 {
+                    vis |= bit;
+                }
+            }
+            visible_layers[variant] = vis;
+        }
+        SkinAlpha {
+            blended: is_blended,
+            visible_layers,
+            opaque_inners,
+        }
+    }
+}
+
 /// What a skin is drawn with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Look {
@@ -47,6 +151,10 @@ pub(super) struct Look {
     pub slim: bool,
     /// It has texels that are seen through.
     pub blended: bool,
+    /// Non-empty `avatar::part::*` second-layer overlay bitmask for this skin + variant.
+    pub visible_layers: u8,
+    /// Bitmask (`1 << limb_index`, `1..=6`) of inner limbs that are completely opaque.
+    pub opaque_inners: u8,
 }
 
 #[derive(Debug)]
@@ -55,7 +163,7 @@ enum State {
     /// To be put on the GPU.
     Found(Box<LoadedSkin>),
     Kept {
-        body: Option<(TextureId, bool)>,
+        body: Option<(TextureId, SkinAlpha)>,
         cape: Option<TextureId>,
         slim: Option<bool>,
         default: usize,
@@ -137,13 +245,13 @@ impl std::borrow::Borrow<WantedRef> for Wanted {
 /// See the module docs.
 #[derive(Debug)]
 pub(super) struct Skins {
-    entries: HashMap<Wanted, Entry>,
+    entries: FastMap<Wanted, Entry>,
     requests: Vec<Arc<SkinSource>>,
     /// Something was found that is not on the GPU yet.
     found: bool,
     /// Pictures that were replaced.
     old: Vec<TextureId>,
-    defaults: [Option<TextureId>; DEFAULT_SKINS],
+    defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS],
     frame: u64,
 }
 
@@ -157,9 +265,9 @@ fn blended(i: &SkyImage) -> bool {
 }
 
 impl Skins {
-    pub fn new(defaults: [Option<TextureId>; DEFAULT_SKINS]) -> Skins {
+    pub fn new(defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) -> Skins {
         Skins {
-            entries: HashMap::new(),
+            entries: FastMap::default(),
             requests: Vec::new(),
             found: false,
             old: Vec::new(),
@@ -174,7 +282,7 @@ impl Skins {
 
     /// The default skins' pictures after a resource reload (the old ones are destroyed
     /// by their owner).
-    pub fn set_defaults(&mut self, defaults: [Option<TextureId>; DEFAULT_SKINS]) {
+    pub fn set_defaults(&mut self, defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) {
         self.defaults = defaults;
     }
 
@@ -250,7 +358,7 @@ impl Skins {
                     later = true;
                     break;
                 };
-                let body = body.zip(skin.body.as_ref().map(blended));
+                let body = body.zip(skin.body.as_ref().map(SkinAlpha::analyze));
                 e.state = State::Kept {
                     body,
                     cape,
@@ -306,15 +414,19 @@ impl Skins {
             {
                 // One that is on its way shows the default until it has arrived.
                 if body.is_none_or(|(id, _)| ready(id)) {
-                    let (body, blended) = match body {
+                    let (body, alpha) = match body {
                         Some(b) => b,
-                        None => (self.default(default, ready)?, false),
+                        None => self.default(default, ready)?,
                     };
+                    let slim = slim.unwrap_or(is_slim(default));
+                    let v = usize::from(slim);
                     return Some(Look {
                         body,
                         cape: cape.filter(|id| ready(*id)),
-                        slim: slim.unwrap_or(is_slim(default)),
-                        blended,
+                        slim,
+                        blended: alpha.blended,
+                        visible_layers: alpha.visible_layers[v],
+                        opaque_inners: alpha.opaque_inners[v],
                     });
                 }
             }
@@ -329,16 +441,25 @@ impl Skins {
             );
         }
         let index = default_skin(source.id());
+        let (body, alpha) = self.default(index, ready)?;
+        let slim = is_slim(index);
+        let v = usize::from(slim);
         Some(Look {
-            body: self.default(index, ready)?,
+            body,
             cape: None,
-            slim: is_slim(index),
-            blended: false,
+            slim,
+            blended: alpha.blended,
+            visible_layers: alpha.visible_layers[v],
+            opaque_inners: alpha.opaque_inners[v],
         })
     }
 
-    fn default(&self, index: usize, ready: &dyn Fn(TextureId) -> bool) -> Option<TextureId> {
-        self.defaults[index].filter(|id| ready(*id))
+    fn default(
+        &self,
+        index: usize,
+        ready: &dyn Fn(TextureId) -> bool,
+    ) -> Option<(TextureId, SkinAlpha)> {
+        self.defaults[index].filter(|(id, _)| ready(*id))
     }
 }
 
@@ -351,7 +472,7 @@ mod tests {
     }
 
     fn skins() -> Skins {
-        Skins::new([Some(TextureId::MISSING); DEFAULT_SKINS])
+        Skins::new([Some((TextureId::MISSING, SkinAlpha::CONSERVATIVE)); DEFAULT_SKINS])
     }
 
     #[test]
@@ -418,7 +539,13 @@ mod tests {
         let mut s = skins();
         s.look_by(&source(9), &|_| true);
         let kept = |slim, default| State::Kept {
-            body: Some((TextureId::MISSING, true)),
+            body: Some((
+                TextureId::MISSING,
+                SkinAlpha {
+                    blended: true,
+                    ..SkinAlpha::CONSERVATIVE
+                },
+            )),
             cape: Some(TextureId::MISSING),
             slim,
             default,
@@ -461,7 +588,7 @@ mod tests {
         for src in [&source(1), &npc, &caped, &plain] {
             s.look_by(src, &|_| true);
             s.entries.get_mut(&Wanted(src.clone())).unwrap().state = State::Kept {
-                body: Some((TextureId::MISSING, false)),
+                body: Some((TextureId::MISSING, SkinAlpha::CONSERVATIVE)),
                 cape: None,
                 slim: None,
                 default: 0,
@@ -492,5 +619,35 @@ mod tests {
         assert!(!blended(&picture([0, 255])));
         assert!(!blended(&picture([25, 255])));
         assert!(blended(&picture([26, 255])) && blended(&picture([0, 254])));
+    }
+
+    #[test]
+    fn skin_alpha_detects_blank_overlays_and_opaque_inners() {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize, a: u8| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    rgba[(y * 64 + x) * 4 + 3] = a;
+                }
+            }
+        };
+        // Fill head (0..32, 0..16) fully opaque and add one visible hat pixel at (40, 8).
+        fill(0, 0, 32, 16, 255);
+        fill(40, 8, 41, 9, 255);
+        // Fill slim right_arm faces (top/bot 44..50 x 16..20, sides 40..54 x 20..32) opaque,
+        // leaving columns 54..56 transparent so wide right_arm is NOT opaque while slim IS.
+        fill(44, 16, 50, 20, 255);
+        fill(40, 20, 54, 32, 255);
+        let alpha = SkinAlpha::analyze(&SkyImage {
+            width: 64,
+            height: 64,
+            rgba,
+        });
+        assert!(!alpha.blended);
+        assert_eq!(alpha.visible_layers[0], avatar::part::HAT);
+        assert_eq!(alpha.visible_layers[1], avatar::part::HAT);
+        // Head (bit 1) opaque on both; right_arm (bit 3) opaque on slim only.
+        assert_eq!(alpha.opaque_inners[0], 1 << 1);
+        assert_eq!(alpha.opaque_inners[1], (1 << 1) | (1 << 3));
     }
 }

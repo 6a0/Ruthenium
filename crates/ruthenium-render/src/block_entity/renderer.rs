@@ -45,7 +45,8 @@ use super::nametag;
 use super::place::{self, Chest, DYES, Kind};
 use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
-use super::skins::{LoadedSkin, Look, Skins, default_path};
+use super::skins::{LoadedSkin, Look, SkinAlpha, Skins, default_path};
+use super::{BatchHasher, FastMap};
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
 use super::tumble;
 use crate::Made;
@@ -276,7 +277,7 @@ type TrimKey = (String, Option<String>);
 type TrimPlace = (usize, usize, bool);
 
 /// What glints over a part, or scrolls its texture coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Glint {
     None,
     Armour,
@@ -288,12 +289,21 @@ enum Glint {
     Special,
     /// Over a shield without patterns.
     Shield,
-    /// Repeating UV scroll offset `(u, v)` in `[0, 1)` (wind charge, energy swirl).
-    Scroll(f32, f32),
+    /// Repeating UV scroll offset quantized to 12-bit fixed point `(uq, vq)` in `0..4096`.
+    Scroll(u16, u16),
 }
 
 impl Glint {
+    /// Quantises a `[0, 1)` repeating UV scroll offset once on gather.
+    #[inline]
+    fn scroll(u: f32, v: f32) -> Glint {
+        let uq = ((u.rem_euclid(1.0) * 4096.0).floor() as u32 & 0xFFF) as u16;
+        let vq = ((v.rem_euclid(1.0) * 4096.0).floor() as u32 & 0xFFF) as u16;
+        Glint::Scroll(uq, vq)
+    }
+
     /// Which of [`GLINTS`] it is.
+    #[inline]
     fn record(self) -> Option<usize> {
         match self {
             Glint::None | Glint::Scroll(_, _) => None,
@@ -949,7 +959,7 @@ fn end_cube_layers(
         let layer = (i + 1) as f32;
         let u = (17.0 / layer).rem_euclid(1.0);
         let v = ((2.0 + layer / 1.5) * elapsed_secs * 0.005).rem_euclid(1.0);
-        layers.push((PORTAL, texture, pack_portal_rgb(rgb), Glint::Scroll(u, v)));
+        layers.push((PORTAL, texture, pack_portal_rgb(rgb), Glint::scroll(u, v)));
     }
     layers
 }
@@ -1016,57 +1026,6 @@ fn batch_first_quad(batch: (u64, u64)) -> u32 {
     batch.1 as u32
 }
 
-/// Fast non-cryptographic hasher for internal per-frame maps (batches, entity/item ids,
-/// equipment keys).
-#[derive(Default)]
-struct BatchHasher(u64);
-
-type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<BatchHasher>>;
-
-impl std::hash::Hasher for BatchHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        // (The table goes by the low bits and the high ones, which the product mixes least
-        // and most.)
-        self.0.rotate_left(26)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.write_u64(u64::from_ne_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rest.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            self.write_u64(tail ^ (rest.len() as u64));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, v: u32) {
-        self.write_u64(u64::from(v));
-    }
-
-    #[inline]
-    fn write_i32(&mut self, v: i32) {
-        self.write_u64(v as u32 as u64);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, v: usize) {
-        self.write_u64(v as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
 /// What [`draw_order`] works with, kept for its room.
 #[derive(Default)]
 struct DrawOrder {
@@ -1084,8 +1043,9 @@ struct DrawOrder {
 
 /// The order `instances` are drawn in, into `drawn` (instance indices, 4 bytes each) and
 /// `work.runs` (contiguous sorted batch slices): by layer, place in it, vertices and first
-/// quad, and those alike as they were gathered.
-fn draw_order(instances: &[Instance], drawn: &mut Vec<u32>, work: &mut DrawOrder) {
+/// quad, and those alike as they were gathered. Returns a bitmask of [`GLINTS`] referenced
+/// by `instances` so callers skip a second full scan over `instances`.
+fn draw_order(instances: &[Instance], drawn: &mut Vec<u32>, work: &mut DrawOrder) -> u8 {
     let DrawOrder {
         numbers,
         batches,
@@ -1100,10 +1060,14 @@ fn draw_order(instances: &[Instance], drawn: &mut Vec<u32>, work: &mut DrawOrder
     runs.clear();
     if instances.is_empty() {
         drawn.clear();
-        return;
+        return 0;
     }
     of.reserve(instances.len());
+    let mut used_glints = 0u8;
     for i in instances {
+        if let Some(g) = i.glint.record() {
+            used_glints |= 1u8 << g;
+        }
         let batch = batch_key(i);
         let number = *numbers.entry(batch).or_insert_with(|| {
             let id = next.len() as u32;
@@ -1129,6 +1093,7 @@ fn draw_order(instances: &[Instance], drawn: &mut Vec<u32>, work: &mut DrawOrder
         drawn[*at as usize] = n as u32;
         *at += 1;
     }
+    used_glints
 }
 
 /// The patterns kept for the banner at `pos`, brought up to date: `tag` (its data as
@@ -2098,7 +2063,7 @@ pub(crate) struct BlockEntityRenderer {
     /// [`Self::draw_over`].
     display_texts: Vec<DisplayTextRun>,
     /// The text displays' texts as last laid out, by their entities' ids.
-    display_laid: HashMap<i32, LaidDisplayText>,
+    display_laid: FastMap<i32, LaidDisplayText>,
     over_displays: Option<([u8; MODEL_PUSH_BYTES], u32, Vec<(u32, u32, u32)>)>,
     /// The boats' water patches, drawn apart.
     water_mask: Option<WaterMask>,
@@ -2188,6 +2153,7 @@ pub(crate) struct Pictures {
     chests: HashMap<(Chest, bool, usize), TextureId>,
     shulkers: Vec<Option<TextureId>>,
     skulls: Vec<Option<TextureId>>,
+    default_skins: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS],
     shadow: Option<TextureId>,
     glints: [Option<TextureId>; 2],
 }
@@ -2203,11 +2169,24 @@ pub(crate) fn make_pictures(
     assets: &BlockEntityAssets,
 ) -> Result<Pictures, Error> {
     let mut ids = HashMap::new();
+    let mut skin_alphas: FastMap<String, SkinAlpha> = FastMap::default();
     for (path, i) in &assets.textures {
         if let Some(id) = made.picture(textures, uploads, Some(i))? {
+            if path.starts_with("player/") {
+                skin_alphas.insert(path.clone(), SkinAlpha::analyze(i));
+            }
             ids.insert(path.clone(), id);
         }
     }
+    let default_skins = std::array::from_fn(|i| {
+        let path = default_path(i);
+        let id = *ids.get(&path)?;
+        let alpha = skin_alphas
+            .get(&path)
+            .copied()
+            .unwrap_or(SkinAlpha::CONSERVATIVE);
+        Some((id, alpha))
+    });
     let mut chests = HashMap::new();
     for chest in CHESTS {
         for christmas in [false, true] {
@@ -2234,6 +2213,7 @@ pub(crate) fn make_pictures(
         chests,
         shulkers,
         skulls,
+        default_skins,
         shadow,
         glints,
     })
@@ -2308,7 +2288,7 @@ impl BlockEntityRenderer {
             pages: GlyphPages::default(),
             signs: HashMap::new(),
             heads: HashMap::new(),
-            skins: Skins::new(std::array::from_fn(|i| ids.get(&default_path(i)).copied())),
+            skins: Skins::new(p.default_skins),
             names: FastMap::default(),
             name_runs: Vec::new(),
             over: None,
@@ -2368,7 +2348,7 @@ impl BlockEntityRenderer {
             bolt_quads: Vec::new(),
             world_lines: Vec::new(),
             display_texts: Vec::new(),
-            display_laid: HashMap::new(),
+            display_laid: FastMap::default(),
             over_displays: None,
             water_mask: None,
             hand: Vec::new(),
@@ -2574,9 +2554,7 @@ impl BlockEntityRenderer {
         self.block_meshes.clear();
         self.block_mesh_ids.clear();
         let p = pictures;
-        self.skins.set_defaults(std::array::from_fn(|i| {
-            p.ids.get(&default_path(i)).copied()
-        }));
+        self.skins.set_defaults(p.default_skins);
         self.skins.forget_patched();
         self.textures = p.ids;
         self.banner_pictures = None;
@@ -3251,16 +3229,23 @@ impl BlockEntityRenderer {
         self.parts.clear();
         let mut limb_cache = [None; 7];
         if !r.hidden {
+            let visible_layers = look.visible_layers;
             self.models.draw_humanoid_cached(
                 model,
                 &mut self.parts,
                 &mut limb_cache,
-                |limb, layer_bit, m| figure.place_fast(limb, layer_bit, m),
+                |limb, layer_bit, m| figure.place_fast(limb, layer_bit, visible_layers, m),
             );
         }
+        let opaque_inners = if layer == SKIN { look.opaque_inners } else { 0 };
         for p in &self.parts {
+            let part_layer = if !p.over && (opaque_inners & (1u8 << p.limb)) != 0 {
+                SOLID
+            } else {
+                layer
+            };
             self.instances.push(Instance {
-                batch: (layer, u32::from(p.over), p.first_quad),
+                batch: (part_layer, u32::from(p.over), p.first_quad),
                 quads: p.quads,
                 transform: figure.transform.then_inner(p.transform),
                 light,
@@ -3275,9 +3260,10 @@ impl BlockEntityRenderer {
         if !r.spectator {
             let armour_hurt = r.hurt && self.hurt_armour;
             let cached_armour = !r.hidden && self.models.armour_matches_player(look.slim);
+            let mut chest_may_have_wings = false;
             for (place, stack) in r.worn.iter().enumerate() {
                 if !stack.is_empty() {
-                    self.add_armour(
+                    let has_wings = self.add_armour(
                         figure,
                         look.slim,
                         place,
@@ -3287,6 +3273,9 @@ impl BlockEntityRenderer {
                         cached_armour.then_some(&limb_cache),
                         textures,
                     );
+                    if place == 1 {
+                        chest_may_have_wings = has_wings;
+                    }
                 }
             }
             // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
@@ -3322,7 +3311,7 @@ impl BlockEntityRenderer {
                 }
             }
             // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
-            if !r.worn[1].is_empty() {
+            if chest_may_have_wings {
                 let player_elytra = look.cape.filter(|_| r.parts & avatar::part::CAPE != 0);
                 self.add_wings(
                     figure.transform,
@@ -4253,7 +4242,7 @@ impl BlockEntityRenderer {
         hurt: bool,
         limb_cache: Option<&[Option<Affine>; 7]>,
         textures: &TextureTable,
-    ) {
+    ) -> bool {
         let model = Model::Armour {
             slim,
             piece: place as u8,
@@ -4267,10 +4256,10 @@ impl BlockEntityRenderer {
                 hurt,
                 textures,
                 |models, parts| models.draw_armour_cached(model, limbs, parts),
-            );
+            )
         } else {
             let wearer = (figure.transform, model);
-            self.add_worn_humanoid(wearer, &figure.limbs, place, stack, light, hurt, textures);
+            self.add_worn_humanoid(wearer, &figure.limbs, place, stack, light, hurt, textures)
         }
     }
 
@@ -4284,7 +4273,7 @@ impl BlockEntityRenderer {
         light: u32,
         hurt: bool,
         textures: &TextureTable,
-    ) {
+    ) -> bool {
         self.add_worn_with(
             transform,
             place,
@@ -4298,7 +4287,7 @@ impl BlockEntityRenderer {
                     true
                 });
             },
-        );
+        )
     }
 
     /// The same for anything that wears armour as a figure does: `wearer` is where its
@@ -4325,6 +4314,8 @@ impl BlockEntityRenderer {
         );
     }
 
+    /// Returns whether the resolved equipment asset has `wings` layers (for callers to skip
+    /// a duplicate `equipment.get` lookup when checking `add_wings` on the chest slot).
     #[allow(clippy::too_many_arguments)]
     fn add_worn_with(
         &mut self,
@@ -4335,7 +4326,7 @@ impl BlockEntityRenderer {
         hurt: bool,
         textures: &TextureTable,
         gather_parts: impl FnOnce(&ModelSet, &mut Vec<PartDraw>),
-    ) {
+    ) -> bool {
         const SLOTS: [EquipmentSlot; 4] = [
             EquipmentSlot::Head,
             EquipmentSlot::Chest,
@@ -4344,14 +4335,15 @@ impl BlockEntityRenderer {
         ];
         let c = &stack.c;
         if stack.is_empty() || c.equippable.is_none_or(|e| e.slot != SLOTS[place]) {
-            return;
+            return false;
         }
         let Some(asset) = c.equipment_asset.as_deref() else {
-            return;
+            return false;
         };
         let Some(worn) = self.equipment.get(asset) else {
-            return;
+            return false;
         };
+        let has_wings = !worn.wings.is_empty();
         let leggings = SLOTS[place] == EquipmentSlot::Legs;
         let (layers, dir) = if leggings {
             (&worn.leggings, equipment::LEGGINGS_DIR)
@@ -4359,7 +4351,7 @@ impl BlockEntityRenderer {
             (&worn.humanoid, equipment::HUMANOID_DIR)
         };
         if layers.is_empty() {
-            return;
+            return has_wings;
         }
         // Its layers' pictures are looked up once.
         let pictures = &mut self.worn_pictures[usize::from(leggings)];
@@ -4406,12 +4398,11 @@ impl BlockEntityRenderer {
                 }
             };
             if let Some(key) = trim_key
-                && let Some(texture) = self.trims.get(
-                    key,
+                && let Some(texture) = self.trims.get_or(key, || {
                     self.trim_bases
                         .get(&key.0)
-                        .map_or(0, |(i, _)| i.width as usize * i.height as usize),
-                )
+                        .map_or(0, |(i, _)| i.width as usize * i.height as usize)
+                })
                 && textures.is_ready(texture)
             {
                 drawn.push((texture, WHITE));
@@ -4419,7 +4410,7 @@ impl BlockEntityRenderer {
         }
         if drawn.is_empty() {
             self.worn = drawn;
-            return;
+            return has_wings;
         }
         // Enchanted, its first layer glints; with a trim, all of it does.
         let glints = c.glints()
@@ -4458,6 +4449,7 @@ impl BlockEntityRenderer {
             }
         }
         self.worn = drawn;
+        has_wings
     }
 
     /// Which skull model a worn head item corresponds to (`AbstractSkullBlock`), if any.
@@ -5974,12 +5966,22 @@ impl BlockEntityRenderer {
         // alike as they were gathered (the patterns of a banner stay in their order).
         // Their keys are sorted, not the parts themselves, which are several times a key.
         let mut drawn = std::mem::take(&mut self.drawn);
-        draw_order(&self.instances, &mut drawn, &mut self.draw_order);
+        let used_glints = draw_order(&self.instances, &mut drawn, &mut self.draw_order);
         let runs = std::mem::take(&mut self.draw_order.runs);
         // SAFETY: the caller's.
         unsafe {
             self.draw_models_in(
-                pass, frame_data, view, fog, lights, lightmap, indices, vertices, &drawn, &runs,
+                pass,
+                frame_data,
+                view,
+                fog,
+                lights,
+                lightmap,
+                indices,
+                vertices,
+                &drawn,
+                &runs,
+                used_glints,
             );
         }
         self.draw_order.runs = runs;
@@ -6003,6 +6005,7 @@ impl BlockEntityRenderer {
         vertices: (vk::Buffer, u64),
         drawn: &[u32],
         runs: &[((u64, u64), u32, u32)],
+        used_glints: u8,
     ) {
         let Some((world, matrix)) =
             write_world_with_hurt(frame_data, view, [1.0; 2], lightmap, self.hurt_colour)
@@ -6017,28 +6020,26 @@ impl BlockEntityRenderer {
         if count == 0 {
             return;
         }
-        // The glints' records first: the parts they lie over name them. Scan sequentially
-        // in L1 order when all instances fit (the common case).
+        // The glints' records first: the parts they lie over name them. In the common case
+        // where all instances fit, reuse `used_glints` accumulated during `draw_order`.
         let mut glints = [0u32; GLINTS.len()];
-        let mut used = [false; GLINTS.len()];
-        if count == self.instances.len() {
-            for inst in &self.instances {
-                if let Some(n) = inst.glint.record() {
-                    used[n] = true;
-                }
-            }
+        let mut used_mask = if count == self.instances.len() {
+            used_glints
         } else {
+            let mut m = 0u8;
             for &part in &drawn[..count] {
                 if let Some(n) = self.instances[part as usize].glint.record() {
-                    used[n] = true;
+                    m |= 1u8 << n;
                 }
             }
-        }
-        if used.contains(&true) {
+            m
+        };
+        if used_mask != 0 {
             let millis = self.started.elapsed().as_millis() as u64;
             let options = self.gui_glint_options;
             for (n, (of, scale, decal)) in GLINTS.into_iter().enumerate() {
-                let Some(picture) = self.glint_pictures[of].filter(|_| used[n]) else {
+                let Some(picture) = self.glint_pictures[of].filter(|_| (used_mask & (1 << n)) != 0)
+                else {
                     continue;
                 };
                 if let Some((at, bytes)) = frame_data.alloc(GLINT.words(), 4) {
@@ -6051,6 +6052,8 @@ impl BlockEntityRenderer {
                 }
             }
         }
+        let has_any_glint = used_mask != 0;
+        let _ = &mut used_mask;
         let Some((first, bytes)) = frame_data.alloc(count as u32 * MODEL_PART.words(), 4) else {
             self.stats.overflowed += count as u64;
             return;
@@ -6105,7 +6108,7 @@ impl BlockEntityRenderer {
                 {
                     has_special = true;
                 }
-                if let Some(gt) = glint_tex_of(inst.glint) {
+                if has_any_glint && let Some(gt) = glint_tex_of(inst.glint) {
                     match glint_tex {
                         None => glint_tex = Some(gt),
                         Some(prev) if prev != gt => mixed_glint = true,
@@ -6279,6 +6282,10 @@ impl BlockEntityRenderer {
                             (PipelineId::ModelSolid, true, None, _) => (
                                 PipelineId::ModelSolidPlain,
                                 [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelSolid, false, None, _) => (
+                                PipelineId::ModelSolidMixedPlain,
+                                [0, 0, first, lights_lm],
                             ),
                             (PipelineId::ModelCutout, true, None, _) => (
                                 PipelineId::ModelCutoutPlain,
@@ -7192,11 +7199,7 @@ fn write_part(bytes: &mut [u8; PART_BYTES], i: &Instance, glints: [u32; GLINTS.l
         assert!(PART_BYTES == 64);
     };
     let (light, overlay_hi) = match i.glint {
-        Glint::Scroll(u, v) => {
-            let uq = ((u.rem_euclid(1.0) * 4096.0).floor() as u32) & 0xFFF;
-            let vq = ((v.rem_euclid(1.0) * 4096.0).floor() as u32) & 0xFFF;
-            (i.light | LIGHT_UV_SCROLL, uq | (vq << 12))
-        }
+        Glint::Scroll(uq, vq) => (i.light | LIGHT_UV_SCROLL, u32::from(uq) | (u32::from(vq) << 12)),
         other => (i.light, other.record().map_or(0, |n| glints[n])),
     };
     let t = &i.transform.0;
@@ -7970,6 +7973,8 @@ mod tests {
             cape: None,
             slim: false,
             blended,
+            visible_layers: 0xFF,
+            opaque_inners: 0,
         };
         assert_eq!(skin_layer(&look(false)), SKIN);
         assert_eq!(skin_layer(&look(true)), SKIN_SORTED);

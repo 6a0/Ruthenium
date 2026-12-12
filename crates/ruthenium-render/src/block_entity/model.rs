@@ -445,6 +445,8 @@ pub struct PartDraw {
     pub transform: Affine,
     /// It is of a skin's second layer.
     pub over: bool,
+    /// Precomputed humanoid limb id (`avatar::limb_index`, 1..=6; 0 for other parts).
+    pub limb: u8,
 }
 
 /// Every model's parts and the quads of all of them.
@@ -637,6 +639,7 @@ impl ModelSet {
                     quads: part.quads,
                     transform,
                     over: part.over,
+                    limb: part.limb,
                 });
             }
         });
@@ -664,6 +667,7 @@ impl ModelSet {
                         quads: part.quads,
                         transform,
                         over: part.over,
+                        limb: part.limb,
                     });
                 }
             },
@@ -928,6 +932,7 @@ impl ModelSet {
                     quads: part.quads,
                     transform,
                     over: part.over,
+                    limb: part.limb,
                 });
             }
         }
@@ -951,6 +956,7 @@ impl ModelSet {
                     quads: part.quads,
                     transform,
                     over: part.over,
+                    limb: part.limb,
                 });
             }
         }
@@ -976,6 +982,7 @@ impl ModelSet {
                         quads: part.quads,
                         transform,
                         over: part.over,
+                        limb: part.limb,
                     });
                 }
             },
@@ -998,6 +1005,7 @@ impl ModelSet {
                     quads: part.quads,
                     transform,
                     over: part.over,
+                    limb: part.limb,
                 });
             }
         });

@@ -44,6 +44,7 @@ pub enum PipelineId {
     /// them who do) from the front.
     ModelSolid,
     ModelSolidPlain,
+    ModelSolidMixedPlain,
     ModelCutout,
     ModelCutoutPlain,
     ModelCutoutMixedPlain,
@@ -162,7 +163,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 85] = [
+    pub const ALL: [PipelineId; 86] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -183,6 +184,7 @@ impl PipelineId {
         PipelineId::TerrainPlainTranslucent,
         PipelineId::ModelSolid,
         PipelineId::ModelSolidPlain,
+        PipelineId::ModelSolidMixedPlain,
         PipelineId::ModelCutout,
         PipelineId::ModelCutoutPlain,
         PipelineId::ModelCutoutMixedPlain,
@@ -486,6 +488,14 @@ impl PipelineId {
                 "model_solid_plain",
                 &shaders::MODEL_PLAIN_VERT,
                 &shaders::MODEL_SOLID_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelSolidMixedPlain => model_with(
+                "model_solid_mixed_plain",
+                &shaders::MODEL_MIXED_PLAIN_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 true,

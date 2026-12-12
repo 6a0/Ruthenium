@@ -2687,7 +2687,7 @@ impl BlockEntityRenderer {
                     self.add_layer(
                         "minecraft:creeper#armor",
                         at,
-                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::Scroll(uv, uv)),
+                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::scroll(uv, uv)),
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
@@ -2704,7 +2704,7 @@ impl BlockEntityRenderer {
                     self.add_layer(
                         "minecraft:wither#armor",
                         at,
-                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::Scroll(u, v)),
+                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::scroll(u, v)),
                         fullbright_light | UNSHADED,
                         false,
                         away_f,
@@ -3044,7 +3044,7 @@ impl BlockEntityRenderer {
                     self.add_layer(
                         "minecraft:breeze#wind",
                         at,
-                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::Scroll(u, 0.0)),
+                        (REPEAT_TRANSLUCENT, t, WHITE, Glint::scroll(u, 0.0)),
                         light | UNSHADED,
                         false,
                         away_f,

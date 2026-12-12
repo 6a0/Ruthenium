@@ -601,14 +601,15 @@ impl Figure {
         }
     }
 
-    /// Moves a humanoid player part using its precomputed `(limb_index, layer_bit)`.
+    /// Moves a humanoid player part using its precomputed `(limb_index, layer_bit)`,
+    /// masking outer skin layers with `visible_layers` (non-empty overlay mask of the skin).
     #[inline]
-    pub fn place_fast(&self, limb: u8, layer_bit: u8, m: &mut Moved) -> bool {
+    pub fn place_fast(&self, limb: u8, layer_bit: u8, visible_layers: u8, m: &mut Moved) -> bool {
         self.limbs.place_limb(limb, m);
         if limb >= 2 {
             !self.spectator
         } else if layer_bit != 0 {
-            self.parts & layer_bit != 0
+            (self.parts & visible_layers) & layer_bit != 0
         } else {
             true
         }

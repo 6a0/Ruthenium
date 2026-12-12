@@ -9,8 +9,9 @@
 //! pictures may be any size that atlas takes. So may ours, within the room of the largest
 //! atlas a server pack may make (`Limits::trim_texels`).
 
-use std::collections::HashMap;
 use std::hash::Hash;
+
+use super::FastMap;
 
 use super::equipment::{PaletteMapping, apply_palette};
 
@@ -79,7 +80,7 @@ impl<K> Colouring<K> {
 #[derive(Debug)]
 pub(crate) struct TrimCache<K, T> {
     /// Each trim's texture (once made), when it was last drawn and its texels.
-    kept: HashMap<K, (Option<T>, u64, usize)>,
+    kept: FastMap<K, (Option<T>, u64, usize)>,
     /// Texels of all the kept trims, made or on their way.
     kept_texels: usize,
     wanted: Vec<K>,
@@ -90,7 +91,7 @@ pub(crate) struct TrimCache<K, T> {
 impl<K, T> Default for TrimCache<K, T> {
     fn default() -> Self {
         TrimCache {
-            kept: HashMap::new(),
+            kept: FastMap::default(),
             kept_texels: 0,
             wanted: Vec::new(),
             uses: 0,
@@ -103,12 +104,19 @@ impl<K: Clone + Eq + Hash, T: Copy> TrimCache<K, T> {
     /// A trim to draw, of `texels`: its texture once it is made (`None` until then, and
     /// for one that can't be). One not kept is asked for; past [`KEPT_TRIMS`] trims or
     /// [`KEPT_TRIM_TEXELS`] texels, the ones used least lately go.
+    #[cfg(test)]
     pub fn get(&mut self, key: &K, texels: usize) -> Option<T> {
+        self.get_or(key, || texels)
+    }
+
+    /// Like [`Self::get`], evaluating `texels` only on a cache miss.
+    pub fn get_or(&mut self, key: &K, texels: impl FnOnce() -> usize) -> Option<T> {
         self.uses += 1;
         if let Some((texture, used, _)) = self.kept.get_mut(key) {
             *used = self.uses;
             return *texture;
         }
+        let texels = texels();
         if texels > KEPT_TRIM_TEXELS {
             return None;
         }

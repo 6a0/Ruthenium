@@ -862,19 +862,18 @@ impl BlockEntityRenderer {
         }
         let mut probes = terrain.probe_cache();
         for e in frame.entities.iter().chain(&flying) {
-            // The camera's own entity is not seen from inside (a spectated one,
-            // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the
-            // parts of one that glows are marked with its outline's colour.
+            // Avatars are the players' pass's; skip them before camera/outline checks.
+            if e.avatar.is_some() {
+                continue;
+            }
             if frame.camera_hides(e.id) {
                 continue;
             }
-            self.outline_from(e.outline);
-            // Avatars are the players' pass's; of the rest, mobs and entities with a look
-            // are drawn, and any may have a name over it.
             let look = e.look.as_ref();
-            if e.avatar.is_some() || look.is_none() && e.mob.is_none() && e.name.is_none() {
+            if look.is_none() && e.mob.is_none() && e.name.is_none() {
                 continue;
             }
+            self.outline_from(e.outline);
             // An item out of sight keeps its tumble for when it is seen again.
             if self.item_physics
                 && matches!(look, Some(Look::Item { .. }))
@@ -1192,7 +1191,7 @@ impl BlockEntityRenderer {
                             REPEAT_TRANSLUCENT,
                             texture,
                             WHITE,
-                            Glint::Scroll(u_scroll, 0.0),
+                            Glint::scroll(u_scroll, 0.0),
                         ),
                         light | UNSHADED,
                         |name, m| wind_charge_part(name, m, age),

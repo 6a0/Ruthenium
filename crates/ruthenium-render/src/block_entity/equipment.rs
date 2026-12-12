@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use super::FastMap;
+
 use ruthenium_sim::item::Trim;
 use serde_json::Value;
 
@@ -182,7 +184,7 @@ impl Equipment {
 /// Every equipment asset by its id (`minecraft:diamond`).
 #[derive(Debug, Clone, Default)]
 pub struct EquipmentSet {
-    by_id: HashMap<String, Equipment>,
+    by_id: FastMap<String, Equipment>,
 }
 
 /// The folders of the pictures of what is worn on the body, on the legs and as wings,
