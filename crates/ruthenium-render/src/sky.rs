@@ -45,6 +45,23 @@ pub const SKY_VERTEX: VertexInput = VertexInput {
     per_instance: false,
 };
 
+/// The layout `sky_flat.vert` reads: position and colour from the same 24-byte vertex
+/// stride, skipping the unused UV bytes.
+pub const SKY_FLAT_VERTEX: VertexInput = VertexInput {
+    stride: SKY_VERTEX_BYTES as u32,
+    attributes: &[
+        VertexAttribute {
+            offset: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 20,
+            format: vk::Format::R8G8B8A8_UNORM,
+        },
+    ],
+    per_instance: false,
+};
+
 /// `sky.frag`'s kinds of draw.
 pub(crate) const FOGGED: u32 = 0;
 pub(crate) const COLOURED: u32 = 1;

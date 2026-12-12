@@ -18,6 +18,7 @@ layout(push_constant) uniform Push {
     vec4 fog_color;
     vec2 fog_environmental;
     vec2 fog_render_distance;
+    mat4 view_projection;
     // The target's size in pixels.
     vec2 screen;
 } pc;
@@ -46,9 +47,8 @@ void main() {
     uint corner = corners[gl_VertexIndex];
     vec3 position = corner >= 2u ? to : from;
     vec3 along = normalize(to - from);
-    mat4 view_projection = world_matrix_view_projection(pc.matrix);
-    vec4 here = view_projection * vec4(position * NEARER, 1.0);
-    vec4 ahead = view_projection * vec4((position + along) * NEARER, 1.0);
+    vec4 here = pc.view_projection * vec4(position * NEARER, 1.0);
+    vec4 ahead = pc.view_projection * vec4((position + along) * NEARER, 1.0);
     vec3 ndc = here.xyz / here.w;
     vec2 direction = normalize((ahead.xy / ahead.w - ndc.xy) * pc.screen);
     vec2 aside = vec2(-direction.y, direction.x) * line_width(line) / pc.screen;

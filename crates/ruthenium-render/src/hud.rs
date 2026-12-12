@@ -1711,9 +1711,10 @@ impl Hud {
             if let Some((lightmap, indices)) =
                 shared.filter(|_| !self.layout.items.is_empty() || self.extra_items)
             {
-                // Among themselves the items' faces hide each other; nothing of the world
-                // hides them.
-                pass.clear_depth();
+                // Among themselves the items' faces hide each other; drawing in the
+                // [0.75, 0.875] depth slice puts them in front of both the world and
+                // the hand without a full-screen mid-pass depth clear.
+                pass.set_depth_range(0.75, 0.875);
                 models.put_gui_items(std::mem::take(&mut self.items));
                 // SAFETY: the caller's.
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
@@ -1790,7 +1791,7 @@ impl Hud {
                     };
                 }
                 if let Some((lightmap, indices)) = shared.filter(|_| !s.layout.items.is_empty()) {
-                    pass.clear_depth();
+                    pass.set_depth_range(0.875, 0.9375);
                     models.put_gui_items(std::mem::take(&mut s.items));
                     // SAFETY: the caller's.
                     unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
@@ -1805,7 +1806,7 @@ impl Hud {
                     s.front.under.quads(),
                 );
                 if let Some((lightmap, indices)) = shared.filter(|_| !s.front.items.is_empty()) {
-                    pass.clear_depth();
+                    pass.set_depth_range(0.9375, 0.96875);
                     models.put_gui_items(std::mem::take(&mut s.front_items));
                     // SAFETY: the caller's.
                     unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
@@ -1816,12 +1817,18 @@ impl Hud {
         }
         if part != HudPart::UnderScreen {
             // A dialog's screen over all of that, layer by layer.
+            let mut dialog_items_drawn = false;
             for piece in &mut self.dialog_drawn {
                 quads(pass, frame_data, PipelineId::WorldGui, &piece.under);
                 if piece.has_items
                     && let Some((lightmap, indices)) = shared
                 {
-                    pass.clear_depth();
+                    if dialog_items_drawn {
+                        pass.clear_depth();
+                    } else {
+                        pass.set_depth_range(0.96875, 1.0);
+                        dialog_items_drawn = true;
+                    }
                     models.put_gui_items(std::mem::take(&mut piece.items));
                     // SAFETY: the caller's.
                     unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };

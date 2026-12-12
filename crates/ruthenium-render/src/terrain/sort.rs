@@ -15,6 +15,28 @@ use ruthenium_sim::scene::SectionKey;
 /// with 32-bit ones.
 pub(crate) const NARROW_QUADS: usize = 1 << 14;
 
+/// Which winding(s) a translucent quad needs based on camera position:
+/// - `SIDE_FRONT`: single-sided quad (glass, ice, fluid underside/overlay) — front winding only.
+/// - `SIDE_BOTH`: sloped double-sided fluid top — always emit both windings over the 4 vertices.
+/// - `2 + slot * 16 + coord`: axis-aligned double-sided fluid face (`UP`, `NORTH`, `SOUTH`,
+///   `WEST`, `EAST` at block `coord` in `0..16`) — emit only the camera-facing winding when
+///   more than 1 block clear of the plane, or both windings within 1 block.
+pub(crate) const SIDE_FRONT: u8 = 0;
+pub(crate) const SIDE_BOTH: u8 = 1;
+
+/// Encodes an axis-aligned double-sided fluid face's direction (`1..=5`: UP, NORTH,
+/// SOUTH, WEST, EAST) and section-local block coordinate (`0..16`) into a single byte.
+pub(crate) fn side_of(direction: usize, coord: i32) -> u8 {
+    let slot = match direction {
+        1 => 0u8, // UP (+Y)
+        2 => 1u8, // NORTH (-Z)
+        3 => 2u8, // SOUTH (+Z)
+        4 => 3u8, // WEST (-X)
+        _ => 4u8, // EAST (+X)
+    };
+    2 + (slot << 4) + (coord as u8 & 15)
+}
+
 /// Where the camera is from a section, along each axis: in a section before it (-1),
 /// level with it (0) or after it (1).
 pub(crate) type PointOfView = [i8; 3];
@@ -90,20 +112,78 @@ impl Sorter {
 
     /// The indices that draw the quads in that order, two triangles each over the
     /// quad's first diagonal: 16 bits each for up to [`NARROW_QUADS`] quads, else 32.
-    pub fn indices(&mut self, centres: &[[f32; 3]], eye: [f32; 3], out: &mut Vec<u8>) {
+    /// Axis-aligned double-sided fluid faces (`sides`) emit only the camera-facing
+    /// winding when the camera is more than 1 block clear of the face's plane, and both
+    /// windings over the same 4 vertices within 1 block (or for sloped fluid tops).
+    /// Returns the number of indices written.
+    pub fn indices(
+        &mut self,
+        centres: &[[f32; 3]],
+        sides: &[u8],
+        eye: [f32; 3],
+        out: &mut Vec<u8>,
+    ) -> u32 {
+        debug_assert_eq!(centres.len(), sides.len());
         let wide = centres.len() > NARROW_QUADS;
+        let eye_block = [
+            eye[0].floor() as i32,
+            eye[1].floor() as i32,
+            eye[2].floor() as i32,
+        ];
         out.clear();
         out.reserve(index_bytes(centres.len()));
+        let mut count = 0u32;
         for &quad in self.order(centres, eye) {
-            for corner in [0, 1, 2, 2, 3, 0] {
-                let index = quad * 4 + corner;
-                if wide {
-                    out.extend_from_slice(&index.to_le_bytes());
+            let side = sides[quad as usize];
+            let (front, back) = if side == SIDE_FRONT {
+                (true, false)
+            } else if side == SIDE_BOTH {
+                (true, true)
+            } else {
+                let tag = side - 2;
+                let slot = tag >> 4;
+                let b = i32::from(tag & 15);
+                let (axis, sign) = match slot {
+                    0 => (1, 1),  // UP (+Y)
+                    1 => (2, -1), // NORTH (-Z)
+                    2 => (2, 1),  // SOUTH (+Z)
+                    3 => (0, -1), // WEST (-X)
+                    _ => (0, 1),  // EAST (+X)
+                };
+                let delta = (eye_block[axis] - b) * sign;
+                if delta > 1 {
+                    (true, false)
+                } else if delta < -1 {
+                    (false, true)
                 } else {
-                    out.extend_from_slice(&(index as u16).to_le_bytes());
+                    (true, true)
                 }
+            };
+            let base = quad * 4;
+            if front {
+                for corner in [0, 1, 2, 2, 3, 0] {
+                    let index = base + corner;
+                    if wide {
+                        out.extend_from_slice(&index.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&(index as u16).to_le_bytes());
+                    }
+                }
+                count += 6;
+            }
+            if back {
+                for corner in [0, 3, 2, 2, 1, 0] {
+                    let index = base + corner;
+                    if wide {
+                        out.extend_from_slice(&index.to_le_bytes());
+                    } else {
+                        out.extend_from_slice(&(index as u16).to_le_bytes());
+                    }
+                }
+                count += 6;
             }
         }
+        count
     }
 }
 
@@ -186,9 +266,10 @@ mod tests {
     #[test]
     fn indices_draw_each_quad_as_two_triangles_in_the_sorted_order() {
         let centres = [[0.0, 0.0, 1.0], [0.0, 0.0, 5.0]];
+        let sides = [SIDE_FRONT; 2];
         let mut s = Sorter::default();
         let mut bytes = Vec::new();
-        s.indices(&centres, [0.0; 3], &mut bytes);
+        assert_eq!(s.indices(&centres, &sides, [0.0; 3], &mut bytes), 12);
         let words: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
@@ -197,15 +278,38 @@ mod tests {
             .collect();
         assert_eq!(words, [4, 5, 6, 6, 7, 4, 0, 1, 2, 2, 3, 0]);
         assert_eq!(bytes.len(), index_bytes(2));
+        // Double-sided flat top at y = 5: front only when eye.y >= 7, back only when
+        // eye.y < 4, and both windings within 1 block.
+        let flat_top = [side_of(1, 5)];
+        let one = [[0.5, 5.8, 0.5]];
+        let read_u16s = |b: &[u8]| -> Vec<u16> {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect()
+        };
+        assert_eq!(s.indices(&one, &flat_top, [0.5, 8.0, 0.5], &mut bytes), 6);
+        assert_eq!(read_u16s(&bytes), [0, 1, 2, 2, 3, 0]);
+        assert_eq!(s.indices(&one, &flat_top, [0.5, 3.5, 0.5], &mut bytes), 6);
+        assert_eq!(read_u16s(&bytes), [0, 3, 2, 2, 1, 0]);
+        assert_eq!(s.indices(&one, &flat_top, [0.5, 5.5, 0.5], &mut bytes), 12);
+        assert_eq!(read_u16s(&bytes), [0, 1, 2, 2, 3, 0, 0, 3, 2, 2, 1, 0]);
         // More quads than 16 bits can name the corners of: 32-bit indices.
         let many = vec![[0.0_f32; 3]; NARROW_QUADS + 1];
-        s.indices(&many[..NARROW_QUADS], [0.0; 3], &mut bytes);
+        let many_sides = vec![SIDE_FRONT; NARROW_QUADS + 1];
+        s.indices(
+            &many[..NARROW_QUADS],
+            &many_sides[..NARROW_QUADS],
+            [0.0; 3],
+            &mut bytes,
+        );
         assert_eq!(bytes.len(), NARROW_QUADS * 12);
         assert_eq!(
             &bytes[bytes.len() - 4..bytes.len() - 2],
             &u16::MAX.to_le_bytes()
         );
-        s.indices(&many, [0.0; 3], &mut bytes);
+        s.indices(&many, &many_sides, [0.0; 3], &mut bytes);
         assert_eq!(bytes.len(), (NARROW_QUADS + 1) * 24);
         assert_eq!(bytes.len(), index_bytes(NARROW_QUADS + 1));
         let last = u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());

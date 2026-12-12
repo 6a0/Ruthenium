@@ -202,27 +202,12 @@ impl FrameData {
     /// Binds this frame's region at set 1 for graphics and compute.
     ///
     /// # Safety
-    /// `cmd` is recording the frame passed to [`Self::begin_frame`]; `layout` was created
-    /// with [`Self::layout`] as set 1.
-    pub(crate) unsafe fn bind(&self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout) {
-        let sets = [self.set];
-        let offsets = [(self.slot as u64 * self.region) as u32];
-        for point in [
-            vk::PipelineBindPoint::GRAPHICS,
-            vk::PipelineBindPoint::COMPUTE,
-        ] {
-            // SAFETY: guaranteed by the caller.
-            unsafe {
-                self.gpu.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    point,
-                    layout,
-                    FRAME_DATA_SET,
-                    &sets,
-                    &offsets,
-                )
-            };
-        }
+    pub(crate) fn set(&self) -> vk::DescriptorSet {
+        self.set
+    }
+
+    pub(crate) fn dynamic_offset(&self) -> u32 {
+        (self.slot as u64 * self.region) as u32
     }
 }
 

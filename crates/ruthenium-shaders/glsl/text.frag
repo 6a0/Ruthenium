@@ -26,7 +26,7 @@ float median(vec3 c) {
 }
 
 void main() {
-    vec3 field = sample_texture(pc.atlas, SAMPLER_LINEAR_CLAMP, v_uv).rgb;
+    vec3 field = sample_texture_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, v_uv).rgb;
     float distance = (median(field) - 0.5) * max(v_range, 1.0);
     float coverage = clamp(distance + 0.5, 0.0, 1.0) * clip_coverage(v_clip, v_fade) * v_opacity;
     if (coverage <= 0.0) {

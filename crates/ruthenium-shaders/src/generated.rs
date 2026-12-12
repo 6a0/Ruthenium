@@ -58,17 +58,50 @@ pub static MODEL_CUTOUT_FRAG: Spirv = crate::spirv!("model_cutout.frag");
 /// `glsl/model_cutout_faces.frag`
 pub static MODEL_CUTOUT_FACES_FRAG: Spirv = crate::spirv!("model_cutout_faces.frag");
 
+/// `glsl/model_cutout_glint.frag`
+pub static MODEL_CUTOUT_GLINT_FRAG: Spirv = crate::spirv!("model_cutout_glint.frag");
+
+/// `glsl/model_cutout_plain.frag`
+pub static MODEL_CUTOUT_PLAIN_FRAG: Spirv = crate::spirv!("model_cutout_plain.frag");
+
+/// `glsl/model_faces_plain.frag`
+pub static MODEL_FACES_PLAIN_FRAG: Spirv = crate::spirv!("model_faces_plain.frag");
+
+/// `glsl/model_faces_plain.vert`
+pub static MODEL_FACES_PLAIN_VERT: Spirv = crate::spirv!("model_faces_plain.vert");
+
+/// `glsl/model_faces_uniform.frag`
+pub static MODEL_FACES_UNIFORM_FRAG: Spirv = crate::spirv!("model_faces_uniform.frag");
+
+/// `glsl/model_faces_uniform.vert`
+pub static MODEL_FACES_UNIFORM_VERT: Spirv = crate::spirv!("model_faces_uniform.vert");
+
+/// `glsl/model_glint.vert`
+pub static MODEL_GLINT_VERT: Spirv = crate::spirv!("model_glint.vert");
+
+/// `glsl/model_glint_back.vert`
+pub static MODEL_GLINT_BACK_VERT: Spirv = crate::spirv!("model_glint_back.vert");
+
 /// `glsl/model_outline.frag`
 pub static MODEL_OUTLINE_FRAG: Spirv = crate::spirv!("model_outline.frag");
 
 /// `glsl/model_outline.vert`
 pub static MODEL_OUTLINE_VERT: Spirv = crate::spirv!("model_outline.vert");
 
+/// `glsl/model_plain.vert`
+pub static MODEL_PLAIN_VERT: Spirv = crate::spirv!("model_plain.vert");
+
+/// `glsl/model_plain_back.vert`
+pub static MODEL_PLAIN_BACK_VERT: Spirv = crate::spirv!("model_plain_back.vert");
+
 /// `glsl/model_repeat.frag`
 pub static MODEL_REPEAT_FRAG: Spirv = crate::spirv!("model_repeat.frag");
 
 /// `glsl/model_solid.frag`
 pub static MODEL_SOLID_FRAG: Spirv = crate::spirv!("model_solid.frag");
+
+/// `glsl/model_solid_plain.frag`
+pub static MODEL_SOLID_PLAIN_FRAG: Spirv = crate::spirv!("model_solid_plain.frag");
 
 /// `glsl/outline.frag`
 pub static OUTLINE_FRAG: Spirv = crate::spirv!("outline.frag");
@@ -97,6 +130,9 @@ pub static PARTICLE_VERT: Spirv = crate::spirv!("particle.vert");
 /// `glsl/post.frag`
 pub static POST_FRAG: Spirv = crate::spirv!("post.frag");
 
+/// `glsl/shadow.frag`
+pub static SHADOW_FRAG: Spirv = crate::spirv!("shadow.frag");
+
 /// `glsl/shadow.vert`
 pub static SHADOW_VERT: Spirv = crate::spirv!("shadow.vert");
 
@@ -109,6 +145,9 @@ pub static SHAPE_VERT: Spirv = crate::spirv!("shape.vert");
 /// `glsl/sign_outline.vert`
 pub static SIGN_OUTLINE_VERT: Spirv = crate::spirv!("sign_outline.vert");
 
+/// `glsl/sign_text.frag`
+pub static SIGN_TEXT_FRAG: Spirv = crate::spirv!("sign_text.frag");
+
 /// `glsl/sign_text.vert`
 pub static SIGN_TEXT_VERT: Spirv = crate::spirv!("sign_text.vert");
 
@@ -117,6 +156,12 @@ pub static SKY_FRAG: Spirv = crate::spirv!("sky.frag");
 
 /// `glsl/sky.vert`
 pub static SKY_VERT: Spirv = crate::spirv!("sky.vert");
+
+/// `glsl/sky_flat.frag`
+pub static SKY_FLAT_FRAG: Spirv = crate::spirv!("sky_flat.frag");
+
+/// `glsl/sky_flat.vert`
+pub static SKY_FLAT_VERT: Spirv = crate::spirv!("sky_flat.vert");
 
 /// `glsl/terrain.vert`
 pub static TERRAIN_VERT: Spirv = crate::spirv!("terrain.vert");
@@ -169,6 +214,9 @@ pub static TEXT_FRAG: Spirv = crate::spirv!("text.frag");
 /// `glsl/text.vert`
 pub static TEXT_VERT: Spirv = crate::spirv!("text.vert");
 
+/// `glsl/vignette.frag`
+pub static VIGNETTE_FRAG: Spirv = crate::spirv!("vignette.frag");
+
 /// `glsl/weather.frag`
 pub static WEATHER_FRAG: Spirv = crate::spirv!("weather.frag");
 
@@ -195,10 +243,21 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_VERT,
     &MODEL_CUTOUT_FRAG,
     &MODEL_CUTOUT_FACES_FRAG,
+    &MODEL_CUTOUT_GLINT_FRAG,
+    &MODEL_CUTOUT_PLAIN_FRAG,
+    &MODEL_FACES_PLAIN_FRAG,
+    &MODEL_FACES_PLAIN_VERT,
+    &MODEL_FACES_UNIFORM_FRAG,
+    &MODEL_FACES_UNIFORM_VERT,
+    &MODEL_GLINT_VERT,
+    &MODEL_GLINT_BACK_VERT,
     &MODEL_OUTLINE_FRAG,
     &MODEL_OUTLINE_VERT,
+    &MODEL_PLAIN_VERT,
+    &MODEL_PLAIN_BACK_VERT,
     &MODEL_REPEAT_FRAG,
     &MODEL_SOLID_FRAG,
+    &MODEL_SOLID_PLAIN_FRAG,
     &OUTLINE_FRAG,
     &OUTLINE_VERT,
     &OUTLINE_FILL_FRAG,
@@ -208,13 +267,17 @@ pub static ALL: &[&Spirv] = &[
     &PARTICLE_FRAG,
     &PARTICLE_VERT,
     &POST_FRAG,
+    &SHADOW_FRAG,
     &SHADOW_VERT,
     &SHAPE_FRAG,
     &SHAPE_VERT,
     &SIGN_OUTLINE_VERT,
+    &SIGN_TEXT_FRAG,
     &SIGN_TEXT_VERT,
     &SKY_FRAG,
     &SKY_VERT,
+    &SKY_FLAT_FRAG,
+    &SKY_FLAT_VERT,
     &TERRAIN_VERT,
     &TERRAIN_NEAREST_FRAG,
     &TERRAIN_NEAREST_CUTOUT_FRAG,
@@ -231,6 +294,7 @@ pub static ALL: &[&Spirv] = &[
     &TERRAIN_RGSS_TRANSLUCENT_FRAG,
     &TEXT_FRAG,
     &TEXT_VERT,
+    &VIGNETTE_FRAG,
     &WEATHER_FRAG,
     &WEATHER_VERT,
 ];

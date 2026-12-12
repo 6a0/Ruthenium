@@ -53,7 +53,7 @@ vec2 flipped(vec2 p) {
 vec4 texel_at(uint tex, vec2 size, ivec2 i) {
     ivec2 n = ivec2(size);
     i = clamp(i, ivec2(0), n - 1);
-    return texelFetch(sampler2D(u_textures[nonuniformEXT(tex)], u_samplers[SAMPLER_NEAREST_CLAMP]),
+    return texelFetch(sampler2D(u_textures[tex], u_samplers[SAMPLER_NEAREST_CLAMP]),
         ivec2(i.x, n.y - 1 - i.y), 0);
 }
 
@@ -66,7 +66,7 @@ vec4 nearest_at(uint tex, vec2 size, vec2 p) {
 // `src` at `p` (bottom-left coordinates), filtered as the pass reads it.
 vec4 src_at(vec2 p) {
     if (pc.linear != 0u) {
-        return sample_texture(pc.src, SAMPLER_LINEAR_CLAMP, flipped(p));
+        return sample_texture_uniform(pc.src, SAMPLER_LINEAR_CLAMP, flipped(p));
     }
     return nearest_at(pc.src, pc.in_size, p);
 }
@@ -140,7 +140,7 @@ void main() {
         vec2 lens = vec2(at.x * c - at.y * s, at.y * c + at.x * s) * pc.p0.xy + pc.p0.zw;
         vec4 inside = src_at(lens);
         vec4 around = nearest_at(pc.second, vec2(textureSize(
-            sampler2D(u_textures[nonuniformEXT(pc.second)], u_samplers[SAMPLER_NEAREST_CLAMP]), 0)), at);
+            sampler2D(u_textures[pc.second], u_samplers[SAMPLER_NEAREST_CLAMP]), 0)), at);
         vec4 cut = pc.p2;
         vec4 fade = pc.p3;
         vec4 o = inside;
@@ -161,7 +161,7 @@ void main() {
         }
         o_color = vec4(o.rgb, 1.0);
     } else if (pc.mode == MODE_COPY) {
-        o_color = texelFetch(sampler2D(u_textures[nonuniformEXT(pc.src)], u_samplers[SAMPLER_NEAREST_CLAMP]),
+        o_color = texelFetch(sampler2D(u_textures[pc.src], u_samplers[SAMPLER_NEAREST_CLAMP]),
             ivec2(gl_FragCoord.xy), 0);
     } else {
         o_color = vec4(0.0);

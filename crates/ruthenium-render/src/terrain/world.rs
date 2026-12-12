@@ -607,12 +607,16 @@ struct IndexRange {
 #[derive(Debug, Clone)]
 struct Translucent {
     quads: u32,
+    /// Number of indices in the current sorted index buffer (6 per single-sided quad,
+    /// 6 for double-sided fluid faces clear of the camera, 12 within 1 block or sloped).
+    index_count: u32,
     indices: IndexRange,
     /// The range the indices have to themselves, once sorted again; until then they
     /// are behind the vertices in the mesh's own range.
     own: Option<RangeHandle>,
-    /// The points the quads are sorted by.
+    /// The points the quads are sorted by, and each quad's winding tag.
     centres: Arc<[[f32; 3]]>,
+    sides: Arc<[u8]>,
     /// The block the camera was in and its point of view when the order drawn now (or
     /// the one on its way) was made.
     sorted_at: [i32; 3],
@@ -624,9 +628,12 @@ struct Translucent {
 impl MeshRange {
     /// Bytes of its vertices and of the indices that came with them.
     fn bytes(&self) -> u64 {
-        let translucent = self.translucent.as_ref().map_or(0, |t| t.quads);
+        let (translucent, index_bytes) = self.translucent.as_ref().map_or((0, 0u64), |t| {
+            let elem = if t.indices.wide { 4u64 } else { 2u64 };
+            (t.quads, u64::from(t.index_count) * elem)
+        });
         u64::from(self.solid_quads + self.cutout_quads + translucent) * 4 * VERTEX_BYTES as u64
-            + sort::index_bytes(translucent as usize) as u64
+            + index_bytes
     }
 }
 
@@ -660,6 +667,7 @@ enum Work {
         /// The mesh the centres are of.
         mesh: RangeHandle,
         centres: Arc<[[f32; 3]]>,
+        sides: Arc<[u8]>,
         camera: [f64; 3],
     },
 }
@@ -670,6 +678,7 @@ struct Meshed {
     mesh: SectionMesh,
     /// The translucent quads' indices, sorted for the job's camera.
     indices: Vec<u8>,
+    index_count: u32,
     sorted_at: [i32; 3],
     sorted_from: PointOfView,
     urgent: bool,
@@ -683,6 +692,7 @@ struct Sorted {
     key: SectionKey,
     mesh: RangeHandle,
     indices: Vec<u8>,
+    index_count: u32,
     sorted_at: [i32; 3],
     sorted_from: PointOfView,
 }
@@ -788,14 +798,22 @@ fn work(
                 let mesh = mesher.mesh(&job.neighbourhood, &options, &biomes);
                 let section = job.neighbourhood.section();
                 let mut indices = Vec::new();
-                if !mesh.centres.is_empty() {
-                    sorter.indices(&mesh.centres, sort::eye(camera, section), &mut indices);
-                }
+                let index_count = if !mesh.centres.is_empty() {
+                    sorter.indices(
+                        &mesh.centres,
+                        &mesh.sides,
+                        sort::eye(camera, section),
+                        &mut indices,
+                    )
+                } else {
+                    0
+                };
                 let done = Meshed {
                     session,
                     stamp: job.neighbourhood.stamp().clone(),
                     mesh,
                     indices,
+                    index_count,
                     sorted_at: camera.map(ruthenium_javamath::mth::floor),
                     sorted_from: sort::point_of_view(camera, section),
                     urgent: job.urgent,
@@ -812,16 +830,19 @@ fn work(
                 key,
                 mesh,
                 centres,
+                sides,
                 camera,
             } => {
                 profiling::scope!("sort_section");
                 let mut indices = Vec::new();
-                sorter.indices(&centres, sort::eye(camera, key), &mut indices);
+                let index_count =
+                    sorter.indices(&centres, &sides, sort::eye(camera, key), &mut indices);
                 let done = Sorted {
                     session,
                     key,
                     mesh,
                     indices,
+                    index_count,
                     sorted_at: camera.map(ruthenium_javamath::mth::floor),
                     sorted_from: sort::point_of_view(camera, key),
                 };
@@ -865,7 +886,9 @@ struct Pending {
     cutout_quads: u32,
     facings: Facings,
     translucent_quads: u32,
+    translucent_indices: u32,
     centres: Arc<[[f32; 3]]>,
+    sides: Arc<[u8]>,
     sorted_at: [i32; 3],
     sorted_from: PointOfView,
     bounds: [[f32; 3]; 2],
@@ -900,7 +923,7 @@ struct Visible {
     solid: [u32; 7],
     cutout: [u32; 7],
     shown: u8,
-    /// Its translucent quads and where their indices are.
+    /// Its translucent index count and where those indices are.
     translucent: Option<(u32, IndexRange)>,
     /// Its mesh's slot and generation in the pool, and whether it is drawn before the
     /// frame's boxes are: its own box was not hidden when last drawn, the camera is
@@ -1141,42 +1164,43 @@ fn put(bytes: &mut [u8], at: usize, word: [u8; 4]) {
     bytes[at..at + 4].copy_from_slice(&word);
 }
 
-/// Where the terrain's push constants are, in bytes: four words the vertex stage reads
-/// (the word offsets of the frame's world record, its matrix and its first section
-/// record, and that the draw is a real one), then what every fragment reads: the fog's
-/// colour and its two lines ([`Fog::lines`]), one texel of the atlas in its coordinates
-/// and the atlas's size in texels, the atlas's index in the texture table, and one over
-/// the shorter side of a texel, squared and as its base-2 logarithm.
-/// `terrain_frag.glsl` declares the same block.
-pub(crate) const PUSH_ENABLED: usize = 12;
-pub(crate) const PUSH_FOG_COLOUR: usize = 16;
-pub(crate) const PUSH_FOG_ENVIRONMENTAL: usize = 32;
-pub(crate) const PUSH_FOG_RENDER_DISTANCE: usize = 40;
-pub(crate) const PUSH_ATLAS_TEXEL: usize = 48;
-pub(crate) const PUSH_ATLAS_SIZE: usize = 56;
-pub(crate) const PUSH_ATLAS: usize = 64;
-pub(crate) const PUSH_TEXEL_SCALE_SQUARED: usize = 68;
-pub(crate) const PUSH_TEXEL_SCALE_LOG2: usize = 72;
+/// Where the terrain's push constants are, in bytes (`terrain_push.glsl`): view-projection
+/// matrix, fog colour, camera offset, first section offset, fog lines, atlas texel,
+/// unpacked atlas TextureId, and packed `(lightmap, log2(w), log2(h))`.
+pub(crate) const PUSH_VIEW_PROJECTION: usize = 0;
+pub(crate) const PUSH_FOG_COLOUR: usize = 64;
+pub(crate) const PUSH_CAMERA_OFFSET: usize = 80;
+pub(crate) const PUSH_SECTIONS: usize = 92;
+pub(crate) const PUSH_FOG_ENVIRONMENTAL: usize = 96;
+pub(crate) const PUSH_FOG_RENDER_DISTANCE: usize = 104;
+pub(crate) const PUSH_ATLAS_TEXEL: usize = 112;
+pub(crate) const PUSH_ATLAS: usize = 120;
+pub(crate) const PUSH_LIGHTMAP_ATLAS_LOG2: usize = 124;
 /// Bytes of the terrain's push constants.
-pub(crate) const TERRAIN_PUSH_BYTES: usize = 76;
+pub(crate) const TERRAIN_PUSH_BYTES: usize = 128;
 
 /// The terrain's push constants for a frame's draws.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn terrain_push(
-    world: u32,
-    matrix: u32,
+    view_projection: &[f32; 16],
     sections: u32,
+    camera_offset: [f32; 3],
     fog: &Fog,
     atlas: TextureId,
+    lightmap: TextureId,
     atlas_size: [f32; 2],
 ) -> [u8; TERRAIN_PUSH_BYTES] {
     let mut push = [0u8; TERRAIN_PUSH_BYTES];
-    put(&mut push, 0, world.to_ne_bytes());
-    put(&mut push, 4, matrix.to_ne_bytes());
-    put(&mut push, 8, sections.to_ne_bytes());
-    put(&mut push, PUSH_ENABLED, 1u32.to_ne_bytes());
+    for (i, c) in view_projection.iter().enumerate() {
+        put(&mut push, PUSH_VIEW_PROJECTION + i * 4, c.to_ne_bytes());
+    }
     for (i, c) in fog.colour.iter().enumerate() {
         put(&mut push, PUSH_FOG_COLOUR + i * 4, c.to_ne_bytes());
     }
+    for (i, c) in camera_offset.iter().enumerate() {
+        put(&mut push, PUSH_CAMERA_OFFSET + i * 4, c.to_ne_bytes());
+    }
+    put(&mut push, PUSH_SECTIONS, sections.to_ne_bytes());
     let [environmental, render_distance] = fog.lines();
     for i in 0..2 {
         put(
@@ -1194,21 +1218,16 @@ pub(crate) fn terrain_push(
             PUSH_ATLAS_TEXEL + i * 4,
             (1.0 / atlas_size[i]).to_ne_bytes(),
         );
-        put(
-            &mut push,
-            PUSH_ATLAS_SIZE + i * 4,
-            atlas_size[i].to_ne_bytes(),
-        );
     }
     put(&mut push, PUSH_ATLAS, atlas.index().to_ne_bytes());
-    // One over the shorter side of a texel: the atlas's longer side.
-    let scale = atlas_size[0].max(atlas_size[1]);
-    put(
-        &mut push,
-        PUSH_TEXEL_SCALE_SQUARED,
-        (scale * scale).to_ne_bytes(),
-    );
-    put(&mut push, PUSH_TEXEL_SCALE_LOG2, scale.log2().to_ne_bytes());
+    let lightmap_idx = lightmap.index();
+    let w = (atlas_size[0] as u32).max(1);
+    let h = (atlas_size[1] as u32).max(1);
+    debug_assert!(lightmap_idx <= 0xFFFF && w.is_power_of_two() && h.is_power_of_two());
+    let lw = w.trailing_zeros();
+    let lh = h.trailing_zeros();
+    let packed = (lightmap_idx & 0xFFFF) | ((lw & 0xFF) << 16) | ((lh & 0xFF) << 24);
+    put(&mut push, PUSH_LIGHTMAP_ATLAS_LOG2, packed.to_ne_bytes());
     push
 }
 
@@ -1800,7 +1819,9 @@ impl WorldRenderer {
                 cutout_quads: done.mesh.cutout_quads,
                 facings: done.mesh.facings,
                 translucent_quads: done.mesh.translucent_quads,
+                translucent_indices: done.index_count,
                 centres: done.mesh.centres.into(),
+                sides: done.mesh.sides.into(),
                 sorted_at: done.sorted_at,
                 sorted_from: done.sorted_from,
                 bounds,
@@ -2061,6 +2082,7 @@ impl WorldRenderer {
                 bounds: p.bounds,
                 translucent: (p.translucent_quads > 0).then(|| Translucent {
                     quads: p.translucent_quads,
+                    index_count: p.translucent_indices,
                     indices: IndexRange {
                         buffer: range.buffer,
                         first: ((range.offset + p.vertex_bytes) / if wide { 4 } else { 2 }) as u32,
@@ -2068,6 +2090,7 @@ impl WorldRenderer {
                     },
                     own: None,
                     centres: p.centres,
+                    sides: p.sides,
                     sorted_at: p.sorted_at,
                     sorted_from: p.sorted_from,
                     sorting: false,
@@ -2104,6 +2127,7 @@ impl WorldRenderer {
                 continue;
             };
             let wide = t.indices.wide;
+            t.index_count = s.index_count;
             t.indices = IndexRange {
                 buffer: range.buffer,
                 first: (range.offset / if wide { 4 } else { 2 }) as u32,
@@ -2538,7 +2562,10 @@ impl WorldRenderer {
                 solid: mesh.facings.solid,
                 cutout: mesh.facings.cutout,
                 shown,
-                translucent: mesh.translucent.as_ref().map(|t| (t.quads, t.indices)),
+                translucent: mesh
+                    .translucent
+                    .as_ref()
+                    .map(|t| (t.index_count, t.indices)),
                 slot: mesh.handle.slot(),
                 generation: mesh.handle.generation(),
                 first: testing != Testing::Hide || !hidden,
@@ -2573,6 +2600,7 @@ impl WorldRenderer {
                     key,
                     mesh: handle,
                     centres: t.centres.clone(),
+                    sides: t.sides.clone(),
                     camera,
                 });
             }
@@ -2642,7 +2670,15 @@ impl WorldRenderer {
         {
             write_section(record, v.origin, v.visibility);
         }
-        let push = terrain_push(world, matrix, first, fog, self.atlas, self.atlas_size);
+        let push = terrain_push(
+            &view.view_projection,
+            first,
+            view.offset,
+            fog,
+            self.atlas,
+            lightmap,
+            self.atlas_size,
+        );
         let [solid, with_holes, _] = self.shader.pipelines();
         self.stats.visible = count as u32;
         self.drawn = Some((push, count));
@@ -3066,7 +3102,7 @@ impl WorldRenderer {
         let mut bound = None;
         for &i in &self.translucent_order {
             let v = &visible[i as usize];
-            let Some((quads, indices)) = v.translucent else {
+            let Some((index_count, indices)) = v.translucent else {
                 continue;
             };
             let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
@@ -3077,11 +3113,12 @@ impl WorldRenderer {
                 let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
                 self.translucent_calls.push((v.buffer, indices, next, 0));
             }
-            self.stats.translucent_drawn += u64::from(quads);
-            self.stats.quads += u64::from(quads);
+            let quads = u64::from(index_count / 6);
+            self.stats.translucent_drawn += quads;
+            self.stats.quads += quads;
             self.stats.draws += 1;
             self.commands.extend_from_slice(&draw_command(
-                quads * 6,
+                index_count,
                 indices.first,
                 first_vertex as i32,
                 i,
@@ -3146,7 +3183,7 @@ impl WorldRenderer {
                     let mut bound = None;
                     for &i in &self.translucent_order {
                         let v = &visible[i as usize];
-                        let Some((quads, indices)) = v.translucent else {
+                        let Some((index_count, indices)) = v.translucent else {
                             continue;
                         };
                         let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
@@ -3157,13 +3194,14 @@ impl WorldRenderer {
                             pass.bind_vertex_buffer(v.buffer, 0);
                             pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
                         }
-                        self.stats.translucent_drawn += u64::from(quads);
-                        self.stats.quads += u64::from(quads);
+                        let quads = u64::from(index_count / 6);
+                        self.stats.translucent_drawn += quads;
+                        self.stats.quads += quads;
                         self.stats.draws += 1;
                         pass.draw_indexed(
                             pipeline.index(),
                             if pushed { &[] } else { &push },
-                            quads * 6,
+                            index_count,
                             indices.first,
                             first_vertex as i32,
                             i,
@@ -3348,34 +3386,38 @@ mod tests {
         assert_eq!(word(1), 64);
         assert_eq!(word(2), 1_000_000);
         assert_eq!(f32::from_bits(word(3)), 0.25);
-        // The push constants: four words for the vertex stage, then the fog's colour
-        // and lines, a texel of the atlas, its size, the atlas and the texel's scale,
-        // where terrain_frag.glsl's block has them.
+        // The push constants (84 bytes): matrix offset, first section offset, packed
+        // view_projection, fog colour, camera offset, sections, fog lines, atlas texel,
+        // unpacked atlas TextureId, and packed (lightmap, log2(w), log2(h)).
         let fog = Fog {
             colour: [0.1, 0.2, 0.3, 1.0],
             environmental: [4.0, 5.0],
             render_distance: [6.0, 7.0],
             sky_end: 8.0,
         };
-        let push = terrain_push(7, 14, 30, &fog, TextureId::MISSING, [1024.0, 512.0]);
-        assert_eq!(push.len(), 76);
-        assert_eq!(push[0..4], 7u32.to_ne_bytes());
-        assert_eq!(push[4..8], 14u32.to_ne_bytes());
-        assert_eq!(push[8..12], 30u32.to_ne_bytes());
-        assert_eq!(push[12..16], 1u32.to_ne_bytes());
+        let vp: [f32; 16] = std::array::from_fn(|i| i as f32 + 1.0);
+        let push = terrain_push(
+            &vp,
+            30,
+            [0.5, 0.25, 0.125],
+            &fog,
+            TextureId::MISSING,
+            TextureId::MISSING,
+            [1024.0, 512.0],
+        );
+        assert_eq!(push.len(), 128);
         let pushed = |at: usize| f32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
-        assert_eq!([pushed(16), pushed(20), pushed(24), pushed(28)], fog.colour);
-        // Fog from 4 to 5 blocks, and from 6 to 7: a block wide each.
-        assert_eq!([pushed(32), pushed(36)], [1.0, -4.0]);
-        assert_eq!([pushed(40), pushed(44)], [1.0, -6.0]);
-        assert_eq!([pushed(48), pushed(52)], [1.0 / 1024.0, 1.0 / 512.0]);
-        assert_eq!([pushed(56), pushed(60)], [1024.0, 512.0]);
-        assert_eq!(push[64..68], TextureId::MISSING.index().to_ne_bytes());
-        assert_eq!([pushed(68), pushed(72)], [1024.0 * 1024.0, 10.0]);
-        // The shorter side of a texel is the one of the longer side of the atlas.
-        let tall = terrain_push(7, 14, 30, &fog, TextureId::MISSING, [256.0, 2048.0]);
-        let pushed = |at: usize| f32::from_ne_bytes(tall[at..at + 4].try_into().unwrap());
-        assert_eq!([pushed(68), pushed(72)], [2048.0 * 2048.0, 11.0]);
+        let pushed_u32 = |at: usize| u32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
+        assert_eq!(pushed(0), 1.0);
+        assert_eq!(pushed(60), 16.0);
+        assert_eq!([pushed(64), pushed(68), pushed(72), pushed(76)], fog.colour);
+        assert_eq!([pushed(80), pushed(84), pushed(88)], [0.5, 0.25, 0.125]);
+        assert_eq!(pushed_u32(92), 30);
+        assert_eq!([pushed(96), pushed(100)], [1.0, -4.0]);
+        assert_eq!([pushed(104), pushed(108)], [1.0, -6.0]);
+        assert_eq!([pushed(112), pushed(116)], [1.0 / 1024.0, 1.0 / 512.0]);
+        assert_eq!(pushed_u32(120), 0);
+        assert_eq!(pushed_u32(124), (10 << 16) | (9 << 24));
         // The world record: the camera's offset, the atlas's size and the light map.
         let mut world = [0u8; WORLD.bytes() as usize];
         write_world_record(

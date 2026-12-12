@@ -227,11 +227,10 @@ impl ImageRegion {
     }
 }
 
-/// Shader stages that sample uploaded images or read uploaded buffers.
+/// Shader stages that sample uploaded images.
 const SHADERS: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
     vk::PipelineStageFlags2::VERTEX_SHADER.as_raw()
-        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
-        | vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw(),
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
 );
 
 fn whole(i: &ImageDst) -> vk::ImageSubresourceRange {
@@ -1810,7 +1809,10 @@ impl UploadRing {
             ctx.wait_timeline(
                 q.timeline(),
                 q.completed(),
-                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::PipelineStageFlags2::VERTEX_INPUT
+                    | vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COPY,
             );
         }
 
@@ -1871,22 +1873,15 @@ impl UploadRing {
                     .subresource_range(whole(i)),
             );
         }
-        // Buffers are written only where no unfinished frame reads (upload_buffer's
-        // contract), so they need a barrier after the copies only.
+        // Buffers uploaded through the ring are vertex and index buffers, written only
+        // where no unfinished frame reads (upload_buffer's contract), so they need a
+        // VERTEX_INPUT barrier after the copies only.
         let buffers_after = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(
-                vk::PipelineStageFlags2::VERTEX_INPUT
-                    | vk::PipelineStageFlags2::DRAW_INDIRECT
-                    | SHADERS,
-            )
+            .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_INPUT)
             .dst_access_mask(
-                vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
-                    | vk::AccessFlags2::INDEX_READ
-                    | vk::AccessFlags2::INDIRECT_COMMAND_READ
-                    | vk::AccessFlags2::UNIFORM_READ
-                    | vk::AccessFlags2::SHADER_STORAGE_READ,
+                vk::AccessFlags2::VERTEX_ATTRIBUTE_READ | vk::AccessFlags2::INDEX_READ,
             )];
         let buffers = !self.frame_buffers.is_empty();
         let buffer_barriers = if buffers {

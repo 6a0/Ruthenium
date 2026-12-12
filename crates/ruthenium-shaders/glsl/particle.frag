@@ -27,7 +27,7 @@ layout(location = 4) flat in uint v_texture;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    vec4 color = sample_texture(v_texture, SAMPLER_NEAREST_CLAMP, v_uv) * v_color;
+    vec4 color = sample_texture_div_tex(v_texture, SAMPLER_NEAREST_CLAMP, v_uv) * v_color;
     if (color.a < 0.1) {
         discard;
     }

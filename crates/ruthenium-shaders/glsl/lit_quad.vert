@@ -55,7 +55,7 @@ void main() {
     vec2 light = vec2(packed_light & 0xFFu, (packed_light >> 8u) & 0xFFu);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
     vec4 lit = textureLod(
-        sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
+        sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
     vec4 color = unpackUnorm4x8(col) * lit;
     model_plain(color, uv, position, lit_quad_texture(q));

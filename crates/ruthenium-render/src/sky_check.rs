@@ -30,7 +30,7 @@ use ruthenium_gpu::{
     BufferPool, DepthTarget, Encoder, Error, FrameData, Gpu, Pipelines, PoolConfig, RangeHandle,
     Readback, SamplerId, TextureId, UploadRing, UploadTicket, vk,
 };
-use ruthenium_shaders::interface::{SKY, WORLD_MATRIX};
+use ruthenium_shaders::interface::SKY;
 
 use crate::clouds::{self, CELL_HEIGHT, CELL_SIZE, FACE_INSIDE, FACE_TOP_COLOUR, cloud_push};
 use crate::pipelines::PipelineId;
@@ -533,11 +533,8 @@ impl SkyCheck {
         for (i, &(direction, _, along)) in CLOUD_FACES.iter().enumerate() {
             let (offset, axes, from) = cloud_placement(direction, along);
             let m = onto(axes, from, square(i as u32, 1));
-            let Some(at) = record(frame_data, WORLD_MATRIX.words(), m) else {
-                return Ok(());
-            };
             cloud_draws.push(cloud_push(
-                at,
+                &m,
                 CLOUD_COLOUR,
                 offset,
                 CLOUD_ENDS[case.cloud_end],

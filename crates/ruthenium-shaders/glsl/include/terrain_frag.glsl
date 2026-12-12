@@ -5,33 +5,24 @@
 
 #include "push.glsl"
 #include "textures.glsl"
+#include "terrain_push.glsl"
 
-// What the fragments of a frame share comes in push constants, after the four words
-// the vertex stage reads: read from the frame's data for every pixel, the same few
-// values cost a fifth of a frame's GPU time.
-layout(push_constant) uniform Push {
-    uint world;
-    uint matrix;
-    uint sections;
-    uint enabled;
-    // The fog's colour; its alpha scales how much of it there is.
-    vec4 fog_color;
-    // The fog of the place, by the distance from the camera in a straight line, and the
-    // fog at the edge of the view, by the distance sideways or in height, whichever is
-    // more: each as fog.glsl's (scale, bias).
-    vec2 fog_environmental;
-    vec2 fog_render_distance;
-    // One texel of the block atlas in its coordinates, and the atlas's size in texels
-    // (one over that).
-    vec2 atlas_texel;
-    vec2 atlas_size;
-    // The atlas's index in the texture table.
-    uint atlas;
-    // One over the shorter side of a texel (the atlas's larger size), squared, and its
-    // base-2 logarithm: the pixel's reach and the mip level are measured in it.
-    float texel_scale_squared;
-    float texel_scale_log2;
-} pc;
+// Exact IEEE-754 float 2^exp for power-of-two atlas dimensions.
+float pow2_u(uint e) {
+    return uintBitsToFloat((127u + e) << 23u);
+}
+
+vec2 terrain_atlas_size() {
+    uint lw = (pc.lightmap_atlas_log2 >> 16u) & 0xFFu;
+    uint lh = pc.lightmap_atlas_log2 >> 24u;
+    return vec2(pow2_u(lw), pow2_u(lh));
+}
+
+uint terrain_atlas_max_log2() {
+    uint lw = (pc.lightmap_atlas_log2 >> 16u) & 0xFFu;
+    uint lh = pc.lightmap_atlas_log2 >> 24u;
+    return max(lw, lh);
+}
 
 // As terrain_vert.glsl passes them on.
 #ifdef TERRAIN_PLAIN
@@ -62,7 +53,7 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
     vec2 border = round(at) - 0.5;
     vec2 along = at - border;
     along = clamp((along - 0.5) * texel / pixel + 0.5, 0.0, 1.0);
-    return sample_texture_grad(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * texel, du, dv);
+    return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * texel, du, dv);
 }
 #else
 // The atlas sampled as vanilla's sampleNearest does it: every texel keeps hard edges,
@@ -77,7 +68,7 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
 // constants hold and its square root into an inverse one: the atlas's sizes are powers
 // of two, so the coordinates in texels are the same numbers.
 vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
-    vec2 at = uv * pc.atlas_size;
+    vec2 at = uv * terrain_atlas_size();
     // The nearest border between two texels, and how far past the centre of the texel
     // before it the sample is (0 to 1: one texel centre to the next).
     vec2 border = round(at) - 0.5;
@@ -85,7 +76,7 @@ vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
     // How many pixels one texel is wide, along each axis.
     vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
     along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
-    return sample_texture_grad(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * pc.atlas_texel, du, dv);
+    return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * pc.atlas_texel, du, dv);
 }
 #endif
 
@@ -98,12 +89,14 @@ const vec2 RGSS_OFFSETS[4] = vec2[](
     vec2(0.375, -0.125),
     vec2(-0.375, 0.125));
 
-// The mean of the four samples at one mip level.
+// The mean of the four samples at one mip level (or trilinearly filtered at a fractional
+// mip level, since SAMPLER_LINEAR_CLAMP uses VK_SAMPLER_MIPMAP_MODE_LINEAR and the four
+// offsets are independent of mip level).
 vec4 sample_four(vec2 uv, float level) {
     vec4 sum = vec4(0.0);
     for (int i = 0; i < 4; ++i) {
         sum += textureLod(
-            sampler2D(u_textures[nonuniformEXT(pc.atlas)], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
             uv + RGSS_OFFSETS[i] * pc.atlas_texel, level);
     }
     return sum * 0.25;
@@ -144,20 +137,18 @@ vec4 sample_atlas(vec2 uv) {
     // How far the pixel reaches along its longer axis, in the shorter side of a texel,
     // squared: vanilla's blend is nothing up to 1 and full from 2, so the square root
     // is taken only between.
-    float reach = max(footprint.x, footprint.y) * pc.texel_scale_squared;
+    uint lmax = terrain_atlas_max_log2();
+    float reach = max(footprint.x, footprint.y) * pow2_u(2u * lmax);
     if (reach <= 1.0) {
         return sample_nearest(uv, du, dv, footprint);
     }
     // The mip level: the logarithm of the geometric mean of the two derivatives'
     // lengths in texels, which is a quarter of the logarithm of the product of their
-    // squares.
-    float level = max(0.0, 0.25 * log2((du2.x + du2.y) * (dv2.x + dv2.y)) + pc.texel_scale_log2);
-    float low = floor(level);
-    float between = fract(level);
-    vec4 far = sample_four(uv, low);
-    if (between > 0.0) {
-        far = mix(far, sample_four(uv, low + 1.0), between);
-    }
+    // squares. SAMPLER_LINEAR_CLAMP has VK_SAMPLER_MIPMAP_MODE_LINEAR and RGSS_OFFSETS
+    // are identical across mip levels, so 4 hardware trilinear taps equal the mean of
+    // 4 taps at floor(level) mixed with 4 taps at floor(level)+1.
+    float level = max(0.0, 0.25 * log2((du2.x + du2.y) * (dv2.x + dv2.y)) + float(lmax));
+    vec4 far = sample_four(uv, level);
     if (reach >= 4.0) {
         return far;
     }

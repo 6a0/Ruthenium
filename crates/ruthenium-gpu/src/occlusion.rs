@@ -243,21 +243,8 @@ impl Occlusion {
     /// Binds the set for a frame's draws: the boxes' fragments write the results
     /// through it, and `cull_write.vert`'s vertices the draw commands.
     ///
-    /// # Safety
-    /// `cmd` is recording a frame; `layout` is the layout made with [`Self::layout`] as
-    /// set 2.
-    pub(crate) unsafe fn bind(&self, cmd: vk::CommandBuffer, layout: vk::PipelineLayout) {
-        // SAFETY: the caller's.
-        unsafe {
-            self.gpu.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                layout,
-                CULL_SET,
-                &[self.set],
-                &[],
-            );
-        }
+    pub(crate) fn set(&self) -> vk::DescriptorSet {
+        self.set
     }
 }
 

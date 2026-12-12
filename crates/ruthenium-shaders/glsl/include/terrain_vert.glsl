@@ -11,13 +11,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
-
-layout(push_constant) uniform Push {
-    uint world;    // word offset of the frame's WORLD record
-    uint matrix;   // of its WORLD_MATRIX record
-    uint sections; // of the first SECTION record
-    uint enabled;  // 0: draw nothing (the start-up warm-up, with zeroed push constants)
-} pc;
+#include "terrain_push.glsl"
 
 // xyz: the position in 1/2048 of a block, from 8 blocks before the section's corner.
 // w: block light in the low byte and sky light in the high byte, each 0 to 240.
@@ -52,7 +46,7 @@ const float FADE_FREE = 16.0;
 invariant gl_Position;
 
 void main() {
-    if (pc.enabled == 0u) {
+    if (pc.atlas_texel.x == 0.0) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
 #ifdef TERRAIN_PLAIN
         v_color = vec4(0.0);
@@ -65,16 +59,17 @@ void main() {
     }
     uint section = pc.sections + uint(gl_InstanceIndex) * SECTION_WORDS;
     vec3 local = vec3(a_position_light.xyz) * (1.0 / 2048.0) - 8.0;
-    vec3 position = local + vec3(section_origin(section)) + world_camera_offset(pc.world);
-    gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
+    vec3 position = local + vec3(section_origin(section)) + pc.camera_offset;
+    gl_Position = pc.view_projection * vec4(position, 1.0);
 
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
     vec2 light = vec2(a_position_light.w & 0xFFu, a_position_light.w >> 8u);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
+    uint lightmap = pc.lightmap_atlas_log2 & 0xFFFFu;
     vec4 lit = a_color * textureLod(
-        sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
+        sampler2D(u_textures[lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
-    vec2 uv = vec2(a_uv) / (8.0 * world_atlas_size(pc.world));
+    vec2 uv = vec2(a_uv) * (pc.atlas_texel * 0.125);
 #ifdef TERRAIN_PLAIN
     v_color = lit;
     v_uv = uv;

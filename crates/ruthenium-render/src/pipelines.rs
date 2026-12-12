@@ -43,14 +43,24 @@ pub enum PipelineId {
     /// (players and their heads), seen from both sides or (the invisible, as those see
     /// them who do) from the front.
     ModelSolid,
+    ModelSolidPlain,
     ModelCutout,
+    ModelCutoutPlain,
+    ModelCutoutGlint,
     ModelCutoutFaces,
+    ModelCutoutFacesPlain,
+    ModelCutoutFacesMixedPlain,
     ModelPattern,
     ModelTranslucent,
+    ModelTranslucentPlain,
+    ModelTranslucentUniformPlain,
     ModelTranslucentFront,
+    ModelTranslucentFrontPlain,
     /// The backs alone of models with holes: a second pass over worn armour, whose fronts
     /// `ModelCutout` drew first.
     ModelCutoutBacks,
+    ModelCutoutBacksPlain,
+    ModelCutoutBacksGlint,
     /// Repeating cutout translucent (wind charge, energy swirl), unshaded emissive eyes
     /// (`RenderPipelines.EYES`: spider, enderman, phantom, copper golem, creaking), and
     /// directionally shaded translucent emissive (`RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`:
@@ -148,7 +158,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 71] = [
+    pub const ALL: [PipelineId; 81] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -168,12 +178,22 @@ impl PipelineId {
         PipelineId::TerrainPlainCutout,
         PipelineId::TerrainPlainTranslucent,
         PipelineId::ModelSolid,
+        PipelineId::ModelSolidPlain,
         PipelineId::ModelCutout,
+        PipelineId::ModelCutoutPlain,
+        PipelineId::ModelCutoutGlint,
         PipelineId::ModelCutoutFaces,
+        PipelineId::ModelCutoutFacesPlain,
+        PipelineId::ModelCutoutFacesMixedPlain,
         PipelineId::ModelPattern,
         PipelineId::ModelTranslucent,
+        PipelineId::ModelTranslucentPlain,
+        PipelineId::ModelTranslucentUniformPlain,
         PipelineId::ModelTranslucentFront,
+        PipelineId::ModelTranslucentFrontPlain,
         PipelineId::ModelCutoutBacks,
+        PipelineId::ModelCutoutBacksPlain,
+        PipelineId::ModelCutoutBacksGlint,
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
@@ -333,6 +353,17 @@ impl PipelineId {
             depth: Depth::Ignore,
             ..of.desc()
         };
+        let sky_flat = |name, depth| GraphicsDesc {
+            name,
+            vertex: shaders::SKY_FLAT_VERT.words(),
+            fragment: shaders::SKY_FLAT_FRAG.words(),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            blend: Blend::Opaque,
+            vertex_input: Some(crate::sky::SKY_FLAT_VERTEX),
+            depth,
+            cull_back: false,
+            cull_front: false,
+        };
         // Nothing of the sky is culled: its pieces are seen from inside.
         let sky = |name, blend, depth| GraphicsDesc {
             name,
@@ -365,9 +396,14 @@ impl PipelineId {
             };
             return terrain(name, vertex, fragment, blend);
         }
-        let model = |name, fragment: &shaders::Spirv, blend, depth, cull_back| GraphicsDesc {
+        let model_with = |name,
+                          vertex: &shaders::Spirv,
+                          fragment: &shaders::Spirv,
+                          blend,
+                          depth,
+                          cull_back| GraphicsDesc {
             name,
-            vertex: shaders::MODEL_VERT.words(),
+            vertex: vertex.words(),
             fragment: fragment.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend,
@@ -376,10 +412,13 @@ impl PipelineId {
             cull_back,
             cull_front: false,
         };
+        let model = |name, fragment: &shaders::Spirv, blend, depth, cull_back| {
+            model_with(name, &shaders::MODEL_VERT, fragment, blend, depth, cull_back)
+        };
         let sign = |name, vertex: &shaders::Spirv, depth| GraphicsDesc {
             name,
             vertex: vertex.words(),
-            fragment: shaders::MODEL_CUTOUT_FRAG.words(),
+            fragment: shaders::SIGN_TEXT_FRAG.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend: Blend::Alpha,
             vertex_input: None,
@@ -435,6 +474,14 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelSolidPlain => model_with(
+                "model_solid_plain",
+                &shaders::MODEL_PLAIN_VERT,
+                &shaders::MODEL_SOLID_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
             PipelineId::ModelCutout => model(
                 "model_cutout",
                 &shaders::MODEL_CUTOUT_FRAG,
@@ -442,9 +489,41 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelCutoutPlain => model_with(
+                "model_cutout_plain",
+                &shaders::MODEL_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelCutoutGlint => model_with(
+                "model_cutout_glint",
+                &shaders::MODEL_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
             PipelineId::ModelCutoutFaces => model(
                 "model_cutout_faces",
                 &shaders::MODEL_CUTOUT_FACES_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelCutoutFacesPlain => model_with(
+                "model_cutout_faces_plain",
+                &shaders::MODEL_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelCutoutFacesMixedPlain => model_with(
+                "model_cutout_faces_mixed_plain",
+                &shaders::MODEL_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 false,
@@ -463,9 +542,33 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 false,
             ),
+            PipelineId::ModelTranslucentPlain => model_with(
+                "model_translucent_plain",
+                &shaders::MODEL_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelTranslucentUniformPlain => model_with(
+                "model_translucent_uniform_plain",
+                &shaders::MODEL_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
             PipelineId::ModelTranslucentFront => model(
                 "model_translucent_front",
                 &shaders::MODEL_CUTOUT_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelTranslucentFrontPlain => model_with(
+                "model_translucent_front_plain",
+                &shaders::MODEL_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
                 Blend::Alpha,
                 Depth::TestAndWrite,
                 true,
@@ -475,6 +578,28 @@ impl PipelineId {
                 ..model(
                     "model_cutout_backs",
                     &shaders::MODEL_CUTOUT_FACES_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelCutoutBacksPlain => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_plain",
+                    &shaders::MODEL_PLAIN_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelCutoutBacksGlint => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_glint",
+                    &shaders::MODEL_GLINT_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_GLINT_FRAG,
                     Blend::Opaque,
                     Depth::TestAndWrite,
                     false,
@@ -590,7 +715,7 @@ impl PipelineId {
             PipelineId::Shadow => GraphicsDesc {
                 name: "shadow",
                 vertex: shaders::SHADOW_VERT.words(),
-                fragment: shaders::MODEL_SOLID_FRAG.words(),
+                fragment: shaders::SHADOW_FRAG.words(),
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 blend: Blend::Alpha,
                 vertex_input: None,
@@ -639,10 +764,10 @@ impl PipelineId {
             PipelineId::OutlineFillThrough => {
                 over_world("outline_fill_through", PipelineId::OutlineFill)
             }
-            PipelineId::SkyFlat => sky("sky_flat", Blend::Opaque, Depth::Ignore),
+            PipelineId::SkyFlat => sky_flat("sky_flat", Depth::Ignore),
             PipelineId::SkyBlend => sky("sky_blend", Blend::Alpha, Depth::Ignore),
             PipelineId::SkyGlow => sky("sky_glow", Blend::Glow, Depth::Ignore),
-            PipelineId::SkyFlatBehind => sky("sky_flat_behind", Blend::Opaque, Depth::Test),
+            PipelineId::SkyFlatBehind => sky_flat("sky_flat_behind", Depth::Test),
             PipelineId::SkyBlendBehind => sky("sky_blend_behind", Blend::Alpha, Depth::Test),
             PipelineId::SkyGlowBehind => sky("sky_glow_behind", Blend::Glow, Depth::Test),
             // A little nearer than the box is, so that the last bit of a depth never
@@ -706,6 +831,7 @@ impl PipelineId {
                 ..over_world("crosshair", PipelineId::Gui)
             },
             PipelineId::Vignette => GraphicsDesc {
+                fragment: shaders::VIGNETTE_FRAG.words(),
                 blend: Blend::Darken,
                 ..over_world("vignette", PipelineId::Gui)
             },

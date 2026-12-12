@@ -25,7 +25,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 vec4 tap(vec2 uv) {
-    return sample_texture(pc.src, SAMPLER_LINEAR_CLAMP, uv);
+    return sample_texture_uniform(pc.src, SAMPLER_LINEAR_CLAMP, uv);
 }
 
 // Taps of the disk: evenly over its area, each a golden angle on from the last.
@@ -38,9 +38,9 @@ void main() {
         o_color = 0.25 * (tap(v_uv + vec2(-o.x, -o.y)) + tap(v_uv + vec2(o.x, -o.y))
                         + tap(v_uv + vec2(-o.x, o.y)) + tap(v_uv + vec2(o.x, o.y)));
     } else if (pc.mode == 2u) {
-        o_color = sample_texture(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
+        o_color = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
     } else if (pc.mode == 3u) {
-        vec4 c = sample_texture(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
+        vec4 c = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
         if (pc.dir.x > 0.0) {
             for (int i = 0; i < DISK; i++) {
                 float r = sqrt((float(i) + 0.5) / float(DISK)) * pc.dir.x;
@@ -51,8 +51,8 @@ void main() {
         }
         o_color = vec4(graded(c.rgb, pc.grade), c.a);
     } else if (pc.mode == 4u) {
-        vec4 sharp = sample_texture(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
-        vec4 soft = sample_texture(pc.second, SAMPLER_LINEAR_CLAMP, v_uv);
+        vec4 sharp = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
+        vec4 soft = sample_texture_uniform(pc.second, SAMPLER_LINEAR_CLAMP, v_uv);
         o_color = mix(sharp, soft, pc.amount) * pc.dir.x;
     } else {
         vec2 step = pc.dir * pc.texel;

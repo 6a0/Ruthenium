@@ -409,6 +409,13 @@ unsafe fn draw_world(
     // others, to leave them out.
     cull: Option<terrain::world::Cull<'_>>,
 ) {
+    // Partition the reversed-Z D32_SFLOAT depth range across world ([0.0, 0.5]),
+    // hand ([0.5, 0.75]), and HUD items ([0.75, 0.875]...) so later layers pass
+    // GREATER_OR_EQUAL over earlier ones without mid-pass full-screen depth clears.
+    // (`terrain_alone` is the occlusion-probe readback path, which expects [0.0, 1.0].)
+    if !terrain_alone {
+        pass.set_depth_range(0.0, 0.5);
+    }
     let mut sky = sky.filter(|_| order != SkyOrder::Off && look.sky != Sky::None);
     let mut draw_sky = |pass: &mut ruthenium_gpu::Pass<'_>, frame_data: &mut FrameData, behind| {
         if let Some(s) = &mut sky {
@@ -578,15 +585,17 @@ unsafe fn draw_world(
         probe.end(part::DRAW_NAMES, begun);
     }
     let begun = probe.begin(part::DRAW_HAND);
-    // The player's own hands, before everything: the depths of the world are gone
-    // first, and they are seen with a field of view of their own.
+    // The player's own hands, before everything: drawn in the [0.5, 0.75] depth slice
+    // above the world's [0.0, 0.5], avoiding a full-screen mid-pass depth clear.
     if let (Some(hand), Some(((models, cardinal), (lightmap, indices)))) = (hand, &mut models) {
-        pass.clear_depth();
-        // SAFETY: the caller's; the world is ready, and with it what it shares.
-        unsafe {
-            models.draw_hand(
-                pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
-            );
+        if models.has_hand() {
+            pass.set_depth_range(0.5, 0.75);
+            // SAFETY: the caller's; the world is ready, and with it what it shares.
+            unsafe {
+                models.draw_hand(
+                    pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
+                );
+            }
         }
     }
     // Then what a totem's pop holds up, against the hands' depths, as vanilla's screen
@@ -594,9 +603,7 @@ unsafe fn draw_world(
     if let Some(((models, _), (lightmap, indices))) = &mut models
         && models.has_item_activation()
     {
-        if hand.is_none() {
-            pass.clear_depth();
-        }
+        pass.set_depth_range(0.5, 0.75);
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
             models.draw_item_activation(pass, frame_data, &look.fog, *lightmap, *indices);

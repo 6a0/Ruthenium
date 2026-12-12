@@ -1187,27 +1187,8 @@ impl TextureTable {
 
     /// Binds this frame's set at set 0 for graphics and compute.
     ///
-    /// # Safety
-    /// `cmd` is recording the frame passed to `begin_frame` with this `slot`; `layout` was
-    /// created with [`Self::layout`] as set 0.
-    pub(crate) unsafe fn bind(
-        &self,
-        cmd: vk::CommandBuffer,
-        slot: usize,
-        layout: vk::PipelineLayout,
-    ) {
-        let sets = [self.sets[slot]];
-        for point in [
-            vk::PipelineBindPoint::GRAPHICS,
-            vk::PipelineBindPoint::COMPUTE,
-        ] {
-            // SAFETY: guaranteed by the caller.
-            unsafe {
-                self.gpu
-                    .device
-                    .cmd_bind_descriptor_sets(cmd, point, layout, 0, &sets, &[])
-            };
-        }
+    pub(crate) fn set(&self, slot: usize) -> vk::DescriptorSet {
+        self.sets[slot]
     }
 }
 

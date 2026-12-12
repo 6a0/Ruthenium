@@ -19,6 +19,10 @@ layout(push_constant) uniform Push {
     uint lights; // 0: draw nothing (the start-up warm-up); 1: the usual lights; 2: the Nether's;
                  // 3, 4: those of an item in a GUI, a flat one's and a block's;
                  // 5: an entity in a GUI (`Lighting.Entry.ENTITY_IN_UI`)
+    vec4 fog_color;
+    vec2 fog_environmental;
+    vec2 fog_render_distance;
+    mat4 view_projection;
 } pc;
 
 layout(location = 0) in vec3 a_position;
@@ -83,13 +87,18 @@ void main() {
     vec4 rows[3] = vec4[](model_part_row_x(part), model_part_row_y(part), model_part_row_z(part));
     vec4 place = vec4(a_position, 1.0);
     vec3 position = vec3(dot(rows[0], place), dot(rows[1], place), dot(rows[2], place));
-    gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
+    gl_Position = pc.view_projection * vec4(position, 1.0);
 
     // Parts are scaled alike along every axis, so a normal turns as a direction does.
     vec3 n = normalize(vec3(
         dot(rows[0].xyz, a_normal.xyz), dot(rows[1].xyz, a_normal.xyz), dot(rows[2].xyz, a_normal.xyz)));
-    vec3 first = normalize(vec3(0.2, 1.0, -0.7));
-    vec3 second = normalize(vec3(-0.2, pc.lights == 2u ? -1.0 : 1.0, 0.7));
+    const vec3 USUAL_0 = vec3(0.16169042, 0.80845208, -0.56591646);
+    const vec3 USUAL_1 = vec3(-0.16169042, 0.80845208, 0.56591646);
+    const vec3 NETHER_1 = vec3(-0.16169042, -0.80845208, 0.56591646);
+    const vec3 ENTITY_UI_0 = vec3(0.14002801, -0.70014004, 0.70014004);
+    const vec3 ENTITY_UI_1 = vec3(-0.19611614, -0.98058068, 0.0);
+    vec3 first = USUAL_0;
+    vec3 second = pc.lights == 2u ? NETHER_1 : USUAL_1;
     // The usual two as the game turns them for its GUI (`Lighting.ITEMS_FLAT` and
     // `ITEMS_3D`), where y points down the screen.
     if (pc.lights == 3u) {
@@ -100,8 +109,8 @@ void main() {
         second = vec3(-0.10357137, -0.9766068, 0.18844642);
     } else if (pc.lights == 5u) {
         // `Lighting.Entry.ENTITY_IN_UI` (`INVENTORY_DIFFUSE_LIGHT_0` and `_1`), y down.
-        first = normalize(vec3(0.2, -1.0, 1.0));
-        second = normalize(vec3(-0.2, -1.0, 0.0));
+        first = ENTITY_UI_0;
+        second = ENTITY_UI_1;
     }
     vec2 facing = vec2(dot(first, n), dot(second, n));
 
@@ -109,7 +118,7 @@ void main() {
     vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
     vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
     vec4 lit = textureLod(
-        sampler2D(u_textures[nonuniformEXT(world_lightmap(pc.world))], u_samplers[SAMPLER_LINEAR_CLAMP]),
+        sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
     vec4 color = unpackUnorm4x8(model_part_colour(part)) * lit;
     uint effects = model_part_overlay(part);

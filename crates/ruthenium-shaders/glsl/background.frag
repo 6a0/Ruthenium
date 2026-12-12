@@ -69,8 +69,8 @@ void main() {
     // Dark lanes cut through the cloud.
     neb *= 0.55 + 0.45 * smoothstep(0.25, 0.6, dust);
 
-    vec2 uv = gl_FragCoord.xy / vec2(texture_size(pc.stars));
+    vec2 uv = gl_FragCoord.xy / vec2(texture_size_uniform(pc.stars));
     // Stars are stored premultiplied by their brightness: add them.
-    vec3 star = sample_texture(pc.stars, SAMPLER_NEAREST_REPEAT, uv).rgb;
+    vec3 star = sample_texture_uniform(pc.stars, SAMPLER_NEAREST_REPEAT, uv).rgb;
     o_color = vec4(min(sky.rgb + 0.55 * neb + star, vec3(1.0)), sky.a);
 }

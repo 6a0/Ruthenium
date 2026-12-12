@@ -15,10 +15,14 @@ layout(push_constant) uniform Push {
     uint matrix;  // of its WORLD_MATRIX record
     uint shadows; // of the first SHADOW record
     uint picture; // the shadow's picture in the texture table; 0: draw nothing (the start-up warm-up)
+    vec4 fog_color;
+    vec2 fog_environmental;
+    vec2 fog_render_distance;
+    mat4 view_projection;
 } pc;
 
-#define MODEL_VERTEX_STAGE
-#include "model_varyings.glsl"
+layout(location = 0) out vec4 v_color;
+layout(location = 1) out vec4 v_uv_fog;
 
 // Shadows are drawn this much nearer than the ground they lie on.
 const float NEARER = 1.0 - 1.0 / 4096.0;
@@ -26,7 +30,8 @@ const float NEARER = 1.0 - 1.0 / 4096.0;
 void main() {
     if (pc.picture == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        model_plain(vec4(0.0), vec2(0.0), vec3(0.0), 0u);
+        v_color = vec4(0.0);
+        v_uv_fog = vec4(0.0);
         return;
     }
     uint shadow = pc.shadows + uint(gl_InstanceIndex) * SHADOW_WORDS;
@@ -38,8 +43,9 @@ void main() {
     vec4 box = shadow_box(shadow);
     vec2 at = vec2(east ? box.z : box.x, south ? box.w : box.y);
     vec3 position = shadow_origin(shadow) + vec3(at.x, shadow_height(shadow), at.y);
-    gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position * NEARER, 1.0);
+    gl_Position = pc.view_projection * vec4(position * NEARER, 1.0);
 
     vec2 uv = -at / 2.0 / shadow_radius(shadow) + 0.5;
-    model_plain(vec4(1.0, 1.0, 1.0, shadow_alpha(shadow)), uv, position, pc.picture);
+    v_color = vec4(1.0, 1.0, 1.0, shadow_alpha(shadow));
+    v_uv_fog = vec4(uv, length(position), max(length(position.xz), abs(position.y)));
 }

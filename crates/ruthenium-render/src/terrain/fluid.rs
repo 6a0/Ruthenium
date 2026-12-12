@@ -19,6 +19,7 @@ use ruthenium_javamath::mth;
 use ruthenium_prepare::exporters::ShapeData;
 use ruthenium_sim::fluid::{Fluid, FluidState, normalize};
 
+use super::sort::{SIDE_BOTH, SIDE_FRONT, side_of};
 use super::table::{BlockTable, ShapeKind, StateInfo, sticks_out};
 
 const DOWN: usize = 0;
@@ -186,6 +187,8 @@ pub(crate) struct FluidQuad {
     pub colour: u32,
     /// Block and sky light, 0 to 15.
     pub light: (u8, u8),
+    /// Which winding(s) are visible (`SIDE_FRONT`, `SIDE_BOTH`, or `side_of(dir, coord)`).
+    pub side: u8,
 }
 
 fn fluid_of(s: &StateInfo) -> FluidState {
@@ -444,25 +447,16 @@ pub(crate) fn tesselate(
         position: [x, y, z],
         uv: [u, v],
     };
-    let mut face = |v: [FluidVertex; 4], colour: u32, light: (u8, u8), back: bool| {
+    let mut face = |v: [FluidVertex; 4], colour: u32, light: (u8, u8), side: u8| {
         out(
             layer,
             &FluidQuad {
                 vertices: v,
                 colour,
                 light,
+                side,
             },
         );
-        if back {
-            out(
-                layer,
-                &FluidQuad {
-                    vertices: [v[0], v[3], v[2], v[1]],
-                    colour,
-                    light,
-                },
-            );
-        }
     };
 
     let lowest = north_west.min(south_west).min(south_east.min(north_east));
@@ -498,6 +492,13 @@ pub(crate) fn tesselate(
             v11 = f.v(0.5 + (-c - s));
         }
         let light = brighter(light_at(p), light_at(at([0, 1, 0])));
+        let top_side = if !top_seen_from_below(kind, at([0, 1, 0]), state_at) {
+            SIDE_FRONT
+        } else if north_west == south_west && south_west == south_east && south_east == north_east {
+            side_of(UP, p[1] & 15)
+        } else {
+            SIDE_BOTH
+        };
         face(
             [
                 vertex(x + 0.0, y + north_west, z + 0.0, u00, v00),
@@ -507,7 +508,7 @@ pub(crate) fn tesselate(
             ],
             scale_rgb(tint, shades[UP]),
             light,
-            top_seen_from_below(kind, at([0, 1, 0]), state_at),
+            top_side,
         );
     }
 
@@ -523,7 +524,7 @@ pub(crate) fn tesselate(
             ],
             scale_rgb(tint, shades[DOWN]),
             light,
-            false,
+            SIDE_FRONT,
         );
     }
 
@@ -588,6 +589,13 @@ pub(crate) fn tesselate(
         } else {
             shades[WEST]
         };
+        let side = if overlay {
+            SIDE_FRONT
+        } else if direction == NORTH || direction == SOUTH {
+            side_of(direction, p[2] & 15)
+        } else {
+            side_of(direction, p[0] & 15)
+        };
         face(
             [
                 vertex(x0, y + hh0, z0, u0, v01),
@@ -597,7 +605,7 @@ pub(crate) fn tesselate(
             ],
             scale_rgb(tint, shades[UP] * shade),
             side_light,
-            !overlay,
+            side,
         );
     }
 }
@@ -792,16 +800,23 @@ mod golden {
                 &light_at,
                 || self.tint,
                 &mut |layer, quad| {
-                    made.push(match layer {
-                        Layer::Solid => 0,
-                        Layer::Cutout => 1,
-                        Layer::Translucent => 2,
-                    });
-                    for v in &quad.vertices {
-                        made.extend(v.position.map(f32::to_bits));
-                        made.extend(v.uv.map(f32::to_bits));
-                        made.push(quad.colour);
-                        made.push(u32::from(quad.light.0) << 4 | u32::from(quad.light.1) << 20);
+                    let mut push_quad = |vertices: &[FluidVertex; 4]| {
+                        made.push(match layer {
+                            Layer::Solid => 0,
+                            Layer::Cutout => 1,
+                            Layer::Translucent => 2,
+                        });
+                        for v in vertices {
+                            made.extend(v.position.map(f32::to_bits));
+                            made.extend(v.uv.map(f32::to_bits));
+                            made.push(quad.colour);
+                            made.push(u32::from(quad.light.0) << 4 | u32::from(quad.light.1) << 20);
+                        }
+                    };
+                    push_quad(&quad.vertices);
+                    if quad.side != SIDE_FRONT {
+                        let v = quad.vertices;
+                        push_quad(&[v[0], v[3], v[2], v[1]]);
                     }
                 },
             );

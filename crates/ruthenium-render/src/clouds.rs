@@ -19,7 +19,6 @@ use ruthenium_gpu::{
     BufferPool, Completed, FrameData, Gpu, Pass, PoolConfig, RangeHandle, UploadRing, UploadTicket,
     Urgency, Users, VertexAttribute, VertexInput, vk,
 };
-use ruthenium_shaders::interface::WORLD_MATRIX;
 
 use crate::atmosphere::fog_line;
 use crate::pipelines::PipelineId;
@@ -626,15 +625,10 @@ impl CloudRenderer {
         let Some(range) = mesh.range.and_then(|r| self.pool.resolve(r)) else {
             return;
         };
-        let Some((matrix, bytes)) = frame_data.alloc(WORLD_MATRIX.words(), 4) else {
-            return;
-        };
-        for (i, c) in view.view_projection.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_ne_bytes());
-        }
+        let _ = frame_data;
         let (w, h) = (self.cells.width(), self.cells.height());
         let offset = mesh_offset(&drawn.placement, mesh.cell, w, h);
-        let push = cloud_push(matrix, drawn.colour, offset, fog_end);
+        let push = cloud_push(&view.view_projection, drawn.colour, offset, fog_end);
         let pipeline = if mesh.mode == CloudMode::Fancy {
             PipelineId::CloudsFancy
         } else {
@@ -667,27 +661,29 @@ pub fn mesh_offset(p: &Placement, cell: [i32; 2], width: u32, height: u32) -> [f
 }
 
 /// Bytes of the clouds' push constants.
-const CLOUD_PUSH_BYTES: usize = 48;
+const CLOUD_PUSH_BYTES: usize = 100;
 
 /// The push constants of `clouds.vert` and `clouds.frag`.
 pub(crate) fn cloud_push(
-    matrix: u32,
+    view_projection: &[f32; 16],
     colour: [f32; 4],
     offset: [f32; 3],
     fog_end: f32,
 ) -> [u8; CLOUD_PUSH_BYTES] {
     let mut push = [0u8; CLOUD_PUSH_BYTES];
     let mut put = |at: usize, word: [u8; 4]| push[at..at + 4].copy_from_slice(&word);
-    put(0, matrix.to_ne_bytes());
-    put(4, 1u32.to_ne_bytes());
+    for (i, c) in view_projection.iter().enumerate() {
+        put(i * 4, c.to_ne_bytes());
+    }
     for (i, c) in colour.iter().enumerate() {
-        put(16 + i * 4, c.to_ne_bytes());
+        put(64 + i * 4, c.to_ne_bytes());
     }
     for (i, c) in offset.iter().enumerate() {
-        put(32 + i * 4, c.to_ne_bytes());
+        put(80 + i * 4, c.to_ne_bytes());
     }
     // The fade from the camera to the end as a fog line, whose bias is 0.
-    put(44, fog_line([0.0, fog_end])[0].to_ne_bytes());
+    put(92, fog_line([0.0, fog_end])[0].to_ne_bytes());
+    put(96, 1u32.to_ne_bytes());
     push
 }
 
@@ -697,10 +693,10 @@ mod tests {
 
     #[test]
     fn the_clouds_fade_by_one_over_their_end() {
-        let push = cloud_push(3, [1.0; 4], [0.5, -2.0, 0.25], 192.0);
+        let push = cloud_push(&[0.0; 16], [1.0; 4], [0.5, -2.0, 0.25], 192.0);
         let float = |at: usize| f32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
-        assert_eq!(float(44), 1.0 / 192.0);
-        assert_eq!([float(32), float(36), float(40)], [0.5, -2.0, 0.25]);
+        assert_eq!(float(92), 1.0 / 192.0);
+        assert_eq!([float(80), float(84), float(88)], [0.5, -2.0, 0.25]);
         // A fade from the camera needs no bias: clouds.frag has none.
         for end in [0.0, 1.0, 192.0, 2048.0, f32::INFINITY] {
             assert_eq!(fog_line([0.0, end])[1], 0.0, "{end}");

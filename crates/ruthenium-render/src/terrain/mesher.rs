@@ -77,6 +77,8 @@ pub struct SectionMesh {
     /// The point each translucent quad is sorted by, in the quads' order, in blocks
     /// from the section's corner.
     pub centres: Vec<[f32; 3]>,
+    /// Per-quad winding tag for [`sort::Sorter::indices`], parallel to [`Self::centres`].
+    pub sides: Vec<u8>,
     /// Corners and texture coordinates outside what a vertex can hold (they were moved
     /// to the nearest value it can).
     pub out_of_range: u32,
@@ -357,47 +359,65 @@ impl Mesher {
                                     .unwrap_or(u32::MAX)
                             },
                             &mut |layer, quad: &FluidQuad| {
-                                let vertices = match layer {
-                                    Layer::Solid => &mut out.vertices,
-                                    Layer::Cutout => &mut cutout,
+                                let c = quad.colour;
+                                let colour =
+                                    [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
+                                let mut pack_fluid =
+                                    |dst: &mut Vec<u8>, verts: &[fluid::FluidVertex; 4]| {
+                                        for v in verts {
+                                            let mut position = [0u16; 3];
+                                            for a in 0..3 {
+                                                let p = v.position[a];
+                                                position[a] = position_code(p).unwrap_or_else(
+                                                    || {
+                                                        out.out_of_range += 1;
+                                                        if p < 0.0 { 0 } else { u16::MAX }
+                                                    },
+                                                );
+                                                let p = position_of(position[a]);
+                                                min[a] = min[a].min(p);
+                                                max[a] = max[a].max(p);
+                                            }
+                                            let uv = [0, 1].map(|a| {
+                                                let t = v.uv[a] * table.fluids.atlas[a];
+                                                uv_code(t).unwrap_or_else(|| {
+                                                    out.out_of_range += 1;
+                                                    if t < 0.0 { 0 } else { u16::MAX }
+                                                })
+                                            });
+                                            Vertex {
+                                                position,
+                                                block_light: quad.light.0 << 4,
+                                                sky_light: quad.light.1 << 4,
+                                                colour,
+                                                uv,
+                                            }
+                                            .pack(dst);
+                                        }
+                                    };
+                                match layer {
+                                    Layer::Solid => {
+                                        pack_fluid(&mut out.vertices, &quad.vertices);
+                                        if quad.side != sort::SIDE_FRONT {
+                                            let v = quad.vertices;
+                                            pack_fluid(&mut out.vertices, &[v[0], v[3], v[2], v[1]]);
+                                        }
+                                    }
+                                    Layer::Cutout => {
+                                        pack_fluid(&mut cutout, &quad.vertices);
+                                        if quad.side != sort::SIDE_FRONT {
+                                            let v = quad.vertices;
+                                            pack_fluid(&mut cutout, &[v[0], v[3], v[2], v[1]]);
+                                        }
+                                    }
                                     Layer::Translucent => {
                                         out.centres.push(sort::centre(
                                             quad.vertices[0].position,
                                             quad.vertices[2].position,
                                         ));
-                                        &mut translucent
+                                        out.sides.push(quad.side);
+                                        pack_fluid(&mut translucent, &quad.vertices);
                                     }
-                                };
-                                let c = quad.colour;
-                                let colour =
-                                    [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
-                                for v in &quad.vertices {
-                                    let mut position = [0u16; 3];
-                                    for a in 0..3 {
-                                        let p = v.position[a];
-                                        position[a] = position_code(p).unwrap_or_else(|| {
-                                            out.out_of_range += 1;
-                                            if p < 0.0 { 0 } else { u16::MAX }
-                                        });
-                                        let p = position_of(position[a]);
-                                        min[a] = min[a].min(p);
-                                        max[a] = max[a].max(p);
-                                    }
-                                    let uv = [0, 1].map(|a| {
-                                        let t = v.uv[a] * table.fluids.atlas[a];
-                                        uv_code(t).unwrap_or_else(|| {
-                                            out.out_of_range += 1;
-                                            if t < 0.0 { 0 } else { u16::MAX }
-                                        })
-                                    });
-                                    Vertex {
-                                        position,
-                                        block_light: quad.light.0 << 4,
-                                        sky_light: quad.light.1 << 4,
-                                        colour,
-                                        uv,
-                                    }
-                                    .pack(vertices);
                                 }
                             },
                         );
@@ -463,6 +483,7 @@ impl Mesher {
                                 let corner =
                                     |i: usize| std::array::from_fn(|a| base[a] + q.positions[i][a]);
                                 out.centres.push(sort::centre(corner(0), corner(2)));
+                                out.sides.push(sort::SIDE_FRONT);
                                 &mut translucent
                             }
                         };
@@ -1312,12 +1333,15 @@ mod tests {
         world.set(5, 6, 7, testing::water(0));
         world.light(0, 0, 0, 13, 4);
         let m = mesh(&mut world, [0, 0, 0]);
-        // The stone, then the water: its top and four sides, each with its other
-        // side; the stone covers its underside.
+        // The stone, then the water: its top and four sides are emitted once each
+        // with per-face side tags so Sorter::indices emits only the camera-facing
+        // winding; the stone covers its underside.
         assert_eq!(
             (m.solid_quads, m.cutout_quads, m.translucent_quads),
-            (6, 0, 10)
+            (6, 0, 5)
         );
+        assert_eq!(m.sides.len(), 5);
+        assert!(m.sides.iter().all(|&s| s != sort::SIDE_FRONT));
         let water = translucent(&m);
         // Every corner is the mean of the source (counted ten times) and the two open
         // blocks beside it there, less a thousandth: 80/9 over 12, in 2048ths. (The
@@ -1328,29 +1352,21 @@ mod tests {
             assert_eq!(c[1], position_of(position_code(6.0 + height).unwrap()));
         }
         assert_eq!(facing(&water[0]), Some(1));
-        // The same corners the other way round.
-        let below = corners(&water[1]);
-        assert_eq!(
-            [below[0], below[1], below[2], below[3]],
-            [top[0], top[3], top[2], top[1]]
-        );
-        assert_eq!(facing(&water[1]), Some(0));
         // North, east, south, west, each a thousandth inside the block.
         assert_eq!(
-            water[2..]
+            water[1..]
                 .iter()
                 .map(|q| facing(q).unwrap())
                 .collect::<Vec<_>>(),
-            [2, 3, 5, 4, 3, 2, 4, 5]
+            [2, 5, 3, 4]
         );
         let inset = position_of(position_code(7.001).unwrap());
         assert!(
-            corners(&water[2])
+            corners(&water[1])
                 .iter()
                 .all(|c| c[2] == inset && c[2] > 7.0)
         );
-        assert_eq!(m.centres.len(), 10);
-        assert_eq!(m.centres[0], m.centres[1]);
+        assert_eq!(m.centres.len(), 5);
         for q in &water {
             for v in q {
                 // No biome's colour is known: white, shaded by the way the face looks.
@@ -1359,8 +1375,8 @@ mod tests {
             }
         }
         assert_eq!(water[0][0].colour, [255, 255, 255, 255]);
-        assert_eq!(water[2][0].colour, [204, 204, 204, 255]);
-        assert_eq!(water[4][0].colour, [153, 153, 153, 255]);
+        assert_eq!(water[1][0].colour, [204, 204, 204, 255]);
+        assert_eq!(water[2][0].colour, [153, 153, 153, 255]);
         // The still sprite on top, the upper left quarter of the flowing one on a
         // side, from as far down it as the side is short of a block.
         let texels = |q: &[Vertex; 4]| q.map(|v| v.uv.map(|c| f32::from(c) / 8.0));
@@ -1368,12 +1384,23 @@ mod tests {
             texels(&water[0]),
             [[64.0, 0.0], [64.0, 16.0], [80.0, 16.0], [80.0, 0.0]]
         );
-        let side = texels(&water[2]);
+        let side = texels(&water[1]);
         assert_eq!(
             (side[0][0], side[1][0], side[2], side[3]),
             (80.0, 88.0, [88.0, 8.0], [80.0, 8.0])
         );
         assert!((side[0][1] - (1.0 - height) * 8.0).abs() <= 1.0 / 16.0 + 1e-4);
+
+        // When a single-sided underside is also present (water hanging over air), the
+        // vertices are still emitted once each: 5 double-sided + 1 single-sided = 6.
+        world.set(5, 5, 7, 0);
+        let mixed = mesh(&mut world, [0, 0, 0]);
+        assert_eq!(mixed.translucent_quads, 6);
+        assert_eq!(mixed.sides.len(), 6);
+        assert_eq!(
+            mixed.sides.iter().filter(|&&s| s == sort::SIDE_FRONT).count(),
+            1
+        );
     }
 
     #[test]
@@ -1387,7 +1414,8 @@ mod tests {
         }
         let m = mesh(&mut world, [0, 0, 0]);
         let water = translucent(&m);
-        // The middle block: its top and the top's underside, level at eight ninths.
+        // The middle block: its top (emitted once, tagged as flat UP), level at eight ninths.
+        assert_eq!(m.sides.len(), water.len());
         let middle: Vec<_> = water
             .iter()
             .filter(|q| {
@@ -1396,7 +1424,7 @@ mod tests {
                     .all(|c| (5.0..=6.0).contains(&c[0]) && (5.0..=6.0).contains(&c[2]))
             })
             .collect();
-        assert_eq!(middle.len(), 2);
+        assert_eq!(middle.len(), 1);
         let level = position_of(position_code(3.0 + 8.0_f32 / 9.0 - 0.001).unwrap());
         assert!(corners(middle[0]).iter().all(|c| c[1] == level));
         // Under more water a block fills its space and has no top at all.
@@ -1449,11 +1477,11 @@ mod tests {
         let mut world = World::new(&[(0, 0)]);
         world.set(5, 6, 7, testing::wet_slab());
         let m = mesh(&mut world, [0, 0, 0]);
-        // The slab's own six faces; the water's top and sides with their other sides,
+        // The slab's own six faces; the water's top and four sides (each emitted once),
         // and no underside: the slab's own bottom face covers it.
         assert_eq!(
             (m.solid_quads, m.cutout_quads, m.translucent_quads),
-            (6, 0, 10)
+            (6, 0, 5)
         );
         assert!(translucent(&m).iter().all(|q| {
             let c = corners(q);
@@ -1469,7 +1497,7 @@ mod tests {
             .into_iter()
             .filter(|q| corners(q).iter().all(|c| c[1] <= 7.0))
             .collect();
-        assert_eq!(wet.len(), 8);
+        assert_eq!(wet.len(), 4);
         assert!(wet.iter().all(|q| facing(q).is_some_and(|d| d >= 2)));
         // Under the same fluid the block is full to its top.
         assert!(wet.iter().any(|q| corners(q).iter().any(|c| c[1] == 7.0)));

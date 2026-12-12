@@ -56,7 +56,7 @@ use ruthenium_gpu::{
     Pipelines, PoolConfig, RangeHandle, Readback, TextureDesc, TextureId, TextureTable, UploadRing,
     UploadTicket, vk,
 };
-use ruthenium_shaders::interface::{SECTION, WORLD, WORLD_MATRIX};
+use ruthenium_shaders::interface::SECTION;
 
 use crate::atmosphere::Fog;
 use crate::terrain::TerrainShader;
@@ -1472,43 +1472,10 @@ impl TerrainCheck {
         if !gap(frame_data, 3) {
             return Ok(());
         }
-        let word = |bytes: &mut [u8], at: u32, v: [u8; 4]| {
-            bytes[at as usize * 4..at as usize * 4 + 4].copy_from_slice(&v);
-        };
-        // A world record for each atlas: the vertex stage reads the atlas's size there.
-        let lightmap = self.lightmap;
-        let world_record = |frame_data: &mut FrameData, atlas: [u32; 2]| {
-            let (at, bytes) = frame_data.alloc(WORLD.words(), 4)?;
-            let camera = WORLD.offset("camera_offset");
-            word(bytes, camera, (-shift as f32).to_ne_bytes());
-            word(bytes, camera + 1, 0f32.to_ne_bytes());
-            word(bytes, camera + 2, 0f32.to_ne_bytes());
-            let size = WORLD.offset("atlas_size");
-            word(bytes, size, (atlas[0] as f32).to_ne_bytes());
-            word(bytes, size + 1, (atlas[1] as f32).to_ne_bytes());
-            word(
-                bytes,
-                WORLD.offset("lightmap"),
-                lightmap.index().to_ne_bytes(),
-            );
-            Some(at)
-        };
-        let Some(world) = world_record(frame_data, ATLAS) else {
-            return Ok(());
-        };
         // The frame's fog and shader: the fog goes with the push constants.
         let case = Case::of(frame);
         let fog = &FOGS[case.fog];
         let [solid, with_holes, seen_through] = case.shader.pipelines();
-        if !gap(frame_data, 4) {
-            return Ok(());
-        }
-        let Some((matrix_at, bytes)) = frame_data.alloc(WORLD_MATRIX.words(), 4) else {
-            return Ok(());
-        };
-        for (i, c) in matrix().iter().enumerate() {
-            word(bytes, i as u32, c.to_ne_bytes());
-        }
         if !gap(frame_data, 7) {
             return Ok(());
         }
@@ -1528,23 +1495,24 @@ impl TerrainCheck {
                 visibility,
             );
         }
+        let m = matrix();
+        let camera_offset = [-shift as f32, 0.0, 0.0];
         let push = terrain_push(
-            world,
-            matrix_at,
+            &m,
             sections,
+            camera_offset,
             fog,
             self.atlas,
+            self.lightmap,
             [ATLAS[0] as f32, ATLAS[1] as f32],
         );
-        let Some(mip_world) = world_record(frame_data, MIP_ATLAS) else {
-            return Ok(());
-        };
         let mip_push = terrain_push(
-            mip_world,
-            matrix_at,
+            &m,
             sections,
+            camera_offset,
             fog,
             self.mipped,
+            self.lightmap,
             [MIP_ATLAS[0] as f32, MIP_ATLAS[1] as f32],
         );
         let first = (vertices.offset / VERTEX_BYTES as u64) as u32;

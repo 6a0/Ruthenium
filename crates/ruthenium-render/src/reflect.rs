@@ -278,6 +278,13 @@ mod tests {
             }
             assert_eq!(end, layout.stride, "{}", vertex.name);
         }
+        // `sky_flat.vert` reads position (location 0) and colour (location 1) from
+        // `SKY_FLAT_VERTEX`, skipping the unused UV bytes in the 24-byte stride.
+        let flat = interface(shaders::SKY_FLAT_VERT.words());
+        let flat_inputs = Interface::located(&flat.inputs);
+        assert_eq!(flat_inputs.len(), 2);
+        assert_eq!(flat_inputs[0], (0, &seen(crate::sky::SKY_FLAT_VERTEX.attributes[0].format)));
+        assert_eq!(flat_inputs[1], (1, &seen(crate::sky::SKY_FLAT_VERTEX.attributes[1].format)));
     }
 
     #[test]
@@ -312,14 +319,14 @@ mod tests {
         let frag = interface(shaders::SKY_FRAG.words());
         assert_eq!(Interface::located(&frag.inputs), outputs);
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
-        // The models' fragment stages also draw text, shadows and dynamic lit quads.
-        for vertex in [
-            &shaders::MODEL_VERT,
-            &shaders::LIT_QUAD_VERT,
-            &shaders::SIGN_TEXT_VERT,
-            &shaders::SIGN_OUTLINE_VERT,
-            &shaders::SHADOW_VERT,
-        ] {
+        let flat_vert = interface(shaders::SKY_FLAT_VERT.words());
+        let flat_outputs = Interface::located(&flat_vert.outputs);
+        assert_eq!(flat_outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+        let flat_frag = interface(shaders::SKY_FLAT_FRAG.words());
+        assert_eq!(Interface::located(&flat_frag.inputs), flat_outputs);
+        assert_eq!(Interface::located(&flat_frag.outputs), vec![(0, &vec(4))]);
+        // The models' fragment stages also draw dynamic lit quads.
+        for vertex in [&shaders::MODEL_VERT, &shaders::LIT_QUAD_VERT] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
             for fragment in MODEL_FRAGMENTS {
@@ -335,6 +342,54 @@ mod tests {
                 }
                 assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
             }
+        }
+        // Signs/holograms/name tags and shadows each have their own lean fragment stages.
+        for vertex in [&shaders::SIGN_TEXT_VERT, &shaders::SIGN_OUTLINE_VERT] {
+            let vert = interface(vertex.words());
+            let outputs = Interface::located(&vert.outputs);
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+            let frag = interface(shaders::SIGN_TEXT_FRAG.words());
+            assert_eq!(Interface::located(&frag.inputs), outputs);
+            assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+        }
+        let shadow_vert = interface(shaders::SHADOW_VERT.words());
+        let shadow_outputs = Interface::located(&shadow_vert.outputs);
+        assert_eq!(shadow_outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+        let shadow_frag = interface(shaders::SHADOW_FRAG.words());
+        assert_eq!(Interface::located(&shadow_frag.inputs), shadow_outputs);
+        assert_eq!(Interface::located(&shadow_frag.outputs), vec![(0, &vec(4))]);
+        // Lean model fast-path pipelines match vertex outputs to fragment inputs.
+        for (vertex, fragment) in [
+            (&shaders::MODEL_PLAIN_VERT, &shaders::MODEL_SOLID_PLAIN_FRAG),
+            (&shaders::MODEL_PLAIN_VERT, &shaders::MODEL_CUTOUT_PLAIN_FRAG),
+            (
+                &shaders::MODEL_PLAIN_BACK_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+            ),
+            (&shaders::MODEL_GLINT_VERT, &shaders::MODEL_CUTOUT_GLINT_FRAG),
+            (
+                &shaders::MODEL_GLINT_BACK_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+            ),
+        ] {
+            let vert = interface(vertex.words());
+            let frag = interface(fragment.words());
+            assert_eq!(
+                Interface::located(&frag.inputs),
+                Interface::located(&vert.outputs),
+                "{} -> {}",
+                vertex.name,
+                fragment.name
+            );
+            assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         }
     }
 
@@ -364,30 +419,29 @@ mod tests {
         use crate::sky as s;
         use crate::terrain::world as w;
         let words = |n: u32| -> Vec<(Type, u32)> { (0..n).map(|i| (Type::Uint, i * 4)).collect() };
-        // What the renderer pushes for terrain: four words for the vertex stage, then
-        // what every fragment reads.
+        // What the renderer pushes for terrain: shared 128-byte block read by both the
+        // vertex and fragment stages.
         assert!(w::TERRAIN_PUSH_BYTES <= ruthenium_gpu::PUSH_CONSTANT_BYTES as usize);
-        let mut terrain = words(4);
-        terrain.extend([
+        let terrain = vec![
+            (
+                Type::Matrix(Box::new(vec(4)), 4),
+                w::PUSH_VIEW_PROJECTION as u32,
+            ),
             (vec(4), w::PUSH_FOG_COLOUR as u32),
+            (vec(3), w::PUSH_CAMERA_OFFSET as u32),
+            (Type::Uint, w::PUSH_SECTIONS as u32),
             (vec(2), w::PUSH_FOG_ENVIRONMENTAL as u32),
             (vec(2), w::PUSH_FOG_RENDER_DISTANCE as u32),
             (vec(2), w::PUSH_ATLAS_TEXEL as u32),
-            (vec(2), w::PUSH_ATLAS_SIZE as u32),
             (Type::Uint, w::PUSH_ATLAS as u32),
-            (Type::Float, w::PUSH_TEXEL_SCALE_SQUARED as u32),
-            (Type::Float, w::PUSH_TEXEL_SCALE_LOG2 as u32),
-        ]);
-        assert_eq!(terrain[3].1 as usize, w::PUSH_ENABLED);
+            (Type::Uint, w::PUSH_LIGHTMAP_ATLAS_LOG2 as u32),
+        ];
         assert_eq!(
             terrain.last().unwrap().1 as usize + 4,
             w::TERRAIN_PUSH_BYTES
         );
         for (vertex, fragment) in terrain_stages() {
-            // The vertex stage reads the four words, and declares no more.
-            assert_eq!(pushed(vertex), words(4), "{}", vertex.name);
-            // A fragment stage declares the whole block: every member where the
-            // renderer writes it.
+            assert_eq!(pushed(vertex), terrain, "{}", vertex.name);
             assert_eq!(pushed(fragment), terrain, "{}", fragment.name);
         }
         // For the sky: the record's offset and "enabled", then the fragments' values.
@@ -405,21 +459,33 @@ mod tests {
         assert_eq!(sky.last().unwrap().1 as usize + 4, s::SKY_PUSH_BYTES);
         assert_eq!(pushed(&shaders::SKY_VERT), words(2));
         assert_eq!(pushed(&shaders::SKY_FRAG), sky);
-        // For models: four words, then the fog.
+        assert_eq!(pushed(&shaders::SKY_FLAT_VERT), words(2));
+        assert_eq!(pushed(&shaders::SKY_FLAT_FRAG), sky);
+        // For models: four words, then the fog, then the camera's view-projection matrix.
         use crate::block_entity::renderer as b;
-        let mut model = words(4);
-        model.extend([
+        let mut model_frag = words(4);
+        model_frag.extend([
             (vec(4), b::PUSH_FOG_COLOUR as u32),
             (vec(2), b::PUSH_FOG_ENVIRONMENTAL as u32),
             (vec(2), b::PUSH_FOG_RENDER_DISTANCE as u32),
         ]);
-        assert_eq!(model.last().unwrap().1 as usize + 8, b::MODEL_PUSH_BYTES);
-        assert_eq!(pushed(&shaders::MODEL_VERT), words(4));
-        assert_eq!(pushed(&shaders::SIGN_TEXT_VERT), words(4));
-        assert_eq!(pushed(&shaders::SIGN_OUTLINE_VERT), words(4));
-        assert_eq!(pushed(&shaders::SHADOW_VERT), words(4));
+        let mut model_full = model_frag.clone();
+        model_full.push((
+            Type::Matrix(Box::new(vec(4)), 4),
+            b::PUSH_VIEW_PROJECTION as u32,
+        ));
+        assert_eq!(
+            model_full.last().unwrap().1 as usize + 64,
+            b::MODEL_PUSH_BYTES
+        );
+        assert_eq!(pushed(&shaders::MODEL_VERT), model_full);
+        assert_eq!(pushed(&shaders::SIGN_TEXT_VERT), model_full);
+        assert_eq!(pushed(&shaders::SIGN_OUTLINE_VERT), model_full);
+        assert_eq!(pushed(&shaders::SHADOW_VERT), model_full);
+        assert_eq!(pushed(&shaders::SIGN_TEXT_FRAG), model_full);
+        assert_eq!(pushed(&shaders::SHADOW_FRAG), model_full);
         for fragment in MODEL_FRAGMENTS {
-            assert_eq!(pushed(fragment), model, "{}", fragment.name);
+            assert_eq!(pushed(fragment), model_frag, "{}", fragment.name);
         }
     }
 
@@ -434,12 +500,17 @@ mod tests {
         let textures = Type::RuntimeArray(Box::new(Type::Image), None);
         let mut vertex_stages = vec![
             &shaders::SKY_VERT,
+            &shaders::SKY_FLAT_VERT,
             &shaders::MODEL_VERT,
             &shaders::SIGN_TEXT_VERT,
             &shaders::SIGN_OUTLINE_VERT,
             &shaders::SHADOW_VERT,
         ];
-        let mut fragment_stages = vec![&shaders::SKY_FRAG];
+        let mut fragment_stages = vec![
+            &shaders::SKY_FRAG,
+            &shaders::SIGN_TEXT_FRAG,
+            &shaders::SHADOW_FRAG,
+        ];
         fragment_stages.extend(MODEL_FRAGMENTS);
         for (vertex, fragment) in terrain_stages() {
             vertex_stages.push(vertex);
@@ -458,8 +529,12 @@ mod tests {
             // The terrain's also samples the light map: samplers at binding 0,
             // textures at binding 1 of set 0. Nothing else is bound. (The sky and
             // shadows are in no light.)
-            let samples =
-                ![shaders::SKY_VERT.name, shaders::SHADOW_VERT.name].contains(&shader.name);
+            let samples = ![
+                shaders::SKY_VERT.name,
+                shaders::SKY_FLAT_VERT.name,
+                shaders::SHADOW_VERT.name,
+            ]
+            .contains(&shader.name);
             if samples {
                 assert_eq!(i.resource(0, 0), Some(&samplers), "{}", shader.name);
                 assert_eq!(i.resource(0, 1), Some(&textures), "{}", shader.name);

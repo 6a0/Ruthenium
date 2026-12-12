@@ -4,25 +4,23 @@
 // shader does (`core/clouds.vsh`).
 
 #include "push.glsl"
-#include "world.glsl"
 
 layout(push_constant) uniform Push {
-    uint matrix;  // word offset of the frame's WORLD_MATRIX record
-    uint enabled; // 0: draw nothing (the start-up warm-up)
-    uint pad0;
-    uint pad1;
+    mat4 view_projection;
     // The clouds' colour, as the air gives it.
     vec4 color;
     // Where the camera's cell starts, in blocks from the camera: the layer's bottom in y.
     vec3 offset;
     // The fragment stage's fade with distance.
     float fog_scale;
+    // 0: draw nothing (the start-up warm-up)
+    uint enabled;
 } pc;
 
 layout(location = 0) in uint a_face;
 
 layout(location = 0) out float v_distance;
-layout(location = 1) out vec4 v_color;
+layout(location = 1) flat out vec4 v_color;
 
 const uint FACE_INSIDE = 1u << 23;
 const uint FACE_TOP_COLOUR = 1u << 24;
@@ -65,7 +63,7 @@ void main() {
     bool top_colour = (a_face & FACE_TOP_COLOUR) != 0u;
     vec3 face_vertex = corner(direction * 4 + (inside ? 3 - quad_vertex : quad_vertex));
     vec3 pos = (face_vertex * CELL_SIZE) + (vec3(x, 0, z) * CELL_SIZE) + pc.offset;
-    gl_Position = world_matrix_view_projection(pc.matrix) * vec4(pos, 1.0);
+    gl_Position = pc.view_projection * vec4(pos, 1.0);
     v_distance = length(pos);
     v_color = (top_colour ? FACE_COLORS[1] : FACE_COLORS[direction]) * pc.color;
 }

@@ -104,37 +104,48 @@ void main() {
         return;
     }
 
-    // The outward normal, from the distance field's gradient.
-    vec2 e = vec2(0.5, 0.0);
-    vec2 n = normalize(vec2(
-        rounded_rect(p - centre + e.xy, half_size, radius) - rounded_rect(p - centre - e.xy, half_size, radius),
-        rounded_rect(p - centre + e.yx, half_size, radius) - rounded_rect(p - centre - e.yx, half_size, radius)
-    ) + 1e-6);
     float inside = max(-d, 0.0);
     // 1 at the rim, falling to 0 a bevel's width in; the face beyond is flat.
     float bevel = max(s.extra.y, 1.0);
-    float rim = 1.0 - smoothstep(0.0, bevel, inside);
+    float edge_band = max(bevel, 1.5);
+    vec3 c;
+    if (inside < edge_band) {
+        // The outward normal, from the distance field's gradient.
+        vec2 e = vec2(0.5, 0.0);
+        vec2 n = normalize(vec2(
+            rounded_rect(p - centre + e.xy, half_size, radius) - rounded_rect(p - centre - e.xy, half_size, radius),
+            rounded_rect(p - centre + e.yx, half_size, radius) - rounded_rect(p - centre - e.yx, half_size, radius)
+        ) + 1e-6);
+        float rim = 1.0 - smoothstep(0.0, bevel, inside);
+        // Lensing: near the rim the backdrop is pulled from further inside the shape.
+        vec2 offset = -n * s.params.w * rim * rim;
+        vec2 uv = (p + offset) / pc.screen;
+        vec3 frost = sample_texture_uniform(pc.blurred, SAMPLER_LINEAR_CLAMP, uv).rgb;
+        vec3 sharp = sample_texture_uniform(pc.scene, SAMPLER_LINEAR_CLAMP, uv).rgb;
+        // Mostly frosted, a little of the sharp scene at the rim where the glass is thin.
+        c = graded(mix(frost, sharp, 0.35 * rim), pc.grade);
+        // Glass lifts what is behind it slightly, then the tint.
+        c = c * 1.03 + 0.012;
+        c = mix(c, s.fill.rgb, s.fill.a);
 
-    // Lensing: near the rim the backdrop is pulled from further inside the shape.
-    vec2 offset = -n * s.params.w * rim * rim;
-    vec2 uv = (p + offset) / pc.screen;
-    vec3 frost = sample_texture(pc.blurred, SAMPLER_LINEAR_CLAMP, uv).rgb;
-    vec3 sharp = sample_texture(pc.scene, SAMPLER_LINEAR_CLAMP, uv).rgb;
-    // Mostly frosted, a little of the sharp scene at the rim where the glass is thin.
-    vec3 c = graded(mix(frost, sharp, 0.35 * rim), pc.grade);
-    // Glass lifts what is behind it slightly, then the tint.
-    c = c * 1.03 + 0.012;
-    c = mix(c, s.fill.rgb, s.fill.a);
-
-    // Light from the top left: a bright rim facing it, a dimmer one opposite.
-    vec2 light = normalize(vec2(-0.55, -0.85));
-    float facing = dot(n, light);
-    // The bevel is one facet, evenly lit up to where it meets the face, so that nothing
-    // shades the face; the rim itself catches a crisp line.
-    float facet = 1.0 - smoothstep(0.7 * bevel, bevel, inside);
-    float edge = 1.0 - smoothstep(0.0, max(0.35 * bevel, 1.5), inside);
-    float sheen = facet * (max(facing, 0.0) * 0.14 + max(-facing, 0.0) * 0.07);
-    c += s.params.z * (sheen + edge * (0.20 + 0.45 * max(facing, 0.0)));
+        // Light from the top left: a bright rim facing it, a dimmer one opposite.
+        const vec2 light = vec2(-0.54330536, -0.83953517);
+        float facing = dot(n, light);
+        // The bevel is one facet, evenly lit up to where it meets the face, so that nothing
+        // shades the face; the rim itself catches a crisp line.
+        float facet = 1.0 - smoothstep(0.7 * bevel, bevel, inside);
+        float edge = 1.0 - smoothstep(0.0, max(0.35 * bevel, 1.5), inside);
+        float sheen = facet * (max(facing, 0.0) * 0.14 + max(-facing, 0.0) * 0.07);
+        c += s.params.z * (sheen + edge * (0.20 + 0.45 * max(facing, 0.0)));
+    } else {
+        // Flat interior: rim, offset, facet and edge are identically zero, so only the
+        // frosted backdrop is needed (no SDF gradient or full-resolution scene fetch).
+        vec2 uv = p / pc.screen;
+        vec3 frost = sample_texture_uniform(pc.blurred, SAMPLER_LINEAR_CLAMP, uv).rgb;
+        c = graded(frost, pc.grade);
+        c = c * 1.03 + 0.012;
+        c = mix(c, s.fill.rgb, s.fill.a);
+    }
 
     o_color = vec4(min(c, vec3(1.0)), coverage);
 }

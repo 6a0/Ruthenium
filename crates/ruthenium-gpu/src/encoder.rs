@@ -70,12 +70,23 @@ impl<'f> Encoder<'f> {
         frame_data: &FrameData,
         occlusion: &Occlusion,
     ) -> Encoder<'f> {
+        let sets = [
+            textures.set(ctx.slot()),
+            frame_data.set(),
+            occlusion.set(),
+        ];
+        let offsets = [frame_data.dynamic_offset()];
         // SAFETY: ctx is a frame being recorded (only FrameLoop::begin makes one, and
-        // submitting consumes it); the rest is the caller's guarantee.
+        // submitting consumes it); sets 0, 1 and 2 match the shared pipeline layout.
         unsafe {
-            textures.bind(ctx.cmd, ctx.slot(), layout.raw());
-            frame_data.bind(ctx.cmd, layout.raw());
-            occlusion.bind(ctx.cmd, layout.raw());
+            gpu.device.cmd_bind_descriptor_sets(
+                ctx.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout.raw(),
+                0,
+                &sets,
+                &offsets,
+            );
         }
         Encoder {
             gpu: gpu.clone(),
@@ -445,11 +456,15 @@ impl<'f> Encoder<'f> {
             layout: self.layout,
             pipelines,
             bound: None,
+            bound_vertex: None,
+            bound_index: None,
             depth: depth.is_some(),
             colour: view,
             depth_image: depth.map(DepthTarget::image),
             keep_depth,
             extent,
+            depth_range: (0.0, 1.0),
+            scissor: area,
             end: Some(end),
         }
     }
@@ -474,6 +489,9 @@ pub struct Pass<'e> {
     pipelines: &'e Pipelines,
     /// The pipeline bound last.
     bound: Option<usize>,
+    /// The vertex and index buffers bound last.
+    bound_vertex: Option<(vk::Buffer, u64)>,
+    bound_index: Option<(vk::Buffer, u64, bool)>,
     /// The pass has a depth attachment.
     depth: bool,
     /// The colour target's view; the depth attachment's image and view, and whether
@@ -481,8 +499,10 @@ pub struct Pass<'e> {
     colour: vk::ImageView,
     depth_image: Option<(vk::Image, vk::ImageView)>,
     keep_depth: bool,
-    /// The target's size.
+    /// The target's size, active viewport depth range and active scissor rectangle.
     extent: vk::Extent2D,
+    depth_range: (f32, f32),
+    scissor: vk::Rect2D,
     /// `None` once finished.
     end: Option<End<'e>>,
 }
@@ -496,14 +516,41 @@ impl std::fmt::Debug for Pass<'_> {
 }
 
 impl Pass<'_> {
-    /// Clears the whole depth attachment to the far distance, as the pass's start did:
-    /// what is drawn from here on is in front of everything drawn before, whatever its
-    /// depth (the player's own hands over the world).
+    /// Restricts the viewport depth range to `[min_depth, max_depth]`. Partitioning the
+    /// reversed-Z `D32_SFLOAT` range across layers (e.g. `[0.0, 0.5]` for the world,
+    /// `[0.5, 0.75]` for the hand, `[0.75, 0.875]` for HUD items) lets later layers pass
+    /// `GREATER_OR_EQUAL` over earlier ones without mid-pass full-screen depth clears.
+    pub fn set_depth_range(&mut self, min_depth: f32, max_depth: f32) {
+        if self.depth_range == (min_depth, max_depth) {
+            return;
+        }
+        self.depth_range = (min_depth, max_depth);
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.extent.width as f32,
+            height: self.extent.height as f32,
+            min_depth,
+            max_depth,
+        };
+        // SAFETY: inside the pass this value began; dynamic viewport state is enabled on
+        // every pipeline and `min_depth`/`max_depth` lie in `[0.0, 1.0]`.
+        unsafe {
+            self.gpu.device.cmd_set_viewport(self.ctx.cmd, 0, &[viewport]);
+        }
+    }
+
+    /// Clears the active scissor rectangle of the depth attachment to the far distance:
+    /// what is drawn from here on inside that rectangle is in front of everything drawn
+    /// before, whatever its depth.
     ///
     /// # Panics
     /// If the pass has no depth attachment.
     pub fn clear_depth(&mut self) {
         assert!(self.depth, "a pass without a depth attachment");
+        if self.scissor.extent.width == 0 || self.scissor.extent.height == 0 {
+            return;
+        }
         let attachment = vk::ClearAttachment {
             aspect_mask: vk::ImageAspectFlags::DEPTH,
             color_attachment: 0,
@@ -515,15 +562,12 @@ impl Pass<'_> {
             },
         };
         let rect = vk::ClearRect {
-            rect: vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: self.extent,
-            },
+            rect: self.scissor,
             base_array_layer: 0,
             layer_count: 1,
         };
         // SAFETY: inside the pass this value began, whose depth attachment (checked
-        // above) covers `extent` and has the depth aspect.
+        // above) covers `extent` (and `self.scissor` is clamped to `extent`).
         unsafe {
             self.gpu
                 .device
@@ -573,8 +617,8 @@ impl Pass<'_> {
             y: 0.0,
             width: self.extent.width as f32,
             height: self.extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
+            min_depth: self.depth_range.0,
+            max_depth: self.depth_range.1,
         };
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
@@ -595,8 +639,10 @@ impl Pass<'_> {
             );
             gpu.cmd_begin_rendering(cmd, &rendering);
             gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            gpu.device.cmd_set_scissor(cmd, 0, &[area]);
+            gpu.device.cmd_set_scissor(cmd, 0, &[self.scissor]);
         }
+        self.bound_vertex = None;
+        self.bound_index = None;
     }
 
     /// Restricts drawing to the pixel rectangle `[x0, y0, x1, y1]`, clamped to the
@@ -615,6 +661,7 @@ impl Pass<'_> {
                 height: (y1 - y0) as u32,
             },
         };
+        self.scissor = scissor;
         // SAFETY: inside the pass this value began; dynamic scissor state is enabled on
         // every pipeline, and `scissor` has non-negative offset and lies within `extent`.
         unsafe {
@@ -629,6 +676,7 @@ impl Pass<'_> {
             offset: vk::Offset2D::default(),
             extent: self.extent,
         };
+        self.scissor = area;
         // SAFETY: inside the pass this value began; `area` is the pass's whole target.
         unsafe {
             self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[area]);
@@ -769,6 +817,10 @@ impl Pass<'_> {
     /// bytes the draws read from it were written by copies that this frame may read
     /// ([`crate::UploadRing::is_ready`]).
     pub unsafe fn bind_vertex_buffer(&mut self, buffer: vk::Buffer, offset: u64) {
+        if self.bound_vertex == Some((buffer, offset)) {
+            return;
+        }
+        self.bound_vertex = Some((buffer, offset));
         // SAFETY: inside the pass; the rest is the caller's guarantee.
         unsafe {
             self.gpu
@@ -792,6 +844,10 @@ impl Pass<'_> {
     /// # Safety
     /// As [`Self::bind_vertex_buffer`], for indices.
     pub unsafe fn bind_index_buffer_of(&mut self, buffer: vk::Buffer, offset: u64, wide: bool) {
+        if self.bound_index == Some((buffer, offset, wide)) {
+            return;
+        }
+        self.bound_index = Some((buffer, offset, wide));
         let kind = if wide {
             vk::IndexType::UINT32
         } else {

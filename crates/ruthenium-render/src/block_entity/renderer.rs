@@ -109,12 +109,13 @@ pub const MODEL_VERTEX: VertexInput = VertexInput {
 };
 
 /// Where the models' push constants are, in bytes: four words the vertex stage reads, then
-/// the fog as the terrain's fragments read it (its colour and its lines).
-/// `model_frag.glsl` declares the same block.
+/// the fog as the terrain's fragments read it (its colour and its lines), then the
+/// camera's view-projection matrix so vertex stages do not chase FrameWords per vertex.
 pub(crate) const PUSH_FOG_COLOUR: usize = 16;
 pub(crate) const PUSH_FOG_ENVIRONMENTAL: usize = 32;
 pub(crate) const PUSH_FOG_RENDER_DISTANCE: usize = 40;
-pub(crate) const MODEL_PUSH_BYTES: usize = 48;
+pub(crate) const PUSH_VIEW_PROJECTION: usize = 48;
+pub(crate) const MODEL_PUSH_BYTES: usize = 112;
 
 /// Block entities as far as this from the camera are drawn, in blocks.
 const VIEW_DISTANCE: f64 = 64.0;
@@ -1971,8 +1972,9 @@ pub(crate) struct BlockEntityRenderer {
     names: HashMap<i32, Named>,
     name_runs: Vec<NameRun>,
     /// What [`Self::draw`] leaves for [`Self::draw_over`]: the names seen through walls,
-    /// as their draw's push constants and how many glyphs there are.
-    over: Option<([u8; MODEL_PUSH_BYTES], u32)>,
+    /// as their draw's base push constants, base glyph word offset and per-page runs
+    /// `(texture_index, first_glyph_index, glyph_count)`.
+    over: Option<([u8; MODEL_PUSH_BYTES], u32, Vec<(u32, u32, u32)>)>,
     equipment: EquipmentSet,
     /// The pictures of trims and the palettes, as the pack has them.
     trim_bases: HashMap<String, (SkyImage, Option<String>)>,
@@ -2049,7 +2051,7 @@ pub(crate) struct BlockEntityRenderer {
     display_texts: Vec<DisplayTextRun>,
     /// The text displays' texts as last laid out, by their entities' ids.
     display_laid: HashMap<i32, LaidDisplayText>,
-    over_displays: Option<([u8; MODEL_PUSH_BYTES], u32)>,
+    over_displays: Option<([u8; MODEL_PUSH_BYTES], u32, Vec<(u32, u32, u32)>)>,
     /// The boats' water patches, drawn apart.
     water_mask: Option<WaterMask>,
     /// The player's own hands, which are drawn over the whole world: their parts, and
@@ -3672,6 +3674,11 @@ impl BlockEntityRenderer {
         if !self.activation.is_empty() {
             self.activation_view = Some(*eye);
         }
+    }
+
+    /// Whether the player's own hand or first-person fire has anything to draw this frame.
+    pub fn has_hand(&self) -> bool {
+        !self.hand.is_empty() || !self.hand_fire.is_empty()
     }
 
     /// Whether a totem's pop has something to draw this frame.
@@ -5342,7 +5349,7 @@ impl BlockEntityRenderer {
                 {
                     write_lit_quad(record, q);
                 }
-                let push = model_push([world, matrix, first, 1], &Fog::NONE);
+                let push = model_push([world, matrix, first, 1], &Fog::NONE, &view.view_projection);
                 // SAFETY: push constants match lit_quad.vert and records were written above.
                 unsafe {
                     pass.draw(
@@ -5683,16 +5690,20 @@ impl BlockEntityRenderer {
     /// # Safety
     /// As [`Self::draw`], which has run for this frame with the same `pass`.
     pub unsafe fn draw_over(&mut self, pass: &mut Pass<'_>) {
-        if let Some((push, glyphs)) = self.over.take() {
-            // SAFETY: the push constants are sign_vert.glsl's and point at the records
-            // `draw_names` wrote into this frame's data, whose pages have arrived.
-            unsafe { pass.draw(PipelineId::NameTagSheer.index(), &push, 6, glyphs) };
-            self.stats.draws += 1;
-        }
-        if let Some((push, glyphs)) = self.over_displays.take() {
-            // SAFETY: same as `over`, written by `draw_display_texts`.
-            unsafe { pass.draw(PipelineId::NameTagSheer.index(), &push, 6, glyphs) };
-            self.stats.draws += 1;
+        for deferred in [self.over.take(), self.over_displays.take()] {
+            let Some((mut push, base_first, runs)) = deferred else {
+                continue;
+            };
+            let words = GLYPH.words();
+            for (tex, start, count) in runs {
+                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                push[8..12].copy_from_slice(&(base_first + start * words).to_ne_bytes());
+                // SAFETY: the push constants are sign_vert.glsl's and point at the records
+                // `draw_names` / `draw_display_texts` wrote into this frame's data, whose
+                // pages have arrived.
+                unsafe { pass.draw(PipelineId::NameTagSheer.index(), &push, 6, count) };
+                self.stats.draws += 1;
+            }
         }
     }
 
@@ -5747,7 +5758,8 @@ impl BlockEntityRenderer {
             // Shadows may come without any part (a text display's): they are drawn alone.
             if !self.shadows.is_empty()
                 && let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap)
-                && let Some((push, pieces)) = self.write_shadows(frame_data, [world, matrix], fog)
+                && let Some((push, pieces)) =
+                    self.write_shadows(frame_data, [world, matrix], fog, &view.view_projection)
             {
                 // SAFETY: the push constants are model.vert's and point at the shadows'
                 // records, written just above.
@@ -5831,17 +5843,82 @@ impl BlockEntityRenderer {
             self.stats.overflowed += count as u64;
             return;
         };
-        for (key, record) in drawn[..count]
+        const LIGHT_FLASH: u32 = 1 << 16;
+        struct BatchRun {
+            batch: (u64, u64),
+            start: usize,
+            count: usize,
+            layer: u8,
+            source: u32,
+            first_quad: u32,
+            quads: u32,
+            first_tex: u32,
+            same_tex: bool,
+            has_special: bool,
+            glint_tex: Option<u32>,
+            mixed_glint: bool,
+        }
+        // Build per-batch metadata in the same pass as `write_part` while each
+        // `Instance` is already in L1 cache (avoids a second pass over thousands of
+        // instances in crowded scenes).
+        let mut batch_runs: Vec<BatchRun> = Vec::with_capacity(128);
+        let glint_tex_of = |g: Glint| -> Option<u32> {
+            let n = g.record()?;
+            (glints[n] != 0)
+                .then(|| self.glint_pictures[GLINTS[n].0].map(TextureId::index))
+                .flatten()
+        };
+        for (idx, (key, record)) in drawn[..count]
             .iter()
             .zip(bytes.as_chunks_mut::<PART_BYTES>().0)
+            .enumerate()
         {
-            write_part(record, &self.instances[key.part()], glints);
+            let inst = &self.instances[key.part()];
+            write_part(record, inst, glints);
+            let layer = key.layer();
+            if layer >= WATER_MASK {
+                continue;
+            }
+            let tex = inst.texture.index();
+            let special = inst.hurt
+                || (inst.light & LIGHT_FLASH) != 0
+                || matches!(inst.glint, Glint::Scroll(..));
+            let gt = glint_tex_of(inst.glint);
+            if let Some(last) = batch_runs.last_mut()
+                && last.batch == key.batch
+            {
+                last.count += 1;
+                if tex != last.first_tex {
+                    last.same_tex = false;
+                }
+                last.has_special |= special;
+                match (last.glint_tex, gt) {
+                    (None, Some(t)) => last.glint_tex = Some(t),
+                    (Some(a), Some(b)) if a != b => last.mixed_glint = true,
+                    _ => {}
+                }
+            } else {
+                batch_runs.push(BatchRun {
+                    batch: key.batch,
+                    start: idx,
+                    count: 1,
+                    layer,
+                    source: key.source(),
+                    first_quad: key.first_quad(),
+                    quads: inst.quads,
+                    first_tex: tex,
+                    same_tex: true,
+                    has_special: special,
+                    glint_tex: gt,
+                    mixed_glint: false,
+                });
+            }
         }
-        let push = model_push([world, matrix, first, lights], fog);
+        let push = model_push([world, matrix, first, lights], fog, &view.view_projection);
         self.stats.parts = count as u32;
         // Shadows lie under what is seen through: they are drawn before the skins.
-        let shadows = self.write_shadows(frame_data, [world, matrix], fog);
-        let before_skins = drawn[..count].partition_point(|k| k.layer() < SKIN);
+        let shadows = self.write_shadows(frame_data, [world, matrix], fog, &view.view_projection);
+        let before_skins = batch_runs.partition_point(|r| r.layer < SKIN);
         let mut shadows_at = shadows.map(|s| (before_skins, s));
         // The water patches come last, and wait for their own time.
         let masks = drawn[..count].partition_point(|k| k.layer() < WATER_MASK);
@@ -5862,8 +5939,10 @@ impl BlockEntityRenderer {
                 runs,
             }
         });
-        let count = masks;
-        let mut pushed = false;
+        let mut last_words: Option<[u32; 4]> = None;
+        let general_words = [world, matrix, first, lights];
+        let mut fast_push = push;
+        let lights_lm = (lights & 0xFFFF) | ((lightmap.index() & 0xFFFF) << 16);
         // Worn armour has its fronts drawn first and then its backs. A back is nearly
         // always behind a front of its own piece: drawn after it, the depth test leaves
         // it out before it costs a fragment, where in its place among a box's faces it
@@ -5874,13 +5953,13 @@ impl BlockEntityRenderer {
         // that is seen from both sides: where a front and a back of two parts lie in
         // one plane, as a minecart's boards do, the later drawn shows, and vanilla's
         // order is the parts'.)
-        let armour = drawn[..count].partition_point(|k| k.layer() < ARMOUR)
-            ..drawn[..count].partition_point(|k| k.layer() <= ARMOUR);
+        let armour = batch_runs.partition_point(|r| r.layer < ARMOUR)
+            ..batch_runs.partition_point(|r| r.layer <= ARMOUR);
         let stretches = [
             (0..armour.start, None),
             (armour.clone(), Some(PipelineId::ModelCutout)),
             (armour.clone(), Some(PipelineId::ModelCutoutBacks)),
-            (armour.end..count, None),
+            (armour.end..batch_runs.len(), None),
         ];
         // SAFETY: the push constants are model.vert's and the records they point at were
         // written just above; the vertices' copy can be read (`ready`), every draw reads
@@ -5891,24 +5970,66 @@ impl BlockEntityRenderer {
             // The vertices bound: none yet.
             let mut bound = u32::MAX;
             for (stretch, side) in stretches {
-                let mut at = stretch.start;
-                while at < stretch.end {
-                    if let Some((_, (shadow_push, pieces))) = shadows_at.take_if(|s| s.0 == at) {
+                for run_idx in stretch {
+                    if let Some((_, (shadow_push, pieces))) =
+                        shadows_at.take_if(|s| s.0 == run_idx)
+                    {
                         pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
                         self.stats.draws += 1;
-                        pushed = false;
+                        last_words = None;
                     }
-                    let key = drawn[at];
-                    let (layer, source, first_quad) = (key.layer(), key.source(), key.first_quad());
-                    let quads = self.instances[key.part()].quads;
-                    let run = drawn[at..stretch.end]
-                        .iter()
-                        .take_while(|k| k.batch == key.batch)
-                        .count();
-                    let pipeline = side.unwrap_or(LAYERS[usize::from(layer)]);
-                    if source != bound {
+                    let r = &batch_runs[run_idx];
+                    let base_pipeline = side.unwrap_or(LAYERS[usize::from(r.layer)]);
+                    let (pipeline, draw_words) = if !r.has_special {
+                        match (base_pipeline, r.same_tex, r.glint_tex, r.mixed_glint) {
+                            (PipelineId::ModelSolid, true, None, _) => (
+                                PipelineId::ModelSolidPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutout, true, None, _) => (
+                                PipelineId::ModelCutoutPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutBacks, true, None, _) => (
+                                PipelineId::ModelCutoutBacksPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutout, true, Some(gt), false) => (
+                                PipelineId::ModelCutoutGlint,
+                                [gt, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutBacks, true, Some(gt), false) => (
+                                PipelineId::ModelCutoutBacksGlint,
+                                [gt, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutFaces, true, None, _) => (
+                                PipelineId::ModelCutoutFacesPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelCutoutFaces, false, None, _) => (
+                                PipelineId::ModelCutoutFacesMixedPlain,
+                                [0, 0, first, lights_lm],
+                            ),
+                            (PipelineId::ModelTranslucent, true, None, _) => (
+                                PipelineId::ModelTranslucentUniformPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            (PipelineId::ModelTranslucent, false, None, _) => (
+                                PipelineId::ModelTranslucentPlain,
+                                [0, 0, first, lights_lm],
+                            ),
+                            (PipelineId::ModelTranslucentFront, true, None, _) => (
+                                PipelineId::ModelTranslucentFrontPlain,
+                                [0, r.first_tex, first, lights_lm],
+                            ),
+                            _ => (base_pipeline, general_words),
+                        }
+                    } else {
+                        (base_pipeline, general_words)
+                    };
+                    if r.source != bound {
                         // An item's model is ready, or it was not gathered.
-                        let from = match source.checked_sub(1) {
+                        let from = match r.source.checked_sub(1) {
                             None => Some(vertices),
                             Some(mesh) => match self.item_ranges.get(&mesh) {
                                 Some(ItemRange::Ready(handle)) => self
@@ -5919,33 +6040,42 @@ impl BlockEntityRenderer {
                             },
                         };
                         let Some((buffer, offset)) = from else {
-                            at += run;
                             continue;
                         };
                         pass.bind_vertex_buffer(buffer, offset);
-                        bound = source;
+                        bound = r.source;
                     }
                     // Chunk draws to the shared quad index buffer's capacity (16 384
                     // quads) so a large model can never read out of bounds of the index
                     // buffer.
                     const QUADS_PER_DRAW: u32 = 1 << 14;
                     let mut done = 0u32;
-                    while done < quads {
-                        let piece = (quads - done).min(QUADS_PER_DRAW);
+                    while done < r.quads {
+                        let piece = (r.quads - done).min(QUADS_PER_DRAW);
+                        let push_bytes: &[u8] = if last_words == Some(draw_words) {
+                            &[]
+                        } else if draw_words == general_words {
+                            last_words = Some(draw_words);
+                            &push
+                        } else {
+                            for (i, w) in draw_words.into_iter().enumerate() {
+                                fast_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+                            }
+                            last_words = Some(draw_words);
+                            &fast_push
+                        };
                         pass.draw_indexed_instances(
                             pipeline.index(),
-                            if pushed { &[] } else { &push },
+                            push_bytes,
                             piece * 6,
                             0,
-                            ((first_quad + done) * 4) as i32,
-                            at as u32,
-                            run as u32,
+                            ((r.first_quad + done) * 4) as i32,
+                            r.start as u32,
+                            r.count as u32,
                         );
-                        pushed = true;
                         self.stats.draws += 1;
                         done += piece;
                     }
-                    at += run;
                 }
             }
             // (Nothing but what is solid was drawn.)
@@ -5999,7 +6129,7 @@ impl BlockEntityRenderer {
             {
                 write_lit_quad(record, q);
             }
-            let push = model_push([world, matrix, first, 1], fog);
+            let push = model_push([world, matrix, first, 1], fog, &view.view_projection);
             // SAFETY: push constants match lit_quad.vert and records were written above.
             unsafe { pass.draw(pipeline.index(), &push, 6, count as u32) };
             self.stats.draws += 1;
@@ -6051,7 +6181,7 @@ impl BlockEntityRenderer {
             };
             write_lit_quad(record, &q);
         }
-        let push = model_push([world, matrix, first, 1], fog);
+        let push = model_push([world, matrix, first, 1], fog, &view.view_projection);
         // SAFETY: push constants match lightning.vert and records were written above.
         unsafe { pass.draw(PipelineId::Lightning.index(), &push, 6, count as u32) };
         self.stats.draws += 1;
@@ -6095,7 +6225,11 @@ impl BlockEntityRenderer {
             write_world_line(record, line);
         }
         let mut push = [0u8; MODEL_PUSH_BYTES + 8];
-        push[..MODEL_PUSH_BYTES].copy_from_slice(&model_push([world, matrix, first, 1], fog));
+        push[..MODEL_PUSH_BYTES].copy_from_slice(&model_push(
+            [world, matrix, first, 1],
+            fog,
+            &view.view_projection,
+        ));
         push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&screen[0].to_ne_bytes());
         push[MODEL_PUSH_BYTES + 4..MODEL_PUSH_BYTES + 8].copy_from_slice(&screen[1].to_ne_bytes());
         // SAFETY: push constants match outline.vert/outline.frag and records were written above.
@@ -6120,7 +6254,7 @@ impl BlockEntityRenderer {
             return;
         }
         self.display_texts.sort_by(|a, b| b.away.total_cmp(&a.away));
-        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
             return;
         };
         for see_through in [false, true] {
@@ -6169,22 +6303,32 @@ impl BlockEntityRenderer {
                 .0
                 .iter_mut();
             let page = |g: &[u32; GLYPH_WORDS]| textures[g[GLYPH_PAGE] as usize];
+            let mut tex_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(2);
+            let mut glyph_idx = 0u32;
             for (n, &idx) in runs.iter().enumerate() {
                 for g in self.display_texts[idx].glyphs.iter() {
                     if let Some(record) = out.next() {
-                        write_glyph(record, g, page(g), n as u32);
+                        let tex = page(g);
+                        write_glyph(record, g, tex, n as u32);
+                        push_glyph_tex_run(&mut tex_runs, tex, glyph_idx);
+                        glyph_idx += 1;
                     }
                 }
             }
-            let push = model_push([world, matrix, first, signs], fog);
+            let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
             if see_through {
-                self.over_displays = Some((push, total_glyphs as u32));
+                self.over_displays = Some((push, first, tex_runs));
             } else {
-                // SAFETY: push constants match sign_text.vert and records were written above.
-                unsafe {
-                    pass.draw(PipelineId::NameTag.index(), &push, 6, total_glyphs as u32);
+                let words = GLYPH.words();
+                for (tex, start, count) in tex_runs {
+                    push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                    push[8..12].copy_from_slice(&(first + start * words).to_ne_bytes());
+                    // SAFETY: push constants match sign_text.vert and records were written above.
+                    unsafe {
+                        pass.draw(PipelineId::NameTag.index(), &push, 6, count);
+                    }
+                    self.stats.draws += 1;
                 }
-                self.stats.draws += 1;
             }
         }
     }
@@ -6196,6 +6340,7 @@ impl BlockEntityRenderer {
         frame_data: &mut FrameData,
         [world, matrix]: [u32; 2],
         fog: &Fog,
+        view_projection: &[f32; 16],
     ) -> Option<([u8; MODEL_PUSH_BYTES], u32)> {
         let picture = self.shadow_picture?;
         let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
@@ -6214,7 +6359,7 @@ impl BlockEntityRenderer {
             write_shadow(record, s);
         }
         self.stats.shadows = count as u32;
-        let push = model_push([world, matrix, first, picture.index()], fog);
+        let push = model_push([world, matrix, first, picture.index()], fog, view_projection);
         Some((push, count as u32))
     }
 
@@ -6277,7 +6422,7 @@ impl BlockEntityRenderer {
                 seen_through += 1;
             }
         }
-        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
             return;
         };
         let records = (kept + seen_through) as u32;
@@ -6308,6 +6453,8 @@ impl BlockEntityRenderer {
         let mut out = bytes.as_chunks_mut::<GLYPH_RECORD_BYTES>().0.iter_mut();
         let page =
             |glyph: &[u32; GLYPH_WORDS]| textures[glyph[GLYPH.offset("texture") as usize] as usize];
+        let mut here_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(2);
+        let mut here_idx = 0u32;
         for (n, run) in self.name_runs.iter().enumerate() {
             let Some(g) = self
                 .names
@@ -6318,9 +6465,14 @@ impl BlockEntityRenderer {
             };
             let glyphs = if run.discrete { &g.sheer } else { &g.solid };
             for (glyph, record) in glyphs.iter().zip(&mut out) {
-                write_glyph(record, glyph, page(glyph), n as u32);
+                let tex = page(glyph);
+                write_glyph(record, glyph, tex, n as u32);
+                push_glyph_tex_run(&mut here_runs, tex, here_idx);
+                here_idx += 1;
             }
         }
+        let mut over_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(2);
+        let mut over_idx = 0u32;
         let seen_through = self.name_runs.iter().filter(|r| !r.discrete);
         for (number, run) in (kept as u32..).zip(seen_through) {
             let Some(g) = self
@@ -6331,29 +6483,38 @@ impl BlockEntityRenderer {
                 continue;
             };
             for (glyph, record) in g.sheer.iter().zip(&mut out) {
-                write_glyph(record, glyph, page(glyph), number);
+                let tex = page(glyph);
+                write_glyph(record, glyph, tex, number);
+                push_glyph_tex_run(&mut over_runs, tex, over_idx);
+                over_idx += 1;
             }
         }
         self.stats.names = kept as u32;
         self.stats.glyphs += (here + over) as u32;
-        if here > 0 {
-            let push = model_push([world, matrix, first, signs], fog);
-            // SAFETY: the push constants are sign_vert.glsl's, the records they point at
-            // were written just above, and the pages they name have arrived
-            // (`add_name`).
-            unsafe { pass.draw(PipelineId::NameTag.index(), &push, 6, here as u32) };
-            self.stats.draws += 1;
+        let words = GLYPH.words();
+        if !here_runs.is_empty() {
+            let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
+            for (tex, start, count) in here_runs {
+                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                push[8..12].copy_from_slice(&(first + start * words).to_ne_bytes());
+                // SAFETY: the push constants are sign_vert.glsl's, the records they point at
+                // were written just above, and the pages they name have arrived
+                // (`add_name`).
+                unsafe { pass.draw(PipelineId::NameTag.index(), &push, 6, count) };
+                self.stats.draws += 1;
+            }
         }
-        if over > 0 {
+        if !over_runs.is_empty() {
             // No fog lies over what is seen through everything.
             let clear = Fog {
                 colour: [0.0; 4],
                 ..*fog
             };
-            let first = first + here as u32 * GLYPH.words();
+            let over_first = first + here as u32 * words;
             self.over = Some((
-                model_push([world, matrix, first, signs], &clear),
-                over as u32,
+                model_push([world, 0, over_first, signs], &clear, &view.view_projection),
+                over_first,
+                over_runs,
             ));
         }
     }
@@ -6381,7 +6542,7 @@ impl BlockEntityRenderer {
             .saturating_sub(self.runs.len() as u64 * u64::from(SIGN.bytes()))
             .min(GLYPH_BYTES)
             / record;
-        let Some((world, matrix)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
+        let Some((world, _)) = write_world(frame_data, view, [1.0; 2], lightmap) else {
             return;
         };
         let (mut kept, mut glyphs) = (0, 0u64);
@@ -6418,33 +6579,61 @@ impl BlockEntityRenderer {
         };
         let textures = self.pages.textures();
         let mut records = bytes.as_chunks_mut::<GLYPH_RECORD_BYTES>().0.iter_mut();
+        let mut tex_runs: Vec<(u32, u32, u32)> = Vec::with_capacity(2);
+        let mut glyph_idx = 0u32;
         for (n, run) in self.runs.iter().enumerate() {
             let side = self.side(run).map_or(&[][..], |s| &s.glyphs);
             for (glyph, out) in side.iter().zip(&mut records) {
-                write_glyph(out, glyph, textures[glyph[GLYPH_PAGE] as usize], n as u32);
+                let tex = textures[glyph[GLYPH_PAGE] as usize];
+                write_glyph(out, glyph, tex, n as u32);
+                push_glyph_tex_run(&mut tex_runs, tex, glyph_idx);
+                glyph_idx += 1;
             }
         }
         self.stats.texts = kept as u32;
         self.stats.glyphs = glyphs as u32;
         // The text lies over the outlines: it is drawn nearer.
-        for (pipeline, instances) in [
-            (PipelineId::SignOutline, outlined as u32 * 8),
-            (PipelineId::SignText, glyphs as u32),
-        ] {
-            if instances == 0 {
-                continue;
+        let mut push = model_push([world, 0, first, signs], fog, &view.view_projection);
+        if outlined > 0 {
+            let outlined_u32 = outlined as u32;
+            for &(tex, start, count) in &tex_runs {
+                if start >= outlined_u32 {
+                    break;
+                }
+                let take = count.min(outlined_u32 - start);
+                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                push[8..12].copy_from_slice(&(first + start * words).to_ne_bytes());
+                // SAFETY: the push constants are sign_vert.glsl's, the records they point at
+                // were written just above (an outline's glyph eight times over, the first
+                // `outlined` of them), and the pages they name have arrived (`add_sign`).
+                unsafe { pass.draw(PipelineId::SignOutline.index(), &push, 6, take * 8) };
+                self.stats.draws += 1;
             }
-            let push = model_push([world, matrix, first, signs], fog);
-            // SAFETY: the push constants are sign_vert.glsl's, the records they point at
-            // were written just above (an outline's glyph eight times over, the first
-            // `outlined` of them), and the pages they name have arrived (`add_sign`).
-            unsafe { pass.draw(pipeline.index(), &push, 6, instances) };
+        }
+        for &(tex, start, count) in &tex_runs {
+            push[4..8].copy_from_slice(&tex.to_ne_bytes());
+            push[8..12].copy_from_slice(&(first + start * words).to_ne_bytes());
+            // SAFETY: same as above.
+            unsafe { pass.draw(PipelineId::SignText.index(), &push, 6, count) };
             self.stats.draws += 1;
         }
     }
 
     fn side(&self, run: &SignRun) -> Option<&Side> {
         self.signs.get(&run.pos)?.sides[usize::from(run.back)].as_deref()
+    }
+}
+
+/// Appends glyph `index` with font page `tex` into a run list of consecutive same-texture
+/// glyphs so `sign_vert.glsl` and `sign_text.frag` read a uniform texture per draw.
+fn push_glyph_tex_run(runs: &mut Vec<(u32, u32, u32)>, tex: u32, index: u32) {
+    if let Some(last) = runs.last_mut()
+        && last.0 == tex
+        && last.1 + last.2 == index
+    {
+        last.2 += 1;
+    } else {
+        runs.push((tex, index, 1));
     }
 }
 
@@ -6692,8 +6881,12 @@ fn write_part(bytes: &mut [u8], i: &Instance, glints: [u32; GLINTS.len()]) {
 }
 
 /// The push constants of a frame's models, or of its signs' text: the four words the
-/// vertex stage reads, and the fog.
-pub(crate) fn model_push(words: [u32; 4], fog: &Fog) -> [u8; MODEL_PUSH_BYTES] {
+/// vertex stage reads, the fog, and the camera's view-projection matrix.
+pub(crate) fn model_push(
+    words: [u32; 4],
+    fog: &Fog,
+    view_projection: &[f32; 16],
+) -> [u8; MODEL_PUSH_BYTES] {
     let mut push = [0u8; MODEL_PUSH_BYTES];
     let mut put = |at: usize, word: [u8; 4]| push[at..at + 4].copy_from_slice(&word);
     for (i, word) in words.into_iter().enumerate() {
@@ -6712,6 +6905,9 @@ pub(crate) fn model_push(words: [u32; 4], fog: &Fog) -> [u8; MODEL_PUSH_BYTES] {
             PUSH_FOG_RENDER_DISTANCE + i * 4,
             render_distance[i].to_ne_bytes(),
         );
+    }
+    for (i, c) in view_projection.iter().enumerate() {
+        put(PUSH_VIEW_PROJECTION + i * 4, c.to_ne_bytes());
     }
     push
 }
@@ -6780,7 +6976,8 @@ mod tests {
             render_distance: [6.0, 8.0],
             sky_end: 0.0,
         };
-        let push = model_push([1, 2, 3, 4], &fog);
+        let vp = [0.0f32; 16];
+        let push = model_push([1, 2, 3, 4], &fog, &vp);
         let float = |at: usize| f32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
         assert_eq!(push[12..16], 4u32.to_ne_bytes());
         assert_eq!(
@@ -6791,7 +6988,7 @@ mod tests {
         assert_eq!([float(32), float(36)], [1.0, -4.0]);
         assert_eq!([float(40), float(44)], [0.5, -3.0]);
         // No fog leaves every pixel as it is.
-        let none = model_push([0; 4], &Fog::NONE);
+        let none = model_push([0; 4], &Fog::NONE, &vp);
         assert!(none[32..48].iter().all(|&b| b == 0));
     }
 

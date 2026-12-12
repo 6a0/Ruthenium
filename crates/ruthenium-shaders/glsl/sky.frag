@@ -51,7 +51,7 @@ void main() {
     }
     vec4 own = v_color;
     if (kind == SKY_TEXTURED) {
-        own *= sample_texture(pc.texture, pc.sampler_id, v_uv);
+        own *= sample_texture_uniform(pc.texture, pc.sampler_id, v_uv);
     }
     if (own.a == 0.0) {
         discard;

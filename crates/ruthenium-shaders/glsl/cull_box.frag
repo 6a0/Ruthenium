@@ -15,5 +15,8 @@ layout(set = CULL_SET, binding = 0, std430) buffer Results {
 };
 
 void main() {
-    results[pc.results + v_section] = 1u;
+    uint at = pc.results + v_section;
+    if (results[at] == 0u) {
+        results[at] = 1u;
+    }
 }

@@ -531,7 +531,7 @@ impl BlockMarks {
                         unsafe {
                             pass.draw(
                                 PipelineId::Crack.index(),
-                                &model_push(words, fog),
+                                &model_push(words, fog, &view.view_projection),
                                 6,
                                 run as u32,
                             );
@@ -543,8 +543,11 @@ impl BlockMarks {
         }
         let push = |first: u32| {
             let mut push = [0u8; MODEL_PUSH_BYTES + 8];
-            push[..MODEL_PUSH_BYTES]
-                .copy_from_slice(&model_push([records.0, records.1, first, 1], fog));
+            push[..MODEL_PUSH_BYTES].copy_from_slice(&model_push(
+                [records.0, records.1, first, 1],
+                fog,
+                &view.view_projection,
+            ));
             push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&size[0].to_ne_bytes());
             push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
             push
@@ -644,8 +647,11 @@ impl BlockMarks {
             // Without fog (`FogMode.NONE`), depth-tested and written: the coloured
             // axes come after the black ones at the same depth, which the test keeps.
             let mut push = [0u8; MODEL_PUSH_BYTES + 8];
-            push[..MODEL_PUSH_BYTES]
-                .copy_from_slice(&model_push([records.0, records.1, first, 1], &Fog::NONE));
+            push[..MODEL_PUSH_BYTES].copy_from_slice(&model_push(
+                [records.0, records.1, first, 1],
+                &Fog::NONE,
+                &view.view_projection,
+            ));
             push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4].copy_from_slice(&size[0].to_ne_bytes());
             push[MODEL_PUSH_BYTES + 4..].copy_from_slice(&size[1].to_ne_bytes());
             // SAFETY: the push constants are outline.vert's and the records they point
