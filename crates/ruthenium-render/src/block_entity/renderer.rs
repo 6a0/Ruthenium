@@ -15,8 +15,9 @@ use ruthenium_assets::item::{
 };
 use ruthenium_data::v26_3::registries::{DataComponentType, Item as ItemRegistry};
 use ruthenium_gpu::{
-    Arrival, BufferPool, Error, FrameData, Gpu, Pass, PoolConfig, RangeHandle, TextureDesc,
-    TextureId, TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput, vk,
+    Arrival, BufferPool, Error, FrameData, Gpu, MAX_INDIRECT_DRAWS, Pass, PoolConfig, RangeHandle,
+    TextureDesc, TextureId, TextureTable, UploadRing, UploadTicket, VertexAttribute, VertexInput,
+    vk,
 };
 use ruthenium_protocol::item::{Component, ItemStack};
 use ruthenium_protocol::nbt;
@@ -338,8 +339,17 @@ enum ItemRange {
     Wanted,
     /// Placed, and not copied yet.
     Placed(RangeHandle),
-    Copied(RangeHandle, UploadTicket),
-    Ready(RangeHandle),
+    Copied {
+        handle: RangeHandle,
+        buffer: vk::Buffer,
+        base_vertex: i32,
+        ticket: UploadTicket,
+    },
+    Ready {
+        handle: RangeHandle,
+        buffer: vk::Buffer,
+        base_vertex: i32,
+    },
     /// There was no room for it.
     Failed,
 }
@@ -1006,23 +1016,52 @@ fn batch_first_quad(batch: (u64, u64)) -> u32 {
     batch.1 as u32
 }
 
-/// Hashes a draw's batch: fast, for keys that are few and far apart.
+/// Fast non-cryptographic hasher for internal per-frame maps (batches, entity/item ids,
+/// equipment keys).
 #[derive(Default)]
 struct BatchHasher(u64);
 
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<BatchHasher>>;
+
 impl std::hash::Hasher for BatchHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         // (The table goes by the low bits and the high ones, which the product mixes least
         // and most.)
         self.0.rotate_left(26)
     }
 
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u64(u64::from(*b));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_ne_bytes(*chunk));
+        }
+        if !rest.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rest.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.write_u64(tail ^ (rest.len() as u64));
         }
     }
 
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.write_u64(v as u32 as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    #[inline]
     fn write_u64(&mut self, v: u64) {
         self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
@@ -1592,6 +1631,8 @@ struct NameRun {
     id: i32,
     /// 0: the name; 1: what stands below it.
     line: usize,
+    solid_len: u32,
+    sheer_len: u32,
     transform: Affine,
     /// Block and sky light, 0 to 15.
     light: (u8, u8),
@@ -1968,7 +2009,7 @@ pub(crate) struct BlockEntityRenderer {
     signs: HashMap<[i32; 3], Sign>,
     heads: HashMap<[i32; 3], Head>,
     skins: Skins,
-    names: HashMap<i32, Named>,
+    names: FastMap<i32, Named>,
     name_runs: Vec<NameRun>,
     /// What [`Self::draw`] leaves for [`Self::draw_over`]: the names seen through walls,
     /// as their draw's base push constants, base glyph word offset and per-page runs
@@ -1985,10 +2026,10 @@ pub(crate) struct BlockEntityRenderer {
     trim_colouring: Option<Colouring<TrimKey>>,
     /// The pictures of each equipment asset's layers, on the body and on the legs, once
     /// it has been worn.
-    worn_pictures: [HashMap<String, Vec<Option<TextureId>>>; 2],
+    worn_pictures: [FastMap<String, Vec<Option<TextureId>>>; 2],
     /// Which picture a trim has on an armour (by where the two are, and whether on the
     /// legs), if it has one. The trim is kept, so that nothing else comes to be there.
-    trim_keys: HashMap<TrimPlace, (Arc<Trim>, Option<TrimKey>)>,
+    trim_keys: FastMap<TrimPlace, (Arc<Trim>, Option<TrimKey>)>,
     /// What a worn thing is drawn with, while it is being added.
     worn: Vec<(TextureId, u32)>,
     glint_pictures: [Option<TextureId>; 2],
@@ -2007,13 +2048,13 @@ pub(crate) struct BlockEntityRenderer {
     painting_atlas_waiting: Option<SkyImage>,
     /// The vertices of the items' models that have been held, and where each is.
     item_pool: BufferPool,
-    item_ranges: HashMap<u32, ItemRange>,
+    item_ranges: FastMap<u32, ItemRange>,
     items_wanted: Vec<u32>,
     /// Blocks' models made into items' (primed TNT, falling blocks), by the number they
     /// are kept under among the items' models; and those numbers by the parts they are
     /// made of.
-    block_meshes: HashMap<u32, Arc<ItemMesh>>,
-    block_mesh_ids: HashMap<u64, u32>,
+    block_meshes: FastMap<u32, Arc<ItemMesh>>,
+    block_mesh_ids: FastMap<u64, u32>,
     shadow_picture: Option<TextureId>,
     show_shadows: bool,
     /// Whether enchanting tables' books are drawn (`--table-book`).
@@ -2037,6 +2078,10 @@ pub(crate) struct BlockEntityRenderer {
     drawn: Vec<u32>,
     draw_order: DrawOrder,
     batch_runs: Vec<BatchRun>,
+    /// Whether the GPU supports `multi_draw_indirect && draw_indirect_first_instance`.
+    indirect: bool,
+    /// Scratch indirect draw commands (`VkDrawIndexedIndirectCommand`, 5 × u32) for `draw_models_in`.
+    indirect_cmds: Vec<[u32; 5]>,
     /// Visible players sorted nearest-first in `gather_players` so Early-Z rejects
     /// occluded players behind nearer ones: `(away, entity_idx, partial, here)`.
     player_order: Vec<(f64, usize, f32, [f64; 3])>,
@@ -2241,6 +2286,8 @@ impl BlockEntityRenderer {
             Some(p) => (p.sprites, p.missing, Some(p.atlas)),
             None => (HashMap::new(), [0.0, 0.0, 1.0, 1.0], None),
         };
+        let opt = gpu.caps().optional;
+        let indirect = opt.multi_draw_indirect && opt.draw_indirect_first_instance;
         Ok(BlockEntityRenderer {
             pool,
             range,
@@ -2262,7 +2309,7 @@ impl BlockEntityRenderer {
             signs: HashMap::new(),
             heads: HashMap::new(),
             skins: Skins::new(std::array::from_fn(|i| ids.get(&default_path(i)).copied())),
-            names: HashMap::new(),
+            names: FastMap::default(),
             name_runs: Vec::new(),
             over: None,
             equipment: assets.equipment,
@@ -2278,8 +2325,8 @@ impl BlockEntityRenderer {
                 .collect(),
             trims: TrimCache::default(),
             trim_colouring: None,
-            worn_pictures: [HashMap::new(), HashMap::new()],
-            trim_keys: HashMap::new(),
+            worn_pictures: [FastMap::default(), FastMap::default()],
+            trim_keys: FastMap::default(),
             worn: Vec::new(),
             glint_pictures,
             started: std::time::Instant::now(),
@@ -2293,10 +2340,10 @@ impl BlockEntityRenderer {
             painting_atlas: None,
             painting_atlas_waiting,
             item_pool,
-            item_ranges: HashMap::new(),
+            item_ranges: FastMap::default(),
             items_wanted: Vec::new(),
-            block_meshes: HashMap::new(),
-            block_mesh_ids: HashMap::new(),
+            block_meshes: FastMap::default(),
+            block_mesh_ids: FastMap::default(),
             shadow_picture,
             show_shadows: true,
             enchant_book_shown: true,
@@ -2313,6 +2360,8 @@ impl BlockEntityRenderer {
             drawn: Vec::new(),
             draw_order: DrawOrder::default(),
             batch_runs: Vec::new(),
+            indirect,
+            indirect_cmds: Vec::new(),
             player_order: Vec::new(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -2508,10 +2557,14 @@ impl BlockEntityRenderer {
         let users = ruthenium_gpu::Users::until_frame(frame);
         for (_, r) in self.item_ranges.drain() {
             match r {
-                ItemRange::Placed(h) | ItemRange::Ready(h) => {
+                ItemRange::Placed(h) | ItemRange::Ready { handle: h, .. } => {
                     self.item_pool.retire(h, users);
                 }
-                ItemRange::Copied(h, t) => {
+                ItemRange::Copied {
+                    handle: h,
+                    ticket: t,
+                    ..
+                } => {
                     self.item_pool.retire(h, users.and(uploads.users_of(t)));
                 }
                 ItemRange::Wanted | ItemRange::Failed => {}
@@ -2704,23 +2757,34 @@ impl BlockEntityRenderer {
                 continue;
             };
             let bytes = item_vertices(model);
+            // Pad by up to 16 bytes so the vertex start can be aligned to the 24-byte
+            // `MODEL_VERTEX` stride (with 8-byte pool granule), letting all items on a
+            // page share one vertex-buffer bind at offset 0 via `vertex_offset`.
             let placed = match self.item_ranges.get(&mesh) {
                 Some(ItemRange::Placed(handle)) => Some(*handle),
-                _ => self.item_pool.alloc(bytes.len() as u64, 8).ok(),
+                _ => self.item_pool.alloc(bytes.len() as u64 + 16, 8).ok(),
             };
             let Some(handle) = placed else {
                 self.item_ranges.insert(mesh, ItemRange::Failed);
                 self.stats.overflowed += 1;
                 continue;
             };
-            let copied = self
-                .item_pool
-                .resolve(handle)
-                .and_then(|r| uploads.upload_buffer(r.buffer, r.offset, &bytes).ok());
+            let copied = self.item_pool.resolve(handle).and_then(|r| {
+                let aligned = r.offset.next_multiple_of(VERTEX_BYTES as u64);
+                let ticket = uploads.upload_buffer(r.buffer, aligned, &bytes).ok()?;
+                Some((r.buffer, (aligned / VERTEX_BYTES as u64) as i32, ticket))
+            });
             match copied {
-                Some(ticket) => {
-                    self.item_ranges
-                        .insert(mesh, ItemRange::Copied(handle, ticket));
+                Some((buffer, base_vertex, ticket)) => {
+                    self.item_ranges.insert(
+                        mesh,
+                        ItemRange::Copied {
+                            handle,
+                            buffer,
+                            base_vertex,
+                            ticket,
+                        },
+                    );
                 }
                 None => {
                     self.item_ranges.insert(mesh, ItemRange::Placed(handle));
@@ -2747,10 +2811,19 @@ impl BlockEntityRenderer {
             self.ready = self.upload.is_some_and(|t| uploads.is_ready(t));
         }
         for range in self.item_ranges.values_mut() {
-            if let ItemRange::Copied(handle, ticket) = *range
+            if let ItemRange::Copied {
+                handle,
+                buffer,
+                base_vertex,
+                ticket,
+            } = *range
                 && uploads.is_ready(ticket)
             {
-                *range = ItemRange::Ready(handle);
+                *range = ItemRange::Ready {
+                    handle,
+                    buffer,
+                    base_vertex,
+                };
             }
         }
     }
@@ -3176,11 +3249,14 @@ impl BlockEntityRenderer {
         // One that is not seen is not drawn, but for what it wears and holds.
         let first = self.instances.len();
         self.parts.clear();
+        let mut limb_cache = [None; 7];
         if !r.hidden {
-            self.models
-                .draw_humanoid(model, &mut self.parts, |limb, layer_bit, m| {
-                    figure.place_fast(limb, layer_bit, m)
-                });
+            self.models.draw_humanoid_cached(
+                model,
+                &mut self.parts,
+                &mut limb_cache,
+                |limb, layer_bit, m| figure.place_fast(limb, layer_bit, m),
+            );
         }
         for p in &self.parts {
             self.instances.push(Instance {
@@ -3198,6 +3274,7 @@ impl BlockEntityRenderer {
         self.sort(first, layer);
         if !r.spectator {
             let armour_hurt = r.hurt && self.hurt_armour;
+            let cached_armour = !r.hidden && self.models.armour_matches_player(look.slim);
             for (place, stack) in r.worn.iter().enumerate() {
                 if !stack.is_empty() {
                     self.add_armour(
@@ -3207,30 +3284,42 @@ impl BlockEntityRenderer {
                         stack,
                         light,
                         armour_hurt,
+                        cached_armour.then_some(&limb_cache),
                         textures,
                     );
                 }
             }
             // `CustomHeadLayer`: skulls and non-armour items (pumpkins, blocks, items)
-            // worn in the head slot.
-            if !r.worn[0].is_empty()
-                && let Some(on_head) = self.models.part_transform_of(model, "head", |name, m| {
-                    figure.place_worn(name, m);
-                })
-            {
-                let anim_pos = if r.alive {
-                    r.walk_position - r.walk_speed.1 * (1.0 - partial)
-                } else {
-                    0.0
-                };
-                self.add_head_item(
-                    figure.transform.then_inner(on_head),
-                    &r.worn[0],
-                    anim_pos,
-                    light,
-                    atlases,
-                    textures,
-                );
+            // worn in the head slot. Skip ordinary helmets before computing head transform.
+            if !r.worn[0].is_empty() {
+                let c = &r.worn[0].c;
+                let is_head_armour = Self::skull_of_item(c.name).is_none()
+                    && c.equippable
+                        .is_some_and(|e| e.slot == EquipmentSlot::Head)
+                    && c.equipment_asset.is_some();
+                if !is_head_armour
+                    && let Some(on_head) = limb_cache[1]
+                        .filter(|_| self.models.player_limbs_direct(look.slim))
+                        .or_else(|| {
+                            self.models.part_transform_of(model, "head", |name, m| {
+                                figure.place_worn(name, m);
+                            })
+                        })
+                {
+                    let anim_pos = if r.alive {
+                        r.walk_position - r.walk_speed.1 * (1.0 - partial)
+                    } else {
+                        0.0
+                    };
+                    self.add_head_item(
+                        figure.transform.then_inner(on_head),
+                        &r.worn[0],
+                        anim_pos,
+                        light,
+                        atlases,
+                        textures,
+                    );
+                }
             }
             // `WingsLayer`: elytra (or any chest equipment with `wings` layers).
             if !r.worn[1].is_empty() {
@@ -3246,8 +3335,18 @@ impl BlockEntityRenderer {
                     textures,
                 );
             }
+            let direct_arms = !r.hidden && self.models.player_limbs_direct(look.slim);
             for off_hand in [false, true] {
-                self.add_held(figure, r, look.slim, off_hand, light, atlases, textures);
+                self.add_held(
+                    figure,
+                    r,
+                    look.slim,
+                    off_hand,
+                    light,
+                    direct_arms.then_some(&limb_cache),
+                    atlases,
+                    textures,
+                );
             }
         }
         if let Some(cape) = look.cape
@@ -3780,51 +3879,51 @@ impl BlockEntityRenderer {
         {
             return;
         }
-        let needs_rebuild = match self.names.get_mut(&id) {
-            Some(n) if Arc::ptr_eq(&n.text, &name.text) && n.offset == name.offset => false,
-            _ => true,
-        };
-        if needs_rebuild {
-            if self.names.len() >= KEPT_NAMES {
-                self.names.clear();
+        let named = match self.names.entry(id) {
+            std::collections::hash_map::Entry::Occupied(e)
+                if Arc::ptr_eq(&e.get().text, &name.text) && e.get().offset == name.offset =>
+            {
+                e.into_mut()
             }
-            let (lang, nick) = (&*self.lang, &self.nick);
-            let line = |text: &nbt::Tag| {
-                let mut line: Vec<(char, Style)> = StyledText::from_nbt_in(text, lang)
-                    .spans
-                    .iter()
-                    .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
-                    .collect();
-                if let Some(nick) = nick {
-                    nick.apply(&mut line);
+            _ => {
+                if self.names.len() >= KEPT_NAMES {
+                    self.names.clear();
                 }
-                NameGlyphs {
-                    line,
-                    ..NameGlyphs::default()
+                let (lang, nick) = (&*self.lang, &self.nick);
+                let line = |text: &nbt::Tag| {
+                    let mut line: Vec<(char, Style)> = StyledText::from_nbt_in(text, lang)
+                        .spans
+                        .iter()
+                        .flat_map(|s| s.text.chars().map(|c| (c, s.style)))
+                        .collect();
+                    if let Some(nick) = nick {
+                        nick.apply(&mut line);
+                    }
+                    NameGlyphs {
+                        line,
+                        ..NameGlyphs::default()
+                    }
+                };
+                let mut named = Named {
+                    text: name.text.clone(),
+                    offset: name.offset,
+                    lines: [
+                        Some(line(&name.text.name)),
+                        name.text.below.as_ref().map(line),
+                    ],
+                };
+                for glyphs in named.lines.iter_mut().flatten() {
+                    lay_out_name(
+                        glyphs,
+                        name.offset,
+                        &self.font,
+                        &mut self.pages,
+                        &mut self.random,
+                        &self.nametag_style,
+                    );
                 }
-            };
-            let mut named = Named {
-                text: name.text.clone(),
-                offset: name.offset,
-                lines: [
-                    Some(line(&name.text.name)),
-                    name.text.below.as_ref().map(line),
-                ],
-            };
-            for glyphs in named.lines.iter_mut().flatten() {
-                lay_out_name(
-                    glyphs,
-                    name.offset,
-                    &self.font,
-                    &mut self.pages,
-                    &mut self.random,
-                    &self.nametag_style,
-                );
+                self.names.entry(id).insert_entry(named).into_mut()
             }
-            self.names.insert(id, named);
-        }
-        let Some(named) = self.names.get_mut(&id) else {
-            return;
         };
         let below = named.lines[1].is_some() && nearer_than(f64::from(name.below_distance));
         // The name stands a line higher over what is below it.
@@ -3849,6 +3948,8 @@ impl BlockEntityRenderer {
             self.name_runs.push(NameRun {
                 id,
                 line,
+                solid_len: glyphs.solid.len() as u32,
+                sheer_len: glyphs.sheer.len() as u32,
                 transform: nametag::transform(top, lift, axes, self.nametag_style.scale),
                 light,
                 discrete: name.discrete,
@@ -4141,6 +4242,7 @@ impl BlockEntityRenderer {
     /// place and has a look (`HumanoidArmorLayer`, `EquipmentLayerRenderer`): its layers in
     /// their order, each in its colour, and its trim over them.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn add_armour(
         &mut self,
         figure: &Figure,
@@ -4149,14 +4251,27 @@ impl BlockEntityRenderer {
         stack: &Stack,
         light: u32,
         hurt: bool,
+        limb_cache: Option<&[Option<Affine>; 7]>,
         textures: &TextureTable,
     ) {
         let model = Model::Armour {
             slim,
             piece: place as u8,
         };
-        let wearer = (figure.transform, model);
-        self.add_worn_humanoid(wearer, &figure.limbs, place, stack, light, hurt, textures);
+        if let Some(limbs) = limb_cache {
+            self.add_worn_with(
+                figure.transform,
+                place,
+                stack,
+                light,
+                hurt,
+                textures,
+                |models, parts| models.draw_armour_cached(model, limbs, parts),
+            );
+        } else {
+            let wearer = (figure.transform, model);
+            self.add_worn_humanoid(wearer, &figure.limbs, place, stack, light, hurt, textures);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4564,6 +4679,7 @@ impl BlockEntityRenderer {
         slim: bool,
         off_hand: bool,
         light: u32,
+        limb_cache: Option<&[Option<Affine>; 7]>,
         atlases: Atlases,
         textures: &TextureTable,
     ) {
@@ -4575,18 +4691,26 @@ impl BlockEntityRenderer {
         let left = off_hand != r.left_handed;
         // Where the hand is: on the arm, turned to hold (a thin arm half a texel
         // further out).
-        let arm = if left { "left_arm" } else { "right_arm" };
-        let model = if slim {
-            Model::PlayerSlim
-        } else {
-            Model::Player
-        };
-        let on_arm = self.models.part_transform_of(model, arm, |name, m| {
-            figure.place_worn(name, m);
-            if slim && name == arm {
-                m.position[0] += if left { -0.5 } else { 0.5 };
+        let arm_limb = if left { 4usize } else { 3usize };
+        let on_arm = if let Some(mut cached) = limb_cache.and_then(|c| c[arm_limb]) {
+            if slim {
+                cached.0[0][3] += if left { -0.5 / 16.0 } else { 0.5 / 16.0 };
             }
-        });
+            Some(cached)
+        } else {
+            let arm = if left { "left_arm" } else { "right_arm" };
+            let model = if slim {
+                Model::PlayerSlim
+            } else {
+                Model::Player
+            };
+            self.models.part_transform_of(model, arm, |name, m| {
+                figure.place_worn(name, m);
+                if slim && name == arm {
+                    m.position[0] += if left { -0.5 } else { 0.5 };
+                }
+            })
+        };
         let Some(on_arm) = on_arm else {
             return;
         };
@@ -4745,7 +4869,7 @@ impl BlockEntityRenderer {
             return;
         }
         match self.item_ranges.get(&mesh) {
-            Some(ItemRange::Ready(_)) => {}
+            Some(ItemRange::Ready { .. }) => {}
             Some(_) => return,
             None => {
                 self.item_ranges.insert(mesh, ItemRange::Wanted);
@@ -6054,15 +6178,96 @@ impl BlockEntityRenderer {
         // written just above; the vertices' copy can be read (`ready`), every draw reads
         // a part's own quads, and no part has more than the shared indices reach; the
         // textures are of the table and have arrived (`gather`).
+        debug_assert_eq!(vertices.1 % VERTEX_BYTES as u64, 0);
+        let model_base_vertex = (vertices.1 / VERTEX_BYTES as u64) as i32;
+        let indirect = self.indirect;
+        let mut cmds = std::mem::take(&mut self.indirect_cmds);
+        cmds.clear();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct IndirectGroup {
+            pipeline: PipelineId,
+            words: [u32; 4],
+            vbuf: vk::Buffer,
+        }
+        let mut active_group: Option<IndirectGroup> = None;
+        let flush = |pass: &mut Pass<'_>,
+                         frame_data: &mut FrameData,
+                         group: &mut Option<IndirectGroup>,
+                         cmds: &mut Vec<[u32; 5]>,
+                         last_words: &mut Option<[u32; 4]>,
+                         fast_push: &mut [u8; MODEL_PUSH_BYTES],
+                         draws: &mut u32| {
+            let Some(g) = group.take() else {
+                return;
+            };
+            if cmds.is_empty() {
+                return;
+            }
+            // SAFETY: caller's invariants; vertex buffer holds all queued draws at offset 0.
+            unsafe {
+                pass.bind_vertex_buffer(g.vbuf, 0);
+                let push_bytes: &[u8] = if *last_words == Some(g.words) {
+                    &[]
+                } else if g.words == general_words {
+                    *last_words = Some(g.words);
+                    &push
+                } else {
+                    for (i, w) in g.words.into_iter().enumerate() {
+                        fast_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+                    }
+                    *last_words = Some(g.words);
+                    &*fast_push
+                };
+                if indirect
+                    && cmds.len() >= 2
+                    && let Some((cmd_offset, dst)) = frame_data.alloc_draw_commands(cmds.len() as u32)
+                {
+                    for (slot, cmd) in dst.as_chunks_mut::<20>().0.iter_mut().zip(cmds.iter()) {
+                        for (w_dst, &w) in slot.as_chunks_mut::<4>().0.iter_mut().zip(cmd) {
+                            *w_dst = w.to_ne_bytes();
+                        }
+                    }
+                    pass.draw_indexed_indirect(
+                        g.pipeline.index(),
+                        push_bytes,
+                        frame_data.buffer(),
+                        cmd_offset,
+                        cmds.len() as u32,
+                    );
+                    *draws += 1;
+                } else {
+                    for (i, cmd) in cmds.iter().enumerate() {
+                        pass.draw_indexed_instances(
+                            g.pipeline.index(),
+                            if i == 0 { push_bytes } else { &[] },
+                            cmd[0],
+                            cmd[2],
+                            cmd[3] as i32,
+                            cmd[4],
+                            cmd[1],
+                        );
+                        *draws += 1;
+                    }
+                }
+            }
+            cmds.clear();
+        };
         unsafe {
             pass.bind_index_buffer(indices.0, indices.1);
-            // The vertices bound: none yet.
-            let mut bound = u32::MAX;
             for (stretch, side) in stretches {
                 for run_idx in stretch {
                     if let Some((_, (shadow_push, pieces))) =
                         shadows_at.take_if(|s| s.0 == run_idx)
                     {
+                        flush(
+                            pass,
+                            frame_data,
+                            &mut active_group,
+                            &mut cmds,
+                            &mut last_words,
+                            &mut fast_push,
+                            &mut self.stats.draws,
+                        );
                         pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
                         self.stats.draws += 1;
                         last_words = None;
@@ -6132,23 +6337,33 @@ impl BlockEntityRenderer {
                     } else {
                         (base_pipeline, general_words)
                     };
-                    if r.source != bound {
-                        // An item's model is ready, or it was not gathered.
-                        let from = match r.source.checked_sub(1) {
-                            None => Some(vertices),
-                            Some(mesh) => match self.item_ranges.get(&mesh) {
-                                Some(ItemRange::Ready(handle)) => self
-                                    .item_pool
-                                    .resolve(*handle)
-                                    .map(|r| (r.buffer, r.offset)),
-                                _ => None,
-                            },
-                        };
-                        let Some((buffer, offset)) = from else {
-                            continue;
-                        };
-                        pass.bind_vertex_buffer(buffer, offset);
-                        bound = r.source;
+                    let (vbuf, base_vertex) = match r.source.checked_sub(1) {
+                        None => (vertices.0, model_base_vertex),
+                        Some(mesh) => match self.item_ranges.get(&mesh) {
+                            Some(&ItemRange::Ready {
+                                buffer,
+                                base_vertex,
+                                ..
+                            }) => (buffer, base_vertex),
+                            _ => continue,
+                        },
+                    };
+                    let group = IndirectGroup {
+                        pipeline,
+                        words: draw_words,
+                        vbuf,
+                    };
+                    if active_group != Some(group) {
+                        flush(
+                            pass,
+                            frame_data,
+                            &mut active_group,
+                            &mut cmds,
+                            &mut last_words,
+                            &mut fast_push,
+                            &mut self.stats.draws,
+                        );
+                        active_group = Some(group);
                     }
                     // Chunk draws to the shared quad index buffer's capacity (16 384
                     // quads) so a large model can never read out of bounds of the index
@@ -6156,32 +6371,38 @@ impl BlockEntityRenderer {
                     const QUADS_PER_DRAW: u32 = 1 << 14;
                     let mut done = 0u32;
                     while done < r.quads {
+                        if cmds.len() >= MAX_INDIRECT_DRAWS as usize {
+                            flush(
+                                pass,
+                                frame_data,
+                                &mut active_group,
+                                &mut cmds,
+                                &mut last_words,
+                                &mut fast_push,
+                                &mut self.stats.draws,
+                            );
+                            active_group = Some(group);
+                        }
                         let piece = (r.quads - done).min(QUADS_PER_DRAW);
-                        let push_bytes: &[u8] = if last_words == Some(draw_words) {
-                            &[]
-                        } else if draw_words == general_words {
-                            last_words = Some(draw_words);
-                            &push
-                        } else {
-                            for (i, w) in draw_words.into_iter().enumerate() {
-                                fast_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
-                            }
-                            last_words = Some(draw_words);
-                            &fast_push
-                        };
-                        pass.draw_indexed_instances(
-                            pipeline.index(),
-                            push_bytes,
+                        cmds.push([
                             piece * 6,
-                            0,
-                            ((r.first_quad + done) * 4) as i32,
-                            r.start as u32,
                             r.count as u32,
-                        );
-                        self.stats.draws += 1;
+                            0,
+                            (base_vertex + ((r.first_quad + done) * 4) as i32) as u32,
+                            r.start as u32,
+                        ]);
                         done += piece;
                     }
                 }
+                flush(
+                    pass,
+                    frame_data,
+                    &mut active_group,
+                    &mut cmds,
+                    &mut last_words,
+                    &mut fast_push,
+                    &mut self.stats.draws,
+                );
             }
             // (Nothing but what is solid was drawn.)
             if let Some((_, (shadow_push, pieces))) = shadows_at {
@@ -6189,6 +6410,7 @@ impl BlockEntityRenderer {
                 self.stats.draws += 1;
             }
         }
+        self.indirect_cmds = cmds;
         self.batch_runs = batch_runs;
     }
 
@@ -6485,13 +6707,8 @@ impl BlockEntityRenderer {
             return;
         }
         // From back to front: what is nearer lies over what is farther.
-        self.name_runs.sort_by(|a, b| b.away.total_cmp(&a.away));
-        let glyphs_of = |names: &HashMap<i32, Named>, run: &NameRun| {
-            names
-                .get(&run.id)
-                .and_then(|n| n.lines[run.line].as_ref())
-                .map_or((0, 0), |g| (g.solid.len() as u64, g.sheer.len() as u64))
-        };
+        self.name_runs
+            .sort_unstable_by(|a, b| b.away.total_cmp(&a.away).then_with(|| a.id.cmp(&b.id)));
         // The nearest are drawn when not all can be: a name takes two records and its
         // glyphs twice at most.
         let room = (frame_data.capacity() - frame_data.used())
@@ -6500,7 +6717,7 @@ impl BlockEntityRenderer {
         let mut taken = 0;
         let mut kept = 0;
         for run in self.name_runs.iter().rev() {
-            let (solid, sheer) = glyphs_of(&self.names, run);
+            let (solid, sheer) = (u64::from(run.solid_len), u64::from(run.sheer_len));
             taken += 2 * u64::from(SIGN.bytes()) + (solid + sheer) * u64::from(GLYPH.bytes());
             if taken > room {
                 break;
@@ -6517,7 +6734,7 @@ impl BlockEntityRenderer {
         let (mut here, mut over) = (0u64, 0u64);
         let mut seen_through = 0;
         for run in &self.name_runs {
-            let (solid, sheer) = glyphs_of(&self.names, run);
+            let (solid, sheer) = (u64::from(run.solid_len), u64::from(run.sheer_len));
             if run.discrete {
                 here += sheer;
             } else {

@@ -120,10 +120,11 @@ impl BlockEntityRenderer {
                     let from = match source.checked_sub(1) {
                         None => Some(vertices),
                         Some(mesh) => match self.item_ranges.get(&mesh) {
-                            Some(ItemRange::Ready(handle)) => self
-                                .item_pool
-                                .resolve(*handle)
-                                .map(|r| (r.buffer, r.offset)),
+                            Some(&ItemRange::Ready {
+                                buffer,
+                                base_vertex,
+                                ..
+                            }) => Some((buffer, base_vertex as u64 * u64::from(super::MODEL_VERTEX.stride))),
                             _ => None,
                         },
                     };

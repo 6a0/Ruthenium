@@ -860,6 +860,7 @@ impl BlockEntityRenderer {
                 }
             }
         }
+        let mut probes = terrain.probe_cache();
         for e in frame.entities.iter().chain(&flying) {
             // The camera's own entity is not seen from inside (a spectated one,
             // `LevelRenderer.extractVisibleEntities`), but is from a detached camera; the
@@ -997,7 +998,7 @@ impl BlockEntityRenderer {
                 continue;
             }
             let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
-            let (block, sky) = terrain
+            let (block, sky) = probes
                 .probe(eyes.map(|c| c.floor() as i32))
                 .map_or((0, 15), |p| (p.block_light, p.sky_light));
             let block = if e.flags & shared::ON_FIRE != 0 {
@@ -1233,7 +1234,7 @@ impl BlockEntityRenderer {
                     // and as it has landed).
                     let stands = e.position.map(|c| c.floor() as i32);
                     let info = table.state(*state);
-                    if terrain
+                    if probes
                         .probe(stands)
                         .is_some_and(|p| u32::from(p.block) == *state)
                         || info.flags & StateInfo::DRAWN == 0
@@ -1544,7 +1545,7 @@ impl BlockEntityRenderer {
                                 3 => bx = (here[0] - seg_off_x).floor() as i32,
                                 _ => bz = (here[2] + seg_off_x).floor() as i32,
                             }
-                            let (bl, sl) = terrain
+                            let (bl, sl) = probes
                                 .probe([bx, by, bz])
                                 .map_or((0, 15), |p| (p.block_light, p.sky_light));
                             let packed = u16::from(bl << 4) | (u16::from(sl << 4) << 8);

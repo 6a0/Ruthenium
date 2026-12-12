@@ -413,6 +413,9 @@ struct Part {
     /// bit (`avatar::layer_bit`, 0 if none) for zero-string-match player/armour traversal.
     limb: u8,
     layer_bit: u8,
+    /// For `Model::Armour`: resolved humanoid limb id (1..=6) when this part's transform
+    /// is identical to the corresponding `Model::Player`/`PlayerSlim` limb.
+    cached_limb: u8,
     first_quad: u32,
     quads: u32,
     /// It has quads, or a part it carries has: one that has not is in no draw.
@@ -456,6 +459,10 @@ pub struct ModelSet {
     by_name: HashMap<String, usize>,
     /// Exported keyframe animations from `animations.bin`.
     animations: Animations,
+    /// `[wide, slim]`: true when all 6 humanoid limbs sit directly under an identity root.
+    player_limbs_direct: [bool; 2],
+    /// `[wide, slim]`: true when every `Model::Armour` piece matches the player's limb rest poses.
+    armour_matches_player: [bool; 2],
 }
 
 impl ModelSet {
@@ -476,6 +483,8 @@ impl ModelSet {
             models: Vec::new(),
             by_name: HashMap::new(),
             animations,
+            player_limbs_direct: [false; 2],
+            armour_matches_player: [false; 2],
         };
         for model in Model::ALL {
             let made = model.made();
@@ -503,7 +512,92 @@ impl ModelSet {
             set.models.push(parts);
             set.by_name.insert(name.to_owned(), idx);
         }
+        set.compute_humanoid_cache();
         Ok(set)
+    }
+
+    fn compute_humanoid_cache(&mut self) {
+        let is_identity = |p: &Part| {
+            p.position == [0.0; 3] && p.rotation == [0.0; 3] && p.scale == [1.0; 3]
+        };
+        for slim in [false, true] {
+            let player_model = if slim {
+                Model::PlayerSlim
+            } else {
+                Model::Player
+            };
+            let player_parts = &self.models[player_model.index()];
+            let root_ok = player_parts
+                .first()
+                .is_some_and(|r| r.parent.is_none() && r.limb == 0 && is_identity(r));
+            let mut player_limbs: [Option<([f32; 3], [f32; 3], [f32; 3])>; 7] = [None; 7];
+            let mut direct_ok = root_ok;
+            if root_ok {
+                for p in &player_parts[1..] {
+                    if (1..=6).contains(&p.limb) && !p.over {
+                        if p.parent == Some(0) {
+                            player_limbs[usize::from(p.limb)] =
+                                Some((p.position, p.rotation, p.scale));
+                        } else {
+                            direct_ok = false;
+                        }
+                    }
+                }
+            }
+            direct_ok &= (1..=6).all(|l| player_limbs[l].is_some());
+            self.player_limbs_direct[usize::from(slim)] = direct_ok;
+            if !direct_ok {
+                continue;
+            }
+            let mut armour_ok = true;
+            for piece in 0..4u8 {
+                let armour_parts = &mut self.models[Model::Armour { slim, piece }.index()];
+                let a_root_ok = armour_parts
+                    .first()
+                    .is_some_and(|r| r.parent.is_none() && r.limb == 0 && is_identity(r));
+                if !a_root_ok {
+                    armour_ok = false;
+                    continue;
+                }
+                for i in 1..armour_parts.len() {
+                    let limb = armour_parts[i].limb;
+                    if (1..=6).contains(&limb) {
+                        let p = &armour_parts[i];
+                        if p.parent == Some(0)
+                            && player_limbs[usize::from(limb)]
+                                == Some((p.position, p.rotation, p.scale))
+                        {
+                            armour_parts[i].cached_limb = limb;
+                        } else if p.drawn {
+                            armour_ok = false;
+                        }
+                    } else if limb == 0 {
+                        let par_limb = armour_parts[i]
+                            .parent
+                            .map_or(0, |par| armour_parts[par].cached_limb);
+                        if is_identity(&armour_parts[i]) && (1..=6).contains(&par_limb) {
+                            armour_parts[i].cached_limb = par_limb;
+                        } else if armour_parts[i].drawn {
+                            armour_ok = false;
+                        }
+                    }
+                    if armour_parts[i].quads > 0 && armour_parts[i].cached_limb == 0 {
+                        armour_ok = false;
+                    }
+                }
+            }
+            self.armour_matches_player[usize::from(slim)] = armour_ok;
+        }
+    }
+
+    #[inline]
+    pub fn player_limbs_direct(&self, slim: bool) -> bool {
+        self.player_limbs_direct[usize::from(slim)]
+    }
+
+    #[inline]
+    pub fn armour_matches_player(&self, slim: bool) -> bool {
+        self.armour_matches_player[usize::from(slim)]
     }
 
     /// Whether a layer with `name` (`minecraft:zombie#main`) is present in this set.
@@ -698,6 +792,7 @@ impl ModelSet {
             over: super::avatar::is_layer(name),
             limb: super::avatar::limb_index(name),
             layer_bit: super::avatar::layer_bit(name).unwrap_or(0),
+            cached_limb: 0,
             first_quad: self.quads.len() as u32,
             quads: from.faces.len() as u32,
             drawn: false,
@@ -786,6 +881,20 @@ impl ModelSet {
         out: &mut Vec<PartDraw>,
         mut moves: impl FnMut(u8, u8, &mut Moved) -> bool,
     ) {
+        let mut unused = [None; 7];
+        self.draw_humanoid_cached(model, out, &mut unused, |l, b, m| moves(l, b, m));
+    }
+
+    /// Like [`Self::draw_humanoid`], also recording each posed primary limb's `Affine` into
+    /// `limbs[1..=6]` so worn armour, head items, and held items can reuse them without
+    /// recomputing Euler rotations.
+    pub fn draw_humanoid_cached(
+        &self,
+        model: Model,
+        out: &mut Vec<PartDraw>,
+        limbs: &mut [Option<Affine>; 7],
+        mut moves: impl FnMut(u8, u8, &mut Moved) -> bool,
+    ) {
         const FEW: usize = 32;
         let parts = &self.models[model.index()];
         debug_assert!(parts.len() <= FEW);
@@ -810,7 +919,33 @@ impl ModelSet {
             let transform = moved.on(parent);
             few[i].write(transform);
             present |= 1u32 << i;
+            if (1..=6).contains(&part.limb) && !part.over {
+                limbs[usize::from(part.limb)] = Some(transform);
+            }
             if part.quads > 0 && !moved.skip_draw {
+                out.push(PartDraw {
+                    first_quad: part.first_quad,
+                    quads: part.quads,
+                    transform,
+                    over: part.over,
+                });
+            }
+        }
+    }
+
+    /// Emits `Model::Armour` parts directly from `limbs` cached during
+    /// [`Self::draw_humanoid_cached`] (zero trig or matrix recomputation).
+    /// Caller must verify [`Self::armour_matches_player`].
+    pub fn draw_armour_cached(
+        &self,
+        model: Model,
+        limbs: &[Option<Affine>; 7],
+        out: &mut Vec<PartDraw>,
+    ) {
+        for part in &self.models[model.index()] {
+            if part.quads > 0
+                && let Some(transform) = limbs[usize::from(part.cached_limb)]
+            {
                 out.push(PartDraw {
                     first_quad: part.first_quad,
                     quads: part.quads,
