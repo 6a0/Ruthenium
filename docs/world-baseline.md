@@ -683,6 +683,10 @@ The words were shaped twice a frame, once to measure them and once to draw them.
 
 What is left is close to what the pixels cost: the slabs cover a seventh of the screen and the words' quads an eighth, each blended over the world. Drawing each slab's rim with its fill, in one shape and not two, was tried and gained nothing that showed in the frame.
 
+### Memory across leaving and joining
+
+At render distance 12 on 2026-12-12 the process held 215 to 260 MiB in every bench scene on the Intel GPU and 370 to 470 MiB on the NVIDIA one, whose driver's share is the difference; vanilla 26.3 held 4.4 GiB in the same scenes (3.7 GiB of heap committed, 550 to 680 MiB of it in use). Leaving a local server and joining it again fourteen times, ten seconds apart, the resident set at each leave was 343, 365, 384, 392, 395, 393, 392, 396, 396, 394, 415, 414, 413 and 412 MiB: it levels off.
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).
