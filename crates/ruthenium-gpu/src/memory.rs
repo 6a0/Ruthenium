@@ -265,7 +265,9 @@ impl Gpu {
                 }
             };
             let flags = self.memory_properties.memory_types[type_index as usize].property_flags;
-            let mapped = if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            let mapped = if usage != MemoryUse::GpuOnly
+                && flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            {
                 // SAFETY: host-visible memory, mapped once for its whole size.
                 match unsafe {
                     self.device

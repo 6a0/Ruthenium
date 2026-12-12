@@ -8,6 +8,21 @@
 
 use crate::atlas::{Animation, Atlas};
 
+/// Bit in a 128-bit visible-sprite mask for animated sprite `index`.
+///
+/// Indices 0..127 get their own bit; index >= 127 shares bit 127 so resource packs
+/// with more than 127 animated sprites stay conservatively up to date.
+#[inline]
+pub const fn anim_bit(index: usize) -> u128 {
+    1u128 << if index < 127 { index } else { 127 }
+}
+
+/// Whether animated sprite `index` is active in `mask`.
+#[inline]
+pub const fn anim_mask_contains(mask: u128, index: usize) -> bool {
+    (mask & anim_bit(index)) != 0
+}
+
 /// A rectangle of one mip level of the atlas, in that level's texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -253,12 +268,25 @@ impl AtlasAnimations {
     /// A tick goes by. The sprites owed a write are to be written, as many as the budget
     /// holds with those still waiting to be, from where the last tick stopped.
     pub fn tick(&mut self) {
+        self.tick_in(u128::MAX);
+    }
+
+    /// Like [`Self::tick`], advancing every sprite's playhead for exact phase sync,
+    /// while charging the per-tick `MAX_STALE_TEXELS` budget only against sprites in
+    /// `active` so off-screen animated sprites cannot starve visible ones.
+    pub fn tick_in(&mut self, active: u128) {
         for s in &mut self.sprites {
             if !s.disabled {
                 s.tick();
             }
         }
-        let mut taken: usize = self.stale_texels();
+        let mut taken: usize = self
+            .sprites
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| s.stale && anim_mask_contains(active, i))
+            .map(|(_, s)| s.texels())
+            .sum();
         let n = self.sprites.len();
         for k in 0..n {
             let i = (self.cursor + k) % n;
@@ -270,14 +298,16 @@ impl AtlasAnimations {
                 s.owed = false;
                 continue;
             }
-            let texels = s.texels();
-            if taken > 0 && taken.saturating_add(texels) > self.budget {
-                self.cursor = i;
-                return;
+            if anim_mask_contains(active, i) {
+                let texels = s.texels();
+                if taken > 0 && taken.saturating_add(texels) > self.budget {
+                    self.cursor = i;
+                    return;
+                }
+                taken = taken.saturating_add(texels);
             }
             s.stale = true;
             s.owed = false;
-            taken = taken.saturating_add(texels);
         }
     }
 
@@ -300,9 +330,30 @@ impl AtlasAnimations {
         self.sprites.iter().filter(|s| s.stale).count()
     }
 
+    /// How many sprites in `active` the atlas does not show as it should.
+    pub fn stale_count_in(&self, active: u128) -> usize {
+        if active == 0 {
+            return 0;
+        }
+        self.sprites
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| s.stale && !s.disabled && anim_mask_contains(active, i))
+            .count()
+    }
+
     /// The first sprite from the `from`th on that the atlas does not show as it should.
     pub fn next_stale(&self, from: usize) -> Option<usize> {
-        (from..self.sprites.len()).find(|&i| self.sprites[i].stale && !self.sprites[i].disabled)
+        self.next_stale_in(u128::MAX, from)
+    }
+
+    /// The first sprite from `from` on that is stale, enabled, and in `active`.
+    pub fn next_stale_in(&self, active: u128, from: usize) -> Option<usize> {
+        if active == 0 {
+            return None;
+        }
+        (from..self.sprites.len())
+            .find(|&i| self.sprites[i].stale && !self.sprites[i].disabled && anim_mask_contains(active, i))
     }
 
     /// Permanently disables a sprite whose upload failed for a non-transient reason.
@@ -341,15 +392,33 @@ impl AtlasAnimations {
         piece_bytes: usize,
         piece_rects: usize,
         piece: &mut Piece,
+        upload: impl FnMut(&[Rect], &[u8]) -> Upload,
+    ) -> Writes {
+        self.write_stale_in(u128::MAX, count, piece_bytes, piece_rects, piece, upload)
+    }
+
+    /// Like [`Self::write_stale`], but composes and uploads only sprites present in
+    /// `active`. Off-screen sprites remain marked stale and catch up as soon as they
+    /// enter `active`.
+    pub fn write_stale_in(
+        &mut self,
+        active: u128,
+        count: usize,
+        piece_bytes: usize,
+        piece_rects: usize,
+        piece: &mut Piece,
         mut upload: impl FnMut(&[Rect], &[u8]) -> Upload,
     ) -> Writes {
         let mut out = Writes::default();
+        if active == 0 {
+            return out;
+        }
         let mut left = count;
         let mut from = 0;
         // After a piece that could never go: one sprite a piece, for the rest of the call.
         let mut alone = false;
         while left > 0
-            && let Some(first) = self.next_stale(from)
+            && let Some(first) = self.next_stale_in(active, from)
         {
             out.worked = true;
             piece.sprites.clear();
@@ -365,7 +434,7 @@ impl AtlasAnimations {
                     && left > 0
                     && piece.texels.len() < piece_bytes
                     && piece.rects.len() < piece_rects)
-                    .then(|| self.next_stale(from))
+                    .then(|| self.next_stale_in(active, from))
                     .flatten();
             }
             match upload(&piece.rects, &piece.texels) {
@@ -681,5 +750,38 @@ mod tests {
             }
             assert_eq!(hash, golden);
         }
+    }
+
+    #[test]
+    fn write_stale_in_skips_inactive_and_catches_up_on_visibility() {
+        let mut a = AtlasAnimations {
+            sprites: vec![
+                sprite(&[(0, 1), (1, 1), (2, 1)], false),
+                sprite(&[(0, 1), (1, 1), (2, 1)], false),
+            ],
+            cursor: 0,
+            budget: MAX_STALE_TEXELS,
+        };
+        let mut piece = Piece::default();
+        // Only sprite 0 is active on ticks 1 and 2.
+        let active0 = anim_bit(0);
+        a.tick_in(active0);
+        assert_eq!(a.stale_count_in(active0), 1);
+        let w = a.write_stale_in(active0, 8, 1 << 20, 512, &mut piece, |_, _| Upload::Done);
+        assert_eq!((w.sprites, a.stale_count_in(active0), a.stale_count()), (1, 0, 1));
+        a.tick_in(active0);
+        let w = a.write_stale_in(active0, 8, 1 << 20, 512, &mut piece, |_, _| Upload::Done);
+        assert_eq!((w.sprites, a.stale_count_in(active0)), (1, 0));
+        // Sprite 1 enters view without another tick: it is already stale at frame 2 and catches up.
+        let both = anim_bit(0) | anim_bit(1);
+        assert_eq!(a.stale_count_in(both), 1);
+        let mut uploaded = Vec::new();
+        let w = a.write_stale_in(both, 8, 1 << 20, 512, &mut piece, |_, texels| {
+            uploaded.extend_from_slice(texels);
+            Upload::Done
+        });
+        assert_eq!((w.sprites, a.stale_count()), (1, 0));
+        assert_eq!(a.sprites[1].head.frame, 2);
+        assert!(!uploaded.is_empty());
     }
 }

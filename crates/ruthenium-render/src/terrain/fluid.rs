@@ -84,6 +84,10 @@ pub(crate) struct FluidModel {
     pub flowing: SpriteUv,
     /// What a side against glass or leaves is drawn with instead of `flowing`.
     pub overlay: Option<SpriteUv>,
+    /// Animated block-atlas sprite bitmask for still, flowing, and overlay sprites.
+    pub still_anim: u128,
+    pub flowing_anim: u128,
+    pub overlay_anim: u128,
     /// Its faces take the biomes' water colour.
     pub tinted: bool,
 }
@@ -97,6 +101,7 @@ pub struct FluidModels {
     /// `ModelBakery.FIRE_1` (`block/fire_1`), which `ScreenEffectRenderer.submitFire`
     /// draws, not the fire block's particle sprite.
     pub(crate) screen_fire: SpriteUv,
+    pub(crate) screen_fire_anim: u128,
     /// The atlas's size in texels.
     pub(crate) atlas: [f32; 2],
 }
@@ -126,6 +131,10 @@ impl FluidModels {
                     |s| SpriteUv::of(s, atlas.width, atlas.height),
                 )
             };
+            let anim = |s: Option<&Sprite>| {
+                s.and_then(|s| s.animated)
+                    .map_or(0, ruthenium_assets::anim_bit)
+            };
             let layer = if any(|s| s.transparency.translucent) {
                 Layer::Translucent
             } else if any(|s| s.transparency.transparent) {
@@ -138,9 +147,13 @@ impl FluidModels {
                 still: uv(sprites[0]),
                 flowing: uv(sprites[1]),
                 overlay: overlay.map(|_| uv(sprites[2])),
+                still_anim: anim(sprites[0]),
+                flowing_anim: anim(sprites[1]),
+                overlay_anim: overlay.map_or(0, |_| anim(sprites[2])),
                 tinted,
             }
         };
+        let screen_fire_sprite = sprite("block/fire_1");
         FluidModels {
             water: model(
                 "block/water_still",
@@ -149,7 +162,7 @@ impl FluidModels {
                 true,
             ),
             lava: model("block/lava_still", "block/lava_flow", None, false),
-            screen_fire: sprite("block/fire_1").map_or(
+            screen_fire: screen_fire_sprite.map_or(
                 SpriteUv {
                     u0: 0.0,
                     u1: 0.0,
@@ -158,6 +171,9 @@ impl FluidModels {
                 },
                 |s| SpriteUv::of(s, atlas.width, atlas.height),
             ),
+            screen_fire_anim: screen_fire_sprite
+                .and_then(|s| s.animated)
+                .map_or(0, ruthenium_assets::anim_bit),
             atlas: [atlas.width as f32, atlas.height as f32],
         }
     }
@@ -189,6 +205,8 @@ pub(crate) struct FluidQuad {
     pub light: (u8, u8),
     /// Which winding(s) are visible (`SIDE_FRONT`, `SIDE_BOTH`, or `side_of(dir, coord)`).
     pub side: u8,
+    /// Animated block-atlas sprite bitmask for this face's sprite.
+    pub animated: u128,
 }
 
 fn fluid_of(s: &StateInfo) -> FluidState {
@@ -447,7 +465,7 @@ pub(crate) fn tesselate(
         position: [x, y, z],
         uv: [u, v],
     };
-    let mut face = |v: [FluidVertex; 4], colour: u32, light: (u8, u8), side: u8| {
+    let mut face = |v: [FluidVertex; 4], colour: u32, light: (u8, u8), side: u8, animated: u128| {
         out(
             layer,
             &FluidQuad {
@@ -455,6 +473,7 @@ pub(crate) fn tesselate(
                 colour,
                 light,
                 side,
+                animated,
             },
         );
     };
@@ -466,7 +485,7 @@ pub(crate) fn tesselate(
         south_east -= INSET;
         north_east -= INSET;
         let flow = flow(p, fluid, state_at);
-        let (u00, u01, u10, u11, v00, v01, v10, v11);
+        let (u00, u01, u10, u11, v00, v01, v10, v11, top_anim);
         if flow[0] == 0.0 && flow[2] == 0.0 {
             let s = model.still;
             u00 = s.u0;
@@ -477,6 +496,7 @@ pub(crate) fn tesselate(
             v10 = v01;
             u11 = u10;
             v11 = v00;
+            top_anim = model.still_anim;
         } else {
             let angle = mth::atan2(flow[2], flow[0]) as f32 - 1.570_796_4_f32;
             let s = mth::sin(f64::from(angle)) * 0.25;
@@ -490,6 +510,7 @@ pub(crate) fn tesselate(
             v10 = f.v(0.5 + (c - s));
             u11 = f.u(0.5 + (c - s));
             v11 = f.v(0.5 + (-c - s));
+            top_anim = model.flowing_anim;
         }
         let light = brighter(light_at(p), light_at(at([0, 1, 0])));
         let top_side = if !top_seen_from_below(kind, at([0, 1, 0]), state_at) {
@@ -509,6 +530,7 @@ pub(crate) fn tesselate(
             scale_rgb(tint, shades[UP]),
             light,
             top_side,
+            top_anim,
         );
     }
 
@@ -525,6 +547,7 @@ pub(crate) fn tesselate(
             scale_rgb(tint, shades[DOWN]),
             light,
             SIDE_FRONT,
+            model.still_anim,
         );
     }
 
@@ -575,9 +598,9 @@ pub(crate) fn tesselate(
         if !shown || occluded(table, direction, hh0.max(hh1), beside) {
             continue;
         }
-        let (sprite, overlay) = match model.overlay {
-            Some(o) if beside.flags & StateInfo::OVERLAY != 0 => (o, true),
-            _ => (model.flowing, false),
+        let (sprite, overlay, side_anim) = match model.overlay {
+            Some(o) if beside.flags & StateInfo::OVERLAY != 0 => (o, true, model.overlay_anim),
+            _ => (model.flowing, false, model.flowing_anim),
         };
         let u0 = sprite.u(0.0);
         let u1 = sprite.u(0.5);
@@ -606,6 +629,7 @@ pub(crate) fn tesselate(
             scale_rgb(tint, shades[UP] * shade),
             side_light,
             side,
+            side_anim,
         );
     }
 }
@@ -697,6 +721,9 @@ mod golden {
                 still: sprite(0),
                 flowing: sprite(1),
                 overlay: Some(sprite(2)),
+                still_anim: 0,
+                flowing_anim: 0,
+                overlay_anim: 0,
                 tinted: true,
             },
             lava: FluidModel {
@@ -704,9 +731,13 @@ mod golden {
                 still: sprite(3),
                 flowing: sprite(4),
                 overlay: None,
+                still_anim: 0,
+                flowing_anim: 0,
+                overlay_anim: 0,
                 tinted: false,
             },
             screen_fire: sprite(3),
+            screen_fire_anim: 0,
             atlas: [1024.0, 512.0],
         };
         testing::bare_table(states, shapes, fluids)

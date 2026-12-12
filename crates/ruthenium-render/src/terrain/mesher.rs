@@ -89,6 +89,8 @@ pub struct SectionMesh {
     pub block_entities: Vec<([u8; 3], u16)>,
     /// How the solid and the cutout quads are grouped by the way they face.
     pub facings: Facings,
+    /// Bitmask of animated block-atlas sprite indices emitted into this section.
+    pub animated: u128,
 }
 
 impl SectionMesh {
@@ -395,6 +397,7 @@ impl Mesher {
                                             .pack(dst);
                                         }
                                     };
+                                out.animated |= quad.animated;
                                 match layer {
                                     Layer::Solid => {
                                         pack_fluid(&mut out.vertices, &quad.vertices);
@@ -472,6 +475,9 @@ impl Mesher {
                             >= MAX_SECTION_BYTES
                         {
                             return;
+                        }
+                        if let Some(i) = q.animated_sprite {
+                            out.animated |= ruthenium_assets::anim_bit(usize::from(i));
                         }
                         let layer = match q.layer {
                             Layer::Solid => &mut out.vertices,

@@ -2091,6 +2091,8 @@ pub(crate) struct BlockEntityRenderer {
     /// Cached wall-clock local time (`LocalTime.java`: refreshed once per second).
     local_time: Option<LocalTime>,
     local_time_at: std::time::Instant,
+    /// Bitmask of animated block-atlas sprite indices referenced by gathered models/items.
+    pub(super) active_block_animated: u128,
     stats: BlockEntityStats,
 }
 
@@ -2342,6 +2344,7 @@ impl BlockEntityRenderer {
             christmas: is_christmas(SystemTime::now()),
             local_time: read_local_time(),
             local_time_at: std::time::Instant::now(),
+            active_block_animated: 0,
             stats: BlockEntityStats::default(),
         })
     }
@@ -2613,7 +2616,7 @@ impl BlockEntityRenderer {
         // The items' vertices a reload retired are taken back once the frames that drew
         // them are done. (The pool's one page comes with the items' models: without it
         // there is nothing to take back, and no page is to be made here.)
-        if self.item_pool.stats().pages > 0 {
+        if self.item_pool.reserved_bytes() > 0 {
             self.item_pool.maintain(&uploads.completed());
         }
         self.pages.stage(textures, uploads);
@@ -2782,6 +2785,7 @@ impl BlockEntityRenderer {
         self.gui.iter_mut().for_each(Vec::clear);
         self.skins.begin();
         self.refresh_local_time();
+        self.active_block_animated = 0;
         self.runs.clear();
         self.name_runs.clear();
         self.shadows.clear();
@@ -2790,6 +2794,11 @@ impl BlockEntityRenderer {
             overflowed: self.stats.overflowed,
             ..BlockEntityStats::default()
         };
+    }
+
+    /// Bitmask of animated block-atlas sprite indices referenced by gathered models/items.
+    pub fn active_block_animated(&self) -> u128 {
+        self.active_block_animated
     }
 
     /// Adds the block entities of a section in view, as the level has them now: one whose
@@ -3548,6 +3557,7 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
         block_atlas: TextureId,
         fire_uv: Option<[f32; 4]>,
+        fire_anim: u128,
         options: ViewOptions,
     ) {
         /// `GameType.SPECTATOR`.
@@ -3568,6 +3578,7 @@ impl BlockEntityRenderer {
             && let Some(uv) = fire_uv
             && textures.is_ready(block_atlas)
         {
+            self.active_block_animated |= fire_anim;
             self.hand_fire.extend(build_fire_quads(
                 from_view,
                 uv,
@@ -4747,6 +4758,7 @@ impl BlockEntityRenderer {
         } else {
             Glint::None
         };
+        self.active_block_animated |= model.block_animated;
         // What is seen through last, so that it can be put in its place among the rest.
         for translucent in [false, true] {
             let first = self.instances.len();

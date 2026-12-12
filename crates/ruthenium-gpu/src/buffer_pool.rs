@@ -188,6 +188,10 @@ impl BufferPool {
         self.pending.is_some()
     }
 
+    pub fn reserved_bytes(&self) -> u64 {
+        self.ranges.reserved_bytes()
+    }
+
     pub fn stats(&self) -> PoolStats {
         self.ranges.stats()
     }

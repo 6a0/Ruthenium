@@ -132,6 +132,9 @@ impl CopyQueue {
 
     /// Reads how far the queue has got.
     pub(crate) fn poll(&mut self, gpu: &Gpu) -> Result<u64, Error> {
+        if self.completed == self.submitted {
+            return Ok(self.completed);
+        }
         // SAFETY: live timeline semaphore.
         self.completed = unsafe { gpu.device.get_semaphore_counter_value(self.timeline) }
             .ctx("vkGetSemaphoreCounterValue(copy)")?;

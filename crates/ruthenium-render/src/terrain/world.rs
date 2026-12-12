@@ -590,6 +590,8 @@ struct MeshRange {
     facings: Facings,
     /// In blocks from the section's corner.
     bounds: [[f32; 3]; 2],
+    /// Bitmask of animated block-atlas sprite indices referenced by this section.
+    animated: u128,
     translucent: Option<Translucent>,
 }
 
@@ -892,6 +894,7 @@ struct Pending {
     sorted_at: [i32; 3],
     sorted_from: PointOfView,
     bounds: [[f32; 3]; 2],
+    animated: u128,
     connectivity: Connectivity,
     since: Instant,
     stage: Stage,
@@ -1030,6 +1033,12 @@ pub(crate) struct WorldRenderer {
     animated_frame: Option<Instant>,
     /// Scratch of [`Self::animate`]: a piece's sprites, rectangles and texels.
     animated: Piece,
+    /// Animated block-atlas sprite bitmask unioned across frustum-visible terrain sections.
+    visible_animated: u128,
+    /// Last active mask passed to [`Self::animate`], to trigger catch-up when new sprites appear.
+    last_animated_mask: u128,
+    /// Whether terrain has drawn at least once since creation/clear/reload.
+    has_drawn_terrain: bool,
     lightmap: Option<TextureId>,
     lightmap_inputs: LightmapInputs,
     pool: BufferPool,
@@ -1377,6 +1386,9 @@ impl WorldRenderer {
             animated_stale: 0,
             animated_frame: None,
             animated: Piece::default(),
+            visible_animated: 0,
+            last_animated_mask: 0,
+            has_drawn_terrain: false,
             lightmap: None,
             lightmap_inputs: LightmapInputs::default(),
             pool,
@@ -1472,6 +1484,9 @@ impl WorldRenderer {
         self.animated_at = None;
         self.animated_stale = 0;
         self.animated_frame = None;
+        self.visible_animated = 0;
+        self.last_animated_mask = 0;
+        self.has_drawn_terrain = false;
         self.table = assets.table;
         self.colour_maps = assets.colour_maps;
         // The biomes' colours are worked out again from the new maps.
@@ -1585,6 +1600,9 @@ impl WorldRenderer {
             }
         }
         self.drawn = None;
+        self.visible_animated = 0;
+        self.last_animated_mask = 0;
+        self.has_drawn_terrain = false;
         self.block_entities.clear();
         for p in self.pending.drain(..) {
             match p.stage {
@@ -1746,13 +1764,16 @@ impl WorldRenderer {
         self.tracker.set_batch(self.batches + 1);
         self.update_lightmap(textures, uploads, lightmap);
         self.pool.maintain(&uploads.completed());
-        let reserved = self.pool.stats().reserved_bytes;
-        if reserved > POOL_ENVELOPE && !std::mem::replace(&mut self.warned_envelope, true) {
-            eprintln!(
-                "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
-                reserved >> 20,
-                POOL_ENVELOPE >> 20
-            );
+        if !self.warned_envelope {
+            let reserved = self.pool.reserved_bytes();
+            if reserved > POOL_ENVELOPE {
+                self.warned_envelope = true;
+                eprintln!(
+                    "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
+                    reserved >> 20,
+                    POOL_ENVELOPE >> 20
+                );
+            }
         }
         if self.indices_upload.is_none()
             && let Some(range) = self.pool.resolve(self.indices)
@@ -1833,6 +1854,7 @@ impl WorldRenderer {
                 sorted_at: done.sorted_at,
                 sorted_from: done.sorted_from,
                 bounds,
+                animated: done.mesh.animated,
                 connectivity: done.mesh.connectivity,
                 since: Instant::now(),
                 stage: Stage::Waiting(bytes),
@@ -2088,6 +2110,7 @@ impl WorldRenderer {
                 cutout_quads: p.cutout_quads,
                 facings: p.facings,
                 bounds: p.bounds,
+                animated: p.animated,
                 translucent: (p.translucent_quads > 0).then(|| Translucent {
                     quads: p.translucent_quads,
                     index_count: p.translucent_indices,
@@ -2169,6 +2192,7 @@ impl WorldRenderer {
     pub fn animate(
         &mut self,
         frame: &Frame,
+        extra_animated: u128,
         textures: &mut TextureTable,
         uploads: &mut UploadRing,
     ) {
@@ -2176,16 +2200,29 @@ impl WorldRenderer {
             return;
         }
         profiling::scope!("animate_textures");
-        let started = Instant::now();
+        let active = if self.has_drawn_terrain {
+            self.visible_animated | extra_animated
+        } else {
+            u128::MAX
+        };
         let now = Some((frame.epoch, frame.ticks));
-        if now != self.animated_at {
+        let ticked = now != self.animated_at;
+        if ticked {
             self.animated_at = now;
             if self.animate && !frame.frozen {
-                self.animations.tick();
-                self.animated_stale = self.animations.stale_count();
+                self.animations.tick_in(active);
+                self.animated_stale = self.animations.stale_count_in(active);
                 self.stats.animation_ticks += 1;
             }
+        } else if (active & !self.last_animated_mask) != 0 {
+            self.animated_stale = self.animations.stale_count_in(active);
         }
+        self.last_animated_mask = active;
+        if self.animated_stale == 0 {
+            self.animated_frame = None;
+            return;
+        }
+        let started = Instant::now();
         let since = self
             .animated_frame
             .replace(started)
@@ -2197,7 +2234,8 @@ impl WorldRenderer {
         // animated sprites don't permanently fail with `UploadError::TooLarge`.
         const MAX_BATCH_RECTS: usize = 512;
         let atlas = self.atlas;
-        let writes = self.animations.write_stale(
+        let writes = self.animations.write_stale_in(
+            active,
             left,
             ANIMATION_PIECE,
             MAX_BATCH_RECTS,
@@ -2228,6 +2266,9 @@ impl WorldRenderer {
                 }
             },
         );
+        self.animated_stale = self
+            .animated_stale
+            .saturating_sub(writes.sprites as usize);
         let worked = writes.worked;
         self.stats.animation_waits += writes.waits;
         self.stats.animation_writes += writes.sprites;
@@ -2390,6 +2431,15 @@ impl WorldRenderer {
         self.table.models.particle(state).uv
     }
 
+    /// Animated block-atlas bitmask for a block state's particle sprite.
+    pub(crate) fn overlay_particle_animated(&self, state: u32) -> u128 {
+        self.table
+            .models
+            .particle(state)
+            .animated_sprite
+            .map_or(0, |i| ruthenium_assets::anim_bit(usize::from(i)))
+    }
+
     pub fn gather_hand(
         &self,
         renderer: &mut BlockEntityRenderer,
@@ -2403,8 +2453,18 @@ impl WorldRenderer {
         let f = self.table.fluids.screen_fire;
         let fire = [f.u0, f.v0, f.u1, f.v1];
         let fire_uv = (fire[2] > fire[0] && fire[3] > fire[1]).then_some(fire);
+        let fire_anim = self.table.fluids.screen_fire_anim;
         scene.with_terrain(|terrain| {
-            renderer.gather_hand(frame, terrain, seen, textures, self.atlas, fire_uv, options);
+            renderer.gather_hand(
+                frame,
+                terrain,
+                seen,
+                textures,
+                self.atlas,
+                fire_uv,
+                fire_anim,
+                options,
+            );
         });
     }
 
@@ -2516,6 +2576,7 @@ impl WorldRenderer {
         // The solid and cutout quads in view, and those of them in sections whose
         // boxes were hidden.
         let (mut all_quads, mut hidden_quads) = (0u64, 0u64);
+        let mut visible_animated = 0u128;
         let now = Instant::now();
         let fade_ms = self.fade_ms;
         let camera = self.camera;
@@ -2577,6 +2638,7 @@ impl WorldRenderer {
                 if hidden {
                     hidden_quads += quads;
                 }
+                visible_animated |= mesh.animated;
                 visible_raw.push(Visible {
                     distance,
                     origin,
@@ -2604,6 +2666,8 @@ impl WorldRenderer {
                 });
             },
         );
+        self.visible_animated = visible_animated;
+        self.has_drawn_terrain = true;
         // The sections in view whose translucent quads are in an order made for
         // another place: the nearest are sorted again first.
         if !self.unsorted.is_empty() {

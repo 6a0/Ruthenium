@@ -642,6 +642,8 @@ pub struct UploadRing {
     next_frame: u64,
     /// Copy batches up to this are done and visible to the frame last recorded.
     visible_copy: u64,
+    /// Highest copy-queue timeline value already waited on by a graphics submission.
+    waited_copy: u64,
     /// How far the GPU had got when last asked.
     completed: Completed,
     /// Counts calls of `record` and `drain`: the clock wait ages are measured on.
@@ -741,6 +743,7 @@ impl UploadRing {
             copy_lane: Batches::new(),
             next_frame: 1,
             visible_copy: 0,
+            waited_copy: 0,
             completed: Completed::default(),
             clock: 0,
             frame_buffers: BufferCopies::new(),
@@ -1802,18 +1805,20 @@ impl UploadRing {
             self.stats.streams_published += 1;
             self.streams.remove(i);
         }
-        // Copies up to the finished value are done: this frame may use them. The wait is
-        // already satisfied; it makes their writes visible to the frame.
+        // Copies up to the finished value are done: this frame may use them. Attach the
+        // timeline wait only when new copy-queue work has completed since the last wait.
         self.visible_copy = done;
-        if q.completed() > 0 {
+        let copy_completed = q.completed();
+        if copy_completed > self.waited_copy {
             ctx.wait_timeline(
                 q.timeline(),
-                q.completed(),
+                copy_completed,
                 vk::PipelineStageFlags2::VERTEX_INPUT
                     | vk::PipelineStageFlags2::VERTEX_SHADER
                     | vk::PipelineStageFlags2::FRAGMENT_SHADER
                     | vk::PipelineStageFlags2::COPY,
             );
+            self.waited_copy = copy_completed;
         }
 
         self.next_frame = frame + 1;

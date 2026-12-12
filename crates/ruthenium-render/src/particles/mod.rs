@@ -82,6 +82,7 @@ pub(crate) struct ParticleRenderer {
     tints: HashMap<([i32; 3], u8), u32>,
     tints_read: Option<(u64, u64)>,
     scratch: TintScratch,
+    active_block_animated: u128,
     stats: ParticleStats,
 }
 
@@ -115,6 +116,7 @@ impl ParticleRenderer {
             tints: HashMap::new(),
             tints_read: None,
             scratch: TintScratch::default(),
+            active_block_animated: 0,
             stats: ParticleStats::default(),
         }
     }
@@ -147,6 +149,11 @@ impl ParticleRenderer {
         self.stats
     }
 
+    /// Bitmask of animated block-atlas sprite indices referenced by current particles.
+    pub fn active_block_animated(&self) -> u128 {
+        self.active_block_animated
+    }
+
     /// What was written is of other pictures or another level: written again.
     fn forget(&mut self) {
         self.built = None;
@@ -154,6 +161,7 @@ impl ParticleRenderer {
         self.tints_read = None;
         self.opaque.clear();
         self.translucent.clear();
+        self.active_block_animated = 0;
     }
 
     /// Before a frame's draws: takes in the frame's snapshot if it is another than the
@@ -181,6 +189,7 @@ impl ParticleRenderer {
         self.built = Some(identity);
         self.opaque.clear();
         self.translucent.clear();
+        self.active_block_animated = 0;
         if !self.on || snapshot.records.is_empty() {
             return;
         }
@@ -242,6 +251,9 @@ impl ParticleRenderer {
                 piece,
             } => {
                 let sprite = sources.table.models.particle(state);
+                if let Some(i) = sprite.animated_sprite {
+                    self.active_block_animated |= ruthenium_assets::anim_bit(usize::from(i));
+                }
                 let tint = self.block_tint(scene, sources, state, tint_at);
                 let scale = |c: f32, shift: u32| c * (((tint >> shift) & 0xFF) as f32 / 255.0);
                 let tinted = |[red, green, blue, alpha]: [f32; 4]| {
@@ -258,7 +270,13 @@ impl ParticleRenderer {
             Sprite::Item { item, piece } => {
                 let (sheet, sprite) = (*self.items.get(usize::try_from(item).ok()?)?)?;
                 let texture = match sheet {
-                    PieceSheet::Blocks => sources.block_atlas,
+                    PieceSheet::Blocks => {
+                        if let Some(i) = sprite.animated_sprite {
+                            self.active_block_animated |=
+                                ruthenium_assets::anim_bit(usize::from(i));
+                        }
+                        sources.block_atlas
+                    }
                     PieceSheet::Items => items?,
                 };
                 Some(Look {
@@ -276,6 +294,9 @@ impl ParticleRenderer {
                     return None;
                 }
                 let sprite = sources.table.models.particle(state);
+                if let Some(i) = sprite.animated_sprite {
+                    self.active_block_animated |= ruthenium_assets::anim_bit(usize::from(i));
+                }
                 Some(Look {
                     texture: sources.block_atlas,
                     uv: sprite.uv,
@@ -643,6 +664,7 @@ mod tests {
             tints: HashMap::new(),
             tints_read: None,
             scratch: TintScratch::default(),
+            active_block_animated: 0,
             stats: ParticleStats::default(),
         };
         let chunks: Vec<(i32, i32)> = (-1..=1)

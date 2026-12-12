@@ -210,6 +210,8 @@ pub struct BakedQuad {
     pub layer: Layer,
     /// Its sprite is animated.
     pub animated: bool,
+    /// Index into `Atlas::animated` if its sprite is animated.
+    pub animated_sprite: Option<u16>,
 }
 
 /// One model as a variant places it: its quads, grouped by the face they are culled
@@ -237,6 +239,8 @@ pub struct ParticleSprite {
     /// Some of its pixels are neither clear nor opaque: its pieces are blended
     /// (`SingleQuadParticle.Layer.bySprite`).
     pub translucent: bool,
+    /// Index into `Atlas::animated` if this block-atlas sprite is animated.
+    pub animated_sprite: Option<u16>,
 }
 
 /// The storage order of the culled groups, by direction ordinal: north, south, east,
@@ -1148,6 +1152,7 @@ pub(crate) fn bake_quad_with(
             Layer::Solid
         },
         animated: sprite.animated.is_some(),
+        animated_sprite: sprite.animated.and_then(|i| u16::try_from(i).ok()),
     }
 }
 
@@ -1635,6 +1640,7 @@ impl Baker<'_> {
             ParticleSprite {
                 uv: sprite.uv(atlas.width, atlas.height),
                 translucent: sprite.transparency.translucent,
+                animated_sprite: sprite.animated.and_then(|i| u16::try_from(i).ok()),
             }
         };
         let mut missing_textures = Vec::new();

@@ -962,6 +962,7 @@ mod tests {
             light_emission: 0,
             layer: Layer::Solid,
             animated: false,
+            animated_sprite: None,
         };
         // The block at 3, 5, 15 of a section whose corner is 16 blocks west of the
         // camera's block.

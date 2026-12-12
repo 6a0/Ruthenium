@@ -32,7 +32,7 @@ pub mod skin;
 pub mod stitch;
 pub mod zip;
 
-pub use animation::AtlasAnimations;
+pub use animation::{AtlasAnimations, anim_bit, anim_mask_contains};
 pub use atlas::{ATLASES, Atlas, AtlasDef, AtlasOptions};
 pub use font::{Font, FontOptions};
 pub use id::Id;

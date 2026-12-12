@@ -1314,6 +1314,10 @@ impl BlockEntityRenderer {
                     };
                     for part in &block_parts {
                         for q in part.all() {
+                            if let Some(i) = q.animated_sprite {
+                                self.active_block_animated |=
+                                    ruthenium_assets::anim_bit(usize::from(i));
+                            }
                             let dir = usize::from(q.direction.min(5));
                             let shade = falling_quad_shade(q, cardinal);
                             let tint = world_block_tint(
@@ -2061,10 +2065,14 @@ impl BlockEntityRenderer {
         if self.block_meshes.len() >= KEPT_BLOCK_MESHES {
             return None;
         }
+        let mut block_animated = 0u128;
         let mut quads: Vec<(bool, i32, ItemQuad)> = parts
             .iter()
             .flat_map(|p| p.all())
             .map(|q| {
+                if let Some(i) = q.animated_sprite {
+                    block_animated |= ruthenium_assets::anim_bit(usize::from(i));
+                }
                 let quad = ItemQuad {
                     positions: q.positions,
                     uvs: q.uvs.map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
@@ -2074,7 +2082,10 @@ impl BlockEntityRenderer {
             })
             .collect();
         quads.sort_by_key(|(translucent, tint, _)| (*translucent, *tint));
-        let mut mesh = ItemMesh::default();
+        let mut mesh = ItemMesh {
+            block_animated,
+            ..ItemMesh::default()
+        };
         for (translucent, tint_index, quad) in quads {
             match mesh.runs.last_mut() {
                 Some(run) if (run.translucent, run.tint_index) == (translucent, tint_index) => {
@@ -3214,6 +3225,7 @@ pub(super) mod tests {
             light_emission: 0,
             layer: Layer::Solid,
             animated: false,
+            animated_sprite: None,
         };
         // `CardinalLighting.DEFAULT` and `NETHER`, by `Direction`: down, up, north, south,
         // west, east.

@@ -135,6 +135,9 @@ impl ParticleSprites {
                             ParticleSprite {
                                 uv: s.uv(atlas.width, atlas.height),
                                 translucent: s.transparency.translucent,
+                                animated_sprite: (sheet == PieceSheet::Blocks)
+                                    .then(|| s.animated.and_then(|i| u16::try_from(i).ok()))
+                                    .flatten(),
                             },
                         ))
                     };

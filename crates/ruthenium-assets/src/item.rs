@@ -231,6 +231,8 @@ pub struct ItemMesh {
     /// How a GUI lights it (`gui_light`, the first of the model and its parents that
     /// says): from the side, as a block, unless from the front, as a flat picture.
     pub gui_side_lit: bool,
+    /// Bitmask of animated block-atlas sprite indices referenced by `block_atlas` runs.
+    pub block_animated: u128,
 }
 
 /// What colours the quads of one tint index (`ItemTintSource`). Colours are 0xRRGGBB.
@@ -1011,10 +1013,14 @@ impl<'a> Baker<'a> {
 
     /// A model's quads put in runs, with its placing from the models of `chain`.
     fn finish(&self, chain: &[Rc<RawModel>], quads: Vec<(BakedQuad, &Atlas)>) -> ItemMesh {
+        let mut block_animated = 0u128;
         let mut keyed: Vec<((bool, bool, i32), ItemQuad)> = quads
             .into_iter()
             .map(|(q, atlas)| {
                 let in_blocks = std::ptr::eq(atlas, self.blocks);
+                if in_blocks && let Some(i) = q.animated_sprite {
+                    block_animated |= crate::anim_bit(usize::from(i));
+                }
                 let size = [atlas.width as f32, atlas.height as f32];
                 (
                     (in_blocks, q.layer == Layer::Translucent, q.tint_index),
@@ -1027,7 +1033,10 @@ impl<'a> Baker<'a> {
             })
             .collect();
         keyed.sort_by_key(|(key, _)| *key);
-        let mut mesh = ItemMesh::default();
+        let mut mesh = ItemMesh {
+            block_animated,
+            ..ItemMesh::default()
+        };
         for (key, quad) in keyed {
             match mesh.runs.last_mut() {
                 Some(run) if (run.block_atlas, run.translucent, run.tint_index) == key => {

@@ -962,6 +962,11 @@ impl RangePool {
         self.pages.get(index as usize).is_some_and(Option::is_some)
     }
 
+    /// Total bytes reserved across all live pages without walking free bins.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.stats.reserved_bytes
+    }
+
     /// The counters as they stand.
     pub fn stats(&self) -> PoolStats {
         let largest_free = self

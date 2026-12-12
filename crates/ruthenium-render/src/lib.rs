@@ -3054,7 +3054,25 @@ impl Renderer {
                 }
                 lap.was(&mut self.world_times, part::STAGE_SKY);
                 renderer.set_environment(&w.frame.environment);
-                renderer.animate(w.frame, &mut self.textures, &mut self.uploads);
+                let mut extra_animated = self
+                    .block_entities
+                    .as_ref()
+                    .map_or(0, BlockEntityRenderer::active_block_animated)
+                    | self
+                        .particles
+                        .as_ref()
+                        .map_or(0, particles::ParticleRenderer::active_block_animated);
+                if w.frame.player.screen_warp.at(w.partial_tick).0 > 0.0 {
+                    let portal =
+                        ruthenium_data::v26_3::registries::Block::NetherPortal.default_state();
+                    extra_animated |= renderer.overlay_particle_animated(portal.id());
+                }
+                renderer.animate(
+                    w.frame,
+                    extra_animated,
+                    &mut self.textures,
+                    &mut self.uploads,
+                );
                 renderer.update(
                     w.scene,
                     &camera,
