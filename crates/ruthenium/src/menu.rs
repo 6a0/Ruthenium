@@ -2177,7 +2177,7 @@ impl Menu {
         }
         self.title = Some(title);
         if let Some(s) = &mut self.servers {
-            s.screen.layout(scale, &self.fonts);
+            s.layout(scale, &self.fonts);
         }
         if let Some(a) = &mut self.accounts_screen {
             a.layout(scale, &self.fonts);

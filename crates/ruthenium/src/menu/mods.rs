@@ -5238,7 +5238,7 @@ mod tests {
                         m.mouse_moved(x, y, dx, dy);
                     }
                     Step::Text(text) => m.text_input(&text),
-                    Step::Shot => {}
+                    Step::Shot | Step::Size(..) => {}
                 }
             }
         }

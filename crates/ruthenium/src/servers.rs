@@ -261,6 +261,13 @@ impl Servers {
         self.screen.select(selected);
     }
 
+    /// Lays the screen out for `scale`. The rows' text was shaped for the last one (or
+    /// with the fonts there were then): it is shaped again before the next frame.
+    pub fn layout(&mut self, scale: UiScale, fonts: &Fonts) {
+        self.screen.layout(scale, fonts);
+        self.dirty = true;
+    }
+
     /// Shapes the rows now (without icons), so the list can be used before a frame.
     pub fn sync_rows(&mut self, fonts: &Fonts) {
         self.update_rows(fonts, |_| false);
@@ -782,6 +789,23 @@ mod tests {
         // Past the end: nothing.
         s.swap(2, 3);
         assert_eq!(s.list.servers[2].name, "B");
+    }
+
+    /// A window that changes size (or moves to a screen of another scale) after the
+    /// last ping came in still gets rows of text its new size.
+    #[test]
+    fn a_new_layout_has_the_rows_shaped_again() {
+        let fonts = Fonts::new(&ruthenium_ui::modern::WEIGHTS);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("servers.dat");
+        ServerList::default().save(&path).unwrap();
+        let mut s = Servers::open(Some(path), UiScale::new(1600, 900), &fonts);
+        s.add(ServerEntry::new("A", "127.0.0.1:1"));
+        s.sync_rows(&fonts);
+        s.dirty = false;
+        s.layout(UiScale::new(3200, 1800), &fonts);
+        assert!(s.dirty);
+        assert_eq!(s.screen.scale, UiScale::new(3200, 1800));
     }
 
     #[test]

@@ -320,9 +320,10 @@ With no command, opens the game window. Options:
                          (development): steps like key.keyboard.w+@500 (down, 500 ms
                          after the step before), key.mouse.4-@50 (up), hold=ctrl@0 /
                          up=ctrl@50, chords like ctrl+a@50 / ctrl+shift+z@50 /
-                         shift+tab@50, type=hello_world@50, move=100,200@50, shot@1000
-                         (the --screenshot); keys go through the key bindings and
-                         carry Shift/Ctrl modifier flags
+                         shift+tab@50, type=hello_world@50, move=100,200@50,
+                         size=1600x900@50 (resize the window), shot@1000 (the
+                         --screenshot); keys go through the key bindings and carry
+                         Shift/Ctrl modifier flags
 The options above that change a setting override it for the run; it is saved with
 them if a setting changes. In the window, F3 toggles the frame-stats overlay and F11
 fullscreen (or the keys bound to the debug screen and to fullscreen); Escape always
