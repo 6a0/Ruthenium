@@ -7,9 +7,9 @@
 //! - The [`Graph`]: a walk from the camera's section to its neighbours, breadth first,
 //!   through the faces each section connects. It never turns back in a direction opposite
 //!   to one it has travelled, a section that has no mesh yet lets nothing through, and far
-//!   from the camera a step is only taken if the sections on the straight line back to
-//!   the camera were reached before it. What the walk reaches is what gets a mesh and is
-//!   drawn; the frustum is applied to that every frame, and plays no part here.
+//!   from the camera a step needs a reached line back to the camera, from the corner
+//!   as in vanilla or, if that fails, from the centre of the section. What the walk
+//!   reaches gets a mesh. The frustum is applied to those meshes every frame.
 //!
 //! The walk runs on a thread of its own ([`Visibility`]): the render thread sends what
 //! it learns ([`Event`]s, with the camera) and takes back which sections became reached
@@ -637,7 +637,7 @@ impl Graph {
         let centre = camera.position.map(|p| ((p.floor() as i32) >> 4) * 16 + 8);
         // The direction's axis among x, y, z.
         let along = [1, 1, 2, 2, 0, 0][direction];
-        let mut point: [f64; 3] = std::array::from_fn(|a| {
+        let point: [f64; 3] = std::array::from_fn(|a| {
             let origin = section[a] * 16;
             let high = if a == along {
                 centre[a] > origin
@@ -646,7 +646,10 @@ impl Graph {
             };
             f64::from(origin + if high { 16 } else { 0 })
         });
-        let eye = camera.position;
+        self.reached_along(camera.position, point)
+    }
+
+    fn reached_along(&self, eye: [f64; 3], mut point: [f64; 3]) -> bool {
         // The game's vector arithmetic, term by term.
         let d = [eye[0] - point[0], eye[1] - point[1], eye[2] - point[2]];
         let scale = 1.0 / (d[0] * d[0] + (d[1] * d[1] + d[2] * d[2])).sqrt();
@@ -693,6 +696,7 @@ impl Graph {
             let y = (node % count) as i32;
             let section = [column.at.0, self.lowest + y, column.at.1];
             let n = self.nodes[node as usize];
+            let mut from_centre = None;
             let distant = (0..3).any(|a| (section[a] - origin[a]).abs() > NEAR_SECTIONS);
             for (d, step) in STEPS.iter().enumerate() {
                 let to = [
@@ -718,7 +722,18 @@ impl Graph {
                     {
                         continue;
                     }
-                    if distant && !self.line_is_reached(camera, section, d) {
+                    // A low corner can look straight into the floor of a
+                    // ravine while the camera sees the section beyond it.
+                    // Try the centre only after a miss, at most once per node.
+                    if distant
+                        && !self.line_is_reached(camera, section, d)
+                        && !*from_centre.get_or_insert_with(|| {
+                            self.reached_along(
+                                camera.position,
+                                section.map(|c| f64::from(c * 16 + 8)),
+                            )
+                        })
+                    {
                         continue;
                     }
                 }
@@ -1249,6 +1264,37 @@ mod tests {
         let shifted = layout(Some(only(&[WEST, EAST])));
         sim.step(camera([3, 0, 0]), shifted);
         assert!(sim.sees(6, 0, 1));
+    }
+
+    #[test]
+    fn a_ravine_visible_past_a_ledge_is_not_cut_off_at_the_next_section() {
+        // The flight south over the ocean. From above the water there is a
+        // narrow view into the ravine through the north face of (-1, 1, 37).
+        // Its roof is solid. The low corner of the preceding section looks
+        // back into the seabed at (-1, 1, 34), its centre into the water above.
+        let mut sim = Sim::new(1, 7);
+        let mut chunks = Vec::new();
+        for x in [-1, 0] {
+            for z in 27..=37 {
+                let mut layers = [OPEN; 7];
+                layers[0] = SHUT;
+                layers[1] = Some(only(&[UP, NORTH, SOUTH, EAST, WEST]));
+                if x == -1 && z == 36 {
+                    layers[0] = Some(only(&[UP, SOUTH]));
+                    layers[1] = OPEN;
+                }
+                chunks.push(chunk(x, z, &layers));
+            }
+        }
+        let camera = Camera {
+            position: [4.5, 112.62, 432.4],
+            smart: true,
+            view_distance: 12,
+        };
+        sim.step(camera, chunks);
+        assert!(sim.sees(-1, 1, 36));
+        assert!(!sim.sees(-1, 1, 34));
+        assert!(sim.sees(-1, 1, 37));
     }
 
     #[test]

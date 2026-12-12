@@ -643,6 +643,27 @@ The Intel GPU's 1% lows do not follow its averages in these runs (the blocks sce
 
 Checked by `--occlusion-probe`, which draws the terrain alone now and then and holds every section the GPU left out against those depths pixel by pixel (none wrongly left out in any of the six scenes), and by pictures of three scenes at rest, which are the same bytes with it and without.
 
+### A gap in the seabed at the end of the flight
+
+The 15 s flight with a 5 s warm-up ends at (4.5, 111, 438.024). At 1920 × 1080 two pale lines showed through the water. Starting at the same place missed the problem. With the translucent layer off, 27 pixels in the rectangle from (983, 932) to (988, 941) showed sky through the floor of a ravine. Turning off face culling and GPU occlusion together changed no pixel. Turning off cave culling as well filled the hole.
+
+The walk through connected sections had left out the one at (−1, 1, 37). Looking back to the camera from the low corner of its northern neighbour crosses the seabed, even though a line from higher up goes through water. When the corner check fails, the walk now tries the section centre once for that section. The regression test reproduces this arrangement. After the change the entire frame with water hidden matched the reference with all three checks off, byte for byte. This costs some geometry. In this flight with water hidden the pool grew from 116 to 124 MiB, against 176 MiB with the checks off.
+
+### Compact terrain slowed the flight
+
+We removed the compact format after testing it on 2026-12-12. It saved about 45 MiB of live terrain meshes, but Intel UHD lost 15% of its average FPS and its 1% low fell from 108 to 91 FPS. The RTX 4060 showed no improvement in median GPU time.
+
+The experiment kept the same four vertices per quad. Each corner took 8 bytes instead of 16, plus a share of a per-section table of colours, lights and texture coordinates. The vertex shader had to read that table and the renderer had to bind each page as a storage buffer. The smaller uploads did not offset that work. Grouping draws by page with multi-draw indirect recovered only 1 FPS in an earlier Intel flight.
+
+Each row covers one 15 s flight after a 5 s warm-up on the main display at 1920 × 1080, render distance 12, with direct draws and the seabed fix. The route checksums and final quad counts agreed across all four runs. Mesh size includes the initial indices at capture end. The pool figure is peak reserved space. Uploads include animated textures.
+
+| GPU | Format | Mesh MiB | Pool MiB | Uploaded MiB | GPU median ms | FPS | 1% low |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Intel UHD | Default | 109.0 | 124 | 285.1 | 7.19 | 120 | 108 |
+| Intel UHD | Compact | 64.5 | 76 | 240.4 | 8.43 | 102 | 91 |
+| RTX 4060 Laptop | Default | 109.1 | 124 | 286.9 | 0.310 | 1689 | 784 |
+| RTX 4060 Laptop | Compact | 64.5 | 76 | 242.8 | 0.310 | 1647 | 758 |
+
 ### Where the models' time goes on the Intel GPU
 
 The terrain there is bound by its vertices; what stands on it is not. On 2026-12-12 the crowd's frame of 8.3 ms of GPU time held 3.2 ms of terrain (337,000 quads) and 2.5 ms of models that are 32,000 quads: armour and skins lie over each other and over the players behind, and it is their pixels that cost. The holograms' text took another 1.2 ms and the names 0.9 ms. Two players a few blocks away cost the lobby 0.85 ms for 1,900 quads. (Found by leaving each part out in turn; the frame's parts count the block entities' draw as one.)
@@ -727,6 +748,11 @@ cargo xtask fixtures [--gpu intel]                           # the terrain's pix
 ```
 
 ```sh
+# The seabed after flying in. Compare the PNGs at 1920 × 1080.
+cargo xtask bench dedicated --accept-eula --client ruthenium --gpu intel --scene fly \
+    --reps 1 --warmup 5 --duration 15 --screenshot \
+    --variant 'dry=--translucent off --animations off --light-flicker off --clouds off --hud off --hand off' \
+    --variant 'all=--terrain-culling frustum --terrain-occlusion off --face-culling off --translucent off --animations off --light-flicker off --clouds off --hud off --hand off'
 # Terrain hidden behind terrain: without, forced and by itself; then what it hides, checked
 cargo xtask bench dedicated --accept-eula --client ruthenium --scene base,lobby,blocks,crowd,fly,walk \
     --reps 1 --warmup 5 --duration 20 --width 1536 --height 864 [--gpu intel] \
