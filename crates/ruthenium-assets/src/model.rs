@@ -1872,6 +1872,34 @@ impl BlockModels {
                 .all(|e| self.parts[e.1 as usize].quads.is_empty())
         })
     }
+
+    /// If every selectable part of `state` has zero unculled quads, returns the 6-bit
+    /// union of face directions (`0..6`) that have culled quads across all parts; returns
+    /// `None` if any part contains unculled quads.
+    pub fn culled_only_dirs(&self, state: u32) -> Option<u8> {
+        let choices: &[u32] = match self.states.get(state as usize) {
+            None => return Some(0),
+            Some(StateModel::Simple(c)) => std::slice::from_ref(c),
+            Some(StateModel::Multipart(start, len)) => {
+                &self.multipart[*start as usize..(*start + *len) as usize]
+            }
+        };
+        let mut dirs = 0u8;
+        for &c in choices {
+            for &(_, part_idx) in &self.choices[c as usize].entries {
+                let part = &self.parts[part_idx as usize];
+                if !part.unculled().is_empty() {
+                    return None;
+                }
+                for d in 0..6 {
+                    if !part.culled(d).is_empty() {
+                        dirs |= 1u8 << d;
+                    }
+                }
+            }
+        }
+        Some(dirs)
+    }
 }
 
 /// Applies one pack's definition of a block's states: `variants` for the states their

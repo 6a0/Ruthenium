@@ -85,7 +85,9 @@ pub(crate) fn centre(first: [f32; 3], third: [f32; 3]) -> [f32; 3] {
 /// Sorts quads; keeps its scratch memory between sorts.
 #[derive(Debug, Default)]
 pub(crate) struct Sorter {
-    keys: Vec<f32>,
+    /// Packed `((!dist.to_bits() as u64) << 32) | (idx as u64)` keys for allocation-free
+    /// unstable sort with exact descending-distance, ascending-index tie order.
+    keys: Vec<u64>,
     order: Vec<u32>,
 }
 
@@ -94,19 +96,24 @@ impl Sorter {
     /// blocks from the section's corner): the farthest first.
     pub fn order(&mut self, centres: &[[f32; 3]], eye: [f32; 3]) -> &[u32] {
         self.keys.clear();
-        // `Vector3f.distanceSquared`: x's square added to the sum of the other two. (The
-        // library would fuse the multiplications and additions if told to; the game
-        // does not tell it.)
-        self.keys.extend(centres.iter().map(|c| {
+        self.keys.reserve(centres.len());
+        // `Vector3f.distanceSquared`: x's square added to the sum of the other two.
+        // Squared distances are non-negative finite floats (or +inf), so inverted bit
+        // order matches `f32::total_cmp` descending; the low 32 bits preserve original
+        // index order on ties without heap-allocating merge sort scratch.
+        for (i, c) in centres.iter().enumerate() {
             let (dx, dy, dz) = (eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]);
-            dx * dx + (dy * dy + dz * dz)
-        }));
+            let d2 = dx * dx + (dy * dy + dz * dz);
+            let bits = if d2.is_nan() {
+                0u32
+            } else {
+                !d2.to_bits()
+            };
+            self.keys.push((u64::from(bits) << 32) | (i as u64));
+        }
+        self.keys.sort_unstable();
         self.order.clear();
-        self.order.extend(0..centres.len() as u32);
-        let keys = &self.keys;
-        // Stable, as the game's merge sort: `Floats.compare(keys[o2], keys[o1])`.
-        self.order
-            .sort_by(|&a, &b| keys[b as usize].total_cmp(&keys[a as usize]));
+        self.order.extend(self.keys.iter().map(|&k| k as u32));
         &self.order
     }
 
@@ -160,27 +167,27 @@ impl Sorter {
                 }
             };
             let base = quad * 4;
-            if front {
-                for corner in [0, 1, 2, 2, 3, 0] {
-                    let index = base + corner;
-                    if wide {
-                        out.extend_from_slice(&index.to_le_bytes());
-                    } else {
-                        out.extend_from_slice(&(index as u16).to_le_bytes());
+            let mut emit = |corners: [u32; 6]| {
+                if wide {
+                    let mut buf = [0u8; 24];
+                    for (slot, c) in buf.as_chunks_mut::<4>().0.iter_mut().zip(corners) {
+                        *slot = (base + c).to_le_bytes();
                     }
+                    out.extend_from_slice(&buf);
+                } else {
+                    let mut buf = [0u8; 12];
+                    for (slot, c) in buf.as_chunks_mut::<2>().0.iter_mut().zip(corners) {
+                        *slot = ((base + c) as u16).to_le_bytes();
+                    }
+                    out.extend_from_slice(&buf);
                 }
                 count += 6;
+            };
+            if front {
+                emit([0, 1, 2, 2, 3, 0]);
             }
             if back {
-                for corner in [0, 3, 2, 2, 1, 0] {
-                    let index = base + corner;
-                    if wide {
-                        out.extend_from_slice(&index.to_le_bytes());
-                    } else {
-                        out.extend_from_slice(&(index as u16).to_le_bytes());
-                    }
-                }
-                count += 6;
+                emit([0, 3, 2, 2, 1, 0]);
             }
         }
         count

@@ -16,11 +16,10 @@ use ruthenium_assets::Id;
 use ruthenium_assets::Layer;
 use ruthenium_assets::atlas::{Atlas, Sprite, missing_id};
 use ruthenium_javamath::mth;
-use ruthenium_prepare::exporters::ShapeData;
 use ruthenium_sim::fluid::{Fluid, FluidState, normalize};
 
 use super::sort::{SIDE_BOTH, SIDE_FRONT, side_of};
-use super::table::{BlockTable, ShapeKind, StateInfo, sticks_out};
+use super::table::{BlockTable, ShapeKind, StateInfo, fluid_box_sticks_out};
 
 const DOWN: usize = 0;
 const UP: usize = 1;
@@ -222,21 +221,6 @@ pub(crate) fn scale_rgb(colour: u32, scale: f32) -> u32 {
     colour & 0xFF00_0000 | channel(16) | channel(8) | channel(0)
 }
 
-/// The fluid's box as a neighbour's face is held against it: the whole block wide and
-/// `height` high, and through the whole block along the axis looked along (a slice
-/// of a shape has no depth).
-fn slice(direction: usize, height: f32) -> ShapeData {
-    let top = if direction < 2 {
-        1.0
-    } else {
-        f64::from(height)
-    };
-    ShapeData {
-        coords: [vec![0.0, 1.0], vec![0.0, top], vec![0.0, 1.0]],
-        full: vec![true],
-    }
-}
-
 /// `FluidRenderer.isFaceOccludedByState`: whether the face of a fluid `height` high
 /// towards `direction` is covered by the face `state` turns to it.
 fn occluded(table: &BlockTable, direction: usize, height: f32, state: &StateInfo) -> bool {
@@ -247,8 +231,13 @@ fn occluded(table: &BlockTable, direction: usize, height: f32, state: &StateInfo
         // `Shapes.blockOccludes`: a top only reaches what is above when the fluid fills
         // its block; then, as for any face, nothing of it may show beside the other.
         ShapeKind::Partial => {
+            let top = if direction < 2 {
+                1.0
+            } else {
+                f64::from(height)
+            };
             (direction != UP || (f64::from(height) - 1.0).abs() <= 1.0e-7)
-                && !sticks_out(&slice(direction, height), &table.shapes[occluder])
+                && !fluid_box_sticks_out(top, &table.shapes[occluder])
         }
     }
 }
@@ -478,6 +467,11 @@ pub(crate) fn tesselate(
         );
     };
 
+    let mut top_or_side_light: Option<(u8, u8)> = None;
+    let mut light_up = || {
+        *top_or_side_light.get_or_insert_with(|| brighter(light_at(p), light_at(at([0, 1, 0]))))
+    };
+
     let lowest = north_west.min(south_west).min(south_east.min(north_east));
     if render_up && !occluded(table, UP, lowest, &up) {
         north_west -= INSET;
@@ -512,7 +506,7 @@ pub(crate) fn tesselate(
             v11 = f.v(0.5 + (-c - s));
             top_anim = model.flowing_anim;
         }
-        let light = brighter(light_at(p), light_at(at([0, 1, 0])));
+        let light = light_up();
         let top_side = if !top_seen_from_below(kind, at([0, 1, 0]), state_at) {
             SIDE_FRONT
         } else if north_west == south_west && south_west == south_east && south_east == north_east {
@@ -551,7 +545,6 @@ pub(crate) fn tesselate(
         );
     }
 
-    let side_light = brighter(light_at(p), light_at(at([0, 1, 0])));
     for (direction, _) in HORIZONTAL {
         let (hh0, hh1, x0, z0, x1, z1, shown, beside) = match direction {
             NORTH => (
@@ -627,7 +620,7 @@ pub(crate) fn tesselate(
                 vertex(x0, y + bottom, z0, u0, v1),
             ],
             scale_rgb(tint, shades[UP] * shade),
-            side_light,
+            light_up(),
             side,
             side_anim,
         );
@@ -639,7 +632,7 @@ mod golden {
     use super::super::sort::Sorter;
     use super::super::testing;
     use super::*;
-    use ruthenium_prepare::exporters::SkipRule;
+    use ruthenium_prepare::exporters::{ShapeData, SkipRule};
 
     include!("fluid_golden.rs");
 
@@ -705,6 +698,7 @@ mod golden {
                     tints: (0, 0),
                     fluid,
                     sturdy,
+                    culled_only: 0xFF,
                 }
             })
             .collect();

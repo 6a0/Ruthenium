@@ -134,6 +134,9 @@ impl Connectivity {
                 visit(x == 0, x == 15, WEST, 1);
             }
             out.join(faces);
+            if faces == 0x3F {
+                return Connectivity::ALL;
+            }
         }
         out
     }

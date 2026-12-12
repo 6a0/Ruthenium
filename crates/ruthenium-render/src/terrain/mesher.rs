@@ -168,14 +168,13 @@ fn face_cubic(q: &BakedQuad, collision_full: bool) -> bool {
 
 /// `LightCoordsUtil.getLightCoords` of a state at a place: block and sky light there,
 /// the block light not below what the state gives off itself.
+#[inline]
 fn light_at(n: &Neighbourhood, state: &StateInfo, p: [i32; 3]) -> (u8, u8) {
     if state.flags & StateInfo::EMISSIVE != 0 {
         return (15, 15);
     }
-    (
-        n.block_light(p[0], p[1], p[2]).max(state.light_emission),
-        n.sky_light(p[0], p[1], p[2]),
-    )
+    let (block, sky) = n.lights(p[0], p[1], p[2]);
+    (block.max(state.light_emission), sky)
 }
 
 const CELL_READ: u16 = 1 << 15;
@@ -232,6 +231,17 @@ fn cell_at(
         cells[i] = pack_cell(cell);
     }
     cell
+}
+
+/// State-only permeability check for smooth-lighting diagonal gates (zero light reads).
+#[inline]
+fn is_permeable_at(n: &Neighbourhood, table: &BlockTable, blocks: &[u16; HALO], p: [i32; 3]) -> bool {
+    let id = if p.iter().all(|c| (-1..17).contains(c)) {
+        blocks[halo_index(p[0], p[1], p[2])]
+    } else {
+        n.block(p[0], p[1], p[2])
+    };
+    table.state(u32::from(id)).flags & StateInfo::PERMEABLE != 0
 }
 
 fn halo_index(x: i32, y: i32, z: i32) -> usize {
@@ -299,8 +309,41 @@ impl Mesher {
         options: &MeshOptions,
         biomes: &BiomeTints,
     ) -> SectionMesh {
-        n.fill_blocks(&mut self.blocks);
         let table = self.table.clone();
+        // Fast path for uniform sections: uniform air has nothing to mesh; uniform full
+        // opaque cubes and uniform plain fluids cannot emit faces from their 2,744 interior
+        // cells (1..15 on every axis) and have known connectivity.
+        enum UniformKind {
+            None,
+            FullOpaque,
+            PlainFluid,
+        }
+        let uniform_kind = match n.centre_uniform() {
+            Some(0) => {
+                return SectionMesh {
+                    connectivity: Connectivity::ALL,
+                    ..SectionMesh::default()
+                };
+            }
+            Some(s) => {
+                let u = table.state(u32::from(s));
+                if u.flags & (StateInfo::ALL_FULL_OCCLUDER | StateInfo::SOLID_RENDER | StateInfo::BLOCK_ENTITY)
+                    == (StateInfo::ALL_FULL_OCCLUDER | StateInfo::SOLID_RENDER)
+                    && u.fluid == 0
+                    && u.culled_only != 0xFF
+                {
+                    UniformKind::FullOpaque
+                } else if u.fluid != 0
+                    && u.flags & (StateInfo::DRAWN | StateInfo::BLOCK_ENTITY | StateInfo::SOLID_RENDER) == 0
+                {
+                    UniformKind::PlainFluid
+                } else {
+                    UniformKind::None
+                }
+            }
+            None => UniformKind::None,
+        };
+        n.fill_blocks(&mut self.blocks);
         let section = n.section();
         let origin = [section[0] << 4, section[1] << 4, section[2] << 4];
         let mut out = SectionMesh::default();
@@ -316,21 +359,34 @@ impl Mesher {
         let mut tints = std::mem::take(&mut self.tints);
         tints.clear();
         let mut parts: Vec<&ModelPart> = Vec::with_capacity(8);
-        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let (mut min_code, mut max_code) = ([u16::MAX; 3], [0u16; 3]);
         // The blocks nothing is seen through (`SectionCompiler.java:78`), in the planes'
         // order.
-        let mut solid = [0u64; 64];
+        let mut solid = match uniform_kind {
+            UniformKind::FullOpaque => [u64::MAX; 64],
+            _ => [0u64; 64],
+        };
+        let boundary_only = !matches!(uniform_kind, UniformKind::None);
 
         // The order of `BlockPos.betweenClosed`: x first, then y, then z.
         for z in 0..16_i32 {
             for y in 0..16_i32 {
-                for x in 0..16_i32 {
+                let x_step = if boundary_only && y > 0 && y < 15 && z > 0 && z < 15 {
+                    15
+                } else {
+                    1
+                };
+                let mut x = 0_i32;
+                while x < 16 {
+                    let bx = x;
+                    x += x_step;
+                    let x = bx;
                     let id = u32::from(self.blocks[halo_index(x, y, z)]);
                     if id == 0 {
                         continue;
                     }
                     let state = *table.state(id);
-                    if state.flags & StateInfo::SOLID_RENDER != 0 {
+                    if !boundary_only && state.flags & StateInfo::SOLID_RENDER != 0 {
                         let i = (x | z << 4 | y << 8) as usize;
                         solid[i >> 6] |= 1 << (i & 63);
                     }
@@ -370,15 +426,13 @@ impl Mesher {
                                             let mut position = [0u16; 3];
                                             for a in 0..3 {
                                                 let p = v.position[a];
-                                                position[a] = position_code(p).unwrap_or_else(
-                                                    || {
-                                                        out.out_of_range += 1;
-                                                        if p < 0.0 { 0 } else { u16::MAX }
-                                                    },
-                                                );
-                                                let p = position_of(position[a]);
-                                                min[a] = min[a].min(p);
-                                                max[a] = max[a].max(p);
+                                                let code = position_code(p).unwrap_or_else(|| {
+                                                    out.out_of_range += 1;
+                                                    if p < 0.0 { 0 } else { u16::MAX }
+                                                });
+                                                position[a] = code;
+                                                min_code[a] = min_code[a].min(code);
+                                                max_code[a] = max_code[a].max(code);
                                             }
                                             let uv = [0, 1].map(|a| {
                                                 let t = v.uv[a] * table.fluids.atlas[a];
@@ -431,6 +485,25 @@ impl Mesher {
                     }
                     if state.flags & StateInfo::DRAWN == 0 {
                         continue;
+                    }
+                    // Fast reject buried blocks whose selectable models have only culled
+                    // faces whenever every face direction is covered by a full occluder.
+                    if state.culled_only != 0xFF {
+                        let mut dirs = state.culled_only;
+                        let mut hidden = true;
+                        while dirs != 0 {
+                            let d = dirs.trailing_zeros() as usize;
+                            dirs &= dirs - 1;
+                            let step = STEPS[d];
+                            let nb = self.blocks[halo_index(x + step[0], y + step[1], z + step[2])];
+                            if table.state(u32::from(nb)).flags & StateInfo::ALL_FULL_OCCLUDER == 0 {
+                                hidden = false;
+                                break;
+                            }
+                        }
+                        if hidden {
+                            continue;
+                        }
                     }
                     let world = [origin[0] + x, origin[1] + y, origin[2] + z];
                     let s = state.seed_offset;
@@ -516,7 +589,7 @@ impl Mesher {
                             for a in 0..3 {
                                 let within = q.positions[i][a];
                                 let p = base[a] + within;
-                                position[a] = match position_code(p) {
+                                let code = match position_code(p) {
                                     // (A face a hair off a sixteenth stays off it.)
                                     Some(c) => c.saturating_add_signed(hair(within)),
                                     None => {
@@ -524,9 +597,9 @@ impl Mesher {
                                         if p < 0.0 { 0 } else { u16::MAX }
                                     }
                                 };
-                                let p = position_of(position[a]);
-                                min[a] = min[a].min(p);
-                                max[a] = max[a].max(p);
+                                position[a] = code;
+                                min_code[a] = min_code[a].min(code);
+                                max_code[a] = max_code[a].max(code);
                             }
                             let uv = q.uvs[i].map(|t| {
                                 uv_code(t).unwrap_or_else(|| {
@@ -546,6 +619,7 @@ impl Mesher {
                     };
                     // Whether each face is drawn is worked out once for all the parts.
                     let (mut decided, mut shown) = (0u8, 0u8);
+                    let mut last_face: Option<(bool, usize, smooth::FaceLight)> = None;
                     for part in &parts {
                         for (d, step) in STEPS.iter().enumerate() {
                             let quads = part.culled(d);
@@ -573,11 +647,26 @@ impl Mesher {
                                     // (`BlockModelLighter.prepareQuadAmbientOcclusion`).
                                     let d = usize::from(q.direction);
                                     let face = Face::of(&q.positions, d, collision_full);
-                                    let lit = smooth::smooth(&face, d, shade_of(q), |o| {
-                                        let p = [x + o[0], y + o[1], z + o[2]];
-                                        cell_at(n, &table, &self.blocks, &mut cells, p)
-                                    });
-                                    emit(q, lit);
+                                    let fl = match last_face {
+                                        Some((c, ld, fl)) if c == face.cubic && ld == d => fl,
+                                        _ => {
+                                            let fl = smooth::FaceLight::compute(
+                                                face.cubic,
+                                                d,
+                                                |o| {
+                                                    let p = [x + o[0], y + o[1], z + o[2]];
+                                                    cell_at(n, &table, &self.blocks, &mut cells, p)
+                                                },
+                                                |o| {
+                                                    let p = [x + o[0], y + o[1], z + o[2]];
+                                                    is_permeable_at(n, &table, &self.blocks, p)
+                                                },
+                                            );
+                                            last_face = Some((face.cubic, d, fl));
+                                            fl
+                                        }
+                                    };
+                                    emit(q, fl.apply(&face, d, shade_of(q)));
                                 }
                             } else {
                                 let light = light_at(n, &state, beside);
@@ -590,11 +679,26 @@ impl Mesher {
                             let d = usize::from(q.direction);
                             if smooth {
                                 let face = Face::of(&q.positions, d, collision_full);
-                                let lit = smooth::smooth(&face, d, shade_of(q), |o| {
-                                    let p = [x + o[0], y + o[1], z + o[2]];
-                                    cell_at(n, &table, &self.blocks, &mut cells, p)
-                                });
-                                emit(q, lit);
+                                let fl = match last_face {
+                                    Some((c, ld, fl)) if c == face.cubic && ld == d => fl,
+                                    _ => {
+                                        let fl = smooth::FaceLight::compute(
+                                            face.cubic,
+                                            d,
+                                            |o| {
+                                                let p = [x + o[0], y + o[1], z + o[2]];
+                                                cell_at(n, &table, &self.blocks, &mut cells, p)
+                                            },
+                                            |o| {
+                                                let p = [x + o[0], y + o[1], z + o[2]];
+                                                is_permeable_at(n, &table, &self.blocks, p)
+                                            },
+                                        );
+                                        last_face = Some((face.cubic, d, fl));
+                                        fl
+                                    }
+                                };
+                                emit(q, fl.apply(&face, d, shade_of(q)));
                                 continue;
                             }
                             let step = if face_cubic(q, collision_full) {
@@ -634,9 +738,13 @@ impl Mesher {
         self.cells = cells;
         self.tints = tints;
         if out.quads() > 0 {
-            out.bounds = Some([min, max]);
+            out.bounds = Some([min_code.map(position_of), max_code.map(position_of)]);
         }
-        out.connectivity = Connectivity::of(&solid);
+        out.connectivity = match uniform_kind {
+            UniformKind::FullOpaque => Connectivity::NONE,
+            UniformKind::PlainFluid => Connectivity::ALL,
+            UniformKind::None => Connectivity::of(&solid),
+        };
         out
     }
 }

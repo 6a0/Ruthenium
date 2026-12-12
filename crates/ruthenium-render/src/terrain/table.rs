@@ -61,6 +61,9 @@ pub(crate) struct StateInfo {
     pub fluid: u8,
     /// `isFaceSturdy`, a bit per direction ordinal.
     pub sturdy: u8,
+    /// When all selectable models of this state have only culled faces, the 6-bit union
+    /// of face directions (`0..6`) with quads; `0xFF` if any variant has unculled quads.
+    pub culled_only: u8,
 }
 
 impl StateInfo {
@@ -96,6 +99,9 @@ impl StateInfo {
     pub const BLOCK_ENTITY: u16 = 8192;
     /// `getRenderShape` is not invisible: it is something to cast a shadow on.
     pub const VISIBLE: u16 = 16384;
+    /// All 6 `occlusion[d]` faces are `ShapeKind::Full`: unconditionally hides any
+    /// opposing culled face (`shows_face` returns `false`).
+    pub const ALL_FULL_OCCLUDER: u16 = 32768;
 }
 
 /// How a block is moved by its position (`BlockBehaviour.OffsetType`).
@@ -209,7 +215,7 @@ impl BlockTable {
         if render.shapes.len() > usize::from(u16::MAX) {
             return Err(format!("{} face shapes", render.shapes.len()));
         }
-        let kinds = render.shapes.iter().map(ShapeKind::of).collect();
+        let kinds: Vec<ShapeKind> = render.shapes.iter().map(ShapeKind::of).collect();
         let mut tints = Vec::new();
         let mut offsets = vec![Offset {
             vertical: false,
@@ -316,18 +322,31 @@ impl BlockTable {
             };
             let first_tint = tints.len() as u32;
             tints.extend(r.tints.iter().map(|t| tint(t, grass_default)));
+            let occlusion = r.occlusion.map(|s| s as u16);
+            if occlusion
+                .iter()
+                .all(|&s| kinds[usize::from(s)] == ShapeKind::Full)
+            {
+                flags |= StateInfo::ALL_FULL_OCCLUDER;
+            }
+            let culled_only = if flags & StateInfo::DRAWN != 0 {
+                models.culled_only_dirs(id).unwrap_or(0xFF)
+            } else {
+                0
+            };
             states.push(StateInfo {
                 flags,
                 skip: r.skip,
                 light_emission: p.light_emission,
                 connects,
                 block: block.id() as u16,
-                occlusion: r.occlusion.map(|s| s as u16),
+                occlusion,
                 seed_offset: r.seed_offset,
                 offset,
                 tints: (first_tint, r.tints.len() as u8),
                 fluid: p.fluid,
                 sturdy: p.sturdy,
+                culled_only,
             });
         }
         Ok(BlockTable {
@@ -542,6 +561,52 @@ pub(crate) fn sticks_out(a: &ShapeData, b: &ShapeData) -> bool {
     })
 }
 
+/// Zero-allocation specialisation of [`sticks_out`] where `a` is the fluid slice box
+/// `[0.0, 1.0] x [0.0, top] x [0.0, 1.0]` (`top = 1.0` for `direction < 2`, else `height`).
+pub(crate) fn fluid_box_sticks_out(top: f64, b: &ShapeData) -> bool {
+    const EPSILON: f64 = 1.0e-7;
+    if top < EPSILON {
+        return false;
+    }
+    let axis_range = |coords: &[f64], limit: f64| -> Option<(usize, usize)> {
+        if coords.len() < 2 || coords[0] > EPSILON || coords[coords.len() - 1] + EPSILON < limit {
+            return None;
+        }
+        let mut lo = coords.len();
+        let mut hi = 0usize;
+        for i in 0..coords.len() - 1 {
+            let (c0, c1) = (coords[i], coords[i + 1]);
+            if c1 - c0 >= EPSILON && c1 > EPSILON && c0 + EPSILON < limit {
+                if lo == coords.len() {
+                    lo = i;
+                }
+                hi = i + 1;
+            }
+        }
+        Some((lo, hi))
+    };
+    let (Some((x0, x1)), Some((y0, y1)), Some((z0, z1))) = (
+        axis_range(&b.coords[0], 1.0),
+        axis_range(&b.coords[1], top),
+        axis_range(&b.coords[2], 1.0),
+    ) else {
+        return true;
+    };
+    let (ny, nz) = (b.coords[1].len() - 1, b.coords[2].len() - 1);
+    for ix in x0..x1 {
+        let base_x = ix * ny;
+        for iy in y0..y1 {
+            let base_xy = (base_x + iy) * nz;
+            for iz in z0..z1 {
+                if !b.full[base_xy + iz] {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -583,5 +648,33 @@ pub(crate) mod tests {
         };
         assert!(!sticks_out(&empty, &block));
         assert!(sticks_out(&lower, &empty));
+    }
+
+    #[test]
+    fn fluid_box_sticks_out_matches_general_sticks_out() {
+        let shapes = [
+            boxed([0.0; 3], [1.0; 3]),
+            boxed([0.0; 3], [1.0, 0.5, 1.0]),
+            boxed([0.0, 0.5, 0.0], [1.0; 3]),
+            boxed([0.375, 0.0, 0.375], [0.625, 0.5, 0.625]),
+            ShapeData {
+                coords: [vec![0.0, 0.5, 1.0], vec![0.0, 1.0], vec![0.0, 1.0]],
+                full: vec![true, false],
+            },
+            ShapeData {
+                coords: [vec![0.0, 1.0], vec![0.0, 0.5, 1.0], vec![0.0, 1.0]],
+                full: vec![true, false],
+            },
+        ];
+        for b in &shapes {
+            for &top in &[0.0, 0.125, 0.5, 0.500_000_05, 0.888_888_9, 1.0] {
+                let slice = boxed([0.0; 3], [1.0, top, 1.0]);
+                assert_eq!(
+                    fluid_box_sticks_out(top, b),
+                    sticks_out(&slice, b),
+                    "top={top}, b={b:?}"
+                );
+            }
+        }
     }
 }

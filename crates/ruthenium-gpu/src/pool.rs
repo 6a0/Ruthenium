@@ -217,6 +217,17 @@ impl RangeAllocator {
         self.free_bytes
     }
 
+    /// Highest occupied free bin index + 1 (0 if no free blocks exist), for fast page
+    /// skipping without walking bins or dereferencing `groups` on full pages.
+    #[inline]
+    pub(crate) fn max_bin(&self) -> u16 {
+        if self.top == 0 {
+            return 0;
+        }
+        let group = self.top.ilog2();
+        (((group << SUB_BITS) | self.groups[group as usize].ilog2()) + 1) as u16
+    }
+
     /// The size of the largest single free block: the most that an allocation with the
     /// granule as its alignment can get. Walks only the highest bin that has blocks, since
     /// every block in it is larger than any block in a lower bin.
@@ -663,6 +674,9 @@ pub struct RangePool {
     config: PoolConfig,
     /// The pages by index. A released page leaves a hole that the next added page fills.
     pages: Vec<Option<Page>>,
+    /// Per-page `RangeAllocator::max_bin()` summary (0 for empty slots or full pages) so
+    /// `alloc` skips ineligible pages in one contiguous L1 scan.
+    page_max_bin: Vec<u16>,
     /// The ranges. Slots are reused, but only after `reclaim` has freed their range.
     records: Vec<Record>,
     /// The first spare slot of `records`.
@@ -707,6 +721,7 @@ impl RangePool {
         RangePool {
             config,
             pages: Vec::new(),
+            page_max_bin: Vec::new(),
             records: Vec::new(),
             spare: NIL,
             retiring: NIL,
@@ -729,14 +744,24 @@ impl RangePool {
             Some(rounded) if size != 0 && rounded <= self.config.page_bytes => rounded,
             _ => return Err(PoolError::TooLarge),
         };
-        let placed = self.pages.iter_mut().enumerate().find_map(|(index, page)| {
-            let page = page.as_mut()?;
-            let block = page.ranges.alloc(size, align)?;
-            // The page is in use again: its wait to be released starts over.
-            page.idle_ticks = 0;
-            // There are never more pages than a u32 can count; add_page sees to that.
-            Some((index as u32, block))
-        });
+        let need_bin = (class_floor(rounded >> self.config.granule.trailing_zeros()) + 1) as u16;
+        let placed = self
+            .pages
+            .iter_mut()
+            .zip(self.page_max_bin.iter_mut())
+            .enumerate()
+            .find_map(|(index, (page, max_bin))| {
+                if *max_bin < need_bin {
+                    return None;
+                }
+                let page = page.as_mut()?;
+                let block = page.ranges.alloc(size, align)?;
+                *max_bin = page.ranges.max_bin();
+                // The page is in use again: its wait to be released starts over.
+                page.idle_ticks = 0;
+                // There are never more pages than a u32 can count; add_page sees to that.
+                Some((index as u32, block))
+            });
         let Some((page, block)) = placed else {
             self.stats.failures += 1;
             if self.stats.free_bytes >= rounded {
@@ -829,10 +854,12 @@ impl RangePool {
         while index != NIL {
             let record = self.records[index as usize];
             if record.users.done(completed) {
-                let page = self.pages[record.page as usize]
+                let page_idx = record.page as usize;
+                let page = self.pages[page_idx]
                     .as_mut()
                     .expect("a retiring range is on a page the pool still has");
                 page.ranges.free(record.block);
+                self.page_max_bin[page_idx] = page.ranges.max_bin();
                 self.stats.free_bytes += record.block.size;
                 self.stats.retiring_bytes -= record.block.size;
                 self.stats.retiring -= 1;
@@ -896,18 +923,22 @@ impl RangePool {
             self.config.page_bytes,
             self.config.budget_bytes
         );
+        let ranges = RangeAllocator::new(self.config.page_bytes, self.config.granule);
+        let max_bin = ranges.max_bin();
         let page = Some(Page {
-            ranges: RangeAllocator::new(self.config.page_bytes, self.config.granule),
+            ranges,
             idle_ticks: 0,
         });
         let index = match self.pages.iter().position(Option::is_none) {
             Some(hole) => {
                 self.pages[hole] = page;
+                self.page_max_bin[hole] = max_bin;
                 hole as u32
             }
             None => {
                 let index = slab_index(self.pages.len());
                 self.pages.push(page);
+                self.page_max_bin.push(max_bin);
                 index
             }
         };
@@ -945,6 +976,7 @@ impl RangePool {
             })
         })?;
         self.pages[index] = None;
+        self.page_max_bin[index] = 0;
         self.stats.pages -= 1;
         self.stats.pages_released += 1;
         self.stats.reserved_bytes -= self.config.page_bytes;

@@ -556,23 +556,94 @@ impl Neighbourhood {
         Some(s.biomes.get((x & 15) >> 2, cy, (z & 15) >> 2))
     }
 
+    /// Block and sky light together with one column/section lookup.
+    #[inline]
+    pub fn lights(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        let (c, i) = self.locate(x, y, z);
+        match (c, usize::try_from(i + 1)) {
+            (Some(c), Ok(l)) => {
+                let lx = x & 15;
+                let ly = y & 15;
+                let lz = z & 15;
+                let block = c.block_light(l, lx, ly, lz);
+                let sky = if !self.dims.has_skylight {
+                    0
+                } else if l < c.light().len() {
+                    c.sky_light(true, l, lx, ly, lz)
+                } else {
+                    15
+                };
+                (block, sky)
+            }
+            _ => (0, if self.dims.has_skylight { 15 } else { 0 }),
+        }
+    }
+
+    /// If the centre section is stored as a uniform single block state, returns it.
+    #[inline]
+    pub fn centre_uniform(&self) -> Option<u16> {
+        let idx = usize::try_from(self.stamp.section[1] - self.dims.min_section).ok()?;
+        let section = self.column(0, 0)?.sections().get(idx)?;
+        match section.blocks {
+            crate::world::BlockPlane::Uniform(s) => Some(s),
+            crate::world::BlockPlane::Dense(_) => None,
+        }
+    }
+
     /// Copies the centre section's block states and one block around it into `out`,
     /// in the planes' order (x fastest, then z, then y; index
     /// `(x + 1) + 18 * (z + 1) + 324 * (y + 1)`), so that a mesher reads its neighbours
     /// from one array in sequence.
     pub fn fill_blocks(&self, out: &mut [u16; HALO_SIDE * HALO_SIDE * HALO_SIDE]) {
+        use crate::world::BlockPlane;
         let base = self.stamp.section[1] - self.dims.min_section;
-        let mut i = 0;
-        for y in -1..17_i32 {
-            let section = usize::try_from(base + (y >> 4)).ok();
-            for z in -1..17_i32 {
-                for x in -1..17_i32 {
-                    out[i] = self
-                        .column(x >> 4, z >> 4)
-                        .zip(section)
-                        .and_then(|(c, s)| c.sections().get(s))
-                        .map_or(0, |s| s.blocks.get(x & 15, y & 15, z & 15));
-                    i += 1;
+        for dy in -1..=1_i32 {
+            let section_idx = usize::try_from(base + dy).ok();
+            let (y_start, y_end) = match dy {
+                -1 => (15, 16),
+                0 => (0, 16),
+                _ => (0, 1),
+            };
+            let y_out_base = match dy {
+                -1 => 0usize,
+                0 => 1usize,
+                _ => 17usize,
+            };
+            for dz in -1..=1_i32 {
+                let (z_start, z_end) = match dz {
+                    -1 => (15, 16),
+                    0 => (0, 16),
+                    _ => (0, 1),
+                };
+                let z_out_base = match dz {
+                    -1 => 0usize,
+                    0 => 1usize,
+                    _ => 17usize,
+                };
+                let plane = |dx: i32| -> Option<&BlockPlane> {
+                    let s = section_idx?;
+                    self.column(dx, dz)
+                        .and_then(|c| c.sections().get(s))
+                        .map(|sec| &sec.blocks)
+                };
+                let left = plane(-1);
+                let mid = plane(0);
+                let right = plane(1);
+                for (yi, ly) in (y_start..y_end).enumerate() {
+                    let y_off = (y_out_base + yi) * (HALO_SIDE * HALO_SIDE);
+                    for (zi, lz) in (z_start..z_end).enumerate() {
+                        let row = y_off + (z_out_base + zi) * HALO_SIDE;
+                        out[row] = left.map_or(0, |p| p.get(15, ly, lz));
+                        match mid {
+                            None => out[row + 1..row + 17].fill(0),
+                            Some(BlockPlane::Uniform(s)) => out[row + 1..row + 17].fill(*s),
+                            Some(BlockPlane::Dense(a)) => {
+                                let src = ((ly << 8) | (lz << 4)) as usize;
+                                out[row + 1..row + 17].copy_from_slice(&a[src..src + 16]);
+                            }
+                        }
+                        out[row + 17] = right.map_or(0, |p| p.get(0, ly, lz));
+                    }
                 }
             }
         }

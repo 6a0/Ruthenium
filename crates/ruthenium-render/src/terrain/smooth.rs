@@ -199,6 +199,105 @@ pub(crate) fn with_emission(light: [u8; 2], emission: u8) -> [u8; 2] {
     light.map(|l| (l >> 4).max(emission) << 4)
 }
 
+/// Pre-weighted four-corner smooth AO and light values for a face of a block, reusable
+/// across consecutive quads sharing `(face.cubic, direction)` on the same block.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FaceLight {
+    shades: [f32; 4],
+    lights: [[u8; 2]; 4],
+}
+
+impl FaceLight {
+    /// Computes the four-corner smooth lighting for `(cubic, direction)` using `cell` for
+    /// light+AO neighbours and state-only `is_permeable` for the four diagonal-gate probes
+    /// (avoiding light reads on those probes and skipping `own` on cubic faces).
+    #[inline]
+    pub(crate) fn compute(
+        cubic: bool,
+        direction: usize,
+        mut cell: impl FnMut([i32; 3]) -> Cell,
+        mut is_permeable: impl FnMut([i32; 3]) -> bool,
+    ) -> FaceLight {
+        let add = |a: [i32; 3], b: [i32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+        let ahead = STEPS[direction];
+        let base = if cubic { ahead } else { [0; 3] };
+        let steps = SIDES[direction].map(|d| STEPS[d]);
+        let sides = steps.map(|s| cell(add(base, s)));
+        // What is in front of each side decides whether the diagonals are looked at.
+        let open = steps.map(|s| is_permeable(add(add(base, s), ahead)));
+        let mut diagonal = |i: usize, j: usize| {
+            if open[i] || open[j] {
+                cell(add(add(base, steps[i]), steps[j]))
+            } else {
+                // The first side's, for the second side's corners too.
+                sides[0]
+            }
+        };
+        let diagonals = [
+            diagonal(0, 3),
+            diagonal(0, 2),
+            diagonal(1, 2),
+            diagonal(1, 3),
+        ];
+        let front = cell(ahead);
+        let (centre, centre_shade) = if cubic {
+            (front, front.shade())
+        } else {
+            let own = cell([0; 3]);
+            let centre = if front.flags & Cell::SOLID == 0 {
+                front
+            } else {
+                own
+            };
+            (centre, own.shade())
+        };
+        // The four blends: a side of the second pair, one of the first, and their diagonal.
+        let pairs = [(3, 0), (2, 0), (2, 1), (3, 1)];
+        let shades: [f32; 4] = std::array::from_fn(|k| {
+            let (a, b) = pairs[k];
+            (sides[a].shade() + sides[b].shade() + diagonals[k].shade() + centre_shade) * 0.25
+        });
+        let lights: [[u8; 2]; 4] = std::array::from_fn(|k| {
+            let (a, b) = pairs[k];
+            blend([sides[a], sides[b], diagonals[k]], centre)
+        });
+        FaceLight { shades, lights }
+    }
+
+    /// Evaluates this face's corner lighting onto `face` with directional `shade`.
+    #[inline]
+    pub(crate) fn apply(&self, face: &Face, direction: usize, shade: f32) -> Lit {
+        let mut out = Lit::default();
+        let grey = |level: f32| ((level * 255.0).floor() as i32 & 0xFF) as f32;
+        let scaled = |g: f32| ((g * shade) as i32).clamp(0, 255) as u8;
+        if face.partial {
+            let sizes = face.sizes();
+            for (slot, pairs) in WEIGHTS[direction].iter().enumerate() {
+                let w: [f32; 4] =
+                    std::array::from_fn(|k| sizes[pairs[2 * k]] * sizes[pairs[2 * k + 1]]);
+                let level = self.shades[0] * w[0]
+                    + self.shades[1] * w[1]
+                    + self.shades[2] * w[2]
+                    + self.shades[3] * w[3];
+                let channel = |c: usize| {
+                    let l = |k: usize| f32::from(self.lights[k][c]);
+                    (l(0) * w[0] + l(1) * w[1] + l(2) * w[2] + l(3) * w[3]) as i32 as u8
+                };
+                let v = VERTEX[direction][slot];
+                out.grey[v] = scaled(grey(level.clamp(0.0, 1.0)));
+                out.light[v] = [channel(0), channel(1)];
+            }
+        } else {
+            for slot in 0..4 {
+                let v = VERTEX[direction][slot];
+                out.grey[v] = scaled(grey(self.shades[slot]));
+                out.light[v] = self.lights[slot];
+            }
+        }
+        out
+    }
+}
+
 /// Lights a quad of the block at the origin that looks in `direction`. `cell` gives the
 /// block at a place relative to it, and `shade` is what the dimension's cardinal light
 /// leaves of a face looking the quad's way.
@@ -206,73 +305,16 @@ pub(crate) fn smooth(
     face: &Face,
     direction: usize,
     shade: f32,
-    mut cell: impl FnMut([i32; 3]) -> Cell,
+    cell: impl FnMut([i32; 3]) -> Cell,
 ) -> Lit {
-    let add = |a: [i32; 3], b: [i32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-    let ahead = STEPS[direction];
-    let base = if face.cubic { ahead } else { [0; 3] };
-    let steps = SIDES[direction].map(|d| STEPS[d]);
-    let sides = steps.map(|s| cell(add(base, s)));
-    // What is in front of each side decides whether the diagonals are looked at.
-    let open = steps.map(|s| cell(add(add(base, s), ahead)).flags & Cell::PERMEABLE != 0);
-    let mut diagonal = |i: usize, j: usize| {
-        if open[i] || open[j] {
-            cell(add(add(base, steps[i]), steps[j]))
-        } else {
-            // The first side's, for the second side's corners too.
-            sides[0]
-        }
-    };
-    let diagonals = [
-        diagonal(0, 3),
-        diagonal(0, 2),
-        diagonal(1, 2),
-        diagonal(1, 3),
-    ];
-    let own = cell([0; 3]);
-    let front = cell(ahead);
-    let centre = if face.cubic || front.flags & Cell::SOLID == 0 {
-        front
-    } else {
-        own
-    };
-    let centre_shade = if face.cubic { front } else { own }.shade();
-    // The four blends: a side of the second pair, one of the first, and their diagonal.
-    let pairs = [(3, 0), (2, 0), (2, 1), (3, 1)];
-    let shades: [f32; 4] = std::array::from_fn(|k| {
-        let (a, b) = pairs[k];
-        (sides[a].shade() + sides[b].shade() + diagonals[k].shade() + centre_shade) * 0.25
-    });
-    let lights: [[u8; 2]; 4] = std::array::from_fn(|k| {
-        let (a, b) = pairs[k];
-        blend([sides[a], sides[b], diagonals[k]], centre)
-    });
-
-    let mut out = Lit::default();
-    let grey = |level: f32| ((level * 255.0).floor() as i32 & 0xFF) as f32;
-    let scaled = |g: f32| ((g * shade) as i32).clamp(0, 255) as u8;
-    if face.partial {
-        let sizes = face.sizes();
-        for (slot, pairs) in WEIGHTS[direction].iter().enumerate() {
-            let w: [f32; 4] =
-                std::array::from_fn(|k| sizes[pairs[2 * k]] * sizes[pairs[2 * k + 1]]);
-            let level = shades[0] * w[0] + shades[1] * w[1] + shades[2] * w[2] + shades[3] * w[3];
-            let channel = |c: usize| {
-                let l = |k: usize| f32::from(lights[k][c]);
-                (l(0) * w[0] + l(1) * w[1] + l(2) * w[2] + l(3) * w[3]) as i32 as u8
-            };
-            let v = VERTEX[direction][slot];
-            out.grey[v] = scaled(grey(level.clamp(0.0, 1.0)));
-            out.light[v] = [channel(0), channel(1)];
-        }
-    } else {
-        for slot in 0..4 {
-            let v = VERTEX[direction][slot];
-            out.grey[v] = scaled(grey(shades[slot]));
-            out.light[v] = lights[slot];
-        }
-    }
-    out
+    let cell = std::cell::RefCell::new(cell);
+    FaceLight::compute(
+        face.cubic,
+        direction,
+        |o| (cell.borrow_mut())(o),
+        |o| (cell.borrow_mut())(o).flags & Cell::PERMEABLE != 0,
+    )
+    .apply(face, direction, shade)
 }
 
 #[cfg(test)]
