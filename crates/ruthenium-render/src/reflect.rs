@@ -239,7 +239,7 @@ mod tests {
             .filter_map(|p| p.terrain_stages())
             .map(|(_, vertex, fragment)| (vertex, fragment))
             .collect();
-        assert_eq!(stages.len(), 20);
+        assert_eq!(stages.len(), 12);
         stages
     }
 

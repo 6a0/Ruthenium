@@ -110,10 +110,18 @@ void main() {
     }
     vec4 lit = a_color * lm;
 #ifdef TERRAIN_MERGED
-    // Merged quads pack (sx >> 1) in low 11 bits of a_uv.x, (sy >> 1) in low 11 bits of
-    // a_uv.y, and integer tile coordinates (0..=16) in the high 5 bits of each.
-    v_sprite = (a_uv.x & 0x7FFu) | ((a_uv.y & 0x7FFu) << 11u);
-    vec2 uv = vec2(a_uv.x >> 11u, a_uv.y >> 11u) * 16.0;
+    // Hybrid translucent vertex stage: bit 31 of section_visibility signals a greedily
+    // merged section (`(sx >> 1) | (tile_u << 11)` in `a_uv`), while unmerged sections
+    // pass `v_sprite = 0xFFFFFFFFu` so both draw under one pipeline with zero switches.
+    bool merged = (frame_words[section + 3u] & 0x80000000u) != 0u;
+    vec2 uv;
+    if (merged) {
+        v_sprite = (a_uv.x & 0x7FFu) | ((a_uv.y & 0x7FFu) << 11u);
+        uv = vec2(a_uv.x >> 11u, a_uv.y >> 11u) * 16.0;
+    } else {
+        v_sprite = 0xFFFFFFFFu;
+        uv = vec2(a_uv) * (pc.atlas_texel * 0.125);
+    }
 #else
     vec2 uv = vec2(a_uv) * (pc.atlas_texel * 0.125);
 #endif
@@ -123,7 +131,7 @@ void main() {
 #else
     float spherical = length(position);
     float cylindrical = max(length(position.xz), abs(position.y));
-    float fade = mix(1.0, section_visibility(section), clamp((spherical - FADE_FREE) / FADE_FREE, 0.0, 1.0));
+    float fade = mix(1.0, abs(section_visibility(section)), clamp((spherical - FADE_FREE) / FADE_FREE, 0.0, 1.0));
     v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
     v_uv_fog = vec4(uv, spherical, cylindrical);
 #endif

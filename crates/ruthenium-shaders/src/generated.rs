@@ -208,16 +208,9 @@ pub static TERRAIN_NEAREST_FRAG: Spirv = crate::spirv!("terrain_nearest.frag");
 /// `glsl/terrain_nearest_cutout.frag`
 pub static TERRAIN_NEAREST_CUTOUT_FRAG: Spirv = crate::spirv!("terrain_nearest_cutout.frag");
 
-/// `glsl/terrain_nearest_merged.frag`
-pub static TERRAIN_NEAREST_MERGED_FRAG: Spirv = crate::spirv!("terrain_nearest_merged.frag");
-
 /// `glsl/terrain_nearest_translucent.frag`
 pub static TERRAIN_NEAREST_TRANSLUCENT_FRAG: Spirv =
     crate::spirv!("terrain_nearest_translucent.frag");
-
-/// `glsl/terrain_nearest_translucent_merged.frag`
-pub static TERRAIN_NEAREST_TRANSLUCENT_MERGED_FRAG: Spirv =
-    crate::spirv!("terrain_nearest_translucent_merged.frag");
 
 /// `glsl/terrain_plain.frag`
 pub static TERRAIN_PLAIN_FRAG: Spirv = crate::spirv!("terrain_plain.frag");
@@ -228,27 +221,17 @@ pub static TERRAIN_PLAIN_VERT: Spirv = crate::spirv!("terrain_plain.vert");
 /// `glsl/terrain_plain_cutout.frag`
 pub static TERRAIN_PLAIN_CUTOUT_FRAG: Spirv = crate::spirv!("terrain_plain_cutout.frag");
 
-/// `glsl/terrain_plain_merged.frag`
-pub static TERRAIN_PLAIN_MERGED_FRAG: Spirv = crate::spirv!("terrain_plain_merged.frag");
-
 /// `glsl/terrain_plain_merged.vert`
 pub static TERRAIN_PLAIN_MERGED_VERT: Spirv = crate::spirv!("terrain_plain_merged.vert");
 
 /// `glsl/terrain_plain_translucent.frag`
 pub static TERRAIN_PLAIN_TRANSLUCENT_FRAG: Spirv = crate::spirv!("terrain_plain_translucent.frag");
 
-/// `glsl/terrain_plain_translucent_merged.frag`
-pub static TERRAIN_PLAIN_TRANSLUCENT_MERGED_FRAG: Spirv =
-    crate::spirv!("terrain_plain_translucent_merged.frag");
-
 /// `glsl/terrain_rgss.frag`
 pub static TERRAIN_RGSS_FRAG: Spirv = crate::spirv!("terrain_rgss.frag");
 
 /// `glsl/terrain_rgss_cutout.frag`
 pub static TERRAIN_RGSS_CUTOUT_FRAG: Spirv = crate::spirv!("terrain_rgss_cutout.frag");
-
-/// `glsl/terrain_rgss_merged.frag`
-pub static TERRAIN_RGSS_MERGED_FRAG: Spirv = crate::spirv!("terrain_rgss_merged.frag");
 
 /// `glsl/terrain_rgss_reference.frag`
 pub static TERRAIN_RGSS_REFERENCE_FRAG: Spirv = crate::spirv!("terrain_rgss_reference.frag");
@@ -257,24 +240,12 @@ pub static TERRAIN_RGSS_REFERENCE_FRAG: Spirv = crate::spirv!("terrain_rgss_refe
 pub static TERRAIN_RGSS_REFERENCE_CUTOUT_FRAG: Spirv =
     crate::spirv!("terrain_rgss_reference_cutout.frag");
 
-/// `glsl/terrain_rgss_reference_merged.frag`
-pub static TERRAIN_RGSS_REFERENCE_MERGED_FRAG: Spirv =
-    crate::spirv!("terrain_rgss_reference_merged.frag");
-
 /// `glsl/terrain_rgss_reference_translucent.frag`
 pub static TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG: Spirv =
     crate::spirv!("terrain_rgss_reference_translucent.frag");
 
-/// `glsl/terrain_rgss_reference_translucent_merged.frag`
-pub static TERRAIN_RGSS_REFERENCE_TRANSLUCENT_MERGED_FRAG: Spirv =
-    crate::spirv!("terrain_rgss_reference_translucent_merged.frag");
-
 /// `glsl/terrain_rgss_translucent.frag`
 pub static TERRAIN_RGSS_TRANSLUCENT_FRAG: Spirv = crate::spirv!("terrain_rgss_translucent.frag");
-
-/// `glsl/terrain_rgss_translucent_merged.frag`
-pub static TERRAIN_RGSS_TRANSLUCENT_MERGED_FRAG: Spirv =
-    crate::spirv!("terrain_rgss_translucent_merged.frag");
 
 /// `glsl/text.frag`
 pub static TEXT_FRAG: Spirv = crate::spirv!("text.frag");
@@ -364,26 +335,18 @@ pub static ALL: &[&Spirv] = &[
     &TERRAIN_MERGED_VERT,
     &TERRAIN_NEAREST_FRAG,
     &TERRAIN_NEAREST_CUTOUT_FRAG,
-    &TERRAIN_NEAREST_MERGED_FRAG,
     &TERRAIN_NEAREST_TRANSLUCENT_FRAG,
-    &TERRAIN_NEAREST_TRANSLUCENT_MERGED_FRAG,
     &TERRAIN_PLAIN_FRAG,
     &TERRAIN_PLAIN_VERT,
     &TERRAIN_PLAIN_CUTOUT_FRAG,
-    &TERRAIN_PLAIN_MERGED_FRAG,
     &TERRAIN_PLAIN_MERGED_VERT,
     &TERRAIN_PLAIN_TRANSLUCENT_FRAG,
-    &TERRAIN_PLAIN_TRANSLUCENT_MERGED_FRAG,
     &TERRAIN_RGSS_FRAG,
     &TERRAIN_RGSS_CUTOUT_FRAG,
-    &TERRAIN_RGSS_MERGED_FRAG,
     &TERRAIN_RGSS_REFERENCE_FRAG,
     &TERRAIN_RGSS_REFERENCE_CUTOUT_FRAG,
-    &TERRAIN_RGSS_REFERENCE_MERGED_FRAG,
     &TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG,
-    &TERRAIN_RGSS_REFERENCE_TRANSLUCENT_MERGED_FRAG,
     &TERRAIN_RGSS_TRANSLUCENT_FRAG,
-    &TERRAIN_RGSS_TRANSLUCENT_MERGED_FRAG,
     &TEXT_FRAG,
     &TEXT_VERT,
     &VIGNETTE_FRAG,

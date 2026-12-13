@@ -437,28 +437,6 @@ impl TerrainShader {
             ],
         }
     }
-
-    /// The `TERRAIN_MERGED` pipelines of the solid and translucent layers.
-    pub(crate) fn merged_pipelines(self) -> [PipelineId; 2] {
-        match self {
-            TerrainShader::Rgss => [
-                PipelineId::TerrainRgssMerged,
-                PipelineId::TerrainRgssTranslucentMerged,
-            ],
-            TerrainShader::RgssReference => [
-                PipelineId::TerrainRgssReferenceMerged,
-                PipelineId::TerrainRgssReferenceTranslucentMerged,
-            ],
-            TerrainShader::Nearest => [
-                PipelineId::TerrainNearestMerged,
-                PipelineId::TerrainNearestTranslucentMerged,
-            ],
-            TerrainShader::Plain => [
-                PipelineId::TerrainPlainMerged,
-                PipelineId::TerrainPlainTranslucentMerged,
-            ],
-        }
-    }
 }
 
 /// How long a section takes to fade in, unless said otherwise: the default of
@@ -1113,6 +1091,9 @@ struct VisibleCache {
     /// `Some(testing)` when `cached_cmds` / `cached_calls` hold the opaque MDI commands for
     /// the current `visible` list and `v.first` flags under `testing` (`hides`).
     draws_cached: Option<bool>,
+    /// `Some(count)` when `cached_translucent_cmds` / `cached_translucent_calls` hold the
+    /// unoccluded translucent MDI commands for `visible[..count]`.
+    translucent_draws_cached: Option<usize>,
 }
 
 /// Coarse distance band (`0..6`) used by page-grouped / MDI draws so foreground pages
@@ -1200,11 +1181,14 @@ pub(crate) struct WorldRenderer {
     visible_block_entities: Vec<SectionKey>,
     visible: Vec<Visible>,
     visible_cache: Option<VisibleCache>,
-    /// Steady-frame caches for section SSBO bytes and opaque/cutout MDI commands.
+    /// Steady-frame caches for section SSBO bytes and opaque/cutout/translucent MDI commands.
     cached_sections: Vec<u8>,
     cached_cmds: [Vec<u8>; 2],
     cached_calls: [Vec<(vk::Buffer, u32, u32)>; 2],
     cached_stats: [(u64, u32, u32); 2],
+    cached_translucent_cmds: Vec<u8>,
+    cached_translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
+    cached_translucent_stats: (u32, u64, u32, u32),
     /// Unsorted culling scratch and compact sort keys for [`Self::draw`], avoiding
     /// in-place shuffling of [`Visible`] structs during sorting.
     visible_raw: Vec<Visible>,
@@ -1217,10 +1201,10 @@ pub(crate) struct WorldRenderer {
     /// constants and how many of the visible sections have a record.
     drawn: Option<([u8; TERRAIN_PUSH_BYTES], usize)>,
     /// Scratch of [`Self::draw_translucent`]: the sections to draw, farthest first, as
-    /// their places among the visible ones; and the indirect calls (merged, vertex buffer,
+    /// their places among the visible ones; and the indirect calls (vertex buffer,
     /// indices, first command and how many).
     translucent_order: Vec<u32>,
-    translucent_calls: Vec<(bool, vk::Buffer, IndexRange, u32, u32)>,
+    translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
     /// How the sections are drawn, and whether the GPU can draw them indirectly.
     draws: TerrainDraws,
     indirect: bool,
@@ -1562,6 +1546,9 @@ impl WorldRenderer {
             cached_cmds: [Vec::new(), Vec::new()],
             cached_calls: [Vec::new(), Vec::new()],
             cached_stats: [(0, 0, 0); 2],
+            cached_translucent_cmds: Vec::new(),
+            cached_translucent_calls: Vec::new(),
+            cached_translucent_stats: (0, 0, 0, 0),
             visible_raw: Vec::new(),
             visible_keys: Vec::new(),
             translucent_keys: Vec::new(),
@@ -3114,6 +3101,7 @@ impl WorldRenderer {
                     translucent_order_count: None,
                     sections_cached: false,
                     draws_cached: None,
+                    translucent_draws_cached: None,
                 });
             }
             tested
@@ -3179,6 +3167,13 @@ impl WorldRenderer {
         }
         let first = alloc_first + lut_words;
         let full_count = count == self.visible.len();
+        let section_vis = |v: &Visible| -> f32 {
+            if v.translucent.is_some_and(|(_, _, merged)| merged) {
+                f32::from_bits(v.visibility.to_bits() | 0x8000_0000)
+            } else {
+                v.visibility
+            }
+        };
         if full_count
             && self
                 .visible_cache
@@ -3193,7 +3188,7 @@ impl WorldRenderer {
                 .iter()
                 .zip(self.cached_sections.as_chunks_mut::<SECTION_BYTES>().0)
             {
-                write_section(record, v.origin, v.visibility);
+                write_section(record, v.origin, section_vis(v));
             }
             bytes.copy_from_slice(&self.cached_sections);
             if let Some(c) = &mut self.visible_cache {
@@ -3204,7 +3199,7 @@ impl WorldRenderer {
                 .iter()
                 .zip(bytes.as_chunks_mut::<SECTION_BYTES>().0)
             {
-                write_section(record, v.origin, v.visibility);
+                write_section(record, v.origin, section_vis(v));
             }
         }
         let push = terrain_push(
@@ -3731,17 +3726,16 @@ impl WorldRenderer {
         let mut bound = None;
         for &i in &self.translucent_order {
             let v = &visible[i as usize];
-            let Some((index_count, indices, merged)) = v.translucent else {
+            let Some((index_count, indices, _merged)) = v.translucent else {
                 continue;
             };
             let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
-            let buffers = (merged, v.buffer, indices.buffer, indices.wide);
+            let buffers = (v.buffer, indices.buffer, indices.wide);
             if bound != Some(buffers) {
                 bound = Some(buffers);
                 self.stats.binds += 1;
                 let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                self.translucent_calls
-                    .push((merged, v.buffer, indices, next, 0));
+                self.translucent_calls.push((v.buffer, indices, next, 0));
             }
             let quads = u64::from(index_count / 6);
             self.stats.translucent_drawn += quads;
@@ -3754,7 +3748,7 @@ impl WorldRenderer {
                 i,
             ));
             if let Some(call) = self.translucent_calls.last_mut() {
-                call.4 += 1;
+                call.3 += 1;
             }
         }
     }
@@ -3779,7 +3773,6 @@ impl WorldRenderer {
             return;
         }
         let pipeline = self.shader.pipelines()[2];
-        let pipeline_merged = self.shader.merged_pipelines()[1];
         let mut pushed = false;
         // SAFETY: as in `draw`: the records and push constants are this frame's; every
         // mesh's indices were copied with its vertices, or into a range of their own
@@ -3790,6 +3783,87 @@ impl WorldRenderer {
                 // Their commands were written with the tested sections', and have the
                 // tests' answers.
                 Some(t) => t.offset,
+                None if self.draws == TerrainDraws::Indirect => {
+                    let full_count = count == self.visible.len();
+                    let use_cached = full_count
+                        && self
+                            .visible_cache
+                            .as_ref()
+                            .is_some_and(|c| c.translucent_draws_cached == Some(count));
+                    if use_cached {
+                        if self.cached_translucent_cmds.is_empty() {
+                            return;
+                        }
+                        let commands = self.cached_translucent_cmds.len() as u32 / DRAW_COMMAND_BYTES;
+                        let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
+                            self.stats.overflowed += u64::from(commands);
+                            return;
+                        };
+                        bytes.copy_from_slice(&self.cached_translucent_cmds);
+                        let (sections, quads, draws, binds) = self.cached_translucent_stats;
+                        self.stats.translucent_sections = sections;
+                        self.stats.translucent_drawn += quads;
+                        self.stats.quads += quads;
+                        self.stats.draws += draws;
+                        self.stats.binds += binds;
+                        let buffer = frame_data.buffer();
+                        for &(vertices, indices, first_command, call_draws) in
+                            &self.cached_translucent_calls
+                        {
+                            pass.bind_vertex_buffer(vertices, 0);
+                            pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                            let mut done = 0;
+                            while done < call_draws {
+                                let n = (call_draws - done).min(MAX_INDIRECT_DRAWS);
+                                pass.draw_indexed_indirect(
+                                    pipeline.index(),
+                                    if pushed { &[] } else { &push },
+                                    buffer,
+                                    offset
+                                        + u64::from(first_command + done)
+                                            * u64::from(DRAW_COMMAND_BYTES),
+                                    n,
+                                );
+                                pushed = true;
+                                self.stats.calls += 1;
+                                done += n;
+                            }
+                        }
+                        return;
+                    }
+                    let before_drawn = self.stats.translucent_drawn;
+                    let before_draws = self.stats.draws;
+                    let before_binds = self.stats.binds;
+                    self.commands.clear();
+                    self.translucent_commands(count);
+                    if full_count && self.visible_cache.is_some() {
+                        self.cached_translucent_cmds.clear();
+                        self.cached_translucent_cmds.extend_from_slice(&self.commands);
+                        self.cached_translucent_calls.clear();
+                        self.cached_translucent_calls
+                            .extend_from_slice(&self.translucent_calls);
+                        self.cached_translucent_stats = (
+                            self.stats.translucent_sections,
+                            self.stats.translucent_drawn - before_drawn,
+                            self.stats.draws - before_draws,
+                            self.stats.binds - before_binds,
+                        );
+                        if let Some(c) = &mut self.visible_cache {
+                            c.translucent_draws_cached = Some(count);
+                        }
+                    }
+                    if self.commands.is_empty() {
+                        return;
+                    }
+                    let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                    let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
+                        self.stats.overflowed += u64::from(commands);
+                        self.stats.draws -= commands;
+                        return;
+                    };
+                    bytes.copy_from_slice(&self.commands);
+                    offset
+                }
                 None => {
                     if !self.order_translucent(count) {
                         return;
@@ -3798,7 +3872,7 @@ impl WorldRenderer {
                     let mut bound = None;
                     for &i in &self.translucent_order {
                         let v = &visible[i as usize];
-                        let Some((index_count, indices, merged)) = v.translucent else {
+                        let Some((index_count, indices, _merged)) = v.translucent else {
                             continue;
                         };
                         let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
@@ -3814,7 +3888,7 @@ impl WorldRenderer {
                         self.stats.quads += quads;
                         self.stats.draws += 1;
                         pass.draw_indexed(
-                            if merged { pipeline_merged } else { pipeline }.index(),
+                            pipeline.index(),
                             if pushed { &[] } else { &push },
                             index_count,
                             indices.first,
@@ -3828,15 +3902,14 @@ impl WorldRenderer {
                 }
             };
             let buffer = frame_data.buffer();
-            for &(merged, vertices, indices, first_command, draws) in &self.translucent_calls {
-                let pipe = if merged { pipeline_merged } else { pipeline };
+            for &(vertices, indices, first_command, draws) in &self.translucent_calls {
                 pass.bind_vertex_buffer(vertices, 0);
                 pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
                 let mut done = 0;
                 while done < draws {
                     let n = (draws - done).min(MAX_INDIRECT_DRAWS);
                     pass.draw_indexed_indirect(
-                        pipe.index(),
+                        pipeline.index(),
                         if pushed { &[] } else { &push },
                         buffer,
                         offset + u64::from(first_command + done) * u64::from(DRAW_COMMAND_BYTES),

@@ -26,25 +26,17 @@ pub enum PipelineId {
     /// with the samples that count for nothing left out; the same with every sample
     /// taken; and hard edges without fog or fade.
     TerrainNearest,
-    TerrainNearestMerged,
     TerrainNearestCutout,
     TerrainNearestTranslucent,
-    TerrainNearestTranslucentMerged,
     TerrainRgss,
-    TerrainRgssMerged,
     TerrainRgssCutout,
     TerrainRgssTranslucent,
-    TerrainRgssTranslucentMerged,
     TerrainRgssReference,
-    TerrainRgssReferenceMerged,
     TerrainRgssReferenceCutout,
     TerrainRgssReferenceTranslucent,
-    TerrainRgssReferenceTranslucentMerged,
     TerrainPlain,
-    TerrainPlainMerged,
     TerrainPlainCutout,
     TerrainPlainTranslucent,
-    TerrainPlainTranslucentMerged,
     /// Models made of parts (block entities): without holes; with holes, seen from the
     /// front; with holes, seen from both sides; what is blended over a model in the
     /// plane it lies in (a banner's patterns); and what is blended over what is behind it
@@ -175,7 +167,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 98] = [
+    pub const ALL: [PipelineId; 90] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -183,25 +175,17 @@ impl PipelineId {
         PipelineId::Text,
         PipelineId::Overlay,
         PipelineId::TerrainNearest,
-        PipelineId::TerrainNearestMerged,
         PipelineId::TerrainNearestCutout,
         PipelineId::TerrainNearestTranslucent,
-        PipelineId::TerrainNearestTranslucentMerged,
         PipelineId::TerrainRgss,
-        PipelineId::TerrainRgssMerged,
         PipelineId::TerrainRgssCutout,
         PipelineId::TerrainRgssTranslucent,
-        PipelineId::TerrainRgssTranslucentMerged,
         PipelineId::TerrainRgssReference,
-        PipelineId::TerrainRgssReferenceMerged,
         PipelineId::TerrainRgssReferenceCutout,
         PipelineId::TerrainRgssReferenceTranslucent,
-        PipelineId::TerrainRgssReferenceTranslucentMerged,
         PipelineId::TerrainPlain,
-        PipelineId::TerrainPlainMerged,
         PipelineId::TerrainPlainCutout,
         PipelineId::TerrainPlainTranslucent,
-        PipelineId::TerrainPlainTranslucentMerged,
         PipelineId::ModelSolid,
         PipelineId::ModelSolidPlain,
         PipelineId::ModelSolidMixedPlain,
@@ -297,13 +281,9 @@ impl PipelineId {
         matches!(
             self,
             PipelineId::TerrainNearestTranslucent
-                | PipelineId::TerrainNearestTranslucentMerged
                 | PipelineId::TerrainRgssTranslucent
-                | PipelineId::TerrainRgssTranslucentMerged
                 | PipelineId::TerrainRgssReferenceTranslucent
-                | PipelineId::TerrainRgssReferenceTranslucentMerged
                 | PipelineId::TerrainPlainTranslucent
-                | PipelineId::TerrainPlainTranslucentMerged
         )
     }
 
@@ -323,11 +303,6 @@ impl PipelineId {
             PipelineId::TerrainNearest => {
                 ("terrain_nearest", &FULL, &shaders::TERRAIN_NEAREST_FRAG)
             }
-            PipelineId::TerrainNearestMerged => (
-                "terrain_nearest_merged",
-                &FULL_MERGED,
-                &shaders::TERRAIN_NEAREST_MERGED_FRAG,
-            ),
             PipelineId::TerrainNearestCutout => (
                 "terrain_nearest_cutout",
                 &FULL,
@@ -335,49 +310,24 @@ impl PipelineId {
             ),
             PipelineId::TerrainNearestTranslucent => (
                 "terrain_nearest_translucent",
-                &FULL,
+                &FULL_MERGED,
                 &shaders::TERRAIN_NEAREST_TRANSLUCENT_FRAG,
             ),
-            PipelineId::TerrainNearestTranslucentMerged => (
-                "terrain_nearest_translucent_merged",
-                &FULL_MERGED,
-                &shaders::TERRAIN_NEAREST_TRANSLUCENT_MERGED_FRAG,
-            ),
             PipelineId::TerrainRgss => ("terrain_rgss", &FULL, &shaders::TERRAIN_RGSS_FRAG),
-            PipelineId::TerrainRgssMerged => (
-                "terrain_rgss_merged",
-                &FULL_MERGED,
-                &shaders::TERRAIN_RGSS_MERGED_FRAG,
-            ),
             PipelineId::TerrainRgssTranslucent => (
                 "terrain_rgss_translucent",
-                &FULL,
-                &shaders::TERRAIN_RGSS_TRANSLUCENT_FRAG,
-            ),
-            PipelineId::TerrainRgssTranslucentMerged => (
-                "terrain_rgss_translucent_merged",
                 &FULL_MERGED,
-                &shaders::TERRAIN_RGSS_TRANSLUCENT_MERGED_FRAG,
+                &shaders::TERRAIN_RGSS_TRANSLUCENT_FRAG,
             ),
             PipelineId::TerrainRgssReferenceTranslucent => (
                 "terrain_rgss_reference_translucent",
-                &FULL,
-                &shaders::TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG,
-            ),
-            PipelineId::TerrainRgssReferenceTranslucentMerged => (
-                "terrain_rgss_reference_translucent_merged",
                 &FULL_MERGED,
-                &shaders::TERRAIN_RGSS_REFERENCE_TRANSLUCENT_MERGED_FRAG,
+                &shaders::TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG,
             ),
             PipelineId::TerrainPlainTranslucent => (
                 "terrain_plain_translucent",
-                &PLAIN,
-                &shaders::TERRAIN_PLAIN_TRANSLUCENT_FRAG,
-            ),
-            PipelineId::TerrainPlainTranslucentMerged => (
-                "terrain_plain_translucent_merged",
                 &PLAIN_MERGED,
-                &shaders::TERRAIN_PLAIN_TRANSLUCENT_MERGED_FRAG,
+                &shaders::TERRAIN_PLAIN_TRANSLUCENT_FRAG,
             ),
             PipelineId::TerrainRgssCutout => (
                 "terrain_rgss_cutout",
@@ -389,22 +339,12 @@ impl PipelineId {
                 &FULL,
                 &shaders::TERRAIN_RGSS_REFERENCE_FRAG,
             ),
-            PipelineId::TerrainRgssReferenceMerged => (
-                "terrain_rgss_reference_merged",
-                &FULL_MERGED,
-                &shaders::TERRAIN_RGSS_REFERENCE_MERGED_FRAG,
-            ),
             PipelineId::TerrainRgssReferenceCutout => (
                 "terrain_rgss_reference_cutout",
                 &FULL,
                 &shaders::TERRAIN_RGSS_REFERENCE_CUTOUT_FRAG,
             ),
             PipelineId::TerrainPlain => ("terrain_plain", &PLAIN, &shaders::TERRAIN_PLAIN_FRAG),
-            PipelineId::TerrainPlainMerged => (
-                "terrain_plain_merged",
-                &PLAIN_MERGED,
-                &shaders::TERRAIN_PLAIN_MERGED_FRAG,
-            ),
             PipelineId::TerrainPlainCutout => (
                 "terrain_plain_cutout",
                 &PLAIN,
@@ -974,25 +914,17 @@ impl PipelineId {
             },
             // Handled above.
             PipelineId::TerrainNearest
-            | PipelineId::TerrainNearestMerged
             | PipelineId::TerrainNearestCutout
             | PipelineId::TerrainRgss
-            | PipelineId::TerrainRgssMerged
             | PipelineId::TerrainRgssCutout
             | PipelineId::TerrainRgssReference
-            | PipelineId::TerrainRgssReferenceMerged
             | PipelineId::TerrainRgssReferenceCutout
             | PipelineId::TerrainPlain
-            | PipelineId::TerrainPlainMerged
             | PipelineId::TerrainPlainCutout
             | PipelineId::TerrainNearestTranslucent
-            | PipelineId::TerrainNearestTranslucentMerged
             | PipelineId::TerrainRgssTranslucent
-            | PipelineId::TerrainRgssTranslucentMerged
             | PipelineId::TerrainRgssReferenceTranslucent
-            | PipelineId::TerrainRgssReferenceTranslucentMerged
-            | PipelineId::TerrainPlainTranslucent
-            | PipelineId::TerrainPlainTranslucentMerged => unreachable!("a terrain pipeline"),
+            | PipelineId::TerrainPlainTranslucent => unreachable!("a terrain pipeline"),
             PipelineId::WorldGui => over_world("gui_world", PipelineId::Gui),
             PipelineId::WorldGuiFlat => GraphicsDesc {
                 vertex: shaders::GUI_FLAT_VERT.words(),
