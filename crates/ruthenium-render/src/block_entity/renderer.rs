@@ -46,7 +46,7 @@ use super::place::{self, Chest, DYES, Kind};
 use super::shadow::{self, Ground, Piece};
 use super::sign::{self, GLYPH_WORDS, GlyphPages, SignText};
 use super::skins::{LoadedSkin, Look, SkinAlpha, Skins, default_path};
-use super::{BatchHasher, FastMap};
+use super::FastMap;
 use super::trims::{Colouring, TRIM_TEXELS_PER_FRAME, TrimCache, trim_allowed};
 use super::tumble;
 use crate::Made;
@@ -1067,10 +1067,13 @@ fn batch_first_quad(batch: BatchKey) -> u32 {
 }
 
 /// What [`draw_order`] works with, kept for its room.
-#[derive(Default)]
 struct DrawOrder {
-    /// The number of each batch among those met.
-    numbers: HashMap<BatchKey, u32, std::hash::BuildHasherDefault<BatchHasher>>,
+    /// Open-addressed flat table mapping `BatchKey` -> batch number (`u32::MAX` = empty).
+    /// Power-of-two capacity kept small enough to sit in L1 cache; only `touched` slots are
+    /// cleared between calls.
+    table: Vec<(BatchKey, u32)>,
+    /// Slot indices populated in `table` during the current call.
+    touched: Vec<u32>,
     /// Each batch met with its number, sorted once into draw order.
     batches: Vec<(BatchKey, u32)>,
     /// By batch number: part count during pass 1, then running write cursor during scatter.
@@ -1083,6 +1086,69 @@ struct DrawOrder {
     tex_seen: [[u64; 16]; 6],
 }
 
+impl Default for DrawOrder {
+    fn default() -> Self {
+        Self {
+            table: vec![((0, 0), u32::MAX); 512],
+            touched: Vec::new(),
+            batches: Vec::new(),
+            next: Vec::new(),
+            of: Vec::new(),
+            runs: Vec::new(),
+            tex_seen: [[0u64; 16]; 6],
+        }
+    }
+}
+
+#[inline]
+fn batch_slot(k: BatchKey, mask: usize) -> usize {
+    let h = (k.0 ^ k.1.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h ^ (h >> 32)) as usize) & mask
+}
+
+impl DrawOrder {
+    #[inline]
+    fn get_or_insert(&mut self, batch: BatchKey) -> u32 {
+        let mask = self.table.len() - 1;
+        let mut idx = batch_slot(batch, mask);
+        loop {
+            let entry = self.table[idx];
+            if entry.1 == u32::MAX {
+                let n = self.next.len() as u32;
+                self.table[idx] = (batch, n);
+                self.touched.push(idx as u32);
+                self.batches.push((batch, n));
+                self.next.push(0);
+                if self.batches.len() * 2 >= self.table.len() {
+                    self.grow();
+                }
+                return n;
+            }
+            if entry.0 == batch {
+                return entry.1;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_len = self.table.len() * 2;
+        self.table.clear();
+        self.table.resize(new_len, ((0, 0), u32::MAX));
+        self.touched.clear();
+        let mask = new_len - 1;
+        for &(batch, n) in &self.batches {
+            let mut idx = batch_slot(batch, mask);
+            while self.table[idx].1 != u32::MAX {
+                idx = (idx + 1) & mask;
+            }
+            self.table[idx] = (batch, n);
+            self.touched.push(idx as u32);
+        }
+    }
+}
+
 /// The order `instances` are drawn in, into `drawn` (instance indices, 4 bytes each) and
 /// `work.runs` (contiguous sorted batch slices): by layer, place in it, glint bucket (and
 /// uniform-texture bucket when `split_textures` is true on integrated GPUs), vertices and
@@ -1093,24 +1159,19 @@ fn draw_order(
     work: &mut DrawOrder,
     split_textures: bool,
 ) -> u8 {
-    let DrawOrder {
-        numbers,
-        batches,
-        next,
-        of,
-        runs,
-        tex_seen,
-    } = work;
-    numbers.clear();
-    batches.clear();
-    next.clear();
-    of.clear();
-    runs.clear();
+    for &slot in &work.touched {
+        work.table[slot as usize].1 = u32::MAX;
+    }
+    work.touched.clear();
+    work.batches.clear();
+    work.next.clear();
+    work.of.clear();
+    work.runs.clear();
     if instances.is_empty() {
         drawn.clear();
         return 0;
     }
-    of.reserve(instances.len());
+    work.of.reserve(instances.len());
     let mut used_glints = 0u8;
     let mut tex_counts = [0u32; 6];
     let mut last_batch: BatchKey = (u64::MAX, u64::MAX);
@@ -1133,10 +1194,10 @@ fn draw_order(
             if tex < 1024 {
                 let word = (tex >> 6) as usize;
                 let bit = 1u64 << (tex & 63);
-                if (tex_seen[l][word] & bit) != 0 {
+                if (work.tex_seen[l][word] & bit) != 0 {
                     u64::from(tex)
                 } else if tex_counts[l] < MAX_UNIFORM_TEX_PER_LAYER {
-                    tex_seen[l][word] |= bit;
+                    work.tex_seen[l][word] |= bit;
                     tex_counts[l] += 1;
                     u64::from(tex)
                 } else {
@@ -1157,41 +1218,34 @@ fn draw_order(
         );
         let number = if batch == last_batch {
             last_number
-        } else if let Some(&n) = numbers.get(&batch) {
-            last_batch = batch;
-            last_number = n;
-            n
         } else {
-            let n = next.len() as u32;
-            numbers.insert(batch, n);
-            batches.push((batch, n));
-            next.push(0);
+            let n = work.get_or_insert(batch);
             last_batch = batch;
             last_number = n;
             n
         };
-        next[number as usize] += 1;
-        of.push(number);
+        work.next[number as usize] += 1;
+        work.of.push(number);
     }
     if split_textures {
         for (l, &count) in tex_counts.iter().enumerate() {
             if count != 0 {
-                tex_seen[l] = [0u64; 16];
+                work.tex_seen[l] = [0u64; 16];
             }
         }
     }
-    batches.sort_unstable();
-    runs.reserve(batches.len());
+    work.batches.sort_unstable();
+    work.runs.reserve(work.batches.len());
     let mut first = 0u32;
-    for &(batch, number) in batches.iter() {
-        let parts = std::mem::replace(&mut next[number as usize], first);
-        runs.push((batch, first, parts));
+    for &(batch, number) in work.batches.iter() {
+        let parts = std::mem::replace(&mut work.next[number as usize], first);
+        work.runs.push((batch, first, parts));
         first += parts;
     }
     drawn.clear();
     drawn.resize(instances.len(), 0);
-    for (n, &number) in of.iter().enumerate() {
-        let at = &mut next[number as usize];
+    for (n, &number) in work.of.iter().enumerate() {
+        let at = &mut work.next[number as usize];
         drawn[*at as usize] = n as u32;
         *at += 1;
     }
@@ -2079,7 +2133,86 @@ pub(crate) type SectionEntities = [([u8; 3], u16)];
 
 type ChestTextures = [[[Option<(TextureId, bool)>; 3]; 2]; 7];
 type DeferredTextDraw = ([u8; MODEL_PUSH_BYTES], u32, Vec<(u32, u32, u32)>);
-type TrimKeyEntry = (Arc<Trim>, Arc<str>, Option<TrimKey>);
+type TrimKeyEntry = (Arc<Trim>, Arc<str>, Option<TrimKey>, Option<TextureId>);
+
+/// One pre-resolved static part of a resting block entity (chest, closed shulker, plain
+/// skull, or banner pole) in block-local coordinates.
+#[derive(Clone, Copy)]
+struct CachedStaticPart {
+    batch: (u8, u32, u32),
+    quads: u32,
+    transform: Affine,
+    light: u32,
+    colour: u32,
+    texture: TextureId,
+    nearer: bool,
+}
+
+/// One resting static block entity (closed chest, closed shulker, or non-player skull).
+#[derive(Clone, Copy)]
+struct CachedStaticBlock {
+    pos: [i32; 3],
+    parts: (u32, u32),
+}
+
+/// One waving banner with pre-resolved static pole parts, outer transform, and patterns.
+#[derive(Clone, Copy)]
+struct CachedBanner {
+    pos: [i32; 3],
+    wall: bool,
+    light: u32,
+    outer: Affine,
+    cloth: TextureId,
+    base: Option<TextureId>,
+    ground: u32,
+    pole_parts: (u32, u32),
+    patterns: (u32, u32),
+}
+
+/// One sign with pre-resolved light.
+#[derive(Clone, Copy)]
+struct CachedSign {
+    pos: [i32; 3],
+    state: u32,
+    hanging: bool,
+    wall: bool,
+    light: u32,
+}
+
+/// One enchanting table with pre-resolved light.
+#[derive(Clone, Copy)]
+struct CachedEnchant {
+    pos: [i32; 3],
+    light: u32,
+}
+
+/// One player-owned skull (resolved live so skin arrival/eviction stays exact).
+#[derive(Clone, Copy)]
+struct CachedPlayerSkull {
+    pos: [i32; 3],
+    state: u32,
+    light: u32,
+}
+
+/// Per-section cache of static/pre-resolved block-entity descriptors, invalidated
+/// whenever the chunk's immutable `Arc<Column>` pointer changes (any block, light, or
+/// block-entity update), `terrain.epoch()` changes, a cross-chunk double chest sees a new
+/// `terrain.stamp()`, or `christmas` toggles.
+struct CachedSection {
+    epoch: u64,
+    column: std::sync::Weak<ruthenium_sim::world::Column>,
+    cross_chunk: bool,
+    terrain_stamp: u64,
+    christmas: bool,
+    incomplete: bool,
+    static_parts: Vec<CachedStaticPart>,
+    static_blocks: Vec<CachedStaticBlock>,
+    banners: Vec<CachedBanner>,
+    banner_patterns: Vec<(TextureId, u32)>,
+    signs: Vec<CachedSign>,
+    enchants: Vec<CachedEnchant>,
+    player_skulls: Vec<CachedPlayerSkull>,
+}
 
 /// See the module docs.
 pub(crate) struct BlockEntityRenderer {
@@ -2100,6 +2233,8 @@ pub(crate) struct BlockEntityRenderer {
     skulls: Vec<Option<TextureId>>,
     /// The resting parts of a state in its block's space.
     resting: FastMap<u32, Vec<PartDraw>>,
+    /// Per-section pre-resolved block-entity descriptors for fast steady-frame gathering.
+    section_cache: FastMap<SectionKey, Arc<CachedSection>>,
     patterns: FastMap<[i32; 3], Patterns>,
     /// The patterns of the banner being gathered ([`Self::read_patterns`]).
     banner_layers: Vec<(TextureId, u32)>,
@@ -2136,8 +2271,10 @@ pub(crate) struct BlockEntityRenderer {
     /// so pointer addresses remain valid until cleared on reload).
     worn_assets: FastMap<usize, (Arc<str>, Option<WornAsset>)>,
     /// Which picture a trim has on an armour (by where the two are, and whether on the
-    /// legs), if it has one. Both Arcs are kept alive so pointer addresses cannot be reused.
+    /// legs), if it has one, plus its resolved `TextureId` once uploaded and while `trims`
+    /// has not evicted (`trim_keys_rev`). Both Arcs are kept alive so pointer addresses cannot be reused.
     trim_keys: FastMap<TrimPlace, TrimKeyEntry>,
+    trim_keys_rev: u64,
     /// What a worn thing is drawn with, while it is being added.
     worn: Vec<(TextureId, u32)>,
     glint_pictures: [Option<TextureId>; 2],
@@ -2495,6 +2632,7 @@ impl BlockEntityRenderer {
             shulkers,
             skulls,
             resting: FastMap::default(),
+            section_cache: FastMap::default(),
             patterns: FastMap::default(),
             banner_layers: Vec::new(),
             banner_pictures: None,
@@ -2526,6 +2664,7 @@ impl BlockEntityRenderer {
             worn_pictures: [FastMap::default(), FastMap::default()],
             worn_assets: FastMap::default(),
             trim_keys: FastMap::default(),
+            trim_keys_rev: 0,
             worn: Vec::new(),
             glint_pictures,
             started: std::time::Instant::now(),
@@ -2831,7 +2970,9 @@ impl BlockEntityRenderer {
             .map(|(path, image)| (path, image.rgba))
             .collect();
         self.trim_keys.clear();
+        self.trim_keys_rev = self.trims.revision();
         self.worn.clear();
+        self.section_cache.clear();
         self.patterns.clear();
         self.signs.clear();
         self.sign_arena.clear();
@@ -3119,6 +3260,11 @@ impl BlockEntityRenderer {
         let has_breaking = marks.is_some() && !frame.breaking.is_empty();
         let max_dist_sq = VIEW_DISTANCE * VIEW_DISTANCE;
         let chest_row = usize::from(self.christmas);
+        if !has_lids && !has_breaking {
+            let cached = self.cached_section(key, list, terrain, column, table, textures);
+            self.gather_cached(&cached, column, frame, partial, camera, view, textures);
+            return;
+        }
         for &(at, state) in list {
             let pos = [
                 sec_x + i32::from(at[0]),
@@ -3324,6 +3470,498 @@ impl BlockEntityRenderer {
                     });
                 marks.add_model_block(*stage, parts, origin, view);
             }
+            self.stats.drawn += 1;
+        }
+    }
+
+    /// Returns a validated per-section cache of pre-resolved block-entity descriptors,
+    /// building and caching it on first visit or after any column/light/block-entity change.
+    fn cached_section(
+        &mut self,
+        key: SectionKey,
+        list: &SectionEntities,
+        terrain: &Terrain,
+        column: &Arc<ruthenium_sim::world::Column>,
+        table: &BlockTable,
+        textures: &TextureTable,
+    ) -> Arc<CachedSection> {
+        let epoch = terrain.epoch();
+        let col_ptr = Arc::as_ptr(column);
+        let stamp = terrain.stamp();
+        let christmas = self.christmas;
+        if let Some(c) = self.section_cache.get(&key)
+            && !c.incomplete
+            && c.epoch == epoch
+            && std::ptr::eq(c.column.as_ptr(), col_ptr)
+            && (!c.cross_chunk || c.terrain_stamp == stamp)
+            && c.christmas == christmas
+        {
+            return Arc::clone(c);
+        }
+
+        let sec_x = key[0] << 4;
+        let sec_y = key[1] << 4;
+        let sec_z = key[2] << 4;
+        let chest_row = usize::from(christmas);
+        let lit = |p: ruthenium_sim::scene::Probe| {
+            let info = table.state(u32::from(p.block));
+            if info.flags & crate::terrain::table::StateInfo::EMISSIVE != 0 {
+                (15, 15)
+            } else {
+                (p.block_light.max(info.light_emission), p.sky_light)
+            }
+        };
+
+        let mut cross_chunk = false;
+        let mut incomplete = false;
+        let mut static_parts = Vec::new();
+        let mut static_blocks = Vec::new();
+        let mut banners = Vec::new();
+        let mut banner_patterns = Vec::new();
+        let mut signs = Vec::new();
+        let mut enchants = Vec::new();
+        let mut player_skulls = Vec::new();
+
+        for &(at, raw_state) in list {
+            let pos = [
+                sec_x + i32::from(at[0]),
+                sec_y + i32::from(at[1]),
+                sec_z + i32::from(at[2]),
+            ];
+            let state = u32::from(raw_state);
+            let probe = terrain.probe_in(column, pos);
+            if u32::from(probe.block) != state {
+                continue;
+            }
+            let Some(kind) = Kind::of(state) else {
+                continue;
+            };
+            let (mut block, mut sky) = lit(probe);
+            if let Kind::Chest(_) = kind
+                && let Some(towards) = place::other_half(state)
+            {
+                let other = towards.step(pos);
+                let other_probe = if other[0] >> 4 == key[0] && other[2] >> 4 == key[2] {
+                    Some(terrain.probe_in(column, other))
+                } else {
+                    cross_chunk = true;
+                    terrain.probe(other)
+                };
+                if let Some(p) =
+                    other_probe.filter(|p| place::is_other_half(state, u32::from(p.block)))
+                {
+                    let (b, s) = lit(p);
+                    (block, sky) = (block.max(b), sky.max(s));
+                }
+            }
+            let light = record_light(block, sky);
+            match kind {
+                Kind::Sign { hanging, wall } => {
+                    signs.push(CachedSign {
+                        pos,
+                        state,
+                        hanging,
+                        wall,
+                        light,
+                    });
+                }
+                Kind::EnchantingTable => {
+                    enchants.push(CachedEnchant { pos, light });
+                }
+                Kind::Chest(chest) => {
+                    let (model, half) = place::chest_half(state);
+                    let Some((texture, opaque)) = self.chests[chest_index(chest)][chest_row]
+                        [half_index(half)]
+                        .filter(|(t, _)| textures.is_ready(*t))
+                    else {
+                        incomplete = true;
+                        continue;
+                    };
+                    let layer = if opaque { SOLID } else { CUTOUT };
+                    let start = static_parts.len() as u32;
+                    self.push_cached_resting(
+                        kind,
+                        state,
+                        model,
+                        Pose::Rest,
+                        layer,
+                        light,
+                        WHITE,
+                        texture,
+                        &mut static_parts,
+                    );
+                    static_blocks.push(CachedStaticBlock {
+                        pos,
+                        parts: (start, static_parts.len() as u32),
+                    });
+                }
+                Kind::Shulker(dye) => {
+                    let i = dye.map_or(0, |d| usize::from(d) + 1);
+                    let Some((texture, opaque)) =
+                        self.shulkers[i].filter(|(t, _)| textures.is_ready(*t))
+                    else {
+                        incomplete = true;
+                        continue;
+                    };
+                    let layer = if opaque { SOLID } else { CUTOUT_FACES };
+                    let start = static_parts.len() as u32;
+                    self.push_cached_resting(
+                        kind,
+                        state,
+                        Model::Shulker,
+                        Pose::Shulker(0.0),
+                        layer,
+                        light,
+                        WHITE,
+                        texture,
+                        &mut static_parts,
+                    );
+                    static_blocks.push(CachedStaticBlock {
+                        pos,
+                        parts: (start, static_parts.len() as u32),
+                    });
+                }
+                Kind::Skull { skull, .. } => {
+                    if skull == Skull::Player && self.owner(column, pos).is_some() {
+                        player_skulls.push(CachedPlayerSkull { pos, state, light });
+                        continue;
+                    }
+                    let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
+                    let Some(texture) = self.skulls[i].filter(|t| textures.is_ready(*t)) else {
+                        incomplete = true;
+                        continue;
+                    };
+                    let start = static_parts.len() as u32;
+                    self.push_cached_resting(
+                        kind,
+                        state,
+                        Model::Skull(skull),
+                        Pose::Skull(0.0),
+                        CUTOUT_FACES,
+                        light,
+                        WHITE,
+                        texture,
+                        &mut static_parts,
+                    );
+                    static_blocks.push(CachedStaticBlock {
+                        pos,
+                        parts: (start, static_parts.len() as u32),
+                    });
+                }
+                Kind::Banner { dye, wall } => {
+                    let pole = if wall {
+                        Model::WallBanner
+                    } else {
+                        Model::StandingBanner
+                    };
+                    let [cloth, base] = *self.banner_pictures.get_or_insert_with(|| {
+                        ["banner/banner_base", "banner/base"]
+                            .map(|path| self.textures.get(path).copied())
+                    });
+                    let Some(cloth) = cloth.filter(|t| textures.is_ready(*t)) else {
+                        incomplete = true;
+                        continue;
+                    };
+                    if base.is_some_and(|t| !textures.is_ready(t)) {
+                        incomplete = true;
+                    }
+                    let pole_start = static_parts.len() as u32;
+                    self.push_cached_resting(
+                        kind,
+                        state,
+                        pole,
+                        Pose::Rest,
+                        SOLID,
+                        light,
+                        WHITE,
+                        cloth,
+                        &mut static_parts,
+                    );
+                    let pole_end = static_parts.len() as u32;
+                    self.read_patterns(column, pos);
+                    let pat_start = banner_patterns.len() as u32;
+                    for &(tex, col) in &self.banner_layers {
+                        if textures.is_ready(tex) {
+                            banner_patterns.push((tex, col));
+                        } else {
+                            incomplete = true;
+                        }
+                    }
+                    let pat_end = banner_patterns.len() as u32;
+                    banners.push(CachedBanner {
+                        pos,
+                        wall,
+                        light,
+                        outer: place::transform(kind, state),
+                        cloth,
+                        base: base.filter(|t| textures.is_ready(*t)),
+                        ground: record_colour(DYE_COLOURS[usize::from(dye)]),
+                        pole_parts: (pole_start, pole_end),
+                        patterns: (pat_start, pat_end),
+                    });
+                }
+            }
+        }
+
+        let built = Arc::new(CachedSection {
+            epoch,
+            column: Arc::downgrade(column),
+            cross_chunk,
+            terrain_stamp: stamp,
+            christmas,
+            incomplete,
+            static_parts,
+            static_blocks,
+            banners,
+            banner_patterns,
+            signs,
+            enchants,
+            player_skulls,
+        });
+        if self.section_cache.len() >= 2048 {
+            self.section_cache.clear();
+        }
+        self.section_cache.insert(key, Arc::clone(&built));
+        built
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_cached_resting(
+        &mut self,
+        kind: Kind,
+        state: u32,
+        model: Model,
+        pose: Pose,
+        layer: u8,
+        light: u32,
+        colour: u32,
+        texture: TextureId,
+        out: &mut Vec<CachedStaticPart>,
+    ) {
+        let kept = if let Some(kept) = self.resting.get(&state) {
+            kept
+        } else {
+            let outer = place::transform(kind, state);
+            let mut kept = Vec::new();
+            self.models.draw(model, pose, &mut kept);
+            for p in &mut kept {
+                p.transform = outer.then_inner(p.transform);
+            }
+            self.resting.entry(state).or_insert(kept)
+        };
+        let nearer = is_nearer(kind, layer);
+        for p in kept {
+            out.push(CachedStaticPart {
+                batch: (layer, u32::from(p.over), p.first_quad),
+                quads: p.quads,
+                transform: p.transform,
+                light,
+                colour,
+                texture,
+                nearer,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_cached(
+        &mut self,
+        cached: &CachedSection,
+        column: &ruthenium_sim::world::Column,
+        frame: &Frame,
+        partial: f32,
+        camera: [f64; 3],
+        view: &View,
+        textures: &TextureTable,
+    ) {
+        let max_dist_sq = VIEW_DISTANCE * VIEW_DISTANCE;
+        let check_visible = |pos: [i32; 3]| -> Option<(f64, [f32; 3])> {
+            let dx = f64::from(pos[0]) + 0.5 - camera[0];
+            let dy = f64::from(pos[1]) + 0.5 - camera[1];
+            let dz = f64::from(pos[2]) + 0.5 - camera[2];
+            let away = dx * dx + dy * dy + dz * dz;
+            if away >= max_dist_sq {
+                return None;
+            }
+            let bx = (pos[0] - view.block[0]) as f32;
+            let by = (pos[1] - view.block[1]) as f32;
+            let bz = (pos[2] - view.block[2]) as f32;
+            if !view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0]) {
+                return None;
+            }
+            Some((away, [bx + view.offset[0], by + view.offset[1], bz + view.offset[2]]))
+        };
+
+        for b in &cached.static_blocks {
+            let Some((_, origin)) = check_visible(b.pos) else {
+                continue;
+            };
+            for p in &cached.static_parts[b.parts.0 as usize..b.parts.1 as usize] {
+                let mut transform = p.transform;
+                for (row, o) in transform.0.iter_mut().zip(origin) {
+                    row[3] += o;
+                    if p.nearer {
+                        *row = row.map(|c| c * TOWARDS_CAMERA);
+                    }
+                }
+                self.instances.push(Instance {
+                    batch: p.batch,
+                    quads: p.quads,
+                    transform,
+                    light: p.light,
+                    colour: p.colour,
+                    texture: p.texture,
+                    hurt: false,
+                    glint: Glint::None,
+                    source: 0,
+                });
+            }
+            self.stats.drawn += 1;
+        }
+
+        for b in &cached.banners {
+            let Some((_, origin)) = check_visible(b.pos) else {
+                continue;
+            };
+            for p in &cached.static_parts[b.pole_parts.0 as usize..b.pole_parts.1 as usize] {
+                let mut transform = p.transform;
+                for (row, o) in transform.0.iter_mut().zip(origin) {
+                    row[3] += o;
+                }
+                self.instances.push(Instance {
+                    batch: p.batch,
+                    quads: p.quads,
+                    transform,
+                    light: p.light,
+                    colour: p.colour,
+                    texture: p.texture,
+                    hurt: false,
+                    glint: Glint::None,
+                    source: 0,
+                });
+            }
+            let flag = if b.wall {
+                Model::WallFlag
+            } else {
+                Model::StandingFlag
+            };
+            let wave = Pose::Flag(place::banner_phase(b.pos, frame.game_time, partial));
+            self.parts.clear();
+            self.models.draw(flag, wave, &mut self.parts);
+            for p in &mut self.parts {
+                let mut transform = b.outer.then_inner(p.transform);
+                for (row, o) in transform.0.iter_mut().zip(origin) {
+                    row[3] += o;
+                }
+                p.transform = transform;
+            }
+            let mut emit_flag = |layer: u8, texture: TextureId, colour: u32| {
+                for p in &self.parts {
+                    self.instances.push(Instance {
+                        batch: (layer, u32::from(p.over), p.first_quad),
+                        quads: p.quads,
+                        transform: p.transform,
+                        light: b.light,
+                        colour,
+                        texture,
+                        hurt: false,
+                        glint: Glint::None,
+                        source: 0,
+                    });
+                }
+            };
+            emit_flag(SOLID, b.cloth, WHITE);
+            if let Some(base) = b.base {
+                emit_flag(PATTERN, base, b.ground);
+            }
+            for &(tex, col) in &cached.banner_patterns[b.patterns.0 as usize..b.patterns.1 as usize]
+            {
+                emit_flag(PATTERN, tex, col);
+            }
+            self.stats.drawn += 1;
+        }
+
+        for s in &cached.signs {
+            let Some((away, origin)) = check_visible(s.pos) else {
+                continue;
+            };
+            self.add_sign(
+                s.pos,
+                s.state,
+                [s.hanging, s.wall],
+                column,
+                frame,
+                Placed {
+                    origin,
+                    light: s.light,
+                },
+                away,
+            );
+            self.stats.drawn += 1;
+        }
+
+        if self.enchant_book_shown
+            && !cached.enchants.is_empty()
+            && !frame.enchant_tables.is_empty()
+            && let Some(book) = self
+                .textures
+                .get(book::TEXTURE)
+                .copied()
+                .filter(|t| textures.is_ready(*t))
+        {
+            for e in &cached.enchants {
+                let Some((_, origin)) = check_visible(e.pos) else {
+                    continue;
+                };
+                if let Ok(i) = frame.enchant_tables.binary_search_by_key(&e.pos, |t| t.pos) {
+                    self.add_enchant_book(
+                        frame.enchant_tables[i].at(partial),
+                        Placed {
+                            origin,
+                            light: e.light,
+                        },
+                        book,
+                    );
+                    self.stats.drawn += 1;
+                }
+            }
+        }
+
+        for sk in &cached.player_skulls {
+            let Some((_, origin)) = check_visible(sk.pos) else {
+                continue;
+            };
+            let Some(kind) = Kind::of(sk.state) else {
+                continue;
+            };
+            let place = Placed {
+                origin,
+                light: sk.light,
+            };
+            let (layer, texture) = if let Some(owner) = self.owner(column, sk.pos) {
+                let Some(look) = self.skins.look(&owner, textures) else {
+                    continue;
+                };
+                (skin_layer(&look), look.body)
+            } else {
+                let i = SKULLS.iter().position(|s| *s == Skull::Player).unwrap_or(0);
+                let Some(texture) = self.skulls[i].filter(|t| textures.is_ready(*t)) else {
+                    continue;
+                };
+                (CUTOUT_FACES, texture)
+            };
+            let first = self.instances.len();
+            self.add(
+                kind,
+                sk.state,
+                Model::Skull(Skull::Player),
+                Pose::Skull(0.0),
+                place,
+                layer,
+                texture,
+                WHITE,
+            );
+            self.sort(first, layer);
             self.stats.drawn += 1;
         }
     }
@@ -4711,7 +5349,9 @@ impl BlockEntityRenderer {
         };
         let asset_ptr = asset_arc.as_ptr() as usize;
         let leggings = SLOTS[place] == EquipmentSlot::Legs;
-        if !self.worn_assets.contains_key(&asset_ptr) {
+        let cached = if let Some(e) = self.worn_assets.get(&asset_ptr) {
+            e.1.as_ref()
+        } else {
             if self.worn_assets.len() >= 256 {
                 self.worn_assets.clear();
             }
@@ -4734,9 +5374,12 @@ impl BlockEntityRenderer {
                 }
             });
             self.worn_assets
-                .insert(asset_ptr, (Arc::clone(asset_arc), entry));
-        }
-        let Some(cached) = self.worn_assets.get(&asset_ptr).and_then(|e| e.1.as_ref()) else {
+                .entry(asset_ptr)
+                .or_insert((Arc::clone(asset_arc), entry))
+                .1
+                .as_ref()
+        };
+        let Some(cached) = cached else {
             return false;
         };
         let has_wings = cached.has_wings;
@@ -4745,8 +5388,24 @@ impl BlockEntityRenderer {
             return has_wings;
         }
         // What it is drawn with, in order: each layer's picture and colour, then the trim.
-        let mut drawn = std::mem::take(&mut self.worn);
-        drawn.clear();
+        // Armour has at most 2-3 layers + 1 trim in vanilla; keep a tiny stack buffer first.
+        let mut stack_drawn: [Option<(TextureId, u32)>; 4] = [None; 4];
+        let mut stack_len = 0usize;
+        let mut overflow_drawn: Option<Vec<(TextureId, u32)>> = None;
+        let mut push_drawn = |item: (TextureId, u32)| {
+            if let Some(v) = &mut overflow_drawn {
+                v.push(item);
+            } else if stack_len < stack_drawn.len() {
+                stack_drawn[stack_len] = Some(item);
+                stack_len += 1;
+            } else {
+                let mut v = std::mem::take(&mut self.worn);
+                v.clear();
+                v.extend(stack_drawn.into_iter().flatten());
+                v.push(item);
+                overflow_drawn = Some(v);
+            }
+        };
         for layer in layers {
             let colour = match layer.dyeable {
                 None => Some(0xFF_FFFF),
@@ -4756,14 +5415,27 @@ impl BlockEntityRenderer {
                 continue;
             };
             if let Some(texture) = layer.texture.filter(|t| textures.is_ready(*t)) {
-                drawn.push((texture, record_colour(colour)));
+                push_drawn((texture, record_colour(colour)));
             }
         }
         if let Some(trim) = &c.trim {
+            let rev = self.trims.revision();
+            if self.trim_keys_rev != rev {
+                self.trim_keys.clear();
+                self.trim_keys_rev = rev;
+            }
             let at = (Arc::as_ptr(trim) as usize, asset_ptr, leggings);
-            let trim_key = match self.trim_keys.get(&at) {
-                Some(entry) => &entry.2,
-                None => {
+            let fast_tex = if self.trims.is_under_cap() {
+                self.trim_keys.get(&at).and_then(|e| e.3)
+            } else {
+                None
+            };
+            if let Some(texture) = fast_tex {
+                if textures.is_ready(texture) {
+                    push_drawn((texture, WHITE));
+                }
+            } else {
+                if !self.trim_keys.contains_key(&at) {
                     if self.trim_keys.len() >= KEPT_TRIMS {
                         self.trim_keys.clear();
                     }
@@ -4771,26 +5443,24 @@ impl BlockEntityRenderer {
                         let (picture, palette) = worn.trim_picture(trim);
                         equipment::trim_path(&picture, leggings).map(|base| (base, palette))
                     });
-                    &self
-                        .trim_keys
-                        .entry(at)
-                        .or_insert((Arc::clone(trim), Arc::clone(asset_arc), key))
-                        .2
+                    self.trim_keys
+                        .insert(at, (Arc::clone(trim), Arc::clone(asset_arc), key, None));
                 }
-            };
-            if let Some(key) = trim_key
-                && let Some(texture) = self.trims.get_or(key, || {
-                    self.trim_bases
-                        .get(&key.0)
-                        .map_or(0, |(i, _)| i.width as usize * i.height as usize)
-                })
-                && textures.is_ready(texture)
-            {
-                drawn.push((texture, WHITE));
+                let entry = self.trim_keys.get_mut(&at).expect("just inserted");
+                if let Some(key) = &entry.2
+                    && let Some(texture) = self.trims.get_or(key, || {
+                        self.trim_bases
+                            .get(&key.0)
+                            .map_or(0, |(i, _)| i.width as usize * i.height as usize)
+                    })
+                    && textures.is_ready(texture)
+                {
+                    entry.3 = Some(texture);
+                    push_drawn((texture, WHITE));
+                }
             }
         }
-        if drawn.is_empty() {
-            self.worn = drawn;
+        if stack_len == 0 && overflow_drawn.is_none() {
             return has_wings;
         }
         // Enchanted, its first layer glints; with a trim, all of it does.
@@ -4811,7 +5481,7 @@ impl BlockEntityRenderer {
                 p.transform = t;
             }
         }
-        for (n, (texture, colour)) in drawn.iter().copied().enumerate() {
+        let mut emit = |n: usize, texture: TextureId, colour: u32| {
             let glint = if glints && (trimmed || n == 0) {
                 Glint::Armour
             } else {
@@ -4830,8 +5500,18 @@ impl BlockEntityRenderer {
                     source: 0,
                 });
             }
+        };
+        if let Some(v) = overflow_drawn {
+            for (n, (texture, colour)) in v.iter().copied().enumerate() {
+                emit(n, texture, colour);
+            }
+            self.worn = v;
+        } else {
+            for (n, entry) in stack_drawn[..stack_len].iter().enumerate() {
+                let (texture, colour) = entry.expect("populated");
+                emit(n, texture, colour);
+            }
         }
-        self.worn = drawn;
         has_wings
     }
 

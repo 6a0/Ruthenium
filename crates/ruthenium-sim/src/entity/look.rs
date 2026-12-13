@@ -272,7 +272,7 @@ fn quat_mat3([x, y, z, w]: [f32; 4]) -> [[f32; 3]; 3] {
 impl DisplayTransform {
     /// `Transformation.slerp`: linear translation & scale, spherical quaternion lerp.
     pub fn slerp(&self, other: &DisplayTransform, t: f32) -> DisplayTransform {
-        if t >= 1.0 {
+        if t >= 1.0 || self == other {
             return *other;
         }
         if t <= 0.0 {

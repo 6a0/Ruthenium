@@ -86,6 +86,9 @@ pub(crate) struct TrimCache<K, T> {
     wanted: Vec<K>,
     uses: u64,
     gone: Vec<T>,
+    /// Incremented whenever an entry is evicted or the cache is cleared so pointer-keyed
+    /// callers can safely cache resolved `TextureId`s while under capacity.
+    revision: u64,
 }
 
 impl<K, T> Default for TrimCache<K, T> {
@@ -96,6 +99,7 @@ impl<K, T> Default for TrimCache<K, T> {
             wanted: Vec::new(),
             uses: 0,
             gone: Vec::new(),
+            revision: 0,
         }
     }
 }
@@ -132,6 +136,7 @@ impl<K: Clone + Eq + Hash, T: Copy> TrimCache<K, T> {
             self.kept_texels -= size;
             self.gone.extend(texture);
             self.wanted.retain(|k| *k != oldest);
+            self.revision = self.revision.wrapping_add(1);
         }
         self.kept.insert(key.clone(), (None, self.uses, texels));
         self.kept_texels += texels;
@@ -184,12 +189,23 @@ impl<K: Clone + Eq + Hash, T: Copy> TrimCache<K, T> {
         std::mem::take(&mut self.gone)
     }
 
+    /// Generation counter incremented on eviction or clear.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// True while the cache is well below its eviction caps (safe to bypass per-frame LRU bumps).
+    pub fn is_under_cap(&self) -> bool {
+        self.kept.len() < KEPT_TRIMS && self.kept_texels <= KEPT_TRIM_TEXELS / 2
+    }
+
     /// Every texture it has, to destroy, and nothing kept any more.
     pub fn clear(&mut self) -> Vec<T> {
         let mut out = self.take_gone();
         out.extend(self.kept.drain().filter_map(|(_, (t, _, _))| t));
         self.kept_texels = 0;
         self.wanted.clear();
+        self.revision = self.revision.wrapping_add(1);
         out
     }
 }

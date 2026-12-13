@@ -831,19 +831,23 @@ impl BlockEntityRenderer {
         // An elder guardian's curse: its face before the camera.
         self.add_elder_guardian_faces(frame, world_partial, facing, textures);
         // `ItemPickupParticle`: what was picked up, drawn where it flies into its picker.
-        let flying: Vec<EntityRecord> = frame
-            .particles
-            .pickups
-            .iter()
-            .map(|p| {
-                let at = p.position(world_partial);
-                EntityRecord {
-                    position: at,
-                    old_position: at,
-                    ..p.entity.clone()
-                }
-            })
-            .collect();
+        let flying: Vec<EntityRecord> = if frame.particles.pickups.is_empty() {
+            Vec::new()
+        } else {
+            frame
+                .particles
+                .pickups
+                .iter()
+                .map(|p| {
+                    let at = p.position(world_partial);
+                    EntityRecord {
+                        position: at,
+                        old_position: at,
+                        ..p.entity.clone()
+                    }
+                })
+                .collect()
+        };
         // Lightning bolts, near enough (`LightningBolt.shouldRenderAtSqrDistance`), wherever
         // the view looks.
         for bolt in &frame.bolts {
@@ -996,10 +1000,16 @@ impl BlockEntityRenderer {
             {
                 continue;
             }
-            let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
-            let (block, sky) = probes
-                .probe(eyes.map(|c| c.floor() as i32))
-                .map_or((0, 15), |p| (p.block_light, p.sky_light));
+            let need_probe = e.name.is_some()
+                || !matches!(look, Some(Look::Display(d)) if d.brightness != -1);
+            let (block, sky) = if need_probe {
+                let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
+                probes
+                    .probe(eyes.map(|c| c.floor() as i32))
+                    .map_or((0, 15), |p| (p.block_light, p.sky_light))
+            } else {
+                (0, 15)
+            };
             let block = if e.flags & shared::ON_FIRE != 0 {
                 15
             } else {
