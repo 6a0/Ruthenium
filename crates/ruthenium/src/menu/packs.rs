@@ -670,6 +670,9 @@ impl Menu {
                 }
                 return Applied::Done(false);
             }
+            // Return startup/reload temporary heap arenas (JSON ASTs, PNG staging, rayon
+            // worker scratch) back to the OS now that WorldAssets has been installed.
+            ruthenium_assets::map::trim_heap();
         }
         if let Some(j) = &mut self.joiner {
             j.set_server_language(

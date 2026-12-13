@@ -76,18 +76,29 @@ impl DepthTarget {
         let i = self.image.as_ref().expect("live");
         (i.raw, i.view)
     }
+
+    /// Destroys the depth image immediately without calling `vkDeviceWaitIdle`.
+    ///
+    /// # Safety
+    /// Every command buffer that referenced this depth image must have completed execution.
+    pub unsafe fn destroy_now(mut self) {
+        if let Some(i) = self.image.take() {
+            // SAFETY: caller guarantees no in-flight GPU work references this image.
+            unsafe { i.destroy(&self.gpu) };
+        }
+    }
 }
 
 impl Drop for DepthTarget {
     fn drop(&mut self) {
-        // It is replaced when the window changes size, while frames that used it may
-        // still be running: wait.
+        let Some(i) = self.image.take() else {
+            return;
+        };
+        // Safety-net path when dropped directly without timeline retirement: wait idle.
         // SAFETY: after the device is idle nothing uses the image.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
-            if let Some(i) = self.image.take() {
-                i.destroy(&self.gpu);
-            }
+            i.destroy(&self.gpu);
         }
     }
 }

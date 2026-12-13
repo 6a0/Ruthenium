@@ -43,10 +43,10 @@ const float FLASH_KEEPS = 63.0 / 255.0;
 // are shaded by the way they face as a block's are, that directional shading is skipped,
 // and that `overlay >> 8` holds a packed 12+12-bit repeating UV scroll offset instead of
 // a glint record offset.
-const uint LIGHT_FLASH = 0x10000u;
-const uint LIGHT_AS_BLOCK = 0x20000u;
-const uint LIGHT_UNSHADED = 0x40000u;
-const uint LIGHT_UV_SCROLL = 0x80000u;
+const uint LIGHT_FLASH = 0x01000000u;
+const uint LIGHT_AS_BLOCK = 0x02000000u;
+const uint LIGHT_UNSHADED = 0x04000000u;
+const uint LIGHT_UV_SCROLL = 0x08000000u;
 
 // Where a corner of a face reads a picture laid flat against the face, in blocks: by its
 // place in the model and the way the face looks (the game's sheeted decal, as it lays
@@ -115,11 +115,9 @@ void main() {
     vec2 facing = vec2(dot(first, n), dot(second, n));
 
     uint packed_light = model_part_light(part);
-    vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
-    vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    vec4 lit = textureLod(
-        sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
-        light_uv, 0.0);
+    // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel for this part's
+    // (block_light, sky_light); high 8 bits hold LIGHT_* flags.
+    vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
     vec4 color = unpackUnorm4x8(model_part_colour(part)) * lit;
     uint effects = model_part_overlay(part);
     bool hurt = (effects & 1u) != 0u;

@@ -216,14 +216,16 @@ impl BlockEntityRenderer {
         let (layer, texture) = match kind {
             Kind::Chest(chest) => {
                 let half = place::chest_half(state).1;
-                let half = HALVES.iter().position(|h| *h == half).unwrap_or(0);
-                let texture = self.chests.get(&(chest, self.christmas, half)).copied();
-                (CUTOUT, texture)
+                match self.chests[chest_index(chest)][usize::from(self.christmas)][half_index(half)]
+                {
+                    Some((id, opaque)) => (if opaque { SOLID } else { CUTOUT }, Some(id)),
+                    None => (CUTOUT, None),
+                }
             }
-            Kind::Shulker(dye) => (
-                CUTOUT_FACES,
-                self.shulkers[dye.map_or(0, |d| usize::from(d) + 1)],
-            ),
+            Kind::Shulker(dye) => match self.shulkers[dye.map_or(0, |d| usize::from(d) + 1)] {
+                Some((id, opaque)) => (if opaque { SOLID } else { CUTOUT_FACES }, Some(id)),
+                None => (CUTOUT_FACES, None),
+            },
             Kind::Skull { skull, .. } => {
                 let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
                 (CUTOUT_FACES, self.skulls[i])

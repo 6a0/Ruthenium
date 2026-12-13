@@ -73,10 +73,16 @@ const PAGE_BYTES: u64 = 4 << 20;
 pub const POOL_ENVELOPE: u64 = 108 << 20;
 const POOL_BUDGET: u64 = 2 * POOL_ENVELOPE;
 /// The second staging buffer, which workers write meshes into.
-const WORKER_STAGING_BYTES: u64 = 8 << 20;
+const WORKER_STAGING_BYTES: u64 = 4 << 20;
 /// Results that may wait for staging, a place in a page or their copy at once; no new
 /// job is handed out beyond it.
 const MAX_PENDING: usize = 48;
+/// Extra dispatch headroom reserved for player edits (`Urgency::Edit`) so digging/placing
+/// never stalls behind a full streaming burst.
+const URGENT_HEADROOM: usize = 4;
+/// Small (or urgent) meshes are staged directly on the render thread to avoid an extra
+/// frame of `Work::Fill` worker round-trip latency.
+const DIRECT_STAGE_BYTES: usize = 32 * 1024;
 /// Jobs out per worker.
 const JOBS_PER_WORKER: usize = 2;
 /// Sections whose translucent quads are being sorted again or whose new order is on its
@@ -431,6 +437,28 @@ impl TerrainShader {
             ],
         }
     }
+
+    /// The `TERRAIN_MERGED` pipelines of the solid and translucent layers.
+    pub(crate) fn merged_pipelines(self) -> [PipelineId; 2] {
+        match self {
+            TerrainShader::Rgss => [
+                PipelineId::TerrainRgssMerged,
+                PipelineId::TerrainRgssTranslucentMerged,
+            ],
+            TerrainShader::RgssReference => [
+                PipelineId::TerrainRgssReferenceMerged,
+                PipelineId::TerrainRgssReferenceTranslucentMerged,
+            ],
+            TerrainShader::Nearest => [
+                PipelineId::TerrainNearestMerged,
+                PipelineId::TerrainNearestTranslucentMerged,
+            ],
+            TerrainShader::Plain => [
+                PipelineId::TerrainPlainMerged,
+                PipelineId::TerrainPlainTranslucentMerged,
+            ],
+        }
+    }
 }
 
 /// How long a section takes to fade in, unless said otherwise: the default of
@@ -591,13 +619,13 @@ struct MeshRange {
     first_vertex: u32,
     solid_quads: u32,
     cutout_quads: u32,
-    /// How the solid and the cutout quads are grouped by the way they face.
+    /// How the solid and cutout quads are grouped by the way they face.
     facings: Facings,
     /// In blocks from the section's corner.
     bounds: [[f32; 3]; 2],
     /// Bitmask of animated block-atlas sprite indices referenced by this section.
     animated: u128,
-    translucent: Option<Translucent>,
+    translucent: Option<Box<Translucent>>,
 }
 
 /// Where a section's sorted indices are: the buffer, the index of the first of them in
@@ -614,6 +642,11 @@ struct IndexRange {
 #[derive(Debug, Clone)]
 struct Translucent {
     quads: u32,
+    /// Whether this section's translucent vertices use the `TERRAIN_MERGED` UV encoding.
+    merged: bool,
+    /// If all translucent quads lie on one non-overlapping plane (`sort::single_plane_side`),
+    /// their shared `side` tag so resorts are skipped while the camera stays in the same zone.
+    single_plane: Option<u8>,
     /// Number of indices in the current sorted index buffer (6 per single-sided quad,
     /// 6 for double-sided fluid faces clear of the camera, 12 within 1 block or sloped).
     index_count: u32,
@@ -639,7 +672,9 @@ impl MeshRange {
             let elem = if t.indices.wide { 4u64 } else { 2u64 };
             (t.quads, u64::from(t.index_count) * elem)
         });
-        u64::from(self.solid_quads + self.cutout_quads + translucent) * 4 * VERTEX_BYTES as u64
+        u64::from(self.solid_quads + self.cutout_quads + translucent)
+            * 4
+            * VERTEX_BYTES as u64
             + index_bytes
     }
 }
@@ -683,8 +718,13 @@ struct Meshed {
     session: u64,
     stamp: Stamp,
     mesh: SectionMesh,
-    /// The translucent quads' indices, sorted for the job's camera.
-    indices: Vec<u8>,
+    /// Combined vertex + sorted-index bytes (packed on the worker thread so intake never
+    /// reallocates or memcpys on the render thread), and the byte boundary of vertices.
+    bytes: Vec<u8>,
+    vertex_bytes: u64,
+    centres: Arc<[[f32; 3]]>,
+    sides: Arc<[u8]>,
+    block_entities: Box<SectionEntities>,
     index_count: u32,
     sorted_at: [i32; 3],
     sorted_from: PointOfView,
@@ -711,7 +751,14 @@ enum Done {
 
 #[derive(Default)]
 struct WorkQueue {
-    work: VecDeque<Work>,
+    /// Staging copies first: they free finished result memory and unblock `Pending` slots.
+    fill: VecDeque<Work>,
+    /// Translucent resorts (FIFO so nearest-first sort batches stay in order).
+    sort: VecDeque<Work>,
+    /// Player-edit meshes (`job.urgent`), ahead of normal streaming.
+    urgent: VecDeque<Work>,
+    /// Ordinary streaming meshes.
+    normal: VecDeque<Work>,
     stop: bool,
 }
 
@@ -747,11 +794,11 @@ impl Workers {
 
     fn push(&self, work: Work) {
         let mut q = lock(&self.shared.0);
-        match work {
-            // Copies first: they free the memory of finished results. Sorts before
-            // meshes too: they are short, and what they are for is on screen.
-            Work::Fill { .. } | Work::Sort { .. } => q.work.push_front(work),
-            Work::Mesh { .. } => q.work.push_back(work),
+        match &work {
+            Work::Fill { .. } => q.fill.push_back(work),
+            Work::Sort { .. } => q.sort.push_back(work),
+            Work::Mesh { job, .. } if job.urgent => q.urgent.push_back(work),
+            Work::Mesh { .. } => q.normal.push_back(work),
         }
         drop(q);
         self.shared.1.notify_one();
@@ -763,7 +810,10 @@ impl Workers {
         {
             let mut q = lock(&self.shared.0);
             q.stop = true;
-            q.work.clear();
+            q.fill.clear();
+            q.sort.clear();
+            q.urgent.clear();
+            q.normal.clear();
         }
         self.shared.1.notify_all();
         for t in self.threads.drain(..) {
@@ -786,7 +836,13 @@ fn work(
                 if q.stop {
                     return;
                 }
-                if let Some(w) = q.work.pop_front() {
+                if let Some(w) = q
+                    .fill
+                    .pop_front()
+                    .or_else(|| q.sort.pop_front())
+                    .or_else(|| q.urgent.pop_front())
+                    .or_else(|| q.normal.pop_front())
+                {
                     break w;
                 }
                 q = shared.1.wait(q).unwrap_or_else(PoisonError::into_inner);
@@ -802,24 +858,36 @@ fn work(
             } => {
                 profiling::scope!("mesh_section");
                 let started = Instant::now();
-                let mesh = mesher.mesh(&job.neighbourhood, &options, &biomes);
+                let mut mesh = mesher.mesh(&job.neighbourhood, &options, &biomes);
                 let section = job.neighbourhood.section();
-                let mut indices = Vec::new();
+                let mut bytes = std::mem::take(&mut mesh.vertices);
+                let vertex_bytes = bytes.len() as u64;
                 let index_count = if !mesh.centres.is_empty() {
-                    sorter.indices(
+                    let mut indices = Vec::new();
+                    let n = sorter.indices(
                         &mesh.centres,
                         &mesh.sides,
                         sort::eye(camera, section),
                         &mut indices,
-                    )
+                    );
+                    bytes.extend_from_slice(&indices);
+                    n
                 } else {
                     0
                 };
+                let centres: Arc<[[f32; 3]]> = std::mem::take(&mut mesh.centres).into();
+                let sides: Arc<[u8]> = std::mem::take(&mut mesh.sides).into();
+                let block_entities: Box<SectionEntities> =
+                    std::mem::take(&mut mesh.block_entities).into_boxed_slice();
                 let done = Meshed {
                     session,
                     stamp: job.neighbourhood.stamp().clone(),
                     mesh,
-                    indices,
+                    bytes,
+                    vertex_bytes,
+                    centres,
+                    sides,
+                    block_entities,
                     index_count,
                     sorted_at: camera.map(ruthenium_javamath::mth::floor),
                     sorted_from: sort::point_of_view(camera, section),
@@ -893,6 +961,7 @@ struct Pending {
     cutout_quads: u32,
     facings: Facings,
     translucent_quads: u32,
+    translucent_merged: bool,
     translucent_indices: u32,
     centres: Arc<[[f32; 3]]>,
     sides: Arc<[u8]>,
@@ -926,13 +995,13 @@ struct Visible {
     first_vertex: u32,
     solid_quads: u32,
     cutout_quads: u32,
-    /// Its solid and cutout groups ([`facing::SLOTS`]), and the directions whose
-    /// groups can be seen from the camera.
+    /// Its solid and cutout groups ([`facing::SLOTS`]), and the directions whose groups
+    /// can be seen from the camera.
     solid: [u32; 7],
     cutout: [u32; 7],
     shown: u8,
-    /// Its translucent index count and where those indices are.
-    translucent: Option<(u32, IndexRange)>,
+    /// Its translucent index count, where those indices are, and whether merged.
+    translucent: Option<(u32, IndexRange, bool)>,
     /// Its mesh's slot and generation in the pool, and whether it is drawn before the
     /// frame's boxes are: its own box was not hidden when last drawn, the camera is
     /// at it, or the frame leaves nothing out.
@@ -1039,6 +1108,11 @@ struct VisibleCache {
     tested: u32,
     last_testing: Testing,
     translucent_order_count: Option<usize>,
+    /// True when `cached_sections` holds packed section records for `visible[..visible.len()]`.
+    sections_cached: bool,
+    /// `Some(testing)` when `cached_cmds` / `cached_calls` hold the opaque MDI commands for
+    /// the current `visible` list and `v.first` flags under `testing` (`hides`).
+    draws_cached: Option<bool>,
 }
 
 /// Coarse distance band (`0..6`) used by page-grouped / MDI draws so foreground pages
@@ -1084,6 +1158,12 @@ pub(crate) struct WorldRenderer {
     has_drawn_terrain: bool,
     lightmap: Option<TextureId>,
     lightmap_inputs: LightmapInputs,
+    /// CPU copy of the 16×16 lightmap texels as packed `0x00BB_GGRR` (indexed by `(sky << 4) | block`)
+    /// so model and sign vertex shaders skip per-vertex `textureLod(lightmap)` fetches.
+    lightmap_rgb: [u32; 256],
+    /// Use the 256-word `FrameWords` lightmap LUT in `terrain_vert` on discrete GPUs
+    /// (faster than vertex `textureLod` on NVIDIA; Intel iGPUs prefer L1-cached `textureLod`).
+    use_lightmap_lut: bool,
     pool: BufferPool,
     /// The quad index buffer's range, and its upload once it is staged.
     indices: RangeHandle,
@@ -1113,10 +1193,20 @@ pub(crate) struct WorldRenderer {
     removed: Vec<MeshRange>,
     /// The block entities of the sections that have some, as last meshed.
     block_entities: HashMap<SectionKey, Box<SectionEntities>>,
+    /// Tracker revision last pruned against `block_entities`.
+    block_entities_revision: u64,
+    /// Reusable scratch of visible within-range block-entity sections gathered outside the
+    /// terrain read lock.
+    visible_block_entities: Vec<SectionKey>,
     visible: Vec<Visible>,
     visible_cache: Option<VisibleCache>,
+    /// Steady-frame caches for section SSBO bytes and opaque/cutout MDI commands.
+    cached_sections: Vec<u8>,
+    cached_cmds: [Vec<u8>; 2],
+    cached_calls: [Vec<(vk::Buffer, u32, u32)>; 2],
+    cached_stats: [(u64, u32, u32); 2],
     /// Unsorted culling scratch and compact sort keys for [`Self::draw`], avoiding
-    /// in-place shuffling of 168-byte [`Visible`] structs during sorting.
+    /// in-place shuffling of [`Visible`] structs during sorting.
     visible_raw: Vec<Visible>,
     visible_keys: Vec<(i64, u32, i64, u32, u32)>,
     translucent_keys: Vec<(std::cmp::Reverse<i64>, [i32; 3], u32)>,
@@ -1127,21 +1217,21 @@ pub(crate) struct WorldRenderer {
     /// constants and how many of the visible sections have a record.
     drawn: Option<([u8; TERRAIN_PUSH_BYTES], usize)>,
     /// Scratch of [`Self::draw_translucent`]: the sections to draw, farthest first, as
-    /// their places among the visible ones; and the indirect calls (vertex buffer,
+    /// their places among the visible ones; and the indirect calls (merged, vertex buffer,
     /// indices, first command and how many).
     translucent_order: Vec<u32>,
-    translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
+    translucent_calls: Vec<(bool, vk::Buffer, IndexRange, u32, u32)>,
     /// How the sections are drawn, and whether the GPU can draw them indirectly.
     draws: TerrainDraws,
     indirect: bool,
     /// Whether sections behind others are left out, and what is known of them; what
     /// [`Self::draw`] leaves of a frame that tests, and the calls of
-    /// [`Self::draw_rest`] (the cutout layer's or the solid one's, a vertex buffer,
+    /// [`Self::draw_rest`] (layer 0=solid_merged / 1=solid / 2=cutout, a vertex buffer,
     /// its first command and how many).
     occlusion: TerrainOcclusion,
     occluding: Occluding,
     tested: Option<Tested>,
-    rest_calls: Vec<(bool, vk::Buffer, u32, u32)>,
+    rest_calls: Vec<(u8, vk::Buffer, u32, u32)>,
     /// How their texels are filtered, and how long a section takes to fade in (0: it
     /// is there at once).
     shader: TerrainShader,
@@ -1355,11 +1445,14 @@ pub(crate) fn write_world(
 
 /// Writes one section record: where the section's corner is from the camera's block,
 /// and how far it has faded in.
+#[inline]
 pub(crate) fn write_section(bytes: &mut [u8], origin: [i32; 3], visibility: f32) {
-    for (i, c) in origin.iter().enumerate() {
-        put(bytes, SECTION_ORIGIN + i * 4, c.to_ne_bytes());
-    }
-    put(bytes, SECTION_VISIBILITY, visibility.to_ne_bytes());
+    let mut buf = [0u8; SECTION_BYTES];
+    put(&mut buf, SECTION_ORIGIN, origin[0].to_ne_bytes());
+    put(&mut buf, SECTION_ORIGIN + 4, origin[1].to_ne_bytes());
+    put(&mut buf, SECTION_ORIGIN + 8, origin[2].to_ne_bytes());
+    put(&mut buf, SECTION_VISIBILITY, visibility.to_ne_bytes());
+    bytes[..SECTION_BYTES].copy_from_slice(&buf);
 }
 
 /// Creates the block atlas's texture and starts streaming its levels into it (they
@@ -1412,7 +1505,7 @@ impl WorldRenderer {
                 budget_bytes: POOL_BUDGET,
                 low_watermark: 1 << 20,
                 high_watermark: 6 << 20,
-                release_after: 600,
+                release_after: 240,
                 granule: VERTEX_BYTES as u64,
             },
             vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
@@ -1435,6 +1528,8 @@ impl WorldRenderer {
             has_drawn_terrain: false,
             lightmap: None,
             lightmap_inputs: LightmapInputs::default(),
+            lightmap_rgb: lightmap_rgb_from(&LightmapInputs::default().texels()),
+            use_lightmap_lut: gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU,
             pool,
             indices,
             indices_upload: None,
@@ -1459,8 +1554,14 @@ impl WorldRenderer {
             camera: [0.0; 3],
             removed: Vec::new(),
             block_entities: HashMap::new(),
+            block_entities_revision: u64::MAX,
+            visible_block_entities: Vec::new(),
             visible: Vec::new(),
             visible_cache: None,
+            cached_sections: Vec::new(),
+            cached_cmds: [Vec::new(), Vec::new()],
+            cached_calls: [Vec::new(), Vec::new()],
+            cached_stats: [(0, 0, 0); 2],
             visible_raw: Vec::new(),
             visible_keys: Vec::new(),
             translucent_keys: Vec::new(),
@@ -1501,6 +1602,7 @@ impl WorldRenderer {
                 smooth_lighting: true,
                 biome_blend: 2,
                 cutout_leaves: true,
+                greedy_merge: true,
             },
             colour_maps: assets.colour_maps,
             environment: None,
@@ -1657,6 +1759,7 @@ impl WorldRenderer {
         self.last_animated_mask = 0;
         self.has_drawn_terrain = false;
         self.block_entities.clear();
+        self.block_entities_revision = u64::MAX;
         for p in self.pending.drain(..) {
             match p.stage {
                 Stage::Waiting(_) => {}
@@ -1747,21 +1850,23 @@ impl WorldRenderer {
         uploads: &mut UploadRing,
         inputs: LightmapInputs,
     ) {
-        let texels = || inputs.texels();
         match self.lightmap {
             None => {
+                let texels = inputs.texels();
                 let desc = TextureDesc::rgba8(lightmap::SIZE, lightmap::SIZE);
                 if let Ok(id) = textures.create_with(
                     uploads,
                     desc,
-                    &[&texels()],
+                    &[&texels],
                     ruthenium_gpu::Arrival::NextFrame,
                 ) {
                     self.lightmap = Some(id);
                     self.lightmap_inputs = inputs;
+                    self.lightmap_rgb = lightmap_rgb_from(&texels);
                 }
             }
             Some(id) if inputs != self.lightmap_inputs => {
+                let texels = inputs.texels();
                 let whole = ruthenium_gpu::ImageRegion::whole_mip(
                     vk::Extent2D {
                         width: lightmap::SIZE,
@@ -1770,12 +1875,43 @@ impl WorldRenderer {
                     0,
                 );
                 // Full or not ready: the old light stays for another frame.
-                if textures.update(uploads, id, &[(whole, &texels())]).is_ok() {
+                if textures.update(uploads, id, &[(whole, &texels)]).is_ok() {
                     self.lightmap_inputs = inputs;
+                    self.lightmap_rgb = lightmap_rgb_from(&texels);
                 }
             }
             Some(_) => {}
         }
+    }
+
+    /// CPU copy of the active 16×16 lightmap (`0x00BB_GGRR` per `(sky << 4) | block`).
+    pub fn lightmap_rgb(&self) -> &[u32; 256] {
+        &self.lightmap_rgb
+    }
+}
+
+/// Packs the 16×16 RGBA8 lightmap texels into `[u32; 256]` (`0x00BB_GGRR`, indexed by
+/// `(sky << 4) | block`) for CPU-side model/sign lightmap prefetching.
+fn lightmap_rgb_from(texels: &[u8]) -> [u32; 256] {
+    let mut out = [0x00FF_FFFFu32; 256];
+    for (dst, rgba) in out.iter_mut().zip(texels.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes([rgba[0], rgba[1], rgba[2], 0]);
+    }
+    out
+}
+
+impl WorldRenderer {
+
+    /// Drains stale worker results and maintains the terrain buffer pool while no world
+    /// is drawn (e.g. after returning to the title screen) so retired 4 MiB pages release.
+    pub fn maintain_idle(&mut self, uploads: &UploadRing) {
+        while let Ok(done) = self.workers.results.try_recv() {
+            match done {
+                Done::Meshed(_) => self.jobs_out = self.jobs_out.saturating_sub(1),
+                Done::Sorted(_) => self.sorts_out = self.sorts_out.saturating_sub(1),
+            }
+        }
+        self.pool.maintain(&uploads.completed());
     }
 
     /// The part of a frame's work that stages uploads: before the frame's
@@ -1817,9 +1953,16 @@ impl WorldRenderer {
         self.tracker.set_batch(self.batches + 1);
         self.update_lightmap(textures, uploads, lightmap);
         self.pool.maintain(&uploads.completed());
-        if !self.warned_envelope {
-            let reserved = self.pool.reserved_bytes();
-            if reserved > POOL_ENVELOPE {
+        let reserved = self.pool.reserved_bytes();
+        if reserved > POOL_ENVELOPE {
+            let excess = reserved - POOL_ENVELOPE;
+            self.removed.clear();
+            self.tracker
+                .evict_hidden(section, excess, MeshRange::bytes, &mut self.removed);
+            for m in self.removed.drain(..) {
+                retire(&mut self.pool, &m, Users::until_frame(frame));
+            }
+            if !self.warned_envelope {
                 self.warned_envelope = true;
                 eprintln!(
                     "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
@@ -1865,11 +2008,10 @@ impl WorldRenderer {
                 continue;
             }
             let key = done.stamp.section;
-            if done.mesh.block_entities.is_empty() {
+            if done.block_entities.is_empty() {
                 self.block_entities.remove(&key);
             } else {
-                let list = done.mesh.block_entities.clone().into_boxed_slice();
-                self.block_entities.insert(key, list);
+                self.block_entities.insert(key, done.block_entities);
             }
             let Some(bounds) = done.mesh.bounds else {
                 // Nothing to draw there: that is its mesh.
@@ -1886,24 +2028,22 @@ impl WorldRenderer {
             self.tracker.connect(key, done.mesh.connectivity, false);
             self.stats.translucent_quads += u64::from(done.mesh.translucent_quads);
             self.stats.out_of_range += u64::from(done.mesh.out_of_range);
-            // The indices travel behind the vertices, in one range.
-            let mut bytes = done.mesh.vertices;
-            let vertex_bytes = bytes.len() as u64;
-            bytes.extend_from_slice(&done.indices);
+            let bytes = done.bytes;
             self.pending.push(Pending {
                 stamp: done.stamp,
                 urgent: done.urgent,
                 first: done.first,
                 known: done.since,
                 bytes: bytes.len() as u64,
-                vertex_bytes,
+                vertex_bytes: done.vertex_bytes,
                 solid_quads: done.mesh.solid_quads,
                 cutout_quads: done.mesh.cutout_quads,
                 facings: done.mesh.facings,
                 translucent_quads: done.mesh.translucent_quads,
+                translucent_merged: done.mesh.translucent_merged,
                 translucent_indices: done.index_count,
-                centres: done.mesh.centres.into(),
-                sides: done.mesh.sides.into(),
+                centres: done.centres,
+                sides: done.sides,
                 sorted_at: done.sorted_at,
                 sorted_from: done.sorted_from,
                 bounds,
@@ -1914,18 +2054,40 @@ impl WorldRenderer {
             });
         }
 
-        let mut i = 0;
-        while i < self.pending.len() {
-            if self.advance(i, uploads) {
-                i += 1;
-            } else {
-                self.pending.swap_remove(i);
+        // Advance urgent player edits ahead of ordinary streaming entries so edits
+        // claim staging/pool capacity first.
+        for pass_urgent in [true, false] {
+            let mut i = 0;
+            while i < self.pending.len() {
+                if self.pending[i].urgent != pass_urgent {
+                    i += 1;
+                    continue;
+                }
+                if self.advance(i, uploads) {
+                    i += 1;
+                } else {
+                    self.pending.swap_remove(i);
+                }
             }
         }
         self.place_sorts(uploads);
 
         let limit = self.workers.threads.len() * JOBS_PER_WORKER;
-        while self.jobs_out < limit && self.jobs_out + self.pending.len() < MAX_PENDING {
+        loop {
+            let urgent_waiting = self.tracker.has_urgent();
+            let job_cap = if urgent_waiting {
+                limit + URGENT_HEADROOM
+            } else {
+                limit
+            };
+            let pending_cap = if urgent_waiting {
+                MAX_PENDING + URGENT_HEADROOM
+            } else {
+                MAX_PENDING
+            };
+            if self.jobs_out >= job_cap || self.jobs_out + self.pending.len() >= pending_cap {
+                break;
+            }
             let Some(job) = self.tracker.next_job(scene, section) else {
                 break;
             };
@@ -1975,7 +2137,7 @@ impl WorldRenderer {
         tracker
             .mesh_mut(sorted.key)
             .filter(|m| m.handle == sorted.mesh)
-            .and_then(|m| m.translucent.as_mut())
+            .and_then(|m| m.translucent.as_deref_mut())
     }
 
     /// Gives every new order that has none a range of its own and records the copy into
@@ -2061,7 +2223,8 @@ impl WorldRenderer {
     /// Moves a waiting result one stage on if it can go. `false`: it is done with (its
     /// section was given up or dropped) and leaves the list.
     fn advance(&mut self, p: usize, uploads: &mut UploadRing) -> bool {
-        let urgency = if self.pending[p].urgent {
+        let urgent = self.pending[p].urgent;
+        let urgency = if urgent {
             Urgency::Edit
         } else {
             Urgency::Normal
@@ -2070,6 +2233,35 @@ impl WorldRenderer {
             if bytes.len() as u64 > PAGE_BYTES {
                 self.drop_for_memory(p, "it is larger than a buffer page");
                 return false;
+            }
+            // Skip the 1-frame worker-staging round-trip for player edits and small meshes:
+            // stage directly into the upload ring and record the copy in the same frame.
+            if urgent || bytes.len() <= DIRECT_STAGE_BYTES {
+                let len = bytes.len() as u64;
+                let handle = match self.pool.alloc(len, VERTEX_BYTES as u64) {
+                    Ok(h) => h,
+                    Err(PoolError::Growing) => return true,
+                    Err(PoolError::Full | PoolError::TooLarge) => {
+                        self.drop_for_memory(p, "the terrain's memory budget is used up");
+                        return false;
+                    }
+                };
+                let range = self.pool.resolve(handle).expect("just allocated");
+                match uploads.upload_buffer_with(range.buffer, range.offset, bytes, urgency) {
+                    Ok(ticket) => {
+                        self.pending[p].stage = Stage::Copying(handle, ticket);
+                        return true;
+                    }
+                    Err(UploadError::Full) => {
+                        self.pool.retire(handle, Users::NONE);
+                        return true;
+                    }
+                    Err(_) => {
+                        self.pool.retire(handle, Users::NONE);
+                        self.drop_for_memory(p, "it is larger than the staging buffer");
+                        return false;
+                    }
+                }
             }
             match uploads.reserve(bytes.len() as u64, urgency) {
                 Ok((reservation, writer)) => {
@@ -2164,20 +2356,32 @@ impl WorldRenderer {
                 facings: p.facings,
                 bounds: p.bounds,
                 animated: p.animated,
-                translucent: (p.translucent_quads > 0).then(|| Translucent {
-                    quads: p.translucent_quads,
-                    index_count: p.translucent_indices,
-                    indices: IndexRange {
-                        buffer: range.buffer,
-                        first: ((range.offset + p.vertex_bytes) / if wide { 4 } else { 2 }) as u32,
-                        wide,
-                    },
-                    own: None,
-                    centres: p.centres,
-                    sides: p.sides,
-                    sorted_at: p.sorted_at,
-                    sorted_from: p.sorted_from,
-                    sorting: false,
+                translucent: (p.translucent_quads > 0).then(|| {
+                    let single_plane = sort::single_plane_side(&p.centres, &p.sides);
+                    // A single-sided 1-quad section never resorts: drop its CPU arrays.
+                    let (centres, sides) = if single_plane == Some(sort::SIDE_FRONT) {
+                        (Arc::from([]), Arc::from([]))
+                    } else {
+                        (p.centres, p.sides)
+                    };
+                    Box::new(Translucent {
+                        quads: p.translucent_quads,
+                        merged: p.translucent_merged,
+                        single_plane,
+                        index_count: p.translucent_indices,
+                        indices: IndexRange {
+                            buffer: range.buffer,
+                            first: ((range.offset + p.vertex_bytes) / if wide { 4 } else { 2 })
+                                as u32,
+                            wide,
+                        },
+                        own: None,
+                        centres,
+                        sides,
+                        sorted_at: p.sorted_at,
+                        sorted_from: p.sorted_from,
+                        sorting: false,
+                    })
                 }),
             };
             self.stats.installed += 1;
@@ -2352,24 +2556,48 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("block_entities_gather");
-        let tracker = &self.tracker;
-        self.block_entities.retain(|key, _| tracker.tracks(*key));
+        let rev = self.tracker.revision();
+        if self.block_entities_revision != rev {
+            self.block_entities_revision = rev;
+            let tracker = &self.tracker;
+            self.block_entities.retain(|key, _| tracker.tracks(*key));
+        }
         if self.block_entities.is_empty() {
             return;
         }
+        // Cull by 64-block view distance, frustum, and fade outside the terrain read lock
+        // so `publish_level` isn't stalled while scanning distant or off-screen sections.
+        const MAX_DIST_SQ: f64 = 64.0 * 64.0;
         let now = Instant::now();
+        self.visible_block_entities.clear();
+        for &key in self.block_entities.keys() {
+            let min_x = f64::from(key[0] << 4);
+            let min_y = f64::from(key[1] << 4);
+            let min_z = f64::from(key[2] << 4);
+            let dx = camera[0] - camera[0].clamp(min_x, min_x + 16.0);
+            let dy = camera[1] - camera[1].clamp(min_y, min_y + 16.0);
+            let dz = camera[2] - camera[2].clamp(min_z, min_z + 16.0);
+            if dx * dx + dy * dy + dz * dz >= MAX_DIST_SQ {
+                continue;
+            }
+            let low: [f32; 3] = std::array::from_fn(|i| ((key[i] << 4) - view.block[i]) as f32);
+            if !view.sees(low, low.map(|c| c + 16.0)) {
+                continue;
+            }
+            let Some(since) = self.tracker.shown_since(key) else {
+                continue;
+            };
+            if visibility(now, since, self.fade_ms) < MIN_VISIBILITY {
+                continue;
+            }
+            self.visible_block_entities.push(key);
+        }
+        if self.visible_block_entities.is_empty() {
+            return;
+        }
         scene.with_terrain(|terrain| {
-            for (&key, list) in &self.block_entities {
-                let low: [f32; 3] = std::array::from_fn(|i| ((key[i] << 4) - view.block[i]) as f32);
-                if !view.sees(low, low.map(|c| c + 16.0)) {
-                    continue;
-                }
-                let Some(since) = self.tracker.shown_since(key) else {
-                    continue;
-                };
-                if visibility(now, since, self.fade_ms) < MIN_VISIBILITY {
-                    continue;
-                }
+            for &key in &self.visible_block_entities {
+                let list = &self.block_entities[&key];
                 renderer.gather(
                     key,
                     list,
@@ -2643,6 +2871,7 @@ impl WorldRenderer {
             let prev_testing = cache.last_testing;
             cache.last_testing = testing;
             let cached_tested = cache.tested;
+            let mut first_changed = false;
             if testing != Testing::No {
                 let occluding = &mut self.occluding;
                 for v in &mut self.visible {
@@ -2663,16 +2892,26 @@ impl WorldRenderer {
                     if hidden {
                         hidden_quads += quads;
                     }
-                    v.first = testing != Testing::Hide || !hidden;
+                    let new_first = testing != Testing::Hide || !hidden;
+                    if v.first != new_first {
+                        v.first = new_first;
+                        first_changed = true;
+                    }
                     v.boxed = !near
                         && (hidden || occluding.turn(v.slot, rounds_apart(&v.bounds, eye)));
                 }
                 self.occluding.judge(hidden_quads, all_quads);
             } else if prev_testing != Testing::No {
                 for v in &mut self.visible {
-                    v.first = true;
+                    if !v.first {
+                        v.first = true;
+                        first_changed = true;
+                    }
                     v.boxed = false;
                 }
+            }
+            if first_changed && let Some(c) = &mut self.visible_cache {
+                c.draws_cached = None;
             }
             cached_tested
         } else {
@@ -2722,7 +2961,13 @@ impl WorldRenderer {
                     if can_sort
                         && let Some(t) = &mesh.translucent
                         && !t.sorting
-                        && sort::needs_sort(camera, key, t.sorted_at, t.sorted_from)
+                        && sort::needs_sort_plane(
+                            camera,
+                            key,
+                            t.sorted_at,
+                            t.sorted_from,
+                            t.single_plane,
+                        )
                     {
                         unsorted.push((distance, key));
                     }
@@ -2761,7 +3006,7 @@ impl WorldRenderer {
                         translucent: mesh
                             .translucent
                             .as_ref()
-                            .map(|t| (t.index_count, t.indices)),
+                            .map(|t| (t.index_count, t.indices, t.merged)),
                         slot: mesh.handle.slot(),
                         generation: mesh.handle.generation(),
                         first: testing != Testing::Hide || !hidden,
@@ -2778,29 +3023,33 @@ impl WorldRenderer {
             // another place: the nearest are sorted again first.
             let unsorted_empty = self.unsorted.is_empty();
             if !unsorted_empty {
-                self.unsorted.sort_unstable();
-                for i in 0..self.unsorted.len() {
-                    if self.sorts_out + self.sorted.len() >= MAX_SORTS {
-                        break;
+                let free = MAX_SORTS.saturating_sub(self.sorts_out + self.sorted.len());
+                if free > 0 {
+                    if self.unsorted.len() > free {
+                        self.unsorted.select_nth_unstable(free);
+                        self.unsorted.truncate(free);
                     }
-                    let key = self.unsorted[i].1;
-                    let Some(mesh) = self.tracker.mesh_mut(key) else {
-                        continue;
-                    };
-                    let handle = mesh.handle;
-                    let Some(t) = &mut mesh.translucent else {
-                        continue;
-                    };
-                    t.sorting = true;
-                    self.sorts_out += 1;
-                    self.workers.push(Work::Sort {
-                        session: self.session,
-                        key,
-                        mesh: handle,
-                        centres: t.centres.clone(),
-                        sides: t.sides.clone(),
-                        camera,
-                    });
+                    self.unsorted.sort_unstable();
+                    for i in 0..self.unsorted.len() {
+                        let key = self.unsorted[i].1;
+                        let Some(mesh) = self.tracker.mesh_mut(key) else {
+                            continue;
+                        };
+                        let handle = mesh.handle;
+                        let Some(t) = &mut mesh.translucent else {
+                            continue;
+                        };
+                        t.sorting = true;
+                        self.sorts_out += 1;
+                        self.workers.push(Work::Sort {
+                            session: self.session,
+                            key,
+                            mesh: handle,
+                            centres: t.centres.clone(),
+                            sides: t.sides.clone(),
+                            camera,
+                        });
+                    }
                 }
             }
             if testing != Testing::No {
@@ -2863,6 +3112,8 @@ impl WorldRenderer {
                     tested,
                     last_testing: testing,
                     translucent_order_count: None,
+                    sections_cached: false,
+                    draws_cached: None,
                 });
             }
             tested
@@ -2890,22 +3141,71 @@ impl WorldRenderer {
             self.stats.overflowed += self.visible.len() as u64;
             return;
         };
+        // On discrete GPUs, prefix the sections with the 256-word 16x16 lightmap RGB8 LUT
+        // so `terrain_vert` reads lightmap colours from L1-resident FrameWords without
+        // vertex texture fetches. On integrated GPUs, hardware `textureLod` is faster.
+        const LIGHTMAP_LUT_WORDS: u32 = 256;
+        let lut_words = if self.use_lightmap_lut {
+            LIGHTMAP_LUT_WORDS
+        } else {
+            0
+        };
+        let lut_bytes_len = lut_words as usize * 4;
         // As many section records as the frame's data has room for.
-        let room = (frame_data.capacity() - frame_data.used()) / u64::from(SECTION.bytes());
+        let avail_bytes = (frame_data.capacity() - frame_data.used())
+            .saturating_sub(lut_bytes_len as u64);
+        let room = avail_bytes / u64::from(SECTION.bytes());
         let count = self.visible.len().min(room.saturating_sub(1) as usize);
         self.stats.overflowed += (self.visible.len() - count) as u64;
         if count == 0 {
             return;
         }
-        let Some((first, bytes)) = frame_data.alloc(count as u32 * SECTION.words(), 4) else {
+        let Some((alloc_first, all_bytes)) =
+            frame_data.alloc(lut_words + count as u32 * SECTION.words(), 4)
+        else {
             self.stats.overflowed += count as u64;
             return;
         };
-        for (v, record) in self.visible[..count]
-            .iter()
-            .zip(bytes.as_chunks_mut::<SECTION_BYTES>().0)
+        let (lut_bytes, bytes) = all_bytes.split_at_mut(lut_bytes_len);
+        if self.use_lightmap_lut {
+            for (dst, &w) in lut_bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&self.lightmap_rgb)
+            {
+                *dst = w.to_ne_bytes();
+            }
+        }
+        let first = alloc_first + lut_words;
+        let full_count = count == self.visible.len();
+        if full_count
+            && self
+                .visible_cache
+                .as_ref()
+                .is_some_and(|c| c.sections_cached)
+            && self.cached_sections.len() == bytes.len()
         {
-            write_section(record, v.origin, v.visibility);
+            bytes.copy_from_slice(&self.cached_sections);
+        } else if full_count && self.visible_cache.is_some() {
+            self.cached_sections.resize(bytes.len(), 0);
+            for (v, record) in self.visible[..count]
+                .iter()
+                .zip(self.cached_sections.as_chunks_mut::<SECTION_BYTES>().0)
+            {
+                write_section(record, v.origin, v.visibility);
+            }
+            bytes.copy_from_slice(&self.cached_sections);
+            if let Some(c) = &mut self.visible_cache {
+                c.sections_cached = true;
+            }
+        } else {
+            for (v, record) in self.visible[..count]
+                .iter()
+                .zip(bytes.as_chunks_mut::<SECTION_BYTES>().0)
+            {
+                write_section(record, v.origin, v.visibility);
+            }
         }
         let push = terrain_push(
             &view.view_projection,
@@ -2941,21 +3241,78 @@ impl WorldRenderer {
         // mesh drawn was installed only once its copy could be read, and draws no more
         // vertices than were copied; the draw commands are written into this frame's
         // data before the calls that read them.
+        let use_cached_draws = indirect
+            && full_count
+            && self
+                .visible_cache
+                .as_ref()
+                .is_some_and(|c| c.draws_cached == Some(testing));
+        let populate_cached_draws =
+            indirect && full_count && !use_cached_draws && self.visible_cache.is_some();
         unsafe {
             pass.bind_index_buffer(indices.buffer, indices.offset);
-            for (pipeline, cutout) in [(solid, false), (with_holes, true)] {
+            let mut pushed = false;
+            if use_cached_draws {
+                let buffer = frame_data.buffer();
+                for (slot_idx, pipeline) in [solid, with_holes].into_iter().enumerate() {
+                    let cached_cmds = &self.cached_cmds[slot_idx];
+                    if cached_cmds.is_empty() {
+                        continue;
+                    }
+                    let (quads, draws, binds) = self.cached_stats[slot_idx];
+                    let commands = cached_cmds.len() as u32 / DRAW_COMMAND_BYTES;
+                    let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
+                        self.stats.overflowed += u64::from(commands);
+                        continue;
+                    };
+                    bytes.copy_from_slice(cached_cmds);
+                    self.stats.quads += quads;
+                    self.stats.draws += draws;
+                    self.stats.binds += binds;
+                    for &(vertices, first_command, call_draws) in &self.cached_calls[slot_idx] {
+                        pass.bind_vertex_buffer(vertices, 0);
+                        let mut done = 0;
+                        while done < call_draws {
+                            let n = (call_draws - done).min(MAX_INDIRECT_DRAWS);
+                            pass.draw_indexed_indirect(
+                                pipeline.index(),
+                                if pushed { &[] } else { &push },
+                                buffer,
+                                offset
+                                    + u64::from(first_command + done)
+                                        * u64::from(DRAW_COMMAND_BYTES),
+                                n,
+                            );
+                            pushed = true;
+                            self.stats.calls += 1;
+                            done += n;
+                        }
+                    }
+                }
+                return;
+            }
+            for (slot_idx, (pipeline, layer)) in [(solid, 0u8), (with_holes, 1u8)]
+                .into_iter()
+                .enumerate()
+            {
                 let mut bound = None;
-                let mut pushed = false;
+                let (mut layer_quads, mut layer_draws, mut layer_binds) = (0u64, 0u32, 0u32);
                 self.commands.clear();
                 self.calls.clear();
                 for (instance, v) in self.visible[..count].iter().enumerate() {
                     if testing && !v.first {
                         continue;
                     }
-                    let (groups, layer_first) = if cutout {
-                        (&v.cutout, v.first_vertex + v.solid_quads * 4)
-                    } else {
+                    let (groups, layer_first) = if layer == 0 {
+                        if v.solid_quads == 0 {
+                            continue;
+                        }
                         (&v.solid, v.first_vertex)
+                    } else {
+                        if v.cutout_quads == 0 {
+                            continue;
+                        }
+                        (&v.cutout, v.first_vertex + v.solid_quads * 4)
                     };
                     for (start, quads) in facing::runs(groups, v.shown) {
                         let mut quads = quads;
@@ -2963,6 +3320,7 @@ impl WorldRenderer {
                         if bound != Some(v.page) {
                             bound = Some(v.page);
                             self.stats.binds += 1;
+                            layer_binds += 1;
                             if indirect {
                                 let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
                                 self.calls.push((v.buffer, next, 0));
@@ -2971,6 +3329,7 @@ impl WorldRenderer {
                             }
                         }
                         self.stats.quads += u64::from(quads);
+                        layer_quads += u64::from(quads);
                         // More quads than 16-bit indices reach: in several draws.
                         while quads > 0 {
                             let n = quads.min(QUADS_PER_DRAW);
@@ -2997,10 +3356,18 @@ impl WorldRenderer {
                                 self.stats.calls += 1;
                             }
                             self.stats.draws += 1;
+                            layer_draws += 1;
                             quads -= n;
                             first_vertex += n * 4;
                         }
                     }
+                }
+                if populate_cached_draws {
+                    self.cached_cmds[slot_idx].clear();
+                    self.cached_cmds[slot_idx].extend_from_slice(&self.commands);
+                    self.cached_calls[slot_idx].clear();
+                    self.cached_calls[slot_idx].extend_from_slice(&self.calls);
+                    self.cached_stats[slot_idx] = (layer_quads, layer_draws, layer_binds);
                 }
                 if !indirect || self.commands.is_empty() {
                     continue;
@@ -3032,6 +3399,9 @@ impl WorldRenderer {
                         done += n;
                     }
                 }
+            }
+            if populate_cached_draws && let Some(c) = &mut self.visible_cache {
+                c.draws_cached = Some(testing);
             }
         }
     }
@@ -3083,22 +3453,28 @@ impl WorldRenderer {
         }
         self.commands.clear();
         let mut quads = 0u64;
-        for cutout in [false, true] {
+        for layer in 0u8..2 {
             let mut bound = None;
             for (instance, v) in self.visible[..count].iter().enumerate() {
                 if v.first {
                     continue;
                 }
-                let (groups, layer_first) = if cutout {
-                    (&v.cutout, v.first_vertex + v.solid_quads * 4)
-                } else {
+                let (groups, layer_first) = if layer == 0 {
+                    if v.solid_quads == 0 {
+                        continue;
+                    }
                     (&v.solid, v.first_vertex)
+                } else {
+                    if v.cutout_quads == 0 {
+                        continue;
+                    }
+                    (&v.cutout, v.first_vertex + v.solid_quads * 4)
                 };
                 for (start, run) in facing::runs(groups, v.shown) {
                     if bound != Some(v.page) {
                         bound = Some(v.page);
                         let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                        self.rest_calls.push((cutout, v.buffer, next, 0));
+                        self.rest_calls.push((layer, v.buffer, next, 0));
                     }
                     quads += u64::from(run);
                     let (mut left, mut first_vertex) = (run, layer_first + start * 4);
@@ -3270,8 +3646,8 @@ impl WorldRenderer {
         // `write_tested`, and their instance counts by the steps since.
         unsafe {
             pass.bind_index_buffer(indices.buffer, indices.offset);
-            for &(cutout, vertices, first_command, draws) in &self.rest_calls {
-                let pipeline = if cutout { with_holes } else { solid };
+            for &(layer, vertices, first_command, draws) in &self.rest_calls {
+                let pipeline = if layer == 0 { solid } else { with_holes };
                 pass.bind_vertex_buffer(vertices, 0);
                 self.stats.binds += 1;
                 let mut done = 0;
@@ -3355,16 +3731,17 @@ impl WorldRenderer {
         let mut bound = None;
         for &i in &self.translucent_order {
             let v = &visible[i as usize];
-            let Some((index_count, indices)) = v.translucent else {
+            let Some((index_count, indices, merged)) = v.translucent else {
                 continue;
             };
             let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
-            let buffers = (v.buffer, indices.buffer, indices.wide);
+            let buffers = (merged, v.buffer, indices.buffer, indices.wide);
             if bound != Some(buffers) {
                 bound = Some(buffers);
                 self.stats.binds += 1;
                 let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                self.translucent_calls.push((v.buffer, indices, next, 0));
+                self.translucent_calls
+                    .push((merged, v.buffer, indices, next, 0));
             }
             let quads = u64::from(index_count / 6);
             self.stats.translucent_drawn += quads;
@@ -3377,7 +3754,7 @@ impl WorldRenderer {
                 i,
             ));
             if let Some(call) = self.translucent_calls.last_mut() {
-                call.3 += 1;
+                call.4 += 1;
             }
         }
     }
@@ -3402,6 +3779,7 @@ impl WorldRenderer {
             return;
         }
         let pipeline = self.shader.pipelines()[2];
+        let pipeline_merged = self.shader.merged_pipelines()[1];
         let mut pushed = false;
         // SAFETY: as in `draw`: the records and push constants are this frame's; every
         // mesh's indices were copied with its vertices, or into a range of their own
@@ -3420,7 +3798,7 @@ impl WorldRenderer {
                     let mut bound = None;
                     for &i in &self.translucent_order {
                         let v = &visible[i as usize];
-                        let Some((index_count, indices)) = v.translucent else {
+                        let Some((index_count, indices, merged)) = v.translucent else {
                             continue;
                         };
                         let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
@@ -3436,7 +3814,7 @@ impl WorldRenderer {
                         self.stats.quads += quads;
                         self.stats.draws += 1;
                         pass.draw_indexed(
-                            pipeline.index(),
+                            if merged { pipeline_merged } else { pipeline }.index(),
                             if pushed { &[] } else { &push },
                             index_count,
                             indices.first,
@@ -3450,14 +3828,15 @@ impl WorldRenderer {
                 }
             };
             let buffer = frame_data.buffer();
-            for &(vertices, indices, first_command, draws) in &self.translucent_calls {
+            for &(merged, vertices, indices, first_command, draws) in &self.translucent_calls {
+                let pipe = if merged { pipeline_merged } else { pipeline };
                 pass.bind_vertex_buffer(vertices, 0);
                 pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
                 let mut done = 0;
                 while done < draws {
                     let n = (draws - done).min(MAX_INDIRECT_DRAWS);
                     pass.draw_indexed_indirect(
-                        pipeline.index(),
+                        pipe.index(),
                         if pushed { &[] } else { &push },
                         buffer,
                         offset + u64::from(first_command + done) * u64::from(DRAW_COMMAND_BYTES),

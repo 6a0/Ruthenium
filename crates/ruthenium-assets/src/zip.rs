@@ -107,6 +107,13 @@ impl Zip {
         Zip::parse(Bytes::Mapped(crate::map::MappedFile::open(path)?), None)
     }
 
+    /// Drops resident file-backed pages of a memory-mapped archive from process RSS.
+    pub fn release_pages(&self) {
+        if let Bytes::Mapped(m) = &self.bytes {
+            m.release_pages();
+        }
+    }
+
     /// An archive held in memory (tests, downloaded packs).
     pub fn from_vec(bytes: Vec<u8>) -> io::Result<Zip> {
         Zip::parse(Bytes::Owned(bytes), None)

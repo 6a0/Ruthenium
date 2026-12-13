@@ -31,7 +31,9 @@
 //! - A dirty section the graph does not reach waits, dirty, until it does. The player's
 //!   own changes are meshed wherever they are.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -41,8 +43,33 @@ use ruthenium_sim::world::{BlockPlane, Column};
 use super::table::BlockTable;
 use super::visibility::{Connectivity, Delta, Event};
 
-/// New dirty sections after which the order of work is worked out again.
-const RESORT_AFTER: usize = 256;
+/// Fast non-cryptographic hasher for integer section keys (replaces SipHash on hot
+/// per-section lookups during `sync`, `reach`, and `next_job`).
+#[derive(Default)]
+struct SectionHasher(u64);
+
+impl Hasher for SectionHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5) ^ u64::from(b);
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = self.0.rotate_left(5) ^ (i as u32 as u64);
+        self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type SectionMap<V> = HashMap<SectionKey, V, BuildHasherDefault<SectionHasher>>;
 
 /// A section the tracker knows. Kept small: every pass over the sections reads these.
 #[derive(Debug, Default)]
@@ -57,6 +84,8 @@ struct Entry {
     meshing: bool,
     /// It waits in the urgent queue.
     urgent: bool,
+    /// It is currently present in the distance-ordered min-heap.
+    in_queue: bool,
     /// Since when it has been dirty, and since when the change its job is for was
     /// known.
     since: Option<Since>,
@@ -139,7 +168,7 @@ pub(crate) struct Job {
 #[derive(Debug)]
 pub(crate) struct Tracker<M> {
     epoch: u64,
-    sections: HashMap<SectionKey, Entry>,
+    sections: SectionMap<Entry>,
     /// Every mesh with its section: `[0..shown_count]` are reached (`shown == true`) and
     /// `[shown_count..]` are cave-hidden (`shown == false`), kept in lockstep with `cull`.
     meshes: Vec<Slot<M>>,
@@ -160,19 +189,14 @@ pub(crate) struct Tracker<M> {
     announced: Option<(u64, (i32, i32))>,
     batch: u64,
     urgent: VecDeque<SectionKey>,
-    /// Dirty sections, the nearest to the camera last.
-    queue: Vec<SectionKey>,
-    /// Sections that became dirty (or free for a job again) since the queue was last
-    /// put in order.
-    fresh: Vec<SectionKey>,
+    /// Reached dirty sections ordered nearest-first (with key tie-break) to `sorted_for`.
+    heap: BinaryHeap<Reverse<(i64, SectionKey)>>,
     /// The sections of a chunk, by y: from the level's lowest section, so many.
     range: (i32, i32),
     /// Scratch of [`Self::sync`].
     around: Around,
-    /// The camera's section when the queue was last sorted, and how many sections
-    /// became dirty since.
+    /// The camera's section `heap` is ordered for (`None` until first `next_job`).
     sorted_for: Option<SectionKey>,
-    unsorted: usize,
     keys: Vec<(SectionKey, u8)>,
     /// The next sync compares everything with the level ([`Tracker::rescan_next`]).
     rescan_next: bool,
@@ -204,7 +228,7 @@ impl<M> Tracker<M> {
     fn with(table: Option<Arc<BlockTable>>) -> Tracker<M> {
         Tracker {
             epoch: 0,
-            sections: HashMap::new(),
+            sections: SectionMap::default(),
             meshes: Vec::new(),
             cull: Vec::new(),
             shown_count: 0,
@@ -215,12 +239,10 @@ impl<M> Tracker<M> {
             announced: None,
             batch: 0,
             urgent: VecDeque::new(),
-            queue: Vec::new(),
-            fresh: Vec::new(),
+            heap: BinaryHeap::new(),
             range: (0, 0),
             around: Around::default(),
             sorted_for: None,
-            unsorted: 0,
             keys: Vec::new(),
             rescan_next: false,
             stats: TrackerStats::default(),
@@ -309,6 +331,12 @@ impl<M> Tracker<M> {
         self.sections.contains_key(&key)
     }
 
+    /// Whether any player-edit (`URGENT`) sections are waiting for a job.
+    #[inline]
+    pub fn has_urgent(&self) -> bool {
+        !self.urgent.is_empty()
+    }
+
     /// Monotonic revision bumped whenever shown meshes are added, removed, replaced,
     /// reach-toggled, or mutated via [`Self::mesh_mut`].
     #[inline]
@@ -326,6 +354,52 @@ impl<M> Tracker<M> {
     /// Every mesh there is, drawn or not.
     pub fn all_meshes(&self) -> impl Iterator<Item = &M> + '_ {
         self.meshes.iter().map(|s| &s.mesh)
+    }
+
+    /// Evicts unreachable (hidden) meshes furthest from `camera` until at least
+    /// `target_bytes` have been reclaimed, moving evicted meshes into `removed`. Evicted
+    /// sections stay tracked as unreached and dirty so they re-mesh automatically if the
+    /// camera later reaches them again.
+    pub fn evict_hidden(
+        &mut self,
+        camera: SectionKey,
+        target_bytes: u64,
+        size_of: impl Fn(&M) -> u64,
+        removed: &mut Vec<M>,
+    ) -> u64 {
+        let hidden = self.meshes.len().saturating_sub(self.shown_count);
+        if hidden == 0 || target_bytes == 0 {
+            return 0;
+        }
+        let mut candidates: Vec<(i64, SectionKey)> = self.meshes[self.shown_count..]
+            .iter()
+            .map(|s| (distance(s.key, camera), s.key))
+            .collect();
+        // Evict furthest unreachable sections first.
+        candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut freed = 0u64;
+        for (_, key) in candidates {
+            if freed >= target_bytes {
+                break;
+            }
+            let Some(e) = self.sections.get_mut(&key) else {
+                continue;
+            };
+            if e.reached || e.meshing {
+                continue;
+            }
+            let Some(index) = e.mesh.take() else {
+                continue;
+            };
+            e.stamp = None;
+            if e.dirty == 0 {
+                e.dirty = dirty::LOADED;
+            }
+            let mesh = self.take_mesh(index);
+            freed += size_of(&mesh);
+            removed.push(mesh);
+        }
+        freed
     }
 
     /// Says which batch the events gathered from here on are sent in.
@@ -366,8 +440,13 @@ impl<M> Tracker<M> {
                         // Only now does its change wait to be shown.
                         e.since = Some(self.now);
                         self.dirty_count += 1;
-                        self.unsorted += 1;
-                        self.fresh.push(*key);
+                        if !e.meshing
+                            && !e.in_queue
+                            && let Some(camera) = self.sorted_for
+                        {
+                            e.in_queue = true;
+                            self.heap.push(Reverse((distance(*key, camera), *key)));
+                        }
                     } else {
                         self.dirty_count -= 1;
                     }
@@ -476,8 +555,13 @@ impl<M> Tracker<M> {
         let e = self.sections.get_mut(&key).expect("just made");
         if e.dirty == 0 && e.reached {
             self.dirty_count += 1;
-            self.unsorted += 1;
-            self.fresh.push(key);
+            if !e.meshing
+                && !e.in_queue
+                && let Some(camera) = self.sorted_for
+            {
+                e.in_queue = true;
+                self.heap.push(Reverse((distance(key, camera), key)));
+            }
         }
         if e.since.is_none() {
             e.since = Some(self.now);
@@ -507,10 +591,8 @@ impl<M> Tracker<M> {
         // The graph is told of the level anew before anything else of it.
         self.announced = None;
         self.urgent.clear();
-        self.queue.clear();
-        self.fresh.clear();
+        self.heap.clear();
         self.sorted_for = None;
-        self.unsorted = 0;
     }
 
     /// Forgets a chunk's sections: by their keys, not by going through every section
@@ -653,12 +735,14 @@ impl<M> Tracker<M> {
                 scene.with_terrain(|t| t.columns().map(|(k, _)| k).collect::<Vec<(i32, i32)>>());
             // What is tracked of chunks that are gone.
             let loaded: std::collections::HashSet<(i32, i32)> = columns.iter().copied().collect();
-            let gone: Vec<(i32, i32)> = self
+            let mut gone: Vec<(i32, i32)> = self
                 .sections
                 .keys()
                 .map(|k| (k[0], k[2]))
                 .filter(|c| !loaded.contains(c))
                 .collect();
+            gone.sort_unstable();
+            gone.dedup();
             for (x, z) in gone {
                 self.remove_column(x, z, removed);
             }
@@ -701,19 +785,18 @@ impl<M> Tracker<M> {
         self.keys = keys;
     }
 
-    fn sort(&mut self, camera: SectionKey) {
-        // What waited already and what has become dirty since, without those that are
-        // dirty no more or have a job out (they come back when it ends).
-        self.queue.append(&mut self.fresh);
-        let sections = &self.sections;
-        self.queue
-            .retain(|k| sections.get(k).is_some_and(|e| e.dirty != 0 && !e.meshing));
-        // The nearest last, where they are taken from; ties in a fixed order.
-        self.queue
-            .sort_unstable_by_key(|k| (std::cmp::Reverse(distance(*k, camera)), *k));
-        self.queue.dedup();
+    fn rebuild_heap(&mut self, camera: SectionKey) {
+        let mut items = Vec::with_capacity(self.dirty_count);
+        for (&key, e) in &mut self.sections {
+            if e.dirty != 0 && !e.meshing && e.reached {
+                e.in_queue = true;
+                items.push(Reverse((distance(key, camera), key)));
+            } else {
+                e.in_queue = false;
+            }
+        }
+        self.heap = BinaryHeap::from(items);
         self.sorted_for = Some(camera);
-        self.unsorted = 0;
     }
 
     /// The next section to mesh, pinned as the level is now: the player's own changes
@@ -724,13 +807,11 @@ impl<M> Tracker<M> {
             let (key, urgent) = match self.urgent.pop_front() {
                 Some(key) => (key, true),
                 None => {
-                    if self.sorted_for != Some(camera)
-                        || self.unsorted >= RESORT_AFTER
-                        || (self.queue.is_empty() && self.unsorted > 0)
-                    {
-                        self.sort(camera);
+                    if self.sorted_for != Some(camera) {
+                        self.rebuild_heap(camera);
                     }
-                    (self.queue.pop()?, false)
+                    let Reverse((_, key)) = self.heap.pop()?;
+                    (key, false)
                 }
             };
             let Some(e) = self.sections.get_mut(&key) else {
@@ -738,6 +819,8 @@ impl<M> Tracker<M> {
             };
             if urgent {
                 e.urgent = false;
+            } else {
+                e.in_queue = false;
             }
             if e.dirty == 0 || e.meshing {
                 continue;
@@ -748,24 +831,30 @@ impl<M> Tracker<M> {
                 continue;
             }
             let counted = usize::from(e.reached);
-            let Some(neighbourhood) = scene.pin(key) else {
-                // Its chunk is gone; the key that says so is on its way.
-                e.dirty = 0;
-                e.since = None;
-                self.dirty_count -= counted;
-                continue;
-            };
-            let surrounded =
-                (-1..=1).all(|dz| (-1..=1).all(|dx| neighbourhood.column(dx, dz).is_some()));
-            if e.stamp.is_none() && !surrounded {
-                // It is marked again when a chunk next to its own arrives.
-                e.dirty = 0;
-                e.since = None;
-                self.dirty_count -= counted;
-                self.stats.waits_for_neighbours += 1;
-                continue;
-            }
             let first = e.stamp.is_none();
+            let neighbourhood = if first {
+                match scene.pin_if_surrounded(key) {
+                    Ok(n) => n,
+                    Err(waiting_on_neighbours) => {
+                        e.dirty = 0;
+                        e.since = None;
+                        self.dirty_count -= counted;
+                        if waiting_on_neighbours {
+                            self.stats.waits_for_neighbours += 1;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Some(n) = scene.pin(key) else {
+                    // Its chunk is gone; the key that says so is on its way.
+                    e.dirty = 0;
+                    e.since = None;
+                    self.dirty_count -= counted;
+                    continue;
+                };
+                n
+            };
             for (cause, flag) in [
                 dirty::BLOCKS,
                 dirty::LIGHT,
@@ -820,9 +909,14 @@ impl<M> Tracker<M> {
             let waiting = e.dirty != 0;
             self.mark(key, dirty::BLOCKS);
             // It was left out of the order of work while its job was out.
-            self.unsorted += 1;
-            if waiting {
-                self.fresh.push(key);
+            if waiting
+                && let Some(camera) = self.sorted_for
+                && let Some(e) = self.sections.get_mut(&key)
+                && e.reached
+                && !e.in_queue
+            {
+                e.in_queue = true;
+                self.heap.push(Reverse((distance(key, camera), key)));
             }
         }
     }
@@ -905,11 +999,15 @@ impl<M> Tracker<M> {
             Some(kept) => **kept = stamp,
             None => e.stamp = Some(Box::new(stamp)),
         }
-        if e.dirty != 0 {
+        if e.dirty != 0
+            && e.reached
+            && !e.in_queue
+            && let Some(camera) = self.sorted_for
+        {
             // It changed again meanwhile, and was left out of the order of work while
             // its job was out.
-            self.unsorted += 1;
-            self.fresh.push(key);
+            e.in_queue = true;
+            self.heap.push(Reverse((distance(key, camera), key)));
         }
         Some(since)
     }
@@ -1501,6 +1599,7 @@ mod tests {
                 smooth_lighting: true,
                 biome_blend: 2,
                 cutout_leaves: true,
+                greedy_merge: false,
             };
             let mut done = Vec::new();
             while let Some(job) = self.t.next_job(&world.scene, self.camera) {
@@ -1644,6 +1743,7 @@ mod tests {
                 smooth_lighting: true,
                 biome_blend: 2,
                 cutout_leaves: true,
+                greedy_merge: false,
             },
             &BiomeTints::default(),
         );
@@ -1698,6 +1798,7 @@ mod tests {
                     smooth_lighting: true,
                     biome_blend: 2,
                     cutout_leaves: true,
+                    greedy_merge: false,
                 },
                 &BiomeTints::default(),
             )

@@ -6,7 +6,7 @@
 
 use ruthenium_sim::item::DYE_COLOURS;
 use ruthenium_ui::modern::{Rect, ShapeList, UiScale};
-use ruthenium_ui::text::{Fonts, GlyphAtlas, TextList, TextStyle, Weight};
+use ruthenium_ui::text::{Fonts, GlyphAtlas, Line, TextList, TextStyle, Weight, fallback};
 
 use crate::settings::MusicToast;
 
@@ -163,6 +163,15 @@ pub(crate) struct Heard<'a> {
     pub paused: bool,
 }
 
+/// Cached shaped song title, reused across frames while the Now Playing toast shows.
+#[derive(Debug, Clone)]
+struct CachedTitle {
+    title: String,
+    size_bits: u32,
+    revision: u32,
+    line: Line,
+}
+
 /// See the module docs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NowPlaying {
@@ -174,6 +183,7 @@ pub(crate) struct NowPlaying {
     note_tick: i32,
     /// `musicNoteColor` (white until the notes first turn).
     note: Option<u32>,
+    cached: Option<CachedTitle>,
 }
 
 impl NowPlaying {
@@ -245,6 +255,62 @@ impl NowPlaying {
     pub(crate) fn note(&self) -> u32 {
         self.note.unwrap_or(0xFFFF_FFFF)
     }
+
+    /// Drops the cached shaped title once the toast is no longer drawn.
+    pub(crate) fn clear_cached_line(&mut self) {
+        self.cached = None;
+    }
+
+    /// Draws the toast with `title` (the song's name), `portion` of it slid in from the
+    /// left (1 for the Game Menu's) at `top`, its notes in `note` (ARGB), reusing the
+    /// shaped title across frames.
+    pub(crate) fn draw(
+        &mut self,
+        (title, portion, note, top): (&str, f32, u32, f32),
+        scale: &UiScale,
+        fonts: &Fonts,
+        atlas: &GlyphAtlas,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+    ) {
+        let style = TextStyle {
+            size: 14.0 * scale.px,
+            weight: Weight::SEMIBOLD,
+            tracking: 0.0,
+        };
+        let size_bits = style.size.to_bits();
+        let revision = fallback::revision();
+        let hit = self.cached.as_ref().is_some_and(|c| {
+            c.size_bits == size_bits && c.revision == revision && c.title == title
+        });
+        if !hit {
+            self.cached = Some(CachedTitle {
+                title: title.to_owned(),
+                size_bits,
+                revision,
+                line: fonts.shape(title, style),
+            });
+        }
+        let line = &self.cached.as_ref().unwrap().line;
+        let width = 16.0 + 22.0 + 12.0 + line.width / scale.px + 18.0;
+        let r = Rect {
+            x: MARGIN - (width + MARGIN) * (1.0 - portion),
+            y: top,
+            w: width,
+            h: 40.0,
+        };
+        shapes.rounded(scale, r, 14.0, [0.06, 0.07, 0.12, 0.78]);
+        notes(scale, shapes, r.x + 16.0, r.y + 9.0, argb(note));
+        // `DyeColor.LIGHT_GRAY.getTextColor()`.
+        let grey = 0xD3 as f32 / 255.0;
+        text.line(
+            atlas,
+            line,
+            (r.x + 16.0 + 22.0 + 12.0) * scale.px,
+            (r.y + 25.0) * scale.px,
+            [grey, grey, grey, 1.0],
+        );
+    }
 }
 
 impl super::Menu {
@@ -293,42 +359,6 @@ impl super::Menu {
 
 /// The toast's distance from the window's edges.
 const MARGIN: f32 = 16.0;
-
-/// Draws the toast with `title` (the song's name), `portion` of it slid in from the
-/// left (1 for the Game Menu's) at `top`, its notes in `note` (ARGB).
-pub(crate) fn draw(
-    (title, portion, note, top): (&str, f32, u32, f32),
-    scale: &UiScale,
-    fonts: &Fonts,
-    atlas: &GlyphAtlas,
-    shapes: &mut ShapeList,
-    text: &mut TextList,
-) {
-    let style = TextStyle {
-        size: 14.0 * scale.px,
-        weight: Weight::SEMIBOLD,
-        tracking: 0.0,
-    };
-    let line = fonts.shape(title, style);
-    let width = 16.0 + 22.0 + 12.0 + line.width / scale.px + 18.0;
-    let r = Rect {
-        x: MARGIN - (width + MARGIN) * (1.0 - portion),
-        y: top,
-        w: width,
-        h: 40.0,
-    };
-    shapes.rounded(scale, r, 14.0, [0.06, 0.07, 0.12, 0.78]);
-    notes(scale, shapes, r.x + 16.0, r.y + 9.0, argb(note));
-    // `DyeColor.LIGHT_GRAY.getTextColor()`.
-    let grey = 0xD3 as f32 / 255.0;
-    text.line(
-        atlas,
-        &line,
-        (r.x + 16.0 + 22.0 + 12.0) * scale.px,
-        (r.y + 25.0) * scale.px,
-        [grey, grey, grey, 1.0],
-    );
-}
 
 fn argb(c: u32) -> [f32; 4] {
     let ch = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;

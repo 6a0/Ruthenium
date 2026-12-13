@@ -481,6 +481,7 @@ unsafe fn draw_world(
     }
     let mut models = models.zip(world.shared());
     if let Some(((models, cardinal), (lightmap, indices))) = &mut models {
+        models.set_lightmap_rgb(world.lightmap_rgb());
         let begun = probe.begin(part::DRAW_MODELS);
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
@@ -546,7 +547,7 @@ unsafe fn draw_world(
     // Then the clouds and the weather, as vanilla draws them after the translucent
     // terrain.
     let begun = probe.begin(part::DRAW_CLOUDS);
-    if let Some(clouds) = overhead.clouds {
+    if let (Some(clouds), Some((_, indices))) = (overhead.clouds, world.shared()) {
         // SAFETY: the caller's.
         unsafe {
             clouds.draw(
@@ -555,10 +556,12 @@ unsafe fn draw_world(
                 view,
                 overhead.cloud_fog_end,
                 overhead.frame,
+                indices,
             )
         };
     }
     if let (Some(weather), Some((lightmap, _))) = (overhead.weather, world.shared())
+        && weather.is_active()
         && let Some((world_record, matrix)) =
             terrain::world::write_world(frame_data, view, [1.0, 1.0], lightmap)
     {
@@ -578,24 +581,24 @@ unsafe fn draw_world(
     // last, over the clouds and the weather: vanilla's see-through pass comes after its
     // main pass (`LevelRenderer.addMainPass`, `executeSeeThrough` after
     // `executeClassicTransparency`, which draws the clouds and the weather).
-    if let Some(((models, _), _)) = &mut models {
+    if let Some(((models, _), (_, indices))) = &mut models {
         let begun = probe.begin(part::DRAW_NAMES);
         // SAFETY: the caller's; `draw` has run for this frame just above.
-        unsafe { models.draw_over(pass) };
+        unsafe { models.draw_over(pass, *indices) };
         probe.end(part::DRAW_NAMES, begun);
     }
     let begun = probe.begin(part::DRAW_HAND);
     // The player's own hands, before everything: drawn in the [0.5, 0.75] depth slice
     // above the world's [0.0, 0.5], avoiding a full-screen mid-pass depth clear.
-    if let (Some(hand), Some(((models, cardinal), (lightmap, indices)))) = (hand, &mut models) {
-        if models.has_hand() {
-            pass.set_depth_range(0.5, 0.75);
-            // SAFETY: the caller's; the world is ready, and with it what it shares.
-            unsafe {
-                models.draw_hand(
-                    pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
-                );
-            }
+    if let (Some(hand), Some(((models, cardinal), (lightmap, indices)))) = (hand, &mut models)
+        && models.has_hand()
+    {
+        pass.set_depth_range(0.5, 0.75);
+        // SAFETY: the caller's; the world is ready, and with it what it shares.
+        unsafe {
+            models.draw_hand(
+                pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
+            );
         }
     }
     // Then what a totem's pop holds up, against the hands' depths, as vanilla's screen
@@ -795,8 +798,9 @@ pub(crate) unsafe fn draw_glyphs(
     unsafe { pass.draw(pipeline, &push, 6, glyphs.len() as u32) };
 }
 
-/// Staging ring size (research 04 §4.3: 8 MiB on the lowest tier, 16 MiB by default).
-const UPLOAD_RING_BYTES: u64 = 16 << 20;
+/// Staging ring size (research 04 §4.3: 12 MiB on unified-memory iGPUs, 16 MiB on discrete).
+const UPLOAD_RING_BYTES_DISCRETE: u64 = 16 << 20;
+const UPLOAD_RING_BYTES_INTEGRATED: u64 = 12 << 20;
 /// Bytes one frame may upload: less on integrated GPUs, which share memory bandwidth
 /// with the CPU. One larger upload still goes, alone in its frame.
 const UPLOAD_BUDGET_DISCRETE: u64 = 4 << 20;
@@ -934,6 +938,9 @@ pub struct Renderer {
     world: Option<WorldRenderer>,
     /// The depth image of the passes the world is drawn in, the size of the window.
     depth: Option<DepthTarget>,
+    /// Replaced depth images waiting for the last frame that used them to finish before
+    /// destruction, avoiding `vkDeviceWaitIdle` stalls on window resize.
+    retired_depths: Vec<(u64, DepthTarget)>,
     /// The steps that test which of the terrain's sections are hidden behind others,
     /// whether they are ready for the depth image, and whether the terrain is to use
     /// them, for the world once it is loaded.
@@ -1125,12 +1132,19 @@ impl Renderer {
         cache_dir: Option<&Path>,
     ) -> Result<Renderer, ruthenium_gpu::Error> {
         let frames = FrameLoop::new(gpu.clone(), pixel_size, policy)?;
+        let ring_bytes = if gpu.caps().unified_memory
+            || gpu.caps().device_type == ruthenium_gpu::vk::PhysicalDeviceType::INTEGRATED_GPU
+        {
+            UPLOAD_RING_BYTES_INTEGRATED
+        } else {
+            UPLOAD_RING_BYTES_DISCRETE
+        };
         let budget = if gpu.caps().unified_memory {
             UPLOAD_BUDGET_INTEGRATED
         } else {
             UPLOAD_BUDGET_DISCRETE
         };
-        let mut uploads = UploadRing::new(gpu.clone(), UPLOAD_RING_BYTES, budget)?;
+        let mut uploads = UploadRing::new(gpu.clone(), ring_bytes, budget)?;
         let table_started = std::time::Instant::now();
         let mut textures = TextureTable::new(gpu.clone(), &mut uploads)?;
         let table_ms = table_started.elapsed().as_secs_f64() * 1e3;
@@ -1167,7 +1181,9 @@ impl Renderer {
             gpu.clone(),
             &[textures.layout(), frame_data.layout(), occlusion.layout()],
         )?;
-        let descs = pipelines::descs();
+        let use_terrain_lightmap_lut =
+            gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
         let occlusion_ready = occlusion.usable();
@@ -1189,6 +1205,7 @@ impl Renderer {
             uploads,
             world: None,
             depth: None,
+            retired_depths: Vec::new(),
             occlusion,
             occlusion_ready,
             terrain_occlusion: TerrainOcclusion::default(),
@@ -2443,8 +2460,12 @@ impl Renderer {
         {
             return Ok(());
         }
-        // The old one first: it waits for the frames that used it.
-        self.depth = None;
+        // Retire the previous depth target on the frame timeline rather than stalling
+        // the device with `vkDeviceWaitIdle` on window resize.
+        if let Some(old) = self.depth.take() {
+            let last_use = self.last_frame.saturating_sub(1);
+            self.retired_depths.push((last_use, old));
+        }
         self.depth = Some(DepthTarget::new(
             self.frames.gpu().clone(),
             extent,
@@ -2942,11 +2963,13 @@ impl Renderer {
         }
         self.frames.wait_for_gpu(1)?;
         let gpu = self.frames.gpu().clone();
+        let use_terrain_lightmap_lut =
+            gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
         self.pipelines = Pipelines::build(
             gpu,
             &mut self.cache,
             &self.layout,
-            &pipelines::descs(),
+            &pipelines::descs_for(use_terrain_lightmap_lut),
             format,
         )?;
         Ok(true)
@@ -2967,6 +2990,17 @@ impl Renderer {
         self.last_frame = ctx.number;
         let number = ctx.number;
         let completed = self.frames.completed()?;
+        // Destroy any replaced depth images whose last frame has finished on the GPU.
+        let mut i = 0;
+        while i < self.retired_depths.len() {
+            if self.retired_depths[i].0 <= completed {
+                let (_, old) = self.retired_depths.swap_remove(i);
+                // SAFETY: `old` was last used on or before `self.retired_depths[i].0 <= completed`.
+                unsafe { old.destroy_now() };
+            } else {
+                i += 1;
+            }
+        }
         // The swapchain this frame draws to, replaced first if the window changed, so that
         // everything below is chosen and recorded for its format and size.
         let mut surface = self.frames.prepare()?;
@@ -3169,7 +3203,12 @@ impl Renderer {
                     },
                 })
             }
-            _ => None,
+            _ => {
+                if let Some(renderer) = &mut self.world {
+                    renderer.maintain_idle(&self.uploads);
+                }
+                None
+            }
         };
         if let (Some(_), Some(s)) = (&view, surface) {
             self.ensure_depth(s.extent)?;

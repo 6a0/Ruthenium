@@ -595,7 +595,7 @@ pub fn load_world_assets_from(
             })
         })
         .collect();
-    Ok(WorldAssets {
+    let assets = WorldAssets {
         table: Arc::new(table),
         atlas_width: atlas.width,
         atlas_height: atlas.height,
@@ -623,7 +623,11 @@ pub fn load_world_assets_from(
             .collect(),
         particles,
         map_decorations,
-    })
+    };
+    // Drop clean file-backed pages of the client jar and zip packs from process RSS now
+    // that world asset decoding has finished (later on-demand reads re-fault only their page).
+    resources.release_pages();
+    Ok(assets)
 }
 
 /// The models block entities are drawn from, and their pictures (read by `image`, from a

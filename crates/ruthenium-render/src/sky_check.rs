@@ -356,6 +356,14 @@ fn cloud_words() -> Vec<u8> {
         .collect()
 }
 
+/// One quad's 6 16-bit indices for indexed cloud face draws.
+fn quad_indices() -> Vec<u8> {
+    [0u16, 1, 2, 2, 3, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct SkyCheck {
@@ -365,8 +373,9 @@ pub(crate) struct SkyCheck {
     pool: BufferPool,
     sky: RangeHandle,
     clouds: RangeHandle,
-    /// The two buffers' uploads, once staged.
-    uploads: [Option<UploadTicket>; 2],
+    indices: RangeHandle,
+    /// The three buffers' uploads, once staged.
+    uploads: [Option<UploadTicket>; 3],
     /// What each case must read, once one was drawn.
     pictures: Vec<Option<Vec<Square>>>,
     report: SkyCheckReport,
@@ -394,7 +403,7 @@ impl SkyCheck {
                 release_after: u32::MAX,
                 granule: 8,
             },
-            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
         );
         pool.grow_now()?;
         let mut alloc = |bytes: usize| {
@@ -403,6 +412,7 @@ impl SkyCheck {
         };
         let sky = alloc(sky_vertices().len())?;
         let clouds = alloc(cloud_words().len())?;
+        let indices = alloc(quad_indices().len())?;
         Ok(SkyCheck {
             gpu,
             target,
@@ -410,7 +420,8 @@ impl SkyCheck {
             pool,
             sky,
             clouds,
-            uploads: [None; 2],
+            indices,
+            uploads: [None; 3],
             pictures: vec![None; CASES],
             report: SkyCheckReport {
                 probes: expected(Case::of(0), vanilla_fog).len(),
@@ -427,9 +438,13 @@ impl SkyCheck {
     /// frame's `UploadRing::record`.
     pub fn stage(&mut self, uploads: &mut UploadRing) {
         self.pool.maintain(&uploads.completed());
-        for (i, (handle, bytes)) in [(self.sky, sky_vertices()), (self.clouds, cloud_words())]
-            .into_iter()
-            .enumerate()
+        for (i, (handle, bytes)) in [
+            (self.sky, sky_vertices()),
+            (self.clouds, cloud_words()),
+            (self.indices, quad_indices()),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if self.uploads[i].is_none()
                 && let Some(range) = self.pool.resolve(handle)
@@ -468,9 +483,11 @@ impl SkyCheck {
             .uploads
             .iter()
             .all(|t| t.is_some_and(|t| uploads.is_ready(t)));
-        let (Some(sky), Some(cloud_faces)) =
-            (self.pool.resolve(self.sky), self.pool.resolve(self.clouds))
-        else {
+        let (Some(sky), Some(cloud_faces), Some(indices)) = (
+            self.pool.resolve(self.sky),
+            self.pool.resolve(self.clouds),
+            self.pool.resolve(self.indices),
+        ) else {
             return Ok(());
         };
         if !ready || self.target.pending() {
@@ -537,8 +554,17 @@ impl SkyCheck {
                 pass.draw_vertices(flat.index(), push, i as u32 * 6, 6);
             }
             pass.bind_vertex_buffer(cloud_faces.buffer, cloud_faces.offset);
+            pass.bind_index_buffer(indices.buffer, indices.offset);
             for (i, push) in cloud_draws.iter().enumerate() {
-                pass.draw_instances(PipelineId::CloudsFast.index(), push, 6, i as u32, 1);
+                pass.draw_indexed_instances(
+                    PipelineId::CloudsFast.index(),
+                    push,
+                    6,
+                    0,
+                    0,
+                    i as u32,
+                    1,
+                );
             }
         }
         pass.finish();

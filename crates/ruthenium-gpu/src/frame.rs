@@ -618,11 +618,10 @@ impl FrameLoop {
             swapchains: self.counters.swapchains,
             ..FrameTimings::default()
         };
-        let gpu_time = self.read_timestamps(slot_index);
+        let gpu_time = self.read_timestamps_and_zones(slot_index);
         if let Some(t) = gpu_time {
             self.last_gpu = Duration::from_nanos(t.nanos);
         }
-        self.collect_zone_stats(slot_index);
         #[cfg(feature = "tracy")]
         self.upload_zones(slot_index);
         self.reap()?;
@@ -688,30 +687,62 @@ impl FrameLoop {
         ))
     }
 
-    fn read_timestamps(&self, slot_index: usize) -> Option<GpuTime> {
+    /// Reads the slot's frame timestamps (and zone timestamps when `zone_stats` is enabled)
+    /// in a single `vkGetQueryPoolResults` call.
+    fn read_timestamps_and_zones(&mut self, slot_index: usize) -> Option<GpuTime> {
         let slot = &self.slots[slot_index];
         if !slot.timed || self.query_pool.is_null() {
             return None;
         }
-        let mut ticks = [0u64; 2];
-        // SAFETY: the slot's frame has completed, so both queries are available.
+        let zones = if self.zone_stats.is_some() {
+            slot.stat_zones as usize
+        } else {
+            0
+        };
+        let used = 2 + 2 * zones;
+        let mut ticks = [0u64; QUERIES_PER_SLOT as usize];
+        // SAFETY: the slot's frame has completed, so every query it wrote is available.
         unsafe {
             self.gpu
                 .device
                 .get_query_pool_results(
                     self.query_pool,
                     QUERIES_PER_SLOT * slot_index as u32,
-                    &mut ticks,
+                    &mut ticks[..used],
                     vk::QueryResultFlags::TYPE_64,
                 )
                 .ok()?;
         }
-        let elapsed = elapsed_ticks(ticks[0], ticks[1], self.gpu.caps().timestamp_bits);
-        let ns = elapsed as f64 * f64::from(self.gpu.caps().timestamp_period_ns);
-        Some(GpuTime {
+        let caps = self.gpu.caps();
+        let elapsed = elapsed_ticks(ticks[0], ticks[1], caps.timestamp_bits);
+        let ns = elapsed as f64 * f64::from(caps.timestamp_period_ns);
+        let gpu_time = GpuTime {
             frame: slot.frame,
             nanos: ns as u64,
-        })
+        };
+        if zones > 0
+            && let Some(stats) = &mut self.zone_stats
+        {
+            for (k, name) in slot.stat_names[..zones].iter().enumerate() {
+                let elapsed =
+                    elapsed_ticks(ticks[2 + 2 * k], ticks[3 + 2 * k], caps.timestamp_bits);
+                let ns = (elapsed as f64 * f64::from(caps.timestamp_period_ns)) as u64;
+                match stats.iter_mut().find(|s| s.name == *name) {
+                    Some(s) => {
+                        s.zones += 1;
+                        s.total_ns += ns;
+                        s.max_ns = s.max_ns.max(ns);
+                    }
+                    None => stats.push(ZoneStat {
+                        name,
+                        zones: 1,
+                        total_ns: ns,
+                        max_ns: ns,
+                    }),
+                }
+            }
+        }
+        Some(gpu_time)
     }
 
     /// Makes the swapchain match the window, as the first thing a frame does after
@@ -1050,50 +1081,6 @@ impl FrameLoop {
         }
     }
 
-    /// Adds the slot's finished frame's zones to the statistics.
-    fn collect_zone_stats(&mut self, slot_index: usize) {
-        let slot = &self.slots[slot_index];
-        let zones = slot.stat_zones as usize;
-        let Some(stats) = &mut self.zone_stats else {
-            return;
-        };
-        if zones == 0 || !slot.timed {
-            return;
-        }
-        let mut ticks = [0u64; QUERIES_PER_SLOT as usize];
-        let used = 2 + 2 * zones;
-        // SAFETY: the slot's frame has finished, so every query it wrote is available.
-        let read = unsafe {
-            self.gpu.device.get_query_pool_results(
-                self.query_pool,
-                QUERIES_PER_SLOT * slot_index as u32,
-                &mut ticks[..used],
-                vk::QueryResultFlags::TYPE_64,
-            )
-        };
-        if read.is_err() {
-            return;
-        }
-        let caps = self.gpu.caps();
-        for (k, name) in slot.stat_names[..zones].iter().enumerate() {
-            let elapsed = elapsed_ticks(ticks[2 + 2 * k], ticks[3 + 2 * k], caps.timestamp_bits);
-            let ns = (elapsed as f64 * f64::from(caps.timestamp_period_ns)) as u64;
-            match stats.iter_mut().find(|s| s.name == *name) {
-                Some(s) => {
-                    s.zones += 1;
-                    s.total_ns += ns;
-                    s.max_ns = s.max_ns.max(ns);
-                }
-                None => stats.push(ZoneStat {
-                    name,
-                    zones: 1,
-                    total_ns: ns,
-                    max_ns: ns,
-                }),
-            }
-        }
-    }
-
     /// Ends a zone started with [`Self::zone_begin`] in the same frame.
     pub fn zone_end(&mut self, ctx: &FrameCtx, zone: GpuZone) {
         #[cfg(feature = "tracy")]
@@ -1285,6 +1272,7 @@ impl FrameLoop {
             return Ok(());
         }
         let d = &self.gpu.device;
+        let reset_start = self.fences.len();
         let mut i = 0;
         while i < self.presents.len() {
             let op = self.presents[i];
@@ -1298,10 +1286,12 @@ impl FrameLoop {
             if op.present && !op.rejected {
                 self.completed_generation = self.completed_generation.max(op.generation);
             }
-            // SAFETY: signalled, so the operation it was given to is over.
-            unsafe { d.reset_fences(&[op.fence]) }.ctx("vkResetFences")?;
             self.fences.push(op.fence);
             self.presents.swap_remove(i);
+        }
+        if self.fences.len() > reset_start {
+            // SAFETY: every fence pushed above is signalled, so its operation is over.
+            unsafe { d.reset_fences(&self.fences[reset_start..]) }.ctx("vkResetFences")?;
         }
         if self.retired.is_empty() {
             return Ok(());

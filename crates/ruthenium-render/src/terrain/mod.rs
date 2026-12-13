@@ -4,6 +4,7 @@
 mod camera;
 pub(crate) mod facing;
 mod fluid;
+mod greedy;
 mod lightmap;
 pub(crate) mod medium;
 pub(crate) mod mesher;

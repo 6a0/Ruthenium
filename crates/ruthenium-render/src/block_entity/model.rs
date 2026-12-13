@@ -374,11 +374,50 @@ impl Model {
         }
     }
 
+    #[inline]
     fn index(self) -> usize {
-        Model::ALL
-            .iter()
-            .position(|m| *m == self)
-            .expect("every model is in the list")
+        match self {
+            Model::Chest => 0,
+            Model::ChestLeft => 1,
+            Model::ChestRight => 2,
+            Model::Shulker => 3,
+            Model::Skull(Skull::Skeleton) => 4,
+            Model::Skull(Skull::WitherSkeleton) => 5,
+            Model::Skull(Skull::Player) => 6,
+            Model::Skull(Skull::Zombie) => 7,
+            Model::Skull(Skull::Creeper) => 8,
+            Model::Skull(Skull::Piglin) => 9,
+            Model::Skull(Skull::Dragon) => 10,
+            Model::StandingBanner => 11,
+            Model::StandingFlag => 12,
+            Model::WallBanner => 13,
+            Model::WallFlag => 14,
+            Model::Player => 15,
+            Model::PlayerSlim => 16,
+            Model::Cape => 17,
+            Model::Armour { slim: false, piece } if piece < 4 => 18 + usize::from(piece),
+            Model::Armour { slim: true, piece } if piece < 4 => 22 + usize::from(piece),
+            Model::Shield => 26,
+            Model::Trident => 27,
+            Model::Arrow => 28,
+            Model::EndCrystal => 29,
+            Model::WindCharge => 30,
+            Model::LlamaSpit => 31,
+            Model::ShulkerBullet => 32,
+            Model::Orb(n) if n < ORBS => 33 + usize::from(n),
+            Model::ArmorStand { small: false } => 44,
+            Model::ArmorStand { small: true } => 45,
+            Model::StandArmour {
+                small: false,
+                piece,
+            } if piece < 4 => 46 + usize::from(piece),
+            Model::StandArmour { small: true, piece } if piece < 4 => 50 + usize::from(piece),
+            Model::Elytra { baby: false } => 54,
+            Model::Elytra { baby: true } => 55,
+            Model::FishingHook => 56,
+            Model::EndCube => 57,
+            _ => unreachable!("every model is in Model::ALL"),
+        }
     }
 }
 
@@ -532,7 +571,8 @@ impl ModelSet {
             let root_ok = player_parts
                 .first()
                 .is_some_and(|r| r.parent.is_none() && r.limb == 0 && is_identity(r));
-            let mut player_limbs: [Option<([f32; 3], [f32; 3], [f32; 3])>; 7] = [None; 7];
+            type LimbPose = ([f32; 3], [f32; 3], [f32; 3]);
+            let mut player_limbs: [Option<LimbPose>; 7] = [None; 7];
             let mut direct_ok = root_ok;
             if root_ok {
                 for p in &player_parts[1..] {
@@ -886,7 +926,9 @@ impl ModelSet {
         mut moves: impl FnMut(u8, u8, &mut Moved) -> bool,
     ) {
         let mut unused = [None; 7];
-        self.draw_humanoid_cached(model, out, &mut unused, |l, b, m| moves(l, b, m));
+        self.draw_humanoid_cached(model, Affine::IDENTITY, out, &mut unused, |l, b, m| {
+            moves(l, b, m)
+        });
     }
 
     /// Like [`Self::draw_humanoid`], also recording each posed primary limb's `Affine` into
@@ -895,6 +937,7 @@ impl ModelSet {
     pub fn draw_humanoid_cached(
         &self,
         model: Model,
+        root: Affine,
         out: &mut Vec<PartDraw>,
         limbs: &mut [Option<Affine>; 7],
         mut moves: impl FnMut(u8, u8, &mut Moved) -> bool,
@@ -913,7 +956,7 @@ impl ModelSet {
                 continue;
             }
             let parent = match part.parent {
-                None => Affine::IDENTITY,
+                None => root,
                 Some(p) if (present & (1u32 << p)) != 0 => {
                     // SAFETY: bit `p` is set only after `few[p].write(...)`.
                     unsafe { few[p].assume_init() }

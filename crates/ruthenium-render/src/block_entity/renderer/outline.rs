@@ -95,7 +95,12 @@ impl BlockEntityRenderer {
             .iter()
             .zip(bytes.as_chunks_mut::<PART_BYTES>().0)
         {
-            write_part(record, &self.instances[p.4], [0; GLINTS.len()]);
+            write_part(
+                record,
+                &self.instances[p.4],
+                [0; GLINTS.len()],
+                &self.lightmap_rgb,
+            );
             record[colour_at..colour_at + 4].copy_from_slice(&p.5.to_ne_bytes());
         }
         let mut push = [0u8; 16];

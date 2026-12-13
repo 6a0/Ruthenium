@@ -51,7 +51,10 @@ use super::form::TextField;
 use super::form::wrap_to;
 use super::item_picker::{HubIcon, ItemPicker, ItemPickerEvent, PickerItem};
 use super::search::{Query, Rank, SearchField, Searched};
-use super::settings::{ACCENT, CONFLICT_TEXT, HAIRLINE, KNOB, SEGMENT_ON, TRACK_OFF, smooth};
+use super::settings::{
+    ACCENT, CONFLICT_TEXT, GRID_SWITCH_H, GRID_SWITCH_W, HAIRLINE, SEGMENT_ON, TRACK_OFF,
+    draw_grid_switch, smooth,
+};
 use super::symbol::Symbol;
 use super::{
     ButtonLook, ButtonStates, ControlSpec, Ease, EditKey, FAINT, Key, Rect, SOFT, SectionSpec,
@@ -134,9 +137,8 @@ const LANE_GAP: f32 = 14.0;
 const LIST_TOP: f32 = 6.0;
 const LIST_BOTTOM: f32 = 24.0;
 const CHEVRON: f32 = 28.0;
-const SWITCH_W: f32 = 44.0;
-const SWITCH_H: f32 = 26.0;
-const KNOB_INSET: f32 = 3.0;
+const SWITCH_W: f32 = GRID_SWITCH_W;
+const SWITCH_H: f32 = GRID_SWITCH_H;
 /// Around a slab's switch, a click is still the switch's.
 const SWITCH_GRAB: f32 = 8.0;
 /// A profile's dot (full on the one chosen), and its icon in its symbol's place.
@@ -767,6 +769,7 @@ impl HubScreen {
         let blank = || Text::new(fonts, "", &scale, 12.0, Weight::REGULAR, 0.0);
         let lanes = spec.categories.len();
         let mut settings = SettingsScreen::framed(scale, fonts, NO_RECT, spec.settings.clone());
+        settings.set_grid(true, fonts);
         settings.set_typed_values(true);
         let mut hub = HubScreen {
             scale,
@@ -1307,7 +1310,7 @@ impl HubScreen {
     }
 
     /// Module `m`'s slab's last line: what keeps it hidden, else the setting the search
-    /// found it by, else how many settings it has.
+    /// found it by, else empty.
     fn shape_hint(&mut self, m: usize, fonts: &Fonts) {
         let module = &self.spec.modules[m];
         let why = match (&module.note, self.ranks.get(m).copied().flatten()) {
@@ -1315,9 +1318,9 @@ impl HubScreen {
             _ => None,
         };
         let s = &self.scale;
-        let hint = match (&module.note, why, module.settings.len()) {
-            (Some(note), ..) => Text::new(fonts, note, s, 12.5, Weight::MEDIUM, 0.0),
-            (None, Some(k), _) => fitted(
+        let hint = match (&module.note, why) {
+            (Some(note), _) => Text::new(fonts, note, s, 12.5, Weight::MEDIUM, 0.0),
+            (None, Some(k)) => fitted(
                 fonts,
                 &format!("Setting: {}", module.settings[k].label),
                 s,
@@ -1325,16 +1328,7 @@ impl HubScreen {
                 Weight::MEDIUM,
                 SLAB_W - 2.0 * SLAB_PAD,
             ),
-            (None, None, 0) => Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
-            (None, None, 1) => Text::new(fonts, "1 setting", s, 12.5, Weight::MEDIUM, 0.0),
-            (None, None, n) => Text::new(
-                fonts,
-                &format!("{n} settings"),
-                s,
-                12.5,
-                Weight::MEDIUM,
-                0.0,
-            ),
+            (None, None) => Text::new(fonts, "", s, 12.5, Weight::MEDIUM, 0.0),
         };
         let slab = &mut self.slabs[m];
         slab.hint = hint;
@@ -2306,6 +2300,7 @@ impl HubScreen {
                 settings: rows,
             };
             let mut screen = SettingsScreen::framed(self.scale, fonts, frame, vec![section]);
+            screen.set_grid(true, fonts);
             screen.set_reduce_motion(self.still);
             // (A click on a slider's value types one, as in the Options window.)
             screen.set_typed_values(true);
@@ -2354,6 +2349,7 @@ impl HubScreen {
         self.detail = p.map(|p| {
             let rows = Self::profile_rows(&self.spec, p, false);
             let mut screen = SettingsScreen::framed(self.scale, fonts, self.module_frame, rows);
+            screen.set_grid(true, fonts);
             screen.set_reduce_motion(self.still);
             screen
         });
@@ -3688,15 +3684,7 @@ impl HubScreen {
         shapes.glass_rect(s, r, CORNER, tint, 0.5 + 0.3 * lit);
         draw_focus_ring(shapes, s, r, CORNER, look.focus);
         let sw = self.switch_rect(m);
-        shapes.rounded(s, sw, 0.5 * sw.h, mix(TRACK_OFF, ACCENT, on));
-        let d = sw.h - 2.0 * KNOB_INSET;
-        let knob = Rect {
-            x: sw.x + KNOB_INSET + on * (sw.w - 2.0 * KNOB_INSET - d),
-            y: sw.y + KNOB_INSET,
-            w: d,
-            h: d,
-        };
-        shapes.rounded(s, knob, 0.5 * d, KNOB);
+        draw_grid_switch(shapes, s, sw, on);
         if let Some(symbols) = symbols {
             let at = Rect {
                 x: r.x + SLAB_PAD,
@@ -3708,27 +3696,30 @@ impl HubScreen {
             shapes.image_part(s, at, symbols, module.symbol.uv(), shown);
         }
         let Some(atlas) = atlas else { return };
+        let has_hint = slab.hint.line.width > 0.0;
         let name = Rect {
             x: r.x + SLAB_PAD,
-            y: r.y + NAME_Y,
+            y: r.y + if has_hint { NAME_Y } else { 86.0 },
             w: r.w - 2.0 * SLAB_PAD,
             h: 26.0,
         };
         slab.name.left_in(text, atlas, s, name, WHITE_TEXT);
-        let hint = Rect {
-            y: r.y + HINT_Y,
-            h: 20.0,
-            ..name
-        };
-        // (What keeps it hidden stands where the count of its settings does.)
-        let colour = if module.note.is_some() {
-            CONFLICT_TEXT
-        } else if slab.why.is_some() {
-            mix(SOFT, WHITE_TEXT, lit)
-        } else {
-            mix(FAINT, SOFT, lit)
-        };
-        slab.hint.left_in(text, atlas, s, hint, colour);
+        if has_hint {
+            let hint = Rect {
+                y: r.y + HINT_Y,
+                h: 20.0,
+                ..name
+            };
+            // (What keeps it hidden, or which setting the search matched.)
+            let colour = if module.note.is_some() {
+                CONFLICT_TEXT
+            } else if slab.why.is_some() {
+                mix(SOFT, WHITE_TEXT, lit)
+            } else {
+                mix(FAINT, SOFT, lit)
+            };
+            slab.hint.left_in(text, atlas, s, hint, colour);
+        }
     }
 
     /// The open module's live (or sample) picture in its well over its rows, scaled to
@@ -4817,8 +4808,8 @@ mod tests {
         // Opened by the pointer on the row; a click outside it closes it, and the
         // window's own buttons under that click take nothing. Unchanged, nothing is
         // picked.
-        let f = hub.module_frame;
-        let row = (f.x + 40.0, f.y + 2.0 * 68.0 + 30.0);
+        let r2 = hub.detail.as_ref().unwrap().row_rect(2);
+        let row = (r2.x + 40.0, r2.y + 0.5 * r2.h);
         assert_eq!(
             click(&mut hub, &fonts, row.0, row.1),
             Some(HubEvent::Turned)
@@ -4893,7 +4884,8 @@ mod tests {
         click(&mut hub, &fonts, row.0, row.1);
         assert_eq!(hub.close_picker(), Some(HubEvent::Turned));
         // Rows of other kinds open nothing.
-        click(&mut hub, &fonts, row.0, f.y + 68.0 + 30.0);
+        let r1 = hub.detail.as_ref().unwrap().row_rect(1);
+        click(&mut hub, &fonts, r1.x + 40.0, r1.y + 0.5 * r1.h);
         assert!(hub.picker().is_none());
     }
 
@@ -5653,5 +5645,30 @@ mod tests {
         assert_eq!(hub.open(), Some(0));
         assert_eq!(hub.detail_note(), None);
         assert_eq!(hub.module_rows().unwrap().focused(), Some(1));
+    }
+
+    #[test]
+    fn hub_cards_hide_setting_count_and_pages_use_options_grid_controls_and_typing() {
+        let (mut hub, fonts) = hub(&[2]);
+        // Main page cards no longer show an "x settings" hint line at rest.
+        assert_eq!(hub.slabs[0].hint.line.width, 0.0);
+        assert!(hub.settings().grid());
+        // Module settings page uses the Options grid look and typing-in descriptions.
+        hub.open_module(Some(0), &fonts);
+        hub.update(1.0);
+        let rows = hub.module_rows().unwrap();
+        assert!(rows.grid());
+        let r0 = rows.row_rect(0);
+        hub.pointer(Some((r0.x + 20.0, r0.y + 0.5 * r0.h)));
+        hub.update(0.03);
+        assert_eq!(hub.module_rows().unwrap().open_state(0).0, 0.0);
+        let mut partway = false;
+        for _ in 0..40 {
+            hub.update(0.005);
+            let (_, typed, total) = hub.module_rows().unwrap().open_state(0);
+            partway |= typed > 0.0 && typed < total as f32;
+        }
+        assert!(partway);
+        assert_eq!(hub.module_rows().unwrap().open_state(0).0, 1.0);
     }
 }

@@ -52,6 +52,78 @@ pub(crate) fn axis_aligned(pov: PointOfView) -> bool {
     pov.contains(&0)
 }
 
+/// Detects when a section's translucent quads all lie on a single non-overlapping plane
+/// (either a single `SIDE_FRONT` quad, or any number of coplanar axis-aligned fluid faces
+/// sharing the same `side` tag and plane coordinate). Returns that shared `side` tag so
+/// [`needs_sort_plane`] can skip redundant resorts while the camera stays on the same
+/// side of the plane.
+pub(crate) fn single_plane_side(centres: &[[f32; 3]], sides: &[u8]) -> Option<u8> {
+    let &first = sides.first()?;
+    if first == SIDE_BOTH {
+        return None;
+    }
+    if first == SIDE_FRONT {
+        return (sides.len() == 1).then_some(SIDE_FRONT);
+    }
+    if sides.iter().any(|&s| s != first) {
+        return None;
+    }
+    let axis = match (first - 2) >> 4 {
+        0 => 1, // UP (+Y)
+        1 | 2 => 2,
+        _ => 0,
+    };
+    let plane = centres[0][axis];
+    if centres.iter().all(|c| c[axis] == plane) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Which winding zone (`1`: front only, `0`: both, `-1`: back only) `block` lies in
+/// relative to an axis-aligned double-sided fluid plane `side >= 2` in `section`.
+#[inline]
+fn plane_zone(block: [i32; 3], section: SectionKey, side: u8) -> i8 {
+    if side == SIDE_FRONT {
+        return 1;
+    }
+    let tag = side - 2;
+    let slot = tag >> 4;
+    let b = i32::from(tag & 15);
+    let (axis, sign) = match slot {
+        0 => (1, 1),  // UP (+Y)
+        1 => (2, -1), // NORTH (-Z)
+        2 => (2, 1),  // SOUTH (+Z)
+        3 => (0, -1), // WEST (-X)
+        _ => (0, 1),  // EAST (+X)
+    };
+    let delta = (block[axis] - ((section[axis] << 4) + b)) * sign;
+    if delta > 1 {
+        1
+    } else if delta < -1 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Like [`needs_sort`], but skips sorting single-plane sections (such as flat ocean water)
+/// whenever the camera remains in the same winding zone relative to the plane.
+pub(crate) fn needs_sort_plane(
+    camera: [f64; 3],
+    section: SectionKey,
+    sorted_at: [i32; 3],
+    sorted_from: PointOfView,
+    single_plane: Option<u8>,
+) -> bool {
+    if let Some(side) = single_plane {
+        return plane_zone(camera.map(mth::floor), section, side)
+            != plane_zone(sorted_at, section, side);
+    }
+    needs_sort(camera, section, sorted_at, sorted_from)
+}
+
 /// Whether a section's quads are sorted again: its order was made for the camera in
 /// the block `sorted_at` with the point of view `sorted_from`, and the camera is at
 /// `camera` now. They are when the point of view is another, or when the camera is in

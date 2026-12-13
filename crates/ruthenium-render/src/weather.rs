@@ -433,6 +433,11 @@ impl WeatherRenderer {
         self.moment = Some(moment);
     }
 
+    /// Whether this frame has any rain or snow columns to draw.
+    pub fn is_active(&self) -> bool {
+        self.moment.is_some() && (!self.rain.is_empty() || !self.snow.is_empty())
+    }
+
     /// Draws the frame's rain, then its snow, into `pass`, which has a depth attachment:
     /// after the clouds. `matrix` and `world` are the word offsets of the frame's
     /// WORLD_MATRIX and WORLD records (its light map). A picture that has not arrived

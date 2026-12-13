@@ -192,26 +192,48 @@ struct Layer {
     known: [u64; 4],
 }
 
+/// Number of block Y layers sampled for one section (`y in -1..=16`).
+const Y_LAYERS: usize = 18;
+
 /// One section's biome colours as far as its mesh has asked for them. A mesher keeps one
 /// and clears it for every section.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TintScratch {
     spread: Spread,
     /// Where one biome is all there is: its colours by kind, blended.
     flat: [Option<u32>; 4],
-    /// The biomes of the columns of a layer of blocks, where biomes meet.
-    ids: Vec<(i32, Box<[u16; COLUMNS]>)>,
+    /// O(1) index into `ids_pool` for `y in -1..=16` (`u8::MAX` = not populated yet).
+    ids_slot: [u8; Y_LAYERS],
+    /// Number of entries in `ids_pool` in use for the current section.
+    ids_used: usize,
+    /// Recycled per-Y-layer biome arrays (never dropped on `clear()`).
+    ids_pool: Vec<[u16; COLUMNS]>,
     /// Which of its two colours a swamp's grass has in each column: 0 not known yet,
     /// 1 the light one, 2 the dark one.
     swamp: Vec<u8>,
     layers: Vec<Layer>,
 }
 
+impl Default for TintScratch {
+    fn default() -> TintScratch {
+        TintScratch {
+            spread: Spread::Unknown,
+            flat: [None; 4],
+            ids_slot: [u8::MAX; Y_LAYERS],
+            ids_used: 0,
+            ids_pool: Vec::new(),
+            swamp: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+}
+
 impl TintScratch {
     pub fn clear(&mut self) {
         self.spread = Spread::Unknown;
         self.flat = [None; 4];
-        self.ids.clear();
+        self.ids_slot = [u8::MAX; Y_LAYERS];
+        self.ids_used = 0;
         self.swamp.clear();
         self.layers.clear();
     }
@@ -220,6 +242,10 @@ impl TintScratch {
     /// then nothing needs the jitter.
     fn spread(&mut self, n: &Neighbourhood, radius: i32) -> Spread {
         if self.spread == Spread::Unknown {
+            if let Some(b) = n.uniform_biome(radius) {
+                self.spread = Spread::One(Some(b));
+                return self.spread;
+            }
             // A block's biome is one of the cells around it, from the one two blocks
             // before it. Tints are read from one below the section to one above it.
             let cells = |low: i32, high: i32| ((low - 2) >> 2)..=((high - 2) >> 2) + 1;
@@ -240,14 +266,22 @@ impl TintScratch {
 
     /// The biome of a block, given from the section's corner (`BiomeManager.getBiome`).
     fn biome(&mut self, n: &Neighbourhood, x: i32, y: i32, z: i32) -> Option<u16> {
-        let layer = match self.ids.iter().position(|(at, _)| *at == y) {
-            Some(i) => i,
-            None => {
-                self.ids.push((y, Box::new([UNKNOWN; COLUMNS])));
-                self.ids.len() - 1
+        let yi = (y + 1) as usize;
+        let slot = self.ids_slot[yi];
+        let layer = if slot != u8::MAX {
+            usize::from(slot)
+        } else {
+            let idx = self.ids_used;
+            self.ids_used += 1;
+            if idx == self.ids_pool.len() {
+                self.ids_pool.push([UNKNOWN; COLUMNS]);
+            } else {
+                self.ids_pool[idx].fill(UNKNOWN);
             }
+            self.ids_slot[yi] = idx as u8;
+            idx
         };
-        let id = &mut self.ids[layer].1[column(x, z)];
+        let id = &mut self.ids_pool[layer][column(x, z)];
         if *id == UNKNOWN {
             let origin = n.section().map(|s| s << 4);
             let cell = zoomed_cell(

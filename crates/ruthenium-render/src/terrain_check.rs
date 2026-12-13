@@ -1284,6 +1284,8 @@ pub(crate) struct TerrainCheck {
     /// The atlas with mip levels.
     mipped: TextureId,
     lightmap: TextureId,
+    lightmap_lut: [u8; 256 * 4],
+    use_lightmap_lut: bool,
     /// What each kind of frame must read between ([`Case::picture`], [`Lod`]), once one
     /// was drawn.
     pictures: Vec<Option<[Vec<u8>; 2]>>,
@@ -1354,6 +1356,11 @@ impl TerrainCheck {
         let light: Vec<u8> = (0..16)
             .flat_map(|sky| (0..16).flat_map(move |block| light_texel(block, sky)))
             .collect();
+        let lightmap_lut: [u8; 256 * 4] = light
+            .as_slice()
+            .try_into()
+            .expect("16x16 RGBA8 lightmap is 1024 bytes");
+        let use_lightmap_lut = gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
         let lightmap = textures.create_with(
             uploads,
             TextureDesc::rgba8(16, 16),
@@ -1377,6 +1384,8 @@ impl TerrainCheck {
             atlas,
             mipped,
             lightmap,
+            lightmap_lut,
+            use_lightmap_lut,
             pictures: vec![None; 2 * FOGS.len() + 1],
             report,
         })
@@ -1479,10 +1488,18 @@ impl TerrainCheck {
         if !gap(frame_data, 7) {
             return Ok(());
         }
-        let Some((sections, bytes)) = frame_data.alloc(ORIGINS.len() as u32 * SECTION.words(), 4)
+        let lut_words = if self.use_lightmap_lut { 256u32 } else { 0u32 };
+        let lut_bytes = lut_words as usize * 4;
+        let Some((alloc_first, all_bytes)) =
+            frame_data.alloc(lut_words + ORIGINS.len() as u32 * SECTION.words(), 4)
         else {
             return Ok(());
         };
+        let (lut_dst, bytes) = all_bytes.split_at_mut(lut_bytes);
+        if self.use_lightmap_lut {
+            lut_dst.copy_from_slice(&self.lightmap_lut);
+        }
+        let sections = alloc_first + lut_words;
         for (record, (origin, visibility)) in bytes
             .as_chunks_mut::<SECTION_BYTES>()
             .0

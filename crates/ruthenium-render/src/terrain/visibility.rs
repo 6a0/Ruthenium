@@ -300,6 +300,13 @@ pub(crate) struct Graph {
     touched: Vec<u32>,
     queue: VecDeque<u32>,
     reached: u32,
+    /// L1-resident 3D `visited` bitset over `(2*grid_vd + 1)^2 * count` centred on
+    /// `grid_origin` so `reached_along` ray steps check visibility in O(1) without
+    /// probing `self.slots`.
+    grid_origin: (i32, i32),
+    grid_vd: i32,
+    grid_side: usize,
+    grid_bits: Vec<u64>,
 }
 
 impl std::fmt::Debug for Graph {
@@ -337,6 +344,58 @@ impl Graph {
             touched: Vec::new(),
             queue: VecDeque::new(),
             reached: 0,
+            grid_origin: (0, 0),
+            grid_vd: -1,
+            grid_side: 0,
+            grid_bits: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn grid_bit_index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        let vd = self.grid_vd;
+        if vd < 0 || !(0..self.count).contains(&y) {
+            return None;
+        }
+        let dx = x - self.grid_origin.0 + vd;
+        let dz = z - self.grid_origin.1 + vd;
+        let side = self.grid_side as i32;
+        if (0..side).contains(&dx) && (0..side).contains(&dz) {
+            Some(((dx as usize * self.grid_side) + dz as usize) * self.count as usize + y as usize)
+        } else {
+            None
+        }
+    }
+
+    fn reset_grid(&mut self, origin: (i32, i32), vd: i32) {
+        self.grid_origin = origin;
+        self.grid_vd = vd;
+        if vd < 0 || self.count <= 0 {
+            self.grid_side = 0;
+            self.grid_bits.clear();
+            return;
+        }
+        self.grid_side = (2 * vd + 1) as usize;
+        let bits = self.grid_side * self.grid_side * self.count as usize;
+        let words = bits.div_ceil(64);
+        self.grid_bits.clear();
+        self.grid_bits.resize(words, 0);
+    }
+
+    fn clear_grid_column(&mut self, x: i32, z: i32) {
+        let vd = self.grid_vd;
+        if vd < 0 || self.count <= 0 {
+            return;
+        }
+        let dx = x - self.grid_origin.0 + vd;
+        let dz = z - self.grid_origin.1 + vd;
+        let side = self.grid_side as i32;
+        if (0..side).contains(&dx) && (0..side).contains(&dz) {
+            let base = ((dx as usize * self.grid_side) + dz as usize) * self.count as usize;
+            for y in 0..self.count as usize {
+                let bit = base + y;
+                self.grid_bits[bit >> 6] &= !(1u64 << (bit & 63));
+            }
         }
     }
 
@@ -397,6 +456,7 @@ impl Graph {
             }
         }
         self.slots.remove(&column.at);
+        self.clear_grid_column(column.at.0, column.at.1);
         self.columns[slot as usize].live = false;
         self.columns[slot as usize].loaded = false;
         let first = slot as usize * self.count as usize;
@@ -559,6 +619,12 @@ impl Graph {
         n.pass = self.pass;
         n.sources = sources;
         n.directions = directions;
+        let count = self.count as u32;
+        let col = self.columns[(node / count) as usize].at;
+        let y = (node % count) as i32;
+        if let Some(bit) = self.grid_bit_index(col.0, y, col.1) {
+            self.grid_bits[bit >> 6] |= 1u64 << (bit & 63);
+        }
         self.queue.push_back(node);
         self.touched.push(node);
     }
@@ -583,6 +649,7 @@ impl Graph {
         self.queue.clear();
         let block = camera.position.map(|p| p.floor() as i32);
         let section = block.map(|b| b >> 4);
+        self.reset_grid((section[0], section[2]), camera.view_distance);
         let y = section[1] - self.lowest;
         if (0..self.count).contains(&y) {
             let slot = self.column(section[0], section[2]);
@@ -673,10 +740,15 @@ impl Graph {
                 break;
             }
             let at = point.map(|p| (p.floor() as i32) >> 4);
-            let reached = self.slots.get(&(at[0], at[2])).is_some_and(|slot| {
-                let y = at[1] - self.lowest;
-                (0..self.count).contains(&y) && self.visited(slot * self.count as u32 + y as u32)
-            });
+            let y = at[1] - self.lowest;
+            let reached = if let Some(bit) = self.grid_bit_index(at[0], y, at[2]) {
+                (self.grid_bits[bit >> 6] >> (bit & 63)) & 1 != 0
+            } else {
+                self.slots.get(&(at[0], at[2])).is_some_and(|slot| {
+                    (0..self.count).contains(&y)
+                        && self.visited(slot * self.count as u32 + y as u32)
+                })
+            };
             if !reached {
                 return false;
             }
@@ -699,9 +771,38 @@ impl Graph {
             let y = (node % count) as i32;
             let section = [column.at.0, self.lowest + y, column.at.1];
             let n = self.nodes[node as usize];
+            let mut allowed = if smart {
+                if n.sources != 0 && !n.known {
+                    continue;
+                }
+                let mut mask = if n.sources == 0 {
+                    0b11_1111u8
+                } else {
+                    let mut m = 0u8;
+                    let mut srcs = n.sources;
+                    while srcs != 0 {
+                        let s = srcs.trailing_zeros() as usize;
+                        srcs &= srcs - 1;
+                        m |= n.connectivity.0[s ^ 1];
+                    }
+                    m
+                };
+                // Never turn back in a direction opposite to one already travelled.
+                let opp = ((n.directions & 0b01_0101) << 1) | ((n.directions & 0b10_1010) >> 1);
+                mask &= !opp;
+                if mask == 0 {
+                    continue;
+                }
+                mask
+            } else {
+                0b11_1111u8
+            };
             let mut from_centre = None;
             let distant = (0..3).any(|a| (section[a] - origin[a]).abs() > NEAR_SECTIONS);
-            for (d, step) in STEPS.iter().enumerate() {
+            while allowed != 0 {
+                let d = allowed.trailing_zeros() as usize;
+                allowed &= allowed - 1;
+                let step = STEPS[d];
                 let to = [
                     section[0] + step[0],
                     section[1] + step[1],
@@ -715,16 +816,6 @@ impl Graph {
                     continue;
                 }
                 if smart {
-                    if n.directions >> (d ^ 1) & 1 != 0 {
-                        continue;
-                    }
-                    if n.sources != 0
-                        && !(n.known
-                            && (0..6)
-                                .any(|s| n.sources >> s & 1 != 0 && n.connectivity.sees(s ^ 1, d)))
-                    {
-                        continue;
-                    }
                     // A low corner can look straight into the floor of a
                     // ravine while the camera sees the section beyond it.
                     // Try the centre only after a miss, at most once per node.

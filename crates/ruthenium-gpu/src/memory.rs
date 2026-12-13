@@ -111,15 +111,149 @@ fn ranked_types(
     (out, n)
 }
 
-/// One `VkDeviceMemory`, mapped for its whole size if it is host-visible.
+/// One `VkDeviceMemory`, mapped for its whole size if it is host-visible, or a
+/// sub-allocated slice inside a shared small-image slab (`slab: Some(slab_id)`).
 #[derive(Debug)]
 pub(crate) struct Allocation {
     pub memory: vk::DeviceMemory,
+    /// Byte offset inside `memory` (`0` for dedicated allocations).
+    pub offset: u64,
     /// Start of the mapping, or null.
     pub mapped: *mut u8,
     /// Its size and use, counted in [`Gpu::memory_report`].
     size: u64,
     usage: MemoryUse,
+    /// Slab index inside [`ImageSlabPool`], or `None` for a dedicated `vkAllocateMemory`.
+    slab: Option<u32>,
+}
+
+/// Shared 1 MiB device-local slabs for small sampled images (`<= 256 KiB`), reducing
+/// `vkAllocateMemory` count and per-allocation driver alignment padding without affecting
+/// large atlases or render targets.
+const SLAB_BYTES: u64 = 1 << 20;
+const SLAB_MAX_IMAGE: u64 = 256 << 10;
+const SLAB_MAX_ALIGN: u64 = 64 << 10;
+
+#[derive(Debug)]
+struct ImageSlab {
+    memory: vk::DeviceMemory,
+    memory_type: u32,
+    size: u64,
+    live: u32,
+    /// Disjoint free intervals `(offset, length)`, sorted by `offset`.
+    free: Vec<(u64, u64)>,
+}
+
+impl ImageSlab {
+    fn new(memory: vk::DeviceMemory, memory_type: u32, size: u64) -> ImageSlab {
+        ImageSlab {
+            memory,
+            memory_type,
+            size,
+            live: 0,
+            free: vec![(0, size)],
+        }
+    }
+
+    fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        let align = align.max(1);
+        for i in 0..self.free.len() {
+            let (start, len) = self.free[i];
+            let aligned = start.next_multiple_of(align);
+            let pad = aligned.checked_sub(start)?;
+            if pad + size <= len {
+                let end = start + len;
+                let after = aligned + size;
+                if pad == 0 && after == end {
+                    self.free.remove(i);
+                } else if pad == 0 {
+                    self.free[i] = (after, end - after);
+                } else if after == end {
+                    self.free[i] = (start, pad);
+                } else {
+                    self.free[i] = (start, pad);
+                    self.free.insert(i + 1, (after, end - after));
+                }
+                self.live += 1;
+                return Some(aligned);
+            }
+        }
+        None
+    }
+
+    fn free_range(&mut self, offset: u64, size: u64) {
+        self.live -= 1;
+        let idx = self.free.partition_point(|&(start, _)| start < offset);
+        self.free.insert(idx, (offset, size));
+        // Coalesce with next interval.
+        if idx + 1 < self.free.len() && self.free[idx].0 + self.free[idx].1 == self.free[idx + 1].0
+        {
+            let next_len = self.free.remove(idx + 1).1;
+            self.free[idx].1 += next_len;
+        }
+        // Coalesce with previous interval.
+        if idx > 0 && self.free[idx - 1].0 + self.free[idx - 1].1 == self.free[idx].0 {
+            let cur_len = self.free.remove(idx).1;
+            self.free[idx - 1].1 += cur_len;
+        }
+    }
+}
+
+/// Pool of shared device-local slabs for small sampled `VkImage`s.
+#[derive(Debug, Default)]
+pub(crate) struct ImageSlabPool {
+    slabs: Vec<Option<ImageSlab>>,
+}
+
+impl ImageSlabPool {
+    fn try_alloc(&mut self, type_bits: u32, size: u64, align: u64) -> Option<(u32, vk::DeviceMemory, u64)> {
+        for (i, slot) in self.slabs.iter_mut().enumerate() {
+            let Some(slab) = slot.as_mut() else {
+                continue;
+            };
+            if (type_bits & (1u32 << slab.memory_type)) == 0 {
+                continue;
+            }
+            if let Some(offset) = slab.alloc(size, align) {
+                return Some((i as u32, slab.memory, offset));
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, slab: ImageSlab) -> u32 {
+        if let Some(pos) = self.slabs.iter().position(Option::is_none) {
+            self.slabs[pos] = Some(slab);
+            pos as u32
+        } else {
+            let id = self.slabs.len() as u32;
+            self.slabs.push(Some(slab));
+            id
+        }
+    }
+
+    /// Returns the slab's `(memory, size)` when its last live image is freed so empty slabs
+    /// return their memory immediately.
+    fn free(&mut self, slab_id: u32, offset: u64, size: u64) -> Option<(vk::DeviceMemory, u64)> {
+        let slab = self.slabs[slab_id as usize].as_mut().expect("live slab");
+        slab.free_range(offset, size);
+        if slab.live > 0 {
+            return None;
+        }
+        let s = self.slabs[slab_id as usize].take().expect("checked");
+        Some((s.memory, s.size))
+    }
+
+    pub(crate) fn drain_all(&mut self) -> Vec<(vk::DeviceMemory, u64)> {
+        let mut out = Vec::new();
+        for slot in &mut self.slabs {
+            if let Some(s) = slot.take() {
+                debug_assert_eq!(s.live, 0, "image slab still had {} live images", s.live);
+                out.push((s.memory, s.size));
+            }
+        }
+        out
+    }
 }
 
 /// One memory heap of the device.
@@ -288,9 +422,11 @@ impl Gpu {
             };
             return Ok(Allocation {
                 memory,
+                offset: 0,
                 mapped,
                 size: req.size,
                 usage,
+                slab: None,
             });
         }
         Err(Error::Vk {
@@ -299,9 +435,123 @@ impl Gpu {
         })
     }
 
+    /// Allocates GPU-only memory for a small sampled image from a shared 2 MiB slab when
+    /// it fits, falling back to a dedicated allocation for large images.
+    pub(crate) fn allocate_sampled_image(
+        &self,
+        req: &vk::MemoryRequirements,
+        image: vk::Image,
+    ) -> Result<Allocation, Error> {
+        if req.size == 0 || req.size > SLAB_MAX_IMAGE || req.alignment > SLAB_MAX_ALIGN {
+            return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
+        }
+        let align = req.alignment.max(1);
+        {
+            let mut pool = self
+                .image_slabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((slab_id, memory, offset)) = pool.try_alloc(req.memory_type_bits, req.size, align) {
+                return Ok(Allocation {
+                    memory,
+                    offset,
+                    mapped: std::ptr::null_mut(),
+                    size: req.size,
+                    usage: MemoryUse::GpuOnly,
+                    slab: Some(slab_id),
+                });
+            }
+        }
+        // No existing slab has room: allocate a fresh 2 MiB slab on the preferred memory type.
+        let limit = self.caps().max_memory_allocations;
+        if self.allocations.fetch_add(1, Ordering::Relaxed) >= limit {
+            self.allocations.fetch_sub(1, Ordering::Relaxed);
+            return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
+        }
+        let (types, n) =
+            ranked_types(&self.memory_properties, req.memory_type_bits, MemoryUse::GpuOnly);
+        let mut created = None;
+        for &type_index in &types[..n] {
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(SLAB_BYTES)
+                .memory_type_index(type_index);
+            // SAFETY: valid plain allocation; freed when slab empties or Gpu drops.
+            match unsafe { self.device.allocate_memory(&info, None) } {
+                Ok(memory) => {
+                    created = Some((memory, type_index));
+                    break;
+                }
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) => {
+                    continue;
+                }
+                Err(e) => {
+                    self.allocations.fetch_sub(1, Ordering::Relaxed);
+                    return Err(Error::Vk {
+                        call: "vkAllocateMemory",
+                        result: e,
+                    });
+                }
+            }
+        }
+        let Some((memory, type_index)) = created else {
+            self.allocations.fetch_sub(1, Ordering::Relaxed);
+            return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
+        };
+        self.allocated[MemoryUse::GpuOnly.index()].fetch_add(SLAB_BYTES, Ordering::Relaxed);
+        let mut slab = ImageSlab::new(memory, type_index, SLAB_BYTES);
+        let offset = slab
+            .alloc(req.size, align)
+            .expect("fresh 1 MiB slab fits <= 256 KiB image");
+        let slab_id = self
+            .image_slabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(slab);
+        Ok(Allocation {
+            memory,
+            offset,
+            mapped: std::ptr::null_mut(),
+            size: req.size,
+            usage: MemoryUse::GpuOnly,
+            slab: Some(slab_id),
+        })
+    }
+
+    /// Frees any cached empty image slabs before destroying the logical device.
+    ///
+    /// # Safety
+    /// Every image created from this device has already been destroyed.
+    pub(crate) unsafe fn destroy_image_slabs(&self) {
+        let drained = self
+            .image_slabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain_all();
+        for (memory, size) in drained {
+            // SAFETY: caller guarantees no live images remain.
+            unsafe { self.device.free_memory(memory, None) };
+            self.allocations.fetch_sub(1, Ordering::Relaxed);
+            self.allocated[MemoryUse::GpuOnly.index()].fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+
     /// # Safety
     /// The GPU no longer uses the memory, and the object bound to it is destroyed.
     pub(crate) unsafe fn free(&self, a: Allocation) {
+        if let Some(slab_id) = a.slab {
+            let released = self
+                .image_slabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .free(slab_id, a.offset, a.size);
+            if let Some((memory, size)) = released {
+                // SAFETY: slab has zero live images; GPU no longer uses any of them.
+                unsafe { self.device.free_memory(memory, None) };
+                self.allocations.fetch_sub(1, Ordering::Relaxed);
+                self.allocated[MemoryUse::GpuOnly.index()].fetch_sub(size, Ordering::Relaxed);
+            }
+            return;
+        }
         // SAFETY: guaranteed by the caller; freeing also unmaps.
         unsafe { self.device.free_memory(a.memory, None) };
         self.allocations.fetch_sub(1, Ordering::Relaxed);
@@ -383,7 +633,8 @@ pub(crate) struct Image {
 }
 
 impl Image {
-    /// A 2D image that copies write and shaders sample, in GPU-only memory.
+    /// A 2D image that copies write and shaders sample, in GPU-only memory (sub-allocated
+    /// from shared 2 MiB slabs when small).
     pub(crate) fn new_sampled(
         gpu: &Gpu,
         format: vk::Format,
@@ -394,7 +645,7 @@ impl Image {
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::TRANSFER_SRC;
-        Image::new_2d(gpu, format, extent, mip_levels, usage)
+        Image::new_2d_with(gpu, format, extent, mip_levels, usage, true)
     }
 
     /// A 2D image with `usage`, in GPU-only memory, with a view of every mip level (of
@@ -405,6 +656,17 @@ impl Image {
         extent: vk::Extent2D,
         mip_levels: u32,
         usage: vk::ImageUsageFlags,
+    ) -> Result<Image, Error> {
+        Image::new_2d_with(gpu, format, extent, mip_levels, usage, false)
+    }
+
+    fn new_2d_with(
+        gpu: &Gpu,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        mip_levels: u32,
+        usage: vk::ImageUsageFlags,
+        suballoc: bool,
     ) -> Result<Image, Error> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -422,7 +684,12 @@ impl Image {
         let raw = unsafe { d.create_image(&info, None) }.ctx("vkCreateImage")?;
         // SAFETY: live image.
         let req = unsafe { d.get_image_memory_requirements(raw) };
-        let memory = match gpu.allocate(&req, MemoryUse::GpuOnly, Dedicated::Image(raw)) {
+        let alloc_result = if suballoc {
+            gpu.allocate_sampled_image(&req, raw)
+        } else {
+            gpu.allocate(&req, MemoryUse::GpuOnly, Dedicated::Image(raw))
+        };
+        let memory = match alloc_result {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: unused.
@@ -448,7 +715,7 @@ impl Image {
             });
         // SAFETY: fresh memory of a type the image accepts; the view matches the image.
         let view = unsafe {
-            d.bind_image_memory(raw, memory.memory, 0)
+            d.bind_image_memory(raw, memory.memory, memory.offset)
                 .ctx("vkBindImageMemory")
                 .and_then(|()| {
                     d.create_image_view(&view_info, None)
@@ -566,5 +833,25 @@ mod tests {
             F::DEVICE_LOCAL,
         ]);
         assert_eq!(ranked(&p, !0, MemoryUse::GpuOnly), vec![2]);
+    }
+
+    #[test]
+    fn image_slab_honours_alignment_and_coalesces_on_free() {
+        let mut slab = ImageSlab::new(vk::DeviceMemory::null(), 1, 65536);
+        let a = slab.alloc(4096, 4096).unwrap();
+        assert_eq!(a, 0);
+        let b = slab.alloc(1024, 256).unwrap();
+        assert_eq!(b, 4096);
+        let c = slab.alloc(4096, 4096).unwrap();
+        assert_eq!(c, 8192);
+        // Padding gap [5120..8192) is preserved and reusable.
+        let d = slab.alloc(2048, 1024).unwrap();
+        assert_eq!(d, 5120);
+        slab.free_range(b, 1024);
+        slab.free_range(d, 2048);
+        slab.free_range(c, 4096);
+        slab.free_range(a, 4096);
+        assert_eq!(slab.live, 0);
+        assert_eq!(slab.free, vec![(0, 65536)]);
     }
 }

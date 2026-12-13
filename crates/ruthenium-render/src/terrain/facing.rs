@@ -30,7 +30,7 @@ const MARGIN: f32 = 1.0 / 256.0;
 /// How a mesh's solid and cutout quads are grouped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facings {
-    /// Quads of each group ([`SLOTS`]) of the solid layer, then of the cutout layer.
+    /// Quads of each group ([`SLOTS`]) of the solid and cutout layers.
     pub solid: [u32; 7],
     pub cutout: [u32; 7],
     /// For each direction (by ordinal), in blocks from the section's corner along its

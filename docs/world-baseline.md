@@ -708,6 +708,21 @@ What is left is close to what the pixels cost: the slabs cover a seventh of the 
 
 At render distance 12 on 2026-12-12 the process held 215 to 260 MiB in every bench scene on the Intel GPU and 370 to 470 MiB on the NVIDIA one, whose driver's share is the difference; vanilla 26.3 held 4.4 GiB in the same scenes (3.7 GiB of heap committed, 550 to 680 MiB of it in use). Leaving a local server and joining it again fourteen times, ten seconds apart, the resident set at each leave was 343, 365, 384, 392, 395, 393, 392, 396, 396, 394, 415, 414, 413 and 412 MiB: it levels off.
 
+### December 2026 renderer optimisation pass
+
+Single 20 s `--frame-parts on` runs at 1920 × 1080 with no video encoding session (`cache/bench/results/final-nv` and `cache/bench/results/final-intel`, 2026-12-13), after distance-banded terrain MDI by default, steady-frame visibility/command caching, greedy flat-water merging, double-sided fluid deduplication, opaque/mixed-fast model pipelines and MDI, humanoid limb pose caching, CPU-prefetched lightmaps, visible-only block-atlas animations, tile-coalesced vignette, depth-range viewport partitioning for hand/HUD, single-pass 17-tap backdrop blur, paletted chunk storage, small-image slab sub-allocation, and off-thread page pool alloc/free:
+
+| Scene | RTX 4060 FPS (1% low) | NV work / GPU p50 ms | Intel UHD FPS (1% low) | Intel work / GPU p50 ms |
+|---|---:|---:|---:|---:|
+| base | 2761 (1712) | 0.204 / 0.132 | 273 (212) | 0.751 / 2.606 |
+| blocks | 1312 (937) | 0.471 / 0.239 | 207 (185) | 1.119 / 3.376 |
+| crowd | 692 (534) | 0.908 / 0.461 | 137 (126) | 1.786 / 5.127 |
+| lobby | 2470 (1573) | 0.249 / 0.125 | 274 (202) | 0.737 / 2.685 |
+| fly | 2197 (1276) | 0.162 / 0.237 | 165 (117) | 0.744 / 4.927 |
+| dig | 6100 (2744) | 0.042 / 0.095 | 310 (185) | 0.307 / 2.383 |
+
+Remaining hotspots in these runs: on the RTX 4060, `crowd` (`gather_players` 0.329 ms, `draw_models` 0.319 ms) and `blocks` (`draw_models` 0.172 ms, `gather_block_entities` 0.136 ms) are main-thread bound; on the Intel UHD, `fly` (`draw_terrain` 3.93 ms, `draw_translucent` 0.91 ms, 855 MiB buffer copies) and `crowd` (`draw_models` 2.53 ms, `draw_terrain` 1.96 ms, `draw_names` 0.32 ms) remain GPU-bound. In both sets, `draw_translucent` CPU time roughly doubled after greedy water merging introduced per-section merged/unmerged pipeline switches and kept direct draws when occlusion hiding is off (`fly`: 633 calls / 633 binds).
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).

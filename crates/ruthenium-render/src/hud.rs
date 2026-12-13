@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ruthenium_assets::atlas::Atlas;
 use ruthenium_gpu::{
-    Arrival, FrameData, Pass, SamplerId, TextureDesc, TextureId, TextureTable, UploadRing, vk,
+    Arrival, FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing, vk,
 };
 use ruthenium_protocol::text::{BoundKeys, WithKeys};
 use ruthenium_sim::hud::OFF_HAND;
@@ -19,7 +19,7 @@ use ruthenium_ui::hud::{
     ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudLayout, HudMemory, HudOptions,
     HudSprites, HudView,
 };
-use ruthenium_ui::{GuiScale, Quad, Sprites};
+use ruthenium_ui::{GuiScale, NO_TEXTURE, Quad, Sprites};
 
 use crate::block_entity::avatar::InventoryPreview;
 use crate::block_entity::renderer::{BlockEntityRenderer, GuiBanner, GuiItems, GuiPlayer};
@@ -125,9 +125,10 @@ fn vignette_tile_maxima(image: &SkyImage) -> [u8; VIGNETTE_GRID * VIGNETTE_GRID]
     tiles
 }
 
-/// Emits either 0 quads (fully no-op), up to 4 border quads around the largest empty
-/// interior rectangle (when that skips at least 25% of the screen), or 1 full-screen quad
-/// (avoiding internal strip seams when most of the screen is darkened).
+/// Emits coalesced axis-aligned quads covering exactly the active vignette tiles
+/// (`tile_max * darkness > VIGNETTE_DISCARD_PRODUCT`), merging adjacent active runs
+/// horizontally and identical row run patterns vertically. Skips all zero-effect interior
+/// tiles without needing a per-fragment `discard`.
 fn build_vignette_quads(
     tiles: &[u8; VIGNETTE_GRID * VIGNETTE_GRID],
     width: f32,
@@ -141,71 +142,55 @@ fn build_vignette_quads(
     if darkness == 0 {
         return;
     }
-    let mut heights = [0usize; VIGNETTE_GRID];
-    let mut best_area = 0usize;
-    let mut best = [0usize; 4]; // x0, y0, x1, y1 in grid cells
+    let inv = 1.0 / VIGNETTE_GRID as f32;
+    let quad = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        let (u0, v0, u1, v1) = (
+            x0 as f32 * inv,
+            y0 as f32 * inv,
+            x1 as f32 * inv,
+            y1 as f32 * inv,
+        );
+        Quad {
+            rect: [width * u0, height * v0, width * u1, height * v1],
+            uv: [u0, v0, u1, v1],
+            color: colour,
+            texture,
+            slant: [0.0; 2],
+        }
+    };
+    let mut prev_runs: Vec<(usize, usize)> = Vec::new();
+    let mut cur_runs: Vec<(usize, usize)> = Vec::new();
+    let mut band_y0 = 0usize;
     for gy in 0..VIGNETTE_GRID {
         let row = gy * VIGNETTE_GRID;
-        for gx in 0..VIGNETTE_GRID {
+        cur_runs.clear();
+        let mut gx = 0;
+        while gx < VIGNETTE_GRID {
             if u32::from(tiles[row + gx]) * darkness <= VIGNETTE_DISCARD_PRODUCT {
-                heights[gx] += 1;
-            } else {
-                heights[gx] = 0;
-            }
-        }
-        // Largest empty rectangle ending on row `gy`.
-        for x0 in 0..VIGNETTE_GRID {
-            let mut h = heights[x0];
-            if h == 0 {
+                gx += 1;
                 continue;
             }
-            for x1 in x0..VIGNETTE_GRID {
-                h = h.min(heights[x1]);
-                if h == 0 {
-                    break;
-                }
-                let area = (x1 - x0 + 1) * h;
-                if area > best_area {
-                    best_area = area;
-                    best = [x0, gy + 1 - h, x1 + 1, gy + 1];
-                }
+            let start = gx;
+            gx += 1;
+            while gx < VIGNETTE_GRID
+                && u32::from(tiles[row + gx]) * darkness > VIGNETTE_DISCARD_PRODUCT
+            {
+                gx += 1;
             }
+            cur_runs.push((start, gx));
+        }
+        if gy > 0 && cur_runs != prev_runs {
+            for &(x0, x1) in &prev_runs {
+                out.push(quad(x0, band_y0, x1, gy));
+            }
+            band_y0 = gy;
+            std::mem::swap(&mut prev_runs, &mut cur_runs);
+        } else if gy == 0 {
+            std::mem::swap(&mut prev_runs, &mut cur_runs);
         }
     }
-    let total = VIGNETTE_GRID * VIGNETTE_GRID;
-    if best_area == total {
-        return;
-    }
-    let quad = |u0: f32, v0: f32, u1: f32, v1: f32| Quad {
-        rect: [width * u0, height * v0, width * u1, height * v1],
-        uv: [u0, v0, u1, v1],
-        color: colour,
-        texture,
-        slant: [0.0; 2],
-    };
-    if best_area * 4 < total {
-        out.push(quad(0.0, 0.0, 1.0, 1.0));
-        return;
-    }
-    let inv = 1.0 / VIGNETTE_GRID as f32;
-    let [x0, y0, x1, y1] = best;
-    let (u0, v0, u1, v1) = (
-        x0 as f32 * inv,
-        y0 as f32 * inv,
-        x1 as f32 * inv,
-        y1 as f32 * inv,
-    );
-    if y0 > 0 {
-        out.push(quad(0.0, 0.0, 1.0, v0));
-    }
-    if y1 < VIGNETTE_GRID {
-        out.push(quad(0.0, v1, 1.0, 1.0));
-    }
-    if x0 > 0 {
-        out.push(quad(0.0, v0, u0, v1));
-    }
-    if x1 < VIGNETTE_GRID {
-        out.push(quad(u1, v0, 1.0, v1));
+    for &(x0, x1) in &prev_runs {
+        out.push(quad(x0, band_y0, x1, VIGNETTE_GRID));
     }
 }
 
@@ -557,7 +542,7 @@ mod tests {
         let mut rgba = vec![0u8; 256 * 256 * 4];
         for y in 0..256 {
             for x in 0..256 {
-                let border = x < 16 || x >= 240 || y < 16 || y >= 240;
+                let border = !(16..240).contains(&x) || !(16..240).contains(&y);
                 if border {
                     let at = (y * 256 + x) * 4;
                     rgba[at] = 128;
@@ -1832,32 +1817,91 @@ impl Hud {
                 return;
             };
             gui::write_quads(quads, bytes);
-            let mut push = [0u8; 16];
-            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-            push[8..12].copy_from_slice(&scale.to_ne_bytes());
-            push[12..16].copy_from_slice(&first.to_ne_bytes());
-            // SAFETY: the pipelines are those of passes with a depth attachment, their
-            // push constants are laid out as gui.vert declares them, and the quads were
-            // just written; their textures (the GUI atlas, the glyphs' pages) have
-            // arrived.
-            unsafe { pass.draw(pipeline.index(), &push, 6, quads.len() as u32) };
+            if pipeline == PipelineId::WorldGui {
+                // Split into contiguous flat (untextured/shape) and uniform-texture runs
+                // so HUD quads avoid gui.frag's nonuniformEXT waterfall loop and extra
+                // varyings while preserving exact draw order.
+                let mut i = 0;
+                while i < quads.len() {
+                    let is_flat = quads[i].texture == NO_TEXTURE || quads[i].is_shape();
+                    if is_flat {
+                        let start = i;
+                        i += 1;
+                        while i < quads.len()
+                            && (quads[i].texture == NO_TEXTURE || quads[i].is_shape())
+                        {
+                            i += 1;
+                        }
+                        let mut push = [0u8; 16];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
+                        // SAFETY: as below; every quad in this run is untextured or a shape.
+                        unsafe {
+                            pass.draw(
+                                PipelineId::WorldGuiFlat.index(),
+                                &push,
+                                6,
+                                (i - start) as u32,
+                            )
+                        };
+                    } else {
+                        let tex = quads[i].texture;
+                        let start = i;
+                        i += 1;
+                        while i < quads.len() && quads[i].texture == tex && !quads[i].is_shape() {
+                            i += 1;
+                        }
+                        let mut push = [0u8; 20];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
+                        push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                        // SAFETY: as below; every quad in this run shares `tex` with NearestClamp.
+                        unsafe {
+                            pass.draw(
+                                PipelineId::WorldGuiUniform.index(),
+                                &push,
+                                6,
+                                (i - start) as u32,
+                            )
+                        };
+                    }
+                }
+            } else {
+                let mut push = [0u8; 16];
+                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                push[12..16].copy_from_slice(&first.to_ne_bytes());
+                // SAFETY: the pipelines are those of passes with a depth attachment, their
+                // push constants are laid out as gui.vert declares them, and the quads were
+                // just written; their textures (the GUI atlas, the glyphs' pages) have
+                // arrived.
+                unsafe { pass.draw(pipeline.index(), &push, 6, quads.len() as u32) };
+            }
             drawn += quads.len() as u32;
         };
         let mut screen_glyphs = 0;
         if part != HudPart::Screen {
             // Under everything else of the HUD: its picture is smooth, and darkens what is
-            // behind it. Only active border tiles are drawn so the zero interior is skipped.
+            // behind it. Only active border strips are drawn so zero interior tiles are skipped.
             if self.vignette_active && !self.vignette_quads.is_empty() {
                 let count = self.vignette_quads.len() as u32;
+                let first_q = self.vignette_quads[0];
+                let darkness = (first_q.color & 0xFF) as f32 / 255.0;
                 if let Some((first, bytes)) = frame_data.alloc(count, gui::QUAD_BYTES) {
-                    gui::write_quads_with(&self.vignette_quads, SamplerId::LinearRepeat, bytes);
-                    let mut push = [0u8; 16];
+                    gui::write_quads(&self.vignette_quads, bytes);
+                    let mut push = [0u8; 24];
                     push[0..4].copy_from_slice(&size[0].to_ne_bytes());
                     push[4..8].copy_from_slice(&size[1].to_ne_bytes());
                     push[8..12].copy_from_slice(&scale.to_ne_bytes());
                     push[12..16].copy_from_slice(&first.to_ne_bytes());
-                    // SAFETY: as the quads below; its picture has arrived.
+                    push[16..20].copy_from_slice(&first_q.texture.to_ne_bytes());
+                    push[20..24].copy_from_slice(&darkness.to_ne_bytes());
+                    // SAFETY: vignette.vert/frag push constants match and the texture has arrived.
                     unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, count) };
                 }
             }

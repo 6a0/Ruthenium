@@ -275,6 +275,9 @@ struct BufferCopies {
     /// Source (the ring or the worker staging buffer) and destination of each region.
     ends: Vec<(vk::Buffer, vk::Buffer)>,
     regions: Vec<vk::BufferCopy>,
+    /// Reusable scratch for grouping interleaved `(src, dst)` copies into one command.
+    order: Vec<usize>,
+    grouped: Vec<vk::BufferCopy>,
     bytes: u64,
 }
 
@@ -283,6 +286,8 @@ impl BufferCopies {
         BufferCopies {
             ends: Vec::with_capacity(MAX_BUFFER_COPIES),
             regions: Vec::with_capacity(MAX_BUFFER_COPIES),
+            order: Vec::new(),
+            grouped: Vec::new(),
             bytes: 0,
         }
     }
@@ -320,12 +325,38 @@ impl BufferCopies {
     }
 
     /// # Safety
-    /// `cmd` is recording; every source and destination is alive.
-    unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
-        for_runs(&self.ends, |(src, dst), range| {
+    /// `cmd` is recording; every source and destination is alive, and destination ranges
+    /// in a batch are disjoint so copies sharing `(src, dst)` may be coalesced.
+    unsafe fn record(&mut self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.ends.len() <= 2 {
+            for_runs(&self.ends, |(src, dst), range| {
+                // SAFETY: guaranteed by the caller.
+                unsafe { d.cmd_copy_buffer(cmd, src, dst, &self.regions[range]) };
+            });
+            return;
+        }
+        // Check if already a single run (common case: zero extra work).
+        let first = self.ends[0];
+        if self.ends.iter().all(|&e| e == first) {
             // SAFETY: guaranteed by the caller.
-            unsafe { d.cmd_copy_buffer(cmd, src, dst, &self.regions[range]) };
-        });
+            unsafe { d.cmd_copy_buffer(cmd, first.0, first.1, &self.regions) };
+            return;
+        }
+        self.order.clear();
+        self.order.extend(0..self.ends.len());
+        let ends = &self.ends;
+        self.order.sort_unstable_by_key(|&i| ends[i]);
+        let mut i = 0;
+        while i < self.order.len() {
+            let (src, dst) = self.ends[self.order[i]];
+            self.grouped.clear();
+            while i < self.order.len() && self.ends[self.order[i]] == (src, dst) {
+                self.grouped.push(self.regions[self.order[i]]);
+                i += 1;
+            }
+            // SAFETY: guaranteed by the caller.
+            unsafe { d.cmd_copy_buffer(cmd, src, dst, &self.grouped) };
+        }
     }
 }
 

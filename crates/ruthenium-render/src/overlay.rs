@@ -63,6 +63,12 @@ pub struct Overlay {
     filled: usize,
     lines: [String; LINES],
     rects: Vec<Rect>,
+    /// Number of cached static rects (panel + text) at the front of `rects`.
+    text_rects_len: usize,
+    /// Top Y coordinate of the frame-time graph, paired with the cached text prefix.
+    graph_top: f32,
+    /// True whenever any text line changed and the static prefix needs rebuilding.
+    text_dirty: bool,
 }
 
 impl Default for Overlay {
@@ -80,6 +86,9 @@ impl Overlay {
             filled: 0,
             lines: std::array::from_fn(|_| String::with_capacity(64)),
             rects: Vec::with_capacity(4096),
+            text_rects_len: 0,
+            graph_top: MARGIN + PADDING + LINES as f32 * LINE_HEIGHT + PADDING,
+            text_dirty: true,
         }
     }
 
@@ -103,6 +112,7 @@ impl Overlay {
         let line = &mut self.lines[i];
         line.clear();
         let _ = write(line);
+        self.text_dirty = true;
     }
 
     /// Writes the standard lines from one second's statistics.
@@ -138,59 +148,66 @@ impl Overlay {
 
     /// The overlay's rectangles for a `width` × `height` target, back to front.
     pub fn build(&mut self, width: u32, height: u32) -> &[Rect] {
-        self.rects.clear();
         if !self.visible || width == 0 || height == 0 {
-            return &self.rects;
+            return &[];
         }
-        let text_columns = self
-            .lines
-            .iter()
-            .map(|l| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        let inner_w = (text_columns as f32 * GLYPH_ADVANCE).max(GRAPH_FRAMES as f32);
-        let inner_h = LINES as f32 * LINE_HEIGHT + PADDING + GRAPH_HEIGHT;
-        self.rects.push(rect(
-            MARGIN,
-            MARGIN,
-            inner_w + 2.0 * PADDING,
-            inner_h + 2.0 * PADDING,
-            PANEL,
-        ));
         let x0 = MARGIN + PADDING;
-        let mut y = MARGIN + PADDING;
-        for i in 0..LINES {
-            let mut x = x0;
-            for c in self.lines[i].chars() {
-                let bits = glyph(c);
-                for row in 0..5 {
-                    // Runs of lit pixels in a row become one rectangle.
-                    let mut col = 0;
-                    while col < 3 {
-                        if bits & (1 << (row * 3 + col)) == 0 {
-                            col += 1;
-                            continue;
+        if self.text_dirty {
+            self.rects.clear();
+            let text_columns = self
+                .lines
+                .iter()
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(0);
+            let inner_w = (text_columns as f32 * GLYPH_ADVANCE).max(GRAPH_FRAMES as f32);
+            let inner_h = LINES as f32 * LINE_HEIGHT + PADDING + GRAPH_HEIGHT;
+            self.rects.push(rect(
+                MARGIN,
+                MARGIN,
+                inner_w + 2.0 * PADDING,
+                inner_h + 2.0 * PADDING,
+                PANEL,
+            ));
+            let mut y = MARGIN + PADDING;
+            for i in 0..LINES {
+                let mut x = x0;
+                for c in self.lines[i].chars() {
+                    let bits = glyph(c);
+                    for row in 0..5 {
+                        // Runs of lit pixels in a row become one rectangle.
+                        let mut col = 0;
+                        while col < 3 {
+                            if bits & (1 << (row * 3 + col)) == 0 {
+                                col += 1;
+                                continue;
+                            }
+                            let start = col;
+                            while col < 3 && bits & (1 << (row * 3 + col)) != 0 {
+                                col += 1;
+                            }
+                            self.rects.push(rect(
+                                x + start as f32 * SCALE,
+                                y + row as f32 * SCALE,
+                                (col - start) as f32 * SCALE,
+                                SCALE,
+                                TEXT,
+                            ));
                         }
-                        let start = col;
-                        while col < 3 && bits & (1 << (row * 3 + col)) != 0 {
-                            col += 1;
-                        }
-                        self.rects.push(rect(
-                            x + start as f32 * SCALE,
-                            y + row as f32 * SCALE,
-                            (col - start) as f32 * SCALE,
-                            SCALE,
-                            TEXT,
-                        ));
                     }
+                    x += GLYPH_ADVANCE;
                 }
-                x += GLYPH_ADVANCE;
+                y += LINE_HEIGHT;
             }
-            y += LINE_HEIGHT;
+            self.text_rects_len = self.rects.len();
+            self.graph_top = y + PADDING;
+            self.text_dirty = false;
+        } else {
+            self.rects.truncate(self.text_rects_len);
         }
         // The graph: one column per frame, oldest on the left, scaled to 4× the median;
         // green up to 1.5× the median (the menu gate), yellow up to 3×, red above.
-        let top = y + PADDING;
+        let top = self.graph_top;
         let median = self.median();
         if median > 0.0 {
             let full = 4.0 * median;
@@ -320,5 +337,21 @@ mod tests {
         write_rects(&r, &mut out);
         assert_eq!(f32::from_ne_bytes(out[8..12].try_into().unwrap()), 3.0);
         assert_eq!(f32::from_ne_bytes(out[28..32].try_into().unwrap()), 1.0);
+    }
+
+    #[test]
+    fn cached_text_prefix_updates_on_set_line() {
+        let mut o = Overlay::new();
+        o.set_visible(true);
+        o.set_line(0, |l| write!(l, "120.0 FPS"));
+        o.push_frame(8.0);
+        let first = o.build(1280, 720).to_vec();
+        o.push_frame(4.0);
+        let second = o.build(1280, 720).to_vec();
+        assert_eq!(second.len(), first.len() + 1);
+        assert_eq!(&second[..o.text_rects_len], &first[..o.text_rects_len]);
+        o.set_line(0, |l| write!(l, "240.0 FPS  1% 200.0"));
+        let third = o.build(1280, 720).to_vec();
+        assert!(third.len() > second.len());
     }
 }

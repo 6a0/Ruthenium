@@ -17,7 +17,6 @@ layout(push_constant) uniform Push {
 
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec2 a_uv;
-layout(location = 2) in vec4 a_normal;
 
 layout(location = 0) out vec2 v_uv;
 layout(location = 1) flat out uint v_texture;
@@ -25,7 +24,7 @@ layout(location = 2) flat out uint v_colour;
 layout(location = 3) flat out uint v_repeat;
 
 // As model.vert: `overlay >> 8` holds a repeating UV scroll (12 + 12 bits).
-const uint LIGHT_UV_SCROLL = 0x80000u;
+const uint LIGHT_UV_SCROLL = 0x08000000u;
 
 void main() {
     if (pc.draw == 0u) {

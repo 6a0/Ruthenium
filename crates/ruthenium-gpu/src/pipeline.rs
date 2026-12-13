@@ -134,6 +134,10 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
             }
         };
         h.words(d.vertex).words(d.fragment);
+        match d.vertex_spec0 {
+            None => h.u32(0),
+            Some(v) => h.u32(1).u32(v),
+        };
     }
     h.finish()
 }
@@ -435,6 +439,8 @@ pub struct GraphicsDesc {
     /// Leave out triangles seen from the front instead: for a second pass that draws the
     /// backs of what a first pass drew the fronts of.
     pub cull_front: bool,
+    /// Optional `u32` SPIR-V specialization constant for `constant_id = 0` in the vertex stage.
+    pub vertex_spec0: Option<u32>,
 }
 
 impl GraphicsDesc {
@@ -455,6 +461,7 @@ impl GraphicsDesc {
             depth: Depth::None,
             cull_back: false,
             cull_front: false,
+            vertex_spec0: None,
         }
     }
 }
@@ -835,11 +842,25 @@ fn build_one(
             return Err(e);
         }
     };
+    let spec_bytes = d.vertex_spec0.map(u32::to_ne_bytes);
+    let spec_map = [vk::SpecializationMapEntry::default()
+        .constant_id(0)
+        .offset(0)
+        .size(4)];
+    let spec_info = spec_bytes.as_ref().map(|bytes| {
+        vk::SpecializationInfo::default()
+            .map_entries(&spec_map)
+            .data(bytes)
+    });
+    let mut vert_stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::VERTEX)
+        .module(vs)
+        .name(c"main");
+    if let Some(info) = spec_info.as_ref() {
+        vert_stage = vert_stage.specialization_info(info);
+    }
     let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vs)
-            .name(c"main"),
+        vert_stage,
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(fs)

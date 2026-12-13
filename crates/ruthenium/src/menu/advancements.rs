@@ -12,7 +12,7 @@ use ruthenium_ui::hud::dialog::UiEvent;
 use ruthenium_ui::hud::toast::{
     SystemText, SystemToastId, ToastDrawContext, ToastManager, ToastSound,
 };
-use ruthenium_ui::modern::toast::system_toast_slots;
+use ruthenium_ui::modern::toast::SystemToastCache;
 
 use super::chat::ExitReason;
 use super::{Menu, Screen};
@@ -25,6 +25,8 @@ pub(super) struct Advancements {
     pub(super) choice: AdvancementTabChoice,
     pub(super) queued: Vec<UiEvent>,
     pub(super) toasts: ToastManager,
+    /// System toasts laid out and shaped once per `(text, gui_scale)` across frames.
+    pub(super) toast_cache: SystemToastCache,
     /// Sounds the toasts played since the client last took them.
     pub(super) sounds: Vec<ToastSound>,
     /// Development (`--advancements off`): no screen and no toasts.
@@ -257,12 +259,10 @@ impl Menu {
         }
         // `ToastManager.update`, each frame; a system toast's slots as it is drawn now.
         let (fonts, factor) = (&self.fonts, gui.scale as f32);
-        let slots = |t: &SystemText| system_toast_slots(fonts, t, factor);
-        let sounds = self
-            .advancements
-            .toasts
-            .update_measured(millis, 1.0, &slots);
-        self.advancements.sounds.extend(sounds);
+        let a = &mut self.advancements;
+        let slots = |t: &SystemText| a.toast_cache.slots(fonts, t, factor);
+        let sounds = a.toasts.update_measured(millis, 1.0, &slots);
+        a.sounds.extend(sounds);
         if !self.advancements.toasts.is_empty() && self.hud {
             let toasts = &mut self.advancements.toasts;
             renderer.dialog_frame(|frame| {

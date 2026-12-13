@@ -705,19 +705,9 @@ impl Level {
         for (i, section) in self.chunks[&(x, z)].sections.iter().enumerate() {
             let y0 = self.min_y + i as i32 * 16;
             let mut found = Vec::new();
-            match &section.blocks {
-                BlockPlane::Uniform(s) => {
-                    if made_on_load(u32::from(*s)) {
-                        found.extend((0..4096).map(|c| (c, *s)));
-                    }
-                }
-                BlockPlane::Dense(a) => found.extend(
-                    a.iter()
-                        .enumerate()
-                        .filter(|(_, s)| made_on_load(u32::from(**s)))
-                        .map(|(c, s)| (c, *s)),
-                ),
-            }
+            section
+                .blocks
+                .for_each_matching(|s| made_on_load(u32::from(s)), |c, s| found.push((c, s)));
             for (c, s) in found {
                 let pos = [
                     x * 16 + (c & 15) as i32,
@@ -913,7 +903,7 @@ impl Level {
         let c = self.chunks.get(&(x >> 4, z >> 4))?;
         Some(c.sections.iter().rposition(|s| match &s.blocks {
             BlockPlane::Uniform(s) => !is_air(u32::from(*s)),
-            BlockPlane::Dense(_) => true,
+            _ => true,
         }))
     }
 

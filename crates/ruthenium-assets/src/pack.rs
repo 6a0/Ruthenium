@@ -385,6 +385,15 @@ fn filter_or_none(path: &Path, meta: &Value, max: usize) -> Option<Filter> {
 }
 
 impl Pack {
+    /// Drops resident file-backed pages of any memory-mapped archives in this pack from RSS.
+    pub fn release_pages(&self) {
+        for layer in &self.layers {
+            if let Layer::Zip { zip, .. } = layer {
+                zip.release_pages();
+            }
+        }
+    }
+
     /// The vanilla pack: the client jar's `assets/`, with the asset-index
     /// objects over it.
     pub fn vanilla(

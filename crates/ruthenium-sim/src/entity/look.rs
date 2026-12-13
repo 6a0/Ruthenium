@@ -290,6 +290,14 @@ impl DisplayTransform {
 
     /// 3x4 affine matrix `Translate * LeftRot * Scale * RightRot`.
     pub fn matrix(&self) -> [[f32; 4]; 3] {
+        const ID: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+        if self.left_rot == ID && self.right_rot == ID {
+            return [
+                [self.scale[0], 0.0, 0.0, self.translation[0]],
+                [0.0, self.scale[1], 0.0, self.translation[1]],
+                [0.0, 0.0, self.scale[2], self.translation[2]],
+            ];
+        }
         let l = quat_mat3(self.left_rot);
         let r = quat_mat3(self.right_rot);
         // `ls = l * diag(scale)`

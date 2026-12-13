@@ -32,14 +32,22 @@ layout(location = 1) out vec2 v_uv;
 // vertices have one alpha, nearly always opaque, so it rides on the fade (which is
 // then exactly what it would be alone) instead of taking a vector of its own.
 layout(location = 0) out vec4 v_color_fade;
-// xy: the atlas's coordinates. z and w: how far from the camera in a straight line,
-// and sideways or in height, whichever is more.
+// xy: the atlas's coordinates (or continuous tile texels when TERRAIN_MERGED). z and w:
+// how far from the camera in a straight line, and sideways or in height, whichever is more.
 layout(location = 1) out vec4 v_uv_fog;
 
 // Within this many blocks of the camera a section is all there whatever its fade; over
 // as many again its fade comes to count in full.
 const float FADE_FREE = 16.0;
 #endif
+#ifdef TERRAIN_MERGED
+// Packed even sprite origin in atlas texels: low 11 bits = sx/2, bits 11..22 = sy/2.
+layout(location = 2) flat out uint v_sprite;
+#endif
+
+// Specialized per GPU at pipeline creation: 1 on discrete GPUs (L1 FrameWords LUT),
+// 0 on integrated GPUs (hardware textureLod). Dead-code-eliminated by the driver compiler.
+layout(constant_id = 0) const uint USE_LIGHTMAP_LUT = 0u;
 
 // The solid and the cutout pipeline draw faces that lie in one plane (a grass block's
 // side and its overlay): their depths have to come out the same to the bit.
@@ -55,6 +63,9 @@ void main() {
         v_color_fade = vec4(0.0, 0.0, 0.0, 1.0);
         v_uv_fog = vec4(0.0);
 #endif
+#ifdef TERRAIN_MERGED
+        v_sprite = 0u;
+#endif
         return;
     }
     uint section = pc.sections + uint(gl_InstanceIndex) * SECTION_WORDS;
@@ -63,13 +74,49 @@ void main() {
     gl_Position = pc.view_projection * vec4(position, 1.0);
 
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
-    vec2 light = vec2(a_position_light.w & 0xFFu, a_position_light.w >> 8u);
-    vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    uint lightmap = pc.lightmap_atlas_log2 & 0xFFFFu;
-    vec4 lit = a_color * textureLod(
-        sampler2D(u_textures[lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
-        light_uv, 0.0);
+    // On discrete GPUs (USE_LIGHTMAP_LUT != 0), read the 16x16 lightmap RGB8 LUT from
+    // FrameWords right before `pc.sections`; on integrated GPUs, use hardware textureLod.
+    vec4 lm;
+    if (USE_LIGHTMAP_LUT != 0u) {
+        uint b = min(a_position_light.w & 0xFFu, 240u);
+        uint s = min(a_position_light.w >> 8u, 240u);
+        uint bx = b >> 4u;
+        uint sy = s >> 4u;
+        uint bf = b & 15u;
+        uint sf = s & 15u;
+        uint lut = pc.sections - 256u;
+        if ((bf | sf) == 0u) {
+            lm = vec4(unpackUnorm4x8(frame_words[lut + (sy << 4u) + bx]).rgb, 1.0);
+        } else {
+            uint bx1 = min(bx + 1u, 15u);
+            uint sy1 = min(sy + 1u, 15u);
+            uint r0 = lut + (sy << 4u);
+            uint r1 = lut + (sy1 << 4u);
+            vec3 c00 = unpackUnorm4x8(frame_words[r0 + bx]).rgb;
+            vec3 c10 = unpackUnorm4x8(frame_words[r0 + bx1]).rgb;
+            vec3 c01 = unpackUnorm4x8(frame_words[r1 + bx]).rgb;
+            vec3 c11 = unpackUnorm4x8(frame_words[r1 + bx1]).rgb;
+            vec3 row0 = mix(c00, c10, float(bf) * (1.0 / 16.0));
+            vec3 row1 = mix(c01, c11, float(bf) * (1.0 / 16.0));
+            lm = vec4(mix(row0, row1, float(sf) * (1.0 / 16.0)), 1.0);
+        }
+    } else {
+        vec2 light = vec2(a_position_light.w & 0xFFu, a_position_light.w >> 8u);
+        vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
+        uint lightmap = pc.lightmap_atlas_log2 & 0xFFFFu;
+        lm = textureLod(
+            sampler2D(u_textures[lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            light_uv, 0.0);
+    }
+    vec4 lit = a_color * lm;
+#ifdef TERRAIN_MERGED
+    // Merged quads pack (sx >> 1) in low 11 bits of a_uv.x, (sy >> 1) in low 11 bits of
+    // a_uv.y, and integer tile coordinates (0..=16) in the high 5 bits of each.
+    v_sprite = (a_uv.x & 0x7FFu) | ((a_uv.y & 0x7FFu) << 11u);
+    vec2 uv = vec2(a_uv.x >> 11u, a_uv.y >> 11u) * 16.0;
+#else
     vec2 uv = vec2(a_uv) * (pc.atlas_texel * 0.125);
+#endif
 #ifdef TERRAIN_PLAIN
     v_color = lit;
     v_uv = uv;

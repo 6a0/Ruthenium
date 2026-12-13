@@ -125,15 +125,6 @@ pub fn write_quad_with(quad: Quad, sampler: SamplerId, out: &mut [u8]) {
     out[40..44].copy_from_slice(&sampler.index().to_ne_bytes());
 }
 
-/// Writes a slice of quads whose textures are all read with `sampler`.
-pub fn write_quads_with(quads: &[Quad], sampler: SamplerId, out: &mut [u8]) {
-    write_quads(quads, out);
-    let smp = sampler.index().to_ne_bytes();
-    for chunk in out.as_chunks_mut::<48>().0.iter_mut().take(quads.len()) {
-        chunk[40..44].copy_from_slice(&smp);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

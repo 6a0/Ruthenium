@@ -26,17 +26,25 @@ pub enum PipelineId {
     /// with the samples that count for nothing left out; the same with every sample
     /// taken; and hard edges without fog or fade.
     TerrainNearest,
+    TerrainNearestMerged,
     TerrainNearestCutout,
     TerrainNearestTranslucent,
+    TerrainNearestTranslucentMerged,
     TerrainRgss,
+    TerrainRgssMerged,
     TerrainRgssCutout,
     TerrainRgssTranslucent,
+    TerrainRgssTranslucentMerged,
     TerrainRgssReference,
+    TerrainRgssReferenceMerged,
     TerrainRgssReferenceCutout,
     TerrainRgssReferenceTranslucent,
+    TerrainRgssReferenceTranslucentMerged,
     TerrainPlain,
+    TerrainPlainMerged,
     TerrainPlainCutout,
     TerrainPlainTranslucent,
+    TerrainPlainTranslucentMerged,
     /// Models made of parts (block entities): without holes; with holes, seen from the
     /// front; with holes, seen from both sides; what is blended over a model in the
     /// plane it lies in (a banner's patterns); and what is blended over what is behind it
@@ -54,6 +62,8 @@ pub enum PipelineId {
     ModelCutoutFacesPlain,
     ModelCutoutFacesMixedPlain,
     ModelPattern,
+    ModelPatternPlain,
+    ModelPatternMixedPlain,
     ModelTranslucent,
     ModelTranslucentPlain,
     ModelTranslucentUniformPlain,
@@ -132,6 +142,8 @@ pub enum PipelineId {
     /// The four pipelines that also draw over the world, built for a pass with a depth
     /// attachment (which they neither test nor write).
     WorldGui,
+    WorldGuiFlat,
+    WorldGuiUniform,
     WorldShape,
     WorldText,
     WorldOverlay,
@@ -163,7 +175,7 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
-    pub const ALL: [PipelineId; 86] = [
+    pub const ALL: [PipelineId; 98] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -171,17 +183,25 @@ impl PipelineId {
         PipelineId::Text,
         PipelineId::Overlay,
         PipelineId::TerrainNearest,
+        PipelineId::TerrainNearestMerged,
         PipelineId::TerrainNearestCutout,
         PipelineId::TerrainNearestTranslucent,
+        PipelineId::TerrainNearestTranslucentMerged,
         PipelineId::TerrainRgss,
+        PipelineId::TerrainRgssMerged,
         PipelineId::TerrainRgssCutout,
         PipelineId::TerrainRgssTranslucent,
+        PipelineId::TerrainRgssTranslucentMerged,
         PipelineId::TerrainRgssReference,
+        PipelineId::TerrainRgssReferenceMerged,
         PipelineId::TerrainRgssReferenceCutout,
         PipelineId::TerrainRgssReferenceTranslucent,
+        PipelineId::TerrainRgssReferenceTranslucentMerged,
         PipelineId::TerrainPlain,
+        PipelineId::TerrainPlainMerged,
         PipelineId::TerrainPlainCutout,
         PipelineId::TerrainPlainTranslucent,
+        PipelineId::TerrainPlainTranslucentMerged,
         PipelineId::ModelSolid,
         PipelineId::ModelSolidPlain,
         PipelineId::ModelSolidMixedPlain,
@@ -194,6 +214,8 @@ impl PipelineId {
         PipelineId::ModelCutoutFacesPlain,
         PipelineId::ModelCutoutFacesMixedPlain,
         PipelineId::ModelPattern,
+        PipelineId::ModelPatternPlain,
+        PipelineId::ModelPatternMixedPlain,
         PipelineId::ModelTranslucent,
         PipelineId::ModelTranslucentPlain,
         PipelineId::ModelTranslucentUniformPlain,
@@ -236,6 +258,8 @@ impl PipelineId {
         PipelineId::CloudsFast,
         PipelineId::Weather,
         PipelineId::WorldGui,
+        PipelineId::WorldGuiFlat,
+        PipelineId::WorldGuiUniform,
         PipelineId::WorldShape,
         PipelineId::WorldText,
         PipelineId::WorldOverlay,
@@ -273,9 +297,13 @@ impl PipelineId {
         matches!(
             self,
             PipelineId::TerrainNearestTranslucent
+                | PipelineId::TerrainNearestTranslucentMerged
                 | PipelineId::TerrainRgssTranslucent
+                | PipelineId::TerrainRgssTranslucentMerged
                 | PipelineId::TerrainRgssReferenceTranslucent
+                | PipelineId::TerrainRgssReferenceTranslucentMerged
                 | PipelineId::TerrainPlainTranslucent
+                | PipelineId::TerrainPlainTranslucentMerged
         )
     }
 
@@ -287,11 +315,19 @@ impl PipelineId {
         &'static shaders::Spirv,
         &'static shaders::Spirv,
     )> {
-        use shaders::{TERRAIN_PLAIN_VERT as PLAIN, TERRAIN_VERT as FULL};
+        use shaders::{
+            TERRAIN_MERGED_VERT as FULL_MERGED, TERRAIN_PLAIN_MERGED_VERT as PLAIN_MERGED,
+            TERRAIN_PLAIN_VERT as PLAIN, TERRAIN_VERT as FULL,
+        };
         Some(match self {
             PipelineId::TerrainNearest => {
                 ("terrain_nearest", &FULL, &shaders::TERRAIN_NEAREST_FRAG)
             }
+            PipelineId::TerrainNearestMerged => (
+                "terrain_nearest_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_NEAREST_MERGED_FRAG,
+            ),
             PipelineId::TerrainNearestCutout => (
                 "terrain_nearest_cutout",
                 &FULL,
@@ -302,21 +338,46 @@ impl PipelineId {
                 &FULL,
                 &shaders::TERRAIN_NEAREST_TRANSLUCENT_FRAG,
             ),
+            PipelineId::TerrainNearestTranslucentMerged => (
+                "terrain_nearest_translucent_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_NEAREST_TRANSLUCENT_MERGED_FRAG,
+            ),
             PipelineId::TerrainRgss => ("terrain_rgss", &FULL, &shaders::TERRAIN_RGSS_FRAG),
+            PipelineId::TerrainRgssMerged => (
+                "terrain_rgss_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_RGSS_MERGED_FRAG,
+            ),
             PipelineId::TerrainRgssTranslucent => (
                 "terrain_rgss_translucent",
                 &FULL,
                 &shaders::TERRAIN_RGSS_TRANSLUCENT_FRAG,
+            ),
+            PipelineId::TerrainRgssTranslucentMerged => (
+                "terrain_rgss_translucent_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_RGSS_TRANSLUCENT_MERGED_FRAG,
             ),
             PipelineId::TerrainRgssReferenceTranslucent => (
                 "terrain_rgss_reference_translucent",
                 &FULL,
                 &shaders::TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG,
             ),
+            PipelineId::TerrainRgssReferenceTranslucentMerged => (
+                "terrain_rgss_reference_translucent_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_RGSS_REFERENCE_TRANSLUCENT_MERGED_FRAG,
+            ),
             PipelineId::TerrainPlainTranslucent => (
                 "terrain_plain_translucent",
                 &PLAIN,
                 &shaders::TERRAIN_PLAIN_TRANSLUCENT_FRAG,
+            ),
+            PipelineId::TerrainPlainTranslucentMerged => (
+                "terrain_plain_translucent_merged",
+                &PLAIN_MERGED,
+                &shaders::TERRAIN_PLAIN_TRANSLUCENT_MERGED_FRAG,
             ),
             PipelineId::TerrainRgssCutout => (
                 "terrain_rgss_cutout",
@@ -328,12 +389,22 @@ impl PipelineId {
                 &FULL,
                 &shaders::TERRAIN_RGSS_REFERENCE_FRAG,
             ),
+            PipelineId::TerrainRgssReferenceMerged => (
+                "terrain_rgss_reference_merged",
+                &FULL_MERGED,
+                &shaders::TERRAIN_RGSS_REFERENCE_MERGED_FRAG,
+            ),
             PipelineId::TerrainRgssReferenceCutout => (
                 "terrain_rgss_reference_cutout",
                 &FULL,
                 &shaders::TERRAIN_RGSS_REFERENCE_CUTOUT_FRAG,
             ),
             PipelineId::TerrainPlain => ("terrain_plain", &PLAIN, &shaders::TERRAIN_PLAIN_FRAG),
+            PipelineId::TerrainPlainMerged => (
+                "terrain_plain_merged",
+                &PLAIN_MERGED,
+                &shaders::TERRAIN_PLAIN_MERGED_FRAG,
+            ),
             PipelineId::TerrainPlainCutout => (
                 "terrain_plain_cutout",
                 &PLAIN,
@@ -357,6 +428,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             };
         let over_world = |name, of: PipelineId| GraphicsDesc {
             name,
@@ -373,6 +445,7 @@ impl PipelineId {
             depth,
             cull_back: false,
             cull_front: false,
+            vertex_spec0: None,
         };
         // Nothing of the sky is culled: its pieces are seen from inside.
         let sky = |name, blend, depth| GraphicsDesc {
@@ -385,6 +458,7 @@ impl PipelineId {
             depth,
             cull_back: false,
             cull_front: false,
+            vertex_spec0: None,
         };
         // The clouds are blended and write their depth, as vanilla's.
         let clouds = |name, cull_back| GraphicsDesc {
@@ -397,6 +471,7 @@ impl PipelineId {
             depth: Depth::TestAndWrite,
             cull_back,
             cull_front: false,
+            vertex_spec0: None,
         };
         if let Some((name, vertex, fragment)) = self.terrain_stages() {
             let blend = if self.is_translucent_terrain() {
@@ -421,6 +496,7 @@ impl PipelineId {
             depth,
             cull_back,
             cull_front: false,
+            vertex_spec0: None,
         };
         let model = |name, fragment: &shaders::Spirv, blend, depth, cull_back| {
             model_with(name, &shaders::MODEL_VERT, fragment, blend, depth, cull_back)
@@ -435,6 +511,7 @@ impl PipelineId {
             depth,
             cull_back: true,
             cull_front: false,
+            vertex_spec0: None,
         };
         // The squares face the camera whichever way they are wound.
         let particle = |name, blend| GraphicsDesc {
@@ -447,6 +524,7 @@ impl PipelineId {
             depth: Depth::TestAndWrite,
             cull_back: false,
             cull_front: false,
+            vertex_spec0: None,
         };
         // The shapes of what glows: no depth attachment, nothing blended.
         let glow_shape = |name, cull_back| GraphicsDesc {
@@ -455,10 +533,11 @@ impl PipelineId {
             fragment: shaders::MODEL_OUTLINE_FRAG.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend: Blend::Opaque,
-            vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
+            vertex_input: Some(crate::block_entity::renderer::MODEL_OUTLINE_VERTEX),
             depth: Depth::None,
             cull_back,
             cull_front: false,
+            vertex_spec0: None,
         };
         match self {
             PipelineId::ModelOutline => glow_shape("model_outline", true),
@@ -565,6 +644,22 @@ impl PipelineId {
             PipelineId::ModelPattern => model(
                 "model_pattern",
                 &shaders::MODEL_SOLID_FRAG,
+                Blend::Alpha,
+                Depth::Test,
+                true,
+            ),
+            PipelineId::ModelPatternPlain => model_with(
+                "model_pattern_plain",
+                &shaders::MODEL_PLAIN_VERT,
+                &shaders::MODEL_SOLID_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::Test,
+                true,
+            ),
+            PipelineId::ModelPatternMixedPlain => model_with(
+                "model_pattern_mixed_plain",
+                &shaders::MODEL_MIXED_PLAIN_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
                 Blend::Alpha,
                 Depth::Test,
                 true,
@@ -711,6 +806,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::LitQuadCutout => GraphicsDesc {
                 name: "lit_quad_cutout",
@@ -722,6 +818,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::LitQuadCutoutRepeat => GraphicsDesc {
                 name: "lit_quad_cutout_repeat",
@@ -733,6 +830,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::LitQuadTranslucent => GraphicsDesc {
                 name: "lit_quad_translucent",
@@ -744,6 +842,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             // (`LIGHTNING_SNIPPET`: the default depth test and write, and culling.)
             PipelineId::Lightning => GraphicsDesc {
@@ -756,6 +855,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
             PipelineId::SignOutline => sign(
@@ -778,6 +878,7 @@ impl PipelineId {
                 depth: Depth::Test,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             // In the planes of the faces they are on, and a little nearer.
             PipelineId::Crack => GraphicsDesc {
@@ -790,6 +891,7 @@ impl PipelineId {
                 depth: Depth::TestDecal,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             // A line's strip faces whichever way its ends lie on the target.
             PipelineId::Outline => GraphicsDesc {
@@ -802,6 +904,7 @@ impl PipelineId {
                 depth: Depth::TestAndWrite,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::OutlineThrough => over_world("outline_through", PipelineId::Outline),
             // Seen from outside only, so that each point of a box is tinted once, and
@@ -816,6 +919,7 @@ impl PipelineId {
                 depth: Depth::TestDecal,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::OutlineFillThrough => {
                 over_world("outline_fill_through", PipelineId::OutlineFill)
@@ -839,6 +943,7 @@ impl PipelineId {
                 depth: Depth::TestDecal,
                 cull_back: true,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::CullWrite => GraphicsDesc {
                 name: "cull_write",
@@ -850,6 +955,7 @@ impl PipelineId {
                 depth: Depth::TestDecal,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             PipelineId::CloudsFancy => clouds("clouds_fancy", true),
             PipelineId::CloudsFast => clouds("clouds_fast", false),
@@ -864,21 +970,40 @@ impl PipelineId {
                 depth: Depth::Test,
                 cull_back: false,
                 cull_front: false,
+                vertex_spec0: None,
             },
             // Handled above.
             PipelineId::TerrainNearest
+            | PipelineId::TerrainNearestMerged
             | PipelineId::TerrainNearestCutout
             | PipelineId::TerrainRgss
+            | PipelineId::TerrainRgssMerged
             | PipelineId::TerrainRgssCutout
             | PipelineId::TerrainRgssReference
+            | PipelineId::TerrainRgssReferenceMerged
             | PipelineId::TerrainRgssReferenceCutout
             | PipelineId::TerrainPlain
+            | PipelineId::TerrainPlainMerged
             | PipelineId::TerrainPlainCutout
             | PipelineId::TerrainNearestTranslucent
+            | PipelineId::TerrainNearestTranslucentMerged
             | PipelineId::TerrainRgssTranslucent
+            | PipelineId::TerrainRgssTranslucentMerged
             | PipelineId::TerrainRgssReferenceTranslucent
-            | PipelineId::TerrainPlainTranslucent => unreachable!("a terrain pipeline"),
+            | PipelineId::TerrainRgssReferenceTranslucentMerged
+            | PipelineId::TerrainPlainTranslucent
+            | PipelineId::TerrainPlainTranslucentMerged => unreachable!("a terrain pipeline"),
             PipelineId::WorldGui => over_world("gui_world", PipelineId::Gui),
+            PipelineId::WorldGuiFlat => GraphicsDesc {
+                vertex: shaders::GUI_FLAT_VERT.words(),
+                fragment: shaders::GUI_FLAT_FRAG.words(),
+                ..over_world("gui_world_flat", PipelineId::Gui)
+            },
+            PipelineId::WorldGuiUniform => GraphicsDesc {
+                vertex: shaders::GUI_UNIFORM_VERT.words(),
+                fragment: shaders::GUI_UNIFORM_FRAG.words(),
+                ..over_world("gui_world_uniform", PipelineId::Gui)
+            },
             PipelineId::WorldShape => over_world("shape_world", PipelineId::Shape),
             PipelineId::WorldText => over_world("text_world", PipelineId::Text),
             PipelineId::WorldOverlay => over_world("overlay_world", PipelineId::Overlay),
@@ -887,6 +1012,7 @@ impl PipelineId {
                 ..over_world("crosshair", PipelineId::Gui)
             },
             PipelineId::Vignette => GraphicsDesc {
+                vertex: shaders::VIGNETTE_VERT.words(),
                 fragment: shaders::VIGNETTE_FRAG.words(),
                 blend: Blend::Darken,
                 ..over_world("vignette", PipelineId::Gui)
@@ -941,9 +1067,23 @@ impl PipelineId {
     }
 }
 
+/// Descriptions of every pipeline, indexed by [`PipelineId::index`], with terrain
+/// vertex shader specialization tailored to the active GPU.
+pub fn descs_for(use_terrain_lightmap_lut: bool) -> [GraphicsDesc; PipelineId::ALL.len()] {
+    let lut = u32::from(use_terrain_lightmap_lut);
+    PipelineId::ALL.map(|id| {
+        let mut d = id.desc();
+        if id.terrain_stages().is_some() {
+            d.vertex_spec0 = Some(lut);
+        }
+        d
+    })
+}
+
 /// Descriptions of every pipeline, indexed by [`PipelineId::index`].
+#[cfg(test)]
 pub fn descs() -> [GraphicsDesc; PipelineId::ALL.len()] {
-    PipelineId::ALL.map(PipelineId::desc)
+    descs_for(false)
 }
 
 #[cfg(test)]

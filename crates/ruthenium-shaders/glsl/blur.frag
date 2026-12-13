@@ -5,7 +5,9 @@
 // copies a same-size source texel for texel (the backdrop into the window). Mode 3 is the
 // world behind a menu: blurred over a disk `dir.x` pixels wide and graded. Mode 4 lays the
 // menu's layer, drawn over nothing, over it: `amount` of the blurred one (`second`) in
-// place of the sharp one (`src`), as opaque as `dir.x`.
+// place of the sharp one (`src`), as opaque as `dir.x`. Mode 5 is the exact 17-tap
+// self-convolution of mode 1 (nine bilinear taps), collapsing two 9-tap rounds into one
+// separable pass.
 
 #include "push.glsl"
 #include "textures.glsl"
@@ -54,6 +56,15 @@ void main() {
         vec4 sharp = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
         vec4 soft = sample_texture_uniform(pc.second, SAMPLER_LINEAR_CLAMP, v_uv);
         o_color = mix(sharp, soft, pc.amount) * pc.dir.x;
+    } else if (pc.mode == 5u) {
+        // Exact 17-tap self-convolution of the 9-tap Gaussian (two rounds in one pass).
+        vec2 step = pc.dir * pc.texel;
+        vec4 c = tap(v_uv) * 0.1632286340;
+        c += (tap(v_uv + step * 1.4394779772) + tap(v_uv - step * 1.4394779772)) * 0.2686632578;
+        c += (tap(v_uv + step * 3.3558404044) + tap(v_uv - step * 3.3558404044)) * 0.1213805698;
+        c += (tap(v_uv + step * 5.2608213096) + tap(v_uv - step * 5.2608213096)) * 0.0263257852;
+        c += (tap(v_uv + step * 7.1304347824) + tap(v_uv - step * 7.1304347824)) * 0.0020160701;
+        o_color = c;
     } else {
         vec2 step = pc.dir * pc.texel;
         vec4 c = tap(v_uv) * 0.2270270270;

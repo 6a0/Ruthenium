@@ -480,7 +480,7 @@ impl Sky<'_> {
                         return base_y + 16;
                     }
                 }
-                BlockPlane::Dense(_) => {
+                _ => {
                     for ly in (0..16).rev() {
                         if !self
                             .blocks
@@ -557,15 +557,16 @@ impl Sky<'_> {
                                 }
                             }
                         }
-                        BlockPlane::Dense(states) => {
-                            for (idx, &s) in states.iter().enumerate() {
-                                if s >= rod_lo && s < rod_hi && is_lightning_rod(u32::from(s)) {
+                        other => {
+                            other.for_each_matching(
+                                |s| s >= rod_lo && s < rod_hi && is_lightning_rod(u32::from(s)),
+                                |idx, _| {
                                     let lx = (idx & 15) as i32;
                                     let lz = ((idx >> 4) & 15) as i32;
                                     let ly = (idx >> 8) as i32;
                                     consider([cx * 16 + lx, base_y + ly, cz * 16 + lz]);
-                                }
-                            }
+                                },
+                            );
                         }
                     }
                 }

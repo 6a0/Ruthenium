@@ -1069,9 +1069,13 @@ impl PacksScreen {
                     marks.push((3, q, under == Some(Arrow::Down)));
                 }
             }
-            for &(_, area, on) in &marks {
+            for &(k, area, on) in &marks {
                 if on {
-                    shapes.rounded(s, area.outset(-2.0), 8.0, ARROW_GROUND);
+                    if k == 0 {
+                        shapes.rounded(s, area, ICON_RADIUS, ARROW_GROUND);
+                    } else {
+                        shapes.rounded(s, area.outset(-2.0), ICON_RADIUS - 2.0, ARROW_GROUND);
+                    }
                 }
             }
         }
@@ -1375,5 +1379,23 @@ mod tests {
         assert_eq!(frame(&screen, &mut atlas), b);
         screen.update(0.2);
         assert_ne!(frame(&screen, &mut atlas), b);
+    }
+
+    #[test]
+    fn available_icon_hover_overlay_matches_icon_box_and_radius() {
+        let (mut screen, _) = screen([1, 0]);
+        let icon = PacksScreen::icon_rect(screen.lists[0].row_rect(0));
+        screen.pointer(Some((icon.x + 0.5 * icon.w, icon.y + 0.5 * icon.h)));
+        let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+        screen.draw(&mut shapes, &mut text, None);
+        let expected_rect = super::super::px_rect(&screen.scale, icon);
+        let expected_radius = ICON_RADIUS * screen.scale.px;
+        let overlay = shapes
+            .shapes()
+            .iter()
+            .find(|s| s.fill == ARROW_GROUND)
+            .expect("hover overlay shape");
+        assert_eq!(overlay.rect, expected_rect);
+        assert!((overlay.radius - expected_radius).abs() < 1e-3);
     }
 }

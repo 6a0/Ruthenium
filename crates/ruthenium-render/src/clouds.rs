@@ -415,9 +415,9 @@ impl Drop for CloudRenderer {
     }
 }
 
-/// Bytes of a page of face lists: two of the largest (radius 171) fit. Lists start at
-/// multiples of the granule.
-const PAGE_BYTES: u64 = 4 << 20;
+/// Bytes of a page of face lists: two of the largest (radius 171, ~350 KiB each) fit.
+/// Lists start at multiples of the granule.
+const PAGE_BYTES: u64 = 1 << 20;
 const POOL_GRANULE: u64 = 256;
 
 /// Makes the lists asked for until there are no more jobs.
@@ -618,6 +618,7 @@ impl CloudRenderer {
         view: &View,
         fog_end: f32,
         frame: u64,
+        indices: (vk::Buffer, u64),
     ) {
         let (Some(drawn), Some(mesh)) = (self.frame, &mut self.current) else {
             return;
@@ -636,10 +637,11 @@ impl CloudRenderer {
         };
         mesh.last_frame = frame;
         // SAFETY: the list's copy can be read (`note_ready`), every instance drawn lies in
-        // it, and the matrix record was written just above; the rest is the caller's.
+        // it, and `indices` holds the shared quad index buffer (at least 6 u16 indices).
         unsafe {
             pass.bind_vertex_buffer(range.buffer, range.offset);
-            pass.draw_instances(pipeline.index(), &push, 6, 0, mesh.faces);
+            pass.bind_index_buffer(indices.0, indices.1);
+            pass.draw_indexed_instances(pipeline.index(), &push, 6, 0, 0, 0, mesh.faces);
         }
     }
 }

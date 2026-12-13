@@ -493,6 +493,12 @@ pub struct Menu {
     preview_stage: Option<Stage>,
     /// The players' faces, by skin address (`None`: Steve).
     faces: Vec<(Option<String>, FaceTexture)>,
+    /// The accounts' revision last reconciled into `faces`.
+    faces_revision: Option<u64>,
+    /// True while any entry in `faces` is `FaceTexture::Pending`.
+    faces_pending: bool,
+    /// Shaped-line cache for the F3 / joining debug HUD overlay.
+    debug_lines: ruthenium_ui::text::LineCache,
     shapes: ShapeList,
     text: TextList,
     /// Mouse position in window coordinates.
@@ -647,6 +653,8 @@ pub fn load_unifont(game: Option<PathBuf>) {
             };
             let id = ruthenium_assets::Id::minecraft("include/unifont").expect("a valid id");
             let font = ruthenium_assets::Font::load(&resources, &id);
+            resources.release_pages();
+            ruthenium_assets::map::trim_heap();
             for w in &font.warnings {
                 eprintln!("[ruthenium] menu fallback: {w}");
             }
@@ -761,6 +769,9 @@ impl Menu {
             stage_shown: None,
             preview_stage: None,
             faces: Vec::new(),
+            faces_revision: None,
+            faces_pending: false,
+            debug_lines: ruthenium_ui::text::LineCache::new(),
             shapes: ShapeList::new(),
             text: TextList::new(),
             mouse: None,
@@ -3517,22 +3528,38 @@ impl Menu {
     /// Takes newly loaded faces, frees the ones no account needs any more, and uploads
     /// the waiting ones; a replaced texture is destroyed.
     fn upload_faces(&mut self, renderer: &mut Renderer) {
-        let free = |f: FaceTexture, renderer: &mut Renderer| {
-            if let FaceTexture::Ready(t) = f {
-                renderer.destroy_texture(t);
+        let rev = self.accounts.revision();
+        if self.faces_revision != Some(rev) {
+            self.faces_revision = Some(rev);
+            let free = |f: FaceTexture, renderer: &mut Renderer| {
+                if let FaceTexture::Ready(t) = f {
+                    renderer.destroy_texture(t);
+                }
+            };
+            for (skin, face) in self.accounts.take_faces() {
+                let next = match face {
+                    Some(f) => {
+                        self.faces_pending = true;
+                        FaceTexture::Pending(f)
+                    }
+                    None => FaceTexture::None,
+                };
+                match self.faces.iter_mut().find(|(k, _)| *k == skin) {
+                    Some((_, f)) => free(std::mem::replace(f, next), renderer),
+                    None => self.faces.push((skin, next)),
+                }
             }
-        };
-        for (skin, face) in self.accounts.take_faces() {
-            let next = face.map_or(FaceTexture::None, FaceTexture::Pending);
-            match self.faces.iter_mut().find(|(k, _)| *k == skin) {
-                Some((_, f)) => free(std::mem::replace(f, next), renderer),
-                None => self.faces.push((skin, next)),
+            if !self.faces.is_empty() {
+                let keys = self.accounts.face_keys();
+                for (_, f) in self.faces.extract_if(.., |(k, _)| !keys.contains(k)) {
+                    free(f, renderer);
+                }
             }
         }
-        let keys = self.accounts.face_keys();
-        for (_, f) in self.faces.extract_if(.., |(k, _)| !keys.contains(k)) {
-            free(f, renderer);
+        if !self.faces_pending {
+            return;
         }
+        let mut any_pending = false;
         for (_, f) in &mut self.faces {
             let FaceTexture::Pending(face) = f else {
                 continue;
@@ -3545,13 +3572,17 @@ impl Menu {
             match renderer.create_texture(desc, &levels, Arrival::NextFrame) {
                 Ok(t) => *f = FaceTexture::Ready(t),
                 // No room this frame: the rest wait too.
-                Err(e) if e.try_again() => break,
+                Err(e) if e.try_again() => {
+                    any_pending = true;
+                    break;
+                }
                 Err(e) => {
                     eprintln!("[ruthenium] no player face: upload: {e}");
                     *f = FaceTexture::None;
                 }
             }
         }
+        self.faces_pending = any_pending;
     }
 
     /// Moves the menus' textures along: picks them up when prepared, then uploads them.
@@ -3814,9 +3845,6 @@ impl Menu {
                     _ => None,
                 })
         };
-        let list = self.accounts.list();
-        let face = face_of(list.first().and_then(|a| a.skin.as_ref()));
-        let row_faces: Vec<Option<u32>> = list.iter().map(|a| face_of(a.skin.as_ref())).collect();
         let (atlas, texture, logo, symbols) = match &self.atlas {
             Atlas::Ready {
                 atlas,
@@ -3951,6 +3979,7 @@ impl Menu {
                     },
                     &scale,
                     &self.fonts,
+                    &self.debug_lines,
                     atlas,
                     &mut self.shapes,
                     &mut self.text,
@@ -3960,6 +3989,7 @@ impl Menu {
                 }
             }
             Screen::Title => {
+                let face = face_of(self.accounts.list().first().and_then(|a| a.skin.as_ref()));
                 let title = self.title.as_ref().unwrap();
                 let hit = pointer.and_then(|(x, y)| title.hit(x, y));
                 self.title_states.hover(hit);
@@ -3997,6 +4027,12 @@ impl Menu {
             }
             Screen::Accounts => {
                 if let Some(a) = &mut self.accounts_screen {
+                    let row_faces: Vec<Option<u32>> = self
+                        .accounts
+                        .list()
+                        .iter()
+                        .map(|acc| face_of(acc.skin.as_ref()))
+                        .collect();
                     a.set_faces(row_faces);
                     a.pointer(pointer);
                     a.update(dt);
@@ -4014,19 +4050,24 @@ impl Menu {
         if let Some(atlas) = atlas
             && self.hud
         {
-            let gui = self.gui_scale_for(pixel_size).scale as f32;
-            ruthenium_ui::modern::toast::draw_system_toasts(
-                &self.advancements.toasts.system_toasts(),
-                &scale,
-                gui,
-                &self.fonts,
-                atlas,
-                &mut self.shapes,
-                &mut self.text,
-            );
+            let toasts = self.advancements.toasts.system_toasts();
+            if !toasts.is_empty() {
+                let gui = self.gui_scale_for(pixel_size).scale as f32;
+                ruthenium_ui::modern::toast::draw_system_toasts(
+                    &toasts,
+                    &scale,
+                    gui,
+                    (&self.fonts, &self.advancements.toast_cache),
+                    atlas,
+                    &mut self.shapes,
+                    &mut self.text,
+                );
+            }
         }
+        self.advancements.toast_cache.end_frame();
+        self.debug_lines.end_frame();
         if let (Some((title, portion, note, top)), Some(atlas)) = (&now_playing, atlas) {
-            now_playing::draw(
+            self.now_playing.draw(
                 (title, *portion, *note, *top),
                 &scale,
                 &self.fonts,
@@ -4034,6 +4075,8 @@ impl Menu {
                 &mut self.shapes,
                 &mut self.text,
             );
+        } else {
+            self.now_playing.clear_cached_line();
         }
         if let Some(e) = settings_ev {
             self.settings_event(e);

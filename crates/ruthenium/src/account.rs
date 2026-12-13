@@ -426,26 +426,41 @@ impl Accounts {
         std::mem::take(&mut self.face_ready)
     }
 
+    /// Allocation-free check for whether `face_wanted` already equals `face_keys()`.
+    fn faces_match(&self) -> bool {
+        self.face_wanted.iter().any(Option::is_none)
+            && self
+                .face_wanted
+                .iter()
+                .all(|w| w.is_none() || self.list.iter().any(|a| a.skin == *w))
+            && self
+                .list
+                .iter()
+                .all(|a| a.skin.is_none() || self.face_wanted.contains(&a.skin))
+    }
+
     /// Asks for every face needed and not asked for yet (forgetting ones no longer
     /// needed), and takes in loaded faces.
     fn follow_faces(&mut self) {
         let Some(from) = &self.faces else { return };
-        let keys = self.face_keys();
-        self.face_wanted.retain(|k| keys.contains(k));
-        for skin in keys {
-            if self.face_wanted.contains(&skin) {
-                continue;
-            }
-            self.face_wanted.push(skin.clone());
-            let (from, tx) = (from.clone(), self.face_tx.clone());
-            let spawned = std::thread::Builder::new()
-                .name("face".into())
-                .spawn(move || {
-                    let face = load_face(skin.as_deref(), &from);
-                    let _ = tx.send((skin, face));
-                });
-            if let Err(e) = spawned {
-                eprintln!("[ruthenium] no player face: {e}");
+        if !self.faces_match() {
+            let keys = self.face_keys();
+            self.face_wanted.retain(|k| keys.contains(k));
+            for skin in keys {
+                if self.face_wanted.contains(&skin) {
+                    continue;
+                }
+                self.face_wanted.push(skin.clone());
+                let (from, tx) = (from.clone(), self.face_tx.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("face".into())
+                    .spawn(move || {
+                        let face = load_face(skin.as_deref(), &from);
+                        let _ = tx.send((skin, face));
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("[ruthenium] no player face: {e}");
+                }
             }
         }
         while let Ok((skin, face)) = self.face_rx.try_recv() {
@@ -459,7 +474,6 @@ impl Accounts {
     /// Takes in the worker's reports; true if anything changed.
     pub fn poll(&mut self) -> bool {
         let before = self.revision;
-        self.follow_faces();
         while let Ok(u) = self.updates.try_recv() {
             let flow = self.flow.as_ref().map(|f| f.id);
             match u {

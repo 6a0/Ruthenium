@@ -218,8 +218,8 @@ const GRID_TITLE_H: f32 = 66.0;
 const GRID_BOTTOM: f32 = 24.0;
 /// A grid's controls: the switch, the slider's track and its value's box, a choice's
 /// segments (as wide as their words and this much more), a key's pill and Reset.
-const GRID_SWITCH_W: f32 = 50.0;
-const GRID_SWITCH_H: f32 = 28.0;
+pub(super) const GRID_SWITCH_W: f32 = 50.0;
+pub(super) const GRID_SWITCH_H: f32 = 28.0;
 const GRID_TRACK_W: f32 = 170.0;
 const GRID_TRACK_MIN: f32 = 100.0;
 const GRID_TRACK_H: f32 = 4.0;
@@ -277,7 +277,6 @@ pub(super) const HAIRLINE: [f32; 4] = [0.85, 0.88, 1.0, 0.09];
 pub(super) const ACCENT: [f32; 4] = [0.45, 0.62, 1.0, 0.92];
 pub(super) const TRACK_OFF: [f32; 4] = [0.75, 0.8, 1.0, 0.16];
 pub(super) const KNOB: [f32; 4] = [0.97, 0.98, 1.0, 1.0];
-const SEGMENTS: [f32; 4] = [0.6, 0.66, 0.85, 0.12];
 pub(super) const SEGMENT_ON: [f32; 4] = [0.88, 0.92, 1.0, 0.24];
 const SEGMENT_HOVER: [f32; 4] = [0.88, 0.92, 1.0, 0.07];
 /// A key shared with another binding: its pill and text.
@@ -671,6 +670,25 @@ impl Tabs {
         }
         self.states.update(dt);
     }
+}
+
+/// Draws a toggle switch in the Options style: frosted off-track, crimson-to-orange
+/// gradient fill as it turns on, and a white round knob.
+pub(super) fn draw_grid_switch(shapes: &mut ShapeList, s: &UiScale, sw: Rect, shown: f32) {
+    shapes.rounded(s, sw, 0.5 * sw.h, GRID_OFF);
+    if shown > 0.0 {
+        let (mut a, mut b) = (CRIMSON, ORANGE);
+        (a[3], b[3]) = (shown, shown);
+        shapes.gradient(s, sw, 0.5 * sw.h, a, b, false);
+    }
+    let d = sw.h - 2.0 * KNOB_INSET;
+    let knob = Rect {
+        x: sw.x + KNOB_INSET + shown * (sw.w - 2.0 * KNOB_INSET - d),
+        y: sw.y + KNOB_INSET,
+        w: d,
+        h: d,
+    };
+    shapes.rounded(s, knob, 0.5 * d, KNOB);
 }
 
 /// Slow at both ends.
@@ -2646,21 +2664,7 @@ impl SettingsScreen {
         let shown = row.shown.value;
         match &row.control {
             Control::Switch => {
-                let sw = self.switch_rect(r);
-                shapes.rounded(s, sw, 0.5 * sw.h, GRID_OFF);
-                if shown > 0.0 {
-                    let (mut a, mut b) = (CRIMSON, ORANGE);
-                    (a[3], b[3]) = (shown, shown);
-                    shapes.gradient(s, sw, 0.5 * sw.h, a, b, false);
-                }
-                let d = sw.h - 2.0 * KNOB_INSET;
-                let knob = Rect {
-                    x: sw.x + KNOB_INSET + shown * (sw.w - 2.0 * KNOB_INSET - d),
-                    y: sw.y + KNOB_INSET,
-                    w: d,
-                    h: d,
-                };
-                shapes.rounded(s, knob, 0.5 * d, KNOB);
+                draw_grid_switch(shapes, s, self.switch_rect(r), shown);
             }
             Control::Slider(labels) => {
                 let t = self.track_rect(i, r);
@@ -3060,28 +3064,40 @@ impl SettingsScreen {
         let shown = row.shown.value;
         match &row.control {
             Control::Switch => {
-                let sw = self.switch_rect(r);
-                shapes.rounded(s, sw, 0.5 * sw.h, mix(TRACK_OFF, ACCENT, shown));
-                let d = sw.h - 2.0 * KNOB_INSET;
-                let knob = Rect {
-                    x: sw.x + KNOB_INSET + shown * (sw.w - 2.0 * KNOB_INSET - d),
-                    y: sw.y + KNOB_INSET,
-                    w: d,
-                    h: d,
-                };
-                shapes.rounded(s, knob, 0.5 * d, KNOB);
+                draw_grid_switch(shapes, s, self.switch_rect(r), shown);
             }
             Control::Slider(labels) => {
-                let t = self.track_rect(i, r);
-                let f = shown / (labels.len().max(2) - 1) as f32;
-                shapes.rounded(s, t, 0.5 * t.h, TRACK_OFF);
-                shapes.rounded(s, Rect { w: t.w * f, ..t }, 0.5 * t.h, ACCENT);
-                let d = SLIDER_KNOB
-                    * if look.still {
-                        1.0
-                    } else {
-                        1.0 + 0.1 * look.press
-                    };
+                let raw = self.track_rect(i, r);
+                let t = Rect {
+                    y: raw.y + 0.5 * (raw.h - GRID_TRACK_H),
+                    h: GRID_TRACK_H,
+                    ..raw
+                };
+                let n = labels.len().max(2);
+                let f = (shown / (n - 1) as f32).clamp(0.0, 1.0);
+                shapes.rounded(s, t, 0.5 * t.h, GRID_OFF);
+                if f > 0.0 {
+                    let fill = Rect { w: t.w * f, ..t };
+                    shapes.gradient(s, fill, 0.5 * t.h, CRIMSON, ORANGE, false);
+                }
+                if labels.len() <= GRID_TICKS {
+                    for k in 0..labels.len() {
+                        let x = t.x + t.w * k as f32 / (n - 1) as f32;
+                        let tick = Rect {
+                            x: x - 1.0,
+                            y: t.y + t.h + 3.0,
+                            w: 2.0,
+                            h: 5.0,
+                        };
+                        shapes.rounded(s, tick, 1.0, GRID_TICK);
+                    }
+                }
+                let grow = if look.still {
+                    0.0
+                } else {
+                    0.15 * look.hover.max(look.press)
+                };
+                let d = GRID_KNOB * (1.0 + grow);
                 let knob = Rect {
                     x: t.x + t.w * f - 0.5 * d,
                     y: t.y + 0.5 * t.h - 0.5 * d,
@@ -3132,7 +3148,8 @@ impl SettingsScreen {
                         w: b.x + b.w - a.x,
                         ..*a
                     };
-                    shapes.rounded(s, all, 0.5 * all.h, SEGMENTS);
+                    shapes.rounded(s, all, 11.0, GRID_FIELD);
+                    shapes.ring(s, all, 11.0, 1.0, GRID_FIELD_RING);
                     let hovered = self
                         .pointer
                         .filter(|_| look.hover > 0.0)
@@ -3141,14 +3158,14 @@ impl SettingsScreen {
                         let mut c = SEGMENT_HOVER;
                         c[3] *= look.hover;
                         let g = segs[h].outset(-3.0);
-                        shapes.rounded(s, g, 0.5 * g.h, c);
+                        shapes.rounded(s, g, 8.0, c);
                     }
                     let on = Rect {
                         x: a.x + shown * a.w,
                         ..*a
                     }
                     .outset(-3.0);
-                    shapes.rounded(s, on, 0.5 * on.h, SEGMENT_ON);
+                    shapes.rounded(s, on, 8.0, GRID_SEG_ON);
                     if !row.pictures.is_empty() {
                         draw_pictures(shapes, s, &segs, &row.pictures, row.value);
                     } else if let Some(atlas) = atlas {

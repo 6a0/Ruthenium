@@ -8,9 +8,6 @@ use ruthenium_gpu::{Encoder, Error, Pipelines, TextureId, TextureTable, vk};
 use crate::Background;
 use crate::pipelines::PipelineId;
 
-/// Horizontal + vertical blur rounds over the quarter-size image.
-const BLUR_ROUNDS: usize = 2;
-
 #[derive(Debug, Clone, Copy)]
 struct Target {
     id: TextureId,
@@ -383,18 +380,18 @@ impl Backdrop {
             PipelineId::Blur,
             &blur_push(&self.scene, [0.0, 0.0], 0),
         );
-        for _ in 0..BLUR_ROUNDS {
-            pass(
-                &self.b,
-                PipelineId::Blur,
-                &blur_push(&self.a, [1.0, 0.0], 1),
-            );
-            pass(
-                &self.a,
-                PipelineId::Blur,
-                &blur_push(&self.b, [0.0, 1.0], 1),
-            );
-        }
+        // Mode 5 is the exact 17-tap self-convolution of mode 1, collapsing the former two
+        // 9-tap H+V rounds (4 passes + 4 barriers) into one separable H+V pass (2 passes).
+        pass(
+            &self.b,
+            PipelineId::Blur,
+            &blur_push(&self.a, [1.0, 0.0], 5),
+        );
+        pass(
+            &self.a,
+            PipelineId::Blur,
+            &blur_push(&self.b, [0.0, 1.0], 5),
+        );
     }
 }
 #[cfg(test)]

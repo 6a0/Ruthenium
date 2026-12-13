@@ -239,7 +239,7 @@ mod tests {
             .filter_map(|p| p.terrain_stages())
             .map(|(_, vertex, fragment)| (vertex, fragment))
             .collect();
-        assert_eq!(stages.len(), 12);
+        assert_eq!(stages.len(), 20);
         stages
     }
 
@@ -256,7 +256,9 @@ mod tests {
     fn the_vertex_layouts_are_what_the_shaders_read() {
         for (vertex, layout) in [
             (&shaders::TERRAIN_VERT, TERRAIN_VERTEX),
+            (&shaders::TERRAIN_MERGED_VERT, TERRAIN_VERTEX),
             (&shaders::TERRAIN_PLAIN_VERT, TERRAIN_VERTEX),
+            (&shaders::TERRAIN_PLAIN_MERGED_VERT, TERRAIN_VERTEX),
             (&shaders::SKY_VERT, SKY_VERTEX),
             (
                 &shaders::MODEL_VERT,
@@ -297,6 +299,10 @@ mod tests {
             // way, as every one more costs an integrated GPU by the vertex.
             if vertex.name == shaders::TERRAIN_PLAIN_VERT.name {
                 assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+            } else if vertex.name == shaders::TERRAIN_PLAIN_MERGED_VERT.name {
+                assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2)), (2, &Type::Uint)]);
+            } else if vertex.name == shaders::TERRAIN_MERGED_VERT.name {
+                assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4)), (2, &Type::Uint)]);
             } else {
                 assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
             }
@@ -525,10 +531,9 @@ mod tests {
                 "{}",
                 shader.name
             );
-            // The terrain's also samples the light map: samplers at binding 0,
-            // textures at binding 1 of set 0. Nothing else is bound. (The sky and
-            // shadows are in no light.)
-            let samples = shader.name != shaders::SHADOW_VERT.name;
+            // Only terrain vertex stages sample the light map: models, signs, and
+            // shadows now read CPU-prefetched lightmap RGB from frame data.
+            let samples = shader.name.starts_with("terrain");
             if samples {
                 assert_eq!(i.resource(0, 0), Some(&samplers), "{}", shader.name);
                 assert_eq!(i.resource(0, 1), Some(&textures), "{}", shader.name);

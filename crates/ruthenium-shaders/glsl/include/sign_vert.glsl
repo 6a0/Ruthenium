@@ -50,8 +50,8 @@ void main() {
     uint glyph = pc.glyphs + number * GLYPH_WORDS;
     uint sign = pc.signs + glyph_sign(glyph) * SIGN_WORDS;
     // Down the left side, along the bottom, up the right: y runs down the sign.
-    const uint corners[6] = uint[](0u, 1u, 2u, 2u, 3u, 0u);
-    uint corner = corners[gl_VertexIndex];
+    // Indexed draw using the shared quad index buffer (0, 1, 2, 2, 3, 0): 4 vertices/glyph.
+    uint corner = uint(gl_VertexIndex);
     bool right = corner >= 2u;
     bool bottom = corner == 1u || corner == 2u;
 
@@ -80,12 +80,13 @@ void main() {
     vec2 uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) * INV_PAGE;
 
     uint packed_light = sign_light(sign);
-    vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
-    vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    // What is seen through walls is drawn as it is.
-    vec4 lit = (packed_light & UNLIT) != 0u ? vec4(1.0) : textureLod(
-        sampler2D(u_textures[pc.lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
-        light_uv, 0.0);
+    // Low 24 bits hold the CPU-prefetched lightmap RGB8 texel; UNLIT marks seen-through text.
+    vec4 lit = (packed_light & UNLIT) != 0u
+        ? vec4(1.0)
+        : vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
     v_color = unpackUnorm4x8(colour) * lit;
-    v_uv_fog = vec4(uv, length(position), max(length(position.xz), abs(position.y)));
+    vec2 fog_d = pc.fog_color.a > 0.0
+        ? vec2(length(position), max(length(position.xz), abs(position.y)))
+        : vec2(0.0);
+    v_uv_fog = vec4(uv, fog_d);
 }

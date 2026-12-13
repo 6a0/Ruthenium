@@ -26,31 +26,237 @@ pub fn state_bits() -> u32 {
     global_bits(ruthenium_data::v26_3::blocks::STATE_COUNT)
 }
 
-/// A section's block states: one state for all of it, or one per block (x fastest,
-/// then z, then y).
-#[derive(Debug, Clone, PartialEq)]
+/// Compact 4-bit paletted section storage for `2..=16` distinct block states (2,088 bytes
+/// vs 8,192 bytes for `Dense`). Two blocks are packed per byte: even index in the low
+/// nibble, odd index in the high nibble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paletted4 {
+    len: u8,
+    palette: [u16; 16],
+    data: [u8; 2048],
+}
+
+/// Compact 8-bit paletted section storage for `17..=256` distinct block states (~4.2 KiB
+/// vs 8,192 bytes for `Dense`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paletted8 {
+    palette: Vec<u16>,
+    data: [u8; 4096],
+}
+
+/// A section's block states: one state for all of it, a compact 4-bit or 8-bit palette
+/// matching the network container, or one `u16` per block (x fastest, then z, then y).
+#[derive(Debug, Clone)]
 pub enum BlockPlane {
     Uniform(u16),
+    Paletted4(Arc<Paletted4>),
+    Paletted8(Arc<Paletted8>),
     Dense(Arc<[u16; 4096]>),
 }
 
+impl PartialEq for BlockPlane {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (BlockPlane::Uniform(a), BlockPlane::Uniform(b)) => a == b,
+            (BlockPlane::Paletted4(a), BlockPlane::Paletted4(b)) => {
+                Arc::ptr_eq(a, b) || (a.len == b.len && a.palette[..a.len as usize] == b.palette[..b.len as usize] && a.data == b.data)
+            }
+            (BlockPlane::Paletted8(a), BlockPlane::Paletted8(b)) => {
+                Arc::ptr_eq(a, b) || (a.palette == b.palette && a.data == b.data)
+            }
+            (BlockPlane::Dense(a), BlockPlane::Dense(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => {
+                let mut ra = [0u16; 16];
+                let mut rb = [0u16; 16];
+                for y in 0..16 {
+                    for z in 0..16 {
+                        self.copy_row(y, z, &mut ra);
+                        other.copy_row(y, z, &mut rb);
+                        if ra != rb {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
 impl BlockPlane {
+    #[inline]
+    pub fn is_uniform(&self) -> bool {
+        matches!(self, BlockPlane::Uniform(_))
+    }
+
+    #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
+        let i = ((y << 8) | (z << 4) | x) as usize;
         match self {
             BlockPlane::Uniform(s) => *s,
-            BlockPlane::Dense(a) => a[((y << 8) | (z << 4) | x) as usize],
+            BlockPlane::Paletted4(p) => {
+                let byte = p.data[i >> 1];
+                let idx = ((byte >> ((i & 1) << 2)) & 0xF) as usize;
+                p.palette[idx]
+            }
+            BlockPlane::Paletted8(p) => p.palette[usize::from(p.data[i])],
+            BlockPlane::Dense(a) => a[i],
+        }
+    }
+
+    /// Unpacks the 16 block states along `x = 0..16` at `(y, z)` into `dst`.
+    #[inline]
+    pub fn copy_row(&self, y: i32, z: i32, dst: &mut [u16; 16]) {
+        let src = ((y << 8) | (z << 4)) as usize;
+        match self {
+            BlockPlane::Uniform(s) => dst.fill(*s),
+            BlockPlane::Paletted4(p) => {
+                let bytes = &p.data[src >> 1..(src >> 1) + 8];
+                let pal = &p.palette;
+                for (k, &b) in bytes.iter().enumerate() {
+                    dst[k * 2] = pal[usize::from(b & 0xF)];
+                    dst[k * 2 + 1] = pal[usize::from(b >> 4)];
+                }
+            }
+            BlockPlane::Paletted8(p) => {
+                let bytes = &p.data[src..src + 16];
+                let pal = &p.palette;
+                for (d, &b) in dst.iter_mut().zip(bytes) {
+                    *d = pal[usize::from(b)];
+                }
+            }
+            BlockPlane::Dense(a) => dst.copy_from_slice(&a[src..src + 16]),
+        }
+    }
+
+    /// Calls `f(cell_index, state)` for every block whose state satisfies `pred`, skipping
+    /// the entire 4,096-block scan in O(palette) when no palette entry matches.
+    pub fn for_each_matching(&self, mut pred: impl FnMut(u16) -> bool, mut f: impl FnMut(usize, u16)) {
+        match self {
+            BlockPlane::Uniform(s) => {
+                if pred(*s) {
+                    for i in 0..4096 {
+                        f(i, *s);
+                    }
+                }
+            }
+            BlockPlane::Paletted4(p) => {
+                let mut mask = 0u16;
+                for (i, &state) in p.palette[..usize::from(p.len)].iter().enumerate() {
+                    if pred(state) {
+                        mask |= 1u16 << i;
+                    }
+                }
+                if mask == 0 {
+                    return;
+                }
+                for (bi, &b) in p.data.iter().enumerate() {
+                    let lo = usize::from(b & 0xF);
+                    if (mask & (1u16 << lo)) != 0 {
+                        f(bi * 2, p.palette[lo]);
+                    }
+                    let hi = usize::from(b >> 4);
+                    if (mask & (1u16 << hi)) != 0 {
+                        f(bi * 2 + 1, p.palette[hi]);
+                    }
+                }
+            }
+            BlockPlane::Paletted8(p) => {
+                if !p.palette.iter().any(|&s| pred(s)) {
+                    return;
+                }
+                let mut bits = [0u64; 4];
+                for (i, &s) in p.palette.iter().enumerate() {
+                    if pred(s) {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                for (idx, &b) in p.data.iter().enumerate() {
+                    let i = usize::from(b);
+                    if (bits[i >> 6] & (1u64 << (i & 63))) != 0 {
+                        f(idx, p.palette[i]);
+                    }
+                }
+            }
+            BlockPlane::Dense(a) => {
+                for (idx, &s) in a.iter().enumerate() {
+                    if pred(s) {
+                        f(idx, s);
+                    }
+                }
+            }
         }
     }
 
     pub fn set(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if let BlockPlane::Uniform(s) = *self {
-            if s == state {
-                return;
+        let i = ((y << 8) | (z << 4) | x) as usize;
+        match self {
+            BlockPlane::Uniform(s) => {
+                if *s == state {
+                    return;
+                }
+                let mut palette = [0u16; 16];
+                palette[0] = *s;
+                palette[1] = state;
+                let mut data = [0u8; 2048];
+                data[i >> 1] = 1u8 << ((i & 1) << 2);
+                *self = BlockPlane::Paletted4(Arc::new(Paletted4 {
+                    len: 2,
+                    palette,
+                    data,
+                }));
             }
-            *self = BlockPlane::Dense(Arc::new([s; 4096]));
-        }
-        if let BlockPlane::Dense(a) = self {
-            Arc::make_mut(a)[((y << 8) | (z << 4) | x) as usize] = state;
+            BlockPlane::Paletted4(arc) => {
+                let len = usize::from(arc.len);
+                let existing = arc.palette[..len].iter().position(|&v| v == state);
+                if let Some(idx) = existing {
+                    let p = Arc::make_mut(arc);
+                    let shift = (i & 1) << 2;
+                    let slot = &mut p.data[i >> 1];
+                    *slot = (*slot & !(0xFu8 << shift)) | ((idx as u8) << shift);
+                } else if len < 16 {
+                    let p = Arc::make_mut(arc);
+                    p.palette[len] = state;
+                    p.len = (len + 1) as u8;
+                    let shift = (i & 1) << 2;
+                    let slot = &mut p.data[i >> 1];
+                    *slot = (*slot & !(0xFu8 << shift)) | ((len as u8) << shift);
+                } else {
+                    // Promote 4-bit palette to 8-bit palette.
+                    let mut palette = Vec::with_capacity(32);
+                    palette.extend_from_slice(&arc.palette);
+                    palette.push(state);
+                    let mut data = [0u8; 4096];
+                    for (bi, &b) in arc.data.iter().enumerate() {
+                        data[bi * 2] = b & 0xF;
+                        data[bi * 2 + 1] = b >> 4;
+                    }
+                    data[i] = 16;
+                    *self = BlockPlane::Paletted8(Arc::new(Paletted8 { palette, data }));
+                }
+            }
+            BlockPlane::Paletted8(arc) => {
+                let existing = arc.palette.iter().position(|&v| v == state);
+                if let Some(idx) = existing {
+                    Arc::make_mut(arc).data[i] = idx as u8;
+                } else if arc.palette.len() < 256 {
+                    let p = Arc::make_mut(arc);
+                    let idx = p.palette.len() as u8;
+                    p.palette.push(state);
+                    p.data[i] = idx;
+                } else {
+                    // Promote 8-bit palette to full u16 Dense array.
+                    let mut out = [0u16; 4096];
+                    for (d, &b) in out.iter_mut().zip(arc.data.iter()) {
+                        *d = arc.palette[usize::from(b)];
+                    }
+                    out[i] = state;
+                    *self = BlockPlane::Dense(Arc::new(out));
+                }
+            }
+            BlockPlane::Dense(a) => {
+                Arc::make_mut(a)[i] = state;
+            }
         }
     }
 
@@ -59,6 +265,8 @@ impl BlockPlane {
     pub fn shares(&self, other: &BlockPlane) -> bool {
         match (self, other) {
             (BlockPlane::Uniform(a), BlockPlane::Uniform(b)) => a == b,
+            (BlockPlane::Paletted4(a), BlockPlane::Paletted4(b)) => Arc::ptr_eq(a, b),
+            (BlockPlane::Paletted8(a), BlockPlane::Paletted8(b)) => Arc::ptr_eq(a, b),
             (BlockPlane::Dense(a), BlockPlane::Dense(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -296,16 +504,79 @@ pub fn read_states(r: &mut Reader<'_>, global: u32) -> Result<BlockPlane, WireEr
     let longs = 4096_u32.div_ceil(per_long) as usize;
     let raw = r.bytes(longs * 8)?;
     let mask = (1u64 << stored) - 1;
+    if let Some(p) = palette {
+        let p_len = p.len();
+        if p_len <= 16 {
+            let mut pal = [0u16; 16];
+            pal[..p_len].copy_from_slice(&p);
+            let mut data = [0u8; 2048];
+            if stored == 4 {
+                // 16 nibbles per u64 (8 bytes), exact 1:1 with `[u8; 2048]`.
+                for (cell, dst) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let mut word =
+                        u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
+                    for byte in dst.iter_mut() {
+                        let lo = (word & 0xF) as usize;
+                        let hi = ((word >> 4) & 0xF) as usize;
+                        if lo >= p_len || hi >= p_len {
+                            return Err(WireError::Invalid("palette index"));
+                        }
+                        *byte = (lo as u8) | ((hi as u8) << 4);
+                        word >>= 8;
+                    }
+                }
+            } else {
+                for i in 0..4096usize {
+                    let cell = i / per_long as usize;
+                    let word =
+                        u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
+                    let shift = (i - cell * per_long as usize) as u32 * stored;
+                    let index = (word >> shift & mask) as usize;
+                    if index >= p_len {
+                        return Err(WireError::Invalid("palette index"));
+                    }
+                    data[i >> 1] |= (index as u8) << ((i & 1) << 2);
+                }
+            }
+            return Ok(BlockPlane::Paletted4(Arc::new(Paletted4 {
+                len: p_len as u8,
+                palette: pal,
+                data,
+            })));
+        }
+        if p_len <= 256 {
+            let mut data = [0u8; 4096];
+            for (i, d) in data.iter_mut().enumerate() {
+                let cell = i / per_long as usize;
+                let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
+                let shift = (i - cell * per_long as usize) as u32 * stored;
+                let index = (word >> shift & mask) as usize;
+                if index >= p_len {
+                    return Err(WireError::Invalid("palette index"));
+                }
+                *d = index as u8;
+            }
+            return Ok(BlockPlane::Paletted8(Arc::new(Paletted8 {
+                palette: p,
+                data,
+            })));
+        }
+        let mut out = [0u16; 4096];
+        for (i, v) in out.iter_mut().enumerate() {
+            let cell = i / per_long as usize;
+            let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
+            let shift = (i - cell * per_long as usize) as u32 * stored;
+            let index = (word >> shift & mask) as usize;
+            *v = *p.get(index).ok_or(WireError::Invalid("palette index"))?;
+        }
+        return Ok(BlockPlane::Dense(Arc::new(out)));
+    }
     let mut out = [0u16; 4096];
     for (i, v) in out.iter_mut().enumerate() {
         let cell = i / per_long as usize;
         let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
         let shift = (i - cell * per_long as usize) as u32 * stored;
-        let index = (word >> shift & mask) as usize;
-        *v = match &palette {
-            Some(p) => *p.get(index).ok_or(WireError::Invalid("palette index"))?,
-            None => index as u16,
-        };
+        *v = (word >> shift & mask) as u16;
     }
     Ok(BlockPlane::Dense(Arc::new(out)))
 }
@@ -519,5 +790,54 @@ mod tests {
         assert_eq!((got[1].get(0, 0, 0), got[1].get(0, 0, 1)), (8, 3));
         assert_eq!(ahead.clone().take(3, 6), Err(WireError::Truncated));
         assert!(matches!(ahead.take(2, 5), Err(WireError::Invalid(_))));
+    }
+
+    #[test]
+    fn paletted_block_plane_promotes_and_copies_rows() {
+        let mut p = BlockPlane::Uniform(7);
+        assert!(p.is_uniform());
+        assert_eq!(p.get(3, 5, 9), 7);
+
+        // Uniform -> Paletted4 on first distinct write.
+        p.set(3, 5, 9, 42);
+        assert!(matches!(p, BlockPlane::Paletted4(_)));
+        assert_eq!(p.get(3, 5, 9), 42);
+        assert_eq!(p.get(0, 0, 0), 7);
+
+        // Fill up to 16 distinct states: stays Paletted4.
+        for k in 2..16u16 {
+            p.set(k as i32, 0, 0, 100 + k);
+        }
+        assert!(matches!(p, BlockPlane::Paletted4(_)));
+
+        // 17th distinct state promotes Paletted4 -> Paletted8.
+        p.set(0, 1, 0, 500);
+        assert!(matches!(p, BlockPlane::Paletted8(_)));
+        assert_eq!(p.get(3, 5, 9), 42);
+        assert_eq!(p.get(0, 1, 0), 500);
+
+        // Row copy matches element-wise get.
+        let mut row = [0u16; 16];
+        p.copy_row(5, 9, &mut row);
+        for (x, &cell) in row.iter().enumerate() {
+            assert_eq!(cell, p.get(x as i32, 5, 9));
+        }
+
+        // Fill > 256 distinct states promotes Paletted8 -> Dense.
+        for (idx, s) in (1000..1260u16).enumerate() {
+            let x = (idx & 15) as i32;
+            let z = ((idx >> 4) & 15) as i32;
+            let y = 2 + (idx >> 8) as i32;
+            p.set(x, y, z, s);
+        }
+        assert!(matches!(p, BlockPlane::Dense(_)));
+        assert_eq!(p.get(3, 5, 9), 42);
+        assert_eq!(p.get(0, 1, 0), 500);
+
+        // for_each_matching finds exact cells across every representation.
+        let mut hits = Vec::new();
+        p.for_each_matching(|s| s == 42 || s == 500, |i, s| hits.push((i, s)));
+        hits.sort_unstable();
+        assert_eq!(hits, vec![(1 << 8, 500), ((5 << 8) | (9 << 4) | 3, 42)]);
     }
 }

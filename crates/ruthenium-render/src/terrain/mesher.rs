@@ -26,6 +26,7 @@ use ruthenium_sim::scene::{HALO_SIDE, Neighbourhood};
 
 use super::facing::{self, Facings};
 use super::fluid::{self, FluidQuad};
+use super::greedy::MergeScratch;
 use super::smooth::{self, Cell, Face, Lit};
 use super::sort;
 use super::table::{BlockTable, ShapeKind, StateInfo, Tint, sticks_out};
@@ -60,13 +61,16 @@ pub struct MeshOptions {
     /// Leaves have holes (the Fancy setting); off, they are opaque and hide each
     /// other's faces.
     pub cutout_leaves: bool,
+    /// Greedily merge coplanar uniform-light axis-aligned solid faces and flat still-water
+    /// surfaces into larger `W × H` rectangles drawn by `TERRAIN_MERGED` pipelines.
+    pub greedy_merge: bool,
 }
 
 /// One section's mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SectionMesh {
-    /// Packed vertices, four per quad: the solid layer's quads, then the cutout
-    /// layer's, then the translucent layer's.
+    /// Packed vertices, four per quad: solid quads, then the cutout layer's, then the
+    /// translucent layer's.
     pub vertices: Vec<u8>,
     pub solid_quads: u32,
     pub cutout_quads: u32,
@@ -74,6 +78,8 @@ pub struct SectionMesh {
     /// section's corner; none for an empty mesh.
     pub bounds: Option<[[f32; 3]; 2]>,
     pub translucent_quads: u32,
+    /// Whether the translucent layer's vertices use the `TERRAIN_MERGED` UV encoding.
+    pub translucent_merged: bool,
     /// The point each translucent quad is sorted by, in the quads' order, in blocks
     /// from the section's corner.
     pub centres: Vec<[f32; 3]>,
@@ -110,6 +116,8 @@ pub struct Mesher {
     translucent: Vec<u8>,
     /// For grouping a layer's quads by the way they face.
     grouping: Vec<u8>,
+    /// Scratch for 2D greedy coplanar face merging.
+    merge: MergeScratch,
     /// What smooth lighting has read of each block of the scratch so far, packed
     /// ([`pack_cell`]); 0: not read yet.
     cells: Vec<u16>,
@@ -260,6 +268,7 @@ impl Mesher {
             cutout: Vec::new(),
             translucent: Vec::new(),
             grouping: Vec::new(),
+            merge: MergeScratch::default(),
             cells: Vec::new(),
             tints: TintScratch::default(),
         }
@@ -714,6 +723,16 @@ impl Mesher {
                 }
             }
         }
+        if options.greedy_merge {
+            // Only merge large flat still-water surfaces; solid greedy merging reduces
+            // vertex count too little under smooth lighting to offset an extra pass and
+            // merged fragment wrapping.
+            out.translucent_merged = self.merge.merge_translucent_water(
+                &mut translucent,
+                &mut out.centres,
+                &mut out.sides,
+            );
+        }
         out.solid_quads = (out.vertices.len() / (4 * crate::terrain_vertex::VERTEX_BYTES)) as u32;
         out.cutout_quads = (cutout.len() / (4 * crate::terrain_vertex::VERTEX_BYTES)) as u32;
         let mut planes = facing::no_planes();
@@ -761,6 +780,7 @@ mod tests {
         smooth_lighting: false,
         biome_blend: 2,
         cutout_leaves: true,
+        greedy_merge: false,
     };
 
     fn mesh(world: &mut World, section: [i32; 3]) -> SectionMesh {

@@ -97,9 +97,12 @@ impl HudEditorBar {
             widest + 2.0 * PAD,
             PAD + BUTTON_H + GAP + LINE * HINTS.len() as f32 + PAD - 6.0,
         );
+        let y = (0.5 * scale.height - PAD - 0.5 * BUTTON_H)
+            .min(scale.height - h)
+            .max(0.0);
         self.card = Rect {
             x: 0.5 * (scale.width - w),
-            y: (0.5 * (scale.height - h)).max(0.0),
+            y,
             w,
             h,
         };
@@ -183,14 +186,21 @@ mod tests {
         let scale = UiScale::new(1920, 1080);
         let mut bar = HudEditorBar::new(scale, &fonts);
         let c = bar.card;
+        let [reset, done] = bar.buttons;
         assert!((c.x + 0.5 * c.w - 0.5 * scale.width).abs() < 1e-3, "{c:?}");
-        assert!((c.y + 0.5 * c.h - 0.5 * scale.height).abs() < 1e-3, "{c:?}");
+        assert!(
+            (0.5 * (reset.x + reset.w + done.x) - 0.5 * scale.width).abs() < 1e-3,
+            "{reset:?} {done:?}"
+        );
+        assert!(
+            (reset.y + 0.5 * reset.h - 0.5 * scale.height).abs() < 1e-3,
+            "{reset:?}"
+        );
         // The hints fit on it, and it on the window.
         for h in &bar.hints {
             assert!(h.width(&scale) + 2.0 * PAD <= c.w + 1e-3);
         }
         assert!(c.w < scale.width && c.h < scale.height);
-        let [reset, done] = bar.buttons;
         assert!(reset.x + reset.w < done.x && reset.y == done.y);
         assert!(c.contains(reset.x, reset.y) && c.contains(done.x + done.w - 1.0, done.y));
         assert_eq!(bar.hit(reset.x + 1.0, reset.y + 1.0), Some(0));

@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use crate::environment::Environment;
 use crate::player::Pose;
-use crate::world::{BlockPlane, Column, Level, LightPlane};
+use crate::world::{Column, Level, LightPlane};
 
 /// Why a section (or a chunk) is in the dirty queue. Flags add up while a key waits.
 pub mod dirty {
@@ -242,7 +242,7 @@ impl Terrain {
             s.dense_sections += c
                 .sections()
                 .iter()
-                .filter(|p| matches!(p.blocks, BlockPlane::Dense(_)))
+                .filter(|p| !p.blocks.is_uniform())
                 .count();
             for l in c.light() {
                 count(&mut s.sky, &l.sky);
@@ -271,8 +271,10 @@ impl Terrain {
         }
     }
 
+    /// Probes a block position inside an already-resolved chunk column, avoiding a
+    /// redundant chunk-map lookup when probing multiple blocks in one section.
     #[inline]
-    fn probe_in(&self, c: &Column, pos: [i32; 3]) -> Probe {
+    pub fn probe_in(&self, c: &Column, pos: [i32; 3]) -> Probe {
         let i = (pos[1] >> 4) - self.dims.min_section;
         let (x, y, z) = (pos[0] & 15, pos[1] & 15, pos[2] & 15);
         let block = usize::try_from(i)
@@ -301,6 +303,7 @@ impl Terrain {
         Some(s.biomes.get(cell[0] & 3, cell[1] & 3, cell[2] & 3))
     }
 
+    #[cfg(test)]
     fn dep(&self, section: SectionKey) -> Dep {
         self.dep_in(self.columns.get(&(section[0], section[2])), section[1])
     }
@@ -324,17 +327,26 @@ impl Terrain {
         }
     }
 
-    fn stamp_of(&self, section: SectionKey) -> Stamp {
+    fn stamp_in(&self, section: SectionKey, columns: &[Option<&Arc<Column>>; 9]) -> Stamp {
         let mut deps = [Dep::default(); 27];
         for (i, d) in deps.iter_mut().enumerate() {
-            let (dx, dz, dy) = (i as i32 % 3 - 1, i as i32 / 3 % 3 - 1, i as i32 / 9 - 1);
-            *d = self.dep([section[0] + dx, section[1] + dy, section[2] + dz]);
+            let col = i % 9;
+            let dy = i as i32 / 9 - 1;
+            *d = self.dep_in(columns[col], section[1] + dy);
         }
         Stamp {
             epoch: self.epoch,
             section,
             deps,
         }
+    }
+
+    fn stamp_of(&self, section: SectionKey) -> Stamp {
+        let columns: [Option<&Arc<Column>>; 9] = std::array::from_fn(|c| {
+            let (dx, dz) = (c as i32 % 3 - 1, c as i32 / 3 - 1);
+            self.column(section[0] + dx, section[2] + dz)
+        });
+        self.stamp_in(section, &columns)
     }
 }
 
@@ -586,8 +598,48 @@ impl Neighbourhood {
         let section = self.column(0, 0)?.sections().get(idx)?;
         match section.blocks {
             crate::world::BlockPlane::Uniform(s) => Some(s),
-            crate::world::BlockPlane::Dense(_) => None,
+            _ => None,
         }
+    }
+
+    /// Fast check for whether every biome cell reachable by blending with `radius`
+    /// (for blocks `y in -1..=16`, `x,z in -radius..=15+radius`) holds one uniform biome.
+    /// Returns `Some(b)` only when all touched sections are `BiomePlane::Uniform(b)` and
+    /// agree; returns `None` if any touched section is dense or any chunk is unloaded so
+    /// callers can fall back to the exact cell-by-cell check.
+    pub fn uniform_biome(&self, radius: i32) -> Option<u16> {
+        let sec_y = self.stamp.section[1] - self.dims.min_section;
+        let top = self.dims.sections - 1;
+        if top < 0 {
+            return None;
+        }
+        // Cells needed: x,z in ((low - 2) >> 2)..=((high - 2) >> 2) + 1.
+        let min_c = (-radius - 2) >> 2;
+        let max_c = ((15 + radius - 2) >> 2) + 1;
+        let dx_lo: i32 = if min_c < 0 { -1 } else { 0 };
+        let dx_hi: i32 = if max_c >= 4 { 1 } else { 0 };
+        // y in -1..=16 touches cells -1..=4, which reach dy = -1, 0, +1.
+        let dy_lo = (sec_y - 1).clamp(0, top);
+        let dy_hi = (sec_y + 1).clamp(0, top);
+        let mut common: Option<u16> = None;
+        for dz in dx_lo..=dx_hi {
+            for dx in dx_lo..=dx_hi {
+                let col = self.column(dx, dz)?;
+                let sections = col.sections();
+                for sy in dy_lo..=dy_hi {
+                    let s = sections.get(sy as usize)?;
+                    match s.biomes {
+                        crate::world::BiomePlane::Uniform(b) => match common {
+                            None => common = Some(b),
+                            Some(prev) if prev == b => {}
+                            Some(_) => return None,
+                        },
+                        crate::world::BiomePlane::Dense(_) => return None,
+                    }
+                }
+            }
+        }
+        common
     }
 
     /// Copies the centre section's block states and one block around it into `out`,
@@ -636,11 +688,11 @@ impl Neighbourhood {
                         out[row] = left.map_or(0, |p| p.get(15, ly, lz));
                         match mid {
                             None => out[row + 1..row + 17].fill(0),
-                            Some(BlockPlane::Uniform(s)) => out[row + 1..row + 17].fill(*s),
-                            Some(BlockPlane::Dense(a)) => {
-                                let src = ((ly << 8) | (lz << 4)) as usize;
-                                out[row + 1..row + 17].copy_from_slice(&a[src..src + 16]);
-                            }
+                            Some(p) => p.copy_row(
+                                ly,
+                                lz,
+                                (&mut out[row + 1..row + 17]).try_into().unwrap(),
+                            ),
                         }
                         out[row + 17] = right.map_or(0, |p| p.get(0, ly, lz));
                     }
@@ -670,6 +722,8 @@ pub struct Drained {
 
 #[derive(Debug)]
 struct Queue {
+    /// Mirrors `Terrain::epoch` so `drain_dirty` never has to lock `terrain`.
+    epoch: u64,
     keys: HashMap<SectionKey, u8>,
     capacity: usize,
     rescan: Option<Rescan>,
@@ -1049,6 +1103,7 @@ impl Scene {
             shared: Arc::new(Shared {
                 terrain: RwLock::new(Terrain::default()),
                 queue: Mutex::new(Queue {
+                    epoch: 0,
                     keys: HashMap::new(),
                     capacity: capacity.max(1),
                     rescan: None,
@@ -1090,19 +1145,53 @@ impl Scene {
     /// Pins a section with the chunks around it, as published now. `None` when its
     /// chunk isn't loaded or the section lies outside the level's height.
     pub fn pin(&self, section: SectionKey) -> Option<Neighbourhood> {
+        self.pin_checked(section, false)
+    }
+
+    /// Like [`Self::pin`], returning `Err(true)` without cloning columns or building a
+    /// [`Stamp`] when the centre chunk is loaded but a surrounding chunk is missing, and
+    /// `Err(false)` when the centre chunk is missing or `section[1]` is out of range.
+    pub fn pin_if_surrounded(&self, section: SectionKey) -> Result<Neighbourhood, bool> {
+        let t = self.terrain();
+        let i = section[1] - t.dims.min_section;
+        if !(0..t.dims.sections).contains(&i) || t.column(section[0], section[2]).is_none() {
+            return Err(false);
+        }
+        let col_refs: [Option<&Arc<Column>>; 9] = std::array::from_fn(|c| {
+            let (dx, dz) = (c as i32 % 3 - 1, c as i32 / 3 - 1);
+            t.column(section[0] + dx, section[2] + dz)
+        });
+        if col_refs.iter().any(Option::is_none) {
+            return Err(true);
+        }
+        let stamp = t.stamp_in(section, &col_refs);
+        let columns = col_refs.map(|c| c.cloned());
+        Ok(Neighbourhood {
+            dims: t.dims,
+            columns,
+            stamp,
+        })
+    }
+
+    fn pin_checked(&self, section: SectionKey, require_surrounded: bool) -> Option<Neighbourhood> {
         let t = self.terrain();
         let i = section[1] - t.dims.min_section;
         if !(0..t.dims.sections).contains(&i) || t.column(section[0], section[2]).is_none() {
             return None;
         }
-        let columns = std::array::from_fn(|c| {
+        let col_refs: [Option<&Arc<Column>>; 9] = std::array::from_fn(|c| {
             let (dx, dz) = (c as i32 % 3 - 1, c as i32 / 3 - 1);
-            t.column(section[0] + dx, section[2] + dz).cloned()
+            t.column(section[0] + dx, section[2] + dz)
         });
+        if require_surrounded && col_refs.iter().any(Option::is_none) {
+            return None;
+        }
+        let stamp = t.stamp_in(section, &col_refs);
+        let columns = col_refs.map(|c| c.cloned());
         Some(Neighbourhood {
             dims: t.dims,
             columns,
-            stamp: t.stamp_of(section),
+            stamp,
         })
     }
 
@@ -1153,10 +1242,8 @@ impl Scene {
     /// whether a rescan is due first. The keys are of the level `epoch`; a reader still
     /// holding another level's data drops that data.
     pub fn drain_dirty(&self, out: &mut Vec<(SectionKey, u8)>) -> Drained {
-        // The epoch is read under the queue's lock: a new level empties the queue
-        // under it too, so the keys taken belong to the epoch returned.
         let mut q = lock(&self.shared.queue);
-        let epoch = self.terrain().epoch;
+        let epoch = q.epoch;
         out.extend(q.keys.drain());
         Drained {
             epoch,
@@ -1225,6 +1312,7 @@ impl ScenePublisher {
         t.dims = dims;
         t.columns.clear();
         t.stamp = 0;
+        q.epoch = self.epoch;
         q.keys.clear();
         q.rescan = Some(Rescan {
             epoch: self.epoch,
@@ -1253,7 +1341,6 @@ impl ScenePublisher {
         if changes.is_empty() {
             return;
         }
-        let mut q = lock(&self.scene.shared.queue);
         {
             let mut t = self
                 .scene
@@ -1271,6 +1358,7 @@ impl ScenePublisher {
             t.stamp = level.stamp();
         }
         self.stats.terrain_publications += 1;
+        let mut q = lock(&self.scene.shared.queue);
         if changes.overflowed() {
             q.overflow(self.epoch, level.stamp());
             return;
@@ -1391,8 +1479,8 @@ mod tests {
             &before.column(0, 0).unwrap().sections()[1],
             &after.column(0, 0).unwrap().sections()[1],
         );
-        // The 8 KiB of block states are the same allocation, not a copy.
-        assert!(matches!(a.blocks, BlockPlane::Dense(_)));
+        // The block-state storage is the same allocation, not a copy.
+        assert!(!a.blocks.is_uniform());
         assert!(a.blocks.shares(&b.blocks));
         assert!(a.biomes.shares(&b.biomes));
         assert_eq!(a.blocks_rev, b.blocks_rev);

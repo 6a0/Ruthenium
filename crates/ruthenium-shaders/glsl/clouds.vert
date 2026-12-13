@@ -53,9 +53,8 @@ void main() {
         v_color = vec4(0.0);
         return;
     }
-    // A quad's two triangles, as the game's quads are drawn.
-    const int corners[6] = int[](0, 1, 2, 2, 3, 0);
-    int quad_vertex = corners[gl_VertexIndex];
+    // Indexed quad: 4 vertices per face drawn via the shared 6-index quad buffer.
+    int quad_vertex = gl_VertexIndex;
     int x = int(a_face & 0x3FFu) - 512;
     int z = int((a_face >> 10) & 0x3FFu) - 512;
     int direction = int((a_face >> 20) & 7u);

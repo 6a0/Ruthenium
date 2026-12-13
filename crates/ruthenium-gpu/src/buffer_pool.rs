@@ -11,6 +11,7 @@
 //! relocates or compacts.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use ash::vk;
@@ -27,6 +28,67 @@ struct NewPage(Result<Buffer, Error>);
 // SAFETY: a buffer is Vulkan handles and, where its memory is host-visible, the address of
 // a mapping nothing has used yet; both may move to another thread.
 unsafe impl Send for NewPage {}
+
+/// Work sent to the pool's persistent background worker.
+enum PageTask {
+    Alloc {
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    },
+    Free(Buffer),
+}
+
+// SAFETY: buffers moved to `Free` have no live or retiring ranges (their GPU uses have all
+// finished), and Vulkan handles may be destroyed on any thread.
+unsafe impl Send for PageTask {}
+
+/// Persistent background thread that allocates new pages and destroys empty pages off the
+/// render thread, avoiding per-page OS thread spawns and render-thread `vkFreeMemory` stalls.
+struct PageWorker {
+    tx: Option<Sender<PageTask>>,
+    rx: Receiver<NewPage>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PageWorker {
+    fn start(gpu: Arc<Gpu>) -> Result<PageWorker, std::io::Error> {
+        let (task_tx, task_rx) = mpsc::channel::<PageTask>();
+        let (done_tx, done_rx) = mpsc::channel::<NewPage>();
+        let handle = std::thread::Builder::new()
+            .name("gpu-page".into())
+            .spawn(move || {
+                while let Ok(task) = task_rx.recv() {
+                    match task {
+                        PageTask::Alloc { size, usage } => {
+                            let res = Buffer::new(&gpu, size, usage, MemoryUse::GpuOnly);
+                            if done_tx.send(NewPage(res)).is_err() {
+                                break;
+                            }
+                        }
+                        PageTask::Free(buffer) => {
+                            // SAFETY: `BufferPool::maintain` only sends pages with no live or
+                            // retiring ranges, so every frame and copy using them has finished.
+                            unsafe { buffer.destroy(&gpu) };
+                        }
+                    }
+                }
+            })?;
+        Ok(PageWorker {
+            tx: Some(task_tx),
+            rx: done_rx,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for PageWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 /// Where a live range is, as a draw or a copy needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +110,10 @@ pub struct BufferPool {
     /// The buffers of the pages, by page index.
     pages: Vec<Option<Buffer>>,
     usage: vk::BufferUsageFlags,
-    /// The page being created on a worker thread.
-    pending: Option<JoinHandle<NewPage>>,
+    /// Persistent worker for off-thread page allocation and destruction (started lazily).
+    worker: Option<PageWorker>,
+    /// True while an `Alloc` request is in flight on `worker`.
+    pending: bool,
     /// Pages that could not be created (out of device memory).
     failed_pages: u32,
 }
@@ -76,9 +140,17 @@ impl BufferPool {
             ranges: RangePool::new(config),
             pages: Vec::new(),
             usage: usage | vk::BufferUsageFlags::TRANSFER_DST,
-            pending: None,
+            worker: None,
+            pending: false,
             failed_pages: 0,
         }
+    }
+
+    fn ensure_worker(&mut self) -> Result<&mut PageWorker, std::io::Error> {
+        if self.worker.is_none() {
+            self.worker = Some(PageWorker::start(self.gpu.clone())?);
+        }
+        Ok(self.worker.as_mut().expect("just initialised"))
     }
 
     /// A range of `size` bytes at an offset that is a multiple of `align` (any multiple of
@@ -121,25 +193,40 @@ impl BufferPool {
     /// an empty page that has waited long enough.
     pub fn maintain(&mut self, completed: &Completed) {
         self.ranges.reclaim(completed);
-        if self.pending.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(page) = self.pending.take()
+        if self.pending
+            && let Some(worker) = &self.worker
         {
-            match page.join() {
-                Ok(NewPage(Ok(buffer))) => self.adopt(buffer),
-                Ok(NewPage(Err(e))) => self.page_failed(&e.to_string()),
-                Err(_) => self.page_failed("its thread panicked"),
+            match worker.rx.try_recv() {
+                Ok(NewPage(Ok(buffer))) => {
+                    self.pending = false;
+                    self.adopt(buffer);
+                }
+                Ok(NewPage(Err(e))) => {
+                    self.pending = false;
+                    self.page_failed(&e.to_string());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = false;
+                    self.worker = None;
+                    self.page_failed("its thread panicked");
+                }
             }
         }
-        if self.pending.is_none() && self.ranges.wants_page() {
-            let (gpu, usage) = (self.gpu.clone(), self.usage);
+        if !self.pending && self.ranges.wants_page() {
             let size = self.ranges.config().page_bytes;
-            let spawned = std::thread::Builder::new()
-                .name("gpu-page".into())
-                .spawn(move || NewPage(Buffer::new(&gpu, size, usage, MemoryUse::GpuOnly)));
-            match spawned {
-                Ok(thread) => {
-                    self.ranges.page_requested();
-                    self.pending = Some(thread);
+            let usage = self.usage;
+            match self.ensure_worker() {
+                Ok(worker) => {
+                    if let Some(tx) = &worker.tx
+                        && tx.send(PageTask::Alloc { size, usage }).is_ok()
+                    {
+                        self.ranges.page_requested();
+                        self.pending = true;
+                    } else {
+                        self.worker = None;
+                        self.page_failed("page worker disconnected");
+                    }
                 }
                 Err(e) => self.page_failed(&e.to_string()),
             }
@@ -147,9 +234,15 @@ impl BufferPool {
         if let Some(index) = self.ranges.take_empty_page()
             && let Some(buffer) = self.pages[index as usize].take()
         {
-            // SAFETY: the page has no live or retiring range, so every frame that drew
-            // from it and every copy into it have finished (retire's contract).
-            unsafe { buffer.destroy(&self.gpu) };
+            let sent = self.ensure_worker().ok().and_then(|worker| {
+                worker.tx.as_ref()?.send(PageTask::Free(buffer)).err()
+            });
+            // If the worker could not be started or disconnected, destroy directly as fallback.
+            if let Some(mpsc::SendError(PageTask::Free(buffer))) = sent {
+                // SAFETY: the page has no live or retiring range, so every frame that drew
+                // from it and every copy into it have finished (retire's contract).
+                unsafe { buffer.destroy(&self.gpu) };
+            }
         }
     }
 
@@ -159,7 +252,7 @@ impl BufferPool {
     pub fn grow_now(&mut self) -> Result<bool, Error> {
         let config = self.ranges.config();
         let reserved = self.ranges.stats().reserved_bytes;
-        if self.pending.is_some() || reserved + config.page_bytes > config.budget_bytes {
+        if self.pending || reserved + config.page_bytes > config.budget_bytes {
             return Ok(false);
         }
         let buffer = Buffer::new(&self.gpu, config.page_bytes, self.usage, MemoryUse::GpuOnly)?;
@@ -185,7 +278,7 @@ impl BufferPool {
 
     /// Whether a page is being created on a worker now.
     pub fn growing(&self) -> bool {
-        self.pending.is_some()
+        self.pending
     }
 
     pub fn reserved_bytes(&self) -> u64 {
@@ -199,14 +292,23 @@ impl BufferPool {
 
 impl Drop for BufferPool {
     fn drop(&mut self) {
-        let created = self.pending.take().and_then(|thread| thread.join().ok());
-        // SAFETY: the owner drops the pool once the GPU is idle (after the frame loop and
-        // the upload ring, which wait for their queues), so nothing uses the pages; the
-        // page from the worker was never used.
-        unsafe {
-            if let Some(NewPage(Ok(buffer))) = created {
-                buffer.destroy(&self.gpu);
+        // Stop the worker first so any in-flight `Alloc` or `Free` completes before we
+        // destroy remaining pages (and before `Gpu` drops).
+        if let Some(mut worker) = self.worker.take() {
+            worker.tx.take();
+            if let Some(h) = worker.handle.take() {
+                let _ = h.join();
             }
+            // SAFETY: any page produced by the worker was never handed out to the GPU.
+            while let Ok(NewPage(res)) = worker.rx.try_recv() {
+                if let Ok(buffer) = res {
+                    unsafe { buffer.destroy(&self.gpu) };
+                }
+            }
+        }
+        // SAFETY: the owner drops the pool once the GPU is idle (after the frame loop and
+        // the upload ring, which wait for their queues), so nothing uses the pages.
+        unsafe {
             for buffer in self.pages.drain(..).flatten() {
                 buffer.destroy(&self.gpu);
             }

@@ -46,6 +46,34 @@ impl MappedFile {
         let map: &'static MappedFile = Box::leak(Box::new(MappedFile::open(path)?));
         Ok(map)
     }
+
+    /// Advises the OS that resident file-backed pages of this read-only map are no longer
+    /// actively needed so they can be dropped from process RSS immediately; subsequent reads
+    /// fault only the pages they touch.
+    pub fn release_pages(&self) {
+        #[cfg(unix)]
+        // SAFETY: `self.0` is a read-only file-backed `Mmap`; `MADV_DONTNEED` drops clean
+        // page-table mappings without altering file contents, and future reads fault the
+        // same bytes back from the file.
+        unsafe {
+            let _ = self.0.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+        }
+    }
+}
+
+/// Returns free heap memory (e.g. temporary JSON/PNG/rayon arenas created during world
+/// asset loading) back to the operating system where supported.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: standard glibc heap trim; thread-safe and side-effect free.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 impl std::ops::Deref for MappedFile {

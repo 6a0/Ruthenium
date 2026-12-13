@@ -1710,26 +1710,22 @@ impl BlockEntityRenderer {
                             // Its lines are laid out when its state, its ground or its
                             // opacity is another than it was last drawn with, and every
                             // frame while some of its characters change.
-                            let known = self
-                                .display_laid
-                                .get(&e.id)
-                                .is_some_and(|l| l.shows(shared, bg, op));
-                            if !known {
-                                if self.display_laid.len() >= KEPT_DISPLAY_TEXTS {
-                                    self.display_laid.clear();
+                            let laid = match self.display_laid.get(&e.id) {
+                                Some(l) if l.shows(shared, bg, op) => l,
+                                _ => {
+                                    if self.display_laid.len() >= KEPT_DISPLAY_TEXTS {
+                                        self.display_laid.clear();
+                                    }
+                                    let laid = self.lay_out_display_text(
+                                        shared,
+                                        (text, *line_width, *flags),
+                                        bg,
+                                        op,
+                                    );
+                                    self.display_laid.entry(e.id).insert_entry(laid).into_mut()
                                 }
-                                let laid = self.lay_out_display_text(
-                                    shared,
-                                    (text, *line_width, *flags),
-                                    bg,
-                                    op,
-                                );
-                                self.display_laid.insert(e.id, laid);
-                            }
-                            if let Some(laid) = self.display_laid.get(&e.id)
-                                && self.pages.arrived(laid.newest)
-                                && !laid.glyphs.is_empty()
-                            {
+                            };
+                            if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
                                 let text_at = at
                                     .rotate_y(std::f32::consts::PI)
                                     .scale([-0.025, -0.025, -0.025])
@@ -1739,6 +1735,7 @@ impl BlockEntityRenderer {
                                     light: light_pair,
                                     see_through: *flags & text_display::SEE_THROUGH != 0,
                                     away: away as f32,
+                                    single_page: laid.single_page,
                                     glyphs: laid.glyphs.clone(),
                                 });
                             }
@@ -1757,8 +1754,10 @@ impl BlockEntityRenderer {
         }
         self.outline_from(None);
         // The tumbles of items that are gone go with them.
-        let mark = self.tumble_mark;
-        self.tumbles.retain(|_, t| t.seen == mark);
+        if !self.tumbles.is_empty() {
+            let mark = self.tumble_mark;
+            self.tumbles.retain(|_, t| t.seen == mark);
+        }
     }
 
     /// Lays out a text display's lines (`TextDisplayRenderer`, `TextDisplay.splitLines`)
@@ -1842,11 +1841,13 @@ impl BlockEntityRenderer {
         }
         // What changes every frame does not wait for its pictures.
         let (glyphs, newest) = sign::records(&quads, &mut self.pages, &self.font, obfuscated);
+        let single_page = single_glyph_page(&glyphs);
         LaidDisplayText {
             state: state.clone(),
             background,
             opacity,
             size: [width, height],
+            single_page,
             glyphs: glyphs.into(),
             newest,
             obfuscated,

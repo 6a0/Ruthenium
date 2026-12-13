@@ -320,6 +320,8 @@ pub struct Gpu {
     pub(crate) allocations: AtomicU32,
     /// Bytes of live allocations, by [`crate::memory::MemoryUse`].
     pub(crate) allocated: [AtomicU64; crate::memory::MemoryUse::COUNT],
+    /// Shared 2 MiB device-local slabs for small sampled images.
+    pub(crate) image_slabs: std::sync::Mutex<crate::memory::ImageSlabPool>,
     pub(crate) pretend_srgb: PretendSrgb,
     caps: DeviceCaps,
     pub(crate) instance: Instance,
@@ -738,6 +740,7 @@ impl Gpu {
             memory_properties: c.memory_properties,
             allocations: AtomicU32::new(0),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
+            image_slabs: std::sync::Mutex::new(crate::memory::ImageSlabPool::default()),
             pretend_srgb,
             caps: c.caps,
             instance,
@@ -927,6 +930,7 @@ impl Drop for Gpu {
         // Arc<Gpu>, so all of them are gone; waiting idle covers work still queued.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.destroy_image_slabs();
             self.device.destroy_device(None);
             self.instance.surface_fn.destroy_surface(self.surface, None);
         }

@@ -47,8 +47,8 @@ invariant gl_Position;
 
 const float AMBIENT = 0.4;
 const float POWER = 0.6;
-const uint LIGHT_AS_BLOCK = 0x20000u;
-const uint LIGHT_UNSHADED = 0x40000u;
+const uint LIGHT_AS_BLOCK = 0x02000000u;
+const uint LIGHT_UNSHADED = 0x04000000u;
 
 #ifdef HAS_GLINT
 vec2 decal_uv(vec3 p, vec3 n) {
@@ -124,12 +124,8 @@ void main() {
     vec2 facing = vec2(dot(first, n), dot(second, n));
 
     uint packed_light = model_part_light(part);
-    vec2 light = vec2(packed_light & 0xFFu, packed_light >> 8u & 0xFFu);
-    vec2 light_uv = clamp(light / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0));
-    uint lightmap = pc.lights_lm >> 16u;
-    vec4 lit = textureLod(
-        sampler2D(u_textures[lightmap], u_samplers[SAMPLER_LINEAR_CLAMP]),
-        light_uv, 0.0);
+    // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel; high 8 bits hold flags.
+    vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
     vec4 color = unpackUnorm4x8(model_part_colour(part)) * lit;
 
     bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
@@ -170,5 +166,8 @@ void main() {
     }
 #endif
 
-    v_uv_fog = vec4(a_uv, length(position), max(length(position.xz), abs(position.y)));
+    vec2 fog_d = pc.fog_color.a > 0.0
+        ? vec2(length(position), max(length(position.xz), abs(position.y)))
+        : vec2(0.0);
+    v_uv_fog = vec4(a_uv, fog_d);
 }

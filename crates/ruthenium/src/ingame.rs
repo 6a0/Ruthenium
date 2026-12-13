@@ -762,6 +762,7 @@ pub fn draw_hud(
     hud: HudText<'_>,
     scale: &UiScale,
     fonts: &Fonts,
+    line_cache: &ruthenium_ui::text::LineCache,
     atlas: Option<&GlyphAtlas>,
     shapes: &mut ShapeList,
     text: &mut TextList,
@@ -908,14 +909,15 @@ pub fn draw_hud(
         36.0 * scale.px
     };
     for (s, st) in &lines {
-        let line = fonts.shape(s, *st);
+        let line = line_cache.shape(fonts, s, *st);
         text.line(atlas, &line, 24.0 * scale.px, y, white);
         y += st.size * 1.5;
     }
     if drawn {
         return;
     }
-    let hint = fonts.shape(
+    let hint = line_cache.shape(
+        fonts,
         "The world isn't drawn yet. Esc for the menu.",
         style(15.0, Weight::MEDIUM),
     );

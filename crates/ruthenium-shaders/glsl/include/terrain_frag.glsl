@@ -32,7 +32,16 @@ layout(location = 1) in vec2 v_uv;
 layout(location = 0) in vec4 v_color_fade;
 layout(location = 1) in vec4 v_uv_fog;
 #endif
+#ifdef TERRAIN_MERGED
+layout(location = 2) flat in uint v_sprite;
+#endif
 layout(location = 0) out vec4 o_color;
+
+#ifdef TERRAIN_MERGED
+vec2 merged_sprite_origin() {
+    return vec2((v_sprite & 0x7FFu) << 1u, (v_sprite >> 11u) << 1u);
+}
+#endif
 
 #ifdef TERRAIN_RGSS_REFERENCE
 // Vanilla's sampleNearest and sampleRGSS as they are written, every sample taken and
@@ -47,6 +56,15 @@ layout(location = 0) out vec4 o_color;
 // their own worth using. `pixel` is how much of the texture one pixel of the screen
 // covers along each axis.
 vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
+#ifdef TERRAIN_MERGED
+    vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
+    vec2 border = round(at) - 0.5;
+    vec2 along = at - border;
+    along = clamp((along - 0.5) * texel / pixel + 0.5, 0.0, 1.0);
+    vec2 coord = clamp(border + along, 0.5, 15.5);
+    return sample_texture_grad_uniform(
+        pc.atlas, SAMPLER_LINEAR_CLAMP, (merged_sprite_origin() + coord) * texel, du, dv);
+#else
     vec2 at = uv / texel;
     // The nearest border between two texels, and how far past the centre of the texel
     // before it the sample is (0 to 1: one texel centre to the next).
@@ -54,6 +72,7 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
     vec2 along = at - border;
     along = clamp((along - 0.5) * texel / pixel + 0.5, 0.0, 1.0);
     return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * texel, du, dv);
+#endif
 }
 #else
 // The atlas sampled as vanilla's sampleNearest does it: every texel keeps hard edges,
@@ -68,6 +87,16 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
 // constants hold and its square root into an inverse one: the atlas's sizes are powers
 // of two, so the coordinates in texels are the same numbers.
 vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
+#ifdef TERRAIN_MERGED
+    vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
+    vec2 border = round(at) - 0.5;
+    vec2 along = at - border;
+    vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
+    along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
+    vec2 coord = clamp(border + along, 0.5, 15.5);
+    return sample_texture_grad_uniform(
+        pc.atlas, SAMPLER_LINEAR_CLAMP, (merged_sprite_origin() + coord) * pc.atlas_texel, du, dv);
+#else
     vec2 at = uv * terrain_atlas_size();
     // The nearest border between two texels, and how far past the centre of the texel
     // before it the sample is (0 to 1: one texel centre to the next).
@@ -77,6 +106,7 @@ vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
     vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
     along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
     return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * pc.atlas_texel, du, dv);
+#endif
 }
 #endif
 
@@ -93,21 +123,44 @@ const vec2 RGSS_OFFSETS[4] = vec2[](
 // mip level, since SAMPLER_LINEAR_CLAMP uses VK_SAMPLER_MIPMAP_MODE_LINEAR and the four
 // offsets are independent of mip level).
 vec4 sample_four(vec2 uv, float level) {
+#ifdef TERRAIN_MERGED
     vec4 sum = vec4(0.0);
+    vec2 origin = merged_sprite_origin();
+    float half_mip = min(exp2(ceil(level)) * 0.5, 8.0);
     for (int i = 0; i < 4; ++i) {
+        vec2 local = fract((uv + RGSS_OFFSETS[i]) * (1.0 / 16.0)) * 16.0;
+        vec2 coord = clamp(local, half_mip, 16.0 - half_mip);
         sum += textureLod(
             sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            uv + RGSS_OFFSETS[i] * pc.atlas_texel, level);
+            (origin + coord) * pc.atlas_texel, level);
     }
     return sum * 0.25;
+#else
+    vec2 off0 = vec2(0.125, 0.375) * pc.atlas_texel;
+    vec2 off1 = vec2(0.375, -0.125) * pc.atlas_texel;
+    vec4 sum = textureLod(
+        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), uv + off0, level);
+    sum += textureLod(
+        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), uv - off0, level);
+    sum += textureLod(
+        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), uv + off1, level);
+    sum += textureLod(
+        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), uv - off1, level);
+    return sum * 0.25;
+#endif
 }
 #endif
 
 // The atlas's colour at `uv`.
 vec4 sample_atlas(vec2 uv) {
     // Derivatives first: after a branch they are not defined.
+#ifdef TERRAIN_MERGED
+    vec2 du = dFdx(uv) * pc.atlas_texel;
+    vec2 dv = dFdy(uv) * pc.atlas_texel;
+#else
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
+#endif
 #ifdef TERRAIN_RGSS_REFERENCE
     // Vanilla's sampleRGSS: while a texel is larger than a pixel, the nearest sample
     // above; once a pixel covers two texels, four samples at each of the two mip levels

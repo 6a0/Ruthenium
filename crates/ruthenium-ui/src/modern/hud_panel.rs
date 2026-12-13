@@ -25,7 +25,7 @@
 
 use super::colour_picker::{ColourPicker, Part, PickerEvent, PickerKey, remember};
 use super::hub::HubKey;
-use super::settings::{ACCENT, CONFLICT_TEXT, KNOB, TRACK_OFF, smooth};
+use super::settings::{ACCENT, CONFLICT_TEXT, draw_grid_switch, smooth};
 use super::symbol::Symbol;
 use super::{
     ButtonStates, ControlSpec, Ease, FAINT, Key, Rect, SOFT, SectionSpec, SettingSpec,
@@ -211,7 +211,6 @@ const ROW_H: f32 = 44.0;
 const ROW_SYMBOL: f32 = 26.0;
 const SWITCH_W: f32 = 38.0;
 const SWITCH_H: f32 = 22.0;
-const KNOB_INSET: f32 = 3.0;
 /// Around a row's switch, a click is still the switch's.
 const SWITCH_GRAB: f32 = 6.0;
 /// The rows of a module, and the grid's, stand this far into the panel.
@@ -1829,15 +1828,7 @@ impl HudPanel {
             }
             let sw = self.row_switch_rect(k);
             let on = shown.knob.value;
-            shapes.rounded(s, sw, 0.5 * sw.h, mix(TRACK_OFF, ACCENT, on));
-            let d = sw.h - 2.0 * KNOB_INSET;
-            let knob = Rect {
-                x: sw.x + KNOB_INSET + on * (sw.w - 2.0 * KNOB_INSET - d),
-                y: sw.y + KNOB_INSET,
-                w: d,
-                h: d,
-            };
-            shapes.rounded(s, knob, 0.5 * d, KNOB);
+            draw_grid_switch(shapes, s, sw, on);
             if let Some(atlas) = atlas {
                 let x = icon.x + icon.w + 12.0;
                 let right = sw.x - 10.0;

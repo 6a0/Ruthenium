@@ -920,8 +920,8 @@ impl Pass<'_> {
             push.len()
         );
         assert!(
-            self.pipelines.has_vertex_input(pipeline),
-            "pipeline {pipeline} reads no vertex buffer"
+            self.bound_index.is_some(),
+            "pipeline {pipeline}: no index buffer bound for draw_indexed_instances"
         );
         // SAFETY: as in `draw`.
         unsafe {
@@ -965,8 +965,8 @@ impl Pass<'_> {
             push.len()
         );
         assert!(
-            self.pipelines.has_vertex_input(pipeline),
-            "pipeline {pipeline} reads no vertex buffer"
+            self.bound_index.is_some(),
+            "pipeline {pipeline}: no index buffer bound for draw_indexed_indirect"
         );
         let optional = self.gpu.caps().optional;
         assert!(

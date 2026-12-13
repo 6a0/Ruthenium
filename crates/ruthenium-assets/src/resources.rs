@@ -216,6 +216,14 @@ impl Resources {
         &self.packs
     }
 
+    /// Drops resident file-backed pages of all memory-mapped packs (such as the client jar)
+    /// from process RSS once startup asset loading finishes.
+    pub fn release_pages(&self) {
+        for pack in &self.packs {
+            pack.release_pages();
+        }
+    }
+
     /// The strictest of the packs' limits: what anything built from every pack (an atlas,
     /// the baked models, a font) is held to.
     pub fn limits(&self) -> &Limits {

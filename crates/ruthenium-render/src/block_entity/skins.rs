@@ -253,6 +253,9 @@ pub(super) struct Skins {
     old: Vec<TextureId>,
     defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS],
     frame: u64,
+    /// Pointer-keyed fast cache for ready skins (`Arc::as_ptr(source) as usize`), cleared
+    /// whenever entries or defaults change so steady-state `look` avoids hashing strings.
+    ptr_cache: FastMap<usize, (Arc<SkinSource>, Look)>,
 }
 
 /// Whether any texel is neither clear (less than a tenth) nor whole.
@@ -273,6 +276,7 @@ impl Skins {
             old: Vec::new(),
             defaults,
             frame: 0,
+            ptr_cache: FastMap::default(),
         }
     }
 
@@ -284,6 +288,7 @@ impl Skins {
     /// by their owner).
     pub fn set_defaults(&mut self, defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) {
         self.defaults = defaults;
+        self.ptr_cache.clear();
     }
 
     /// A resource reload changed the packs: the skins of profiles that name pictures of
@@ -305,6 +310,7 @@ impl Skins {
             }
             false
         });
+        self.ptr_cache.clear();
     }
 
     /// The skins wanted since the last call that nobody has been asked for.
@@ -367,11 +373,13 @@ impl Skins {
                 };
             }
             self.found = later;
+            self.ptr_cache.clear();
         }
         for id in self.old.drain(..) {
             textures.destroy(id);
         }
         while self.entries.len() > KEPT {
+            self.ptr_cache.clear();
             let oldest = self
                 .entries
                 .iter()
@@ -395,14 +403,22 @@ impl Skins {
 
     /// What to draw `source` with now; `None` before the default skins are there.
     pub fn look(&mut self, source: &Arc<SkinSource>, textures: &TextureTable) -> Option<Look> {
-        self.look_by(source, &|id| textures.is_ready(id))
+        self.look_by(source, |id| textures.is_ready(id))
     }
 
     fn look_by(
         &mut self,
         source: &Arc<SkinSource>,
-        ready: &dyn Fn(TextureId) -> bool,
+        mut ready: impl FnMut(TextureId) -> bool,
     ) -> Option<Look> {
+        let ptr = Arc::as_ptr(source) as usize;
+        // Fast path when well within the LRU cap: pointer hit avoids hashing/comparing
+        // SkinSource URLs and properties for every visible player each frame.
+        if self.entries.len() <= KEPT
+            && let Some((_, look)) = self.ptr_cache.get(&ptr)
+        {
+            return Some(*look);
+        }
         if let Some(e) = self.entries.get_mut(WantedRef::from_ref(source)) {
             e.used = self.frame;
             if let State::Kept {
@@ -416,18 +432,27 @@ impl Skins {
                 if body.is_none_or(|(id, _)| ready(id)) {
                     let (body, alpha) = match body {
                         Some(b) => b,
-                        None => self.default(default, ready)?,
+                        None => self.default(default, &mut ready)?,
                     };
                     let slim = slim.unwrap_or(is_slim(default));
                     let v = usize::from(slim);
-                    return Some(Look {
+                    let cape_ready = cape.filter(|id| ready(*id));
+                    let look = Look {
                         body,
-                        cape: cape.filter(|id| ready(*id)),
+                        cape: cape_ready,
                         slim,
                         blended: alpha.blended,
                         visible_layers: alpha.visible_layers[v],
                         opaque_inners: alpha.opaque_inners[v],
-                    });
+                    };
+                    // Cache once every texture of this skin (body and optional cape) has arrived.
+                    if cape.is_none() || cape_ready.is_some() {
+                        if self.ptr_cache.len() >= KEPT {
+                            self.ptr_cache.clear();
+                        }
+                        self.ptr_cache.insert(ptr, (Arc::clone(source), look));
+                    }
+                    return Some(look);
                 }
             }
         } else {
@@ -441,7 +466,7 @@ impl Skins {
             );
         }
         let index = default_skin(source.id());
-        let (body, alpha) = self.default(index, ready)?;
+        let (body, alpha) = self.default(index, &mut ready)?;
         let slim = is_slim(index);
         let v = usize::from(slim);
         Some(Look {
@@ -457,7 +482,7 @@ impl Skins {
     fn default(
         &self,
         index: usize,
-        ready: &dyn Fn(TextureId) -> bool,
+        ready: &mut impl FnMut(TextureId) -> bool,
     ) -> Option<(TextureId, SkinAlpha)> {
         self.defaults[index].filter(|(id, _)| ready(*id))
     }
