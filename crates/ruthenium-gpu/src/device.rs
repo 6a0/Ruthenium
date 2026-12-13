@@ -1091,12 +1091,7 @@ fn evaluate(
     let transfer_family = transfer_family(&families);
     // SAFETY: plain query.
     let memory = unsafe { raw.get_physical_device_memory_properties(pd) };
-    let unified_memory = memory.memory_types_as_slice().iter().all(|t| {
-        !t.property_flags
-            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            || t.property_flags
-                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-    });
+    let unified_memory = is_unified_memory(&memory);
     let driver_name = driver_props
         .driver_name_as_c_str()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1159,6 +1154,26 @@ fn evaluate(
         core13,
         use_transfer: None,
     })
+}
+
+/// Whether the GPU shares system memory with the CPU: every memory heap is device-local
+/// (there is no separate non-device-local host heap) and at least one memory type on it
+/// is `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`. Checking heaps rather than requiring
+/// every `DEVICE_LOCAL` type to be `HOST_VISIBLE` handles drivers like Intel Mesa ANV
+/// that expose both non-mappable and host-visible types on their single shared RAM heap.
+fn is_unified_memory(memory: &vk::PhysicalDeviceMemoryProperties) -> bool {
+    let heaps = memory.memory_heaps_as_slice();
+    let direct = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    !heaps.is_empty()
+        && heaps
+            .iter()
+            .all(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        && memory
+            .memory_types_as_slice()
+            .iter()
+            .any(|t| t.property_flags.contains(direct))
 }
 
 /// A family of copy-engine queues: transfer without graphics or compute. Families that also
@@ -1568,5 +1583,28 @@ mod tests {
                 .name
                 .starts_with("NVIDIA")
         );
+    }
+
+    #[test]
+    fn unified_memory_handles_mixed_types_on_a_single_heap() {
+        let mut uma = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 1,
+            memory_type_count: 2,
+            ..Default::default()
+        };
+        uma.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        // Intel Mesa ANV exposes a non-mappable DEVICE_LOCAL type alongside the
+        // host-visible coherent type on the same single shared RAM heap.
+        uma.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        uma.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        assert!(is_unified_memory(&uma));
+
+        // Discrete GPU (even with ReBAR): separate VRAM and system-RAM heaps.
+        let mut discrete = uma;
+        discrete.memory_heap_count = 2;
+        discrete.memory_heaps[1].flags = vk::MemoryHeapFlags::empty();
+        assert!(!is_unified_memory(&discrete));
     }
 }

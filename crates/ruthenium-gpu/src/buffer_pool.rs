@@ -34,6 +34,7 @@ enum PageTask {
     Alloc {
         size: u64,
         usage: vk::BufferUsageFlags,
+        memory_use: MemoryUse,
     },
     Free(Buffer),
 }
@@ -59,8 +60,12 @@ impl PageWorker {
             .spawn(move || {
                 while let Ok(task) = task_rx.recv() {
                     match task {
-                        PageTask::Alloc { size, usage } => {
-                            let res = Buffer::new(&gpu, size, usage, MemoryUse::GpuOnly);
+                        PageTask::Alloc {
+                            size,
+                            usage,
+                            memory_use,
+                        } => {
+                            let res = Buffer::new(&gpu, size, usage, memory_use);
                             if done_tx.send(NewPage(res)).is_err() {
                                 break;
                             }
@@ -101,6 +106,9 @@ pub struct PooledBuffer {
     pub size: u64,
     /// The generation of its handle.
     pub generation: u32,
+    /// Persistent CPU mapping at `offset` when allocated with [`BufferPool::new_direct`]
+    /// on a unified-memory GPU; null otherwise.
+    pub mapped: *mut u8,
 }
 
 /// See the module docs.
@@ -110,6 +118,7 @@ pub struct BufferPool {
     /// The buffers of the pages, by page index.
     pages: Vec<Option<Buffer>>,
     usage: vk::BufferUsageFlags,
+    memory_use: MemoryUse,
     /// Persistent worker for off-thread page allocation and destruction (started lazily).
     worker: Option<PageWorker>,
     /// True while an `Alloc` request is in flight on `worker`.
@@ -135,15 +144,47 @@ impl BufferPool {
     /// `config`. It starts without a page: [`Self::grow_now`] makes the first one behind
     /// a loading screen, or [`Self::maintain`] has it made on a worker.
     pub fn new(gpu: Arc<Gpu>, config: PoolConfig, usage: vk::BufferUsageFlags) -> BufferPool {
+        Self::with_memory(gpu, config, usage, MemoryUse::GpuOnly)
+    }
+
+    /// Like [`Self::new`], but on unified-memory GPUs allocates persistently mapped
+    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` pages so callers can write directly
+    /// into [`PooledBuffer::mapped`] without staging copies. Falls back to `GpuOnly` on
+    /// discrete GPUs.
+    pub fn new_direct(
+        gpu: Arc<Gpu>,
+        config: PoolConfig,
+        usage: vk::BufferUsageFlags,
+    ) -> BufferPool {
+        let memory_use = if gpu.caps().unified_memory {
+            MemoryUse::Dynamic
+        } else {
+            MemoryUse::GpuOnly
+        };
+        Self::with_memory(gpu, config, usage, memory_use)
+    }
+
+    fn with_memory(
+        gpu: Arc<Gpu>,
+        config: PoolConfig,
+        usage: vk::BufferUsageFlags,
+        memory_use: MemoryUse,
+    ) -> BufferPool {
         BufferPool {
             gpu,
             ranges: RangePool::new(config),
             pages: Vec::new(),
             usage: usage | vk::BufferUsageFlags::TRANSFER_DST,
+            memory_use,
             worker: None,
             pending: false,
             failed_pages: 0,
         }
+    }
+
+    /// Whether ranges in this pool are directly CPU-writable (`PooledBuffer::mapped` is non-null).
+    pub fn is_direct(&self) -> bool {
+        self.memory_use != MemoryUse::GpuOnly
     }
 
     fn ensure_worker(&mut self) -> Result<&mut PageWorker, std::io::Error> {
@@ -166,16 +207,22 @@ impl BufferPool {
     /// is gone, and never names the range that took its place.
     pub fn resolve(&self, handle: RangeHandle) -> Option<PooledBuffer> {
         let r = self.ranges.resolve(handle)?;
-        let buffer = self.pages[r.page as usize]
+        let page = self.pages[r.page as usize]
             .as_ref()
-            .expect("a live range is on a page the pool has")
-            .raw;
+            .expect("a live range is on a page the pool has");
+        let mapped = if page.memory.mapped.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: `r.offset` lies within the page's mapped allocation.
+            unsafe { page.memory.mapped.add(r.offset as usize) }
+        };
         Some(PooledBuffer {
-            buffer,
+            buffer: page.raw,
             page: r.page,
             offset: r.offset,
             size: r.size,
             generation: r.generation,
+            mapped,
         })
     }
 
@@ -216,10 +263,17 @@ impl BufferPool {
         if !self.pending && self.ranges.wants_page() {
             let size = self.ranges.config().page_bytes;
             let usage = self.usage;
+            let memory_use = self.memory_use;
             match self.ensure_worker() {
                 Ok(worker) => {
                     if let Some(tx) = &worker.tx
-                        && tx.send(PageTask::Alloc { size, usage }).is_ok()
+                        && tx
+                            .send(PageTask::Alloc {
+                                size,
+                                usage,
+                                memory_use,
+                            })
+                            .is_ok()
                     {
                         self.ranges.page_requested();
                         self.pending = true;
@@ -255,7 +309,7 @@ impl BufferPool {
         if self.pending || reserved + config.page_bytes > config.budget_bytes {
             return Ok(false);
         }
-        let buffer = Buffer::new(&self.gpu, config.page_bytes, self.usage, MemoryUse::GpuOnly)?;
+        let buffer = Buffer::new(&self.gpu, config.page_bytes, self.usage, self.memory_use)?;
         self.adopt(buffer);
         Ok(true)
     }

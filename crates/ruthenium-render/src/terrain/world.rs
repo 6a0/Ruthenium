@@ -64,8 +64,9 @@ pub(crate) const QUADS_PER_DRAW: u32 = 1 << 14;
 /// Bytes of the shared quad index buffer: six indices for each of those quads.
 const INDEX_BYTES: u64 = QUADS_PER_DRAW as u64 * 6 * 2;
 
-/// Buffer pages for vertices: their size.
-const PAGE_BYTES: u64 = 4 << 20;
+/// Buffer pages for vertices: 8 MiB reduces pool fragmentation, allocation failures, and
+/// per-page vertex buffer binds across both discrete and integrated GPUs.
+const PAGE_BYTES: u64 = 8 << 20;
 /// What the terrain's buffers are planned to take at a 12-chunk view distance. Without
 /// cave culling every loaded section is meshed, also those underground that nothing can
 /// be seen of, and in a jungle that takes more: passing the envelope is said once and
@@ -922,6 +923,8 @@ enum Stage {
     Writing(Reservation),
     /// Written; it has no place in a page yet.
     Placing(Reservation),
+    /// Written directly into a unified-memory pool page; ready to install this frame.
+    Ready(RangeHandle),
     /// Its copy into the page is recorded.
     Copying(RangeHandle, UploadTicket),
 }
@@ -955,8 +958,9 @@ struct Pending {
 /// A new order of a mesh's translucent quads between its worker and the screen.
 struct PendingSort {
     sorted: Sorted,
-    /// Its range and its copy, once it has them.
-    placed: Option<(RangeHandle, UploadTicket)>,
+    /// Its range and optional upload ticket (`None` when written directly into a
+    /// unified-memory pool page), once it has them.
+    placed: Option<(RangeHandle, Option<UploadTicket>)>,
 }
 
 /// A section the frame draws.
@@ -1481,14 +1485,16 @@ impl WorldRenderer {
         workers: usize,
         culling: bool,
     ) -> Result<WorldRenderer, Error> {
-        uploads.enable_worker_staging(WORKER_STAGING_BYTES)?;
-        let mut pool = BufferPool::new(
+        if !gpu.caps().unified_memory {
+            uploads.enable_worker_staging(WORKER_STAGING_BYTES)?;
+        }
+        let mut pool = BufferPool::new_direct(
             gpu.clone(),
             PoolConfig {
                 page_bytes: PAGE_BYTES,
                 budget_bytes: POOL_BUDGET,
-                low_watermark: 1 << 20,
-                high_watermark: 6 << 20,
+                low_watermark: PAGE_BYTES / 4,
+                high_watermark: PAGE_BYTES + PAGE_BYTES / 2,
                 release_after: 240,
                 granule: VERTEX_BYTES as u64,
             },
@@ -1498,6 +1504,17 @@ impl WorldRenderer {
         let indices = pool
             .alloc(INDEX_BYTES, VERTEX_BYTES as u64)
             .map_err(|e| Error::Unsupported(format!("no room for the quad indices: {e:?}")))?;
+        let indices_ready = if pool.is_direct()
+            && let Some(range) = pool.resolve(indices)
+            && !range.mapped.is_null()
+        {
+            let data = quad_indices();
+            // SAFETY: freshly allocated range in a coherent mapped pool page; no GPU work reads it yet.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), range.mapped, data.len()) };
+            true
+        } else {
+            false
+        };
         Ok(WorldRenderer {
             atlas,
             atlas_size: [assets.atlas_width as f32, assets.atlas_height as f32],
@@ -1517,7 +1534,7 @@ impl WorldRenderer {
             pool,
             indices,
             indices_upload: None,
-            indices_ready: false,
+            indices_ready,
             tracker: if culling {
                 Tracker::culled(assets.table.clone())
             } else {
@@ -1737,7 +1754,8 @@ impl WorldRenderer {
         }
         for s in self.sorted.drain(..) {
             if let Some((handle, ticket)) = s.placed {
-                self.pool.retire(handle, uploads.users_of(ticket));
+                let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
+                self.pool.retire(handle, users);
             }
         }
         self.drawn = None;
@@ -1751,6 +1769,9 @@ impl WorldRenderer {
             match p.stage {
                 Stage::Waiting(_) => {}
                 Stage::Writing(r) | Stage::Placing(r) => uploads.release(r),
+                Stage::Ready(handle) => {
+                    self.pool.retire(handle, Users::NONE);
+                }
                 Stage::Copying(handle, ticket) => {
                     self.pool.retire(handle, uploads.users_of(ticket));
                 }
@@ -1958,7 +1979,8 @@ impl WorldRenderer {
                 );
             }
         }
-        if self.indices_upload.is_none()
+        if !self.indices_ready
+            && self.indices_upload.is_none()
             && let Some(range) = self.pool.resolve(self.indices)
         {
             // Full for now: the next frame tries again.
@@ -2145,16 +2167,25 @@ impl WorldRenderer {
             let placed = match self.pool.alloc(bytes, VERTEX_BYTES as u64) {
                 Ok(handle) => {
                     let range = self.pool.resolve(handle).expect("just allocated");
-                    match uploads.upload_buffer_with(
-                        range.buffer,
-                        range.offset,
-                        &self.sorted[i].sorted.indices,
-                        Urgency::Edit,
-                    ) {
-                        Ok(ticket) => Ok((handle, ticket)),
-                        Err(e) => {
-                            self.pool.retire(handle, Users::NONE);
-                            Err(matches!(e, UploadError::Full))
+                    if !range.mapped.is_null() {
+                        let data = &self.sorted[i].sorted.indices;
+                        // SAFETY: newly allocated range in a coherent mapped pool page; no GPU work reads it yet.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), range.mapped, data.len())
+                        };
+                        Ok((handle, None))
+                    } else {
+                        match uploads.upload_buffer_with(
+                            range.buffer,
+                            range.offset,
+                            &self.sorted[i].sorted.indices,
+                            Urgency::Edit,
+                        ) {
+                            Ok(ticket) => Ok((handle, Some(ticket))),
+                            Err(e) => {
+                                self.pool.retire(handle, Users::NONE);
+                                Err(matches!(e, UploadError::Full))
+                            }
                         }
                     }
                 }
@@ -2220,6 +2251,29 @@ impl WorldRenderer {
             if bytes.len() as u64 > PAGE_BYTES {
                 self.drop_for_memory(p, "it is larger than a buffer page");
                 return false;
+            }
+            // On unified-memory GPUs, write directly into the persistently mapped
+            // coherent DEVICE_LOCAL page, bypassing staging and vkCmdCopyBuffer.
+            if self.pool.is_direct() {
+                let len = bytes.len() as u64;
+                let handle = match self.pool.alloc(len, VERTEX_BYTES as u64) {
+                    Ok(h) => h,
+                    Err(PoolError::Growing) => return true,
+                    Err(PoolError::Full | PoolError::TooLarge) => {
+                        self.drop_for_memory(p, "the terrain's memory budget is used up");
+                        return false;
+                    }
+                };
+                let range = self.pool.resolve(handle).expect("just allocated");
+                if !range.mapped.is_null() {
+                    // SAFETY: freshly allocated range in a coherent mapped pool page; no GPU work reads it yet.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), range.mapped, bytes.len())
+                    };
+                    self.pending[p].stage = Stage::Ready(handle);
+                    return true;
+                }
+                self.pool.retire(handle, Users::NONE);
             }
             // Skip the 1-frame worker-staging round-trip for player edits and small meshes:
             // stage directly into the upload ring and record the copy in the same frame.
@@ -2317,19 +2371,22 @@ impl WorldRenderer {
         }
         let mut i = 0;
         while i < self.pending.len() {
-            let Stage::Copying(handle, ticket) = self.pending[i].stage else {
-                i += 1;
-                continue;
+            let (handle, ticket) = match self.pending[i].stage {
+                Stage::Ready(handle) => (handle, None),
+                Stage::Copying(handle, ticket) if uploads.is_ready(ticket) => {
+                    (handle, Some(ticket))
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
             };
-            if !uploads.is_ready(ticket) {
-                i += 1;
-                continue;
-            }
             let p = self.pending.swap_remove(i);
             let range = self.pool.resolve(handle).expect("a live range");
             // The level may have changed since the result came back.
             if !self.tracker.accept(scene, &p.stamp) {
-                self.pool.retire(handle, uploads.users_of(ticket));
+                let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
+                self.pool.retire(handle, users);
                 continue;
             }
             let wide = p.translucent_quads as usize > sort::NARROW_QUADS;
@@ -2391,10 +2448,12 @@ impl WorldRenderer {
             }
             self.tracker.connect(key, p.connectivity, true);
         }
-        // New orders whose copies this frame may read.
+        // New orders whose copies this frame may read (or direct-written ranges).
         let mut i = 0;
         while i < self.sorted.len() {
-            let Some((handle, ticket)) = self.sorted[i].placed.filter(|p| uploads.is_ready(p.1))
+            let Some((handle, ticket)) = self.sorted[i]
+                .placed
+                .filter(|p| p.1.is_none_or(|t| uploads.is_ready(t)))
             else {
                 i += 1;
                 continue;
@@ -2402,7 +2461,8 @@ impl WorldRenderer {
             let s = self.sorted.swap_remove(i).sorted;
             let range = self.pool.resolve(handle).expect("a live range");
             let Some(t) = Self::sorting_mesh(&mut self.tracker, &s) else {
-                self.pool.retire(handle, uploads.users_of(ticket));
+                let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
+                self.pool.retire(handle, users);
                 continue;
             };
             let wide = t.indices.wide;
