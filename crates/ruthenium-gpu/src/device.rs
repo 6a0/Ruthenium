@@ -306,6 +306,9 @@ pub struct DeviceCaps {
 pub struct Gpu {
     pub(crate) device: ash::Device,
     pub(crate) swapchain_fn: ash::khr::swapchain::Device,
+    /// Loaded when both `VK_KHR_present_id` and `VK_KHR_present_wait` (extensions and
+    /// features) are enabled on the device.
+    pub(crate) present_wait_fn: Option<ash::khr::present_wait::Device>,
     /// Present when the device is Vulkan 1.2; on 1.3 the core entry points are used.
     sync2_fn: Option<ash::khr::synchronization2::Device>,
     dynamic_rendering_fn: Option<ash::khr::dynamic_rendering::Device>,
@@ -685,6 +688,10 @@ impl Gpu {
                 .push(ash::ext::swapchain_maintenance1::NAME),
             SwapchainMaintenance::None => {}
         }
+        if chosen.caps.present_id && chosen.caps.present_wait {
+            chosen.extensions.push(ash::khr::present_id::NAME);
+            chosen.extensions.push(ash::khr::present_wait::NAME);
+        }
         if let Some(p) = prefer
             && !chosen.caps.name.to_lowercase().contains(&p.to_lowercase())
         {
@@ -713,6 +720,8 @@ impl Gpu {
             .use_transfer
             .map(|f| (unsafe { device.get_device_queue(f, 0) }, f));
         let swapchain_fn = ash::khr::swapchain::Device::load(&instance.raw, &device);
+        let present_wait_fn = (c.caps.present_id && c.caps.present_wait)
+            .then(|| ash::khr::present_wait::Device::load(&instance.raw, &device));
         let (sync2_fn, dynamic_rendering_fn) = if c.core13 {
             (None, None)
         } else {
@@ -730,6 +739,7 @@ impl Gpu {
         Gpu {
             device,
             swapchain_fn,
+            present_wait_fn,
             sync2_fn,
             dynamic_rendering_fn,
             physical: c.physical,
@@ -1088,6 +1098,21 @@ fn evaluate(
         m.swapchain_maintenance1 == vk::TRUE
     };
 
+    let present_id_ext = has(ash::khr::present_id::NAME);
+    let present_wait_ext = has(ash::khr::present_wait::NAME);
+    let (present_id, present_wait) = if present_id_ext && present_wait_ext {
+        let mut pid = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+        let mut pw = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push(&mut pid)
+            .push(&mut pw);
+        // SAFETY: both `VK_KHR_present_id` and `VK_KHR_present_wait` are supported by `pd`.
+        unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+        (pid.present_id == vk::TRUE, pw.present_wait == vk::TRUE)
+    } else {
+        (present_id_ext, present_wait_ext)
+    };
+
     let transfer_family = transfer_family(&families);
     // SAFETY: plain query.
     let memory = unsafe { raw.get_physical_device_memory_properties(pd) };
@@ -1128,8 +1153,8 @@ fn evaluate(
             .unwrap_or_default(),
         portability_subset,
         portability: portability_subset.then(|| PortabilitySubset::query(raw, pd)),
-        present_id: has(ash::khr::present_id::NAME),
-        present_wait: has(ash::khr::present_wait::NAME),
+        present_id,
+        present_wait,
         present_id2: has(ash::khr::present_id2::NAME),
         present_wait2: has(ash::khr::present_wait2::NAME),
         present_timing: has(ash::ext::present_timing::NAME),
@@ -1293,6 +1318,13 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR::default().swapchain_maintenance1(true);
     if c.caps.swapchain_maintenance != SwapchainMaintenance::None {
         f2 = f2.push(&mut maintenance);
+    }
+    let mut present_id_feat =
+        vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+    let mut present_wait_feat =
+        vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+    if c.caps.present_id && c.caps.present_wait {
+        f2 = f2.push(&mut present_id_feat).push(&mut present_wait_feat);
     }
 
     let priorities = [1.0f32];

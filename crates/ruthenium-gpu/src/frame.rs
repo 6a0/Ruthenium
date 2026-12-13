@@ -20,6 +20,10 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
 /// How long dropping the frame loop waits for presents that are still out.
 const DROP_PRESENT_WAIT: Duration = Duration::from_millis(250);
 
+/// Bounded timeout for `vkWaitForPresentKHR` under VSync so an occluded or minimised
+/// surface (e.g. Wayland compositor suspending frame callbacks) never stalls the loop.
+const PRESENT_WAIT_TIMEOUT: Duration = ACQUIRE_TIMEOUT;
+
 /// Semaphore waits a frame can carry besides its acquire (see [`FrameCtx::wait_timeline`]).
 pub const MAX_FRAME_WAITS: usize = 4;
 
@@ -295,6 +299,11 @@ pub struct FrameLoop {
     /// The last frame that drew to the swapchain, and the images acquired from it.
     drawn_frame: u64,
     acquired_images: u64,
+    /// Monotonic `VkPresentIdKHR` counter for the current swapchain (0: none presented
+    /// yet; reset when the swapchain is recreated).
+    present_id: u64,
+    /// Highest `present_id` already proven presented on the current swapchain.
+    known_presented: std::cell::Cell<u64>,
     retired: Vec<Retired>,
     presents: Vec<PresentOp>,
     /// Fences free to use: unsignalled and in no pending operation.
@@ -380,6 +389,8 @@ impl FrameLoop {
             swapchain: None,
             drawn_frame: 0,
             acquired_images: 0,
+            present_id: 0,
+            known_presented: std::cell::Cell::new(0),
             retired: Vec::with_capacity(8),
             presents: Vec::with_capacity(32),
             fences: Vec::with_capacity(8),
@@ -525,6 +536,37 @@ impl FrameLoop {
     /// has finished the previous one, so a GPU-bound game never queues stale input.
     pub fn wait_for_gpu(&self, frames_ahead: u64) -> Result<(), Error> {
         profiling::scope!("wait_for_gpu");
+        // Under FIFO VSync, pace against the presentation engine rather than GPU
+        // completion alone so input is sampled just after a previous frame begins
+        // scanout instead of filling the swapchain queue with stale frames and stalling
+        // later in vkAcquireNextImageKHR.
+        if self.policy == PresentPolicy::VSync
+            && !self.stale
+            && let (Some(pw), Some(sc)) = (&self.gpu.present_wait_fn, &self.swapchain)
+            && sc.present_mode == vk::PresentModeKHR::FIFO
+        {
+            // Allow `frames_ahead + 1` presents in flight: on composited desktops
+            // (Wayland/DWM), `vkWaitForPresentKHR` wakes once the frame has scanned out
+            // rather than when it was latched, so waiting on `present_id - frames_ahead`
+            // leaves no compositor latch margin and drops to half refresh rate.
+            let target_id = self.present_id.saturating_sub(frames_ahead + 1);
+            if target_id > self.known_presented.get() {
+                profiling::scope!("wait_for_present");
+                let nanos = u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+                // SAFETY: `sc.raw` is the live non-retired swapchain, `target_id` was
+                // submitted in a prior successful `vkQueuePresentKHR` with
+                // `VkPresentIdKHR` on `sc.raw`, and both features are enabled.
+                match unsafe { pw.wait_for_present(sc.raw, target_id, nanos) } {
+                    Ok(()) => self.known_presented.set(target_id),
+                    Err(
+                        vk::Result::TIMEOUT
+                        | vk::Result::ERROR_OUT_OF_DATE_KHR
+                        | vk::Result::ERROR_SURFACE_LOST_KHR,
+                    ) => {}
+                    Err(e) => return Err(e).ctx("vkWaitForPresentKHR"),
+                }
+            }
+        }
         let target = self.frame.saturating_sub(frames_ahead);
         if target == 0 || self.gpu_spin.is_zero() {
             return self.wait_timeline(target);
@@ -948,12 +990,22 @@ impl FrameLoop {
         let wait = [sem];
         let fences = [fence];
         let mut fence_info = vk::SwapchainPresentFenceInfoKHR::default().fences(&fences);
+        let next_present_id = if gpu.present_wait_fn.is_some() {
+            self.present_id + 1
+        } else {
+            0
+        };
+        let present_ids = [next_present_id];
+        let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
         let mut present = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait)
             .swapchains(&swapchains)
             .image_indices(&indices);
         if !fence.is_null() {
             present = present.push(&mut fence_info);
+        }
+        if next_present_id != 0 {
+            present = present.push(&mut present_id_info);
         }
         let started = Instant::now();
         // SAFETY: the image was acquired this frame and is in PRESENT_SRC_KHR after the
@@ -962,7 +1014,12 @@ impl FrameLoop {
         let result = unsafe { gpu.swapchain_fn.queue_present(gpu.queue, &present) };
         self.timings.present_ns = started.elapsed().as_nanos() as u64;
         let rejected = match result {
-            Ok(_) => false,
+            Ok(_) => {
+                if next_present_id != 0 {
+                    self.present_id = next_present_id;
+                }
+                false
+            }
             // Refused, but queued as far as its semaphore goes.
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
             Err(e) => {
@@ -1247,6 +1304,8 @@ impl FrameLoop {
         }
         self.swapchain = new?;
         self.stale = false;
+        self.present_id = 0;
+        self.known_presented.set(0);
         if let Some(sc) = &self.swapchain {
             self.counters.swapchains += 1;
             self.drawn_frame = 0;

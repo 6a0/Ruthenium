@@ -1195,7 +1195,14 @@ impl Renderer {
                 TerrainDraws::Direct
             }
         };
-        let pipelines = Pipelines::build(gpu, &mut cache, &layout, &descs, frames.color_format()?)?;
+        let pipelines = Pipelines::build_subset(
+            gpu,
+            &mut cache,
+            &layout,
+            &descs,
+            &PipelineId::STARTUP_INDICES,
+            frames.color_format()?,
+        )?;
         Ok(Renderer {
             frames,
             stream_check: None,
@@ -2965,13 +2972,19 @@ impl Renderer {
         let gpu = self.frames.gpu().clone();
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        self.pipelines = Pipelines::build(
-            gpu,
-            &mut self.cache,
-            &self.layout,
-            &pipelines::descs_for(use_terrain_lightmap_lut),
-            format,
-        )?;
+        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
+        self.pipelines = if self.pipelines.all_built() {
+            Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?
+        } else {
+            Pipelines::build_subset(
+                gpu,
+                &mut self.cache,
+                &self.layout,
+                &descs,
+                &PipelineId::STARTUP_INDICES,
+                format,
+            )?
+        };
         Ok(true)
     }
 
@@ -3010,6 +3023,14 @@ impl Renderer {
         }
         if let Some(s) = surface {
             self.ensure_format(s.format)?;
+        }
+        if world.is_some()
+            || self.world.is_some()
+            || self.terrain_check.is_some()
+            || self.sky_check.is_some()
+            || self.post_check.is_some()
+        {
+            self.pipelines.ensure_all(&mut self.cache, &self.layout)?;
         }
         // Only glass samples what is behind the menus.
         let veil = gui.and_then(|g| g.veil);

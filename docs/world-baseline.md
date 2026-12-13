@@ -721,7 +721,19 @@ Single 20 s `--frame-parts on` runs at 1920 × 1080 with no video encoding sessi
 | fly | 2197 (1276) | 0.162 / 0.237 | 165 (117) | 0.744 / 4.927 |
 | dig | 6100 (2744) | 0.042 / 0.095 | 310 (185) | 0.307 / 2.383 |
 
-Remaining hotspots in these runs: on the RTX 4060, `crowd` (`gather_players` 0.329 ms, `draw_models` 0.319 ms) and `blocks` (`draw_models` 0.172 ms, `gather_block_entities` 0.136 ms) are main-thread bound; on the Intel UHD, `fly` (`draw_terrain` 3.93 ms, `draw_translucent` 0.91 ms, 855 MiB buffer copies) and `crowd` (`draw_models` 2.53 ms, `draw_terrain` 1.96 ms, `draw_names` 0.32 ms) remain GPU-bound. In both sets, `draw_translucent` CPU time roughly doubled after greedy water merging introduced per-section merged/unmerged pipeline switches and kept direct draws when occlusion hiding is off (`fly`: 633 calls / 633 binds).
+Remaining hotspots in `final-nv` / `final-intel` were addressed in follow-up passes on 2026-12-13 (15 s `--frame-parts on` runs at 1920 × 1080, plus 144 Hz VSync and cold/warm launch checks):
+
+- **Hybrid translucent MDI (`44ca63e`, `step3-nv`, `step3-nv-fly`, `step3-intel`):** Merged/unmerged translucent shading unified via bit 31 of `section_visibility` (dropping 8 redundant `TERRAIN_*_MERGED` pipelines, 98 → 90 total) and batched MDI enabled even when occlusion hiding is off (`tested == None`), with steady-frame `VisibleCache` command caching.
+  - RTX 4060 `base`: `draw_translucent` CPU 0.026 → 0.008 ms (-69%); `fly`: `draw_translucent` CPU 0.042 → 0.021 ms (-50%), calls/binds 639 → 355 (-44%), 1% low 1276 → 1439 FPS.
+  - Intel UHD `base`: `draw_translucent` CPU 0.104 → 0.036 ms (-65%), GPU 0.163 → 0.060 ms (-63%), calls/binds 234 → 172; `fly`: `draw_translucent` CPU 0.128 → 0.083 ms (-35%), calls/binds 633 → 351 (-45%), 1% low 117 → 145 FPS.
+- **Resting block-entity section cache, L1 `DrawOrder` table, trim/entity gather fast-paths (`50651b0`, `step4-nv`):**
+  - RTX 4060 `blocks`: `gather_block_entities` 0.136 → 0.084 ms (-38%), `work` 0.471 → 0.397 ms, FPS 1312 → 1562 (+19%); `crowd`: `work` 0.908 → 0.890 ms, FPS 692 → 714 (+3.2%).
+- **Unified-memory direct-write terrain `BufferPool` + 8 MiB pages (`16894ea`, `step5b-intel`, `step5-nv`):** Fixed `DeviceCaps::unified_memory` to check device-local heaps plus a `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` type (handling Mesa ANV's mixed memory types on its single shared RAM heap), bypassed staging and `vkCmdCopyBuffer` for terrain vertices/indices/resorts on unified memory, and doubled terrain pages from 4 MiB to 8 MiB.
+  - Intel UHD `fly`: capture GPU copies 138.6 → 26.0 MiB (-81%, 14,810 → 9,444 copy ops; total session 366.5 → 103.5 MiB), calls/binds 351 → 251, 0.1% low 131 → 138 FPS; `base`: 0.1% low 151 → 190 FPS, stage max 0.86 → 0.52 ms, server-change P99 9.4 → 4.5 ms (1 frame).
+  - RTX 4060 `fly`: calls/binds 355 → 255 (-28%), pages 112 → 96 MiB, 1% low 1439 → 1524 FPS (2362 FPS avg); `base`: 3058 FPS avg (1% low 1829, GPU 0.138 ms, work 0.164 ms, 0 pool failures).
+- **VSync `VK_KHR_present_wait` / `VK_KHR_present_id` + bounded & staged pipeline builds (`step6-nv-vsync`):** Enabled `present_id` + `present_wait` for FIFO VSync pre-input pacing (`present_id - (frames_ahead + 1)` with bounded timeout), capped parallel pipeline workers to `1..=16`, and staged startup to build only the 7 UI/menu pipelines up front (remaining 83 world pipelines built on demand on world join or world fixtures).
+  - RTX 4060 cold startup pipeline build: 69.1 ms (90 pipelines) → 9.4 ms (7 pipelines, -86%); warm: 4.2 → 1.2 ms (-71%); Intel UHD cold: 8.0 ms, warm: 0.7 ms.
+  - 144 Hz VSync menu pacing: RTX 4060 143.9 FPS, 1% low 122.2 → 139.1 FPS, 0.1% low 114.0 → 137.9 FPS (`0.1%/median = 1.05` vs `1.26`), `acquire p50` 6.843 → 0.004 ms (max 0.03 ms); Intel UHD 143.9 FPS, 1% low 135.0 FPS, `acquire p50` 0.013 ms. In-world `base --vsync` on RTX 4060: 144 FPS locked (1% low 130), `governor` 6.576 ms, `acquire` 0.008 ms.
 
 ## Not measured yet
 

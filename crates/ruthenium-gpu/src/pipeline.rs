@@ -518,7 +518,8 @@ struct WarmUp {
 }
 
 /// Every pipeline, built for one colour format and one depth format with the shared
-/// layout.
+/// layout. Pipelines may be built in stages ([`Self::build_subset`], then
+/// [`Self::ensure_all`]): unbuilt slots hold a null handle until their stage runs.
 pub struct Pipelines {
     gpu: Arc<Gpu>,
     pipelines: Vec<vk::Pipeline>,
@@ -527,7 +528,8 @@ pub struct Pipelines {
     format: vk::Format,
     depth_format: vk::Format,
     warm_up: Option<WarmUp>,
-    warmed: bool,
+    /// Whether each pipeline has had its warm-up draw recorded.
+    warmed: Vec<bool>,
 }
 
 impl std::fmt::Debug for Pipelines {
@@ -537,6 +539,61 @@ impl std::fmt::Debug for Pipelines {
             .field("format", &self.format)
             .finish()
     }
+}
+
+/// Builds the pipelines at `indices` in parallel with bounded concurrency (at most the
+/// host CPU parallelism, capped at 16) so 90+ pipelines do not oversubscribe the OS
+/// scheduler or driver compilation locks.
+fn build_indices(
+    gpu: &Gpu,
+    cache_raw: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    descs: &[GraphicsDesc],
+    indices: &[usize],
+    format: vk::Format,
+    depth_format: vk::Format,
+) -> Vec<(usize, Result<vk::Pipeline, Error>)> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 16)
+        .min(indices.len());
+    if workers == 1 {
+        return indices
+            .iter()
+            .map(|&i| (i, build_one(gpu, cache_raw, layout, &descs[i], format, depth_format)))
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= indices.len() {
+                            break;
+                        }
+                        let i = indices[k];
+                        out.push((
+                            i,
+                            build_one(gpu, cache_raw, layout, &descs[i], format, depth_format),
+                        ));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(indices.len());
+        for h in handles {
+            results.extend(h.join().expect("pipeline build thread panicked"));
+        }
+        results
+    })
 }
 
 impl Pipelines {
@@ -550,40 +607,48 @@ impl Pipelines {
         descs: &[GraphicsDesc],
         format: vk::Format,
     ) -> Result<Pipelines, Error> {
+        let all: Vec<usize> = (0..descs.len()).collect();
+        Self::build_subset(gpu, cache, layout, descs, &all, format)
+    }
+
+    /// Builds only the pipelines listed in `initial` right away, leaving the rest null
+    /// until [`Self::ensure_all`] is called. All `descs` are retained so indices and the
+    /// pipeline cache interface stay stable across stages.
+    pub fn build_subset(
+        gpu: Arc<Gpu>,
+        cache: &mut PipelineCache,
+        layout: &PipelineLayout,
+        descs: &[GraphicsDesc],
+        initial: &[usize],
+        format: vk::Format,
+    ) -> Result<Pipelines, Error> {
         let started = Instant::now();
-        let layout = layout.raw;
+        let layout_raw = layout.raw;
         let depth_format = gpu.depth_format();
         let mut set = Pipelines {
             gpu,
-            pipelines: Vec::with_capacity(descs.len()),
+            pipelines: vec![vk::Pipeline::null(); descs.len()],
             descs: descs.to_vec(),
             format,
             depth_format,
             warm_up: None,
-            warmed: false,
+            warmed: vec![false; descs.len()],
         };
-
-        let cache_raw = cache.raw();
-        let results: Vec<Result<vk::Pipeline, Error>> = std::thread::scope(|s| {
-            let handles: Vec<_> = descs
-                .iter()
-                .map(|d| {
-                    let gpu = &set.gpu;
-                    s.spawn(move || build_one(gpu, cache_raw, layout, d, format, depth_format))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("pipeline build thread panicked"))
-                .collect()
-        });
+        let results = build_indices(
+            &set.gpu,
+            cache.raw(),
+            layout_raw,
+            &set.descs,
+            initial,
+            format,
+            depth_format,
+        );
         // Keep what was built so Drop frees it even if another one failed.
         let mut first_error = None;
-        for r in results {
+        for (i, r) in results {
             match r {
-                Ok(p) => set.pipelines.push(p),
+                Ok(p) => set.pipelines[i] = p,
                 Err(e) => {
-                    set.pipelines.push(vk::Pipeline::null());
                     first_error.get_or_insert(e);
                 }
             }
@@ -596,14 +661,76 @@ impl Pipelines {
         }
         eprintln!(
             "[gpu] {} pipeline(s) for {format:?} in {:.1} ms",
-            descs.len(),
+            initial.len(),
             started.elapsed().as_secs_f64() * 1e3
         );
         Ok(set)
     }
 
+    /// Whether every pipeline in this set has been built.
+    pub fn all_built(&self) -> bool {
+        self.pipelines.iter().all(|&p| p != vk::Pipeline::null())
+    }
+
+    /// Builds any pipelines not yet created (e.g. world pipelines deferred past
+    /// start-up), saves the pipeline cache if it grew, and returns whether any pipelines
+    /// were built.
+    pub fn ensure_all(
+        &mut self,
+        cache: &mut PipelineCache,
+        layout: &PipelineLayout,
+    ) -> Result<bool, Error> {
+        let missing: Vec<usize> = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (p == vk::Pipeline::null()).then_some(i))
+            .collect();
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let results = build_indices(
+            &self.gpu,
+            cache.raw(),
+            layout.raw,
+            &self.descs,
+            &missing,
+            self.format,
+            self.depth_format,
+        );
+        let mut first_error = None;
+        for (i, r) in results {
+            match r {
+                Ok(p) => self.pipelines[i] = p,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        if let Err(e) = cache.save() {
+            eprintln!("[gpu] could not save the pipeline cache: {e}");
+        }
+        eprintln!(
+            "[gpu] {} remaining pipeline(s) for {:?} in {:.1} ms",
+            missing.len(),
+            self.format,
+            started.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
     pub fn get(&self, index: usize) -> vk::Pipeline {
-        self.pipelines[index]
+        let raw = self.pipelines[index];
+        debug_assert!(
+            raw != vk::Pipeline::null(),
+            "pipeline {index} ({}) was used before it was built",
+            self.descs[index].name
+        );
+        raw
     }
 
     pub fn format(&self) -> vk::Format {
@@ -625,17 +752,20 @@ impl Pipelines {
         self.descs[index].vertex_input.is_some()
     }
 
-    /// Whether [`Self::record_warm_up`] has run for these pipelines.
+    /// Whether [`Self::record_warm_up`] has run for every built pipeline.
     pub fn warmed_up(&self) -> bool {
-        self.warmed
+        self.pipelines
+            .iter()
+            .zip(&self.warmed)
+            .all(|(&p, &w)| p == vk::Pipeline::null() || w)
     }
 
-    /// Records one draw with every pipeline into a 1×1 scratch target, with zeroed push
-    /// constants (texture 0: the missing texture). Some drivers finish compiling, or upload
-    /// shader code, only at a pipeline's first draw; this moves that to the first frame
-    /// instead of the frame that first needs the pipeline (a HUD element, the world).
-    /// Recorded once, through [`crate::Encoder::warm_up`], before the frame's passes; later
-    /// calls do nothing.
+    /// Records one draw with every built pipeline not yet warmed into a 1×1 scratch
+    /// target, with zeroed push constants (texture 0: the missing texture). Some drivers
+    /// finish compiling, or upload shader code, only at a pipeline's first draw; this
+    /// moves that to the first frame each stage is built instead of the frame that first
+    /// needs the pipeline. Recorded through [`crate::Encoder::warm_up`] before the
+    /// frame's passes; later calls do nothing until more pipelines are built.
     ///
     /// # Safety
     /// `cmd` is recording a frame on the graphics queue, outside a render pass, with every
@@ -646,7 +776,7 @@ impl Pipelines {
         cmd: vk::CommandBuffer,
         layout: vk::PipelineLayout,
     ) -> Result<(), Error> {
-        if self.warmed {
+        if self.warmed_up() {
             return Ok(());
         }
         let started = Instant::now();
@@ -654,20 +784,38 @@ impl Pipelines {
             width: 1,
             height: 1,
         };
-        let colour = Image::new_2d(
-            &self.gpu,
-            self.format,
-            one,
-            1,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT,
-        )?;
-        // Kept from here on, so that Drop frees what was made if a later step fails.
-        let warm_up = self.warm_up.insert(WarmUp {
-            colour,
-            depth: None,
-            vertices: None,
-        });
-        if self.descs.iter().any(|d| d.depth != Depth::None) {
+        let needs_depth = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth != Depth::None);
+        let needs_no_depth = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth == Depth::None);
+        let needs_vertices = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].vertex_input.is_some());
+        if self.warm_up.is_none() {
+            let colour = Image::new_2d(
+                &self.gpu,
+                self.format,
+                one,
+                1,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            )?;
+            // Kept from here on, so that Drop frees what was made if a later step fails.
+            self.warm_up = Some(WarmUp {
+                colour,
+                depth: None,
+                vertices: None,
+            });
+        }
+        let warm_up = self.warm_up.as_mut().expect("created above");
+        if needs_depth && warm_up.depth.is_none() {
             warm_up.depth = Some(Image::new_2d(
                 &self.gpu,
                 self.depth_format,
@@ -678,18 +826,20 @@ impl Pipelines {
         }
         // Three vertices of the widest layout. Their bytes are whatever the memory
         // holds: the shaders draw nothing with zeroed push constants.
-        let widest = self
-            .descs
-            .iter()
-            .filter_map(|d| d.vertex_input.map(|v| v.stride))
-            .max();
-        if let Some(stride) = widest {
-            warm_up.vertices = Some(Buffer::new(
-                &self.gpu,
-                u64::from(stride) * 3,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                MemoryUse::GpuOnly,
-            )?);
+        if needs_vertices && warm_up.vertices.is_none() {
+            let widest = self
+                .descs
+                .iter()
+                .filter_map(|d| d.vertex_input.map(|v| v.stride))
+                .max();
+            if let Some(stride) = widest {
+                warm_up.vertices = Some(Buffer::new(
+                    &self.gpu,
+                    u64::from(stride) * 3,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                    MemoryUse::GpuOnly,
+                )?);
+            }
         }
         let gpu = &*self.gpu;
         let d = &gpu.device;
@@ -706,8 +856,12 @@ impl Pipelines {
             max_depth: 1.0,
         };
         let push = [0u8; PUSH_CONSTANT_BYTES as usize];
+        let mut count = 0usize;
         // One pass for the pipelines without a depth attachment, one for those with.
         for with_depth in [false, true] {
+            if (!with_depth && !needs_no_depth) || (with_depth && !needs_depth) {
+                continue;
+            }
             let depth = warm_up.depth.as_ref().filter(|_| with_depth);
             if with_depth && depth.is_none() {
                 continue;
@@ -770,19 +924,22 @@ impl Pipelines {
                 if let Some(vertices) = &warm_up.vertices {
                     d.cmd_bind_vertex_buffers(cmd, 0, &[vertices.raw], &[0]);
                 }
-                for (&p, desc) in self.pipelines.iter().zip(&self.descs) {
-                    if (desc.depth != Depth::None) == with_depth {
+                for (i, (&p, desc)) in self.pipelines.iter().zip(&self.descs).enumerate() {
+                    if p != vk::Pipeline::null()
+                        && !self.warmed[i]
+                        && (desc.depth != Depth::None) == with_depth
+                    {
                         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p);
                         d.cmd_draw(cmd, 3, 1, 0, 0);
+                        self.warmed[i] = true;
+                        count += 1;
                     }
                 }
                 gpu.cmd_end_rendering(cmd);
             }
         }
-        self.warmed = true;
         eprintln!(
-            "[gpu] warm-up draws for {} pipeline(s) recorded in {:.2} ms",
-            self.pipelines.len(),
+            "[gpu] warm-up draws for {count} pipeline(s) recorded in {:.2} ms",
             started.elapsed().as_secs_f64() * 1e3
         );
         Ok(())

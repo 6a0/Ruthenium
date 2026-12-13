@@ -167,6 +167,19 @@ pub enum PipelineId {
 }
 
 impl PipelineId {
+    /// Pipelines needed for the window background, menus, text, overlay, and glass
+    /// backdrop before a world or graphics fixture is entered. World pipelines are built
+    /// on demand once a world or world fixture starts.
+    pub const STARTUP_INDICES: [usize; 7] = [
+        PipelineId::Background as usize,
+        PipelineId::Blur as usize,
+        PipelineId::Gui as usize,
+        PipelineId::Shape as usize,
+        PipelineId::Text as usize,
+        PipelineId::Overlay as usize,
+        PipelineId::Layer as usize,
+    ];
+
     pub const ALL: [PipelineId; 90] = [
         PipelineId::Background,
         PipelineId::Blur,
