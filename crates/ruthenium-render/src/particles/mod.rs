@@ -76,7 +76,17 @@ pub(crate) struct ParticleRenderer {
     /// The block the records' places are counted from.
     origin: [i32; 3],
     opaque: Vec<u8>,
+    /// Contiguous `(texture_id, solid, first_record, count)` runs in `opaque`, grouped by
+    /// `(texture, solid)` with `solid` (no `discard`) first so Early-Z/HiZ stay active and
+    /// every draw uses a dynamically uniform texture index (no `nonuniformEXT`).
+    opaque_runs: Vec<(u32, bool, u32, u32)>,
     translucent: Vec<u8>,
+    /// Contiguous `(texture_id, first_record, count)` runs in `translucent` preserving exact
+    /// snapshot draw order.
+    translucent_runs: Vec<(u32, u32, u32)>,
+    /// Scratch buckets `(texture_id, solid, bytes)` used when grouping opaque records during
+    /// `prepare`.
+    opaque_buckets: Vec<(u32, bool, Vec<u8>)>,
     /// Biome colours by block and kind, as far as pieces have asked for them, and the
     /// level and the terrain (its stamp) they were read from.
     tints: HashMap<([i32; 3], u8), u32>,
@@ -112,7 +122,10 @@ impl ParticleRenderer {
             built: None,
             origin: [0; 3],
             opaque: Vec::new(),
+            opaque_runs: Vec::new(),
             translucent: Vec::new(),
+            translucent_runs: Vec::new(),
+            opaque_buckets: Vec::new(),
             tints: HashMap::new(),
             tints_read: None,
             scratch: TintScratch::default(),
@@ -160,7 +173,9 @@ impl ParticleRenderer {
         self.tints.clear();
         self.tints_read = None;
         self.opaque.clear();
+        self.opaque_runs.clear();
         self.translucent.clear();
+        self.translucent_runs.clear();
         self.active_block_animated = 0;
     }
 
@@ -188,7 +203,12 @@ impl ParticleRenderer {
         self.keep_tints_of(frame.epoch, terrain);
         self.built = Some(identity);
         self.opaque.clear();
+        self.opaque_runs.clear();
         self.translucent.clear();
+        self.translucent_runs.clear();
+        for (_, _, buf) in &mut self.opaque_buckets {
+            buf.clear();
+        }
         self.active_block_animated = 0;
         if !self.on || snapshot.records.is_empty() {
             return;
@@ -199,15 +219,54 @@ impl ParticleRenderer {
             let Some(look) = self.look(r, scene, sources, items) else {
                 continue;
             };
-            let out = if look.translucent {
-                &mut self.translucent
+            let tex = look.texture.index();
+            if look.translucent {
+                let idx = (self.translucent.len() / RECORD_BYTES) as u32;
+                let at = self.translucent.len();
+                self.translucent.resize(at + RECORD_BYTES, 0);
+                let record = <&mut [u8; RECORD_BYTES]>::try_from(&mut self.translucent[at..])
+                    .expect("its size");
+                write_record(record, r, &look, self.origin);
+                if let Some(last) = self.translucent_runs.last_mut().filter(|r| r.0 == tex) {
+                    last.2 += 1;
+                } else {
+                    self.translucent_runs.push((tex, idx, 1));
+                }
             } else {
-                &mut self.opaque
-            };
-            let at = out.len();
-            out.resize(at + RECORD_BYTES, 0);
-            let record = <&mut [u8; RECORD_BYTES]>::try_from(&mut out[at..]).expect("its size");
-            write_record(record, r, &look, self.origin);
+                let solid = look.opaque && r.colour[3] >= 0.1 && r.colour_end[3] >= 0.1;
+                let bucket = if let Some(pos) = self
+                    .opaque_buckets
+                    .iter()
+                    .position(|b| b.0 == tex && b.1 == solid)
+                {
+                    &mut self.opaque_buckets[pos].2
+                } else {
+                    self.opaque_buckets.push((tex, solid, Vec::new()));
+                    &mut self.opaque_buckets.last_mut().expect("pushed").2
+                };
+                let at = bucket.len();
+                bucket.resize(at + RECORD_BYTES, 0);
+                let record = <&mut [u8; RECORD_BYTES]>::try_from(&mut bucket[at..])
+                    .expect("its size");
+                write_record(record, r, &look, self.origin);
+            }
+        }
+        // Pack opaque buckets contiguously into `self.opaque`, emitting `solid` runs first
+        // so they populate Early-Z/HiZ before any `discard`-based cutout particles.
+        let mut cursor = 0u32;
+        for pass_solid in [true, false] {
+            for (tex, solid, buf) in &self.opaque_buckets {
+                if *solid != pass_solid {
+                    continue;
+                }
+                let count = (buf.len() / RECORD_BYTES) as u32;
+                if count == 0 {
+                    continue;
+                }
+                self.opaque.extend_from_slice(buf);
+                self.opaque_runs.push((*tex, *solid, cursor, count));
+                cursor += count;
+            }
         }
     }
 
@@ -243,6 +302,7 @@ impl ParticleRenderer {
                     colour: r.colour,
                     colour_end: r.colour_end,
                     translucent: r.translucent,
+                    opaque: false,
                 })
             }
             Sprite::Block {
@@ -265,6 +325,7 @@ impl ParticleRenderer {
                     colour: tinted(r.colour),
                     colour_end: tinted(r.colour_end),
                     translucent: sprite.translucent,
+                    opaque: sprite.opaque,
                 })
             }
             Sprite::Item { item, piece } => {
@@ -285,6 +346,7 @@ impl ParticleRenderer {
                     colour: r.colour,
                     colour_end: r.colour_end,
                     translucent: sprite.translucent,
+                    opaque: sprite.opaque,
                 })
             }
             // A block marker: the whole picture, untinted, blended as the picture says
@@ -303,6 +365,7 @@ impl ParticleRenderer {
                     colour: r.colour,
                     colour_end: r.colour_end,
                     translucent: sprite.translucent,
+                    opaque: sprite.opaque,
                 })
             }
             Sprite::SheetPiece { set, piece } => {
@@ -313,6 +376,7 @@ impl ParticleRenderer {
                     colour: r.colour,
                     colour_end: r.colour_end,
                     translucent: r.translucent,
+                    opaque: false,
                 })
             }
         }
@@ -392,11 +456,11 @@ impl ParticleRenderer {
         camera: &ParticleCamera,
         translucent: bool,
     ) {
-        let (list, pipeline) = if translucent {
-            (&self.translucent, PipelineId::ParticleTranslucent)
+        let list = if translucent {
+            &self.translucent
         } else {
             self.stats = ParticleStats::default();
-            (&self.opaque, PipelineId::ParticleOpaque)
+            &self.opaque
         };
         if list.is_empty() || !self.on || !textures.is_ready(self.sheet) {
             return;
@@ -415,9 +479,41 @@ impl ParticleRenderer {
         };
         bytes.copy_from_slice(&list[..count * RECORD_BYTES]);
         self.stats.drawn += count as u32;
-        let push = particle_push(records, first, fog, camera, self.origin);
-        // SAFETY: the records were written just above; the rest is the caller's.
-        unsafe { pass.draw(pipeline.index(), &push, 6, count as u32) };
+        let count_u32 = count as u32;
+        let mut push = particle_push(records, first, fog, camera, self.origin, 0);
+        if translucent {
+            let pipeline = PipelineId::ParticleTranslucent.index();
+            for &(tex, run_start, run_count) in &self.translucent_runs {
+                if run_start >= count_u32 {
+                    break;
+                }
+                let draw_count = run_count.min(count_u32 - run_start);
+                let run_first = first + run_start * PARTICLE.words();
+                push[8..12].copy_from_slice(&run_first.to_ne_bytes());
+                push[92..96].copy_from_slice(&tex.to_ne_bytes());
+                // SAFETY: the records were written just above; every record in this run uses
+                // `tex`, which arrived before being added to `runs`.
+                unsafe { pass.draw(pipeline, &push, 6, draw_count) };
+            }
+        } else {
+            for &(tex, solid, run_start, run_count) in &self.opaque_runs {
+                if run_start >= count_u32 {
+                    break;
+                }
+                let draw_count = run_count.min(count_u32 - run_start);
+                let run_first = first + run_start * PARTICLE.words();
+                push[8..12].copy_from_slice(&run_first.to_ne_bytes());
+                push[92..96].copy_from_slice(&tex.to_ne_bytes());
+                let pipeline = if solid {
+                    PipelineId::ParticleSolid.index()
+                } else {
+                    PipelineId::ParticleOpaque.index()
+                };
+                // SAFETY: the records were written just above; every record in this run uses
+                // `tex`, which arrived before being added to `runs`.
+                unsafe { pass.draw(pipeline, &push, 6, draw_count) };
+            }
+        }
     }
 }
 
@@ -430,6 +526,7 @@ struct Look {
     colour: [f32; 4],
     colour_end: [f32; 4],
     translucent: bool,
+    opaque: bool,
 }
 
 /// The quarter of a picture a piece shows (`TerrainParticle.getU0` and its like):
@@ -507,6 +604,7 @@ fn particle_push(
     fog: &Fog,
     camera: &ParticleCamera,
     origin: [i32; 3],
+    texture: u32,
 ) -> [u8; PUSH_BYTES] {
     let mut push = [0u8; PUSH_BYTES];
     let mut put = |at: usize, word: [u8; 4]| push[at..at + 4].copy_from_slice(&word);
@@ -529,6 +627,7 @@ fn particle_push(
         put(80 + i * 4, from_camera.to_ne_bytes());
     }
     put(60, camera.partial_tick.to_ne_bytes());
+    put(92, texture.to_ne_bytes());
     push
 }
 
@@ -573,6 +672,7 @@ mod tests {
             colour: [1.0, 0.6, 0.0, 0.5],
             colour_end: [0.0, 0.0, 1.0, 1.0],
             translucent: false,
+            opaque: true,
         };
         let mut out = [0u8; RECORD_BYTES];
         write_record(&mut out, &record(), &look, [10, 64, -4]);
@@ -623,9 +723,10 @@ mod tests {
             up: [4.0, 5.0, 6.0],
             partial_tick: 0.25,
         };
-        let push = particle_push((7, 9), 11, &Fog::NONE, &camera, [10, 64, -4]);
+        let push = particle_push((7, 9), 11, &Fog::NONE, &camera, [10, 64, -4], 17);
         let word = |at: usize| u32::from_ne_bytes(push[at..at + 4].try_into().unwrap());
         assert_eq!([word(0), word(4), word(8), word(12)], [7, 9, 11, 1]);
+        assert_eq!(word(92), 17);
         assert_eq!(f32::from_bits(word(48)), 1.0);
         assert_eq!(f32::from_bits(word(60)), 0.25);
         assert_eq!(f32::from_bits(word(72)), 6.0);
@@ -660,7 +761,10 @@ mod tests {
             built: None,
             origin: [0; 3],
             opaque: Vec::new(),
+            opaque_runs: Vec::new(),
             translucent: Vec::new(),
+            translucent_runs: Vec::new(),
+            opaque_buckets: Vec::new(),
             tints: HashMap::new(),
             tints_read: None,
             scratch: TintScratch::default(),

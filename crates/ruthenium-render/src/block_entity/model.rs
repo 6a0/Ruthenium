@@ -1,10 +1,9 @@
 //! The models block entities are drawn from, made flat: one list of quads for all of them,
 //! and per model its parts with their places in that list and in each other.
 
-use std::collections::HashMap;
-
 use ruthenium_prepare::exporters::{Animations, ModelFace, ModelLayers, ModelPart};
 
+use super::FastMap;
 use super::affine::Affine;
 
 /// A skull's kind (`SkullBlock.Types`).
@@ -508,6 +507,9 @@ pub struct DirectArmourPart {
     pub quads: u32,
     /// Humanoid limb index `1..=6` whose scaled transform this armour part uses.
     pub cached_limb: u8,
+    /// True when `quads == 6` and `quads[first_quad..first_quad + 6]` has been ordered as
+    /// `[top (-Y), side0, side1, side2, side3, bottom (+Y)]`, enabling exact empty-face culling.
+    pub standard_box: bool,
 }
 
 /// Every model's parts and the quads of all of them.
@@ -519,7 +521,7 @@ pub struct ModelSet {
     /// every other exported layer from `model_layers.bin` (mobs and overlays).
     models: Vec<Vec<Part>>,
     /// Index into `models` by layer string (`minecraft:zombie#main`).
-    by_name: HashMap<String, usize>,
+    by_name: FastMap<String, usize>,
     /// Exported keyframe animations from `animations.bin`.
     animations: Animations,
     /// `[wide, slim]`: true when all 6 humanoid limbs sit directly under an identity root.
@@ -557,7 +559,7 @@ impl ModelSet {
         let mut set = ModelSet {
             quads: Vec::new(),
             models: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FastMap::default(),
             animations,
             player_limbs_direct: [false; 2],
             armour_matches_player: [false; 2],
@@ -727,10 +729,57 @@ impl ModelSet {
                         if armour_parts[i].cached_limb == 0 {
                             armour_ok = false;
                         } else {
+                            let fq = armour_parts[i].first_quad as usize;
+                            let qc = armour_parts[i].quads as usize;
+                            let mut standard_box = false;
+                            if qc == 6 {
+                                let slice = &mut self.quads[fq..fq + 6];
+                                let mut top = None;
+                                let mut bot = None;
+                                let mut sides = [0usize; 4];
+                                let mut n_sides = 0usize;
+                                for (k, f) in slice.iter().enumerate() {
+                                    if f.normal[1] < -0.5 {
+                                        if top.is_none() {
+                                            top = Some(k);
+                                        } else {
+                                            top = Some(usize::MAX);
+                                        }
+                                    } else if f.normal[1] > 0.5 {
+                                        if bot.is_none() {
+                                            bot = Some(k);
+                                        } else {
+                                            bot = Some(usize::MAX);
+                                        }
+                                    } else if n_sides < 4 {
+                                        sides[n_sides] = k;
+                                        n_sides += 1;
+                                    } else {
+                                        n_sides = 5;
+                                    }
+                                }
+                                if let (Some(t), Some(b)) = (top, bot)
+                                    && t < 6
+                                    && b < 6
+                                    && n_sides == 4
+                                {
+                                    let reordered = [
+                                        slice[t],
+                                        slice[sides[0]],
+                                        slice[sides[1]],
+                                        slice[sides[2]],
+                                        slice[sides[3]],
+                                        slice[b],
+                                    ];
+                                    slice.copy_from_slice(&reordered);
+                                    standard_box = true;
+                                }
+                            }
                             piece_direct.push(DirectArmourPart {
                                 first_quad: armour_parts[i].first_quad,
                                 quads: armour_parts[i].quads,
                                 cached_limb: armour_parts[i].cached_limb,
+                                standard_box,
                             });
                         }
                     }
@@ -872,6 +921,12 @@ impl ModelSet {
         self.by_name.contains_key(name)
     }
 
+    /// Resolves a layer name (`minecraft:zombie#main`) to its dense index in `models`.
+    #[inline]
+    pub fn layer_index(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
     /// Keyframe animation definitions loaded from `animations.bin`.
     pub fn animations(&self) -> &Animations {
         &self.animations
@@ -916,11 +971,23 @@ impl ModelSet {
         &self,
         name: &str,
         out: &mut Vec<PartDraw>,
-        mut moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
     ) -> bool {
         let Some(&idx) = self.by_name.get(name) else {
             return false;
         };
+        self.draw_layer_index_animated(idx, out, moves);
+        true
+    }
+
+    /// Like [`ModelSet::draw_layer_animated`], using a pre-resolved layer index from
+    /// [`ModelSet::layer_index`] to avoid repeated hash-map lookups.
+    pub fn draw_layer_index_animated(
+        &self,
+        idx: usize,
+        out: &mut Vec<PartDraw>,
+        mut moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+    ) {
         let anims = &self.animations;
         self.place_index(
             idx,
@@ -937,7 +1004,6 @@ impl ModelSet {
                 }
             },
         );
-        true
     }
 
     /// Where the part `part_name` of the named layer is in model space (in blocks).

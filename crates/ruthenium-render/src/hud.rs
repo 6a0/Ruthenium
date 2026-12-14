@@ -81,7 +81,7 @@ impl EyeLight {
 /// Grid resolution per axis for vignette tile culling. Each cell stores the conservative
 /// maximum RGB channel reachable by bilinear (`LinearRepeat`) taps inside that cell, so
 /// empty interior tiles are never rasterised or texture-fetched.
-const VIGNETTE_GRID: usize = 32;
+const VIGNETTE_GRID: usize = 64;
 /// Under `Blend::Darken` (`dst * (1 - src)`), a tile whose peak channel satisfies
 /// `tile_max * darkness <= 124` has `src <= 124 / 65025 < 0.49 / 255` everywhere — every
 /// fragment would be discarded by `vignette.frag` and leaves UNORM8 `dst` bit-identical.
@@ -96,12 +96,12 @@ fn vignette_tile_maxima(image: &SkyImage) -> [u8; VIGNETTE_GRID * VIGNETTE_GRID]
     }
     let n = VIGNETTE_GRID as f32;
     for gy in 0..VIGNETTE_GRID {
-        // Conservative ±1 texel halo around the bilinear tap range for v in [gy/N, (gy+1)/N].
-        let ty0 = ((gy as f32 * h as f32 / n - 0.5).floor() as i32) - 1;
-        let ty1 = (((gy + 1) as f32 * h as f32 / n - 0.5).ceil() as i32) + 1;
+        // Exact bilinear tap range for v in [gy/N, (gy+1)/N].
+        let ty0 = (gy as f32 * h as f32 / n - 0.5).floor() as i32;
+        let ty1 = ((gy + 1) as f32 * h as f32 / n - 0.5).floor() as i32 + 1;
         for gx in 0..VIGNETTE_GRID {
-            let tx0 = ((gx as f32 * w as f32 / n - 0.5).floor() as i32) - 1;
-            let tx1 = (((gx + 1) as f32 * w as f32 / n - 0.5).ceil() as i32) + 1;
+            let tx0 = (gx as f32 * w as f32 / n - 0.5).floor() as i32;
+            let tx1 = ((gx + 1) as f32 * w as f32 / n - 0.5).floor() as i32 + 1;
             let mut peak = 0u8;
             for ty in ty0..=ty1 {
                 let y = ty.rem_euclid(h) as usize;
@@ -562,11 +562,12 @@ mod tests {
             rgba,
         };
         let tiles = vignette_tile_maxima(&image);
-        // Deep interior cells must be 0; outer 2 cells (16 texels) + 1 halo cell must be 128.
-        assert_eq!(tiles[16 * VIGNETTE_GRID + 16], 0);
+        // Deep interior cells must be 0; outer 4 cells (16 texels) + 1 bilinear halo cell must be 128.
+        let mid = VIGNETTE_GRID / 2;
+        assert_eq!(tiles[mid * VIGNETTE_GRID + mid], 0);
         assert_eq!(tiles[0], 128);
-        assert_eq!(tiles[2 * VIGNETTE_GRID + 2], 128);
-        assert_eq!(tiles[3 * VIGNETTE_GRID + 3], 0);
+        assert_eq!(tiles[4 * VIGNETTE_GRID + 4], 128);
+        assert_eq!(tiles[5 * VIGNETTE_GRID + 5], 0);
         let mut quads = Vec::new();
         build_vignette_quads(&tiles, 640.0, 360.0, 0xFFFF_FFFF, 7, &mut quads);
         // Empty interior spans 26x26 cells (>65% of area), emitted as 4 border quads.
@@ -701,6 +702,9 @@ pub(crate) struct Hud {
     /// The vignette's picture, until it is staged and after, and how dark it is.
     vignette_waiting: Option<SkyImage>,
     vignette_picture: Option<TextureId>,
+    /// True when the uploaded vignette image is grayscale (`R == G == B`) and stored as
+    /// `R8_UNORM` (drawn via `PipelineId::VignetteGray` / `Blend::DarkenAlpha`).
+    vignette_grayscale: bool,
     vignette_tiles: [u8; VIGNETTE_GRID * VIGNETTE_GRID],
     vignette: Vignette,
     /// Coalesced quads covering only the active vignette border cells, cached across frames
@@ -963,6 +967,7 @@ impl Hud {
             atlas: None,
             vignette_waiting: vignette,
             vignette_picture: None,
+            vignette_grayscale: false,
             vignette_tiles: [255; VIGNETTE_GRID * VIGNETTE_GRID],
             // As dark as it gets, until the first ticks in a level.
             vignette: Vignette {
@@ -1396,15 +1401,34 @@ impl Hud {
         if let Some(image) = self.vignette_waiting.take() {
             let whole = image.rgba.len() == image.width as usize * image.height as usize * 4;
             if whole {
-                match textures.create_with(
-                    uploads,
-                    TextureDesc::rgba8(image.width, image.height),
-                    &[&image.rgba],
-                    Arrival::Background,
-                ) {
+                let grayscale = image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| p[0] == p[1] && p[1] == p[2]);
+                let uploaded = if grayscale {
+                    let gray: Vec<u8> = image.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+                    let desc = TextureDesc {
+                        width: image.width,
+                        height: image.height,
+                        mip_levels: 1,
+                        format: vk::Format::R8_UNORM,
+                    };
+                    textures.create_with(uploads, desc, &[&gray], Arrival::Background)
+                } else {
+                    textures.create_with(
+                        uploads,
+                        TextureDesc::rgba8(image.width, image.height),
+                        &[&image.rgba],
+                        Arrival::Background,
+                    )
+                };
+                match uploaded {
                     Ok(id) => {
                         self.vignette_tiles = vignette_tile_maxima(&image);
                         self.vignette_key = None;
+                        self.vignette_grayscale = grayscale;
                         self.vignette_picture = Some(id);
                     }
                     Err(e) if e.try_again() => self.vignette_waiting = Some(image),
@@ -2100,6 +2124,7 @@ impl Hud {
     /// # Safety
     /// As [`BlockEntityRenderer::draw`]; [`Self::gather`] has run for this frame, and
     /// the frame's uploads have been recorded.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw(
         &mut self,
         pass: &mut Pass<'_>,
@@ -2209,8 +2234,13 @@ impl Hud {
                     push[12..16].copy_from_slice(&first.to_ne_bytes());
                     push[16..20].copy_from_slice(&first_q.texture.to_ne_bytes());
                     push[20..24].copy_from_slice(&darkness.to_ne_bytes());
+                    let pipeline = if self.vignette_grayscale {
+                        PipelineId::VignetteGray
+                    } else {
+                        PipelineId::Vignette
+                    };
                     // SAFETY: vignette.vert/frag push constants match and the texture has arrived.
-                    unsafe { pass.draw(PipelineId::Vignette.index(), &push, 6, count) };
+                    unsafe { pass.draw(pipeline.index(), &push, 6, count) };
                 }
             }
             // The camera overlays over the vignette and under the crosshair

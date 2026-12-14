@@ -118,10 +118,23 @@ pub(crate) struct Swapchain {
     pub render_done: Vec<vk::Semaphore>,
 }
 
+/// Default minimum swapchain image count for a present policy and look-ahead depth.
+/// `FIFO` uses 3 images (paced by `present_wait`); `NoVSync` uses 3 images at
+/// `frames_ahead == 0` and 4 images when `frames_ahead >= 1` so Wayland compositors
+/// holding two images during compositing do not stall `vkAcquireNextImageKHR`.
+pub(crate) fn default_image_count(policy: PresentPolicy, frames_ahead: u64) -> u32 {
+    if policy == PresentPolicy::NoVSync && frames_ahead >= 1 {
+        4
+    } else {
+        3
+    }
+}
+
 impl Swapchain {
     /// Creates the window's swapchain number `generation` for its current pixel size,
     /// retiring `old` (which the caller destroys later). Returns `None` when the window
     /// has no area (minimised). `srgb_only`: see [`offered_formats`].
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         gpu: &Gpu,
         pixel_size: (u32, u32),
@@ -129,6 +142,9 @@ impl Swapchain {
         old: vk::SwapchainKHR,
         generation: u32,
         srgb_only: bool,
+        min_images: Option<u32>,
+        present_mode_override: Option<vk::PresentModeKHR>,
+        frames_ahead_hint: u64,
     ) -> Result<Option<Swapchain>, Error> {
         let sf = &gpu.instance.surface_fn;
         // SAFETY: plain queries on a live physical device and surface.
@@ -157,16 +173,26 @@ impl Swapchain {
         }
         let formats = offered_formats(&gpu.instance, gpu.physical, gpu.surface, srgb_only)?;
         let format = choose_format(&formats).map_err(Error::Unsupported)?;
-        let present_mode = policy
-            .preference()
-            .iter()
-            .copied()
-            .find(|m| modes.contains(m))
+        let present_mode = present_mode_override
+            .filter(|m| modes.contains(m))
+            .or_else(|| {
+                policy
+                    .preference()
+                    .iter()
+                    .copied()
+                    .find(|m| modes.contains(m))
+            })
             .unwrap_or(vk::PresentModeKHR::FIFO);
-        // Three images; the driver may give more, so never assume the count asked for.
-        let mut image_count = caps.min_image_count.max(3);
+        let target_images = min_images.unwrap_or_else(|| default_image_count(policy, frames_ahead_hint));
+        let mut image_count = caps.min_image_count.max(target_images);
         if caps.max_image_count != 0 {
             image_count = image_count.min(caps.max_image_count);
+        }
+        if generation == 1 {
+            eprintln!(
+                "[gpu] surface caps: images {}..={}, modes {:?}",
+                caps.min_image_count, caps.max_image_count, modes
+            );
         }
         let composite = [
             vk::CompositeAlphaFlagsKHR::OPAQUE,
@@ -325,5 +351,13 @@ mod tests {
         );
         let many = [offer(vk::Format::A2B10G10R10_UNORM_PACK32, srgb); 8];
         assert!(choose_format(&many).unwrap_err().contains("and 2 more"));
+    }
+
+    #[test]
+    fn default_image_count_gives_four_only_for_no_vsync_lookahead() {
+        assert_eq!(default_image_count(PresentPolicy::VSync, 0), 3);
+        assert_eq!(default_image_count(PresentPolicy::VSync, 1), 3);
+        assert_eq!(default_image_count(PresentPolicy::NoVSync, 0), 3);
+        assert_eq!(default_image_count(PresentPolicy::NoVSync, 1), 4);
     }
 }

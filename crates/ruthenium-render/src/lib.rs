@@ -101,7 +101,6 @@ use block_entity::renderer::{BlockEntityRenderer, Pictures, PlayerView};
 use block_entity::skins::LoadedSkin;
 use block_marks::{BlockMarks, When};
 use clouds::{CloudCells, CloudOptions, CloudRenderer};
-use ruthenium_gpu::SamplerId;
 use ruthenium_sim::environment::CardinalLight;
 use ruthenium_ui::Quad;
 use sky::{Sky, SkyPictures, SkyRenderer};
@@ -158,6 +157,27 @@ impl Background {
         b[32..].copy_from_slice(&stars.index().to_ne_bytes());
         b
     }
+}
+
+/// Per-frame renderer event counters captured at negligible cost for slow-frame diagnosis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameDiagnostics {
+    /// Terrain meshes accepted/installed into GPU buffer pages during this frame.
+    pub meshes_accepted: u32,
+    /// Bytes uploaded to the GPU during this frame (staged copies + unified-memory direct writes).
+    pub bytes_uploaded: u64,
+    /// Terrain visibility cache invalidations during this frame.
+    pub visibility_invalidations: u32,
+    /// Translucent section resorts installed during this frame.
+    pub translucent_resorts: u32,
+    /// Total model part instances drawn during this frame (world + hand + GUI).
+    pub model_instances: u32,
+    /// `vkAllocateMemory` calls that completed since the previous frame.
+    pub gpu_allocations: u32,
+    /// Terrain and translucent-sort buffer pool pages added since the previous frame.
+    pub pool_pages_added: u32,
+    /// Pipelines compiled/created since the previous frame.
+    pub pipelines_created: u32,
 }
 
 /// The render thread's time for the terrain in one frame, in nanoseconds.
@@ -457,17 +477,14 @@ unsafe fn draw_world(
                 ruthenium_gpu::CULL_BOX_VERTICES,
                 steps.boxes,
             );
-            // Draw commands wait for what the boxes say: a triangle each, outside
-            // the picture, writes it.
+            // Draw commands wait for what the boxes say: one point per command in an
+            // attachment-less rasterizer-discard pass writes the visibility results.
             if steps.commands > 0 {
-                pass.settle();
-                pass.draw(
+                pass.run_cull_write(
                     PipelineId::CullWrite.index(),
                     &steps.push,
                     steps.commands * ruthenium_gpu::CULL_WRITE_VERTICES,
-                    1,
                 );
-                pass.settle();
             }
         }
         probe.end(part::DRAW_CULL, begun);
@@ -594,10 +611,18 @@ unsafe fn draw_world(
         && models.has_hand()
     {
         pass.set_depth_range(0.5, 0.75);
+        // The first-person hand stays within ~2 blocks of the camera; whenever both fog
+        // starts exceed 3 blocks, fog is mathematically 0 at every hand fragment, so
+        // Fog::NONE lets model_fast_frag skip per-fragment fog math across the hand.
+        let hand_fog = if look.fog.environmental[0] > 3.0 && look.fog.render_distance[0] > 3.0 {
+            &atmosphere::Fog::NONE
+        } else {
+            &look.fog
+        };
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
             models.draw_hand(
-                pass, frame_data, hand, &look.fog, *cardinal, *lightmap, *indices,
+                pass, frame_data, hand, hand_fog, *cardinal, *lightmap, *indices,
             );
         }
     }
@@ -612,19 +637,21 @@ unsafe fn draw_world(
             models.draw_item_activation(pass, frame_data, &look.fog, *lightmap, *indices);
         }
     }
-    if let Some(f) = front
-        && let Some((first, bytes)) = frame_data.alloc(1, gui::QUAD_BYTES)
-    {
-        gui::write_quad_with(f.quad, SamplerId::NearestRepeat, bytes);
-        let mut push = [0u8; 16];
-        push[0..4].copy_from_slice(&f.size[0].to_ne_bytes());
-        push[4..8].copy_from_slice(&f.size[1].to_ne_bytes());
-        push[8..12].copy_from_slice(&1.0f32.to_ne_bytes());
-        push[12..16].copy_from_slice(&first.to_ne_bytes());
-        // SAFETY: the pipeline is the one of passes with a depth attachment, its push
-        // constants are laid out as gui.vert declares them, and its one quad was just
-        // written; the texture is the renderer's own.
-        unsafe { pass.draw(PipelineId::Gui.over_world().index(), &push, 6, 1) };
+    if let Some(f) = front {
+        let mut push = [0u8; 48];
+        for (i, v) in f.quad.rect.iter().enumerate() {
+            push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        for (i, v) in f.quad.uv.iter().enumerate() {
+            push[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        push[32..36].copy_from_slice(&f.size[0].to_ne_bytes());
+        push[36..40].copy_from_slice(&f.size[1].to_ne_bytes());
+        push[40..44].copy_from_slice(&f.quad.color.to_ne_bytes());
+        push[44..48].copy_from_slice(&f.quad.texture.to_ne_bytes());
+        // SAFETY: WaterOverlay's push constants match water_overlay.vert/frag, its
+        // texture is the renderer's own underwater texture and has arrived.
+        unsafe { pass.draw(PipelineId::WaterOverlay.index(), &push, 6, 1) };
     }
     probe.end(part::DRAW_HAND, begun);
     // The debug screen's 3D crosshair, last of the world.
@@ -1057,6 +1084,12 @@ pub struct Renderer {
     key_bindings: Arc<ruthenium_protocol::text::BoundKeys>,
     /// The terrain's part of the last frame.
     world_times: WorldTimes,
+    /// Lightweight per-frame event deltas for slow-frame capture.
+    frame_diagnostics: FrameDiagnostics,
+    prev_gpu_allocations: u64,
+    prev_upload_copy_bytes: u64,
+    prev_world_counters: Option<(u64, u64, u64, u64, u64)>,
+    pipelines_created_pending: u32,
     /// Whether a frame's time is kept by its parts (see [`Self::set_frame_parts`]).
     frame_parts: bool,
     /// The number of the last frame recorded.
@@ -1203,6 +1236,8 @@ impl Renderer {
             &PipelineId::STARTUP_INDICES,
             frames.color_format()?,
         )?;
+        let prev_gpu_allocations = frames.gpu().total_allocations();
+        let prev_upload_copy_bytes = uploads.stats().gpu_copy_bytes;
         Ok(Renderer {
             frames,
             stream_check: None,
@@ -1278,6 +1313,11 @@ impl Renderer {
             container_screen: None,
             key_bindings: Arc::default(),
             world_times: WorldTimes::default(),
+            frame_diagnostics: FrameDiagnostics::default(),
+            prev_gpu_allocations,
+            prev_upload_copy_bytes,
+            prev_world_counters: None,
+            pipelines_created_pending: 0,
             frame_parts: false,
             last_frame: 0,
             frame_data,
@@ -1537,6 +1577,7 @@ impl Renderer {
         // Without its picture, water is in front of nothing.
         self.underwater = fresh.underwater;
         self.world = Some(world);
+        self.prev_world_counters = Some((0, 0, 0, 0, 0));
         self.set_terrain_draws(self.terrain_draws);
         self.set_terrain_occlusion(self.terrain_occlusion);
         if let Some(w) = &mut self.world {
@@ -2277,6 +2318,11 @@ impl Renderer {
         self.world_times
     }
 
+    /// Lightweight per-frame event counts for the last frame rendered.
+    pub fn frame_diagnostics(&self) -> FrameDiagnostics {
+        self.frame_diagnostics
+    }
+
     /// Whether the world's time is kept by what it was spent on: the render thread's in
     /// [`WorldTimes::parts`], and the GPU's by zone ([`Self::gpu_zones`]). Measuring
     /// costs a little of both, so nothing is kept unless asked for.
@@ -2285,9 +2331,19 @@ impl Renderer {
         self.frames.set_zone_stats(on);
     }
 
+    /// Controls whether newly rendered frames accumulate GPU zones into [`Self::gpu_zones`].
+    pub fn set_gpu_zones_collecting(&mut self, collecting: bool) {
+        self.frames.set_zone_stats_collecting(collecting);
+    }
+
     /// The GPU's time by zone since [`Self::reset_gpu_zones`], if it is kept.
     pub fn gpu_zones(&self) -> &[ruthenium_gpu::ZoneStat] {
         self.frames.zone_stats()
+    }
+
+    /// Number of completed frames accumulated into [`Self::gpu_zones`].
+    pub fn gpu_zone_frames(&self) -> u64 {
+        self.frames.zone_frames()
     }
 
     pub fn reset_gpu_zones(&mut self) {
@@ -2333,6 +2389,23 @@ impl Renderer {
     /// arrived on the GPU.
     pub fn world_ready(&self) -> bool {
         self.world.as_ref().is_some_and(|w| w.ready(&self.textures))
+    }
+
+    /// Whether the initial world mesh queue has drained at least once since join/reload.
+    pub fn world_initial_load_done(&self) -> bool {
+        self.world
+            .as_ref()
+            .is_some_and(terrain::world::WorldRenderer::initial_load_done)
+    }
+
+    /// Reports the frame's pace to the upload ring's gameplay budget.
+    pub fn pace_uploads(
+        &mut self,
+        interval: std::time::Duration,
+        target: Option<std::time::Duration>,
+        time_left: Option<std::time::Duration>,
+    ) {
+        self.uploads.pace(interval, target, time_left);
     }
 
     /// How far the block atlas has got on its way to the GPU, 0 to 1.
@@ -2976,18 +3049,27 @@ impl Renderer {
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
         let descs = pipelines::descs_for(use_terrain_lightmap_lut);
-        self.pipelines = if self.pipelines.all_built() {
-            Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?
+        let (pipelines, built) = if self.pipelines.all_built() {
+            (
+                Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?,
+                descs.len(),
+            )
         } else {
-            Pipelines::build_subset(
-                gpu,
-                &mut self.cache,
-                &self.layout,
-                &descs,
-                &PipelineId::STARTUP_INDICES,
-                format,
-            )?
+            (
+                Pipelines::build_subset(
+                    gpu,
+                    &mut self.cache,
+                    &self.layout,
+                    &descs,
+                    &PipelineId::STARTUP_INDICES,
+                    format,
+                )?,
+                PipelineId::STARTUP_INDICES.len(),
+            )
         };
+        self.pipelines = pipelines;
+        self.pipelines_created_pending =
+            self.pipelines_created_pending.saturating_add(built as u32);
         Ok(true)
     }
 
@@ -3033,7 +3115,9 @@ impl Renderer {
             || self.sky_check.is_some()
             || self.post_check.is_some()
         {
-            self.pipelines.ensure_all(&mut self.cache, &self.layout)?;
+            let built = self.pipelines.ensure_all(&mut self.cache, &self.layout)?;
+            self.pipelines_created_pending =
+                self.pipelines_created_pending.saturating_add(built as u32);
         }
         // Only glass samples what is behind the menus.
         let veil = gui.and_then(|g| g.veil);
@@ -4164,6 +4248,47 @@ impl Renderer {
         }
         let frame = ctx.number;
         let presented = self.frames.submit(ctx, target)?;
+        let gpu_allocs = self.frames.gpu().total_allocations();
+        let gpu_allocations = gpu_allocs.saturating_sub(self.prev_gpu_allocations) as u32;
+        self.prev_gpu_allocations = gpu_allocs;
+        let upload_bytes = self.uploads.stats().gpu_copy_bytes;
+        let staged_bytes = upload_bytes.saturating_sub(self.prev_upload_copy_bytes);
+        self.prev_upload_copy_bytes = upload_bytes;
+        let (meshes_accepted, direct_bytes, visibility_invalidations, translucent_resorts, pool_pages_added) =
+            if let Some(w) = &self.world {
+                let cur = w.diagnostic_counters();
+                let prev = self.prev_world_counters.unwrap_or((0, 0, 0, 0, 0));
+                self.prev_world_counters = Some(cur);
+                (
+                    cur.0.saturating_sub(prev.0) as u32,
+                    cur.1.saturating_sub(prev.1),
+                    cur.2.saturating_sub(prev.2) as u32,
+                    cur.3.saturating_sub(prev.3) as u32,
+                    cur.4.saturating_sub(prev.4) as u32,
+                )
+            } else {
+                self.prev_world_counters = None;
+                (0, 0, 0, 0, 0)
+            };
+        let model_instances = if view.is_some() || dialog_alone {
+            self.block_entities.as_ref().map_or(0, |m| {
+                let s = m.stats();
+                s.parts + s.hand_parts + s.gui_parts
+            })
+        } else {
+            0
+        };
+        let pipelines_created = std::mem::take(&mut self.pipelines_created_pending);
+        self.frame_diagnostics = FrameDiagnostics {
+            meshes_accepted,
+            bytes_uploaded: staged_bytes + direct_bytes,
+            visibility_invalidations,
+            translucent_resorts,
+            model_instances,
+            gpu_allocations,
+            pool_pages_added,
+            pipelines_created,
+        };
         Ok(FrameReport {
             frame,
             presented,

@@ -318,6 +318,7 @@ impl Gpu {
         let result = self.allocate_counted(req, usage, dedicated);
         match &result {
             Ok(a) => {
+                self.allocations_total.fetch_add(1, Ordering::Relaxed);
                 self.allocated[a.usage.index()].fetch_add(a.size, Ordering::Relaxed);
             }
             Err(_) => {
@@ -325,6 +326,11 @@ impl Gpu {
             }
         }
         result
+    }
+
+    /// Monotonic count of successful `vkAllocateMemory` calls on this device so far.
+    pub fn total_allocations(&self) -> u64 {
+        self.allocations_total.load(Ordering::Relaxed)
     }
 
     /// What is allocated now, and the heaps as the driver reports them now.
@@ -497,6 +503,7 @@ impl Gpu {
             self.allocations.fetch_sub(1, Ordering::Relaxed);
             return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
         };
+        self.allocations_total.fetch_add(1, Ordering::Relaxed);
         self.allocated[MemoryUse::GpuOnly.index()].fetch_add(SLAB_BYTES, Ordering::Relaxed);
         let mut slab = ImageSlab::new(memory, type_index, SLAB_BYTES);
         let offset = slab

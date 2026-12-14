@@ -39,8 +39,9 @@ pub const CULL_SET: u32 = 2;
 pub const CULL_PUSH_BYTES: usize = 28;
 /// Vertices of one box (`cull_box.vert`): twelve triangles.
 pub const CULL_BOX_VERTICES: u32 = 36;
-/// Vertices that write one draw command's result (`cull_write.vert`): a triangle.
-pub const CULL_WRITE_VERTICES: u32 = 3;
+/// Vertices that write one draw command's result (`cull_write.vert`): one point
+/// (drawn with `rasterizerDiscardEnable = VK_TRUE` in an attachment-less pass).
+pub const CULL_WRITE_VERTICES: u32 = 1;
 
 /// See the module docs.
 pub struct Occlusion {

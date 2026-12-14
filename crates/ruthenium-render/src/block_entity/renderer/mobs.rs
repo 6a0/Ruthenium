@@ -1292,11 +1292,22 @@ pub fn mob_texture_paths() -> Vec<String> {
 
 /// Finds the specification for an entity type registry id, if it is a mob.
 pub(super) fn spec_of(entity_type: i32) -> Option<&'static MobSpec> {
-    let name = u32::try_from(entity_type)
-        .ok()
-        .and_then(EntityType::from_id)?
-        .name();
-    spec_by_key(name)
+    static BY_ID: std::sync::OnceLock<[Option<&'static MobSpec>; 256]> =
+        std::sync::OnceLock::new();
+    let table = BY_ID.get_or_init(|| {
+        let mut arr = [None; 256];
+        for (id, slot) in arr.iter_mut().enumerate() {
+            if let Some(et) = EntityType::from_id(id as u32) {
+                *slot = spec_by_key(et.name());
+            }
+        }
+        arr
+    });
+    let id = u32::try_from(entity_type).ok()? as usize;
+    if let Some(&spec) = table.get(id) {
+        return spec;
+    }
+    EntityType::from_id(id as u32).and_then(|et| spec_by_key(et.name()))
 }
 
 pub(super) fn spec_by_key(key: &str) -> Option<&'static MobSpec> {
@@ -1670,15 +1681,25 @@ pub(super) fn pose_part(
                     }
                 );
             }
-            let a = mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed;
-            let b = mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed;
             match name {
                 "head" => {
                     m.rotation[0] = s.head_pitch;
                     m.rotation[1] = s.head_yaw;
                 }
-                "right_hind_leg" | "left_front_leg" => m.rotation[0] = a,
-                "left_hind_leg" | "right_front_leg" => m.rotation[0] = b,
+                "right_hind_leg" | "left_front_leg" => {
+                    m.rotation[0] = if s.walk_speed == 0.0 {
+                        0.0
+                    } else {
+                        mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed
+                    };
+                }
+                "left_hind_leg" | "right_front_leg" => {
+                    m.rotation[0] = if s.walk_speed == 0.0 {
+                        0.0
+                    } else {
+                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed
+                    };
+                }
                 _ => {}
             }
             true
@@ -2207,23 +2228,51 @@ impl BlockEntityRenderer {
         &mut self,
         layer_name: &str,
         at: Affine,
-        (render_layer, texture, colour, glint): (u8, TextureId, u32, Glint),
+        style: (u8, TextureId, u32, Glint),
+        light: u32,
+        hurt: bool,
+        away: f32,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+    ) {
+        let Some(idx) = self.models.layer_index(layer_name) else {
+            return;
+        };
+        self.add_layer_idx(idx, at, style, light, hurt, away, moves);
+    }
+
+    /// Emits all parts of a pre-resolved `model_layers.bin` layer index.
+    #[allow(clippy::too_many_arguments)]
+    fn add_layer_idx(
+        &mut self,
+        layer_idx: usize,
+        at: Affine,
+        style: (u8, TextureId, u32, Glint),
         light: u32,
         hurt: bool,
         away: f32,
         moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
     ) {
         self.parts.clear();
-        if !self
-            .models
-            .draw_layer_animated(layer_name, &mut self.parts, moves)
-        {
-            return;
-        }
+        self.models
+            .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
+        self.emit_mob_parts(at, style, 0, light, hurt, away);
+    }
+
+    /// Emits the already-posed `self.parts` transformed by `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_mob_parts(
+        &mut self,
+        at: Affine,
+        (render_layer, texture, colour, glint): (u8, TextureId, u32, Glint),
+        place: u32,
+        light: u32,
+        hurt: bool,
+        away: f32,
+    ) {
         let first = self.instances.len();
         for p in &self.parts {
             self.instances.push(Instance {
-                batch: (render_layer, 0, p.first_quad),
+                batch: (render_layer, place, p.first_quad),
                 quads: p.quads,
                 transform: at.then_inner(p.transform),
                 light,
@@ -2275,9 +2324,7 @@ impl BlockEntityRenderer {
             _ if e.baby => spec.baby_layer.unwrap_or(spec.adult_layer),
             _ => spec.adult_layer,
         };
-        if !self.models.has_layer(layer_name) {
-            return None;
-        }
+        let layer_idx = self.models.layer_index(layer_name)?;
 
         // Base texture path (with mob-specific state variants).
         let tex_path: std::borrow::Cow<'static, str> = match (spec.key, &mob.extra) {
@@ -2583,11 +2630,12 @@ impl BlockEntityRenderer {
         // wears and holds, its eyes, and so on (`LivingEntityRenderer.submit`). Those that
         // copy the body's look are not drawn on any invisible mob (`!state.isInvisible` in
         // `RenderLayer.coloredCutoutModelCopyLayerRender` and the layers below).
+        let mut base_posed = false;
         if let Some((base_render_layer, base_colour)) =
             mob_base_layer(spec, e.baby, mob.invisible, mob.hidden)
         {
-            self.add_layer(
-                layer_name,
+            self.add_layer_idx(
+                layer_idx,
                 at,
                 (base_render_layer, base_tex, base_colour, Glint::None),
                 light,
@@ -2595,6 +2643,7 @@ impl BlockEntityRenderer {
                 away_f,
                 |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
             );
+            base_posed = true;
         }
 
         // --- Overlays & Equipment ---
@@ -2720,7 +2769,8 @@ impl BlockEntityRenderer {
                         spec.key,
                         data,
                         e.baby,
-                        layer_name,
+                        layer_idx,
+                        base_posed,
                         at,
                         light,
                         mob.hurt,
@@ -3429,7 +3479,8 @@ impl BlockEntityRenderer {
         key: &str,
         [kind, profession, level]: [i32; 3],
         baby: bool,
-        layer_name: &str,
+        layer_idx: usize,
+        base_posed: bool,
         at: Affine,
         light: u32,
         hurt: bool,
@@ -3437,67 +3488,128 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
         moves: impl FnMut(&Animations, &str, &mut Moved) -> bool + Copy,
     ) {
-        let dir = key.strip_prefix("minecraft:").unwrap_or(key);
-        let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
-        let Some(kind) = u32::try_from(kind).ok().and_then(VillagerType::from_id) else {
-            return;
-        };
-        let profession = u32::try_from(profession)
-            .ok()
-            .and_then(VillagerProfession::from_id);
-        let kind = short(kind.name());
-        let hat = |hats: &HashMap<String, VillagerHat>, path: String| {
-            hats.get(&path).copied().unwrap_or(VillagerHat::None)
-        };
-        let type_hat = hat(&self.villager_hats, format!("{dir}/type/{kind}"));
-        let profession_hat = profession.map_or(VillagerHat::None, |p| {
-            hat(
-                &self.villager_hats,
-                format!("{dir}/profession/{}", short(p.name())),
-            )
-        });
-        let type_hat_visible = profession_hat == VillagerHat::None
-            || (profession_hat == VillagerHat::Partial && type_hat != VillagerHat::Full);
-        let no_hat = format!(
-            "minecraft:{dir}{}_no_hat#main",
-            if baby { "_baby" } else { "" }
-        );
-        let type_layer = if type_hat_visible {
-            layer_name
+        let is_zombie = key == "minecraft:zombie_villager";
+        let clamped_level = level.clamp(1, 5) as u8;
+        let cache_key = (is_zombie, baby, kind, profession, clamped_level);
+        let entry = if let Some(&cached) = self.villager_clothes_cache.get(&cache_key) {
+            cached
         } else {
-            no_hat.as_str()
+            let dir = key.strip_prefix("minecraft:").unwrap_or(key);
+            let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
+            let Some(kind_val) = u32::try_from(kind).ok().and_then(VillagerType::from_id) else {
+                return;
+            };
+            let prof_val = u32::try_from(profession)
+                .ok()
+                .and_then(VillagerProfession::from_id);
+            let kind_name = short(kind_val.name());
+            let hat = |hats: &HashMap<String, VillagerHat>, path: String| {
+                hats.get(&path).copied().unwrap_or(VillagerHat::None)
+            };
+            let type_hat = hat(&self.villager_hats, format!("{dir}/type/{kind_name}"));
+            let profession_hat = prof_val.map_or(VillagerHat::None, |p| {
+                hat(
+                    &self.villager_hats,
+                    format!("{dir}/profession/{}", short(p.name())),
+                )
+            });
+            let type_hat_visible = profession_hat == VillagerHat::None
+                || (profession_hat == VillagerHat::Partial && type_hat != VillagerHat::Full);
+            let type_layer_idx = if type_hat_visible {
+                Some(layer_idx)
+            } else {
+                let no_hat = format!(
+                    "minecraft:{dir}{}_no_hat#main",
+                    if baby { "_baby" } else { "" }
+                );
+                self.models.layer_index(&no_hat)
+            };
+            let tex_settled = |r: &Self, p: &str, t: Option<TextureId>| {
+                t.is_some()
+                    || (!r.textures.contains_key(p) && !r.mob_textures_waiting.contains_key(p))
+            };
+            let type_path = format!("{dir}/{}/{kind_name}", if baby { "baby" } else { "type" });
+            let type_tex = self.mob_texture(&type_path, textures);
+            let mut all_settled = tex_settled(self, &type_path, type_tex);
+            let (prof_tex, level_tex) = match prof_val.filter(|p| *p != VillagerProfession::None) {
+                Some(p) if !baby => {
+                    let prof_path = format!("{dir}/profession/{}", short(p.name()));
+                    let pt = self.mob_texture(&prof_path, textures);
+                    all_settled &= tex_settled(self, &prof_path, pt);
+                    let lt = if p != VillagerProfession::Nitwit {
+                        let badge = VILLAGER_LEVELS[(clamped_level - 1) as usize];
+                        let lp = format!("{dir}/profession_level/{badge}");
+                        let t = self.mob_texture(&lp, textures);
+                        all_settled &= tex_settled(self, &lp, t);
+                        t
+                    } else {
+                        None
+                    };
+                    (pt, lt)
+                }
+                _ => (None, None),
+            };
+            let built = CachedVillagerClothes {
+                type_layer_idx,
+                type_tex,
+                prof_tex,
+                level_tex,
+            };
+            if all_settled {
+                if self.villager_clothes_cache.len() >= 256 {
+                    self.villager_clothes_cache.clear();
+                }
+                self.villager_clothes_cache.insert(cache_key, built);
+            }
+            built
         };
-        let type_texture = format!("{dir}/{}/{kind}", if baby { "baby" } else { "type" });
-        if let Some(t) = self.mob_texture(&type_texture, textures) {
-            self.add_layer(
-                type_layer,
-                at,
-                (CUTOUT_FACES, t, WHITE, Glint::None),
-                light,
-                hurt,
-                away,
-                moves,
-            );
-        }
-        // A missing profession is vanilla's missing texture: nothing of it is drawn here.
-        let Some(profession) = profession.filter(|p| *p != VillagerProfession::None) else {
-            return;
-        };
-        if baby {
-            return;
-        }
-        let mut overlays = vec![format!("{dir}/profession/{}", short(profession.name()))];
-        if profession != VillagerProfession::Nitwit {
-            let badge = VILLAGER_LEVELS[(level.clamp(1, 5) - 1) as usize];
-            overlays.push(format!("{dir}/profession_level/{badge}"));
-        }
-        // Over the biome's clothes, which may be drawn from the model without the hat (its
-        // own quads, which the draw order would otherwise put after these).
-        let first = self.instances.len();
-        for path in overlays {
-            if let Some(t) = self.mob_texture(&path, textures) {
-                self.add_layer(
-                    layer_name,
+
+        let mut parts_have_layer = base_posed;
+        // Overlays (`profession` and `level`) use `layer_idx` with `place = 1` so they sort
+        // after `type_layer_idx` (`place = 0`). Emit them first when `self.parts` already
+        // holds `layer_idx` from the base body pose to avoid re-posing `layer_idx`!
+        let need_overlays = entry.prof_tex.is_some() || entry.level_tex.is_some();
+        if let Some(t) = entry.type_tex.filter(|t| textures.is_ready(*t))
+            && let Some(t_idx) = entry.type_layer_idx
+        {
+            if t_idx == layer_idx {
+                if !parts_have_layer {
+                    self.parts.clear();
+                    self.models
+                        .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
+                    parts_have_layer = true;
+                }
+                self.emit_mob_parts(at, (CUTOUT_FACES, t, WHITE, Glint::None), 0, light, hurt, away);
+            } else {
+                // If we already have `layer_idx` posed in `self.parts` and need overlays,
+                // emit overlays first while `self.parts` is still valid (`place = 1` sorts
+                // after `place = 0` in `draw_order` regardless of emission order!).
+                if parts_have_layer && need_overlays {
+                    for ov in [entry.prof_tex, entry.level_tex].into_iter().flatten() {
+                        if textures.is_ready(ov) {
+                            self.emit_mob_parts(
+                                at,
+                                (CUTOUT_FACES, ov, WHITE, Glint::None),
+                                1,
+                                light,
+                                hurt,
+                                away,
+                            );
+                        }
+                    }
+                    self.add_layer_idx(
+                        t_idx,
+                        at,
+                        (CUTOUT_FACES, t, WHITE, Glint::None),
+                        light,
+                        hurt,
+                        away,
+                        moves,
+                    );
+                    return;
+                }
+                self.add_layer_idx(
+                    t_idx,
                     at,
                     (CUTOUT_FACES, t, WHITE, Glint::None),
                     light,
@@ -3505,10 +3617,27 @@ impl BlockEntityRenderer {
                     away,
                     moves,
                 );
+                parts_have_layer = false;
             }
         }
-        for i in &mut self.instances[first..] {
-            i.batch.1 = 1;
+        if need_overlays {
+            if !parts_have_layer {
+                self.parts.clear();
+                self.models
+                    .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
+            }
+            for ov in [entry.prof_tex, entry.level_tex].into_iter().flatten() {
+                if textures.is_ready(ov) {
+                    self.emit_mob_parts(
+                        at,
+                        (CUTOUT_FACES, ov, WHITE, Glint::None),
+                        1,
+                        light,
+                        hurt,
+                        away,
+                    );
+                }
+            }
         }
     }
 

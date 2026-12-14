@@ -349,7 +349,7 @@ mod tests {
         for vertex in [&shaders::SIGN_TEXT_VERT, &shaders::SIGN_OUTLINE_VERT] {
             let vert = interface(vertex.words());
             let outputs = Interface::located(&vert.outputs);
-            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(3))]);
             let frag = interface(shaders::SIGN_TEXT_FRAG.words());
             assert_eq!(Interface::located(&frag.inputs), outputs);
             assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);

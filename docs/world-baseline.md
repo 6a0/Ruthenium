@@ -735,6 +735,37 @@ Remaining hotspots in `final-nv` / `final-intel` were addressed in follow-up pas
   - RTX 4060 cold startup pipeline build: 69.1 ms (90 pipelines) → 9.4 ms (7 pipelines, -86%); warm: 4.2 → 1.2 ms (-71%); Intel UHD cold: 8.0 ms, warm: 0.7 ms.
   - 144 Hz VSync menu pacing: RTX 4060 143.9 FPS, 1% low 122.2 → 139.1 FPS, 0.1% low 114.0 → 137.9 FPS (`0.1%/median = 1.05` vs `1.26`), `acquire p50` 6.843 → 0.004 ms (max 0.03 ms); Intel UHD 143.9 FPS, 1% low 135.0 FPS, `acquire p50` 0.013 ms. In-world `base --vsync` on RTX 4060: 144 FPS locked (1% low 130), `governor` 6.576 ms, `acquire` 0.008 ms.
 
+## Renderer trials on 2026-12-14
+
+Removed three experimental switches after [72 dedicated-world captures](renderer-trials-2026-12-14.csv). The retention threshold was a median gain of at least 1% in average FPS or 1% low across the six routes, without a repeatable regression in the other metric. None cleared it on either GPU. The existing flat-water merger, section-level occlusion and separate armour layers remain.
+
+Each cell gives **average FPS / 1% low**, with changes relative to the all-off run in the same round. Positive percentages are better. The low is 1000 divided by the nearest-rank P99 frame interval in milliseconds. Each route gets equal weight in the GPU median. The baseline column shows the median of the baseline runs. The percentage columns use the median of paired percentage changes, so multiplying the baseline column by a change need not reproduce a particular run.
+
+| GPU | Route | Baseline FPS | Greedy opaque | Subsection occlusion | Armour batching |
+|---|---|---:|---:|---:|---:|
+| Intel UHD | base | 174 / 78 | +0.60% / -1.34% | -5.48% / -5.11% | +1.10% / +0.98% |
+| Intel UHD | blocks | 151 / 73 | +0.11% / -0.39% | -3.21% / -0.91% | +2.24% / +1.50% |
+| Intel UHD | crowd | 108 / 48 | -1.17% / -0.39% | -3.92% / -2.49% | +0.82% / -1.28% |
+| Intel UHD | dig | 186 / 78 | -1.18% / -3.23% | -0.26% / -1.27% | -0.31% / -0.56% |
+| Intel UHD | fly | 112 / 63 | -1.68% / -0.92% | -4.37% / -5.23% | -0.44% / +0.06% |
+| Intel UHD | lobby | 166 / 70 | +2.04% / -1.59% | -4.05% / -0.99% | +2.39% / +2.46% |
+| **Intel UHD** | **Median** | — | **-0.53% / -1.13%** | **-3.99% / -1.88%** | **+0.96% / +0.52%** |
+| RTX 4060 | base | 2040 / 549 | -1.18% / -0.44% | -31.49% / -37.64% | -6.37% / -14.97% |
+| RTX 4060 | blocks | 1406 / 393 | -1.55% / -11.60% | -29.96% / -11.55% | +0.41% / +0.74% |
+| RTX 4060 | crowd | 799 / 271 | +1.41% / +14.88% | -17.86% / +4.36% | +2.33% / -2.69% |
+| RTX 4060 | dig | 3248 / 686 | -8.70% / -14.86% | -21.44% / -13.41% | -2.85% / -13.35% |
+| RTX 4060 | fly | 1498 / 376 | -2.14% / -7.81% | -25.45% / -9.77% | +0.59% / +0.61% |
+| RTX 4060 | lobby | 1939 / 509 | -0.53% / -1.17% | -23.07% / -23.68% | +4.34% / +3.44% |
+| **RTX 4060** | **Median** | — | **-1.37% / -4.49%** | **-24.26% / -12.48%** | **+0.50% / -1.04%** |
+
+- **Opaque greedy meshing** reduced submitted geometry in the first Intel `fly` comparison from 243,366 to 231,722 quads at capture end. Average FPS fell 1.68% and the low fell 0.92%. Tiling in the solid shader did not pay off across the routes.
+- **Subsection occlusion** split dense meshes into up to eight boxes. Average FPS fell in all 12 comparisons. On Intel `crowd` the number of draw commands rose from 1,856 to 4,600. Visible records in the CSV include individual boxes for this variant.
+- **Armour batching** helped `lobby` on both GPUs. In `crowd` it reduced 8,484 model parts to 7,734 in the first Intel pair, but the low fell in two of three pairs on each GPU. The six-route median FPS changes were below 1%. Several routes have little or no visible armour, so their small differences also illustrate run-to-run variation.
+
+The release build used the working tree over `00ba6c6` with telemetry and all three experiments. The same binary ran every variant on an i5-13500HX with Intel UHD Graphics and an RTX 4060 Laptop GPU. Vulkan ran windowed on KDE Wayland at 1097×617 logical points and 1920×1080 drawable pixels, IMMEDIATE presentation, zero frames ahead, MDI, automatic occlusion, 12 chunks, and frame parts enabled. Each run warmed up for 10 seconds and measured 12 seconds. All runs matched route and chunk checksums per scene. No run reported a video encoding session before or after capture, dropped meshes or section or model part overflow.
+
+Round 1 ran baseline, armour, clusters and greedy in order on all six routes. Rounds 2 and 3 repeated `crowd` and `lobby` in the orders greedy/armour/baseline and armour/baseline/greedy. Each variant enabled just one experiment. The CSV uses `base` for the all-off variant independently of the scene named `base`. Model parts, quads and visible records are end-of-capture snapshots. The single-pair results are screening measurements. Even repeated low-FPS measurements were noisy, particularly on Nvidia. The first Intel greedy `lobby` capture had a 9.31 ms P99 image acquisition wait and is included in the median.
+
 ## Not measured yet
 
 - **AMD and Macs, and the routes on the Intel iGPU.** But for [four scenes on the Intel UHD](#crowded-scenes-and-the-integrated-gpu), every number here is one discrete NVIDIA GPU's. Whether a frame ahead pays may differ where the GPU is slow and memory is shared; direct, paged and indirect draws took the same GPU time there in the one scene tried (4.75, 4.93 and 4.87 ms of terrain).

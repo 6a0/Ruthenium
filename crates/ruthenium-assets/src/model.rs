@@ -372,6 +372,9 @@ pub struct ParticleSprite {
     /// Some of its pixels are neither clear nor opaque: its pieces are blended
     /// (`SingleQuadParticle.Layer.bySprite`).
     pub translucent: bool,
+    /// Every pixel of the sprite has alpha 255 (neither translucent nor transparent), so
+    /// opaque particles using it can draw on `ParticleSolid` without `discard`.
+    pub opaque: bool,
     /// Index into `Atlas::animated` if this block-atlas sprite is animated.
     pub animated_sprite: Option<u16>,
 }
@@ -1776,6 +1779,7 @@ impl Baker<'_> {
             ParticleSprite {
                 uv: sprite.uv(atlas.width, atlas.height),
                 translucent: sprite.transparency.translucent,
+                opaque: sprite.transparency.is_opaque(),
                 animated_sprite: sprite.animated.and_then(|i| u16::try_from(i).ok()),
             }
         };

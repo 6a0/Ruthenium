@@ -144,12 +144,15 @@ pub enum PipelineId {
     /// darkens it.
     Crosshair,
     Vignette,
+    VignetteGray,
+    /// Full-screen underwater overlay (`front`): uniform NearestRepeat texture, no discard.
+    WaterOverlay,
     /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
     NauseaOverlay,
     /// A menu's layer laid over the world behind it.
     Layer,
-    /// Particles: those drawn with the world's solid things, and those blended over
-    /// what is behind them. Both test and write the depth, as vanilla's.
+    /// Particles: fully-opaque solid (no discard), cutout opaque, and translucent.
+    ParticleSolid,
     ParticleOpaque,
     ParticleTranslucent,
     /// The passes of the post effects' chains (`crate::post`), from one target into
@@ -180,7 +183,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 90] = [
+    pub const ALL: [PipelineId; 93] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -262,8 +265,11 @@ impl PipelineId {
         PipelineId::WorldOverlay,
         PipelineId::Crosshair,
         PipelineId::Vignette,
+        PipelineId::VignetteGray,
+        PipelineId::WaterOverlay,
         PipelineId::NauseaOverlay,
         PipelineId::Layer,
+        PipelineId::ParticleSolid,
         PipelineId::ParticleOpaque,
         PipelineId::ParticleTranslucent,
         PipelineId::Post,
@@ -507,6 +513,10 @@ impl PipelineId {
             PipelineId::OutlineComposite => GraphicsDesc {
                 blend: Blend::Alpha,
                 ..over_world("outline_composite", PipelineId::Post)
+            },
+            PipelineId::ParticleSolid => GraphicsDesc {
+                fragment: shaders::PARTICLE_SOLID_FRAG.words(),
+                ..particle("particle_solid", Blend::Opaque)
             },
             PipelineId::ParticleOpaque => particle("particle_opaque", Blend::Opaque),
             PipelineId::ParticleTranslucent => particle("particle_translucent", Blend::Alpha),
@@ -902,11 +912,11 @@ impl PipelineId {
             PipelineId::CullWrite => GraphicsDesc {
                 name: "cull_write",
                 vertex: shaders::CULL_WRITE_VERT.words(),
-                fragment: shaders::CULL_WRITE_FRAG.words(),
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                fragment: &[],
+                topology: vk::PrimitiveTopology::POINT_LIST,
                 blend: Blend::DepthOnly,
                 vertex_input: None,
-                depth: Depth::TestDecal,
+                depth: Depth::NoAttachments,
                 cull_back: false,
                 cull_front: false,
                 vertex_spec0: None,
@@ -962,6 +972,18 @@ impl PipelineId {
                 fragment: shaders::VIGNETTE_FRAG.words(),
                 blend: Blend::Darken,
                 ..over_world("vignette", PipelineId::Gui)
+            },
+            PipelineId::VignetteGray => GraphicsDesc {
+                vertex: shaders::VIGNETTE_VERT.words(),
+                fragment: shaders::VIGNETTE_GRAY_FRAG.words(),
+                blend: Blend::DarkenAlpha,
+                ..over_world("vignette_gray", PipelineId::Gui)
+            },
+            PipelineId::WaterOverlay => GraphicsDesc {
+                vertex: shaders::WATER_OVERLAY_VERT.words(),
+                fragment: shaders::WATER_OVERLAY_FRAG.words(),
+                blend: Blend::Alpha,
+                ..over_world("water_overlay", PipelineId::Gui)
             },
             PipelineId::NauseaOverlay => GraphicsDesc {
                 blend: Blend::Add,
@@ -1049,13 +1071,16 @@ mod tests {
 
     #[test]
     fn pipelines_stay_inside_the_portability_subset() {
-        // Triangle lists only: fans are optional in the subset (triangleFans).
+        // Triangle lists and point lists only: fans are optional in the subset (triangleFans).
         for d in descs() {
-            assert_eq!(
-                d.topology,
-                vk::PrimitiveTopology::TRIANGLE_LIST,
-                "{}",
-                d.name
+            assert!(
+                matches!(
+                    d.topology,
+                    vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::POINT_LIST
+                ),
+                "{}: {:?}",
+                d.name,
+                d.topology
             );
         }
     }

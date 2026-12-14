@@ -1062,6 +1062,11 @@ impl Menu {
         Some((s.handoff_stats(), s.scene().queue_stats()))
     }
 
+    /// Total simulation ticks executed in the active session (0 outside a session), lock-free.
+    pub fn sim_ticks(&self) -> u64 {
+        self.session.as_ref().map_or(0, Session::ticks)
+    }
+
     /// Sets how many threads mesh the world's sections.
     pub fn set_mesh_workers(&mut self, workers: usize) {
         self.mesh_workers = workers.max(1);

@@ -540,6 +540,8 @@ pub struct Session {
     /// The prepared game's blocks, which a detached camera stops at
     /// ([`Session::perspective_place`]).
     blocks: Option<Arc<Blocks>>,
+    /// Client simulation ticks executed so far (lock-free, updated on the game thread).
+    ticks: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Turns kept for [`Session::camera`] at most (the oldest go first).
@@ -639,6 +641,8 @@ impl Session {
         let game_suggest = suggest.clone();
         let advancements = advancements::SharedAdvancements::default();
         let game_advancements = advancements.clone();
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let game_ticks = ticks.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
@@ -658,6 +662,7 @@ impl Session {
                 game.dialogs = game_dialogs;
                 game.suggest.shared = game_suggest;
                 game.advancements_shared = game_advancements;
+                game.ticks_counter = game_ticks;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -675,6 +680,7 @@ impl Session {
             suggest_asks: Mutex::default(),
             blocks,
             advancements,
+            ticks,
         })
     }
 
@@ -1168,6 +1174,11 @@ impl Session {
         lock(&self.view).clone()
     }
 
+    /// Total client simulation ticks executed since this session started (lock-free).
+    pub fn ticks(&self) -> u64 {
+        self.ticks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A press of the inventory key in the world, read by the next tick.
     pub fn inventory_key(&self) {
         lock(&self.input).inventory_clicks += 1;
@@ -1308,6 +1319,7 @@ struct Game {
     /// The frames and the ticks run so far (see [`PlayerView`]).
     frames: u64,
     ticks: u64,
+    ticks_counter: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
     /// Tests set the millisecond clock by hand.
     manual_ms: Option<i64>,
@@ -1688,6 +1700,7 @@ impl Game {
             clock: TickClock::new(0),
             frames: 0,
             ticks: 0,
+            ticks_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: Instant::now(),
             manual_ms: None,
             busy_until: None,
@@ -2058,7 +2071,11 @@ impl Game {
                 None => self.sounds.handle().tick(false, &|_| None),
             }
         }
-        self.ticks += u64::from(ticks);
+        if ticks > 0 {
+            self.ticks += u64::from(ticks);
+            self.ticks_counter
+                .store(self.ticks, std::sync::atomic::Ordering::Relaxed);
+        }
         // `handleAccumulatedMovement`, without a player nothing turns.
         if let Some(w) = &mut self.world {
             // (No camera turns under a container screen: the mouse isn't grabbed.)

@@ -321,6 +321,8 @@ pub struct Gpu {
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// Live `vkAllocateMemory` allocations, kept under `maxMemoryAllocationCount`.
     pub(crate) allocations: AtomicU32,
+    /// Monotonic count of successful `vkAllocateMemory` calls since the device was created.
+    pub(crate) allocations_total: AtomicU64,
     /// Bytes of live allocations, by [`crate::memory::MemoryUse`].
     pub(crate) allocated: [AtomicU64; crate::memory::MemoryUse::COUNT],
     /// Shared 2 MiB device-local slabs for small sampled images.
@@ -749,6 +751,7 @@ impl Gpu {
             surface,
             memory_properties: c.memory_properties,
             allocations: AtomicU32::new(0),
+            allocations_total: AtomicU64::new(0),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
             image_slabs: std::sync::Mutex::new(crate::memory::ImageSlabPool::default()),
             pretend_srgb,

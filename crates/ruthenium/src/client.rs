@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::menu::Menu;
 use crate::route::{Expected, Route, RoutePlayer, Terrain};
 use crate::settings::{Settings, SettingsFile};
-use crate::telemetry::{FrameSample, Marks, RunInfo, Startup, Telemetry};
+use crate::telemetry::{FrameEvents, FrameSample, Marks, RunInfo, Startup, Telemetry};
 use ruthenium_sim::keybinds::{Action as Binding, Key};
 
 /// SDL scancode of Escape: it always opens the menu, whatever is bound to it.
@@ -136,6 +136,11 @@ pub struct Options {
     pub empty_window: bool,
     /// Benchmarks: write a CSV line per frame here at exit.
     pub frame_log: Option<std::path::PathBuf>,
+    /// Benchmarks: optional slow-frame threshold in milliseconds (`None`: automatic top-K
+    /// slowest measured frames).
+    pub slow_frame_ms: Option<Duration>,
+    /// Benchmarks: write captured slow frames as JSON here at exit.
+    pub slow_frames: Option<std::path::PathBuf>,
     /// Development: minimise the window and bring it back every 1.5 s.
     pub exercise_minimize: bool,
     /// Use only this swapchain maintenance extension, or none (default: the best the GPU
@@ -146,6 +151,10 @@ pub struct Options {
     /// How long before the GPU is expected to be done the wait for it polls instead of
     /// sleeping (zero: it sleeps).
     pub gpu_spin: Option<Duration>,
+    /// Minimum swapchain images to request (clamped to surface caps).
+    pub swapchain_images: Option<u32>,
+    /// Override Vulkan present mode when supported (`immediate`, `mailbox`, `fifo`).
+    pub present_mode: Option<ruthenium_gpu::vk::PresentModeKHR>,
     /// Development: pretend the window's surface offers only sRGB formats.
     pub pretend_srgb: PretendSrgb,
     /// Development: with `--screenshot`, resize the window to this size in points once
@@ -347,10 +356,14 @@ impl Options {
             frames_ahead: None,
             empty_window: false,
             frame_log: None,
+            slow_frame_ms: None,
+            slow_frames: None,
             exercise_minimize: false,
             swapchain_maintenance: None,
             acquire_wait: AcquireWait::Pace,
             gpu_spin: None,
+            swapchain_images: None,
+            present_mode: None,
             pretend_srgb: PretendSrgb::Never,
             screenshot_resize: None,
             texture_slots: None,
@@ -478,6 +491,17 @@ impl Options {
                 }
                 "--empty-window" => o.empty_window = true,
                 "--frame-log" => o.frame_log = Some(value("a file")?.into()),
+                "--slow-frame-ms" => {
+                    let v = value("milliseconds")?;
+                    let ms: f64 = v
+                        .parse()
+                        .map_err(|_| format!("--slow-frame-ms: {v:?} is not a number"))?;
+                    if !ms.is_finite() || ms < 0.0 {
+                        return Err(format!("--slow-frame-ms: must be non-negative: {v}"));
+                    }
+                    o.slow_frame_ms = (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1e3));
+                }
+                "--slow-frames" => o.slow_frames = Some(value("a file")?.into()),
                 "--frame-parts" => match value("on or off")?.as_str() {
                     "on" => o.frame_parts = true,
                     "off" => o.frame_parts = false,
@@ -567,6 +591,29 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--gpu-spin: not microseconds: {v}"))?;
                     o.gpu_spin = Some(Duration::from_micros(us));
+                }
+                "--swapchain-images" => {
+                    let v = value("image count (2..=8)")?;
+                    let n: u32 = v
+                        .parse()
+                        .ok()
+                        .filter(|n| (2..=8).contains(n))
+                        .ok_or_else(|| format!("--swapchain-images: not 2 to 8: {v}"))?;
+                    o.swapchain_images = Some(n);
+                }
+                "--present-mode" => {
+                    let v = value("auto, immediate, mailbox or fifo")?;
+                    o.present_mode = match v.as_str() {
+                        "auto" => None,
+                        "immediate" => Some(ruthenium_gpu::vk::PresentModeKHR::IMMEDIATE),
+                        "mailbox" => Some(ruthenium_gpu::vk::PresentModeKHR::MAILBOX),
+                        "fifo" => Some(ruthenium_gpu::vk::PresentModeKHR::FIFO),
+                        _ => {
+                            return Err(format!(
+                                "--present-mode: not auto, immediate, mailbox or fifo: {v}"
+                            ));
+                        }
+                    };
                 }
                 "--acquire-wait" => {
                     let v = value("milliseconds, or pace")?;
@@ -1291,6 +1338,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         renderer.set_face_culling(on);
     }
     renderer.set_frame_parts(opts.frame_parts);
+    // Do not accumulate warm-up frames into GPU zone averages; collection starts once
+    // measurement begins (route capture or post-warmup).
+    renderer.set_gpu_zones_collecting(false);
     if let Some(on) = opts.block_entities {
         renderer.set_block_entities(on);
     }
@@ -1380,6 +1430,19 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     if let Some(d) = opts.gpu_spin {
         renderer.frames_mut().set_gpu_spin(d);
     }
+    if opts.swapchain_images.is_some() {
+        renderer
+            .frames_mut()
+            .set_swapchain_images(opts.swapchain_images);
+    }
+    if opts.present_mode.is_some() {
+        renderer
+            .frames_mut()
+            .set_present_mode_override(opts.present_mode);
+    }
+    if let Some(ahead) = opts.frames_ahead {
+        renderer.frames_mut().set_frames_ahead_hint(ahead);
+    }
 
     let mut sleeper = Sleeper::new();
     let mut deadline = Instant::now();
@@ -1395,10 +1458,13 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut gpu_times = FrameTimes::new(1 << 13);
     // The run after warm-up, for the summary at exit.
     let mut telemetry = Telemetry::new(opts.frame_log.is_some(), opts.route.is_some());
+    telemetry.set_slow_frame_threshold(opts.slow_frame_ms);
     // A route's capture: whether its ticks are being played, what the terrain and the
     // uploads had done when it began and when it ended, and its frames that were held
     // back because the window was hidden or covered.
     let mut capturing = false;
+    let mut was_measuring = false;
+    let mut prev_sim_ticks: u64 = 0;
     let mut frames_after_route = 0u32;
     let mut capture: [Option<Value>; 2] = [None, None];
     let mut throttled: u64 = 0;
@@ -1739,6 +1805,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 if capturing {
                     renderer.reset_world_latencies();
                     renderer.reset_gpu_zones();
+                    renderer.set_gpu_zones_collecting(true);
+                } else {
+                    renderer.set_gpu_zones_collecting(false);
                 }
             }
         }
@@ -1999,6 +2068,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Some(gui)
         };
         let t_render = Instant::now();
+        if renderer.world_initial_load_done()
+            && let Some(prev) = last_present
+        {
+            renderer.pace_uploads(t_render.saturating_duration_since(prev), period, None);
+        }
         if opts.acquire_wait == AcquireWait::Pace {
             let deadline = pace_deadline(t_input, period, refresh_hz);
             renderer
@@ -2124,6 +2198,16 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             Some(_) => capturing,
             None => started.elapsed() > WARMUP + first_frame.unwrap_or(Duration::MAX / 4),
         };
+        if menu.route().is_none() && measuring != was_measuring {
+            was_measuring = measuring;
+            if measuring {
+                renderer.reset_gpu_zones();
+            }
+            renderer.set_gpu_zones_collecting(measuring);
+        }
+        let sim_ticks_now = menu.sim_ticks();
+        let sim_ticks = sim_ticks_now.saturating_sub(prev_sim_ticks) as u32;
+        prev_sim_ticks = sim_ticks_now;
         let marks = Marks {
             started,
             limiter: t_limiter,
@@ -2141,9 +2225,13 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             presented,
             interval_ns,
         );
+        let events = FrameEvents {
+            diag: renderer.frame_diagnostics(),
+            sim_ticks,
+        };
         debug_assert_eq!(sample.frame, report.frame);
         cpu.push(sample.cpu_ns);
-        telemetry.frame(&sample, measuring);
+        telemetry.frame_with_events(&sample, events, measuring);
         if let Some(gap) = event_gap {
             telemetry.event_gap(gap, measuring);
         }
@@ -2249,9 +2337,20 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let counters = *renderer.frames().counters();
     if telemetry.frames > 0 {
         eprintln!("[ruthenium] {}", telemetry.main_thread_line(&counters));
+        if (opts.slow_frame_ms.is_some() || opts.slow_frames.is_some())
+            && let Some(line) = telemetry.slow_frame_line()
+        {
+            eprintln!("[ruthenium] {line}");
+        }
     }
     if let Some(path) = &opts.frame_log
         && let Err(e) = telemetry.write_log(path)
+    {
+        eprintln!("[ruthenium] could not write {}: {e}", path.display());
+        return Ok(ExitCode::FAILURE);
+    }
+    if let Some(path) = &opts.slow_frames
+        && let Err(e) = telemetry.write_slow_frames(path)
     {
         eprintln!("[ruthenium] could not write {}: {e}", path.display());
         return Ok(ExitCode::FAILURE);
@@ -2320,6 +2419,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             route_run,
             throttled_frames: throttled,
             gpu_zones: renderer.gpu_zones(),
+            gpu_zone_frames: renderer.gpu_zone_frames(),
             scene: match menu.route() {
                 Some(r) => r.route().name.as_str(),
                 None if opts.empty_window => "empty",

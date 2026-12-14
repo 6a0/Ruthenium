@@ -868,6 +868,9 @@ impl BlockEntityRenderer {
             }
         }
         let mut probes = terrain.probe_cache();
+        let terrain_epoch = terrain.epoch();
+        let terrain_stamp = terrain.stamp();
+        let mut last_shown_sec: Option<([i32; 3], bool)> = None;
         let use_partition =
             self.non_avatar_slice == (frame.entities.as_ptr() as usize, frame.entities.len());
         self.non_avatar_slice = (0, 0);
@@ -924,111 +927,133 @@ impl BlockEntityRenderer {
                 continue;
             }
             let here = avatar::position(e, partial);
-            let (low, size, grow_empty) = match look {
-                Some(Look::ItemFrame {
-                    direction, item, ..
-                }) => {
-                    let span = if item.c.work.map_id { 0.5 } else { 0.375 };
-                    let axis = match (*direction).min(5) {
-                        0 | 1 => 1,
-                        2 | 3 => 2,
-                        _ => 0,
-                    };
-                    let half: [f64; 3] =
-                        std::array::from_fn(|a| if a == axis { 0.03125 } else { span });
-                    (
-                        std::array::from_fn(|a| here[a] - half[a]),
-                        half.map(|h| h * 2.0),
-                        false,
-                    )
-                }
-                Some(Look::Painting {
-                    direction,
-                    width,
-                    height,
-                    ..
-                }) => {
-                    let d = (*direction).clamp(2, 5);
-                    let half = [
-                        if d >= 4 {
-                            0.03125
-                        } else {
-                            f64::from(*width) * 0.5
-                        },
-                        f64::from(*height) * 0.5,
-                        if d < 4 {
-                            0.03125
-                        } else {
-                            f64::from(*width) * 0.5
-                        },
-                    ];
-                    (
-                        std::array::from_fn(|a| here[a] - half[a]),
-                        half.map(|h| h * 2.0),
-                        false,
-                    )
-                }
-                // (`AbstractMinecartRenderer.getBoundingBoxForCulling`: up as far as what
-                // it carries.)
-                Some(Look::Minecart(m)) => {
-                    let [w, h] = e.size.map(f64::from);
-                    let carries =
-                        ruthenium_data::v26_3::blocks::BlockState::from_id(m.display_block())
-                            .is_some_and(|s| {
-                                use ruthenium_data::v26_3::registries::Block;
-                                !matches!(s.block(), Block::Air | Block::CaveAir | Block::VoidAir)
-                            });
-                    let up = if carries {
-                        f64::from(m.offset as f32 * 0.75 / 16.0)
-                    } else {
-                        0.0
-                    };
-                    (
-                        [here[0] - w / 2.0, here[1] + up.min(0.0), here[2] - w / 2.0],
-                        [w, h + up.abs(), w],
-                        w + h == 0.0,
-                    )
-                }
-                Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
-                    let (w, h) = (f64::from(d.width), f64::from(d.height));
-                    (
-                        [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
-                        [w, h, w],
-                        false,
-                    )
-                }
-                _ => {
-                    let [w, h] = e.size.map(f64::from);
-                    (
-                        [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
-                        [w, h, w],
-                        w + h == 0.0,
-                    )
-                }
-            };
-            let corner = |by: f64, high: f64| -> [f32; 3] {
-                std::array::from_fn(|i| {
-                    (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
-                })
-            };
-            // (`getBoundingBoxForCulling`: a trident's box is larger; `shouldRender`: a
-            // box of no size is taken as two blocks about its entity.)
-            let grow = if matches!(look, Some(Look::Trident { .. })) || grow_empty {
-                2.0
-            } else {
-                0.5
-            };
             let no_cull = matches!(
                 look,
                 Some(Look::EndCrystal { beam: Some(_), .. } | Look::FishingHook { .. })
             ) || matches!(look, Some(Look::Display(d)) if d.width == 0.0 || d.height == 0.0);
-            if !(no_cull || view.sees(corner(-grow, 0.0), corner(grow, 1.0)))
-                || !shown(e.position.map(|c| c.floor() as i32))
-            {
+            if !no_cull {
+                let (low, size, grow_empty) = match look {
+                    Some(Look::ItemFrame {
+                        direction, item, ..
+                    }) => {
+                        let span = if item.c.work.map_id { 0.5 } else { 0.375 };
+                        let axis = match (*direction).min(5) {
+                            0 | 1 => 1,
+                            2 | 3 => 2,
+                            _ => 0,
+                        };
+                        let half: [f64; 3] =
+                            std::array::from_fn(|a| if a == axis { 0.03125 } else { span });
+                        (
+                            std::array::from_fn(|a| here[a] - half[a]),
+                            half.map(|h| h * 2.0),
+                            false,
+                        )
+                    }
+                    Some(Look::Painting {
+                        direction,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        let d = (*direction).clamp(2, 5);
+                        let half = [
+                            if d >= 4 {
+                                0.03125
+                            } else {
+                                f64::from(*width) * 0.5
+                            },
+                            f64::from(*height) * 0.5,
+                            if d < 4 {
+                                0.03125
+                            } else {
+                                f64::from(*width) * 0.5
+                            },
+                        ];
+                        (
+                            std::array::from_fn(|a| here[a] - half[a]),
+                            half.map(|h| h * 2.0),
+                            false,
+                        )
+                    }
+                    // (`AbstractMinecartRenderer.getBoundingBoxForCulling`: up as far as what
+                    // it carries.)
+                    Some(Look::Minecart(m)) => {
+                        let [w, h] = e.size.map(f64::from);
+                        let carries =
+                            ruthenium_data::v26_3::blocks::BlockState::from_id(m.display_block())
+                                .is_some_and(|s| {
+                                    use ruthenium_data::v26_3::registries::Block;
+                                    !matches!(
+                                        s.block(),
+                                        Block::Air | Block::CaveAir | Block::VoidAir
+                                    )
+                                });
+                        let up = if carries {
+                            f64::from(m.offset as f32 * 0.75 / 16.0)
+                        } else {
+                            0.0
+                        };
+                        (
+                            [here[0] - w / 2.0, here[1] + up.min(0.0), here[2] - w / 2.0],
+                            [w, h + up.abs(), w],
+                            w + h == 0.0,
+                        )
+                    }
+                    Some(Look::Display(d)) if d.width > 0.0 && d.height > 0.0 => {
+                        let (w, h) = (f64::from(d.width), f64::from(d.height));
+                        (
+                            [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
+                            [w, h, w],
+                            false,
+                        )
+                    }
+                    _ => {
+                        let [w, h] = e.size.map(f64::from);
+                        (
+                            [here[0] - w / 2.0, here[1], here[2] - w / 2.0],
+                            [w, h, w],
+                            w + h == 0.0,
+                        )
+                    }
+                };
+                let corner = |by: f64, high: f64| -> [f32; 3] {
+                    std::array::from_fn(|i| {
+                        (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
+                    })
+                };
+                // (`getBoundingBoxForCulling`: a trident's box is larger; `shouldRender`: a
+                // box of no size is taken as two blocks about its entity.)
+                let grow = if matches!(look, Some(Look::Trident { .. })) || grow_empty {
+                    2.0
+                } else {
+                    0.5
+                };
+                if !view.sees(corner(-grow, 0.0), corner(grow, 1.0)) {
+                    continue;
+                }
+            }
+            let block_pos = e.position.map(|c| c.floor() as i32);
+            let sec_key = [block_pos[0] >> 4, block_pos[1] >> 4, block_pos[2] >> 4];
+            let sec_shown = match last_shown_sec {
+                Some((k, v)) if k == sec_key => v,
+                _ => {
+                    let v = shown(block_pos);
+                    last_shown_sec = Some((sec_key, v));
+                    v
+                }
+            };
+            if !sec_shown {
                 continue;
             }
-            let need_probe = e.name.is_some()
-                || !matches!(look, Some(Look::Display(d)) if d.brightness != -1);
+            let defer_display_probe = e.name.is_none()
+                && matches!(
+                    look,
+                    Some(Look::Display(d)) if d.brightness == -1 && matches!(d.sub, DisplaySub::Text { .. })
+                );
+            let need_probe = !defer_display_probe
+                && (e.name.is_some()
+                    || !matches!(look, Some(Look::Display(d)) if d.brightness != -1));
             let (block, sky) = if need_probe {
                 let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
                 probes
@@ -1697,7 +1722,13 @@ impl BlockEntityRenderer {
                             (seen.camera.y_rot, seen.camera.x_rot),
                         )
                     };
-                    let xf = d.prev_xform.slerp(&d.cur_xform, prog);
+                    let slerped;
+                    let xf = if prog >= 1.0 || d.prev_xform == d.cur_xform {
+                        &d.cur_xform
+                    } else {
+                        slerped = d.prev_xform.slerp(&d.cur_xform, prog);
+                        &slerped
+                    };
                     const ID_ROT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
                     let mut at = add_world_translation(orient, from);
                     if xf.left_rot == ID_ROT && xf.right_rot == ID_ROT {
@@ -1710,7 +1741,7 @@ impl BlockEntityRenderer {
                     } else {
                         at = at.then_inner(Affine(xf.matrix()));
                     }
-                    let light_pair = if d.brightness != -1 {
+                    let mut light_pair = if d.brightness != -1 {
                         (
                             ((d.brightness >> 4) & 15) as u8,
                             ((d.brightness >> 20) & 15) as u8,
@@ -1718,10 +1749,17 @@ impl BlockEntityRenderer {
                     } else {
                         (block, sky)
                     };
-                    let disp_light = record_light(light_pair.0, light_pair.1);
-                    let sr = mth::lerp(prog, d.prev_shadow_radius, d.cur_shadow_radius);
-                    let ss = mth::lerp(prog, d.prev_shadow_strength, d.cur_shadow_strength);
+                    let sr = if prog >= 1.0 {
+                        d.cur_shadow_radius
+                    } else {
+                        mth::lerp(prog, d.prev_shadow_radius, d.cur_shadow_radius)
+                    };
                     if sr > 0.0 {
+                        let ss = if prog >= 1.0 {
+                            d.cur_shadow_strength
+                        } else {
+                            mth::lerp(prog, d.prev_shadow_strength, d.cur_shadow_strength)
+                        };
                         shadow = Some((sr, ss));
                     }
                     match &d.sub {
@@ -1736,6 +1774,7 @@ impl BlockEntityRenderer {
                         }
                         DisplaySub::Item { stack, display } => {
                             if !stack.is_empty() {
+                                let disp_light = record_light(light_pair.0, light_pair.1);
                                 let _ = self.add_stack_in_context(
                                     stack,
                                     at.rotate_y(std::f32::consts::PI),
@@ -1760,19 +1799,24 @@ impl BlockEntityRenderer {
                             let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
                                 let alpha = (self.text_background.clamp(0.0, 1.0) * 255.0) as u32;
                                 (alpha << 24) as i32
+                            } else if prog >= 1.0 {
+                                *background
                             } else {
                                 argb_lerp(prog, *prev_background, *background)
                             };
-                            let op = (i32::from(*prev_opacity)
-                                + (prog * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32)
-                                    .floor() as i32) as i8
-                                as u8;
+                            let op = if prog >= 1.0 {
+                                *opacity as u8
+                            } else {
+                                (i32::from(*prev_opacity)
+                                    + (prog
+                                        * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32)
+                                        .floor() as i32) as i8 as u8
+                            };
                             // Its lines are laid out when its state, its ground or its
                             // opacity is another than it was last drawn with, and every
                             // frame while some of its characters change.
-                            let laid = match self.display_laid.get(&e.id) {
-                                Some(l) if l.shows(shared, bg, op) => l,
-                                _ => {
+                            let slot = if let Some(&slot) = self.display_laid.get(&e.id) {
+                                if !self.display_laid_arena[slot as usize].shows(shared, bg, op) {
                                     let laid = self.lay_out_display_text(
                                         shared,
                                         (text, *line_width, *flags),
@@ -1780,9 +1824,55 @@ impl BlockEntityRenderer {
                                         op,
                                     );
                                     self.display_rev = self.display_rev.wrapping_add(1);
-                                    self.display_laid.entry(e.id).insert_entry(laid).into_mut()
+                                    self.display_laid_arena[slot as usize] = laid;
                                 }
+                                slot
+                            } else {
+                                let laid = self.lay_out_display_text(
+                                    shared,
+                                    (text, *line_width, *flags),
+                                    bg,
+                                    op,
+                                );
+                                let slot = self.display_laid_arena.len() as u32;
+                                self.display_laid_arena.push(laid);
+                                self.display_laid.insert(e.id, slot);
+                                self.display_rev = self.display_rev.wrapping_add(1);
+                                slot
                             };
+                            let laid = &mut self.display_laid_arena[slot as usize];
+                            if defer_display_probe {
+                                let eye_block = [
+                                    here[0].floor() as i32,
+                                    (here[1] + f64::from(e.eye_height)).floor() as i32,
+                                    here[2].floor() as i32,
+                                ];
+                                let probed = match laid.light_cache {
+                                    Some((ep, st, blk, lv))
+                                        if ep == terrain_epoch
+                                            && st == terrain_stamp
+                                            && blk == eye_block =>
+                                    {
+                                        lv
+                                    }
+                                    _ => {
+                                        let lv = probes
+                                            .probe(eye_block)
+                                            .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                                        laid.light_cache =
+                                            Some((terrain_epoch, terrain_stamp, eye_block, lv));
+                                        lv
+                                    }
+                                };
+                                light_pair = (
+                                    if e.flags & shared::ON_FIRE != 0 {
+                                        15
+                                    } else {
+                                        probed.0
+                                    },
+                                    probed.1,
+                                );
+                            }
                             if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
                                 // `rotate_y(PI) * scale(-0.025)` = `scale(0.025, -0.025, 0.025)`,
                                 // followed by `translate([1.0 - size[0] / 2.0, -size[1], 0.0])`.
@@ -1801,6 +1891,7 @@ impl BlockEntityRenderer {
                                     see_through: *flags & text_display::SEE_THROUGH != 0,
                                     away: away as f32,
                                     entity_id: e.id,
+                                    slot,
                                     glyphs_ptr: laid.glyphs.as_ptr() as usize,
                                     glyphs_len: laid.glyphs.len() as u32,
                                     single_page: laid.single_page,
@@ -1929,6 +2020,7 @@ impl BlockEntityRenderer {
             glyphs: glyphs.into(),
             newest,
             obfuscated,
+            light_cache: None,
         }
     }
 

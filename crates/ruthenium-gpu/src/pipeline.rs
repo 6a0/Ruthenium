@@ -111,6 +111,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
                 Blend::Premultiplied => 6,
                 Blend::DepthOnly => 7,
                 Blend::Add => 8,
+                Blend::DarkenAlpha => 9,
             })
             .u32(match d.depth {
                 Depth::None => 0,
@@ -119,6 +120,7 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
                 Depth::Test => 3,
                 Depth::Decal => 4,
                 Depth::TestDecal => 5,
+                Depth::NoAttachments => 6,
             })
             .u32(u32::from(d.cull_back) | u32::from(d.cull_front) << 1);
         match &d.vertex_input {
@@ -378,6 +380,9 @@ pub enum Blend {
     /// What is there darkened by the source: `(1 - src) * dst`; the target's alpha
     /// stays (vanilla's blend of the vignette).
     Darken,
+    /// What is there darkened by the source's scalar alpha: `(1 - src.a) * dst`; the
+    /// target's alpha stays (fast path for grayscale `R8_UNORM` vignette).
+    DarkenAlpha,
     /// Alpha already multiplied in: `src + (1 - src.a) * dst` (a layer drawn over
     /// nothing, laid over a picture).
     Premultiplied,
@@ -410,6 +415,9 @@ pub enum Depth {
     Decal,
     /// As [`Depth::Decal`], but not written (the cracks in a block being broken).
     TestDecal,
+    /// Attachment-less pass (`rasterizerDiscardEnable = VK_TRUE`, vertex-only): runs
+    /// vertex shaders without binding colour or depth attachments (`CullWrite`).
+    NoAttachments,
 }
 
 /// The layout of the one vertex buffer a pipeline reads (binding 0, a vertex per
@@ -682,13 +690,13 @@ impl Pipelines {
     }
 
     /// Builds any pipelines not yet created (e.g. world pipelines deferred past
-    /// start-up), saves the pipeline cache if it grew, and returns whether any pipelines
+    /// start-up), saves the pipeline cache if it grew, and returns how many pipelines
     /// were built.
     pub fn ensure_all(
         &mut self,
         cache: &mut PipelineCache,
         layout: &PipelineLayout,
-    ) -> Result<bool, Error> {
+    ) -> Result<usize, Error> {
         let missing: Vec<usize> = self
             .pipelines
             .iter()
@@ -696,7 +704,7 @@ impl Pipelines {
             .filter_map(|(i, &p)| (p == vk::Pipeline::null()).then_some(i))
             .collect();
         if missing.is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
         let started = Instant::now();
         let results = build_indices(
@@ -729,7 +737,7 @@ impl Pipelines {
             self.format,
             started.elapsed().as_secs_f64() * 1e3
         );
-        Ok(true)
+        Ok(missing.len())
     }
 
     pub fn get(&self, index: usize) -> vk::Pipeline {
@@ -753,7 +761,12 @@ impl Pipelines {
 
     /// Whether the pipeline at `index` draws in passes with a depth attachment.
     pub fn has_depth(&self, index: usize) -> bool {
-        self.descs[index].depth != Depth::None
+        !matches!(self.descs[index].depth, Depth::None | Depth::NoAttachments)
+    }
+
+    /// Whether the pipeline at `index` draws in an attachment-less rasterizer-discard pass.
+    pub fn is_no_attachments(&self, index: usize) -> bool {
+        self.descs[index].depth == Depth::NoAttachments
     }
 
     /// Whether the pipeline at `index` reads a vertex buffer.
@@ -797,12 +810,27 @@ impl Pipelines {
             .pipelines
             .iter()
             .enumerate()
-            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth != Depth::None);
+            .any(|(i, &p)| {
+                p != vk::Pipeline::null()
+                    && !self.warmed[i]
+                    && !matches!(self.descs[i].depth, Depth::None | Depth::NoAttachments)
+            });
         let needs_no_depth = self
             .pipelines
             .iter()
             .enumerate()
-            .any(|(i, &p)| p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth == Depth::None);
+            .any(|(i, &p)| {
+                p != vk::Pipeline::null() && !self.warmed[i] && self.descs[i].depth == Depth::None
+            });
+        let needs_no_attachments = self
+            .pipelines
+            .iter()
+            .enumerate()
+            .any(|(i, &p)| {
+                p != vk::Pipeline::null()
+                    && !self.warmed[i]
+                    && self.descs[i].depth == Depth::NoAttachments
+            });
         let needs_vertices = self
             .pipelines
             .iter()
@@ -936,10 +964,35 @@ impl Pipelines {
                 for (i, (&p, desc)) in self.pipelines.iter().zip(&self.descs).enumerate() {
                     if p != vk::Pipeline::null()
                         && !self.warmed[i]
+                        && desc.depth != Depth::NoAttachments
                         && (desc.depth != Depth::None) == with_depth
                     {
                         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p);
                         d.cmd_draw(cmd, 3, 1, 0, 0);
+                        self.warmed[i] = true;
+                        count += 1;
+                    }
+                }
+                gpu.cmd_end_rendering(cmd);
+            }
+        }
+        if needs_no_attachments {
+            let rendering = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1);
+            // SAFETY: guaranteed by the caller; zero-attachment rasterizer-discard pass.
+            unsafe {
+                gpu.cmd_begin_rendering(cmd, &rendering);
+                d.cmd_set_viewport(cmd, 0, &[viewport]);
+                d.cmd_set_scissor(cmd, 0, &[area]);
+                d.cmd_push_constants(cmd, layout, PUSH_CONSTANT_STAGES, 0, &push);
+                for (i, (&p, desc)) in self.pipelines.iter().zip(&self.descs).enumerate() {
+                    if p != vk::Pipeline::null()
+                        && !self.warmed[i]
+                        && desc.depth == Depth::NoAttachments
+                    {
+                        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p);
+                        d.cmd_draw(cmd, 1, 1, 0, 0);
                         self.warmed[i] = true;
                         count += 1;
                     }
@@ -999,13 +1052,18 @@ fn build_one(
     format: vk::Format,
     depth_format: vk::Format,
 ) -> Result<vk::Pipeline, Error> {
+    let no_attachments = d.depth == Depth::NoAttachments;
     let vs = shader_module(gpu, d.name, d.vertex)?;
-    let fs = match shader_module(gpu, d.name, d.fragment) {
-        Ok(m) => m,
-        Err(e) => {
-            // SAFETY: just created, unused.
-            unsafe { gpu.device.destroy_shader_module(vs, None) };
-            return Err(e);
+    let fs = if no_attachments {
+        None
+    } else {
+        match shader_module(gpu, d.name, d.fragment) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                // SAFETY: just created, unused.
+                unsafe { gpu.device.destroy_shader_module(vs, None) };
+                return Err(e);
+            }
         }
     };
     let spec_bytes = d.vertex_spec0.map(u32::to_ne_bytes);
@@ -1025,13 +1083,16 @@ fn build_one(
     if let Some(info) = spec_info.as_ref() {
         vert_stage = vert_stage.specialization_info(info);
     }
-    let stages = [
-        vert_stage,
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(fs)
-            .name(c"main"),
-    ];
+    let mut stages = Vec::with_capacity(2);
+    stages.push(vert_stage);
+    if let Some(fs) = fs {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs)
+                .name(c"main"),
+        );
+    }
     let mut bindings = Vec::new();
     let mut attributes = Vec::new();
     if let Some(v) = d.vertex_input {
@@ -1085,6 +1146,7 @@ fn build_one(
         .viewport_count(1)
         .scissor_count(1);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .rasterizer_discard_enable(no_attachments)
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(match (d.cull_back, d.cull_front) {
             (false, false) => vk::CullModeFlags::NONE,
@@ -1164,6 +1226,15 @@ fn build_one(
             .dst_alpha_blend_factor(vk::BlendFactor::ONE)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA),
+        Blend::DarkenAlpha => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ZERO)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
         Blend::Premultiplied => vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
             .src_color_blend_factor(vk::BlendFactor::ONE)
@@ -1177,18 +1248,29 @@ fn build_one(
             .color_write_mask(vk::ColorComponentFlags::empty()),
     };
     let attachments = [attachment];
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let blend = if no_attachments {
+        vk::PipelineColorBlendStateCreateInfo::default()
+    } else {
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments)
+    };
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let formats = [format];
-    let mut rendering = vk::PipelineRenderingCreateInfo::default()
-        .color_attachment_formats(&formats)
-        .depth_attachment_format(match d.depth {
-            Depth::None => vk::Format::UNDEFINED,
-            Depth::Ignore | Depth::TestAndWrite | Depth::Test | Depth::Decal | Depth::TestDecal => {
-                depth_format
-            }
-        });
+    let mut rendering = if no_attachments {
+        vk::PipelineRenderingCreateInfo::default()
+            .depth_attachment_format(vk::Format::UNDEFINED)
+    } else {
+        vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&formats)
+            .depth_attachment_format(match d.depth {
+                Depth::None | Depth::NoAttachments => vk::Format::UNDEFINED,
+                Depth::Ignore
+                | Depth::TestAndWrite
+                | Depth::Test
+                | Depth::Decal
+                | Depth::TestDecal => depth_format,
+            })
+    };
     let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -1210,7 +1292,9 @@ fn build_one(
     // SAFETY: modules may be destroyed once the pipeline is created.
     unsafe {
         gpu.device.destroy_shader_module(vs, None);
-        gpu.device.destroy_shader_module(fs, None);
+        if let Some(fs) = fs {
+            gpu.device.destroy_shader_module(fs, None);
+        }
     }
     match result {
         Ok(p) => Ok(p[0]),

@@ -9,6 +9,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint lightmap; // lightmap TextureId (avoids WORLD SSBO reads)
@@ -26,7 +27,7 @@ layout(location = 1) in vec4 in_slant_near_around;
 layout(location = 2) in uvec4 in_tex_size_col_sign;
 
 layout(location = 0) out vec4 v_color;
-layout(location = 1) out vec4 v_uv_fog;
+layout(location = 1) out vec3 v_uv_fog;
 
 // How far inside the edge of its texels a glyph's picture is sampled, in texels.
 const float INSIDE = 0.01;
@@ -39,7 +40,7 @@ void main() {
     if (pc.signs == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         v_color = vec4(0.0);
-        v_uv_fog = vec4(0.0);
+        v_uv_fog = vec3(0.0);
         return;
     }
     uint sign = pc.signs + in_tex_size_col_sign.w * SIGN_WORDS;
@@ -89,8 +90,13 @@ void main() {
         ? vec4(1.0)
         : vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
     v_color = unpackUnorm4x8(colour) * lit;
-    vec2 fog_d = pc.fog_color.a > 0.0
-        ? vec2(length(position), max(length(position.xz), abs(position.y)))
-        : vec2(0.0);
-    v_uv_fog = vec4(uv, fog_d);
+    float fog = 0.0;
+    if (pc.fog_color.a > 0.0) {
+        float d_env = length(position);
+        float d_rd = max(length(position.xz), abs(position.y));
+        fog = max(
+            fog_amount(d_env, pc.fog_environmental),
+            fog_amount(d_rd, pc.fog_render_distance)) * pc.fog_color.a;
+    }
+    v_uv_fog = vec3(uv, fog);
 }

@@ -1,11 +1,10 @@
 #version 460
 // Ruthenium: writes the results the boxes left into the draw commands that follow
-// (cull.glsl). A triangle is a draw command: its first instance is its section's
-// number, and its instance count becomes the section's result, so that a hidden
-// section's commands draw nothing. The triangles are outside the picture: nothing is
-// drawn. (A vertex shader and not a compute shader: going over to compute and back in
-// the middle of a frame stalls an integrated GPU for milliseconds every few frames.
-// Triangles and not points, as every other pipeline draws triangles.)
+// (cull.glsl). One point per draw command (`POINT_LIST`, `rasterizerDiscardEnable`
+// in an attachment-less pass): its first instance is its section's number, and its
+// instance count becomes the section's result, so that a hidden section's commands
+// draw nothing. (A vertex shader and not a compute shader: going over to compute and
+// back in the middle of a frame stalls an integrated GPU for milliseconds.)
 
 #include "cull.glsl"
 
@@ -19,10 +18,10 @@ layout(set = CULL_SET, binding = 1, std430) buffer Commands {
 };
 
 void main() {
-    gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-    // A triangle's first vertex writes.
-    uint i = uint(gl_VertexIndex) / 3u;
-    if (pc.enabled == 0u || gl_VertexIndex % 3 != 0 || i >= pc.command_count) {
+    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+    uint i = uint(gl_VertexIndex);
+    if (pc.enabled == 0u || i >= pc.command_count) {
         return;
     }
     uint at = pc.commands + i * 5u;

@@ -7,6 +7,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint matrix;  // word offset of the frame's WORLD_MATRIX record
@@ -21,24 +22,19 @@ layout(push_constant) uniform Push {
     vec4 right_partial;
     // The camera's up.
     vec4 up;
-    // The records' origin from the camera.
-    vec4 origin;
+    // The records' origin from the camera, and the uniform texture index for this run.
+    vec3 origin;
+    uint texture;
 } pc;
 
-layout(location = 0) out vec2 v_uv;
-layout(location = 1) out vec4 v_color;
-layout(location = 2) out float v_spherical;
-layout(location = 3) out float v_cylindrical;
-layout(location = 4) flat out uint v_texture;
+layout(location = 0) out vec4 v_color;
+layout(location = 1) out vec3 v_uv_fog;
 
 void main() {
     if (pc.enabled == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_uv = vec2(0.0);
         v_color = vec4(0.0);
-        v_spherical = 0.0;
-        v_cylindrical = 0.0;
-        v_texture = 0u;
+        v_uv_fog = vec3(0.0);
         return;
     }
     uint at = pc.first + uint(gl_InstanceIndex) * PARTICLE_WORDS;
@@ -56,7 +52,7 @@ void main() {
     if (lifetime > 0.0) {
         size *= clamp((particle_age(at) + partial) / lifetime * 32.0, 0.0, 1.0);
     }
-    vec3 middle = mix(particle_old(at), particle_position(at), partial) + pc.origin.xyz;
+    vec3 middle = mix(particle_old(at), particle_position(at), partial) + pc.origin;
     uint facing = particle_facing(at);
     vec4 turn = particle_turn(at);
     vec4 turn_end = particle_turn_end(at);
@@ -71,10 +67,13 @@ void main() {
     } else {
         // Turned about the line of sight first (`rotateZ(roll)`), then as the camera
         // faces; upright, only as it turns about the vertical.
-        float roll = mix(turn.x, turn_end.x, partial);
-        float s = sin(roll);
-        float c = cos(roll);
-        vec2 l = vec2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+        vec2 l = corner;
+        if (turn.x != 0.0 || turn_end.x != 0.0) {
+            float roll = mix(turn.x, turn_end.x, partial);
+            float s = sin(roll);
+            float c = cos(roll);
+            l = vec2(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
+        }
         vec3 right = pc.right_partial.xyz;
         vec3 up = pc.up.xyz;
         if (facing == 1u) {
@@ -86,7 +85,7 @@ void main() {
     }
     vec3 position = middle + offset * size;
     vec4 uv = particle_uv(at);
-    v_uv = vec2(corner.x > 0.0 ? uv.z : uv.x, corner.y > 0.0 ? uv.y : uv.w);
+    vec2 tex_uv = vec2(corner.x > 0.0 ? uv.z : uv.x, corner.y > 0.0 ? uv.y : uv.w);
     gl_Position = world_matrix_view_projection(pc.matrix) * vec4(position, 1.0);
 
     // Vanilla's sample_lightmap: sixteenths of a level, at texel centres.
@@ -101,7 +100,14 @@ void main() {
         sampler2D(u_textures[world_lightmap(pc.world)], u_samplers[SAMPLER_LINEAR_CLAMP]),
         light_uv, 0.0);
     v_color = mix(unpackUnorm4x8(particle_colour(at)), unpackUnorm4x8(particle_colour_end(at)), partial) * lit;
-    v_spherical = length(position);
-    v_cylindrical = max(length(position.xz), abs(position.y));
-    v_texture = particle_texture(at);
+    float fog = 0.0;
+    if (pc.fog_color.a > 0.0) {
+        float spherical = length(position);
+        float cylindrical = max(length(position.xz), abs(position.y));
+        float amount = max(
+            fog_amount(spherical, pc.fog_environmental),
+            fog_amount(cylindrical, pc.fog_render_distance));
+        fog = amount * pc.fog_color.a;
+    }
+    v_uv_fog = vec3(tex_uv, fog);
 }

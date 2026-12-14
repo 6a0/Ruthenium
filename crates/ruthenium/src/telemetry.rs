@@ -12,7 +12,7 @@ use ruthenium_gpu::{
     Acquired, DeviceCaps, FrameCounters, FrameTimings, GpuTime, MemoryReport, PoolStats,
     PresentPolicy, StreamCheckReport, SwapchainInfo, UploadStats,
 };
-use ruthenium_render::{FrameTimes, Summary, WorldTimes};
+use ruthenium_render::{FrameDiagnostics, FrameTimes, Summary, WorldTimes};
 use serde_json::{Value, json};
 
 /// The parts of a frame on the main thread, in the order they happen.
@@ -85,6 +85,14 @@ const INTERVALS: usize = 1 << 18;
 
 /// Frames the log holds: allocated at once, so logging never allocates in a frame.
 const LOG_FRAMES: usize = 1 << 20;
+
+/// Maximum slow frames kept in memory: allocated once so slow-frame capture never
+/// allocates on the hot path.
+pub const SLOW_FRAME_CAP: usize = 64;
+
+/// Recent measured frames kept in a fixed ring while waiting 1–2 frames for their GPU
+/// timestamp query results to arrive.
+const RECENT_FRAMES: usize = 4;
 
 /// When each part of one frame started on the main thread.
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +188,275 @@ impl FrameSample {
     }
 }
 
+/// Per-frame renderer and simulation events attached to a [`FrameSample`] for slow-frame
+/// capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameEvents {
+    pub diag: FrameDiagnostics,
+    /// Number of client simulation ticks that ran since the previous rendered frame.
+    pub sim_ticks: u32,
+}
+
+/// Lightweight snapshot of one slow frame, carrying its timing breakdown, GPU execution
+/// time (backfilled when timestamps arrive), and per-frame event counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowFrame {
+    pub frame: u64,
+    pub input_ns: u64,
+    pub interval_ns: u64,
+    pub gpu_ns: u64,
+    pub governor_ns: u64,
+    pub acquire_ns: u64,
+    pub begin_wait_ns: u64,
+    /// CPU preparation before command recording (`events + game + gui + world_stage`).
+    pub cpu_prep_ns: u64,
+    /// CPU command recording (`record - world_stage`).
+    pub cpu_record_ns: u64,
+    pub world_stage_ns: u64,
+    pub world_draw_ns: u64,
+    pub work_ns: u64,
+    pub submit_ns: u64,
+    pub present_ns: u64,
+    pub recreate_ns: u64,
+    pub acquired: Acquired,
+    pub presented: bool,
+    pub meshes_accepted: u32,
+    pub bytes_uploaded: u64,
+    pub visibility_invalidations: u32,
+    pub translucent_resorts: u32,
+    pub model_instances: u32,
+    pub gpu_allocations: u32,
+    pub pool_pages_added: u32,
+    pub pipelines_created: u32,
+    pub swapchain_recreated: bool,
+    pub sim_ticks: u32,
+}
+
+impl SlowFrame {
+    pub fn from_sample(s: &FrameSample, e: FrameEvents) -> SlowFrame {
+        let cpu_prep_ns =
+            s.phases[EVENTS] + s.phases[GAME] + s.phases[GUI] + s.phases[WORLD_STAGE];
+        let cpu_record_ns = s.phases[RECORD].saturating_sub(s.phases[WORLD_STAGE]);
+        SlowFrame {
+            frame: s.frame,
+            input_ns: s.input_ns,
+            interval_ns: s.interval_ns,
+            gpu_ns: s.gpu_ns,
+            governor_ns: s.phases[GOVERNOR],
+            acquire_ns: s.phases[ACQUIRE],
+            begin_wait_ns: s.phases[BEGIN_WAIT],
+            cpu_prep_ns,
+            cpu_record_ns,
+            world_stage_ns: s.phases[WORLD_STAGE],
+            world_draw_ns: s.phases[WORLD_DRAW],
+            work_ns: s.phases[WORK],
+            submit_ns: s.phases[SUBMIT],
+            present_ns: s.phases[PRESENT],
+            recreate_ns: s.phases[RECREATE],
+            acquired: s.acquired,
+            presented: s.presented,
+            meshes_accepted: e.diag.meshes_accepted,
+            bytes_uploaded: e.diag.bytes_uploaded,
+            visibility_invalidations: e.diag.visibility_invalidations,
+            translucent_resorts: e.diag.translucent_resorts,
+            model_instances: e.diag.model_instances,
+            gpu_allocations: e.diag.gpu_allocations,
+            pool_pages_added: e.diag.pool_pages_added,
+            pipelines_created: e.diag.pipelines_created,
+            swapchain_recreated: s.phases[RECREATE] > 0,
+            sim_ticks: e.sim_ticks,
+        }
+    }
+
+    #[inline]
+    pub fn sim_tick(&self) -> bool {
+        self.sim_ticks > 0
+    }
+
+    /// Primary ranking key: frame interval, or GPU execution time if larger (e.g. a GPU
+    /// spike overlapped by `frames_ahead = 1`).
+    #[inline]
+    fn rank_ns(&self) -> u64 {
+        self.interval_ns.max(self.gpu_ns)
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "frame": self.frame,
+            "input_ms": self.input_ns as f64 / 1e6,
+            "interval_ms": self.interval_ns as f64 / 1e6,
+            "gpu_ms": self.gpu_ns as f64 / 1e6,
+            "governor_ms": self.governor_ns as f64 / 1e6,
+            "acquire_ms": self.acquire_ns as f64 / 1e6,
+            "begin_wait_ms": self.begin_wait_ns as f64 / 1e6,
+            "cpu_prep_ms": self.cpu_prep_ns as f64 / 1e6,
+            "cpu_record_ms": self.cpu_record_ns as f64 / 1e6,
+            "world_stage_ms": self.world_stage_ns as f64 / 1e6,
+            "world_draw_ms": self.world_draw_ns as f64 / 1e6,
+            "work_ms": self.work_ns as f64 / 1e6,
+            "submit_ms": self.submit_ns as f64 / 1e6,
+            "present_ms": self.present_ns as f64 / 1e6,
+            "recreate_ms": self.recreate_ns as f64 / 1e6,
+            "acquired": self.acquired.name(),
+            "presented": self.presented,
+            "meshes_accepted": self.meshes_accepted,
+            "bytes_uploaded": self.bytes_uploaded,
+            "visibility_invalidations": self.visibility_invalidations,
+            "translucent_resorts": self.translucent_resorts,
+            "model_instances": self.model_instances,
+            "gpu_allocations": self.gpu_allocations,
+            "pool_pages_added": self.pool_pages_added,
+            "pipelines_created": self.pipelines_created,
+            "swapchain_recreated": self.swapchain_recreated,
+            "sim_tick": self.sim_tick(),
+            "sim_ticks": self.sim_ticks,
+        })
+    }
+}
+
+/// Fixed-capacity top-K slow-frame collector with zero per-frame allocations.
+///
+/// Keeps up to [`SLOW_FRAME_CAP`] slowest measured frames (optionally filtered by an
+/// explicit `threshold_ns`), and backfills `gpu_ns` when timestamps arrive 1–2 frames
+/// later.
+#[derive(Debug)]
+struct SlowFrameCapture {
+    /// Minimum rank (`max(interval_ns, gpu_ns)`) required to record a frame (`0`: automatic
+    /// top-K slowest measured frames).
+    threshold_ns: u64,
+    /// Measured frames whose rank met `threshold_ns` (only meaningful when `threshold_ns > 0`).
+    over_threshold: u64,
+    /// Preallocated up to `SLOW_FRAME_CAP`; never grows past its initial capacity.
+    entries: Vec<SlowFrame>,
+    /// Minimum `rank_ns()` currently in `entries`, and its index (valid when `entries` is full).
+    min_rank_ns: u64,
+    min_index: usize,
+    /// Highest frame number currently present in `entries` (fast skip for `gpu_time`).
+    max_entry_frame: u64,
+    /// Last `RECENT_FRAMES` measured frames, awaiting GPU timestamp readback.
+    recent: [Option<SlowFrame>; RECENT_FRAMES],
+}
+
+impl SlowFrameCapture {
+    fn new() -> SlowFrameCapture {
+        SlowFrameCapture {
+            threshold_ns: 0,
+            over_threshold: 0,
+            entries: Vec::with_capacity(SLOW_FRAME_CAP),
+            min_rank_ns: 0,
+            min_index: 0,
+            max_entry_frame: 0,
+            recent: [None; RECENT_FRAMES],
+        }
+    }
+
+    fn set_threshold(&mut self, threshold: Option<Duration>) {
+        self.threshold_ns = threshold.map_or(0, ns);
+    }
+
+    fn record(&mut self, s: &FrameSample, e: FrameEvents) {
+        let sf = SlowFrame::from_sample(s, e);
+        self.recent[(sf.frame as usize) % RECENT_FRAMES] = Some(sf);
+        if sf.interval_ns == 0 {
+            return;
+        }
+        if self.threshold_ns > 0 {
+            if sf.interval_ns < self.threshold_ns {
+                return;
+            }
+            self.over_threshold += 1;
+        }
+        self.insert_or_replace(sf);
+    }
+
+    fn gpu_time(&mut self, g: GpuTime) {
+        let slot = (g.frame as usize) % RECENT_FRAMES;
+        let mut recent_hit = None;
+        if let Some(r) = &mut self.recent[slot]
+            && r.frame == g.frame
+        {
+            r.gpu_ns = g.nanos;
+            recent_hit = Some(*r);
+        }
+        let mut patched_in_entries = false;
+        if g.frame <= self.max_entry_frame
+            && let Some(pos) = self.entries.iter().position(|e| e.frame == g.frame)
+        {
+            self.entries[pos].gpu_ns = g.nanos;
+            patched_in_entries = true;
+            if self.entries.len() == SLOW_FRAME_CAP && pos == self.min_index {
+                self.recompute_min();
+            }
+        }
+        if !patched_in_entries
+            && let Some(sf) = recent_hit
+        {
+            let rank = sf.rank_ns();
+            if rank == 0 {
+                return;
+            }
+            if self.threshold_ns > 0 {
+                // Only count as newly over threshold if `interval_ns` was below it.
+                if rank < self.threshold_ns {
+                    return;
+                }
+                if sf.interval_ns < self.threshold_ns {
+                    self.over_threshold += 1;
+                }
+            }
+            self.insert_or_replace(sf);
+        }
+    }
+
+    fn insert_or_replace(&mut self, sf: SlowFrame) {
+        let rank = sf.rank_ns();
+        if self.entries.len() < SLOW_FRAME_CAP {
+            self.entries.push(sf);
+            self.max_entry_frame = self.max_entry_frame.max(sf.frame);
+            if self.entries.len() == SLOW_FRAME_CAP {
+                self.recompute_min();
+            }
+            return;
+        }
+        if rank <= self.min_rank_ns {
+            return;
+        }
+        self.entries[self.min_index] = sf;
+        self.max_entry_frame = self.max_entry_frame.max(sf.frame);
+        self.recompute_min();
+    }
+
+    fn recompute_min(&mut self) {
+        let mut min_rank = u64::MAX;
+        let mut min_idx = 0;
+        for (i, e) in self.entries.iter().enumerate() {
+            let r = e.rank_ns();
+            if r < min_rank {
+                min_rank = r;
+                min_idx = i;
+            }
+        }
+        self.min_rank_ns = min_rank;
+        self.min_index = min_idx;
+    }
+
+    fn sorted(&self) -> Vec<SlowFrame> {
+        let mut out = self.entries.clone();
+        out.sort_unstable_by(|a, b| b.rank_ns().cmp(&a.rank_ns()).then(a.frame.cmp(&b.frame)));
+        out
+    }
+
+    fn to_json(&self) -> Value {
+        let frames: Vec<Value> = self.sorted().into_iter().map(SlowFrame::to_json).collect();
+        json!({
+            "capacity": SLOW_FRAME_CAP,
+            "threshold_ms": (self.threshold_ns > 0).then(|| self.threshold_ns as f64 / 1e6),
+            "over_threshold": (self.threshold_ns > 0).then_some(self.over_threshold),
+            "frames": frames,
+        })
+    }
+}
+
 /// A run's statistics after warm-up, and its frame log if one was asked for.
 #[derive(Debug)]
 pub struct Telemetry {
@@ -201,6 +478,8 @@ pub struct Telemetry {
     /// Every measured frame interval in nanoseconds, in order, if they are kept: what a
     /// route's summary carries, as the vanilla bench client's does.
     intervals: Option<Vec<u64>>,
+    /// Lightweight fixed-capacity capture of the slowest measured frames.
+    slow: SlowFrameCapture,
 }
 
 impl Telemetry {
@@ -219,11 +498,24 @@ impl Telemetry {
             skipped_ns: 0,
             log: log.then(|| Vec::with_capacity(LOG_FRAMES)),
             unlogged: 0,
+            slow: SlowFrameCapture::new(),
         }
     }
 
+    /// Sets an explicit slow-frame capture threshold (`None`: capture the top
+    /// [`SLOW_FRAME_CAP`] slowest measured frames automatically).
+    pub fn set_slow_frame_threshold(&mut self, threshold: Option<Duration>) {
+        self.slow.set_threshold(threshold);
+    }
+
     /// Adds a frame: to the log always, to the statistics once `measuring`.
+    #[cfg(test)]
     pub fn frame(&mut self, s: &FrameSample, measuring: bool) {
+        self.frame_with_events(s, FrameEvents::default(), measuring);
+    }
+
+    /// Adds a frame together with its per-frame renderer and simulation events.
+    pub fn frame_with_events(&mut self, s: &FrameSample, events: FrameEvents, measuring: bool) {
         self.frames += 1;
         if !s.presented {
             self.skipped += 1;
@@ -249,6 +541,7 @@ impl Telemetry {
         for (series, &v) in self.phases.iter_mut().zip(&s.phases) {
             series.push(v);
         }
+        self.slow.record(s, events);
     }
 
     /// Adds the time since the frame before this one sampled its input.
@@ -274,6 +567,43 @@ impl Telemetry {
         {
             s.gpu_ns = g.nanos;
         }
+        self.slow.gpu_time(g);
+    }
+
+    /// Captured slow frames sorted slowest-first.
+    pub fn slow_frames(&self) -> Vec<SlowFrame> {
+        self.slow.sorted()
+    }
+
+    /// Writes the captured slow frames as pretty JSON to `path`.
+    pub fn write_slow_frames(&self, path: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(&self.slow.to_json())
+            .expect("a JSON value serialises");
+        std::fs::write(path, format!("{text}\n"))
+    }
+
+    /// One-line summary of the slowest captured frame, if any.
+    pub fn slow_frame_line(&self) -> Option<String> {
+        let worst = self.slow_frames().into_iter().next()?;
+        Some(format!(
+            "slowest frame #{}: interval {:.3} ms, gpu {:.3} ms, governor {:.3} ms, acquire {:.3} ms, prep {:.3} ms, record {:.3} ms; meshes {} ({:.1} KiB), vis_inv {}, resorts {}, models {}, allocs {}, pages {}, pipelines {}, sim_tick {}",
+            worst.frame,
+            worst.interval_ns as f64 / 1e6,
+            worst.gpu_ns as f64 / 1e6,
+            worst.governor_ns as f64 / 1e6,
+            worst.acquire_ns as f64 / 1e6,
+            worst.cpu_prep_ns as f64 / 1e6,
+            worst.cpu_record_ns as f64 / 1e6,
+            worst.meshes_accepted,
+            worst.bytes_uploaded as f64 / 1024.0,
+            worst.visibility_invalidations,
+            worst.translucent_resorts,
+            worst.model_instances,
+            worst.gpu_allocations,
+            worst.pool_pages_added,
+            worst.pipelines_created,
+            worst.sim_tick(),
+        ))
     }
 
     /// Writes the log as CSV: a line per frame, times in nanoseconds.
@@ -425,9 +755,12 @@ impl Telemetry {
             "cpu": series(&self.cpu.summary()),
             "gpu_time": series(&self.gpu.summary()),
             "phases": phases,
-            // A frame's mean: a zone drawn twice in a frame counts both times.
+            // A frame's mean over the exact number of completed frames accumulated into
+            // `run.gpu_zones` (not `self.interval.samples`, which may differ when frames
+            // are skipped or still in flight).
+            "gpu_zone_frames": run.gpu_zone_frames,
             "gpu_zones": run.gpu_zones.iter().map(|z| {
-                let frames = self.interval.summary().samples.max(1) as f64;
+                let frames = run.gpu_zone_frames.max(1) as f64;
                 json!({
                     "name": z.name,
                     "zones": z.zones,
@@ -435,6 +768,7 @@ impl Telemetry {
                     "max_ms": z.max_ns as f64 / 1e6,
                 })
             }).collect::<Vec<_>>(),
+            "slow_frames": self.slow.to_json(),
             "acquire": {
                 "images": c.images,
                 "suboptimal": c.suboptimal,
@@ -581,8 +915,10 @@ pub struct RunInfo<'a> {
     pub route_run: Option<Value>,
     /// Measured frames that were held back because the window was hidden or covered.
     pub throttled_frames: u64,
-    /// The GPU's time by zone over the measured frames, with `--frame-parts on`.
+    /// The GPU's time by zone over the measured frames, with `--frame-parts on`, and the
+    /// exact number of completed frames accumulated into it.
     pub gpu_zones: &'a [ruthenium_gpu::ZoneStat],
+    pub gpu_zone_frames: u64,
 }
 
 /// What `--adapter-report` writes: everything Ruthenium asked the GPU and what it chose
@@ -879,6 +1215,7 @@ mod tests {
             route_run: None,
             throttled_frames: 0,
             gpu_zones: &[],
+            gpu_zone_frames: 0,
         });
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["device"]["texture_table"], "ordinary");
@@ -919,5 +1256,188 @@ mod tests {
             status_kib("VmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n", "VmRSS:"),
             Some(1024)
         );
+    }
+
+    #[test]
+    fn gpu_zones_average_over_zone_frames_and_stay_within_max() {
+        let mut t = Telemetry::new(false, false);
+        let s = FrameSample::new(
+            &marks(Instant::now()),
+            &timings(),
+            WorldTimes::default(),
+            true,
+            600_000,
+        );
+        // Simulate 2 measured interval frames while 4 GPU zone frames were accumulated
+        // (the exact mismatch that previously inflated mean_ms above max_ms).
+        t.frame(&s, true);
+        t.frame(&s, true);
+        let caps = DeviceCaps::default();
+        let zones = [ruthenium_gpu::ZoneStat {
+            name: "window pass",
+            zones: 4,
+            total_ns: 12_000_000, // 3.0 ms/frame over 4 frames
+            max_ns: 3_500_000,    // 3.5 ms max
+        }];
+        let text = t.bench_json(&RunInfo {
+            scene: "base",
+            caps: &caps,
+            transfer_queue: false,
+            policy: PresentPolicy::NoVSync,
+            frames_ahead: 0,
+            acquire_wait: "pace",
+            fps_cap: None,
+            swapchain: None,
+            window_points: (960, 540),
+            window_pixels: (1920, 1080),
+            startup: Startup::default(),
+            counters: FrameCounters::default(),
+            memory: MemoryReport::default(),
+            textures: ruthenium_gpu::TextureTableStats::default(),
+            pipeline_cache: (0, 0, false),
+            started_epoch_ms: 0,
+            world: None,
+            route_run: None,
+            throttled_frames: 0,
+            gpu_zones: &zones,
+            gpu_zone_frames: 4,
+        });
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["gpu_zone_frames"], 4);
+        let mean_ms = v["gpu_zones"][0]["mean_ms"].as_f64().unwrap();
+        let max_ms = v["gpu_zones"][0]["max_ms"].as_f64().unwrap();
+        assert!((mean_ms - 3.0).abs() < 1e-6);
+        assert!((max_ms - 3.5).abs() < 1e-6);
+        assert!(mean_ms <= max_ms);
+    }
+
+    #[test]
+    fn slow_frame_capture_keeps_top_k_backfills_gpu_and_carries_all_events() {
+        let started = Instant::now();
+        let mut t = Telemetry::new(false, false);
+
+        // Warm-up frame should not be captured.
+        let mut warm_t = timings();
+        warm_t.frame = 1;
+        let warm = FrameSample::new(&marks(started), &warm_t, WorldTimes::default(), true, 99_000_000);
+        t.frame_with_events(&warm, FrameEvents::default(), false);
+        assert!(t.slow_frames().is_empty());
+
+        // Feed more than SLOW_FRAME_CAP measured frames, with a known spike on frame 42
+        // and a GPU-only spike (hidden interval) on frame 80.
+        for i in 0..(SLOW_FRAME_CAP as u64 + 30) {
+            let frame = 10 + i;
+            let mut timing = timings();
+            timing.frame = frame;
+            timing.acquire_ns = 120_000;
+            timing.recreate_ns = if frame == 42 { 2_500_000 } else { 0 };
+            let mut world = WorldTimes {
+                stage_ns: 80_000,
+                draw_ns: 110_000,
+                ..WorldTimes::default()
+            };
+            if frame == 42 {
+                world.stage_ns = 250_000;
+            }
+            let interval_ns = if frame == 42 {
+                12_000_000
+            } else {
+                500_000 + i * 1_000
+            };
+            let s = FrameSample::new(&marks(started), &timing, world, true, interval_ns);
+            let events = if frame == 42 {
+                FrameEvents {
+                    diag: FrameDiagnostics {
+                        meshes_accepted: 7,
+                        bytes_uploaded: 65_536,
+                        visibility_invalidations: 2,
+                        translucent_resorts: 3,
+                        model_instances: 1_234,
+                        gpu_allocations: 2,
+                        pool_pages_added: 1,
+                        pipelines_created: 83,
+                    },
+                    sim_ticks: 1,
+                }
+            } else {
+                FrameEvents::default()
+            };
+            t.frame_with_events(&s, events, true);
+            // GPU timestamp arrives 1 frame later.
+            if frame == 43 {
+                t.gpu_time(
+                    GpuTime {
+                        frame: 42,
+                        nanos: 4_500_000,
+                    },
+                    true,
+                );
+            }
+            if frame == 81 {
+                // Frame 80 had a normal interval, but a 9 ms GPU spike.
+                t.gpu_time(
+                    GpuTime {
+                        frame: 80,
+                        nanos: 9_000_000,
+                    },
+                    true,
+                );
+            }
+        }
+
+        let slow = t.slow_frames();
+        assert_eq!(slow.len(), SLOW_FRAME_CAP);
+        assert_eq!(slow[0].frame, 42);
+        assert_eq!(slow[0].interval_ns, 12_000_000);
+        assert_eq!(slow[0].gpu_ns, 4_500_000);
+        assert_eq!(slow[0].governor_ns, 300_000);
+        assert_eq!(slow[0].acquire_ns, 120_000);
+        assert_eq!(slow[0].meshes_accepted, 7);
+        assert_eq!(slow[0].bytes_uploaded, 65_536);
+        assert_eq!(slow[0].visibility_invalidations, 2);
+        assert_eq!(slow[0].translucent_resorts, 3);
+        assert_eq!(slow[0].model_instances, 1_234);
+        assert_eq!(slow[0].gpu_allocations, 2);
+        assert_eq!(slow[0].pool_pages_added, 1);
+        assert_eq!(slow[0].pipelines_created, 83);
+        assert!(slow[0].swapchain_recreated);
+        assert!(slow[0].sim_tick());
+        assert_eq!(slow[0].sim_ticks, 1);
+        // CPU prep = events(50us) + game(20us) + gui(30us) + world_stage(250us) = 350us.
+        assert_eq!(slow[0].cpu_prep_ns, 350_000);
+        // Frame 80's GPU spike was promoted via recent-frame backfill into slot #2.
+        assert_eq!(slow[1].frame, 80);
+        assert_eq!(slow[1].gpu_ns, 9_000_000);
+
+        let line = t.slow_frame_line().unwrap();
+        assert!(line.contains("frame #42"));
+        assert!(line.contains("pipelines 83"));
+        assert!(line.contains("sim_tick true"));
+    }
+
+    #[test]
+    fn slow_frame_threshold_filters_and_counts_over_threshold() {
+        let started = Instant::now();
+        let mut t = Telemetry::new(false, false);
+        t.set_slow_frame_threshold(Some(Duration::from_millis(5)));
+        for (frame, interval_ms) in [(1, 2), (2, 6), (3, 3), (4, 8)] {
+            let mut timing = timings();
+            timing.frame = frame;
+            let s = FrameSample::new(
+                &marks(started),
+                &timing,
+                WorldTimes::default(),
+                true,
+                interval_ms * 1_000_000,
+            );
+            t.frame_with_events(&s, FrameEvents::default(), true);
+        }
+        let j = t.slow.to_json();
+        assert_eq!(j["threshold_ms"], 5.0);
+        assert_eq!(j["over_threshold"], 2);
+        let frames = j["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["frame"], 4);
+        assert_eq!(frames[1]["frame"], 2);
     }
 }

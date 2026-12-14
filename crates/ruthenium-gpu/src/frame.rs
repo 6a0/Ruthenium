@@ -33,9 +33,46 @@ pub const MAX_FRAME_WAITS: usize = 4;
 /// the time to wake the core, and its work running slower after.
 pub const DEFAULT_GPU_SPIN: Duration = Duration::from_micros(250);
 
-/// The longest the wait for the GPU polls before it sleeps after all (the GPU is far
-/// later than its last frame said it would be).
-const MAX_GPU_POLL: Duration = Duration::from_millis(2);
+/// Poll ceiling before [`FrameLoop::wait_for_gpu`] falls back to a blocking
+/// `vkWaitSemaphores` sleep: discrete GPUs keep 2 ms so brief compositor/PRIME stalls do
+/// not drop the CPU core into a deeper idle state, while integrated GPUs cap at 500 µs so
+/// stalls do not hammer `vkGetSemaphoreCounterValue` DRM ioctls on the shared package.
+const DISCRETE_GPU_POLL: Duration = Duration::from_millis(2);
+const INTEGRATED_GPU_POLL: Duration = Duration::from_micros(500);
+
+/// Number of recent submit-to-completion wall times kept by [`WallWaitEstimator`].
+const WALL_WAIT_WINDOW: usize = 4;
+
+/// Windowed-minimum estimator of submit-to-completion wall time for [`FrameLoop::wait_for_gpu`].
+///
+/// Follows the shortest of the last [`WALL_WAIT_WINDOW`] completed waits: a single spike
+/// (such as a compositor or PRIME copy stall) never pushes a sub-millisecond discrete GPU
+/// into a spurious kernel sleep, while sustained shared-iGPU / compositor queue latency
+/// raises the estimate once every frame in the window sees it.
+#[derive(Clone, Copy, Debug, Default)]
+struct WallWaitEstimator {
+    recent: [Duration; WALL_WAIT_WINDOW],
+    count: usize,
+}
+
+impl WallWaitEstimator {
+    fn record(&mut self, observed: Duration) {
+        self.recent[self.count % WALL_WAIT_WINDOW] = observed;
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn estimate(&self) -> Duration {
+        let n = self.count.min(WALL_WAIT_WINDOW);
+        if n == 0 {
+            return Duration::ZERO;
+        }
+        self.recent[..n]
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(Duration::ZERO)
+    }
+}
 
 /// Named GPU zones one frame can record (see [`FrameLoop::zone_begin`]); more are ignored.
 pub const MAX_GPU_ZONES: usize = 32;
@@ -53,8 +90,10 @@ struct Slot {
     /// When that frame was submitted.
     submitted: Option<Instant>,
     timed: bool,
-    /// Zones recorded in the slot's frame for [`FrameLoop::zone_stats`], and their names.
+    /// Zones recorded in the slot's frame for [`FrameLoop::zone_stats`], their names, and
+    /// whether that frame belonged to the active measurement window.
     stat_zones: u32,
+    stat_collect: bool,
     stat_names: [&'static str; MAX_GPU_ZONES],
     /// Zones recorded in the slot's frame.
     #[cfg(feature = "tracy")]
@@ -315,18 +354,27 @@ pub struct FrameLoop {
     acquire_timeout: Duration,
     acquire_deadline: Option<Instant>,
     /// How long before the GPU is expected to finish [`Self::wait_for_gpu`] polls instead
-    /// of sleeping (zero: it sleeps until woken), and the GPU time of the last frame
-    /// measured, which it expects the next to take too.
+    /// of sleeping (zero: it sleeps until woken), the GPU execution time of the last frame
+    /// measured, and the smoothed wall-clock submit-to-completion time (including any
+    /// shared-iGPU / compositor queue latency).
     gpu_spin: Duration,
     last_gpu: Duration,
+    wait_wall: std::cell::Cell<WallWaitEstimator>,
     policy: PresentPolicy,
+    frames_ahead_hint: u64,
+    min_images: Option<u32>,
+    present_mode_override: Option<vk::PresentModeKHR>,
     pixel_size: (u32, u32),
     stale: bool,
     /// The frame being recorded, or the last one submitted.
     timings: FrameTimings,
     counters: FrameCounters,
-    /// The zones' GPU times by name, if they are kept (see [`Self::set_zone_stats`]).
+    /// The zones' GPU times by name, if they are kept (see [`Self::set_zone_stats`]),
+    /// whether newly recorded frames should be accumulated, and how many frames have been
+    /// accumulated into `zone_stats`.
     zone_stats: Option<Vec<ZoneStat>>,
+    zone_collecting: bool,
+    zone_frames: u64,
     /// The graphics queue's GPU context in Tracy, if the profiler is running.
     #[cfg(feature = "tracy")]
     tracy: Option<tracy_client::GpuContext>,
@@ -373,6 +421,7 @@ impl FrameLoop {
                 submitted: None,
                 timed: false,
                 stat_zones: 0,
+                stat_collect: false,
                 stat_names: [""; MAX_GPU_ZONES],
                 #[cfg(feature = "tracy")]
                 zones: 0,
@@ -400,12 +449,18 @@ impl FrameLoop {
             acquire_deadline: None,
             gpu_spin: DEFAULT_GPU_SPIN,
             last_gpu: Duration::ZERO,
+            wait_wall: std::cell::Cell::new(WallWaitEstimator::default()),
             policy,
+            frames_ahead_hint: 0,
+            min_images: None,
+            present_mode_override: None,
             pixel_size,
             stale: true,
             timings: FrameTimings::default(),
             counters: FrameCounters::default(),
             zone_stats: None,
+            zone_collecting: true,
+            zone_frames: 0,
             #[cfg(feature = "tracy")]
             tracy: None,
         };
@@ -489,6 +544,37 @@ impl FrameLoop {
     pub fn set_policy(&mut self, policy: PresentPolicy) {
         if policy != self.policy {
             self.policy = policy;
+            self.wait_wall.set(WallWaitEstimator::default());
+            self.stale = true;
+        }
+    }
+
+    /// Tells the swapchain how many frames ahead the client intends to keep in flight under
+    /// `NoVSync` so it can size the image ring to avoid `vkAcquireNextImageKHR` stalls.
+    pub fn set_frames_ahead_hint(&mut self, frames_ahead: u64) {
+        if frames_ahead != self.frames_ahead_hint {
+            let old_default = crate::swapchain::default_image_count(self.policy, self.frames_ahead_hint);
+            let new_default = crate::swapchain::default_image_count(self.policy, frames_ahead);
+            self.frames_ahead_hint = frames_ahead;
+            self.wait_wall.set(WallWaitEstimator::default());
+            if self.min_images.is_none() && old_default != new_default {
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Overrides the minimum swapchain image count requested (clamped to surface caps).
+    pub fn set_swapchain_images(&mut self, min_images: Option<u32>) {
+        if min_images != self.min_images {
+            self.min_images = min_images;
+            self.stale = true;
+        }
+    }
+
+    /// Overrides the Vulkan present mode when the surface supports it.
+    pub fn set_present_mode_override(&mut self, mode: Option<vk::PresentModeKHR>) {
+        if mode != self.present_mode_override {
+            self.present_mode_override = mode;
             self.stale = true;
         }
     }
@@ -571,31 +657,51 @@ impl FrameLoop {
         if target == 0 || self.gpu_spin.is_zero() {
             return self.wait_timeline(target);
         }
+        let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
+        let submitted = (slot.frame == target).then_some(slot.submitted).flatten();
+        let record_wall = |submitted: Option<Instant>| {
+            if let Some(sub) = submitted {
+                let mut est = self.wait_wall.get();
+                est.record(sub.elapsed());
+                self.wait_wall.set(est);
+            }
+        };
         if self.completed()? >= target {
+            record_wall(submitted);
             return Ok(());
         }
-        // Sleep through what the GPU should still take, but for the margin: waking from
-        // a sleep takes the core out of its idle state, and the time that takes would be
-        // added to the frame.
-        let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
-        if slot.frame == target
-            && let Some(submitted) = slot.submitted
-            && let Some(sleep) = (submitted + self.last_gpu)
+        // Sleep through what the GPU + compositor queue should still take, minus the spin
+        // margin: waking from sleep takes the core out of idle, while spinning too early
+        // hammers `vkGetSemaphoreCounterValue` ioctls on shared iGPUs.
+        let expected = self.last_gpu.max(self.wait_wall.get().estimate());
+        if let Some(sub) = submitted
+            && let Some(sleep) = (sub + expected)
                 .checked_duration_since(Instant::now())
                 .and_then(|left| left.checked_sub(self.gpu_spin))
             && self.wait_timeline_for(target, sleep)?
         {
+            record_wall(submitted);
             return Ok(());
         }
-        // Then poll, the core kept awake, until the frame is done; a GPU much later than
-        // its last frame is slept for after all.
+        // Then poll, the core kept awake, until the frame is done; a frame much later than
+        // expected falls back to a blocking wait instead of burning CPU/driver ioctls.
+        let poll_cap = if self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
+            self.gpu_spin.saturating_mul(2).max(INTEGRATED_GPU_POLL)
+        } else {
+            DISCRETE_GPU_POLL
+        };
         let polling = Instant::now();
         loop {
             if self.completed()? >= target {
+                record_wall(submitted);
                 return Ok(());
             }
-            if polling.elapsed() >= MAX_GPU_POLL {
-                return self.wait_timeline(target);
+            if polling.elapsed() >= poll_cap {
+                let res = self.wait_timeline(target);
+                if res.is_ok() {
+                    record_wall(submitted);
+                }
+                return res;
             }
             std::hint::spin_loop();
         }
@@ -681,6 +787,7 @@ impl FrameLoop {
             d.begin_command_buffer(cmd, &begin)
                 .ctx("vkBeginCommandBuffer")?;
             slot.stat_zones = 0;
+            slot.stat_collect = self.zone_stats.is_some() && self.zone_collecting;
             #[cfg(feature = "tracy")]
             {
                 slot.zones = 0;
@@ -688,7 +795,7 @@ impl FrameLoop {
             }
             if !self.query_pool.is_null() {
                 let q = QUERIES_PER_SLOT * slot_index as u32;
-                let reset_count = if self.zone_stats.is_some() {
+                let reset_count = if slot.stat_collect {
                     QUERIES_PER_SLOT
                 } else {
                     #[cfg(feature = "tracy")]
@@ -736,7 +843,8 @@ impl FrameLoop {
         if !slot.timed || self.query_pool.is_null() {
             return None;
         }
-        let zones = if self.zone_stats.is_some() {
+        let collect_zones = self.zone_stats.is_some() && slot.stat_collect;
+        let zones = if collect_zones {
             slot.stat_zones as usize
         } else {
             0
@@ -765,24 +873,15 @@ impl FrameLoop {
         if zones > 0
             && let Some(stats) = &mut self.zone_stats
         {
+            let mut frame_zones = [("", 0u64); MAX_GPU_ZONES];
             for (k, name) in slot.stat_names[..zones].iter().enumerate() {
                 let elapsed =
                     elapsed_ticks(ticks[2 + 2 * k], ticks[3 + 2 * k], caps.timestamp_bits);
                 let ns = (elapsed as f64 * f64::from(caps.timestamp_period_ns)) as u64;
-                match stats.iter_mut().find(|s| s.name == *name) {
-                    Some(s) => {
-                        s.zones += 1;
-                        s.total_ns += ns;
-                        s.max_ns = s.max_ns.max(ns);
-                    }
-                    None => stats.push(ZoneStat {
-                        name,
-                        zones: 1,
-                        total_ns: ns,
-                        max_ns: ns,
-                    }),
-                }
+                frame_zones[k] = (*name, ns);
             }
+            accumulate_frame_zones(stats, &frame_zones[..zones]);
+            self.zone_frames += 1;
         }
         Some(gpu_time)
     }
@@ -1088,7 +1187,7 @@ impl FrameLoop {
         }
         if self.zone_stats.is_some() {
             let slot = &mut self.slots[ctx.slot];
-            if slot.timed && (slot.stat_zones as usize) < MAX_GPU_ZONES {
+            if slot.timed && slot.stat_collect && (slot.stat_zones as usize) < MAX_GPU_ZONES {
                 let q = QUERIES_PER_SLOT * ctx.slot as u32 + 2 + 2 * slot.stat_zones;
                 slot.stat_names[slot.stat_zones as usize] = name;
                 slot.stat_zones += 1;
@@ -1124,6 +1223,18 @@ impl FrameLoop {
         #[cfg(feature = "tracy")]
         let on = on && self.tracy.is_none();
         self.zone_stats = (on && !self.query_pool.is_null()).then(Vec::new);
+        self.zone_collecting = on;
+        self.zone_frames = 0;
+        for slot in &mut self.slots {
+            slot.stat_collect = false;
+        }
+    }
+
+    /// Controls whether newly begun frames record and accumulate GPU zones into
+    /// [`Self::zone_stats`]. Already-submitted frames keep the state they were begun with,
+    /// so in-flight measured frames finish draining without post-capture frames leaking in.
+    pub fn set_zone_stats_collecting(&mut self, collecting: bool) {
+        self.zone_collecting = collecting;
     }
 
     /// The zones' GPU times so far, in the order their names first appeared.
@@ -1131,10 +1242,21 @@ impl FrameLoop {
         self.zone_stats.as_deref().unwrap_or(&[])
     }
 
-    /// Forgets the zones' times kept so far (at the start of what is measured).
+    /// Number of completed frames accumulated into [`Self::zone_stats`] since the last
+    /// [`Self::reset_zone_stats`] or [`Self::set_zone_stats`].
+    pub fn zone_frames(&self) -> u64 {
+        self.zone_frames
+    }
+
+    /// Forgets the zones' times kept so far (at the start of what is measured) and marks
+    /// any already-in-flight frames as excluded so pre-window frames cannot leak in.
     pub fn reset_zone_stats(&mut self) {
         if let Some(stats) = &mut self.zone_stats {
             stats.clear();
+        }
+        self.zone_frames = 0;
+        for slot in &mut self.slots {
+            slot.stat_collect = false;
         }
     }
 
@@ -1284,6 +1406,9 @@ impl FrameLoop {
             old_raw,
             self.counters.swapchains + 1,
             srgb_only,
+            self.min_images,
+            self.present_mode_override,
+            self.frames_ahead_hint,
         );
         if let Some(swapchain) = old {
             // Frames and presents may still use the old one: see reap(). Its presents
@@ -1306,6 +1431,7 @@ impl FrameLoop {
         self.stale = false;
         self.present_id = 0;
         self.known_presented.set(0);
+        self.wait_wall.set(WallWaitEstimator::default());
         if let Some(sc) = &self.swapchain {
             self.counters.swapchains += 1;
             self.drawn_frame = 0;
@@ -1457,6 +1583,38 @@ impl Drop for FrameLoop {
     }
 }
 
+/// Merges one completed frame's recorded zones into `stats`, summing repeated zones of
+/// the same name within the frame before updating `max_ns` so `max_ns` is the longest
+/// single-frame total (consistent with per-frame `mean_ms = total_ns / zone_frames`).
+fn accumulate_frame_zones(stats: &mut Vec<ZoneStat>, frame_zones: &[(&'static str, u64)]) {
+    let mut merged: [(&'static str, u64, u64); MAX_GPU_ZONES] = [("", 0, 0); MAX_GPU_ZONES];
+    let mut count = 0usize;
+    for &(name, ns) in frame_zones {
+        if let Some(entry) = merged[..count].iter_mut().find(|e| e.0 == name) {
+            entry.1 += 1;
+            entry.2 += ns;
+        } else if count < MAX_GPU_ZONES {
+            merged[count] = (name, 1, ns);
+            count += 1;
+        }
+    }
+    for &(name, zones, frame_ns) in &merged[..count] {
+        match stats.iter_mut().find(|s| s.name == name) {
+            Some(s) => {
+                s.zones += zones;
+                s.total_ns += frame_ns;
+                s.max_ns = s.max_ns.max(frame_ns);
+            }
+            None => stats.push(ZoneStat {
+                name,
+                zones,
+                total_ns: frame_ns,
+                max_ns: frame_ns,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1469,5 +1627,64 @@ mod tests {
         let top = (1u64 << 36) - 1;
         assert_eq!(elapsed_ticks(top - 1, 3, 36), 5);
         assert_eq!(elapsed_ticks(7, 9, 36), 2);
+    }
+
+    #[test]
+    fn frame_zone_accumulation_keeps_per_frame_mean_at_most_max() {
+        let mut stats = Vec::new();
+        // Frame 1: draw_terrain runs twice (1.0 ms + 1.2 ms = 2.2 ms), window pass once.
+        accumulate_frame_zones(
+            &mut stats,
+            &[
+                ("window pass", 3_000_000),
+                ("draw_terrain", 1_000_000),
+                ("draw_terrain", 1_200_000),
+            ],
+        );
+        // Frame 2: draw_terrain runs twice (0.8 ms + 0.9 ms = 1.7 ms), window pass once.
+        accumulate_frame_zones(
+            &mut stats,
+            &[
+                ("window pass", 2_000_000),
+                ("draw_terrain", 800_000),
+                ("draw_terrain", 900_000),
+            ],
+        );
+        let frames = 2u64;
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].name, "window pass");
+        assert_eq!(stats[0].zones, 2);
+        assert_eq!(stats[0].total_ns, 5_000_000);
+        assert_eq!(stats[0].max_ns, 3_000_000);
+        assert!(stats[0].total_ns / frames <= stats[0].max_ns);
+
+        assert_eq!(stats[1].name, "draw_terrain");
+        assert_eq!(stats[1].zones, 4);
+        assert_eq!(stats[1].total_ns, 3_900_000);
+        assert_eq!(stats[1].max_ns, 2_200_000);
+        assert!(stats[1].total_ns / frames <= stats[1].max_ns);
+    }
+
+    #[test]
+    fn wait_wall_ignores_isolated_spikes_and_tracks_sustained_floor() {
+        let us = Duration::from_micros;
+        let ms = Duration::from_millis;
+        let mut est = WallWaitEstimator::default();
+        assert_eq!(est.estimate(), Duration::ZERO);
+        // Discrete GPU at 130 us with an isolated 1.5 ms PRIME spike stays at 130 us.
+        est.record(us(130));
+        est.record(us(135));
+        est.record(us(130));
+        est.record(us(1500));
+        assert_eq!(est.estimate(), us(130));
+        // Sustained 4.3 ms iGPU/compositor floor raises the estimate once the window fills.
+        est.record(ms(4));
+        est.record(ms(5));
+        est.record(ms(4));
+        est.record(ms(4));
+        assert_eq!(est.estimate(), ms(4));
+        // A lighter frame drops the estimate immediately.
+        est.record(ms(2));
+        assert_eq!(est.estimate(), ms(2));
     }
 }

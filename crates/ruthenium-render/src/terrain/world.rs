@@ -36,7 +36,7 @@ use ruthenium_gpu::{
     BufferPool, CULL_PUSH_BYTES, DRAW_COMMAND_BYTES, Error, FrameData, Gpu, ImageRegion,
     MAX_INDIRECT_DRAWS, Occlusion, Pass, PoolConfig, PoolError, PoolStats, RangeHandle,
     Reservation, ReservationState, StagingWriter, TextureDesc, TextureId, TextureTable,
-    UploadError, UploadRing, UploadTicket, Urgency, Users, vk,
+    UploadError, UploadPhase, UploadRing, UploadTicket, Urgency, Users, vk,
 };
 use ruthenium_shaders::interface::{CULL_BOX, SECTION, WORLD, WORLD_MATRIX};
 use ruthenium_sim::environment::Environment;
@@ -963,6 +963,18 @@ fn work(
     }
 }
 
+/// Maximum frames a discretionary (non-urgent) finished mesh or translucent re-sort may
+/// be deferred by the per-frame intake budget before it is admitted unconditionally.
+const MAX_INTAKE_DEFERRAL: u8 = 2;
+/// Per-frame discretionary `Stage::Waiting` mesh intake caps during steady gameplay so
+/// multi-worker completion bursts spread smoothly across frames instead of spiking lows.
+const DISCRETIONARY_MESH_CAP: usize = 4;
+const DISCRETIONARY_DIRECT_BYTES: u64 = 192 << 10;
+const DISCRETIONARY_STAGE_BYTES: u64 = 512 << 10;
+/// Per-frame discretionary translucent re-sort placement caps during steady gameplay.
+const DISCRETIONARY_SORT_CAP: usize = 4;
+const DISCRETIONARY_SORT_BYTES: u64 = 64 << 10;
+
 /// Where a result is between its worker and the screen.
 enum Stage {
     /// It has no slice of staging yet.
@@ -1000,12 +1012,14 @@ struct Pending {
     animated: u128,
     connectivity: Connectivity,
     since: Instant,
+    deferred_frames: u8,
     stage: Stage,
 }
 
 /// A new order of a mesh's translucent quads between its worker and the screen.
 struct PendingSort {
     sorted: Sorted,
+    deferred_frames: u8,
     /// Its range and optional upload ticket (`None` when written directly into a
     /// unified-memory pool page), once it has them.
     placed: Option<(RangeHandle, Option<UploadTicket>)>,
@@ -1185,6 +1199,9 @@ pub(crate) struct WorldRenderer {
     last_animated_mask: u128,
     /// Whether terrain has drawn at least once since creation/clear/reload.
     has_drawn_terrain: bool,
+    /// Latches once the initial join/reload mesh queue drains so discretionary streaming
+    /// budgets only engage during steady gameplay and never slow initial world loads.
+    initial_load_done: bool,
     lightmap: Option<TextureId>,
     lightmap_inputs: LightmapInputs,
     /// CPU copy of the 16×16 lightmap texels as packed `0x00BB_GGRR` (indexed by `(sky << 4) | block`)
@@ -1287,6 +1304,10 @@ pub(crate) struct WorldRenderer {
     environment: Option<Arc<Environment>>,
     biomes: Arc<BiomeTints>,
     stats: WorldStats,
+    /// Monotonic bytes written directly to coherent unified-memory pages (bypassing UploadRing).
+    direct_upload_bytes: u64,
+    /// Monotonic count of `visible_cache` invalidations (full rebuilds, clears, or draw-cache resets).
+    visibility_invalidations: u64,
     /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
     hurt_colour: u32,
     warned_dropped: bool,
@@ -1561,16 +1582,16 @@ impl WorldRenderer {
         let indices = pool
             .alloc(INDEX_BYTES, VERTEX_BYTES as u64)
             .map_err(|e| Error::Unsupported(format!("no room for the quad indices: {e:?}")))?;
-        let indices_ready = if pool.is_direct()
+        let (indices_ready, initial_direct_bytes) = if pool.is_direct()
             && let Some(range) = pool.resolve(indices)
             && !range.mapped.is_null()
         {
             let data = quad_indices();
             // SAFETY: freshly allocated range in a coherent mapped pool page; no GPU work reads it yet.
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), range.mapped, data.len()) };
-            true
+            (true, data.len() as u64)
         } else {
-            false
+            (false, 0)
         };
         Ok(WorldRenderer {
             atlas,
@@ -1584,6 +1605,7 @@ impl WorldRenderer {
             visible_animated: 0,
             last_animated_mask: 0,
             has_drawn_terrain: false,
+            initial_load_done: false,
             lightmap: None,
             lightmap_inputs: LightmapInputs::default(),
             lightmap_rgb: lightmap_rgb_from(&LightmapInputs::default().texels()),
@@ -1669,6 +1691,8 @@ impl WorldRenderer {
             environment: None,
             biomes: Arc::new(BiomeTints::default()),
             stats: WorldStats::default(),
+            direct_upload_bytes: initial_direct_bytes,
+            visibility_invalidations: 0,
             hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
             warned_envelope: false,
@@ -1702,6 +1726,7 @@ impl WorldRenderer {
         self.visible_animated = 0;
         self.last_animated_mask = 0;
         self.has_drawn_terrain = false;
+        self.initial_load_done = false;
         self.table = assets.table;
         self.colour_maps = assets.colour_maps;
         // The biomes' colours are worked out again from the new maps.
@@ -1780,6 +1805,18 @@ impl WorldRenderer {
         self.latencies[series].push(since, frame);
     }
 
+    /// Lightweight monotonic counters for per-frame slow-frame diagnostics:
+    /// `(meshes_accepted, direct_upload_bytes, visibility_invalidations, translucent_resorts, pool_pages_added)`.
+    pub fn diagnostic_counters(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.stats.installed,
+            self.direct_upload_bytes,
+            self.visibility_invalidations,
+            self.stats.sorts,
+            u64::from(self.pool.stats().pages_added) + u64::from(self.sort_pool.stats().pages_added),
+        )
+    }
+
     pub fn stats(&self) -> WorldStats {
         let (sections, meshed, dirty) = self.tracker.counts();
         WorldStats {
@@ -1817,10 +1854,13 @@ impl WorldRenderer {
         }
         self.drawn = None;
         self.tested = None;
-        self.visible_cache = None;
+        if self.visible_cache.take().is_some() {
+            self.visibility_invalidations += 1;
+        }
         self.visible_animated = 0;
         self.last_animated_mask = 0;
         self.has_drawn_terrain = false;
+        self.initial_load_done = false;
         self.block_entities.clear();
         self.block_entities_revision = u64::MAX;
         for p in self.pending.drain(..) {
@@ -2061,6 +2101,7 @@ impl WorldRenderer {
                     if sorted.session == self.session {
                         self.sorted.push(PendingSort {
                             sorted,
+                            deferred_frames: 0,
                             placed: None,
                         });
                     }
@@ -2118,27 +2159,74 @@ impl WorldRenderer {
                 animated: done.mesh.animated,
                 connectivity: done.mesh.connectivity,
                 since: Instant::now(),
+                deferred_frames: 0,
                 stage: Stage::Waiting(bytes),
             });
         }
 
-        // Advance urgent player edits ahead of ordinary streaming entries so edits
-        // claim staging/pool capacity first.
-        for pass_urgent in [true, false] {
+        let budget_active = self.initial_load_done && uploads.phase() == UploadPhase::Gameplay;
+        let byte_cap = if self.pool.is_direct() {
+            DISCRETIONARY_DIRECT_BYTES
+        } else {
+            DISCRETIONARY_STAGE_BYTES
+        };
+        let mut disc_count = 0usize;
+        let mut disc_bytes = 0u64;
+        // Advance urgent player edits ahead of newly visible sections, then background
+        // re-meshes. During steady gameplay, spread discretionary `Stage::Waiting` bursts
+        // across frames while always admitting urgent edits, overdue entries, and >= 1 mesh.
+        for tier in 0..3u8 {
             let mut i = 0;
             while i < self.pending.len() {
-                if self.pending[i].urgent != pass_urgent {
+                let p = &self.pending[i];
+                let entry_tier = if p.urgent {
+                    0
+                } else if p.first || p.deferred_frames >= MAX_INTAKE_DEFERRAL {
+                    1
+                } else {
+                    2
+                };
+                if entry_tier != tier {
                     i += 1;
                     continue;
                 }
+                let is_waiting = matches!(p.stage, Stage::Waiting(_));
+                if budget_active
+                    && !p.urgent
+                    && is_waiting
+                    && p.deferred_frames < MAX_INTAKE_DEFERRAL
+                    && disc_count > 0
+                    && (disc_count >= DISCRETIONARY_MESH_CAP
+                        || disc_bytes.saturating_add(p.bytes) > byte_cap)
+                {
+                    self.pending[i].deferred_frames =
+                        self.pending[i].deferred_frames.saturating_add(1);
+                    i += 1;
+                    continue;
+                }
+                let bytes = p.bytes;
+                let urgent = p.urgent;
                 if self.advance(i, uploads) {
+                    if !urgent && is_waiting && !matches!(self.pending[i].stage, Stage::Waiting(_))
+                    {
+                        disc_count += 1;
+                        disc_bytes = disc_bytes.saturating_add(bytes);
+                    }
                     i += 1;
                 } else {
                     self.pending.swap_remove(i);
                 }
             }
         }
-        self.place_sorts(uploads);
+        self.place_sorts(uploads, budget_active);
+        if !self.initial_load_done
+            && self.has_drawn_terrain
+            && self.tracker.counts().2 == 0
+            && self.workers.jobs_out() == 0
+            && self.pending.is_empty()
+        {
+            self.initial_load_done = true;
+        }
 
         let limit = self.workers.thread_count() * JOBS_PER_WORKER;
         loop {
@@ -2210,8 +2298,11 @@ impl WorldRenderer {
     }
 
     /// Gives every new order that has none a range of its own and records the copy into
-    /// it: into this frame, so that the frame may draw with it.
-    fn place_sorts(&mut self, uploads: &mut UploadRing) {
+    /// it: into this frame, so that the frame may draw with it. During steady gameplay,
+    /// spreads discretionary re-sort bursts across frames with a bounded deferral cap.
+    fn place_sorts(&mut self, uploads: &mut UploadRing, budget_active: bool) {
+        let mut placed_count = 0usize;
+        let mut placed_bytes = 0u64;
         let mut i = 0;
         while i < self.sorted.len() {
             if self.sorted[i].placed.is_some() {
@@ -2224,6 +2315,17 @@ impl WorldRenderer {
                 continue;
             }
             let bytes = self.sorted[i].sorted.indices.len() as u64;
+            if budget_active
+                && self.sorted[i].deferred_frames < MAX_INTAKE_DEFERRAL
+                && placed_count > 0
+                && (placed_count >= DISCRETIONARY_SORT_CAP
+                    || placed_bytes.saturating_add(bytes) > DISCRETIONARY_SORT_BYTES)
+            {
+                self.sorted[i].deferred_frames =
+                    self.sorted[i].deferred_frames.saturating_add(1);
+                i += 1;
+                continue;
+            }
             let placed = match self.sort_pool.alloc(bytes, 16) {
                 Ok(handle) => {
                     let range = self.sort_pool.resolve(handle).expect("just allocated");
@@ -2233,6 +2335,7 @@ impl WorldRenderer {
                         unsafe {
                             std::ptr::copy_nonoverlapping(data.as_ptr(), range.mapped, data.len())
                         };
+                        self.direct_upload_bytes += data.len() as u64;
                         Ok((handle, None))
                     } else {
                         match uploads.upload_buffer_with(
@@ -2256,6 +2359,8 @@ impl WorldRenderer {
                     let s = &mut self.sorted[i];
                     s.placed = Some(placed);
                     s.sorted.indices = Vec::new();
+                    placed_count += 1;
+                    placed_bytes = placed_bytes.saturating_add(bytes);
                     i += 1;
                 }
                 // No room this frame: the next one asks again.
@@ -2330,6 +2435,7 @@ impl WorldRenderer {
                     unsafe {
                         std::ptr::copy_nonoverlapping(bytes.as_ptr(), range.mapped, bytes.len())
                     };
+                    self.direct_upload_bytes += bytes.len() as u64;
                     self.pending[p].stage = Stage::Ready(handle);
                     return true;
                 }
@@ -2926,6 +3032,11 @@ impl WorldRenderer {
             && self.lightmap.is_some_and(|l| textures.is_ready(l))
     }
 
+    /// Whether the initial world mesh queue has drained at least once since join/reload.
+    pub fn initial_load_done(&self) -> bool {
+        self.initial_load_done
+    }
+
     /// How far the atlas has got on its way to the GPU, 0 to 1.
     pub fn atlas_progress(&self, textures: &TextureTable) -> f32 {
         if textures.is_ready(self.atlas) {
@@ -3038,8 +3149,10 @@ impl WorldRenderer {
                 }
             }
             if first_changed {
-                if let Some(c) = &mut self.visible_cache {
-                    c.draws_cached = None;
+                if let Some(c) = &mut self.visible_cache
+                    && c.draws_cached.take().is_some()
+                {
+                    self.visibility_invalidations += 1;
                 }
                 let mut mask = 0u128;
                 for v in &self.visible {
@@ -3054,6 +3167,7 @@ impl WorldRenderer {
             self.visible.clear();
             self.visible_raw.clear();
             self.visible_cache = None;
+            self.visibility_invalidations += 1;
             let mut visible_animated = 0u128;
             let mut any_fading = false;
             let now = Instant::now();

@@ -577,6 +577,134 @@ impl Pass<'_> {
         }
     }
 
+    /// Ends the colour+depth pass, synchronises storage writes from occlusion-box
+    /// fragments, runs `pipeline` (an attachment-less `Depth::NoAttachments`
+    /// rasterizer-discard `POINT_LIST` pipeline such as `CullWrite`) inside a zero-
+    /// attachment dynamic rendering pass without loading/storing colour or depth
+    /// targets, synchronises the written indirect draw commands, and resumes the
+    /// colour+depth pass with its existing contents intact.
+    ///
+    /// # Safety
+    /// The pass is being recorded, `pipeline` is a `Depth::NoAttachments` pipeline whose
+    /// push constants match `push`, and all buffers it accesses remain valid for this frame.
+    ///
+    /// # Panics
+    /// If the pass has no depth attachment, does not keep its depths, or `pipeline` is
+    /// not a `Depth::NoAttachments` pipeline.
+    pub unsafe fn run_cull_write(&mut self, pipeline: usize, push: &[u8], vertices: u32) {
+        let (_, depth_view) = self.depth_image.expect("a pass with a depth attachment");
+        assert!(self.keep_depth, "the pass keeps its depths");
+        assert!(
+            self.pipelines.is_no_attachments(pipeline),
+            "cull write pipeline must use Depth::NoAttachments"
+        );
+        assert!(
+            push.len() <= crate::pipeline::PUSH_CONSTANT_BYTES as usize,
+            "push constants {} bytes, limit {}",
+            push.len(),
+            crate::pipeline::PUSH_CONSTANT_BYTES
+        );
+        let gpu = self.gpu;
+        let cmd = self.ctx.cmd;
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.colour)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let depth_attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: self.extent,
+        };
+        let resume_rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&attachments)
+            .depth_attachment(&depth_attachment);
+        let one = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+        };
+        let cull_rendering = vk::RenderingInfo::default()
+            .render_area(one)
+            .layer_count(1);
+        let one_viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.extent.width as f32,
+            height: self.extent.height as f32,
+            min_depth: self.depth_range.0,
+            max_depth: self.depth_range.1,
+        };
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        // 1. Box fragments' SSBO writes -> CullWrite vertex shader SSBO reads.
+        let boxes_to_write = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::FRAGMENT_SHADER)
+            .src_access_mask(A::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(S::VERTEX_SHADER)
+            .dst_access_mask(A::SHADER_STORAGE_READ)];
+        // 2. CullWrite vertex shader SSBO writes -> indirect draw command & vertex reads.
+        let write_to_draw = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::VERTEX_SHADER)
+            .src_access_mask(A::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(S::DRAW_INDIRECT | S::VERTEX_SHADER)
+            .dst_access_mask(A::INDIRECT_COMMAND_READ | A::SHADER_STORAGE_READ)];
+        let raw_pipeline = self.pipelines.get(pipeline);
+        // SAFETY: inside the pass this value began; ends it, runs the attachment-less
+        // rasterizer-discard draw between tight SSBO barriers, and resumes the pass on
+        // the same attachments in the layouts it left them in.
+        unsafe {
+            gpu.cmd_end_rendering(cmd);
+            gpu.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&boxes_to_write),
+            );
+            gpu.cmd_begin_rendering(cmd, &cull_rendering);
+            gpu.device.cmd_set_viewport(cmd, 0, &[one_viewport]);
+            gpu.device.cmd_set_scissor(cmd, 0, &[one]);
+            gpu.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, raw_pipeline);
+            if !push.is_empty() {
+                gpu.device.cmd_push_constants(
+                    cmd,
+                    self.layout,
+                    crate::pipeline::PUSH_CONSTANT_STAGES,
+                    0,
+                    push,
+                );
+            }
+            gpu.device.cmd_draw(cmd, vertices, 1, 0, 0);
+            gpu.cmd_end_rendering(cmd);
+            gpu.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().memory_barriers(&write_to_draw),
+            );
+            gpu.cmd_begin_rendering(cmd, &resume_rendering);
+            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            gpu.device.cmd_set_scissor(cmd, 0, &[self.scissor]);
+        }
+        self.bound = None;
+        self.bound_vertex = None;
+        self.bound_instance = None;
+        self.bound_index = None;
+    }
+
     /// Lets what the draws so far wrote into buffers settle, so that the draws after
     /// this may read it: what the boxes' fragments wrote of their sections, for the
     /// vertices that write it into draw commands, and what those wrote, for the draws

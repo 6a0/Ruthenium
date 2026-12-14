@@ -28,9 +28,6 @@ pub static CULL_BOX_FRAG: Spirv = crate::spirv!("cull_box.frag");
 /// `glsl/cull_box.vert`
 pub static CULL_BOX_VERT: Spirv = crate::spirv!("cull_box.vert");
 
-/// `glsl/cull_write.frag`
-pub static CULL_WRITE_FRAG: Spirv = crate::spirv!("cull_write.frag");
-
 /// `glsl/cull_write.vert`
 pub static CULL_WRITE_VERT: Spirv = crate::spirv!("cull_write.vert");
 
@@ -160,6 +157,9 @@ pub static PARTICLE_FRAG: Spirv = crate::spirv!("particle.frag");
 /// `glsl/particle.vert`
 pub static PARTICLE_VERT: Spirv = crate::spirv!("particle.vert");
 
+/// `glsl/particle_solid.frag`
+pub static PARTICLE_SOLID_FRAG: Spirv = crate::spirv!("particle_solid.frag");
+
 /// `glsl/post.frag`
 pub static POST_FRAG: Spirv = crate::spirv!("post.frag");
 
@@ -259,6 +259,15 @@ pub static VIGNETTE_FRAG: Spirv = crate::spirv!("vignette.frag");
 /// `glsl/vignette.vert`
 pub static VIGNETTE_VERT: Spirv = crate::spirv!("vignette.vert");
 
+/// `glsl/vignette_gray.frag`
+pub static VIGNETTE_GRAY_FRAG: Spirv = crate::spirv!("vignette_gray.frag");
+
+/// `glsl/water_overlay.frag`
+pub static WATER_OVERLAY_FRAG: Spirv = crate::spirv!("water_overlay.frag");
+
+/// `glsl/water_overlay.vert`
+pub static WATER_OVERLAY_VERT: Spirv = crate::spirv!("water_overlay.vert");
+
 /// `glsl/weather.frag`
 pub static WEATHER_FRAG: Spirv = crate::spirv!("weather.frag");
 
@@ -275,7 +284,6 @@ pub static ALL: &[&Spirv] = &[
     &CRACK_VERT,
     &CULL_BOX_FRAG,
     &CULL_BOX_VERT,
-    &CULL_WRITE_FRAG,
     &CULL_WRITE_VERT,
     &GUI_FRAG,
     &GUI_VERT,
@@ -319,6 +327,7 @@ pub static ALL: &[&Spirv] = &[
     &OVERLAY_VERT,
     &PARTICLE_FRAG,
     &PARTICLE_VERT,
+    &PARTICLE_SOLID_FRAG,
     &POST_FRAG,
     &SHADOW_FRAG,
     &SHADOW_VERT,
@@ -351,6 +360,9 @@ pub static ALL: &[&Spirv] = &[
     &TEXT_VERT,
     &VIGNETTE_FRAG,
     &VIGNETTE_VERT,
+    &VIGNETTE_GRAY_FRAG,
+    &WATER_OVERLAY_FRAG,
+    &WATER_OVERLAY_VERT,
     &WEATHER_FRAG,
     &WEATHER_VERT,
 ];
