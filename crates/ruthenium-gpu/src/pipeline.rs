@@ -126,8 +126,13 @@ pub fn interface_hash(descs: &[GraphicsDesc], textures: &TextureTable) -> u64 {
             Some(v) => {
                 h.u32(v.stride)
                     .u32(v.attributes.len() as u32)
-                    .u32(u32::from(v.per_instance));
+                    .u32(u32::from(v.per_instance))
+                    .u32(v.instance_stride)
+                    .u32(v.instance_attributes.len() as u32);
                 for a in v.attributes {
+                    h.u32(a.offset).u32(a.format.as_raw() as u32);
+                }
+                for a in v.instance_attributes {
                     h.u32(a.offset).u32(a.format.as_raw() as u32);
                 }
                 &mut h
@@ -416,6 +421,10 @@ pub struct VertexInput {
     pub stride: u32,
     pub attributes: &'static [VertexAttribute],
     pub per_instance: bool,
+    /// Optional second vertex buffer binding (binding 1, `VK_VERTEX_INPUT_RATE_INSTANCE`)
+    /// carrying per-instance attributes at locations `attributes.len()..`.
+    pub instance_stride: u32,
+    pub instance_attributes: &'static [VertexAttribute],
 }
 
 /// One graphics pipeline of the closed set: what differs between pipelines. Everything
@@ -830,7 +839,7 @@ impl Pipelines {
             let widest = self
                 .descs
                 .iter()
-                .filter_map(|d| d.vertex_input.map(|v| v.stride))
+                .filter_map(|d| d.vertex_input.map(|v| v.stride.max(v.instance_stride)))
                 .max();
             if let Some(stride) = widest {
                 warm_up.vertices = Some(Buffer::new(
@@ -922,7 +931,7 @@ impl Pipelines {
                 d.cmd_set_scissor(cmd, 0, &[area]);
                 d.cmd_push_constants(cmd, layout, PUSH_CONSTANT_STAGES, 0, &push);
                 if let Some(vertices) = &warm_up.vertices {
-                    d.cmd_bind_vertex_buffers(cmd, 0, &[vertices.raw], &[0]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[vertices.raw, vertices.raw], &[0, 0]);
                 }
                 for (i, (&p, desc)) in self.pipelines.iter().zip(&self.descs).enumerate() {
                     if p != vk::Pipeline::null()
@@ -1023,31 +1032,53 @@ fn build_one(
             .module(fs)
             .name(c"main"),
     ];
-    let bindings = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(d.vertex_input.map_or(0, |v| v.stride))
-        .input_rate(if d.vertex_input.is_some_and(|v| v.per_instance) {
-            vk::VertexInputRate::INSTANCE
-        } else {
-            vk::VertexInputRate::VERTEX
-        })];
-    let attributes: Vec<vk::VertexInputAttributeDescription> = d
-        .vertex_input
-        .iter()
-        .flat_map(|v| v.attributes.iter().enumerate())
-        .map(|(location, a)| {
-            vk::VertexInputAttributeDescription::default()
-                .location(location as u32)
+    let mut bindings = Vec::new();
+    let mut attributes = Vec::new();
+    if let Some(v) = d.vertex_input {
+        bindings.push(
+            vk::VertexInputBindingDescription::default()
                 .binding(0)
-                .format(a.format)
-                .offset(a.offset)
-        })
-        .collect();
-    let vertex_input = match d.vertex_input {
-        Some(_) => vk::PipelineVertexInputStateCreateInfo::default()
+                .stride(v.stride)
+                .input_rate(if v.per_instance {
+                    vk::VertexInputRate::INSTANCE
+                } else {
+                    vk::VertexInputRate::VERTEX
+                }),
+        );
+        for (location, a) in v.attributes.iter().enumerate() {
+            attributes.push(
+                vk::VertexInputAttributeDescription::default()
+                    .location(location as u32)
+                    .binding(0)
+                    .format(a.format)
+                    .offset(a.offset),
+            );
+        }
+        if !v.instance_attributes.is_empty() {
+            bindings.push(
+                vk::VertexInputBindingDescription::default()
+                    .binding(1)
+                    .stride(v.instance_stride)
+                    .input_rate(vk::VertexInputRate::INSTANCE),
+            );
+            let base_loc = v.attributes.len() as u32;
+            for (i, a) in v.instance_attributes.iter().enumerate() {
+                attributes.push(
+                    vk::VertexInputAttributeDescription::default()
+                        .location(base_loc + i as u32)
+                        .binding(1)
+                        .format(a.format)
+                        .offset(a.offset),
+                );
+            }
+        }
+    }
+    let vertex_input = if !bindings.is_empty() {
+        vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attributes),
-        None => vk::PipelineVertexInputStateCreateInfo::default(),
+            .vertex_attribute_descriptions(&attributes)
+    } else {
+        vk::PipelineVertexInputStateCreateInfo::default()
     };
     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(d.topology);
     let viewport = vk::PipelineViewportStateCreateInfo::default()

@@ -2280,52 +2280,54 @@ impl BlockEntityRenderer {
         }
 
         // Base texture path (with mob-specific state variants).
-        let tex_path: String = match (spec.key, &mob.extra) {
+        let tex_path: std::borrow::Cow<'static, str> = match (spec.key, &mob.extra) {
             ("minecraft:horse", MobExtra::Horse { coat, .. }) => {
-                horse_coat_texture(*coat, e.baby).to_owned()
+                std::borrow::Cow::Borrowed(horse_coat_texture(*coat, e.baby))
             }
             ("minecraft:llama" | "minecraft:trader_llama", MobExtra::Chested { variant, .. }) => {
-                llama_texture(*variant, e.baby).to_owned()
+                std::borrow::Cow::Borrowed(llama_texture(*variant, e.baby))
             }
             ("minecraft:ghast", MobExtra::Ghast { charging: true }) => {
-                "ghast/ghast_shooting".to_owned()
+                std::borrow::Cow::Borrowed("ghast/ghast_shooting")
             }
             ("minecraft:vex", MobExtra::Vex { charging: true }) => {
-                "illager/vex_charging".to_owned()
+                std::borrow::Cow::Borrowed("illager/vex_charging")
             }
-            ("minecraft:strider", MobExtra::Strider { cold: true }) => if e.baby {
-                "strider/strider_cold_baby"
-            } else {
-                "strider/strider_cold"
-            }
-            .to_owned(),
+            ("minecraft:strider", MobExtra::Strider { cold: true }) => std::borrow::Cow::Borrowed(
+                if e.baby {
+                    "strider/strider_cold_baby"
+                } else {
+                    "strider/strider_cold"
+                },
+            ),
             ("minecraft:wither", MobExtra::Wither { invuln, .. })
                 if *invuln > 0 && (*invuln > 80 || (*invuln / 5) % 2 != 1) =>
             {
-                "wither/wither_invulnerable".to_owned()
+                std::borrow::Cow::Borrowed("wither/wither_invulnerable")
             }
-            ("minecraft:mooshroom", MobExtra::Mooshroom { brown: true }) => if e.baby {
-                "cow/mooshroom_brown_baby"
-            } else {
-                "cow/mooshroom_brown"
+            ("minecraft:mooshroom", MobExtra::Mooshroom { brown: true }) => {
+                std::borrow::Cow::Borrowed(if e.baby {
+                    "cow/mooshroom_brown_baby"
+                } else {
+                    "cow/mooshroom_brown"
+                })
             }
-            .to_owned(),
-            ("minecraft:wolf", MobExtra::Wolf { angry, tame, .. }) => match (*angry, *tame, e.baby)
-            {
-                (true, _, false) => "wolf/wolf_angry",
-                (true, _, true) => "wolf/wolf_angry_baby",
-                (false, true, false) => "wolf/wolf_tame",
-                (false, true, true) => "wolf/wolf_tame_baby",
-                (false, false, false) => "wolf/wolf",
-                (false, false, true) => "wolf/wolf_baby",
+            ("minecraft:wolf", MobExtra::Wolf { angry, tame, .. }) => {
+                std::borrow::Cow::Borrowed(match (*angry, *tame, e.baby) {
+                    (true, _, false) => "wolf/wolf_angry",
+                    (true, _, true) => "wolf/wolf_angry_baby",
+                    (false, true, false) => "wolf/wolf_tame",
+                    (false, true, true) => "wolf/wolf_tame_baby",
+                    (false, false, false) => "wolf/wolf",
+                    (false, false, true) => "wolf/wolf_baby",
+                })
             }
-            .to_owned(),
             (
                 "minecraft:bee",
                 MobExtra::Bee {
                     angry, has_nectar, ..
                 },
-            ) => match (*angry, *has_nectar, e.baby) {
+            ) => std::borrow::Cow::Borrowed(match (*angry, *has_nectar, e.baby) {
                 (true, true, false) => "bee/bee_angry_nectar",
                 (true, true, true) => "bee/bee_angry_nectar_baby",
                 (true, false, false) => "bee/bee_angry",
@@ -2334,26 +2336,24 @@ impl BlockEntityRenderer {
                 (false, true, true) => "bee/bee_nectar_baby",
                 (false, false, false) => "bee/bee",
                 (false, false, true) => "bee/bee_baby",
-            }
-            .to_owned(),
+            }),
             (
                 "minecraft:shulker",
                 MobExtra::Shulker {
                     colour: Some(c), ..
                 },
-            ) => {
-                format!("shulker/shulker_{}", DYES[usize::from(*c).min(15)])
-            }
+            ) => std::borrow::Cow::Owned(format!(
+                "shulker/shulker_{}",
+                DYES[usize::from(*c).min(15)]
+            )),
             ("minecraft:copper_golem", MobExtra::CopperGolem { weather, .. }) => {
-                copper_golem_body_texture(*weather).to_owned()
+                std::borrow::Cow::Borrowed(copper_golem_body_texture(*weather))
             }
-            _ => {
-                if e.baby {
-                    spec.baby_texture.unwrap_or(spec.adult_texture).to_owned()
-                } else {
-                    spec.adult_texture.to_owned()
-                }
-            }
+            _ => std::borrow::Cow::Borrowed(if e.baby {
+                spec.baby_texture.unwrap_or(spec.adult_texture)
+            } else {
+                spec.adult_texture
+            }),
         };
 
         let base_tex = self.mob_texture(&tex_path, textures)?;

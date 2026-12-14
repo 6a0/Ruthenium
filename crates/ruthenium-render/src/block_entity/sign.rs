@@ -316,7 +316,7 @@ pub(crate) fn records(
         put("size", &[slot.width | slot.height << 16]);
         let colour = super::renderer::record_colour(q.colour) & 0x00FF_FFFF;
         put("colour", &[colour | u32::from(q.alpha) << 24]);
-        put("texture", &[slot.page as u32]);
+        put("sign", &[slot.page as u32]);
         put("around", &[q.around.to_bits()]);
         out.push(r);
     }
@@ -1058,12 +1058,12 @@ mod tests {
         }
         assert_eq!(
             r[0][7..],
-            [0, 5 | 8 << 16, 0xFF56_3412, 0, 0, 8.0f32.to_bits()]
+            [8.0f32.to_bits(), 0, 5 | 8 << 16, 0xFF56_3412, 0]
         );
         // The next picture is to the right of the first, then under it.
         let next = |pages: &mut GlyphPages, c| {
             let ink = Ink::Char(c);
-            records(&[TextQuad { ink, ..q }], pages, &f, false).0[0][7]
+            records(&[TextQuad { ink, ..q }], pages, &f, false).0[0][8]
         };
         assert_eq!(next(&mut pages, 'b'), 6);
         for c in (0x100..0x100 + 83).filter_map(char::from_u32) {

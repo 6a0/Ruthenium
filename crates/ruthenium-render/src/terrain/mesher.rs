@@ -46,6 +46,16 @@ pub(crate) const STEPS: [[i32; 3]; 6] = [
 ];
 
 const HALO: usize = HALO_SIDE * HALO_SIDE * HALO_SIDE;
+/// Flat index strides inside `Mesher::blocks` (`HALO_SIDE = 18`) for the six `STEPS`:
+/// down (-Y), up (+Y), north (-Z), south (+Z), west (-X), east (+X).
+const HALO_STEPS: [isize; 6] = [
+    -((HALO_SIDE * HALO_SIDE) as isize),
+    (HALO_SIDE * HALO_SIDE) as isize,
+    -(HALO_SIDE as isize),
+    HALO_SIDE as isize,
+    -1,
+    1,
+];
 
 /// What does not come from the level but changes what a mesh looks like.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,6 +126,7 @@ pub struct Mesher {
     translucent: Vec<u8>,
     /// For grouping a layer's quads by the way they face.
     grouping: Vec<u8>,
+    grouping_slots: Vec<u8>,
     /// Scratch for 2D greedy coplanar face merging.
     merge: MergeScratch,
     /// What smooth lighting has read of each block of the scratch so far, packed
@@ -132,46 +143,29 @@ impl std::fmt::Debug for Mesher {
     }
 }
 
-/// `ARGB.multiply` of two 0xAARRGGBB colours: white leaves the other as it is.
-fn multiply(a: u32, b: u32) -> u32 {
-    if a == u32::MAX {
-        return b;
+/// A vertex's colour as red, green, blue, alpha: its grey times the quad's tint.
+#[inline]
+fn colour(grey: u8, tint: Option<u32>) -> [u8; 4] {
+    let Some(t) = tint else {
+        return [grey, grey, grey, 255];
+    };
+    if grey == 255 {
+        return [(t >> 16) as u8, (t >> 8) as u8, t as u8, (t >> 24) as u8];
     }
-    if b == u32::MAX {
-        return a;
+    if t == u32::MAX {
+        return [grey, grey, grey, 255];
     }
-    let channel = |shift: u32| ((a >> shift & 0xFF) * (b >> shift & 0xFF) / 255) << shift;
-    channel(24) | channel(16) | channel(8) | channel(0)
+    let g = u32::from(grey);
+    let r = (g * ((t >> 16) & 0xFF) / 255) as u8;
+    let gr = (g * ((t >> 8) & 0xFF) / 255) as u8;
+    let b = (g * (t & 0xFF) / 255) as u8;
+    [r, gr, b, (t >> 24) as u8]
 }
 
 /// A shade as a grey (`ARGB.gray`).
+#[inline]
 fn grey(shade: f32) -> u8 {
     (shade * 255.0).floor() as u32 as u8
-}
-
-/// A vertex's colour as red, green, blue, alpha: its grey times the quad's tint.
-fn colour(grey: u8, tint: Option<u32>) -> [u8; 4] {
-    let grey = u32::from(grey);
-    let mut c = 0xFF00_0000 | grey << 16 | grey << 8 | grey;
-    if let Some(t) = tint {
-        c = multiply(c, t);
-    }
-    [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]
-}
-
-/// Whether a quad that no neighbour culls is lit by the block it looks into: it lies
-/// flat on the block's boundary on its side, or anywhere across a block whose
-/// collision shape is the full block (`BlockModelLighter.prepareQuadShape`'s
-/// `faceCubic`).
-fn face_cubic(q: &BakedQuad, collision_full: bool) -> bool {
-    let axis = [1, 1, 2, 2, 0, 0][usize::from(q.direction)];
-    let (mut min, mut max) = (32.0_f32, -32.0_f32);
-    for p in &q.positions {
-        min = min.min(p[axis]);
-        max = max.max(p[axis]);
-    }
-    let outward = q.direction & 1 == 1;
-    min == max && (collision_full || if outward { max > 0.9999 } else { min < 1.0e-4 })
 }
 
 /// `LightCoordsUtil.getLightCoords` of a state at a place: block and sky light there,
@@ -199,8 +193,16 @@ fn unpack_cell(c: u16) -> Cell {
     }
 }
 
+#[inline]
+fn in_halo(p: [i32; 3]) -> bool {
+    ((p[0] + 1) as u32) < HALO_SIDE as u32
+        && ((p[1] + 1) as u32) < HALO_SIDE as u32
+        && ((p[2] + 1) as u32) < HALO_SIDE as u32
+}
+
 /// What smooth lighting reads of the block at a place in or around the section (up to
 /// two blocks outside it), remembered for the places the scratch holds.
+#[inline]
 fn cell_at(
     n: &Neighbourhood,
     table: &BlockTable,
@@ -208,7 +210,7 @@ fn cell_at(
     cells: &mut [u16],
     p: [i32; 3],
 ) -> Cell {
-    let held = p.iter().all(|c| (-1..17).contains(c));
+    let held = in_halo(p);
     let i = if held {
         halo_index(p[0], p[1], p[2])
     } else {
@@ -244,7 +246,7 @@ fn cell_at(
 /// State-only permeability check for smooth-lighting diagonal gates (zero light reads).
 #[inline]
 fn is_permeable_at(n: &Neighbourhood, table: &BlockTable, blocks: &[u16; HALO], p: [i32; 3]) -> bool {
-    let id = if p.iter().all(|c| (-1..17).contains(c)) {
+    let id = if in_halo(p) {
         blocks[halo_index(p[0], p[1], p[2])]
     } else {
         n.block(p[0], p[1], p[2])
@@ -252,6 +254,7 @@ fn is_permeable_at(n: &Neighbourhood, table: &BlockTable, blocks: &[u16; HALO], 
     table.state(u32::from(id)).flags & StateInfo::PERMEABLE != 0
 }
 
+#[inline]
 fn halo_index(x: i32, y: i32, z: i32) -> usize {
     ((x + 1) + HALO_SIDE as i32 * (z + 1) + (HALO_SIDE * HALO_SIDE) as i32 * (y + 1)) as usize
 }
@@ -268,6 +271,7 @@ impl Mesher {
             cutout: Vec::new(),
             translucent: Vec::new(),
             grouping: Vec::new(),
+            grouping_slots: Vec::new(),
             merge: MergeScratch::default(),
             cells: Vec::new(),
             tints: TintScratch::default(),
@@ -390,7 +394,8 @@ impl Mesher {
                     let bx = x;
                     x += x_step;
                     let x = bx;
-                    let id = u32::from(self.blocks[halo_index(x, y, z)]);
+                    let center = halo_index(x, y, z);
+                    let id = u32::from(self.blocks[center]);
                     if id == 0 {
                         continue;
                     }
@@ -495,22 +500,33 @@ impl Mesher {
                     if state.flags & StateInfo::DRAWN == 0 {
                         continue;
                     }
-                    // Fast reject buried blocks whose selectable models have only culled
-                    // faces whenever every face direction is covered by a full occluder.
+                    // Pre-evaluate face visibility for culled-only blocks before model
+                    // selection: rejects fully occluded blocks (including same-block /
+                    // partial-occluder hides) and reuses `(decided, shown)` below.
+                    let (mut decided, mut shown) = (0u8, 0u8);
                     if state.culled_only != 0xFF {
                         let mut dirs = state.culled_only;
-                        let mut hidden = true;
                         while dirs != 0 {
                             let d = dirs.trailing_zeros() as usize;
                             dirs &= dirs - 1;
-                            let step = STEPS[d];
-                            let nb = self.blocks[halo_index(x + step[0], y + step[1], z + step[2])];
-                            if table.state(u32::from(nb)).flags & StateInfo::ALL_FULL_OCCLUDER == 0 {
-                                hidden = false;
-                                break;
+                            let bit = 1u8 << d;
+                            decided |= bit;
+                            let nb = self.blocks[(center as isize + HALO_STEPS[d]) as usize];
+                            if nb == 0 {
+                                shown |= bit;
+                                continue;
+                            }
+                            let nb_state = *table.state(u32::from(nb));
+                            if nb_state.flags & StateInfo::ALL_FULL_OCCLUDER != 0 {
+                                continue;
+                            }
+                            if nb_state.flags & StateInfo::AIR != 0
+                                || self.shows_face(&state, &nb_state, d, options.cutout_leaves)
+                            {
+                                shown |= bit;
                             }
                         }
-                        if hidden {
+                        if shown == 0 {
                             continue;
                         }
                     }
@@ -527,13 +543,15 @@ impl Mesher {
                         &mut parts,
                     );
                     let mut base = [x as f32, y as f32, z as f32];
-                    if state.offset != 0 {
+                    let has_offset = state.offset != 0;
+                    if has_offset {
                         let o = table.offsets[usize::from(state.offset)];
                         let d = block_offset(world, o.vertical, o.max_horizontal, o.max_vertical);
                         for a in 0..3 {
                             base[a] += d[a] as f32;
                         }
                     }
+                    let base_code = [(x + 8) << 11, (y + 8) << 11, (z + 8) << 11];
                     let opaque_leaves =
                         !options.cutout_leaves && state.flags & StateInfo::LEAVES != 0;
                     let collision_full = state.flags & StateInfo::COLLISION_FULL != 0;
@@ -590,44 +608,69 @@ impl Mesher {
                                     )
                                     .unwrap_or(hand),
                             });
+                        let pos_fast = !has_offset && q.prebaked.pos_fast();
+                        let uv_fast = q.prebaked.uv_fast();
+                        let mut quad_bytes = [0u8; 4 * crate::terrain_vertex::VERTEX_BYTES];
                         for i in 0..4 {
                             // The element's own light raises both lights.
                             let [block_light, sky_light] =
                                 smooth::with_emission(lit.light[i], q.light_emission);
-                            let mut position = [0u16; 3];
-                            for a in 0..3 {
-                                let within = q.positions[i][a];
-                                let p = base[a] + within;
-                                let code = match position_code(p) {
-                                    // (A face a hair off a sixteenth stays off it.)
-                                    Some(c) => c.saturating_add_signed(hair(within)),
-                                    None => {
+                            let position = if pos_fast {
+                                let rel = q.prebaked.pos_codes[i];
+                                let p0 = (base_code[0] + i32::from(rel[0])) as u16;
+                                let p1 = (base_code[1] + i32::from(rel[1])) as u16;
+                                let p2 = (base_code[2] + i32::from(rel[2])) as u16;
+                                min_code[0] = min_code[0].min(p0);
+                                max_code[0] = max_code[0].max(p0);
+                                min_code[1] = min_code[1].min(p1);
+                                max_code[1] = max_code[1].max(p1);
+                                min_code[2] = min_code[2].min(p2);
+                                max_code[2] = max_code[2].max(p2);
+                                [p0, p1, p2]
+                            } else {
+                                let mut position = [0u16; 3];
+                                for a in 0..3 {
+                                    let within = q.positions[i][a];
+                                    let p = base[a] + within;
+                                    let code = match position_code(p) {
+                                        // (A face a hair off a sixteenth stays off it.)
+                                        Some(c) => c.saturating_add_signed(hair(within)),
+                                        None => {
+                                            out.out_of_range += 1;
+                                            if p < 0.0 { 0 } else { u16::MAX }
+                                        }
+                                    };
+                                    position[a] = code;
+                                    min_code[a] = min_code[a].min(code);
+                                    max_code[a] = max_code[a].max(code);
+                                }
+                                position
+                            };
+                            let uv = if uv_fast {
+                                q.prebaked.uv_codes[i]
+                            } else {
+                                q.uvs[i].map(|t| {
+                                    uv_code(t).unwrap_or_else(|| {
                                         out.out_of_range += 1;
-                                        if p < 0.0 { 0 } else { u16::MAX }
-                                    }
-                                };
-                                position[a] = code;
-                                min_code[a] = min_code[a].min(code);
-                                max_code[a] = max_code[a].max(code);
-                            }
-                            let uv = q.uvs[i].map(|t| {
-                                uv_code(t).unwrap_or_else(|| {
-                                    out.out_of_range += 1;
-                                    if t < 0.0 { 0 } else { u16::MAX }
+                                        if t < 0.0 { 0 } else { u16::MAX }
+                                    })
                                 })
-                            });
-                            Vertex {
+                            };
+                            let vbytes = Vertex {
                                 position,
                                 block_light,
                                 sky_light,
                                 colour: colour(lit.grey[i], tint),
                                 uv,
                             }
-                            .pack(layer);
+                            .to_bytes();
+                            let off = i * crate::terrain_vertex::VERTEX_BYTES;
+                            quad_bytes[off..off + crate::terrain_vertex::VERTEX_BYTES]
+                                .copy_from_slice(&vbytes);
                         }
+                        layer.extend_from_slice(&quad_bytes);
                     };
                     // Whether each face is drawn is worked out once for all the parts.
-                    let (mut decided, mut shown) = (0u8, 0u8);
                     let mut last_face: Option<(bool, usize, smooth::FaceLight)> = None;
                     for part in &parts {
                         for (d, step) in STEPS.iter().enumerate() {
@@ -636,14 +679,24 @@ impl Mesher {
                                 continue;
                             }
                             let bit = 1 << d;
-                            let beside = [x + step[0], y + step[1], z + step[2]];
                             if decided & bit == 0 {
                                 decided |= bit;
-                                let neighbour = *table.state(u32::from(
-                                    self.blocks[halo_index(beside[0], beside[1], beside[2])],
-                                ));
-                                if self.shows_face(&state, &neighbour, d, options.cutout_leaves) {
+                                let nb = self.blocks[(center as isize + HALO_STEPS[d]) as usize];
+                                if nb == 0 {
                                     shown |= bit;
+                                } else {
+                                    let neighbour = *table.state(u32::from(nb));
+                                    if neighbour.flags & StateInfo::ALL_FULL_OCCLUDER == 0
+                                        && (neighbour.flags & StateInfo::AIR != 0
+                                            || self.shows_face(
+                                                &state,
+                                                &neighbour,
+                                                d,
+                                                options.cutout_leaves,
+                                            ))
+                                    {
+                                        shown |= bit;
+                                    }
                                 }
                             }
                             if shown & bit == 0 {
@@ -655,12 +708,12 @@ impl Mesher {
                                     // culling face need not be
                                     // (`BlockModelLighter.prepareQuadAmbientOcclusion`).
                                     let d = usize::from(q.direction);
-                                    let face = Face::of(&q.positions, d, collision_full);
+                                    let cubic = q.prebaked.is_cubic(collision_full);
                                     let fl = match last_face {
-                                        Some((c, ld, fl)) if c == face.cubic && ld == d => fl,
+                                        Some((c, ld, fl)) if c == cubic && ld == d => fl,
                                         _ => {
                                             let fl = smooth::FaceLight::compute(
-                                                face.cubic,
+                                                cubic,
                                                 d,
                                                 |o| {
                                                     let p = [x + o[0], y + o[1], z + o[2]];
@@ -671,13 +724,20 @@ impl Mesher {
                                                     is_permeable_at(n, &table, &self.blocks, p)
                                                 },
                                             );
-                                            last_face = Some((face.cubic, d, fl));
+                                            last_face = Some((cubic, d, fl));
                                             fl
                                         }
                                     };
-                                    emit(q, fl.apply(&face, d, shade_of(q)));
+                                    let lit = if q.prebaked.is_partial() {
+                                        let face = Face::of(&q.positions, d, collision_full);
+                                        fl.apply(&face, d, shade_of(q))
+                                    } else {
+                                        fl.apply_full(d, shade_of(q))
+                                    };
+                                    emit(q, lit);
                                 }
                             } else {
+                                let beside = [x + step[0], y + step[1], z + step[2]];
                                 let light = light_at(n, &state, beside);
                                 for q in quads {
                                     emit(q, flat(q, light));
@@ -687,12 +747,12 @@ impl Mesher {
                         for q in part.unculled() {
                             let d = usize::from(q.direction);
                             if smooth {
-                                let face = Face::of(&q.positions, d, collision_full);
+                                let cubic = q.prebaked.is_cubic(collision_full);
                                 let fl = match last_face {
-                                    Some((c, ld, fl)) if c == face.cubic && ld == d => fl,
+                                    Some((c, ld, fl)) if c == cubic && ld == d => fl,
                                     _ => {
                                         let fl = smooth::FaceLight::compute(
-                                            face.cubic,
+                                            cubic,
                                             d,
                                             |o| {
                                                 let p = [x + o[0], y + o[1], z + o[2]];
@@ -703,14 +763,20 @@ impl Mesher {
                                                 is_permeable_at(n, &table, &self.blocks, p)
                                             },
                                         );
-                                        last_face = Some((face.cubic, d, fl));
+                                        last_face = Some((cubic, d, fl));
                                         fl
                                     }
                                 };
-                                emit(q, fl.apply(&face, d, shade_of(q)));
+                                let lit = if q.prebaked.is_partial() {
+                                    let face = Face::of(&q.positions, d, collision_full);
+                                    fl.apply(&face, d, shade_of(q))
+                                } else {
+                                    fl.apply_full(d, shade_of(q))
+                                };
+                                emit(q, lit);
                                 continue;
                             }
-                            let step = if face_cubic(q, collision_full) {
+                            let step = if q.prebaked.is_cubic(collision_full) {
                                 STEPS[d]
                             } else {
                                 [0; 3]
@@ -736,15 +802,17 @@ impl Mesher {
         out.solid_quads = (out.vertices.len() / (4 * crate::terrain_vertex::VERTEX_BYTES)) as u32;
         out.cutout_quads = (cutout.len() / (4 * crate::terrain_vertex::VERTEX_BYTES)) as u32;
         let mut planes = facing::no_planes();
-        facing::group(
+        facing::group_with(
             &mut out.vertices,
             &mut self.grouping,
+            &mut self.grouping_slots,
             &mut out.facings.solid,
             &mut planes,
         );
-        facing::group(
+        facing::group_with(
             &mut cutout,
             &mut self.grouping,
+            &mut self.grouping_slots,
             &mut out.facings.cutout,
             &mut planes,
         );

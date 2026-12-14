@@ -152,8 +152,8 @@ uint sign_outline(uint at) {
     return frame_words[at + 13u];
 }
 
-// One glyph on a sign: record number gl_InstanceIndex from the offset in push constants.
-#define GLYPH_WORDS 13u
+// One glyph on a sign, name tag, or text display (48 bytes per instance).
+#define GLYPH_WORDS 12u
 
 // Its left, top, right and bottom in the text's space.
 vec4 glyph_box(uint at) {
@@ -170,34 +170,29 @@ float glyph_nearer(uint at) {
     return uintBitsToFloat(frame_words[at + 6u]);
 }
 
+// How far from it its outline lies; nothing for one that has none.
+float glyph_around(uint at) {
+    return uintBitsToFloat(frame_words[at + 7u]);
+}
+
 // Its picture's first column in the low half and first row in the high one.
 uint glyph_texels(uint at) {
-    return frame_words[at + 7u];
+    return frame_words[at + 8u];
 }
 
 // Its picture's width in the low half and height in the high one.
 uint glyph_size(uint at) {
-    return frame_words[at + 8u];
+    return frame_words[at + 9u];
 }
 
 // What the picture is multiplied by: red in the low byte, then green, blue and alpha.
 uint glyph_colour(uint at) {
-    return frame_words[at + 9u];
-}
-
-// An index into the texture table.
-uint glyph_texture(uint at) {
     return frame_words[at + 10u];
 }
 
-// The number of its SIGN record.
+// The number of its SIGN record (holds the font page index while staged on CPU).
 uint glyph_sign(uint at) {
     return frame_words[at + 11u];
-}
-
-// How far from it its outline lies; nothing for one that has none.
-float glyph_around(uint at) {
-    return uintBitsToFloat(frame_words[at + 12u]);
 }
 
 // One block's piece of an entity's shadow: record number gl_InstanceIndex from the offset in push constants.

@@ -190,6 +190,137 @@ pub enum Layer {
     Translucent,
 }
 
+/// Precomputed static meshing data for a [`BakedQuad`]: packed UV codes, integer-offset
+/// relative position codes (with hair bias), and smooth-lighting face classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuadPrebaked {
+    /// Packed `uv_code` per corner (`(t * 8.0).round() as u16`) when `UV_FAST` is set.
+    pub uv_codes: [[u16; 2]; 4],
+    /// Relative position codes `(within * 2048.0).round() + hair(within)` per corner when
+    /// `POS_FAST` is set (valid for any un-offset block coordinate `0..=15`).
+    pub pos_codes: [[i16; 3]; 4],
+    /// Bitflags (`PARTIAL`, `FLAT_ON_AXIS`, `OUTSIDE`, `UV_FAST`, `POS_FAST`).
+    pub flags: u8,
+}
+
+impl QuadPrebaked {
+    pub const PARTIAL: u8 = 1;
+    pub const FLAT_ON_AXIS: u8 = 2;
+    pub const OUTSIDE: u8 = 4;
+    pub const UV_FAST: u8 = 8;
+    pub const POS_FAST: u8 = 16;
+
+    /// Computes pre-baked meshing metadata for a quad's static geometry and UVs.
+    pub fn compute(positions: &[Vec3; 4], uvs: &[[f32; 2]; 4], direction: u8) -> QuadPrebaked {
+        const POSITION_SCALE: f32 = 2048.0;
+        const SIXTEENTH: i32 = 128;
+        const ON_CODE: f32 = 1.0 / 64.0;
+        const UV_SCALE: f32 = 8.0;
+
+        let (mut min, mut max) = ([32.0_f32; 3], [-32.0_f32; 3]);
+        for p in positions {
+            for a in 0..3 {
+                min[a] = min[a].min(p[a]);
+                max[a] = max[a].max(p[a]);
+            }
+        }
+        let d = usize::from(direction.min(5));
+        let axis = [1, 1, 2, 2, 0, 0][d];
+        let partial = (0..3)
+            .filter(|a| *a != axis)
+            .any(|a| min[a] >= 1.0e-4 || max[a] <= 0.9999);
+        let flat_on_axis = min[axis] == max[axis];
+        let outside = if d & 1 == 1 {
+            max[axis] > 0.9999
+        } else {
+            min[axis] < 1.0e-4
+        };
+
+        let mut flags = 0u8;
+        if partial {
+            flags |= Self::PARTIAL;
+        }
+        if flat_on_axis {
+            flags |= Self::FLAT_ON_AXIS;
+        }
+        if outside {
+            flags |= Self::OUTSIDE;
+        }
+
+        let mut uv_codes = [[0u16; 2]; 4];
+        let mut uv_fast = true;
+        for i in 0..4 {
+            for a in 0..2 {
+                let c = (uvs[i][a] * UV_SCALE).round();
+                if (0.0..=65535.0).contains(&c) {
+                    uv_codes[i][a] = c as u16;
+                } else {
+                    uv_fast = false;
+                }
+            }
+        }
+        if uv_fast {
+            flags |= Self::UV_FAST;
+        }
+
+        let mut pos_codes = [[0i16; 3]; 4];
+        let mut pos_fast = true;
+        for i in 0..4 {
+            for a in 0..3 {
+                let within = positions[i][a];
+                let codes = within * POSITION_SCALE;
+                let nearest = codes.round();
+                let off = codes - nearest;
+                if !within.is_finite()
+                    || !(-16383.0..=16383.0).contains(&nearest)
+                    || off.abs() > 0.49
+                {
+                    pos_fast = false;
+                    continue;
+                }
+                let hair = if off.abs() <= ON_CODE || nearest as i32 % SIXTEENTH != 0 {
+                    0
+                } else if off > 0.0 {
+                    1
+                } else {
+                    -1
+                };
+                pos_codes[i][a] = (nearest as i32 + hair) as i16;
+            }
+        }
+        if pos_fast {
+            flags |= Self::POS_FAST;
+        }
+
+        QuadPrebaked {
+            uv_codes,
+            pos_codes,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub fn is_partial(self) -> bool {
+        self.flags & Self::PARTIAL != 0
+    }
+
+    #[inline]
+    pub fn is_cubic(self, collision_full: bool) -> bool {
+        self.flags & Self::FLAT_ON_AXIS != 0
+            && (collision_full || self.flags & Self::OUTSIDE != 0)
+    }
+
+    #[inline]
+    pub fn uv_fast(self) -> bool {
+        self.flags & Self::UV_FAST != 0
+    }
+
+    #[inline]
+    pub fn pos_fast(self) -> bool {
+        self.flags & Self::POS_FAST != 0
+    }
+}
+
 /// One baked quad.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BakedQuad {
@@ -212,6 +343,8 @@ pub struct BakedQuad {
     pub animated: bool,
     /// Index into `Atlas::animated` if its sprite is animated.
     pub animated_sprite: Option<u16>,
+    /// Pre-baked UV/position codes and smooth-lighting face classification.
+    pub prebaked: QuadPrebaked,
 }
 
 /// One model as a variant places it: its quads, grouped by the face they are culled
@@ -1137,10 +1270,12 @@ pub(crate) fn bake_quad_with(
     {
         rewind(&mut positions, &mut uvs, d);
     }
+    let direction = direction.unwrap_or(1);
+    let prebaked = QuadPrebaked::compute(&positions, &uvs, direction);
     BakedQuad {
         positions,
         uvs,
-        direction: direction.unwrap_or(1),
+        direction,
         tint_index: face.tint_index,
         shade_direction: element.shade_direction,
         light_emission: element.light_emission,
@@ -1153,6 +1288,7 @@ pub(crate) fn bake_quad_with(
         },
         animated: sprite.animated.is_some(),
         animated_sprite: sprite.animated.and_then(|i| u16::try_from(i).ok()),
+        prebaked,
     }
 }
 

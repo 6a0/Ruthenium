@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use ruthenium_assets::atlas::Atlas;
 use ruthenium_gpu::{
-    Arrival, FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing, vk,
+    Arrival, DepthTarget, Encoder, FrameData, Gpu, Pass, Pipelines, TextureDesc, TextureId,
+    TextureTable, UploadRing, vk,
 };
+use ruthenium_protocol::item::ComponentPatch;
 use ruthenium_protocol::text::{BoundKeys, WithKeys};
 use ruthenium_sim::hud::OFF_HAND;
 use ruthenium_sim::item::Stack;
@@ -16,13 +18,15 @@ use ruthenium_sim::scene::{Frame, Terrain};
 use ruthenium_sim::session::ContainerView;
 use ruthenium_ui::hud::dialog::DialogLayers;
 use ruthenium_ui::hud::{
-    ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudLayout, HudMemory, HudOptions,
-    HudSprites, HudView,
+    ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudItem, HudLayout, HudMemory,
+    HudOptions, HudSprites, HudView,
 };
 use ruthenium_ui::{GuiScale, NO_TEXTURE, Quad, Sprites};
 
 use crate::block_entity::avatar::InventoryPreview;
-use crate::block_entity::renderer::{BlockEntityRenderer, GuiBanner, GuiItems, GuiPlayer};
+use crate::block_entity::renderer::{
+    AtlasItemResult, BlockEntityRenderer, GuiBanner, GuiItems, GuiPlayer,
+};
 use crate::gui;
 use crate::pipelines::PipelineId;
 use crate::sky::SkyImage;
@@ -611,6 +615,82 @@ impl SpaceLayer {
     }
 }
 
+/// Maximum number of persistent hotbar slots cached in [`HotbarAtlas`] (9 hotbar + off-hand).
+const HOTBAR_ATLAS_SLOTS: usize = 10;
+/// Size of one cached hotbar item cell in GUI units (16×16 item box + 2 GUI units of
+/// padding on each side so 3D isometric blocks never clip at cell boundaries).
+const HOTBAR_CELL_GUI: i32 = 20;
+const HOTBAR_CELL_PAD: i32 = 2;
+
+/// Visual identity key for a hotbar stack (ignores count & stack identity so mining or
+/// picking up items of the same type does not invalidate the cached slot).
+#[derive(Debug, Clone)]
+struct HotbarSlotKey {
+    item: i32,
+    patch: Arc<ComponentPatch>,
+}
+
+impl HotbarSlotKey {
+    fn from_stack(stack: &Stack) -> Self {
+        Self {
+            item: stack.item,
+            patch: stack.patch.clone(),
+        }
+    }
+
+    fn matches(&self, stack: &Stack) -> bool {
+        self.item == stack.item
+            && (Arc::ptr_eq(&self.patch, &stack.patch) || self.patch == stack.patch)
+    }
+}
+
+/// Cache state for one hotbar slot inside [`HotbarAtlas`].
+#[derive(Debug, Default)]
+enum HotbarSlotState {
+    #[default]
+    Empty,
+    /// Static opaque/cutout item rendered into the atlas (or queued to bake this frame).
+    Cached {
+        key: HotbarSlotKey,
+        items: GuiItems,
+    },
+    /// Dynamic, translucent, glinting, or animated item drawn live while unchanged.
+    Uncacheable {
+        key: HotbarSlotKey,
+    },
+}
+
+/// Persistent off-screen atlas holding baked 2D snapshots of static hotbar item models
+/// at the current GUI scale. On steady frames every cached hotbar slot is drawn as a
+/// single textured GUI quad instead of re-rasterising 3D item geometry with depth.
+#[derive(Debug)]
+struct HotbarAtlas {
+    target: TextureId,
+    depth: DepthTarget,
+    format: vk::Format,
+    scale: u32,
+    width: u32,
+    height: u32,
+    lightmap_max: u32,
+    skins_rev: u64,
+    glint_visible: bool,
+    slots: [HotbarSlotState; HOTBAR_ATLAS_SLOTS],
+    /// At least one cached slot changed and the atlas must be re-baked before sampling.
+    dirty: bool,
+    /// True once `target` has been rendered at least once (`SHADER_READ_ONLY_OPTIMAL`).
+    baked: bool,
+}
+
+impl HotbarAtlas {
+    fn invalidate_slots(&mut self) {
+        for slot in &mut self.slots {
+            *slot = HotbarSlotState::Empty;
+        }
+        self.dirty = false;
+        self.baked = false;
+    }
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct Hud {
@@ -644,6 +724,11 @@ pub(crate) struct Hud {
     stats: HudStats,
     /// The HUD's items, drawn under a container screen.
     items: GuiItems,
+    /// Persistent off-screen atlas of static hotbar item snapshots, scratch list of live
+    /// (uncached/popping/dynamic) hotbar items, and quads sampling the baked atlas slots.
+    hotbar_atlas: Option<HotbarAtlas>,
+    live_hud_items: Vec<HudItem>,
+    hotbar_atlas_quads: Vec<Quad>,
     /// The container screens' pictures, until staged, then their textures by name.
     containers_waiting: Vec<(String, SkyImage)>,
     containers: Vec<(String, TextureId)>,
@@ -660,8 +745,6 @@ pub(crate) struct Hud {
     /// What the client lays out over the HUD for the next frame
     /// ([`crate::Renderer::hud_extras`]): each frame's [`Self::gather`] takes them.
     extras: HudExtras,
-    /// This frame's extras have items, gathered with the hotbar's.
-    extra_items: bool,
     /// The modules in Ruthenium's space look, as the client drew them for the next
     /// frame ([`crate::Renderer::hud_space`]), and this frame's: each frame's
     /// [`Self::gather`] takes them.
@@ -899,6 +982,9 @@ impl Hud {
             scale: 0,
             stats: HudStats::default(),
             items: GuiItems::default(),
+            hotbar_atlas: None,
+            live_hud_items: Vec::new(),
+            hotbar_atlas_quads: Vec::new(),
             containers_waiting: containers,
             containers: Vec::new(),
             screen: None,
@@ -906,7 +992,6 @@ impl Hud {
             dialog_drawn: Vec::new(),
             dialog_alone: false,
             extras: HudExtras::new(),
-            extra_items: false,
             space_next: SpaceLayer::default(),
             space: SpaceLayer::default(),
             menu: Vec::new(),
@@ -1375,9 +1460,14 @@ impl Hud {
         }
     }
 
-    /// Destroys its textures (a resource reload makes a new HUD).
-    pub fn destroy(self, textures: &mut TextureTable) {
+    /// Destroys its textures (a resource reload makes a new HUD) and returns any
+    /// off-screen depth target so the renderer can retire it on the frame timeline.
+    pub fn destroy(self, textures: &mut TextureTable) -> Option<DepthTarget> {
         self.camera_overlays.destroy(textures);
+        let atlas_depth = self.hotbar_atlas.map(|a| {
+            textures.destroy(a.target);
+            a.depth
+        });
         let ids = self
             .atlas
             .map(|(id, _)| id)
@@ -1388,6 +1478,7 @@ impl Hud {
         for id in ids {
             textures.destroy(id);
         }
+        atlas_depth
     }
 
     /// How the chat screen's chat was last drawn.
@@ -1403,10 +1494,122 @@ impl Hud {
     /// No HUD this frame, unless [`Self::gather`] says otherwise.
     pub fn begin(&mut self) {
         self.menu_drawn.clear();
+        self.hotbar_atlas_quads.clear();
         self.scale = 0;
         self.vignette_active = false;
         self.camera_overlays.drawn.clear();
         self.stats = HudStats::default();
+    }
+
+    /// Ensures the persistent hotbar item atlas target exists at the current GUI scale and
+    /// swapchain format. Must be called before `TextureTable::begin_frame` so any newly
+    /// created target is bound in this frame's descriptor set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_hotbar_atlas(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        format: vk::Format,
+        size: [u32; 2],
+        params: &HudParams,
+        textures: &mut TextureTable,
+        retired_depths: &mut Vec<(u64, DepthTarget)>,
+        last_frame: u64,
+    ) {
+        let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode).scale;
+        if scale == 0 {
+            return;
+        }
+        if self
+            .hotbar_atlas
+            .as_ref()
+            .is_some_and(|a| a.scale == scale && a.format == format)
+        {
+            return;
+        }
+        if let Some(old) = self.hotbar_atlas.take() {
+            textures.destroy(old.target);
+            retired_depths.push((last_frame.saturating_sub(1), old.depth));
+        }
+        let width = (HOTBAR_ATLAS_SLOTS as u32) * (HOTBAR_CELL_GUI as u32) * scale;
+        let height = (HOTBAR_CELL_GUI as u32) * scale;
+        let extent = vk::Extent2D { width, height };
+        let Ok(target) = textures.create_target(format, extent) else {
+            return;
+        };
+        let Ok(depth) = DepthTarget::new(gpu.clone(), extent, false) else {
+            textures.destroy(target);
+            return;
+        };
+        self.hotbar_atlas = Some(HotbarAtlas {
+            target,
+            depth,
+            format,
+            scale,
+            width,
+            height,
+            lightmap_max: 0,
+            skins_rev: 0,
+            glint_visible: false,
+            slots: std::array::from_fn(|_| HotbarSlotState::Empty),
+            dirty: false,
+            baked: false,
+        });
+    }
+
+    /// Re-bakes cached static hotbar items into the persistent off-screen atlas whenever
+    /// any cached slot changed. No-op on steady frames.
+    pub fn bake_hotbar_atlas(
+        &mut self,
+        encoder: &mut Encoder<'_>,
+        pipelines: &Pipelines,
+        textures: &TextureTable,
+        frame_data: &mut FrameData,
+        models: &mut BlockEntityRenderer,
+        shared: Option<(TextureId, (vk::Buffer, u64))>,
+    ) {
+        let Some(atlas) = self.hotbar_atlas.as_mut() else {
+            return;
+        };
+        if !atlas.dirty {
+            return;
+        }
+        let Some((lightmap, indices)) = shared else {
+            return;
+        };
+        if pipelines.format() != atlas.format {
+            return;
+        }
+        let atlas_size = [atlas.width as f32, atlas.height as f32];
+        let cell_px = HOTBAR_CELL_GUI * (atlas.scale as i32);
+        let mut pass = encoder.texture_pass_with_depth(
+            pipelines,
+            textures,
+            atlas.target,
+            &atlas.depth,
+            [0.0; 4],
+            false,
+        );
+        for (slot_idx, state) in atlas.slots.iter_mut().enumerate() {
+            let HotbarSlotState::Cached { items, .. } = state else {
+                continue;
+            };
+            let x0 = slot_idx as i32 * cell_px;
+            if !pass.set_scissor([x0, 0, x0 + cell_px, cell_px]) {
+                continue;
+            }
+            let slot_items = std::mem::take(items);
+            models.put_gui_items(slot_items);
+            // SAFETY: off-screen pass has matching colour+depth targets, `lightmap` and
+            // `indices` are ready, and uploads were recorded before this pass.
+            unsafe {
+                models.draw_gui_items(&mut pass, frame_data, atlas_size, lightmap, indices);
+            }
+            *items = models.take_gui_items();
+        }
+        pass.reset_scissor();
+        pass.finish();
+        atlas.dirty = false;
+        atlas.baked = true;
     }
 
     /// The camera overlays' files wanted since the last call
@@ -1469,6 +1672,7 @@ impl Hud {
         params: &HudParams,
         keys: &Arc<BoundKeys>,
         light: EyeLight,
+        lightmap_max: u32,
         models: &mut BlockEntityRenderer,
         block_atlas: TextureId,
         textures: &TextureTable,
@@ -1536,17 +1740,121 @@ impl Hud {
             let ticks = r.use_duration[usize::from(off_hand)] - r.use_remaining;
             (slot, ticks, r.use_remaining)
         });
-        models.gather_gui_items(
-            &self.layout.items,
-            &frame.hud.slots,
-            scale.scale as f32,
-            using,
-            block_atlas,
-            textures,
-        );
+        self.hotbar_atlas_quads.clear();
+        self.live_hud_items.clear();
+        let skins_rev = models.skins_revision();
+        let glint_visible = models.glint_visible();
+        if let Some(atlas) = self.hotbar_atlas.as_mut().filter(|a| a.scale == scale.scale) {
+            if atlas.lightmap_max != lightmap_max
+                || atlas.skins_rev != skins_rev
+                || atlas.glint_visible != glint_visible
+            {
+                atlas.invalidate_slots();
+                atlas.lightmap_max = lightmap_max;
+                atlas.skins_rev = skins_rev;
+                atlas.glint_visible = glint_visible;
+            }
+            let tex_idx = atlas.target.index();
+            let inv_slots = 1.0 / HOTBAR_ATLAS_SLOTS as f32;
+            let pad = HOTBAR_CELL_PAD as f32;
+            let mut slot_seen = [false; HOTBAR_ATLAS_SLOTS];
+            for item in &self.layout.items {
+                let eligible = item.slot < HOTBAR_ATLAS_SLOTS
+                    && item.squeeze.is_none()
+                    && item.z == 0.0
+                    && using.is_none_or(|(u, _, _)| u != item.slot);
+                let Some(stack) = frame.hud.slots.get(item.slot).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !eligible {
+                    self.live_hud_items.push(*item);
+                    continue;
+                }
+                let slot_idx = item.slot;
+                slot_seen[slot_idx] = true;
+                let cached = match &atlas.slots[slot_idx] {
+                    HotbarSlotState::Cached { key, .. } if key.matches(stack) => true,
+                    HotbarSlotState::Uncacheable { key } if key.matches(stack) => false,
+                    _ => {
+                        let cell_x = slot_idx as i32 * HOTBAR_CELL_GUI + HOTBAR_CELL_PAD;
+                        match models.gather_atlas_gui_item(
+                            stack,
+                            cell_x,
+                            HOTBAR_CELL_PAD,
+                            scale.scale as f32,
+                            block_atlas,
+                            textures,
+                        ) {
+                            AtlasItemResult::Static(items) => {
+                                atlas.slots[slot_idx] = HotbarSlotState::Cached {
+                                    key: HotbarSlotKey::from_stack(stack),
+                                    items,
+                                };
+                                atlas.dirty = true;
+                                true
+                            }
+                            AtlasItemResult::Uncacheable => {
+                                atlas.slots[slot_idx] = HotbarSlotState::Uncacheable {
+                                    key: HotbarSlotKey::from_stack(stack),
+                                };
+                                false
+                            }
+                            AtlasItemResult::Pending => {
+                                atlas.slots[slot_idx] = HotbarSlotState::Empty;
+                                false
+                            }
+                        }
+                    }
+                };
+                if cached {
+                    let u0 = slot_idx as f32 * inv_slots;
+                    let u1 = (slot_idx + 1) as f32 * inv_slots;
+                    self.hotbar_atlas_quads.push(Quad {
+                        rect: [
+                            item.x as f32 - pad,
+                            item.y as f32 - pad,
+                            item.x as f32 + 16.0 + pad,
+                            item.y as f32 + 16.0 + pad,
+                        ],
+                        uv: [u0, 0.0, u1, 1.0],
+                        color: 0xFFFF_FFFF,
+                        texture: tex_idx,
+                        slant: [0.0; 2],
+                    });
+                } else {
+                    self.live_hud_items.push(*item);
+                }
+            }
+            for (i, seen) in slot_seen.iter().enumerate() {
+                if !seen && matches!(atlas.slots[i], HotbarSlotState::Cached { .. }) {
+                    // Release cached instances for now-empty/hidden hotbar slots.
+                    if frame.hud.slots.get(i).is_none_or(Stack::is_empty) {
+                        atlas.slots[i] = HotbarSlotState::Empty;
+                    }
+                }
+            }
+            if !self.live_hud_items.is_empty() {
+                models.gather_gui_items(
+                    &self.live_hud_items,
+                    &frame.hud.slots,
+                    scale.scale as f32,
+                    using,
+                    block_atlas,
+                    textures,
+                );
+            }
+        } else {
+            models.gather_gui_items(
+                &self.layout.items,
+                &frame.hud.slots,
+                scale.scale as f32,
+                using,
+                block_atlas,
+                textures,
+            );
+        }
         // The modules' items with the hotbar's, in the same layer.
-        self.extra_items = !self.extras.items().is_empty();
-        if self.extra_items {
+        if !self.extras.items().is_empty() {
             models.gather_extra_items(
                 self.extras.items(),
                 scale.scale as f32,
@@ -1945,8 +2253,21 @@ impl Hud {
                 PipelineId::WorldGui,
                 self.layout.under.quads(),
             );
+            if !self.hotbar_atlas_quads.is_empty()
+                && self
+                    .hotbar_atlas
+                    .as_ref()
+                    .is_some_and(|a| a.baked && !a.dirty)
+            {
+                quads(
+                    pass,
+                    frame_data,
+                    PipelineId::WorldGui,
+                    &self.hotbar_atlas_quads,
+                );
+            }
             if let Some((lightmap, indices)) =
-                shared.filter(|_| !self.layout.items.is_empty() || self.extra_items)
+                shared.filter(|_| !self.items.is_empty())
             {
                 // Among themselves the items' faces hide each other; drawing in the
                 // [0.75, 0.875] depth slice puts them in front of both the world and

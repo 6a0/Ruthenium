@@ -807,7 +807,7 @@ const UPLOAD_BUDGET_DISCRETE: u64 = 4 << 20;
 const UPLOAD_BUDGET_INTEGRATED: u64 = 3 << 19;
 /// Per-frame data each frame may write: GUI and overlay rectangles, and the records of
 /// sections, model parts and glyphs.
-const FRAME_DATA_BYTES: u64 = 4 << 20;
+const FRAME_DATA_BYTES: u64 = 2 << 20;
 /// How many of the terrain's sections a frame can test for being hidden behind others
 /// (a frame that draws more tests none).
 const CULL_SECTIONS: u32 = 1 << 15;
@@ -1647,8 +1647,11 @@ impl Renderer {
             hud.set_camera_overlays_shown(self.camera_overlays_shown);
             hud
         });
-        if let Some(old) = old {
-            old.destroy(&mut self.textures);
+        if let Some(old) = old
+            && let Some(depth) = old.destroy(&mut self.textures)
+        {
+            self.retired_depths
+                .push((self.last_frame.saturating_sub(1), depth));
         }
         match &mut self.marks {
             Some(marks) => marks.replace_pictures(&mut self.textures, fresh.cracks),
@@ -3233,6 +3236,20 @@ impl Renderer {
         };
         if let (Some(_), Some(s)) = (&view, surface) {
             self.ensure_depth(s.extent)?;
+            if let (Some(hud), Some(params)) = (
+                &mut self.hud,
+                world.as_ref().and_then(|w| w.hud.as_ref()),
+            ) {
+                hud.prepare_hotbar_atlas(
+                    self.frames.gpu(),
+                    self.pipelines.format(),
+                    [s.extent.width, s.extent.height],
+                    params,
+                    &mut self.textures,
+                    &mut self.retired_depths,
+                    self.last_frame,
+                );
+            }
         }
         // A dialog during the configuration: its glyphs' pages go up without a world.
         let dialog_alone = view.is_none() && self.hud.as_ref().is_some_and(hud::Hud::dialog_shown);
@@ -3444,6 +3461,7 @@ impl Renderer {
                     params,
                     &self.key_bindings,
                     light,
+                    renderer.lightmap_rgb()[255],
                     models,
                     renderer.block_atlas(),
                     &self.textures,
@@ -3535,6 +3553,21 @@ impl Renderer {
             let zone = self.frames.zone_begin(&ctx, "warm-up");
             encoder.warm_up(&mut self.pipelines)?;
             self.frames.zone_end(&ctx, zone);
+        }
+        // Bake any dirty static hotbar items into the persistent off-screen slot atlas
+        // before the main window pass samples it (no-op on steady frames).
+        if let (Some(hud), Some(models), Some(world)) =
+            (&mut self.hud, &mut self.block_entities, &self.world)
+        {
+            models.set_lightmap_rgb(world.lightmap_rgb());
+            hud.bake_hotbar_atlas(
+                &mut encoder,
+                &self.pipelines,
+                &self.textures,
+                &mut self.frame_data,
+                models,
+                world.shared(),
+            );
         }
         // The shapes of what glows and the outline's chain, then the world into the post
         // effects' picture and their chains, in the order asked for: before the passes
@@ -3746,7 +3779,8 @@ impl Renderer {
                             }
                         }
                         pass.finish();
-                        b.blur(&mut encoder, &self.pipelines, &self.textures);
+                        let glass = gui.as_ref().map(|g| backdrop::glass_bounds(g.shapes, s.extent));
+                        b.blur(&mut encoder, &self.pipelines, &self.textures, glass);
                         world_in_backdrop = true;
                     }
                     _ => b.record(

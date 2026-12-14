@@ -488,6 +488,28 @@ pub struct PartDraw {
     pub limb: u8,
 }
 
+/// Compact descriptor for direct player model part emission (when `player_overlays_direct`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectPlayerPart {
+    pub first_quad: u32,
+    pub quads: u32,
+    /// Humanoid limb index `1..=6` whose transform this part uses directly.
+    pub limb: u8,
+    /// Second-layer visibility bit (`0` for primary inner limbs).
+    pub layer_bit: u8,
+    /// Whether this part belongs to a skin's outer overlay layer.
+    pub over: bool,
+}
+
+/// Compact descriptor for direct armour model part emission (when `armour_matches_player`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectArmourPart {
+    pub first_quad: u32,
+    pub quads: u32,
+    /// Humanoid limb index `1..=6` whose scaled transform this armour part uses.
+    pub cached_limb: u8,
+}
+
 /// Every model's parts and the quads of all of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSet {
@@ -504,6 +526,19 @@ pub struct ModelSet {
     player_limbs_direct: [bool; 2],
     /// `[wide, slim]`: true when every `Model::Armour` piece matches the player's limb rest poses.
     armour_matches_player: [bool; 2],
+    /// `[wide, slim]`: true when all drawn player parts are direct limbs or identity overlays
+    /// and the arms have identity rest scale/rotation.
+    player_overlays_direct: [bool; 2],
+    /// `[wide, slim]`: precomputed flat list of drawn player parts when `player_overlays_direct`.
+    direct_player_parts: [Vec<DirectPlayerPart>; 2],
+    /// `[wide, slim]`: rest positions of `[right_arm, left_arm]` in sixteenths of a block.
+    player_arm_rest: [[[f32; 3]; 2]; 2],
+    /// `[wide, slim][piece 0..4]`: precomputed flat list of drawn armour parts when `armour_matches_player`.
+    direct_armour_parts: [[Vec<DirectArmourPart>; 4]; 2],
+    /// `[standing, wall]`: precomputed `(first_quad, quads, pivot_blocks)` for the single
+    /// waving `"flag"` part of `Model::StandingFlag` / `Model::WallFlag`, when it is a
+    /// direct root child with identity rest scale and zero Y/Z rotation.
+    direct_banner_flag: [Option<(u32, u32, [f32; 3])>; 2],
 }
 
 impl ModelSet {
@@ -526,6 +561,14 @@ impl ModelSet {
             animations,
             player_limbs_direct: [false; 2],
             armour_matches_player: [false; 2],
+            player_overlays_direct: [false; 2],
+            direct_player_parts: [Vec::new(), Vec::new()],
+            player_arm_rest: [[[0.0; 3]; 2]; 2],
+            direct_armour_parts: [
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            ],
+            direct_banner_flag: [None, None],
         };
         for model in Model::ALL {
             let made = model.made();
@@ -591,6 +634,62 @@ impl ModelSet {
             if !direct_ok {
                 continue;
             }
+            let v = usize::from(slim);
+            let mut overlays_ok = true;
+            let mut direct_parts = Vec::with_capacity(player_parts.len());
+            let mut part_limb = [0u8; 32];
+            if player_parts.len() > part_limb.len() {
+                overlays_ok = false;
+            } else {
+                for (i, p) in player_parts.iter().enumerate() {
+                    if i == 0 {
+                        continue;
+                    }
+                    if (1..=6).contains(&p.limb) && !p.over {
+                        part_limb[i] = p.limb;
+                        if (p.limb == 3 || p.limb == 4)
+                            && (p.rotation != [0.0; 3] || p.scale != [1.0; 3])
+                        {
+                            overlays_ok = false;
+                        }
+                        if p.quads > 0 {
+                            direct_parts.push(DirectPlayerPart {
+                                first_quad: p.first_quad,
+                                quads: p.quads,
+                                limb: p.limb,
+                                layer_bit: p.layer_bit,
+                                over: false,
+                            });
+                        }
+                    } else if p.limb == 0 {
+                        let par_limb = p.parent.map_or(0, |par| part_limb[par]);
+                        if is_identity(p) && (1..=6).contains(&par_limb) && p.over {
+                            part_limb[i] = par_limb;
+                            if p.quads > 0 {
+                                direct_parts.push(DirectPlayerPart {
+                                    first_quad: p.first_quad,
+                                    quads: p.quads,
+                                    limb: par_limb,
+                                    layer_bit: p.layer_bit,
+                                    over: true,
+                                });
+                            }
+                        } else if p.drawn {
+                            overlays_ok = false;
+                        }
+                    } else if p.drawn {
+                        overlays_ok = false;
+                    }
+                }
+            }
+            if overlays_ok {
+                self.player_overlays_direct[v] = true;
+                self.direct_player_parts[v] = direct_parts;
+                self.player_arm_rest[v] = [
+                    player_limbs[3].expect("right_arm checked").0,
+                    player_limbs[4].expect("left_arm checked").0,
+                ];
+            }
             let mut armour_ok = true;
             for piece in 0..4u8 {
                 let armour_parts = &mut self.models[Model::Armour { slim, piece }.index()];
@@ -601,6 +700,7 @@ impl ModelSet {
                     armour_ok = false;
                     continue;
                 }
+                let mut piece_direct = Vec::new();
                 for i in 1..armour_parts.len() {
                     let limb = armour_parts[i].limb;
                     if (1..=6).contains(&limb) {
@@ -623,13 +723,56 @@ impl ModelSet {
                             armour_ok = false;
                         }
                     }
-                    if armour_parts[i].quads > 0 && armour_parts[i].cached_limb == 0 {
-                        armour_ok = false;
+                    if armour_parts[i].quads > 0 {
+                        if armour_parts[i].cached_limb == 0 {
+                            armour_ok = false;
+                        } else {
+                            piece_direct.push(DirectArmourPart {
+                                first_quad: armour_parts[i].first_quad,
+                                quads: armour_parts[i].quads,
+                                cached_limb: armour_parts[i].cached_limb,
+                            });
+                        }
                     }
                 }
+                self.direct_armour_parts[v][usize::from(piece)] = piece_direct;
             }
-            self.armour_matches_player[usize::from(slim)] = armour_ok;
+            self.armour_matches_player[v] = armour_ok;
         }
+        for (slot, model) in [Model::StandingFlag, Model::WallFlag].into_iter().enumerate() {
+            let parts = &self.models[model.index()];
+            let mut found: Option<(u32, u32, [f32; 3])> = None;
+            let mut ok = true;
+            for p in parts {
+                if p.quads == 0 {
+                    // Empty root wrapper: must have identity transform.
+                    if p.position != [0.0; 3] || p.rotation != [0.0; 3] || p.scale != [1.0; 3] {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if found.is_some()
+                    || p.name != "flag"
+                    || p.over
+                    || p.rotation[1] != 0.0
+                    || p.rotation[2] != 0.0
+                    || p.scale != [1.0; 3]
+                {
+                    ok = false;
+                    break;
+                }
+                found = Some((p.first_quad, p.quads, p.position.map(|c| c / 16.0)));
+            }
+            if ok {
+                self.direct_banner_flag[slot] = found;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn direct_banner_flag(&self, wall: bool) -> Option<(u32, u32, [f32; 3])> {
+        self.direct_banner_flag[usize::from(wall)]
     }
 
     #[inline]
@@ -640,6 +783,88 @@ impl ModelSet {
     #[inline]
     pub fn armour_matches_player(&self, slim: bool) -> bool {
         self.armour_matches_player[usize::from(slim)]
+    }
+
+    #[inline]
+    pub fn player_overlays_direct(&self, slim: bool) -> bool {
+        self.player_overlays_direct[usize::from(slim)]
+    }
+
+    #[inline]
+    pub fn direct_player_parts(&self, slim: bool) -> &[DirectPlayerPart] {
+        &self.direct_player_parts[usize::from(slim)]
+    }
+
+    #[inline]
+    pub fn player_arm_rest(&self, slim: bool) -> [[f32; 3]; 2] {
+        self.player_arm_rest[usize::from(slim)]
+    }
+
+    #[inline]
+    pub fn direct_armour_parts(&self, slim: bool, piece: usize) -> &[DirectArmourPart] {
+        &self.direct_armour_parts[usize::from(slim)][piece]
+    }
+
+    /// Computes `[head(1), body(2), right_leg(5), left_leg(6)]` in entity-local space
+    /// relative to `local_stand` for a direct humanoid player model.
+    pub fn pose_player_non_arm_limbs(
+        &self,
+        slim: bool,
+        local_stand: Affine,
+        (leg_s, leg_c): (f32, f32),
+        mut place_limb: impl FnMut(u8, &mut Moved),
+    ) -> [Affine; 4] {
+        let model = if slim {
+            Model::PlayerSlim
+        } else {
+            Model::Player
+        };
+        let mut out = [Affine::IDENTITY; 4];
+        for part in &self.models[model.index()] {
+            if part.over {
+                continue;
+            }
+            let slot = match part.limb {
+                1 => 0,
+                2 => 1,
+                5 => 2,
+                6 => 3,
+                _ => continue,
+            };
+            let mut moved = Moved::of(part);
+            place_limb(part.limb, &mut moved);
+            // Vanilla sets standing/walking leg Y & Z turns to constant ±0.005 rad; reuse
+            // precomputed (sin, cos) instead of calling libm sin_cos 4x per walking player.
+            let [rx, ry, rz] = moved.rotation;
+            if moved.scale == [1.0; 3] && moved.then == Affine::IDENTITY {
+                let mut t = if moved.position != [0.0; 3] {
+                    local_stand.translate(moved.position.map(|c| c / 16.0))
+                } else {
+                    local_stand
+                };
+                if rz == 0.005 {
+                    t = t.rotate_z_sc(leg_s, leg_c);
+                } else if rz == -0.005 {
+                    t = t.rotate_z_sc(-leg_s, leg_c);
+                } else if rz != 0.0 {
+                    t = t.rotate_z(rz);
+                }
+                if ry == 0.005 {
+                    t = t.rotate_y_sc(leg_s, leg_c);
+                } else if ry == -0.005 {
+                    t = t.rotate_y_sc(-leg_s, leg_c);
+                } else if ry != 0.0 {
+                    t = t.rotate_y(ry);
+                }
+                if rx != 0.0 {
+                    t = t.rotate_x(rx);
+                }
+                out[slot] = t;
+            } else {
+                out[slot] = moved.on(local_stand);
+            }
+        }
+        out
     }
 
     /// Whether a layer with `name` (`minecraft:zombie#main`) is present in this set.
@@ -1149,7 +1374,7 @@ impl Moved {
 
     /// Where a part put so is, on what carries it at `parent`.
     #[inline]
-    fn on(&self, parent: Affine) -> Affine {
+    pub(crate) fn on(&self, parent: Affine) -> Affine {
         let mut transform = if self.position != [0.0; 3] {
             parent.translate(self.position.map(|c| c / 16.0))
         } else {

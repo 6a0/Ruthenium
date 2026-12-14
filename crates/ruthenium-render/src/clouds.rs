@@ -312,6 +312,8 @@ pub const CLOUD_FACE: VertexInput = VertexInput {
         format: vk::Format::R32_UINT,
     }],
     per_instance: true,
+    instance_stride: 0,
+    instance_attributes: &[],
 };
 
 /// What the air says of the clouds this frame (the `cloud_color` and `cloud_height`

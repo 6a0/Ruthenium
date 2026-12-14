@@ -18,6 +18,8 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    vec3 rgb = sample_texture_uniform(pc.texture, SAMPLER_LINEAR_REPEAT, v_uv).rgb;
+    vec3 rgb = textureLod(
+        sampler2D(u_textures[pc.texture], u_samplers[SAMPLER_LINEAR_REPEAT]),
+        v_uv, 0.0).rgb;
     o_color = vec4(rgb * pc.darkness, 1.0);
 }

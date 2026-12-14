@@ -79,6 +79,11 @@ fn sin(v: f32) -> f32 {
 }
 
 /// `Mth.rotLerpRad`.
+#[inline]
+pub(super) fn arm_bob(age: f32) -> (f32, f32) {
+    (sin(age * 0.067) * 0.05, cos(age * 0.09) * 0.05 + 0.05)
+}
+
 fn lerp_turn(by: f32, from: f32, to: f32) -> f32 {
     let mut d = to - from;
     while d < -PI {
@@ -91,8 +96,9 @@ fn lerp_turn(by: f32, from: f32, to: f32) -> f32 {
 }
 
 impl Limbs {
-    /// `HumanoidModel.setupAnim`.
-    pub fn new(a: &Anim) -> Limbs {
+    /// `HumanoidModel.setupAnim` without idle arm bobbing or swimming (for caching
+    /// static/standing player limbs across frames while applying only `arm_bob` per frame).
+    pub(super) fn new_unbobbed(a: &Anim) -> Limbs {
         let mut l = Limbs::default();
         l.head.turn = [a.x_rot * DEGREE, a.y_rot * DEGREE, 0.0];
         if a.fall_flying {
@@ -147,9 +153,14 @@ impl Limbs {
             l.left_arm.add[1] += 3.2;
             l.right_arm.add[1] += 3.2;
         }
+        l
+    }
+
+    /// `HumanoidModel.setupAnim`.
+    pub fn new(a: &Anim) -> Limbs {
+        let mut l = Limbs::new_unbobbed(a);
         // They are never quite still.
-        let bob_z = cos(a.age * 0.09) * 0.05 + 0.05;
-        let bob_x = sin(a.age * 0.067) * 0.05;
+        let (bob_x, bob_z) = arm_bob(a.age);
         for (arm, pose, way) in [
             (&mut l.right_arm, a.right_arm, 1.0),
             (&mut l.left_arm, a.left_arm, -1.0),
@@ -163,6 +174,18 @@ impl Limbs {
             l.swim(a);
         }
         l
+    }
+
+    /// Base `[right_arm, left_arm]` Euler turns before idle arm bobbing.
+    #[inline]
+    pub(super) fn arm_base_turns(&self) -> [[f32; 3]; 2] {
+        [self.right_arm.turn, self.left_arm.turn]
+    }
+
+    /// Idle arm bobbing deltas `(bob_x, bob_z)` for a given `age = r.age as f32 + partial`.
+    #[inline]
+    pub fn arm_bob(age: f32) -> (f32, f32) {
+        arm_bob(age)
     }
 
     /// One arm by what it holds.
@@ -448,6 +471,75 @@ impl Figure {
         Figure::new_with_cape(e, r, at, true)
     }
 
+    /// Computes `(body, y_rot, x_rot, walk_position, walk_speed)` for a common standing/crouching
+    /// player (`!fall_flying && !spin_attack && !shaking && !upside_down && !sleeping &&
+    /// death_time == 0 && swim == (0,0) && swing.is_none() && using.is_none()`), returning
+    /// `(local_stand, limbs_unbobbed)` when a cached pose misses.
+    pub(super) fn standing_angles(
+        e: &EntityRecord,
+        r: &AvatarRecord,
+        partial: f32,
+    ) -> (f32, f32, f32, f32, f32) {
+        let body_rot = mth::rot_lerp(partial, r.body_rot.0, r.body_rot.1);
+        let head_rot = mth::rot_lerp(partial, r.head_rot.0, r.head_rot.1);
+        let body = match r.vehicle_body {
+            Some((old, now)) => {
+                let d = mth::wrap_degrees(head_rot - mth::rot_lerp(partial, old, now));
+                let d = d.clamp(-85.0, 85.0);
+                head_rot - d + if d.abs() > 50.0 { d * 0.2 } else { 0.0 }
+            }
+            None => body_rot,
+        };
+        let y_rot = mth::wrap_degrees(head_rot - body);
+        let x_rot = mth::lerp(partial, r.old_rot.1, e.x_rot);
+        let walks = e.vehicle.is_none() && r.alive;
+        let (walk_position, walk_speed) = if walks {
+            let (old, now) = r.walk_speed;
+            (
+                r.walk_position - now * (1.0 - partial),
+                mth::lerp(partial, old, now).min(1.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (body, y_rot, x_rot, walk_position, walk_speed)
+    }
+
+    pub(super) fn build_standing_unbobbed(
+        e: &EntityRecord,
+        r: &AvatarRecord,
+        body: f32,
+        y_rot: f32,
+        x_rot: f32,
+        walk_position: f32,
+        walk_speed: f32,
+    ) -> (Affine, Limbs) {
+        let crouching = e.pose == pose::CROUCHING;
+        let anim = Anim {
+            x_rot,
+            y_rot,
+            walk_position,
+            walk_speed,
+            speed_value: 1.0,
+            swim: 0.0,
+            age: 0.0,
+            fall_flying: false,
+            passenger: e.vehicle.is_some(),
+            crouching,
+            left_handed: r.left_handed,
+            left_arm: r.left_arm,
+            right_arm: r.right_arm,
+            charge_ticks: 0.0,
+            using: None,
+            swing: None,
+            dying: 0.0,
+            glide: 0.0,
+        };
+        let local_stand = stand(e.pose, r, &anim, body, [0.0; 3], 0.0);
+        let limbs = Limbs::new_unbobbed(&anim);
+        (local_stand, limbs)
+    }
+
     /// Same as [`Self::new`], skipping [`cape_pose`] trigonometry when the player has no
     /// visible cape texture.
     pub fn new_with_cape(
@@ -681,6 +773,24 @@ fn stand(
         from[1] += r.scale * -2.0 / 16.0;
     }
     let sleeping = pose_id == pose::SLEEPING;
+    // Closed-form fast path for the common standing/crouching case: avoids 6 full 3x4
+    // matrix multiplies when none of the special-pose modifiers apply.
+    if !sleeping
+        && !r.shaking
+        && a.dying == 0.0
+        && !r.spin_attack
+        && !r.upside_down
+        && !r.fall_flying
+        && a.swim == 0.0
+    {
+        let k = r.scale * 0.9375;
+        let (s, c) = degrees(180.0 - body).sin_cos();
+        return Affine([
+            [-k * c, 0.0, k * s, from[0]],
+            [0.0, -k, 0.0, from[1] + k * 1.501],
+            [k * s, 0.0, k * c, from[2]],
+        ]);
+    }
     let mut t = Affine::IDENTITY.translate(from);
     if sleeping && let Some(bed) = r.bed {
         let n = bed.normal();

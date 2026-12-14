@@ -67,6 +67,10 @@ const INDEX_BYTES: u64 = QUADS_PER_DRAW as u64 * 6 * 2;
 /// Buffer pages for vertices: 8 MiB reduces pool fragmentation, allocation failures, and
 /// per-page vertex buffer binds across both discrete and integrated GPUs.
 const PAGE_BYTES: u64 = 8 << 20;
+/// Separate smaller pages for re-sorted translucent index buffers (`Translucent::own`) so
+/// frequent 1–16 KiB sort churn never fragments the 8 MiB vertex mesh pages.
+const SORT_PAGE_BYTES: u64 = 2 << 20;
+const SORT_POOL_BUDGET: u64 = 16 << 20;
 /// What the terrain's buffers are planned to take at a 12-chunk view distance. Without
 /// cave culling every loaded section is meshed, also those underground that nothing can
 /// be seen of, and in a jungle that takes more: passing the envelope is said once and
@@ -659,10 +663,15 @@ impl MeshRange {
 }
 
 /// Lets go of a mesh's ranges once `users` are done with them.
-fn retire(pool: &mut BufferPool, mesh: &MeshRange, users: Users) {
+fn retire(
+    pool: &mut BufferPool,
+    sort_pool: &mut BufferPool,
+    mesh: &MeshRange,
+    users: Users,
+) {
     pool.retire(mesh.handle, users);
     if let Some(own) = mesh.translucent.as_ref().and_then(|t| t.own) {
-        pool.retire(own, users);
+        sort_pool.retire(own, users);
     }
 }
 
@@ -745,6 +754,10 @@ struct Workers {
     shared: Arc<(Mutex<WorkQueue>, Condvar)>,
     results: mpsc::Receiver<Done>,
     threads: Vec<JoinHandle<()>>,
+    /// Mesh and translucent-sort jobs pushed to these workers whose results have not
+    /// been read yet. Owned here so stopping/restarting workers cannot leak counts.
+    jobs_out: usize,
+    sorts_out: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -768,23 +781,55 @@ impl Workers {
             shared,
             results,
             threads,
+            jobs_out: 0,
+            sorts_out: 0,
         }
     }
 
-    fn push(&self, work: Work) {
+    fn jobs_out(&self) -> usize {
+        self.jobs_out
+    }
+
+    fn sorts_out(&self) -> usize {
+        self.sorts_out
+    }
+
+    fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    fn push(&mut self, work: Work) {
         let mut q = lock(&self.shared.0);
         match &work {
             Work::Fill { .. } => q.fill.push_back(work),
-            Work::Sort { .. } => q.sort.push_back(work),
-            Work::Mesh { job, .. } if job.urgent => q.urgent.push_back(work),
-            Work::Mesh { .. } => q.normal.push_back(work),
+            Work::Sort { .. } => {
+                self.sorts_out += 1;
+                q.sort.push_back(work);
+            }
+            Work::Mesh { job, .. } if job.urgent => {
+                self.jobs_out += 1;
+                q.urgent.push_back(work);
+            }
+            Work::Mesh { .. } => {
+                self.jobs_out += 1;
+                q.normal.push_back(work);
+            }
         }
         drop(q);
         self.shared.1.notify_one();
     }
 
+    fn try_recv(&mut self) -> Option<Done> {
+        let done = self.results.try_recv().ok()?;
+        match &done {
+            Done::Meshed(_) => self.jobs_out = self.jobs_out.saturating_sub(1),
+            Done::Sorted(_) => self.sorts_out = self.sorts_out.saturating_sub(1),
+        }
+        Some(done)
+    }
+
     /// Ends the threads. Work not begun is dropped: a writer among it gives up its
-    /// slice.
+    /// slice, and any unread results are discarded with the in-flight counts reset.
     fn stop(&mut self) {
         {
             let mut q = lock(&self.shared.0);
@@ -798,6 +843,9 @@ impl Workers {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        while self.results.try_recv().is_ok() {}
+        self.jobs_out = 0;
+        self.sorts_out = 0;
     }
 }
 
@@ -987,6 +1035,8 @@ struct Visible {
     /// Its mesh's slot and generation in the pool, and whether it is drawn before the
     /// frame's boxes are: its own box was not hidden when last drawn, the camera is
     /// at it, or the frame leaves nothing out.
+    /// Animated block-atlas sprite bitmask for this section's mesh.
+    animated: u128,
     slot: u32,
     generation: u32,
     first: bool,
@@ -1100,25 +1150,19 @@ struct VisibleCache {
     translucent_draws_cached: Option<usize>,
 }
 
-/// Coarse distance band (`0..6`) used by page-grouped / MDI draws so foreground pages
-/// populate Hi-Z before mid-range and distant pages even when flight churn mixes near
-/// and far sections within the same 4 MiB buffer page.
-const DISTANCE_BANDS: usize = 6;
+/// Coarse distance band (`0..3`) used by page-grouped / MDI draws so foreground pages
+/// populate Hi-Z before mid-range and distant pages while minimizing vertex-buffer binds
+/// and indirect draw calls.
+const DISTANCE_BANDS: usize = 3;
 
 #[inline]
 fn distance_band(distance: i64) -> usize {
-    if distance < 32 * 32 {
+    if distance < 40 * 40 {
         0
-    } else if distance < 56 * 56 {
+    } else if distance < 96 * 96 {
         1
-    } else if distance < 88 * 88 {
-        2
-    } else if distance < 128 * 128 {
-        3
-    } else if distance < 176 * 176 {
-        4
     } else {
-        5
+        2
     }
 }
 
@@ -1150,6 +1194,8 @@ pub(crate) struct WorldRenderer {
     /// (faster than vertex `textureLod` on NVIDIA; Intel iGPUs prefer L1-cached `textureLod`).
     use_lightmap_lut: bool,
     pool: BufferPool,
+    /// Dedicated lazy pool for re-sorted translucent index ranges (`Translucent::own`).
+    sort_pool: BufferPool,
     /// The quad index buffer's range, and its upload once it is staged.
     indices: RangeHandle,
     indices_upload: Option<UploadTicket>,
@@ -1168,10 +1214,8 @@ pub(crate) struct WorldRenderer {
     workers: Workers,
     /// How many meshing threads there are.
     worker_count: usize,
-    jobs_out: usize,
     pending: Vec<Pending>,
-    /// Sorts with a worker, and their results on the way to the GPU.
-    sorts_out: usize,
+    /// Translucent sorts whose results are on the way to the GPU.
     sorted: Vec<PendingSort>,
     /// Where the camera is (the last [`Self::update`]'s).
     camera: [f64; 3],
@@ -1233,6 +1277,7 @@ pub(crate) struct WorldRenderer {
     /// order of pages; a layer's draw commands; and the calls that read them (a vertex
     /// buffer, its first command and how many).
     page_order: Vec<i64>,
+    cutout_order: Vec<(u32, usize)>,
     commands: Vec<u8>,
     calls: Vec<(vk::Buffer, u32, u32)>,
     latencies: [LatencySeries; 3],
@@ -1500,6 +1545,18 @@ impl WorldRenderer {
             },
             vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
         );
+        let sort_pool = BufferPool::new_direct(
+            gpu.clone(),
+            PoolConfig {
+                page_bytes: SORT_PAGE_BYTES,
+                budget_bytes: SORT_POOL_BUDGET,
+                low_watermark: SORT_PAGE_BYTES / 8,
+                high_watermark: SORT_PAGE_BYTES,
+                release_after: 240,
+                granule: 16,
+            },
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        );
         pool.grow_now()?;
         let indices = pool
             .alloc(INDEX_BYTES, VERTEX_BYTES as u64)
@@ -1532,6 +1589,7 @@ impl WorldRenderer {
             lightmap_rgb: lightmap_rgb_from(&LightmapInputs::default().texels()),
             use_lightmap_lut: gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU,
             pool,
+            sort_pool,
             indices,
             indices_upload: None,
             indices_ready,
@@ -1548,9 +1606,7 @@ impl WorldRenderer {
             workers: Workers::start(&assets.table, workers),
             worker_count: workers,
             table: assets.table,
-            jobs_out: 0,
             pending: Vec::new(),
-            sorts_out: 0,
             sorted: Vec::new(),
             camera: [0.0; 3],
             removed: Vec::new(),
@@ -1594,6 +1650,7 @@ impl WorldRenderer {
             translucent: true,
             face_culling: true,
             page_order: Vec::new(),
+            cutout_order: Vec::new(),
             commands: Vec::new(),
             calls: Vec::new(),
             latencies: [
@@ -1730,10 +1787,10 @@ impl WorldRenderer {
             meshed,
             dirty,
             tracker: self.tracker.stats(),
-            jobs_out: self.jobs_out,
+            jobs_out: self.workers.jobs_out(),
             pending: self.pending.len(),
             mesh_bytes: self.tracker.all_meshes().map(MeshRange::bytes).sum(),
-            sorting: self.sorts_out + self.sorted.len(),
+            sorting: self.workers.sorts_out() + self.sorted.len(),
             animated_sprites: self.animations.len(),
             pool: self.pool.stats(),
             culling: self.visibility.is_some(),
@@ -1750,15 +1807,16 @@ impl WorldRenderer {
     pub fn clear(&mut self, uploads: &mut UploadRing, frame: u64) {
         self.tracker.clear(&mut self.removed);
         for m in self.removed.drain(..) {
-            retire(&mut self.pool, &m, Users::until_frame(frame));
+            retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
         }
         for s in self.sorted.drain(..) {
             if let Some((handle, ticket)) = s.placed {
                 let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
-                self.pool.retire(handle, users);
+                self.sort_pool.retire(handle, users);
             }
         }
         self.drawn = None;
+        self.tested = None;
         self.visible_cache = None;
         self.visible_animated = 0;
         self.last_animated_mask = 0;
@@ -1913,13 +1971,12 @@ impl WorldRenderer {
     /// Drains stale worker results and maintains the terrain buffer pool while no world
     /// is drawn (e.g. after returning to the title screen) so retired 4 MiB pages release.
     pub fn maintain_idle(&mut self, uploads: &UploadRing) {
-        while let Ok(done) = self.workers.results.try_recv() {
-            match done {
-                Done::Meshed(_) => self.jobs_out = self.jobs_out.saturating_sub(1),
-                Done::Sorted(_) => self.sorts_out = self.sorts_out.saturating_sub(1),
-            }
+        while self.workers.try_recv().is_some() {}
+        let completed = uploads.completed();
+        self.pool.maintain(&completed);
+        if self.sort_pool.is_active() {
+            self.sort_pool.maintain(&completed);
         }
-        self.pool.maintain(&uploads.completed());
     }
 
     /// The part of a frame's work that stages uploads: before the frame's
@@ -1960,7 +2017,11 @@ impl WorldRenderer {
         // What this frame learns goes to the graph in one batch, at its end.
         self.tracker.set_batch(self.batches + 1);
         self.update_lightmap(textures, uploads, lightmap);
-        self.pool.maintain(&uploads.completed());
+        let completed = uploads.completed();
+        self.pool.maintain(&completed);
+        if self.sort_pool.is_active() || !self.sorted.is_empty() {
+            self.sort_pool.maintain(&completed);
+        }
         let reserved = self.pool.reserved_bytes();
         if reserved > POOL_ENVELOPE {
             let excess = reserved - POOL_ENVELOPE;
@@ -1968,7 +2029,7 @@ impl WorldRenderer {
             self.tracker
                 .evict_hidden(section, excess, MeshRange::bytes, &mut self.removed);
             for m in self.removed.drain(..) {
-                retire(&mut self.pool, &m, Users::until_frame(frame));
+                retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
             }
             if !self.warned_envelope {
                 self.warned_envelope = true;
@@ -1990,14 +2051,13 @@ impl WorldRenderer {
         }
         self.tracker.sync(scene, &mut self.removed);
         for m in self.removed.drain(..) {
-            retire(&mut self.pool, &m, Users::until_frame(frame));
+            retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
         }
 
-        while let Ok(done) = self.workers.results.try_recv() {
+        while let Some(done) = self.workers.try_recv() {
             let done = match done {
                 Done::Meshed(done) => *done,
                 Done::Sorted(sorted) => {
-                    self.sorts_out -= 1;
                     if sorted.session == self.session {
                         self.sorted.push(PendingSort {
                             sorted,
@@ -2007,7 +2067,6 @@ impl WorldRenderer {
                     continue;
                 }
             };
-            self.jobs_out -= 1;
             if done.session != self.session {
                 continue;
             }
@@ -2027,7 +2086,7 @@ impl WorldRenderer {
                 self.note_installed(&done.mesh, 0, Instant::now());
                 self.note_latency(done.urgent, done.first, done.since, frame);
                 if let Some(old) = self.tracker.install(done.stamp, None) {
-                    retire(&mut self.pool, &old, Users::until_frame(frame));
+                    retire(&mut self.pool, &mut self.sort_pool, &old, Users::until_frame(frame));
                 }
                 self.tracker.connect(key, done.mesh.connectivity, true);
                 continue;
@@ -2081,7 +2140,7 @@ impl WorldRenderer {
         }
         self.place_sorts(uploads);
 
-        let limit = self.workers.threads.len() * JOBS_PER_WORKER;
+        let limit = self.workers.thread_count() * JOBS_PER_WORKER;
         loop {
             let urgent_waiting = self.tracker.has_urgent();
             let job_cap = if urgent_waiting {
@@ -2094,13 +2153,14 @@ impl WorldRenderer {
             } else {
                 MAX_PENDING
             };
-            if self.jobs_out >= job_cap || self.jobs_out + self.pending.len() >= pending_cap {
+            if self.workers.jobs_out() >= job_cap
+                || self.workers.jobs_out() + self.pending.len() >= pending_cap
+            {
                 break;
             }
             let Some(job) = self.tracker.next_job(scene, section) else {
                 break;
             };
-            self.jobs_out += 1;
             self.workers.push(Work::Mesh {
                 job: Box::new(job),
                 options: self.options,
@@ -2164,9 +2224,9 @@ impl WorldRenderer {
                 continue;
             }
             let bytes = self.sorted[i].sorted.indices.len() as u64;
-            let placed = match self.pool.alloc(bytes, VERTEX_BYTES as u64) {
+            let placed = match self.sort_pool.alloc(bytes, 16) {
                 Ok(handle) => {
-                    let range = self.pool.resolve(handle).expect("just allocated");
+                    let range = self.sort_pool.resolve(handle).expect("just allocated");
                     if !range.mapped.is_null() {
                         let data = &self.sorted[i].sorted.indices;
                         // SAFETY: newly allocated range in a coherent mapped pool page; no GPU work reads it yet.
@@ -2183,7 +2243,7 @@ impl WorldRenderer {
                         ) {
                             Ok(ticket) => Ok((handle, Some(ticket))),
                             Err(e) => {
-                                self.pool.retire(handle, Users::NONE);
+                                self.sort_pool.retire(handle, Users::NONE);
                                 Err(matches!(e, UploadError::Full))
                             }
                         }
@@ -2444,7 +2504,7 @@ impl WorldRenderer {
                 .install_with_bounds(p.stamp, Some(mesh), bounds)
             {
                 // Frames up to the one before this may have drawn it.
-                retire(&mut self.pool, &old, Users::until_frame(frame));
+                retire(&mut self.pool, &mut self.sort_pool, &old, Users::until_frame(frame));
             }
             self.tracker.connect(key, p.connectivity, true);
         }
@@ -2459,10 +2519,10 @@ impl WorldRenderer {
                 continue;
             };
             let s = self.sorted.swap_remove(i).sorted;
-            let range = self.pool.resolve(handle).expect("a live range");
+            let range = self.sort_pool.resolve(handle).expect("a live range");
             let Some(t) = Self::sorting_mesh(&mut self.tracker, &s) else {
                 let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
-                self.pool.retire(handle, users);
+                self.sort_pool.retire(handle, users);
                 continue;
             };
             let wide = t.indices.wide;
@@ -2477,7 +2537,7 @@ impl WorldRenderer {
             t.sorting = false;
             let old = t.own.replace(handle);
             if let Some(old) = old {
-                self.pool.retire(old, Users::until_frame(frame));
+                self.sort_pool.retire(old, Users::until_frame(frame));
             }
             self.stats.sorts += 1;
         }
@@ -2683,6 +2743,7 @@ impl WorldRenderer {
         let now = Instant::now();
         scene.with_terrain(|terrain| {
             let dims = terrain.dims();
+            let mut last_shown: Option<(SectionKey, bool)> = None;
             renderer.gather_players(
                 frame,
                 terrain,
@@ -2692,13 +2753,21 @@ impl WorldRenderer {
                 self.atlas,
                 |block| {
                     let key = block.map(|c| c >> 4);
-                    // Above and below the level there are no sections.
-                    if !(0..dims.sections).contains(&(key[1] - dims.min_section)) {
-                        return true;
+                    if let Some((last_key, ok)) = last_shown
+                        && last_key == key
+                    {
+                        return ok;
                     }
-                    self.tracker
-                        .meshed_since(key)
-                        .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+                    // Above and below the level there are no sections.
+                    let ok = if !(0..dims.sections).contains(&(key[1] - dims.min_section)) {
+                        true
+                    } else {
+                        self.tracker
+                            .meshed_since(key)
+                            .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+                    };
+                    last_shown = Some((key, ok));
+                    ok
                 },
             );
         });
@@ -2714,16 +2783,19 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("entities_gather");
-        if frame
-            .entities
-            .iter()
-            .all(|e| e.avatar.is_some() || e.look.is_none() && e.mob.is_none() && e.name.is_none())
-        {
+        let has_entities = match renderer.non_avatar_partition(frame) {
+            Some(has) => has,
+            None => frame.entities.iter().any(|e| {
+                e.avatar.is_none() && (e.look.is_some() || e.mob.is_some() || e.name.is_some())
+            }),
+        };
+        if !has_entities && frame.bolts.is_empty() && frame.particles.pickups.is_empty() {
             return;
         }
         let now = Instant::now();
         scene.with_terrain(|terrain| {
             let dims = terrain.dims();
+            let mut last_shown: Option<(SectionKey, bool)> = None;
             renderer.gather_entities(
                 frame,
                 terrain,
@@ -2735,13 +2807,21 @@ impl WorldRenderer {
                 (self.atlas, self.atlas_size),
                 |block| {
                     let key = block.map(|c| c >> 4);
-                    // Above and below the level there are no sections.
-                    if !(0..dims.sections).contains(&(key[1] - dims.min_section)) {
-                        return true;
+                    if let Some((last_key, ok)) = last_shown
+                        && last_key == key
+                    {
+                        return ok;
                     }
-                    self.tracker
-                        .meshed_since(key)
-                        .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+                    // Above and below the level there are no sections.
+                    let ok = if !(0..dims.sections).contains(&(key[1] - dims.min_section)) {
+                        true
+                    } else {
+                        self.tracker
+                            .meshed_since(key)
+                            .is_some_and(|s| visibility(now, s, self.fade_ms) >= MIN_VISIBILITY)
+                    };
+                    last_shown = Some((key, ok));
+                    ok
                 },
             );
         });
@@ -2957,8 +3037,17 @@ impl WorldRenderer {
                     v.boxed = false;
                 }
             }
-            if first_changed && let Some(c) = &mut self.visible_cache {
-                c.draws_cached = None;
+            if first_changed {
+                if let Some(c) = &mut self.visible_cache {
+                    c.draws_cached = None;
+                }
+                let mut mask = 0u128;
+                for v in &self.visible {
+                    if v.first {
+                        mask |= v.animated;
+                    }
+                }
+                self.visible_animated = mask;
             }
             cached_tested
         } else {
@@ -2969,7 +3058,8 @@ impl WorldRenderer {
             let mut any_fading = false;
             let now = Instant::now();
             let fade_ms = self.fade_ms;
-            let can_sort = self.translucent && self.sorts_out + self.sorted.len() < MAX_SORTS;
+            let can_sort =
+                self.translucent && self.workers.sorts_out() + self.sorted.len() < MAX_SORTS;
             let visible_raw = &mut self.visible_raw;
             let unsorted = &mut self.unsorted;
             let occluding = &mut self.occluding;
@@ -3032,7 +3122,10 @@ impl WorldRenderer {
                     if hidden {
                         hidden_quads += quads;
                     }
-                    visible_animated |= mesh.animated;
+                    let first = testing != Testing::Hide || !hidden;
+                    if first {
+                        visible_animated |= mesh.animated;
+                    }
                     let vis = visibility(now, since, fade_ms);
                     if vis < 1.0 {
                         any_fading = true;
@@ -3054,9 +3147,10 @@ impl WorldRenderer {
                             .translucent
                             .as_ref()
                             .map(|t| (t.index_count, t.indices, t.merged)),
+                        animated: mesh.animated,
                         slot: mesh.handle.slot(),
                         generation: mesh.handle.generation(),
-                        first: testing != Testing::Hide || !hidden,
+                        first,
                         boxed: testing != Testing::No
                             && !near
                             && (hidden
@@ -3070,7 +3164,8 @@ impl WorldRenderer {
             // another place: the nearest are sorted again first.
             let unsorted_empty = self.unsorted.is_empty();
             if !unsorted_empty {
-                let free = MAX_SORTS.saturating_sub(self.sorts_out + self.sorted.len());
+                let free =
+                    MAX_SORTS.saturating_sub(self.workers.sorts_out() + self.sorted.len());
                 if free > 0 {
                     if self.unsorted.len() > free {
                         self.unsorted.select_nth_unstable(free);
@@ -3087,7 +3182,6 @@ impl WorldRenderer {
                             continue;
                         };
                         t.sorting = true;
-                        self.sorts_out += 1;
                         self.workers.push(Work::Sort {
                             session: self.session,
                             key,
@@ -3354,7 +3448,33 @@ impl WorldRenderer {
                 let (mut layer_quads, mut layer_draws, mut layer_binds) = (0u64, 0u32, 0u32);
                 self.commands.clear();
                 self.calls.clear();
-                for (instance, v) in self.visible[..count].iter().enumerate() {
+                // For cutout (`layer == 1`), solid geometry has already populated the depth
+                // buffer, so grouping cutout draws strictly by `v.page` (ignoring distance
+                // bands) cuts vertex-buffer binds and MDI calls down to <= live page count
+                // while preserving front-to-back order within each page.
+                let use_cutout_order = layer == 1 && indirect;
+                if use_cutout_order {
+                    self.cutout_order.clear();
+                    for (instance, v) in self.visible[..count].iter().enumerate() {
+                        if (testing && !v.first) || v.cutout_quads == 0 {
+                            continue;
+                        }
+                        self.cutout_order.push((v.page, instance));
+                    }
+                    self.cutout_order.sort_by_key(|&(page, _)| page);
+                }
+                let iter_len = if use_cutout_order {
+                    self.cutout_order.len()
+                } else {
+                    count
+                };
+                for idx in 0..iter_len {
+                    let instance = if use_cutout_order {
+                        self.cutout_order[idx].1
+                    } else {
+                        idx
+                    };
+                    let v = &self.visible[instance];
                     if testing && !v.first {
                         continue;
                     }
@@ -4257,5 +4377,110 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn stopping_workers_resets_in_flight_counts_for_remesh() {
+        let table = super::super::testing::table();
+        let chunks: Vec<(i32, i32)> = (-1..=1)
+            .flat_map(|cz| (-1..=1).map(move |cx| (cx, cz)))
+            .collect();
+        let mut world = super::super::testing::World::new(&chunks);
+        world.set(0, 0, 0, super::super::testing::stone());
+        world.publish();
+        let neighbourhood = world
+            .scene
+            .pin_if_surrounded([0, 0, 0])
+            .expect("surrounded section");
+
+        let mut pool = ruthenium_gpu::RangePool::new(PoolConfig {
+            page_bytes: 1024,
+            granule: 64,
+            budget_bytes: 1024,
+            high_watermark: 1024,
+            low_watermark: 0,
+            release_after: 0,
+        });
+        pool.add_page();
+        let mesh_handle = pool.alloc(64, 64).expect("test handle");
+
+        let mut workers = Workers::start(&table, 1);
+        for _ in 0..8 {
+            workers.push(Work::Mesh {
+                job: Box::new(Job {
+                    neighbourhood: neighbourhood.clone(),
+                    urgent: false,
+                    first: true,
+                    since: Since {
+                        at: Instant::now(),
+                        frame: 0,
+                    },
+                }),
+                options: MeshOptions {
+                    shades: [1.0; 6],
+                    smooth_lighting: true,
+                    biome_blend: 2,
+                    cutout_leaves: true,
+                    greedy_merge: false,
+                },
+                biomes: Arc::new(BiomeTints::default()),
+                camera: [0.0; 3],
+                session: 1,
+            });
+        }
+        workers.push(Work::Sort {
+            session: 1,
+            key: [0, 0, 0],
+            mesh: mesh_handle,
+            centres: Arc::new([[0.5; 3]]),
+            sides: Arc::new([sort::SIDE_FRONT]),
+            camera: [0.0; 3],
+        });
+        assert_eq!(workers.jobs_out(), 8);
+        assert_eq!(workers.sorts_out(), 1);
+
+        // Stopping mid-batch (as when Biome Blend or another remesh option changes
+        // while jobs are in flight) discards queued and unread work and resets counts.
+        workers.stop();
+        assert_eq!(workers.jobs_out(), 0);
+        assert_eq!(workers.sorts_out(), 0);
+        assert!(workers.try_recv().is_none());
+
+        // Restarted workers accept and finish new jobs cleanly.
+        workers = Workers::start(&table, 1);
+        workers.push(Work::Mesh {
+            job: Box::new(Job {
+                neighbourhood,
+                urgent: false,
+                first: true,
+                since: Since {
+                    at: Instant::now(),
+                    frame: 1,
+                },
+            }),
+            options: MeshOptions {
+                shades: [1.0; 6],
+                smooth_lighting: true,
+                biome_blend: 4,
+                cutout_leaves: true,
+                greedy_merge: false,
+            },
+            biomes: Arc::new(BiomeTints::default()),
+            camera: [0.0; 3],
+            session: 2,
+        });
+        assert_eq!(workers.jobs_out(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while Instant::now() < deadline {
+            if let Some(done) = workers.try_recv() {
+                received = Some(done);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(received, Some(Done::Meshed(m)) if m.session == 2));
+        assert_eq!(workers.jobs_out(), 0);
+        workers.stop();
     }
 }

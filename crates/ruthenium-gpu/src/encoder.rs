@@ -457,6 +457,7 @@ impl<'f> Encoder<'f> {
             pipelines,
             bound: None,
             bound_vertex: None,
+            bound_instance: None,
             bound_index: None,
             depth: depth.is_some(),
             colour: view,
@@ -489,8 +490,9 @@ pub struct Pass<'e> {
     pipelines: &'e Pipelines,
     /// The pipeline bound last.
     bound: Option<usize>,
-    /// The vertex and index buffers bound last.
+    /// The vertex, instance, and index buffers bound last.
     bound_vertex: Option<(vk::Buffer, u64)>,
+    bound_instance: Option<(vk::Buffer, u64)>,
     bound_index: Option<(vk::Buffer, u64, bool)>,
     /// The pass has a depth attachment.
     depth: bool,
@@ -826,6 +828,24 @@ impl Pass<'_> {
             self.gpu
                 .device
                 .cmd_bind_vertex_buffers(self.ctx.cmd, 0, &[buffer], &[offset]);
+        }
+    }
+
+    /// Binds `buffer` from `offset` as the per-instance vertex buffer (binding 1) of the
+    /// draws that follow.
+    ///
+    /// # Safety
+    /// As [`Self::bind_vertex_buffer`].
+    pub unsafe fn bind_instance_buffer(&mut self, buffer: vk::Buffer, offset: u64) {
+        if self.bound_instance == Some((buffer, offset)) {
+            return;
+        }
+        self.bound_instance = Some((buffer, offset));
+        // SAFETY: inside the pass; the rest is the caller's guarantee.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_bind_vertex_buffers(self.ctx.cmd, 1, &[buffer], &[offset]);
         }
     }
 

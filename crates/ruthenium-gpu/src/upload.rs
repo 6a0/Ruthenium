@@ -1411,6 +1411,12 @@ impl UploadRing {
         if entry.state.all_staged() {
             // Every texel is in the ring: the CPU copy can go.
             entry.mips = Vec::new();
+        } else if entry.state.cursor_mip() > mip
+            && let Some(level) = entry.mips.get_mut(mip as usize)
+        {
+            // This mip level is completely staged into the ring; drop its CPU buffer
+            // immediately (mip 0 is 75% of the atlas's RAM) while lower mips stream.
+            *level = Vec::new();
         }
         entry.mirror();
         self.stats.tiles += 1;

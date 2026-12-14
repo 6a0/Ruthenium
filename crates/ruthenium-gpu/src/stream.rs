@@ -310,6 +310,11 @@ impl ImageStream {
         self.plan.done(self.cursor)
     }
 
+    /// The mip level of the next tile to stage (equals `plan.levels` once all are staged).
+    pub(crate) fn cursor_mip(&self) -> u32 {
+        self.cursor.mip
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         self.pending_tiles > 0
     }

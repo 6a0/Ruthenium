@@ -811,7 +811,7 @@ impl BlockEntityRenderer {
         seen: &PlayerView<'_>,
         textures: &TextureTable,
         (block_atlas, atlas_size): (TextureId, [f32; 2]),
-        shown: impl Fn([i32; 3]) -> bool,
+        mut shown: impl FnMut([i32; 3]) -> bool,
     ) {
         let (view, camera) = (seen.view, seen.camera.position);
         let atlases = Atlases {
@@ -819,6 +819,9 @@ impl BlockEntityRenderer {
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
         };
         let facing = towards(seen.camera.axes());
+        // Precompute camera-only CENTER billboard orientation once for all display entities.
+        let center_billboard =
+            display_orientation(3, (0.0, 0.0), (seen.camera.y_rot, seen.camera.x_rot));
         // `Entity.getViewScale`.
         let view_scale = seen.view_scale();
         let axes = seen.camera.axes();
@@ -865,7 +868,31 @@ impl BlockEntityRenderer {
             }
         }
         let mut probes = terrain.probe_cache();
-        for e in frame.entities.iter().chain(&flying) {
+        let use_partition =
+            self.non_avatar_slice == (frame.entities.as_ptr() as usize, frame.entities.len());
+        self.non_avatar_slice = (0, 0);
+        let non_avatars = if use_partition {
+            std::mem::take(&mut self.non_avatar_entities)
+        } else {
+            Vec::new()
+        };
+        let total = if use_partition {
+            non_avatars.len() + flying.len()
+        } else {
+            frame.entities.len() + flying.len()
+        };
+        for iter_idx in 0..total {
+            let e = if use_partition {
+                if iter_idx < non_avatars.len() {
+                    &frame.entities[non_avatars[iter_idx] as usize]
+                } else {
+                    &flying[iter_idx - non_avatars.len()]
+                }
+            } else if iter_idx < frame.entities.len() {
+                &frame.entities[iter_idx]
+            } else {
+                &flying[iter_idx - frame.entities.len()]
+            };
             // Avatars are the players' pass's; skip them before camera/outline checks.
             if e.avatar.is_some() {
                 continue;
@@ -1051,7 +1078,15 @@ impl BlockEntityRenderer {
                 );
                 if let Some((radius, strength)) = shadow {
                     self.add_shadow(
-                        here, from, radius, strength, away, frame, terrain, table, seen,
+                        here,
+                        from,
+                        radius,
+                        strength,
+                        away,
+                        frame,
+                        &mut probes,
+                        table,
+                        seen,
                     );
                 }
                 self.stats.entities += 1;
@@ -1653,13 +1688,28 @@ impl BlockEntityRenderer {
                         continue;
                     }
                     let prog = d.progress(e.age, partial);
-                    let orient = display_orientation(
-                        d.billboard,
-                        turned(e, partial),
-                        (seen.camera.y_rot, seen.camera.x_rot),
-                    );
-                    let xform = d.prev_xform.slerp(&d.cur_xform, prog).matrix();
-                    let at = base.then_inner(orient).then_inner(Affine(xform));
+                    let orient = if d.billboard == 3 {
+                        center_billboard
+                    } else {
+                        display_orientation(
+                            d.billboard,
+                            turned(e, partial),
+                            (seen.camera.y_rot, seen.camera.x_rot),
+                        )
+                    };
+                    let xf = d.prev_xform.slerp(&d.cur_xform, prog);
+                    const ID_ROT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+                    let mut at = add_world_translation(orient, from);
+                    if xf.left_rot == ID_ROT && xf.right_rot == ID_ROT {
+                        if xf.translation != [0.0; 3] {
+                            at = at.translate(xf.translation);
+                        }
+                        if xf.scale != [1.0; 3] {
+                            at = at.scale(xf.scale);
+                        }
+                    } else {
+                        at = at.then_inner(Affine(xf.matrix()));
+                    }
                     let light_pair = if d.brightness != -1 {
                         (
                             ((d.brightness >> 4) & 15) as u8,
@@ -1723,30 +1773,37 @@ impl BlockEntityRenderer {
                             let laid = match self.display_laid.get(&e.id) {
                                 Some(l) if l.shows(shared, bg, op) => l,
                                 _ => {
-                                    if self.display_laid.len() >= KEPT_DISPLAY_TEXTS {
-                                        self.display_laid.clear();
-                                    }
                                     let laid = self.lay_out_display_text(
                                         shared,
                                         (text, *line_width, *flags),
                                         bg,
                                         op,
                                     );
+                                    self.display_rev = self.display_rev.wrapping_add(1);
                                     self.display_laid.entry(e.id).insert_entry(laid).into_mut()
                                 }
                             };
                             if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
-                                let text_at = at
-                                    .rotate_y(std::f32::consts::PI)
-                                    .scale([-0.025, -0.025, -0.025])
-                                    .translate([1.0 - laid.size[0] / 2.0, -laid.size[1], 0.0]);
+                                // `rotate_y(PI) * scale(-0.025)` = `scale(0.025, -0.025, 0.025)`,
+                                // followed by `translate([1.0 - size[0] / 2.0, -size[1], 0.0])`.
+                                let tx = 1.0 - laid.size[0] * 0.5;
+                                let ty = -laid.size[1];
+                                let mut m = at.0;
+                                for row in &mut m {
+                                    row[0] *= 0.025;
+                                    row[1] *= -0.025;
+                                    row[2] *= 0.025;
+                                    row[3] += row[0] * tx + row[1] * ty;
+                                }
                                 self.display_texts.push(DisplayTextRun {
-                                    transform: text_at,
+                                    transform: Affine(m),
                                     light: light_pair,
                                     see_through: *flags & text_display::SEE_THROUGH != 0,
                                     away: away as f32,
+                                    entity_id: e.id,
+                                    glyphs_ptr: laid.glyphs.as_ptr() as usize,
+                                    glyphs_len: laid.glyphs.len() as u32,
                                     single_page: laid.single_page,
-                                    glyphs: laid.glyphs.clone(),
                                 });
                             }
                         }
@@ -1758,9 +1815,20 @@ impl BlockEntityRenderer {
                 && e.flags & shared::INVISIBLE == 0
             {
                 self.add_shadow(
-                    here, from, radius, strength, away, frame, terrain, table, seen,
+                    here,
+                    from,
+                    radius,
+                    strength,
+                    away,
+                    frame,
+                    &mut probes,
+                    table,
+                    seen,
                 );
             }
+        }
+        if use_partition {
+            self.non_avatar_entities = non_avatars;
         }
         self.outline_from(None);
         // The tumbles of items that are gone go with them.
@@ -2254,14 +2322,13 @@ impl BlockEntityRenderer {
         strength: f32,
         away: f64,
         frame: &Frame,
-        terrain: &Terrain,
+        probes: &mut ruthenium_sim::scene::ProbeCache<'_>,
         table: &BlockTable,
         seen: &PlayerView<'_>,
     ) {
-        if !self.show_shadows || self.shadow_picture.is_none() {
+        if !self.show_shadows || self.shadow_picture.is_none() || away >= 256.0 {
             return;
         }
-        let mut probes = terrain.probe_cache();
         let ground = |pos: [i32; 3]| {
             let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
             let bounds = table.shadow_ground(u32::from(below.block))?;
@@ -3237,6 +3304,7 @@ pub(super) mod tests {
             layer: Layer::Solid,
             animated: false,
             animated_sprite: None,
+            prebaked: Default::default(),
         };
         // `CardinalLighting.DEFAULT` and `NETHER`, by `Direction`: down, up, north, south,
         // west, east.

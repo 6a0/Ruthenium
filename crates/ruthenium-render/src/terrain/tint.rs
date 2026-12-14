@@ -194,12 +194,27 @@ struct Layer {
 
 /// Number of block Y layers sampled for one section (`y in -1..=16`).
 const Y_LAYERS: usize = 18;
+/// Quarter-chunk grid bounds around a section for any `radius <= MAX_BLEND_RADIUS` (7):
+/// `qx, qz in -3..=6` (10), `qy in -1..=4` (6).
+const QXZ: usize = 10;
+const QY: usize = 6;
+const QUART_LEN: usize = QXZ * QXZ * QY;
+
+#[inline]
+fn quart_index(qx: i32, qy: i32, qz: i32) -> usize {
+    ((qx + 3) + QXZ as i32 * (qz + 3) + (QXZ * QXZ) as i32 * (qy + 1)) as usize
+}
 
 /// One section's biome colours as far as its mesh has asked for them. A mesher keeps one
 /// and clears it for every section.
 #[derive(Debug)]
 pub(crate) struct TintScratch {
     spread: Spread,
+    /// Largest blend radius for which `quart` has been populated (`-1` = none).
+    quart_radius: i32,
+    /// L1-cached quarter-chunk biome ids around the section (`NO_CHUNK` for unloaded,
+    /// `UNKNOWN` for not yet probed).
+    quart: [u16; QUART_LEN],
     /// Where one biome is all there is: its colours by kind, blended.
     flat: [Option<u32>; 4],
     /// O(1) index into `ids_pool` for `y in -1..=16` (`u8::MAX` = not populated yet).
@@ -212,18 +227,23 @@ pub(crate) struct TintScratch {
     /// 1 the light one, 2 the dark one.
     swamp: Vec<u8>,
     layers: Vec<Layer>,
+    /// Reusable horizontal rolling-sum scratch for 2D separable biome blending.
+    row_sums: Vec<[u32; 3]>,
 }
 
 impl Default for TintScratch {
     fn default() -> TintScratch {
         TintScratch {
             spread: Spread::Unknown,
+            quart_radius: -1,
+            quart: [UNKNOWN; QUART_LEN],
             flat: [None; 4],
             ids_slot: [u8::MAX; Y_LAYERS],
             ids_used: 0,
             ids_pool: Vec::new(),
             swamp: Vec::new(),
             layers: Vec::new(),
+            row_sums: Vec::new(),
         }
     }
 }
@@ -231,6 +251,7 @@ impl Default for TintScratch {
 impl TintScratch {
     pub fn clear(&mut self) {
         self.spread = Spread::Unknown;
+        self.quart_radius = -1;
         self.flat = [None; 4];
         self.ids_slot = [u8::MAX; Y_LAYERS];
         self.ids_used = 0;
@@ -239,24 +260,39 @@ impl TintScratch {
     }
 
     /// Whether one biome is all that the columns around the section's blocks can be in:
-    /// then nothing needs the jitter.
+    /// then nothing needs the jitter. On mixed sections, also caches the quarter-chunk
+    /// biome grid in L1 (`self.quart`) so per-column lookups avoid `Neighbourhood::biome`
+    /// and skip `zoomed_cell` whenever all 8 corners agree.
     fn spread(&mut self, n: &Neighbourhood, radius: i32) -> Spread {
-        if self.spread == Spread::Unknown {
-            if let Some(b) = n.uniform_biome(radius) {
+        if self.spread == Spread::Unknown || (self.spread == Spread::Mixed && self.quart_radius < radius) {
+            if self.spread == Spread::Unknown
+                && let Some(b) = n.uniform_biome(radius)
+            {
                 self.spread = Spread::One(Some(b));
                 return self.spread;
             }
             // A block's biome is one of the cells around it, from the one two blocks
             // before it. Tints are read from one below the section to one above it.
-            let cells = |low: i32, high: i32| ((low - 2) >> 2)..=((high - 2) >> 2) + 1;
-            let first = n.biome(0, 0, 0);
-            let one = cells(-1, 16).all(|y| {
-                cells(-radius, 15 + radius).all(|z| {
-                    cells(-radius, 15 + radius).all(|x| n.biome(x * 4, y * 4, z * 4) == first)
-                })
-            });
+            let y0 = (-1 - 2) >> 2;
+            let y1 = ((16 - 2) >> 2) + 1;
+            let xz0 = (-radius - 2) >> 2;
+            let xz1 = ((15 + radius - 2) >> 2) + 1;
+            let first = n.biome(0, 0, 0).unwrap_or(NO_CHUNK);
+            let mut one = true;
+            for qy in y0..=y1 {
+                for qz in xz0..=xz1 {
+                    for qx in xz0..=xz1 {
+                        let b = n.biome(qx * 4, qy * 4, qz * 4).unwrap_or(NO_CHUNK);
+                        self.quart[quart_index(qx, qy, qz)] = b;
+                        if b != first {
+                            one = false;
+                        }
+                    }
+                }
+            }
+            self.quart_radius = radius;
             self.spread = if one {
-                Spread::One(first)
+                Spread::One((first != NO_CHUNK).then_some(first))
             } else {
                 Spread::Mixed
             };
@@ -283,18 +319,36 @@ impl TintScratch {
         };
         let id = &mut self.ids_pool[layer][column(x, z)];
         if *id == UNKNOWN {
-            let origin = n.section().map(|s| s << 4);
-            let cell = zoomed_cell(
-                n.dims().biome_seed,
-                [origin[0] + x, origin[1] + y, origin[2] + z],
-            );
-            *id = n
-                .biome(
-                    (cell[0] << 2) - origin[0],
-                    (cell[1] << 2) - origin[1],
-                    (cell[2] << 2) - origin[2],
-                )
-                .unwrap_or(NO_CHUNK);
+            let qx = (x - 2) >> 2;
+            let qy = (y - 2) >> 2;
+            let qz = (z - 2) >> 2;
+            let base = quart_index(qx, qy, qz);
+            let b0 = self.quart[base];
+            // Fast path: if all 8 quarter-chunk corners around this block share one biome,
+            // Voronoi jitter cannot pick any other biome — skip `zoomed_cell` completely.
+            let stride_z = QXZ;
+            let stride_y = QXZ * QXZ;
+            if self.quart[base + 1] == b0
+                && self.quart[base + stride_z] == b0
+                && self.quart[base + stride_z + 1] == b0
+                && self.quart[base + stride_y] == b0
+                && self.quart[base + stride_y + 1] == b0
+                && self.quart[base + stride_y + stride_z] == b0
+                && self.quart[base + stride_y + stride_z + 1] == b0
+            {
+                *id = b0;
+            } else {
+                let section = n.section();
+                let origin = section.map(|s| s << 4);
+                let cell = zoomed_cell(
+                    n.dims().biome_seed,
+                    [origin[0] + x, origin[1] + y, origin[2] + z],
+                );
+                let rx = cell[0] - (section[0] << 2);
+                let ry = cell[1] - (section[1] << 2);
+                let rz = cell[2] - (section[2] << 2);
+                *id = self.quart[quart_index(rx, ry, rz)];
+            }
         }
         (*id != NO_CHUNK).then_some(*id)
     }
@@ -399,8 +453,14 @@ impl TintScratch {
             Some(scratch.of_biome(n, tints.of(biome)?, kind, x, z))
         };
         let colour = if radius == 0 {
-            one(self, x, z)?
-        } else {
+            let c = one(self, x, z)?;
+            let l = &mut self.layers[layer];
+            l.colours[at] = c;
+            l.known[at >> 6] |= 1 << (at & 63);
+            c
+        } else if self.layers[layer].known == [0; 4] {
+            // First miss in this Y layer: compute just this single block so layers with
+            // only 1 tinted block (e.g., an isolated leaf or flower) do minimal work.
             let (mut red, mut green, mut blue) = (0, 0, 0);
             for dz in -radius..=radius {
                 for dx in -radius..=radius {
@@ -411,11 +471,76 @@ impl TintScratch {
                 }
             }
             let count = ((2 * radius + 1) * (2 * radius + 1)) as u32;
-            0xFF00_0000 | (red / count) << 16 | (green / count) << 8 | (blue / count)
+            let c = 0xFF00_0000 | (red / count) << 16 | (green / count) << 8 | (blue / count);
+            let l = &mut self.layers[layer];
+            l.colours[at] = c;
+            l.known[at >> 6] |= 1 << (at & 63);
+            c
+        } else {
+            // Second miss in the same Y layer: fill all 256 blocks using a separable 2D
+            // rolling-sum box filter — O((16 + 2r)^2) instead of O(256 * (2r + 1)^2),
+            // bit-identical integer RGB sums.
+            let rows = (16 + 2 * radius) as usize;
+            let mut row_sums = std::mem::take(&mut self.row_sums);
+            row_sums.resize(rows * 16, [0; 3]);
+            let mut cols = [0u32; SIDE];
+            let width = rows;
+            for rz in 0..rows {
+                let wz = rz as i32 - radius;
+                for (rx, col) in cols[..width].iter_mut().enumerate() {
+                    let wx = rx as i32 - radius;
+                    let Some(c) = one(self, wx, wz) else {
+                        self.row_sums = row_sums;
+                        return None;
+                    };
+                    *col = c;
+                }
+                let span = (2 * radius + 1) as usize;
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for &c in &cols[..span] {
+                    sr += (c >> 16) & 0xFF;
+                    sg += (c >> 8) & 0xFF;
+                    sb += c & 0xFF;
+                }
+                let base = rz * 16;
+                row_sums[base] = [sr, sg, sb];
+                for bx in 1..16 {
+                    let add = cols[bx + span - 1];
+                    let sub = cols[bx - 1];
+                    sr = sr + ((add >> 16) & 0xFF) - ((sub >> 16) & 0xFF);
+                    sg = sg + ((add >> 8) & 0xFF) - ((sub >> 8) & 0xFF);
+                    sb = sb + (add & 0xFF) - (sub & 0xFF);
+                    row_sums[base + bx] = [sr, sg, sb];
+                }
+            }
+            let span = (2 * radius + 1) as usize;
+            let count = (span * span) as u32;
+            let l = &mut self.layers[layer];
+            for bx in 0..16 {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for rz in 0..span {
+                    let s = row_sums[rz * 16 + bx];
+                    sr += s[0];
+                    sg += s[1];
+                    sb += s[2];
+                }
+                l.colours[bx] =
+                    0xFF00_0000 | (sr / count) << 16 | (sg / count) << 8 | (sb / count);
+                for bz in 1..16 {
+                    let add = row_sums[(bz + span - 1) * 16 + bx];
+                    let sub = row_sums[(bz - 1) * 16 + bx];
+                    sr = sr + add[0] - sub[0];
+                    sg = sg + add[1] - sub[1];
+                    sb = sb + add[2] - sub[2];
+                    l.colours[bx | bz << 4] =
+                        0xFF00_0000 | (sr / count) << 16 | (sg / count) << 8 | (sb / count);
+                }
+            }
+            l.known = [u64::MAX; 4];
+            let c = l.colours[at];
+            self.row_sums = row_sums;
+            c
         };
-        let l = &mut self.layers[layer];
-        l.colours[at] = colour;
-        l.known[at >> 6] |= 1 << (at & 63);
         Some(colour)
     }
 }

@@ -42,6 +42,8 @@ pub const SKY_VERTEX: VertexInput = VertexInput {
         },
     ],
     per_instance: false,
+    instance_stride: 0,
+    instance_attributes: &[],
 };
 
 /// The layout `sky_flat.vert` reads: position and colour from the same 24-byte vertex
@@ -59,6 +61,8 @@ pub const SKY_FLAT_VERTEX: VertexInput = VertexInput {
         },
     ],
     per_instance: false,
+    instance_stride: 0,
+    instance_attributes: &[],
 };
 
 /// `sky.frag`'s kinds of draw.

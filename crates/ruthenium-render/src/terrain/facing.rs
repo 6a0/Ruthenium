@@ -50,60 +50,102 @@ impl Default for Facings {
     }
 }
 
+/// Maps a direction ordinal (0..6: down, up, north, south, west, east) to its [`SLOTS`]
+/// index: up=0, east=1, south=2, none=3, north=4, west=5, down=6.
+const SLOT_OF_DIR: [u8; 6] = [6, 0, 4, 2, 5, 1];
+/// Maps `(axis, positive_sign)` to direction ordinal: X->(west=4, east=5),
+/// Y->(down=0, up=1), Z->(north=2, south=3).
+const DIR_OF_AXIS_SIGN: [[usize; 2]; 3] = [[4, 5], [0, 1], [2, 3]];
+
 /// The direction a packed quad faces, and the code of its plane along that direction's
 /// axis; `None` if it lies in no plane across an axis, or its two triangles do not face
 /// the same way.
+#[inline]
 pub fn classify(quad: &[u8]) -> Option<(usize, u16)> {
-    let corner = |k: usize| -> [i64; 3] {
+    let p = |k: usize| -> [u16; 3] {
         let v = &quad[k * VERTEX_BYTES..];
-        std::array::from_fn(|i| i64::from(u16::from_le_bytes([v[2 * i], v[2 * i + 1]])))
+        [
+            u16::from_le_bytes([v[0], v[1]]),
+            u16::from_le_bytes([v[2], v[3]]),
+            u16::from_le_bytes([v[4], v[5]]),
+        ]
     };
-    let c = [corner(0), corner(1), corner(2), corner(3)];
-    let axis = (0..3).find(|&a| c.iter().all(|p| p[a] == c[0][a]))?;
-    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-    // The axis's part of the normal of the triangle a, b, c: (b - a) x (c - a).
-    let normal = |a: [i64; 3], b: [i64; 3], d: [i64; 3]| {
-        (b[u] - a[u]) * (d[v] - a[v]) - (b[v] - a[v]) * (d[u] - a[u])
-    };
-    // The two triangles the shared indices make of a quad: 0 1 2 and 2 3 0.
-    let (first, second) = (normal(c[0], c[1], c[2]), normal(c[2], c[3], c[0]));
-    let sign = if first >= 0 && second >= 0 && first + second > 0 {
+    let c0 = p(0);
+    let c1 = p(1);
+    let c2 = p(2);
+    let c3 = p(3);
+    let axis = if c0[1] == c1[1] && c0[1] == c2[1] && c0[1] == c3[1] {
         1
-    } else if first <= 0 && second <= 0 && first + second < 0 {
-        -1
+    } else if c0[2] == c1[2] && c0[2] == c2[2] && c0[2] == c3[2] {
+        2
+    } else if c0[0] == c1[0] && c0[0] == c2[0] && c0[0] == c3[0] {
+        0
     } else {
         return None;
     };
-    let direction = STEPS.iter().position(|s| s[axis] == sign)?;
-    Some((direction, c[0][axis] as u16))
+    let (u, v) = match axis {
+        0 => (1, 2),
+        1 => (2, 0),
+        _ => (0, 1),
+    };
+    let (u0, v0) = (i64::from(c0[u]), i64::from(c0[v]));
+    let (u1, v1) = (i64::from(c1[u]), i64::from(c1[v]));
+    let (u2, v2) = (i64::from(c2[u]), i64::from(c2[v]));
+    let (u3, v3) = (i64::from(c3[u]), i64::from(c3[v]));
+    // The two triangles the shared indices make of a quad: 0 1 2 and 2 3 0.
+    let first = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0);
+    let second = (u3 - u2) * (v0 - v2) - (v3 - v2) * (u0 - u2);
+    let pos = if first >= 0 && second >= 0 && first + second > 0 {
+        1
+    } else if first <= 0 && second <= 0 && first + second < 0 {
+        0
+    } else {
+        return None;
+    };
+    Some((DIR_OF_AXIS_SIGN[axis][pos], c0[axis]))
 }
 
 /// Puts the quads of `layer` (packed, four vertices each) in the order of [`SLOTS`], each
 /// group's in the order they were in; counts them into `counts` and widens `planes`
 /// (codes, by direction) to take them in. `scratch` is only for the copy.
+#[cfg(test)]
 pub fn group(
     layer: &mut [u8],
     scratch: &mut Vec<u8>,
     counts: &mut [u32; 7],
     planes: &mut [i32; 6],
 ) {
+    let mut slots = Vec::new();
+    group_with(layer, scratch, &mut slots, counts, planes);
+}
+
+/// As [`group`], reusing `slots` and avoiding zero-filling `scratch` across calls.
+pub fn group_with(
+    layer: &mut [u8],
+    scratch: &mut Vec<u8>,
+    slots: &mut Vec<u8>,
+    counts: &mut [u32; 7],
+    planes: &mut [i32; 6],
+) {
     const QUAD: usize = 4 * VERTEX_BYTES;
-    let slot_of = |d: Option<usize>| SLOTS.iter().position(|&s| s == d).unwrap_or(3);
-    let mut slots: Vec<u8> = Vec::with_capacity(layer.len() / QUAD);
+    let quad_count = layer.len() / QUAD;
+    slots.clear();
+    slots.reserve(quad_count);
     *counts = [0; 7];
     for quad in layer.as_chunks::<QUAD>().0 {
-        let facing = classify(quad);
-        if let Some((d, code)) = facing {
+        let slot = if let Some((d, code)) = classify(quad) {
             let code = i32::from(code);
-            planes[d] = if STEPS[d].iter().sum::<i32>() > 0 {
-                planes[d].min(code)
+            if d & 1 != 0 {
+                planes[d] = planes[d].min(code);
             } else {
-                planes[d].max(code)
-            };
-        }
-        let slot = slot_of(facing.map(|f| f.0));
-        counts[slot] += 1;
-        slots.push(slot as u8);
+                planes[d] = planes[d].max(code);
+            }
+            SLOT_OF_DIR[d]
+        } else {
+            3
+        };
+        counts[usize::from(slot)] += 1;
+        slots.push(slot);
     }
     if counts.iter().filter(|&&n| n > 0).count() <= 1 {
         return;
@@ -114,14 +156,16 @@ pub fn group(
         next[slot] = at;
         at += n as usize;
     }
-    scratch.clear();
-    scratch.resize(layer.len(), 0);
-    for (quad, &slot) in layer.as_chunks::<QUAD>().0.iter().zip(&slots) {
-        let to = next[slot as usize];
-        next[slot as usize] += 1;
-        scratch[to * QUAD..(to + 1) * QUAD].copy_from_slice(quad);
+    if scratch.len() < layer.len() {
+        scratch.resize(layer.len(), 0);
     }
-    layer.copy_from_slice(scratch);
+    let dst = &mut scratch[..layer.len()];
+    for (quad, &slot) in layer.as_chunks::<QUAD>().0.iter().zip(slots.iter()) {
+        let to = next[usize::from(slot)];
+        next[usize::from(slot)] += 1;
+        dst[to * QUAD..(to + 1) * QUAD].copy_from_slice(quad);
+    }
+    layer.copy_from_slice(dst);
 }
 
 /// What [`group`]'s planes start from: no quad of any direction yet.

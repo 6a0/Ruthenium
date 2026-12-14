@@ -187,6 +187,11 @@ impl BufferPool {
         self.memory_use != MemoryUse::GpuOnly
     }
 
+    /// Whether the pool owns any pages or has a page allocation currently in flight.
+    pub fn is_active(&self) -> bool {
+        self.pending || self.ranges.stats().pages > 0
+    }
+
     fn ensure_worker(&mut self) -> Result<&mut PageWorker, std::io::Error> {
         if self.worker.is_none() {
             self.worker = Some(PageWorker::start(self.gpu.clone())?);

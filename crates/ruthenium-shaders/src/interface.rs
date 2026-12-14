@@ -289,10 +289,11 @@ pub const SIGN: Record = Record {
     ],
 };
 
-/// What one glyph on a sign reads: found by the instance number.
+/// What one glyph on a sign reads: packed into 48 bytes (3 × vec4/uvec4) as a
+/// per-instance vertex attribute in a persistent dynamic vertex buffer.
 pub const GLYPH: Record = Record {
     name: "glyph",
-    doc: "One glyph on a sign: record number gl_InstanceIndex from the offset in push constants.",
+    doc: "One glyph on a sign, name tag, or text display (48 bytes per instance).",
     fields: &[
         Field {
             name: "box",
@@ -310,6 +311,11 @@ pub const GLYPH: Record = Record {
             doc: "How far in front of the text it lies.",
         },
         Field {
+            name: "around",
+            ty: Ty::Float,
+            doc: "How far from it its outline lies; nothing for one that has none.",
+        },
+        Field {
             name: "texels",
             ty: Ty::Uint,
             doc: "Its picture's first column in the low half and first row in the high one.",
@@ -325,19 +331,9 @@ pub const GLYPH: Record = Record {
             doc: "What the picture is multiplied by: red in the low byte, then green, blue and alpha.",
         },
         Field {
-            name: "texture",
-            ty: Ty::Uint,
-            doc: "An index into the texture table.",
-        },
-        Field {
             name: "sign",
             ty: Ty::Uint,
-            doc: "The number of its SIGN record.",
-        },
-        Field {
-            name: "around",
-            ty: Ty::Float,
-            doc: "How far from it its outline lies; nothing for one that has none.",
+            doc: "The number of its SIGN record (holds the font page index while staged on CPU).",
         },
     ],
 };
@@ -808,7 +804,7 @@ mod tests {
         assert_eq!(MODEL_PART.offset("light"), 12);
         assert_eq!((MODEL_PART.offset("overlay"), MODEL_PART.bytes()), (15, 64));
         assert_eq!((SIGN.offset("light"), SIGN.words()), (12, 14));
-        assert_eq!((GLYPH.offset("sign"), GLYPH.words()), (11, 13));
+        assert_eq!((GLYPH.offset("sign"), GLYPH.words()), (11, 12));
         assert_eq!((SHADOW.offset("box"), SHADOW.offset("alpha")), (4, 9));
         assert_eq!(SHADOW.bytes(), 40);
         assert_eq!((GLINT.offset("row_u"), GLINT.words()), (2, 9));

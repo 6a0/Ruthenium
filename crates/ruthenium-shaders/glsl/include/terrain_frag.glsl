@@ -87,6 +87,30 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
 // Vanilla's arithmetic with its divisions turned into multiplications by what the push
 // constants hold and its square root into an inverse one: the atlas's sizes are powers
 // of two, so the coordinates in texels are the same numbers.
+vec4 sample_nearest_lod0(vec2 uv, vec2 footprint) {
+#ifdef TERRAIN_MERGED
+    if (v_sprite != 0xFFFFFFFFu) {
+        vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
+        vec2 border = round(at) - 0.5;
+        vec2 along = at - border;
+        vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
+        along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
+        vec2 coord = clamp(border + along, 0.5, 15.5);
+        return textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            (merged_sprite_origin() + coord) * pc.atlas_texel, 0.0);
+    }
+#endif
+    vec2 at = uv * terrain_atlas_size();
+    vec2 border = round(at) - 0.5;
+    vec2 along = at - border;
+    vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
+    along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
+    return textureLod(
+        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+        (border + along) * pc.atlas_texel, 0.0);
+}
+
 vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
 #ifdef TERRAIN_MERGED
     if (v_sprite != 0xFFFFFFFFu) {
@@ -195,8 +219,15 @@ vec4 sample_atlas(vec2 uv) {
     // squared: vanilla's blend is nothing up to 1 and full from 2, so the square root
     // is taken only between.
     uint lmax = terrain_atlas_max_log2();
-    float reach = max(footprint.x, footprint.y) * pow2_u(2u * lmax);
+    float max2 = pow2_u(2u * lmax);
+    float reach = max(footprint.x, footprint.y) * max2;
     if (reach <= 1.0) {
+        // When both screen-axis derivative vectors are <= 1 texel, hardware mip LOD is
+        // guaranteed <= 0.0 (clamped to 0.0), so `textureLod(..., 0.0)` (`sample_l`) is
+        // bit-identical to `textureGrad` (`sample_d`) at 2x sampler throughput on Intel Gen12.
+        if (max(du2.x + du2.y, dv2.x + dv2.y) * max2 <= 1.0) {
+            return sample_nearest_lod0(uv, footprint);
+        }
         return sample_nearest(uv, du, dv, footprint);
     }
     // The mip level: the logarithm of the geometric mean of the two derivatives'
@@ -214,6 +245,10 @@ vec4 sample_atlas(vec2 uv) {
     float blend = t * t * (3.0 - 2.0 * t);
     return mix(sample_nearest(uv, du, dv, footprint), far, blend);
 #else
+    uint lmax = terrain_atlas_max_log2();
+    if (max(du2.x + du2.y, dv2.x + dv2.y) * pow2_u(2u * lmax) <= 1.0) {
+        return sample_nearest_lod0(uv, footprint);
+    }
     return sample_nearest(uv, du, dv, footprint);
 #endif
 #endif

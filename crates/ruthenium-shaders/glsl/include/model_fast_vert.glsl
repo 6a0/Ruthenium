@@ -27,6 +27,12 @@ layout(push_constant) uniform Push {
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_normal;
+// Per-instance 64-byte MODEL_PART attributes fetched once per instance via binding 1
+// (replaces 15 scalar SSBO loads per vertex).
+layout(location = 3) in vec4 a_row0;
+layout(location = 4) in vec4 a_row1;
+layout(location = 5) in vec4 a_row2;
+layout(location = 6) in uvec4 a_meta; // x: packed_light, y: colour, z: texture, w: overlay
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec4 v_uv_fog;
@@ -96,14 +102,12 @@ void main() {
 #endif
         return;
     }
-    uint part = pc.parts + uint(gl_InstanceIndex) * MODEL_PART_WORDS;
-    vec4 rows[3] = vec4[](model_part_row_x(part), model_part_row_y(part), model_part_row_z(part));
     vec4 place = vec4(a_position, 1.0);
-    vec3 position = vec3(dot(rows[0], place), dot(rows[1], place), dot(rows[2], place));
+    vec3 position = vec3(dot(a_row0, place), dot(a_row1, place), dot(a_row2, place));
     gl_Position = pc.view_projection * vec4(position, 1.0);
 
     vec3 n = normalize(vec3(
-        dot(rows[0].xyz, a_normal.xyz), dot(rows[1].xyz, a_normal.xyz), dot(rows[2].xyz, a_normal.xyz)));
+        dot(a_row0.xyz, a_normal.xyz), dot(a_row1.xyz, a_normal.xyz), dot(a_row2.xyz, a_normal.xyz)));
     const vec3 USUAL_0 = vec3(0.16169042, 0.80845208, -0.56591646);
     const vec3 USUAL_1 = vec3(-0.16169042, 0.80845208, 0.56591646);
     const vec3 NETHER_1 = vec3(-0.16169042, -0.80845208, 0.56591646);
@@ -123,10 +127,10 @@ void main() {
     }
     vec2 facing = vec2(dot(first, n), dot(second, n));
 
-    uint packed_light = model_part_light(part);
+    uint packed_light = a_meta.x;
     // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel; high 8 bits hold flags.
     vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
-    vec4 color = unpackUnorm4x8(model_part_colour(part)) * lit;
+    vec4 color = unpackUnorm4x8(a_meta.y) * lit;
 
     bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
     bool unshaded = (packed_light & LIGHT_UNSHADED) != 0u;
@@ -136,7 +140,7 @@ void main() {
     float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
     v_color = color;
 #ifdef MIXED_TEX
-    v_shades_picture = vec3(front_shade, back_shade, float(model_part_texture(part)));
+    v_shades_picture = vec3(front_shade, back_shade, float(a_meta.z));
 #else
     v_shades = vec2(front_shade, back_shade);
 #endif
@@ -148,12 +152,12 @@ void main() {
 #endif
     v_color = vec4(color.rgb * s, color.a);
 #ifdef MIXED_TEX
-    v_picture = model_part_texture(part);
+    v_picture = a_meta.z;
 #endif
 #endif
 
 #ifdef HAS_GLINT
-    uint glint = model_part_overlay(part) >> 8u;
+    uint glint = a_meta.w >> 8u;
     if (glint != 0u) {
         float decal = glint_decal(glint);
         vec3 uv = vec3(decal == 0.0 ? a_uv : decal_uv(a_position, a_normal.xyz) * decal, 1.0);

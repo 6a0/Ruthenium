@@ -21,6 +21,10 @@ layout(push_constant) uniform Push {
     mat4 view_projection;
 } pc;
 
+layout(location = 0) in vec4 in_box;
+layout(location = 1) in vec4 in_slant_near_around;
+layout(location = 2) in uvec4 in_tex_size_col_sign;
+
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec4 v_uv_fog;
 
@@ -38,43 +42,43 @@ void main() {
         v_uv_fog = vec4(0.0);
         return;
     }
+    uint sign = pc.signs + in_tex_size_col_sign.w * SIGN_WORDS;
 #ifdef OUTLINE
-    // Each glyph eight times, around itself.
+    // Each glyph eight times around itself, emitted as 8 indexed quads (48 indices,
+    // vertices 0..32) per instance so the per-instance glyph buffer stays divisor-1.
     const ivec2 around[8] = ivec2[](
         ivec2(-1, -1), ivec2(-1, 0), ivec2(-1, 1), ivec2(0, -1),
         ivec2(0, 1), ivec2(1, -1), ivec2(1, 0), ivec2(1, 1));
-    uint number = uint(gl_InstanceIndex) / 8u;
+    uint dir = uint(gl_VertexIndex) >> 2u;
+    uint corner = uint(gl_VertexIndex) & 3u;
 #else
-    uint number = uint(gl_InstanceIndex);
-#endif
-    uint glyph = pc.glyphs + number * GLYPH_WORDS;
-    uint sign = pc.signs + glyph_sign(glyph) * SIGN_WORDS;
     // Down the left side, along the bottom, up the right: y runs down the sign.
     // Indexed draw using the shared quad index buffer (0, 1, 2, 2, 3, 0): 4 vertices/glyph.
     uint corner = uint(gl_VertexIndex);
+#endif
     bool right = corner >= 2u;
     bool bottom = corner == 1u || corner == 2u;
 
-    vec4 box = glyph_box(glyph);
-    vec2 slant = glyph_slant(glyph);
+    vec4 box = in_box;
+    vec2 slant = in_slant_near_around.xy;
     vec4 place = vec4(
         (right ? box.z : box.x) + (bottom ? slant.y : slant.x),
         bottom ? box.w : box.y,
-        glyph_nearer(glyph),
+        in_slant_near_around.z,
         1.0);
-    uint colour = glyph_colour(glyph);
+    uint colour = in_tex_size_col_sign.z;
 #ifdef OUTLINE
     // Bars have none: nothing is left of them.
-    float distance = glyph_around(glyph);
-    place.xy = distance == 0.0 ? vec2(0.0) : place.xy + vec2(around[gl_InstanceIndex % 8]) * distance;
+    float distance = in_slant_near_around.w;
+    place.xy = distance == 0.0 ? vec2(0.0) : place.xy + vec2(around[dir]) * distance;
     colour = sign_outline(sign);
 #endif
     vec3 position = vec3(
         dot(sign_row_x(sign), place), dot(sign_row_y(sign), place), dot(sign_row_z(sign), place));
     gl_Position = pc.view_projection * vec4(position, 1.0);
 
-    uint texels = glyph_texels(glyph);
-    uint size = glyph_size(glyph);
+    uint texels = in_tex_size_col_sign.x;
+    uint size = in_tex_size_col_sign.y;
     vec2 from = vec2(texels & 0xFFFFu, texels >> 16u);
     vec2 to = from + vec2(size & 0xFFFFu, size >> 16u);
     vec2 uv = vec2(right ? to.x - INSIDE : from.x + INSIDE, bottom ? to.y - INSIDE : from.y + INSIDE) * INV_PAGE;

@@ -41,6 +41,83 @@ pub(crate) struct Backdrop {
     extent: vk::Extent2D,
     /// The background the images hold, once drawn.
     drawn: Option<Background>,
+    /// True once `a` has been rendered at least once (so its Vulkan layout is
+    /// `SHADER_READ_ONLY_OPTIMAL` and safe to skip blur when no glass shapes exist).
+    blurred_once: bool,
+}
+
+/// Radius (in quarter-res texels) of the mode-5 17-tap Gaussian filter plus bilinear tap
+/// margin (`7.130435 + 1.0`, rounded up conservatively to 9 texels).
+const BLUR_HALO: i32 = 9;
+/// Quarter-res margin around glass bounds for `SAMPLER_LINEAR_CLAMP` sampling in `shape.frag`.
+const GLASS_SAMPLE_PAD: i32 = 2;
+
+/// Union screen-pixel bounds `[x0, y0, x1, y1]` of every visible frosted-glass shape,
+/// expanded by each shape's refraction offset + AA fringe and clamped to `extent`.
+/// Returns `None` if no glass shape is visible.
+pub(crate) fn glass_bounds(
+    shapes: &[ruthenium_ui::modern::Shape],
+    extent: vk::Extent2D,
+) -> Option<[f32; 4]> {
+    let fw = extent.width as f32;
+    let fh = extent.height as f32;
+    let mut min_x = fw;
+    let mut min_y = fh;
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    for s in shapes {
+        if !s.glass || s.image.is_some() || s.clip.opacity <= 0.0 {
+            continue;
+        }
+        let x0 = s.rect[0].max(s.clip.rect[0]);
+        let y0 = s.rect[1].max(s.clip.rect[1]);
+        let x1 = s.rect[2].min(s.clip.rect[2]);
+        let y1 = s.rect[3].min(s.clip.rect[3]);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        // Account for rim lensing (`-n * refraction * rim^2`) plus 2 px AA margin.
+        let pad = s.refraction.abs() + 2.0;
+        min_x = min_x.min((x0 - pad).max(0.0));
+        min_y = min_y.min((y0 - pad).max(0.0));
+        max_x = max_x.max((x1 + pad).min(fw));
+        max_y = max_y.max((y1 + pad).min(fh));
+    }
+    (max_x > min_x && max_y > min_y).then_some([min_x, min_y, max_x, max_y])
+}
+
+/// Computes per-pass quarter-res scissor rectangles `(downsample, horiz, vert)` for
+/// blurring only the pixels sampled by `glass_rect` (full-res `[x0, y0, x1, y1]`).
+/// Returns `None` when the expanded downsample region covers >= 75% of the quarter-res
+/// target (full-screen pass is cheaper/simpler).
+fn blur_scissors(
+    glass_rect: [f32; 4],
+    full: vk::Extent2D,
+    small: vk::Extent2D,
+) -> Option<([i32; 4], [i32; 4], [i32; 4])> {
+    let (fw, fh) = (full.width.max(1) as f32, full.height.max(1) as f32);
+    let (qw, qh) = (small.width as i32, small.height as i32);
+    let qx0 = ((glass_rect[0] * qw as f32 / fw).floor() as i32 - GLASS_SAMPLE_PAD).clamp(0, qw);
+    let qy0 = ((glass_rect[1] * qh as f32 / fh).floor() as i32 - GLASS_SAMPLE_PAD).clamp(0, qh);
+    let qx1 = ((glass_rect[2] * qw as f32 / fw).ceil() as i32 + GLASS_SAMPLE_PAD).clamp(0, qw);
+    let qy1 = ((glass_rect[3] * qh as f32 / fh).ceil() as i32 + GLASS_SAMPLE_PAD).clamp(0, qh);
+    if qx1 <= qx0 || qy1 <= qy0 {
+        return None;
+    }
+    let vert = [qx0, qy0, qx1, qy1];
+    let horiz = [qx0, (qy0 - BLUR_HALO).max(0), qx1, (qy1 + BLUR_HALO).min(qh)];
+    let down = [
+        (qx0 - BLUR_HALO).max(0),
+        horiz[1],
+        (qx1 + BLUR_HALO).min(qw),
+        horiz[3],
+    ];
+    let down_area = (down[2] - down[0]) as u64 * (down[3] - down[1]) as u64;
+    let total_area = qw as u64 * qh as u64;
+    if down_area * 4 >= total_area * 3 {
+        return None;
+    }
+    Some((down, horiz, vert))
 }
 
 fn quarter(e: vk::Extent2D) -> vk::Extent2D {
@@ -274,6 +351,7 @@ impl Backdrop {
                 format,
                 extent,
                 drawn: None,
+                blurred_once: false,
             }),
             (a, b) => {
                 textures.destroy(scene.id);
@@ -352,33 +430,54 @@ impl Backdrop {
             )
         };
         pass.finish();
-        self.blur(encoder, pipelines, textures);
+        self.blur(encoder, pipelines, textures, None);
         self.drawn = Some(*background);
     }
 
     /// Blurs the full-size image, which has just been drawn into (and is ready for
-    /// sampling), into the quarter-size one, in passes of their own. What the images
-    /// hold afterwards is no background the menus know: the next static one is drawn
-    /// anew.
+    /// sampling), into the quarter-size one, in passes of their own. When `glass_rect` is
+    /// `Some(Some(rect))`, each pass is scissored to the exact texel footprint needed by
+    /// visible glass panels (falling back to full-screen when coverage is >= 75%). When
+    /// `glass_rect` is `Some(None)` (no glass shapes visible this frame) and the blurred
+    /// target has already been initialised, the three blur passes are skipped completely.
     pub fn blur(
         &mut self,
         encoder: &mut Encoder<'_>,
         pipelines: &Pipelines,
         textures: &TextureTable,
+        glass_rect: Option<Option<[f32; 4]>>,
     ) {
         self.drawn = None;
-        let mut pass = |dst: &Target, pipeline: PipelineId, push: &[u8]| {
+        let scissors = match glass_rect {
+            Some(None) if self.blurred_once => return,
+            Some(Some(rect)) if self.blurred_once => {
+                blur_scissors(rect, self.extent, self.a.extent)
+            }
+            _ => None,
+        };
+        let mut pass = |dst: &Target, pipeline: PipelineId, push: &[u8], scissor: Option<[i32; 4]>| {
             let mut pass = encoder.texture_pass(pipelines, textures, dst.id);
+            if let Some(rect) = scissor
+                && !pass.set_scissor(rect)
+            {
+                pass.finish();
+                return;
+            }
             // SAFETY: the push constants are blur.frag's, which reads no frame data; the
             // textures they name are the backdrop's other images, never the one drawn
             // into.
             unsafe { pass.draw(pipeline.index(), push, 3, 1) };
             pass.finish();
         };
+        let (s_down, s_h, s_v) = match scissors {
+            Some((d, h, v)) => (Some(d), Some(h), Some(v)),
+            None => (None, None, None),
+        };
         pass(
             &self.a,
             PipelineId::Blur,
             &blur_push(&self.scene, [0.0, 0.0], 0),
+            s_down,
         );
         // Mode 5 is the exact 17-tap self-convolution of mode 1, collapsing the former two
         // 9-tap H+V rounds (4 passes + 4 barriers) into one separable H+V pass (2 passes).
@@ -386,12 +485,15 @@ impl Backdrop {
             &self.b,
             PipelineId::Blur,
             &blur_push(&self.a, [1.0, 0.0], 5),
+            s_h,
         );
         pass(
             &self.a,
             PipelineId::Blur,
             &blur_push(&self.b, [0.0, 1.0], 5),
+            s_v,
         );
+        self.blurred_once = true;
     }
 }
 #[cfg(test)]
@@ -444,6 +546,42 @@ mod tests {
     }
 
     #[test]
+    fn glass_blur_scissors_expand_footprint_and_fallback_when_large() {
+        let full = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let small = quarter(full); // 480x270
+        let make = |rect: [f32; 4], glass: bool, refraction: f32| ruthenium_ui::modern::Shape {
+            rect,
+            fill: [0.0; 4],
+            radius: 8.0,
+            glass,
+            highlight: 0.0,
+            refraction,
+            bevel: 0.0,
+            image: None,
+            ring: 0.0,
+            paint: None,
+            clip: ruthenium_ui::Clip::NONE,
+        };
+        let pill = make([800.0, 400.0, 1120.0, 680.0], true, 6.0);
+        let flat = make([0.0, 0.0, 1920.0, 1080.0], false, 0.0);
+        let bounds = glass_bounds(&[flat, pill], full).unwrap();
+        assert_eq!(bounds, [792.0, 392.0, 1128.0, 688.0]);
+        let (down, horiz, vert) = blur_scissors(bounds, full, small).unwrap();
+        // Vert covers quarter-res [196, 96, 284, 174]; horiz adds +-9 Y; down adds +-9 X.
+        assert_eq!(vert, [196, 96, 284, 174]);
+        assert_eq!(horiz, [196, 87, 284, 183]);
+        assert_eq!(down, [187, 87, 293, 183]);
+        // Full-screen glass falls back to un-scissored pass.
+        assert!(blur_scissors([0.0, 0.0, 1920.0, 1080.0], full, small).is_none());
+        // No glass shapes returns None.
+        let flat_only = make([0.0, 0.0, 500.0, 500.0], false, 0.0);
+        assert!(glass_bounds(&[flat_only], full).is_none());
+    }
+
+    #[test]
     fn push_constants_are_laid_out_as_the_shader_says() {
         let layer = layer();
         let float = |b: &[u8], at: usize| f32::from_ne_bytes(b[at..at + 4].try_into().unwrap());
@@ -468,6 +606,7 @@ mod tests {
                 height: 2,
             },
             drawn: None,
+            blurred_once: false,
         };
         assert_eq!(mode(&backdrop.copy_push(None)), 2);
         let b = backdrop.copy_push(Some(&Veil {

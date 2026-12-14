@@ -65,6 +65,8 @@ pub const TERRAIN_VERTEX: VertexInput = VertexInput {
     stride: VERTEX_BYTES as u32,
     attributes: TERRAIN_VERTEX_CANDIDATES[0].attributes,
     per_instance: false,
+    instance_stride: 0,
+    instance_attributes: &[],
 };
 
 /// Position codes per block, and the blocks before a section's corner that code 0 is.
@@ -132,17 +134,38 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    /// Serialises the vertex into its 16-byte wire representation.
+    #[inline]
+    pub fn to_bytes(self) -> [u8; VERTEX_BYTES] {
+        let p0 = self.position[0].to_le_bytes();
+        let p1 = self.position[1].to_le_bytes();
+        let p2 = self.position[2].to_le_bytes();
+        let u0 = self.uv[0].to_le_bytes();
+        let u1 = self.uv[1].to_le_bytes();
+        [
+            p0[0],
+            p0[1],
+            p1[0],
+            p1[1],
+            p2[0],
+            p2[1],
+            self.block_light,
+            self.sky_light,
+            self.colour[0],
+            self.colour[1],
+            self.colour[2],
+            self.colour[3],
+            u0[0],
+            u0[1],
+            u1[0],
+            u1[1],
+        ]
+    }
+
     /// Appends the vertex's 16 bytes.
+    #[inline]
     pub fn pack(&self, out: &mut Vec<u8>) {
-        for c in self.position {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
-        out.push(self.block_light);
-        out.push(self.sky_light);
-        out.extend_from_slice(&self.colour);
-        for c in self.uv {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
+        out.extend_from_slice(&self.to_bytes());
     }
 
     /// Reads a packed vertex back.

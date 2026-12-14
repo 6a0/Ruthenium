@@ -256,6 +256,9 @@ pub(super) struct Skins {
     /// Pointer-keyed fast cache for ready skins (`Arc::as_ptr(source) as usize`), cleared
     /// whenever entries or defaults change so steady-state `look` avoids hashing strings.
     ptr_cache: FastMap<usize, (Arc<SkinSource>, Look)>,
+    /// Monotonic revision bumped whenever `ptr_cache` is invalidated (defaults, reload,
+    /// new skin staged, or LRU eviction).
+    rev: u64,
 }
 
 /// Whether any texel is neither clear (less than a tenth) nor whole.
@@ -277,7 +280,23 @@ impl Skins {
             defaults,
             frame: 0,
             ptr_cache: FastMap::default(),
+            rev: 1,
         }
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+
+    #[inline]
+    pub fn is_under_cap(&self) -> bool {
+        self.entries.len() <= KEPT
+    }
+
+    fn invalidate_ptr_cache(&mut self) {
+        self.ptr_cache.clear();
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn begin(&mut self) {
@@ -288,7 +307,7 @@ impl Skins {
     /// by their owner).
     pub fn set_defaults(&mut self, defaults: [Option<(TextureId, SkinAlpha)>; DEFAULT_SKINS]) {
         self.defaults = defaults;
-        self.ptr_cache.clear();
+        self.invalidate_ptr_cache();
     }
 
     /// A resource reload changed the packs: the skins of profiles that name pictures of
@@ -310,7 +329,7 @@ impl Skins {
             }
             false
         });
-        self.ptr_cache.clear();
+        self.invalidate_ptr_cache();
     }
 
     /// The skins wanted since the last call that nobody has been asked for.
@@ -373,13 +392,13 @@ impl Skins {
                 };
             }
             self.found = later;
-            self.ptr_cache.clear();
+            self.invalidate_ptr_cache();
         }
         for id in self.old.drain(..) {
             textures.destroy(id);
         }
         while self.entries.len() > KEPT {
-            self.ptr_cache.clear();
+            self.invalidate_ptr_cache();
             let oldest = self
                 .entries
                 .iter()
@@ -403,6 +422,16 @@ impl Skins {
 
     /// What to draw `source` with now; `None` before the default skins are there.
     pub fn look(&mut self, source: &Arc<SkinSource>, textures: &TextureTable) -> Option<Look> {
+        self.look_by(source, |id| textures.is_ready(id)).map(|(l, _)| l)
+    }
+
+    /// Like [`Self::look`], also reporting whether the returned `Look` is settled and
+    /// cacheable by pointer until [`Self::revision`] changes (while [`Self::is_under_cap`]).
+    pub fn look_cacheable(
+        &mut self,
+        source: &Arc<SkinSource>,
+        textures: &TextureTable,
+    ) -> Option<(Look, bool)> {
         self.look_by(source, |id| textures.is_ready(id))
     }
 
@@ -410,14 +439,14 @@ impl Skins {
         &mut self,
         source: &Arc<SkinSource>,
         mut ready: impl FnMut(TextureId) -> bool,
-    ) -> Option<Look> {
+    ) -> Option<(Look, bool)> {
         let ptr = Arc::as_ptr(source) as usize;
         // Fast path when well within the LRU cap: pointer hit avoids hashing/comparing
         // SkinSource URLs and properties for every visible player each frame.
         if self.entries.len() <= KEPT
             && let Some((_, look)) = self.ptr_cache.get(&ptr)
         {
-            return Some(*look);
+            return Some((*look, true));
         }
         if let Some(e) = self.entries.get_mut(WantedRef::from_ref(source)) {
             e.used = self.frame;
@@ -446,13 +475,14 @@ impl Skins {
                         opaque_inners: alpha.opaque_inners[v],
                     };
                     // Cache once every texture of this skin (body and optional cape) has arrived.
-                    if cape.is_none() || cape_ready.is_some() {
+                    let settled = cape.is_none() || cape_ready.is_some();
+                    if settled {
                         if self.ptr_cache.len() >= KEPT {
                             self.ptr_cache.clear();
                         }
                         self.ptr_cache.insert(ptr, (Arc::clone(source), look));
                     }
-                    return Some(look);
+                    return Some((look, settled && self.entries.len() <= KEPT));
                 }
             }
         } else {
@@ -469,14 +499,17 @@ impl Skins {
         let (body, alpha) = self.default(index, &mut ready)?;
         let slim = is_slim(index);
         let v = usize::from(slim);
-        Some(Look {
-            body,
-            cape: None,
-            slim,
-            blended: alpha.blended,
-            visible_layers: alpha.visible_layers[v],
-            opaque_inners: alpha.opaque_inners[v],
-        })
+        Some((
+            Look {
+                body,
+                cape: None,
+                slim,
+                blended: alpha.blended,
+                visible_layers: alpha.visible_layers[v],
+                opaque_inners: alpha.opaque_inners[v],
+            },
+            false,
+        ))
     }
 
     fn default(
@@ -549,9 +582,9 @@ mod tests {
     fn a_skin_is_asked_for_once_and_shows_its_default() {
         let mut s = skins();
         let ready = |_| true;
-        let look = s.look_by(&source(9), &ready).unwrap();
+        let (look, _) = s.look_by(&source(9), &ready).unwrap();
         assert!(!look.slim && look.cape.is_none() && !look.blended);
-        assert!(s.look_by(&source(8), &ready).unwrap().slim);
+        assert!(s.look_by(&source(8), &ready).unwrap().0.slim);
         s.look_by(&source(9), &ready);
         assert_eq!(s.take_requests(), [source(9), source(8)]);
         assert!(s.take_requests().is_empty());
@@ -576,14 +609,14 @@ mod tests {
             default,
         };
         s.entries.get_mut(&Wanted(source(9))).unwrap().state = kept(Some(true), 9);
-        let look = s.look_by(&source(9), &|_| true).unwrap();
+        let (look, _) = s.look_by(&source(9), &|_| true).unwrap();
         assert!(look.slim && look.blended && look.cape.is_some());
         s.entries.get_mut(&Wanted(source(9))).unwrap().state = kept(None, 3);
-        assert!(s.look_by(&source(9), &|_| true).unwrap().slim);
+        assert!(s.look_by(&source(9), &|_| true).unwrap().0.slim);
         // On its way: the default until it has arrived.
         let asked = std::cell::Cell::new(0);
         let later = |_| asked.replace(asked.get() + 1) > 0;
-        let look = s.look_by(&source(9), &later).unwrap();
+        let (look, _) = s.look_by(&source(9), &later).unwrap();
         assert!(look.cape.is_none() && !look.blended);
         // A better answer takes the place of what was shown.
         s.found(&source(9), LoadedSkin::default());

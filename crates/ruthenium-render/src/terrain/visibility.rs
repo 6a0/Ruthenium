@@ -57,6 +57,29 @@ impl Default for Connectivity {
     }
 }
 
+/// Precomputed bitmask of the 1,352 boundary cells of a 16×16×16 section (`x|y|z` in
+/// `{0, 15}`), laid out as bit `x + 16 * z + 256 * y`.
+const SURFACE_MASK: [u64; 64] = {
+    let mut mask = [0u64; 64];
+    let mut y = 0;
+    while y < 16 {
+        let mut z = 0;
+        while z < 16 {
+            let mut x = 0;
+            while x < 16 {
+                if x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15 {
+                    let i = x | (z << 4) | (y << 8);
+                    mask[i >> 6] |= 1u64 << (i & 63);
+                }
+                x += 1;
+            }
+            z += 1;
+        }
+        y += 1;
+    }
+    mask
+};
+
 impl Connectivity {
     pub const NONE: Connectivity = Connectivity([0; 6]);
     pub const ALL: Connectivity = Connectivity([0x3F; 6]);
@@ -99,43 +122,57 @@ impl Connectivity {
         let mut filled = *solid;
         let mut out = Connectivity::NONE;
         let mut stack = [0u16; 4096];
-        for start in 0..4096_usize {
-            let (x, z, y) = (start & 15, start >> 4 & 15, start >> 8);
-            let surface = x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15;
-            if !surface || filled[start >> 6] >> (start & 63) & 1 != 0 {
-                continue;
-            }
-            filled[start >> 6] |= 1 << (start & 63);
-            stack[0] = start as u16;
-            let mut top = 1;
-            let mut faces = 0u8;
-            while top > 0 {
-                top -= 1;
-                let cell = usize::from(stack[top]);
-                let (x, z, y) = (cell & 15, cell >> 4 & 15, cell >> 8);
-                let mut visit = |on_low: bool, on_high: bool, face: usize, step: usize| {
-                    if on_low {
-                        faces |= 1 << face;
-                    } else if on_high {
-                        faces |= 2 << face;
-                    }
-                    for (inside, next) in
-                        [(!on_low, cell.wrapping_sub(step)), (!on_high, cell + step)]
-                    {
-                        if inside && filled[next >> 6] >> (next & 63) & 1 == 0 {
-                            filled[next >> 6] |= 1 << (next & 63);
-                            stack[top] = next as u16;
-                            top += 1;
+        for word in 0..64_usize {
+            let surf = SURFACE_MASK[word];
+            loop {
+                let open = surf & !filled[word];
+                if open == 0 {
+                    break;
+                }
+                let start = (word << 6) | open.trailing_zeros() as usize;
+                filled[word] |= 1u64 << (start & 63);
+                stack[0] = start as u16;
+                let mut top = 1;
+                let mut faces = 0u8;
+                while top > 0 {
+                    top -= 1;
+                    let cell = usize::from(stack[top]);
+                    let (x, z, y) = (cell & 15, cell >> 4 & 15, cell >> 8);
+                    let mut visit = |on_low: bool, on_high: bool, face: usize, step: usize| {
+                        if on_low {
+                            faces |= 1 << face;
+                        } else if on_high {
+                            faces |= 2 << face;
                         }
-                    }
-                };
-                visit(y == 0, y == 15, DOWN, 256);
-                visit(z == 0, z == 15, NORTH, 16);
-                visit(x == 0, x == 15, WEST, 1);
-            }
-            out.join(faces);
-            if faces == 0x3F {
-                return Connectivity::ALL;
+                        if !on_low {
+                            let next = cell - step;
+                            let w = next >> 6;
+                            let b = 1u64 << (next & 63);
+                            if filled[w] & b == 0 {
+                                filled[w] |= b;
+                                stack[top] = next as u16;
+                                top += 1;
+                            }
+                        }
+                        if !on_high {
+                            let next = cell + step;
+                            let w = next >> 6;
+                            let b = 1u64 << (next & 63);
+                            if filled[w] & b == 0 {
+                                filled[w] |= b;
+                                stack[top] = next as u16;
+                                top += 1;
+                            }
+                        }
+                    };
+                    visit(y == 0, y == 15, DOWN, 256);
+                    visit(z == 0, z == 15, NORTH, 16);
+                    visit(x == 0, x == 15, WEST, 1);
+                }
+                out.join(faces);
+                if faces == 0x3F {
+                    return Connectivity::ALL;
+                }
             }
         }
         out

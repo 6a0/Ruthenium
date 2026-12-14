@@ -38,6 +38,6 @@ pub use font::{Font, FontOptions};
 pub use id::Id;
 pub use image::Image;
 pub use limits::{Budget, Limits};
-pub use model::{BakedQuad, BlockModels, Layer, ModelPart};
+pub use model::{BakedQuad, BlockModels, Layer, ModelPart, QuadPrebaked};
 pub use pack::Pack;
 pub use resources::{Resource, Resources};

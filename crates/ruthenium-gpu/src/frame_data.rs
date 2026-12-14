@@ -88,7 +88,9 @@ impl FrameData {
         let buffer = Buffer::new(
             &fd.gpu,
             region * MAX_FRAMES_IN_FLIGHT as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER,
             MemoryUse::Dynamic,
         )?;
         fd.mapped = buffer.memory.mapped;
@@ -199,6 +201,19 @@ impl FrameData {
         self.buffer.as_ref().map_or(vk::Buffer::null(), |b| b.raw)
     }
 
+    /// Which frame-in-flight slot (`0..MAX_FRAMES_IN_FLIGHT`) is currently open for writing.
+    /// The GPU has finished all prior work referencing this slot.
+    #[inline]
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Byte offset of the current frame slot within [`Self::buffer`].
+    #[inline]
+    pub fn slot_offset(&self) -> u64 {
+        self.slot as u64 * self.region
+    }
+
     /// Binds this frame's region at set 1 for graphics and compute.
     ///
     /// # Safety
@@ -225,6 +240,73 @@ impl Drop for FrameData {
             if let Some(b) = self.buffer.take() {
                 b.destroy(&self.gpu);
             }
+        }
+    }
+}
+
+/// A persistently mapped dynamic GPU buffer (`MemoryUse::Dynamic`: BAR/unified device-local
+/// host-visible memory) owned directly by a renderer for per-slot cached vertex/instance data.
+pub struct DynamicBuffer {
+    gpu: Arc<Gpu>,
+    buffer: Option<Buffer>,
+    mapped: *mut u8,
+    capacity: u64,
+}
+
+impl fmt::Debug for DynamicBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicBuffer")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the mapping is only written through `&mut self`; Vulkan handles may move threads.
+unsafe impl Send for DynamicBuffer {}
+
+impl DynamicBuffer {
+    pub fn new(
+        gpu: Arc<Gpu>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<DynamicBuffer, Error> {
+        let capacity = bytes.max(64);
+        let buffer = Buffer::new(&gpu, capacity, usage, MemoryUse::Dynamic)?;
+        let mapped = buffer.memory.mapped;
+        assert!(!mapped.is_null(), "dynamic buffer is host-visible");
+        Ok(DynamicBuffer {
+            gpu,
+            buffer: Some(buffer),
+            mapped,
+            capacity,
+        })
+    }
+
+    #[inline]
+    pub fn raw(&self) -> vk::Buffer {
+        self.buffer.as_ref().map_or(vk::Buffer::null(), |b| b.raw)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Mutable view of the first `bytes` of the persistently mapped buffer.
+    /// Caller must ensure the GPU is not reading this buffer (e.g. keyed by `FrameData::slot`).
+    #[inline]
+    pub fn as_mut_slice(&mut self, bytes: usize) -> &mut [u8] {
+        assert!(bytes as u64 <= self.capacity);
+        // SAFETY: `mapped` covers `capacity` bytes and `&mut self` guarantees exclusivity.
+        unsafe { std::slice::from_raw_parts_mut(self.mapped, bytes) }
+    }
+}
+
+impl Drop for DynamicBuffer {
+    fn drop(&mut self) {
+        if let Some(b) = self.buffer.take() {
+            // SAFETY: caller drops only when the slot/GPU is idle.
+            unsafe { b.destroy(&self.gpu) };
         }
     }
 }

@@ -12,57 +12,95 @@ impl Affine {
     ]);
 
     /// First `other`, then `self`.
+    #[inline]
     pub fn then_inner(self, other: Affine) -> Affine {
         let (a, b) = (self.0, other.0);
-        Affine(std::array::from_fn(|r| {
-            std::array::from_fn(|c| {
-                let linear = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
-                if c == 3 { linear + a[r][3] } else { linear }
-            })
-        }))
+        Affine([
+            [
+                a[0][0] * b[0][0] + a[0][1] * b[1][0] + a[0][2] * b[2][0],
+                a[0][0] * b[0][1] + a[0][1] * b[1][1] + a[0][2] * b[2][1],
+                a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2] * b[2][2],
+                a[0][0] * b[0][3] + a[0][1] * b[1][3] + a[0][2] * b[2][3] + a[0][3],
+            ],
+            [
+                a[1][0] * b[0][0] + a[1][1] * b[1][0] + a[1][2] * b[2][0],
+                a[1][0] * b[0][1] + a[1][1] * b[1][1] + a[1][2] * b[2][1],
+                a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2] * b[2][2],
+                a[1][0] * b[0][3] + a[1][1] * b[1][3] + a[1][2] * b[2][3] + a[1][3],
+            ],
+            [
+                a[2][0] * b[0][0] + a[2][1] * b[1][0] + a[2][2] * b[2][0],
+                a[2][0] * b[0][1] + a[2][1] * b[1][1] + a[2][2] * b[2][1],
+                a[2][0] * b[0][2] + a[2][1] * b[1][2] + a[2][2] * b[2][2],
+                a[2][0] * b[0][3] + a[2][1] * b[1][3] + a[2][2] * b[2][3] + a[2][3],
+            ],
+        ])
     }
 
-    pub fn translate(self, [x, y, z]: [f32; 3]) -> Affine {
-        self.then_inner(Affine([
-            [1.0, 0.0, 0.0, x],
-            [0.0, 1.0, 0.0, y],
-            [0.0, 0.0, 1.0, z],
-        ]))
+    #[inline]
+    pub fn translate(mut self, [x, y, z]: [f32; 3]) -> Affine {
+        for r in &mut self.0 {
+            r[3] += r[0] * x + r[1] * y + r[2] * z;
+        }
+        self
     }
 
-    pub fn scale(self, [x, y, z]: [f32; 3]) -> Affine {
-        self.then_inner(Affine([
-            [x, 0.0, 0.0, 0.0],
-            [0.0, y, 0.0, 0.0],
-            [0.0, 0.0, z, 0.0],
-        ]))
+    #[inline]
+    pub fn scale(mut self, [x, y, z]: [f32; 3]) -> Affine {
+        for r in &mut self.0 {
+            r[0] *= x;
+            r[1] *= y;
+            r[2] *= z;
+        }
+        self
     }
 
+    #[inline]
+    pub fn rotate_x_sc(self, s: f32, c: f32) -> Affine {
+        let a = self.0;
+        Affine([
+            [a[0][0], a[0][1] * c + a[0][2] * s, a[0][2] * c - a[0][1] * s, a[0][3]],
+            [a[1][0], a[1][1] * c + a[1][2] * s, a[1][2] * c - a[1][1] * s, a[1][3]],
+            [a[2][0], a[2][1] * c + a[2][2] * s, a[2][2] * c - a[2][1] * s, a[2][3]],
+        ])
+    }
+
+    #[inline]
     pub fn rotate_x(self, radians: f32) -> Affine {
         let (s, c) = radians.sin_cos();
-        self.then_inner(Affine([
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, c, -s, 0.0],
-            [0.0, s, c, 0.0],
-        ]))
+        self.rotate_x_sc(s, c)
     }
 
+    #[inline]
+    pub fn rotate_y_sc(self, s: f32, c: f32) -> Affine {
+        let a = self.0;
+        Affine([
+            [a[0][0] * c - a[0][2] * s, a[0][1], a[0][0] * s + a[0][2] * c, a[0][3]],
+            [a[1][0] * c - a[1][2] * s, a[1][1], a[1][0] * s + a[1][2] * c, a[1][3]],
+            [a[2][0] * c - a[2][2] * s, a[2][1], a[2][0] * s + a[2][2] * c, a[2][3]],
+        ])
+    }
+
+    #[inline]
     pub fn rotate_y(self, radians: f32) -> Affine {
         let (s, c) = radians.sin_cos();
-        self.then_inner(Affine([
-            [c, 0.0, s, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [-s, 0.0, c, 0.0],
-        ]))
+        self.rotate_y_sc(s, c)
     }
 
+    #[inline]
+    pub fn rotate_z_sc(self, s: f32, c: f32) -> Affine {
+        let a = self.0;
+        Affine([
+            [a[0][0] * c + a[0][1] * s, a[0][1] * c - a[0][0] * s, a[0][2], a[0][3]],
+            [a[1][0] * c + a[1][1] * s, a[1][1] * c - a[1][0] * s, a[1][2], a[1][3]],
+            [a[2][0] * c + a[2][1] * s, a[2][1] * c - a[2][0] * s, a[2][2], a[2][3]],
+        ])
+    }
+
+    #[inline]
     pub fn rotate_z(self, radians: f32) -> Affine {
         let (s, c) = radians.sin_cos();
-        self.then_inner(Affine([
-            [c, -s, 0.0, 0.0],
-            [s, c, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ]))
+        self.rotate_z_sc(s, c)
     }
 
     /// A turn about an axis of length one, by the right hand.

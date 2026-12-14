@@ -52,7 +52,7 @@ pub use frame::{
     MAX_FRAME_WAITS, MAX_FRAMES_IN_FLIGHT, MAX_GPU_ZONES, Presented, SwapchainInfo, Target,
     ZoneStat,
 };
-pub use frame_data::{DRAW_COMMAND_BYTES, FRAME_DATA_SET, FrameData};
+pub use frame_data::{DRAW_COMMAND_BYTES, DynamicBuffer, FRAME_DATA_SET, FrameData};
 pub use instance::{Instance, InstanceDesc, Validation, validation_messages};
 pub use memory::{HeapReport, MemoryReport, texel_bytes};
 pub use occlusion::{CULL_BOX_VERTICES, CULL_PUSH_BYTES, CULL_SET, CULL_WRITE_VERTICES, Occlusion};

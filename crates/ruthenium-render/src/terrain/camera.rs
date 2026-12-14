@@ -273,6 +273,32 @@ impl View {
         true
     }
 
+    /// Whether the entire box lies strictly inside every frustum plane (so every point
+    /// and sub-box inside it is guaranteed visible without per-item frustum checks).
+    #[inline]
+    pub fn sees_all(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        let cx = min[0] + max[0];
+        let cy = min[1] + max[1];
+        let cz = min[2] + max[2];
+        let ex = max[0] - min[0];
+        let ey = max[1] - min[1];
+        let ez = max[2] - min[2];
+        for p in &self.planes {
+            if cx * p.n[0]
+                + cy * p.n[1]
+                + cz * p.n[2]
+                - ex * p.abs_n[0]
+                - ey * p.abs_n[1]
+                - ez * p.abs_n[2]
+                + p.two_d
+                < 0.0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Where a point (in blocks from the eye) lands: x and y from -1 to 1 across the
     /// target (y down), and its depth; `None` behind the eye.
     pub fn project(&self, p: [f32; 3]) -> Option<[f32; 3]> {

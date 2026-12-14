@@ -264,6 +264,21 @@ impl FaceLight {
         FaceLight { shades, lights }
     }
 
+    /// Fast path for full-face quads (`!face.partial`): skips partial-weight evaluation
+    /// and avoids constructing a [`Face`] from vertex positions.
+    #[inline]
+    pub(crate) fn apply_full(&self, direction: usize, shade: f32) -> Lit {
+        let mut out = Lit::default();
+        let verts = VERTEX[direction];
+        for slot in 0..4 {
+            let v = verts[slot];
+            let g = ((self.shades[slot] * 255.0).floor() as i32 & 0xFF) as f32;
+            out.grey[v] = ((g * shade) as i32).clamp(0, 255) as u8;
+            out.light[v] = self.lights[slot];
+        }
+        out
+    }
+
     /// Evaluates this face's corner lighting onto `face` with directional `shade`.
     #[inline]
     pub(crate) fn apply(&self, face: &Face, direction: usize, shade: f32) -> Lit {
