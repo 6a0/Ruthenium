@@ -17,8 +17,8 @@ use ruthenium_gpu::{
 };
 use ruthenium_platform::{DEFAULT_SIZE, Event, Platform, Sleeper, next_deadline};
 use ruthenium_render::{
-    Background, FrameTimes, OverlayStats, Renderer, Summary, TerrainDraws, TerrainOcclusion,
-    WorldFrame, create_gpu,
+    Background, FrameTimes, OverlayStats, Renderer, Summary, TerrainBands, TerrainDraws,
+    TerrainOcclusion, WorldFrame, create_gpu,
 };
 use ruthenium_ui::modern::Action;
 use serde_json::{Value, json};
@@ -204,6 +204,7 @@ pub struct Options {
     /// How the terrain's sections are drawn (default: one direct draw each, nearest
     /// first).
     pub terrain_draws: Option<TerrainDraws>,
+    pub terrain_bands: Option<TerrainBands>,
     /// Whether sections hidden behind others are left out (default: while that hides
     /// enough).
     pub terrain_occlusion: Option<TerrainOcclusion>,
@@ -382,6 +383,7 @@ impl Options {
             route_out: None,
             expected: Expected::default(),
             terrain_draws: None,
+            terrain_bands: None,
             terrain_occlusion: None,
             terrain_culling: None,
             smooth_lighting: None,
@@ -721,6 +723,13 @@ impl Options {
                     o.terrain_draws = Some(
                         TerrainDraws::parse(&v)
                             .ok_or(format!("--terrain-draws: not direct, paged or mdi: {v}"))?,
+                    );
+                }
+                "--terrain-bands" => {
+                    let v = value("2, 3, 3n, 4, 6 or 8")?;
+                    o.terrain_bands = Some(
+                        TerrainBands::parse(&v)
+                            .ok_or(format!("--terrain-bands: not 2, 3, 3n, 4, 6 or 8: {v}"))?,
                     );
                 }
                 "--terrain-occlusion" => {
@@ -1297,6 +1306,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     renderer.overlay_mut().set_visible(applied.frame_stats);
     if let Some(draws) = opts.terrain_draws {
         renderer.set_terrain_draws(draws);
+    }
+    if let Some(bands) = opts.terrain_bands {
+        renderer.set_terrain_bands(bands);
     }
     if let Some(occlusion) = opts.terrain_occlusion {
         renderer.set_terrain_occlusion(occlusion);

@@ -81,6 +81,44 @@ pub(crate) fn single_plane_side(centres: &[[f32; 3]], sides: &[u8]) -> Option<u8
     }
 }
 
+/// Canonical world-space plane identifier for a section whose translucent quads all lie
+/// on a single axis-aligned fluid plane (`single_plane >= 2`). Disjoint sections sharing
+/// the exact same key lie on the same mathematical plane and never overlap on screen from
+/// any perspective camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoplanarKey {
+    axis: u8,
+    section: i32,
+    bits: u32,
+}
+
+/// Computes the canonical [`CoplanarKey`] for a section's translucent quads, if they all
+/// lie on one axis-aligned fluid plane (`single_plane >= 2`).
+pub(crate) fn coplanar_key(
+    section: SectionKey,
+    single_plane: Option<u8>,
+    centres: &[[f32; 3]],
+) -> Option<CoplanarKey> {
+    let side = single_plane?;
+    if side < 2 {
+        return None;
+    }
+    let axis = match (side - 2) >> 4 {
+        0 => 1usize, // UP (+Y)
+        1 | 2 => 2,  // NORTH/SOUTH (Z)
+        _ => 0,      // WEST/EAST (X)
+    };
+    let coord = centres.first()?[axis];
+    if !coord.is_finite() {
+        return None;
+    }
+    Some(CoplanarKey {
+        axis: axis as u8,
+        section: section[axis],
+        bits: coord.to_bits(),
+    })
+}
+
 /// Which winding zone (`1`: front only, `0`: both, `-1`: back only) `block` lies in
 /// relative to an axis-aligned double-sided fluid plane `side >= 2` in `section`.
 #[inline]
@@ -394,5 +432,26 @@ mod tests {
         let last = u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
         assert_eq!(last, NARROW_QUADS as u32 * 4 + 3);
         assert_eq!(index_bytes(NARROW_QUADS), NARROW_QUADS * 12);
+    }
+
+    #[test]
+    fn coplanar_key_matches_exact_horizontal_plane_across_sections() {
+        let up = side_of(1, 14);
+        let water_a = [[0.5, 14.888_889, 0.5], [12.5, 14.888_889, 8.5]];
+        let water_b = [[3.5, 14.888_889, 1.5]];
+        let lower_water = [[3.5, 14.5, 1.5]];
+        let single_a = single_plane_side(&water_a, &[up, up]);
+        let single_b = single_plane_side(&water_b, &[up]);
+        let single_low = single_plane_side(&lower_water, &[up]);
+        let key_a = coplanar_key([0, 3, 0], single_a, &water_a);
+        let key_b = coplanar_key([5, 3, -2], single_b, &water_b);
+        let key_other_y = coplanar_key([5, 4, -2], single_b, &water_b);
+        let key_low = coplanar_key([5, 3, -2], single_low, &lower_water);
+        assert!(key_a.is_some());
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_other_y);
+        assert_ne!(key_a, key_low);
+        assert_eq!(coplanar_key([0, 3, 0], Some(SIDE_FRONT), &water_b), None);
+        assert_eq!(coplanar_key([0, 3, 0], None, &water_b), None);
     }
 }

@@ -75,8 +75,8 @@ pub use sky_check::SkyCheckReport;
 pub use stats::{FrameTimes, Summary};
 pub use table_check::TableCheckReport;
 pub use terrain::{
-    CameraPose, LatencySummary, TerrainDraws, TerrainOcclusion, TerrainShader, WorldAssets,
-    WorldLatencies, WorldStats,
+    CameraPose, LatencySummary, TerrainBands, TerrainDraws, TerrainOcclusion, TerrainShader,
+    WorldAssets, WorldLatencies, WorldStats,
 };
 pub use terrain_check::TerrainCheckReport;
 pub use terrain_vertex::{TERRAIN_VERTEX_CANDIDATES, VertexCandidate};
@@ -976,6 +976,7 @@ pub struct Renderer {
     terrain_occlusion: TerrainOcclusion,
     /// How the terrain's sections are to be drawn, for the world once it is loaded.
     terrain_draws: TerrainDraws,
+    terrain_bands: TerrainBands,
     terrain_culling: bool,
     smooth_lighting: bool,
     biome_blend: u8,
@@ -1228,6 +1229,7 @@ impl Renderer {
                 TerrainDraws::Direct
             }
         };
+        let terrain_bands = TerrainBands::for_device(gpu.caps().device_type);
         let pipelines = Pipelines::build_subset(
             gpu,
             &mut cache,
@@ -1252,6 +1254,7 @@ impl Renderer {
             occlusion_ready,
             terrain_occlusion: TerrainOcclusion::default(),
             terrain_draws,
+            terrain_bands,
             terrain_culling: true,
             smooth_lighting: true,
             biome_blend: 2,
@@ -1579,6 +1582,7 @@ impl Renderer {
         self.world = Some(world);
         self.prev_world_counters = Some((0, 0, 0, 0, 0));
         self.set_terrain_draws(self.terrain_draws);
+        self.set_terrain_bands(self.terrain_bands);
         self.set_terrain_occlusion(self.terrain_occlusion);
         if let Some(w) = &mut self.world {
             w.set_smooth_lighting(self.smooth_lighting);
@@ -2289,6 +2293,20 @@ impl Renderer {
                 );
             }
         }
+    }
+
+    /// Sets the distance band schedule used by paged/MDI solid terrain draws.
+    pub fn set_terrain_bands(&mut self, bands: TerrainBands) {
+        self.terrain_bands = bands;
+        if let Some(w) = &mut self.world {
+            w.set_bands(bands);
+        }
+    }
+
+    pub fn terrain_bands(&self) -> TerrainBands {
+        self.world
+            .as_ref()
+            .map_or(self.terrain_bands, WorldRenderer::bands)
     }
 
     /// Asks for the terrain's sections that are hidden behind others to be left out,

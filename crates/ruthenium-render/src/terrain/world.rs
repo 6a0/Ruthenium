@@ -144,6 +144,100 @@ impl TerrainDraws {
     }
 }
 
+/// Coarse distance band schedule used by page-grouped / MDI solid terrain draws so
+/// foreground pages populate Hi-Z before mid-range and distant pages while bounding
+/// vertex-buffer binds and indirect draw calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerrainBands {
+    /// Two bands: `[0..64, 64..∞)`.
+    Two,
+    /// Three bands (default): `[0..40, 40..96, 96..∞)`.
+    #[default]
+    Three,
+    /// Three bands with narrower near band: `[0..24, 24..72, 72..∞)`.
+    ThreeNear,
+    /// Four bands with narrower near band: `[0..24, 24..52, 52..96, 96..∞)`.
+    Four,
+    /// Six bands: `[0..20, 20..36, 36..56, 56..84, 84..128, 128..∞)`.
+    Six,
+    /// Eight bands: `[0..16, 16..28, 28..42, 42..60, 60..82, 82..108, 108..140, 140..∞)`.
+    Eight,
+}
+
+impl TerrainBands {
+    pub fn name(self) -> &'static str {
+        match self {
+            TerrainBands::Two => "2",
+            TerrainBands::Three => "3",
+            TerrainBands::ThreeNear => "3n",
+            TerrainBands::Four => "4",
+            TerrainBands::Six => "6",
+            TerrainBands::Eight => "8",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<TerrainBands> {
+        [
+            TerrainBands::Two,
+            TerrainBands::Three,
+            TerrainBands::ThreeNear,
+            TerrainBands::Four,
+            TerrainBands::Six,
+            TerrainBands::Eight,
+        ]
+        .into_iter()
+        .find(|b| b.name() == name)
+    }
+
+    #[inline]
+    pub const fn count(self) -> usize {
+        match self {
+            TerrainBands::Two => 2,
+            TerrainBands::Three | TerrainBands::ThreeNear => 3,
+            TerrainBands::Four => 4,
+            TerrainBands::Six => 6,
+            TerrainBands::Eight => 8,
+        }
+    }
+
+    /// Chooses the measured default band schedule for `device_type`: eight tighter bands
+    /// on integrated GPUs to maximise Early-Z/Hi-Z rejection where fillrate dominates, and
+    /// four bands on discrete GPUs to balance near-field Hi-Z with minimal bind churn.
+    pub fn for_device(device_type: vk::PhysicalDeviceType) -> TerrainBands {
+        if device_type == vk::PhysicalDeviceType::INTEGRATED_GPU {
+            TerrainBands::Eight
+        } else {
+            TerrainBands::Four
+        }
+    }
+
+    #[inline]
+    fn band(self, distance: i64) -> usize {
+        let edges: &[i64] = match self {
+            TerrainBands::Two => &[64 * 64],
+            TerrainBands::Three => &[40 * 40, 96 * 96],
+            TerrainBands::ThreeNear => &[24 * 24, 72 * 72],
+            TerrainBands::Four => &[24 * 24, 52 * 52, 96 * 96],
+            TerrainBands::Six => &[20 * 20, 36 * 36, 56 * 56, 84 * 84, 128 * 128],
+            TerrainBands::Eight => &[
+                16 * 16,
+                28 * 28,
+                42 * 42,
+                60 * 60,
+                82 * 82,
+                108 * 108,
+                140 * 140,
+            ],
+        };
+        for (i, &edge) in edges.iter().enumerate() {
+            if distance < edge {
+                return i;
+            }
+        }
+        edges.len()
+    }
+}
+
 /// Whether sections behind other sections are left out, by a test on the GPU
 /// ([`ruthenium_gpu::Occlusion`]). The picture is the same either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -630,6 +724,9 @@ struct Translucent {
     /// If all translucent quads lie on one non-overlapping plane (`sort::single_plane_side`),
     /// their shared `side` tag so resorts are skipped while the camera stays in the same zone.
     single_plane: Option<u8>,
+    /// Canonical world-space plane key for axis-aligned single-plane sections, enabling
+    /// pixel-exact draw-call coalescing of contiguous coplanar runs in `order_translucent`.
+    plane: Option<sort::CoplanarKey>,
     /// Number of indices in the current sorted index buffer (6 per single-sided quad,
     /// 6 for double-sided fluid faces clear of the camera, 12 within 1 block or sloped).
     index_count: u32,
@@ -866,8 +963,8 @@ fn work(
                 if let Some(w) = q
                     .fill
                     .pop_front()
-                    .or_else(|| q.sort.pop_front())
                     .or_else(|| q.urgent.pop_front())
+                    .or_else(|| q.sort.pop_front())
                     .or_else(|| q.normal.pop_front())
                 {
                     break w;
@@ -963,13 +1060,12 @@ fn work(
     }
 }
 
-/// Maximum frames a discretionary (non-urgent) finished mesh or translucent re-sort may
-/// be deferred by the per-frame intake budget before it is admitted unconditionally.
-const MAX_INTAKE_DEFERRAL: u8 = 2;
 /// Per-frame discretionary `Stage::Waiting` mesh intake caps during steady gameplay so
 /// multi-worker completion bursts spread smoothly across frames instead of spiking lows.
-const DISCRETIONARY_MESH_CAP: usize = 4;
-const DISCRETIONARY_DIRECT_BYTES: u64 = 192 << 10;
+/// Deferred entries are prioritised oldest-first on subsequent frames within the same cap
+/// (always admitting at least one mesh so large sections cannot starve).
+const DISCRETIONARY_MESH_CAP: usize = 6;
+const DISCRETIONARY_DIRECT_BYTES: u64 = 384 << 10;
 const DISCRETIONARY_STAGE_BYTES: u64 = 512 << 10;
 /// Per-frame discretionary translucent re-sort placement caps during steady gameplay.
 const DISCRETIONARY_SORT_CAP: usize = 4;
@@ -1025,6 +1121,15 @@ struct PendingSort {
     placed: Option<(RangeHandle, Option<UploadTicket>)>,
 }
 
+/// Translucent draw metadata carried on a [`Visible`] section.
+#[derive(Clone, Copy)]
+struct VisibleTranslucent {
+    index_count: u32,
+    indices: IndexRange,
+    merged: bool,
+    plane: Option<sort::CoplanarKey>,
+}
+
 /// A section the frame draws.
 #[derive(Clone, Copy)]
 struct Visible {
@@ -1044,8 +1149,8 @@ struct Visible {
     solid: [u32; 7],
     cutout: [u32; 7],
     shown: u8,
-    /// Its translucent index count, where those indices are, and whether merged.
-    translucent: Option<(u32, IndexRange, bool)>,
+    /// Its translucent draw metadata, if any.
+    translucent: Option<VisibleTranslucent>,
     /// Its mesh's slot and generation in the pool, and whether it is drawn before the
     /// frame's boxes are: its own box was not hidden when last drawn, the camera is
     /// at it, or the frame leaves nothing out.
@@ -1148,6 +1253,7 @@ struct VisibleCache {
     view: View,
     tracker_revision: u64,
     draws: TerrainDraws,
+    bands: TerrainBands,
     face_culling: bool,
     translucent: bool,
     camera: [f64; 3],
@@ -1162,22 +1268,6 @@ struct VisibleCache {
     /// `Some(count)` when `cached_translucent_cmds` / `cached_translucent_calls` hold the
     /// unoccluded translucent MDI commands for `visible[..count]`.
     translucent_draws_cached: Option<usize>,
-}
-
-/// Coarse distance band (`0..3`) used by page-grouped / MDI draws so foreground pages
-/// populate Hi-Z before mid-range and distant pages while minimizing vertex-buffer binds
-/// and indirect draw calls.
-const DISTANCE_BANDS: usize = 3;
-
-#[inline]
-fn distance_band(distance: i64) -> usize {
-    if distance < 40 * 40 {
-        0
-    } else if distance < 96 * 96 {
-        1
-    } else {
-        2
-    }
 }
 
 /// See the module docs.
@@ -1272,6 +1362,7 @@ pub(crate) struct WorldRenderer {
     translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
     /// How the sections are drawn, and whether the GPU can draw them indirectly.
     draws: TerrainDraws,
+    bands: TerrainBands,
     indirect: bool,
     /// Whether sections behind others are left out, and what is known of them; what
     /// [`Self::draw`] leaves of a frame that tests, and the calls of
@@ -1659,6 +1750,7 @@ impl WorldRenderer {
                     TerrainDraws::Direct
                 }
             },
+            bands: TerrainBands::for_device(gpu.caps().device_type),
             indirect: {
                 let o = gpu.caps().optional;
                 o.multi_draw_indirect && o.draw_indirect_first_instance
@@ -1767,6 +1859,14 @@ impl WorldRenderer {
 
     pub fn draws(&self) -> TerrainDraws {
         self.draws
+    }
+
+    pub fn set_bands(&mut self, bands: TerrainBands) {
+        self.bands = bands;
+    }
+
+    pub fn bands(&self) -> TerrainBands {
+        self.bands
     }
 
     /// Asks for sections behind others to be left out or not. A GPU that cannot draw
@@ -2170,51 +2270,84 @@ impl WorldRenderer {
         } else {
             DISCRETIONARY_STAGE_BYTES
         };
-        let mut disc_count = 0usize;
-        let mut disc_bytes = 0u64;
-        // Advance urgent player edits ahead of newly visible sections, then background
-        // re-meshes. During steady gameplay, spread discretionary `Stage::Waiting` bursts
-        // across frames while always admitting urgent edits, overdue entries, and >= 1 mesh.
-        for tier in 0..3u8 {
-            let mut i = 0;
-            while i < self.pending.len() {
-                let p = &self.pending[i];
-                let entry_tier = if p.urgent {
-                    0
-                } else if p.first || p.deferred_frames >= MAX_INTAKE_DEFERRAL {
-                    1
-                } else {
-                    2
-                };
-                if entry_tier != tier {
-                    i += 1;
-                    continue;
-                }
-                let is_waiting = matches!(p.stage, Stage::Waiting(_));
-                if budget_active
-                    && !p.urgent
-                    && is_waiting
-                    && p.deferred_frames < MAX_INTAKE_DEFERRAL
-                    && disc_count > 0
-                    && (disc_count >= DISCRETIONARY_MESH_CAP
-                        || disc_bytes.saturating_add(p.bytes) > byte_cap)
-                {
-                    self.pending[i].deferred_frames =
-                        self.pending[i].deferred_frames.saturating_add(1);
-                    i += 1;
-                    continue;
-                }
-                let bytes = p.bytes;
-                let urgent = p.urgent;
-                if self.advance(i, uploads) {
-                    if !urgent && is_waiting && !matches!(self.pending[i].stage, Stage::Waiting(_))
-                    {
-                        disc_count += 1;
-                        disc_bytes = disc_bytes.saturating_add(bytes);
+        // Pass 1: advance urgent player edits and every already-in-flight entry first so
+        // edits never wait and finished worker-staging reservations are released before
+        // new `Stage::Waiting` meshes ask for room.
+        let mut i = 0;
+        while i < self.pending.len() {
+            let p = &self.pending[i];
+            if !p.urgent && matches!(p.stage, Stage::Waiting(_)) {
+                i += 1;
+                continue;
+            }
+            if self.advance(i, uploads) {
+                i += 1;
+            } else {
+                self.pending.swap_remove(i);
+            }
+        }
+        // Pass 2: admit discretionary `Stage::Waiting` meshes. During initial load, admit
+        // everything (`first` meshes ahead of remeshes). During steady gameplay, prioritise
+        // oldest-deferred entries first within the smooth per-frame cap (always admitting
+        // >= 1 mesh so oversized sections cannot starve) rather than dumping overdue waves.
+        if !budget_active {
+            for first_only in [true, false] {
+                let mut i = 0;
+                while i < self.pending.len() {
+                    let p = &self.pending[i];
+                    if !matches!(p.stage, Stage::Waiting(_)) || p.first != first_only {
+                        i += 1;
+                        continue;
                     }
-                    i += 1;
-                } else {
-                    self.pending.swap_remove(i);
+                    if self.advance(i, uploads) {
+                        i += 1;
+                    } else {
+                        self.pending.swap_remove(i);
+                    }
+                }
+            }
+        } else {
+            let mut disc_count = 0usize;
+            let mut disc_bytes = 0u64;
+            while disc_count == 0
+                || (disc_count < DISCRETIONARY_MESH_CAP && disc_bytes < byte_cap)
+            {
+                let best = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        matches!(p.stage, Stage::Waiting(_))
+                            && (disc_count == 0
+                                || disc_bytes.saturating_add(p.bytes) <= byte_cap)
+                    })
+                    .max_by_key(|(idx, p)| {
+                        (
+                            p.deferred_frames >= 2,
+                            p.first,
+                            p.deferred_frames,
+                            std::cmp::Reverse(*idx),
+                        )
+                    })
+                    .map(|(idx, _)| idx);
+                let Some(idx) = best else {
+                    break;
+                };
+                let bytes = self.pending[idx].bytes;
+                if !self.advance(idx, uploads) {
+                    self.pending.swap_remove(idx);
+                    continue;
+                }
+                if matches!(self.pending[idx].stage, Stage::Waiting(_)) {
+                    // Pool is growing or upload staging is full: retry next frame.
+                    break;
+                }
+                disc_count += 1;
+                disc_bytes = disc_bytes.saturating_add(bytes);
+            }
+            for p in &mut self.pending {
+                if matches!(p.stage, Stage::Waiting(_)) {
+                    p.deferred_frames = p.deferred_frames.saturating_add(1);
                 }
             }
         }
@@ -2299,33 +2432,42 @@ impl WorldRenderer {
 
     /// Gives every new order that has none a range of its own and records the copy into
     /// it: into this frame, so that the frame may draw with it. During steady gameplay,
-    /// spreads discretionary re-sort bursts across frames with a bounded deferral cap.
+    /// spreads discretionary re-sort bursts across frames oldest-first within a smooth cap.
     fn place_sorts(&mut self, uploads: &mut UploadRing, budget_active: bool) {
-        let mut placed_count = 0usize;
-        let mut placed_bytes = 0u64;
         let mut i = 0;
         while i < self.sorted.len() {
-            if self.sorted[i].placed.is_some() {
-                i += 1;
-                continue;
-            }
             // The mesh was replaced meanwhile: the new one came with its own order.
-            if Self::sorting_mesh(&mut self.tracker, &self.sorted[i].sorted).is_none() {
-                self.sorted.swap_remove(i);
-                continue;
-            }
-            let bytes = self.sorted[i].sorted.indices.len() as u64;
-            if budget_active
-                && self.sorted[i].deferred_frames < MAX_INTAKE_DEFERRAL
-                && placed_count > 0
-                && (placed_count >= DISCRETIONARY_SORT_CAP
-                    || placed_bytes.saturating_add(bytes) > DISCRETIONARY_SORT_BYTES)
+            if self.sorted[i].placed.is_none()
+                && Self::sorting_mesh(&mut self.tracker, &self.sorted[i].sorted).is_none()
             {
-                self.sorted[i].deferred_frames =
-                    self.sorted[i].deferred_frames.saturating_add(1);
+                self.sorted.swap_remove(i);
+            } else {
                 i += 1;
-                continue;
             }
+        }
+        let mut placed_count = 0usize;
+        let mut placed_bytes = 0u64;
+        while !budget_active
+            || placed_count == 0
+            || (placed_count < DISCRETIONARY_SORT_CAP && placed_bytes < DISCRETIONARY_SORT_BYTES)
+        {
+            let best = self
+                .sorted
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.placed.is_none()
+                        && (!budget_active
+                            || placed_count == 0
+                            || placed_bytes.saturating_add(s.sorted.indices.len() as u64)
+                                <= DISCRETIONARY_SORT_BYTES)
+                })
+                .max_by_key(|(idx, s)| (s.deferred_frames, std::cmp::Reverse(*idx)))
+                .map(|(idx, _)| idx);
+            let Some(i) = best else {
+                break;
+            };
+            let bytes = self.sorted[i].sorted.indices.len() as u64;
             let placed = match self.sort_pool.alloc(bytes, 16) {
                 Ok(handle) => {
                     let range = self.sort_pool.resolve(handle).expect("just allocated");
@@ -2361,10 +2503,9 @@ impl WorldRenderer {
                     s.sorted.indices = Vec::new();
                     placed_count += 1;
                     placed_bytes = placed_bytes.saturating_add(bytes);
-                    i += 1;
                 }
                 // No room this frame: the next one asks again.
-                Err(true) => i += 1,
+                Err(true) => break,
                 // No room at all: the section keeps the order it has, and is asked
                 // again only when the camera has moved on.
                 Err(false) => {
@@ -2374,6 +2515,13 @@ impl WorldRenderer {
                         t.sorted_at = s.sorted_at;
                         t.sorted_from = s.sorted_from;
                     }
+                }
+            }
+        }
+        if budget_active {
+            for s in &mut self.sorted {
+                if s.placed.is_none() {
+                    s.deferred_frames = s.deferred_frames.saturating_add(1);
                 }
             }
         }
@@ -2568,6 +2716,7 @@ impl WorldRenderer {
                 animated: p.animated,
                 translucent: (p.translucent_quads > 0).then(|| {
                     let single_plane = sort::single_plane_side(&p.centres, &p.sides);
+                    let plane = sort::coplanar_key(p.stamp.section, single_plane, &p.centres);
                     // A single-sided 1-quad section never resorts: drop its CPU arrays.
                     let (centres, sides) = if single_plane == Some(sort::SIDE_FRONT) {
                         (Arc::from([]), Arc::from([]))
@@ -2578,6 +2727,7 @@ impl WorldRenderer {
                         quads: p.translucent_quads,
                         merged: p.translucent_merged,
                         single_plane,
+                        plane,
                         index_count: p.translucent_indices,
                         indices: IndexRange {
                             buffer: range.buffer,
@@ -3096,6 +3246,7 @@ impl WorldRenderer {
         let steady = self.visible_cache.is_some_and(|c| {
             c.tracker_revision == tracker_revision
                 && c.draws == self.draws
+                && c.bands == self.bands
                 && c.face_culling == face_culling
                 && c.translucent == self.translucent
                 && c.camera == camera
@@ -3257,10 +3408,12 @@ impl WorldRenderer {
                         solid: mesh.facings.solid,
                         cutout: mesh.facings.cutout,
                         shown,
-                        translucent: mesh
-                            .translucent
-                            .as_ref()
-                            .map(|t| (t.index_count, t.indices, t.merged)),
+                        translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
+                            index_count: t.index_count,
+                            indices: t.indices,
+                            merged: t.merged,
+                            plane: t.plane,
+                        }),
                         animated: mesh.animated,
                         slot: mesh.handle.slot(),
                         generation: mesh.handle.generation(),
@@ -3326,6 +3479,7 @@ impl WorldRenderer {
                 // when flight churn mixes near and far sections in one page; within each
                 // band, page-grouped nearest-first for long MDI runs.
                 TerrainDraws::Paged | TerrainDraws::Indirect => {
+                    let bands = self.bands;
                     let max_page = self
                         .visible_raw
                         .iter()
@@ -3334,15 +3488,15 @@ impl WorldRenderer {
                         .map_or(0, |m| m + 1);
                     let nearest = &mut self.page_order;
                     nearest.clear();
-                    nearest.resize(DISTANCE_BANDS * max_page, i64::MAX);
+                    nearest.resize(bands.count() * max_page, i64::MAX);
                     for v in &self.visible_raw {
-                        let slot = distance_band(v.distance) * max_page + v.page as usize;
+                        let slot = bands.band(v.distance) * max_page + v.page as usize;
                         nearest[slot] = nearest[slot].min(v.distance);
                     }
                     const DIST_MASK: i64 = (1i64 << 48) - 1;
                     self.visible_keys.extend(
                         self.visible_raw.iter().enumerate().map(|(i, v)| {
-                            let band = distance_band(v.distance);
+                            let band = bands.band(v.distance);
                             let slot = band * max_page + v.page as usize;
                             let band_nearest =
                                 ((band as i64) << 48) | nearest[slot].min(DIST_MASK);
@@ -3361,6 +3515,7 @@ impl WorldRenderer {
                     view: *view,
                     tracker_revision: self.tracker.revision(),
                     draws: self.draws,
+                    bands: self.bands,
                     face_culling,
                     translucent: self.translucent,
                     camera,
@@ -3436,7 +3591,7 @@ impl WorldRenderer {
         let first = alloc_first + lut_words;
         let full_count = count == self.visible.len();
         let section_vis = |v: &Visible| -> f32 {
-            if v.translucent.is_some_and(|(_, _, merged)| merged) {
+            if v.translucent.is_some_and(|t| t.merged) {
                 f32::from_bits(v.visibility.to_bits() | 0x8000_0000)
             } else {
                 v.visibility
@@ -3959,6 +4114,48 @@ impl WorldRenderer {
     }
 }
 
+/// Reorders contiguous back-to-front runs of sections that lie on the exact same
+/// axis-aligned translucent plane (such as flat ocean water at sea level) by their
+/// `(vertex_buffer, index_buffer, wide)` bind tuple. Disjoint tiles on one plane never
+/// overlap on screen, so grouping them preserves pixel-exact blending while collapsing
+/// per-section buffer binds and indirect draw calls.
+fn coalesce_coplanar_translucent(visible: &[Visible], order: &mut [u32]) {
+    use vk::Handle as _;
+    let mut start = 0;
+    while start < order.len() {
+        let Some(plane) = visible[order[start] as usize]
+            .translucent
+            .and_then(|t| t.plane)
+        else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < order.len()
+            && visible[order[end] as usize]
+                .translucent
+                .and_then(|t| t.plane)
+                == Some(plane)
+        {
+            end += 1;
+        }
+        if end - start > 1 {
+            order[start..end].sort_unstable_by_key(|&i| {
+                let v = &visible[i as usize];
+                let t = v.translucent.expect("translucent section");
+                (
+                    v.buffer.as_raw(),
+                    t.indices.buffer.as_raw(),
+                    t.indices.wide,
+                    std::cmp::Reverse(v.distance),
+                    v.origin,
+                )
+            });
+        }
+        start = end;
+    }
+}
+
 impl WorldRenderer {
     /// The sections the last [`Self::draw`] drew, for the occlusion probe.
     pub(crate) fn drawn_sections(&self) -> Vec<crate::occlusion_probe::DrawnSection> {
@@ -4002,6 +4199,7 @@ impl WorldRenderer {
         self.translucent_order.clear();
         self.translucent_order
             .extend(self.translucent_keys.iter().map(|&(_, _, i)| i));
+        coalesce_coplanar_translucent(visible, &mut self.translucent_order);
         if let Some(c) = &mut self.visible_cache {
             c.translucent_order_count = Some(count);
         }
@@ -4020,9 +4218,11 @@ impl WorldRenderer {
         let mut bound = None;
         for &i in &self.translucent_order {
             let v = &visible[i as usize];
-            let Some((index_count, indices, _merged)) = v.translucent else {
+            let Some(t) = v.translucent else {
                 continue;
             };
+            let index_count = t.index_count;
+            let indices = t.indices;
             let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
             let buffers = (v.buffer, indices.buffer, indices.wide);
             if bound != Some(buffers) {
@@ -4166,9 +4366,11 @@ impl WorldRenderer {
                     let mut bound = None;
                     for &i in &self.translucent_order {
                         let v = &visible[i as usize];
-                        let Some((index_count, indices, _merged)) = v.translucent else {
+                        let Some(t) = v.translucent else {
                             continue;
                         };
+                        let index_count = t.index_count;
+                        let indices = t.indices;
                         let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
                         let buffers = (v.buffer, indices.buffer, indices.wide);
                         if bound != Some(buffers) {
@@ -4596,5 +4798,71 @@ mod tests {
         assert!(matches!(received, Some(Done::Meshed(m)) if m.session == 2));
         assert_eq!(workers.jobs_out(), 0);
         workers.stop();
+    }
+
+    #[test]
+    fn terrain_bands_for_device_selects_integrated_and_discrete_defaults() {
+        assert_eq!(
+            TerrainBands::for_device(vk::PhysicalDeviceType::INTEGRATED_GPU),
+            TerrainBands::Eight
+        );
+        assert_eq!(
+            TerrainBands::for_device(vk::PhysicalDeviceType::DISCRETE_GPU),
+            TerrainBands::Four
+        );
+    }
+
+    #[test]
+    fn coalesce_coplanar_translucent_groups_contiguous_plane_runs_only() {
+        use vk::Handle as _;
+        let up = sort::side_of(1, 14);
+        let sea_c = [[0.5, 14.888_889, 0.5]];
+        let sea = sort::coplanar_key([0, 3, 0], sort::single_plane_side(&sea_c, &[up]), &sea_c);
+        let lake_c = [[0.5, 14.5, 0.5]];
+        let lake = sort::coplanar_key([0, 3, 0], sort::single_plane_side(&lake_c, &[up]), &lake_c);
+        let make = |dist: i64, buf: u64, plane: Option<sort::CoplanarKey>| Visible {
+            distance: dist,
+            origin: [dist as i32, 0, 0],
+            visibility: 1.0,
+            bounds: [[0.0; 3]; 2],
+            buffer: vk::Buffer::from_raw(buf),
+            page: buf as u32,
+            first_vertex: 0,
+            solid_quads: 0,
+            cutout_quads: 0,
+            solid: [0; 7],
+            cutout: [0; 7],
+            shown: 0,
+            translucent: Some(VisibleTranslucent {
+                index_count: 6,
+                indices: IndexRange {
+                    buffer: vk::Buffer::from_raw(buf),
+                    first: 0,
+                    wide: false,
+                },
+                merged: false,
+                plane,
+            }),
+            animated: 0,
+            slot: 0,
+            generation: 0,
+            first: true,
+            boxed: false,
+        };
+        // Back-to-front order: [0: sea/B, 1: sea/A, 2: sea/B, 3: non-coplanar/A, 4: sea/B, 5: lake/A, 6: sea/A]
+        let visible = vec![
+            make(700, 2, sea),
+            make(600, 1, sea),
+            make(500, 2, sea),
+            make(400, 1, None),
+            make(300, 2, sea),
+            make(200, 1, lake),
+            make(100, 1, sea),
+        ];
+        let mut order: Vec<u32> = (0..visible.len() as u32).collect();
+        coalesce_coplanar_translucent(&visible, &mut order);
+        // Contiguous run 0..3 coalesces buffer 1 before buffer 2 (preserving 0 before 2 within buf 2).
+        // Barriers at 3 (None) and 5 (different plane) stay at their exact positions.
+        assert_eq!(order, vec![1, 0, 2, 3, 4, 5, 6]);
     }
 }
