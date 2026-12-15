@@ -2606,13 +2606,17 @@ impl Renderer {
 
     /// Makes the depth image the size of the target the world is drawn into.
     fn ensure_depth(&mut self, extent: vk::Extent2D) -> Result<(), ruthenium_gpu::Error> {
-        // One whose depths can be copied out only once the occlusion probe asks.
+        // One whose depths can be copied out only once the occlusion probe asks; transient
+        // (`LAZILY_ALLOCATED` where supported) when occlusion and depth readback are both off.
         let read_back = self.depth_read_back;
-        if self
-            .depth
-            .as_ref()
-            .is_some_and(|d| d.extent() == extent && (d.read_back() || !read_back))
-        {
+        let need_keep_depth = read_back
+            || self.occlusion_probe_requested
+            || (self.occlusion_ready && self.terrain_occlusion != TerrainOcclusion::Off);
+        if self.depth.as_ref().is_some_and(|d| {
+            d.extent() == extent
+                && (d.read_back() || !read_back)
+                && (!d.transient() || !need_keep_depth)
+        }) {
             return Ok(());
         }
         // Retire the previous depth target on the frame timeline rather than stalling
@@ -2621,11 +2625,11 @@ impl Renderer {
             let last_use = self.last_frame.saturating_sub(1);
             self.retired_depths.push((last_use, old));
         }
-        self.depth = Some(DepthTarget::new(
-            self.frames.gpu().clone(),
-            extent,
-            read_back,
-        )?);
+        self.depth = Some(if !need_keep_depth {
+            DepthTarget::new_transient(self.frames.gpu().clone(), extent)?
+        } else {
+            DepthTarget::new(self.frames.gpu().clone(), extent, read_back)?
+        });
         Ok(())
     }
 

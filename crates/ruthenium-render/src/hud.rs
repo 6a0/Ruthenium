@@ -1624,7 +1624,7 @@ impl Hud {
         let Ok(target) = textures.create_target(format, extent) else {
             return;
         };
-        let Ok(depth) = DepthTarget::new(gpu.clone(), extent, false) else {
+        let Ok(depth) = DepthTarget::new_transient(gpu.clone(), extent) else {
             textures.destroy(target);
             return;
         };

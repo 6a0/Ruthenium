@@ -70,7 +70,7 @@ void main() {
         color.a = max(color.a, glint_strength);
     }
 #endif
-    if (v_uv_fog.z > 0.0) {
+    if (pc.fog_color.a > 0.0 && v_uv_fog.z > 0.0) {
         color.rgb = mix(color.rgb, pc.fog_color.rgb, v_uv_fog.z);
     }
     o_color = color;

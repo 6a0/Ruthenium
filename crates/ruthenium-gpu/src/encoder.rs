@@ -357,6 +357,10 @@ impl<'f> Encoder<'f> {
                 pipelines.depth_format(),
                 "pipelines for the depth image"
             );
+            assert!(
+                !depth.transient() || !keep_depth,
+                "transient depth target cannot keep depths"
+            );
         }
         let mut barriers = [vk::ImageMemoryBarrier2::default(); 2];
         barriers[0] = vk::ImageMemoryBarrier2::default()

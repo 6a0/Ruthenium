@@ -38,7 +38,7 @@ pub const DEFAULT_GPU_SPIN: Duration = Duration::from_micros(300);
 /// `vkWaitSemaphores` sleep, and local spin backoff on integrated GPUs between
 /// `vkGetSemaphoreCounterValue` queries so polling never hammers kernel syncobj ioctls.
 const DISCRETE_GPU_POLL: Duration = Duration::from_millis(2);
-const INTEGRATED_GPU_POLL: Duration = Duration::from_micros(500);
+const INTEGRATED_GPU_POLL: Duration = Duration::from_millis(1);
 const IGPU_POLL_IOCTL_BACKOFF: Duration = Duration::from_micros(16);
 
 /// Number of recent submit-to-completion wall times kept by [`WallWaitEstimator`].
@@ -68,6 +68,20 @@ impl WallWaitEstimator {
             return Duration::ZERO;
         }
         self.recent[..n].iter().copied().min().unwrap_or(Duration::ZERO)
+    }
+
+    /// Lower-median (2nd-smallest of 4) estimate for integrated GPUs: still rejects
+    /// isolated high spikes while preventing a single abnormally short frame (e.g. cave vs
+    /// underwater transitions in `dig`) from waking too early and exhausting `poll_cap`.
+    fn estimate_igpu(&self) -> Duration {
+        let n = self.count.min(WALL_WAIT_WINDOW);
+        if n == 0 {
+            return Duration::ZERO;
+        }
+        let mut sorted = [Duration::ZERO; WALL_WAIT_WINDOW];
+        sorted[..n].copy_from_slice(&self.recent[..n]);
+        sorted[..n].sort_unstable();
+        sorted[(n / 2).saturating_sub(1)]
     }
 }
 
@@ -721,10 +735,17 @@ impl FrameLoop {
             record_wall(submitted);
             return Ok(());
         }
+        let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         // Sleep through what the GPU + compositor queue should still take, minus the spin
         // margin: waking from sleep takes the core out of idle, while spinning too early
         // hammers `vkGetSemaphoreCounterValue` ioctls on shared iGPUs.
-        let expected = self.last_gpu.max(self.wait_wall.get().estimate());
+        let est = self.wait_wall.get();
+        let wall_est = if is_igpu {
+            est.estimate_igpu()
+        } else {
+            est.estimate()
+        };
+        let expected = self.last_gpu.max(wall_est);
         if let Some(sub) = submitted
             && let Some(sleep) = (sub + expected)
                 .checked_duration_since(Instant::now())
@@ -736,7 +757,6 @@ impl FrameLoop {
         }
         // Then poll, the core kept awake, until the frame is done; a frame much later than
         // expected falls back to a blocking wait instead of burning CPU/driver ioctls.
-        let is_igpu = self.gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
         let poll_cap = if is_igpu {
             self.gpu_spin.saturating_mul(2).max(INTEGRATED_GPU_POLL)
         } else {

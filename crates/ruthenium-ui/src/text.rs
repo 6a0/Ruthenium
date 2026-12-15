@@ -1077,6 +1077,171 @@ impl GlyphAtlas {
         self.max
     }
 
+    /// Stable 64-bit FNV-1a fingerprint covering the bundled font data, MSDF generation
+    /// parameters, weights, and initial seed strings for disk-caching the startup atlas.
+    pub fn bundled_fingerprint(weights: &[Weight], texts: &[&str]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, b"ruthenium-msdf-atlas-v1");
+        mix(&mut h, &EM_TEXELS.to_bits().to_le_bytes());
+        mix(&mut h, &RANGE.to_bits().to_le_bytes());
+        mix(&mut h, &PAD.to_bits().to_le_bytes());
+        mix(&mut h, &ATLAS_SIZE.to_le_bytes());
+        for &w in weights {
+            mix(&mut h, &w.0.to_le_bytes());
+            if let Some((_, data)) = FONTS.iter().find(|(fw, _)| *fw == w) {
+                mix(&mut h, &(data.len() as u64).to_le_bytes());
+                mix(&mut h, data);
+            }
+        }
+        for t in texts {
+            mix(&mut h, &(t.len() as u64).to_le_bytes());
+            mix(&mut h, t.as_bytes());
+        }
+        h
+    }
+
+    /// Serialises a bundled-font atlas (`FaceId::Nunito` entries and occupied top rows of
+    /// `pixels`) for fast startup reload without re-running MSDF generation.
+    pub fn to_cache_bytes(&self, fingerprint: u64) -> Option<Vec<u8>> {
+        let full_bytes = (self.size as usize)
+            .checked_mul(self.size as usize)?
+            .checked_mul(4)?;
+        if self.pixels.len() != full_bytes {
+            return None;
+        }
+        let used_rows = self.shelf_y.saturating_add(self.shelf_h).min(self.size);
+        let pixel_bytes = (used_rows as usize)
+            .checked_mul(self.size as usize)?
+            .checked_mul(4)?;
+        let mut entries: Vec<(u16, u16, Option<Placed>)> = Vec::with_capacity(self.glyphs.len());
+        for (&(face, id), &placed) in &self.glyphs {
+            let FaceId::Nunito(w) = face else {
+                return None;
+            };
+            entries.push((w.0, id, placed));
+        }
+        entries.sort_unstable_by_key(|&(w, id, _)| (w, id));
+        let mut out = Vec::with_capacity(44 + entries.len() * 38 + pixel_bytes);
+        out.extend_from_slice(b"RUGA0001");
+        out.extend_from_slice(&fingerprint.to_le_bytes());
+        out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&self.shelf_x.to_le_bytes());
+        out.extend_from_slice(&self.shelf_y.to_le_bytes());
+        out.extend_from_slice(&self.shelf_h.to_le_bytes());
+        out.extend_from_slice(&used_rows.to_le_bytes());
+        out.extend_from_slice(&[u8::from(self.full), 0, 0, 0]);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (w, id, placed) in entries {
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            match placed {
+                Some(p) => {
+                    out.extend_from_slice(&[1, 0]);
+                    out.extend_from_slice(&p.at[0].to_le_bytes());
+                    out.extend_from_slice(&p.at[1].to_le_bytes());
+                    out.extend_from_slice(&p.size[0].to_le_bytes());
+                    out.extend_from_slice(&p.size[1].to_le_bytes());
+                    for c in p.plane {
+                        out.extend_from_slice(&c.to_bits().to_le_bytes());
+                    }
+                }
+                None => out.extend_from_slice(&[0, 0]),
+            }
+        }
+        out.extend_from_slice(&self.pixels[..pixel_bytes]);
+        Some(out)
+    }
+
+    /// Loads an atlas saved by [`Self::to_cache_bytes`], validating magic, fingerprint,
+    /// bounds, and exact byte length before returning.
+    pub fn from_cache_bytes(
+        bytes: &[u8],
+        expected_fingerprint: u64,
+        max: u32,
+    ) -> Option<GlyphAtlas> {
+        if bytes.len() < 44 || &bytes[0..8] != b"RUGA0001" {
+            return None;
+        }
+        let read_u32 = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+        };
+        let fp = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        if fp != expected_fingerprint {
+            return None;
+        }
+        let size = read_u32(16)?;
+        if size == 0 || size > max.max(size) || !size.is_power_of_two() || size > 4096 {
+            return None;
+        }
+        let shelf_x = read_u32(20)?;
+        let shelf_y = read_u32(24)?;
+        let shelf_h = read_u32(28)?;
+        let used_rows = read_u32(32)?;
+        if shelf_x > size + 1 || shelf_y > size || used_rows > size {
+            return None;
+        }
+        let full = bytes[36] != 0;
+        let count = read_u32(40)? as usize;
+        let mut cursor = 44usize;
+        let mut glyphs = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let hdr = bytes.get(cursor..cursor + 6)?;
+            cursor += 6;
+            let w = u16::from_le_bytes([hdr[0], hdr[1]]);
+            let id = u16::from_le_bytes([hdr[2], hdr[3]]);
+            let has_placed = hdr[4] != 0;
+            let placed = if has_placed {
+                let p = bytes.get(cursor..cursor + 32)?;
+                cursor += 32;
+                let u = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().expect("4 bytes"));
+                let at = [u(0), u(4)];
+                let gsize = [u(8), u(12)];
+                if at[0].checked_add(gsize[0])? > size || at[1].checked_add(gsize[1])? > size {
+                    return None;
+                }
+                let plane = [
+                    f32::from_bits(u(16)),
+                    f32::from_bits(u(20)),
+                    f32::from_bits(u(24)),
+                    f32::from_bits(u(28)),
+                ];
+                Some(Placed {
+                    at,
+                    size: gsize,
+                    plane,
+                })
+            } else {
+                None
+            };
+            glyphs.insert((FaceId::Nunito(Weight(w)), id), placed);
+        }
+        let pixel_bytes = (used_rows as usize)
+            .checked_mul(size as usize)?
+            .checked_mul(4)?;
+        if bytes.len().checked_sub(cursor)? != pixel_bytes {
+            return None;
+        }
+        let full_bytes = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
+        let mut pixels = vec![0u8; full_bytes];
+        pixels[..pixel_bytes].copy_from_slice(&bytes[cursor..]);
+        Some(GlyphAtlas {
+            size,
+            pixels,
+            glyphs,
+            shelf_x,
+            shelf_y,
+            shelf_h,
+            max: max.max(size),
+            full,
+        })
+    }
+
     /// Packs newly rendered glyphs into the current atlas size without touching `self.pixels`,
     /// returning per-glyph RGBA8 rectangles for incremental GPU upload. Returns `Err(all_keys)`
     /// if the current atlas size cannot fit a glyph and may still grow (`self.size < self.max`),
@@ -2737,5 +2902,28 @@ E000:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
         fonts.measure_advances("x \u{1E5D0}\u{1E5D0}", style, &mut u);
         let track = 0.05 * 16.0;
         assert_eq!(&u[2..], [18.0 + track, 18.0 + track]);
+    }
+
+    #[test]
+    fn glyph_atlas_cache_roundtrip_and_validation() {
+        let fonts = Fonts::new(&[Weight::REGULAR]);
+        let mut atlas = GlyphAtlas::growing(256, 512);
+        let glyphs: Vec<(FaceId, u16)> = fonts
+            .shape("Hello 0123", TextStyle { size: 1.0, weight: Weight::REGULAR, tracking: 0.0 })
+            .glyphs
+            .into_iter()
+            .map(|g| g.key())
+            .collect();
+        assert!(atlas.add_many(&fonts, &glyphs));
+        let fp = GlyphAtlas::bundled_fingerprint(&[Weight::REGULAR], &["Hello 0123"]);
+        let bytes = atlas.to_cache_bytes(fp).expect("serialised");
+        let loaded = GlyphAtlas::from_cache_bytes(&bytes, fp, 512).expect("loaded");
+        assert_eq!(loaded.size, atlas.size);
+        assert_eq!(loaded.pixels, atlas.pixels);
+        for key in &glyphs {
+            assert_eq!(loaded.known(*key), atlas.known(*key));
+        }
+        assert!(GlyphAtlas::from_cache_bytes(&bytes, fp ^ 1, 512).is_none());
+        assert!(GlyphAtlas::from_cache_bytes(&bytes[..bytes.len() - 1], fp, 512).is_none());
     }
 }

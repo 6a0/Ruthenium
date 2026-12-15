@@ -32,6 +32,8 @@ pub struct DepthTarget {
     format: vk::Format,
     extent: vk::Extent2D,
     read_back: bool,
+    transient: bool,
+    lazily_allocated: bool,
 }
 
 impl DepthTarget {
@@ -51,6 +53,30 @@ impl DepthTarget {
             format,
             extent,
             read_back,
+            transient: false,
+            lazily_allocated: false,
+        })
+    }
+
+    /// A transient depth image (`TRANSIENT_ATTACHMENT`, backed by `LAZILY_ALLOCATED` tile
+    /// memory when the adapter supports it) for single-pass rendering where depths are
+    /// cleared on load and discarded on store (`keep_depth == false`).
+    pub fn new_transient(gpu: Arc<Gpu>, extent: vk::Extent2D) -> Result<DepthTarget, Error> {
+        let format = gpu.depth_format();
+        let (image, lazily_allocated) = Image::new_2d_transient(
+            &gpu,
+            format,
+            extent,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        )?;
+        Ok(DepthTarget {
+            gpu,
+            image: Some(image),
+            format,
+            extent,
+            read_back: false,
+            transient: true,
+            lazily_allocated,
         })
     }
 
@@ -65,6 +91,16 @@ impl DepthTarget {
     /// Whether the depths can be copied out.
     pub fn read_back(&self) -> bool {
         self.read_back
+    }
+
+    /// Whether the image was created with `TRANSIENT_ATTACHMENT` (must never use `keep_depth`).
+    pub fn transient(&self) -> bool {
+        self.transient
+    }
+
+    /// Whether the image is backed by `LAZILY_ALLOCATED` tile memory.
+    pub fn lazily_allocated(&self) -> bool {
+        self.lazily_allocated
     }
 
     /// Bytes of the image, as the format stores a texel.

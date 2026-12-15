@@ -1100,7 +1100,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         game.chunk_fade = f64::from(ms) / 1000.0;
     }
     game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
-    let mut menu = Menu::new(servers_file, accounts, settings);
+    let mut menu = Menu::new_with_cache(
+        servers_file,
+        accounts,
+        settings,
+        ruthenium_prepare::default_cache_dir(&env),
+    );
     crate::menu::load_unifont(data_dir.as_ref().map(|d| d.join("game")));
     menu.set_command_history(data_dir.as_ref().map(|d| d.join("command_history.txt")));
     // The HUD's modules are off unless a profile says otherwise: none is read where

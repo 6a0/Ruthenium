@@ -1308,7 +1308,7 @@ impl TerrainCheck {
     ) -> Result<TerrainCheck, Error> {
         let scene = Scene::build();
         let target = Readback::new(gpu.clone(), format, extent())?;
-        let depth = DepthTarget::new(gpu.clone(), extent(), false)?;
+        let depth = DepthTarget::new_transient(gpu.clone(), extent())?;
         let page = 1 << 20;
         let mut pool = BufferPool::new(
             gpu.clone(),

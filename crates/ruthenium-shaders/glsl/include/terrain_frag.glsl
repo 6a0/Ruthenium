@@ -145,6 +145,13 @@ const vec2 RGSS_OFFSETS[4] = vec2[](
     vec2(0.375, -0.125),
     vec2(-0.375, 0.125));
 
+// Pre-scaled RGSS offsets in tile units (`RGSS_OFFSETS / 16.0`) for merged water sampling.
+const vec2 RGSS_TILE_OFFSETS[4] = vec2[](
+    vec2(0.0078125, 0.0234375),
+    vec2(-0.0078125, -0.0234375),
+    vec2(0.0234375, -0.0078125),
+    vec2(-0.0234375, 0.0078125));
+
 // The mean of the four samples at one mip level (or trilinearly filtered at a fractional
 // mip level, since SAMPLER_LINEAR_CLAMP uses VK_SAMPLER_MIPMAP_MODE_LINEAR and the four
 // offsets are independent of mip level).
@@ -159,15 +166,23 @@ vec4 sample_four(vec2 uv, float level) {
                 sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
                 (origin + vec2(8.0)) * pc.atlas_texel, level);
         }
-        vec4 sum = vec4(0.0);
-        float half_mip = pow2_u(uint(ceil(level))) * 0.5;
-        for (int i = 0; i < 4; ++i) {
-            vec2 local = fract((uv + RGSS_OFFSETS[i]) * (1.0 / 16.0)) * 16.0;
-            vec2 coord = clamp(local, half_mip, 16.0 - half_mip);
-            sum += textureLod(
-                sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-                (origin + coord) * pc.atlas_texel, level);
-        }
+        vec2 uv16 = uv * (1.0 / 16.0);
+        vec2 base = origin * pc.atlas_texel;
+        vec2 tile_step = 16.0 * pc.atlas_texel;
+        float m = pow2_u(uint(ceil(level))) * (0.5 / 16.0);
+        float hi = 1.0 - m;
+        vec4 sum = textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[0]), m, hi) * tile_step, level);
+        sum += textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[1]), m, hi) * tile_step, level);
+        sum += textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[2]), m, hi) * tile_step, level);
+        sum += textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[3]), m, hi) * tile_step, level);
         return sum * 0.25;
     }
 #endif

@@ -109,36 +109,50 @@ void main() {
 
     vec3 n = normalize(vec3(
         dot(a_row0.xyz, a_normal.xyz), dot(a_row1.xyz, a_normal.xyz), dot(a_row2.xyz, a_normal.xyz)));
-    const vec3 USUAL_0 = vec3(0.16169042, 0.80845208, -0.56591646);
-    const vec3 USUAL_1 = vec3(-0.16169042, 0.80845208, 0.56591646);
-    const vec3 NETHER_1 = vec3(-0.16169042, -0.80845208, 0.56591646);
-    const vec3 ENTITY_UI_0 = vec3(0.14002801, -0.70014004, 0.70014004);
-    const vec3 ENTITY_UI_1 = vec3(-0.19611614, -0.98058068, 0.0);
-    vec3 first = USUAL_0;
-    vec3 second = lights == 2u ? NETHER_1 : USUAL_1;
-    if (lights == 3u) {
-        first = vec3(-0.222519, -0.17149863, 0.9597257);
-        second = vec3(-0.21501213, -0.97182524, 0.0965678);
-    } else if (lights == 4u) {
-        first = vec3(-0.9334392, -0.26269472, -0.24430016);
-        second = vec3(-0.10357137, -0.9766068, 0.18844642);
-    } else if (lights == 5u) {
-        first = ENTITY_UI_0;
-        second = ENTITY_UI_1;
+    vec2 facing;
+    if (lights <= 2u) {
+        // USUAL_0 = (0.16169042, 0.80845208, -0.56591646),
+        // USUAL_1 = (-0.16169042, 0.80845208, 0.56591646),
+        // NETHER_1 = -USUAL_0. Share xz and y terms (2 FMAs vs 6).
+        float xz = 0.16169042 * n.x - 0.56591646 * n.z;
+        float y = 0.80845208 * n.y;
+        float d0 = y + xz;
+        facing = vec2(d0, lights == 2u ? -d0 : y - xz);
+    } else {
+        const vec3 ENTITY_UI_0 = vec3(0.14002801, -0.70014004, 0.70014004);
+        const vec3 ENTITY_UI_1 = vec3(-0.19611614, -0.98058068, 0.0);
+        vec3 first = ENTITY_UI_0;
+        vec3 second = ENTITY_UI_1;
+        if (lights == 3u) {
+            first = vec3(-0.222519, -0.17149863, 0.9597257);
+            second = vec3(-0.21501213, -0.97182524, 0.0965678);
+        } else if (lights == 4u) {
+            first = vec3(-0.9334392, -0.26269472, -0.24430016);
+            second = vec3(-0.10357137, -0.9766068, 0.18844642);
+        }
+        facing = vec2(dot(first, n), dot(second, n));
     }
-    vec2 facing = vec2(dot(first, n), dot(second, n));
 
     uint packed_light = a_meta.x;
     // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel; high 8 bits hold flags.
     vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
     vec4 color = unpackUnorm4x8(a_meta.y) * lit;
 
-    bool as_block = (packed_light & LIGHT_AS_BLOCK) != 0u;
-    bool unshaded = (packed_light & LIGHT_UNSHADED) != 0u;
-    bool nether = lights == 2u;
+    uint light_flags = packed_light & (LIGHT_AS_BLOCK | LIGHT_UNSHADED);
 #ifdef PER_FACE
-    float front_shade = unshaded ? 1.0 : (as_block ? block_shade(n, nether) : shade(facing));
-    float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
+    float front_shade;
+    float back_shade;
+    if (light_flags == 0u) {
+        front_shade = shade(facing);
+        back_shade = shade(-facing);
+    } else if ((light_flags & LIGHT_UNSHADED) != 0u) {
+        front_shade = 1.0;
+        back_shade = 1.0;
+    } else {
+        bool nether = lights == 2u;
+        front_shade = block_shade(n, nether);
+        back_shade = block_shade(-n, nether);
+    }
     v_color = color;
 #ifdef MIXED_TEX
     v_shades_picture = vec3(front_shade, back_shade, float(a_meta.z));
@@ -146,11 +160,23 @@ void main() {
     v_shades = vec2(front_shade, back_shade);
 #endif
 #else
+    float s;
+    if (light_flags == 0u) {
 #ifdef BACK_FACE
-    float s = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
+        s = shade(-facing);
 #else
-    float s = unshaded ? 1.0 : (as_block ? block_shade(n, nether) : shade(facing));
+        s = shade(facing);
 #endif
+    } else if ((light_flags & LIGHT_UNSHADED) != 0u) {
+        s = 1.0;
+    } else {
+        bool nether = lights == 2u;
+#ifdef BACK_FACE
+        s = block_shade(-n, nether);
+#else
+        s = block_shade(n, nether);
+#endif
+    }
     v_color = vec4(color.rgb * s, color.a);
 #ifdef MIXED_TEX
     v_picture = a_meta.z;

@@ -1164,14 +1164,13 @@ struct VisibleTranslucent {
 /// A section the frame draws.
 #[derive(Clone, Copy)]
 struct Visible {
-    distance: i64,
+    distance: u32,
     origin: [i32; 3],
     /// How far it has faded in.
     visibility: f32,
     /// Its mesh's box, in blocks from the section's corner.
     bounds: [[f32; 3]; 2],
     buffer: vk::Buffer,
-    page: u32,
     first_vertex: u32,
     solid_quads: u32,
     cutout_quads: u32,
@@ -1179,20 +1178,19 @@ struct Visible {
     /// can be seen from the camera.
     solid: [u32; 7],
     cutout: [u32; 7],
-    shown: u8,
     /// Its translucent draw metadata, if any.
     translucent: Option<VisibleTranslucent>,
     /// Its mesh's slot and generation in the pool, and whether it is drawn before the
     /// frame's boxes are: its own box was not hidden when last drawn, the camera is
     /// at it, or the frame leaves nothing out.
-    /// Animated block-atlas sprite bitmask for this section's mesh.
-    animated: u128,
     slot: u32,
     generation: u32,
     /// Cached occlusion parameters for steady frames: whether camera is near this section,
     /// its re-test cadence (`rounds_apart`), and its visible facing-culled quad count.
-    apart: u32,
     boxed_quads: u32,
+    page: u16,
+    apart: u16,
+    shown: u8,
     near: bool,
     first: bool,
     /// Whether the frame draws its box, to learn whether it is hidden behind others.
@@ -1397,14 +1395,16 @@ pub(crate) struct WorldRenderer {
     cached_tested_translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
     /// `(quads, draws, binds, translucent_sections, translucent_drawn)`.
     cached_tested_stats: (u64, u32, u32, u32, u64),
-    /// Unsorted culling scratch and compact sort keys for [`Self::draw`], avoiding
-    /// in-place shuffling of [`Visible`] structs during sorting.
-    visible_raw: Vec<Visible>,
-    visible_keys: Vec<(i64, u32, i64, u32, u32)>,
-    translucent_keys: Vec<(std::cmp::Reverse<i64>, [i32; 3], u32)>,
+    /// Sorted permutation into `visible` (avoids copying [`Visible`] structs on moving frames),
+    /// parallel animated sprite masks (cold: only scanned on steady-frame occlusion transitions),
+    /// and compact 16-byte sort keys.
+    visible_order: Vec<u32>,
+    visible_animated_masks: Vec<u128>,
+    visible_keys: Vec<(u64, u32, u32)>,
+    translucent_keys: Vec<(std::cmp::Reverse<u32>, [i32; 3], u32)>,
     /// Scratch of [`Self::draw`]: the visible sections whose translucent quads are to
     /// be sorted again, with their distance.
-    unsorted: Vec<(i64, SectionKey)>,
+    unsorted: Vec<(u32, SectionKey)>,
     /// What [`Self::draw`] leaves for [`Self::draw_translucent`]: the frame's push
     /// constants and how many of the visible sections have a record.
     drawn: Option<([u8; TERRAIN_PUSH_BYTES], usize)>,
@@ -1437,8 +1437,8 @@ pub(crate) struct WorldRenderer {
     /// Scratch of [`Self::draw`]: each page's nearest section and then its place in the
     /// order of pages; a layer's draw commands; and the calls that read them (a vertex
     /// buffer, its first command and how many).
-    page_order: Vec<i64>,
-    cutout_order: Vec<(u32, usize)>,
+    page_order: Vec<u32>,
+    cutout_order: Vec<(u16, u32)>,
     commands: Vec<u8>,
     calls: Vec<(vk::Buffer, u32, u32)>,
     latencies: [LatencySeries; 3],
@@ -1804,7 +1804,8 @@ impl WorldRenderer {
             cached_rest_calls: Vec::new(),
             cached_tested_translucent_calls: Vec::new(),
             cached_tested_stats: (0, 0, 0, 0, 0),
-            visible_raw: Vec::new(),
+            visible_order: Vec::new(),
+            visible_animated_masks: Vec::new(),
             visible_keys: Vec::new(),
             translucent_keys: Vec::new(),
             unsorted: Vec::new(),
@@ -3436,7 +3437,7 @@ impl WorldRenderer {
                         v.first = new_first;
                         first_changed = true;
                     }
-                    v.boxed = !v.near && (hidden || occluding.turn(v.slot, v.apart));
+                    v.boxed = !v.near && (hidden || occluding.turn(v.slot, u32::from(v.apart)));
                 }
                 self.occluding.judge(hidden_quads, all_quads);
             } else if prev_testing != Testing::No {
@@ -3456,9 +3457,9 @@ impl WorldRenderer {
                     c.tested_cached = None;
                 }
                 let mut mask = 0u128;
-                for v in &self.visible {
+                for (v, &anim) in self.visible.iter().zip(&self.visible_animated_masks) {
                     if v.first {
-                        mask |= v.animated;
+                        mask |= anim;
                     }
                 }
                 self.visible_animated = mask;
@@ -3466,7 +3467,8 @@ impl WorldRenderer {
             cached_tested
         } else {
             self.visible.clear();
-            self.visible_raw.clear();
+            self.visible_order.clear();
+            self.visible_animated_masks.clear();
             self.visible_cache = None;
             self.visibility_invalidations += 1;
             let mut visible_animated = 0u128;
@@ -3475,7 +3477,8 @@ impl WorldRenderer {
             let fade_ms = self.fade_ms;
             let can_sort =
                 self.translucent && self.workers.sorts_out() + self.sorted.len() < MAX_SORTS;
-            let visible_raw = &mut self.visible_raw;
+            let visible = &mut self.visible;
+            let visible_animated_masks = &mut self.visible_animated_masks;
             let unsorted = &mut self.unsorted;
             let occluding = &mut self.occluding;
             let drawn_through = self.drawn_through;
@@ -3499,7 +3502,7 @@ impl WorldRenderer {
                     let dx = i64::from(origin[0] + 8);
                     let dy = i64::from(origin[1] + 8);
                     let dz = i64::from(origin[2] + 8);
-                    let distance = dx * dx + dy * dy + dz * dz;
+                    let distance = (dx * dx + dy * dy + dz * dz).min(i64::from(u32::MAX)) as u32;
                     // The camera from the section's corner, in blocks.
                     let eye = [
                         view.eye[0] - origin[0] as f32,
@@ -3526,7 +3529,8 @@ impl WorldRenderer {
                     }
                     // A section the camera is in or at is seen; another is as its box was
                     // when last drawn, and seen if it never was.
-                    let near = eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
+                    let near = testing != Testing::No
+                        && eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
                         && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
                         && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
                         && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
@@ -3559,30 +3563,30 @@ impl WorldRenderer {
                     } else {
                         0
                     };
-                    visible_raw.push(Visible {
+                    visible_animated_masks.push(mesh.animated);
+                    visible.push(Visible {
                         distance,
                         origin,
                         visibility: vis,
                         bounds: mesh.bounds,
                         buffer: mesh.buffer,
-                        page: mesh.page,
                         first_vertex: mesh.first_vertex,
                         solid_quads: mesh.solid_quads,
                         cutout_quads: mesh.cutout_quads,
                         solid: mesh.facings.solid,
                         cutout: mesh.facings.cutout,
-                        shown,
                         translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
                             index_count: t.index_count,
                             indices: t.indices,
                             merged: t.merged,
                             plane: t.plane,
                         }),
-                        animated: mesh.animated,
                         slot: mesh.handle.slot(),
                         generation: mesh.handle.generation(),
-                        apart,
                         boxed_quads,
+                        page: mesh.page as u16,
+                        apart: apart as u16,
+                        shown,
                         near,
                         first,
                         boxed: testing != Testing::No
@@ -3629,16 +3633,22 @@ impl WorldRenderer {
             if testing != Testing::No {
                 self.occluding.judge(hidden_quads, all_quads);
             }
-            // Sort compact keys instead of shuffling 168-byte `Visible` structs in place.
+            // Sort compact 16-byte keys into `visible_order` without copying `Visible` structs.
             self.visible_keys.clear();
             match self.draws {
                 // Nearest first: what is behind fails the depth test before it is shaded.
                 TerrainDraws::Direct => {
                     self.visible_keys.extend(
-                        self.visible_raw
+                        self.visible
                             .iter()
                             .enumerate()
-                            .map(|(i, v)| (v.distance, v.page, 0, v.first_vertex, i as u32)),
+                            .map(|(i, v)| {
+                                (
+                                    (u64::from(v.distance) << 16) | u64::from(v.page),
+                                    v.first_vertex,
+                                    i as u32,
+                                )
+                            }),
                     );
                 }
                 // Coarse distance bands first so foreground geometry populates Hi-Z even
@@ -3647,37 +3657,39 @@ impl WorldRenderer {
                 TerrainDraws::Paged | TerrainDraws::Indirect => {
                     let bands = self.bands;
                     let max_page = self
-                        .visible_raw
+                        .visible
                         .iter()
-                        .map(|v| v.page as usize)
+                        .map(|v| usize::from(v.page))
                         .max()
                         .map_or(0, |m| m + 1);
                     let nearest = &mut self.page_order;
                     nearest.clear();
-                    nearest.resize(bands.count() * max_page, i64::MAX);
-                    const DIST_MASK: i64 = (1i64 << 48) - 1;
-                    // Compute each section's distance band once and stash it in `key.0` before
-                    // filling in per-(band, page) nearest distances.
+                    nearest.resize(bands.count() * max_page, u32::MAX);
+                    const DIST_MASK: u32 = (1u32 << 24) - 1;
+                    // Stash `(band << 56) | ((page & 0xFFF) << 25) | (distance & 0x1FF_FFFF)`
+                    // before filling per-(band, page) nearest distance into bits 37..61.
                     self.visible_keys.extend(
-                        self.visible_raw.iter().enumerate().map(|(i, v)| {
-                            let band = bands.band(v.distance);
-                            let slot = band * max_page + v.page as usize;
+                        self.visible.iter().enumerate().map(|(i, v)| {
+                            let band = bands.band(i64::from(v.distance));
+                            let slot = band * max_page + usize::from(v.page);
                             nearest[slot] = nearest[slot].min(v.distance);
-                            (band as i64, v.page, v.distance, v.first_vertex, i as u32)
+                            let packed = ((band as u64) << 61)
+                                | ((u64::from(v.page) & 0xFFF) << 25)
+                                | u64::from(v.distance.min(DIST_MASK));
+                            (packed, v.first_vertex, i as u32)
                         }),
                     );
                     for key in &mut self.visible_keys {
-                        let band = key.0 as usize;
-                        let slot = band * max_page + key.1 as usize;
-                        key.0 = (key.0 << 48) | nearest[slot].min(DIST_MASK);
+                        let band = (key.0 >> 61) as usize;
+                        let page = ((key.0 >> 25) & 0xFFF) as usize;
+                        let near = nearest[band * max_page + page].min(DIST_MASK);
+                        key.0 |= u64::from(near) << 37;
                     }
                 }
             }
             self.visible_keys.sort_unstable();
-            self.visible.reserve(self.visible_keys.len());
-            for &(_, _, _, _, i) in &self.visible_keys {
-                self.visible.push(self.visible_raw[i as usize]);
-            }
+            self.visible_order
+                .extend(self.visible_keys.iter().map(|&(_, _, i)| i));
             let settled_view = prev_view.is_some_and(|pv| pv.same_cull(view));
             if settled_view && !any_fading && unsorted_empty && (can_sort || !self.translucent) {
                 self.visible_cache = Some(VisibleCache {
@@ -3767,10 +3779,11 @@ impl WorldRenderer {
             bytes.copy_from_slice(&self.cached_sections);
         } else if full_count && self.visible_cache.is_some() {
             self.cached_sections.resize(bytes.len(), 0);
-            for (v, record) in self.visible[..count]
+            for (&vi, record) in self.visible_order[..count]
                 .iter()
                 .zip(self.cached_sections.as_chunks_mut::<SECTION_BYTES>().0)
             {
+                let v = &self.visible[vi as usize];
                 write_section(record, v.origin, section_vis(v));
             }
             bytes.copy_from_slice(&self.cached_sections);
@@ -3778,10 +3791,11 @@ impl WorldRenderer {
                 c.sections_cached = true;
             }
         } else {
-            for (v, record) in self.visible[..count]
+            for (&vi, record) in self.visible_order[..count]
                 .iter()
                 .zip(bytes.as_chunks_mut::<SECTION_BYTES>().0)
             {
+                let v = &self.visible[vi as usize];
                 write_section(record, v.origin, section_vis(v));
             }
         }
@@ -3879,11 +3893,12 @@ impl WorldRenderer {
                 let use_cutout_order = layer == 1 && indirect;
                 if use_cutout_order {
                     self.cutout_order.clear();
-                    for (instance, v) in self.visible[..count].iter().enumerate() {
+                    for (instance, &vi) in self.visible_order[..count].iter().enumerate() {
+                        let v = &self.visible[vi as usize];
                         if (testing && !v.first) || v.cutout_quads == 0 {
                             continue;
                         }
-                        self.cutout_order.push((v.page, instance));
+                        self.cutout_order.push((v.page, instance as u32));
                     }
                     self.cutout_order.sort_unstable();
                 }
@@ -3894,11 +3909,11 @@ impl WorldRenderer {
                 };
                 for idx in 0..iter_len {
                     let instance = if use_cutout_order {
-                        self.cutout_order[idx].1
+                        self.cutout_order[idx].1 as usize
                     } else {
                         idx
                     };
-                    let v = &self.visible[instance];
+                    let v = &self.visible[self.visible_order[instance] as usize];
                     if testing && !v.first {
                         continue;
                     }
@@ -4045,7 +4060,10 @@ impl WorldRenderer {
         view: &View,
         hides: bool,
     ) -> Option<Tested> {
-        let boxes = self.visible[..count].iter().filter(|v| v.boxed).count() as u32;
+        let boxes = self.visible_order[..count]
+            .iter()
+            .filter(|&&vi| self.visible[vi as usize].boxed)
+            .count() as u32;
         if boxes == 0 || count as u32 > cull.occlusion.capacity() {
             return None;
         }
@@ -4078,11 +4096,12 @@ impl WorldRenderer {
                 let use_cutout_order = layer == 1;
                 if use_cutout_order {
                     self.cutout_order.clear();
-                    for (instance, v) in self.visible[..count].iter().enumerate() {
+                    for (instance, &vi) in self.visible_order[..count].iter().enumerate() {
+                        let v = &self.visible[vi as usize];
                         if v.first || v.cutout_quads == 0 {
                             continue;
                         }
-                        self.cutout_order.push((v.page, instance));
+                        self.cutout_order.push((v.page, instance as u32));
                     }
                     self.cutout_order.sort_unstable();
                 }
@@ -4093,11 +4112,11 @@ impl WorldRenderer {
                 };
                 for idx in 0..iter_len {
                     let instance = if use_cutout_order {
-                        self.cutout_order[idx].1
+                        self.cutout_order[idx].1 as usize
                     } else {
                         idx
                     };
-                    let v = &self.visible[instance];
+                    let v = &self.visible[self.visible_order[instance] as usize];
                     if v.first {
                         continue;
                     }
@@ -4134,9 +4153,9 @@ impl WorldRenderer {
             }
             let rest = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
             let translucent = if hides && self.translucent {
-                self.visible[..count]
+                self.visible_order[..count]
                     .iter()
-                    .filter(|v| v.translucent.is_some())
+                    .filter(|&&vi| self.visible[vi as usize].translucent.is_some())
                     .count() as u32
             } else {
                 0
@@ -4201,7 +4220,8 @@ impl WorldRenderer {
             .as_chunks_mut::<{ CULL_BOX.bytes() as usize }>()
             .0
             .iter_mut();
-        for (section, v) in self.visible[..count].iter().enumerate() {
+        for (section, &vi) in self.visible_order[..count].iter().enumerate() {
+            let v = &self.visible[vi as usize];
             o.initial.push(u32::from(!v.boxed));
             if !v.boxed {
                 continue;
@@ -4359,11 +4379,11 @@ impl WorldRenderer {
 /// `(vertex_buffer, index_buffer, wide)` bind tuple. Disjoint tiles on one plane never
 /// overlap on screen, so grouping them preserves pixel-exact blending while collapsing
 /// per-section buffer binds and indirect draw calls.
-fn coalesce_coplanar_translucent(visible: &[Visible], order: &mut [u32]) {
+fn coalesce_coplanar_translucent(visible: &[Visible], visible_order: &[u32], order: &mut [u32]) {
     use vk::Handle as _;
     let mut start = 0;
     while start < order.len() {
-        let Some(plane) = visible[order[start] as usize]
+        let Some(plane) = visible[visible_order[order[start] as usize] as usize]
             .translucent
             .and_then(|t| t.plane)
         else {
@@ -4372,7 +4392,7 @@ fn coalesce_coplanar_translucent(visible: &[Visible], order: &mut [u32]) {
         };
         let mut end = start + 1;
         while end < order.len()
-            && visible[order[end] as usize]
+            && visible[visible_order[order[end] as usize] as usize]
                 .translucent
                 .and_then(|t| t.plane)
                 == Some(plane)
@@ -4381,7 +4401,7 @@ fn coalesce_coplanar_translucent(visible: &[Visible], order: &mut [u32]) {
         }
         if end - start > 1 {
             order[start..end].sort_unstable_by_key(|&i| {
-                let v = &visible[i as usize];
+                let v = &visible[visible_order[i as usize] as usize];
                 let t = v.translucent.expect("translucent section");
                 (
                     v.buffer.as_raw(),
@@ -4452,6 +4472,7 @@ struct TranslucentCoalesceScratch {
 /// sections remains strictly back-to-front while collapsing buffer binds and MDI calls.
 fn coalesce_disjoint_translucent(
     visible: &[Visible],
+    visible_order: &[u32],
     order: &mut Vec<u32>,
     vp: &[f32; 16],
     offset: [f32; 3],
@@ -4463,12 +4484,14 @@ fn coalesce_disjoint_translucent(
         return;
     }
     scratch.aabbs.clear();
-    scratch
-        .aabbs
-        .extend(order.iter().map(|&i| screen_aabb(&visible[i as usize], vp, offset)));
+    scratch.aabbs.extend(
+        order
+            .iter()
+            .map(|&i| screen_aabb(&visible[visible_order[i as usize] as usize], vp, offset)),
+    );
     scratch.keys.clear();
     scratch.keys.extend(order.iter().map(|&i| {
-        let v = &visible[i as usize];
+        let v = &visible[visible_order[i as usize] as usize];
         let t = v.translucent.expect("translucent section");
         (v.buffer.as_raw(), t.indices.buffer.as_raw(), t.indices.wide)
     }));
@@ -4510,15 +4533,18 @@ impl WorldRenderer {
     /// The sections the last [`Self::draw`] drew, for the occlusion probe.
     pub(crate) fn drawn_sections(&self) -> Vec<crate::occlusion_probe::DrawnSection> {
         let count = self.drawn.as_ref().map_or(0, |d| d.1);
-        self.visible[..count]
+        self.visible_order[..count]
             .iter()
-            .map(|v| crate::occlusion_probe::DrawnSection {
-                min: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[0][i]),
-                max: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[1][i]),
-                quads: facing::runs_with(&v.solid, v.shown, self.drawn_through)
-                    .chain(facing::runs_with(&v.cutout, v.shown, self.drawn_through))
-                    .map(|run| run.1)
-                    .sum(),
+            .map(|&vi| {
+                let v = &self.visible[vi as usize];
+                crate::occlusion_probe::DrawnSection {
+                    min: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[0][i]),
+                    max: std::array::from_fn(|i| v.origin[i] as f32 + v.bounds[1][i]),
+                    quads: facing::runs_with(&v.solid, v.shown, self.drawn_through)
+                        .chain(facing::runs_with(&v.cutout, v.shown, self.drawn_through))
+                        .map(|run| run.1)
+                        .sum(),
+                }
             })
             .collect()
     }
@@ -4534,14 +4560,18 @@ impl WorldRenderer {
             self.stats.translucent_sections = self.translucent_order.len() as u32;
             return !self.translucent_order.is_empty();
         }
-        let visible = &self.visible[..count];
+        let visible = &self.visible;
+        let visible_order = &self.visible_order[..count];
         self.translucent_keys.clear();
         self.translucent_keys.extend(
-            visible
+            visible_order
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| v.translucent.is_some())
-                .map(|(i, v)| (std::cmp::Reverse(v.distance), v.origin, i as u32)),
+                .filter_map(|(i, &vi)| {
+                    let v = &visible[vi as usize];
+                    v.translucent
+                        .map(|_| (std::cmp::Reverse(v.distance), v.origin, i as u32))
+                }),
         );
         // Farthest first. Two sections as far are told apart by where they are, not by
         // where their meshes happen to be in memory: the same picture every run.
@@ -4549,7 +4579,7 @@ impl WorldRenderer {
         self.translucent_order.clear();
         self.translucent_order
             .extend(self.translucent_keys.iter().map(|&(_, _, i)| i));
-        coalesce_coplanar_translucent(visible, &mut self.translucent_order);
+        coalesce_coplanar_translucent(visible, visible_order, &mut self.translucent_order);
         // On discrete GPUs, skip screen-AABB translucent coalescing while the camera moves
         // (zero per-frame CPU overhead in flight) and run it once when the view settles so
         // `VisibleCache` amortises the work; on integrated GPUs it pays back even while moving.
@@ -4558,6 +4588,7 @@ impl WorldRenderer {
         {
             coalesce_disjoint_translucent(
                 visible,
+                visible_order,
                 &mut self.translucent_order,
                 &vp,
                 offset,
@@ -4578,10 +4609,11 @@ impl WorldRenderer {
         if !self.order_translucent(count) {
             return;
         }
-        let visible = &self.visible[..count];
+        let visible = &self.visible;
+        let visible_order = &self.visible_order[..count];
         let mut bound = None;
         for &i in &self.translucent_order {
-            let v = &visible[i as usize];
+            let v = &visible[visible_order[i as usize] as usize];
             let Some(t) = v.translucent else {
                 continue;
             };
@@ -4726,10 +4758,11 @@ impl WorldRenderer {
                     if !self.order_translucent(count) {
                         return;
                     }
-                    let visible = &self.visible[..count];
+                    let visible = &self.visible;
+                    let visible_order = &self.visible_order[..count];
                     let mut bound = None;
                     for &i in &self.translucent_order {
-                        let v = &visible[i as usize];
+                        let v = &visible[visible_order[i as usize] as usize];
                         let Some(t) = v.translucent else {
                             continue;
                         };
@@ -5183,19 +5216,17 @@ mod tests {
         let sea = sort::coplanar_key([0, 3, 0], sort::single_plane_side(&sea_c, &[up]), &sea_c);
         let lake_c = [[0.5, 14.5, 0.5]];
         let lake = sort::coplanar_key([0, 3, 0], sort::single_plane_side(&lake_c, &[up]), &lake_c);
-        let make = |dist: i64, buf: u64, plane: Option<sort::CoplanarKey>| Visible {
+        let make = |dist: u32, buf: u64, plane: Option<sort::CoplanarKey>| Visible {
             distance: dist,
             origin: [dist as i32, 0, 0],
             visibility: 1.0,
             bounds: [[0.0; 3]; 2],
             buffer: vk::Buffer::from_raw(buf),
-            page: buf as u32,
             first_vertex: 0,
             solid_quads: 0,
             cutout_quads: 0,
             solid: [0; 7],
             cutout: [0; 7],
-            shown: 0,
             translucent: Some(VisibleTranslucent {
                 index_count: 6,
                 indices: IndexRange {
@@ -5206,11 +5237,12 @@ mod tests {
                 merged: false,
                 plane,
             }),
-            animated: 0,
             slot: 0,
             generation: 0,
-            apart: 1,
             boxed_quads: 0,
+            page: buf as u16,
+            apart: 1,
+            shown: 0,
             near: false,
             first: true,
             boxed: false,
@@ -5225,8 +5257,9 @@ mod tests {
             make(200, 1, lake),
             make(100, 1, sea),
         ];
+        let visible_order: Vec<u32> = (0..visible.len() as u32).collect();
         let mut order: Vec<u32> = (0..visible.len() as u32).collect();
-        coalesce_coplanar_translucent(&visible, &mut order);
+        coalesce_coplanar_translucent(&visible, &visible_order, &mut order);
         // Contiguous run 0..3 coalesces buffer 1 before buffer 2 (preserving 0 before 2 within buf 2).
         // Barriers at 3 (None) and 5 (different plane) stay at their exact positions.
         assert_eq!(order, vec![1, 0, 2, 3, 4, 5, 6]);

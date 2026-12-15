@@ -625,7 +625,17 @@ impl std::fmt::Debug for Menu {
     }
 }
 
-fn glyph_atlas() -> GlyphAtlas {
+const GLYPH_ATLAS_CACHE: &str = "menu-glyph-atlas-v1.bin";
+
+fn glyph_atlas(cache_dir: Option<&std::path::Path>) -> GlyphAtlas {
+    let fingerprint = GlyphAtlas::bundled_fingerprint(&WEIGHTS, &[ASCII, LIGATURES]);
+    let cache_path = cache_dir.map(|d| d.join(GLYPH_ATLAS_CACHE));
+    if let Some(path) = &cache_path
+        && let Ok(bytes) = std::fs::read(path)
+        && let Some(atlas) = GlyphAtlas::from_cache_bytes(&bytes, fingerprint, MAX_ATLAS_SIZE)
+    {
+        return atlas;
+    }
     let fonts = Fonts::new(&WEIGHTS);
     let mut atlas = GlyphAtlas::growing(ATLAS_SIZE, MAX_ATLAS_SIZE);
     // Every weight's glyphs in one batch, so they are generated in parallel.
@@ -646,6 +656,16 @@ fn glyph_atlas() -> GlyphAtlas {
         .collect();
     if !atlas.add_many(&fonts, &glyphs) {
         eprintln!("[ruthenium] the glyph atlas is full; some menu text is missing");
+    } else if let Some(path) = &cache_path
+        && let Some(bytes) = atlas.to_cache_bytes(fingerprint)
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
     atlas
 }
@@ -712,7 +732,7 @@ pub fn load_unifont(game: Option<PathBuf>) {
 }
 
 /// The glyph atlas and the logo, side by side.
-fn prepare() -> Prepared {
+fn prepare(cache_dir: Option<PathBuf>) -> Prepared {
     let started = Instant::now();
     // (Not waited for: the menus' text does not need it to show.)
     if let Err(e) = std::thread::Builder::new()
@@ -723,7 +743,7 @@ fn prepare() -> Prepared {
     }
     let (atlas, logo, symbols) = std::thread::scope(|s| {
         let logo = s.spawn(|| (Logo::new(LOGO_SIZE, ICON_SIZE), SymbolSheet::new()));
-        let atlas = glyph_atlas();
+        let atlas = glyph_atlas(cache_dir.as_deref());
         let (logo, symbols) = logo.join().expect("the logo thread");
         (atlas, logo, symbols)
     });
@@ -764,10 +784,21 @@ fn button(label: &str, action: Action) -> FormButton {
 impl Menu {
     /// Starts building the glyph atlas on another thread. The server list lives in
     /// `servers_path` (none: not saved).
+    #[cfg(test)]
     pub fn new(servers_path: Option<PathBuf>, accounts: Accounts, settings: SettingsFile) -> Menu {
+        Menu::new_with_cache(servers_path, accounts, settings, None)
+    }
+
+    /// As [`Self::new`], caching the startup MSDF glyph atlas in `cache_dir` when set.
+    pub fn new_with_cache(
+        servers_path: Option<PathBuf>,
+        accounts: Accounts,
+        settings: SettingsFile,
+        cache_dir: Option<PathBuf>,
+    ) -> Menu {
         let handle = std::thread::Builder::new()
             .name("menu-assets".into())
-            .spawn(prepare)
+            .spawn(move || prepare(cache_dir))
             .expect("spawning a thread");
         let keys = keys::KeysState::new(&settings.settings.keys);
         let mut game = InGame::default();

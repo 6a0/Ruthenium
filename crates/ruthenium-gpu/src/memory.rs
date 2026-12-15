@@ -127,13 +127,13 @@ pub(crate) struct Allocation {
     slab: Option<u32>,
 }
 
-/// Shared 2 MiB device-local slabs for small sampled images (`<= 768 KiB`), reducing
+/// Shared 2 MiB device-local slabs for small sampled images (`<= 1 MiB`), reducing
 /// `vkAllocateMemory` count and per-allocation driver alignment padding (including Intel
-/// ANV's CCS_E aux metadata on 256×256 and 512×256 textures) without affecting large
-/// atlases or render targets.
+/// ANV's CCS_E aux metadata and NVIDIA's 64/128 KiB block-linear alignment on 256×256 and
+/// 512×256 mipmapped textures) without affecting large atlases or render targets.
 const SLAB_BYTES: u64 = 2 << 20;
-const SLAB_MAX_IMAGE: u64 = 768 << 10;
-const SLAB_MAX_ALIGN: u64 = 64 << 10;
+const SLAB_MAX_IMAGE: u64 = 1 << 20;
+const SLAB_MAX_ALIGN: u64 = 128 << 10;
 
 #[derive(Debug)]
 struct ImageSlab {
@@ -445,6 +445,75 @@ impl Gpu {
         })
     }
 
+    /// Allocates GPU-only memory for a transient attachment image, preferring
+    /// `LAZILY_ALLOCATED` on-chip tile memory when the adapter advertises one, and falling
+    /// back to standard `MemoryUse::GpuOnly` memory otherwise.
+    pub(crate) fn allocate_transient_image(
+        &self,
+        req: &vk::MemoryRequirements,
+        image: vk::Image,
+    ) -> Result<(Allocation, bool), Error> {
+        let limit = self.caps().max_memory_allocations;
+        let forbidden = vk::MemoryPropertyFlags::PROTECTED
+            | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD
+            | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD;
+        let lazy_type = self
+            .memory_properties
+            .memory_types_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|&(i, t)| {
+                req.memory_type_bits & (1 << i) != 0
+                    && t.property_flags
+                        .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                    && !t.property_flags.intersects(forbidden)
+            })
+            .min_by_key(|&(i, t)| {
+                (
+                    !t.property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                    i,
+                )
+            })
+            .map(|(i, _)| i as u32);
+        if let Some(type_index) = lazy_type {
+            if self.allocations.fetch_add(1, Ordering::Relaxed) >= limit {
+                self.allocations.fetch_sub(1, Ordering::Relaxed);
+                return self
+                    .allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image))
+                    .map(|a| (a, false));
+            }
+            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(type_index)
+                .push(&mut dedicated_info);
+            // SAFETY: valid allocate info; `image` is live and unbound.
+            match unsafe { self.device.allocate_memory(&info, None) } {
+                Ok(memory) => {
+                    self.allocated[MemoryUse::GpuOnly.index()]
+                        .fetch_add(req.size, Ordering::Relaxed);
+                    return Ok((
+                        Allocation {
+                            memory,
+                            offset: 0,
+                            mapped: std::ptr::null_mut(),
+                            size: req.size,
+                            usage: MemoryUse::GpuOnly,
+                            slab: None,
+                        },
+                        true,
+                    ));
+                }
+                Err(_) => {
+                    self.allocations.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image))
+            .map(|a| (a, false))
+    }
+
     /// Allocates GPU-only memory for a small sampled image from a shared 2 MiB slab when
     /// it fits, falling back to a dedicated allocation for large images.
     pub(crate) fn allocate_sampled_image(
@@ -659,7 +728,7 @@ impl Image {
         let usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::TRANSFER_SRC;
-        Image::new_2d_with(gpu, format, extent, mip_levels, usage, true)
+        Image::new_2d_with(gpu, format, extent, mip_levels, usage, true, false).map(|(img, _)| img)
     }
 
     /// A 2D image with `usage`, in GPU-only memory, with a view of every mip level (of
@@ -671,7 +740,26 @@ impl Image {
         mip_levels: u32,
         usage: vk::ImageUsageFlags,
     ) -> Result<Image, Error> {
-        Image::new_2d_with(gpu, format, extent, mip_levels, usage, false)
+        Image::new_2d_with(gpu, format, extent, mip_levels, usage, false, false).map(|(img, _)| img)
+    }
+
+    /// A transient 2D attachment image (`TRANSIENT_ATTACHMENT`), backed by
+    /// `LAZILY_ALLOCATED` tile memory when supported (falling back to `GpuOnly`).
+    pub(crate) fn new_2d_transient(
+        gpu: &Gpu,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<(Image, bool), Error> {
+        Image::new_2d_with(
+            gpu,
+            format,
+            extent,
+            1,
+            usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            false,
+            true,
+        )
     }
 
     fn new_2d_with(
@@ -681,7 +769,8 @@ impl Image {
         mip_levels: u32,
         usage: vk::ImageUsageFlags,
         suballoc: bool,
-    ) -> Result<Image, Error> {
+        transient: bool,
+    ) -> Result<(Image, bool), Error> {
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -698,12 +787,15 @@ impl Image {
         let raw = unsafe { d.create_image(&info, None) }.ctx("vkCreateImage")?;
         // SAFETY: live image.
         let req = unsafe { d.get_image_memory_requirements(raw) };
-        let alloc_result = if suballoc {
-            gpu.allocate_sampled_image(&req, raw)
+        let alloc_result = if transient {
+            gpu.allocate_transient_image(&req, raw)
+        } else if suballoc {
+            gpu.allocate_sampled_image(&req, raw).map(|a| (a, false))
         } else {
             gpu.allocate(&req, MemoryUse::GpuOnly, Dedicated::Image(raw))
+                .map(|a| (a, false))
         };
-        let memory = match alloc_result {
+        let (memory, lazy) = match alloc_result {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: unused.
@@ -737,7 +829,7 @@ impl Image {
                 })
         };
         match view {
-            Ok(view) => Ok(Image { raw, view, memory }),
+            Ok(view) => Ok((Image { raw, view, memory }, lazy)),
             Err(e) => {
                 // SAFETY: unused.
                 unsafe {
