@@ -226,9 +226,16 @@ const FACE_BIAS: i32 = 512;
 
 /// One face as the vertex shader reads it.
 pub fn face(x: i32, z: i32, direction: u32, flags: u32) -> u32 {
+    face_span(x, z, direction, flags, 1)
+}
+
+/// One greedy-merged cloud face spanning `span` (`1..=128`) contiguous cells along X
+/// (for DOWN/UP/NORTH/SOUTH) or Z (for WEST/EAST).
+fn face_span(x: i32, z: i32, direction: u32, flags: u32, span: u32) -> u32 {
+    debug_assert!((1..=128).contains(&span));
     let x = (x + FACE_BIAS) as u32 & 0x3FF;
     let z = (z + FACE_BIAS) as u32 & 0x3FF;
-    x | z << 10 | direction << FACE_DIRECTION_SHIFT | flags
+    x | z << 10 | direction << FACE_DIRECTION_SHIFT | flags | ((span - 1) & 0x7F) << 25
 }
 
 /// The parts of a face word: the cell east and south, the direction and the flags.
@@ -337,11 +344,214 @@ impl CloudLook {
     }
 }
 
+/// Macro-tile side length in cloud cells (`16 * 12 = 192` blocks) used for frustum
+/// culling and intra-tile greedy face merging.
+const CLOUD_TILE_CELLS: i32 = 16;
+
+/// One frustum-cullable cloud macro-tile pointing to a contiguous slice of faces in the
+/// cloud vertex buffer.
+#[derive(Debug, Clone, Copy)]
+struct CloudTile {
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    first_face: u32,
+    face_count: u32,
+}
+
+/// Builds a frustum-cullable, intra-tile greedy-merged cloud mesh ordered nearest-tile-first
+/// (preserving depth-write Hi-Z efficiency while cutting face count by 3–5x and culling
+/// off-screen tiles).
+fn build_tiled_mesh(
+    cells: &CloudCells,
+    relative: RelativePos,
+    centre: [i32; 2],
+    fancy: bool,
+    radius: i32,
+    out: &mut Vec<u32>,
+    tiles: &mut Vec<CloudTile>,
+) {
+    out.clear();
+    tiles.clear();
+    let r2 = radius * radius;
+    let t_rad = radius.div_euclid(CLOUD_TILE_CELLS) + 1;
+    let mut tile_coords: Vec<(i32, i32)> = Vec::new();
+    for tz in -t_rad..=t_rad {
+        for tx in -t_rad..=t_rad {
+            let x0 = tx * CLOUD_TILE_CELLS;
+            let z0 = tz * CLOUD_TILE_CELLS;
+            let x1 = x0 + CLOUD_TILE_CELLS - 1;
+            let z1 = z0 + CLOUD_TILE_CELLS - 1;
+            let cx = 0i32.clamp(x0, x1);
+            let cz = 0i32.clamp(z0, z1);
+            if cx * cx + cz * cz <= r2 {
+                tile_coords.push((tx, tz));
+            }
+        }
+    }
+    // Nearest tile first so foreground clouds populate depth before distant clouds.
+    tile_coords.sort_unstable_by_key(|&(tx, tz)| {
+        let mx = tx * CLOUD_TILE_CELLS + CLOUD_TILE_CELLS / 2;
+        let mz = tz * CLOUD_TILE_CELLS + CLOUD_TILE_CELLS / 2;
+        mx * mx + mz * mz
+    });
+    for (tx, tz) in tile_coords {
+        let x0 = (tx * CLOUD_TILE_CELLS).max(-radius);
+        let x1 = (tx * CLOUD_TILE_CELLS + CLOUD_TILE_CELLS - 1).min(radius);
+        let z0 = (tz * CLOUD_TILE_CELLS).max(-radius);
+        let z1 = (tz * CLOUD_TILE_CELLS + CLOUD_TILE_CELLS - 1).min(radius);
+        // Cap greedy span near the camera so per-vertex `v_distance = length(pos)` stays
+        // indistinguishable from vanilla's per-cell fog interpolation.
+        let max_span = if tx.abs() <= 1 && tz.abs() <= 1 {
+            2
+        } else {
+            8
+        };
+        let first_face = out.len() as u32;
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let mut note = |ax0: i32, ax1: i32, az0: i32, az1: i32| {
+            min_x = min_x.min(ax0);
+            max_x = max_x.max(ax1);
+            min_z = min_z.min(az0);
+            max_z = max_z.max(az1);
+        };
+        if !fancy {
+            for z in z0..=z1 {
+                let mut x = x0;
+                while x <= x1 {
+                    if x * x + z * z <= r2 && cells.at(centre[0] + x, centre[1] + z) != 0 {
+                        let start = x;
+                        x += 1;
+                        while x <= x1
+                            && x - start < max_span
+                            && x * x + z * z <= r2
+                            && cells.at(centre[0] + x, centre[1] + z) != 0
+                        {
+                            x += 1;
+                        }
+                        let span = (x - start) as u32;
+                        out.push(face_span(start, z, DOWN, FACE_TOP_COLOUR, span));
+                        note(start, x - 1, z, z);
+                    } else {
+                        x += 1;
+                    }
+                }
+            }
+        } else {
+            // Inside faces around the camera's own cell (at most 9 cells total): unmerged.
+            if x0 <= 1 && x1 >= -1 && z0 <= 1 && z1 >= -1 {
+                for z in z0.max(-1)..=z1.min(1) {
+                    for x in x0.max(-1)..=x1.min(1) {
+                        if x * x + z * z <= r2 && cells.at(centre[0] + x, centre[1] + z) != 0 {
+                            for direction in [DOWN, UP, NORTH, SOUTH, WEST, EAST] {
+                                out.push(face(x, z, direction, FACE_INSIDE));
+                            }
+                            note(x, x, z, z);
+                        }
+                    }
+                }
+            }
+            // X-axis greedy merges: UP, DOWN, NORTH (z > 0), SOUTH (z < 0).
+            for z in z0..=z1 {
+                let emit_x_runs = |dir: u32,
+                                   pred: &dyn Fn(i32, u8) -> bool,
+                                   out: &mut Vec<u32>,
+                                   note: &mut dyn FnMut(i32, i32, i32, i32)| {
+                    let mut x = x0;
+                    while x <= x1 {
+                        let ok = x * x + z * z <= r2 && {
+                            let c = cells.at(centre[0] + x, centre[1] + z);
+                            c != 0 && pred(x, c)
+                        };
+                        if ok {
+                            let start = x;
+                            x += 1;
+                            while x <= x1
+                                && x - start < max_span
+                                && x * x + z * z <= r2
+                                && {
+                                    let c = cells.at(centre[0] + x, centre[1] + z);
+                                    c != 0 && pred(x, c)
+                                }
+                            {
+                                x += 1;
+                            }
+                            out.push(face_span(start, z, dir, 0, (x - start) as u32));
+                            note(start, x - 1, z, z);
+                        } else {
+                            x += 1;
+                        }
+                    }
+                };
+                if relative != RelativePos::Below {
+                    emit_x_runs(UP, &|_, _| true, out, &mut note);
+                }
+                if relative != RelativePos::Above {
+                    emit_x_runs(DOWN, &|_, _| true, out, &mut note);
+                }
+                if z > 0 {
+                    emit_x_runs(NORTH, &|_, c| c & NORTH_EMPTY != 0, out, &mut note);
+                }
+                if z < 0 {
+                    emit_x_runs(SOUTH, &|_, c| c & SOUTH_EMPTY != 0, out, &mut note);
+                }
+            }
+            // Z-axis greedy merges: WEST (x > 0), EAST (x < 0).
+            for x in x0..=x1 {
+                let (dir, flag) = if x > 0 {
+                    (WEST, WEST_EMPTY)
+                } else if x < 0 {
+                    (EAST, EAST_EMPTY)
+                } else {
+                    continue;
+                };
+                let mut z = z0;
+                while z <= z1 {
+                    let ok = x * x + z * z <= r2 && {
+                        let c = cells.at(centre[0] + x, centre[1] + z);
+                        c != 0 && (c & flag) != 0
+                    };
+                    if ok {
+                        let start = z;
+                        z += 1;
+                        while z <= z1
+                            && z - start < max_span
+                            && x * x + z * z <= r2
+                            && {
+                                let c = cells.at(centre[0] + x, centre[1] + z);
+                                c != 0 && (c & flag) != 0
+                            }
+                        {
+                            z += 1;
+                        }
+                        out.push(face_span(x, start, dir, 0, (z - start) as u32));
+                        note(x, x, start, z - 1);
+                    } else {
+                        z += 1;
+                    }
+                }
+            }
+        }
+        let face_count = out.len() as u32 - first_face;
+        if face_count > 0 {
+            tiles.push(CloudTile {
+                min_x,
+                max_x,
+                min_z,
+                max_z,
+                first_face,
+                face_count,
+            });
+        }
+    }
+}
+
 /// A list of faces on the GPU, and what it was made for.
 #[derive(Debug)]
 struct Mesh {
     range: Option<RangeHandle>,
-    faces: u32,
+    tiles: Vec<CloudTile>,
     cell: [i32; 2],
     mode: CloudMode,
     upload: Option<UploadTicket>,
@@ -371,10 +581,11 @@ struct Job {
     bytes: Vec<u8>,
 }
 
-/// A list the worker made: its faces' words as bytes.
+/// A list the worker made: its faces' words as bytes and frustum-cullable macro-tiles.
 struct Done {
     built: Built,
     bytes: Vec<u8>,
+    tiles: Vec<CloudTile>,
 }
 
 /// The clouds' lists of faces, made when vanilla makes them (on a worker thread, so that
@@ -424,16 +635,19 @@ const POOL_GRANULE: u64 = 256;
 
 /// Makes the lists asked for until there are no more jobs.
 fn work(jobs: Receiver<Job>, done: Sender<Done>) {
+    ruthenium_platform::lower_thread_priority();
     let mut faces = Vec::new();
     while let Ok(mut job) = jobs.recv() {
         let b = job.built;
-        build_mesh(
+        let mut tiles = Vec::new();
+        build_tiled_mesh(
             &job.cells,
             b.relative,
             b.cell,
             b.options.mode == CloudMode::Fancy,
             radius_cells(b.options.range),
             &mut faces,
+            &mut tiles,
         );
         job.bytes.clear();
         job.bytes.extend(faces.iter().flat_map(|f| f.to_ne_bytes()));
@@ -441,6 +655,7 @@ fn work(jobs: Receiver<Job>, done: Sender<Done>) {
             .send(Done {
                 built: b,
                 bytes: job.bytes,
+                tiles,
             })
             .is_err()
         {
@@ -540,7 +755,7 @@ impl CloudRenderer {
     fn upload(&mut self, done: Done, uploads: &mut UploadRing) {
         let mut mesh = Mesh {
             range: None,
-            faces: (done.bytes.len() / 4) as u32,
+            tiles: done.tiles,
             cell: done.built.cell,
             mode: done.built.options.mode,
             upload: None,
@@ -548,11 +763,19 @@ impl CloudRenderer {
         };
         if !done.bytes.is_empty() {
             let Ok(range) = self.pool.alloc(done.bytes.len() as u64, POOL_GRANULE) else {
-                self.waiting = Some(done);
+                self.waiting = Some(Done {
+                    built: done.built,
+                    bytes: done.bytes,
+                    tiles: mesh.tiles,
+                });
                 return;
             };
             let Some(at) = self.pool.resolve(range) else {
-                self.waiting = Some(done);
+                self.waiting = Some(Done {
+                    built: done.built,
+                    bytes: done.bytes,
+                    tiles: mesh.tiles,
+                });
                 return;
             };
             match uploads.upload_buffer_with(at.buffer, at.offset, &done.bytes, Urgency::Edit) {
@@ -562,7 +785,11 @@ impl CloudRenderer {
                 }
                 Err(_) => {
                     self.pool.retire(range, Users::NONE);
-                    self.waiting = Some(done);
+                    self.waiting = Some(Done {
+                        built: done.built,
+                        bytes: done.bytes,
+                        tiles: mesh.tiles,
+                    });
                     return;
                 }
             }
@@ -638,13 +865,48 @@ impl CloudRenderer {
             PipelineId::CloudsFast
         };
         mesh.last_frame = frame;
-        // SAFETY: the list's copy can be read (`note_ready`), every instance drawn lies in
-        // it, and `indices` holds the shared quad index buffer (at least 6 u16 indices).
-        unsafe {
-            pass.bind_vertex_buffer(range.buffer, range.offset);
-            pass.bind_index_buffer(indices.0, indices.1);
-            pass.draw_indexed_instances(pipeline.index(), &push, 6, 0, 0, 0, mesh.faces);
+        // Convert cloud-mesh eye-relative offset into camera-block space for `view.sees`.
+        let ox = offset[0] - view.offset[0];
+        let oy = offset[1] - view.offset[1];
+        let oz = offset[2] - view.offset[2];
+        let mut bound = false;
+        let mut run: Option<(u32, u32)> = None;
+        let flush = |pass: &mut Pass<'_>, bound: &mut bool, run: &mut Option<(u32, u32)>| {
+            let Some((first, count)) = run.take() else {
+                return;
+            };
+            // SAFETY: the list's copy can be read (`note_ready`), every instance drawn lies in
+            // it, and `indices` holds the shared quad index buffer (at least 6 u16 indices).
+            unsafe {
+                if !*bound {
+                    pass.bind_vertex_buffer(range.buffer, range.offset);
+                    pass.bind_index_buffer(indices.0, indices.1);
+                    *bound = true;
+                }
+                pass.draw_indexed_instances(pipeline.index(), &push, 6, 0, 0, first, count);
+            }
+        };
+        for tile in &mesh.tiles {
+            let min = [
+                tile.min_x as f32 * CELL_SIZE + ox,
+                oy,
+                tile.min_z as f32 * CELL_SIZE + oz,
+            ];
+            let max = [
+                (tile.max_x + 1) as f32 * CELL_SIZE + ox,
+                oy + CELL_HEIGHT,
+                (tile.max_z + 1) as f32 * CELL_SIZE + oz,
+            ];
+            if !view.sees(min, max) {
+                flush(pass, &mut bound, &mut run);
+                continue;
+            }
+            match &mut run {
+                Some((_, count)) => *count += tile.face_count,
+                None => run = Some((tile.first_face, tile.face_count)),
+            }
         }
+        flush(pass, &mut bound, &mut run);
     }
 }
 

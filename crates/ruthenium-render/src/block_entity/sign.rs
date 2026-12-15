@@ -309,8 +309,24 @@ pub(crate) fn records(
             let at = GLYPH.offset(field) as usize;
             r[at..at + words.len()].copy_from_slice(words);
         };
-        put("box", &q.place.map(f32::to_bits));
-        put("slant", &q.slant.map(f32::to_bits));
+        let (place, slant) = if slot.trim == [0.0, 0.0, 1.0, 1.0] {
+            (q.place, q.slant)
+        } else {
+            let [x0, y0, x1, y1] = q.place;
+            let [tx0, ty0, tx1, ty1] = slot.trim;
+            let [s0, s1] = q.slant;
+            (
+                [
+                    x0 + (x1 - x0) * tx0,
+                    y0 + (y1 - y0) * ty0,
+                    x0 + (x1 - x0) * tx1,
+                    y0 + (y1 - y0) * ty1,
+                ],
+                [s0 + (s1 - s0) * ty0, s0 + (s1 - s0) * ty1],
+            )
+        };
+        put("box", &place.map(f32::to_bits));
+        put("slant", &slant.map(f32::to_bits));
         put("nearer", &[q.nearer.to_bits()]);
         put("texels", &[slot.x | slot.y << 16]);
         put("size", &[slot.width | slot.height << 16]);
@@ -338,6 +354,9 @@ pub(crate) struct Slot {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// Tight visible-ink sub-rect normalized to the original glyph cell `[x0, y0, x1, y1]`
+    /// so transparent margin texels are never rasterised or discarded on the GPU.
+    pub trim: [f32; 4],
     /// Pictures are staged in the order of their serials.
     pub serial: u64,
 }
@@ -348,6 +367,9 @@ struct Page {
     top: u32,
     height: u32,
     taken: u32,
+    /// True while every glyph texel uploaded to this page has strictly binary alpha
+    /// (`0` or `255`), allowing opaque sign/nametag passes to use `Blend::Opaque`.
+    binary_alpha: bool,
 }
 
 struct Pending {
@@ -407,6 +429,7 @@ impl GlyphPages {
             top: 0,
             height: h,
             taken: w,
+            binary_alpha: true,
         });
         Some((self.pages.len() - 1, 0, 0))
     }
@@ -415,8 +438,8 @@ impl GlyphPages {
         if let Some(slot) = self.slots.get(&ink) {
             return *slot;
         }
-        let (width, height, texels) = match ink {
-            Ink::Bar => (5, 8, vec![255; 5 * 8 * 4]),
+        let (width, height, texels, trim, glyph_binary) = match ink {
+            Ink::Bar => (5, 8, vec![255; 5 * 8 * 4], [0.0, 0.0, 1.0, 1.0], true),
             // (`font` is the one the ink is of.)
             Ink::Char(c) | Ink::Alt(c) => {
                 // Reject glyphs too large for a page before copying/converting their pixels.
@@ -425,13 +448,55 @@ impl GlyphPages {
                     .picture
                     .is_some_and(|p| p.width < PAGE && p.height < PAGE);
                 if !fits {
-                    (0, 0, Vec::new())
+                    (0, 0, Vec::new(), [0.0; 4], true)
                 } else {
                     match font.texels(c) {
                         Some(i) if i.width < PAGE && i.height < PAGE => {
-                            (i.width, i.height, i.to_rgba8())
+                            let rgba = i.to_rgba8();
+                            let (ow, oh) = (i.width, i.height);
+                            let (mut min_x, mut min_y, mut max_x, mut max_y) = (ow, oh, 0u32, 0u32);
+                            let mut binary = true;
+                            for y in 0..oh {
+                                let row = (y * ow) as usize;
+                                for x in 0..ow {
+                                    // Match the 0.1 alpha discard threshold (26/255) of
+                                    // `gui_uniform.frag` and `sign_text.frag`.
+                                    let a = rgba[(row + x as usize) * 4 + 3];
+                                    if a >= 26 {
+                                        if a != 255 {
+                                            binary = false;
+                                        }
+                                        min_x = min_x.min(x);
+                                        min_y = min_y.min(y);
+                                        max_x = max_x.max(x);
+                                        max_y = max_y.max(y);
+                                    }
+                                }
+                            }
+                            if min_x > max_x {
+                                (0, 0, Vec::new(), [0.0; 4], true)
+                            } else if min_x == 0 && min_y == 0 && max_x + 1 == ow && max_y + 1 == oh
+                            {
+                                (ow, oh, rgba, [0.0, 0.0, 1.0, 1.0], binary)
+                            } else {
+                                let tw = max_x - min_x + 1;
+                                let th = max_y - min_y + 1;
+                                let mut cropped = Vec::with_capacity((tw * th * 4) as usize);
+                                for y in min_y..=max_y {
+                                    let start = ((y * ow + min_x) * 4) as usize;
+                                    let end = start + (tw * 4) as usize;
+                                    cropped.extend_from_slice(&rgba[start..end]);
+                                }
+                                let trim = [
+                                    min_x as f32 / ow as f32,
+                                    min_y as f32 / oh as f32,
+                                    (max_x + 1) as f32 / ow as f32,
+                                    (max_y + 1) as f32 / oh as f32,
+                                ];
+                                (tw, th, cropped, trim, binary)
+                            }
                         }
-                        _ => (0, 0, Vec::new()),
+                        _ => (0, 0, Vec::new(), [0.0; 4], true),
                     }
                 }
             }
@@ -440,6 +505,7 @@ impl GlyphPages {
             .then(|| self.room(width, height))
             .flatten()
             .map(|(page, x, y)| {
+                self.pages[page].binary_alpha &= glyph_binary;
                 self.serial += 1;
                 self.pending.push_back(Pending {
                     serial: self.serial,
@@ -459,6 +525,7 @@ impl GlyphPages {
                     y,
                     width,
                     height,
+                    trim,
                     serial: self.serial,
                 }
             });
@@ -514,14 +581,15 @@ impl GlyphPages {
                 top: 0,
                 height: 0,
                 taken: 0,
+                binary_alpha: true,
             }],
             ..GlyphPages::default()
         }
     }
 
-    /// A glyph's picture for a GUI's quad: its page's texture and where on it the picture
-    /// is, once it can be sampled.
-    pub fn picture(&mut self, ink: Ink, font: &Font) -> Option<(u32, [f32; 4])> {
+    /// A glyph's picture for a GUI's quad: its page's texture, UV rect, and tight
+    /// normalized ink trim `[x0, y0, x1, y1]` once it can be sampled.
+    pub fn picture(&mut self, ink: Ink, font: &Font) -> Option<(u32, [f32; 4], [f32; 4])> {
         let slot = self.slot(ink, font).filter(|s| self.arrived(s.serial))?;
         let texture = self.pages.get(slot.page)?.texture?.index();
         let side = PAGE as f32;
@@ -529,12 +597,20 @@ impl GlyphPages {
         let (right, bottom) = (x + slot.width as f32, y + slot.height as f32);
         // A little inside the edge of its texels, as the game's are.
         let uv = [x + INSIDE, y + INSIDE, right - INSIDE, bottom - INSIDE].map(|c| c / side);
-        Some((texture, uv))
+        Some((texture, uv, slot.trim))
     }
 
     /// Whether the pictures up to `serial` can be sampled.
     pub fn arrived(&self, serial: u64) -> bool {
         serial <= self.ready
+    }
+
+    /// Whether the page owning `tex` contains only binary-alpha (`0` or `255`) texels.
+    pub fn page_binary_alpha(&self, tex: u32) -> bool {
+        self.pages
+            .iter()
+            .find(|p| p.texture.is_some_and(|t| t.index() == tex))
+            .is_some_and(|p| p.binary_alpha)
     }
 
     /// The pages' textures, as indices into the texture table.

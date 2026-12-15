@@ -31,7 +31,7 @@ pub mod profile;
 pub mod snap;
 
 pub use editor::{Align, Editor};
-pub use layout::{Layout, Placed, View, lay_out};
+pub use layout::{Layout, Placed, View, interface_parts, lay_out};
 pub use module::Hits;
 pub use module::{
     Category, DataReq, Equipment, Fps, Gate, Hidden, HudCtx, HudModule, KeyNames, Keys, Kind,

@@ -182,10 +182,11 @@ impl Image {
 
     /// Bytes in R, G, B, A order (`VK_FORMAT_R8G8B8A8_*`).
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.pixels
-            .iter()
-            .flat_map(|&c| [red(c) as u8, green(c) as u8, blue(c) as u8, alpha(c) as u8])
-            .collect()
+        let mut out = Vec::with_capacity(self.pixels.len() * 4);
+        for &c in &self.pixels {
+            out.extend_from_slice(&[red(c) as u8, green(c) as u8, blue(c) as u8, alpha(c) as u8]);
+        }
+        out
     }
 
     pub fn get(&self, x: u32, y: u32) -> u32 {

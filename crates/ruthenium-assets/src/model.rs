@@ -321,14 +321,16 @@ impl QuadPrebaked {
     }
 }
 
-/// One baked quad.
+/// Original float geometry & UVs for quads whose vertices are not bit-exact in `prebaked`.
+type SlowQuadGeom = ([Vec3; 4], [[f32; 2]; 4]);
+
+/// One baked quad (64 bytes, 1 cache line, when geometry is exactly representable in
+/// `prebaked.pos_codes` / `uv_codes`, which covers >95% of vanilla block quads).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BakedQuad {
-    /// The corners in block space (a full block spans 0 to 1), in the order they are
-    /// drawn: the quad is the triangles 0-1-2 and 0-2-3.
-    pub positions: [Vec3; 4],
-    /// Texture coordinates of the corners, in texels of the atlas's level 0.
-    pub uvs: [[f32; 2]; 4],
+    /// Original float geometry & UVs, kept only when `prebaked` codes cannot reconstruct
+    /// them bit-for-bit (rotated / non-1/2048th faces).
+    slow_geom: Option<Box<SlowQuadGeom>>,
     /// The direction the quad faces (a `Direction` ordinal); up for a quad without area.
     pub direction: u8,
     /// The tint layer that colours it, or -1.
@@ -345,6 +347,74 @@ pub struct BakedQuad {
     pub animated_sprite: Option<u16>,
     /// Pre-baked UV/position codes and smooth-lighting face classification.
     pub prebaked: QuadPrebaked,
+}
+
+impl BakedQuad {
+    /// Builds a [`BakedQuad`], storing full float geometry out-of-line only when
+    /// `prebaked` codes cannot reproduce `positions` and `uvs` bit-exactly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        positions: [Vec3; 4],
+        uvs: [[f32; 2]; 4],
+        direction: u8,
+        tint_index: i32,
+        shade_direction: Option<u8>,
+        light_emission: u8,
+        layer: Layer,
+        animated: bool,
+        animated_sprite: Option<u16>,
+    ) -> BakedQuad {
+        let prebaked = QuadPrebaked::compute(&positions, &uvs, direction);
+        let exact_fast = prebaked.pos_fast()
+            && prebaked.uv_fast()
+            && (0..4).all(|i| {
+                (0..3)
+                    .all(|a| f32::from(prebaked.pos_codes[i][a]) * (1.0 / 2048.0) == positions[i][a])
+                    && (0..2).all(|a| f32::from(prebaked.uv_codes[i][a]) * (1.0 / 8.0) == uvs[i][a])
+            });
+        BakedQuad {
+            slow_geom: (!exact_fast).then(|| Box::new((positions, uvs))),
+            direction,
+            tint_index,
+            shade_direction,
+            light_emission,
+            layer,
+            animated,
+            animated_sprite,
+            prebaked,
+        }
+    }
+
+    /// The four corners in block space (0..1 for a full block), reconstructed bit-exactly
+    /// from `prebaked.pos_codes` on fast quads or returned from `slow_geom`.
+    #[inline]
+    pub fn positions(&self) -> [Vec3; 4] {
+        if let Some(geom) = &self.slow_geom {
+            geom.0
+        } else {
+            const INV_POS: f32 = 1.0 / 2048.0;
+            self.prebaked.pos_codes.map(|c| {
+                [
+                    f32::from(c[0]) * INV_POS,
+                    f32::from(c[1]) * INV_POS,
+                    f32::from(c[2]) * INV_POS,
+                ]
+            })
+        }
+    }
+
+    /// Texture coordinates of the four corners in level-0 atlas texels.
+    #[inline]
+    pub fn uvs(&self) -> [[f32; 2]; 4] {
+        if let Some(geom) = &self.slow_geom {
+            geom.1
+        } else {
+            const INV_UV: f32 = 1.0 / 8.0;
+            self.prebaked
+                .uv_codes
+                .map(|c| [f32::from(c[0]) * INV_UV, f32::from(c[1]) * INV_UV])
+        }
+    }
 }
 
 /// One model as a variant places it: its quads, grouped by the face they are culled
@@ -1275,9 +1345,14 @@ pub(crate) fn bake_quad_with(
     }
     let direction = direction.unwrap_or(1);
     let prebaked = QuadPrebaked::compute(&positions, &uvs, direction);
+    let exact_fast = prebaked.pos_fast()
+        && prebaked.uv_fast()
+        && (0..4).all(|i| {
+            (0..3).all(|a| f32::from(prebaked.pos_codes[i][a]) * (1.0 / 2048.0) == positions[i][a])
+                && (0..2).all(|a| f32::from(prebaked.uv_codes[i][a]) * (1.0 / 8.0) == uvs[i][a])
+        });
     BakedQuad {
-        positions,
-        uvs,
+        slow_geom: (!exact_fast).then(|| Box::new((positions, uvs))),
         direction,
         tint_index: face.tint_index,
         shade_direction: element.shade_direction,
@@ -2312,7 +2387,7 @@ mod tests {
     }
 
     fn sprite_uv(q: &BakedQuad, i: usize) -> [f32; 2] {
-        [q.uvs[i][0] - 16.0, q.uvs[i][1]]
+        [q.uvs()[i][0] - 16.0, q.uvs()[i][1]]
     }
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -2387,21 +2462,20 @@ mod tests {
             assert_eq!(usize::from(q.direction), d);
             assert_eq!(q.layer, Layer::Solid);
             assert_eq!(q.tint_index, if d == 1 { 2 } else { -1 });
-            for i in 0..4 {
-                let pick = FACE_VERTICES[d][i];
-                assert_eq!(q.positions[i], pick.map(|max| if max { 1.0 } else { 0.0 }));
-                assert!(close(sprite_uv(q, i), world_uv(d as u8, q.positions[i])));
+            for (i, &pick) in FACE_VERTICES[d].iter().enumerate() {
+                assert_eq!(q.positions()[i], pick.map(|max| if max { 1.0 } else { 0.0 }));
+                assert!(close(sprite_uv(q, i), world_uv(d as u8, q.positions()[i])));
             }
             // Counter-clockwise seen from outside: the normal of the corners is the
             // face's direction.
-            assert_eq!(facing(&q.positions), Some(d as u8));
+            assert_eq!(facing(&q.positions()), Some(d as u8));
         }
         // The up face starts at its north-west corner and goes south first.
         let up = &part.culled(1)[0];
-        assert_eq!(up.positions[0], [0.0, 1.0, 0.0]);
-        assert_eq!(up.positions[1], [0.0, 1.0, 1.0]);
-        assert_eq!(up.uvs[0], [16.0, 0.0]);
-        assert_eq!(up.uvs[2], [32.0, 16.0]);
+        assert_eq!(up.positions()[0], [0.0, 1.0, 0.0]);
+        assert_eq!(up.positions()[1], [0.0, 1.0, 1.0]);
+        assert_eq!(up.uvs()[0], [16.0, 0.0]);
+        assert_eq!(up.uvs()[2], [32.0, 16.0]);
     }
 
     #[test]
@@ -2458,7 +2532,7 @@ mod tests {
                     assert_eq!(part.all().len(), 6);
                     for q in part.all() {
                         // Still facing outwards, and starting at its face's first corner.
-                        assert_eq!(facing(&q.positions), Some(q.direction));
+                        assert_eq!(facing(&q.positions()), Some(q.direction));
                         // It is one of the unrotated quads, turned: every corner keeps
                         // its texture coordinates.
                         let back = transpose(&m);
@@ -2470,18 +2544,22 @@ mod tests {
                                     == o.direction
                             })
                             .unwrap();
+                        let q_pos = q.positions();
+                        let q_uv = q.uvs();
+                        let orig_pos = original.positions();
+                        let orig_uv = original.uvs();
                         for i in 0..4 {
-                            let p = add(apply(&back, sub(q.positions[i], [0.5; 3])), [0.5; 3]);
+                            let p = add(apply(&back, sub(q_pos[i], [0.5; 3])), [0.5; 3]);
                             let j = (0..4)
                                 .find(|j| {
-                                    (0..3).all(|a| (original.positions[*j][a] - p[a]).abs() < 1e-5)
+                                    (0..3).all(|a| (orig_pos[*j][a] - p[a]).abs() < 1e-5)
                                 })
                                 .unwrap_or_else(|| panic!("{rotation:?}: no corner at {p:?}"));
                             assert!(
-                                close(q.uvs[i], original.uvs[j]),
+                                close(q_uv[i], orig_uv[j]),
                                 "{rotation:?}: {:?} is not {:?}",
-                                q.uvs[i],
-                                original.uvs[j]
+                                q_uv[i],
+                                orig_uv[j]
                             );
                         }
                     }
@@ -2504,7 +2582,7 @@ mod tests {
                     for q in bake(BOX, rotation).all() {
                         for i in 0..4 {
                             let (got, wanted) =
-                                (sprite_uv(q, i), world_uv(q.direction, q.positions[i]));
+                                (sprite_uv(q, i), world_uv(q.direction, q.positions()[i]));
                             assert!(
                                 close(got, wanted),
                                 "{rotation:?}, {}: {got:?} is not {wanted:?}",
@@ -2524,7 +2602,7 @@ mod tests {
             "rotation": 90}}}]}"##;
         let part = bake(model, ModelRotation::default());
         let q = &part.unculled()[0];
-        assert_eq!(q.positions[0], [0.0, 1.0, 0.0]);
+        assert_eq!(q.positions()[0], [0.0, 1.0, 0.0]);
         // Vertex 0 shows the corner vertex 1 would: left, bottom.
         assert_eq!(sprite_uv(q, 0), [0.0, 4.0]);
         assert_eq!(sprite_uv(q, 1), [8.0, 4.0]);
@@ -2547,13 +2625,13 @@ mod tests {
         let part = bake(&cross(true), ModelRotation::default());
         assert_eq!(part.unculled().len(), 2);
         for q in part.unculled() {
-            for p in q.positions {
+            for p in q.positions() {
                 assert!((p[0] - 0.5).abs() > 0.4999 && (p[0] - 0.5).abs() < 0.5001);
                 assert!(((p[0] - 0.5).abs() - (p[2] - 0.5).abs()).abs() < 1e-6);
             }
         }
         let part = bake(&cross(false), ModelRotation::default());
-        let reach = part.unculled()[0].positions[0][0] - 0.5;
+        let reach = part.unculled()[0].positions()[0][0] - 0.5;
         assert!((reach.abs() - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
         // The first faces a direction between two: the first of them in order wins.
         // A flat element draws only the faces across it.
@@ -2640,7 +2718,7 @@ mod tests {
         assert!(!part.ambient_occlusion);
         // The parent's "side" refers to "all", which the child set to the sprite at 32.
         assert_eq!(part.all().len(), 6);
-        assert!(part.all().iter().all(|q| q.uvs[0][0] >= 32.0));
+        assert!(part.all().iter().all(|q| q.uvs()[0][0] >= 32.0));
         assert!(part.all().iter().all(|q| q.layer == Layer::Cutout));
         assert!(baker.warnings.is_empty(), "{:?}", baker.warnings);
         // A missing file, a loop and an unset slot all show the missing sprite on a cube.
@@ -2648,7 +2726,7 @@ mod tests {
             let i = baker.part(&id(broken), ModelRotation::default());
             let part = &baker.parts[i as usize];
             assert_eq!(part.all().len(), 6, "{broken}");
-            assert!(part.all().iter().all(|q| q.uvs[0][0] <= 16.0), "{broken}");
+            assert!(part.all().iter().all(|q| q.uvs()[0][0] <= 16.0), "{broken}");
             assert!(part.ambient_occlusion);
         }
         assert_eq!(baker.warnings.len(), 3, "{:?}", baker.warnings);

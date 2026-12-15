@@ -28,6 +28,9 @@ pub static CULL_BOX_FRAG: Spirv = crate::spirv!("cull_box.frag");
 /// `glsl/cull_box.vert`
 pub static CULL_BOX_VERT: Spirv = crate::spirv!("cull_box.vert");
 
+/// `glsl/cull_box_vote.frag`
+pub static CULL_BOX_VOTE_FRAG: Spirv = crate::spirv!("cull_box_vote.frag");
+
 /// `glsl/cull_write.vert`
 pub static CULL_WRITE_VERT: Spirv = crate::spirv!("cull_write.vert");
 
@@ -127,6 +130,12 @@ pub static MODEL_REPEAT_FRAG: Spirv = crate::spirv!("model_repeat.frag");
 /// `glsl/model_solid.frag`
 pub static MODEL_SOLID_FRAG: Spirv = crate::spirv!("model_solid.frag");
 
+/// `glsl/model_solid_glint.frag`
+pub static MODEL_SOLID_GLINT_FRAG: Spirv = crate::spirv!("model_solid_glint.frag");
+
+/// `glsl/model_solid_mixed_glint.frag`
+pub static MODEL_SOLID_MIXED_GLINT_FRAG: Spirv = crate::spirv!("model_solid_mixed_glint.frag");
+
 /// `glsl/model_solid_mixed_plain.frag`
 pub static MODEL_SOLID_MIXED_PLAIN_FRAG: Spirv = crate::spirv!("model_solid_mixed_plain.frag");
 
@@ -183,6 +192,9 @@ pub static SIGN_TEXT_FRAG: Spirv = crate::spirv!("sign_text.frag");
 
 /// `glsl/sign_text.vert`
 pub static SIGN_TEXT_VERT: Spirv = crate::spirv!("sign_text.vert");
+
+/// `glsl/sign_text_nofog.frag`
+pub static SIGN_TEXT_NOFOG_FRAG: Spirv = crate::spirv!("sign_text_nofog.frag");
 
 /// `glsl/sky.frag`
 pub static SKY_FRAG: Spirv = crate::spirv!("sky.frag");
@@ -268,6 +280,12 @@ pub static WATER_OVERLAY_FRAG: Spirv = crate::spirv!("water_overlay.frag");
 /// `glsl/water_overlay.vert`
 pub static WATER_OVERLAY_VERT: Spirv = crate::spirv!("water_overlay.vert");
 
+/// `glsl/water_vignette.frag`
+pub static WATER_VIGNETTE_FRAG: Spirv = crate::spirv!("water_vignette.frag");
+
+/// `glsl/water_vignette.vert`
+pub static WATER_VIGNETTE_VERT: Spirv = crate::spirv!("water_vignette.vert");
+
 /// `glsl/weather.frag`
 pub static WEATHER_FRAG: Spirv = crate::spirv!("weather.frag");
 
@@ -284,6 +302,7 @@ pub static ALL: &[&Spirv] = &[
     &CRACK_VERT,
     &CULL_BOX_FRAG,
     &CULL_BOX_VERT,
+    &CULL_BOX_VOTE_FRAG,
     &CULL_WRITE_VERT,
     &GUI_FRAG,
     &GUI_VERT,
@@ -317,6 +336,8 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_PLAIN_BACK_VERT,
     &MODEL_REPEAT_FRAG,
     &MODEL_SOLID_FRAG,
+    &MODEL_SOLID_GLINT_FRAG,
+    &MODEL_SOLID_MIXED_GLINT_FRAG,
     &MODEL_SOLID_MIXED_PLAIN_FRAG,
     &MODEL_SOLID_PLAIN_FRAG,
     &OUTLINE_FRAG,
@@ -336,6 +357,7 @@ pub static ALL: &[&Spirv] = &[
     &SIGN_OUTLINE_VERT,
     &SIGN_TEXT_FRAG,
     &SIGN_TEXT_VERT,
+    &SIGN_TEXT_NOFOG_FRAG,
     &SKY_FRAG,
     &SKY_VERT,
     &SKY_FLAT_FRAG,
@@ -363,6 +385,8 @@ pub static ALL: &[&Spirv] = &[
     &VIGNETTE_GRAY_FRAG,
     &WATER_OVERLAY_FRAG,
     &WATER_OVERLAY_VERT,
+    &WATER_VIGNETTE_FRAG,
+    &WATER_VIGNETTE_VERT,
     &WEATHER_FRAG,
     &WEATHER_VERT,
 ];

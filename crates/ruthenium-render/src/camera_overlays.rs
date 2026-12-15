@@ -20,6 +20,7 @@ use crate::sky::SkyImage;
 /// name any number; past this, the rest are not drawn).
 const MAX_PICTURES: usize = 32;
 /// The file a carved pumpkin's overlay is read from.
+#[cfg(test)]
 const PUMPKIN_TEXTURE: &str = "minecraft:textures/misc/pumpkinblur.png";
 
 /// A camera overlay's picture as read from the packs: its pixels, and its `.mcmeta`'s
@@ -69,17 +70,12 @@ pub(crate) struct CameraOverlays {
 }
 
 impl CameraOverlays {
-    /// Vanilla's own pictures are wanted from the start, so the first frame that shows
-    /// one has it.
+    /// Camera overlays are requested lazily on first use (saving 1 MiB VRAM and 4
+    /// allocations during normal gameplay when spyglass/powder-snow/nausea/pumpkin aren't
+    /// active).
     pub fn new() -> CameraOverlays {
-        let first = [
-            SCOPE_TEXTURE,
-            POWDER_SNOW_TEXTURE,
-            NAUSEA_TEXTURE,
-            PUMPKIN_TEXTURE,
-        ];
         CameraOverlays {
-            pictures: first.map(|p| (p.to_owned(), Picture::Wanted)).into(),
+            pictures: Vec::new(),
             scope: ScopeScale::default(),
             layout: Vec::new(),
             drawn: Vec::new(),
@@ -286,7 +282,16 @@ mod tests {
     #[test]
     fn each_picture_is_asked_for_once() {
         let mut o = CameraOverlays::new();
-        // Vanilla's from the start.
+        // Lazy on first use: nothing requested before an overlay is active.
+        assert!(o.wanted().is_empty());
+        for p in [
+            SCOPE_TEXTURE,
+            POWDER_SNOW_TEXTURE,
+            NAUSEA_TEXTURE,
+            PUMPKIN_TEXTURE,
+        ] {
+            assert!(o.picture(p).is_some());
+        }
         assert_eq!(
             o.wanted(),
             [
@@ -322,6 +327,14 @@ mod tests {
     #[test]
     fn only_read_pictures_are_taken_for_the_gpu() {
         let mut o = CameraOverlays::new();
+        for p in [
+            SCOPE_TEXTURE,
+            POWDER_SNOW_TEXTURE,
+            NAUSEA_TEXTURE,
+            PUMPKIN_TEXTURE,
+        ] {
+            o.picture(p);
+        }
         o.wanted();
         o.pictures[0].1 = Picture::Ready(TextureId::MISSING, SamplerId::NearestClamp);
         o.found(NAUSEA_TEXTURE, Some(image()));

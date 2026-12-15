@@ -863,10 +863,52 @@ impl SkyRenderer {
         // vertices inside what was copied; the textures are of the table and have arrived
         // (`plan`).
         let _ = frame_data;
+        // Sun, moon, and end flash are unit quads `[-1, 0, -1]..[1, 0, 1]` in model space:
+        // skip drawing them when all 4 corners lie strictly outside any single frustum plane.
+        let quad_visible = |m: &Matrix| -> bool {
+            const CORNERS: [[f32; 3]; 4] = [
+                [-1.0, 0.0, -1.0],
+                [1.0, 0.0, -1.0],
+                [1.0, 0.0, 1.0],
+                [-1.0, 0.0, 1.0],
+            ];
+            let mut out = 0b1_1111u8; // bits: -x, +x, -y, +y, behind (w <= 0)
+            for [px, py, pz] in CORNERS {
+                let x = m[0] * px + m[4] * py + m[8] * pz + m[12];
+                let y = m[1] * px + m[5] * py + m[9] * pz + m[13];
+                let w = m[3] * px + m[7] * py + m[11] * pz + m[15];
+                let mut c = 0u8;
+                if w <= 0.0 {
+                    c |= 0b1_0000;
+                }
+                if x < -w {
+                    c |= 0b0_0001;
+                }
+                if x > w {
+                    c |= 0b0_0010;
+                }
+                if y < -w {
+                    c |= 0b0_0100;
+                }
+                if y > w {
+                    c |= 0b0_1000;
+                }
+                out &= c;
+                if out == 0 {
+                    return true;
+                }
+            }
+            false
+        };
         unsafe {
             pass.bind_vertex_buffer(range.buffer, range.offset);
             for d in &self.draws {
                 let transform = after(&view.view_projection, &d.model);
+                if (d.piece == self.pieces.sun || d.piece == self.pieces.moon)
+                    && !quad_visible(&transform)
+                {
+                    continue;
+                }
                 pass.draw_vertices(
                     pipelines[d.blend].index(),
                     &sky_push_of(&transform, d, fog, fog_end),

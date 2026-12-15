@@ -18,17 +18,19 @@ layout(push_constant) uniform Push {
     float fog_scale;
 } pc;
 
+#define SKY_FOGGED 0u
+
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec4 a_color;
 
-layout(location = 0) out vec4 v_color;
-layout(location = 1) out vec2 v_fog;
+// Single vec4 varying (4 floats instead of 6): for SKY_FOGGED, .x holds the pre-scaled
+// spherical fog parameter; for COLOURED, .rgba holds pre-multiplied vertex * push colour.
+layout(location = 0) out vec4 v_out;
 
 void main() {
     if (pc.enabled == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_color = vec4(0.0);
-        v_fog = vec2(0.0);
+        v_out = vec4(0.0);
         return;
     }
     gl_Position = pc.transform * vec4(a_position, 1.0);
@@ -36,6 +38,12 @@ void main() {
     if (abs(gl_Position.w) < 1e-5) {
         gl_Position.w = -1e-5;
     }
-    v_color = a_color;
-    v_fog = vec2(length(a_position), max(length(a_position.xz), abs(a_position.y)));
+    if (pc.kind == SKY_FOGGED) {
+        float t = (pc.fog_end <= 0.0)
+            ? ((max(length(a_position.xz), abs(a_position.y)) <= pc.fog_end) ? 0.0 : 1.0)
+            : length(a_position) * pc.fog_scale;
+        v_out = vec4(t, 0.0, 0.0, 0.0);
+    } else {
+        v_out = a_color * pc.color;
+    }
 }

@@ -45,6 +45,8 @@ pub enum PipelineId {
     ModelSolid,
     ModelSolidPlain,
     ModelSolidMixedPlain,
+    ModelSolidGlint,
+    ModelSolidMixedGlint,
     ModelCutout,
     ModelCutoutPlain,
     ModelCutoutMixedPlain,
@@ -91,10 +93,13 @@ pub enum PipelineId {
     Lightning,
     /// The text on signs, and what surrounds it where it glows.
     SignText,
+    SignTextOpaque,
     SignOutline,
+    SignOutlineOpaque,
     /// The names over heads: where nothing is in front of them, and seen through
     /// everything.
     NameTag,
+    NameTagOpaque,
     NameTagSheer,
     /// The shadows under entities, blended over the ground they lie on.
     Shadow,
@@ -147,6 +152,8 @@ pub enum PipelineId {
     VignetteGray,
     /// Full-screen underwater overlay (`front`): uniform NearestRepeat texture, no discard.
     WaterOverlay,
+    /// Fused underwater overlay + grayscale HUD vignette in one Premultiplied pass.
+    WaterVignette,
     /// Nausea's overlay, added to what is behind it (`GUI_NAUSEA_OVERLAY`).
     NauseaOverlay,
     /// A menu's layer laid over the world behind it.
@@ -183,7 +190,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 93] = [
+    pub const ALL: [PipelineId; 99] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -205,6 +212,8 @@ impl PipelineId {
         PipelineId::ModelSolid,
         PipelineId::ModelSolidPlain,
         PipelineId::ModelSolidMixedPlain,
+        PipelineId::ModelSolidGlint,
+        PipelineId::ModelSolidMixedGlint,
         PipelineId::ModelCutout,
         PipelineId::ModelCutoutPlain,
         PipelineId::ModelCutoutMixedPlain,
@@ -237,8 +246,11 @@ impl PipelineId {
         PipelineId::LitQuadTranslucent,
         PipelineId::Lightning,
         PipelineId::SignText,
+        PipelineId::SignTextOpaque,
         PipelineId::SignOutline,
+        PipelineId::SignOutlineOpaque,
         PipelineId::NameTag,
+        PipelineId::NameTagOpaque,
         PipelineId::NameTagSheer,
         PipelineId::Shadow,
         PipelineId::Crack,
@@ -267,6 +279,7 @@ impl PipelineId {
         PipelineId::Vignette,
         PipelineId::VignetteGray,
         PipelineId::WaterOverlay,
+        PipelineId::WaterVignette,
         PipelineId::NauseaOverlay,
         PipelineId::Layer,
         PipelineId::ParticleSolid,
@@ -539,6 +552,22 @@ impl PipelineId {
                 "model_solid_mixed_plain",
                 &shaders::MODEL_MIXED_PLAIN_VERT,
                 &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelSolidGlint => model_with(
+                "model_solid_glint",
+                &shaders::MODEL_GLINT_VERT,
+                &shaders::MODEL_SOLID_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelSolidMixedGlint => model_with(
+                "model_solid_mixed_glint",
+                &shaders::MODEL_MIXED_GLINT_VERT,
+                &shaders::MODEL_SOLID_MIXED_GLINT_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 true,
@@ -822,15 +851,36 @@ impl PipelineId {
                 vertex_spec0: None,
             },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
+            PipelineId::SignTextOpaque => GraphicsDesc {
+                blend: Blend::Opaque,
+                ..sign("sign_text_opaque", &shaders::SIGN_TEXT_VERT, Depth::Decal)
+            },
             PipelineId::SignOutline => sign(
                 "sign_outline",
                 &shaders::SIGN_OUTLINE_VERT,
                 Depth::TestAndWrite,
             ),
+            PipelineId::SignOutlineOpaque => GraphicsDesc {
+                blend: Blend::Opaque,
+                ..sign(
+                    "sign_outline_opaque",
+                    &shaders::SIGN_OUTLINE_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
             PipelineId::NameTag => sign("name_tag", &shaders::SIGN_TEXT_VERT, Depth::TestAndWrite),
-            PipelineId::NameTagSheer => {
-                sign("name_tag_sheer", &shaders::SIGN_TEXT_VERT, Depth::Ignore)
-            }
+            PipelineId::NameTagOpaque => GraphicsDesc {
+                blend: Blend::Opaque,
+                ..sign(
+                    "name_tag_opaque",
+                    &shaders::SIGN_TEXT_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
+            PipelineId::NameTagSheer => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                ..sign("name_tag_sheer", &shaders::SIGN_TEXT_VERT, Depth::Ignore)
+            },
             // Seen from above only, as the game's.
             PipelineId::Shadow => GraphicsDesc {
                 name: "shadow",
@@ -985,6 +1035,12 @@ impl PipelineId {
                 blend: Blend::Alpha,
                 ..over_world("water_overlay", PipelineId::Gui)
             },
+            PipelineId::WaterVignette => GraphicsDesc {
+                vertex: shaders::WATER_VIGNETTE_VERT.words(),
+                fragment: shaders::WATER_VIGNETTE_FRAG.words(),
+                blend: Blend::Premultiplied,
+                ..over_world("water_vignette", PipelineId::Gui)
+            },
             PipelineId::NauseaOverlay => GraphicsDesc {
                 blend: Blend::Add,
                 ..over_world("nausea_overlay", PipelineId::Gui)
@@ -1036,13 +1092,19 @@ impl PipelineId {
 }
 
 /// Descriptions of every pipeline, indexed by [`PipelineId::index`], with terrain
-/// vertex shader specialization tailored to the active GPU.
-pub fn descs_for(use_terrain_lightmap_lut: bool) -> [GraphicsDesc; PipelineId::ALL.len()] {
+/// vertex shader specialization and subgroup-vote occlusion tailored to the active GPU.
+pub fn descs_for(
+    use_terrain_lightmap_lut: bool,
+    fragment_subgroup_vote: bool,
+) -> [GraphicsDesc; PipelineId::ALL.len()] {
     let lut = u32::from(use_terrain_lightmap_lut);
     PipelineId::ALL.map(|id| {
         let mut d = id.desc();
         if id.terrain_stages().is_some() {
             d.vertex_spec0 = Some(lut);
+        }
+        if id == PipelineId::CullBox && fragment_subgroup_vote {
+            d.fragment = shaders::CULL_BOX_VOTE_FRAG.words();
         }
         d
     })
@@ -1051,7 +1113,7 @@ pub fn descs_for(use_terrain_lightmap_lut: bool) -> [GraphicsDesc; PipelineId::A
 /// Descriptions of every pipeline, indexed by [`PipelineId::index`].
 #[cfg(test)]
 pub fn descs() -> [GraphicsDesc; PipelineId::ALL.len()] {
-    descs_for(false)
+    descs_for(false, false)
 }
 
 #[cfg(test)]

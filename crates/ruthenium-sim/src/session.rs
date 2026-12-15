@@ -365,6 +365,37 @@ pub struct Camera {
     pub turns_ahead: usize,
 }
 
+/// Batched main-loop options pushed to [`Session::sync_frame_options`] only when changed.
+#[derive(Debug, Clone)]
+pub struct FrameOptions {
+    pub screen_open: bool,
+    pub portal_screen: PortalScreen,
+    pub bed_screen_keys: Option<Keys>,
+    pub fov_effects: f32,
+    pub particles: (ruthenium_protocol::packets::ParticleStatus, bool),
+    pub weather_radius: i32,
+    pub operator_items_tab: bool,
+    pub sprint_window: i32,
+    pub auto_jump: bool,
+    pub only_show_secure_chat: bool,
+    pub chat_options: (ruthenium_protocol::packets::ChatVisibility, f64),
+    pub tooltip_options: (bool, bool),
+    pub language: Option<Arc<HashMap<String, String>>>,
+}
+
+/// Batched mod options pushed to [`Session::sync_mod_options`] only when profile/policy changes.
+#[derive(Debug, Clone, Copy)]
+pub struct ModOptions {
+    pub weather_goal: Option<[f32; 2]>,
+    pub weather_strikes: bool,
+    pub chat_keep: crate::hud_text::ChatKeep,
+    pub nick_default_skin: bool,
+    pub hud_hidden: bool,
+    pub precise_ping: bool,
+    pub precise_ping_clock: Option<i64>,
+    pub hit_sounds: crate::hits::HitSounds,
+}
+
 /// What the player did during one frame on the main thread.
 #[derive(Debug, Default)]
 struct FrameInput {
@@ -1008,6 +1039,9 @@ impl Session {
         x_rot: f32,
         distance: f32,
     ) -> ([f64; 3], f32, f32) {
+        if camera.is_first_person() {
+            return (eyes, y_rot, x_rot);
+        }
         let Some(blocks) = self.blocks.as_deref() else {
             return crate::perspective::place(camera, eyes, y_rot, x_rot, distance, |_, _| None);
         };
@@ -1029,6 +1063,43 @@ impl Session {
     /// Whether the player list's key is held: the frames then carry the list.
     pub fn set_player_list(&self, shown: bool) {
         lock(&self.input).player_list = shown;
+    }
+
+    /// Batched main-loop options sync (replaces 12+ per-frame mutex locks when any option
+    /// changes).
+    pub fn sync_frame_options(&self, opts: FrameOptions) {
+        let mut input = lock(&self.input);
+        input.screen_open = opts.screen_open;
+        input.portal_screen = Some(opts.portal_screen);
+        input.bed_screen_keys = opts.bed_screen_keys;
+        input.fov_effects = Some(opts.fov_effects.clamp(0.0, 1.0));
+        input.particles = Some(opts.particles);
+        input.ambient_weather_radius = Some(opts.weather_radius);
+        input.creative.operator_tab = Some(opts.operator_items_tab);
+        input.sprint_window = Some(opts.sprint_window);
+        input.auto_jump = Some(opts.auto_jump);
+        input.secure_only_show = Some(opts.only_show_secure_chat);
+        input.chat_options = Some(opts.chat_options);
+        input.tooltip_options = Some(opts.tooltip_options);
+        if let Some(language) = opts.language {
+            input.creative.language = Some(Arc::clone(&language));
+            input.language = Some(language);
+        }
+    }
+
+    /// Batched mod-options sync (replaces 7 per-frame mutex locks when profile/policy changes).
+    pub fn sync_mod_options(&self, opts: ModOptions) {
+        let mut input = lock(&self.input);
+        input.weather_goal = Some(opts.weather_goal);
+        input.weather_strikes = Some(opts.weather_strikes);
+        input.chat_keep = Some(opts.chat_keep);
+        input.nick_default_skin = Some(opts.nick_default_skin);
+        input.hud_hidden = Some(opts.hud_hidden);
+        input.precise_ping = Some(opts.precise_ping);
+        if let Some(clock) = opts.precise_ping_clock {
+            input.precise_ping_clock = Some(clock);
+        }
+        input.hit_sounds = Some(opts.hit_sounds);
     }
 
     /// The FOV Effects option (0 to 1, the option's value, not its slider's place): how
@@ -1340,6 +1411,12 @@ struct Game {
     container_view: Arc<Mutex<Option<Arc<ContainerView>>>>,
     /// Where the level and each frame are published for drawing.
     publisher: ScenePublisher,
+    /// Cached entity snapshot shared across frames when no ticks or packets ran, avoiding
+    /// rebuilding 400–800 `EntityRecord`s at render frame rate (500–3000 Hz).
+    entities_snapshot: Arc<Vec<EntityRecord>>,
+    entities_dropped_snapshot: u32,
+    entities_snapshot_key: (u64, bool, bool, bool),
+    entities_dirty: bool,
     /// The number of the last frame input taken in, and when it was handed over.
     input_sequence: u64,
     input_at: Option<Instant>,
@@ -1713,6 +1790,10 @@ impl Game {
             containers: containers::Containers::default(),
             container_view: Arc::default(),
             publisher,
+            entities_snapshot: Arc::new(Vec::new()),
+            entities_dropped_snapshot: 0,
+            entities_snapshot_key: (u64::MAX, false, false, false),
+            entities_dirty: true,
             input_sequence: 0,
             input_at: None,
             motion_blocking: None,
@@ -2022,8 +2103,10 @@ impl Game {
                 self.clock.advance(self.millis(), self.ms_per_tick())
             }
         };
+        let mut had_events = false;
         // What was left of a bundle behind the login comes first.
         if !self.held_bundle.is_empty() {
+            had_events = true;
             let rest = std::mem::take(&mut self.held_bundle);
             self.bundle(rest);
             if self.busy_until.is_some() {
@@ -2034,6 +2117,7 @@ impl Game {
         loop {
             match self.connection.events().try_recv() {
                 Ok(e) => {
+                    had_events = true;
                     if !self.handle(e) {
                         return false;
                     }
@@ -2059,6 +2143,9 @@ impl Game {
         // `runAllTasks`.
         self.pack_tasks();
         self.take_input(&input);
+        if ticks > 0 || had_events {
+            self.entities_dirty = true;
+        }
         for i in 0..u64::from(ticks) {
             let (n, level) = (self.ticks + i, self.world.is_some());
             self.connection.check(|c| c.begin_tick(n, level));
@@ -2090,7 +2177,7 @@ impl Game {
         }
         self.spectator_frame(Instant::now());
         self.publish();
-        self.update_view();
+        self.update_view(ticks == 0 && !had_events && input.turns.is_empty());
         self.dialog_frame();
         true
     }
@@ -2513,52 +2600,63 @@ impl Game {
                 w.destruction.stages(&mut f.breaking);
                 w.level.block_entities.lids(&mut f.lids);
                 w.level.block_entities.enchant_tables(&mut f.enchant_tables);
-                f.entities.clear();
-                f.entities_dropped = 0;
-                for e in w.entities.iter() {
-                    // (One the client took out itself, ahead of the server: TNT that
-                    // has gone off.)
-                    if e.removed {
-                        continue;
+                let ent_key = (w.ticks, p.spectator, hud_hidden, highlight_players);
+                if self.entities_dirty || self.entities_snapshot_key != ent_key {
+                    let list = Arc::make_mut(&mut self.entities_snapshot);
+                    list.clear();
+                    let mut dropped = 0u32;
+                    for e in w.entities.iter() {
+                        // (One the client took out itself, ahead of the server: TNT that
+                        // has gone off.)
+                        if e.removed {
+                            continue;
+                        }
+                        if list.len() == MAX_ENTITIES {
+                            dropped += 1;
+                            continue;
+                        }
+                        list.push(EntityRecord {
+                            id: e.id,
+                            uuid: e.uuid,
+                            entity_type: e.entity_type,
+                            position: e.position,
+                            old_position: e.old_position,
+                            y_rot: e.y_rot,
+                            x_rot: e.x_rot,
+                            old_rot: e.old_rot,
+                            on_ground: e.on_ground,
+                            pose: e.pose,
+                            baby: e.baby,
+                            age: e.tick_count,
+                            size: [e.size.width, e.size.height],
+                            eye_height: e.info().eye_height,
+                            flags: e.shared_flags,
+                            vehicle: e.vehicle,
+                            look: e.look_for_frame(|[x, y, z]| w.level.block(x, y, z)),
+                            mob: w
+                                .entities
+                                .mob_record(e, &self.teams, p.spectator, &self.name),
+                            avatar: w
+                                .entities
+                                .avatar_record(e, &self.teams, p.spectator, &self.name),
+                            name: w.entities.name_record(
+                                e,
+                                &self.teams,
+                                p.spectator,
+                                &self.name,
+                                hud_hidden,
+                            ),
+                            outline: e.outline_colour(&self.teams, highlight_players),
+                        });
                     }
-                    if f.entities.len() == MAX_ENTITIES {
-                        f.entities_dropped += 1;
-                        continue;
-                    }
-                    f.entities.push(EntityRecord {
-                        id: e.id,
-                        uuid: e.uuid,
-                        entity_type: e.entity_type,
-                        position: e.position,
-                        old_position: e.old_position,
-                        y_rot: e.y_rot,
-                        x_rot: e.x_rot,
-                        old_rot: e.old_rot,
-                        on_ground: e.on_ground,
-                        pose: e.pose,
-                        baby: e.baby,
-                        age: e.tick_count,
-                        size: [e.size.width, e.size.height],
-                        eye_height: e.info().eye_height,
-                        flags: e.shared_flags,
-                        vehicle: e.vehicle,
-                        look: e.look_for_frame(|[x, y, z]| w.level.block(x, y, z)),
-                        mob: w
-                            .entities
-                            .mob_record(e, &self.teams, p.spectator, &self.name),
-                        avatar: w
-                            .entities
-                            .avatar_record(e, &self.teams, p.spectator, &self.name),
-                        name: w.entities.name_record(
-                            e,
-                            &self.teams,
-                            p.spectator,
-                            &self.name,
-                            hud_hidden,
-                        ),
-                        outline: e.outline_colour(&self.teams, highlight_players),
-                    });
+                    self.entities_dropped_snapshot = dropped;
+                    self.entities_snapshot_key = ent_key;
+                    self.entities_dirty = false;
                 }
+                if !Arc::ptr_eq(&f.entities, &self.entities_snapshot) {
+                    f.entities = Arc::clone(&self.entities_snapshot);
+                }
+                f.entities_dropped = self.entities_dropped_snapshot;
                 f.own = own.map(|(name, outline)| {
                     let avatar = f.player.avatar.clone();
                     // (Its own name is hidden with the HUD, whatever its team:
@@ -2779,7 +2877,14 @@ impl Game {
     }
 
     /// Publishes the player's state for the screen.
-    fn update_view(&self) {
+    fn update_view(&self, idle_frame: bool) {
+        if idle_frame && self.world.is_some() {
+            let mut guard = lock(&self.view);
+            if let Some(v) = guard.as_mut() {
+                v.frames = self.frames;
+                return;
+            }
+        }
         let view = self.world.as_ref().map(|w| PlayerView {
             dimension: w.dimension.clone(),
             position: w.player.position,

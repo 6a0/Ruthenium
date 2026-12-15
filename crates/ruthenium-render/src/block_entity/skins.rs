@@ -349,15 +349,21 @@ impl Skins {
         }
     }
 
-    /// Puts what was found on the GPU, and lets go of what has not been wanted for
-    /// longest if there are too many.
+    /// Puts what was found on the GPU (capped per frame to avoid multi-ms `vkCreateImage`
+    /// bursts), and lets go of what has not been wanted for longest if there are too many.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        const MAX_SKINS_PER_FRAME: usize = 8;
         if self.found {
             let mut later = false;
+            let mut staged = 0usize;
             for (source, e) in &mut self.entries {
                 let State::Found(skin) = &e.state else {
                     continue;
                 };
+                if staged >= MAX_SKINS_PER_FRAME {
+                    later = true;
+                    break;
+                }
                 let mut put = |i: &Option<SkyImage>| -> Result<Option<TextureId>, ()> {
                     let Some(i) = i.as_ref().filter(|i| {
                         !i.rgba.is_empty()
@@ -390,6 +396,7 @@ impl Skins {
                     slim: skin.slim,
                     default: default_skin(skin.id.unwrap_or_else(|| source.0.id())),
                 };
+                staged += 1;
             }
             self.found = later;
             self.invalidate_ptr_cache();

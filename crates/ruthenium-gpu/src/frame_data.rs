@@ -54,6 +54,7 @@ pub struct FrameData {
     set: vk::DescriptorSet,
     slot: usize,
     used: u64,
+    peak_used: u64,
 }
 
 impl fmt::Debug for FrameData {
@@ -82,6 +83,7 @@ impl FrameData {
             set: vk::DescriptorSet::null(),
             slot: 0,
             used: 0,
+            peak_used: 0,
             gpu,
         };
         // Drop destroys whatever was created if a step fails.
@@ -153,6 +155,11 @@ impl FrameData {
         self.used
     }
 
+    /// Peak bytes written in a single frame across the lifetime of this `FrameData`.
+    pub fn peak_used(&self) -> u64 {
+        self.peak_used
+    }
+
     /// Starts writing the region of frame slot `slot`. Call it once per frame, after
     /// `FrameLoop::begin` (which waited for the slot's previous frame).
     pub fn begin_frame(&mut self, slot: usize) {
@@ -173,6 +180,9 @@ impl FrameData {
             return None;
         }
         self.used = start + bytes;
+        if self.used > self.peak_used {
+            self.peak_used = self.used;
+        }
         let offset = self.slot as u64 * self.region + start;
         // SAFETY: the range lies inside this frame's region of the mapping, which no
         // unfinished frame reads (the slot's previous frame finished before begin_frame),

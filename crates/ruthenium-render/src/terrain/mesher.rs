@@ -586,8 +586,9 @@ impl Mesher {
                             }
                             Layer::Cutout => &mut cutout,
                             Layer::Translucent => {
+                                let q_pos = q.positions();
                                 let corner =
-                                    |i: usize| std::array::from_fn(|a| base[a] + q.positions[i][a]);
+                                    |i: usize| std::array::from_fn(|a| base[a] + q_pos[i][a]);
                                 out.centres.push(sort::centre(corner(0), corner(2)));
                                 out.sides.push(sort::SIDE_FRONT);
                                 &mut translucent
@@ -628,9 +629,10 @@ impl Mesher {
                                 max_code[2] = max_code[2].max(p2);
                                 [p0, p1, p2]
                             } else {
+                                let q_pos = q.positions();
                                 let mut position = [0u16; 3];
                                 for a in 0..3 {
-                                    let within = q.positions[i][a];
+                                    let within = q_pos[i][a];
                                     let p = base[a] + within;
                                     let code = match position_code(p) {
                                         // (A face a hair off a sixteenth stays off it.)
@@ -649,7 +651,7 @@ impl Mesher {
                             let uv = if uv_fast {
                                 q.prebaked.uv_codes[i]
                             } else {
-                                q.uvs[i].map(|t| {
+                                q.uvs()[i].map(|t| {
                                     uv_code(t).unwrap_or_else(|| {
                                         out.out_of_range += 1;
                                         if t < 0.0 { 0 } else { u16::MAX }
@@ -729,7 +731,8 @@ impl Mesher {
                                         }
                                     };
                                     let lit = if q.prebaked.is_partial() {
-                                        let face = Face::of(&q.positions, d, collision_full);
+                                        let q_pos = q.positions();
+                                        let face = Face::of(&q_pos, d, collision_full);
                                         fl.apply(&face, d, shade_of(q))
                                     } else {
                                         fl.apply_full(d, shade_of(q))
@@ -768,7 +771,8 @@ impl Mesher {
                                     }
                                 };
                                 let lit = if q.prebaked.is_partial() {
-                                    let face = Face::of(&q.positions, d, collision_full);
+                                    let q_pos = q.positions();
+                                    let face = Face::of(&q_pos, d, collision_full);
                                     fl.apply(&face, d, shade_of(q))
                                 } else {
                                     fl.apply_full(d, shade_of(q))

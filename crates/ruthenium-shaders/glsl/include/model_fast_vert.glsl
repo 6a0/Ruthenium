@@ -12,6 +12,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 #include "world.glsl"
+#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint glint_texture; // uniform glint TextureId (HAS_GLINT)
@@ -34,8 +35,8 @@ layout(location = 4) in vec4 a_row1;
 layout(location = 5) in vec4 a_row2;
 layout(location = 6) in uvec4 a_meta; // x: packed_light, y: colour, z: texture, w: overlay
 
-layout(location = 0) out vec4 v_color;
-layout(location = 1) out vec4 v_uv_fog;
+layout(location = 0) flat out vec4 v_color;
+layout(location = 1) out vec3 v_uv_fog;
 #if defined(HAS_GLINT) && defined(MIXED_TEX)
 layout(location = 2) out vec3 v_glint;
 layout(location = 3) flat out uint v_picture;
@@ -87,7 +88,7 @@ void main() {
     if (lights == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         v_color = vec4(0.0);
-        v_uv_fog = vec4(0.0);
+        v_uv_fog = vec3(0.0);
 #if defined(HAS_GLINT) && defined(MIXED_TEX)
         v_glint = vec3(0.0);
         v_picture = 0u;
@@ -170,8 +171,13 @@ void main() {
     }
 #endif
 
-    vec2 fog_d = pc.fog_color.a > 0.0
-        ? vec2(length(position), max(length(position.xz), abs(position.y)))
-        : vec2(0.0);
-    v_uv_fog = vec4(a_uv, fog_d);
+    float fog = 0.0;
+    if (pc.fog_color.a > 0.0) {
+        float d_env = length(position);
+        float d_rd = max(length(position.xz), abs(position.y));
+        fog = max(
+            fog_amount(d_env, pc.fog_environmental),
+            fog_amount(d_rd, pc.fog_render_distance)) * pc.fog_color.a;
+    }
+    v_uv_fog = vec3(a_uv, fog);
 }

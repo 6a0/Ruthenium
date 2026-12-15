@@ -1,4 +1,5 @@
 use ash::vk;
+use ash::vk::TaggedStructure;
 
 use crate::device::Gpu;
 use crate::instance::Instance;
@@ -14,7 +15,7 @@ pub enum PresentPolicy {
 }
 
 impl PresentPolicy {
-    fn preference(self) -> &'static [vk::PresentModeKHR] {
+    pub(crate) fn preference(self) -> &'static [vk::PresentModeKHR] {
         match self {
             PresentPolicy::VSync => &[vk::PresentModeKHR::FIFO],
             PresentPolicy::NoVSync => &[
@@ -109,6 +110,9 @@ pub(crate) struct Swapchain {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub present_mode: vk::PresentModeKHR,
+    /// Present modes this swapchain may switch to inline via `VkSwapchainPresentModeInfoKHR`
+    /// without recreating the swapchain (`VK_KHR/EXT_swapchain_maintenance1`).
+    pub compatible_modes: Vec<vk::PresentModeKHR>,
     /// The images can be copied from (development screenshots).
     pub readable: bool,
     pub images: Vec<vk::Image>,
@@ -203,12 +207,23 @@ impl Swapchain {
         .into_iter()
         .find(|&a| caps.supported_composite_alpha.contains(a))
         .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
-        let usage = (vk::ImageUsageFlags::COLOR_ATTACHMENT
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::TRANSFER_SRC)
+        // Drop unused TRANSFER_DST (nothing ever blits/copies into swapchain images; keeping
+        // usage minimal helps Wayland drivers pick compressed/direct-scanout modifiers).
+        let usage = (vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
             & caps.supported_usage_flags;
 
-        let info = vk::SwapchainCreateInfoKHR::default()
+        // With swapchain_maintenance1, query modes compatible with `present_mode` so VSync
+        // toggles can switch present modes at vkQueuePresentKHR without recreating the swapchain.
+        let compatible_modes =
+            if gpu.caps().swapchain_maintenance != crate::device::SwapchainMaintenance::None {
+                query_compatible_present_modes(gpu, present_mode, &modes)
+            } else {
+                Vec::new()
+            };
+        let mut modes_info =
+            vk::SwapchainPresentModesCreateInfoKHR::default().present_modes(&compatible_modes);
+
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(gpu.surface)
             .min_image_count(image_count)
             .image_format(format.format)
@@ -222,6 +237,9 @@ impl Swapchain {
             .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old);
+        if compatible_modes.len() > 1 {
+            info = info.push(&mut modes_info);
+        }
         // SAFETY: valid create info for this surface; `old` is a live swapchain of it or null.
         let raw = unsafe { gpu.swapchain_fn.create_swapchain(&info, None) }
             .ctx("vkCreateSwapchainKHR")?;
@@ -231,6 +249,7 @@ impl Swapchain {
             format: format.format,
             extent,
             present_mode,
+            compatible_modes,
             readable: usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
             images: Vec::new(),
             views: Vec::new(),
@@ -286,6 +305,65 @@ impl Swapchain {
         self.images.clear();
         self.raw = vk::SwapchainKHR::null();
     }
+}
+
+/// Queries present modes compatible with `present_mode` on this surface using
+/// `VK_KHR_get_surface_capabilities2` + `VK_KHR/EXT_surface_maintenance1`.
+fn query_compatible_present_modes(
+    gpu: &Gpu,
+    present_mode: vk::PresentModeKHR,
+    offered: &[vk::PresentModeKHR],
+) -> Vec<vk::PresentModeKHR> {
+    let Some(caps2_fn) = &gpu.instance.surface_caps2_fn else {
+        return Vec::new();
+    };
+    let mut mode_in = vk::SurfacePresentModeKHR::default().present_mode(present_mode);
+    let info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(gpu.surface)
+        .push(&mut mode_in);
+    let mut compat = vk::SurfacePresentModeCompatibilityKHR::default();
+    let mut caps2 = vk::SurfaceCapabilities2KHR::default().push(&mut compat);
+    // SAFETY: VK_KHR_get_surface_capabilities2 + surface_maintenance1 are enabled whenever
+    // swapchain_maintenance != None.
+    if unsafe { caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2) }
+        .is_err()
+        || compat.present_mode_count == 0
+    {
+        return Vec::new();
+    }
+    let mut list = vec![vk::PresentModeKHR::FIFO; compat.present_mode_count as usize];
+    let mut mode_in2 = vk::SurfacePresentModeKHR::default().present_mode(present_mode);
+    let info2 = vk::PhysicalDeviceSurfaceInfo2KHR::default()
+        .surface(gpu.surface)
+        .push(&mut mode_in2);
+    let mut compat2 = vk::SurfacePresentModeCompatibilityKHR::default().present_modes(&mut list);
+    let mut caps2_b = vk::SurfaceCapabilities2KHR::default().push(&mut compat2);
+    // SAFETY: `list` has `present_mode_count` elements; valid pointers for the call.
+    if unsafe {
+        caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info2, &mut caps2_b)
+    }
+    .is_err()
+    {
+        return Vec::new();
+    }
+    let count = compat2.present_mode_count as usize;
+    list.truncate(count);
+    // Restrict to core KHR present modes we actually use (drivers may also report
+    // extension-gated modes such as FIFO_LATEST_READY_KHR without the feature enabled).
+    list.retain(|m| {
+        offered.contains(m)
+            && matches!(
+                *m,
+                vk::PresentModeKHR::IMMEDIATE
+                    | vk::PresentModeKHR::MAILBOX
+                    | vk::PresentModeKHR::FIFO
+                    | vk::PresentModeKHR::FIFO_RELAXED
+            )
+    });
+    if !list.contains(&present_mode) {
+        list.push(present_mode);
+    }
+    list
 }
 
 /// The colour aspect of mip 0, layer 0: every swapchain image.

@@ -48,6 +48,75 @@ fn fade(color: u32, k: f32) -> u32 {
     alpha << 24 | color & 0x00FF_FFFF
 }
 
+/// Fast-path layout when no custom HUD module is enabled and the HUD editor is closed:
+/// computes only the vanilla interface part placements/hides (`HudParts`) without
+/// constructing a live `HudCtx` or running per-module `draw` callbacks.
+pub fn interface_parts(
+    profile: &Profile,
+    gate: &Gate<'_>,
+    px: f32,
+    utc_offset: i32,
+) -> ruthenium_ui::hud::HudParts {
+    let mut parts = ruthenium_ui::hud::HudParts {
+        px,
+        ..Default::default()
+    };
+    let names = crate::module::KeyNames::default();
+    let cx = HudCtx {
+        fps: None,
+        ping: None,
+        keys: Default::default(),
+        key_names: &names,
+        place: None,
+        zoom: None,
+        clock: None,
+        clock_locale: Default::default(),
+        joined: None,
+        playtime: None,
+        playtime_all: None,
+        server_icon: None,
+        trackpad: None,
+        effects: &[],
+        tick_rate: 20.0,
+        partial_tick: 0.0,
+        equipment: None,
+        cooldowns: &[],
+        kit: None,
+        toggles: None,
+        nourishment: None,
+        hits: None,
+        preview: false,
+        hud_parts: Default::default(),
+        utc_offset,
+        memory: None,
+        tps: None,
+        precise_ping: None,
+        packs: None,
+        local_packs: &[],
+    };
+    for (i, module) in MODULES.iter().enumerate() {
+        if !module.default_enabled() {
+            continue;
+        }
+        let state = profile.state(i);
+        let why = hidden(*module, state.enabled, gate);
+        let unmoved = state.placement == module.default_placement();
+        if matches!(why, None | Some(Hidden::HudHidden)) {
+            let p = state.placement;
+            let place = (!unmoved).then(|| PartPlace {
+                unit: p.anchor.unit(),
+                offset: p.offset,
+                scale: p.scale,
+            });
+            module.place_part(&cx, &state.values, place, &mut parts);
+        }
+        if why == Some(Hidden::Off) {
+            module.interface_hide_part(&mut parts);
+        }
+    }
+    parts
+}
+
 /// Lays the profile's modules out on `view` into `out`, each where its placement puts
 /// it, moved onto the screen if that is off it; `layout` is told where each came to
 /// stand. Outside the editor only modules that show ([`hidden`]) and have something to

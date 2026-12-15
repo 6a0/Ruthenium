@@ -349,7 +349,7 @@ mod tests {
 
         let mut player = base_entity(2, EntityType::Player);
         player.avatar = Some(dummy_avatar());
-        frame.entities.push(player);
+        std::sync::Arc::make_mut(&mut frame.entities).push(player);
 
         let mut out = Vec::new();
         let style = HitboxStyle::default();
@@ -366,7 +366,7 @@ mod tests {
         // Living mob also gets eye ring + look vector.
         let mut mob = base_entity(3, EntityType::Zombie);
         mob.mob = Some(dummy_mob());
-        frame.entities = vec![mob];
+        frame.entities = std::sync::Arc::new(vec![mob]);
         gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
         assert_eq!(out.len(), 17);
 
@@ -377,7 +377,7 @@ mod tests {
         let mut crystal = base_entity(5, EntityType::EndCrystal);
         crystal.size = [2.0, 2.0];
         crystal.eye_height = 0.0;
-        frame.entities = vec![item, crystal];
+        frame.entities = std::sync::Arc::new(vec![item, crystal]);
         gather(&frame, 1.0, [0.0; 3], 2.5, &style, &mut out);
         assert_eq!(out.len(), 24);
         assert!(out.iter().all(|l| l.abgr == 0xFFFF_FFFF));
@@ -385,7 +385,7 @@ mod tests {
         // Disabling eye_line and look_vector leaves 12 lines for a living entity too.
         let mut player = base_entity(2, EntityType::Player);
         player.avatar = Some(dummy_avatar());
-        frame.entities = vec![player];
+        frame.entities = std::sync::Arc::new(vec![player]);
         let box_only = HitboxStyle {
             eye_line: false,
             look_vector: false,
@@ -413,7 +413,7 @@ mod tests {
         e.old_rot = (170.0, 0.0);
         e.y_rot = -170.0;
         e.x_rot = 0.0;
-        frame.entities.push(e);
+        std::sync::Arc::make_mut(&mut frame.entities).push(e);
 
         let mut out = Vec::new();
         gather(
@@ -442,7 +442,7 @@ mod tests {
             e.old_position = [0.0; 3];
             e.position = [2.0, 0.0, 0.0];
             e.size = [1.0, 1.0];
-            frame.entities.push(e);
+            std::sync::Arc::make_mut(&mut frame.entities).push(e);
         }
         frame.tick_unfrozen.push(3);
         let mut out = Vec::new();
@@ -466,7 +466,7 @@ mod tests {
         e.old_position = [10.0, 64.0, -4.0];
         e.position = [12.0, 66.0, -2.0];
         e.size = [1.0, 2.0];
-        frame.entities.push(e);
+        std::sync::Arc::make_mut(&mut frame.entities).push(e);
 
         let mut out = Vec::new();
         gather(
@@ -512,7 +512,7 @@ mod tests {
             (9, EntityType::Zombie, style.colour),
         ];
         for &(id, kind, _) in &cases {
-            frame.entities.push(base_entity(id, kind));
+            std::sync::Arc::make_mut(&mut frame.entities).push(base_entity(id, kind));
         }
 
         let mut out = Vec::new();
@@ -536,7 +536,7 @@ mod tests {
         let mut flat = base_entity(44, EntityType::Interaction);
         flat.size = [1.0, 0.0];
         let other = base_entity(45, EntityType::EndCrystal);
-        frame.entities = vec![local.clone(), marker, flat, other];
+        frame.entities = std::sync::Arc::new(vec![local.clone(), marker, flat, other]);
 
         let mut out = Vec::new();
         gather(

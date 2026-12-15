@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         let flat_vert = interface(shaders::SKY_FLAT_VERT.words());
         let flat_outputs = Interface::located(&flat_vert.outputs);
-        assert_eq!(flat_outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+        assert_eq!(flat_outputs, vec![(0, &vec(4))]);
         let flat_frag = interface(shaders::SKY_FLAT_FRAG.words());
         assert_eq!(Interface::located(&flat_frag.inputs), flat_outputs);
         assert_eq!(Interface::located(&flat_frag.outputs), vec![(0, &vec(4))]);

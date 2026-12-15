@@ -130,12 +130,6 @@ impl PlaytimeBook {
         }
     }
 
-    fn totals(&mut self) -> &mut BTreeMap<String, u64> {
-        let path = self.path.as_deref();
-        self.totals
-            .get_or_insert_with(|| path.map(read).unwrap_or_default())
-    }
-
     /// A frame of session `session` on the server at `address` (as typed), which has
     /// been in its world for `played` (`None`: not yet). Writes what it added now and
     /// then; returns all the time on that server.
@@ -158,9 +152,12 @@ impl PlaytimeBook {
             self.save(played);
         }
         let c = self.current.as_ref()?;
-        let key = c.key.clone();
         let unsaved = played.saturating_sub(c.saved);
-        let total = self.totals().get(&key).copied().unwrap_or(0);
+        let path = self.path.as_deref();
+        let totals = self
+            .totals
+            .get_or_insert_with(|| path.map(read).unwrap_or_default());
+        let total = totals.get(c.key.as_str()).copied().unwrap_or(0);
         Some(Duration::from_secs(total) + unsaved)
     }
 

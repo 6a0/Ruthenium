@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -118,6 +118,8 @@ pub enum Mode {
 static MODE: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static SYSTEM: OnceLock<SystemFonts> = OnceLock::new();
 static UNIFONT: OnceLock<Font> = OnceLock::new();
+static UNIFONT_LOADER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static UNIFONT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Bumped when a fallback font arrives (see [`revision`]).
 static REVISION: AtomicU32 = AtomicU32::new(0);
 
@@ -139,6 +141,24 @@ impl Mode {
             1 => Mode::Unifont,
             _ => Mode::Off,
         }
+    }
+}
+
+/// Registers a lazy loader invoked once on the first character missed by both Nunito and
+/// system fallback fonts, avoiding ~5 MiB RSS and ~250 ms startup work when Unifont is
+/// never needed.
+pub fn set_unifont_loader(loader: impl Fn() + Send + Sync + 'static) {
+    let _ = UNIFONT_LOADER.set(Box::new(loader));
+}
+
+fn request_unifont() {
+    if UNIFONT.get().is_some() || mode() == Mode::Off {
+        return;
+    }
+    if !UNIFONT_REQUESTED.swap(true, Ordering::AcqRel)
+        && let Some(loader) = UNIFONT_LOADER.get()
+    {
+        loader();
     }
 }
 
@@ -249,7 +269,16 @@ impl super::Coverage for Chain {
 
 impl Chain {
     fn unifont_has(&self, c: char) -> bool {
-        !private_use(c) && self.unifont.is_some_and(|u| u.has(c))
+        if private_use(c) {
+            return false;
+        }
+        match self.unifont {
+            Some(u) => u.has(c),
+            None => {
+                request_unifont();
+                false
+            }
+        }
     }
 }
 

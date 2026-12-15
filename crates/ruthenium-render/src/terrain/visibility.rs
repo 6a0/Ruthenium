@@ -852,6 +852,22 @@ impl Graph {
                 {
                     continue;
                 }
+                let next = if d < NORTH {
+                    slot * count + to_y as u32
+                } else {
+                    let mut beside = self.columns[slot as usize].beside[d - 2];
+                    if beside == NO_COLUMN {
+                        beside = self.column(to[0], to[2]);
+                    }
+                    beside * count + to_y as u32
+                };
+                if self.visited(next) {
+                    // Already reached and open on all faces: adding another entry bit
+                    // cannot unlock any additional exit direction, so skip the raycast.
+                    if self.nodes[next as usize].connectivity == Connectivity::ALL {
+                        continue;
+                    }
+                }
                 if smart {
                     // A low corner can look straight into the floor of a
                     // ravine while the camera sees the section beyond it.
@@ -868,15 +884,6 @@ impl Graph {
                         continue;
                     }
                 }
-                let next = if d < NORTH {
-                    slot * count + to_y as u32
-                } else {
-                    let mut beside = self.columns[slot as usize].beside[d - 2];
-                    if beside == NO_COLUMN {
-                        beside = self.column(to[0], to[2]);
-                    }
-                    beside * count + to_y as u32
-                };
                 if self.visited(next) {
                     self.nodes[next as usize].sources |= 1 << d;
                 } else {
@@ -907,6 +914,7 @@ impl Visibility {
         let thread = std::thread::Builder::new()
             .name("visibility".into())
             .spawn(move || {
+                ruthenium_platform::lower_thread_priority();
                 let mut graph = Graph::new();
                 while let Ok(batch) = taken.recv() {
                     graph.take(batch);

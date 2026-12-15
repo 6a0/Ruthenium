@@ -1078,12 +1078,7 @@ impl BlockEntityRenderer {
             let from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
             let base = Affine::IDENTITY.translate(from);
             let age = e.age as f32 + partial;
-            let usable = |r: &Self, path: &str| {
-                r.textures
-                    .get(path)
-                    .copied()
-                    .filter(|t| textures.is_ready(*t))
-            };
+            let usable = |r: &Self, path: &str| r.mob_texture(path, textures);
             if let Some(name) = &e.name {
                 let top = [from[0], from[1] + e.size[1], from[2]];
                 self.add_name(e.id, name, top, away, (block, sky), axes);
@@ -1398,8 +1393,9 @@ impl BlockEntityRenderer {
                                 q.tint_index,
                                 pos,
                             );
+                            let q_pos = q.positions();
                             let (brightness, lights) = if use_ao {
-                                let face = Face::of(&q.positions, dir, collision_full);
+                                let face = Face::of(&q_pos, dir, collision_full);
                                 let lit = smooth::smooth(&face, dir, shade, cell);
                                 let ls = lit.light.map(|l| {
                                     let [b, s] = smooth::with_emission(l, q.light_emission);
@@ -1407,7 +1403,7 @@ impl BlockEntityRenderer {
                                 });
                                 (lit.grey.map(|g| f32::from(g) / 255.0), ls)
                             } else {
-                                let face = Face::of(&q.positions, dir, collision_full);
+                                let face = Face::of(&q_pos, dir, collision_full);
                                 let at = if face.cubic { STEPS[dir] } else { [0; 3] };
                                 let c = cell(at);
                                 let [b, s] = smooth::with_emission(
@@ -1423,10 +1419,10 @@ impl BlockEntityRenderer {
                                 Layer::Translucent => LIT_TRANSLUCENT,
                             };
                             self.lit_quads[bucket].push(LitQuad {
-                                corners: q.positions.map(|p| {
+                                corners: q_pos.map(|p| {
                                     [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]]
                                 }),
-                                uvs: q.uvs.map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
+                                uvs: q.uvs().map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
                                 colours: brightness.map(|b| shaded_tint(tint, b)),
                                 lights,
                                 texture: atlas_tex,
@@ -1539,6 +1535,7 @@ impl BlockEntityRenderer {
                     asset_id,
                     ..
                 } => {
+                    self.want_painting_atlas = true;
                     let Some(atlas_tex) = self.painting_atlas.filter(|t| textures.is_ready(*t))
                     else {
                         continue;
@@ -2046,8 +2043,7 @@ impl BlockEntityRenderer {
     ) {
         let model = Model::ArmorStand { small: s.small };
         if seen
-            && let Some(texture) =
-                (self.textures.get(ARMOR_STAND).copied()).filter(|t| textures.is_ready(*t))
+            && let Some(texture) = self.mob_texture(ARMOR_STAND, textures)
         {
             self.add_model(
                 model,
@@ -2245,8 +2241,8 @@ impl BlockEntityRenderer {
                     block_animated |= ruthenium_assets::anim_bit(usize::from(i));
                 }
                 let quad = ItemQuad {
-                    positions: q.positions,
-                    uvs: q.uvs.map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
+                    positions: q.positions(),
+                    uvs: q.uvs().map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
                     direction: q.direction,
                 };
                 (q.layer == Layer::Translucent, q.tint_index, quad)
@@ -3386,17 +3382,18 @@ pub(super) mod tests {
 
     #[test]
     fn a_falling_blocks_faces_are_shaded_by_their_own_direction_or_their_override() {
-        let quad = |direction: u8, shade_direction: Option<u8>| BakedQuad {
-            positions: [[0.0; 3]; 4],
-            uvs: [[0.0; 2]; 4],
-            direction,
-            tint_index: -1,
-            shade_direction,
-            light_emission: 0,
-            layer: Layer::Solid,
-            animated: false,
-            animated_sprite: None,
-            prebaked: Default::default(),
+        let quad = |direction: u8, shade_direction: Option<u8>| {
+            BakedQuad::new(
+                [[0.0; 3]; 4],
+                [[0.0; 2]; 4],
+                direction,
+                -1,
+                shade_direction,
+                0,
+                Layer::Solid,
+                false,
+                None,
+            )
         };
         // `CardinalLighting.DEFAULT` and `NETHER`, by `Direction`: down, up, north, south,
         // west, east.

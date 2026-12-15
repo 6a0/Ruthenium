@@ -349,12 +349,8 @@ impl Menu {
         renderer.set_container_screen(view.zip(pointer).map(|(v, p)| (v, (p.x, p.y))));
     }
 
-    /// Before the session's frame: where the pointer is, and whether it dragged. (And
-    /// the language stacks' names are read in, for an anvil's name box.)
+    /// Before the session's frame: where the pointer is, and whether it dragged.
     pub(super) fn container_game_frame(&mut self) {
-        if let (Some(s), Some(j)) = (&self.session, &mut self.joiner) {
-            s.set_language(j.server_lang());
-        }
         if !matches!(self.screen, Screen::Container) {
             return;
         }

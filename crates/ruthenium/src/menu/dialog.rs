@@ -884,6 +884,11 @@ impl Menu {
         renderer: &mut ruthenium_render::Renderer,
         pixel_size: (u32, u32),
     ) {
+        if !self.dialog_showing() && !self.book_showing() {
+            self.dialogs.queued.clear();
+            renderer.clear_dialog_layers();
+            return;
+        }
         if !self.dialog_showing() && self.book_showing() {
             let gui = ruthenium_ui::GuiScale::new(
                 pixel_size.0,

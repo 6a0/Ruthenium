@@ -339,7 +339,7 @@ fn block_models_bake_from_the_game() {
             (usize::from(q.direction), q.layer, q.tint_index),
             (d, Layer::Solid, -1)
         );
-        assert!(q.uvs.iter().all(|uv| inside(*uv, sprite("block/stone"))));
+        assert!(q.uvs().iter().all(|uv| inside(*uv, sprite("block/stone"))));
     }
     assert!(stone[0].ambient_occlusion);
 
@@ -366,7 +366,7 @@ fn block_models_bake_from_the_game() {
                 seed * 104_729,
             )[0]
             .culled(1)[0]
-                .uvs[0]
+                .uvs()[0]
                 .map(f32::to_bits)
         })
         .collect();
@@ -402,14 +402,14 @@ fn block_models_bake_from_the_game() {
     for d in [4, 5] {
         let q = &log[0].culled(d)[0];
         assert!(
-            q.uvs
+            q.uvs()
                 .iter()
                 .all(|uv| inside(*uv, sprite("block/oak_log_top")))
         );
     }
     assert!(
         log[0].culled(1)[0]
-            .uvs
+            .uvs()
             .iter()
             .all(|uv| inside(*uv, sprite("block/oak_log")))
     );
@@ -417,7 +417,7 @@ fn block_models_bake_from_the_game() {
     // A bottom slab: its top is half way up and culled with nothing.
     let slab = parts(state("minecraft:oak_slab", &[("type", "bottom")]), 0);
     assert_eq!(slab[0].unculled().len(), 1);
-    assert!(slab[0].unculled()[0].positions.iter().all(|p| p[1] == 0.5));
+    assert!(slab[0].unculled()[0].positions().iter().all(|p| p[1] == 0.5));
     assert_eq!(slab[0].unculled()[0].direction, 1);
 
     // A fence with two arms: the post and one part per arm.
@@ -433,7 +433,7 @@ fn block_models_bake_from_the_game() {
     let reach = |p: &ModelPart, axis: usize, to: f32| {
         p.all()
             .iter()
-            .any(|q| q.positions.iter().any(|v| v[axis] == to))
+            .any(|q| q.positions().iter().any(|v| v[axis] == to))
     };
     assert!(reach(fence[1], 2, 0.0) && !reach(fence[1], 0, 1.0));
     assert!(reach(fence[2], 0, 1.0) && !reach(fence[2], 2, 0.0));
@@ -461,7 +461,7 @@ fn block_models_bake_from_the_game() {
         for q in list.iter().flat_map(|p| p.all()) {
             translucent += usize::from(q.layer == Layer::Translucent);
             assert!(q.direction < 6);
-            for (p, uv) in q.positions.iter().zip(q.uvs) {
+            for (p, uv) in q.positions().iter().zip(q.uvs()) {
                 assert!(
                     p.iter().all(|c| (-1.0..=2.0).contains(c)),
                     "state {s}: {p:?}"

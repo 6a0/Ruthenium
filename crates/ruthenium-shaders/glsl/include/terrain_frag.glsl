@@ -151,9 +151,16 @@ const vec2 RGSS_OFFSETS[4] = vec2[](
 vec4 sample_four(vec2 uv, float level) {
 #ifdef TERRAIN_MERGED
     if (v_sprite != 0xFFFFFFFFu) {
-        vec4 sum = vec4(0.0);
         vec2 origin = merged_sprite_origin();
-        float half_mip = min(exp2(ceil(level)) * 0.5, 8.0);
+        // When `level > 3.0`, `ceil(level) >= 4`, so `half_mip == 8.0` and all four
+        // clamped RGSS taps collapse bit-identically onto `(origin + 8.0)`: 1 fetch vs 4.
+        if (level > 3.0) {
+            return textureLod(
+                sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
+                (origin + vec2(8.0)) * pc.atlas_texel, level);
+        }
+        vec4 sum = vec4(0.0);
+        float half_mip = pow2_u(uint(ceil(level))) * 0.5;
         for (int i = 0; i < 4; ++i) {
             vec2 local = fract((uv + RGSS_OFFSETS[i]) * (1.0 / 16.0)) * 16.0;
             vec2 coord = clamp(local, half_mip, 16.0 - half_mip);
@@ -261,29 +268,34 @@ vec4 sample_atlas(vec2 uv) {
 void main() {
 #ifdef TERRAIN_PLAIN
     vec4 color = sample_atlas(v_uv) * v_color;
-#else
-    // The fade, 0 to 1, and 2 more for every 255th the vertex's alpha is short of
-    // opaque: a quarter either way is far more than a triangle's interpolation is off.
-    float short_of_opaque = floor(v_color_fade.a * 0.5 + 0.25);
-    float fade = v_color_fade.a - 2.0 * short_of_opaque;
-    vec4 lit = vec4(v_color_fade.rgb, (255.0 - short_of_opaque) / 255.0);
-    vec4 color = sample_atlas(v_uv_fog.xy) * lit;
-    vec4 fog = pc.fog_color;
-    // A section that has just appeared comes out of the fog's colour, with the holes
-    // of its texels kept.
-    color = mix(fog * vec4(1.0, 1.0, 1.0, color.a), color, fade);
-#endif
 #ifdef ALPHA_CUTOUT
     if (color.a < ALPHA_CUTOUT) {
         discard;
     }
 #endif
-#ifndef TERRAIN_PLAIN
-    // The stronger of the place's fog and the fog at the edge of the view.
+#else
+    // The fade, 0 to 1, and 2 more for every 255th the vertex's alpha is short of
+    // opaque: a quarter either way is far more than a triangle's interpolation is off.
+    float short_of_opaque = floor(v_color_fade.a * 0.5 + 0.25);
+    float fade = v_color_fade.a - 2.0 * short_of_opaque;
+    float lit_a = (255.0 - short_of_opaque) * (1.0 / 255.0);
+    vec4 texel = sample_atlas(v_uv_fog.xy);
+    float alpha = texel.a * lit_a;
+#ifdef ALPHA_CUTOUT
+    if (alpha < ALPHA_CUTOUT) {
+        discard;
+    }
+#endif
+    vec4 fog = pc.fog_color;
+    // The stronger of the place's fog and the fog at the edge of the view, combined with
+    // section fade-in (`mix(mix(fog, rgb, fade), fog, f) == mix(fog, rgb, fade * (1 - f))`).
     float amount = max(
         fog_amount(v_uv_fog.z, pc.fog_environmental),
         fog_amount(v_uv_fog.w, pc.fog_render_distance));
-    color.rgb = mix(color.rgb, fog.rgb, amount * fog.a);
+    float keep = fade * (1.0 - amount * fog.a);
+    vec4 color = vec4(
+        mix(fog.rgb, texel.rgb * v_color_fade.rgb, keep),
+        alpha * mix(fog.a, 1.0, fade));
 #endif
     o_color = color;
 }

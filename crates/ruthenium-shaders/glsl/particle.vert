@@ -27,7 +27,7 @@ layout(push_constant) uniform Push {
     uint texture;
 } pc;
 
-layout(location = 0) out vec4 v_color;
+layout(location = 0) flat out vec4 v_color;
 layout(location = 1) out vec3 v_uv_fog;
 
 void main() {
@@ -38,11 +38,10 @@ void main() {
         return;
     }
     uint at = pc.first + uint(gl_InstanceIndex) * PARTICLE_WORDS;
-    // The corners as the game's quad has them: right bottom, right top, left top, left
-    // bottom; two triangles.
-    const vec2 corners[6] = vec2[](
-        vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0),
-        vec2(-1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, -1.0));
+    // Indexed 4-vertex quad matching the shared quad index buffer (0, 1, 2, 2, 3, 0):
+    // right bottom, right top, left top, left bottom.
+    const vec2 corners[4] = vec2[](
+        vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(-1.0, -1.0));
     vec2 corner = corners[gl_VertexIndex];
     float partial = pc.right_partial.w;
     // The size, colour and light go from the tick's start to its end in a straight line.

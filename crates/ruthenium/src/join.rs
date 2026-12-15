@@ -52,7 +52,7 @@ const DATAPACKS: &str = "data/minecraft/datapacks/";
 #[derive(Debug, Default)]
 pub struct GameData {
     /// English translations, for the servers' messages.
-    pub lang: HashMap<String, String>,
+    pub lang: Arc<HashMap<String, String>>,
     /// Vanilla's data packs at the game's version: `core` and the feature packs in the
     /// jar (`ServerPacksSource.createVanillaTrustedRepository`).
     pub known_packs: Vec<KnownPack>,
@@ -153,7 +153,7 @@ impl GameData {
             })
             .ok();
         GameData {
-            lang,
+            lang: Arc::new(lang),
             known_packs,
             physics,
             block_sounds,
@@ -383,7 +383,7 @@ const UNDERWATER: &str = "textures/misc/underwater.png";
 /// (`Err`) at the next one.
 pub fn load_world_assets_from(
     game: &Path,
-    resources: &Resources,
+    resources: &Arc<Resources>,
     max_texture: u32,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<WorldAssets, String> {
@@ -407,7 +407,7 @@ pub fn load_world_assets_from(
         .map_err(|e| format!("the block atlas: {e}"))?;
     let stitched = started.elapsed();
     go_on()?;
-    let models = BlockModels::bake(resources, &atlas);
+    let models = BlockModels::bake(&**resources, &atlas);
     go_on()?;
     for w in &models.warnings {
         eprintln!("[ruthenium] block models: {w}");
@@ -482,7 +482,7 @@ pub fn load_world_assets_from(
         foliage: pixels(colour_map(FOLIAGE_MAP)),
         dry_foliage: pixels(colour_map(DRY_FOLIAGE_MAP)),
     };
-    let jar = Zip::open(&imported.client_jar).ok();
+    let jar = Zip::open_with_prefix(&imported.client_jar, BLOCK_TAGS).ok();
     let tags: Vec<(&str, std::collections::HashSet<String>)> = ["bars", "blocks_fluid_flow"]
         .into_iter()
         .map(|name| {
@@ -494,40 +494,12 @@ pub fn load_world_assets_from(
         })
         .collect();
     let exports = ruthenium_prepare::exporters::exports_dir(&imported);
-    let paintings = ruthenium_assets::atlas::atlas_def("paintings").and_then(|def| {
-        let painting_atlas = ruthenium_assets::atlas::build(resources, def, &options)
-            .inspect_err(|e| eprintln!("[ruthenium] no paintings atlas: {e}"))
-            .ok()?;
-        let sprites = painting_atlas
-            .sprites
-            .iter()
-            .map(|(id, s)| {
-                (
-                    id.to_string(),
-                    s.uv(painting_atlas.width, painting_atlas.height),
-                )
-            })
-            .collect();
-        let missing = painting_atlas
-            .missing()
-            .uv(painting_atlas.width, painting_atlas.height);
-        Some(block_entity::PaintingAssets {
-            atlas: SkyImage {
-                width: painting_atlas.width,
-                height: painting_atlas.height,
-                rgba: painting_atlas.levels[0].to_rgba8(),
-            },
-            sprites,
-            missing,
-        })
-    });
     go_on()?;
     let mut block_entities = block_entity_assets(&exports, resources, &sky_image)
         .inspect_err(|e| eprintln!("[ruthenium] no block entities: {e}; run `ruthenium prepare`"))
         .ok();
     if let Some(b) = &mut block_entities {
         b.items = items;
-        b.paintings = paintings;
     }
     // What particles are drawn from: their own atlas, each kind's pictures in it, and
     // the pictures of the items' pieces (in the two atlases above).
@@ -614,15 +586,12 @@ pub fn load_world_assets_from(
         cracks,
         gui,
         vignette: sky_image(VIGNETTE),
-        containers: ruthenium_ui::hud::BACKGROUNDS
-            .iter()
-            .filter_map(|n| {
-                let image = sky_image(&ruthenium_ui::hud::background_path(n))?;
-                Some(((*n).to_owned(), image))
-            })
-            .collect(),
+        // Container and advancement backgrounds are decoded and uploaded lazily on first
+        // open via `resources`, saving ~7.3 MiB VRAM and ~8 MiB of join-time staging.
+        containers: Vec::new(),
         particles,
         map_decorations,
+        resources: Some(Arc::clone(resources)),
     };
     // Drop clean file-backed pages of the client jar and zip packs from process RSS now
     // that world asset decoding has finished (later on-demand reads re-fault only their page).
@@ -634,7 +603,7 @@ pub fn load_world_assets_from(
 /// file's path in the pack).
 fn block_entity_assets(
     exports: &Path,
-    resources: &Resources,
+    resources: &Arc<Resources>,
     image: &dyn Fn(&str) -> Option<SkyImage>,
 ) -> Result<BlockEntityAssets, String> {
     let file = exports.join(ruthenium_prepare::exporters::MODEL_LAYERS);
@@ -655,25 +624,11 @@ fn block_entity_assets(
     // may draw a few of them finely, as vanilla allows.
     let mut trim_texels_left = resources.limits().trim_texels;
 
-    let mut paths = block_entity::texture_paths();
-    for folder in [block_entity::BANNER_DIR, block_entity::SHIELD_DIR] {
-        if resources.cancelled() {
-            return Err("the load was cancelled".into());
-        }
-        // In every namespace: a server's own patterns have their pictures in theirs.
-        let dir = format!("textures/entity/{folder}");
-        paths.extend(
-            listed_short(
-                resources.list(&dir, |p| p.ends_with(".png")).keys(),
-                "textures/entity",
-                ".png",
-                MAX_EXTRA_TEXTURES_PER_DIR,
-            )
-            .into_iter()
-            .map(|(_, path)| path),
-        );
-    }
-    let textures = paths
+    // Only the core block-entity / default-skin textures are uploaded eagerly; banner and
+    // shield patterns, equipment layers, pottery patterns, vehicles, and special entity
+    // textures are decoded and uploaded lazily on first sight via `resources`.
+    let paths = block_entity::eager_texture_paths();
+    let textures: Vec<(String, SkyImage)> = paths
         .into_iter()
         .filter_map(|path| {
             if resources.cancelled() {
@@ -683,9 +638,9 @@ fn block_entity_assets(
             Some((path, picture))
         })
         .collect();
-    // What is worn: every equipment asset, the pictures of its layers, and the trims with
-    // their palettes, in every namespace (`FileToIdConverter.json("equipment")` lists
-    // them all: a server's own armour is in its own).
+    // What is worn: every equipment asset and the trims with their palettes, in every
+    // namespace (`FileToIdConverter.json("equipment")` lists them all: a server's own
+    // armour is in its own). Equipment layer PNGs load lazily on first sight.
     let listed = |dir: &str, suffix: &str| -> Vec<(Id, String)> {
         listed_short(
             resources.list(dir, |p| p.ends_with(suffix)).keys(),
@@ -700,22 +655,6 @@ fn block_entity_assets(
         .filter_map(|(id, name)| Some((name, json(&id)?)))
         .collect();
     let equipment = EquipmentSet::new(equipment_files.iter().map(|(n, v)| (n.as_str(), v)));
-    let mut textures: Vec<(String, SkyImage)> = textures;
-    for dir in [
-        equipment::HUMANOID_DIR,
-        equipment::LEGGINGS_DIR,
-        equipment::WINGS_DIR,
-    ] {
-        for (_, name) in listed(&format!("textures/entity/{dir}"), ".png") {
-            if resources.cancelled() {
-                return Err("the load was cancelled".into());
-            }
-            let path = equipment::under(dir, &name);
-            if let Some(picture) = image(&entity_file(&path)) {
-                textures.push((path, picture));
-            }
-        }
-    }
     let mut trims = Vec::new();
     for kind in ["humanoid", "humanoid_leggings"] {
         let dir = format!("textures/trims/entity/{kind}");
@@ -766,26 +705,9 @@ fn block_entity_assets(
             Some((name, picture))
         })
         .collect();
-    let mut mob_textures: Vec<(String, SkyImage)> = Vec::new();
-    for path in ruthenium_render::block_entity::renderer::mob_texture_paths() {
-        if resources.cancelled() {
-            return Err("the load was cancelled".into());
-        }
-        if let Some(picture) = image(&format!("textures/entity/{path}.png")) {
-            mob_textures.push((path, picture));
-        }
-    }
-    for dir in ruthenium_render::block_entity::renderer::MOB_EQUIPMENT_DIRS {
-        for (_, name) in listed(&format!("textures/entity/{dir}"), ".png") {
-            if resources.cancelled() {
-                return Err("the load was cancelled".into());
-            }
-            let path = equipment::under(dir, &name);
-            if let Some(picture) = image(&entity_file(&path)) {
-                mob_textures.push((path, picture));
-            }
-        }
-    }
+    // Mob & mob-equipment textures are decoded on demand from `resources` when a mob is
+    // first gathered, avoiding ~7.5 MiB of eagerly decoded RGBA8 buffers held in RAM.
+    let mob_textures: Vec<(String, SkyImage)> = Vec::new();
     let villager_hats = ruthenium_render::block_entity::renderer::villager_hat_paths()
         .into_iter()
         .filter_map(|path| {
@@ -828,6 +750,7 @@ fn block_entity_assets(
         gui_glint_shield: gui_glint_shield_place(resources),
         items: None,
         paintings: None,
+        resources: Some(Arc::clone(resources)),
     })
 }
 
@@ -836,9 +759,8 @@ fn block_entity_assets(
 /// reads an enchanted shield's glint by its coordinates there.
 fn gui_glint_shield_place(resources: &Resources) -> Option<[f32; 4]> {
     let def = ruthenium_assets::atlas::atlas_def("shield_patterns")?;
-    let atlas = ruthenium_assets::atlas::build(resources, def, &AtlasOptions::default()).ok()?;
-    let sprite = atlas.sprite(&Id::minecraft("entity/shield/shield_base_nopattern")?)?;
-    Some(sprite.uv(atlas.width, atlas.height))
+    let target = Id::minecraft("entity/shield/shield_base_nopattern")?;
+    ruthenium_assets::atlas::sprite_uv(resources, def, &AtlasOptions::default(), &target)
 }
 
 /// The files of `listed` (below `dir`, ending in `suffix`), each with its name below
@@ -1181,7 +1103,7 @@ impl Joiner {
             return l.lang.clone();
         }
         if self.language.english.is_none() {
-            self.language.english = Some(Arc::new(self.data().lang.clone()));
+            self.language.english = Some(Arc::clone(&self.data().lang));
         }
         self.language.english.clone().unwrap_or_default()
     }

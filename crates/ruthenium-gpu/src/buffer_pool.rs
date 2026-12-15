@@ -208,6 +208,31 @@ impl BufferPool {
         self.ranges.alloc(size, align)
     }
 
+    /// Like [`Self::alloc`], trying `preferred_page` first for spatial page affinity.
+    pub fn alloc_preferred(
+        &mut self,
+        preferred_page: u32,
+        size: u64,
+        align: u64,
+    ) -> Result<RangeHandle, PoolError> {
+        self.ranges.alloc_preferred(preferred_page, size, align)
+    }
+
+    /// Configures a wall-clock idle threshold for releasing empty pages.
+    pub fn set_release_after_time(&mut self, dur: Option<std::time::Duration>) {
+        self.ranges.set_release_after_time(dur);
+    }
+
+    /// Configures a minimum largest contiguous free interval before growing a new page.
+    pub fn set_min_largest_free(&mut self, bytes: u64) {
+        self.ranges.set_min_largest_free(bytes);
+    }
+
+    /// Highest-indexed sparse tail page eligible for gradual evacuation.
+    pub fn sparse_tail_page(&self, max_live_bytes: u64) -> Option<u32> {
+        self.ranges.sparse_tail_page(max_live_bytes)
+    }
+
     /// Where the range of a handle is. `None` once the range was retired: a stale handle
     /// is gone, and never names the range that took its place.
     pub fn resolve(&self, handle: RangeHandle) -> Option<PooledBuffer> {

@@ -668,6 +668,28 @@ impl Node {
             }
         }
     }
+
+    fn uses_local_time(&self) -> bool {
+        match self {
+            Node::Empty | Node::Model { .. } | Node::Special { .. } => false,
+            Node::Composite(nodes) => nodes.iter().any(Node::uses_local_time),
+            Node::Condition {
+                on_true, on_false, ..
+            } => on_true.uses_local_time() || on_false.uses_local_time(),
+            Node::Select {
+                property,
+                cases,
+                fallback,
+            } => {
+                matches!(property, Select::LocalTime { .. })
+                    || cases.iter().any(|(_, n)| n.uses_local_time())
+                    || fallback.uses_local_time()
+            }
+            Node::Range {
+                entries, fallback, ..
+            } => entries.iter().any(|(_, n)| n.uses_local_time()) || fallback.uses_local_time(),
+        }
+    }
 }
 
 /// Every item definition and the models they draw.
@@ -1025,8 +1047,8 @@ impl<'a> Baker<'a> {
                 (
                     (in_blocks, q.layer == Layer::Translucent, q.tint_index),
                     ItemQuad {
-                        positions: q.positions,
-                        uvs: q.uvs.map(|uv| [uv[0] / size[0], uv[1] / size[1]]),
+                        positions: q.positions(),
+                        uvs: q.uvs().map(|uv| [uv[0] / size[0], uv[1] / size[1]]),
                         direction: q.direction,
                     },
                 )
@@ -2123,6 +2145,13 @@ impl ItemModels {
             };
             node.resolve(held, &mut left, each);
         }
+    }
+
+    /// Whether the item definition `id` depends on wall-clock `local_time`.
+    pub fn uses_local_time(&self, id: &str) -> bool {
+        self.definitions
+            .get(id)
+            .is_some_and(Node::uses_local_time)
     }
 
     pub fn mesh(&self, index: u32) -> Option<&ItemMesh> {

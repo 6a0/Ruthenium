@@ -35,9 +35,9 @@ use crate::{Error, VkContext};
 
 /// Descriptor set index of the steps' own set in the shared pipeline layout.
 pub const CULL_SET: u32 = 2;
-/// Bytes of the steps' push constants (`cull.glsl`'s block).
-pub const CULL_PUSH_BYTES: usize = 28;
-/// Vertices of one box (`cull_box.vert`): twelve triangles.
+/// Bytes of the steps' push constants (`cull.glsl`'s block: mat4 VP + vec3 camera_offset + 5 u32s).
+pub const CULL_PUSH_BYTES: usize = 96;
+/// Indices of one box (`cull_box.vert` with 8-vertex indexed cube): twelve triangles.
 pub const CULL_BOX_VERTICES: u32 = 36;
 /// Vertices that write one draw command's result (`cull_write.vert`): one point
 /// (drawn with `rasterizerDiscardEnable = VK_TRUE` in an attachment-less pass).

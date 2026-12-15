@@ -431,9 +431,9 @@ impl MergeScratch {
         sides: &mut Vec<u8>,
     ) -> bool {
         let quad_count = translucent.len() / QUAD_BYTES;
-        // Only merge genuinely large flat water surfaces (e.g., oceans/lakes/wide rivers)
-        // so small puddles stay on the lean unmerged pipeline without pipeline switching.
-        if quad_count < 64 || sides.len() != quad_count {
+        // Merged and unmerged translucent sections share one unified pipeline, so even
+        // small flat water surfaces (4+ quads) benefit from merging.
+        if quad_count < 4 || sides.len() != quad_count {
             return false;
         }
         self.entries.clear();
@@ -527,7 +527,7 @@ impl MergeScratch {
             start = end;
         }
 
-        if self.water_sides.len() * 8 > quad_count {
+        if self.water_sides.len() * 2 > quad_count {
             return false;
         }
         translucent.clear();

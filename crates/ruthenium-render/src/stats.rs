@@ -5,25 +5,42 @@
 //! "0.1% low" = 1000 / P99.9 frame time. Times are binned in buckets 1% wide (log scale) from
 //! 1 µs to 10 s, so a reported percentile is within 0.5% of the true sample.
 
-const MIN_NS: f64 = 1_000.0;
-const RATIO: f64 = 1.01;
-/// ln(10 s / 1 µs) / ln(1.01) ≈ 1620, plus the under- and overflow buckets.
-const BUCKETS: usize = 1624;
+/// Bit-bucketed HDR log histogram: 128 linear sub-buckets per power-of-2 octave from
+/// `1024 ns` (`2^10`) to `10 s` (`~2^33.22`), so maximum half-bucket error is `<= 0.39%`
+/// (tighter than the previous 0.5% `1.01^b` bins) with zero floating-point `ln()` calls.
+const MIN_EXP: u32 = 10;
+const SUB_BITS: u32 = 7;
+const SUB_COUNT: usize = 1 << SUB_BITS;
+const MAX_NS: u64 = 10_000_000_000;
+/// `1` underflow bucket (`< 1024 ns`), `24 * 128` octave buckets (`2^10 .. 2^34`), plus
+/// `1` overflow bucket (`>= 10 s`).
+const BUCKETS: usize = 1 + 24 * SUB_COUNT + 1;
 
+#[inline]
 fn bucket(ns: u64) -> usize {
-    let ns = ns as f64;
-    if ns < MIN_NS {
+    if ns < (1u64 << MIN_EXP) {
         return 0;
     }
-    (1 + ((ns / MIN_NS).ln() / RATIO.ln()) as usize).min(BUCKETS - 1)
+    if ns >= MAX_NS {
+        return BUCKETS - 1;
+    }
+    let exp = 63 - ns.leading_zeros();
+    let mant = ((ns >> (exp - SUB_BITS)) & ((SUB_COUNT - 1) as u64)) as usize;
+    1 + ((exp - MIN_EXP) as usize) * SUB_COUNT + mant
 }
 
-/// Representative value of a bucket: its geometric middle.
+/// Representative value of a bucket: its arithmetic midpoint.
 fn bucket_ns(b: usize) -> f64 {
     if b == 0 {
-        MIN_NS / 2.0
+        (1u64 << (MIN_EXP - 1)) as f64
+    } else if b >= BUCKETS - 1 {
+        MAX_NS as f64
     } else {
-        MIN_NS * RATIO.powf(b as f64 - 0.5)
+        let idx = b - 1;
+        let exp = MIN_EXP + (idx >> SUB_BITS) as u32;
+        let mant = idx & (SUB_COUNT - 1);
+        let step = (1u64 << (exp - SUB_BITS)) as f64;
+        ((SUB_COUNT + mant) as f64 + 0.5) * step
     }
 }
 

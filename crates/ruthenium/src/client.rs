@@ -1828,6 +1828,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         if let Some(size) = resized.take() {
             renderer.frames_mut().resize(size);
+            refresh_hz = window.refresh_rate();
             if resize_asked && !screenshot_requested {
                 // The frame about to be drawn is the first at the new size.
                 renderer.request_screenshot();
@@ -1881,7 +1882,10 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let wanted = menu.settings();
         if *wanted != applied {
             if wanted.vsync != applied.vsync {
-                renderer.frames_mut().set_policy(policy(wanted.vsync));
+                let p = policy(wanted.vsync);
+                renderer.frames_mut().set_policy(p);
+                let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(p));
+                renderer.frames_mut().set_frames_ahead_hint(ahead);
             }
             if wanted.max_fps != applied.max_fps {
                 period = cap(wanted).map(|f| Duration::from_secs_f64(1.0 / f));
@@ -1924,6 +1928,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 PresentPolicy::NoVSync => PresentPolicy::VSync,
             };
             renderer.frames_mut().set_policy(next);
+            let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(next));
+            renderer.frames_mut().set_frames_ahead_hint(ahead);
             eprintln!("[ruthenium] {next:?}");
         }
         if opts.exercise_minimize {
@@ -2282,8 +2288,6 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             cpu.clear();
             gpu_times.clear();
             last_report = now;
-            // The window may have moved to another display.
-            refresh_hz = window.refresh_rate();
         }
         if occluded {
             // Covered by other windows: keep presenting (so the compositor can tell us when
@@ -2449,6 +2453,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             startup,
             counters,
             memory: renderer.gpu().memory_report(),
+            frame_data_peak_bytes: renderer.frame_data_peak_bytes(),
             textures: renderer.texture_stats(),
             pipeline_cache: renderer.pipeline_cache(),
         });

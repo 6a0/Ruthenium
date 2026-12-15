@@ -228,9 +228,19 @@ impl BlockEntityRenderer {
             },
             Kind::Skull { skull, .. } => {
                 let i = SKULLS.iter().position(|s| *s == skull).unwrap_or(0);
-                (CUTOUT_FACES, self.skulls[i])
+                match self.skulls[i] {
+                    Some((id, opaque)) => (
+                        if opaque && skull != Skull::Player {
+                            SOLID
+                        } else {
+                            CUTOUT_FACES
+                        },
+                        Some(id),
+                    ),
+                    None => (CUTOUT_FACES, None),
+                }
             }
-            Kind::Banner { .. } => (SOLID, self.textures.get("banner/banner_base").copied()),
+            Kind::Banner { .. } => (SOLID, self.mob_texture("banner/banner_base", textures)),
             Kind::Sign { .. } | Kind::EnchantingTable => return,
         };
         let usable = |t: Option<TextureId>| t.filter(|t| textures.is_ready(*t));
@@ -239,7 +249,8 @@ impl BlockEntityRenderer {
         };
         // A banner's flag has its dye's colour over it (its base pattern).
         let ground = match kind {
-            Kind::Banner { dye, .. } => usable(self.textures.get("banner/base").copied())
+            Kind::Banner { dye, .. } => self
+                .mob_texture("banner/base", textures)
                 .map(|t| (t, record_colour(DYE_COLOURS[usize::from(dye)]))),
             _ => None,
         };

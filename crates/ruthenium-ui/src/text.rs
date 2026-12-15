@@ -21,7 +21,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -165,8 +165,10 @@ pub struct Line {
 /// lines are those of one [`Fonts`].
 #[derive(Debug, Default)]
 pub struct LineCache {
-    /// This frame's lines and the last frame's, by the hash of their text and style.
-    frames: RefCell<[HashMap<u64, Kept>; 2]>,
+    /// Cached lines by FNV-1a hash of their text and style, stamped with the last frame
+    /// that read them so hits are a single lookup + integer write (no map removal/insert).
+    entries: RefCell<HashMap<u64, Kept>>,
+    frame: Cell<u64>,
     revision: Cell<u32>,
 }
 
@@ -176,6 +178,18 @@ struct Kept {
     text: Box<str>,
     style: (u32, u16, u32),
     line: Arc<Line>,
+    last_frame: u64,
+}
+
+#[inline]
+fn line_hash(text: &str, style: (u32, u16, u32)) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in text.as_bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let s = (u64::from(style.0) << 32) | (u64::from(style.1) << 16) ^ u64::from(style.2);
+    h = (h ^ s).wrapping_mul(0x0000_0100_0000_01b3);
+    h ^ (h >> 33)
 }
 
 impl LineCache {
@@ -186,47 +200,52 @@ impl LineCache {
     /// `text` as [`Fonts::shape`] shapes it in `style`: shaped now only if it was not in
     /// this frame or the last.
     pub fn shape(&self, fonts: &Fonts, text: &str, style: TextStyle) -> Arc<Line> {
-        let mut frames = self.frames.borrow_mut();
-        let [now, last] = &mut *frames;
+        let mut entries = self.entries.borrow_mut();
         let revision = fallback::revision();
         if self.revision.replace(revision) != revision {
-            now.clear();
-            last.clear();
+            entries.clear();
         }
         let style_bits = (
             style.size.to_bits(),
             style.weight.0,
             style.tracking.to_bits(),
         );
-        let mut hasher = std::hash::DefaultHasher::new();
-        (text, style_bits).hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = line_hash(text, style_bits);
+        let frame = self.frame.get();
         // (Two lines of one hash take each other's place: shaped again, never mixed up.)
-        let same = |k: &Kept| *k.text == *text && k.style == style_bits;
-        if let Some(k) = now.get(&hash).filter(|k| same(k)) {
+        if let Some(k) = entries.get_mut(&hash)
+            && *k.text == *text
+            && k.style == style_bits
+        {
+            k.last_frame = frame;
             return k.line.clone();
         }
-        let kept = last.remove(&hash).filter(same).unwrap_or_else(|| Kept {
-            text: text.into(),
-            style: style_bits,
-            line: Arc::new(fonts.shape(text, style)),
-        });
-        let line = kept.line.clone();
-        now.insert(hash, kept);
+        let line = Arc::new(fonts.shape(text, style));
+        entries.insert(
+            hash,
+            Kept {
+                text: text.into(),
+                style: style_bits,
+                line: line.clone(),
+                last_frame: frame,
+            },
+        );
         line
     }
 
     /// The frame is over: the lines it did not ask for are forgotten.
     pub fn end_frame(&self) {
-        let mut frames = self.frames.borrow_mut();
-        let [now, last] = &mut *frames;
-        std::mem::swap(now, last);
-        now.clear();
+        let frame = self.frame.get();
+        let mut entries = self.entries.borrow_mut();
+        if !entries.is_empty() {
+            entries.retain(|_, k| k.last_frame == frame);
+        }
+        self.frame.set(frame.wrapping_add(1));
     }
 
     /// How many lines are kept.
     pub fn len(&self) -> usize {
-        self.frames.borrow().iter().map(HashMap::len).sum()
+        self.entries.borrow().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -919,6 +938,16 @@ impl std::fmt::Debug for GlyphAtlas {
     }
 }
 
+/// One newly packed glyph's RGBA8 rectangle for incremental GPU texture updates.
+#[derive(Debug, Clone)]
+pub struct GlyphPatch {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Glyphs' fields, rendered (on any thread) to be put in an atlas.
 pub struct Rendered(Vec<((FaceId, u16), Option<Field>)>);
 
@@ -1029,6 +1058,107 @@ impl GlyphAtlas {
             .filter(|k| !self.glyphs.contains_key(k))
             .collect();
         self.insert(Rendered::new(fonts, &todo))
+    }
+
+    /// Releases the CPU-side RGBA8 pixel buffer once the atlas has been uploaded to the
+    /// GPU (saving 4–16 MiB RSS). Incremental additions use [`Self::insert_patches`] to
+    /// upload only newly packed glyph rectangles.
+    pub fn drop_pixels(&mut self) {
+        self.pixels = Vec::new();
+    }
+
+    /// All glyph keys currently known to the atlas (for full re-render on atlas growth).
+    pub fn keys(&self) -> Vec<(FaceId, u16)> {
+        self.glyphs.keys().copied().collect()
+    }
+
+    /// Maximum atlas side in texels.
+    pub fn max_size(&self) -> u32 {
+        self.max
+    }
+
+    /// Packs newly rendered glyphs into the current atlas size without touching `self.pixels`,
+    /// returning per-glyph RGBA8 rectangles for incremental GPU upload. Returns `Err(all_keys)`
+    /// if the current atlas size cannot fit a glyph and may still grow (`self.size < self.max`),
+    /// so the caller can render a doubled atlas off-thread.
+    pub fn insert_patches(
+        &mut self,
+        rendered: Rendered,
+    ) -> Result<Vec<GlyphPatch>, Vec<(FaceId, u16)>> {
+        let mut fields: Vec<((FaceId, u16), Option<Field>)> = rendered
+            .0
+            .into_iter()
+            .filter(|(k, _)| !self.glyphs.contains_key(k))
+            .collect();
+        fields.sort_by(|a, b| {
+            let h = |f: &Option<Field>| f.as_ref().map_or(0, |f| f.h);
+            h(&b.1).cmp(&h(&a.1)).then(a.0.cmp(&b.0))
+        });
+        // Dry-run shelf packing first so a needed grow leaves `self` untouched.
+        let (mut sx, mut sy, mut sh) = (self.shelf_x, self.shelf_y, self.shelf_h);
+        let mut placements: Vec<Option<(u32, u32)>> = Vec::with_capacity(fields.len());
+        for (_, field) in &fields {
+            let Some(f) = field else {
+                placements.push(None);
+                continue;
+            };
+            let (mut x, mut y, mut shelf) = (sx, sy, sh);
+            if x + f.w > self.size {
+                y += shelf + 1;
+                x = 0;
+                shelf = 0;
+            }
+            if y + f.h <= self.size && f.w <= self.size {
+                sx = x + f.w + 1;
+                sy = y;
+                sh = shelf.max(f.h);
+                placements.push(Some((x, y)));
+            } else if self.size < self.max {
+                let mut all: Vec<(FaceId, u16)> = self.glyphs.keys().copied().collect();
+                all.extend(fields.into_iter().map(|(k, _)| k));
+                return Err(all);
+            } else {
+                if !self.full {
+                    eprintln!("[ui] the glyph atlas is full; some text is left out");
+                    self.full = true;
+                }
+                placements.push(None);
+            }
+        }
+        self.shelf_x = sx;
+        self.shelf_y = sy;
+        self.shelf_h = sh;
+        let mut patches = Vec::new();
+        for ((key, field), pos) in fields.into_iter().zip(placements) {
+            match (field, pos) {
+                (Some(f), Some((ax, ay))) => {
+                    let mut rgba = Vec::with_capacity((f.w * f.h * 4) as usize);
+                    for p in &f.texels {
+                        rgba.extend_from_slice(p);
+                        rgba.push(255);
+                    }
+                    self.glyphs.insert(
+                        key,
+                        Some(Placed {
+                            at: [ax, ay],
+                            size: [f.w, f.h],
+                            plane: f.plane,
+                        }),
+                    );
+                    patches.push(GlyphPatch {
+                        x: ax,
+                        y: ay,
+                        w: f.w,
+                        h: f.h,
+                        rgba,
+                    });
+                }
+                _ => {
+                    self.glyphs.insert(key, None);
+                }
+            }
+        }
+        Ok(patches)
     }
 
     /// Puts rendered glyphs in, tallest first, growing the atlas when they don't fit.

@@ -178,6 +178,9 @@ pub(crate) struct Tracker<M> {
     shown_count: usize,
     /// Sections whose `dirty` is set and that are reached: the ones waiting for a job.
     dirty_count: usize,
+    /// Candidate keys that may be dirty (compact list so `rebuild_heap` avoids scanning
+    /// all ~15,000 loaded sections on every 16-block camera crossing).
+    dirty_keys: Vec<SectionKey>,
     /// Sections that are reached.
     reached: usize,
     /// With cave culling: the block states, to know air by.
@@ -233,6 +236,7 @@ impl<M> Tracker<M> {
             cull: Vec::new(),
             shown_count: 0,
             dirty_count: 0,
+            dirty_keys: Vec::new(),
             reached: 0,
             table,
             events: Vec::new(),
@@ -345,6 +349,12 @@ impl<M> Tracker<M> {
     }
 
     /// The mesh drawn for a section, if it has one.
+    pub fn mesh(&self, key: SectionKey) -> Option<&M> {
+        let index = self.sections.get(&key)?.mesh?;
+        Some(&self.meshes[index as usize].mesh)
+    }
+
+    /// The mesh drawn for a section, if it has one.
     pub fn mesh_mut(&mut self, key: SectionKey) -> Option<&mut M> {
         let index = self.sections.get(&key)?.mesh?;
         self.revision = self.revision.wrapping_add(1);
@@ -354,6 +364,11 @@ impl<M> Tracker<M> {
     /// Every mesh there is, drawn or not.
     pub fn all_meshes(&self) -> impl Iterator<Item = &M> + '_ {
         self.meshes.iter().map(|s| &s.mesh)
+    }
+
+    /// Finds the key of the first mesh matching `pred` without mutating the tracker.
+    pub fn find_mesh_key(&self, pred: impl Fn(&M) -> bool) -> Option<SectionKey> {
+        self.meshes.iter().find(|s| pred(&s.mesh)).map(|s| s.key)
     }
 
     /// Evicts unreachable (hidden) meshes furthest from `camera` until at least
@@ -440,6 +455,7 @@ impl<M> Tracker<M> {
                         // Only now does its change wait to be shown.
                         e.since = Some(self.now);
                         self.dirty_count += 1;
+                        self.dirty_keys.push(*key);
                         if !e.meshing
                             && !e.in_queue
                             && let Some(camera) = self.sorted_for
@@ -555,6 +571,7 @@ impl<M> Tracker<M> {
         let e = self.sections.get_mut(&key).expect("just made");
         if e.dirty == 0 && e.reached {
             self.dirty_count += 1;
+            self.dirty_keys.push(key);
             if !e.meshing
                 && !e.in_queue
                 && let Some(camera) = self.sorted_for
@@ -587,6 +604,7 @@ impl<M> Tracker<M> {
         self.shown_count = 0;
         self.revision = self.revision.wrapping_add(1);
         self.dirty_count = 0;
+        self.dirty_keys.clear();
         self.reached = 0;
         // The graph is told of the level anew before anything else of it.
         self.announced = None;
@@ -786,15 +804,40 @@ impl<M> Tracker<M> {
     }
 
     fn rebuild_heap(&mut self, camera: SectionKey) {
+        self.heap.clear();
+        if self.dirty_count == 0 {
+            self.dirty_keys.clear();
+            self.sorted_for = Some(camera);
+            return;
+        }
         let mut items = Vec::with_capacity(self.dirty_count);
-        for (&key, e) in &mut self.sections {
-            if e.dirty != 0 && !e.meshing && e.reached {
-                e.in_queue = true;
-                items.push(Reverse((distance(key, camera), key)));
+        // Clear `in_queue` on previously queued entries (typically tiny) and scan only
+        // `dirty_keys` rather than all ~15,000 sections in `self.sections`.
+        let mut write = 0usize;
+        for read in 0..self.dirty_keys.len() {
+            let key = self.dirty_keys[read];
+            let Some(e) = self.sections.get_mut(&key) else {
+                continue;
+            };
+            if e.dirty != 0 && e.reached {
+                self.dirty_keys[write] = key;
+                write += 1;
+                if !e.meshing {
+                    if !e.in_queue || self.sorted_for != Some(camera) {
+                        e.in_queue = true;
+                        items.push(Reverse((distance(key, camera), key)));
+                    }
+                } else {
+                    e.in_queue = false;
+                }
             } else {
                 e.in_queue = false;
             }
         }
+        self.dirty_keys.truncate(write);
+        // Deduplicate in case a key was pushed more than once while toggling reached/dirty.
+        items.sort_unstable_by_key(|Reverse((_, k))| *k);
+        items.dedup_by_key(|Reverse((_, k))| *k);
         self.heap = BinaryHeap::from(items);
         self.sorted_for = Some(camera);
     }

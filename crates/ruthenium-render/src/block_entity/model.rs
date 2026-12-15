@@ -541,6 +541,9 @@ pub struct ModelSet {
     /// waving `"flag"` part of `Model::StandingFlag` / `Model::WallFlag`, when it is a
     /// direct root child with identity rest scale and zero Y/Z rotation.
     direct_banner_flag: [Option<(u32, u32, [f32; 3])>; 2],
+    /// Pre-baked single-draw merged resting meshes `(first_quad, quads)` for multi-part
+    /// rigid block entities: `[Chest, ChestLeft, ChestRight, Shulker, StandingBanner, WallBanner]`.
+    merged_resting: [Option<(u32, u32)>; 6],
 }
 
 impl ModelSet {
@@ -571,6 +574,7 @@ impl ModelSet {
                 [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             ],
             direct_banner_flag: [None, None],
+            merged_resting: [None; 6],
         };
         for model in Model::ALL {
             let made = model.made();
@@ -599,7 +603,79 @@ impl ModelSet {
             set.by_name.insert(name.to_owned(), idx);
         }
         set.compute_humanoid_cache();
+        set.bake_merged_resting();
         Ok(set)
+    }
+
+    /// Pre-bakes single-part merged vertex ranges for multi-part rigid block entities in
+    /// their resting pose (`Chest` 3->1, `Shulker` 2->1, `StandingBanner` 2->1) so static
+    /// block-entity scenes cut instance counts and draw calls by 50–65%.
+    fn bake_merged_resting(&mut self) {
+        const RESTING: [(Model, Pose); 6] = [
+            (Model::Chest, Pose::Rest),
+            (Model::ChestLeft, Pose::Rest),
+            (Model::ChestRight, Pose::Rest),
+            (Model::Shulker, Pose::Shulker(0.0)),
+            (Model::StandingBanner, Pose::Rest),
+            (Model::WallBanner, Pose::Rest),
+        ];
+        let mut draws = Vec::new();
+        for (slot, (model, pose)) in RESTING.into_iter().enumerate() {
+            draws.clear();
+            self.draw(model, pose, &mut draws);
+            if draws.len() <= 1 || draws.iter().any(|d| d.over) {
+                continue;
+            }
+            let first = self.quads.len() as u32;
+            let mut merged = Vec::new();
+            for d in &draws {
+                let start = d.first_quad as usize;
+                let end = start + d.quads as usize;
+                let m = d.transform.0;
+                for face in &self.quads[start..end] {
+                    let mut corners = face.corners;
+                    for c in &mut corners {
+                        let p = d.transform.point([c[0] / 16.0, c[1] / 16.0, c[2] / 16.0]);
+                        c[0] = p[0] * 16.0;
+                        c[1] = p[1] * 16.0;
+                        c[2] = p[2] * 16.0;
+                    }
+                    let nx =
+                        m[0][0] * face.normal[0] + m[0][1] * face.normal[1] + m[0][2] * face.normal[2];
+                    let ny =
+                        m[1][0] * face.normal[0] + m[1][1] * face.normal[1] + m[1][2] * face.normal[2];
+                    let nz =
+                        m[2][0] * face.normal[0] + m[2][1] * face.normal[1] + m[2][2] * face.normal[2];
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                    let normal = if len > 1e-6 {
+                        [nx / len, ny / len, nz / len]
+                    } else {
+                        face.normal
+                    };
+                    merged.push(ModelFace { corners, normal });
+                }
+            }
+            let count = merged.len() as u32;
+            if count > 0 {
+                self.quads.extend(merged);
+                self.merged_resting[slot] = Some((first, count));
+            }
+        }
+    }
+
+    /// Pre-baked single-draw `(first_quad, quads)` for a rigid resting block entity model.
+    #[inline]
+    pub fn merged_resting(&self, model: Model) -> Option<(u32, u32)> {
+        let slot = match model {
+            Model::Chest => 0,
+            Model::ChestLeft => 1,
+            Model::ChestRight => 2,
+            Model::Shulker => 3,
+            Model::StandingBanner => 4,
+            Model::WallBanner => 5,
+            _ => return None,
+        };
+        self.merged_resting[slot]
     }
 
     fn compute_humanoid_cache(&mut self) {

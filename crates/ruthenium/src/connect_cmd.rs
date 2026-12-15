@@ -916,7 +916,7 @@ fn run_inner(args: &[String]) -> Result<ExitCode, String> {
                 SessionEvent::ShowDialog(d) => {
                     println!(
                         "{t:7.3}s  dialog: {}",
-                        crate::menu::dialog_summary(d, &data.lang)
+                        crate::menu::dialog_summary(d, &*data.lang)
                     );
                 }
                 SessionEvent::ClearDialog => println!("{t:7.3}s  dialog cleared"),

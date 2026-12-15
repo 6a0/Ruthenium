@@ -782,6 +782,26 @@ impl Pipelines {
             .all(|(&p, &w)| p == vk::Pipeline::null() || w)
     }
 
+    /// Destroys the temporary 1×1 colour/depth/vertex scratch resources used for pipeline
+    /// warm-up once the frame that ran `warm_up` has finished on the GPU.
+    ///
+    /// # Safety
+    /// No submitted or pending GPU work may still reference the warm-up resources.
+    pub unsafe fn release_warm_up(&mut self) {
+        if let Some(w) = self.warm_up.take() {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                w.colour.destroy(&self.gpu);
+                if let Some(depth) = w.depth {
+                    depth.destroy(&self.gpu);
+                }
+                if let Some(vertices) = w.vertices {
+                    vertices.destroy(&self.gpu);
+                }
+            }
+        }
+    }
+
     /// Records one draw with every built pipeline not yet warmed into a 1×1 scratch
     /// target, with zeroed push constants (texture 0: the missing texture). Some drivers
     /// finish compiling, or upload shader code, only at a pipeline's first draw; this

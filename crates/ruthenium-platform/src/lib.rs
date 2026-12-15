@@ -25,6 +25,18 @@ use std::ffi::{CStr, CString};
 use std::fmt;
 use std::path::Path;
 
+/// Lowers the calling background worker thread's scheduling priority so meshing,
+/// visibility-graph, and GPU page-allocation threads do not preempt the main render
+/// thread during frame recording and submission. Best-effort; errors are ignored.
+pub fn lower_thread_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, 5)` on Linux only adjusts the calling thread's
+    // nice value (NPTL per-thread nice) and never raises privileges.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+    }
+}
+
 /// Opens a folder in the system's file manager (`Util.getPlatform().openPath`), through
 /// SDL's URL opener with its `file://` URL.
 pub fn open_folder(path: &Path) -> Result<(), String> {

@@ -163,6 +163,8 @@ enum AtlasWork {
     #[default]
     Idle,
     Rendering(JoinHandle<Rendered>),
+    Patching(Vec<ruthenium_ui::text::GlyphPatch>),
+    Growing(JoinHandle<GlyphAtlas>),
     Uploading(GlyphAtlas, Option<TextureId>),
 }
 
@@ -449,6 +451,29 @@ impl ShownMenu {
     }
 }
 
+/// Last-synced main-loop options sent to [`Session::sync_frame_options`], avoiding 13
+/// per-frame mutex locks and `Arc<HashMap>` clones when nothing changed.
+#[derive(PartialEq)]
+struct SessionSyncKey {
+    session_number: u64,
+    session_ptr: usize,
+    screen_open: bool,
+    portal_screen: ruthenium_sim::session::PortalScreen,
+    bed_screen_keys: Option<ruthenium_sim::player::Keys>,
+    fov_effects: u32,
+    particles: (ruthenium_protocol::packets::ParticleStatus, bool),
+    weather_radius: u32,
+    operator_items_tab: bool,
+    sprint_window: u32,
+    auto_jump: bool,
+    only_show_secure_chat: bool,
+    chat_visibility: ruthenium_protocol::packets::ChatVisibility,
+    chat_delay_bits: u64,
+    advanced_tooltips: bool,
+    tooltip_details: bool,
+    lang_ptr: usize,
+}
+
 /// See the module docs.
 pub struct Menu {
     fonts: Fonts,
@@ -588,6 +613,8 @@ pub struct Menu {
     advancements: advancements::Advancements,
     /// The HUD modules: their profile, what they read, and the HUD editor.
     mods: mods::Mods,
+    /// Last options pushed to `self.session` via `sync_frame_options`.
+    session_sync: Option<SessionSyncKey>,
     /// What the debug keys keep between frames.
     debug: debug_keys::DebugKeys,
 }
@@ -637,40 +664,50 @@ fn warm_fallback() {
     }
 }
 
-/// Reads the game's GNU Unifont, the menus' last fallback font, on a thread of its own:
-/// from the game imported in `game`; without one (or with the fallback off), none.
+/// Registers (or immediately spawns when `Mode::Unifont`) the background loader for the
+/// game's GNU Unifont fallback. Under `Mode::On`, loading is deferred until a menu
+/// character misses both Nunito and all system fallback fonts (-5 MiB RSS, -250 ms startup).
 pub fn load_unifont(game: Option<PathBuf>) {
     use ruthenium_ui::text::fallback;
-    let Some(game) = game.filter(|_| fallback::mode() != fallback::Mode::Off) else {
+    let mode = fallback::mode();
+    let Some(game) = game.filter(|_| mode != fallback::Mode::Off) else {
         return;
     };
-    let spawned = std::thread::Builder::new()
-        .name("menu-unifont".into())
-        .spawn(move || {
-            let started = Instant::now();
-            let Ok(resources) = crate::game_files::vanilla(&game) else {
-                return;
-            };
-            let id = ruthenium_assets::Id::minecraft("include/unifont").expect("a valid id");
-            let font = ruthenium_assets::Font::load(&resources, &id);
-            resources.release_pages();
-            ruthenium_assets::map::trim_heap();
-            for w in &font.warnings {
-                eprintln!("[ruthenium] menu fallback: {w}");
-            }
-            if !font.has('A') {
-                eprintln!("[ruthenium] menu fallback: no Unifont in the game files");
-                return;
-            }
-            eprintln!(
-                "[ruthenium] menu fallback: Unifont ({:.1} MiB) read in {:.0} ms",
-                font.unihex_bytes() as f64 / (1024.0 * 1024.0),
-                started.elapsed().as_secs_f64() * 1e3
-            );
-            fallback::set_unifont(font);
-        });
-    if let Err(e) = spawned {
-        eprintln!("[ruthenium] no thread for Unifont: {e}");
+    let spawn_loader = move || {
+        let game = game.clone();
+        let spawned = std::thread::Builder::new()
+            .name("menu-unifont".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let Ok(resources) = crate::game_files::vanilla(&game) else {
+                    return;
+                };
+                let id = ruthenium_assets::Id::minecraft("include/unifont").expect("a valid id");
+                let font = ruthenium_assets::Font::load(&resources, &id);
+                resources.release_pages();
+                ruthenium_assets::map::trim_heap();
+                for w in &font.warnings {
+                    eprintln!("[ruthenium] menu fallback: {w}");
+                }
+                if !font.has('A') {
+                    eprintln!("[ruthenium] menu fallback: no Unifont in the game files");
+                    return;
+                }
+                eprintln!(
+                    "[ruthenium] menu fallback: Unifont ({:.1} MiB) read in {:.0} ms",
+                    font.unihex_bytes() as f64 / (1024.0 * 1024.0),
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                fallback::set_unifont(font);
+            });
+        if let Err(e) = spawned {
+            eprintln!("[ruthenium] no thread for Unifont: {e}");
+        }
+    };
+    if mode == fallback::Mode::Unifont {
+        spawn_loader();
+    } else {
+        fallback::set_unifont_loader(spawn_loader);
     }
 }
 
@@ -816,6 +853,7 @@ impl Menu {
             books: book::Books::default(),
             advancements: advancements::Advancements::default(),
             mods: mods::Mods::new(),
+            session_sync: None,
             debug: debug_keys::DebugKeys::default(),
         };
         menu.mods_keys_changed();
@@ -1655,24 +1693,53 @@ impl Menu {
                 }
                 r.step(s, s.view().as_ref(), terrain);
             }
-            s.set_screen_open(!in_world);
-            s.set_portal_screen(self.closing_portal_screen());
-            s.set_bed_screen_keys(self.bed_screen_keys());
-            s.set_fov_effects(self.settings.settings.game.fov_effects as f32 / 100.0);
-            s.set_particles(self.settings.settings.game.particles, self.particles_on);
-            s.ambient_set_weather_radius(self.settings.settings.game.weather_radius as i32);
-            s.set_operator_items_tab(self.settings.settings.operator_items_tab);
-            s.options_set_sprint_window(self.settings.settings.sprint_window as i32);
-            s.options_set_auto_jump(self.settings.settings.auto_jump);
-            s.secure_set_only_show(self.settings.settings.only_show_secure_chat);
-            let chat = &self.settings.settings;
-            s.chat_set_options(chat.chat_visibility, chat.chat_delay);
-            s.tooltip_set_options(
-                self.settings.settings.advanced_tooltips,
-                self.tooltip_details,
-            );
-            if let Some(lang) = self.joiner.as_mut().map(|j| j.server_lang()) {
-                s.set_language(lang);
+            let portal_screen = self.closing_portal_screen();
+            let bed_screen_keys = self.bed_screen_keys();
+            let lang = self.joiner.as_mut().map(|j| j.server_lang());
+            let lang_ptr = lang
+                .as_ref()
+                .map_or(0, |l| std::sync::Arc::as_ptr(l) as usize);
+            let set = &self.settings.settings;
+            let sync_key = SessionSyncKey {
+                session_number: self.packs.session_number,
+                session_ptr: std::ptr::from_ref(s) as usize,
+                screen_open: !in_world,
+                portal_screen,
+                bed_screen_keys,
+                fov_effects: set.game.fov_effects,
+                particles: (set.game.particles, self.particles_on),
+                weather_radius: set.game.weather_radius,
+                operator_items_tab: set.operator_items_tab,
+                sprint_window: set.sprint_window,
+                auto_jump: set.auto_jump,
+                only_show_secure_chat: set.only_show_secure_chat,
+                chat_visibility: set.chat_visibility,
+                chat_delay_bits: set.chat_delay.to_bits(),
+                advanced_tooltips: set.advanced_tooltips,
+                tooltip_details: self.tooltip_details,
+                lang_ptr,
+            };
+            if self.session_sync.as_ref() != Some(&sync_key) {
+                let lang_changed = self
+                    .session_sync
+                    .as_ref()
+                    .is_none_or(|prev| prev.lang_ptr != lang_ptr || prev.session_ptr != sync_key.session_ptr);
+                s.sync_frame_options(ruthenium_sim::session::FrameOptions {
+                    screen_open: !in_world,
+                    portal_screen,
+                    bed_screen_keys,
+                    fov_effects: set.game.fov_effects as f32 / 100.0,
+                    particles: (set.game.particles, self.particles_on),
+                    weather_radius: set.game.weather_radius as i32,
+                    operator_items_tab: set.operator_items_tab,
+                    sprint_window: set.sprint_window as i32,
+                    auto_jump: set.auto_jump,
+                    only_show_secure_chat: set.only_show_secure_chat,
+                    chat_options: (set.chat_visibility, set.chat_delay),
+                    tooltip_options: (set.advanced_tooltips, self.tooltip_details),
+                    language: if lang_changed { lang } else { None },
+                });
+                self.session_sync = Some(sync_key);
             }
             if let Some(f) = s.scene().frame() {
                 self.perspective = f.camera_type;
@@ -3619,7 +3686,7 @@ impl Menu {
                 }
             },
             Atlas::Upload {
-                atlas,
+                mut atlas,
                 logo,
                 symbols,
                 mut atlas_texture,
@@ -3670,12 +3737,15 @@ impl Menu {
                 }
                 match (atlas_texture, logo_texture, symbols_texture) {
                     _ if failed => Atlas::Failed,
-                    (Some(texture), Some(logo), Some(symbols)) => Atlas::Ready {
-                        atlas,
-                        texture,
-                        logo,
-                        symbols,
-                    },
+                    (Some(texture), Some(logo), Some(symbols)) => {
+                        atlas.drop_pixels();
+                        Atlas::Ready {
+                            atlas,
+                            texture,
+                            logo,
+                            symbols,
+                        }
+                    }
                     _ => Atlas::Upload {
                         atlas,
                         logo,
@@ -3700,15 +3770,57 @@ impl Menu {
         };
         self.atlas_work = match std::mem::take(&mut self.atlas_work) {
             AtlasWork::Rendering(h) if h.is_finished() => match h.join() {
-                Ok(rendered) => {
-                    let mut next = atlas.clone();
-                    next.insert(rendered);
-                    AtlasWork::Uploading(next, None)
-                }
+                Ok(rendered) => match atlas.insert_patches(rendered) {
+                    Ok(patches) if patches.is_empty() => AtlasWork::Idle,
+                    Ok(patches) => AtlasWork::Patching(patches),
+                    Err(all_keys) => {
+                        let next_size = (atlas.size * 2).min(atlas.max_size());
+                        match std::thread::Builder::new()
+                            .name("glyph-grow".into())
+                            .spawn(move || {
+                                let fonts = Fonts::new(&WEIGHTS);
+                                let mut fresh = GlyphAtlas::new(next_size);
+                                fresh.add_many(&fonts, &all_keys);
+                                fresh
+                            }) {
+                            Ok(h) => AtlasWork::Growing(h),
+                            Err(_) => AtlasWork::Idle,
+                        }
+                    }
+                },
                 Err(_) => {
                     eprintln!("[ruthenium] the glyph thread panicked; some text is left out");
                     AtlasWork::Idle
                 }
+            },
+            AtlasWork::Patching(patches) => {
+                let regions: Vec<(ruthenium_gpu::ImageRegion, &[u8])> = patches
+                    .iter()
+                    .map(|p| {
+                        (
+                            ruthenium_gpu::ImageRegion {
+                                x: p.x,
+                                y: p.y,
+                                width: p.w,
+                                height: p.h,
+                                mip: 0,
+                            },
+                            p.rgba.as_slice(),
+                        )
+                    })
+                    .collect();
+                match renderer.update_texture_regions(*texture, &regions) {
+                    Ok(()) => AtlasWork::Idle,
+                    Err(e) if e.try_again() => AtlasWork::Patching(patches),
+                    Err(e) => {
+                        eprintln!("[ruthenium] glyph atlas patch: {e}");
+                        AtlasWork::Idle
+                    }
+                }
+            }
+            AtlasWork::Growing(h) if h.is_finished() => match h.join() {
+                Ok(next) => AtlasWork::Uploading(next, None),
+                Err(_) => AtlasWork::Idle,
             },
             AtlasWork::Uploading(next, None) => {
                 let desc = TextureDesc::rgba8(next.size, next.size);
@@ -3721,8 +3833,9 @@ impl Menu {
                     }
                 }
             }
-            AtlasWork::Uploading(next, Some(t)) if renderer.texture_ready(t) => {
+            AtlasWork::Uploading(mut next, Some(t)) if renderer.texture_ready(t) => {
                 renderer.destroy_texture(std::mem::replace(texture, t));
+                next.drop_pixels();
                 *atlas = next;
                 AtlasWork::Idle
             }

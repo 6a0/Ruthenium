@@ -17,13 +17,29 @@ use crate::crypt::Cfb8;
 pub const MAX_UNCOMPRESSED: usize = 8 << 20;
 
 /// Frames, compresses and encrypts in one direction, and the reverse in the other.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Transport {
     threshold: Option<usize>,
     encrypt: Option<Cfb8>,
     decrypt: Option<Cfb8>,
-    /// Received bytes, decrypted, not yet split into frames.
+    /// Received bytes, decrypted, not yet split into frames. Consumed bytes before
+    /// `read_pos` are compacted lazily to avoid O(N²) `Vec::drain` during chunk bursts.
     inbound: Vec<u8>,
+    read_pos: usize,
+    /// Reusable zlib codecs so compressed packets don't allocate/drop ~40–256 KiB of
+    /// `zlib-rs` state on every packet.
+    compressor: Option<Compress>,
+    decompressor: Option<Decompress>,
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transport")
+            .field("threshold", &self.threshold)
+            .field("encrypted", &self.encrypt.is_some())
+            .field("buffered", &self.buffered())
+            .finish()
+    }
 }
 
 impl Transport {
@@ -61,7 +77,10 @@ impl Transport {
                     });
                 }
                 wire::write_varint(&mut body, packet.len() as i32);
-                deflate(packet, &mut body);
+                let c = self
+                    .compressor
+                    .get_or_insert_with(|| Compress::new(Compression::new(6), true));
+                deflate(c, packet, &mut body);
             }
         }
         if body.len() > wire::MAX_FRAME {
@@ -81,6 +100,10 @@ impl Transport {
 
     /// Takes in received bytes.
     pub fn receive(&mut self, bytes: &[u8]) {
+        if self.read_pos == self.inbound.len() {
+            self.inbound.clear();
+            self.read_pos = 0;
+        }
         let start = self.inbound.len();
         self.inbound.extend_from_slice(bytes);
         if let Some(c) = &mut self.decrypt {
@@ -90,7 +113,7 @@ impl Transport {
 
     /// The next whole packet received (id and fields), if there is one.
     pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, WireError> {
-        let Some((frame, used)) = wire::split_frame(&self.inbound)? else {
+        let Some((frame, used)) = wire::split_frame(&self.inbound[self.read_pos..])? else {
             return Ok(None);
         };
         // `Varint21FrameDecoder` refuses empty frames.
@@ -113,23 +136,33 @@ impl Transport {
                             max: MAX_UNCOMPRESSED,
                         });
                     }
-                    inflate(data, len)?
+                    let d = self
+                        .decompressor
+                        .get_or_insert_with(|| Decompress::new(true));
+                    inflate(d, data, len)?
                 }
             }
         };
-        self.inbound.drain(..used);
+        self.read_pos += used;
+        if self.read_pos == self.inbound.len() {
+            self.inbound.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 64 * 1024 && self.read_pos * 2 >= self.inbound.len() {
+            self.inbound.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
         Ok(Some(packet))
     }
 
     /// Bytes received but not yet a whole frame.
     pub fn buffered(&self) -> usize {
-        self.inbound.len()
+        self.inbound.len() - self.read_pos
     }
 }
 
 /// zlib at Java's `Deflater` default level (6).
-fn deflate(data: &[u8], out: &mut Vec<u8>) {
-    let mut c = Compress::new(Compression::new(6), true);
+fn deflate(c: &mut Compress, data: &[u8], out: &mut Vec<u8>) {
+    c.reset();
     out.reserve(data.len() / 2 + 64);
     loop {
         let before = c.total_in() as usize;
@@ -144,8 +177,8 @@ fn deflate(data: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Inflates `data`, which must expand to exactly `len` bytes.
-fn inflate(data: &[u8], len: usize) -> Result<Vec<u8>, WireError> {
-    let mut d = Decompress::new(true);
+fn inflate(d: &mut Decompress, data: &[u8], len: usize) -> Result<Vec<u8>, WireError> {
+    d.reset(true);
     // One more byte than stated, to catch a packet that expands past it.
     let mut out = Vec::with_capacity(len + 1);
     let status = d
@@ -212,7 +245,8 @@ mod tests {
         b.set_compression(1);
         // States 100 bytes, inflates to 3.
         let mut z = Vec::new();
-        deflate(&[1, 2, 3], &mut z);
+        let mut c = Compress::new(Compression::new(6), true);
+        deflate(&mut c, &[1, 2, 3], &mut z);
         let mut body = Vec::new();
         wire::write_varint(&mut body, 100);
         body.extend_from_slice(&z);

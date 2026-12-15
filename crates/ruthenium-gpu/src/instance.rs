@@ -44,6 +44,7 @@ pub struct Instance {
     _entry: ash::Entry,
     pub(crate) raw: ash::Instance,
     pub(crate) surface_fn: ash::khr::surface::Instance,
+    pub(crate) surface_caps2_fn: Option<ash::khr::get_surface_capabilities2::Instance>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) api_version: u32,
     /// `VK_KHR_surface_maintenance1` and `VK_EXT_surface_maintenance1` are enabled (each
@@ -227,10 +228,13 @@ impl Instance {
             };
             eprintln!("[gpu] Vulkan validation layer enabled{sync}");
         }
+        let surface_caps2_fn =
+            surface_caps2.then(|| ash::khr::get_surface_capabilities2::Instance::load(&entry, &raw));
         Ok(Instance {
             _entry: entry,
             raw,
             surface_fn,
+            surface_caps2_fn,
             debug,
             api_version,
             surface_maintenance_khr,

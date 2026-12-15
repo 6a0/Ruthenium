@@ -129,9 +129,13 @@ void main() {
     v_color = lit;
     v_uv = uv;
 #else
-    float spherical = length(position);
-    float cylindrical = max(length(position.xz), abs(position.y));
-    float fade = mix(1.0, abs(section_visibility(section)), clamp((spherical - FADE_FREE) / FADE_FREE, 0.0, 1.0));
+    float xz2 = dot(position.xz, position.xz);
+    float spherical = sqrt(xz2 + position.y * position.y);
+    float cylindrical = max(sqrt(xz2), abs(position.y));
+    float vis = abs(section_visibility(section));
+    float fade = (vis >= 1.0)
+        ? 1.0
+        : mix(1.0, vis, clamp((spherical - FADE_FREE) * (1.0 / FADE_FREE), 0.0, 1.0));
     v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
     v_uv_fog = vec4(uv, spherical, cylindrical);
 #endif

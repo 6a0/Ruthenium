@@ -11,6 +11,8 @@
 //! Ranges never move: there is no compaction, so an offset stays valid until its range is
 //! reclaimed.
 
+use std::time::{Duration, Instant};
+
 use crate::users::{Completed, Users};
 
 /// Marks the end of an index-linked list, or a neighbour that does not exist.
@@ -634,6 +636,8 @@ struct Page {
     ranges: RangeAllocator,
     /// How many `reclaim` calls in a row have ended with nothing allocated on the page.
     idle_ticks: u32,
+    /// Wall-clock time when the page first became empty (for frame-rate-independent release).
+    idle_since: Option<Instant>,
 }
 
 /// What a slot of the record slab holds at the moment.
@@ -690,6 +694,10 @@ pub struct RangePool {
     grow_wanted: bool,
     /// A page is being created elsewhere.
     page_pending: bool,
+    /// Optional wall-clock idle threshold replacing frame-count `release_after` when set.
+    release_after_time: Option<Duration>,
+    /// Optional minimum contiguous free interval before preemptively growing a page.
+    min_largest_free: u64,
 }
 
 impl RangePool {
@@ -728,7 +736,21 @@ impl RangePool {
             stats: PoolStats::default(),
             grow_wanted: false,
             page_pending: false,
+            release_after_time: None,
+            min_largest_free: 0,
         }
+    }
+
+    /// Configures a frame-rate-independent wall-clock idle duration before releasing an
+    /// empty page (avoiding 2 s delays at 120 FPS vs 0.17 s churn at 1400 FPS).
+    pub fn set_release_after_time(&mut self, dur: Option<Duration>) {
+        self.release_after_time = dur;
+    }
+
+    /// Configures a minimum contiguous free interval across all pages below which
+    /// [`Self::wants_page`] requests a new page ahead of fragmentation failures.
+    pub fn set_min_largest_free(&mut self, bytes: u64) {
+        self.min_largest_free = bytes;
     }
 
     /// The configuration the pool was made with.
@@ -740,28 +762,66 @@ impl RangePool {
     /// page (lowest index) that has room, so that the higher pages drain and can be released.
     /// Panics unless `align` is a non-zero multiple of the granule.
     pub fn alloc(&mut self, size: u64, align: u64) -> Result<RangeHandle, PoolError> {
+        self.alloc_inner(None, size, align)
+    }
+
+    /// Like [`Self::alloc`], but tries `preferred_page` first (for spatial / region
+    /// affinity so nearby terrain sections share fewer vertex buffer binds) before falling
+    /// back to lowest-page first-fit.
+    pub fn alloc_preferred(
+        &mut self,
+        preferred_page: u32,
+        size: u64,
+        align: u64,
+    ) -> Result<RangeHandle, PoolError> {
+        self.alloc_inner(Some(preferred_page), size, align)
+    }
+
+    fn alloc_inner(
+        &mut self,
+        preferred: Option<u32>,
+        size: u64,
+        align: u64,
+    ) -> Result<RangeHandle, PoolError> {
         let rounded = match whole_granules(size, align, self.config.granule) {
             Some(rounded) if size != 0 && rounded <= self.config.page_bytes => rounded,
             _ => return Err(PoolError::TooLarge),
         };
         let need_bin = (class_floor(rounded >> self.config.granule.trailing_zeros()) + 1) as u16;
-        let placed = self
-            .pages
-            .iter_mut()
-            .zip(self.page_max_bin.iter_mut())
-            .enumerate()
-            .find_map(|(index, (page, max_bin))| {
-                if *max_bin < need_bin {
-                    return None;
-                }
-                let page = page.as_mut()?;
-                let block = page.ranges.alloc(size, align)?;
-                *max_bin = page.ranges.max_bin();
-                // The page is in use again: its wait to be released starts over.
+        let mut placed = None;
+        if let Some(pref) = preferred {
+            let idx = pref as usize;
+            if idx < self.pages.len()
+                && self.page_max_bin[idx] >= need_bin
+                && let Some(page) = self.pages[idx].as_mut()
+                && let Some(block) = page.ranges.alloc(size, align)
+            {
+                self.page_max_bin[idx] = page.ranges.max_bin();
                 page.idle_ticks = 0;
-                // There are never more pages than a u32 can count; add_page sees to that.
-                Some((index as u32, block))
-            });
+                page.idle_since = None;
+                placed = Some((pref, block));
+            }
+        }
+        if placed.is_none() {
+            placed = self
+                .pages
+                .iter_mut()
+                .zip(self.page_max_bin.iter_mut())
+                .enumerate()
+                .find_map(|(index, (page, max_bin))| {
+                    if *max_bin < need_bin {
+                        return None;
+                    }
+                    let page = page.as_mut()?;
+                    let block = page.ranges.alloc(size, align)?;
+                    *max_bin = page.ranges.max_bin();
+                    // The page is in use again: its wait to be released starts over.
+                    page.idle_ticks = 0;
+                    page.idle_since = None;
+                    // There are never more pages than a u32 can count; add_page sees to that.
+                    Some((index as u32, block))
+                });
+        }
         let Some((page, block)) = placed else {
             self.stats.failures += 1;
             if self.stats.free_bytes >= rounded {
@@ -887,25 +947,40 @@ impl RangePool {
             // Whatever failed for want of a page may fit now: let it try again first.
             self.grow_wanted = false;
         }
+        let now = self.release_after_time.map(|_| Instant::now());
         for page in self.pages.iter_mut().flatten() {
-            page.idle_ticks = if page.ranges.is_empty() {
-                page.idle_ticks.saturating_add(1)
+            if page.ranges.is_empty() {
+                page.idle_ticks = page.idle_ticks.saturating_add(1);
+                if let Some(t) = now {
+                    page.idle_since.get_or_insert(t);
+                }
             } else {
-                0
-            };
+                page.idle_ticks = 0;
+                page.idle_since = None;
+            }
         }
         freed
     }
 
     /// Whether another page should be created now: the free bytes are down to the low
-    /// watermark, or an allocation failed with `Growing` and nothing has been freed or added
-    /// since (so it would fail again); and the budget allows one; and none is on its way.
-    /// A later allocation that succeeds does not withdraw the ask: the one that failed still
-    /// has nowhere to go.
+    /// watermark, or no single contiguous interval meets `min_largest_free`, or an
+    /// allocation failed with `Growing` and nothing has been freed or added since.
     pub fn wants_page(&self) -> bool {
-        !self.page_pending
-            && self.can_grow()
-            && (self.grow_wanted || self.stats.free_bytes <= self.config.low_watermark)
+        if self.page_pending || !self.can_grow() {
+            return false;
+        }
+        if self.grow_wanted || self.stats.free_bytes <= self.config.low_watermark {
+            return true;
+        }
+        if self.min_largest_free > 0 && self.stats.pages > 0 {
+            let need_bin =
+                (class_floor(self.min_largest_free >> self.config.granule.trailing_zeros()) + 1)
+                    as u16;
+            if self.page_max_bin.iter().all(|&b| b < need_bin) {
+                return true;
+            }
+        }
+        false
     }
 
     /// A page is being created elsewhere: `wants_page` is false until `add_page` or
@@ -928,6 +1003,7 @@ impl RangePool {
         let page = Some(Page {
             ranges,
             idle_ticks: 0,
+            idle_since: None,
         });
         let index = match self.pages.iter().position(Option::is_none) {
             Some(hole) => {
@@ -970,9 +1046,19 @@ impl RangePool {
         if left <= self.config.high_watermark {
             return None;
         }
+        let now = self.release_after_time.map(|_| Instant::now());
         let index = self.pages.iter().rposition(|page| {
             page.as_ref().is_some_and(|page| {
-                page.ranges.is_empty() && page.idle_ticks >= self.config.release_after
+                if !page.ranges.is_empty() {
+                    return false;
+                }
+                match (self.release_after_time, page.idle_since, now) {
+                    (Some(dur), Some(since), Some(now)) => {
+                        now.saturating_duration_since(since) >= dur
+                    }
+                    (Some(_), None, _) => false,
+                    _ => page.idle_ticks >= self.config.release_after,
+                }
             })
         })?;
         self.pages[index] = None;
@@ -982,6 +1068,30 @@ impl RangePool {
         self.stats.reserved_bytes -= self.config.page_bytes;
         self.stats.free_bytes = left;
         Some(index as u32)
+    }
+
+    /// Returns the highest-indexed page if the pool has surplus free space above
+    /// `page_bytes + high_watermark` and that page holds between 1 and `max_live_bytes`
+    /// allocated bytes (a candidate for slow tail-page evacuation).
+    pub fn sparse_tail_page(&self, max_live_bytes: u64) -> Option<u32> {
+        if self.stats.pages <= 1 {
+            return None;
+        }
+        let left = self.stats.free_bytes.checked_sub(self.config.page_bytes)?;
+        if left <= self.config.high_watermark {
+            return None;
+        }
+        let (index, page) = self
+            .pages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, p)| p.as_ref().map(|p| (i, p)))?;
+        let used = self
+            .config
+            .page_bytes
+            .saturating_sub(page.ranges.free_bytes());
+        (used > 0 && used <= max_live_bytes).then_some(index as u32)
     }
 
     /// How many pages the pool has.

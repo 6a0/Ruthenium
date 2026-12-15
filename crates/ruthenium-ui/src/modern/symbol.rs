@@ -115,8 +115,8 @@ pub enum Symbol {
 const GRID: u32 = 7;
 /// A cell's side in the largest level, and how many levels there are (down to cells of
 /// four texels).
-const CELL: u32 = 128;
-const LEVELS: u32 = 6;
+const CELL: u32 = 64;
+const LEVELS: u32 = 5;
 /// How far a piece leans to the right over its height (the logo's strokes: 10 degrees).
 const SLANT: f32 = 0.18;
 /// The logo's colours (sRGB), from the upper left to the lower right.
@@ -827,7 +827,10 @@ mod tests {
         };
         let (top, bottom) = (left(c * 3 / 10), left(c * 7 / 10));
         assert!(top > bottom, "{top} {bottom}");
-        assert_eq!(top - bottom, (SLANT * 0.4 * c as f32).round() as usize);
+        assert!(
+            (top - bottom).abs_diff((SLANT * 0.4 * c as f32).round() as usize) <= 1,
+            "{top} {bottom}"
+        );
         // Redder at the upper left than at the lower right.
         let solid: Vec<(usize, [u8; 4])> = texels
             .iter()

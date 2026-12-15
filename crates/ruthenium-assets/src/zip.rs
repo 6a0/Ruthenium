@@ -8,6 +8,7 @@
 //! are reported as unreadable.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,23 +46,24 @@ struct Entry {
     compressed: u64,
     size: u64,
     local_header: u64,
-    /// Where an untrusted archive's entry data begins and ends, checked when it opened.
-    data: Option<(u64, u64)>,
 }
 
-/// An opened archive. Entry names are kept sorted, so a directory listing is
-/// a range scan.
+/// An opened archive. Entry names are kept sorted in a single contiguous string buffer
+/// (`names_buf` + `name_ends`), avoiding one heap allocation per entry.
 pub struct Zip {
     bytes: Bytes,
-    names: Vec<Box<str>>,
+    names_buf: String,
+    name_ends: Vec<u32>,
     entries: Vec<Entry>,
+    /// Verified `(start, end)` data spans for untrusted archives (empty for trusted ones).
+    guard_spans: Vec<(u64, u64)>,
     guard: Option<Guard>,
 }
 
 impl std::fmt::Debug for Zip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Zip")
-            .field("entries", &self.names.len())
+            .field("entries", &self.entries.len())
             .finish()
     }
 }
@@ -104,7 +106,18 @@ const DEFLATE_RATIO: u64 = 1032;
 impl Zip {
     /// Maps `path` and reads its central directory.
     pub fn open(path: &Path) -> io::Result<Zip> {
-        Zip::parse(Bytes::Mapped(crate::map::MappedFile::open(path)?), None)
+        Zip::parse(Bytes::Mapped(crate::map::MappedFile::open(path)?), None, None)
+    }
+
+    /// Maps `path` and indexes only entries whose name starts with `prefix` (e.g.
+    /// `"assets/"` for the vanilla client jar, skipping 22k+ unused `.class`/`data/`
+    /// entries).
+    pub fn open_with_prefix(path: &Path, prefix: &str) -> io::Result<Zip> {
+        Zip::parse(
+            Bytes::Mapped(crate::map::MappedFile::open(path)?),
+            None,
+            Some(prefix),
+        )
     }
 
     /// Drops resident file-backed pages of a memory-mapped archive from process RSS.
@@ -116,7 +129,7 @@ impl Zip {
 
     /// An archive held in memory (tests, downloaded packs).
     pub fn from_vec(bytes: Vec<u8>) -> io::Result<Zip> {
-        Zip::parse(Bytes::Owned(bytes), None)
+        Zip::parse(Bytes::Owned(bytes), None, None)
     }
 
     /// An archive whose every byte is hostile, read under `limits`, its reads taken from
@@ -146,7 +159,7 @@ impl Zip {
             limits: *limits,
             budget,
         };
-        Zip::parse(Bytes::Mapped(map), Some(guard))
+        Zip::parse(Bytes::Mapped(map), Some(guard), None)
     }
 
     /// One file of an untrusted archive, read under `limits` without opening the whole
@@ -195,15 +208,15 @@ impl Zip {
                 found = Some(entry);
             }
         }
-        let Some(mut e) = found else {
+        let Some(e) = found else {
             return Ok(None);
         };
         if e.encrypted {
             return Err(bad(format!("{name} is encrypted")));
         }
-        e.data = Some(span(b, &e, start, name)?);
+        let data_span = span(b, &e, start, name)?;
         check_compressed(&e, name, limits)?;
-        let c = contents(b, &e, name, limits.entry_bytes)?;
+        let c = contents(b, &e, Some(data_span), name, limits.entry_bytes)?;
         check_bloat(&e, c.len(), name)?;
         Ok(Some(c.into_owned()))
     }
@@ -221,16 +234,24 @@ impl Zip {
             limits: *limits,
             budget,
         };
-        Zip::parse(Bytes::Owned(bytes), Some(guard))
+        Zip::parse(Bytes::Owned(bytes), Some(guard), None)
     }
 
-    fn parse(bytes: Bytes, guard: Option<Guard>) -> io::Result<Zip> {
+    fn parse(bytes: Bytes, guard: Option<Guard>, prefix: Option<&str>) -> io::Result<Zip> {
         let b: &[u8] = &bytes;
         let (start, end, count, cd_size) = locate(b, guard.as_ref().map(|g| &g.limits))?;
 
         // An entry takes at least 46 bytes of the directory, whatever its count says.
         let room = (cd_size / 46).min(count).min(1 << 20);
-        let mut list: Vec<(Box<str>, Entry)> = Vec::with_capacity(room as usize);
+        type ParsedEntry = ((usize, usize), Entry, Option<(u64, u64)>);
+        // Temporary index into `b` (name slice range in the central directory) so zero
+        // per-entry heap strings are allocated during parsing!
+        let mut list: Vec<ParsedEntry> =
+            Vec::with_capacity(if prefix.is_some() {
+                (room as usize) / 3
+            } else {
+                room as usize
+            });
         let mut seen = 0usize;
         let mut at = start;
         while at < end {
@@ -249,88 +270,143 @@ impl Zip {
                     return Err(bad("more entries than a pack may have"));
                 }
             }
-            let (next, name, mut entry) = central(b, at)?;
+            let (next, name_bytes, entry) = central(b, at)?;
+            let name_start = name_bytes.as_ptr() as usize - b.as_ptr() as usize;
+            let name_end = name_start + name_bytes.len();
             at = next;
             if at > end {
                 return Err(bad("central directory entry out of range"));
             }
-            let Ok(name) = std::str::from_utf8(name) else {
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
                 continue;
             };
+            let mut data_span = None;
             if let Some(g) = &guard {
                 // Where its data lies, which must be inside the file and before the
                 // directory. Checked for every entry, kept or not, so that none can
                 // overlap another unseen.
-                entry.data = Some(span(b, &entry, start, name)?);
+                data_span = Some(span(b, &entry, start, name)?);
                 if name.len() > g.limits.zip_name_bytes || !plain_name(name) {
                     // Spans are still checked below.
-                    list.push((Box::from(""), entry));
+                    list.push(((0, 0), entry, data_span));
                     continue;
                 }
             }
             if name.ends_with('/') {
                 continue;
             }
-            list.push((name.into(), entry));
+            if let Some(pfx) = prefix
+                && !name.starts_with(pfx)
+            {
+                continue;
+            }
+            list.push(((name_start, name_end), entry, data_span));
         }
         if guard.is_some() {
             let mut spans: Vec<(u64, u64)> = list
                 .iter()
-                .filter_map(|(_, e)| Some((e.local_header, e.data?.1)))
+                .filter_map(|(_, e, ds)| Some((e.local_header, (*ds)?.1)))
                 .collect();
             spans.sort_unstable();
             if spans.windows(2).any(|w| w[1].0 < w[0].1) {
                 return Err(bad("entries overlap"));
             }
             // The names left out above.
-            list.retain(|(n, _)| !n.is_empty());
+            list.retain(|((s, e), _, _)| s != e);
         }
-        list.sort_by(|a, b| a.0.cmp(&b.0));
+        let slice_of = |r: (usize, usize)| &b[r.0..r.1];
+        list.sort_by(|a, b| slice_of(a.0).cmp(slice_of(b.0)));
         // Duplicate names: the last one in the directory wins, as in Java's `ZipFile`
         // (`getEntry` finds the last; a listing gives both, and the later replaces the
         // earlier).
         list.dedup_by(|later, earlier| {
-            if later.0 == earlier.0 {
+            if slice_of(later.0) == slice_of(earlier.0) {
                 std::mem::swap(later, earlier);
                 true
             } else {
                 false
             }
         });
-        let (names, entries) = list.into_iter().unzip();
+        let total_name_bytes: usize = list.iter().map(|((s, e), _, _)| e - s).sum();
+        let mut names_buf = String::with_capacity(total_name_bytes);
+        let mut name_ends = Vec::with_capacity(list.len());
+        let mut entries = Vec::with_capacity(list.len());
+        let mut guard_spans = if guard.is_some() {
+            Vec::with_capacity(list.len())
+        } else {
+            Vec::new()
+        };
+        for ((s, e), entry, ds) in list {
+            // SAFETY: validated UTF-8 above.
+            let name = unsafe { std::str::from_utf8_unchecked(&b[s..e]) };
+            names_buf.push_str(name);
+            name_ends.push(names_buf.len() as u32);
+            entries.push(entry);
+            if let Some(span) = ds {
+                guard_spans.push(span);
+            }
+        }
         Ok(Zip {
             bytes,
-            names,
+            names_buf,
+            name_ends,
             entries,
+            guard_spans,
             guard,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.names.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
+        self.entries.is_empty()
     }
 
     /// The index of a file entry.
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.names.binary_search_by(|n| (**n).cmp(name)).ok()
+        let mut lo = 0usize;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.name(mid).cmp(name) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
     }
 
     pub fn name(&self, index: usize) -> &str {
-        &self.names[index]
+        let start = if index == 0 {
+            0
+        } else {
+            self.name_ends[index - 1] as usize
+        };
+        let end = self.name_ends[index] as usize;
+        &self.names_buf[start..end]
     }
 
     /// Indices of the file entries whose names start with `prefix`, in name order.
     pub fn with_prefix(&self, prefix: &str) -> std::ops::Range<usize> {
-        let start = self.names.partition_point(|n| **n < *prefix);
-        let len = self.names[start..]
-            .iter()
-            .take_while(|n| n.starts_with(prefix))
-            .count();
-        start..start + len
+        let mut lo = 0usize;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.name(mid) < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        let mut end = start;
+        while end < self.entries.len() && self.name(end).starts_with(prefix) {
+            end += 1;
+        }
+        start..end
     }
 
     /// The limits and budget an untrusted archive is read under.
@@ -352,12 +428,13 @@ impl Zip {
 
     fn read_inner(&self, index: usize, budgeted: bool) -> io::Result<Cow<'_, [u8]>> {
         let e = self.entries[index];
-        let name = &self.names[index];
+        let data_span = self.guard_spans.get(index).copied();
+        let name = self.name(index);
         if e.encrypted {
             return Err(bad(format!("{name} is encrypted")));
         }
         let Some(g) = &self.guard else {
-            return contents(&self.bytes, &e, name, u64::MAX);
+            return contents(&self.bytes, &e, data_span, name, u64::MAX);
         };
         if budgeted && g.budget.cancelled() {
             return Err(io::Error::new(
@@ -380,12 +457,12 @@ impl Zip {
             .min(g.limits.entry_bytes)
             .max(e.compressed);
         if !budgeted {
-            return contents(&self.bytes, &e, name, g.limits.entry_bytes);
+            return contents(&self.bytes, &e, data_span, name, g.limits.entry_bytes);
         }
         if !g.budget.take_bytes(guess, &g.limits) {
             return Err(over());
         }
-        let read = contents(&self.bytes, &e, name, g.limits.entry_bytes)
+        let read = contents(&self.bytes, &e, data_span, name, g.limits.entry_bytes)
             .and_then(|c| check_bloat(&e, c.len(), name).map(|()| c));
         let used = read.as_ref().map_or(0, |c| c.len() as u64);
         if used < guess {
@@ -446,8 +523,14 @@ fn check_bloat(e: &Entry, inflated: usize, name: &str) -> io::Result<()> {
 /// its stream ends. Packs "protected" by item plugins give every entry a made-up size
 /// (ItemsAdder's say 1337 bytes), and a local header with another name and no checksum,
 /// which Java does not look at either. The size only says where the buffer starts.
-fn contents<'a>(b: &'a [u8], e: &Entry, name: &str, max: u64) -> io::Result<Cow<'a, [u8]>> {
-    let data = match e.data {
+fn contents<'a>(
+    b: &'a [u8],
+    e: &Entry,
+    data_span: Option<(u64, u64)>,
+    name: &str,
+    max: u64,
+) -> io::Result<Cow<'a, [u8]>> {
+    let data = match data_span {
         Some((from, to)) => b.get(from as usize..to as usize),
         None => {
             let lh = usize::try_from(e.local_header).map_err(|_| bad("bad offset"))?;
@@ -529,7 +612,6 @@ fn central(b: &[u8], at: usize) -> io::Result<(usize, &[u8], Entry)> {
         compressed,
         size,
         local_header,
-        data: None,
     };
     Ok((at + 46 + name_len + extra_len + comment_len, name, entry))
 }
@@ -615,33 +697,42 @@ enum Inflate {
     TooLarge,
 }
 
+thread_local! {
+    /// Thread-local reusable DEFLATE decompressor (~10 KiB) so reading thousands of
+    /// entries from the client jar / resource packs avoids repeated heap allocations.
+    static INFLATE_STATE: RefCell<Box<DecompressorOxide>> = RefCell::new(Box::default());
+}
+
 /// Raw DEFLATE `data` inflated to its end, in a buffer that starts at `guess` bytes (one
 /// pass when the size given was true) and grows to at most `max`.
 fn inflate(data: &[u8], guess: usize, max: usize) -> Result<Vec<u8>, Inflate> {
-    let mut out = vec![0u8; guess];
-    let mut state = Box::<DecompressorOxide>::default();
-    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    let (mut read, mut written) = (0, 0);
-    loop {
-        let (status, r, w) = decompress(&mut state, &data[read..], &mut out, written, flags);
-        read += r;
-        written += w;
-        match status {
-            TINFLStatus::Done => {
-                out.truncate(written);
-                if out.capacity() > written.saturating_mul(2) {
-                    out.shrink_to_fit();
+    INFLATE_STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.init();
+        let mut out = vec![0u8; guess];
+        let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        let (mut read, mut written) = (0, 0);
+        loop {
+            let (status, r, w) = decompress(&mut state, &data[read..], &mut out, written, flags);
+            read += r;
+            written += w;
+            match status {
+                TINFLStatus::Done => {
+                    out.truncate(written);
+                    if out.capacity() > written.saturating_mul(2) {
+                        out.shrink_to_fit();
+                    }
+                    return Ok(out);
                 }
-                return Ok(out);
+                TINFLStatus::HasMoreOutput if out.len() < max => {
+                    let grown = out.len().saturating_mul(2).max(4096).min(max);
+                    out.resize(grown, 0);
+                }
+                TINFLStatus::HasMoreOutput => return Err(Inflate::TooLarge),
+                _ => return Err(Inflate::Corrupt),
             }
-            TINFLStatus::HasMoreOutput if out.len() < max => {
-                let grown = out.len().saturating_mul(2).max(4096).min(max);
-                out.resize(grown, 0);
-            }
-            TINFLStatus::HasMoreOutput => return Err(Inflate::TooLarge),
-            _ => return Err(Inflate::Corrupt),
         }
-    }
+    })
 }
 
 #[cfg(test)]

@@ -49,7 +49,25 @@ impl Cfb8 {
     }
 
     pub fn decrypt(&mut self, data: &mut [u8]) {
-        for b in data {
+        // CFB8 decryption has no cross-byte data dependency: each keystream byte depends
+        // only on the 16 preceding ciphertext bytes, so 8 AES blocks run in parallel on
+        // AES-NI / VAES / NEON via `encrypt_blocks`.
+        let (chunks, remainder) = data.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let mut window = [0u8; 24];
+            window[..16].copy_from_slice(&self.register);
+            window[16..24].copy_from_slice(chunk);
+            let mut blocks: [aes::Block; 8] = std::array::from_fn(|i| {
+                let slice: [u8; 16] = window[i..i + 16].try_into().unwrap();
+                aes::Block::from(slice)
+            });
+            self.aes.encrypt_blocks(&mut blocks);
+            self.register.copy_from_slice(&window[8..24]);
+            for i in 0..8 {
+                chunk[i] ^= blocks[i][0];
+            }
+        }
+        for b in remainder {
             let c = *b;
             *b ^= self.keystream();
             self.shift(c);

@@ -526,16 +526,20 @@ pub fn read_states(r: &mut Reader<'_>, global: u32) -> Result<BlockPlane, WireEr
                     }
                 }
             } else {
-                for i in 0..4096usize {
-                    let cell = i / per_long as usize;
-                    let word =
-                        u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-                    let shift = (i - cell * per_long as usize) as u32 * stored;
-                    let index = (word >> shift & mask) as usize;
-                    if index >= p_len {
-                        return Err(WireError::Invalid("palette index"));
+                let mut i = 0usize;
+                let per = per_long as usize;
+                for raw_word in raw.as_chunks::<8>().0 {
+                    let mut word = u64::from_be_bytes(*raw_word);
+                    let take = per.min(4096 - i);
+                    for _ in 0..take {
+                        let index = (word & mask) as usize;
+                        if index >= p_len {
+                            return Err(WireError::Invalid("palette index"));
+                        }
+                        data[i >> 1] |= (index as u8) << ((i & 1) << 2);
+                        word >>= stored;
+                        i += 1;
                     }
-                    data[i >> 1] |= (index as u8) << ((i & 1) << 2);
                 }
             }
             return Ok(BlockPlane::Paletted4(Arc::new(Paletted4 {
@@ -546,15 +550,20 @@ pub fn read_states(r: &mut Reader<'_>, global: u32) -> Result<BlockPlane, WireEr
         }
         if p_len <= 256 {
             let mut data = [0u8; 4096];
-            for (i, d) in data.iter_mut().enumerate() {
-                let cell = i / per_long as usize;
-                let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-                let shift = (i - cell * per_long as usize) as u32 * stored;
-                let index = (word >> shift & mask) as usize;
-                if index >= p_len {
-                    return Err(WireError::Invalid("palette index"));
+            let mut i = 0usize;
+            let per = per_long as usize;
+            for raw_word in raw.as_chunks::<8>().0 {
+                let mut word = u64::from_be_bytes(*raw_word);
+                let take = per.min(4096 - i);
+                for d in &mut data[i..i + take] {
+                    let index = (word & mask) as usize;
+                    if index >= p_len {
+                        return Err(WireError::Invalid("palette index"));
+                    }
+                    *d = index as u8;
+                    word >>= stored;
                 }
-                *d = index as u8;
+                i += take;
             }
             return Ok(BlockPlane::Paletted8(Arc::new(Paletted8 {
                 palette: p,
@@ -562,21 +571,31 @@ pub fn read_states(r: &mut Reader<'_>, global: u32) -> Result<BlockPlane, WireEr
             })));
         }
         let mut out = [0u16; 4096];
-        for (i, v) in out.iter_mut().enumerate() {
-            let cell = i / per_long as usize;
-            let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-            let shift = (i - cell * per_long as usize) as u32 * stored;
-            let index = (word >> shift & mask) as usize;
-            *v = *p.get(index).ok_or(WireError::Invalid("palette index"))?;
+        let mut i = 0usize;
+        let per = per_long as usize;
+        for raw_word in raw.as_chunks::<8>().0 {
+            let mut word = u64::from_be_bytes(*raw_word);
+            let take = per.min(4096 - i);
+            for v in &mut out[i..i + take] {
+                let index = (word & mask) as usize;
+                *v = *p.get(index).ok_or(WireError::Invalid("palette index"))?;
+                word >>= stored;
+            }
+            i += take;
         }
         return Ok(BlockPlane::Dense(Arc::new(out)));
     }
     let mut out = [0u16; 4096];
-    for (i, v) in out.iter_mut().enumerate() {
-        let cell = i / per_long as usize;
-        let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-        let shift = (i - cell * per_long as usize) as u32 * stored;
-        *v = (word >> shift & mask) as u16;
+    let mut i = 0usize;
+    let per = per_long as usize;
+    for raw_word in raw.as_chunks::<8>().0 {
+        let mut word = u64::from_be_bytes(*raw_word);
+        let take = per.min(4096 - i);
+        for v in &mut out[i..i + take] {
+            *v = (word & mask) as u16;
+            word >>= stored;
+        }
+        i += take;
     }
     Ok(BlockPlane::Dense(Arc::new(out)))
 }
@@ -606,16 +625,22 @@ pub fn read_biomes(r: &mut Reader<'_>, global: u32) -> Result<BiomePlane, WireEr
     let raw = r.bytes(64_u32.div_ceil(per_long) as usize * 8)?;
     let mask = (1u64 << stored) - 1;
     let mut out = [0u16; 64];
-    for (i, v) in out.iter_mut().enumerate() {
-        let cell = i / per_long as usize;
-        let word = u64::from_be_bytes(raw[cell * 8..cell * 8 + 8].try_into().unwrap());
-        let index = (word >> ((i - cell * per_long as usize) as u32 * stored) & mask) as usize;
-        *v = match &palette {
-            Some(p) => *p
-                .get(index)
-                .ok_or(WireError::Invalid("biome palette index"))?,
-            None => index as u16,
-        };
+    let mut i = 0usize;
+    let per = per_long as usize;
+    for raw_word in raw.as_chunks::<8>().0 {
+        let mut word = u64::from_be_bytes(*raw_word);
+        let take = per.min(64 - i);
+        for v in &mut out[i..i + take] {
+            let index = (word & mask) as usize;
+            *v = match &palette {
+                Some(p) => *p
+                    .get(index)
+                    .ok_or(WireError::Invalid("biome palette index"))?,
+                None => index as u16,
+            };
+            word >>= stored;
+        }
+        i += take;
     }
     Ok(BiomePlane::Dense(Arc::new(out)))
 }

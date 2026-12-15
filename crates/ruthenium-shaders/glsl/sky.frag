@@ -50,8 +50,5 @@ void main() {
     if (kind == SKY_TEXTURED) {
         own *= sample_texture_uniform(pc.texture, pc.sampler_id, v_uv_fog.xy);
     }
-    if (own.a == 0.0) {
-        discard;
-    }
     o_color = own * color;
 }

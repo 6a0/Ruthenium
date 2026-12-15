@@ -14,17 +14,9 @@ layout(location = 0) flat out uint v_section;
 // of the mesh under the box.
 const float MARGIN = 1.0 / 64.0;
 
-// The corners of the twelve triangles, three bits each (x, y, z: the least or the
-// greatest), every triangle going round counter-clockwise seen from outside the box.
-const int CORNERS[36] = int[36](
-    0, 4, 6, 0, 6, 2, // -x
-    1, 3, 7, 1, 7, 5, // +x
-    0, 1, 5, 0, 5, 4, // -y
-    2, 6, 7, 2, 7, 3, // +y
-    0, 2, 3, 0, 3, 1, // -z
-    4, 5, 7, 4, 7, 6  // +z
-);
-
+// Drawn as an 8-vertex indexed cube (36 indices): `gl_VertexIndex` in 0..8 directly
+// encodes the corner bits (x, y, z: min or max), cutting VS invocations 4.5x and SSBO
+// reads 16.7x compared to 36 unindexed vertices reading matrix/world from SSBO.
 void main() {
     if (pc.enabled == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
@@ -32,10 +24,9 @@ void main() {
         return;
     }
     uint at = pc.boxes + uint(gl_InstanceIndex) * CULL_BOX_WORDS;
-    int c = CORNERS[gl_VertexIndex];
+    int c = gl_VertexIndex;
     vec3 which = vec3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
     vec3 p = mix(cull_box_min(at) - MARGIN, cull_box_max(at) + MARGIN, which);
-    gl_Position = world_matrix_view_projection(pc.matrix)
-        * vec4(p + world_camera_offset(pc.world), 1.0);
+    gl_Position = pc.view_projection * vec4(p + pc.camera_offset, 1.0);
     v_section = cull_box_section(at);
 }

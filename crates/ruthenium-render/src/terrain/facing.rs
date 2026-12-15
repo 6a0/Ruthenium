@@ -191,31 +191,37 @@ pub fn planes_in_blocks(codes: &[i32; 6]) -> [f32; 6] {
 
 /// The directions whose quads a camera at `eye` (in blocks from the section's corner)
 /// can see the front of, one bit per ordinal.
+#[inline]
 pub fn shown(planes: &[f32; 6], eye: [f32; 3]) -> u8 {
-    let mut bits = 0;
-    for (d, step) in STEPS.iter().enumerate() {
-        let axis = step.iter().position(|&s| s != 0).unwrap_or(0);
-        let seen = if step[axis] > 0 {
-            eye[axis] >= planes[d] - MARGIN
-        } else {
-            eye[axis] <= planes[d] + MARGIN
-        };
-        if seen {
-            bits |= 1 << d;
-        }
-    }
-    bits
+    // STEPS order: 0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X.
+    u8::from(eye[1] <= planes[0] + MARGIN)
+        | (u8::from(eye[1] >= planes[1] - MARGIN) << 1)
+        | (u8::from(eye[2] <= planes[2] + MARGIN) << 2)
+        | (u8::from(eye[2] >= planes[3] - MARGIN) << 3)
+        | (u8::from(eye[0] <= planes[4] + MARGIN) << 4)
+        | (u8::from(eye[0] >= planes[5] - MARGIN) << 5)
 }
 
-/// Hidden quads a run is drawn through rather than broken in two: the GPU culls a few
-/// dozen faces in less time than another draw takes to record (RTX 4060: about 0.3 ns a
-/// quad against 25 ns a draw).
+/// Hidden quads a run is drawn through rather than broken in two: discrete GPUs cull
+/// ~64 back-facing quads faster than an extra draw (~0.3 ns/quad vs 25 ns/draw), whereas
+/// integrated GPUs (~12–14 ns/quad) benefit from breaking runs at 4+ hidden quads.
 pub const DRAWN_THROUGH: u32 = 64;
+pub const DRAWN_THROUGH_IGPU: u32 = 16;
 
 /// The runs of quads to draw of a layer grouped as `counts`, given the directions
 /// `shown` lets through: (first quad, quads). Groups next to each other are one run, and
 /// so are two drawn groups with no more than [`DRAWN_THROUGH`] hidden quads between them.
+#[cfg(test)]
 pub fn runs(counts: &[u32; 7], shown: u8) -> impl Iterator<Item = (u32, u32)> + '_ {
+    runs_with(counts, shown, DRAWN_THROUGH)
+}
+
+/// Like [`runs`], with an explicit `drawn_through` threshold (see [`DRAWN_THROUGH_IGPU`]).
+pub fn runs_with(
+    counts: &[u32; 7],
+    shown: u8,
+    drawn_through: u32,
+) -> impl Iterator<Item = (u32, u32)> + '_ {
     let drawn =
         move |slot: usize| counts[slot] > 0 && SLOTS[slot].is_none_or(|d| shown & (1 << d) != 0);
     let mut slot = 0;
@@ -245,7 +251,7 @@ pub fn runs(counts: &[u32; 7], shown: u8) -> impl Iterator<Item = (u32, u32)> + 
                 hidden += counts[next];
                 next += 1;
             }
-            if hidden > DRAWN_THROUGH {
+            if hidden > drawn_through {
                 break;
             }
             first += hidden;

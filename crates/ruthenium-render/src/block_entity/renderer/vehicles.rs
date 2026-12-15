@@ -345,12 +345,7 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
     ) {
         let (layer, path) = boat_model(b.wood, b.chest);
-        let Some(texture) = self
-            .textures
-            .get(path)
-            .copied()
-            .filter(|t| textures.is_ready(*t))
-        else {
+        let Some(texture) = self.mob_texture(path, textures) else {
             return;
         };
         let s = BoatPose::of(e, b, partial);
@@ -386,12 +381,7 @@ impl BlockEntityRenderer {
         let state = m.display_block();
         let light = light | if white { FLASH } else { 0 };
         self.add_entity_block(state, block_at, light, table, atlases, atlas_size, textures);
-        if let Some(texture) = self
-            .textures
-            .get(MINECART)
-            .copied()
-            .filter(|t| textures.is_ready(*t))
-        {
+        if let Some(texture) = self.mob_texture(MINECART, textures) {
             self.vehicle_layer(
                 minecart_layer(m.kind),
                 model_at,

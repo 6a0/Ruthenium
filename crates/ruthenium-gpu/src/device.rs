@@ -299,6 +299,8 @@ pub struct DeviceCaps {
     pub optional: OptionalFeatures,
     /// `maxSamplerAnisotropy` (meaningful with [`OptionalFeatures::sampler_anisotropy`]).
     pub max_sampler_anisotropy: f32,
+    /// `VK_SUBGROUP_FEATURE_VOTE_BIT` in fragment shaders (Vulkan 1.1+ subgroup ballot/vote).
+    pub fragment_subgroup_vote: bool,
 }
 
 /// The logical device, its graphics queue and the window surface. Shared (`Arc`) by
@@ -309,6 +311,8 @@ pub struct Gpu {
     /// Loaded when both `VK_KHR_present_id` and `VK_KHR_present_wait` (extensions and
     /// features) are enabled on the device.
     pub(crate) present_wait_fn: Option<ash::khr::present_wait::Device>,
+    /// Loaded when `VK_NV_low_latency2` is enabled on the device.
+    pub(crate) low_latency2_fn: Option<ash::nv::low_latency2::Device>,
     /// Present when the device is Vulkan 1.2; on 1.3 the core entry points are used.
     sync2_fn: Option<ash::khr::synchronization2::Device>,
     dynamic_rendering_fn: Option<ash::khr::dynamic_rendering::Device>,
@@ -325,6 +329,8 @@ pub struct Gpu {
     pub(crate) allocations_total: AtomicU64,
     /// Bytes of live allocations, by [`crate::memory::MemoryUse`].
     pub(crate) allocated: [AtomicU64; crate::memory::MemoryUse::COUNT],
+    /// Count of small sampled images that overflowed `ImageSlabPool` into dedicated allocs.
+    pub(crate) slab_overflow_images: AtomicU64,
     /// Shared 2 MiB device-local slabs for small sampled images.
     pub(crate) image_slabs: std::sync::Mutex<crate::memory::ImageSlabPool>,
     pub(crate) pretend_srgb: PretendSrgb,
@@ -377,6 +383,9 @@ pub struct OptionalFeatures {
     /// `vertexPipelineStoresAndAtomics`: a vertex shader may write into a buffer (the
     /// boxes' answers, into the draw commands that wait for them).
     pub vertex_pipeline_stores_and_atomics: bool,
+    /// `hostQueryReset` (Vulkan 1.2): reset timestamp queries from the host without a GPU
+    /// `vkCmdResetQueryPool` command.
+    pub host_query_reset: bool,
 }
 
 impl DeviceCaps {
@@ -401,11 +410,12 @@ impl OptionalFeatures {
             fragment_stores_and_atomics: f.core.fragment_stores_and_atomics == vk::TRUE,
             vertex_pipeline_stores_and_atomics: f.core.vertex_pipeline_stores_and_atomics
                 == vk::TRUE,
+            host_query_reset: f.host_query_reset,
         }
     }
 
     /// Each feature's Vulkan name and whether the device has it enabled.
-    pub fn named(&self) -> [(&'static str, bool); 6] {
+    pub fn named(&self) -> [(&'static str, bool); 7] {
         [
             ("multiDrawIndirect", self.multi_draw_indirect),
             (
@@ -419,6 +429,7 @@ impl OptionalFeatures {
                 "vertexPipelineStoresAndAtomics",
                 self.vertex_pipeline_stores_and_atomics,
             ),
+            ("hostQueryReset", self.host_query_reset),
         ]
     }
 }
@@ -609,6 +620,7 @@ struct Features {
     descriptor_binding_sampled_image_update_after_bind: bool,
     dynamic_rendering: bool,
     synchronization2: bool,
+    host_query_reset: bool,
 }
 
 const REQUIRED_FEATURES: &[FeatureCheck] = &[
@@ -694,6 +706,9 @@ impl Gpu {
             chosen.extensions.push(ash::khr::present_id::NAME);
             chosen.extensions.push(ash::khr::present_wait::NAME);
         }
+        if chosen.caps.low_latency2 {
+            chosen.extensions.push(ash::nv::low_latency2::NAME);
+        }
         if let Some(p) = prefer
             && !chosen.caps.name.to_lowercase().contains(&p.to_lowercase())
         {
@@ -724,6 +739,10 @@ impl Gpu {
         let swapchain_fn = ash::khr::swapchain::Device::load(&instance.raw, &device);
         let present_wait_fn = (c.caps.present_id && c.caps.present_wait)
             .then(|| ash::khr::present_wait::Device::load(&instance.raw, &device));
+        let low_latency2_fn = c
+            .caps
+            .low_latency2
+            .then(|| ash::nv::low_latency2::Device::load(&instance.raw, &device));
         let (sync2_fn, dynamic_rendering_fn) = if c.core13 {
             (None, None)
         } else {
@@ -742,6 +761,7 @@ impl Gpu {
             device,
             swapchain_fn,
             present_wait_fn,
+            low_latency2_fn,
             sync2_fn,
             dynamic_rendering_fn,
             physical: c.physical,
@@ -753,6 +773,7 @@ impl Gpu {
             allocations: AtomicU32::new(0),
             allocations_total: AtomicU64::new(0),
             allocated: std::array::from_fn(|_| AtomicU64::new(0)),
+            slab_overflow_images: AtomicU64::new(0),
             image_slabs: std::sync::Mutex::new(crate::memory::ImageSlabPool::default()),
             pretend_srgb,
             caps: c.caps,
@@ -980,9 +1001,11 @@ fn evaluate(
     let raw = &instance.raw;
     let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
     let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default()
         .push(&mut driver_props)
-        .push(&mut indexing);
+        .push(&mut indexing)
+        .push(&mut subgroup_props);
     // SAFETY: the instance is at least 1.2 (checked at creation); the chain is valid.
     unsafe { raw.get_physical_device_properties2(pd, &mut props2) };
     let props = props2.properties;
@@ -1172,6 +1195,12 @@ fn evaluate(
         anti_lag: has(ash::amd::anti_lag::NAME),
         optional: OptionalFeatures::of(&features),
         max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
+        fragment_subgroup_vote: subgroup_props
+            .supported_stages
+            .contains(vk::ShaderStageFlags::FRAGMENT)
+            && subgroup_props
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::VOTE),
     };
     Ok(Candidate {
         physical: pd,
@@ -1281,6 +1310,7 @@ fn query_features(
         } else {
             t(sync2.synchronization2)
         },
+        host_query_reset: t(f12.host_query_reset),
     }
 }
 
@@ -1299,6 +1329,7 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
         .runtime_descriptor_array(true)
         .shader_sampled_image_array_non_uniform_indexing(true)
         .descriptor_binding_partially_bound(true)
+        .host_query_reset(optional.host_query_reset)
         // Only for a table that is made of update-after-bind sets.
         .descriptor_binding_sampled_image_update_after_bind(
             c.caps.texture_table == TextureTablePath::UpdateAfterBind,

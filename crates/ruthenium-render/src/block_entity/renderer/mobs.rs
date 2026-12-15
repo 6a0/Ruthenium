@@ -2208,17 +2208,29 @@ fn mob_shadow(spec: &MobSpec, mob: &MobRecord, baby: bool) -> Option<(f32, f32)>
 }
 
 impl BlockEntityRenderer {
-    /// Looks up a mob texture, queueing a lazy GPU upload on first sight so unused mob
-    /// textures consume zero `TextureTable` slots.
-    pub(super) fn mob_texture(&mut self, path: &str, textures: &TextureTable) -> Option<TextureId> {
+    /// Queues a lazy entity/equipment/pattern texture for GPU upload if it has not yet
+    /// been loaded and is not known missing.
+    pub(super) fn queue_lazy_texture(&self, path: &str) {
+        if self.textures.contains_key(path) {
+            return;
+        }
+        if self.mob_textures_waiting.contains_key(path)
+            || (self.resources.is_some() && !self.mob_textures_missing.contains(path))
+        {
+            let mut wanted = self.mob_textures_wanted.borrow_mut();
+            if !wanted.iter().any(|p| p == path) {
+                wanted.push(path.to_owned());
+            }
+        }
+    }
+
+    /// Looks up a lazy entity/mob/equipment/pattern texture, queueing a GPU upload on
+    /// first sight so unused textures consume zero `TextureTable` slots and VRAM.
+    pub(super) fn mob_texture(&self, path: &str, textures: &TextureTable) -> Option<TextureId> {
         if let Some(&id) = self.textures.get(path) {
             return textures.is_ready(id).then_some(id);
         }
-        if self.mob_textures_waiting.contains_key(path)
-            && !self.mob_textures_wanted.iter().any(|p| p == path)
-        {
-            self.mob_textures_wanted.push(path.to_owned());
-        }
+        self.queue_lazy_texture(path);
         None
     }
 
@@ -3526,7 +3538,9 @@ impl BlockEntityRenderer {
             };
             let tex_settled = |r: &Self, p: &str, t: Option<TextureId>| {
                 t.is_some()
-                    || (!r.textures.contains_key(p) && !r.mob_textures_waiting.contains_key(p))
+                    || (!r.textures.contains_key(p)
+                        && !r.mob_textures_waiting.contains_key(p)
+                        && (r.resources.is_none() || r.mob_textures_missing.contains(p)))
             };
             let type_path = format!("{dir}/{}/{kind_name}", if baby { "baby" } else { "type" });
             let type_tex = self.mob_texture(&type_path, textures);
@@ -3745,19 +3759,21 @@ impl BlockEntityRenderer {
         if layers.is_empty() {
             return;
         }
-        let pictures = &mut self.worn_pictures[usize::from(leggings)];
-        if !pictures.contains_key(asset) {
+        if !self.worn_pictures[usize::from(leggings)].contains_key(asset) {
             let found = layers
                 .iter()
                 .map(|l| {
-                    self.textures
-                        .get(&equipment::under(dir, &l.texture))
-                        .copied()
+                    let path = equipment::under(dir, &l.texture);
+                    let id = self.textures.get(&path).copied();
+                    if id.is_none() {
+                        self.queue_lazy_texture(&path);
+                    }
+                    id
                 })
                 .collect();
-            pictures.insert(asset.to_owned(), found);
+            self.worn_pictures[usize::from(leggings)].insert(asset.to_owned(), found);
         }
-        let pictures = &pictures[asset];
+        let pictures = &self.worn_pictures[usize::from(leggings)][asset];
         let mut drawn = std::mem::take(&mut self.worn);
         drawn.clear();
         for (layer, picture) in layers.iter().zip(pictures) {

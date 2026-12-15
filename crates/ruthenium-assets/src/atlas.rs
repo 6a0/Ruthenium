@@ -930,6 +930,106 @@ fn blit(
     }
 }
 
+/// Reads `(width, height)` from a PNG's 24-byte header (signature + IHDR) without decoding pixels.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 || bytes[..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Computes the exact UV rectangle `[u0, v0, u1, v1]` of `target` in `def`'s stitched
+/// atlas without decoding sprite pixels or allocating/blitting the atlas image.
+pub fn sprite_uv(
+    res: &Resources,
+    def: &AtlasDef,
+    opts: &AtlasOptions,
+    target: &Id,
+) -> Option<[f32; 4]> {
+    let mut warnings = Vec::new();
+    let loaders = collect(res, def, &mut warnings).ok()?;
+    let mut jobs: Vec<(Id, Loader<'_>)> = vec![(missing_id(), Loader::Missing)];
+    jobs.extend(loaders);
+    let max_side = opts.max_size.min(res.limits().atlas_side);
+    let load_state = Load {
+        limits: res.limits(),
+        max_side,
+        texels: AtomicU64::new(0),
+        full: AtomicBool::new(false),
+    };
+    let mut entries: Vec<(Id, (u32, u32))> = Vec::with_capacity(jobs.len());
+    for (id, loader) in jobs {
+        if res.cancelled() {
+            return None;
+        }
+        let dims = match loader {
+            Loader::Missing => Some((16, 16)),
+            Loader::File(r) => {
+                // Fast path: non-animated PNG with valid IHDR dimensions.
+                let has_anim = r
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.section("animation").cloned())
+                    .is_some();
+                if !has_anim
+                    && let Ok(bytes) = r.read()
+                    && let Some((w, h)) = png_dimensions(&bytes)
+                    && w <= max_side
+                    && h <= max_side
+                {
+                    let n = u64::from(w) * u64::from(h);
+                    let limit = u64::from(max_side) * u64::from(max_side);
+                    if load_state.texels.fetch_add(n, Ordering::Relaxed) + n > limit {
+                        load_state.full.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    Some((w, h))
+                } else {
+                    load_file(id.clone(), &r, def.gui, &load_state)
+                        .ok()
+                        .map(|c| (c.width, c.height))
+                }
+            }
+            other => load(id.clone(), other, def.gui, &load_state)
+                .ok()
+                .map(|c| (c.width, c.height)),
+        };
+        if let Some(d) = dims {
+            entries.push((id, d));
+        }
+    }
+    if load_state.full.load(Ordering::Relaxed) {
+        return None;
+    }
+    let requested = if def.mipmapped { opts.mip_levels } else { 0 };
+    let levels = stitch::mip_levels(requested, entries.iter().map(|&(_, d)| d));
+    let padding = stitch::padding(levels, opts.anisotropy_bit);
+    let sizes: Vec<(u32, u32)> = entries.iter().map(|&(_, d)| d).collect();
+    let layout = stitch::stitch(
+        &sizes,
+        |a, b| entries[a].0.cmp(&entries[b].0),
+        levels,
+        padding,
+        max_side,
+        max_side,
+    )
+    .ok()?;
+    let idx = entries.iter().position(|(id, _)| id == target)?;
+    let p = layout.placements.get(idx)?;
+    let (w, h) = entries[idx].1;
+    let x = p.x + padding;
+    let y = p.y + padding;
+    Some([
+        x as f32 / layout.width as f32,
+        y as f32 / layout.height as f32,
+        (x + w) as f32 / layout.width as f32,
+        (y + h) as f32 / layout.height as f32,
+    ])
+}
+
 /// Loads, stitches and composes one atlas from the resource stack.
 pub fn build(res: &Resources, def: &AtlasDef, opts: &AtlasOptions) -> Result<Atlas, AtlasError> {
     let mut warnings = Vec::new();

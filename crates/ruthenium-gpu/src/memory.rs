@@ -127,11 +127,12 @@ pub(crate) struct Allocation {
     slab: Option<u32>,
 }
 
-/// Shared 1 MiB device-local slabs for small sampled images (`<= 256 KiB`), reducing
-/// `vkAllocateMemory` count and per-allocation driver alignment padding without affecting
-/// large atlases or render targets.
-const SLAB_BYTES: u64 = 1 << 20;
-const SLAB_MAX_IMAGE: u64 = 256 << 10;
+/// Shared 2 MiB device-local slabs for small sampled images (`<= 768 KiB`), reducing
+/// `vkAllocateMemory` count and per-allocation driver alignment padding (including Intel
+/// ANV's CCS_E aux metadata on 256×256 and 512×256 textures) without affecting large
+/// atlases or render targets.
+const SLAB_BYTES: u64 = 2 << 20;
+const SLAB_MAX_IMAGE: u64 = 768 << 10;
 const SLAB_MAX_ALIGN: u64 = 64 << 10;
 
 #[derive(Debug)]
@@ -281,6 +282,8 @@ pub struct MemoryReport {
     pub readback: u64,
     /// Per-frame data the CPU writes and shaders read.
     pub dynamic: u64,
+    /// Small sampled images (`<= 1 MiB`) that bypassed `ImageSlabPool` into dedicated allocs.
+    pub slab_overflow_images: u64,
     pub heaps: Vec<HeapReport>,
 }
 
@@ -366,6 +369,7 @@ impl Gpu {
             upload: bytes(MemoryUse::Upload),
             readback: bytes(MemoryUse::Readback),
             dynamic: bytes(MemoryUse::Dynamic),
+            slab_overflow_images: self.slab_overflow_images.load(Ordering::Relaxed),
             heaps,
         }
     }
@@ -449,6 +453,9 @@ impl Gpu {
         image: vk::Image,
     ) -> Result<Allocation, Error> {
         if req.size == 0 || req.size > SLAB_MAX_IMAGE || req.alignment > SLAB_MAX_ALIGN {
+            if req.size > 0 && req.size <= (1 << 20) {
+                self.slab_overflow_images.fetch_add(1, Ordering::Relaxed);
+            }
             return self.allocate(req, MemoryUse::GpuOnly, Dedicated::Image(image));
         }
         let align = req.alignment.max(1);
@@ -508,7 +515,7 @@ impl Gpu {
         let mut slab = ImageSlab::new(memory, type_index, SLAB_BYTES);
         let offset = slab
             .alloc(req.size, align)
-            .expect("fresh 1 MiB slab fits <= 256 KiB image");
+            .expect("fresh 2 MiB slab fits <= 512 KiB image");
         let slab_id = self
             .image_slabs
             .lock()

@@ -1286,14 +1286,19 @@ impl HudLayout {
             own_line(w, &tag)
         });
         let strength = o.text_opacity();
+        // Batch chat tag bars ahead of the text loop so all untextured chat fills emit
+        // in one `WorldGuiFlat` run instead of alternating flat/uniform per chat line.
+        for (i, (message, alpha, ..)) in shown.iter().enumerate().rev() {
+            if let Some(tag) = &message.tag {
+                let y = chat.bottom - i as i32 * entry;
+                let colour = black(alpha * strength) | tag.colour;
+                self.chat_fill(&chat, -4, y - entry, -2, y, colour);
+            }
+        }
         for (i, (message, alpha, line, ends)) in shown.iter().enumerate().rev() {
             let y = chat.bottom - i as i32 * entry;
             let color = white(alpha * strength);
             self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
-            if let Some(tag) = &message.tag {
-                let colour = black(alpha * strength) | tag.colour;
-                self.chat_fill(&chat, -4, y - entry, -2, y, colour);
-            }
         }
         if let Some(line) = &pending {
             self.chat_line(line, &chat, 0, chat.bottom + 1, white(0.5 * strength));

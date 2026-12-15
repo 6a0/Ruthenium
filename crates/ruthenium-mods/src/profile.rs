@@ -31,8 +31,16 @@
 //! A profile's `icon` is an item's id, which its slab shows; `servers` are the addresses
 //! (see [`server_matches`]) on which it is used of itself.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::module::{HudModule, Kind, MODULES, SettingDef};
 use crate::place::{Anchor, Placement, clamp_scale};
+
+static NEXT_PROFILE_REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_profile_rev() -> u64 {
+    NEXT_PROFILE_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The file's layout version; a change that old versions would misread raises it.
 pub const SCHEMA: i64 = 2;
@@ -125,7 +133,7 @@ pub fn text_clean(text: &str, max: usize) -> Option<String> {
 }
 
 /// See the module docs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct Profile {
     pub name: String,
     /// The item its slab shows (`minecraft:diamond_sword`), if one was chosen.
@@ -140,6 +148,34 @@ pub struct Profile {
     /// What the file held besides: its own keys, without `schema`, `profile.name` and
     /// the modules there are.
     rest: toml::Table,
+    /// Monotonic revision bumped on every mutation or construction/clone for O(1) cache
+    /// invalidation (excluded from `PartialEq`).
+    revision: u64,
+}
+
+impl Clone for Profile {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            icon: self.icon.clone(),
+            servers: self.servers.clone(),
+            states: self.states.clone(),
+            unknown: self.unknown.clone(),
+            rest: self.rest.clone(),
+            revision: next_profile_rev(),
+        }
+    }
+}
+
+impl PartialEq for Profile {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.icon == other.icon
+            && self.servers == other.servers
+            && self.states == other.states
+            && self.unknown == other.unknown
+            && self.rest == other.rest
+    }
 }
 
 impl Default for Profile {
@@ -156,6 +192,7 @@ impl Default for Profile {
                 .collect(),
             unknown: vec![toml::Table::new(); MODULES.len()],
             rest: toml::Table::new(),
+            revision: next_profile_rev(),
         }
     }
 }
@@ -453,17 +490,32 @@ impl Profile {
         s
     }
 
+    /// Monotonic revision bumped whenever this profile is created, cloned, or mutated.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether any non-default custom HUD module is enabled in this profile.
+    pub fn any_custom_hud_enabled(&self) -> bool {
+        MODULES
+            .iter()
+            .enumerate()
+            .any(|(i, m)| m.on_hud() && !m.default_enabled() && self.states[i].enabled)
+    }
+
     /// The state of the module at this place in [`MODULES`].
     pub fn state(&self, module: usize) -> &ModuleState {
         &self.states[module]
     }
 
     pub fn state_mut(&mut self, module: usize) -> &mut ModuleState {
+        self.revision = next_profile_rev();
         &mut self.states[module]
     }
 
     /// A module back where it stands by default, at its own size.
     pub fn reset_placement(&mut self, module: usize) {
+        self.revision = next_profile_rev();
         self.states[module].placement = MODULES[module].default_placement();
     }
 
@@ -475,6 +527,9 @@ impl Profile {
         let changed = state.values != fresh.values || state.texts != fresh.texts;
         state.values = fresh.values;
         state.texts = fresh.texts;
+        if changed {
+            self.revision = next_profile_rev();
+        }
         changed
     }
 

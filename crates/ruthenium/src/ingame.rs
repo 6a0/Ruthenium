@@ -951,7 +951,7 @@ mod tests {
         f.frozen = true;
         assert_eq!(f.partial_tick(now), 1.0);
         assert_eq!(camera_partial_tick(&f, now), 0.5);
-        f.entities.push(EntityRecord {
+        Arc::make_mut(&mut f.entities).push(EntityRecord {
             id: 5,
             uuid: 5,
             entity_type: 0,

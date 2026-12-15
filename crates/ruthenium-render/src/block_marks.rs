@@ -467,6 +467,12 @@ impl BlockMarks {
     /// # Safety
     /// `pass` is of the frame being recorded, whose `UploadRing::record` has run, and has
     /// a depth attachment.
+    /// Whether the [`When::Last`] pass has anything to draw (e.g. F3 debug crosshair or
+    /// chunk borders on top).
+    pub fn has_last(&self) -> bool {
+        self.chunk_borders_on_top_at(When::Last) || self.debug_crosshair.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw(
         &mut self,
@@ -688,7 +694,7 @@ fn is_translucent(parts: &[&ModelPart]) -> bool {
 /// `None` for a quad the terrain cannot hold either.
 fn crack_words(quad: &BakedQuad, base: [f32; 3], origin: [f32; 3]) -> Option<[f32; 20]> {
     let mut words = [0.0; 20];
-    for (n, p) in quad.positions.iter().enumerate() {
+    for (n, p) in quad.positions().iter().enumerate() {
         for a in 0..3 {
             let in_section = position_of(position_code(base[a] + p[a])?);
             words[n * 3 + a] = in_section + origin[a];
@@ -948,23 +954,26 @@ mod tests {
 
     #[test]
     fn a_crack_is_where_the_terrains_vertex_is() {
-        let quad = BakedQuad {
-            positions: [
-                [0.0, 1.0, 0.0],
-                [0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [1.0, 1.0, 0.0],
-            ],
-            uvs: [[0.0; 2]; 4],
-            direction: 1,
-            tint_index: -1,
-            shade_direction: None,
-            light_emission: 0,
-            layer: Layer::Solid,
-            animated: false,
-            animated_sprite: None,
-            prebaked: Default::default(),
+        let make_quad = |positions: [[f32; 3]; 4]| {
+            BakedQuad::new(
+                positions,
+                [[0.0; 2]; 4],
+                1,
+                -1,
+                None,
+                0,
+                Layer::Solid,
+                false,
+                None,
+            )
         };
+        let mut pos = [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let quad = make_quad(pos);
         // The block at 3, 5, 15 of a section whose corner is 16 blocks west of the
         // camera's block.
         let words = crack_words(&quad, [3.0, 5.0, 15.0], [-16.0, 0.0, 32.0]).unwrap();
@@ -973,12 +982,13 @@ mod tests {
         // The picture's corners are the face's.
         assert_eq!(words[12..], [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
         // A corner that is no whole 2048th of a block is where the terrain rounds it to.
-        let mut slanted = quad.clone();
-        slanted.positions[0] = [0.1, 0.9, 0.3];
+        pos[0] = [0.1, 0.9, 0.3];
+        let slanted = make_quad(pos);
         let words = crack_words(&slanted, [0.0; 3], [0.0; 3]).unwrap();
         assert_eq!(words[0], (0.1f32 * 2048.0).round() / 2048.0);
         // Beyond what a section's vertices reach there is nothing.
-        slanted.positions[0] = [40.0, 0.0, 0.0];
+        pos[0] = [40.0, 0.0, 0.0];
+        let slanted = make_quad(pos);
         assert!(crack_words(&slanted, [0.0; 3], [0.0; 3]).is_none());
     }
 

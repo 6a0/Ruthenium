@@ -736,6 +736,11 @@ pub(crate) struct Hud {
     /// The container screens' pictures, until staged, then their textures by name.
     containers_waiting: Vec<(String, SkyImage)>,
     containers: Vec<(String, TextureId)>,
+    /// Resource stack for lazy on-demand container/advancement background decoding,
+    /// names requested by open screens, and names absent from the active packs.
+    resources: Option<std::sync::Arc<ruthenium_assets::Resources>>,
+    containers_wanted: std::cell::RefCell<Vec<String>>,
+    containers_missing: Vec<String>,
     /// The container screen over the HUD this frame: its layout, its stacks, its items,
     /// and the quads over them with how many are glyphs'.
     screen: Option<Box<Screen>>,
@@ -992,6 +997,9 @@ impl Hud {
             hotbar_atlas_quads: Vec::new(),
             containers_waiting: containers,
             containers: Vec::new(),
+            resources: None,
+            containers_wanted: std::cell::RefCell::new(Vec::new()),
+            containers_missing: Vec::new(),
             screen: None,
             dialog: DialogLayers::default(),
             dialog_drawn: Vec::new(),
@@ -1281,6 +1289,29 @@ impl Hud {
         }
     }
 
+    /// Attaches the active resource stack so container and advancement backgrounds can be
+    /// decoded and uploaded lazily on first open rather than eagerly on world join.
+    pub fn with_resources(
+        mut self,
+        resources: Option<std::sync::Arc<ruthenium_assets::Resources>>,
+    ) -> Self {
+        self.resources = resources;
+        self
+    }
+
+    fn container_texture(&self, name: &str, textures: &TextureTable) -> Option<u32> {
+        if let Some((_, t)) = self.containers.iter().find(|(n, _)| n == name) {
+            return textures.is_ready(*t).then_some(t.index());
+        }
+        if self.resources.is_some() && !self.containers_missing.iter().any(|n| n == name) {
+            let mut wanted = self.containers_wanted.borrow_mut();
+            if !wanted.iter().any(|n| n == name) {
+                wanted.push(name.to_owned());
+            }
+        }
+        None
+    }
+
     /// What a dialog's or book's screen is drawn with, once the GUI atlas is there: its
     /// sprites, its layers to fill, the in-world menu background's texture, the book's
     /// texture (`textures/gui/book.png`), and the active Nick Hider swap.
@@ -1295,16 +1326,8 @@ impl Hud {
         Option<u32>,
         Option<&ruthenium_protocol::text::nick::NickSwap>,
     )> {
-        let find_tex = |name: &str| {
-            self.containers
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, t)| *t)
-                .filter(|t| textures.is_ready(*t))
-                .map(TextureId::index)
-        };
-        let background = find_tex(ruthenium_ui::hud::MENU_BACKGROUND);
-        let book_texture = find_tex("book");
+        let background = self.container_texture(ruthenium_ui::hud::MENU_BACKGROUND, textures);
+        let book_texture = self.container_texture("book", textures);
         let (_, sprites) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0))?;
         Some((
             sprites,
@@ -1315,6 +1338,12 @@ impl Hud {
         ))
     }
 
+    /// Clears the dialog/book/toast layer buffers without resolving advancement textures or
+    /// key bindings, for frames where no dialog or book screen is open.
+    pub fn clear_dialog_layers(&mut self) {
+        self.dialog.begin();
+    }
+
     /// The advancements screen's pictures, those there are
     /// ([`ruthenium_ui::hud::advancements::ADVANCEMENT_PICTURES`]).
     pub fn advancement_textures(
@@ -1323,14 +1352,14 @@ impl Hud {
     ) -> ruthenium_ui::hud::advancements::AdvancementTextures {
         use ruthenium_ui::hud::advancements::ADVANCEMENT_PICTURES;
         let mut out = ruthenium_ui::hud::advancements::AdvancementTextures::default();
-        for (name, t) in &self.containers {
-            if !ADVANCEMENT_PICTURES.contains(&name.as_str()) || !textures.is_ready(*t) {
+        for name in ADVANCEMENT_PICTURES {
+            let Some(idx) = self.container_texture(name, textures) else {
                 continue;
-            }
+            };
             if name == ADVANCEMENT_PICTURES[0] {
-                out.window = Some(t.index());
+                out.window = Some(idx);
             } else {
-                out.backgrounds.push((name.clone(), t.index()));
+                out.backgrounds.push((name.to_owned(), idx));
             }
         }
         out
@@ -1378,6 +1407,41 @@ impl Hud {
     /// for it (it is too large to stage at once), and looks the HUD's sprites up in it:
     /// before the frame's `UploadRing::record`.
     pub fn stage(&mut self, textures: &mut TextureTable, uploads: &mut UploadRing) {
+        if let Some(resources) = &self.resources {
+            const MAX_CONTAINERS_PER_FRAME: usize = 4;
+            let mut decoded = 0usize;
+            let wanted = std::mem::take(&mut *self.containers_wanted.borrow_mut());
+            let mut remaining = Vec::new();
+            for name in wanted {
+                if self.containers.iter().any(|(n, _)| n == &name)
+                    || self.containers_waiting.iter().any(|(n, _)| n == &name)
+                    || self.containers_missing.iter().any(|n| n == &name)
+                {
+                    continue;
+                }
+                if decoded >= MAX_CONTAINERS_PER_FRAME {
+                    remaining.push(name);
+                    continue;
+                }
+                decoded += 1;
+                let path = ruthenium_ui::hud::background_path(&name);
+                let img = ruthenium_assets::Id::parse(&path)
+                    .and_then(|id| resources.get(&id))
+                    .and_then(|r| r.image(4096).ok())
+                    .map(|img| SkyImage {
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.to_rgba8(),
+                    });
+                match img {
+                    Some(image) => self.containers_waiting.push((name, image)),
+                    None => self.containers_missing.push(name),
+                }
+            }
+            if !remaining.is_empty() {
+                self.containers_wanted.borrow_mut().extend(remaining);
+            }
+        }
         while let Some((name, image)) = self.containers_waiting.pop() {
             let whole = image.rgba.len() == image.width as usize * image.height as usize * 4;
             if !whole {
@@ -1901,24 +1965,12 @@ impl Hud {
         self.over.clear();
         self.glyphs = models.gui_over(&self.layout, textures, &mut self.over);
         if let Some((view, (mx, my))) = container {
-            let background = self
-                .containers
-                .iter()
-                .find(|(n, _)| n == ruthenium_ui::hud::view_background(view))
-                .map(|(_, t)| *t)
-                .filter(|t| textures.is_ready(*t))
-                .map(TextureId::index);
+            let background =
+                self.container_texture(ruthenium_ui::hud::view_background(view), textures);
             let recipe_book_background = view
                 .recipe_book
                 .as_ref()
-                .and_then(|_| {
-                    self.containers
-                        .iter()
-                        .find(|(n, _)| n == ruthenium_ui::hud::RECIPE_BOOK)
-                })
-                .map(|(_, t)| *t)
-                .filter(|t| textures.is_ready(*t))
-                .map(TextureId::index);
+                .and_then(|_| self.container_texture(ruthenium_ui::hud::RECIPE_BOOK, textures));
             let nick = self.memory.nick();
             let s = self.screen.get_or_insert_with(|| {
                 let mut s = Screen::default();
@@ -2038,13 +2090,10 @@ impl Hud {
         if container.is_none()
             && let Some(view) = &self.game_mode_switcher
         {
-            let background = self
-                .containers
-                .iter()
-                .find(|(n, _)| n == ruthenium_ui::hud::GAME_MODE_SWITCHER_BACKGROUND)
-                .map(|(_, t)| *t)
-                .filter(|t| textures.is_ready(*t))
-                .map(TextureId::index);
+            let background = self.container_texture(
+                ruthenium_ui::hud::GAME_MODE_SWITCHER_BACKGROUND,
+                textures,
+            );
             let nick = self.memory.nick();
             let s = self.screen.get_or_insert_with(|| {
                 let mut s = Screen::default();
@@ -2117,9 +2166,22 @@ impl Hud {
         self.scale = scale.scale;
     }
 
+    /// Returns `(vignette_texture_index, darkness, hud_px_size)` when the grayscale HUD
+    /// vignette is active and eligible to be fused into a fullscreen `WaterOverlay` pass.
+    pub(crate) fn vignette_fused(&self) -> Option<(u32, f32, [f32; 2])> {
+        if !self.vignette_active || !self.vignette_grayscale || self.vignette_quads.is_empty() {
+            return None;
+        }
+        let (colour, w, h, tex) = self.vignette_key?;
+        let darkness = (colour & 0xFF) as f32 / 255.0;
+        let s = self.scale as f32;
+        Some((tex, darkness, [w as f32 * s, h as f32 * s]))
+    }
+
     /// Draws the frame's HUD into `pass`, which has a depth attachment, on a target of
     /// `size` pixels, or `part` of it. `shared` is the light map and the quads' indices,
-    /// which the items are drawn with.
+    /// which the items are drawn with. `skip_vignette` is set when the preceding
+    /// `WaterVignette` pass already folded the grayscale vignette in.
     ///
     /// # Safety
     /// As [`BlockEntityRenderer::draw`]; [`Self::gather`] has run for this frame, and
@@ -2133,6 +2195,7 @@ impl Hud {
         models: &mut BlockEntityRenderer,
         shared: Option<(TextureId, (vk::Buffer, u64))>,
         part: HudPart,
+        skip_vignette: bool,
     ) {
         if self.scale == 0 {
             return;
@@ -2221,7 +2284,7 @@ impl Hud {
         if part != HudPart::Screen {
             // Under everything else of the HUD: its picture is smooth, and darkens what is
             // behind it. Only active border strips are drawn so zero interior tiles are skipped.
-            if self.vignette_active && !self.vignette_quads.is_empty() {
+            if !skip_vignette && self.vignette_active && !self.vignette_quads.is_empty() {
                 let count = self.vignette_quads.len() as u32;
                 let first_q = self.vignette_quads[0];
                 let darkness = (first_q.color & 0xFF) as f32 / 255.0;

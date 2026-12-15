@@ -126,6 +126,10 @@ pub struct FrameSample {
     pub acquired: Acquired,
     pub presented: bool,
     pub swapchains: u32,
+    pub reap_ns: u64,
+    pub reset_pool_ns: u64,
+    pub end_cmd_ns: u64,
+    pub take_fence_ns: u64,
 }
 
 impl Default for FrameSample {
@@ -140,6 +144,10 @@ impl Default for FrameSample {
             acquired: Acquired::default(),
             presented: false,
             swapchains: 0,
+            reap_ns: 0,
+            reset_pool_ns: 0,
+            end_cmd_ns: 0,
+            take_fence_ns: 0,
         }
     }
 }
@@ -184,6 +192,10 @@ impl FrameSample {
             acquired: t.acquired,
             presented,
             swapchains: t.swapchains,
+            reap_ns: t.reap_ns,
+            reset_pool_ns: t.reset_pool_ns,
+            end_cmd_ns: t.end_cmd_ns,
+            take_fence_ns: t.take_fence_ns,
         }
     }
 }
@@ -218,6 +230,10 @@ pub struct SlowFrame {
     pub submit_ns: u64,
     pub present_ns: u64,
     pub recreate_ns: u64,
+    pub reap_ns: u64,
+    pub reset_pool_ns: u64,
+    pub end_cmd_ns: u64,
+    pub take_fence_ns: u64,
     pub acquired: Acquired,
     pub presented: bool,
     pub meshes_accepted: u32,
@@ -253,6 +269,10 @@ impl SlowFrame {
             submit_ns: s.phases[SUBMIT],
             present_ns: s.phases[PRESENT],
             recreate_ns: s.phases[RECREATE],
+            reap_ns: s.reap_ns,
+            reset_pool_ns: s.reset_pool_ns,
+            end_cmd_ns: s.end_cmd_ns,
+            take_fence_ns: s.take_fence_ns,
             acquired: s.acquired,
             presented: s.presented,
             meshes_accepted: e.diag.meshes_accepted,
@@ -297,6 +317,10 @@ impl SlowFrame {
             "submit_ms": self.submit_ns as f64 / 1e6,
             "present_ms": self.present_ns as f64 / 1e6,
             "recreate_ms": self.recreate_ns as f64 / 1e6,
+            "reap_ms": self.reap_ns as f64 / 1e6,
+            "reset_pool_ms": self.reset_pool_ns as f64 / 1e6,
+            "end_cmd_ms": self.end_cmd_ns as f64 / 1e6,
+            "take_fence_ms": self.take_fence_ns as f64 / 1e6,
             "acquired": self.acquired.name(),
             "presented": self.presented,
             "meshes_accepted": self.meshes_accepted,
@@ -781,6 +805,10 @@ impl Telemetry {
                 "suboptimal": c.present_suboptimal,
                 "out_of_date": c.present_out_of_date,
             },
+            "governor_wait": {
+                "polls": c.wait_polls,
+                "fallbacks": c.wait_fallbacks,
+            },
             "swapchains": c.swapchains,
             "swapchains_destroyed": c.swapchains_destroyed,
             "retired_peak": c.retired_peak,
@@ -788,6 +816,8 @@ impl Telemetry {
                 "rss_kib": rss,
                 "rss_peak_kib": peak,
                 "allocations": run.memory.allocations,
+                "slab_overflow_images": run.memory.slab_overflow_images,
+                "frame_data_peak_bytes": run.frame_data_peak_bytes,
                 "gpu_only": run.memory.gpu_only,
                 "upload": run.memory.upload,
                 "readback": run.memory.readback,
@@ -903,6 +933,7 @@ pub struct RunInfo<'a> {
     pub startup: Startup,
     pub counters: FrameCounters,
     pub memory: MemoryReport,
+    pub frame_data_peak_bytes: u64,
     pub textures: ruthenium_gpu::TextureTableStats,
     /// The pipeline cache: its interface hash, bytes loaded at start-up, kept in a file.
     pub pipeline_cache: (u64, usize, bool),
@@ -1088,6 +1119,10 @@ mod tests {
             acquired: Acquired::Image,
             submit_ns: 40_000,
             present_ns: 50_000,
+            reap_ns: 0,
+            reset_pool_ns: 0,
+            end_cmd_ns: 0,
+            take_fence_ns: 0,
             swapchains: 1,
         }
     }
@@ -1208,6 +1243,7 @@ mod tests {
             startup: Startup::default(),
             counters: FrameCounters::default(),
             memory: MemoryReport::default(),
+            frame_data_peak_bytes: 0,
             textures: ruthenium_gpu::TextureTableStats::default(),
             pipeline_cache: (0xABCD, 0, true),
             started_epoch_ms: 1_795_000_000_000,
@@ -1293,6 +1329,7 @@ mod tests {
             startup: Startup::default(),
             counters: FrameCounters::default(),
             memory: MemoryReport::default(),
+            frame_data_peak_bytes: 0,
             textures: ruthenium_gpu::TextureTableStats::default(),
             pipeline_cache: (0, 0, false),
             started_epoch_ms: 0,

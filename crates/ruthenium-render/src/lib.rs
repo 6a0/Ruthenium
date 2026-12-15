@@ -383,6 +383,7 @@ struct Seen {
 struct Front {
     quad: Quad,
     size: [f32; 2],
+    fused_vignette: Option<(u32, f32, [f32; 2])>,
 }
 
 /// What is drawn over the world in the air: the clouds, with where they fade out, in the
@@ -471,10 +472,14 @@ unsafe fn draw_world(
         // and `draw` wrote what they work on: the boxes, the results as they are
         // before the boxes are drawn, and the commands that get them.
         unsafe {
-            pass.draw(
+            pass.bind_index_buffer(steps.cube_indices.0, steps.cube_indices.1);
+            pass.draw_indexed_instances(
                 PipelineId::CullBox.index(),
                 &steps.push,
                 ruthenium_gpu::CULL_BOX_VERTICES,
+                0,
+                0,
+                0,
                 steps.boxes,
             );
             // Draw commands wait for what the boxes say: one point per command in an
@@ -522,13 +527,13 @@ unsafe fn draw_world(
         .and_then(|(p, shared)| {
             let (world_record, matrix) =
                 terrain::world::write_world(frame_data, view, [1.0, 1.0], shared.0)?;
-            Some((p.0, p.1, (matrix, world_record)))
+            Some((p.0, p.1, (matrix, world_record), shared.1))
         });
-    if let Some((p, camera, records)) = &mut particles {
+    if let Some((p, camera, records, indices)) = &mut particles {
         // SAFETY: the caller's; the records were written just above.
         unsafe {
             p.draw(
-                pass, frame_data, *records, textures, &look.fog, camera, false,
+                pass, frame_data, *records, textures, &look.fog, camera, false, *indices,
             )
         };
     }
@@ -551,12 +556,12 @@ unsafe fn draw_world(
     probe.end(part::DRAW_TRANSLUCENT, begun);
     draw_marks(pass, frame_data, When::AfterTranslucent);
     // The particles that are blended, after the translucent terrain as vanilla has them.
-    if let Some((p, camera, records)) = &mut particles {
+    if let Some((p, camera, records, indices)) = &mut particles {
         let begun = probe.begin(part::DRAW_PARTICLES);
         // SAFETY: the caller's; the records were written with the solid ones'.
         unsafe {
             p.draw(
-                pass, frame_data, *records, textures, &look.fog, camera, true,
+                pass, frame_data, *records, textures, &look.fog, camera, true, *indices,
             )
         };
         probe.end(part::DRAW_PARTICLES, begun);
@@ -638,20 +643,42 @@ unsafe fn draw_world(
         }
     }
     if let Some(f) = front {
-        let mut push = [0u8; 48];
-        for (i, v) in f.quad.rect.iter().enumerate() {
-            push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        if let Some((vig_tex, darkness, hud_size)) = f.fused_vignette {
+            let mut push = [0u8; 64];
+            for (i, v) in f.quad.rect.iter().enumerate() {
+                push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            for (i, v) in f.quad.uv.iter().enumerate() {
+                push[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            push[32..36].copy_from_slice(&f.size[0].to_ne_bytes());
+            push[36..40].copy_from_slice(&f.size[1].to_ne_bytes());
+            push[40..44].copy_from_slice(&f.quad.color.to_ne_bytes());
+            push[44..48].copy_from_slice(&f.quad.texture.to_ne_bytes());
+            push[48..52].copy_from_slice(&hud_size[0].to_ne_bytes());
+            push[52..56].copy_from_slice(&hud_size[1].to_ne_bytes());
+            push[56..60].copy_from_slice(&vig_tex.to_ne_bytes());
+            push[60..64].copy_from_slice(&darkness.to_ne_bytes());
+            // SAFETY: WaterVignette's push constants match water_vignette.vert/frag, both
+            // underwater and grayscale vignette textures have arrived, and the quad covers
+            // the full screen with no intervening overlays.
+            unsafe { pass.draw(PipelineId::WaterVignette.index(), &push, 6, 1) };
+        } else {
+            let mut push = [0u8; 48];
+            for (i, v) in f.quad.rect.iter().enumerate() {
+                push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            for (i, v) in f.quad.uv.iter().enumerate() {
+                push[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            push[32..36].copy_from_slice(&f.size[0].to_ne_bytes());
+            push[36..40].copy_from_slice(&f.size[1].to_ne_bytes());
+            push[40..44].copy_from_slice(&f.quad.color.to_ne_bytes());
+            push[44..48].copy_from_slice(&f.quad.texture.to_ne_bytes());
+            // SAFETY: WaterOverlay's push constants match water_overlay.vert/frag, its
+            // texture is the renderer's own underwater texture and has arrived.
+            unsafe { pass.draw(PipelineId::WaterOverlay.index(), &push, 6, 1) };
         }
-        for (i, v) in f.quad.uv.iter().enumerate() {
-            push[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_ne_bytes());
-        }
-        push[32..36].copy_from_slice(&f.size[0].to_ne_bytes());
-        push[36..40].copy_from_slice(&f.size[1].to_ne_bytes());
-        push[40..44].copy_from_slice(&f.quad.color.to_ne_bytes());
-        push[44..48].copy_from_slice(&f.quad.texture.to_ne_bytes());
-        // SAFETY: WaterOverlay's push constants match water_overlay.vert/frag, its
-        // texture is the renderer's own underwater texture and has arrived.
-        unsafe { pass.draw(PipelineId::WaterOverlay.index(), &push, 6, 1) };
     }
     probe.end(part::DRAW_HAND, begun);
     // The debug screen's 3D crosshair, last of the world.
@@ -825,9 +852,11 @@ pub(crate) unsafe fn draw_glyphs(
     unsafe { pass.draw(pipeline, &push, 6, glyphs.len() as u32) };
 }
 
-/// Staging ring size (research 04 §4.3: 12 MiB on unified-memory iGPUs, 16 MiB on discrete).
-const UPLOAD_RING_BYTES_DISCRETE: u64 = 16 << 20;
-const UPLOAD_RING_BYTES_INTEGRATED: u64 = 12 << 20;
+/// Staging ring size: 8 MiB on both discrete and integrated GPUs now that container
+/// backgrounds are loaded lazily (world-join peak dropped from 8.08 MiB to <3 MiB; large
+/// atlases stream in 2 MiB tiles).
+const UPLOAD_RING_BYTES_DISCRETE: u64 = 8 << 20;
+const UPLOAD_RING_BYTES_INTEGRATED: u64 = 8 << 20;
 /// Bytes one frame may upload: less on integrated GPUs, which share memory bandwidth
 /// with the CPU. One larger upload still goes, alone in its frame.
 const UPLOAD_BUDGET_DISCRETE: u64 = 4 << 20;
@@ -929,6 +958,7 @@ struct Rest {
     vignette: Option<SkyImage>,
     containers: Vec<(String, SkyImage)>,
     map_decorations: Option<ruthenium_ui::hud::MapDecorationSprites>,
+    resources: Option<Arc<ruthenium_assets::Resources>>,
 }
 
 impl Rest {
@@ -941,6 +971,7 @@ impl Rest {
             vignette: assets.vignette.take(),
             containers: std::mem::take(&mut assets.containers),
             map_decorations: assets.map_decorations.take(),
+            resources: assets.resources.take(),
         }
     }
 }
@@ -1086,6 +1117,8 @@ pub struct Renderer {
     /// The terrain's part of the last frame.
     world_times: WorldTimes,
     /// Lightweight per-frame event deltas for slow-frame capture.
+    /// Frame number of the last pipeline warm-up pass (0: none pending release).
+    warm_up_frame: u64,
     frame_diagnostics: FrameDiagnostics,
     prev_gpu_allocations: u64,
     prev_upload_copy_bytes: u64,
@@ -1217,7 +1250,10 @@ impl Renderer {
         )?;
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
+        let descs = pipelines::descs_for(
+            use_terrain_lightmap_lut,
+            gpu.caps().fragment_subgroup_vote,
+        );
         let interface = ruthenium_gpu::interface_hash(&descs, &textures);
         let mut cache = PipelineCache::open(gpu.clone(), cache_dir, interface)?;
         let occlusion_ready = occlusion.usable();
@@ -1316,6 +1352,7 @@ impl Renderer {
             container_screen: None,
             key_bindings: Arc::default(),
             world_times: WorldTimes::default(),
+            warm_up_frame: 0,
             frame_diagnostics: FrameDiagnostics::default(),
             prev_gpu_allocations,
             prev_upload_copy_bytes,
@@ -1563,8 +1600,10 @@ impl Renderer {
             b.nick_set(self.nick.as_ref());
         }
         // Without the GUI's sprites there is no HUD.
+        let hud_resources = rest.resources.clone();
         self.hud = rest.gui.map(|atlas| {
-            let mut hud = hud::Hud::new(atlas, rest.vignette, rest.containers);
+            let mut hud =
+                hud::Hud::new(atlas, rest.vignette, rest.containers).with_resources(hud_resources);
             hud.map_decorations_set(rest.map_decorations);
             hud.nick_set(self.nick.as_ref());
             hud.set_gui_book_shown(self.gui_book_shown);
@@ -1680,9 +1719,11 @@ impl Renderer {
         let vignette = assets.vignette.take();
         let containers = std::mem::take(&mut assets.containers);
         let map_decorations = assets.map_decorations.take();
+        let hud_resources = assets.resources.clone();
         let old = self.hud.take();
         self.hud = assets.gui.take().map(|atlas| {
-            let mut hud = hud::Hud::new(atlas, vignette, containers);
+            let mut hud =
+                hud::Hud::new(atlas, vignette, containers).with_resources(hud_resources);
             hud.map_decorations_set(map_decorations);
             if let Some(old) = &old {
                 hud.continue_from(old);
@@ -2341,6 +2382,11 @@ impl Renderer {
         self.frame_diagnostics
     }
 
+    /// Peak bytes used in a single frame of [`FrameData`].
+    pub fn frame_data_peak_bytes(&self) -> u64 {
+        self.frame_data.peak_used()
+    }
+
     /// Whether the world's time is kept by what it was spent on: the render thread's in
     /// [`WorldTimes::parts`], and the GPU's by zone ([`Self::gpu_zones`]). Measuring
     /// costs a little of both, so nothing is kept unless asked for.
@@ -2454,6 +2500,14 @@ impl Renderer {
         screen: Option<(Arc<ruthenium_sim::session::ContainerView>, (f64, f64))>,
     ) {
         self.container_screen = screen;
+    }
+
+    /// Clears the dialog/book/toast layer buffers without building `DialogFrame` or
+    /// resolving advancement textures, for frames with no dialog or book screen open.
+    pub fn clear_dialog_layers(&mut self) {
+        if let Some(hud) = self.hud.as_mut() {
+            hud.clear_dialog_layers();
+        }
     }
 
     /// Lets `f` lay out and fill a dialog's screen for this frame with the GUI's sprites
@@ -2823,6 +2877,16 @@ impl Renderer {
             .create_with(&mut self.uploads, desc, mips, arrival)
     }
 
+    /// Updates one or more mip-0 rectangles of an existing ready texture without
+    /// replacing the GPU image (used for incremental MSDF glyph atlas patches).
+    pub fn update_texture_regions(
+        &mut self,
+        id: TextureId,
+        regions: &[(ruthenium_gpu::ImageRegion, &[u8])],
+    ) -> Result<(), ruthenium_gpu::UploadError> {
+        self.textures.update(&mut self.uploads, id, regions)
+    }
+
     /// Destroys a texture once the frames that may use it have finished (see
     /// [`TextureTable::destroy`]).
     pub fn destroy_texture(&mut self, id: TextureId) {
@@ -3066,7 +3130,10 @@ impl Renderer {
         let gpu = self.frames.gpu().clone();
         let use_terrain_lightmap_lut =
             gpu.caps().device_type != vk::PhysicalDeviceType::INTEGRATED_GPU;
-        let descs = pipelines::descs_for(use_terrain_lightmap_lut);
+        let descs = pipelines::descs_for(
+            use_terrain_lightmap_lut,
+            gpu.caps().fragment_subgroup_vote,
+        );
         let (pipelines, built) = if self.pipelines.all_built() {
             (
                 Pipelines::build(gpu, &mut self.cache, &self.layout, &descs, format)?,
@@ -3289,7 +3356,11 @@ impl Renderer {
                 let front = match (&look.water, self.underwater) {
                     (Some(water), Some(texture)) if self.textures.is_ready(texture) => {
                         let quad = water_quad(water, texture, size, HAND_FOV * fov_scale);
-                        Some(Front { quad, size })
+                        Some(Front {
+                            quad,
+                            size,
+                            fused_vignette: None,
+                        })
                     }
                     _ => None,
                 };
@@ -3650,11 +3721,21 @@ impl Renderer {
                 &self.occlusion,
             )
         };
+        // Release temporary warm-up scratch resources once their frame has completed.
+        if self.warm_up_frame != 0
+            && completed >= self.warm_up_frame
+            && self.pipelines.warmed_up()
+        {
+            // SAFETY: `completed >= self.warm_up_frame` proves the GPU finished using them.
+            unsafe { self.pipelines.release_warm_up() };
+            self.warm_up_frame = 0;
+        }
         // First frame (and after a rebuild): draw once with every pipeline.
         if !self.pipelines.warmed_up() {
             let zone = self.frames.zone_begin(&ctx, "warm-up");
             encoder.warm_up(&mut self.pipelines)?;
             self.frames.zone_end(&ctx, zone);
+            self.warm_up_frame = ctx.number;
         }
         // Bake any dirty static hotbar items into the persistent off-screen slot atlas
         // before the main window pass samples it (no-op on steady frames).
@@ -3791,6 +3872,7 @@ impl Renderer {
                             models,
                             renderer.shared(),
                             hud::HudPart::UnderScreen,
+                            false,
                         );
                     }
                 }
@@ -3877,6 +3959,7 @@ impl Renderer {
                                     models,
                                     renderer.shared(),
                                     hud_part,
+                                    false,
                                 );
                             }
                         }
@@ -4084,10 +4167,27 @@ impl Renderer {
                 match (in_window, &mut self.world, backdrop) {
                     (Some((seen, _)), Some(renderer), _) => {
                         let started = std::time::Instant::now();
+                        let mut skip_vignette = false;
                         // The world, or the picture of it the post effects made.
                         if let Some(push) = &post_copy {
                             pass.draw(PipelineId::PostOverWorld.index(), push, 3, 1);
                         } else {
+                            let mut front = seen.front;
+                            if let Some(f) = &mut front
+                                && !probing
+                                && hud_part != hud::HudPart::Screen
+                                && outline_push.is_none()
+                                && !self.marks.as_ref().is_some_and(|m| m.has_last())
+                                && f.quad.rect[0] <= 0.0
+                                && f.quad.rect[1] <= 0.0
+                                && f.quad.rect[2] >= f.size[0]
+                                && f.quad.rect[3] >= f.size[1]
+                                && let Some(vig) =
+                                    self.hud.as_ref().and_then(|h| h.vignette_fused())
+                            {
+                                f.fused_vignette = Some(vig);
+                                skip_vignette = true;
+                            }
                             draw_world(
                                 renderer,
                                 self.sky.as_mut(),
@@ -4097,7 +4197,7 @@ impl Renderer {
                                 &self.textures,
                                 &seen.view,
                                 &seen.look,
-                                seen.front,
+                                front,
                                 self.block_entities.as_mut().map(|m| (m, cardinal)),
                                 self.marks.as_mut(),
                                 self.show_hand.then_some(&seen.hand),
@@ -4142,6 +4242,7 @@ impl Renderer {
                                 models,
                                 renderer.shared(),
                                 hud_part,
+                                skip_vignette,
                             );
                             probe.end(part::DRAW_HUD, begun);
                         }

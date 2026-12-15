@@ -935,7 +935,7 @@ pub struct Frame {
     /// The blocks being broken, by the player or by others, and how far: a stage from
     /// 0 to 9.
     pub breaking: Vec<([i32; 3], u8)>,
-    pub entities: Vec<EntityRecord>,
+    pub entities: Arc<Vec<EntityRecord>>,
     /// The post effects asked for over the world, in order (`GameRenderer.update`'s
     /// list, without the end of frame's): the player's, then a spectated entity's.
     pub post_effects: Vec<String>,
@@ -1027,7 +1027,7 @@ impl Frame {
             lids: Vec::new(),
             enchant_tables: Vec::new(),
             breaking: Vec::new(),
-            entities: Vec::new(),
+            entities: Arc::new(Vec::new()),
             post_effects: Vec::new(),
             camera_entity: None,
             camera_type: crate::perspective::CameraType::FirstPerson,
@@ -1938,8 +1938,9 @@ mod tests {
                 || Frame::new(Instant::now(), env, dimension),
                 |f| {
                     f.input_sequence = input;
-                    f.entities.clear();
-                    f.entities.extend((0..entities).map(|i| EntityRecord {
+                    let entities_mut = Arc::make_mut(&mut f.entities);
+                    entities_mut.clear();
+                    entities_mut.extend((0..entities).map(|i| EntityRecord {
                         id: i as i32,
                         uuid: 0,
                         entity_type: 0,

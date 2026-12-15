@@ -5,7 +5,6 @@
 
 #include "push.glsl"
 #include "textures.glsl"
-#include "fog.glsl"
 
 layout(push_constant) uniform Push {
     uint glint_texture;
@@ -17,8 +16,8 @@ layout(push_constant) uniform Push {
     vec2 fog_render_distance;
 } pc;
 
-layout(location = 0) in vec4 v_color;
-layout(location = 1) in vec4 v_uv_fog;
+layout(location = 0) flat in vec4 v_color;
+layout(location = 1) in vec3 v_uv_fog;
 #if defined(HAS_GLINT) && defined(MIXED_TEX)
 layout(location = 2) in vec3 v_glint;
 layout(location = 3) flat in uint v_picture;
@@ -71,11 +70,8 @@ void main() {
         color.a = max(color.a, glint_strength);
     }
 #endif
-    if (pc.fog_color.a > 0.0) {
-        float amount = max(
-            fog_amount(v_uv_fog.z, pc.fog_environmental),
-            fog_amount(v_uv_fog.w, pc.fog_render_distance));
-        color.rgb = mix(color.rgb, pc.fog_color.rgb, amount * pc.fog_color.a);
+    if (v_uv_fog.z > 0.0) {
+        color.rgb = mix(color.rgb, pc.fog_color.rgb, v_uv_fog.z);
     }
     o_color = color;
 }

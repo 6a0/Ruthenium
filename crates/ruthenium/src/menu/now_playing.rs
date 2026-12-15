@@ -184,6 +184,11 @@ pub(crate) struct NowPlaying {
     /// `musicNoteColor` (white until the notes first turn).
     note: Option<u32>,
     cached: Option<CachedTitle>,
+    /// Last polled audio state and timestamp, avoiding locking the audio mutex at
+    /// 1000+ FPS when `NowPlaying` only ticks every `TICK_MS` (50 ms).
+    polled_at: Option<i64>,
+    polled_song: Option<String>,
+    polled_toasts: (u64, u64),
 }
 
 impl NowPlaying {
@@ -318,20 +323,30 @@ impl super::Menu {
     /// name, how far in, the notes' colour), if anything.
     pub(super) fn now_playing_frame(&mut self) -> Option<(String, f32, u32, f32)> {
         let joiner = self.joiner.as_mut()?;
-        let sound = joiner.sound().clone();
-        let (song, toasts) = {
+        let now = self.started.elapsed().as_millis() as i64;
+        let paused = matches!(self.screen, super::Screen::Paused);
+        let need_poll = paused
+            || self
+                .now_playing
+                .polled_at
+                .is_none_or(|t| now.saturating_sub(t) >= TICK_MS);
+        if need_poll {
+            let sound = joiner.sound().clone();
             let engine = sound.lock()?;
-            (engine.music_now_playing(), engine.music().toasts())
-        };
+            self.now_playing.polled_song = engine.music_now_playing();
+            self.now_playing.polled_toasts = engine.music().toasts();
+            self.now_playing.polled_at = Some(now);
+        }
+        let song = self.now_playing.polled_song.clone();
+        let toasts = self.now_playing.polled_toasts;
         let s = &self.settings.settings.sound;
         let heard = Heard {
             option: s.music_toast,
             music_on: s.final_music_volume() > 0.0,
             song: song.as_deref(),
             toasts,
-            paused: matches!(self.screen, super::Screen::Paused),
+            paused,
         };
-        let now = self.started.elapsed().as_millis() as i64;
         self.now_playing.frame(now, heard);
         let portion = if NowPlaying::in_game_menu(heard) {
             Some(1.0)

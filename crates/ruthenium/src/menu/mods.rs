@@ -188,6 +188,30 @@ pub fn hud_profile_path(data_dir: &Path) -> PathBuf {
 /// How often an open module page's preview is drawn anew.
 const PREVIEW_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Cached non-HUD mod configuration and vanilla interface `HudParts`, refreshed only when
+/// the profile, server policy, session, HUD visibility, or relevant settings change.
+#[derive(Debug, Default)]
+struct ModsSyncCache {
+    valid: bool,
+    session_number: u64,
+    session_ptr: usize,
+    profile_rev: u64,
+    server_ptr: usize,
+    hud_hidden: bool,
+    reduced_debug_info: bool,
+    debug_hitboxes: bool,
+    text_background_bits: u32,
+    nick_own: String,
+    nick_renamed: String,
+    any_custom_hud: bool,
+    want_clock: bool,
+    want_server_icon: bool,
+    want_memory: Option<ruthenium_mods::MemoryWanted>,
+    precise_ping: bool,
+    parts_key: Option<(u32, i32)>,
+    interface_parts: ruthenium_ui::hud::HudParts,
+}
+
 #[derive(Debug)]
 
 pub(super) struct Mods {
@@ -304,6 +328,8 @@ pub(super) struct Mods {
     space_text: [TextList; 2],
     /// The space look's words as they were shaped, from one frame to the next.
     space_lines: ruthenium_ui::text::LineCache,
+    /// Dirty-tracked cache of non-HUD mod styles and interface `HudParts`.
+    sync_cache: ModsSyncCache,
 }
 
 impl Mods {
@@ -354,6 +380,7 @@ impl Mods {
             space_shapes: [Vec::new(), Vec::new()],
             space_text: [TextList::new(), TextList::new()],
             space_lines: ruthenium_ui::text::LineCache::new(),
+            sync_cache: ModsSyncCache::default(),
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
@@ -2311,38 +2338,216 @@ impl Menu {
     ) {
         let view = self.mods_before_frame(pixel_size, window_size);
         self.profile_favicons_frame(renderer);
-        if let Some(session) = &self.session {
-            if let Some(f) = session.scene().frame()
+        let frame = if let Some(session) = &self.session {
+            let f = session.scene().frame();
+            if let Some(f) = f.as_ref()
                 && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
             {
                 self.mods.server = f.hud.server_policy.clone();
             }
             self.sync_hub_policy();
+            f
         } else {
             self.mods.server_icon.forget(renderer);
+            self.mods.sync_cache.valid = false;
             if *self.mods.server != ServerPolicy::default() {
                 self.mods.server = Default::default();
             }
             self.sync_hub_policy();
             return;
-        }
+        };
         let Some(session) = &self.session else {
             return;
         };
-        let item_physics = view_mods::item_physics_on(
-            &self.mods.profile,
-            &Gate {
-                hud_hidden: false,
-                reduced_debug_info: false,
-                server: &self.mods.server,
-            },
-        );
-        renderer.item_physics_set(item_physics);
-        renderer.item_physics_tumble_set(view_mods::item_physics_tumble(&self.mods.profile));
-        let frame = session.scene().frame();
         let (ping, reduced_debug_info) = frame
             .as_ref()
             .map_or((None, false), |f| (f.hud.ping, f.hud.reduced_debug_info));
+        let (now, hud_hidden) = (Instant::now(), !self.hud);
+        let text_background = self.settings.settings.chat.background_opacity(0.25);
+        let debug_hitboxes = self.settings.settings.debug_hitboxes;
+        let session_ptr = std::ptr::from_ref(session) as usize;
+        let profile_rev = self.mods.profile.revision();
+        let server_ptr = std::sync::Arc::as_ptr(&self.mods.server) as usize;
+        let text_bg_bits = text_background.to_bits();
+        let sync_hit = self.mods.sync_cache.valid
+            && self.mods.sync_cache.session_number == self.packs.session_number
+            && self.mods.sync_cache.session_ptr == session_ptr
+            && self.mods.sync_cache.profile_rev == profile_rev
+            && self.mods.sync_cache.server_ptr == server_ptr
+            && self.mods.sync_cache.hud_hidden == hud_hidden
+            && self.mods.sync_cache.reduced_debug_info == reduced_debug_info
+            && self.mods.sync_cache.debug_hitboxes == debug_hitboxes
+            && self.mods.sync_cache.text_background_bits == text_bg_bits
+            && self.mods.sync_cache.nick_own == self.mods.nick_own
+            && self.mods.sync_cache.nick_renamed == self.mods.nick_renamed;
+        if !sync_hit {
+            let profile = &self.mods.profile;
+            let world_gate = Gate {
+                hud_hidden: false,
+                reduced_debug_info,
+                server: &self.mods.server,
+            };
+            let item_physics = view_mods::item_physics_on(
+                profile,
+                &Gate {
+                    hud_hidden: false,
+                    reduced_debug_info: false,
+                    server: &self.mods.server,
+                },
+            );
+            renderer.item_physics_set(item_physics);
+            renderer.item_physics_tumble_set(view_mods::item_physics_tumble(profile));
+            let overlay = ruthenium_mods::block_overlay_style(profile, &world_gate).map(|o| {
+                ruthenium_render::BlockOverlay {
+                    outline: o.outline,
+                    width: o.width,
+                    fill: o.fill,
+                    through: o.through,
+                }
+            });
+            renderer.set_block_overlay(overlay);
+            let fp_overlays = ruthenium_mods::overlay_tweaks(profile, &world_gate)
+                .map(|t| ruthenium_render::OverlayTweaks {
+                    fire_height: t.fire_height,
+                    fire_opacity: t.fire_opacity,
+                    shield_offset: t.shield_offset,
+                    totem_scale: t.totem_scale,
+                })
+                .unwrap_or_default();
+            renderer.set_overlay_tweaks(fp_overlays);
+            let hit_colour = ruthenium_mods::hit_colour_style(profile, &world_gate);
+            renderer.set_hit_colour(
+                hit_colour.map_or(ruthenium_mods::VANILLA_HIT_COLOUR, |h| h.colour),
+                hit_colour.is_some_and(|h| h.armour),
+            );
+            let hitbox_style = ruthenium_mods::hitbox_style(profile, &world_gate)
+                .map(|h| ruthenium_render::HitboxStyle {
+                    colour: h.colour,
+                    width: h.width,
+                    eye_line: h.eye_line,
+                    look_vector: h.look_vector,
+                    category_colours: h.category_colours,
+                    player_colour: h.player_colour,
+                    projectile_colour: h.projectile_colour,
+                    crystal_colour: h.crystal_colour,
+                    item_colour: h.item_colour,
+                })
+                .or_else(|| {
+                    super::debug_keys::debug_hitboxes(debug_hitboxes, reduced_debug_info)
+                });
+            renderer.set_hitbox_style(hitbox_style);
+            renderer.view_set_fluid_fov_share(
+                view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),
+            );
+            let world_look = ruthenium_mods::world_look(profile, &world_gate);
+            renderer.set_look_overrides(ruthenium_render::LookOverrides {
+                fullbright: world_look.fullbright,
+                time_of_day: world_look.time_of_day,
+                time_runs: world_look.time_runs,
+            });
+            renderer.nametag_set_text_background(text_background);
+            let nametags = ruthenium_mods::nametag_style(profile, &world_gate);
+            let vanilla = || ruthenium_render::NametagStyle {
+                background: text_background,
+                ..Default::default()
+            };
+            renderer.nametag_set_style(nametags.map_or_else(vanilla, |n| {
+                ruthenium_render::NametagStyle {
+                    background: n.background,
+                    shadow: n.shadow,
+                    scale: n.scale,
+                    own: n.own,
+                }
+            }));
+            let nick = ruthenium_mods::nick_hider(profile, &world_gate);
+            let names = [self.mods.nick_own.as_str(), self.mods.nick_renamed.as_str()];
+            renderer.nick_set(nick.map(|n| (&names[..], n.name)));
+            let (messages, stack) = ruthenium_mods::chat_keep(profile);
+            let precise_ping = ruthenium_mods::precise_ping_on(profile);
+            let prev_precise = self.mods.sync_cache.valid
+                && self.mods.sync_cache.session_ptr == session_ptr
+                && self.mods.sync_cache.precise_ping;
+            session.sync_mod_options(ruthenium_sim::session::ModOptions {
+                weather_goal: world_look.weather.map(|w| w.levels()),
+                weather_strikes: world_look.weather_strikes,
+                chat_keep: ruthenium_sim::hud_text::ChatKeep { messages, stack },
+                nick_default_skin: nick.is_some_and(|n| n.default_skin),
+                hud_hidden,
+                precise_ping,
+                precise_ping_clock: (precise_ping && !prev_precise)
+                    .then(ruthenium_platform::nano_time),
+                hit_sounds: ruthenium_mods::hit_sounds(profile, &world_gate),
+            });
+            let on = |id: &str| by_id(id).is_some_and(|i| profile.state(i).enabled);
+            let c = &mut self.mods.sync_cache;
+            c.valid = true;
+            c.session_number = self.packs.session_number;
+            c.session_ptr = session_ptr;
+            c.profile_rev = profile_rev;
+            c.server_ptr = server_ptr;
+            c.hud_hidden = hud_hidden;
+            c.reduced_debug_info = reduced_debug_info;
+            c.debug_hitboxes = debug_hitboxes;
+            c.text_background_bits = text_bg_bits;
+            c.nick_own.clone_from(&self.mods.nick_own);
+            c.nick_renamed.clone_from(&self.mods.nick_renamed);
+            c.any_custom_hud = profile.any_custom_hud_enabled();
+            c.want_clock = on("clock") || on("date");
+            c.want_server_icon = ruthenium_mods::server_icon_wanted(profile);
+            c.want_memory = ruthenium_mods::readout_memory_wanted(profile);
+            c.precise_ping = precise_ping;
+            c.parts_key = None;
+        }
+        // (Asked again now and then: a change of the clocks shows within a while.)
+        let utc_offset = match self.mods.utc_offset {
+            Some((at, offset)) if now.duration_since(at) < UTC_OFFSET_ASKED => offset,
+            _ => {
+                let offset = ruthenium_platform::local_now().map_or(0, |t| t.utc_offset);
+                self.mods.utc_offset = Some((now, offset));
+                offset
+            }
+        };
+        // Playtime: from the first frame in this session's world (a new join or a
+        // transfer starts again).
+        let playtime = playtime_frame(
+            &mut self.mods.playtime_since,
+            self.packs.session_number,
+            frame.is_some(),
+            now,
+        );
+        // All the time on this server, while the session lasts.
+        let number = self.packs.session_number;
+        let playtime_all = if self.leaving {
+            None
+        } else {
+            self.mods
+                .playtime_book
+                .frame(number, &self.server_address, playtime)
+        };
+        // Fast path when no custom HUD module is enabled and the HUD editor is closed:
+        // skip `HudCtx` construction, `lay_out`, `space_layer`, and `LineCache` maintenance.
+        if !view.editing && !self.mods.sync_cache.any_custom_hud {
+            let parts_key = (view.px.to_bits(), utc_offset);
+            if self.mods.sync_cache.parts_key != Some(parts_key) {
+                let gate = Gate {
+                    hud_hidden,
+                    reduced_debug_info,
+                    server: &self.mods.server,
+                };
+                self.mods.sync_cache.interface_parts = ruthenium_mods::interface_parts(
+                    &self.mods.profile,
+                    &gate,
+                    view.px,
+                    utc_offset,
+                );
+                self.mods.sync_cache.parts_key = Some(parts_key);
+            }
+            let parts = self.mods.sync_cache.interface_parts;
+            renderer.hud_extras(|_, extras| {
+                extras.parts = parts;
+            });
+            return;
+        }
         // The biome is named again only when the player comes into another.
         let biome = frame.as_ref().and_then(|f| {
             let id = f.hud.biome?;
@@ -2386,16 +2591,6 @@ impl Menu {
                 }
             }
         }
-        let (now, hud_hidden) = (Instant::now(), !self.hud);
-        // (Asked again now and then: a change of the clocks shows within a while.)
-        let utc_offset = match self.mods.utc_offset {
-            Some((at, offset)) if now.duration_since(at) < UTC_OFFSET_ASKED => offset,
-            _ => {
-                let offset = ruthenium_platform::local_now().map_or(0, |t| t.utc_offset);
-                self.mods.utc_offset = Some((now, offset));
-                offset
-            }
-        };
         let hud_parts = renderer.hud_parts_shown();
         let keys = self.game.mod_keys();
         // Mouse Movement's pad, with the motion the camera turned by since the last frame.
@@ -2406,25 +2601,8 @@ impl Menu {
             .map_or(0.0, |t| (now - t).as_secs_f32());
         self.mods.trackpad_last = Some(now);
         self.mods.trackpad.frame(&self.mods.profile, motion, dt);
-        // Playtime: from the first frame in this session's world (a new join or a
-        // transfer starts again).
-        let playtime = playtime_frame(
-            &mut self.mods.playtime_since,
-            self.packs.session_number,
-            frame.is_some(),
-            now,
-        );
-        // All the time on this server, while the session lasts.
-        let number = self.packs.session_number;
-        let playtime_all = if self.leaving {
-            None
-        } else {
-            self.mods
-                .playtime_book
-                .frame(number, &self.server_address, playtime)
-        };
         // The server's icon: its list entry's, else its status's.
-        let want_icon = !self.leaving && ruthenium_mods::server_icon_wanted(&self.mods.profile);
+        let want_icon = !self.leaving && self.mods.sync_cache.want_server_icon;
         let (servers, servers_path) = (&self.servers, &self.servers_path);
         let (name, address) = super::server_icon::server_icon_target(
             &self.server_name,
@@ -2432,7 +2610,11 @@ impl Menu {
             &self.connected_to,
             self.transferred,
         );
-        let pixels = ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px);
+        let pixels = if want_icon {
+            ruthenium_mods::server_icon_pixels(&self.mods.profile, view.px)
+        } else {
+            0
+        };
         let server_icon = self
             .mods
             .server_icon
@@ -2446,8 +2628,7 @@ impl Menu {
             })
             .map(|texture| ruthenium_ui::hud::HudImage { texture });
         // The local time, only for the modules that show it.
-        let on = |id: &str| by_id(id).is_some_and(|i| self.mods.profile.state(i).enabled);
-        let clock = (view.editing || on("clock") || on("date"))
+        let clock = (view.editing || self.mods.sync_cache.want_clock)
             .then(ruthenium_platform::local_now)
             .flatten()
             .map(|t| LocalTime {
@@ -2462,7 +2643,7 @@ impl Menu {
         // The client's memory, now and then while the Memory module is on.
         let memory = self.mods.readouts.memory(
             now,
-            ruthenium_mods::readout_memory_wanted(&self.mods.profile),
+            self.mods.sync_cache.want_memory,
             |gpu| {
                 Some(ruthenium_mods::MemoryUse {
                     resident: ruthenium_platform::resident_bytes()?,
@@ -2487,8 +2668,6 @@ impl Menu {
             zoom,
             trackpad,
             effects_names,
-            nick_own,
-            nick_renamed,
             space_shapes,
             space_text,
             space_lines,
@@ -2585,69 +2764,6 @@ impl Menu {
             reduced_debug_info,
             server,
         };
-        // The outline is not the HUD's: it stays with the HUD hidden, as the game's.
-        let world_gate = Gate {
-            hud_hidden: false,
-            ..gate
-        };
-        let overlay = ruthenium_mods::block_overlay_style(profile, &world_gate).map(|o| {
-            ruthenium_render::BlockOverlay {
-                outline: o.outline,
-                width: o.width,
-                fill: o.fill,
-                through: o.through,
-            }
-        });
-        renderer.set_block_overlay(overlay);
-        let fp_overlays = ruthenium_mods::overlay_tweaks(profile, &world_gate)
-            .map(|t| ruthenium_render::OverlayTweaks {
-                fire_height: t.fire_height,
-                fire_opacity: t.fire_opacity,
-                shield_offset: t.shield_offset,
-                totem_scale: t.totem_scale,
-            })
-            .unwrap_or_default();
-        renderer.set_overlay_tweaks(fp_overlays);
-        let hit_colour = ruthenium_mods::hit_colour_style(profile, &world_gate);
-        renderer.set_hit_colour(
-            hit_colour.map_or(ruthenium_mods::VANILLA_HIT_COLOUR, |h| h.colour),
-            hit_colour.is_some_and(|h| h.armour),
-        );
-        let hitbox_style = ruthenium_mods::hitbox_style(profile, &world_gate).map(|h| {
-            ruthenium_render::HitboxStyle {
-                colour: h.colour,
-                width: h.width,
-                eye_line: h.eye_line,
-                look_vector: h.look_vector,
-                category_colours: h.category_colours,
-                player_colour: h.player_colour,
-                projectile_colour: h.projectile_colour,
-                crystal_colour: h.crystal_colour,
-                item_colour: h.item_colour,
-            }
-        });
-        // F3 + B's hitboxes, as vanilla draws them, where the module draws none.
-        let hitbox_style = hitbox_style.or_else(|| {
-            super::debug_keys::debug_hitboxes(
-                self.settings.settings.debug_hitboxes,
-                reduced_debug_info,
-            )
-        });
-        renderer.set_hitbox_style(hitbox_style);
-        // The FOV Changer's share of the narrowing in water and lava.
-        renderer.view_set_fluid_fov_share(
-            view_mods::fov_change(profile, &world_gate).map_or(1.0, |c| c.shares.fluid),
-        );
-        // Fullbright, Time Changer, Weather Changer: what the world is drawn with only.
-        let world_look = ruthenium_mods::world_look(profile, &world_gate);
-        renderer.set_look_overrides(ruthenium_render::LookOverrides {
-            fullbright: world_look.fullbright,
-            time_of_day: world_look.time_of_day,
-            time_runs: world_look.time_runs,
-        });
-        // The weather drawn fades in the session, which makes its splashes and sounds.
-        session.weather_set_goal(world_look.weather.map(|w| w.levels()));
-        session.weather_set_strikes(world_look.weather_strikes);
         // The space look (with the menus' glyphs: until they are there, the game's).
         let glyphs = match &self.atlas {
             super::Atlas::Ready { atlas, texture, .. } => Some((atlas, *texture)),
@@ -2688,38 +2804,6 @@ impl Menu {
             missing = words.take_missing();
             missing.extend(top_words.take_missing());
         }
-        // The Chat module's history and stacking, or the game's.
-        let (messages, stack) = ruthenium_mods::chat_keep(profile);
-        session.chat_set_keep(ruthenium_sim::hud_text::ChatKeep { messages, stack });
-        // Nametags and Nick Hider: only what is drawn (laid out again only on a change).
-        // (Off, the game's ground behind them: a quarter, or Text Background Opacity where
-        // Text Background is Everywhere, as behind text displays; on, the module's.)
-        let text_background = self.settings.settings.chat.background_opacity(0.25);
-        renderer.nametag_set_text_background(text_background);
-        let nametags = ruthenium_mods::nametag_style(profile, &world_gate);
-        let vanilla = || ruthenium_render::NametagStyle {
-            background: text_background,
-            ..Default::default()
-        };
-        renderer.nametag_set_style(nametags.map_or_else(vanilla, |n| {
-            ruthenium_render::NametagStyle {
-                background: n.background,
-                shadow: n.shadow,
-                scale: n.scale,
-                own: n.own,
-            }
-        }));
-        let nick = ruthenium_mods::nick_hider(profile, &world_gate);
-        let names = [nick_own.as_str(), nick_renamed.as_str()];
-        renderer.nick_set(nick.map(|n| (&names[..], n.name)));
-        session.nick_set_default_skin(nick.is_some_and(|n| n.default_skin));
-        // F1: the names that vanilla hides with the HUD.
-        session.names_set_hud_hidden(hud_hidden);
-        // Precise Ping: the session sends its requests while it is on (and the server
-        // allows it, which the session knows first).
-        session.precise_ping_set(ruthenium_mods::precise_ping_on(profile));
-        session.precise_ping_clock(ruthenium_platform::nano_time());
-        session.hits_sound_set(ruthenium_mods::hit_sounds(profile, &world_gate));
         if view.editing {
             self.hud_editor_sync_tab();
         }

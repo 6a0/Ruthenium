@@ -10,9 +10,9 @@
 #define CULL_SET 2
 
 layout(push_constant) uniform Push {
-    uint world;         // word offset of the frame's WORLD record
-    uint matrix;        // of its WORLD_MATRIX record
-    uint boxes;         // of the first CULL_BOX record
+    mat4 view_projection;
+    vec3 camera_offset;
+    uint boxes;         // word offset of the first CULL_BOX record
     uint results;       // the word of the results that is section 0's
     uint commands;      // the word of the frame's data that the first draw command starts at
     uint command_count; // how many draw commands follow it

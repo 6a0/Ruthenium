@@ -54,13 +54,21 @@ void main() {
         return;
     }
     // Indexed quad: 4 vertices per face drawn via the shared 6-index quad buffer.
+    // Free bits 25..31 encode greedy run length minus 1 (1..=128 cells): along X for
+    // DOWN/UP/NORTH/SOUTH (dir <= 3) and along Z for WEST/EAST (dir >= 4).
     int quad_vertex = gl_VertexIndex;
     int x = int(a_face & 0x3FFu) - 512;
     int z = int((a_face >> 10) & 0x3FFu) - 512;
     int direction = int((a_face >> 20) & 7u);
     bool inside = (a_face & FACE_INSIDE) != 0u;
     bool top_colour = (a_face & FACE_TOP_COLOUR) != 0u;
+    float span = float(((a_face >> 25u) & 0x7Fu) + 1u);
     vec3 face_vertex = corner(direction * 4 + (inside ? 3 - quad_vertex : quad_vertex));
+    if (direction <= 3) {
+        face_vertex.x *= span;
+    } else {
+        face_vertex.z *= span;
+    }
     vec3 pos = (face_vertex * CELL_SIZE) + (vec3(x, 0, z) * CELL_SIZE) + pc.offset;
     gl_Position = pc.view_projection * vec4(pos, 1.0);
     v_distance = length(pos);
