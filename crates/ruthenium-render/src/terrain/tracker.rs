@@ -725,17 +725,19 @@ impl<M> Tracker<M> {
 
     /// Takes in what changed in the level since the last call. Meshes that must not
     /// be drawn any more (their chunk left, or the level is another) go to `removed`.
-    pub fn sync(&mut self, scene: &Scene, removed: &mut Vec<M>) {
+    /// Returns `true` when the scene moved to a new level epoch.
+    pub fn sync(&mut self, scene: &Scene, removed: &mut Vec<M>) -> bool {
         let mut keys = std::mem::take(&mut self.keys);
         keys.clear();
         let drained = scene.drain_dirty(&mut keys);
-        if drained.epoch != self.epoch {
+        let epoch_changed = drained.epoch != self.epoch;
+        if epoch_changed {
             self.clear(removed);
             self.epoch = drained.epoch;
             self.stats.epochs += 1;
         }
         let rescan = drained.rescan.is_some() || std::mem::take(&mut self.rescan_next);
-        if rescan || !keys.is_empty() {
+        if epoch_changed || rescan || !keys.is_empty() {
             let dims = scene.with_terrain(|t| t.dims());
             self.range = (dims.min_section, dims.sections);
             let level = Some((self.epoch, self.range));
@@ -801,18 +803,25 @@ impl<M> Tracker<M> {
             }
         }
         self.keys = keys;
+        epoch_changed
     }
 
     fn rebuild_heap(&mut self, camera: SectionKey) {
-        self.heap.clear();
+        // Always clear `in_queue` on every section removed from the heap before any
+        // early return; otherwise a section dropped from reach while queued would stay
+        // `in_queue == true` after `heap` is emptied and never be re-enqueued on reach.
+        for Reverse((_, key)) in self.heap.drain() {
+            if let Some(e) = self.sections.get_mut(&key) {
+                e.in_queue = false;
+            }
+        }
         if self.dirty_count == 0 {
             self.dirty_keys.clear();
             self.sorted_for = Some(camera);
             return;
         }
         let mut items = Vec::with_capacity(self.dirty_count);
-        // Clear `in_queue` on previously queued entries (typically tiny) and scan only
-        // `dirty_keys` rather than all ~15,000 sections in `self.sections`.
+        // Scan only `dirty_keys` rather than all ~15,000 sections in `self.sections`.
         let mut write = 0usize;
         for read in 0..self.dirty_keys.len() {
             let key = self.dirty_keys[read];
@@ -820,24 +829,20 @@ impl<M> Tracker<M> {
                 continue;
             };
             if e.dirty != 0 && e.reached {
-                self.dirty_keys[write] = key;
-                write += 1;
                 if !e.meshing {
-                    if !e.in_queue || self.sorted_for != Some(camera) {
+                    if !e.in_queue {
                         e.in_queue = true;
                         items.push(Reverse((distance(key, camera), key)));
+                        self.dirty_keys[write] = key;
+                        write += 1;
                     }
                 } else {
-                    e.in_queue = false;
+                    self.dirty_keys[write] = key;
+                    write += 1;
                 }
-            } else {
-                e.in_queue = false;
             }
         }
         self.dirty_keys.truncate(write);
-        // Deduplicate in case a key was pushed more than once while toggling reached/dirty.
-        items.sort_unstable_by_key(|Reverse((_, k))| *k);
-        items.dedup_by_key(|Reverse((_, k))| *k);
         self.heap = BinaryHeap::from(items);
         self.sorted_for = Some(camera);
     }
@@ -1942,5 +1947,120 @@ mod tests {
             .begin_level(ruthenium_sim::scene::Dims::of(&world.level));
         c.sync(&mut world);
         assert_eq!(c.mesh_all(&world), roof);
+    }
+
+    #[test]
+    fn sections_dropped_from_reach_before_camera_section_change_are_meshed_when_reached_again() {
+        // Reproduces a server-switch / teleport race where sections are queued in `heap`
+        // (`in_queue = true`), visibility temporarily removes all reached dirty sections
+        // (`dirty_count == 0`), the camera moves to a new section (`rebuild_heap` clears
+        // `heap` early), and visibility then re-adds the sections at the new camera.
+        let mut world = World::new(&surrounded());
+        for y in [3, 19, 35] {
+            world.set(3, y, 3, testing::stone());
+        }
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::culled(testing::table());
+        let mut removed = Vec::new();
+        t.set_batch(1);
+        t.sync(&world.scene, &mut removed);
+        let keys = vec![[0, 0, 0], [0, 1, 0], [0, 2, 0]];
+        t.reach(&Delta {
+            seq: 1,
+            added: keys.clone(),
+            ..Delta::default()
+        });
+        assert_eq!(t.counts().2, 3);
+        // Pop one job at camera [0, 0, 0]: `rebuild_heap` queues the other two with
+        // `in_queue = true`.
+        let first = t.next_job(&world.scene, [0, 0, 0]).expect("first job");
+        assert_eq!(first.neighbourhood.section(), [0, 0, 0]);
+        assert_eq!(t.counts().2, 2);
+        // Visibility temporarily drops reach on the remaining dirty sections (e.g.
+        // camera teleported into an unloaded column before chunks arrived).
+        t.reach(&Delta {
+            seq: 2,
+            removed: vec![[0, 1, 0], [0, 2, 0]],
+            ..Delta::default()
+        });
+        assert_eq!(t.counts().2, 0);
+        // Camera is now in a new section: `next_job` invokes `rebuild_heap` while
+        // `dirty_count == 0`.
+        assert!(t.next_job(&world.scene, [-1, 4, -1]).is_none());
+        // Visibility catches up and reaches the sections again.
+        t.reach(&Delta {
+            seq: 3,
+            added: vec![[0, 1, 0], [0, 2, 0]],
+            ..Delta::default()
+        });
+        assert_eq!(t.counts().2, 2);
+        // Both sections must be dispatched even without moving to another 16-block section.
+        let mut rest = Vec::new();
+        while let Some(job) = t.next_job(&world.scene, [-1, 4, -1]) {
+            rest.push(job.neighbourhood.section());
+        }
+        rest.sort_unstable();
+        assert_eq!(rest, vec![[0, 1, 0], [0, 2, 0]]);
+    }
+
+    #[test]
+    fn sync_reports_epoch_changes_and_rebuild_heap_clears_unreached_in_queue() {
+        let mut world = World::new(&surrounded());
+        for y in [3, 19, 35] {
+            world.set(3, y, 3, testing::stone());
+        }
+        world.publish();
+        let mut t: Tracker<SectionKey> = Tracker::culled(testing::table());
+        let mut removed = Vec::new();
+        t.set_batch(1);
+        assert!(t.sync(&world.scene, &mut removed));
+        assert!(!t.sync(&world.scene, &mut removed));
+        t.reach(&Delta {
+            seq: 1,
+            added: vec![[0, 0, 0], [0, 1, 0], [0, 2, 0]],
+            ..Delta::default()
+        });
+        // Queue all three via `rebuild_heap`, popping `[0, 0, 0]`.
+        assert_eq!(
+            t.next_job(&world.scene, [0, 0, 0])
+                .expect("first")
+                .neighbourhood
+                .section(),
+            [0, 0, 0]
+        );
+        // Drop only `[0, 1, 0]` from reach so `dirty_count` stays non-zero (`1`).
+        t.reach(&Delta {
+            seq: 2,
+            removed: vec![[0, 1, 0]],
+            ..Delta::default()
+        });
+        assert_eq!(t.counts().2, 1);
+        // Camera crosses into another section: `rebuild_heap` runs with `dirty_count > 0`.
+        assert_eq!(
+            t.next_job(&world.scene, [0, 2, 0])
+                .expect("second")
+                .neighbourhood
+                .section(),
+            [0, 2, 0]
+        );
+        // Re-reaching `[0, 1, 0]` must enqueue it immediately without moving sections again.
+        t.reach(&Delta {
+            seq: 3,
+            added: vec![[0, 1, 0]],
+            ..Delta::default()
+        });
+        assert_eq!(
+            t.next_job(&world.scene, [0, 2, 0])
+                .expect("re-reached")
+                .neighbourhood
+                .section(),
+            [0, 1, 0]
+        );
+        // A new level epoch reports `true` again.
+        world
+            .publisher
+            .begin_level(ruthenium_sim::scene::Dims::of(&world.level));
+        assert!(t.sync(&world.scene, &mut removed));
+        assert!(!t.sync(&world.scene, &mut removed));
     }
 }

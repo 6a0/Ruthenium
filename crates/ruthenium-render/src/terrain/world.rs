@@ -2016,6 +2016,18 @@ impl WorldRenderer {
         for m in self.removed.drain(..) {
             retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
         }
+        self.reset_level_state(uploads);
+        self.tracker = if self.visibility.is_some() {
+            Tracker::culled(self.table.clone())
+        } else {
+            Tracker::new()
+        };
+    }
+
+    /// Resets per-level streaming, cache, and in-flight worker state when entering a new
+    /// session, server, or dimension so stale results are discarded and the new level
+    /// loads without steady-gameplay throttling.
+    fn reset_level_state(&mut self, uploads: &mut UploadRing) {
         for s in self.sorted.drain(..) {
             if let Some((handle, ticket)) = s.placed {
                 let users = ticket.map_or(Users::NONE, |t| uploads.users_of(t));
@@ -2047,11 +2059,6 @@ impl WorldRenderer {
                 }
             }
         }
-        self.tracker = if self.visibility.is_some() {
-            Tracker::culled(self.table.clone())
-        } else {
-            Tracker::new()
-        };
         // The next frame tells the graph where the camera is, whatever it knew.
         self.cell = None;
         self.session += 1;
@@ -2266,9 +2273,12 @@ impl WorldRenderer {
                 .upload_buffer(range.buffer, range.offset, &static_indices())
                 .ok();
         }
-        self.tracker.sync(scene, &mut self.removed);
+        let epoch_changed = self.tracker.sync(scene, &mut self.removed);
         for m in self.removed.drain(..) {
             retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
+        }
+        if epoch_changed {
+            self.reset_level_state(uploads);
         }
 
         while let Some(done) = self.workers.try_recv() {
