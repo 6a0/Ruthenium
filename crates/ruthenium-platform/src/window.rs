@@ -312,7 +312,14 @@ impl Window {
         // here, before any other SDL call.
         let rate = unsafe {
             let mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(self.raw));
-            mode.as_ref().map(|m| m.refresh_rate)
+            mode.as_ref().map(|m| {
+                if m.refresh_rate_numerator > 0 && m.refresh_rate_denominator > 0 {
+                    (f64::from(m.refresh_rate_numerator) / f64::from(m.refresh_rate_denominator))
+                        as f32
+                } else {
+                    m.refresh_rate
+                }
+            })
         };
         rate.filter(|r| r.is_finite() && *r >= 1.0)
     }

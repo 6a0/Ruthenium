@@ -6,7 +6,7 @@ use ash::vk;
 use ash::vk::{Handle, TaggedStructure};
 
 use crate::device::{Gpu, PretendSrgb, SwapchainMaintenance};
-use crate::swapchain::{PresentPolicy, Swapchain};
+use crate::swapchain::{DisplayTiming, PresentPolicy, Swapchain, TIMING_QUEUE_SIZE};
 use crate::{Error, VkContext};
 
 /// Frames the CPU may record while the GPU works on earlier ones. The governor in the
@@ -247,6 +247,9 @@ pub struct FrameCounters {
     /// `vkGetSemaphoreCounterValue` polls and blocking fallbacks inside `wait_for_gpu`.
     pub wait_polls: u64,
     pub wait_fallbacks: u64,
+    /// Completed `VK_EXT_present_timing` reports drained and refreshes missed under fixed-rate VSync.
+    pub present_timing_samples: u64,
+    pub missed_refreshes: u64,
 }
 
 /// The swapchain frames are presented to.
@@ -407,6 +410,25 @@ pub struct FrameLoop {
     present_mode_override: Option<vk::PresentModeKHR>,
     /// Whether swapchain images include `TRANSFER_SRC` for screenshots/readbacks.
     screenshot_usage: bool,
+    /// Whether `VK_EXT_present_timing` is enabled on new swapchains when supported.
+    present_timing_enabled: bool,
+    /// Whether VRR auto-cap is currently active (enables present-timing feedback even
+    /// outside pure FIFO if forced).
+    vrr_cap_active: bool,
+    /// Whether `VK_AMD_anti_lag` is enabled when supported (and `low_latency2` is absent).
+    anti_lag_enabled: bool,
+    /// True once `vkAntiLagUpdateAMD(ON)` has been issued so Drop/disable sends `OFF`.
+    anti_lag_active: bool,
+    /// Monotonic frame index passed to `vkAntiLagUpdateAMD`.
+    anti_lag_frame: u64,
+    /// Frame index signaled at `AntiLagStageAMD::INPUT`, awaiting `PRESENT`.
+    anti_lag_pending: Option<u64>,
+    /// Display-to-display and queue-end-to-display intervals drained from
+    /// `vkGetPastPresentationTimingEXT` on the most recent frame (nanoseconds).
+    drained_display_intervals: [u64; 8],
+    drained_display_count: usize,
+    drained_queue_to_display: [u64; 8],
+    drained_q2d_count: usize,
     pixel_size: (u32, u32),
     stale: bool,
     /// The frame being recorded, or the last one submitted.
@@ -499,6 +521,16 @@ impl FrameLoop {
             min_images: None,
             present_mode_override: None,
             screenshot_usage: false,
+            present_timing_enabled: true,
+            vrr_cap_active: false,
+            anti_lag_enabled: true,
+            anti_lag_active: false,
+            anti_lag_frame: 0,
+            anti_lag_pending: None,
+            drained_display_intervals: [0; 8],
+            drained_display_count: 0,
+            drained_queue_to_display: [0; 8],
+            drained_q2d_count: 0,
             pixel_size,
             stale: true,
             timings: FrameTimings::default(),
@@ -604,6 +636,63 @@ impl FrameLoop {
 
     pub fn counters(&self) -> &FrameCounters {
         &self.counters
+    }
+
+    /// Display refresh timing reported by `VK_EXT_present_timing` on the live swapchain.
+    pub fn display_timing(&self) -> Option<DisplayTiming> {
+        self.swapchain
+            .as_ref()
+            .and_then(|s| s.present_timing.as_ref())
+            .filter(|pt| pt.timing_ready)
+            .map(|pt| pt.display_timing)
+    }
+
+    /// Whether `VK_EXT_present_timing` is active on the current swapchain.
+    pub fn present_timing_active(&self) -> bool {
+        self.swapchain
+            .as_ref()
+            .is_some_and(|s| s.present_timing.is_some())
+    }
+
+    /// Whether `VK_AMD_anti_lag` is enabled and usable on this device (unused when
+    /// `VK_NV_low_latency2` is also present so two vendor pacers never fight).
+    pub fn anti_lag_available(&self) -> bool {
+        self.anti_lag_enabled
+            && self.gpu.anti_lag_fn.is_some()
+            && self.gpu.low_latency2_fn.is_none()
+    }
+
+    /// Enables or disables `VK_EXT_present_timing` on swapchains (default: on).
+    pub fn set_present_timing_enabled(&mut self, enabled: bool) {
+        if enabled != self.present_timing_enabled {
+            self.present_timing_enabled = enabled;
+            self.stale = true;
+        }
+    }
+
+    /// Tells the frame loop whether VRR auto-cap is currently active.
+    pub fn set_vrr_cap_active(&mut self, active: bool) {
+        self.vrr_cap_active = active;
+    }
+
+    /// Enables or disables `VK_AMD_anti_lag` (default: on when supported).
+    pub fn set_anti_lag_enabled(&mut self, enabled: bool) {
+        if enabled != self.anti_lag_enabled {
+            self.anti_lag_enabled = enabled;
+            if !enabled {
+                self.anti_lag_off();
+            }
+        }
+    }
+
+    /// Display-to-display intervals (ns) drained from `VK_EXT_present_timing` this frame.
+    pub fn drained_display_intervals(&self) -> &[u64] {
+        &self.drained_display_intervals[..self.drained_display_count]
+    }
+
+    /// Queue-operations-end to display-visible intervals (ns) drained this frame.
+    pub fn drained_queue_to_display(&self) -> &[u64] {
+        &self.drained_queue_to_display[..self.drained_q2d_count]
     }
 
     /// Switches VSync; uses inline `VkSwapchainPresentModeInfoKHR` when the current
@@ -811,35 +900,66 @@ impl FrameLoop {
         // later in vkAcquireNextImageKHR.
         if self.policy == PresentPolicy::VSync
             && !self.stale
-            && let (Some(pw), Some(sc)) = (&self.gpu.present_wait_fn, &self.swapchain)
+            && let Some(sc) = &self.swapchain
             && sc.present_mode == vk::PresentModeKHR::FIFO
         {
             // Allow `frames_ahead + 1` presents in flight: on composited desktops
-            // (Wayland/DWM), `vkWaitForPresentKHR` wakes once the frame has scanned out
+            // (Wayland/DWM), `vkWaitForPresent[2]KHR` wakes once the frame has scanned out
             // rather than when it was latched, so waiting on `present_id - frames_ahead`
             // leaves no compositor latch margin and drops to half refresh rate.
             let target_id = self.present_id.saturating_sub(frames_ahead + 1);
             if target_id > self.known_presented.get() {
-                profiling::scope!("wait_for_present");
                 let nanos = u64::try_from(PRESENT_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-                // SAFETY: `sc.raw` is the live non-retired swapchain, `target_id` was
-                // submitted in a prior successful `vkQueuePresentKHR` with
-                // `VkPresentIdKHR` on `sc.raw`, and both features are enabled.
-                match unsafe { pw.wait_for_present(sc.raw, target_id, nanos) } {
-                    Ok(()) => self.known_presented.set(target_id),
-                    Err(
-                        vk::Result::TIMEOUT
-                        | vk::Result::ERROR_OUT_OF_DATE_KHR
-                        | vk::Result::ERROR_SURFACE_LOST_KHR,
-                    ) => {}
-                    Err(e) => return Err(e).ctx("vkWaitForPresentKHR"),
+                if sc.present_wait2
+                    && let Some(pw2) = &self.gpu.present_wait2_fn
+                {
+                    profiling::scope!("wait_for_present2");
+                    let info = vk::PresentWait2InfoKHR::default()
+                        .present_id(target_id)
+                        .timeout(nanos);
+                    // SAFETY: `sc.raw` was created with `PRESENT_ID_2 | PRESENT_WAIT_2`,
+                    // `target_id` was submitted on `sc.raw`, and both features are enabled.
+                    match unsafe { pw2.wait_for_present2(sc.raw, &info) } {
+                        Ok(()) => self.known_presented.set(target_id),
+                        Err(
+                            vk::Result::TIMEOUT
+                            | vk::Result::ERROR_OUT_OF_DATE_KHR
+                            | vk::Result::ERROR_SURFACE_LOST_KHR,
+                        ) => {}
+                        Err(e) => return Err(e).ctx("vkWaitForPresent2KHR"),
+                    }
+                } else if !sc.present_id2
+                    && let Some(pw) = &self.gpu.present_wait_fn
+                {
+                    profiling::scope!("wait_for_present");
+                    // SAFETY: `sc.raw` is the live non-retired swapchain, `target_id` was
+                    // submitted in a prior successful `vkQueuePresentKHR` with
+                    // `VkPresentIdKHR` on `sc.raw`, and both features are enabled.
+                    match unsafe { pw.wait_for_present(sc.raw, target_id, nanos) } {
+                        Ok(()) => self.known_presented.set(target_id),
+                        Err(
+                            vk::Result::TIMEOUT
+                            | vk::Result::ERROR_OUT_OF_DATE_KHR
+                            | vk::Result::ERROR_SURFACE_LOST_KHR,
+                        ) => {}
+                        Err(e) => return Err(e).ctx("vkWaitForPresentKHR"),
+                    }
                 }
             }
         }
+        self.drain_present_timing();
         let target = self.frame.saturating_sub(frames_ahead);
-        if target == 0 || self.gpu_spin.is_zero() {
-            return self.wait_timeline(target);
-        }
+        let wait_res = if target == 0 || self.gpu_spin.is_zero() {
+            self.wait_timeline(target)
+        } else {
+            self.wait_for_gpu_spun(target)
+        };
+        wait_res?;
+        self.anti_lag_input();
+        Ok(())
+    }
+
+    fn wait_for_gpu_spun(&mut self, target: u64) -> Result<(), Error> {
         let slot = &self.slots[(target % MAX_FRAMES_IN_FLIGHT as u64) as usize];
         let submitted = (slot.frame == target).then_some(slot.submitted).flatten();
         let record_wall = |submitted: Option<Instant>| {
@@ -909,6 +1029,147 @@ impl FrameLoop {
                 let spins = if elapsed < self.gpu_spin { 64 } else { 256 };
                 for _ in 0..spins {
                     std::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    fn anti_lag_input(&mut self) {
+        if !self.anti_lag_available() || self.swapchain.is_none() {
+            return;
+        }
+        let Some(al) = &self.gpu.anti_lag_fn else {
+            return;
+        };
+        self.anti_lag_frame += 1;
+        let pinfo = vk::AntiLagPresentationInfoAMD::default()
+            .stage(vk::AntiLagStageAMD::INPUT)
+            .frame_index(self.anti_lag_frame);
+        let data = vk::AntiLagDataAMD::default()
+            .mode(vk::AntiLagModeAMD::ON)
+            .max_fps(0)
+            .presentation_info(&pinfo);
+        // SAFETY: `VK_AMD_anti_lag` and its `antiLag` feature are enabled on `self.gpu`.
+        unsafe { al.anti_lag_update(&data) };
+        self.anti_lag_active = true;
+        self.anti_lag_pending = Some(self.anti_lag_frame);
+    }
+
+    fn anti_lag_off(&mut self) {
+        if !self.anti_lag_active {
+            return;
+        }
+        if let Some(al) = &self.gpu.anti_lag_fn {
+            let data = vk::AntiLagDataAMD::default()
+                .mode(vk::AntiLagModeAMD::OFF)
+                .max_fps(0);
+            // SAFETY: `VK_AMD_anti_lag` and its `antiLag` feature are enabled on `self.gpu`.
+            unsafe { al.anti_lag_update(&data) };
+        }
+        self.anti_lag_active = false;
+        self.anti_lag_pending = None;
+    }
+
+    /// Drains completed `VK_EXT_present_timing` feedback for the live swapchain with zero
+    /// heap allocation, updating live refresh/VRR properties and missed-refresh counters.
+    fn drain_present_timing(&mut self) {
+        self.drained_display_count = 0;
+        self.drained_q2d_count = 0;
+        let Some(pt_fn) = &self.gpu.present_timing_fn else {
+            return;
+        };
+        let Some(sc) = &mut self.swapchain else {
+            return;
+        };
+        let Some(pt) = &mut sc.present_timing else {
+            return;
+        };
+        if !pt.timing_ready && self.drawn_frame > 0 {
+            pt.refresh_timing_properties(&self.gpu, sc.raw);
+        }
+        if pt.in_flight == 0 {
+            return;
+        }
+        const MAX_BATCH: usize = 8;
+        const MAX_STAGES: usize = 4;
+        let mut stages = [[vk::PresentStageTimeEXT::default(); MAX_STAGES]; MAX_BATCH];
+        let mut entries = [vk::PastPresentationTimingEXT::default(); MAX_BATCH];
+        for i in 0..MAX_BATCH {
+            entries[i].present_stage_count = MAX_STAGES as u32;
+            entries[i].p_present_stages = stages[i].as_mut_ptr();
+        }
+        let info = vk::PastPresentationTimingInfoEXT::default().swapchain(sc.raw);
+        let mut props = vk::PastPresentationTimingPropertiesEXT {
+            presentation_timing_count: MAX_BATCH as u32,
+            p_presentation_timings: entries.as_mut_ptr(),
+            ..vk::PastPresentationTimingPropertiesEXT::default()
+        };
+        // SAFETY: `sc.raw` was created with `PRESENT_TIMING_EXT`, `entries` and `stages`
+        // stay live for the duration of the call, and every entry's `present_stage_count`
+        // (`MAX_STAGES == 4`) is at least the maximum possible number of stage flags.
+        let res = unsafe {
+            (pt_fn.fp().get_past_presentation_timing_ext)(pt_fn.device(), &info, &mut props)
+        };
+        if res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE {
+            return;
+        }
+        if props.timing_properties_counter != pt.timing_properties_counter || !pt.timing_ready {
+            pt.refresh_timing_properties(&self.gpu, sc.raw);
+        }
+        if props.time_domains_counter != pt.time_domains_counter {
+            pt.refresh_time_domains(&self.gpu, sc.raw);
+        }
+        let count = (props.presentation_timing_count as usize).min(MAX_BATCH);
+        let fixed_refresh_ns = if self.policy == PresentPolicy::VSync
+            && sc.present_mode == vk::PresentModeKHR::FIFO
+            && !self.vrr_cap_active
+            && pt.timing_ready
+            && !pt.display_timing.vrr
+            && pt.display_timing.refresh_duration_ns > 0
+        {
+            Some(pt.display_timing.refresh_duration_ns)
+        } else {
+            None
+        };
+        for i in 0..count {
+            let entry = &entries[i];
+            if entry.report_complete == vk::TRUE {
+                pt.in_flight = pt.in_flight.saturating_sub(1);
+                self.counters.present_timing_samples += 1;
+            }
+            let n_stages = (entry.present_stage_count as usize).min(MAX_STAGES);
+            let (display_ns, queue_end_ns) = extract_stage_times(&stages[i][..n_stages]);
+            // Guard against bogus deltas from driver sentinels or clock jumps (10 s cap).
+            const MAX_PLAUSIBLE_NS: u64 = 10_000_000_000;
+            if let Some(disp) = display_ns {
+                if entry.time_domain_id == pt.last_time_domain_id
+                    && let Some(prev) = pt.last_display_time_ns
+                    && disp > prev
+                {
+                    let delta = disp - prev;
+                    if delta <= MAX_PLAUSIBLE_NS {
+                        if self.drained_display_count < self.drained_display_intervals.len() {
+                            self.drained_display_intervals[self.drained_display_count] = delta;
+                            self.drained_display_count += 1;
+                        }
+                        if let Some(refresh_ns) = fixed_refresh_ns {
+                            self.counters.missed_refreshes +=
+                                missed_refresh_count(delta, refresh_ns);
+                        }
+                    }
+                }
+                pt.last_display_time_ns = Some(disp);
+                pt.last_time_domain_id = entry.time_domain_id;
+                // Cross-stage differences are only meaningful when all stages share a clock
+                // domain (not `PRESENT_STAGE_LOCAL_EXT`, where each stage has its own origin).
+                if entry.time_domain != vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT
+                    && let Some(qend) = queue_end_ns
+                    && disp >= qend
+                    && disp - qend <= MAX_PLAUSIBLE_NS
+                    && self.drained_q2d_count < self.drained_queue_to_display.len()
+                {
+                    self.drained_queue_to_display[self.drained_q2d_count] = disp - qend;
+                    self.drained_q2d_count += 1;
                 }
             }
         }
@@ -1362,11 +1623,13 @@ impl FrameLoop {
         let active_mode = switch_mode.unwrap_or(sc.present_mode);
         let switch_modes = [active_mode];
         let mut mode_info = vk::SwapchainPresentModeInfoKHR::default().present_modes(&switch_modes);
-        // Only attach VkPresentIdKHR under FIFO VSync (where vkWaitForPresentKHR actually
-        // consumes it), avoiding Wayland presentation-feedback overhead at 2,000+ FPS.
-        let next_present_id = if self.policy == PresentPolicy::VSync
-            && active_mode == vk::PresentModeKHR::FIFO
-            && gpu.present_wait_fn.is_some()
+        // Only attach present IDs / present timing under FIFO VSync or active VRR cap,
+        // avoiding Wayland presentation-feedback overhead at 2,000+ FPS uncapped.
+        let pacing_feedback = (self.policy == PresentPolicy::VSync
+            && active_mode == vk::PresentModeKHR::FIFO)
+            || self.vrr_cap_active;
+        let next_present_id = if pacing_feedback
+            && (sc.present_id2 || gpu.present_wait_fn.is_some())
         {
             self.present_id + 1
         } else {
@@ -1374,6 +1637,24 @@ impl FrameLoop {
         };
         let present_ids = [next_present_id];
         let mut present_id_info = vk::PresentIdKHR::default().present_ids(&present_ids);
+        let mut present_id2_info = vk::PresentId2KHR::default().present_ids(&present_ids);
+        let timing_query = if pacing_feedback
+            && let Some(pt) = &sc.present_timing
+            && pt.in_flight + 1 < TIMING_QUEUE_SIZE
+            && !pt.query_stages.is_empty()
+        {
+            Some((pt.time_domain_id, pt.query_stages))
+        } else {
+            None
+        };
+        let timing_entry = timing_query.map(|(domain_id, stages)| {
+            [vk::PresentTimingInfoEXT::default()
+                .time_domain_id(domain_id)
+                .present_stage_queries(stages)]
+        });
+        let mut timings_info = timing_entry
+            .as_ref()
+            .map(|e| vk::PresentTimingsInfoEXT::default().timing_infos(e));
         let mut present = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait)
             .swapchains(&swapchains)
@@ -1385,7 +1666,27 @@ impl FrameLoop {
             present = present.push(&mut mode_info);
         }
         if next_present_id != 0 {
-            present = present.push(&mut present_id_info);
+            if sc.present_id2 {
+                present = present.push(&mut present_id2_info);
+            } else {
+                present = present.push(&mut present_id_info);
+            }
+        }
+        if let Some(ti) = &mut timings_info {
+            present = present.push(ti);
+        }
+        if let Some(frame_idx) = self.anti_lag_pending.take()
+            && let Some(al) = &gpu.anti_lag_fn
+        {
+            let pinfo = vk::AntiLagPresentationInfoAMD::default()
+                .stage(vk::AntiLagStageAMD::PRESENT)
+                .frame_index(frame_idx);
+            let data = vk::AntiLagDataAMD::default()
+                .mode(vk::AntiLagModeAMD::ON)
+                .max_fps(0)
+                .presentation_info(&pinfo);
+            // SAFETY: `VK_AMD_anti_lag` and its `antiLag` feature are enabled on `gpu`.
+            unsafe { al.anti_lag_update(&data) };
         }
         let started = Instant::now();
         // SAFETY: the image was acquired this frame and is in PRESENT_SRC_KHR after the
@@ -1401,6 +1702,11 @@ impl FrameLoop {
                 }
                 if next_present_id != 0 {
                     self.present_id = next_present_id;
+                }
+                if timing_query.is_some()
+                    && let Some(pt) = &mut sc.present_timing
+                {
+                    pt.in_flight = pt.in_flight.saturating_add(1);
                 }
                 false
             }
@@ -1698,6 +2004,7 @@ impl FrameLoop {
             self.present_mode_override,
             self.frames_ahead_hint,
             self.screenshot_usage,
+            self.present_timing_enabled,
         );
         if let Some(swapchain) = old {
             // Frames and presents may still use the old one: see reap(). Its presents
@@ -1734,12 +2041,23 @@ impl FrameLoop {
             self.drawn_frame = 0;
             self.acquired_images = 0;
             eprintln!(
-                "[gpu] swapchain {}x{} {:?} {:?}, {} images",
+                "[gpu] swapchain {}x{} {:?} {:?}, {} images{}",
                 sc.extent.width,
                 sc.extent.height,
                 sc.format,
                 sc.present_mode,
-                sc.images.len()
+                sc.images.len(),
+                match &sc.present_timing {
+                    Some(pt) if pt.timing_ready && pt.display_timing.refresh_duration_ns > 0 => {
+                        format!(
+                            ", present_timing ({:.2} Hz{})",
+                            pt.display_timing.refresh_hz().unwrap_or(0.0),
+                            if pt.display_timing.vrr { ", VRR" } else { "" }
+                        )
+                    }
+                    Some(_) => ", present_timing".to_owned(),
+                    None => String::new(),
+                }
             );
         }
         Ok(())
@@ -1859,6 +2177,7 @@ fn elapsed_ticks(start: u64, end: u64, valid_bits: u32) -> u64 {
 
 impl Drop for FrameLoop {
     fn drop(&mut self) {
+        self.anti_lag_off();
         let d = &self.gpu.device;
         // SAFETY: after the idle wait no queue uses any of these objects. Presents still
         // out get a moment to finish; then the swapchains go first, which ends them, and
@@ -1932,6 +2251,45 @@ fn accumulate_frame_zones(stats: &mut Vec<ZoneStat>, frame_zones: &[(&'static st
                 max_ns: frame_ns,
             }),
         }
+    }
+}
+
+/// Extracts the highest-priority display timestamp and optional `QUEUE_OPERATIONS_END`
+/// timestamp from a `VkPastPresentationTimingEXT`'s stage results.
+fn extract_stage_times(stages: &[vk::PresentStageTimeEXT]) -> (Option<u64>, Option<u64>) {
+    let mut visible = None;
+    let mut pixel_out = None;
+    let mut dequeued = None;
+    let mut queue_end = None;
+    for s in stages {
+        // Per VK_EXT_present_timing, 0 or UINT64_MAX signals an unavailable stage timestamp.
+        if s.time == 0 || s.time == u64::MAX {
+            continue;
+        }
+        if s.stage == vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE {
+            visible = Some(s.time);
+        } else if s.stage == vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT {
+            pixel_out = Some(s.time);
+        } else if s.stage == vk::PresentStageFlagsEXT::REQUEST_DEQUEUED {
+            dequeued = Some(s.time);
+        } else if s.stage == vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END {
+            queue_end = Some(s.time);
+        }
+    }
+    let display = visible.or(pixel_out).or(dequeued).or(queue_end);
+    (display, queue_end)
+}
+
+/// Counts missed display refreshes when a fixed-rate VSync interval exceeds 1.5 refresh cycles.
+fn missed_refresh_count(delta_ns: u64, refresh_ns: u64) -> u64 {
+    if refresh_ns == 0 || delta_ns <= refresh_ns.saturating_add(refresh_ns / 2) {
+        0
+    } else {
+        delta_ns
+            .saturating_add(refresh_ns / 2)
+            .checked_div(refresh_ns)
+            .unwrap_or(1)
+            .saturating_sub(1)
     }
 }
 
@@ -2029,5 +2387,44 @@ mod tests {
             jitter.record(us(v));
         }
         assert_eq!(jitter.estimate_igpu(), us(6500));
+    }
+
+    #[test]
+    fn stage_time_extraction_prefers_visible_over_earlier_stages() {
+        let stages = [
+            vk::PresentStageTimeEXT::default()
+                .stage(vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END)
+                .time(1_000),
+            vk::PresentStageTimeEXT::default()
+                .stage(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT)
+                .time(3_000),
+            vk::PresentStageTimeEXT::default()
+                .stage(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE)
+                .time(4_000),
+        ];
+        assert_eq!(extract_stage_times(&stages), (Some(4_000), Some(1_000)));
+        assert_eq!(extract_stage_times(&stages[..2]), (Some(3_000), Some(1_000)));
+        assert_eq!(extract_stage_times(&stages[..1]), (Some(1_000), Some(1_000)));
+        assert_eq!(extract_stage_times(&[]), (None, None));
+        // UINT64_MAX signals an unavailable stage timestamp and must be ignored.
+        let unavail = [
+            vk::PresentStageTimeEXT::default()
+                .stage(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE)
+                .time(u64::MAX),
+            vk::PresentStageTimeEXT::default()
+                .stage(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT)
+                .time(2_500),
+        ];
+        assert_eq!(extract_stage_times(&unavail), (Some(2_500), None));
+    }
+
+    #[test]
+    fn missed_refresh_counter_tolerates_jitter_and_counts_dropped_cycles() {
+        let r = 16_666_667; // 60 Hz
+        assert_eq!(missed_refresh_count(r, r), 0);
+        assert_eq!(missed_refresh_count(r + r / 3, r), 0);
+        assert_eq!(missed_refresh_count(2 * r, r), 1);
+        assert_eq!(missed_refresh_count(3 * r, r), 2);
+        assert_eq!(missed_refresh_count(2 * r, 0), 0);
     }
 }

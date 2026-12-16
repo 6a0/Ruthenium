@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use ruthenium_audio::SoundSource;
 use ruthenium_gpu::{
-    ACQUIRE_TIMEOUT, GpuOptions, PresentPolicy, Presented, PretendSrgb, SwapchainMaintenance,
-    TextureTablePath, Validation,
+    ACQUIRE_TIMEOUT, DisplayTiming, GpuOptions, PresentPolicy, Presented, PretendSrgb,
+    SwapchainMaintenance, TextureTablePath, Validation,
 };
 use ruthenium_platform::{DEFAULT_SIZE, Event, Platform, Sleeper, next_deadline};
 use ruthenium_render::{
@@ -62,10 +62,25 @@ pub enum AcquireWait {
     Pace,
 }
 
+/// How VRR auto-capping behaves: automatic (caps just below refresh under VSync when a
+/// VRR display is detected), forced on, or forced off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VrrCapMode {
+    Auto,
+    On,
+    Off,
+}
+
 #[derive(Debug)]
 pub struct Options {
     /// VSync on or off for this run, over the saved setting.
     pub vsync: Option<bool>,
+    /// VRR auto-cap mode (`--vrr-cap auto|on|off`).
+    pub vrr_cap: VrrCapMode,
+    /// Enable `VK_EXT_present_timing` when supported (`--present-timing on|off`).
+    pub present_timing: bool,
+    /// Enable `VK_AMD_anti_lag` when supported (`--anti-lag on|off`).
+    pub anti_lag: bool,
     /// Fullscreen on or off for this run, over the saved setting.
     pub fullscreen: Option<bool>,
     /// A frame limiter for this run, over the saved setting (until it changes).
@@ -321,6 +336,9 @@ impl Options {
     pub fn parse(args: &[String]) -> Result<Options, String> {
         let mut o = Options {
             vsync: None,
+            vrr_cap: VrrCapMode::Auto,
+            present_timing: true,
+            anti_lag: true,
             fullscreen: None,
             fps_cap: None,
             gpu: std::env::var("RUTHENIUM_GPU").ok(),
@@ -617,6 +635,25 @@ impl Options {
                         }
                     };
                 }
+                "--vrr-cap" => {
+                    let v = value("auto, on or off")?;
+                    o.vrr_cap = match v.as_str() {
+                        "auto" => VrrCapMode::Auto,
+                        "on" => VrrCapMode::On,
+                        "off" => VrrCapMode::Off,
+                        _ => return Err(format!("--vrr-cap: not auto, on or off: {v}")),
+                    };
+                }
+                "--present-timing" => match value("on or off")?.as_str() {
+                    "on" => o.present_timing = true,
+                    "off" => o.present_timing = false,
+                    v => return Err(format!("--present-timing: not on or off: {v}")),
+                },
+                "--anti-lag" => match value("on or off")?.as_str() {
+                    "on" => o.anti_lag = true,
+                    "off" => o.anti_lag = false,
+                    v => return Err(format!("--anti-lag: not on or off: {v}")),
+                },
                 "--acquire-wait" => {
                     let v = value("milliseconds, or pace")?;
                     o.acquire_wait = if v == "pace" {
@@ -1015,10 +1052,61 @@ fn policy(vsync: bool) -> PresentPolicy {
     }
 }
 
+/// Target frame period on a Variable Refresh Rate display: just below maximum refresh so
+/// frames stay inside the VRR window without hitting FIFO backpressure or tearing.
+/// Adds 3% of the refresh cycle clamped to [250 µs, 750 µs] (~58.2 FPS @ 60 Hz,
+/// ~116.5 @ 120 Hz, ~139.0 @ 144 Hz, ~226.4 @ 240 Hz, ~330.3 @ 360 Hz).
+fn vrr_cap_period(refresh: Duration) -> Duration {
+    let margin = Duration::from_secs_f64((refresh.as_secs_f64() * 0.03).clamp(0.000_25, 0.000_75));
+    refresh + margin
+}
+
+/// Computes the effective frame-limiter period and whether VRR auto-capping is actively
+/// governing the frame rate.
+fn effective_frame_period(
+    cli_fps_cap: Option<f64>,
+    settings_max_fps: Option<u32>,
+    policy: PresentPolicy,
+    vrr_mode: VrrCapMode,
+    settings_vrr_auto_cap: bool,
+    display_timing: Option<DisplayTiming>,
+    window_refresh_hz: Option<f32>,
+) -> (Option<Duration>, bool) {
+    let user_period = cli_fps_cap
+        .or_else(|| settings_max_fps.map(f64::from))
+        .map(|f| Duration::from_secs_f64(1.0 / f));
+    let vrr_engaged = match vrr_mode {
+        VrrCapMode::Off => false,
+        VrrCapMode::On => true,
+        VrrCapMode::Auto => {
+            policy == PresentPolicy::VSync
+                && settings_vrr_auto_cap
+                && display_timing.is_some_and(|t| t.vrr)
+        }
+    };
+    if !vrr_engaged {
+        return (user_period, false);
+    }
+    let refresh = display_timing
+        .filter(|t| t.refresh_duration_ns > 0)
+        .map(|t| Duration::from_nanos(t.refresh_duration_ns))
+        .or_else(|| window_refresh_hz.map(|hz| Duration::from_secs_f64(1.0 / f64::from(hz))));
+    let Some(refresh) = refresh else {
+        return (user_period, false);
+    };
+    let vrr_period = vrr_cap_period(refresh);
+    let capped_by_vrr = user_period.is_none_or(|u| vrr_period > u);
+    let period = Some(user_period.map_or(vrr_period, |u| u.max(vrr_period)));
+    (period, capped_by_vrr)
+}
+
 /// How many frames the GPU may still be working on when the next frame samples input.
-fn frames_ahead(policy: PresentPolicy) -> u64 {
+fn frames_ahead(policy: PresentPolicy, vrr_capped: bool) -> u64 {
     match policy {
-        // FIFO paces at the display; one frame of overlap keeps the GPU busy.
+        // Under VRR auto-cap, the display refreshes on demand below max refresh, so 0
+        // frames ahead gives the lowest input-to-photon latency without missing a vblank.
+        PresentPolicy::VSync if vrr_capped => 0,
+        // Fixed-refresh FIFO paces at the display; one frame of overlap keeps the GPU busy.
         PresentPolicy::VSync => 1,
         // Uncapped or capped: hold the next frame until the GPU finishes the previous one.
         PresentPolicy::NoVSync => 0,
@@ -1459,6 +1547,12 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             .frames_mut()
             .set_present_mode_override(opts.present_mode);
     }
+    if !opts.present_timing {
+        renderer.frames_mut().set_present_timing_enabled(false);
+    }
+    if !opts.anti_lag {
+        renderer.frames_mut().set_anti_lag_enabled(false);
+    }
     if let Some(ahead) = opts.frames_ahead {
         renderer.frames_mut().set_frames_ahead_hint(ahead);
     }
@@ -1466,11 +1560,30 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut sleeper = Sleeper::new();
     let mut deadline = Instant::now();
     // The command line's cap holds until the Max Frame Rate setting changes.
-    let cap = |s: &Settings| s.max_fps.map(f64::from);
-    let mut period = opts
-        .fps_cap
-        .or(cap(&applied))
-        .map(|f| Duration::from_secs_f64(1.0 / f));
+    let mut cli_fps_cap = opts.fps_cap;
+    let mut last_display_timing = renderer.frames().display_timing();
+    let (mut period, mut vrr_capped) = effective_frame_period(
+        cli_fps_cap,
+        applied.max_fps,
+        renderer.frames().policy(),
+        opts.vrr_cap,
+        applied.vrr_auto_cap,
+        last_display_timing,
+        refresh_hz,
+    );
+    renderer.frames_mut().set_vrr_cap_active(vrr_capped);
+    if vrr_capped && let Some(p) = period {
+        eprintln!(
+            "[ruthenium] VRR auto-cap: {:.1} fps",
+            1.0 / p.as_secs_f64()
+        );
+    }
+    if opts.frames_ahead.is_none() {
+        let p = renderer.frames().policy();
+        renderer
+            .frames_mut()
+            .set_frames_ahead_hint(frames_ahead(p, vrr_capped));
+    }
 
     let mut interval = FrameTimes::new(1 << 13);
     let mut cpu = FrameTimes::new(1 << 13);
@@ -1552,8 +1665,39 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let t_governor = Instant::now();
         let ahead = opts
             .frames_ahead
-            .unwrap_or_else(|| frames_ahead(renderer.frames().policy()));
+            .unwrap_or_else(|| frames_ahead(renderer.frames().policy(), vrr_capped));
         renderer.frames_mut().wait_for_gpu(ahead)?;
+        // Refresh VRR auto-cap if `VK_EXT_present_timing` learned or updated display timing.
+        let now_display_timing = renderer.frames().display_timing();
+        if now_display_timing != last_display_timing {
+            last_display_timing = now_display_timing;
+            let cur_policy = renderer.frames().policy();
+            let (new_period, new_vrr) = effective_frame_period(
+                cli_fps_cap,
+                applied.max_fps,
+                cur_policy,
+                opts.vrr_cap,
+                applied.vrr_auto_cap,
+                last_display_timing,
+                refresh_hz,
+            );
+            if new_vrr != vrr_capped || new_period != period {
+                if new_vrr && !vrr_capped && let Some(p) = new_period {
+                    eprintln!(
+                        "[ruthenium] VRR auto-cap: {:.1} fps",
+                        1.0 / p.as_secs_f64()
+                    );
+                }
+                period = new_period;
+                vrr_capped = new_vrr;
+                renderer.frames_mut().set_vrr_cap_active(vrr_capped);
+                if opts.frames_ahead.is_none() {
+                    renderer
+                        .frames_mut()
+                        .set_frames_ahead_hint(frames_ahead(cur_policy, vrr_capped));
+                }
+            }
+        }
 
         // 2. Input.
         let t_input = Instant::now();
@@ -1844,6 +1988,19 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         if let Some(size) = resized.take() {
             renderer.frames_mut().resize(size);
             refresh_hz = window.refresh_rate();
+            let cur_policy = renderer.frames().policy();
+            let (new_period, new_vrr) = effective_frame_period(
+                cli_fps_cap,
+                applied.max_fps,
+                cur_policy,
+                opts.vrr_cap,
+                applied.vrr_auto_cap,
+                last_display_timing,
+                refresh_hz,
+            );
+            period = new_period;
+            vrr_capped = new_vrr;
+            renderer.frames_mut().set_vrr_cap_active(vrr_capped);
             if resize_asked && !screenshot_requested {
                 // The frame about to be drawn is the first at the new size.
                 renderer.request_screenshot();
@@ -1899,14 +2056,37 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             applied_settings_rev = settings_rev;
             let wanted = menu.settings();
             if *wanted != applied {
+                let mut pacing_changed = false;
                 if wanted.vsync != applied.vsync {
                     let p = policy(wanted.vsync);
                     renderer.frames_mut().set_policy(p);
-                    let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(p));
-                    renderer.frames_mut().set_frames_ahead_hint(ahead);
+                    pacing_changed = true;
                 }
                 if wanted.max_fps != applied.max_fps {
-                    period = cap(wanted).map(|f| Duration::from_secs_f64(1.0 / f));
+                    cli_fps_cap = None;
+                    pacing_changed = true;
+                }
+                if wanted.vrr_auto_cap != applied.vrr_auto_cap {
+                    pacing_changed = true;
+                }
+                if pacing_changed {
+                    let p = renderer.frames().policy();
+                    let (new_period, new_vrr) = effective_frame_period(
+                        cli_fps_cap,
+                        wanted.max_fps,
+                        p,
+                        opts.vrr_cap,
+                        wanted.vrr_auto_cap,
+                        last_display_timing,
+                        refresh_hz,
+                    );
+                    period = new_period;
+                    vrr_capped = new_vrr;
+                    renderer.frames_mut().set_vrr_cap_active(vrr_capped);
+                    let ahead = opts
+                        .frames_ahead
+                        .unwrap_or_else(|| frames_ahead(p, vrr_capped));
+                    renderer.frames_mut().set_frames_ahead_hint(ahead);
                 }
                 if wanted.fullscreen != applied.fullscreen {
                     window.set_fullscreen(wanted.fullscreen);
@@ -1947,7 +2127,21 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 PresentPolicy::NoVSync => PresentPolicy::VSync,
             };
             renderer.frames_mut().set_policy(next);
-            let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(next));
+            let (new_period, new_vrr) = effective_frame_period(
+                cli_fps_cap,
+                applied.max_fps,
+                next,
+                opts.vrr_cap,
+                applied.vrr_auto_cap,
+                last_display_timing,
+                refresh_hz,
+            );
+            period = new_period;
+            vrr_capped = new_vrr;
+            renderer.frames_mut().set_vrr_cap_active(vrr_capped);
+            let ahead = opts
+                .frames_ahead
+                .unwrap_or_else(|| frames_ahead(next, vrr_capped));
             renderer.frames_mut().set_frames_ahead_hint(ahead);
             eprintln!("[ruthenium] {next:?}");
         }
@@ -2122,7 +2316,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         last_render = Some(t_render);
         if opts.acquire_wait == AcquireWait::Pace {
-            let deadline = pace_deadline(t_input, period, refresh_hz);
+            let effective_hz = last_display_timing
+                .and_then(|t| t.refresh_hz())
+                .map(|hz| hz as f32)
+                .or(refresh_hz);
+            let deadline = pace_deadline(t_input, period, effective_hz);
             renderer
                 .frames_mut()
                 .set_acquire_limit(ACQUIRE_TIMEOUT, Some(deadline));
@@ -2286,6 +2484,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             cpu.push(sample.cpu_ns);
         }
         telemetry.frame_with_events(&sample, events, measuring);
+        telemetry.present_timing_samples(
+            renderer.frames().drained_display_intervals(),
+            renderer.frames().drained_queue_to_display(),
+            measuring,
+        );
         if let Some(gap) = event_gap {
             telemetry.event_gap(gap, measuring);
         }
@@ -2485,9 +2688,15 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             caps: renderer.gpu().caps(),
             transfer_queue: renderer.gpu().transfer_family().is_some(),
             policy,
-            frames_ahead: opts.frames_ahead.unwrap_or_else(|| frames_ahead(policy)),
+            frames_ahead: opts
+                .frames_ahead
+                .unwrap_or_else(|| frames_ahead(policy, vrr_capped)),
             acquire_wait: &acquire_wait,
             fps_cap: period.map(|p| 1.0 / p.as_secs_f64()),
+            vrr_cap_active: vrr_capped,
+            present_timing_active: renderer.frames().present_timing_active(),
+            anti_lag_active: renderer.frames().anti_lag_available(),
+            display_timing: renderer.frames().display_timing(),
             swapchain: renderer.frames().swapchain_info(),
             window_points: window.size(),
             window_pixels: window.pixel_size(),
@@ -2922,5 +3131,96 @@ mod tests {
         assert_eq!(after(None, Some(240.0)), 8);
         assert_eq!(after(None, Some(500.0)), 8);
         assert_eq!(after(Some(1.0), Some(60.0)), 100);
+    }
+
+    #[test]
+    fn vrr_auto_cap_stays_below_refresh_and_respects_policies() {
+        // 60 Hz -> ~58.2 FPS, 120 Hz -> ~116.5 FPS, 144 Hz -> ~139.0 FPS, 240 Hz -> ~226.4 FPS.
+        let fps = |hz: f64| 1.0 / vrr_cap_period(Duration::from_secs_f64(1.0 / hz)).as_secs_f64();
+        assert!((fps(60.0) - 58.25).abs() < 0.1);
+        assert!((fps(120.0) - 116.5).abs() < 0.1);
+        assert!((fps(144.0) - 139.0).abs() < 0.1);
+        assert!((fps(240.0) - 226.4).abs() < 0.2);
+        assert!((fps(360.0) - 330.3).abs() < 0.2);
+
+        let vrr_240 = Some(DisplayTiming::from_raw(4_166_667, u64::MAX));
+        let fixed_240 = Some(DisplayTiming::from_raw(4_166_667, 4_166_667));
+
+        // Auto + VSync + VRR display -> caps just below 240 Hz and uses frames_ahead = 0.
+        let (p, capped) = effective_frame_period(
+            None,
+            None,
+            PresentPolicy::VSync,
+            VrrCapMode::Auto,
+            true,
+            vrr_240,
+            Some(240.0),
+        );
+        assert!(capped);
+        assert!((1.0 / p.unwrap().as_secs_f64() - 226.4).abs() < 0.2);
+        assert_eq!(frames_ahead(PresentPolicy::VSync, true), 0);
+        assert_eq!(frames_ahead(PresentPolicy::VSync, false), 1);
+
+        // Auto + NoVSync stays uncapped even on a VRR display (benchmarks stay uncapped).
+        let (p, capped) = effective_frame_period(
+            None,
+            None,
+            PresentPolicy::NoVSync,
+            VrrCapMode::Auto,
+            true,
+            vrr_240,
+            Some(240.0),
+        );
+        assert_eq!((p, capped), (None, false));
+
+        // Auto + fixed-refresh display -> does not cap.
+        let (p, capped) = effective_frame_period(
+            None,
+            None,
+            PresentPolicy::VSync,
+            VrrCapMode::Auto,
+            true,
+            fixed_240,
+            Some(240.0),
+        );
+        assert_eq!((p, capped), (None, false));
+
+        // Lower user cap wins over VRR cap.
+        let (p, capped) = effective_frame_period(
+            None,
+            Some(120),
+            PresentPolicy::VSync,
+            VrrCapMode::Auto,
+            true,
+            vrr_240,
+            Some(240.0),
+        );
+        assert!(!capped);
+        assert!((1.0 / p.unwrap().as_secs_f64() - 120.0).abs() < 0.01);
+
+        // Explicit --vrr-cap on forces VRR cap even on fixed display using window refresh rate.
+        let (p, capped) = effective_frame_period(
+            None,
+            None,
+            PresentPolicy::NoVSync,
+            VrrCapMode::On,
+            false,
+            None,
+            Some(144.0),
+        );
+        assert!(capped);
+        assert!((1.0 / p.unwrap().as_secs_f64() - 139.0).abs() < 0.2);
+
+        // Explicit --vrr-cap off disables it even on VRR display.
+        let (p, capped) = effective_frame_period(
+            None,
+            None,
+            PresentPolicy::VSync,
+            VrrCapMode::Off,
+            true,
+            vrr_240,
+            Some(240.0),
+        );
+        assert_eq!((p, capped), (None, false));
     }
 }

@@ -5364,9 +5364,9 @@ mod tests {
         press(&mut m, SCANCODE_DOWN, false, false, &clip);
         press(&mut m, SCANCODE_LEFT, false, false, &clip);
         assert!(!m.settings().vsync);
-        // Menu Size, three rows on (past Fullscreen and GUI Scale): the next layout is
-        // larger.
-        for _ in 0..3 {
+        // Menu Size, four rows on (past VRR Auto-Cap, Fullscreen and GUI Scale): the next
+        // layout is larger.
+        for _ in 0..4 {
             press(&mut m, SCANCODE_DOWN, false, false, &clip);
         }
         press(&mut m, SCANCODE_RIGHT, false, false, &clip);

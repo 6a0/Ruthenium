@@ -103,6 +103,101 @@ pub(crate) fn surface_format(gpu: &Gpu) -> Result<vk::Format, Error> {
         .map_err(Error::Unsupported)
 }
 
+/// Maximum number of in-flight presentation timing queries per swapchain.
+pub(crate) const TIMING_QUEUE_SIZE: u32 = 16;
+
+/// Display refresh timing learned from `VK_EXT_present_timing`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayTiming {
+    /// Nominal (or VRR minimum) refresh cycle duration in nanoseconds (0: unknown).
+    pub refresh_duration_ns: u64,
+    /// Refresh interval granularity in nanoseconds (`u64::MAX`: continuous VRR,
+    /// `== refresh_duration_ns`: fixed refresh, `0`: unknown).
+    pub refresh_interval_ns: u64,
+    /// Whether the swapchain is currently operating in variable refresh rate mode.
+    pub vrr: bool,
+}
+
+impl DisplayTiming {
+    pub fn from_raw(refresh_duration_ns: u64, refresh_interval_ns: u64) -> Self {
+        Self {
+            refresh_duration_ns,
+            refresh_interval_ns,
+            vrr: is_vrr_timing(refresh_duration_ns, refresh_interval_ns),
+        }
+    }
+
+    /// Nominal (or VRR maximum) refresh rate in hertz, if known.
+    pub fn refresh_hz(self) -> Option<f64> {
+        (self.refresh_duration_ns > 0).then(|| 1e9 / self.refresh_duration_ns as f64)
+    }
+}
+
+/// Whether `VkSwapchainTimingPropertiesEXT` indicates Variable Refresh Rate mode.
+/// Per `VK_EXT_present_timing`: `refreshInterval == u64::MAX` signals continuous VRR and
+/// `0 < refreshInterval < refreshDuration` signals discrete-step adaptive refresh; equal
+/// values are fixed refresh and `0` means unknown.
+pub(crate) fn is_vrr_timing(refresh_duration_ns: u64, refresh_interval_ns: u64) -> bool {
+    refresh_duration_ns > 0
+        && (refresh_interval_ns == u64::MAX
+            || (refresh_interval_ns > 0 && refresh_interval_ns < refresh_duration_ns))
+}
+
+/// Per-swapchain `VK_EXT_present_timing` state.
+pub(crate) struct PresentTimingState {
+    pub time_domain: vk::TimeDomainKHR,
+    pub time_domain_id: u64,
+    pub time_domains_counter: u64,
+    pub timing_properties_counter: u64,
+    pub display_timing: DisplayTiming,
+    pub timing_ready: bool,
+    pub query_stages: vk::PresentStageFlagsEXT,
+    pub in_flight: u32,
+    pub last_display_time_ns: Option<u64>,
+    pub last_time_domain_id: u64,
+}
+
+impl PresentTimingState {
+    /// Refreshes `VkSwapchainTimingPropertiesEXT` from the driver (no-op if not ready yet).
+    pub fn refresh_timing_properties(&mut self, gpu: &Gpu, swapchain: vk::SwapchainKHR) {
+        let Some(pt) = &gpu.present_timing_fn else {
+            return;
+        };
+        let mut props = vk::SwapchainTimingPropertiesEXT::default();
+        let mut counter = 0u64;
+        // SAFETY: `swapchain` is live, created with `PRESENT_TIMING_EXT`, and the extension
+        // is enabled on `gpu`.
+        let res = unsafe {
+            (pt.fp().get_swapchain_timing_properties_ext)(
+                pt.device(),
+                swapchain,
+                &mut props,
+                &mut counter,
+            )
+        };
+        if res == vk::Result::SUCCESS {
+            self.display_timing =
+                DisplayTiming::from_raw(props.refresh_duration, props.refresh_interval);
+            self.timing_properties_counter = counter;
+            self.timing_ready = true;
+        }
+    }
+
+    /// Refreshes the preferred time domain id when `time_domains_counter` changes.
+    pub fn refresh_time_domains(&mut self, gpu: &Gpu, swapchain: vk::SwapchainKHR) -> bool {
+        let Some((domain, id, counter)) = query_preferred_time_domain(gpu, swapchain) else {
+            return false;
+        };
+        if id != self.time_domain_id {
+            self.last_display_time_ns = None;
+        }
+        self.time_domain = domain;
+        self.time_domain_id = id;
+        self.time_domains_counter = counter;
+        true
+    }
+}
+
 pub(crate) struct Swapchain {
     pub raw: vk::SwapchainKHR,
     /// Which of the window's swapchains this is, counted from 1.
@@ -113,6 +208,12 @@ pub(crate) struct Swapchain {
     /// Present modes this swapchain may switch to inline via `VkSwapchainPresentModeInfoKHR`
     /// without recreating the swapchain (`VK_KHR/EXT_swapchain_maintenance1`).
     pub compatible_modes: Vec<vk::PresentModeKHR>,
+    /// Created with `VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR`.
+    pub present_id2: bool,
+    /// Created with `VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR`.
+    pub present_wait2: bool,
+    /// Active `VK_EXT_present_timing` state on this swapchain, if supported and enabled.
+    pub present_timing: Option<PresentTimingState>,
     /// The images can be copied from (development screenshots).
     pub readable: bool,
     pub images: Vec<vk::Image>,
@@ -165,6 +266,7 @@ impl Swapchain {
         present_mode_override: Option<vk::PresentModeKHR>,
         frames_ahead_hint: u64,
         screenshot_usage: bool,
+        present_timing_enabled: bool,
     ) -> Result<Option<Swapchain>, Error> {
         let sf = &gpu.instance.surface_fn;
         // SAFETY: plain queries on a live physical device and surface.
@@ -239,7 +341,21 @@ impl Swapchain {
         let mut modes_info =
             vk::SwapchainPresentModesCreateInfoKHR::default().present_modes(&compatible_modes);
 
+        // Query surface capabilities for present_id2, present_wait2, and present_timing.
+        let surf_present = query_surface_present_caps(gpu, present_timing_enabled);
+        let mut create_flags = vk::SwapchainCreateFlagsKHR::empty();
+        if surf_present.present_id2 {
+            create_flags |= vk::SwapchainCreateFlagsKHR::PRESENT_ID_2;
+        }
+        if surf_present.present_wait2 {
+            create_flags |= vk::SwapchainCreateFlagsKHR::PRESENT_WAIT_2;
+        }
+        if surf_present.present_timing {
+            create_flags |= vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT;
+        }
+
         let mut info = vk::SwapchainCreateInfoKHR::default()
+            .flags(create_flags)
             .surface(gpu.surface)
             .min_image_count(image_count)
             .image_format(format.format)
@@ -259,6 +375,11 @@ impl Swapchain {
         // SAFETY: valid create info for this surface; `old` is a live swapchain of it or null.
         let raw = unsafe { gpu.swapchain_fn.create_swapchain(&info, None) }
             .ctx("vkCreateSwapchainKHR")?;
+        let present_timing = if surf_present.present_timing {
+            init_present_timing(gpu, raw, surf_present.present_stage_queries)
+        } else {
+            None
+        };
         let mut sc = Swapchain {
             raw,
             generation,
@@ -266,6 +387,9 @@ impl Swapchain {
             extent,
             present_mode,
             compatible_modes,
+            present_id2: surf_present.present_id2,
+            present_wait2: surf_present.present_wait2,
+            present_timing,
             readable: usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
             images: Vec::new(),
             views: Vec::new(),
@@ -382,6 +506,192 @@ fn query_compatible_present_modes(
     list
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SurfacePresentCaps {
+    present_id2: bool,
+    present_wait2: bool,
+    present_timing: bool,
+    present_stage_queries: vk::PresentStageFlagsEXT,
+}
+
+/// Queries per-surface support for `present_id2`, `present_wait2`, and `present_timing`
+/// via `vkGetPhysicalDeviceSurfaceCapabilities2KHR`.
+fn query_surface_present_caps(gpu: &Gpu, present_timing_enabled: bool) -> SurfacePresentCaps {
+    let Some(caps2_fn) = &gpu.instance.surface_caps2_fn else {
+        return SurfacePresentCaps::default();
+    };
+    let dc = gpu.caps();
+    let want_id2 = dc.present_id2;
+    let want_wait2 = dc.present_wait2 && gpu.present_wait2_fn.is_some();
+    let want_timing = present_timing_enabled && dc.present_timing && gpu.present_timing_fn.is_some();
+    if !want_id2 && !want_wait2 && !want_timing {
+        return SurfacePresentCaps::default();
+    }
+    let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(gpu.surface);
+    let mut id2_caps = vk::SurfaceCapabilitiesPresentId2KHR::default();
+    let mut wait2_caps = vk::SurfaceCapabilitiesPresentWait2KHR::default();
+    let mut timing_caps = vk::PresentTimingSurfaceCapabilitiesEXT::default();
+    let mut caps2 = vk::SurfaceCapabilities2KHR::default();
+    if want_id2 {
+        caps2 = caps2.push(&mut id2_caps);
+    }
+    if want_wait2 {
+        caps2 = caps2.push(&mut wait2_caps);
+    }
+    if want_timing {
+        caps2 = caps2.push(&mut timing_caps);
+    }
+    // SAFETY: every chained capabilities struct corresponds to an enabled device extension
+    // and `VK_KHR_get_surface_capabilities2` is enabled on the instance.
+    if unsafe { caps2_fn.get_physical_device_surface_capabilities2(gpu.physical, &info, &mut caps2) }
+        .is_err()
+    {
+        return SurfacePresentCaps::default();
+    }
+    let present_id2 = want_id2 && id2_caps.present_id2_supported == vk::TRUE;
+    let present_wait2 = present_id2 && want_wait2 && wait2_caps.present_wait2_supported == vk::TRUE;
+    let query_stages = choose_query_stages(timing_caps.present_stage_queries);
+    let present_timing =
+        want_timing && timing_caps.present_timing_supported == vk::TRUE && !query_stages.is_empty();
+    SurfacePresentCaps {
+        present_id2,
+        present_wait2,
+        present_timing,
+        present_stage_queries: query_stages,
+    }
+}
+
+/// Picks the presentation stages to query: the best available display scanout stage plus
+/// `QUEUE_OPERATIONS_END` when also supported (for queue-to-display latency measurement).
+pub(crate) fn choose_query_stages(supported: vk::PresentStageFlagsEXT) -> vk::PresentStageFlagsEXT {
+    let display = if supported.contains(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE) {
+        vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
+    } else if supported.contains(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT) {
+        vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT
+    } else if supported.contains(vk::PresentStageFlagsEXT::REQUEST_DEQUEUED) {
+        vk::PresentStageFlagsEXT::REQUEST_DEQUEUED
+    } else if supported.contains(vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END) {
+        vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
+    } else {
+        vk::PresentStageFlagsEXT::empty()
+    };
+    if display.is_empty() {
+        return display;
+    }
+    if supported.contains(vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END) {
+        display | vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
+    } else {
+        display
+    }
+}
+
+/// Picks the preferred time domain from the swapchain's reported list, preferring host
+/// monotonic clocks (matching `Instant::now()`) and then swapchain-local monotonic domains.
+pub(crate) fn choose_time_domain(
+    domains: &[vk::TimeDomainKHR],
+    ids: &[u64],
+) -> Option<(vk::TimeDomainKHR, u64)> {
+    let n = domains.len().min(ids.len());
+    if n == 0 {
+        return None;
+    }
+    let priority = [
+        vk::TimeDomainKHR::CLOCK_MONOTONIC,
+        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER,
+        vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW,
+        vk::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT,
+        vk::TimeDomainKHR::PRESENT_STAGE_LOCAL_EXT,
+        vk::TimeDomainKHR::DEVICE,
+    ];
+    for wanted in priority {
+        if let Some(i) = domains[..n].iter().position(|&d| d == wanted) {
+            return Some((domains[i], ids[i]));
+        }
+    }
+    Some((domains[0], ids[0]))
+}
+
+fn query_preferred_time_domain(
+    gpu: &Gpu,
+    swapchain: vk::SwapchainKHR,
+) -> Option<(vk::TimeDomainKHR, u64, u64)> {
+    let pt = gpu.present_timing_fn.as_ref()?;
+    let mut props = vk::SwapchainTimeDomainPropertiesEXT::default();
+    let mut counter = 0u64;
+    // SAFETY: `swapchain` is live and `VK_EXT_present_timing` is enabled.
+    let res = unsafe {
+        (pt.fp().get_swapchain_time_domain_properties_ext)(
+            pt.device(),
+            swapchain,
+            &mut props,
+            &mut counter,
+        )
+    };
+    if (res != vk::Result::SUCCESS && res != vk::Result::INCOMPLETE) || props.time_domain_count == 0
+    {
+        return None;
+    }
+    let count = props.time_domain_count as usize;
+    let mut domains = vec![vk::TimeDomainKHR::default(); count];
+    let mut ids = vec![0u64; count];
+    let mut props2 = vk::SwapchainTimeDomainPropertiesEXT {
+        time_domain_count: props.time_domain_count,
+        p_time_domains: domains.as_mut_ptr(),
+        p_time_domain_ids: ids.as_mut_ptr(),
+        ..vk::SwapchainTimeDomainPropertiesEXT::default()
+    };
+    // SAFETY: `domains` and `ids` have `time_domain_count` elements for the call.
+    let res2 = unsafe {
+        (pt.fp().get_swapchain_time_domain_properties_ext)(
+            pt.device(),
+            swapchain,
+            &mut props2,
+            &mut counter,
+        )
+    };
+    if res2 != vk::Result::SUCCESS && res2 != vk::Result::INCOMPLETE {
+        return None;
+    }
+    let actual = (props2.time_domain_count as usize).min(count);
+    let (domain, id) = choose_time_domain(&domains[..actual], &ids[..actual])?;
+    Some((domain, id, counter))
+}
+
+fn init_present_timing(
+    gpu: &Gpu,
+    swapchain: vk::SwapchainKHR,
+    query_stages: vk::PresentStageFlagsEXT,
+) -> Option<PresentTimingState> {
+    let pt = gpu.present_timing_fn.as_ref()?;
+    // SAFETY: `swapchain` was created with `VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT`.
+    let qres = unsafe {
+        (pt.fp().set_swapchain_present_timing_queue_size_ext)(
+            pt.device(),
+            swapchain,
+            TIMING_QUEUE_SIZE,
+        )
+    };
+    if qres != vk::Result::SUCCESS && qres != vk::Result::NOT_READY {
+        return None;
+    }
+    let (time_domain, time_domain_id, time_domains_counter) =
+        query_preferred_time_domain(gpu, swapchain)?;
+    let mut state = PresentTimingState {
+        time_domain,
+        time_domain_id,
+        time_domains_counter,
+        timing_properties_counter: 0,
+        display_timing: DisplayTiming::default(),
+        timing_ready: false,
+        query_stages,
+        in_flight: 0,
+        last_display_time_ns: None,
+        last_time_domain_id: time_domain_id,
+    };
+    state.refresh_timing_properties(gpu, swapchain);
+    Some(state)
+}
+
 /// The colour aspect of mip 0, layer 0: every swapchain image.
 pub const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -471,6 +781,65 @@ mod tests {
         assert_eq!(
             swapchain_image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT, true),
             vk::ImageUsageFlags::COLOR_ATTACHMENT
+        );
+    }
+
+    #[test]
+    fn vrr_detection_follows_present_timing_spec() {
+        let hz_240 = 4_166_667;
+        // Fixed refresh: refresh_interval == refresh_duration.
+        assert!(!is_vrr_timing(hz_240, hz_240));
+        // Unknown: either field zero.
+        assert!(!is_vrr_timing(0, 0));
+        assert!(!is_vrr_timing(0, u64::MAX));
+        assert!(!is_vrr_timing(hz_240, 0));
+        // Continuous VRR: refresh_interval == u64::MAX.
+        assert!(is_vrr_timing(hz_240, u64::MAX));
+        // Stepped adaptive refresh: 0 < refresh_interval < refresh_duration.
+        assert!(is_vrr_timing(hz_240, 1_000_000));
+        // Refresh Hz conversion.
+        let dt = DisplayTiming::from_raw(16_666_667, u64::MAX);
+        assert!(dt.vrr);
+        assert!((dt.refresh_hz().unwrap() - 60.0).abs() < 0.01);
+        assert_eq!(DisplayTiming::default().refresh_hz(), None);
+    }
+
+    #[test]
+    fn preferred_time_domain_favors_host_monotonic_clock() {
+        let domains = [
+            vk::TimeDomainKHR::DEVICE,
+            vk::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT,
+            vk::TimeDomainKHR::CLOCK_MONOTONIC,
+        ];
+        let ids = [10, 20, 30];
+        assert_eq!(
+            choose_time_domain(&domains, &ids),
+            Some((vk::TimeDomainKHR::CLOCK_MONOTONIC, 30))
+        );
+        assert_eq!(
+            choose_time_domain(&domains[..2], &ids[..2]),
+            Some((vk::TimeDomainKHR::SWAPCHAIN_LOCAL_EXT, 20))
+        );
+        assert_eq!(choose_time_domain(&[], &[]), None);
+    }
+
+    #[test]
+    fn query_stages_pick_best_display_stage_plus_queue_end() {
+        let all = vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
+            | vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT
+            | vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE;
+        assert_eq!(
+            choose_query_stages(all),
+            vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_VISIBLE
+                | vk::PresentStageFlagsEXT::QUEUE_OPERATIONS_END
+        );
+        assert_eq!(
+            choose_query_stages(vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT),
+            vk::PresentStageFlagsEXT::IMAGE_FIRST_PIXEL_OUT
+        );
+        assert_eq!(
+            choose_query_stages(vk::PresentStageFlagsEXT::empty()),
+            vk::PresentStageFlagsEXT::empty()
         );
     }
 }

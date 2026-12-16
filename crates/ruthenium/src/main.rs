@@ -47,6 +47,12 @@ With no command, opens the game window. Options:
   --fullscreen <on|off>  fullscreen on the window's display, or a window, for this run
   --fps-cap <fps>        frame limiter (sleep, then spin, to exact deadlines) for
                          this run, until Max Frame Rate changes
+  --vrr-cap <auto|on|off>
+                         VRR auto-cap just below refresh rate (default auto: on under
+                         VSync when a VRR display is detected)
+  --present-timing <on|off>
+                         use VK_EXT_present_timing when supported (default on)
+  --anti-lag <on|off>    use VK_AMD_anti_lag when supported (default on)
   --gpu <name>           prefer a GPU whose name contains <name> (or RUTHENIUM_GPU)
   --validation | --no-validation
                          Vulkan validation layer (default: on in debug builds if

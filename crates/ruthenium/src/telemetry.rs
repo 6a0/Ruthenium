@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ruthenium_gpu::{
-    Acquired, DeviceCaps, FrameCounters, FrameTimings, GpuTime, MemoryReport, PoolStats,
-    PresentPolicy, StreamCheckReport, SwapchainInfo, UploadStats,
+    Acquired, DeviceCaps, DisplayTiming, FrameCounters, FrameTimings, GpuTime, MemoryReport,
+    PoolStats, PresentPolicy, StreamCheckReport, SwapchainInfo, UploadStats,
 };
 use ruthenium_render::{FrameDiagnostics, FrameTimes, Summary, WorldTimes};
 use serde_json::{Value, json};
@@ -491,6 +491,9 @@ pub struct Telemetry {
     /// Time from one frame sampling its input to the next doing so (frames of a hidden or
     /// covered window, which are throttled, left out): how promptly events are handled.
     pub event_gap: FrameTimes,
+    /// Display-to-display and queue-end-to-display intervals reported by `VK_EXT_present_timing`.
+    pub display_interval: FrameTimes,
+    pub queue_to_display: FrameTimes,
     /// Frames rendered, those of them that presented nothing, and the time those took,
     /// warm-up included.
     pub frames: u64,
@@ -519,6 +522,8 @@ impl Telemetry {
             gpu: FrameTimes::unbounded(),
             phases: std::array::from_fn(|_| FrameTimes::unbounded()),
             event_gap: FrameTimes::unbounded(),
+            display_interval: FrameTimes::unbounded(),
+            queue_to_display: FrameTimes::unbounded(),
             frames: 0,
             skipped: 0,
             skipped_ns: 0,
@@ -590,6 +595,24 @@ impl Telemetry {
     pub fn event_gap(&mut self, ns: u64, measuring: bool) {
         if measuring {
             self.event_gap.push(ns);
+        }
+    }
+
+    /// Adds display-to-display and queue-end-to-display samples from `VK_EXT_present_timing`.
+    pub fn present_timing_samples(
+        &mut self,
+        display_intervals: &[u64],
+        queue_to_display: &[u64],
+        measuring: bool,
+    ) {
+        if !measuring {
+            return;
+        }
+        for &ns in display_intervals {
+            self.display_interval.push(ns);
+        }
+        for &ns in queue_to_display {
+            self.queue_to_display.push(ns);
         }
     }
 
@@ -763,6 +786,21 @@ impl Telemetry {
             "frames_ahead": run.frames_ahead,
             "acquire_wait": run.acquire_wait,
             "fps_cap": run.fps_cap,
+            "vrr_cap_active": run.vrr_cap_active,
+            "anti_lag_active": run.anti_lag_active,
+            "present_timing": {
+                "active": run.present_timing_active,
+                "samples": c.present_timing_samples,
+                "missed_refreshes": c.missed_refreshes,
+                "display_timing": run.display_timing.map(|d| json!({
+                    "refresh_duration_ns": d.refresh_duration_ns,
+                    "refresh_interval_ns": d.refresh_interval_ns,
+                    "refresh_hz": d.refresh_hz(),
+                    "vrr": d.vrr,
+                })),
+                "display_interval": series(&self.display_interval.summary()),
+                "queue_to_display": series(&self.queue_to_display.summary()),
+            },
             "swapchain": run.swapchain.map(|s| json!({
                 "width": s.extent.width,
                 "height": s.extent.height,
@@ -945,6 +983,10 @@ pub struct RunInfo<'a> {
     /// `pace`, or the longest an acquire may block.
     pub acquire_wait: &'a str,
     pub fps_cap: Option<f64>,
+    pub vrr_cap_active: bool,
+    pub present_timing_active: bool,
+    pub anti_lag_active: bool,
+    pub display_timing: Option<DisplayTiming>,
     pub swapchain: Option<SwapchainInfo>,
     pub window_points: (u32, u32),
     pub window_pixels: (u32, u32),
@@ -1255,6 +1297,10 @@ mod tests {
             frames_ahead: 1,
             acquire_wait: "100 ms",
             fps_cap: None,
+            vrr_cap_active: false,
+            present_timing_active: false,
+            anti_lag_active: false,
+            display_timing: None,
             swapchain: None,
             window_points: (854, 480),
             window_pixels: (1708, 960),
@@ -1341,6 +1387,10 @@ mod tests {
             frames_ahead: 0,
             acquire_wait: "pace",
             fps_cap: None,
+            vrr_cap_active: false,
+            present_timing_active: false,
+            anti_lag_active: false,
+            display_timing: None,
             swapchain: None,
             window_points: (960, 540),
             window_pixels: (1920, 1080),

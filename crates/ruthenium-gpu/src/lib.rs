@@ -65,7 +65,7 @@ pub use readback::Readback;
 pub use reserve::{Reservation, ReservationState, StagingWriter};
 pub use screenshot::Screenshot;
 pub use stream_check::{StreamCheck, StreamCheckReport};
-pub use swapchain::{COLOR_RANGE, PresentPolicy};
+pub use swapchain::{COLOR_RANGE, DisplayTiming, PresentPolicy};
 pub use textures::{
     Arrival, MAX_MIP_LEVELS, SAMPLER_COUNT, SamplerId, TextureDesc, TextureId, TextureTable,
     TextureTableStats,

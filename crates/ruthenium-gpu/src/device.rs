@@ -311,8 +311,15 @@ pub struct Gpu {
     /// Loaded when both `VK_KHR_present_id` and `VK_KHR_present_wait` (extensions and
     /// features) are enabled on the device.
     pub(crate) present_wait_fn: Option<ash::khr::present_wait::Device>,
+    /// Loaded when `VK_KHR_present_id2` and `VK_KHR_present_wait2` are enabled on the device.
+    pub(crate) present_wait2_fn: Option<ash::khr::present_wait2::Device>,
+    /// Loaded when `VK_EXT_present_timing` (and its `present_id2` + `calibrated_timestamps`
+    /// dependencies) is enabled on the device.
+    pub(crate) present_timing_fn: Option<ash::ext::present_timing::Device>,
     /// Loaded when `VK_NV_low_latency2` is enabled on the device.
     pub(crate) low_latency2_fn: Option<ash::nv::low_latency2::Device>,
+    /// Loaded when `VK_AMD_anti_lag` is enabled on the device.
+    pub(crate) anti_lag_fn: Option<ash::amd::anti_lag::Device>,
     /// Present when the device is Vulkan 1.2; on 1.3 the core entry points are used.
     sync2_fn: Option<ash::khr::synchronization2::Device>,
     dynamic_rendering_fn: Option<ash::khr::dynamic_rendering::Device>,
@@ -706,8 +713,23 @@ impl Gpu {
             chosen.extensions.push(ash::khr::present_id::NAME);
             chosen.extensions.push(ash::khr::present_wait::NAME);
         }
+        if chosen.caps.present_id2 {
+            chosen.extensions.push(ash::khr::present_id2::NAME);
+        }
+        if chosen.caps.present_wait2 {
+            chosen.extensions.push(ash::khr::present_wait2::NAME);
+        }
+        if chosen.caps.present_timing {
+            chosen
+                .extensions
+                .push(ash::khr::calibrated_timestamps::NAME);
+            chosen.extensions.push(ash::ext::present_timing::NAME);
+        }
         if chosen.caps.low_latency2 {
             chosen.extensions.push(ash::nv::low_latency2::NAME);
+        }
+        if chosen.caps.anti_lag {
+            chosen.extensions.push(ash::amd::anti_lag::NAME);
         }
         if let Some(p) = prefer
             && !chosen.caps.name.to_lowercase().contains(&p.to_lowercase())
@@ -739,10 +761,20 @@ impl Gpu {
         let swapchain_fn = ash::khr::swapchain::Device::load(&instance.raw, &device);
         let present_wait_fn = (c.caps.present_id && c.caps.present_wait)
             .then(|| ash::khr::present_wait::Device::load(&instance.raw, &device));
+        let present_wait2_fn = (c.caps.present_id2 && c.caps.present_wait2)
+            .then(|| ash::khr::present_wait2::Device::load(&instance.raw, &device));
+        let present_timing_fn = c
+            .caps
+            .present_timing
+            .then(|| ash::ext::present_timing::Device::load(&instance.raw, &device));
         let low_latency2_fn = c
             .caps
             .low_latency2
             .then(|| ash::nv::low_latency2::Device::load(&instance.raw, &device));
+        let anti_lag_fn = c
+            .caps
+            .anti_lag
+            .then(|| ash::amd::anti_lag::Device::load(&instance.raw, &device));
         let (sync2_fn, dynamic_rendering_fn) = if c.core13 {
             (None, None)
         } else {
@@ -761,7 +793,10 @@ impl Gpu {
             device,
             swapchain_fn,
             present_wait_fn,
+            present_wait2_fn,
+            present_timing_fn,
             low_latency2_fn,
+            anti_lag_fn,
             sync2_fn,
             dynamic_rendering_fn,
             physical: c.physical,
@@ -1138,6 +1173,50 @@ fn evaluate(
     } else {
         (present_id_ext, present_wait_ext)
     };
+    let present_id2 = instance.surface_caps2_fn.is_some()
+        && has(ash::khr::present_id2::NAME)
+        && {
+            let mut pid2 = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pid2);
+            // SAFETY: `VK_KHR_present_id2` is supported by `pd`.
+            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+            pid2.present_id2 == vk::TRUE
+        };
+    let present_wait2 = present_id2
+        && has(ash::khr::present_wait2::NAME)
+        && {
+            let mut pw2 = vk::PhysicalDevicePresentWait2FeaturesKHR::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pw2);
+            // SAFETY: `VK_KHR_present_wait2` is supported by `pd`.
+            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+            pw2.present_wait2 == vk::TRUE
+        };
+    let present_timing = present_id2
+        && has(ash::khr::calibrated_timestamps::NAME)
+        && has(ash::ext::present_timing::NAME)
+        && {
+            let mut pt = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut pt);
+            // SAFETY: `VK_EXT_present_timing` is supported by `pd`.
+            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+            pt.present_timing == vk::TRUE
+        };
+    let timestamp_bits = families[queue_family as usize].timestamp_valid_bits;
+    let low_latency2 = has(ash::nv::low_latency2::NAME);
+    // `VK_LAYER_MESA_anti_lag` (Mesa 26.2) advertises `VK_AMD_anti_lag` on non-64-bit
+    // timestamp queues (such as 36-bit Intel UHD) but skips them during `CreateDevice`,
+    // then dereferences a null queue pointer in `QueuePresentKHR`. Also skip enabling
+    // Anti-Lag alongside `VK_NV_low_latency2` so two vendor latency pacers never fight.
+    let anti_lag = !low_latency2
+        && timestamp_bits == 64
+        && has(ash::amd::anti_lag::NAME)
+        && {
+            let mut al = vk::PhysicalDeviceAntiLagFeaturesAMD::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push(&mut al);
+            // SAFETY: `VK_AMD_anti_lag` is supported by `pd`.
+            unsafe { raw.get_physical_device_features2(pd, &mut f2) };
+            al.anti_lag == vk::TRUE
+        };
 
     let transfer_family = transfer_family(&families);
     // SAFETY: plain query.
@@ -1162,8 +1241,8 @@ fn evaluate(
         api_version: props.api_version,
         pipeline_cache_uuid: props.pipeline_cache_uuid,
         timestamp_period_ns: props.limits.timestamp_period,
-        timestamps: families[queue_family as usize].timestamp_valid_bits > 0,
-        timestamp_bits: families[queue_family as usize].timestamp_valid_bits,
+        timestamps: timestamp_bits > 0,
+        timestamp_bits,
         unified_memory,
         texture_slots,
         texture_table,
@@ -1181,9 +1260,9 @@ fn evaluate(
         portability: portability_subset.then(|| PortabilitySubset::query(raw, pd)),
         present_id,
         present_wait,
-        present_id2: has(ash::khr::present_id2::NAME),
-        present_wait2: has(ash::khr::present_wait2::NAME),
-        present_timing: has(ash::ext::present_timing::NAME),
+        present_id2,
+        present_wait2,
+        present_timing,
         swapchain_maintenance_khr: maintenance_khr && maintenance_feature,
         swapchain_maintenance_ext: maintenance_ext && maintenance_feature,
         // Chosen once the device is picked.
@@ -1191,8 +1270,8 @@ fn evaluate(
         memory_budget: has(ash::ext::memory_budget::NAME),
         calibrated_timestamps: has(ash::khr::calibrated_timestamps::NAME)
             || has(ash::ext::calibrated_timestamps::NAME),
-        low_latency2: has(ash::nv::low_latency2::NAME),
-        anti_lag: has(ash::amd::anti_lag::NAME),
+        low_latency2,
+        anti_lag,
         optional: OptionalFeatures::of(&features),
         max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
         fragment_subgroup_vote: subgroup_props
@@ -1359,6 +1438,25 @@ fn create_device(instance: &Instance, c: &Candidate) -> Result<ash::Device, Erro
         vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
     if c.caps.present_id && c.caps.present_wait {
         f2 = f2.push(&mut present_id_feat).push(&mut present_wait_feat);
+    }
+    let mut present_id2_feat =
+        vk::PhysicalDevicePresentId2FeaturesKHR::default().present_id2(true);
+    if c.caps.present_id2 {
+        f2 = f2.push(&mut present_id2_feat);
+    }
+    let mut present_wait2_feat =
+        vk::PhysicalDevicePresentWait2FeaturesKHR::default().present_wait2(true);
+    if c.caps.present_wait2 {
+        f2 = f2.push(&mut present_wait2_feat);
+    }
+    let mut present_timing_feat =
+        vk::PhysicalDevicePresentTimingFeaturesEXT::default().present_timing(true);
+    if c.caps.present_timing {
+        f2 = f2.push(&mut present_timing_feat);
+    }
+    let mut anti_lag_feat = vk::PhysicalDeviceAntiLagFeaturesAMD::default().anti_lag(true);
+    if c.caps.anti_lag {
+        f2 = f2.push(&mut anti_lag_feat);
     }
 
     let priorities = [1.0f32];

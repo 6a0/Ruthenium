@@ -240,6 +240,8 @@ const INDICATORS: [(AttackIndicator, &str, &str); 3] = [
 pub struct Settings {
     /// Present in step with the display (FIFO); off: as soon as a frame is ready.
     pub vsync: bool,
+    /// Automatically cap just below refresh rate when VSync is on and a VRR display is detected.
+    pub vrr_auto_cap: bool,
     /// The frame limiter's rate (`None`: unlimited), a multiple of [`FPS_STEP`] up to
     /// [`FPS_MAX`].
     pub max_fps: Option<u32>,
@@ -610,6 +612,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             vsync: true,
+            vrr_auto_cap: true,
             max_fps: None,
             fullscreen: false,
             frame_stats: false,
@@ -663,6 +666,7 @@ pub enum Row {
     GuiScale,
     MenuSize,
     Vsync,
+    VrrAutoCap,
     MaxFps,
     Fullscreen,
     AttackIndicator,
@@ -853,6 +857,7 @@ pub const GAME: [Group; 9] = [
             Row::Fov,
             Row::MaxFps,
             Row::Vsync,
+            Row::VrrAutoCap,
             Row::Fullscreen,
             Row::GuiScale,
             Row::MenuSize,
@@ -1081,6 +1086,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::ForceUnicodeFont => "options.forceUnicodeFont",
         Row::JapaneseGlyphVariants => "options.japaneseGlyphVariants",
         Row::FrameStats
+        | Row::VrrAutoCap
         | Row::ReduceMotion
         | Row::MenuSize
         | Row::ChatDelay
@@ -1364,6 +1370,7 @@ impl Settings {
             toggle_sneak,
             toggle_sprint,
             vsync: flag(display, "vsync", d.vsync),
+            vrr_auto_cap: flag(display, "vrr_auto_cap", d.vrr_auto_cap),
             max_fps,
             fullscreen: flag(display, "fullscreen", d.fullscreen),
             frame_stats: flag(display, "frame_stats", d.frame_stats),
@@ -1631,6 +1638,11 @@ impl Settings {
             Row::Vsync => (
                 "VSync",
                 "Waits for the display, so frames never tear",
+                Switch,
+            ),
+            Row::VrrAutoCap => (
+                "VRR Auto-Cap",
+                "Caps just below refresh on VRR displays with VSync on",
                 Switch,
             ),
             Row::MaxFps => (
@@ -2079,6 +2091,7 @@ impl Settings {
                 .position(|&m| m == self.menu_size)
                 .unwrap_or(1),
             Row::Vsync => self.vsync.into(),
+            Row::VrrAutoCap => self.vrr_auto_cap.into(),
             Row::MaxFps => self
                 .max_fps
                 .map_or(FPS_STEPS - 1, |f| (f / FPS_STEP) as usize - 1),
@@ -2199,6 +2212,7 @@ impl Settings {
                 }
             }
             Row::Vsync => self.vsync = value != 0,
+            Row::VrrAutoCap => self.vrr_auto_cap = value != 0,
             Row::MaxFps => {
                 self.max_fps = (value + 1 < FPS_STEPS).then(|| (value as u32 + 1) * FPS_STEP);
             }
@@ -2329,6 +2343,7 @@ impl Settings {
              \n\
              [display]\n\
              vsync = {}\n\
+             vrr_auto_cap = {}\n\
              # {FPS_STEP} to {FPS_MAX} in steps of {FPS_STEP}, or \"unlimited\".\n\
              max_fps = {max_fps}\n\
              fullscreen = {}\n\
@@ -2415,6 +2430,7 @@ impl Settings {
              # vanilla's options.txt again.\n\
              {}",
             self.vsync,
+            self.vrr_auto_cap,
             self.fullscreen,
             self.frame_stats,
             self.menu_size.key(),
@@ -3266,6 +3282,7 @@ mod tests {
     fn round_trips_through_the_file() {
         let s = Settings {
             vsync: false,
+            vrr_auto_cap: false,
             max_fps: Some(140),
             fullscreen: true,
             frame_stats: true,
