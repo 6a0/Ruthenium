@@ -2660,8 +2660,8 @@ impl ArmourTextureAlpha {
             .zip(out.all_opaque.iter_mut())
             .enumerate()
         {
-            for part in models.direct_armour_parts(false, piece) {
-                if !part.standard_box || part.quads != 6 || usize::from(part.cached_limb) >= 7 {
+            for (slot, part) in models.direct_armour_parts(false, piece).iter().enumerate() {
+                if !part.standard_box || part.quads != 6 || slot >= 7 {
                     continue;
                 }
                 let fq = part.first_quad as usize;
@@ -2696,8 +2696,8 @@ impl ArmourTextureAlpha {
                     (false, true, true) => (1, 5),
                     (true, true, true) | (true, false, true) => (0, 6),
                 };
-                piece_ranges[usize::from(part.cached_limb)] = range;
-                piece_opaque[usize::from(part.cached_limb)] = face_opaque;
+                piece_ranges[slot] = range;
+                piece_opaque[slot] = face_opaque;
 
                 if part.cached_limb == 2 && piece == 1 {
                     let top_ok = rect_alpha(
@@ -7274,10 +7274,10 @@ impl BlockEntityRenderer {
             } else if place == 3 {
                 leg_cov = leg_cov.min(alpha.leg_bot_opaque_start);
             }
-            for part in self.models.direct_armour_parts(slim, place) {
+            for (slot, part) in self.models.direct_armour_parts(slim, place).iter().enumerate() {
                 let (first_quad, quads, layer) =
-                    if part.standard_box && usize::from(part.cached_limb) < 7 {
-                        let limb = usize::from(part.cached_limb);
+                    if part.standard_box && slot < 7 {
+                        let limb = slot;
                         let (off, cnt) = alpha.face_range[place][limb];
                         if cnt == 0 {
                             continue;
