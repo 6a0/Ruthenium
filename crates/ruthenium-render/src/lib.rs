@@ -3352,6 +3352,28 @@ impl Renderer {
                     }
                 }
                 lap.was(&mut self.world_times, part::STAGE_SKY);
+                // The glyphs' pages, skins, mob textures and maps before the terrain: they
+                // are small and seen at once, and the terrain takes all the frame's staging
+                // budget for as long as it streams (seconds after a join at a far view
+                // distance). Staged after it, they were refused every frame meanwhile: the
+                // budget's claim for a refused upload is cleared by any larger one that goes,
+                // and the terrain's meshes are larger.
+                if let Some(models) = &mut self.block_entities {
+                    models.stage(&mut self.textures, &mut self.uploads);
+                }
+                if let Some(hud) = &mut self.hud {
+                    hud.stage(&mut self.textures, &mut self.uploads);
+                    let shown = (self.container_screen.as_ref())
+                        .and_then(|(v, _)| ruthenium_ui::hud::shown_map(v));
+                    hud.map_stage(
+                        &w.frame.maps,
+                        shown,
+                        self.map_pictures,
+                        &mut self.textures,
+                        &mut self.uploads,
+                    );
+                }
+                lap.was(&mut self.world_times, part::STAGE_OTHER);
                 renderer.set_environment(&w.frame.environment);
                 let mut extra_animated = self
                     .block_entities
@@ -3386,9 +3408,6 @@ impl Renderer {
                 if let Some(sky) = &mut self.sky {
                     sky.stage(&mut self.uploads);
                 }
-                if let Some(models) = &mut self.block_entities {
-                    models.stage(&mut self.textures, &mut self.uploads);
-                }
                 lap.was(&mut self.world_times, part::STAGE_OTHER);
                 if let Some(p) = &mut self.particles {
                     let items = self
@@ -3404,19 +3423,6 @@ impl Renderer {
                     );
                 }
                 lap.was(&mut self.world_times, part::STAGE_PARTICLES);
-                if let Some(hud) = &mut self.hud {
-                    hud.stage(&mut self.textures, &mut self.uploads);
-                    let shown = (self.container_screen.as_ref())
-                        .and_then(|(v, _)| ruthenium_ui::hud::shown_map(v));
-                    hud.map_stage(
-                        &w.frame.maps,
-                        shown,
-                        self.map_pictures,
-                        &mut self.textures,
-                        &mut self.uploads,
-                    );
-                }
-                lap.was(&mut self.world_times, part::STAGE_OTHER);
                 self.world_times.stage_ns = started.elapsed().as_nanos() as u64;
                 let front = match (&look.water, self.underwater) {
                     (Some(water), Some(texture)) if self.textures.is_ready(texture) => {

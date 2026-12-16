@@ -184,6 +184,13 @@ const WAITING_FRAMES: u64 = 2;
 struct Waiting {
     /// Size of the largest refused upload, and the frame it was last refused in.
     claim: Option<(u64, u64)>,
+    /// Whether a smaller upload was held back by `claim`.
+    held_small: bool,
+    /// Frame on which a claimed large upload was admitted while a smaller upload was
+    /// waiting: on the next frame, let one smaller upload go first so a continuous stream
+    /// of large uploads cannot starve small ones (glyphs, lightmaps) when the budget is
+    /// tight or zero.
+    large_turn: Option<u64>,
 }
 
 impl Waiting {
@@ -193,18 +200,33 @@ impl Waiting {
             && frame > at + WAITING_FRAMES
         {
             self.claim = None;
+            self.held_small = false;
+        }
+        if let Some(at) = self.large_turn
+            && frame > at + 1
+        {
+            self.large_turn = None;
         }
         let claimed = self.claim.map_or(0, |(size, _)| size);
+        let small_turn = staged == 0 && self.large_turn == Some(frame.saturating_sub(1));
         let fits = if bytes < claimed {
-            staged + bytes + claimed <= budget
+            small_turn || staged + bytes + claimed <= budget
         } else {
             staged == 0 || staged + bytes <= budget
         };
         if fits {
             if bytes >= claimed {
+                if self.claim.is_some() && self.held_small {
+                    self.large_turn = Some(frame);
+                }
                 self.claim = None;
+                self.held_small = false;
+            } else if small_turn {
+                self.large_turn = None;
             }
-        } else if bytes >= claimed {
+        } else if bytes < claimed {
+            self.held_small = true;
+        } else {
             self.claim = Some((bytes, frame));
         }
         fits
@@ -303,7 +325,11 @@ impl Budget {
     /// `bytes` were staged.
     pub(crate) fn spend(&mut self, bytes: u64) {
         self.staged += bytes;
-        if self.phase == UploadPhase::Gameplay {
+        // Only debit the sustained-rate token bucket on frames where pacing is active:
+        // unpaced frames (resource atlas streaming and initial chunk loading) never call
+        // `Pacing::frame` to refill it, so debiting them would leave a large negative
+        // token debt that pins `allowance()` to zero for seconds after loading finishes.
+        if self.phase == UploadPhase::Gameplay && self.paced.is_some() {
             self.pacing.spent(bytes);
         }
     }
@@ -370,6 +396,75 @@ mod tests {
         assert!(!w.admit(60, 50, budget, 1));
         assert!(w.admit(0, 10, budget, 2));
         assert!(w.admit(10, 50, budget, 2));
+    }
+
+    #[test]
+    fn a_small_upload_waits_behind_larger_ones_asked_first_but_not_before_them() {
+        // The sustained cap spent (the terrain streaming after a join): one upload a frame.
+        let budget = 0;
+        let frame_of = |small_first: bool| {
+            let mut w = Waiting::default();
+            (1..=32).find(|&frame| {
+                let mut staged = 0;
+                let mut small = false;
+                if small_first {
+                    small = w.admit(staged, 3_000, budget, frame);
+                    staged += if small { 3_000 } else { 0 };
+                }
+                for _ in 0..4 {
+                    if w.admit(staged, 20_000, budget, frame) {
+                        staged += 20_000;
+                    }
+                }
+                if !small_first {
+                    small = w.admit(staged, 3_000, budget, frame);
+                }
+                small
+            })
+        };
+        // Asked after the meshes, a glyph's picture never goes while they keep coming:
+        // each larger one that goes clears the smaller one's claim. So the render loop
+        // stages glyphs, skins and maps before the terrain.
+        assert_eq!(frame_of(false), None);
+        assert_eq!(frame_of(true), Some(1));
+    }
+
+    #[test]
+    fn a_stream_of_large_uploads_does_not_starve_small_ones() {
+        let mut w = Waiting::default();
+        let budget = 0;
+        // Frame 1: two large uploads run; the second is refused and sets a claim.
+        assert!(w.admit(0, 20_000, budget, 1));
+        assert!(!w.admit(20_000, 20_000, budget, 1));
+        // Frame 2: small upload asked first is held back for the claimed large upload,
+        // then large #1 goes and large #2 immediately re-claims.
+        assert!(!w.admit(0, 3_000, budget, 2));
+        assert!(w.admit(0, 20_000, budget, 2));
+        assert!(!w.admit(20_000, 20_000, budget, 2));
+        // Frame 3: having just yielded to a large upload, the small upload goes first
+        // instead of starving behind the continuous stream of large uploads.
+        assert!(w.admit(0, 3_000, budget, 3));
+        assert!(!w.admit(3_000, 20_000, budget, 3));
+        // Frame 4: back to the claimed large upload.
+        assert!(!w.admit(0, 3_000, budget, 4));
+        assert!(w.admit(0, 20_000, budget, 4));
+    }
+
+    #[test]
+    fn unpaced_gameplay_uploads_do_not_drain_pacing_tokens() {
+        let mut b = Budget::new(4 << 20, PacingConfig::DISCRETE);
+        // Simulate 100 MiB of resource atlas / initial chunk streaming while unpaced.
+        for _ in 0..100 {
+            b.spend(1 << 20);
+            b.frame_recorded();
+        }
+        // Once pacing begins, the sustained token bucket must still be full, not deeply negative.
+        b.pace(MS, None, None);
+        assert!(
+            b.allowance() > 0,
+            "expected positive allowance after unpaced loading, got {}",
+            b.allowance()
+        );
     }
 
     #[test]

@@ -1489,6 +1489,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut capture: [Option<Value>; 2] = [None, None];
     let mut throttled: u64 = 0;
     let mut last_present: Option<Instant> = None;
+    let mut last_render: Option<Instant> = None;
     let mut last_report = Instant::now();
     let mut first_frame: Option<Duration> = None;
 
@@ -1966,6 +1967,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             throttled += u64::from(capturing);
             std::thread::sleep(HIDDEN_FRAME);
             last_present = None;
+            last_render = None;
             last_input = None;
             continue;
         }
@@ -2114,10 +2116,11 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         };
         let t_render = Instant::now();
         if renderer.world_initial_load_done()
-            && let Some(prev) = last_present
+            && let Some(prev) = last_render
         {
             renderer.pace_uploads(t_render.saturating_duration_since(prev), period, None);
         }
+        last_render = Some(t_render);
         if opts.acquire_wait == AcquireWait::Pace {
             let deadline = pace_deadline(t_input, period, refresh_hz);
             renderer
@@ -2332,6 +2335,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             throttled += u64::from(capturing);
             std::thread::sleep(HIDDEN_FRAME);
             last_present = None;
+            last_render = None;
             last_input = None;
         }
     }
