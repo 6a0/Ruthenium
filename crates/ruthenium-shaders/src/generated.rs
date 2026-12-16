@@ -46,6 +46,12 @@ pub static GUI_FLAT_FRAG: Spirv = crate::spirv!("gui_flat.frag");
 /// `glsl/gui_flat.vert`
 pub static GUI_FLAT_VERT: Spirv = crate::spirv!("gui_flat.vert");
 
+/// `glsl/gui_overlay.frag`
+pub static GUI_OVERLAY_FRAG: Spirv = crate::spirv!("gui_overlay.frag");
+
+/// `glsl/gui_overlay.vert`
+pub static GUI_OVERLAY_VERT: Spirv = crate::spirv!("gui_overlay.vert");
+
 /// `glsl/gui_uniform.frag`
 pub static GUI_UNIFORM_FRAG: Spirv = crate::spirv!("gui_uniform.frag");
 
@@ -79,8 +85,15 @@ pub static MODEL_CUTOUT_MIXED_GLINT_FRAG: Spirv = crate::spirv!("model_cutout_mi
 /// `glsl/model_cutout_mixed_plain.frag`
 pub static MODEL_CUTOUT_MIXED_PLAIN_FRAG: Spirv = crate::spirv!("model_cutout_mixed_plain.frag");
 
+/// `glsl/model_cutout_mixed_plain_nofog.frag`
+pub static MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG: Spirv =
+    crate::spirv!("model_cutout_mixed_plain_nofog.frag");
+
 /// `glsl/model_cutout_plain.frag`
 pub static MODEL_CUTOUT_PLAIN_FRAG: Spirv = crate::spirv!("model_cutout_plain.frag");
+
+/// `glsl/model_cutout_plain_nofog.frag`
+pub static MODEL_CUTOUT_PLAIN_NOFOG_FRAG: Spirv = crate::spirv!("model_cutout_plain_nofog.frag");
 
 /// `glsl/model_faces_plain.frag`
 pub static MODEL_FACES_PLAIN_FRAG: Spirv = crate::spirv!("model_faces_plain.frag");
@@ -88,11 +101,23 @@ pub static MODEL_FACES_PLAIN_FRAG: Spirv = crate::spirv!("model_faces_plain.frag
 /// `glsl/model_faces_plain.vert`
 pub static MODEL_FACES_PLAIN_VERT: Spirv = crate::spirv!("model_faces_plain.vert");
 
+/// `glsl/model_faces_plain_nofog.frag`
+pub static MODEL_FACES_PLAIN_NOFOG_FRAG: Spirv = crate::spirv!("model_faces_plain_nofog.frag");
+
+/// `glsl/model_faces_plain_nofog.vert`
+pub static MODEL_FACES_PLAIN_NOFOG_VERT: Spirv = crate::spirv!("model_faces_plain_nofog.vert");
+
 /// `glsl/model_faces_uniform.frag`
 pub static MODEL_FACES_UNIFORM_FRAG: Spirv = crate::spirv!("model_faces_uniform.frag");
 
 /// `glsl/model_faces_uniform.vert`
 pub static MODEL_FACES_UNIFORM_VERT: Spirv = crate::spirv!("model_faces_uniform.vert");
+
+/// `glsl/model_faces_uniform_nofog.frag`
+pub static MODEL_FACES_UNIFORM_NOFOG_FRAG: Spirv = crate::spirv!("model_faces_uniform_nofog.frag");
+
+/// `glsl/model_faces_uniform_nofog.vert`
+pub static MODEL_FACES_UNIFORM_NOFOG_VERT: Spirv = crate::spirv!("model_faces_uniform_nofog.vert");
 
 /// `glsl/model_glint.vert`
 pub static MODEL_GLINT_VERT: Spirv = crate::spirv!("model_glint.vert");
@@ -112,17 +137,75 @@ pub static MODEL_MIXED_PLAIN_VERT: Spirv = crate::spirv!("model_mixed_plain.vert
 /// `glsl/model_mixed_plain_back.vert`
 pub static MODEL_MIXED_PLAIN_BACK_VERT: Spirv = crate::spirv!("model_mixed_plain_back.vert");
 
+/// `glsl/model_mixed_plain_back_nofog.vert`
+pub static MODEL_MIXED_PLAIN_BACK_NOFOG_VERT: Spirv =
+    crate::spirv!("model_mixed_plain_back_nofog.vert");
+
+/// `glsl/model_mixed_plain_nofog.vert`
+pub static MODEL_MIXED_PLAIN_NOFOG_VERT: Spirv = crate::spirv!("model_mixed_plain_nofog.vert");
+
 /// `glsl/model_outline.frag`
 pub static MODEL_OUTLINE_FRAG: Spirv = crate::spirv!("model_outline.frag");
 
 /// `glsl/model_outline.vert`
 pub static MODEL_OUTLINE_VERT: Spirv = crate::spirv!("model_outline.vert");
 
+/// `glsl/model_pattern_mixed_plain.frag`
+pub static MODEL_PATTERN_MIXED_PLAIN_FRAG: Spirv = crate::spirv!("model_pattern_mixed_plain.frag");
+
+/// `glsl/model_pattern_mixed_plain_nofog.frag`
+pub static MODEL_PATTERN_MIXED_PLAIN_NOFOG_FRAG: Spirv =
+    crate::spirv!("model_pattern_mixed_plain_nofog.frag");
+
+/// `glsl/model_pattern_plain.frag`
+pub static MODEL_PATTERN_PLAIN_FRAG: Spirv = crate::spirv!("model_pattern_plain.frag");
+
+/// `glsl/model_pattern_plain_nofog.frag`
+pub static MODEL_PATTERN_PLAIN_NOFOG_FRAG: Spirv = crate::spirv!("model_pattern_plain_nofog.frag");
+
 /// `glsl/model_plain.vert`
 pub static MODEL_PLAIN_VERT: Spirv = crate::spirv!("model_plain.vert");
 
 /// `glsl/model_plain_back.vert`
 pub static MODEL_PLAIN_BACK_VERT: Spirv = crate::spirv!("model_plain_back.vert");
+
+/// `glsl/model_plain_back_nofog.vert`
+pub static MODEL_PLAIN_BACK_NOFOG_VERT: Spirv = crate::spirv!("model_plain_back_nofog.vert");
+
+/// `glsl/model_plain_nofog.vert`
+pub static MODEL_PLAIN_NOFOG_VERT: Spirv = crate::spirv!("model_plain_nofog.vert");
+
+/// `glsl/model_plan_faces_plain.vert`
+pub static MODEL_PLAN_FACES_PLAIN_VERT: Spirv = crate::spirv!("model_plan_faces_plain.vert");
+
+/// `glsl/model_plan_faces_uniform.vert`
+pub static MODEL_PLAN_FACES_UNIFORM_VERT: Spirv = crate::spirv!("model_plan_faces_uniform.vert");
+
+/// `glsl/model_plan_glint.vert`
+pub static MODEL_PLAN_GLINT_VERT: Spirv = crate::spirv!("model_plan_glint.vert");
+
+/// `glsl/model_plan_glint_back.vert`
+pub static MODEL_PLAN_GLINT_BACK_VERT: Spirv = crate::spirv!("model_plan_glint_back.vert");
+
+/// `glsl/model_plan_mixed_glint.vert`
+pub static MODEL_PLAN_MIXED_GLINT_VERT: Spirv = crate::spirv!("model_plan_mixed_glint.vert");
+
+/// `glsl/model_plan_mixed_glint_back.vert`
+pub static MODEL_PLAN_MIXED_GLINT_BACK_VERT: Spirv =
+    crate::spirv!("model_plan_mixed_glint_back.vert");
+
+/// `glsl/model_plan_mixed_plain.vert`
+pub static MODEL_PLAN_MIXED_PLAIN_VERT: Spirv = crate::spirv!("model_plan_mixed_plain.vert");
+
+/// `glsl/model_plan_mixed_plain_back.vert`
+pub static MODEL_PLAN_MIXED_PLAIN_BACK_VERT: Spirv =
+    crate::spirv!("model_plan_mixed_plain_back.vert");
+
+/// `glsl/model_plan_plain.vert`
+pub static MODEL_PLAN_PLAIN_VERT: Spirv = crate::spirv!("model_plan_plain.vert");
+
+/// `glsl/model_plan_plain_back.vert`
+pub static MODEL_PLAN_PLAIN_BACK_VERT: Spirv = crate::spirv!("model_plan_plain_back.vert");
 
 /// `glsl/model_repeat.frag`
 pub static MODEL_REPEAT_FRAG: Spirv = crate::spirv!("model_repeat.frag");
@@ -139,8 +222,24 @@ pub static MODEL_SOLID_MIXED_GLINT_FRAG: Spirv = crate::spirv!("model_solid_mixe
 /// `glsl/model_solid_mixed_plain.frag`
 pub static MODEL_SOLID_MIXED_PLAIN_FRAG: Spirv = crate::spirv!("model_solid_mixed_plain.frag");
 
+/// `glsl/model_solid_mixed_plain_nofog.frag`
+pub static MODEL_SOLID_MIXED_PLAIN_NOFOG_FRAG: Spirv =
+    crate::spirv!("model_solid_mixed_plain_nofog.frag");
+
 /// `glsl/model_solid_plain.frag`
 pub static MODEL_SOLID_PLAIN_FRAG: Spirv = crate::spirv!("model_solid_plain.frag");
+
+/// `glsl/model_solid_plain_nofog.frag`
+pub static MODEL_SOLID_PLAIN_NOFOG_FRAG: Spirv = crate::spirv!("model_solid_plain_nofog.frag");
+
+/// `glsl/nametag_bg.frag`
+pub static NAMETAG_BG_FRAG: Spirv = crate::spirv!("nametag_bg.frag");
+
+/// `glsl/nametag_bg_nofog.frag`
+pub static NAMETAG_BG_NOFOG_FRAG: Spirv = crate::spirv!("nametag_bg_nofog.frag");
+
+/// `glsl/nametag_bg_nofog.vert`
+pub static NAMETAG_BG_NOFOG_VERT: Spirv = crate::spirv!("nametag_bg_nofog.vert");
 
 /// `glsl/outline.frag`
 pub static OUTLINE_FRAG: Spirv = crate::spirv!("outline.frag");
@@ -187,6 +286,9 @@ pub static SHAPE_VERT: Spirv = crate::spirv!("shape.vert");
 /// `glsl/sign_outline.vert`
 pub static SIGN_OUTLINE_VERT: Spirv = crate::spirv!("sign_outline.vert");
 
+/// `glsl/sign_outline_nofog.vert`
+pub static SIGN_OUTLINE_NOFOG_VERT: Spirv = crate::spirv!("sign_outline_nofog.vert");
+
 /// `glsl/sign_text.frag`
 pub static SIGN_TEXT_FRAG: Spirv = crate::spirv!("sign_text.frag");
 
@@ -195,6 +297,9 @@ pub static SIGN_TEXT_VERT: Spirv = crate::spirv!("sign_text.vert");
 
 /// `glsl/sign_text_nofog.frag`
 pub static SIGN_TEXT_NOFOG_FRAG: Spirv = crate::spirv!("sign_text_nofog.frag");
+
+/// `glsl/sign_text_nofog.vert`
+pub static SIGN_TEXT_NOFOG_VERT: Spirv = crate::spirv!("sign_text_nofog.vert");
 
 /// `glsl/sky.frag`
 pub static SKY_FRAG: Spirv = crate::spirv!("sky.frag");
@@ -207,6 +312,12 @@ pub static SKY_FLAT_FRAG: Spirv = crate::spirv!("sky_flat.frag");
 
 /// `glsl/sky_flat.vert`
 pub static SKY_FLAT_VERT: Spirv = crate::spirv!("sky_flat.vert");
+
+/// `glsl/sky_tex.frag`
+pub static SKY_TEX_FRAG: Spirv = crate::spirv!("sky_tex.frag");
+
+/// `glsl/sky_tex.vert`
+pub static SKY_TEX_VERT: Spirv = crate::spirv!("sky_tex.vert");
 
 /// `glsl/terrain.vert`
 pub static TERRAIN_VERT: Spirv = crate::spirv!("terrain.vert");
@@ -244,6 +355,12 @@ pub static TERRAIN_RGSS_FRAG: Spirv = crate::spirv!("terrain_rgss.frag");
 
 /// `glsl/terrain_rgss_cutout.frag`
 pub static TERRAIN_RGSS_CUTOUT_FRAG: Spirv = crate::spirv!("terrain_rgss_cutout.frag");
+
+/// `glsl/terrain_rgss_cutout_nofog.frag`
+pub static TERRAIN_RGSS_CUTOUT_NOFOG_FRAG: Spirv = crate::spirv!("terrain_rgss_cutout_nofog.frag");
+
+/// `glsl/terrain_rgss_nofog.frag`
+pub static TERRAIN_RGSS_NOFOG_FRAG: Spirv = crate::spirv!("terrain_rgss_nofog.frag");
 
 /// `glsl/terrain_rgss_reference.frag`
 pub static TERRAIN_RGSS_REFERENCE_FRAG: Spirv = crate::spirv!("terrain_rgss_reference.frag");
@@ -308,6 +425,8 @@ pub static ALL: &[&Spirv] = &[
     &GUI_VERT,
     &GUI_FLAT_FRAG,
     &GUI_FLAT_VERT,
+    &GUI_OVERLAY_FRAG,
+    &GUI_OVERLAY_VERT,
     &GUI_UNIFORM_FRAG,
     &GUI_UNIFORM_VERT,
     &LIGHTNING_FRAG,
@@ -319,27 +438,56 @@ pub static ALL: &[&Spirv] = &[
     &MODEL_CUTOUT_GLINT_FRAG,
     &MODEL_CUTOUT_MIXED_GLINT_FRAG,
     &MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+    &MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
     &MODEL_CUTOUT_PLAIN_FRAG,
+    &MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
     &MODEL_FACES_PLAIN_FRAG,
     &MODEL_FACES_PLAIN_VERT,
+    &MODEL_FACES_PLAIN_NOFOG_FRAG,
+    &MODEL_FACES_PLAIN_NOFOG_VERT,
     &MODEL_FACES_UNIFORM_FRAG,
     &MODEL_FACES_UNIFORM_VERT,
+    &MODEL_FACES_UNIFORM_NOFOG_FRAG,
+    &MODEL_FACES_UNIFORM_NOFOG_VERT,
     &MODEL_GLINT_VERT,
     &MODEL_GLINT_BACK_VERT,
     &MODEL_MIXED_GLINT_VERT,
     &MODEL_MIXED_GLINT_BACK_VERT,
     &MODEL_MIXED_PLAIN_VERT,
     &MODEL_MIXED_PLAIN_BACK_VERT,
+    &MODEL_MIXED_PLAIN_BACK_NOFOG_VERT,
+    &MODEL_MIXED_PLAIN_NOFOG_VERT,
     &MODEL_OUTLINE_FRAG,
     &MODEL_OUTLINE_VERT,
+    &MODEL_PATTERN_MIXED_PLAIN_FRAG,
+    &MODEL_PATTERN_MIXED_PLAIN_NOFOG_FRAG,
+    &MODEL_PATTERN_PLAIN_FRAG,
+    &MODEL_PATTERN_PLAIN_NOFOG_FRAG,
     &MODEL_PLAIN_VERT,
     &MODEL_PLAIN_BACK_VERT,
+    &MODEL_PLAIN_BACK_NOFOG_VERT,
+    &MODEL_PLAIN_NOFOG_VERT,
+    &MODEL_PLAN_FACES_PLAIN_VERT,
+    &MODEL_PLAN_FACES_UNIFORM_VERT,
+    &MODEL_PLAN_GLINT_VERT,
+    &MODEL_PLAN_GLINT_BACK_VERT,
+    &MODEL_PLAN_MIXED_GLINT_VERT,
+    &MODEL_PLAN_MIXED_GLINT_BACK_VERT,
+    &MODEL_PLAN_MIXED_PLAIN_VERT,
+    &MODEL_PLAN_MIXED_PLAIN_BACK_VERT,
+    &MODEL_PLAN_PLAIN_VERT,
+    &MODEL_PLAN_PLAIN_BACK_VERT,
     &MODEL_REPEAT_FRAG,
     &MODEL_SOLID_FRAG,
     &MODEL_SOLID_GLINT_FRAG,
     &MODEL_SOLID_MIXED_GLINT_FRAG,
     &MODEL_SOLID_MIXED_PLAIN_FRAG,
+    &MODEL_SOLID_MIXED_PLAIN_NOFOG_FRAG,
     &MODEL_SOLID_PLAIN_FRAG,
+    &MODEL_SOLID_PLAIN_NOFOG_FRAG,
+    &NAMETAG_BG_FRAG,
+    &NAMETAG_BG_NOFOG_FRAG,
+    &NAMETAG_BG_NOFOG_VERT,
     &OUTLINE_FRAG,
     &OUTLINE_VERT,
     &OUTLINE_FILL_FRAG,
@@ -355,13 +503,17 @@ pub static ALL: &[&Spirv] = &[
     &SHAPE_FRAG,
     &SHAPE_VERT,
     &SIGN_OUTLINE_VERT,
+    &SIGN_OUTLINE_NOFOG_VERT,
     &SIGN_TEXT_FRAG,
     &SIGN_TEXT_VERT,
     &SIGN_TEXT_NOFOG_FRAG,
+    &SIGN_TEXT_NOFOG_VERT,
     &SKY_FRAG,
     &SKY_VERT,
     &SKY_FLAT_FRAG,
     &SKY_FLAT_VERT,
+    &SKY_TEX_FRAG,
+    &SKY_TEX_VERT,
     &TERRAIN_VERT,
     &TERRAIN_MERGED_VERT,
     &TERRAIN_NEAREST_FRAG,
@@ -374,6 +526,8 @@ pub static ALL: &[&Spirv] = &[
     &TERRAIN_PLAIN_TRANSLUCENT_FRAG,
     &TERRAIN_RGSS_FRAG,
     &TERRAIN_RGSS_CUTOUT_FRAG,
+    &TERRAIN_RGSS_CUTOUT_NOFOG_FRAG,
+    &TERRAIN_RGSS_NOFOG_FRAG,
     &TERRAIN_RGSS_REFERENCE_FRAG,
     &TERRAIN_RGSS_REFERENCE_CUTOUT_FRAG,
     &TERRAIN_RGSS_REFERENCE_TRANSLUCENT_FRAG,

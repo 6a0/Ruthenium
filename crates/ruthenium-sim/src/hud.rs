@@ -25,7 +25,7 @@ const HIGHLIGHT_TICKS: i32 = 40;
 /// `ItemStack.setPopTime(5)`: how long a stack that grew in the hotbar bulges.
 const POP_TICKS: i32 = 5;
 /// `Entity.getMaxAirSupply` and `getTicksRequiredToFreeze`.
-const MAX_AIR: i32 = 300;
+pub(crate) const MAX_AIR: i32 = 300;
 pub(crate) const TICKS_TO_FREEZE: i32 = 140;
 
 /// `ClientboundUpdateMobEffectPacket`'s flags.
@@ -92,8 +92,15 @@ impl HudState {
     /// `Hud.tick`, and the hotbar's part of `Inventory.tick`. Returns whether the
     /// selected stack is another, or has changed ([`Self::selected`]).
     pub fn tick(&mut self, player: &LocalPlayer) -> bool {
+        self.tick_with_changed(player).0
+    }
+
+    /// Same as [`Self::tick`], also returning whether any HUD-visible state changed or
+    /// ticked down (selected stack, highlight timer, or slot pop animations).
+    pub fn tick_with_changed(&mut self, player: &LocalPlayer) -> (bool, bool) {
         self.ticks = self.ticks.wrapping_add(1);
         *client_count() = Some((Instant::now(), self.ticks));
+        let prev_highlight = self.highlight_timer;
         let selected = player.inventory.hand(crate::inventory::Hand::Main);
         if selected.is_empty() {
             self.highlight_timer = 0;
@@ -109,10 +116,15 @@ impl HudState {
         if changed {
             self.last_highlight = selected.clone();
         }
+        let mut pop_changed = false;
         for pop in &mut self.pop {
-            *pop = (*pop - 1).max(0);
+            if *pop > 0 {
+                *pop -= 1;
+                pop_changed = true;
+            }
         }
-        changed
+        let hud_changed = changed || prev_highlight != self.highlight_timer || pop_changed;
+        (changed, hud_changed)
     }
 
     /// The stack whose name shows, as the last tick found it.

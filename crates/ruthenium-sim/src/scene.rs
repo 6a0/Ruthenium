@@ -928,6 +928,10 @@ pub struct Frame {
     pub player: PlayerState,
     /// What the HUD shows of the player.
     pub hud: crate::hud::HudRecord,
+    /// Monotonic revision bumped whenever HUD-visible state may have changed (ticks,
+    /// packets, non-turn input, world transitions, or crosshair target-alive / TPS / ping
+    /// changes). Unchanged across pure camera-turn publishes so HUD caching stays hot.
+    pub hud_revision: u64,
     /// The lids of chests and shulker boxes that are not shut, by position.
     pub lids: Vec<crate::block_entity::LidRecord>,
     /// The enchanting tables' books, by position.
@@ -956,6 +960,8 @@ pub struct Frame {
     pub maps: Arc<crate::map::MapsView>,
     /// Entities left out because [`MAX_ENTITIES`] were already in.
     pub entities_dropped: u32,
+    /// Whether any entity in [`Self::entities`] or [`Self::own`] has a glowing outline.
+    pub has_outlines: bool,
     /// The level's stamp when the frame was made.
     pub terrain_stamp: u64,
 }
@@ -1024,6 +1030,7 @@ impl Frame {
                 camera_eye: crate::fov::EyeEase::default(),
             },
             hud: crate::hud::HudRecord::default(),
+            hud_revision: 0,
             lids: Vec::new(),
             enchant_tables: Vec::new(),
             breaking: Vec::new(),
@@ -1036,6 +1043,7 @@ impl Frame {
             particles: crate::particle::ParticleSnapshot::empty(),
             maps: Arc::default(),
             entities_dropped: 0,
+            has_outlines: false,
             terrain_stamp: 0,
         }
     }
@@ -1079,6 +1087,9 @@ struct Shared {
     terrain: RwLock<Terrain>,
     queue: Mutex<Queue>,
     frame: Mutex<Option<Arc<Frame>>>,
+    /// Monotonic sequence of the latest published frame (`0` when no frame is published),
+    /// allowing readers to skip locking `frame` when unchanged.
+    frame_sequence: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1110,6 +1121,7 @@ impl Scene {
                     stats: QueueStats::default(),
                 }),
                 frame: Mutex::new(None),
+                frame_sequence: std::sync::atomic::AtomicU64::new(0),
             }),
         };
         (
@@ -1127,6 +1139,14 @@ impl Scene {
     /// The latest frame (`None` outside a level). Never waits for the game thread.
     pub fn frame(&self) -> Option<Arc<Frame>> {
         lock(&self.shared.frame).clone()
+    }
+
+    /// Lock-free sequence number of the latest published frame (`0` when none).
+    /// Readers that cache the last `Arc<Frame>` can avoid locking `frame` when this matches.
+    pub fn frame_sequence(&self) -> u64 {
+        self.shared
+            .frame_sequence
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn terrain(&self) -> std::sync::RwLockReadGuard<'_, Terrain> {
@@ -1326,6 +1346,10 @@ impl ScenePublisher {
     pub fn end_level(&mut self) {
         self.begin_level(Dims::default());
         *lock(&self.scene.shared.frame) = None;
+        self.scene
+            .shared
+            .frame_sequence
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 
     /// Publishes what changed in `level` since the last call: the changed chunks'
@@ -1403,6 +1427,10 @@ impl ScenePublisher {
         }
         self.stats.frames += 1;
         let old = lock(&self.scene.shared.frame).replace(frame);
+        self.scene
+            .shared
+            .frame_sequence
+            .store(self.sequence, std::sync::atomic::Ordering::Release);
         if let Some(old) = old
             && self.spare.len() < SPARE_FRAMES
         {

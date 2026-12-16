@@ -23,7 +23,7 @@ layout(push_constant) uniform Push {
     float darkness; // 0..1 darkening factor
 } pc;
 
-layout(location = 0) out vec2 v_uv;
+layout(location = 0) noperspective out vec2 v_uv;
 
 void main() {
     if (pc.scale == 0.0) {

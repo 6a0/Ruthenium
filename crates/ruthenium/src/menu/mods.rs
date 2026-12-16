@@ -215,7 +215,7 @@ struct ModsSyncCache {
 #[derive(Debug)]
 
 pub(super) struct Mods {
-    profile: Profile,
+    pub(super) profile: Profile,
     /// The profile's file (`None`: nothing is read or written).
     path: Option<PathBuf>,
     /// What the file holds (or would hold): saving is skipped when nothing changed.
@@ -276,7 +276,7 @@ pub(super) struct Mods {
     names: KeyNames,
     /// What the server says of the modules (`ruthenium:policy`), as the session's last
     /// frame had it; nothing off away from a server.
-    server: std::sync::Arc<ServerPolicy>,
+    pub(super) server: std::sync::Arc<ServerPolicy>,
     /// The last biome the player stood in, by its id, and its name in words.
     biome: Option<(String, String)>,
     /// The Zoom module's zoom, and when the last frame was.
@@ -330,6 +330,11 @@ pub(super) struct Mods {
     space_lines: ruthenium_ui::text::LineCache,
     /// Dirty-tracked cache of non-HUD mod styles and interface `HudParts`.
     sync_cache: ModsSyncCache,
+    /// Last `(session_number, session_ptr, profile_rev, server_ptr)` for which `fov_causes`
+    /// was sent to the session, avoiding locking `session.input` every frame.
+    fov_causes_sent: Option<(u64, usize, u64, usize)>,
+    /// Next timestamp at which `playtime_book.frame` should run when no custom HUD is enabled.
+    playtime_poll_at: Option<Instant>,
 }
 
 impl Mods {
@@ -381,6 +386,8 @@ impl Mods {
             space_text: [TextList::new(), TextList::new()],
             space_lines: ruthenium_ui::text::LineCache::new(),
             sync_cache: ModsSyncCache::default(),
+            fov_causes_sent: None,
+            playtime_poll_at: None,
             effects_lang: None,
             readouts: super::readouts::Readouts::default(),
             nick_own: String::new(),
@@ -786,11 +793,20 @@ impl Menu {
         self.mods.fps = Some(Fps { average, low_1 });
     }
 
+    /// Whether any HUD module or open screen currently wants 1 Hz live FPS statistics.
+    pub fn wants_fps(&self) -> bool {
+        if matches!(self.screen, Screen::HudEditor | Screen::Hub) {
+            return true;
+        }
+        static FPS_INDEX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let idx = *FPS_INDEX.get_or_init(|| ruthenium_mods::module::by_id("fps"));
+        idx.is_some_and(|i| self.mods.profile.state(i).enabled)
+    }
+
     /// The modules that change the camera, every frame before the world's turn: the Zoom
     /// module follows its key (held in the world, with no screen open) and has the mouse
     /// turn as it zooms; the FOV Changer's shares of the causes go to the game thread.
-    pub(super) fn zoom_frame(&mut self, in_world: bool) {
-        let now = Instant::now();
+    pub(super) fn zoom_frame(&mut self, in_world: bool, now: Instant) {
         let seconds = self
             .mods
             .zoom_at
@@ -808,15 +824,27 @@ impl Menu {
         self.game
             .zoom_set_turn(m.zoom.turn_scale(), m.zoom.cinematic());
         if let Some(s) = &self.session {
-            let causes =
-                view_mods::fov_change(&m.profile, &gate).map(|c| ruthenium_sim::fov::FovCauses {
-                    flying: c.shares.flying,
-                    sprint: c.shares.sprint,
-                    speed: c.shares.speed,
-                    bow: c.shares.bow,
-                    spyglass: c.shares.spyglass,
+            let key = (
+                self.packs.session_number,
+                std::ptr::from_ref(s) as usize,
+                m.profile.revision(),
+                std::sync::Arc::as_ptr(&m.server) as usize,
+            );
+            if m.fov_causes_sent != Some(key) {
+                let causes = view_mods::fov_change(&m.profile, &gate).map(|c| {
+                    ruthenium_sim::fov::FovCauses {
+                        flying: c.shares.flying,
+                        sprint: c.shares.sprint,
+                        speed: c.shares.speed,
+                        bow: c.shares.bow,
+                        spyglass: c.shares.spyglass,
+                    }
                 });
-            s.fov_set_causes(causes);
+                s.fov_set_causes(causes);
+                m.fov_causes_sent = Some(key);
+            }
+        } else {
+            m.fov_causes_sent = None;
         }
     }
 
@@ -2282,9 +2310,11 @@ impl Menu {
     fn mods_before_frame(&mut self, pixel_size: (u32, u32), window_size: (u32, u32)) -> View {
         self.profile_for_server();
         self.sync_hub_policy();
-        let held = self.held_item();
-        if let Some(hub) = &mut self.mods.hub {
-            hub.set_held_item(held);
+        if self.mods.hub.is_some() {
+            let held = self.held_item();
+            if let Some(hub) = &mut self.mods.hub {
+                hub.set_held_item(held);
+            }
         }
         self.mods.sizes = Some((pixel_size, window_size));
         let editing = matches!(self.screen, Screen::HudEditor);
@@ -2335,18 +2365,19 @@ impl Menu {
         renderer: &mut Renderer,
         pixel_size: (u32, u32),
         window_size: (u32, u32),
+        frame: Option<std::sync::Arc<ruthenium_sim::scene::Frame>>,
+        now: Instant,
     ) {
         let view = self.mods_before_frame(pixel_size, window_size);
         self.profile_favicons_frame(renderer);
-        let frame = if let Some(session) = &self.session {
-            let f = session.scene().frame();
-            if let Some(f) = f.as_ref()
+        let frame = if self.session.is_some() {
+            if let Some(f) = frame.as_ref()
                 && !std::sync::Arc::ptr_eq(&self.mods.server, &f.hud.server_policy)
             {
                 self.mods.server = f.hud.server_policy.clone();
             }
             self.sync_hub_policy();
-            f
+            frame
         } else {
             self.mods.server_icon.forget(renderer);
             self.mods.sync_cache.valid = false;
@@ -2362,7 +2393,7 @@ impl Menu {
         let (ping, reduced_debug_info) = frame
             .as_ref()
             .map_or((None, false), |f| (f.hud.ping, f.hud.reduced_debug_info));
-        let (now, hud_hidden) = (Instant::now(), !self.hud);
+        let hud_hidden = !self.hud;
         let text_background = self.settings.settings.chat.background_opacity(0.25);
         let debug_hitboxes = self.settings.settings.debug_hitboxes;
         let session_ptr = std::ptr::from_ref(session) as usize;
@@ -2515,6 +2546,43 @@ impl Menu {
             frame.is_some(),
             now,
         );
+        // Fast path when no custom HUD module is enabled and the HUD editor is closed:
+        // skip `HudCtx` construction, `lay_out`, `space_layer`, `LineCache`, and per-frame
+        // `PlaytimeBook` map lookups (ticking periodic playtime saves at 1 Hz instead).
+        if !view.editing && !self.mods.sync_cache.any_custom_hud {
+            if !self.leaving
+                && self
+                    .mods
+                    .playtime_poll_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(1))
+            {
+                self.mods.playtime_poll_at = Some(now);
+                let number = self.packs.session_number;
+                self.mods
+                    .playtime_book
+                    .frame(number, &self.server_address, playtime);
+            }
+            let parts_key = (view.px.to_bits(), utc_offset);
+            if self.mods.sync_cache.parts_key != Some(parts_key) {
+                let gate = Gate {
+                    hud_hidden,
+                    reduced_debug_info,
+                    server: &self.mods.server,
+                };
+                let parts = ruthenium_mods::interface_parts(
+                    &self.mods.profile,
+                    &gate,
+                    view.px,
+                    utc_offset,
+                );
+                self.mods.sync_cache.interface_parts = parts;
+                self.mods.sync_cache.parts_key = Some(parts_key);
+                renderer.hud_extras(|_, extras| {
+                    extras.parts = parts;
+                });
+            }
+            return;
+        }
         // All the time on this server, while the session lasts.
         let number = self.packs.session_number;
         let playtime_all = if self.leaving {
@@ -2524,30 +2592,6 @@ impl Menu {
                 .playtime_book
                 .frame(number, &self.server_address, playtime)
         };
-        // Fast path when no custom HUD module is enabled and the HUD editor is closed:
-        // skip `HudCtx` construction, `lay_out`, `space_layer`, and `LineCache` maintenance.
-        if !view.editing && !self.mods.sync_cache.any_custom_hud {
-            let parts_key = (view.px.to_bits(), utc_offset);
-            if self.mods.sync_cache.parts_key != Some(parts_key) {
-                let gate = Gate {
-                    hud_hidden,
-                    reduced_debug_info,
-                    server: &self.mods.server,
-                };
-                self.mods.sync_cache.interface_parts = ruthenium_mods::interface_parts(
-                    &self.mods.profile,
-                    &gate,
-                    view.px,
-                    utc_offset,
-                );
-                self.mods.sync_cache.parts_key = Some(parts_key);
-            }
-            let parts = self.mods.sync_cache.interface_parts;
-            renderer.hud_extras(|_, extras| {
-                extras.parts = parts;
-            });
-            return;
-        }
         // The biome is named again only when the player comes into another.
         let biome = frame.as_ref().and_then(|f| {
             let id = f.hud.biome?;

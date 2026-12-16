@@ -58,7 +58,7 @@ vec2 merged_sprite_origin() {
 vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
 #ifdef TERRAIN_MERGED
     if (v_sprite != 0xFFFFFFFFu) {
-        vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
+        vec2 at = fract(uv) * 16.0;
         vec2 border = round(at) - 0.5;
         vec2 along = at - border;
         along = clamp((along - 0.5) * texel / pixel + 0.5, 0.0, 1.0);
@@ -76,63 +76,23 @@ vec4 sample_nearest(vec2 uv, vec2 texel, vec2 du, vec2 dv, vec2 pixel) {
     return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * texel, du, dv);
 }
 #else
-// The atlas sampled as vanilla's sampleNearest does it: every texel keeps hard edges,
-// but where two texels meet the colour goes from one to the other over the width of one
-// pixel of the screen instead of at once. The bilinear sampler does the blending; the
-// coordinates are moved to a texel's centre everywhere but in that one-pixel band.
-// Explicit derivatives choose the mip level, as the moved coordinates have none of
-// their own worth using. `footprint` is the square of how much of the texture one
-// pixel of the screen covers along each axis.
-//
-// Vanilla's arithmetic with its divisions turned into multiplications by what the push
-// constants hold and its square root into an inverse one: the atlas's sizes are powers
-// of two, so the coordinates in texels are the same numbers.
-vec4 sample_nearest_lod0(vec2 uv, vec2 footprint) {
+// Single factored nearest-texel coordinate snap shared by LOD-0 and gradient-sampled
+// paths. Algebraically identical to vanilla's `(round(at) - 0.5) + clamp((at - round(at))
+// * texel_pixels + 0.5, 0, 1)` = `round(at) + clamp((at - round(at)) * texel_pixels, -0.5, 0.5)`
+// with fewer ALU ops and without duplicating `inversesqrt(footprint)` across branches.
+vec2 nearest_uv(vec2 uv, vec2 footprint) {
+    vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
 #ifdef TERRAIN_MERGED
     if (v_sprite != 0xFFFFFFFFu) {
-        vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
-        vec2 border = round(at) - 0.5;
-        vec2 along = at - border;
-        vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
-        along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
-        vec2 coord = clamp(border + along, 0.5, 15.5);
-        return textureLod(
-            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            (merged_sprite_origin() + coord) * pc.atlas_texel, 0.0);
+        vec2 at = fract(uv) * 16.0;
+        vec2 r = round(at);
+        vec2 coord = clamp(r + clamp((at - r) * texel_pixels, -0.5, 0.5), 0.5, 15.5);
+        return (merged_sprite_origin() + coord) * pc.atlas_texel;
     }
 #endif
     vec2 at = uv * terrain_atlas_size();
-    vec2 border = round(at) - 0.5;
-    vec2 along = at - border;
-    vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
-    along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
-    return textureLod(
-        sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-        (border + along) * pc.atlas_texel, 0.0);
-}
-
-vec4 sample_nearest(vec2 uv, vec2 du, vec2 dv, vec2 footprint) {
-#ifdef TERRAIN_MERGED
-    if (v_sprite != 0xFFFFFFFFu) {
-        vec2 at = fract(uv * (1.0 / 16.0)) * 16.0;
-        vec2 border = round(at) - 0.5;
-        vec2 along = at - border;
-        vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
-        along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
-        vec2 coord = clamp(border + along, 0.5, 15.5);
-        return sample_texture_grad_uniform(
-            pc.atlas, SAMPLER_LINEAR_CLAMP, (merged_sprite_origin() + coord) * pc.atlas_texel, du, dv);
-    }
-#endif
-    vec2 at = uv * terrain_atlas_size();
-    // The nearest border between two texels, and how far past the centre of the texel
-    // before it the sample is (0 to 1: one texel centre to the next).
-    vec2 border = round(at) - 0.5;
-    vec2 along = at - border;
-    // How many pixels one texel is wide, along each axis.
-    vec2 texel_pixels = pc.atlas_texel * inversesqrt(footprint);
-    along = clamp((along - 0.5) * texel_pixels + 0.5, 0.0, 1.0);
-    return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, (border + along) * pc.atlas_texel, du, dv);
+    vec2 r = round(at);
+    return (r + clamp((at - r) * texel_pixels, -0.5, 0.5)) * pc.atlas_texel;
 }
 #endif
 
@@ -166,23 +126,22 @@ vec4 sample_four(vec2 uv, float level) {
                 sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
                 (origin + vec2(8.0)) * pc.atlas_texel, level);
         }
-        vec2 uv16 = uv * (1.0 / 16.0);
         vec2 base = origin * pc.atlas_texel;
         vec2 tile_step = 16.0 * pc.atlas_texel;
         float m = pow2_u(uint(ceil(level))) * (0.5 / 16.0);
         float hi = 1.0 - m;
         vec4 sum = textureLod(
             sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[0]), m, hi) * tile_step, level);
+            base + clamp(fract(uv + RGSS_TILE_OFFSETS[0]), m, hi) * tile_step, level);
         sum += textureLod(
             sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[1]), m, hi) * tile_step, level);
+            base + clamp(fract(uv + RGSS_TILE_OFFSETS[1]), m, hi) * tile_step, level);
         sum += textureLod(
             sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[2]), m, hi) * tile_step, level);
+            base + clamp(fract(uv + RGSS_TILE_OFFSETS[2]), m, hi) * tile_step, level);
         sum += textureLod(
             sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
-            base + clamp(fract(uv16 + RGSS_TILE_OFFSETS[3]), m, hi) * tile_step, level);
+            base + clamp(fract(uv + RGSS_TILE_OFFSETS[3]), m, hi) * tile_step, level);
         return sum * 0.25;
     }
 #endif
@@ -207,8 +166,9 @@ vec4 sample_atlas(vec2 uv) {
     vec2 dv = dFdy(uv);
 #ifdef TERRAIN_MERGED
     if (v_sprite != 0xFFFFFFFFu) {
-        du *= pc.atlas_texel;
-        dv *= pc.atlas_texel;
+        vec2 tile_step = 16.0 * pc.atlas_texel;
+        du *= tile_step;
+        dv *= tile_step;
     }
 #endif
 #ifdef TERRAIN_RGSS_REFERENCE
@@ -231,70 +191,79 @@ vec4 sample_atlas(vec2 uv) {
     vec2 du2 = du * du;
     vec2 dv2 = dv * dv;
     vec2 footprint = du2 + dv2;
-#ifdef TERRAIN_RGSS
-    // Vanilla's sampleRGSS, leaving out the samples whose weight is exactly nothing:
-    // while a texel is larger than a pixel, the nearest sample above, which is most of
-    // what is near; once a pixel covers two texels, four samples at each of the two mip
-    // levels around the one the pixel's size asks for; and between, both, blended.
-    //
-    // How far the pixel reaches along its longer axis, in the shorter side of a texel,
-    // squared: vanilla's blend is nothing up to 1 and full from 2, so the square root
-    // is taken only between.
+    float du_len2 = du2.x + du2.y;
+    float dv_len2 = dv2.x + dv2.y;
     uint lmax = terrain_atlas_max_log2();
     float max2 = pow2_u(2u * lmax);
+#ifdef TERRAIN_RGSS
+    // Vanilla's sampleRGSS as a strictly nested if/else (zero multi-level early exits
+    // and zero `near` live across `sample_four`, keeping Intel Gen12 within its SIMD16
+    // GRF budget on TERRAIN_MERGED while sharing `nearest_uv` on the hot near path).
     float reach = max(footprint.x, footprint.y) * max2;
+    vec4 texel;
     if (reach <= 1.0) {
+        vec2 nuv = nearest_uv(uv, footprint);
         // When both screen-axis derivative vectors are <= 1 texel, hardware mip LOD is
         // guaranteed <= 0.0 (clamped to 0.0), so `textureLod(..., 0.0)` (`sample_l`) is
         // bit-identical to `textureGrad` (`sample_d`) at 2x sampler throughput on Intel Gen12.
-        if (max(du2.x + du2.y, dv2.x + dv2.y) * max2 <= 1.0) {
-            return sample_nearest_lod0(uv, footprint);
+        if (max(du_len2, dv_len2) * max2 <= 1.0) {
+            texel = textureLod(
+                sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), nuv, 0.0);
+        } else {
+            texel = sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, nuv, du, dv);
         }
-        return sample_nearest(uv, du, dv, footprint);
+    } else {
+        // The mip level: the logarithm of the geometric mean of the two derivatives'
+        // lengths in texels, which is a quarter of the logarithm of the product of their
+        // squares. SAMPLER_LINEAR_CLAMP has VK_SAMPLER_MIPMAP_MODE_LINEAR and RGSS_OFFSETS
+        // are identical across mip levels, so 4 hardware trilinear taps equal the mean of
+        // 4 taps at floor(level) mixed with 4 taps at floor(level)+1.
+        float level = max(0.0, 0.25 * log2(du_len2 * dv_len2) + float(lmax));
+        vec4 far = sample_four(uv, level);
+        if (reach >= 4.0) {
+            texel = far;
+        } else {
+            // smoothstep from one texel to two.
+            float t = sqrt(reach) - 1.0;
+            float blend = t * t * (3.0 - 2.0 * t);
+            vec2 nuv = nearest_uv(uv, footprint);
+            texel = mix(
+                sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, nuv, du, dv),
+                far,
+                blend);
+        }
     }
-    // The mip level: the logarithm of the geometric mean of the two derivatives'
-    // lengths in texels, which is a quarter of the logarithm of the product of their
-    // squares. SAMPLER_LINEAR_CLAMP has VK_SAMPLER_MIPMAP_MODE_LINEAR and RGSS_OFFSETS
-    // are identical across mip levels, so 4 hardware trilinear taps equal the mean of
-    // 4 taps at floor(level) mixed with 4 taps at floor(level)+1.
-    float level = max(0.0, 0.25 * log2((du2.x + du2.y) * (dv2.x + dv2.y)) + float(lmax));
-    vec4 far = sample_four(uv, level);
-    if (reach >= 4.0) {
-        return far;
-    }
-    // smoothstep from one texel to two.
-    float t = sqrt(reach) - 1.0;
-    float blend = t * t * (3.0 - 2.0 * t);
-    return mix(sample_nearest(uv, du, dv, footprint), far, blend);
+    return texel;
 #else
-    uint lmax = terrain_atlas_max_log2();
-    if (max(du2.x + du2.y, dv2.x + dv2.y) * pow2_u(2u * lmax) <= 1.0) {
-        return sample_nearest_lod0(uv, footprint);
+    vec2 nuv = nearest_uv(uv, footprint);
+    if (max(du_len2, dv_len2) * max2 <= 1.0) {
+        return textureLod(
+            sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]), nuv, 0.0);
     }
-    return sample_nearest(uv, du, dv, footprint);
+    return sample_texture_grad_uniform(pc.atlas, SAMPLER_LINEAR_CLAMP, nuv, du, dv);
 #endif
 #endif
 }
 
-#ifndef TERRAIN_PLAIN
-#include "fog.glsl"
-#endif
-
 void main() {
 #ifdef TERRAIN_PLAIN
-    vec4 color = sample_atlas(v_uv) * v_color;
+    vec4 texel = sample_atlas(v_uv);
+    float alpha = texel.a * v_color.a;
 #ifdef ALPHA_CUTOUT
-    if (color.a < ALPHA_CUTOUT) {
+    if (alpha < ALPHA_CUTOUT) {
         discard;
     }
 #endif
+    vec4 color = vec4(texel.rgb * v_color.rgb, alpha);
 #else
+    vec4 texel = sample_atlas(v_uv_fog.xy);
     // The fade, 0 to 1, and 2 more for every 255th the vertex's alpha is short of
     // opaque: a quarter either way is far more than a triangle's interpolation is off.
+    // Unpacked after `sample_atlas` so derivatives/fetches issue first and only
+    // `v_color_fade.a` (not both `fade` and `lit_a`) stays live across `sample_four`.
     float short_of_opaque = floor(v_color_fade.a * 0.5 + 0.25);
     float fade = v_color_fade.a - 2.0 * short_of_opaque;
     float lit_a = (255.0 - short_of_opaque) * (1.0 / 255.0);
-    vec4 texel = sample_atlas(v_uv_fog.xy);
     float alpha = texel.a * lit_a;
 #ifdef ALPHA_CUTOUT
     if (alpha < ALPHA_CUTOUT) {
@@ -302,11 +271,10 @@ void main() {
     }
 #endif
     vec4 fog = pc.fog_color;
-    // The stronger of the place's fog and the fog at the edge of the view, combined with
-    // section fade-in (`mix(mix(fog, rgb, fade), fog, f) == mix(fog, rgb, fade * (1 - f))`).
-    float amount = max(
-        fog_amount(v_uv_fog.z, pc.fog_environmental),
-        fog_amount(v_uv_fog.w, pc.fog_render_distance));
+    // The stronger of the place's fog and the fog at the edge of the view (affine fog
+    // lines hoisted into terrain_vert), combined with section fade-in
+    // (`mix(mix(fog, rgb, fade), fog, f) == mix(fog, rgb, fade * (1 - f))`).
+    float amount = clamp(max(v_uv_fog.z, v_uv_fog.w), 0.0, 1.0);
     float keep = fade * (1.0 - amount * fog.a);
     vec4 color = vec4(
         mix(fog.rgb, texel.rgb * v_color_fade.rgb, keep),

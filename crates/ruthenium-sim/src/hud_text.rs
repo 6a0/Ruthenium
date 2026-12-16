@@ -610,30 +610,54 @@ impl Default for HudTextState {
 impl HudTextState {
     /// The part of `Hud.tick` that is the texts', at the HUD's tick `ticks`.
     pub fn tick(&mut self, ticks: i32) {
+        self.tick_with_changed(ticks);
+    }
+
+    /// Same as [`Self::tick`], returning whether any HUD-visible text state changed or
+    /// is actively fading (overlay, title/subtitle, pending deletions, or recent chat).
+    pub fn tick_with_changed(&mut self, ticks: i32) -> bool {
+        let mut changed = false;
         if let Some(overlay) = &mut self.overlay {
+            changed = true;
             overlay.time -= 1;
             if overlay.time <= 0 {
                 self.overlay = None;
             }
         }
         if self.title_time > 0 {
+            changed = true;
             self.title_time -= 1;
             if self.title_time <= 0 {
                 self.title = None;
                 self.subtitle = None;
             }
         }
-        let due: Vec<Signature> = {
-            let (due, later) = std::mem::take(&mut self.deletions)
-                .into_iter()
-                .partition(|(_, at)| ticks >= *at);
-            self.deletions = later;
-            let due: Vec<(Signature, i32)> = due;
-            due.into_iter().map(|(s, _)| s).collect()
-        };
-        for signature in due {
-            self.delete_message(&signature, ticks);
+        if !self.deletions.is_empty() {
+            let due: Vec<Signature> = {
+                let (due, later) = std::mem::take(&mut self.deletions)
+                    .into_iter()
+                    .partition(|(_, at)| ticks >= *at);
+                self.deletions = later;
+                let due: Vec<(Signature, i32)> = due;
+                due.into_iter().map(|(s, _)| s).collect()
+            };
+            if !due.is_empty() {
+                changed = true;
+                for signature in due {
+                    self.delete_message(&signature, ticks);
+                }
+            }
         }
+        // Closed chat fades messages over 200 ticks (`ChatComponent.getTimeFactor`).
+        if !changed
+            && self
+                .chat
+                .iter()
+                .any(|m| (0..=205).contains(&ticks.wrapping_sub(m.added)))
+        {
+            changed = true;
+        }
+        changed
     }
 
     /// The selected item is now this one.
@@ -771,17 +795,28 @@ impl HudTextState {
     /// whatever is held back goes; else, a delay after the last message shown, the next
     /// that shows does (those that don't show go on the way).
     pub fn tick_delayed(&mut self, ticks: i32, now: i64) {
+        self.tick_delayed_changed(ticks, now);
+    }
+
+    /// Same as [`Self::tick_delayed`], returning whether any delayed message was shown.
+    pub fn tick_delayed_changed(&mut self, ticks: i32, now: i64) -> bool {
         if self.delay == 0 {
             if !self.delayed.is_empty() {
                 self.flush_delayed(ticks);
+                return true;
             }
-        } else if now >= self.previous_message_time + self.delay {
+            return false;
+        }
+        let mut released = false;
+        if now >= self.previous_message_time + self.delay {
             while let Some(message) = self.delayed.pop_front() {
+                released = true;
                 if self.accept(message, ticks, now) {
                     break;
                 }
             }
         }
+        released
     }
 
     /// `acceptNextDelayedMessage`: the next message held back, now (the chat's "pending"

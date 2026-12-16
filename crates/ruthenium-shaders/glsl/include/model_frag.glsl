@@ -21,7 +21,7 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    uint picture = uint(v_shades_pictures.z);
+    uint picture = floatBitsToUint(v_shades_pictures.z);
     // Entities, block entities, and items sample their textures without mipmaps
     // (`TextureAtlas` uses `SamplerCache.getClampToEdge(NEAREST)` with `maxLod = 0`):
     // mipmapping the block atlas causes flat held items seen edge-on to sample blurred
@@ -51,7 +51,7 @@ void main() {
     if (glint_strength > 0.0) {
         // Its picture has one level: read without the slopes a discard leaves undefined.
         vec3 glint = glint_strength * textureLod(
-            sampler2D(u_textures[nonuniformEXT(uint(v_shades_pictures.w))], u_samplers[SAMPLER_LINEAR_REPEAT]),
+            sampler2D(u_textures[nonuniformEXT(floatBitsToUint(v_shades_pictures.w))], u_samplers[SAMPLER_LINEAR_REPEAT]),
             v_glint_uv, 0.0).rgb;
         color.rgb += glint * glint;
         color.a = max(color.a, glint_strength);

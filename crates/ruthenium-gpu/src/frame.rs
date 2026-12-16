@@ -37,19 +37,21 @@ pub const DEFAULT_GPU_SPIN: Duration = Duration::from_micros(300);
 /// Poll ceiling before [`FrameLoop::wait_for_gpu`] falls back to a blocking
 /// `vkWaitSemaphores` sleep, and local spin backoff on integrated GPUs between
 /// `vkGetSemaphoreCounterValue` queries so polling never hammers kernel syncobj ioctls.
-const DISCRETE_GPU_POLL: Duration = Duration::from_millis(2);
-const INTEGRATED_GPU_POLL: Duration = Duration::from_millis(1);
+const DISCRETE_GPU_POLL: Duration = Duration::from_millis(3);
+const INTEGRATED_GPU_POLL: Duration = Duration::from_millis(2);
 const IGPU_POLL_IOCTL_BACKOFF: Duration = Duration::from_micros(16);
 
 /// Number of recent submit-to-completion wall times kept by [`WallWaitEstimator`].
 const WALL_WAIT_WINDOW: usize = 4;
 
-/// Windowed-minimum estimator of submit-to-completion wall time for [`FrameLoop::wait_for_gpu`].
+/// Windowed estimator of submit-to-completion wall time for [`FrameLoop::wait_for_gpu`].
 ///
-/// Uses the minimum of the last [`WALL_WAIT_WINDOW`] completed waits: a single spike
-/// (compositor or PRIME copy stall) never pushes a sub-millisecond discrete GPU into a
-/// spurious sleep, while sustained shared-iGPU / compositor queue floor raises the sleep
-/// target cleanly.
+/// Discrete GPUs use the minimum of the last [`WALL_WAIT_WINDOW`] completed waits so an
+/// isolated spike (compositor or PRIME copy stall) never pushes a sub-millisecond GPU into a
+/// spurious sleep. Integrated GPUs use the 2nd-smallest of the last [`WALL_WAIT_WINDOW`] waits
+/// so `sleep = expected - gpu_spin` wakes early with a hot P-core (beating compositor wakeup
+/// races on bimodal frames), while `INTEGRATED_GPU_POLL` (2 ms) bridges `lo → hi` transitions
+/// without hitting `vkWaitSemaphores` fallbacks.
 #[derive(Clone, Copy, Debug, Default)]
 struct WallWaitEstimator {
     recent: [Duration; WALL_WAIT_WINDOW],
@@ -70,9 +72,10 @@ impl WallWaitEstimator {
         self.recent[..n].iter().copied().min().unwrap_or(Duration::ZERO)
     }
 
-    /// Lower-median (2nd-smallest of 4) estimate for integrated GPUs: still rejects
-    /// isolated high spikes while preventing a single abnormally short frame (e.g. cave vs
-    /// underwater transitions in `dig`) from waking too early and exhausting `poll_cap`.
+    /// 2nd-smallest of the last [`WALL_WAIT_WINDOW`] (4) frames (`sorted[(n / 2).saturating_sub(1)]`)
+    /// for integrated GPUs: rejects single short dips and isolated high spikes while keeping
+    /// wakeups ahead of completion on bimodal frames so `gpu_spin` keeps the core hot and
+    /// `INTEGRATED_GPU_POLL` (2 ms) bridges `lo → hi` transitions without fallbacks.
     fn estimate_igpu(&self) -> Duration {
         let n = self.count.min(WALL_WAIT_WINDOW);
         if n == 0 {
@@ -109,6 +112,14 @@ struct Slot {
     stat_zones: u32,
     stat_collect: bool,
     stat_names: [&'static str; MAX_GPU_ZONES],
+    /// True once [`FrameLoop::prepare_next_slot`] has already read timestamps, reaped
+    /// presents, reset/begun this slot's command pool/buffer, and (when `host_query_reset`)
+    /// reset `prepared_queries` timestamps while the previous frame ran on the GPU.
+    prepared: bool,
+    prepared_queries: u32,
+    pending_gpu_time: Option<GpuTime>,
+    prepared_reap_ns: u64,
+    prepared_reset_pool_ns: u64,
     /// Zones recorded in the slot's frame.
     #[cfg(feature = "tracy")]
     zones: u32,
@@ -354,6 +365,9 @@ pub struct FrameLoop {
     frame: u64,
     /// Number of the last frame submitted to the GPU (0: none yet).
     submitted_frame: u64,
+    /// True between `begin()` and `submit()`, preventing mid-frame `wait_for_gpu` calls
+    /// (e.g. `ensure_format`) from touching the next slot.
+    recording: bool,
     /// Highest timeline value already proven complete on the GPU, avoiding redundant
     /// `vkWaitSemaphores` / `vkGetSemaphoreCounterValue` calls in the same frame.
     known_completed: std::cell::Cell<u64>,
@@ -391,6 +405,8 @@ pub struct FrameLoop {
     frames_ahead_hint: u64,
     min_images: Option<u32>,
     present_mode_override: Option<vk::PresentModeKHR>,
+    /// Whether swapchain images include `TRANSFER_SRC` for screenshots/readbacks.
+    screenshot_usage: bool,
     pixel_size: (u32, u32),
     stale: bool,
     /// The frame being recorded, or the last one submitted.
@@ -442,6 +458,11 @@ impl FrameLoop {
                 stat_zones: 0,
                 stat_collect: false,
                 stat_names: [""; MAX_GPU_ZONES],
+                prepared: false,
+                prepared_queries: 0,
+                pending_gpu_time: None,
+                prepared_reap_ns: 0,
+                prepared_reset_pool_ns: 0,
                 #[cfg(feature = "tracy")]
                 zones: 0,
                 #[cfg(feature = "tracy")]
@@ -453,6 +474,7 @@ impl FrameLoop {
             timeline,
             frame: 0,
             submitted_frame: 0,
+            recording: false,
             known_completed: std::cell::Cell::new(0),
             wait_polls: std::cell::Cell::new(0),
             wait_fallbacks: std::cell::Cell::new(0),
@@ -476,6 +498,7 @@ impl FrameLoop {
             frames_ahead_hint: 0,
             min_images: None,
             present_mode_override: None,
+            screenshot_usage: false,
             pixel_size,
             stale: true,
             timings: FrameTimings::default(),
@@ -659,6 +682,18 @@ impl FrameLoop {
         self.stale = true;
     }
 
+    /// Enables `TRANSFER_SRC` on swapchain images so frames can be copied out for
+    /// screenshots or colour-check readbacks. If the current swapchain was created without
+    /// `TRANSFER_SRC`, marks it stale so the next [`Self::prepare`] recreates it once.
+    pub fn enable_screenshot_usage(&mut self) {
+        if !self.screenshot_usage {
+            self.screenshot_usage = true;
+            if self.swapchain.as_ref().is_some_and(|sc| !sc.readable) {
+                self.stale = true;
+            }
+        }
+    }
+
     /// How long the acquires from now on may block: `timeout` each ([`ACQUIRE_TIMEOUT`] at
     /// most, and by default), and not past `deadline` if there is one. Past the deadline an
     /// acquire only takes an image that is free.
@@ -682,11 +717,94 @@ impl FrameLoop {
         Ok(value)
     }
 
+    /// Pre-warms the next frame-in-flight slot (`(self.frame + 1) % MAX_FRAMES_IN_FLIGHT`)
+    /// if its previous GPU submission is already proven complete (`<= known_completed`).
+    ///
+    /// Called at the start of [`Self::wait_for_gpu`] so timestamp readback, present fence
+    /// reaping, `vkResetCommandPool`, `vkBeginCommandBuffer`, and host `vkResetQueryPool`
+    /// overlap with the current frame's GPU execution instead of sitting on the post-wait
+    /// critical path in [`Self::begin`]. No-ops when a frame is currently recording or the
+    /// next slot is still in flight (e.g. `frames_ahead >= 1`).
+    pub fn prepare_next_slot(&mut self) -> Result<(), Error> {
+        if self.recording {
+            return Ok(());
+        }
+        let next_frame = self.frame + 1;
+        let slot_index = (next_frame % MAX_FRAMES_IN_FLIGHT as u64) as usize;
+        if self.slots[slot_index].prepared {
+            return Ok(());
+        }
+        let previous = self.slots[slot_index].frame;
+        if previous > self.known_completed.get() {
+            return Ok(());
+        }
+        let gpu_time = self.read_timestamps_and_zones(slot_index);
+        if let Some(t) = gpu_time {
+            self.last_gpu = Duration::from_nanos(t.nanos);
+        }
+        #[cfg(feature = "tracy")]
+        self.upload_zones(slot_index);
+
+        let reap_started = Instant::now();
+        self.reap()?;
+        let reap_ns = reap_started.elapsed().as_nanos() as u64;
+
+        let gpu = &self.gpu;
+        let d = &gpu.device;
+        let host_query_reset = gpu.caps().optional.host_query_reset;
+        #[cfg(feature = "tracy")]
+        let tracy_on = self.tracy.is_some();
+        #[cfg(not(feature = "tracy"))]
+        let tracy_on = false;
+        let want_all_queries = (self.zone_stats.is_some() && self.zone_collecting) || tracy_on;
+
+        let slot = &mut self.slots[slot_index];
+        slot.timed = false;
+        slot.pending_gpu_time = gpu_time;
+        let cmd = slot.cmd;
+        // SAFETY: `previous <= known_completed`, so this slot's previous submission has
+        // finished on the GPU and nothing references its command pool, buffer, or queries.
+        let (reset_pool_ns, prepared_queries) = unsafe {
+            let reset_started = Instant::now();
+            d.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
+                .ctx("vkResetCommandPool")?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            d.begin_command_buffer(cmd, &begin)
+                .ctx("vkBeginCommandBuffer")?;
+            let reset_pool_ns = reset_started.elapsed().as_nanos() as u64;
+            let mut prepared_queries = 0u32;
+            if !slot.query_pool.is_null() && host_query_reset {
+                let reset_count = if want_all_queries {
+                    QUERIES_PER_SLOT
+                } else {
+                    (2 + 2 * slot.stat_zones).min(QUERIES_PER_SLOT)
+                };
+                d.reset_query_pool(slot.query_pool, 0, reset_count);
+                gpu.cmd_write_timestamp2(
+                    cmd,
+                    vk::PipelineStageFlags2::TOP_OF_PIPE,
+                    slot.query_pool,
+                    0,
+                );
+                prepared_queries = reset_count;
+            }
+            (reset_pool_ns, prepared_queries)
+        };
+        slot.timed = prepared_queries > 0;
+        slot.prepared_reap_ns = reap_ns;
+        slot.prepared_reset_pool_ns = reset_pool_ns;
+        slot.prepared_queries = prepared_queries;
+        slot.prepared = true;
+        Ok(())
+    }
+
     /// Blocks until at most `frames_ahead` submitted frames are unfinished on the GPU. The
     /// client calls this *before* sampling input: `0` holds the next frame until the GPU
     /// has finished the previous one, so a GPU-bound game never queues stale input.
-    pub fn wait_for_gpu(&self, frames_ahead: u64) -> Result<(), Error> {
+    pub fn wait_for_gpu(&mut self, frames_ahead: u64) -> Result<(), Error> {
         profiling::scope!("wait_for_gpu");
+        self.prepare_next_slot()?;
         // Under FIFO VSync, pace against the presentation engine rather than GPU
         // completion alone so input is sampled just after a previous frame begins
         // scanout instead of filling the swapchain queue with stale frames and stalling
@@ -769,7 +887,8 @@ impl FrameLoop {
                 record_wall(submitted);
                 return Ok(());
             }
-            if polling.elapsed() >= poll_cap {
+            let elapsed = polling.elapsed();
+            if elapsed >= poll_cap {
                 self.wait_fallbacks
                     .set(self.wait_fallbacks.get().wrapping_add(1));
                 let res = self.wait_timeline(target);
@@ -785,7 +904,10 @@ impl FrameLoop {
                     std::hint::spin_loop();
                 }
             } else {
-                for _ in 0..16 {
+                // Two-stage adaptive backoff on discrete GPUs: short spin during normal
+                // sub-millisecond frames, wider spin during longer PRIME/compositor stalls.
+                let spins = if elapsed < self.gpu_spin { 64 } else { 256 };
+                for _ in 0..spins {
                     std::hint::spin_loop();
                 }
             }
@@ -842,42 +964,68 @@ impl FrameLoop {
         self.frame += 1;
         let number = self.frame;
         let slot_index = (number % MAX_FRAMES_IN_FLIGHT as u64) as usize;
-        let previous = self.slots[slot_index].frame;
-        let waited = Instant::now();
-        self.wait_timeline(previous)?;
-        self.counters.wait_polls = self.wait_polls.get();
-        self.counters.wait_fallbacks = self.wait_fallbacks.get();
-        self.timings = FrameTimings {
-            frame: number,
-            begin_wait_ns: waited.elapsed().as_nanos() as u64,
-            swapchains: self.counters.swapchains,
-            ..FrameTimings::default()
+        let was_prepared = self.slots[slot_index].prepared;
+        let (gpu_time, prepared_queries) = if was_prepared {
+            let slot = &mut self.slots[slot_index];
+            slot.prepared = false;
+            let prepared_queries = slot.prepared_queries;
+            slot.prepared_queries = 0;
+            let gpu_time = slot.pending_gpu_time.take();
+            let reap_ns = slot.prepared_reap_ns;
+            let reset_pool_ns = slot.prepared_reset_pool_ns;
+            self.counters.wait_polls = self.wait_polls.get();
+            self.counters.wait_fallbacks = self.wait_fallbacks.get();
+            self.timings = FrameTimings {
+                frame: number,
+                begin_wait_ns: 0,
+                reap_ns,
+                reset_pool_ns,
+                swapchains: self.counters.swapchains,
+                ..FrameTimings::default()
+            };
+            (gpu_time, prepared_queries)
+        } else {
+            let previous = self.slots[slot_index].frame;
+            let waited = Instant::now();
+            self.wait_timeline(previous)?;
+            self.counters.wait_polls = self.wait_polls.get();
+            self.counters.wait_fallbacks = self.wait_fallbacks.get();
+            self.timings = FrameTimings {
+                frame: number,
+                begin_wait_ns: waited.elapsed().as_nanos() as u64,
+                swapchains: self.counters.swapchains,
+                ..FrameTimings::default()
+            };
+            let gpu_time = self.read_timestamps_and_zones(slot_index);
+            if let Some(t) = gpu_time {
+                self.last_gpu = Duration::from_nanos(t.nanos);
+            }
+            #[cfg(feature = "tracy")]
+            self.upload_zones(slot_index);
+            let reap_started = Instant::now();
+            self.reap()?;
+            self.timings.reap_ns = reap_started.elapsed().as_nanos() as u64;
+            (gpu_time, 0)
         };
-        let gpu_time = self.read_timestamps_and_zones(slot_index);
-        if let Some(t) = gpu_time {
-            self.last_gpu = Duration::from_nanos(t.nanos);
-        }
-        #[cfg(feature = "tracy")]
-        self.upload_zones(slot_index);
-        let reap_started = Instant::now();
-        self.reap()?;
-        self.timings.reap_ns = reap_started.elapsed().as_nanos() as u64;
 
         let d = &self.gpu.device;
         let host_query_reset = self.gpu.caps().optional.host_query_reset;
         let slot = &mut self.slots[slot_index];
         slot.frame = number;
         let cmd = slot.cmd;
-        // SAFETY: the slot's previous submission has completed (waited above).
+        // SAFETY: the slot's previous submission has completed (proven before
+        // `prepare_next_slot` or waited above).
         unsafe {
-            let reset_started = Instant::now();
-            d.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
-                .ctx("vkResetCommandPool")?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            d.begin_command_buffer(cmd, &begin)
-                .ctx("vkBeginCommandBuffer")?;
-            self.timings.reset_pool_ns = reset_started.elapsed().as_nanos() as u64;
+            if !was_prepared {
+                let reset_started = Instant::now();
+                d.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
+                    .ctx("vkResetCommandPool")?;
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                d.begin_command_buffer(cmd, &begin)
+                    .ctx("vkBeginCommandBuffer")?;
+                self.timings.reset_pool_ns = reset_started.elapsed().as_nanos() as u64;
+            }
             slot.stat_zones = 0;
             slot.stat_collect = self.zone_stats.is_some() && self.zone_collecting;
             #[cfg(feature = "tracy")]
@@ -900,17 +1048,32 @@ impl FrameLoop {
                     count
                 };
                 if host_query_reset {
-                    d.reset_query_pool(slot.query_pool, 0, reset_count);
+                    if reset_count > prepared_queries {
+                        d.reset_query_pool(
+                            slot.query_pool,
+                            prepared_queries,
+                            reset_count - prepared_queries,
+                        );
+                    }
+                    if prepared_queries == 0 {
+                        self.gpu.cmd_write_timestamp2(
+                            cmd,
+                            vk::PipelineStageFlags2::TOP_OF_PIPE,
+                            slot.query_pool,
+                            0,
+                        );
+                        slot.timed = true;
+                    }
                 } else {
                     d.cmd_reset_query_pool(cmd, slot.query_pool, 0, reset_count);
+                    self.gpu.cmd_write_timestamp2(
+                        cmd,
+                        vk::PipelineStageFlags2::TOP_OF_PIPE,
+                        slot.query_pool,
+                        0,
+                    );
+                    slot.timed = true;
                 }
-                self.gpu.cmd_write_timestamp2(
-                    cmd,
-                    vk::PipelineStageFlags2::TOP_OF_PIPE,
-                    slot.query_pool,
-                    0,
-                );
-                slot.timed = true;
                 #[cfg(feature = "tracy")]
                 if let Some(t) = &self.tracy {
                     let tracy_id = (QUERIES_PER_SLOT * slot_index as u32) as u16;
@@ -920,6 +1083,7 @@ impl FrameLoop {
                 }
             }
         }
+        self.recording = true;
         Ok((
             FrameCtx {
                 number,
@@ -1106,6 +1270,7 @@ impl FrameLoop {
     /// Ends recording, submits (signalling the frame's timeline value) and presents.
     pub fn submit(&mut self, ctx: FrameCtx, target: Option<Target>) -> Result<Presented, Error> {
         profiling::scope!("submit_present");
+        self.recording = false;
         let gpu = &self.gpu;
         let d = &gpu.device;
         let slot = &mut self.slots[ctx.slot];
@@ -1168,26 +1333,15 @@ impl FrameLoop {
             .wait_semaphore_infos(&waits[..wait_count])
             .signal_semaphore_infos(&signals[..signal_count]);
         let started = Instant::now();
-        if let (Some(ll), Some(sc)) = (&gpu.low_latency2_fn, &self.swapchain) {
-            let marker = vk::SetLatencyMarkerInfoNV::default()
-                .present_id(ctx.number)
-                .marker(vk::LatencyMarkerNV::RENDERSUBMIT_START);
-            // SAFETY: live swapchain and VK_NV_low_latency2 enabled on device.
-            unsafe { (ll.fp().set_latency_marker_nv)(ll.device(), sc.raw, &marker) };
-        }
         // SAFETY: one submitting thread; all handles are live; the waited semaphore was
         // signalled by this frame's acquire.
         unsafe { gpu.queue_submit2(std::slice::from_ref(&submit))? };
-        if let (Some(ll), Some(sc)) = (&gpu.low_latency2_fn, &self.swapchain) {
-            let marker = vk::SetLatencyMarkerInfoNV::default()
-                .present_id(ctx.number)
-                .marker(vk::LatencyMarkerNV::RENDERSUBMIT_END);
-            // SAFETY: live swapchain and VK_NV_low_latency2 enabled on device.
-            unsafe { (ll.fp().set_latency_marker_nv)(ll.device(), sc.raw, &marker) };
-        }
-        self.timings.submit_ns = started.elapsed().as_nanos() as u64;
+        let after_submit = Instant::now();
+        self.timings.submit_ns = after_submit
+            .saturating_duration_since(started)
+            .as_nanos() as u64;
         self.submitted_frame = ctx.number;
-        self.slots[ctx.slot].submitted = Some(started);
+        self.slots[ctx.slot].submitted = Some(after_submit);
 
         let (Some(t), Some(sem), Some(sc)) = (target, render_done, &mut self.swapchain) else {
             return Ok(Presented::Skipped);
@@ -1234,24 +1388,10 @@ impl FrameLoop {
             present = present.push(&mut present_id_info);
         }
         let started = Instant::now();
-        if let Some(ll) = &gpu.low_latency2_fn {
-            let marker = vk::SetLatencyMarkerInfoNV::default()
-                .present_id(ctx.number)
-                .marker(vk::LatencyMarkerNV::PRESENT_START);
-            // SAFETY: live swapchain and VK_NV_low_latency2 enabled on device.
-            unsafe { (ll.fp().set_latency_marker_nv)(ll.device(), sc.raw, &marker) };
-        }
         // SAFETY: the image was acquired this frame and is in PRESENT_SRC_KHR after the
         // submitted commands (the Target contract); the fence, if any, is unsignalled and
         // in no pending operation, and the device has the extension its structure is from.
         let result = unsafe { gpu.swapchain_fn.queue_present(gpu.queue, &present) };
-        if let Some(ll) = &gpu.low_latency2_fn {
-            let marker = vk::SetLatencyMarkerInfoNV::default()
-                .present_id(ctx.number)
-                .marker(vk::LatencyMarkerNV::PRESENT_END);
-            // SAFETY: live swapchain and VK_NV_low_latency2 enabled on device.
-            unsafe { (ll.fp().set_latency_marker_nv)(ll.device(), sc.raw, &marker) };
-        }
         self.timings.present_ns = started.elapsed().as_nanos() as u64;
         let rejected = match result {
             Ok(_) => {
@@ -1557,6 +1697,7 @@ impl FrameLoop {
             self.min_images,
             self.present_mode_override,
             self.frames_ahead_hint,
+            self.screenshot_usage,
         );
         if let Some(swapchain) = old {
             // Frames and presents may still use the old one: see reap(). Its presents
@@ -1856,13 +1997,37 @@ mod tests {
         est.record(us(130));
         est.record(us(1500));
         assert_eq!(est.estimate(), us(130));
-        // Sustained 4 ms iGPU/compositor floor raises the windowed min once the window fills.
+        // Sustained 4 ms iGPU/compositor floor raises the discrete windowed min once 4 fill.
         for _ in 0..WALL_WAIT_WINDOW {
             est.record(ms(4));
         }
         assert_eq!(est.estimate(), ms(4));
-        // A faster frame lowers the floor immediately so we don't oversleep.
+        // A faster frame lowers the discrete floor immediately so we don't oversleep.
         est.record(ms(2));
         assert_eq!(est.estimate(), ms(2));
+    }
+
+    #[test]
+    fn wait_wall_igpu_second_smallest_of_four_rejects_single_dip_and_spikes() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let mut est = WallWaitEstimator::default();
+        assert_eq!(est.estimate_igpu(), Duration::ZERO);
+        // 1 lo (3.0 ms) + 3 hi (4.3 ms) frames in window of 4: 2nd-smallest picks 4.3 ms.
+        est.record(ms(3));
+        for _ in 0..3 {
+            est.record(us(4300));
+        }
+        assert_eq!(est.estimate_igpu(), us(4300));
+        // Alternating 2 lo + 2 hi frames: 2nd-smallest picks lo (3.0 ms) to keep core hot.
+        est.record(ms(3));
+        est.record(ms(3));
+        assert_eq!(est.estimate_igpu(), ms(3));
+        // Unimodal hi jitter [6.4..6.7 ms] picks 2nd-smallest (6.5 ms) so gpu_spin wakes early.
+        let mut jitter = WallWaitEstimator::default();
+        for v in [6400, 6500, 6600, 6700] {
+            jitter.record(us(v));
+        }
+        assert_eq!(jitter.estimate_igpu(), us(6500));
     }
 }

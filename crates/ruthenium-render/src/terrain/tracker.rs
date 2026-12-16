@@ -40,6 +40,7 @@ use std::time::Instant;
 use ruthenium_sim::scene::{Around, Neighbourhood, Scene, SectionKey, Stamp, WHOLE_COLUMN, dirty};
 use ruthenium_sim::world::{BlockPlane, Column};
 
+use super::camera::View;
 use super::table::BlockTable;
 use super::visibility::{Connectivity, Delta, Event};
 
@@ -164,6 +165,84 @@ pub(crate) struct Job {
     pub since: Since,
 }
 
+/// Structure-of-Arrays culling records parallel to `Tracker::meshes` for 8-wide SIMD
+/// frustum culling without touching cold `Slot<M>` metadata on rejected sections.
+#[derive(Debug, Default)]
+struct CullSoa {
+    kx: Vec<i32>,
+    ky: Vec<i32>,
+    kz: Vec<i32>,
+    sx: Vec<f32>,
+    sy: Vec<f32>,
+    sz: Vec<f32>,
+    ex: Vec<f32>,
+    ey: Vec<f32>,
+    ez: Vec<f32>,
+}
+
+impl CullSoa {
+    #[inline]
+    fn push(&mut self, key: SectionKey, bounds: [[f32; 3]; 2]) {
+        self.kx.push(key[0]);
+        self.ky.push(key[1]);
+        self.kz.push(key[2]);
+        self.sx.push(bounds[0][0] + bounds[1][0]);
+        self.sy.push(bounds[0][1] + bounds[1][1]);
+        self.sz.push(bounds[0][2] + bounds[1][2]);
+        self.ex.push(bounds[1][0] - bounds[0][0]);
+        self.ey.push(bounds[1][1] - bounds[0][1]);
+        self.ez.push(bounds[1][2] - bounds[0][2]);
+    }
+
+    #[inline]
+    fn set_bounds(&mut self, idx: usize, bounds: [[f32; 3]; 2]) {
+        self.sx[idx] = bounds[0][0] + bounds[1][0];
+        self.sy[idx] = bounds[0][1] + bounds[1][1];
+        self.sz[idx] = bounds[0][2] + bounds[1][2];
+        self.ex[idx] = bounds[1][0] - bounds[0][0];
+        self.ey[idx] = bounds[1][1] - bounds[0][1];
+        self.ez[idx] = bounds[1][2] - bounds[0][2];
+    }
+
+    #[inline]
+    fn swap(&mut self, a: usize, b: usize) {
+        self.kx.swap(a, b);
+        self.ky.swap(a, b);
+        self.kz.swap(a, b);
+        self.sx.swap(a, b);
+        self.sy.swap(a, b);
+        self.sz.swap(a, b);
+        self.ex.swap(a, b);
+        self.ey.swap(a, b);
+        self.ez.swap(a, b);
+    }
+
+    #[inline]
+    fn swap_remove(&mut self, at: usize) {
+        self.kx.swap_remove(at);
+        self.ky.swap_remove(at);
+        self.kz.swap_remove(at);
+        self.sx.swap_remove(at);
+        self.sy.swap_remove(at);
+        self.sz.swap_remove(at);
+        self.ex.swap_remove(at);
+        self.ey.swap_remove(at);
+        self.ez.swap_remove(at);
+    }
+
+    fn clear(&mut self) {
+        self.kx.clear();
+        self.ky.clear();
+        self.kz.clear();
+        self.sx.clear();
+        self.sy.clear();
+        self.sz.clear();
+        self.ex.clear();
+        self.ey.clear();
+        self.ez.clear();
+    }
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct Tracker<M> {
@@ -172,9 +251,8 @@ pub(crate) struct Tracker<M> {
     /// Every mesh with its section: `[0..shown_count]` are reached (`shown == true`) and
     /// `[shown_count..]` are cave-hidden (`shown == false`), kept in lockstep with `cull`.
     meshes: Vec<Slot<M>>,
-    /// Compact hot culling records `(key, bounds)` parallel to `meshes` (36 bytes each)
-    /// so frustum culling never touches cold `Slot<M>` metadata for rejected sections.
-    cull: Vec<(SectionKey, [[f32; 3]; 2])>,
+    /// Compact SoA culling records parallel to `meshes` for 8-wide SIMD frustum culling.
+    cull: CullSoa,
     shown_count: usize,
     /// Sections whose `dirty` is set and that are reached: the ones waiting for a job.
     dirty_count: usize,
@@ -196,11 +274,13 @@ pub(crate) struct Tracker<M> {
     heap: BinaryHeap<Reverse<(i64, SectionKey)>>,
     /// The sections of a chunk, by y: from the level's lowest section, so many.
     range: (i32, i32),
-    /// Scratch of [`Self::sync`].
+    /// Scratch of [`Self::sync`] and [`Self::evict_hidden`].
     around: Around,
     /// The camera's section `heap` is ordered for (`None` until first `next_job`).
     sorted_for: Option<SectionKey>,
     keys: Vec<(SectionKey, u8)>,
+    sync_columns: Vec<Option<Arc<Column>>>,
+    evict_scratch: Vec<(i64, SectionKey)>,
     /// The next sync compares everything with the level ([`Tracker::rescan_next`]).
     rescan_next: bool,
     stats: TrackerStats,
@@ -208,6 +288,9 @@ pub(crate) struct Tracker<M> {
     now: Since,
     /// Monotonically incremented whenever the set or contents of shown meshes change.
     revision: u64,
+    /// Monotonically incremented only when tracked sections are removed or cleared
+    /// (so `block_entities.retain` skips re-scans on translucent resorts or remeshes).
+    tracked_revision: u64,
 }
 
 fn distance(a: SectionKey, b: SectionKey) -> i64 {
@@ -233,7 +316,7 @@ impl<M> Tracker<M> {
             epoch: 0,
             sections: SectionMap::default(),
             meshes: Vec::new(),
-            cull: Vec::new(),
+            cull: CullSoa::default(),
             shown_count: 0,
             dirty_count: 0,
             dirty_keys: Vec::new(),
@@ -248,6 +331,8 @@ impl<M> Tracker<M> {
             around: Around::default(),
             sorted_for: None,
             keys: Vec::new(),
+            sync_columns: Vec::new(),
+            evict_scratch: Vec::new(),
             rescan_next: false,
             stats: TrackerStats::default(),
             now: Since {
@@ -255,6 +340,7 @@ impl<M> Tracker<M> {
                 frame: 0,
             },
             revision: 0,
+            tracked_revision: 0,
         }
     }
 
@@ -297,20 +383,80 @@ impl<M> Tracker<M> {
             .map(|s| (s.key, &s.mesh, s.since))
     }
 
-    /// Tests every reached mesh's compact `(key, bounds)` record in `[0..shown_count]`
-    /// and invokes `on_hit` only for meshes that pass `sees`, returning the count tested.
-    pub fn for_each_shown_in_view(
+    /// Tests every reached mesh in `[0..shown_count]` against `view`'s frustum in bulk
+    /// 8-wide SIMD passes (up to 4096 sections per call) and invokes `on_hit` only for
+    /// visible meshes, returning the count tested.
+    pub fn for_each_shown_in_frustum(
         &self,
-        mut sees: impl FnMut(SectionKey, [[f32; 3]; 2]) -> bool,
+        view: &View,
         mut on_hit: impl FnMut(SectionKey, &M, Instant),
     ) -> u32 {
+        const MASK_BLOCK: usize = 512; // 512 bytes = 4096 sections per SIMD call.
         let shown = self.shown_count;
-        let cull = &self.cull[..shown];
         let meshes = &self.meshes[..shown];
-        for (i, &(key, bounds)) in cull.iter().enumerate() {
-            if sees(key, bounds) {
+        let kx = &self.cull.kx[..shown];
+        let ky = &self.cull.ky[..shown];
+        let kz = &self.cull.kz[..shown];
+        let sx = &self.cull.sx[..shown];
+        let sy = &self.cull.sy[..shown];
+        let sz = &self.cull.sz[..shown];
+        let ex = &self.cull.ex[..shown];
+        let ey = &self.cull.ey[..shown];
+        let ez = &self.cull.ez[..shown];
+        let total_chunks = shown / 8;
+        let mut masks = [0u8; MASK_BLOCK];
+        let mut chunk_start = 0usize;
+        while chunk_start < total_chunks {
+            let block_chunks = (total_chunks - chunk_start).min(MASK_BLOCK);
+            let elem_start = chunk_start * 8;
+            let elem_end = elem_start + block_chunks * 8;
+            view.cull_masks_8(
+                &kx[elem_start..elem_end],
+                &ky[elem_start..elem_end],
+                &kz[elem_start..elem_end],
+                &sx[elem_start..elem_end],
+                &sy[elem_start..elem_end],
+                &sz[elem_start..elem_end],
+                &ex[elem_start..elem_end],
+                &ey[elem_start..elem_end],
+                &ez[elem_start..elem_end],
+                &mut masks[..block_chunks],
+            );
+            // Scan 8 mask bytes (64 sections) at a time so empty words skip 64 culled
+            // sections in one cycle.
+            let full_words = block_chunks / 8;
+            for w in 0..full_words {
+                let word = u64::from_le_bytes(masks[w * 8..w * 8 + 8].try_into().unwrap());
+                let mut bits = word;
+                let word_base = elem_start + w * 64;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let s = &meshes[word_base + bit];
+                    on_hit(s.key, &s.mesh, s.since);
+                }
+            }
+            for (c, &m) in masks[full_words * 8..block_chunks].iter().enumerate() {
+                let mut mask = m;
+                let base = elem_start + (full_words * 8 + c) * 8;
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let s = &meshes[base + lane];
+                    on_hit(s.key, &s.mesh, s.since);
+                }
+            }
+            chunk_start += block_chunks;
+        }
+        for i in (total_chunks * 8)..shown {
+            let ox = ((kx[i] << 4) - view.block[0]) as f32;
+            let oy = ((ky[i] << 4) - view.block[1]) as f32;
+            let oz = ((kz[i] << 4) - view.block[2]) as f32;
+            let sum = [2.0 * ox + sx[i], 2.0 * oy + sy[i], 2.0 * oz + sz[i]];
+            let ext = [ex[i], ey[i], ez[i]];
+            if view.sees_sum_ext(sum, ext) {
                 let s = &meshes[i];
-                on_hit(key, &s.mesh, s.since);
+                on_hit(s.key, &s.mesh, s.since);
             }
         }
         shown as u32
@@ -348,16 +494,32 @@ impl<M> Tracker<M> {
         self.revision
     }
 
+    /// Monotonic revision bumped only when tracked sections are removed or cleared.
+    #[inline]
+    pub fn tracked_revision(&self) -> u64 {
+        self.tracked_revision
+    }
+
     /// The mesh drawn for a section, if it has one.
     pub fn mesh(&self, key: SectionKey) -> Option<&M> {
         let index = self.sections.get(&key)?.mesh?;
         Some(&self.meshes[index as usize].mesh)
     }
 
-    /// The mesh drawn for a section, if it has one.
+    /// The mesh drawn for a section, if it has one (bumps [`Self::revision`]).
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn mesh_mut(&mut self, key: SectionKey) -> Option<&mut M> {
         let index = self.sections.get(&key)?.mesh?;
         self.revision = self.revision.wrapping_add(1);
+        Some(&mut self.meshes[index as usize].mesh)
+    }
+
+    /// Mutable mesh access without bumping [`Self::revision`], for in-place state updates
+    /// (`sorting` flag, translucent-only index swaps, or off-screen relocations) where the
+    /// caller manages `VisibleCache` coherency directly.
+    pub fn mesh_mut_quiet(&mut self, key: SectionKey) -> Option<&mut M> {
+        let index = self.sections.get(&key)?.mesh?;
         Some(&mut self.meshes[index as usize].mesh)
     }
 
@@ -366,9 +528,15 @@ impl<M> Tracker<M> {
         self.meshes.iter().map(|s| &s.mesh)
     }
 
-    /// Finds the key of the first mesh matching `pred` without mutating the tracker.
-    pub fn find_mesh_key(&self, pred: impl Fn(&M) -> bool) -> Option<SectionKey> {
-        self.meshes.iter().find(|s| pred(&s.mesh)).map(|s| s.key)
+    /// Finds a mesh key matching `pred`, preferring cave-hidden meshes (`[shown_count..]`)
+    /// ahead of shown meshes (`[..shown_count]`) so tail-page evacuation avoids disrupting
+    /// visible sections whenever possible.
+    pub fn find_mesh_key_prefer_hidden(&self, pred: impl Fn(&M) -> bool) -> Option<SectionKey> {
+        self.meshes[self.shown_count..]
+            .iter()
+            .chain(&self.meshes[..self.shown_count])
+            .find(|s| pred(&s.mesh))
+            .map(|s| s.key)
     }
 
     /// Evicts unreachable (hidden) meshes furthest from `camera` until at least
@@ -386,14 +554,17 @@ impl<M> Tracker<M> {
         if hidden == 0 || target_bytes == 0 {
             return 0;
         }
-        let mut candidates: Vec<(i64, SectionKey)> = self.meshes[self.shown_count..]
-            .iter()
-            .map(|s| (distance(s.key, camera), s.key))
-            .collect();
+        let mut candidates = std::mem::take(&mut self.evict_scratch);
+        candidates.clear();
+        candidates.extend(
+            self.meshes[self.shown_count..]
+                .iter()
+                .map(|s| (distance(s.key, camera), s.key)),
+        );
         // Evict furthest unreachable sections first.
         candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let mut freed = 0u64;
-        for (_, key) in candidates {
+        for &(_, key) in &candidates {
             if freed >= target_bytes {
                 break;
             }
@@ -414,6 +585,7 @@ impl<M> Tracker<M> {
             freed += size_of(&mesh);
             removed.push(mesh);
         }
+        self.evict_scratch = candidates;
         freed
     }
 
@@ -567,26 +739,59 @@ impl<M> Tracker<M> {
     }
 
     fn mark(&mut self, key: SectionKey, flags: u8) {
-        self.entry(key);
-        let e = self.sections.get_mut(&key).expect("just made");
+        let (always, born) = (self.table.is_none(), self.batch);
+        let reached = &mut self.reached;
+        let e = self.sections.entry(key).or_insert_with(|| {
+            *reached += usize::from(always);
+            Entry {
+                reached: always,
+                born,
+                ..Entry::default()
+            }
+        });
+        Self::mark_entry(
+            key,
+            e,
+            flags,
+            self.now,
+            self.sorted_for,
+            &mut self.dirty_count,
+            &mut self.dirty_keys,
+            &mut self.heap,
+            &mut self.urgent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_entry(
+        key: SectionKey,
+        e: &mut Entry,
+        flags: u8,
+        now: Since,
+        sorted_for: Option<SectionKey>,
+        dirty_count: &mut usize,
+        dirty_keys: &mut Vec<SectionKey>,
+        heap: &mut BinaryHeap<Reverse<(i64, SectionKey)>>,
+        urgent: &mut VecDeque<SectionKey>,
+    ) {
         if e.dirty == 0 && e.reached {
-            self.dirty_count += 1;
-            self.dirty_keys.push(key);
+            *dirty_count += 1;
+            dirty_keys.push(key);
             if !e.meshing
                 && !e.in_queue
-                && let Some(camera) = self.sorted_for
+                && let Some(camera) = sorted_for
             {
                 e.in_queue = true;
-                self.heap.push(Reverse((distance(key, camera), key)));
+                heap.push(Reverse((distance(key, camera), key)));
             }
         }
         if e.since.is_none() {
-            e.since = Some(self.now);
+            e.since = Some(now);
         }
         e.dirty |= flags.max(1);
         if flags & dirty::URGENT != 0 && !e.urgent {
             e.urgent = true;
-            self.urgent.push_back(key);
+            urgent.push_back(key);
         }
     }
 
@@ -603,6 +808,7 @@ impl<M> Tracker<M> {
         self.cull.clear();
         self.shown_count = 0;
         self.revision = self.revision.wrapping_add(1);
+        self.tracked_revision = self.tracked_revision.wrapping_add(1);
         self.dirty_count = 0;
         self.dirty_keys.clear();
         self.reached = 0;
@@ -617,15 +823,20 @@ impl<M> Tracker<M> {
     /// there is, as chunks leave by the row.
     fn remove_column(&mut self, x: i32, z: i32, removed: &mut Vec<M>) {
         let (lowest, count) = self.range;
+        let mut any_removed = false;
         for y in lowest..lowest + count {
             let Some(e) = self.sections.remove(&[x, y, z]) else {
                 continue;
             };
+            any_removed = true;
             self.dirty_count -= usize::from(e.dirty != 0 && e.reached);
             self.reached -= usize::from(e.reached);
             if let Some(index) = e.mesh {
                 removed.push(self.take_mesh(index));
             }
+        }
+        if any_removed {
+            self.tracked_revision = self.tracked_revision.wrapping_add(1);
         }
         if self.table.is_some() {
             self.events.push(Event::Unloaded { x, z });
@@ -635,7 +846,11 @@ impl<M> Tracker<M> {
     /// Whether a section of a chunk (by its place from the level's lowest) is nothing
     /// but air, as far as that can be told without looking at every block.
     fn is_air(&self, column: Option<&Arc<Column>>, index: usize) -> bool {
-        let (Some(table), Some(column)) = (&self.table, column) else {
+        Self::is_air_with(self.table.as_deref(), column, index)
+    }
+
+    fn is_air_with(table: Option<&BlockTable>, column: Option<&Arc<Column>>, index: usize) -> bool {
+        let (Some(table), Some(column)) = (table, column) else {
             return false;
         };
         column
@@ -669,11 +884,13 @@ impl<M> Tracker<M> {
     /// wanting their first; the level around the chunk is read once for all of them.
     /// With cave culling, sections of air are set aside and the graph is told of the
     /// chunk.
+    #[allow(clippy::too_many_arguments)]
     fn refresh_column(
         &mut self,
         scene: &Scene,
         x: i32,
         z: i32,
+        column: Option<&Arc<Column>>,
         flags: u8,
         anew: bool,
         removed: &mut Vec<M>,
@@ -683,34 +900,69 @@ impl<M> Tracker<M> {
             scene.around(x, z, &mut around);
         }
         let culled = self.table.is_some();
-        let column = if culled {
-            scene.with_terrain(|t| t.column(x, z).cloned())
-        } else {
-            None
-        };
+        let (always, born) = (!culled, self.batch);
         let (lowest, count) = self.range;
         let mut known = Vec::with_capacity(if culled { count as usize } else { 0 });
         for (index, y) in (lowest..lowest + count).enumerate() {
             let key = [x, y, z];
-            if self.is_air(column.as_ref(), index) {
+            if self.is_air(column, index) {
                 self.set_empty(key, removed);
                 known.push(Some(Connectivity::ALL));
                 continue;
             }
-            let entry = self.sections.get_mut(&key);
-            let stale = anew
-                || match entry.as_ref().and_then(|e| e.stamp.as_ref()) {
-                    Some(stamp) => !around.is_current_where_loaded(stamp),
-                    None => true,
-                };
-            if let Some(e) = entry {
+            if anew {
+                let reached = &mut self.reached;
+                let e = self.sections.entry(key).or_insert_with(|| {
+                    *reached += usize::from(always);
+                    Entry {
+                        reached: always,
+                        born,
+                        ..Entry::default()
+                    }
+                });
                 e.empty = false;
-            }
-            if stale {
-                self.mark(key, flags);
-            }
-            if culled {
-                known.push(self.sections.get(&key).and_then(|e| e.connectivity));
+                Self::mark_entry(
+                    key,
+                    e,
+                    flags,
+                    self.now,
+                    self.sorted_for,
+                    &mut self.dirty_count,
+                    &mut self.dirty_keys,
+                    &mut self.heap,
+                    &mut self.urgent,
+                );
+                if culled {
+                    known.push(e.connectivity);
+                }
+            } else {
+                let conn = if let Some(e) = self.sections.get_mut(&key) {
+                    let stale = match e.stamp.as_ref() {
+                        Some(stamp) => !around.is_current_where_loaded(stamp),
+                        None => true,
+                    };
+                    e.empty = false;
+                    if stale {
+                        Self::mark_entry(
+                            key,
+                            e,
+                            flags,
+                            self.now,
+                            self.sorted_for,
+                            &mut self.dirty_count,
+                            &mut self.dirty_keys,
+                            &mut self.heap,
+                            &mut self.urgent,
+                        );
+                    }
+                    e.connectivity
+                } else {
+                    self.mark(key, flags);
+                    None
+                };
+                if culled {
+                    known.push(conn);
+                }
             }
         }
         if culled {
@@ -737,8 +989,16 @@ impl<M> Tracker<M> {
             self.stats.epochs += 1;
         }
         let rescan = drained.rescan.is_some() || std::mem::take(&mut self.rescan_next);
-        if epoch_changed || rescan || !keys.is_empty() {
-            let dims = scene.with_terrain(|t| t.dims());
+        if rescan {
+            self.stats.rescans += 1;
+            let (dims, columns) = scene.with_terrain(|t| {
+                (
+                    t.dims(),
+                    t.columns()
+                        .map(|(k, c)| (k, Arc::clone(c)))
+                        .collect::<Vec<((i32, i32), Arc<Column>)>>(),
+                )
+            });
             self.range = (dims.min_section, dims.sections);
             let level = Some((self.epoch, self.range));
             if self.table.is_some() && self.announced != level {
@@ -748,13 +1008,9 @@ impl<M> Tracker<M> {
                     count: self.range.1,
                 });
             }
-        }
-        if rescan {
-            self.stats.rescans += 1;
-            let columns =
-                scene.with_terrain(|t| t.columns().map(|(k, _)| k).collect::<Vec<(i32, i32)>>());
             // What is tracked of chunks that are gone.
-            let loaded: std::collections::HashSet<(i32, i32)> = columns.iter().copied().collect();
+            let loaded: std::collections::HashSet<(i32, i32)> =
+                columns.iter().map(|&(k, _)| k).collect();
             let mut gone: Vec<(i32, i32)> = self
                 .sections
                 .keys()
@@ -766,41 +1022,148 @@ impl<M> Tracker<M> {
             for (x, z) in gone {
                 self.remove_column(x, z, removed);
             }
-            for (x, z) in columns {
-                self.refresh_column(scene, x, z, dirty::LOADED, false, removed);
+            for ((x, z), col) in columns {
+                self.refresh_column(scene, x, z, Some(&col), dirty::LOADED, false, removed);
             }
-        }
-        if !keys.is_empty() {
-            let (lowest, count) = self.range;
-            let present = |x: i32, z: i32| scene.with_terrain(|t| t.column(x, z).is_some());
-            for &(key, flags) in &keys {
-                let (x, z) = (key[0], key[2]);
-                if key[1] == WHOLE_COLUMN {
-                    if !present(x, z) {
-                        self.remove_column(x, z, removed);
-                        continue;
+        } else if epoch_changed || !keys.is_empty() {
+            // Snapshot `dims` and every column referenced by `keys` under a single read
+            // lock so streaming waves do not bounce `scene`'s terrain `RwLock` per chunk.
+            let mut sync_columns = std::mem::take(&mut self.sync_columns);
+            sync_columns.clear();
+            let dims = scene.with_terrain(|t| {
+                let dims = t.dims();
+                if !keys.is_empty() {
+                    sync_columns.reserve(keys.len());
+                    for &(key, _) in &keys {
+                        sync_columns.push(t.column(key[0], key[2]).cloned());
                     }
-                    // Another load of the chunk: whatever was made of the one before
-                    // is of a chunk that is gone.
-                    let anew = flags & (dirty::LOADED | dirty::UNLOADED) != 0;
-                    self.refresh_column(scene, x, z, flags & !dirty::UNLOADED, anew, removed);
-                } else if (lowest..lowest + count).contains(&key[1])
-                    && (self.sections.contains_key(&key) || present(x, z))
-                {
-                    if self.sections.get(&key).is_some_and(|e| e.empty) {
-                        // Whatever changed in a section of air shows only if it is one
-                        // no longer.
-                        let column = scene.with_terrain(|t| t.column(x, z).cloned());
-                        if self.is_air(column.as_ref(), (key[1] - lowest) as usize) {
+                }
+                dims
+            });
+            self.range = (dims.min_section, dims.sections);
+            let level = Some((self.epoch, self.range));
+            if self.table.is_some() && self.announced != level {
+                self.announced = level;
+                self.events.push(Event::Level {
+                    lowest: self.range.0,
+                    count: self.range.1,
+                });
+            }
+            if !keys.is_empty() {
+                let (lowest, count) = self.range;
+                for (&(key, flags), col) in keys.iter().zip(sync_columns.iter()) {
+                    let (x, z) = (key[0], key[2]);
+                    if key[1] == WHOLE_COLUMN {
+                        let Some(col) = col.as_ref() else {
+                            self.remove_column(x, z, removed);
                             continue;
-                        }
+                        };
+                        // Another load of the chunk: whatever was made of the one before
+                        // is of a chunk that is gone.
+                        let anew = flags & (dirty::LOADED | dirty::UNLOADED) != 0;
+                        self.refresh_column(
+                            scene,
+                            x,
+                            z,
+                            Some(col),
+                            flags & !dirty::UNLOADED,
+                            anew,
+                            removed,
+                        );
+                    } else if (lowest..lowest + count).contains(&key[1])
+                        && (self.sections.contains_key(&key) || col.is_some())
+                    {
                         if let Some(e) = self.sections.get_mut(&key) {
-                            e.empty = false;
+                            if e.empty {
+                                if Self::is_air_with(
+                                    self.table.as_deref(),
+                                    col.as_ref(),
+                                    (key[1] - lowest) as usize,
+                                ) {
+                                    continue;
+                                }
+                                e.empty = false;
+                            }
+                            Self::mark_entry(
+                                key,
+                                e,
+                                flags,
+                                self.now,
+                                self.sorted_for,
+                                &mut self.dirty_count,
+                                &mut self.dirty_keys,
+                                &mut self.heap,
+                                &mut self.urgent,
+                            );
+                        } else {
+                            self.mark(key, flags);
                         }
                     }
-                    self.mark(key, flags);
                 }
             }
+            sync_columns.clear();
+            self.sync_columns = sync_columns;
+        }
+        if rescan && !keys.is_empty() {
+            // Drain keys that arrived alongside a rescan (e.g., URGENT flags).
+            let mut sync_columns = std::mem::take(&mut self.sync_columns);
+            sync_columns.clear();
+            scene.with_terrain(|t| {
+                sync_columns.reserve(keys.len());
+                for &(key, _) in &keys {
+                    sync_columns.push(t.column(key[0], key[2]).cloned());
+                }
+            });
+            let (lowest, count) = self.range;
+            for (&(key, flags), col) in keys.iter().zip(sync_columns.iter()) {
+                let (x, z) = (key[0], key[2]);
+                if key[1] == WHOLE_COLUMN {
+                    let Some(col) = col.as_ref() else {
+                        self.remove_column(x, z, removed);
+                        continue;
+                    };
+                    let anew = flags & (dirty::LOADED | dirty::UNLOADED) != 0;
+                    self.refresh_column(
+                        scene,
+                        x,
+                        z,
+                        Some(col),
+                        flags & !dirty::UNLOADED,
+                        anew,
+                        removed,
+                    );
+                } else if (lowest..lowest + count).contains(&key[1])
+                    && (self.sections.contains_key(&key) || col.is_some())
+                {
+                    if let Some(e) = self.sections.get_mut(&key) {
+                        if e.empty {
+                            if Self::is_air_with(
+                                self.table.as_deref(),
+                                col.as_ref(),
+                                (key[1] - lowest) as usize,
+                            ) {
+                                continue;
+                            }
+                            e.empty = false;
+                        }
+                        Self::mark_entry(
+                            key,
+                            e,
+                            flags,
+                            self.now,
+                            self.sorted_for,
+                            &mut self.dirty_count,
+                            &mut self.dirty_keys,
+                            &mut self.heap,
+                            &mut self.urgent,
+                        );
+                    } else {
+                        self.mark(key, flags);
+                    }
+                }
+            }
+            sync_columns.clear();
+            self.sync_columns = sync_columns;
         }
         self.keys = keys;
         epoch_changed
@@ -993,7 +1356,7 @@ impl<M> Tracker<M> {
         match (existing, mesh) {
             (Some(index), Some(mesh)) => {
                 self.revision = self.revision.wrapping_add(1);
-                self.cull[index as usize].1 = bounds;
+                self.cull.set_bounds(index as usize, bounds);
                 Some(std::mem::replace(
                     &mut self.meshes[index as usize].mesh,
                     mesh,
@@ -1013,7 +1376,7 @@ impl<M> Tracker<M> {
                     since,
                     mesh,
                 });
-                self.cull.push((key, bounds));
+                self.cull.push(key, bounds);
                 if reached {
                     let dst = self.shown_count;
                     self.shown_count += 1;

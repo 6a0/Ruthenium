@@ -413,7 +413,21 @@ impl InGame {
 
     /// The frame's turn of the camera, after its events. The Zoom module may turn it
     /// slower, or smoothly; what the server is sent is the camera's rotation as it turns.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn frame(&mut self, mouse: &MouseOptions, session: Option<&Session>) {
+        let frame = session.and_then(|s| s.scene().frame());
+        self.frame_with_scene(mouse, session, frame.as_deref(), Instant::now());
+    }
+
+    /// Same as [`Self::frame`], reusing an already-fetched [`ruthenium_sim::scene::Frame`]
+    /// and timestamp to avoid extra mutex locks and clock reads.
+    pub fn frame_with_scene(
+        &mut self,
+        mouse: &MouseOptions,
+        session: Option<&Session>,
+        frame: Option<&ruthenium_sim::scene::Frame>,
+        now: Instant,
+    ) {
         if self.player_list
             && let Some(s) = session
         {
@@ -421,15 +435,12 @@ impl InGame {
         }
         let (dx, dy) = self.motion.take();
         // `isFirstPerson() && player.isScoping()`, as of the latest frame.
-        self.scope_turn = session
-            .and_then(|s| s.scene().frame())
-            .is_some_and(|f| f.hud.first_person && f.player.first_person.scoping);
+        self.scope_turn = frame.is_some_and(|f| f.hud.first_person && f.player.first_person.scoping);
         if self.focused && !self.scripted {
             // What turns the camera, for Mouse Movement's pad.
             self.trackpad_motion[0] += dx;
             self.trackpad_motion[1] += dy;
         }
-        let now = Instant::now();
         let seconds = self.zoom_turned.replace(now).map_or(0.0, |t| {
             (now - t).as_secs_f64().min(ZOOM_SMOOTH_MAX_SECONDS)
         });
@@ -551,6 +562,27 @@ fn camera_partial_tick(f: &Frame, now: Instant) -> f32 {
 /// the player's speed, flight and items widen or narrow it.
 pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView> {
     let camera = session.camera()?;
+    Some(world_view_from_camera(session, camera, now, fov))
+}
+
+/// Same as [`world_view`], reusing an already-fetched `Arc<Frame>` to avoid locking the
+/// scene mutex.
+pub fn world_view_with_frame(
+    session: &Session,
+    frame: Arc<ruthenium_sim::scene::Frame>,
+    now: Instant,
+    fov: f32,
+) -> WorldView {
+    let camera = session.camera_with_frame(frame);
+    world_view_from_camera(session, camera, now, fov)
+}
+
+fn world_view_from_camera(
+    session: &Session,
+    camera: ruthenium_sim::session::Camera,
+    now: Instant,
+    fov: f32,
+) -> WorldView {
     let f = &camera.frame;
     let partial_tick = f.partial_tick(now);
     let unfrozen_partial_tick = f.tick_partial_unfrozen(now);
@@ -589,7 +621,7 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
     // blocks allow.
     let (position, y_rot, x_rot) =
         session.perspective_place(f.camera_type, position, y_rot, x_rot, f.camera_distance);
-    Some(WorldView {
+    WorldView {
         scene: session.scene().clone(),
         camera: CameraPose {
             position,
@@ -601,11 +633,11 @@ pub fn world_view(session: &Session, now: Instant, fov: f32) -> Option<WorldView
         fov_option: fov,
         // What every session tells its server (`crate::join`).
         view_distance: i32::from(ClientInformation::default().view_distance),
-        frame: camera.frame.clone(),
+        frame: camera.frame,
         partial_tick,
         unfrozen_partial_tick,
         covered: false,
-    })
+    }
 }
 
 /// `Mth.rotLerp`: from `from` to `to` the short way round.

@@ -342,11 +342,18 @@ impl Menu {
         window_size: (u32, u32),
     ) {
         self.container.sizes = Some((pixel_size, window_size));
-        let view = matches!(self.screen, Screen::Container)
-            .then(|| self.session.as_ref()?.container_view())
-            .flatten();
+        if !matches!(self.screen, Screen::Container) {
+            if self.container_screen_shown {
+                renderer.set_container_screen(None);
+                self.container_screen_shown = false;
+            }
+            return;
+        }
+        let view = self.session.as_ref().and_then(|s| s.container_view());
         let pointer = self.gui_pointer();
-        renderer.set_container_screen(view.zip(pointer).map(|(v, p)| (v, (p.x, p.y))));
+        let shown = view.zip(pointer).map(|(v, p)| (v, (p.x, p.y)));
+        self.container_screen_shown = shown.is_some();
+        renderer.set_container_screen(shown);
     }
 
     /// Before the session's frame: where the pointer is, and whether it dragged.

@@ -273,6 +273,454 @@ impl View {
         true
     }
 
+    /// Whether any of a box can be on screen, given precomputed `sum = min + max` and
+    /// `ext = max - min` (both in blocks from the camera's block).
+    #[inline]
+    pub fn sees_sum_ext(&self, sum: [f32; 3], ext: [f32; 3]) -> bool {
+        for p in &self.planes {
+            if sum[0] * p.n[0]
+                + sum[1] * p.n[1]
+                + sum[2] * p.n[2]
+                + ext[0] * p.abs_n[0]
+                + ext[1] * p.abs_n[1]
+                + ext[2] * p.abs_n[2]
+                + p.two_d
+                < 0.0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Bulk-tests `out_masks.len() * 8` section boxes against the 5 frustum planes in one
+    /// SIMD pass (`avx2+fma` > `avx2` > `sse2` > scalar), writing one 8-bit visibility mask
+    /// per 8-section chunk into `out_masks`. Amortizes feature detection, plane broadcasts,
+    /// and `vzeroupper` across up to 4096 sections per call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cull_masks_8(
+        &self,
+        kx: &[i32],
+        ky: &[i32],
+        kz: &[i32],
+        sx: &[f32],
+        sy: &[f32],
+        sz: &[f32],
+        ex: &[f32],
+        ey: &[f32],
+        ez: &[f32],
+        out_masks: &mut [u8],
+    ) {
+        let chunks = out_masks.len();
+        if chunks == 0 {
+            return;
+        }
+        let n = chunks * 8;
+        assert!(
+            kx.len() >= n
+                && ky.len() >= n
+                && kz.len() >= n
+                && sx.len() >= n
+                && sy.len() >= n
+                && sz.len() >= n
+                && ex.len() >= n
+                && ey.len() >= n
+                && ez.len() >= n
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA detected and all slice lengths verified >= chunks * 8.
+                unsafe {
+                    self.cull_masks_8_avx2_fma(kx, ky, kz, sx, sy, sz, ex, ey, ez, out_masks);
+                }
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected and all slice lengths verified >= chunks * 8.
+                unsafe {
+                    self.cull_masks_8_avx2(kx, ky, kz, sx, sy, sz, ex, ey, ez, out_masks);
+                }
+                return;
+            }
+            // SAFETY: SSE2 is guaranteed on x86_64 and slice lengths verified >= chunks * 8.
+            unsafe {
+                self.cull_masks_8_sse2(kx, ky, kz, sx, sy, sz, ex, ey, ez, out_masks);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            for (c, out) in out_masks.iter_mut().enumerate() {
+                let base = c * 8;
+                *out = self.sees_batch_8_scalar(
+                    kx[base..base + 8].try_into().unwrap(),
+                    ky[base..base + 8].try_into().unwrap(),
+                    kz[base..base + 8].try_into().unwrap(),
+                    sx[base..base + 8].try_into().unwrap(),
+                    sy[base..base + 8].try_into().unwrap(),
+                    sz[base..base + 8].try_into().unwrap(),
+                    ex[base..base + 8].try_into().unwrap(),
+                    ey[base..base + 8].try_into().unwrap(),
+                    ez[base..base + 8].try_into().unwrap(),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cull_masks_8_avx2_fma(
+        &self,
+        kx: &[i32],
+        ky: &[i32],
+        kz: &[i32],
+        sx: &[f32],
+        sy: &[f32],
+        sz: &[f32],
+        ex: &[f32],
+        ey: &[f32],
+        ez: &[f32],
+        out_masks: &mut [u8],
+    ) {
+        use std::arch::x86_64::*;
+        // SAFETY: AVX2+FMA enabled and caller verified all slice lengths >= out_masks.len() * 8.
+        unsafe {
+            let bx = _mm256_set1_epi32(self.block[0]);
+            let by = _mm256_set1_epi32(self.block[1]);
+            let bz = _mm256_set1_epi32(self.block[2]);
+            let two = _mm256_set1_ps(2.0);
+            let zero = _mm256_setzero_ps();
+            let planes: [[__m256; 7]; 5] = std::array::from_fn(|i| {
+                let p = &self.planes[i];
+                [
+                    _mm256_set1_ps(p.n[0]),
+                    _mm256_set1_ps(p.n[1]),
+                    _mm256_set1_ps(p.n[2]),
+                    _mm256_set1_ps(p.abs_n[0]),
+                    _mm256_set1_ps(p.abs_n[1]),
+                    _mm256_set1_ps(p.abs_n[2]),
+                    _mm256_set1_ps(p.two_d),
+                ]
+            });
+            for (c, out) in out_masks.iter_mut().enumerate() {
+                let off = c * 8;
+                let ox = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                    _mm256_slli_epi32::<4>(_mm256_loadu_si256(kx.as_ptr().add(off).cast())),
+                    bx,
+                ));
+                let oy = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                    _mm256_slli_epi32::<4>(_mm256_loadu_si256(ky.as_ptr().add(off).cast())),
+                    by,
+                ));
+                let oz = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                    _mm256_slli_epi32::<4>(_mm256_loadu_si256(kz.as_ptr().add(off).cast())),
+                    bz,
+                ));
+                let cx = _mm256_fmadd_ps(two, ox, _mm256_loadu_ps(sx.as_ptr().add(off)));
+                let cy = _mm256_fmadd_ps(two, oy, _mm256_loadu_ps(sy.as_ptr().add(off)));
+                let cz = _mm256_fmadd_ps(two, oz, _mm256_loadu_ps(sz.as_ptr().add(off)));
+                let vex = _mm256_loadu_ps(ex.as_ptr().add(off));
+                let vey = _mm256_loadu_ps(ey.as_ptr().add(off));
+                let vez = _mm256_loadu_ps(ez.as_ptr().add(off));
+                let mut alive = 0xFFu8;
+                for p in &planes {
+                    let s0 = _mm256_fmadd_ps(cx, p[0], p[6]);
+                    let s1 = _mm256_fmadd_ps(cy, p[1], s0);
+                    let s2 = _mm256_fmadd_ps(cz, p[2], s1);
+                    let s3 = _mm256_fmadd_ps(vex, p[3], s2);
+                    let s4 = _mm256_fmadd_ps(vey, p[4], s3);
+                    let sum = _mm256_fmadd_ps(vez, p[5], s4);
+                    let outside = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero)) as u8;
+                    alive &= !outside;
+                    if alive == 0 {
+                        break;
+                    }
+                }
+                *out = alive;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cull_masks_8_avx2(
+        &self,
+        kx: &[i32],
+        ky: &[i32],
+        kz: &[i32],
+        sx: &[f32],
+        sy: &[f32],
+        sz: &[f32],
+        ex: &[f32],
+        ey: &[f32],
+        ez: &[f32],
+        out_masks: &mut [u8],
+    ) {
+        for (c, out) in out_masks.iter_mut().enumerate() {
+            let off = c * 8;
+            // SAFETY: AVX2 enabled and caller verified slice lengths >= out_masks.len() * 8.
+            *out = unsafe {
+                self.sees_batch_8_avx2(
+                    kx[off..off + 8].try_into().unwrap(),
+                    ky[off..off + 8].try_into().unwrap(),
+                    kz[off..off + 8].try_into().unwrap(),
+                    sx[off..off + 8].try_into().unwrap(),
+                    sy[off..off + 8].try_into().unwrap(),
+                    sz[off..off + 8].try_into().unwrap(),
+                    ex[off..off + 8].try_into().unwrap(),
+                    ey[off..off + 8].try_into().unwrap(),
+                    ez[off..off + 8].try_into().unwrap(),
+                )
+            };
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cull_masks_8_sse2(
+        &self,
+        kx: &[i32],
+        ky: &[i32],
+        kz: &[i32],
+        sx: &[f32],
+        sy: &[f32],
+        sz: &[f32],
+        ex: &[f32],
+        ey: &[f32],
+        ez: &[f32],
+        out_masks: &mut [u8],
+    ) {
+        for (c, out) in out_masks.iter_mut().enumerate() {
+            let off = c * 8;
+            // SAFETY: SSE2 enabled and caller verified slice lengths >= out_masks.len() * 8.
+            *out = unsafe {
+                self.sees_batch_8_sse2(
+                    kx[off..off + 8].try_into().unwrap(),
+                    ky[off..off + 8].try_into().unwrap(),
+                    kz[off..off + 8].try_into().unwrap(),
+                    sx[off..off + 8].try_into().unwrap(),
+                    sy[off..off + 8].try_into().unwrap(),
+                    sz[off..off + 8].try_into().unwrap(),
+                    ex[off..off + 8].try_into().unwrap(),
+                    ey[off..off + 8].try_into().unwrap(),
+                    ez[off..off + 8].try_into().unwrap(),
+                )
+            };
+        }
+    }
+
+    /// Tests 8 section boxes simultaneously against the 5 frustum planes and returns an
+    /// 8-bit mask of visible lanes (bit `i` set iff box `i` intersects the frustum).
+    /// `kx/ky/kz` are section coordinates (`SectionKey`), `sx/sy/sz` are `bounds[0] + bounds[1]`,
+    /// and `ex/ey/ez` are `bounds[1] - bounds[0]`.
+    #[cfg(test)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sees_batch_8(
+        &self,
+        kx: &[i32; 8],
+        ky: &[i32; 8],
+        kz: &[i32; 8],
+        sx: &[f32; 8],
+        sy: &[f32; 8],
+        sz: &[f32; 8],
+        ex: &[f32; 8],
+        ey: &[f32; 8],
+        ez: &[f32; 8],
+    ) -> u8 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime AVX2 detection succeeded above.
+                return unsafe {
+                    self.sees_batch_8_avx2(kx, ky, kz, sx, sy, sz, ex, ey, ez)
+                };
+            }
+            // SAFETY: SSE2 is guaranteed on all x86_64 targets.
+            unsafe { self.sees_batch_8_sse2(kx, ky, kz, sx, sy, sz, ex, ey, ez) }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.sees_batch_8_scalar(kx, ky, kz, sx, sy, sz, ex, ey, ez)
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn sees_batch_8_scalar(
+        &self,
+        kx: &[i32; 8],
+        ky: &[i32; 8],
+        kz: &[i32; 8],
+        sx: &[f32; 8],
+        sy: &[f32; 8],
+        sz: &[f32; 8],
+        ex: &[f32; 8],
+        ey: &[f32; 8],
+        ez: &[f32; 8],
+    ) -> u8 {
+        let mut mask = 0u8;
+        for i in 0..8 {
+            let ox = ((kx[i] << 4) - self.block[0]) as f32;
+            let oy = ((ky[i] << 4) - self.block[1]) as f32;
+            let oz = ((kz[i] << 4) - self.block[2]) as f32;
+            let sum = [2.0 * ox + sx[i], 2.0 * oy + sy[i], 2.0 * oz + sz[i]];
+            let ext = [ex[i], ey[i], ez[i]];
+            if self.sees_sum_ext(sum, ext) {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sees_batch_8_avx2(
+        &self,
+        kx: &[i32; 8],
+        ky: &[i32; 8],
+        kz: &[i32; 8],
+        sx: &[f32; 8],
+        sy: &[f32; 8],
+        sz: &[f32; 8],
+        ex: &[f32; 8],
+        ey: &[f32; 8],
+        ez: &[f32; 8],
+    ) -> u8 {
+        use std::arch::x86_64::*;
+        // SAFETY: AVX2 enabled via target_feature; all input references are valid 8-element arrays.
+        unsafe {
+            let bx = _mm256_set1_epi32(self.block[0]);
+            let by = _mm256_set1_epi32(self.block[1]);
+            let bz = _mm256_set1_epi32(self.block[2]);
+            let two = _mm256_set1_ps(2.0);
+            let ox = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                _mm256_slli_epi32::<4>(_mm256_loadu_si256(kx.as_ptr().cast())),
+                bx,
+            ));
+            let oy = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                _mm256_slli_epi32::<4>(_mm256_loadu_si256(ky.as_ptr().cast())),
+                by,
+            ));
+            let oz = _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                _mm256_slli_epi32::<4>(_mm256_loadu_si256(kz.as_ptr().cast())),
+                bz,
+            ));
+            let cx = _mm256_add_ps(_mm256_mul_ps(two, ox), _mm256_loadu_ps(sx.as_ptr()));
+            let cy = _mm256_add_ps(_mm256_mul_ps(two, oy), _mm256_loadu_ps(sy.as_ptr()));
+            let cz = _mm256_add_ps(_mm256_mul_ps(two, oz), _mm256_loadu_ps(sz.as_ptr()));
+            let vex = _mm256_loadu_ps(ex.as_ptr());
+            let vey = _mm256_loadu_ps(ey.as_ptr());
+            let vez = _mm256_loadu_ps(ez.as_ptr());
+            let zero = _mm256_setzero_ps();
+            let mut alive = 0xFFu8;
+            for p in &self.planes {
+                let d0 = _mm256_add_ps(
+                    _mm256_mul_ps(cx, _mm256_set1_ps(p.n[0])),
+                    _mm256_mul_ps(cy, _mm256_set1_ps(p.n[1])),
+                );
+                let d1 = _mm256_add_ps(
+                    _mm256_mul_ps(cz, _mm256_set1_ps(p.n[2])),
+                    _mm256_mul_ps(vex, _mm256_set1_ps(p.abs_n[0])),
+                );
+                let d2 = _mm256_add_ps(
+                    _mm256_mul_ps(vey, _mm256_set1_ps(p.abs_n[1])),
+                    _mm256_mul_ps(vez, _mm256_set1_ps(p.abs_n[2])),
+                );
+                let sum = _mm256_add_ps(
+                    _mm256_add_ps(d0, d1),
+                    _mm256_add_ps(d2, _mm256_set1_ps(p.two_d)),
+                );
+                let outside = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(sum, zero)) as u8;
+                alive &= !outside;
+                if alive == 0 {
+                    return 0;
+                }
+            }
+            alive
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sees_batch_8_sse2(
+        &self,
+        kx: &[i32; 8],
+        ky: &[i32; 8],
+        kz: &[i32; 8],
+        sx: &[f32; 8],
+        sy: &[f32; 8],
+        sz: &[f32; 8],
+        ex: &[f32; 8],
+        ey: &[f32; 8],
+        ez: &[f32; 8],
+    ) -> u8 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 enabled via target_feature; halves read indices 0..4 and 4..8.
+        unsafe {
+            let mut out = 0u8;
+            let bx = _mm_set1_epi32(self.block[0]);
+            let by = _mm_set1_epi32(self.block[1]);
+            let bz = _mm_set1_epi32(self.block[2]);
+            let two = _mm_set1_ps(2.0);
+            let zero = _mm_setzero_ps();
+            for half in 0..2 {
+                let off = half * 4;
+                let ox = _mm_cvtepi32_ps(_mm_sub_epi32(
+                    _mm_slli_epi32::<4>(_mm_loadu_si128(kx.as_ptr().add(off).cast())),
+                    bx,
+                ));
+                let oy = _mm_cvtepi32_ps(_mm_sub_epi32(
+                    _mm_slli_epi32::<4>(_mm_loadu_si128(ky.as_ptr().add(off).cast())),
+                    by,
+                ));
+                let oz = _mm_cvtepi32_ps(_mm_sub_epi32(
+                    _mm_slli_epi32::<4>(_mm_loadu_si128(kz.as_ptr().add(off).cast())),
+                    bz,
+                ));
+                let cx = _mm_add_ps(_mm_mul_ps(two, ox), _mm_loadu_ps(sx.as_ptr().add(off)));
+                let cy = _mm_add_ps(_mm_mul_ps(two, oy), _mm_loadu_ps(sy.as_ptr().add(off)));
+                let cz = _mm_add_ps(_mm_mul_ps(two, oz), _mm_loadu_ps(sz.as_ptr().add(off)));
+                let vex = _mm_loadu_ps(ex.as_ptr().add(off));
+                let vey = _mm_loadu_ps(ey.as_ptr().add(off));
+                let vez = _mm_loadu_ps(ez.as_ptr().add(off));
+                let mut alive = 0x0Fu8;
+                for p in &self.planes {
+                    let d0 = _mm_add_ps(
+                        _mm_mul_ps(cx, _mm_set1_ps(p.n[0])),
+                        _mm_mul_ps(cy, _mm_set1_ps(p.n[1])),
+                    );
+                    let d1 = _mm_add_ps(
+                        _mm_mul_ps(cz, _mm_set1_ps(p.n[2])),
+                        _mm_mul_ps(vex, _mm_set1_ps(p.abs_n[0])),
+                    );
+                    let d2 = _mm_add_ps(
+                        _mm_mul_ps(vey, _mm_set1_ps(p.abs_n[1])),
+                        _mm_mul_ps(vez, _mm_set1_ps(p.abs_n[2])),
+                    );
+                    let sum = _mm_add_ps(
+                        _mm_add_ps(d0, d1),
+                        _mm_add_ps(d2, _mm_set1_ps(p.two_d)),
+                    );
+                    let outside = _mm_movemask_ps(_mm_cmplt_ps(sum, zero)) as u8;
+                    alive &= !outside;
+                    if alive == 0 {
+                        break;
+                    }
+                }
+                out |= alive << off;
+            }
+            out
+        }
+    }
+
     /// Whether the entire box lies strictly inside every frustum plane (so every point
     /// and sub-box inside it is guaranteed visible without per-item frustum checks).
     #[inline]
@@ -594,5 +1042,74 @@ mod tests {
         );
         assert!(back.sees([-8.0, -8.0, -48.0], [8.0, 8.0, -32.0]));
         assert!(!back.sees([-8.0, -8.0, 16.0], [8.0, 8.0, 32.0]));
+    }
+
+    #[test]
+    fn batch_frustum_cull_matches_scalar_sees() {
+        let mut rng = 0x9E37_79B9_u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        for &(yaw, pitch) in &[(0.0, 0.0), (45.0, 20.0), (-125.0, -35.0), (180.0, 80.0)] {
+            let v = View::new(
+                &CameraPose {
+                    position: [100.3, 64.7, -50.2],
+                    y_rot: yaw,
+                    x_rot: pitch,
+                    fov: 70.0,
+                },
+                16.0 / 9.0,
+            );
+            for _ in 0..64 {
+                let mut kx = [0i32; 8];
+                let mut ky = [0i32; 8];
+                let mut kz = [0i32; 8];
+                let mut sx = [0f32; 8];
+                let mut sy = [0f32; 8];
+                let mut sz = [0f32; 8];
+                let mut ex = [0f32; 8];
+                let mut ey = [0f32; 8];
+                let mut ez = [0f32; 8];
+                let mut expected = 0u8;
+                for i in 0..8 {
+                    kx[i] = (next() % 33) as i32 - 10;
+                    ky[i] = (next() % 17) as i32 - 4;
+                    kz[i] = (next() % 33) as i32 - 20;
+                    let b0 = [
+                        (next() % 8) as f32 * 0.5,
+                        (next() % 8) as f32 * 0.5,
+                        (next() % 8) as f32 * 0.5,
+                    ];
+                    let b1 = [
+                        b0[0] + 1.0 + (next() % 12) as f32,
+                        b0[1] + 1.0 + (next() % 12) as f32,
+                        b0[2] + 1.0 + (next() % 12) as f32,
+                    ];
+                    sx[i] = b0[0] + b1[0];
+                    sy[i] = b0[1] + b1[1];
+                    sz[i] = b0[2] + b1[2];
+                    ex[i] = b1[0] - b0[0];
+                    ey[i] = b1[1] - b0[1];
+                    ez[i] = b1[2] - b0[2];
+                    let ox = ((kx[i] << 4) - v.block[0]) as f32;
+                    let oy = ((ky[i] << 4) - v.block[1]) as f32;
+                    let oz = ((kz[i] << 4) - v.block[2]) as f32;
+                    if v.sees(
+                        [ox + b0[0], oy + b0[1], oz + b0[2]],
+                        [ox + b1[0], oy + b1[1], oz + b1[2]],
+                    ) {
+                        expected |= 1u8 << i;
+                    }
+                }
+                let actual = v.sees_batch_8(&kx, &ky, &kz, &sx, &sy, &sz, &ex, &ey, &ez);
+                assert_eq!(actual, expected, "yaw={yaw} pitch={pitch}");
+                let mut bulk = [0u8; 1];
+                v.cull_masks_8(&kx, &ky, &kz, &sx, &sy, &sz, &ex, &ey, &ez, &mut bulk);
+                assert_eq!(bulk[0], expected, "bulk yaw={yaw} pitch={pitch}");
+            }
+        }
     }
 }

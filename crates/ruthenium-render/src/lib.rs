@@ -485,10 +485,11 @@ unsafe fn draw_world(
             // Draw commands wait for what the boxes say: one point per command in an
             // attachment-less rasterizer-discard pass writes the visibility results.
             if steps.commands > 0 {
-                pass.run_cull_write(
+                pass.run_cull_write_final(
                     PipelineId::CullWrite.index(),
                     &steps.push,
                     steps.commands * ruthenium_gpu::CULL_WRITE_VERTICES,
+                    terrain_alone,
                 );
             }
         }
@@ -503,7 +504,6 @@ unsafe fn draw_world(
     }
     let mut models = models.zip(world.shared());
     if let Some(((models, cardinal), (lightmap, indices))) = &mut models {
-        models.set_lightmap_rgb(world.lightmap_rgb());
         let begun = probe.begin(part::DRAW_MODELS);
         // SAFETY: the caller's; the world is ready, and with it what it shares.
         unsafe {
@@ -520,9 +520,9 @@ unsafe fn draw_world(
         }
     };
     // The particles that are not blended, with the world's solid things.
-    let begun = probe.begin(part::DRAW_PARTICLES);
     let mut particles = overhead
         .particles
+        .filter(|(p, _)| p.has_any())
         .zip(world.shared())
         .and_then(|(p, shared)| {
             let (world_record, matrix) =
@@ -530,14 +530,15 @@ unsafe fn draw_world(
             Some((p.0, p.1, (matrix, world_record), shared.1))
         });
     if let Some((p, camera, records, indices)) = &mut particles {
+        let begun = probe.begin(part::DRAW_PARTICLES);
         // SAFETY: the caller's; the records were written just above.
         unsafe {
             p.draw(
                 pass, frame_data, *records, textures, &look.fog, camera, false, *indices,
             )
         };
+        probe.end(part::DRAW_PARTICLES, begun);
     }
-    probe.end(part::DRAW_PARTICLES, begun);
     draw_marks(pass, frame_data, When::Solid);
     if order == SkyOrder::Late {
         let begun = probe.begin(part::DRAW_SKY);
@@ -662,7 +663,7 @@ unsafe fn draw_world(
             // SAFETY: WaterVignette's push constants match water_vignette.vert/frag, both
             // underwater and grayscale vignette textures have arrived, and the quad covers
             // the full screen with no intervening overlays.
-            unsafe { pass.draw(PipelineId::WaterVignette.index(), &push, 6, 1) };
+            unsafe { pass.draw(PipelineId::WaterVignette.index(), &push, 3, 1) };
         } else {
             let mut push = [0u8; 48];
             for (i, v) in f.quad.rect.iter().enumerate() {
@@ -677,7 +678,7 @@ unsafe fn draw_world(
             push[44..48].copy_from_slice(&f.quad.texture.to_ne_bytes());
             // SAFETY: WaterOverlay's push constants match water_overlay.vert/frag, its
             // texture is the renderer's own underwater texture and has arrived.
-            unsafe { pass.draw(PipelineId::WaterOverlay.index(), &push, 6, 1) };
+            unsafe { pass.draw(PipelineId::WaterOverlay.index(), &push, 3, 1) };
         }
     }
     probe.end(part::DRAW_HAND, begun);
@@ -758,11 +759,41 @@ unsafe fn draw_gui(
             && let Some((first, bytes)) = frame_data.alloc(g.quads.len() as u32, gui::QUAD_BYTES)
         {
             gui::write_quads(g.quads, bytes);
-            let mut push = [0u8; 16];
+            let mut push = [0u8; 20];
             push[0..8].copy_from_slice(&screen);
             push[8..12].copy_from_slice(&(g.scale as f32).to_ne_bytes());
-            push[12..16].copy_from_slice(&first.to_ne_bytes());
-            pass.draw(pipeline(PipelineId::Gui), &push, 6, g.quads.len() as u32);
+            let mut i = 0;
+            while i < g.quads.len() {
+                let is_flat =
+                    g.quads[i].texture == ruthenium_ui::NO_TEXTURE || g.quads[i].is_shape();
+                let tex = g.quads[i].texture;
+                let mut end = i + 1;
+                if is_flat {
+                    while end < g.quads.len()
+                        && (g.quads[end].texture == ruthenium_ui::NO_TEXTURE
+                            || g.quads[end].is_shape())
+                    {
+                        end += 1;
+                    }
+                } else {
+                    while end < g.quads.len()
+                        && !g.quads[end].is_shape()
+                        && g.quads[end].texture == tex
+                    {
+                        end += 1;
+                    }
+                }
+                let run_first = first + i as u32;
+                let count = (end - i) as u32;
+                push[12..16].copy_from_slice(&run_first.to_ne_bytes());
+                if is_flat {
+                    pass.draw(pipeline(PipelineId::GuiFlat), &push[..16], 6, count);
+                } else {
+                    push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                    pass.draw(pipeline(PipelineId::GuiUniform), &push, 6, count);
+                }
+                i = end;
+            }
         }
         let grade = g.veil.map_or([1.0; 2], |v| v.grade());
         draw_shapes(
@@ -1574,7 +1605,7 @@ impl Renderer {
         self.particles = fresh
             .particles
             .zip(rest.particles)
-            .map(|(sheet, sprites)| particles::ParticleRenderer::new(sheet, sprites));
+            .map(|(sheet, sprites)| particles::ParticleRenderer::new(&gpu, sheet, sprites));
         if let Some(p) = &mut self.particles {
             p.set_on(self.show_particles);
         }
@@ -1679,7 +1710,9 @@ impl Renderer {
                 if let Some(old) = old.take() {
                     old.destroy(&mut self.textures);
                 }
-                *old = new.map(|(sheet, sprites)| particles::ParticleRenderer::new(sheet, sprites));
+                let gpu = self.frames.gpu().clone();
+                *old = new
+                    .map(|(sheet, sprites)| particles::ParticleRenderer::new(&gpu, sheet, sprites));
                 if let Some(p) = old {
                     p.set_on(self.show_particles);
                 }
@@ -2698,6 +2731,7 @@ impl Renderer {
     /// Starts drawing and reading back the colour fixture every frame (see
     /// [`ColourCheckReport`]).
     pub fn enable_colour_check(&mut self) -> Result<(), ruthenium_gpu::Error> {
+        self.frames.enable_screenshot_usage();
         if self.colour_check.is_none() {
             self.colour_check = Some(colour_check::ColourCheck::new(
                 self.frames.gpu().clone(),
@@ -2904,6 +2938,7 @@ impl Renderer {
 
     /// Copies the next frame drawn into the window (see [`Self::take_screenshot`]).
     pub fn request_screenshot(&mut self) {
+        self.frames.enable_screenshot_usage();
         self.screenshot_requested = true;
     }
 
@@ -3221,7 +3256,7 @@ impl Renderer {
             Some(w) if self.post_effects => (
                 self.post_requests
                     .resolve(w.frame.post_effects.iter().map(String::as_str)),
-                (w.frame.entities.iter().chain(&w.frame.own)).any(|e| e.outline.is_some()),
+                w.frame.has_outlines,
             ),
             _ => (Vec::new(), false),
         };
@@ -3287,9 +3322,13 @@ impl Renderer {
                         game_time,
                         partial,
                     };
-                    let (environment, stamp) = (&w.frame.environment, w.frame.terrain_stamp);
-                    w.scene
-                        .with_terrain(|t| weather.prepare(t, environment, stamp, moment));
+                    if moment.intensity <= 0.0 {
+                        weather.clear_moment();
+                    } else {
+                        let (environment, stamp) = (&w.frame.environment, w.frame.terrain_stamp);
+                        w.scene
+                            .with_terrain(|t| weather.prepare(t, environment, stamp, moment));
+                    }
                 }
                 lap.was(&mut self.world_times, part::STAGE_SKY);
                 renderer.set_environment(&w.frame.environment);
@@ -3312,8 +3351,9 @@ impl Renderer {
                     &mut self.textures,
                     &mut self.uploads,
                 );
-                renderer.update(
+                renderer.update_with_frame(
                     w.scene,
+                    Some(w.frame),
                     &camera,
                     w.view_distance,
                     &mut self.textures,
@@ -3625,10 +3665,14 @@ impl Renderer {
             }
             lap.was(&mut self.world_times, part::GATHER_HAND);
             if let (Some(hud), Some(params), Some(s)) = (&mut self.hud, &w.hud, surface) {
-                // The light at the eyes, as the vignette takes it.
-                let light = w
-                    .scene
-                    .with_terrain(|t| hud::EyeLight::at_eyes(t, w.frame, look.sky_darken));
+                // The light at the eyes, as the vignette takes it (only read when the
+                // tick advances or the world epoch changes).
+                let light = if hud.vignette_needs_light(w.frame.epoch, w.frame.ticks) {
+                    w.scene
+                        .with_terrain(|t| hud::EyeLight::at_eyes(t, w.frame, look.sky_darken))
+                } else {
+                    hud::EyeLight::default()
+                };
                 hud.set_gui_entities(self.show_gui_entities);
                 hud.game_mode_switcher_set(self.game_mode_switcher.as_ref());
                 hud.gather(
@@ -3703,13 +3747,19 @@ impl Renderer {
         let post_size = self.post.as_ref().map_or([1.0; 2], post::Targets::size);
         let outline_push = outline.map(|t| post::copy_push(t, post_size));
         self.frame_data.begin_frame(ctx.slot());
-        // Whether the world's pass may pause for the steps that test which of the
-        // terrain's sections are hidden: it keeps its depths for them then.
+        // Whether the world's pass may test which terrain sections are hidden (including
+        // `Testing::Look` probes), and whether it will actually pause mid-pass for
+        // `run_cull_write` (`Testing::Hide`) and therefore must store depth before resuming.
         let culls = self.occlusion_ready
             && self
                 .world
                 .as_ref()
                 .is_some_and(terrain::world::WorldRenderer::may_cull);
+        let cull_writes = culls
+            && self
+                .world
+                .as_ref()
+                .is_some_and(|w| w.will_cull_write(number));
         let cull_slot = ctx.slot();
         let gpu = self.frames.gpu().clone();
         // SAFETY: the layout was made of the texture table's and the frame data's set
@@ -3741,20 +3791,19 @@ impl Renderer {
             self.frames.zone_end(&ctx, zone);
             self.warm_up_frame = ctx.number;
         }
-        // Bake any dirty static hotbar items into the persistent off-screen slot atlas
-        // before the main window pass samples it (no-op on steady frames).
-        if let (Some(hud), Some(models), Some(world)) =
-            (&mut self.hud, &mut self.block_entities, &self.world)
-        {
+        // Sync lightmap RGB once per frame (used by both hotbar atlas and world models).
+        if let (Some(models), Some(world)) = (&mut self.block_entities, &self.world) {
             models.set_lightmap_rgb(world.lightmap_rgb());
-            hud.bake_hotbar_atlas(
-                &mut encoder,
-                &self.pipelines,
-                &self.textures,
-                &mut self.frame_data,
-                models,
-                world.shared(),
-            );
+            if let Some(hud) = &mut self.hud {
+                hud.bake_hotbar_atlas(
+                    &mut encoder,
+                    &self.pipelines,
+                    &self.textures,
+                    &mut self.frame_data,
+                    models,
+                    world.shared(),
+                );
+            }
         }
         // The shapes of what glows and the outline's chain, then the world into the post
         // effects' picture and their chains, in the order asked for: before the passes
@@ -3801,7 +3850,7 @@ impl Renderer {
                 main,
                 depth,
                 clear_colour(&seen.look),
-                culls,
+                cull_writes,
             );
             // SAFETY: as the world's other passes below.
             unsafe {
@@ -3904,7 +3953,7 @@ impl Renderer {
                             b.scene(),
                             depth,
                             clear_colour(&seen.look),
-                            culls,
+                            post_copy.is_none() && cull_writes,
                         );
                         // SAFETY: `view` is only kept once the world is ready, and this
                         // frame's uploads are recorded and its meshes installed.
@@ -4153,7 +4202,7 @@ impl Renderer {
                     &t,
                     depth,
                     clear_colour(&seen.look),
-                    probing || culls,
+                    probing || (post_copy.is_none() && cull_writes),
                 ),
                 None => encoder.window_pass(&self.pipelines, &t),
             };

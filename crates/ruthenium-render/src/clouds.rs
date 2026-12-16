@@ -226,16 +226,28 @@ const FACE_BIAS: i32 = 512;
 
 /// One face as the vertex shader reads it.
 pub fn face(x: i32, z: i32, direction: u32, flags: u32) -> u32 {
-    face_span(x, z, direction, flags, 1)
+    face_rect(x, z, direction, flags, 1, 1)
 }
 
-/// One greedy-merged cloud face spanning `span` (`1..=128`) contiguous cells along X
-/// (for DOWN/UP/NORTH/SOUTH) or Z (for WEST/EAST).
+/// One 1D greedy-merged cloud side face spanning `span` (`1..=16`) contiguous cells along X
+/// (for NORTH/SOUTH) or Z (for WEST/EAST).
 fn face_span(x: i32, z: i32, direction: u32, flags: u32, span: u32) -> u32 {
-    debug_assert!((1..=128).contains(&span));
+    face_rect(x, z, direction, flags, span, 1)
+}
+
+/// One 2D greedy-merged cloud face spanning `span_x` (`1..=16`, bits 25..28) by `span_z`
+/// (`1..=8`, bits 29..31, for `DOWN`/`UP` only).
+fn face_rect(x: i32, z: i32, direction: u32, flags: u32, span_x: u32, span_z: u32) -> u32 {
+    debug_assert!((1..=16).contains(&span_x));
+    debug_assert!((1..=8).contains(&span_z));
+    debug_assert!(direction <= UP || span_z == 1);
     let x = (x + FACE_BIAS) as u32 & 0x3FF;
     let z = (z + FACE_BIAS) as u32 & 0x3FF;
-    x | z << 10 | direction << FACE_DIRECTION_SHIFT | flags | ((span - 1) & 0x7F) << 25
+    x | z << 10
+        | direction << FACE_DIRECTION_SHIFT
+        | flags
+        | ((span_x - 1) & 0xF) << 25
+        | ((span_z - 1) & 0x7) << 29
 }
 
 /// The parts of a face word: the cell east and south, the direction and the flags.
@@ -416,34 +428,85 @@ fn build_tiled_mesh(
             min_z = min_z.min(az0);
             max_z = max_z.max(az1);
         };
-        if !fancy {
-            for z in z0..=z1 {
-                let mut x = x0;
-                while x <= x1 {
-                    if x * x + z * z <= r2 && cells.at(centre[0] + x, centre[1] + z) != 0 {
-                        let start = x;
-                        x += 1;
-                        while x <= x1
-                            && x - start < max_span
-                            && x * x + z * z <= r2
-                            && cells.at(centre[0] + x, centre[1] + z) != 0
-                        {
-                            x += 1;
-                        }
-                        let span = (x - start) as u32;
-                        out.push(face_span(start, z, DOWN, FACE_TOP_COLOUR, span));
-                        note(start, x - 1, z, z);
-                    } else {
-                        x += 1;
-                    }
+        let w = (x1 - x0 + 1) as usize;
+        let h = (z1 - z0 + 1) as usize;
+        let mut occ = [0u16; CLOUD_TILE_CELLS as usize];
+        for (lz, row) in occ.iter_mut().enumerate().take(h) {
+            let z = z0 + lz as i32;
+            let z2 = z * z;
+            let mut bits = 0u16;
+            for lx in 0..w {
+                let x = x0 + lx as i32;
+                if x * x + z2 <= r2 && cells.at(centre[0] + x, centre[1] + z) != 0 {
+                    bits |= 1u16 << lx;
                 }
             }
+            *row = bits;
+        }
+        let z_desc = z0 + z1 < 0;
+        let max_span_x = (max_span as usize).min(16);
+        let max_span_z = (max_span as usize).min(8);
+        let emit_2d = |mut rem: [u16; CLOUD_TILE_CELLS as usize],
+                       emit: &mut dyn FnMut(i32, i32, u32, u32),
+                       note: &mut dyn FnMut(i32, i32, i32, i32)| {
+            for step in 0..h {
+                let lz = if z_desc { h - 1 - step } else { step };
+                while rem[lz] != 0 {
+                    let lx0 = rem[lz].trailing_zeros() as usize;
+                    let shifted = rem[lz] >> lx0;
+                    let run_x = ((!shifted).trailing_zeros() as usize)
+                        .min(max_span_x)
+                        .min(w - lx0);
+                    let row_mask = (((1u32 << run_x) - 1) << lx0) as u16;
+                    let mut span_z = 1usize;
+                    while span_z < max_span_z {
+                        let next_lz = if z_desc {
+                            match lz.checked_sub(span_z) {
+                                Some(v) => v,
+                                None => break,
+                            }
+                        } else {
+                            let v = lz + span_z;
+                            if v >= h {
+                                break;
+                            }
+                            v
+                        };
+                        if (rem[next_lz] & row_mask) != row_mask {
+                            break;
+                        }
+                        span_z += 1;
+                    }
+                    let rect_lz0 = if z_desc { lz + 1 - span_z } else { lz };
+                    for r in &mut rem[rect_lz0..rect_lz0 + span_z] {
+                        *r &= !row_mask;
+                    }
+                    let rx0 = x0 + lx0 as i32;
+                    let rz0 = z0 + rect_lz0 as i32;
+                    emit(rx0, rz0, run_x as u32, span_z as u32);
+                    note(
+                        rx0,
+                        rx0 + run_x as i32 - 1,
+                        rz0,
+                        rz0 + span_z as i32 - 1,
+                    );
+                }
+            }
+        };
+        if !fancy {
+            emit_2d(
+                occ,
+                &mut |rx0, rz0, sx, sz| {
+                    out.push(face_rect(rx0, rz0, DOWN, FACE_TOP_COLOUR, sx, sz));
+                },
+                &mut note,
+            );
         } else {
             // Inside faces around the camera's own cell (at most 9 cells total): unmerged.
             if x0 <= 1 && x1 >= -1 && z0 <= 1 && z1 >= -1 {
                 for z in z0.max(-1)..=z1.min(1) {
                     for x in x0.max(-1)..=x1.min(1) {
-                        if x * x + z * z <= r2 && cells.at(centre[0] + x, centre[1] + z) != 0 {
+                        if (occ[(z - z0) as usize] & (1u16 << (x - x0))) != 0 {
                             for direction in [DOWN, UP, NORTH, SOUTH, WEST, EAST] {
                                 out.push(face(x, z, direction, FACE_INSIDE));
                             }
@@ -452,53 +515,58 @@ fn build_tiled_mesh(
                     }
                 }
             }
-            // X-axis greedy merges: UP, DOWN, NORTH (z > 0), SOUTH (z < 0).
-            for z in z0..=z1 {
-                let emit_x_runs = |dir: u32,
-                                   pred: &dyn Fn(i32, u8) -> bool,
-                                   out: &mut Vec<u32>,
-                                   note: &mut dyn FnMut(i32, i32, i32, i32)| {
-                    let mut x = x0;
-                    while x <= x1 {
-                        let ok = x * x + z * z <= r2 && {
-                            let c = cells.at(centre[0] + x, centre[1] + z);
-                            c != 0 && pred(x, c)
-                        };
-                        if ok {
-                            let start = x;
-                            x += 1;
-                            while x <= x1
-                                && x - start < max_span
-                                && x * x + z * z <= r2
-                                && {
-                                    let c = cells.at(centre[0] + x, centre[1] + z);
-                                    c != 0 && pred(x, c)
-                                }
-                            {
-                                x += 1;
-                            }
-                            out.push(face_span(start, z, dir, 0, (x - start) as u32));
-                            note(start, x - 1, z, z);
-                        } else {
+            // 2D greedy merges for horizontal faces (`UP` and/or `DOWN`), nearest-Z-first.
+            let emit_up = relative != RelativePos::Below;
+            let emit_down = relative != RelativePos::Above;
+            if emit_up || emit_down {
+                emit_2d(
+                    occ,
+                    &mut |rx0, rz0, sx, sz| {
+                        if emit_up {
+                            out.push(face_rect(rx0, rz0, UP, 0, sx, sz));
+                        }
+                        if emit_down {
+                            out.push(face_rect(rx0, rz0, DOWN, 0, sx, sz));
+                        }
+                    },
+                    &mut note,
+                );
+            }
+            // X-axis greedy merges: NORTH (z > 0), SOUTH (z < 0), nearest-Z-first.
+            for step in 0..=(z1 - z0) {
+                let z = if z_desc { z1 - step } else { z0 + step };
+                let (dir, flag) = if z > 0 {
+                    (NORTH, NORTH_EMPTY)
+                } else if z < 0 {
+                    (SOUTH, SOUTH_EMPTY)
+                } else {
+                    continue;
+                };
+                let mut x = x0;
+                while x <= x1 {
+                    let ok = (occ[(z - z0) as usize] & (1u16 << (x - x0))) != 0
+                        && (cells.at(centre[0] + x, centre[1] + z) & flag) != 0;
+                    if ok {
+                        let start = x;
+                        x += 1;
+                        while x <= x1
+                            && x - start < max_span
+                            && (occ[(z - z0) as usize] & (1u16 << (x - x0))) != 0
+                            && (cells.at(centre[0] + x, centre[1] + z) & flag) != 0
+                        {
                             x += 1;
                         }
+                        out.push(face_span(start, z, dir, 0, (x - start) as u32));
+                        note(start, x - 1, z, z);
+                    } else {
+                        x += 1;
                     }
-                };
-                if relative != RelativePos::Below {
-                    emit_x_runs(UP, &|_, _| true, out, &mut note);
-                }
-                if relative != RelativePos::Above {
-                    emit_x_runs(DOWN, &|_, _| true, out, &mut note);
-                }
-                if z > 0 {
-                    emit_x_runs(NORTH, &|_, c| c & NORTH_EMPTY != 0, out, &mut note);
-                }
-                if z < 0 {
-                    emit_x_runs(SOUTH, &|_, c| c & SOUTH_EMPTY != 0, out, &mut note);
                 }
             }
-            // Z-axis greedy merges: WEST (x > 0), EAST (x < 0).
-            for x in x0..=x1 {
+            // Z-axis greedy merges: WEST (x > 0), EAST (x < 0), nearest-X-first.
+            let x_desc = x0 + x1 < 0;
+            for step in 0..=(x1 - x0) {
+                let x = if x_desc { x1 - step } else { x0 + step };
                 let (dir, flag) = if x > 0 {
                     (WEST, WEST_EMPTY)
                 } else if x < 0 {
@@ -508,20 +576,15 @@ fn build_tiled_mesh(
                 };
                 let mut z = z0;
                 while z <= z1 {
-                    let ok = x * x + z * z <= r2 && {
-                        let c = cells.at(centre[0] + x, centre[1] + z);
-                        c != 0 && (c & flag) != 0
-                    };
+                    let ok = (occ[(z - z0) as usize] & (1u16 << (x - x0))) != 0
+                        && (cells.at(centre[0] + x, centre[1] + z) & flag) != 0;
                     if ok {
                         let start = z;
                         z += 1;
                         while z <= z1
                             && z - start < max_span
-                            && x * x + z * z <= r2
-                            && {
-                                let c = cells.at(centre[0] + x, centre[1] + z);
-                                c != 0 && (c & flag) != 0
-                            }
+                            && (occ[(z - z0) as usize] & (1u16 << (x - x0))) != 0
+                            && (cells.at(centre[0] + x, centre[1] + z) & flag) != 0
                         {
                             z += 1;
                         }
@@ -858,6 +921,24 @@ impl CloudRenderer {
         let _ = frame_data;
         let (w, h) = (self.cells.width(), self.cells.height());
         let offset = mesh_offset(&drawn.placement, mesh.cell, w, h);
+        // Any cloud fragment at distance >= `fog_end` has `fog_amount == 1.0` -> `color.a == 0.0`.
+        // Skip the whole layer (e.g. underwater/blindness) or individual tiles strictly beyond
+        // `fog_end` (with a tiny conservative margin).
+        let dy = if offset[1] > 0.0 {
+            offset[1]
+        } else if offset[1] + CELL_HEIGHT < 0.0 {
+            offset[1] + CELL_HEIGHT
+        } else {
+            0.0
+        };
+        let dy_sq = dy * dy;
+        let fog_end_sq = fog_end.is_finite().then(|| {
+            let f = fog_end.max(0.0) + 1e-3;
+            f * f
+        });
+        if fog_end_sq.is_some_and(|max_sq| dy_sq >= max_sq) {
+            return;
+        }
         let push = cloud_push(&view.view_projection, drawn.colour, offset, fog_end);
         let pipeline = if mesh.mode == CloudMode::Fancy {
             PipelineId::CloudsFancy
@@ -887,6 +968,30 @@ impl CloudRenderer {
             }
         };
         for tile in &mesh.tiles {
+            if let Some(max_sq) = fog_end_sq {
+                let ex0 = tile.min_x as f32 * CELL_SIZE + offset[0];
+                let ex1 = (tile.max_x + 1) as f32 * CELL_SIZE + offset[0];
+                let ez0 = tile.min_z as f32 * CELL_SIZE + offset[2];
+                let ez1 = (tile.max_z + 1) as f32 * CELL_SIZE + offset[2];
+                let dx = if ex0 > 0.0 {
+                    ex0
+                } else if ex1 < 0.0 {
+                    ex1
+                } else {
+                    0.0
+                };
+                let dz = if ez0 > 0.0 {
+                    ez0
+                } else if ez1 < 0.0 {
+                    ez1
+                } else {
+                    0.0
+                };
+                if dx * dx + dy_sq + dz * dz >= max_sq {
+                    flush(pass, &mut bound, &mut run);
+                    continue;
+                }
+            }
             let min = [
                 tile.min_x as f32 * CELL_SIZE + ox,
                 oy,
@@ -1179,5 +1284,90 @@ mod tests {
         let radius = radius_cells(128) as usize;
         assert!(faces.len() <= (2 * radius + 1).pow(2) * 6);
         assert!(CloudCells::from_rgba(w, h, &rgba[4..]).is_none());
+    }
+
+    /// 2D greedy-merged tiled meshes expand to the exact same cell face set (with zero
+    /// overlaps) as unmerged `build_mesh`, across Fast/Fancy and all relative camera positions.
+    #[test]
+    fn tiled_2d_greedy_merge_covers_exact_unmerged_faces() {
+        use std::collections::HashSet;
+
+        let (w, h) = (32u32, 32u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        // Mix of big solid blocks, L-shapes, stripes, and isolated cells.
+        for y in 0..h {
+            for x in 0..w {
+                let solid = (x % 13 < 9 && y % 11 < 7) || (x == y) || (x + y == 25);
+                if solid {
+                    rgba[((x + y * w) * 4 + 3) as usize] = 255;
+                }
+            }
+        }
+        let cells = CloudCells::from_rgba(w, h, &rgba).unwrap();
+        let radius = 26;
+        let expand = |words: &[u32]| -> (HashSet<(i32, i32, u32, u32)>, usize) {
+            let mut set = HashSet::new();
+            let mut total = 0usize;
+            for &word in words {
+                let (x, z, dir, flags) = unpack_face(word);
+                let span0 = (((word >> 25) & 0xF) + 1) as i32;
+                let span_z = if dir <= UP {
+                    (((word >> 29) & 0x7) + 1) as i32
+                } else {
+                    1
+                };
+                if dir <= UP {
+                    for dz in 0..span_z {
+                        for dx in 0..span0 {
+                            assert!(
+                                set.insert((x + dx, z + dz, dir, flags)),
+                                "duplicate horizontal face at ({}, {}) dir {dir}",
+                                x + dx,
+                                z + dz
+                            );
+                            total += 1;
+                        }
+                    }
+                } else if dir <= SOUTH {
+                    for dx in 0..span0 {
+                        assert!(
+                            set.insert((x + dx, z, dir, flags)),
+                            "duplicate NS face at ({}, {z}) dir {dir}",
+                            x + dx
+                        );
+                        total += 1;
+                    }
+                } else {
+                    for dz in 0..span0 {
+                        assert!(
+                            set.insert((x, z + dz, dir, flags)),
+                            "duplicate EW face at ({x}, {}) dir {dir}",
+                            z + dz
+                        );
+                        total += 1;
+                    }
+                }
+            }
+            (set, total)
+        };
+        for fancy in [false, true] {
+            for rel in [RelativePos::Below, RelativePos::Inside, RelativePos::Above] {
+                let mut unmerged = Vec::new();
+                build_mesh(&cells, rel, [5, 9], fancy, radius, &mut unmerged);
+                let (ref_set, ref_total) = expand(&unmerged);
+                let mut merged = Vec::new();
+                let mut tiles = Vec::new();
+                build_tiled_mesh(&cells, rel, [5, 9], fancy, radius, &mut merged, &mut tiles);
+                let (got_set, got_total) = expand(&merged);
+                assert_eq!(got_total, ref_total, "fancy={fancy} rel={rel:?}");
+                assert_eq!(got_set, ref_set, "fancy={fancy} rel={rel:?}");
+                assert!(
+                    merged.len() * 2 < unmerged.len(),
+                    "expected >2x face reduction (fancy={fancy}, rel={rel:?}): {} vs {}",
+                    merged.len(),
+                    unmerged.len()
+                );
+            }
+        }
     }
 }

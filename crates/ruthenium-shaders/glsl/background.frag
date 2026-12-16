@@ -6,7 +6,7 @@
 #include "push.glsl"
 #include "textures.glsl"
 
-layout(location = 0) in vec2 v_uv;
+layout(location = 0) noperspective in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 layout(push_constant) uniform Push {
@@ -71,6 +71,7 @@ void main() {
 
     vec2 uv = gl_FragCoord.xy / vec2(texture_size_uniform(pc.stars));
     // Stars are stored premultiplied by their brightness: add them.
-    vec3 star = sample_texture_uniform(pc.stars, SAMPLER_NEAREST_REPEAT, uv).rgb;
+    vec3 star = textureLod(
+        sampler2D(u_textures[pc.stars], u_samplers[SAMPLER_NEAREST_REPEAT]), uv, 0.0).rgb;
     o_color = vec4(min(sky.rgb + 0.55 * neb + star, vec3(1.0)), sky.a);
 }

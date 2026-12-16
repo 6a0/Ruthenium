@@ -47,6 +47,8 @@ const uint LIGHT_FLASH = 0x01000000u;
 const uint LIGHT_AS_BLOCK = 0x02000000u;
 const uint LIGHT_UNSHADED = 0x04000000u;
 const uint LIGHT_UV_SCROLL = 0x08000000u;
+const uint LIGHT_NEARER = 0x10000000u;
+const float TOWARDS_CAMERA = 1.0 - 1.0 / 4096.0;
 
 // Where a corner of a face reads a picture laid flat against the face, in blocks: by its
 // place in the model and the way the face looks (the game's sheeted decal, as it lays
@@ -84,10 +86,12 @@ void main() {
         return;
     }
     uint part = pc.parts + uint(gl_InstanceIndex) * MODEL_PART_WORDS;
+    uint packed_light = model_part_light(part);
     vec4 rows[3] = vec4[](model_part_row_x(part), model_part_row_y(part), model_part_row_z(part));
     vec4 place = vec4(a_position, 1.0);
     vec3 position = vec3(dot(rows[0], place), dot(rows[1], place), dot(rows[2], place));
-    gl_Position = pc.view_projection * vec4(position, 1.0);
+    vec3 clip_pos = (packed_light & LIGHT_NEARER) != 0u ? position * TOWARDS_CAMERA : position;
+    gl_Position = pc.view_projection * vec4(clip_pos, 1.0);
 
     // Parts are scaled alike along every axis, so a normal turns as a direction does.
     vec3 n = normalize(vec3(
@@ -114,7 +118,6 @@ void main() {
     }
     vec2 facing = vec2(dot(first, n), dot(second, n));
 
-    uint packed_light = model_part_light(part);
     // Low 24 bits hold the CPU-prefetched 16x16 lightmap RGB8 texel for this part's
     // (block_light, sky_light); high 8 bits hold LIGHT_* flags.
     vec4 lit = vec4(unpackUnorm4x8(packed_light).rgb, 1.0);
@@ -126,13 +129,13 @@ void main() {
     vec2 uv_offset = uv_scroll
         ? vec2(float((effects >> 8u) & 0xFFFu), float((effects >> 20u) & 0xFFFu)) / 4096.0
         : vec2(0.0);
-    float glint_picture = 0.0;
+    uint glint_picture = 0u;
     float strength = 0.0;
     if (glint != 0u) {
         float decal = glint_decal(glint);
         vec3 uv = vec3(decal == 0.0 ? a_uv : decal_uv(a_position, a_normal.xyz) * decal, 1.0);
         v_glint_uv = vec2(dot(glint_row_u(glint), uv), dot(glint_row_v(glint), uv));
-        glint_picture = float(glint_texture(glint));
+        glint_picture = glint_texture(glint);
         strength = glint_strength(glint);
     } else {
         v_glint_uv = vec2(0.0);
@@ -151,6 +154,11 @@ void main() {
     float back_shade = unshaded ? 1.0 : (as_block ? block_shade(-n, nether) : shade(-facing));
     // A part has one colour and a face one shade: the fragment stage multiplies them.
     v_color = color;
-    v_shades_pictures = vec4(front_shade, back_shade, float(model_part_texture(part)), glint_picture);
-    v_uv_fog = vec4(a_uv + uv_offset, length(position), max(length(position.xz), abs(position.y)));
+    v_shades_pictures = vec4(
+        front_shade,
+        back_shade,
+        uintBitsToFloat(model_part_texture(part)),
+        uintBitsToFloat(glint_picture));
+    float xz2 = dot(position.xz, position.xz);
+    v_uv_fog = vec4(a_uv + uv_offset, sqrt(xz2 + position.y * position.y), max(sqrt(xz2), abs(position.y)));
 }

@@ -29,9 +29,7 @@ pub const DRAW_COMMAND_BYTES: u32 = 20;
 
 /// Stages that read per-frame data.
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::VERTEX.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw()
-        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+    vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
 /// The frame data's part of the pipelines' interface, for the pipeline cache's name.

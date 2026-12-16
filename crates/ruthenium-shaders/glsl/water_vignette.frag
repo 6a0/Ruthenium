@@ -19,7 +19,7 @@ layout(push_constant) uniform Push {
     float darkness;
 } pc;
 
-layout(location = 0) in vec4 v_uv;
+layout(location = 0) noperspective in vec4 v_uv;
 layout(location = 0) out vec4 o_color;
 
 void main() {

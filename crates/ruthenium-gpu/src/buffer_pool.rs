@@ -66,6 +66,23 @@ impl PageWorker {
                             memory_use,
                         } => {
                             let res = Buffer::new(&gpu, size, usage, memory_use);
+                            if let Ok(buf) = &res
+                                && !buf.memory.mapped.is_null()
+                            {
+                                // Pre-fault OS/GEM pages on the background worker so first
+                                // CPU/GPU use on the render thread never hits page-fault stalls.
+                                const PAGE: usize = 4096;
+                                let len = usize::try_from(size).unwrap_or(0);
+                                let mut off = 0usize;
+                                while off < len {
+                                    // SAFETY: `buf.memory.mapped` covers at least `size`
+                                    // host-visible bytes and is exclusively owned here.
+                                    unsafe {
+                                        std::ptr::write_volatile(buf.memory.mapped.add(off), 0);
+                                    }
+                                    off += PAGE;
+                                }
+                            }
                             if done_tx.send(NewPage(res)).is_err() {
                                 break;
                             }

@@ -195,8 +195,11 @@ pub(crate) const MODEL_PUSH_BYTES: usize = 112;
 const VIEW_DISTANCE: f64 = 64.0;
 /// How far a section has to have faded in for its block entities to be drawn.
 pub(crate) const MIN_VISIBILITY: f32 = 0.3;
-/// Skulls are drawn this much nearer to the camera than they are.
+/// Skulls/paintings drawn this much nearer to the camera (`LitQuad` / item-frame CPU path).
 const TOWARDS_CAMERA: f32 = 1.0 - 1.0 / 4096.0;
+/// Bit 20 of `Instance::light` (`pack_light_rgb` shifts it to GPU bit 28 = `0x1000_0000u`):
+/// `model_fast_vert.glsl` and `model.vert` scale `position *= 1.0 - 1.0 / 4096.0` in VS.
+const LIGHT_NEARER: u32 = 1 << 20;
 /// Patterns of one banner that are drawn.
 const MAX_PATTERNS: usize = 16;
 /// Banners whose patterns, and signs whose text, are kept between frames.
@@ -1129,6 +1132,7 @@ struct BatchRun {
     start: usize,
     count: usize,
     layer: u8,
+    place: u32,
     source: u32,
     first_quad: u32,
     quads: u32,
@@ -1137,6 +1141,144 @@ struct BatchRun {
     has_special: bool,
     glint_tex: Option<u32>,
     mixed_glint: bool,
+    /// True when this run reads 16-byte `PlayerPlanPart` records from `CachedPlanBuf` (`PLAN_SSBO`).
+    is_plan: bool,
+    /// Uniform `GLINT` record word offset in `FrameData` for `PLAN_SSBO` glinted runs (`0` if unglinted).
+    glint_record: u32,
+}
+
+#[inline]
+fn batch_place(batch: BatchKey) -> u32 {
+    ((batch.0 >> 32) & 0xFF_FFFF) as u32
+}
+
+/// Groups compatible [`BatchRun`]s within each `(layer, place)` (strictly preserving layer order,
+/// `ARMOUR` `layer_n`, `PATTERN` `pat_place`, `SKIN` inner→outer, and `SKIN_SORTED` back-to-front
+/// order) and coalesces multi-texture runs into `*Mixed*` MDI draws:
+/// - On discrete GPUs (`!split_textures`), all differing textures in a group merge into 1 MDI draw.
+/// - On integrated GPUs (`split_textures`), tiny (`<= 4` instances) texture buckets merge into 1
+///   `*Mixed*` MDI draw while high-coverage textures stay uniform (`Model*Plain`) to avoid
+///   `nonuniformEXT` waterfalls.
+fn coalesce_batch_runs(runs: &mut [BatchRun], split_textures: bool) {
+    if runs.len() <= 1 {
+        return;
+    }
+    runs.sort_by_key(|r| {
+        if r.layer >= SKIN_SORTED {
+            return (r.layer, 0u32, false, 0u8, false, None, false, 0u32, 0u32);
+        }
+        let vbuf_bucket = u8::from(r.source != 0);
+        let tex_key = if split_textures && r.same_tex {
+            r.first_tex
+        } else {
+            0
+        };
+        (
+            r.layer,
+            r.place,
+            r.is_plan,
+            vbuf_bucket,
+            r.has_special,
+            r.glint_tex,
+            r.mixed_glint,
+            r.glint_record,
+            tex_key,
+        )
+    });
+    let group_key = |r: &BatchRun| {
+        (
+            r.layer,
+            r.place,
+            r.is_plan,
+            u8::from(r.source != 0),
+            r.has_special,
+            r.glint_tex,
+            r.mixed_glint,
+            r.glint_record,
+        )
+    };
+    let can_mix = |r: &BatchRun| -> bool {
+        if r.has_special || r.layer >= SKIN_SORTED {
+            return false;
+        }
+        match r.layer {
+            SOLID | CUTOUT | ARMOUR => !r.mixed_glint,
+            CUTOUT_FACES | PATTERN | SKIN => r.glint_tex.is_none(),
+            _ => false,
+        }
+    };
+    let mut start = 0usize;
+    while start < runs.len() {
+        let key = group_key(&runs[start]);
+        let mut end = start + 1;
+        while end < runs.len() && group_key(&runs[end]) == key {
+            end += 1;
+        }
+        if end - start >= 2 && can_mix(&runs[start]) {
+            let slice = &mut runs[start..end];
+            if !split_textures {
+                let first_tex = slice[0].first_tex;
+                let all_same = slice
+                    .iter()
+                    .all(|r| r.same_tex && r.first_tex == first_tex);
+                if !all_same {
+                    for r in slice {
+                        r.same_tex = false;
+                    }
+                }
+            } else {
+                // Count how many runs are already mixed or belong to tiny (<= 4 instance) texture
+                // buckets; only coalesce when at least 2 distinct runs merge into fewer draws.
+                const TINY_TEX_LIMIT: usize = 4;
+                let mut mixable_runs = 0usize;
+                let mut i = 0usize;
+                while i < slice.len() {
+                    if !slice[i].same_tex {
+                        mixable_runs += 1;
+                        i += 1;
+                        continue;
+                    }
+                    let tex = slice[i].first_tex;
+                    let mut j = i + 1;
+                    let mut total = slice[i].count;
+                    while j < slice.len() && slice[j].same_tex && slice[j].first_tex == tex {
+                        total += slice[j].count;
+                        j += 1;
+                    }
+                    if total <= TINY_TEX_LIMIT {
+                        mixable_runs += 1;
+                    }
+                    i = j;
+                }
+                if mixable_runs >= 2 {
+                    let mut i = 0usize;
+                    while i < slice.len() {
+                        if !slice[i].same_tex {
+                            i += 1;
+                            continue;
+                        }
+                        let tex = slice[i].first_tex;
+                        let mut j = i + 1;
+                        let mut total = slice[i].count;
+                        while j < slice.len() && slice[j].same_tex && slice[j].first_tex == tex {
+                            total += slice[j].count;
+                            j += 1;
+                        }
+                        if total <= TINY_TEX_LIMIT {
+                            for r in &mut slice[i..j] {
+                                r.same_tex = false;
+                            }
+                        }
+                        i = j;
+                    }
+                    // Partition big uniform runs (`same_tex == true`) before coalesced mixed runs
+                    // (`same_tex == false`) so all mixed runs merge into 1 single MDI draw.
+                    slice.sort_by_key(|r| !r.same_tex);
+                }
+            }
+        }
+        start = end;
+    }
 }
 
 /// Maximum distinct uniform-texture buckets per opaque/cutout layer on integrated GPUs
@@ -1297,6 +1439,8 @@ fn draw_order(instances: &[Instance], work: &mut DrawOrder, split_textures: bool
             0
         };
         let layer = i.batch.0;
+        // `PATTERN` keeps `batch.1 = pat_place` (`0, 1, 2...`) without per-texture splitting so
+        // banners merge into ~2-6 `ModelPatternMixedPlain` (`DISCARD_ZERO`) draws instead of 35+.
         let group_layer = matches!(layer, SOLID | CUTOUT | CUTOUT_FACES | ARMOUR | SKIN);
         let glint_bucket = if group_layer {
             glint_rec.map_or(0u64, |r| r as u64 + 1)
@@ -1773,6 +1917,8 @@ struct DisplayTextRun {
     transform: Affine,
     light: (u8, u8),
     see_through: bool,
+    opacity: u8,
+    has_bg: bool,
     away: f32,
     entity_id: i32,
     /// Arena slot in `display_laid_arena` (avoids per-entity hash lookups during draw).
@@ -1783,6 +1929,8 @@ struct DisplayTextRun {
     glyphs_len: u32,
     /// `Some(page)` when every glyph in `glyphs` shares one font page index.
     single_page: Option<u32>,
+    /// `Some(page)` when every text+shadow glyph (`glyphs[has_bg..]`) shares one font page index.
+    text_single_page: Option<u32>,
 }
 
 type LightProbeCache = (u64, u64, [i32; 3], (u8, u8));
@@ -1795,10 +1943,13 @@ struct LaidDisplayText {
     /// change while it goes from one state to the next.
     background: i32,
     opacity: u8,
+    has_bg: bool,
     /// How wide and how high its lines are, in the text's pixels.
     size: [f32; 2],
     /// `Some(page)` when every glyph in `glyphs` shares one font page index.
     single_page: Option<u32>,
+    /// `Some(page)` when every text+shadow glyph (`glyphs[has_bg..]`) shares one font page index.
+    text_single_page: Option<u32>,
     /// Records as [`sign::records`] makes them, and the newest picture they need.
     glyphs: Arc<[[u32; GLYPH_WORDS]]>,
     newest: u64,
@@ -1868,6 +2019,8 @@ struct SignRun {
     slot: u32,
     back: bool,
     outlined: bool,
+    obfuscated: bool,
+    glyph_len: u16,
     outline: u32,
     transform: Affine,
     light: u32,
@@ -1908,21 +2061,51 @@ struct Named {
     offset: i32,
     /// The name, and what stands below it.
     lines: [Option<NameGlyphs>; 2],
+    /// `(rank_gen, rank)` per line for zero-`FastMap` stable glyph-buffer layout in `draw_names`.
+    stable_rank: [(u32, u32); 2],
 }
 
-/// One line over a head to draw.
+/// One line over a head to draw (compact 44-byte record sharing the frame's 3×3 billboard basis).
 struct NameRun {
     id: i32,
     slot: u32,
-    line: u8,
+    origin: [f32; 3],
+    away: f32,
     solid_len: u16,
     sheer_len: u16,
-    transform: Affine,
+    /// `u16::MAX` when multi-page or empty.
+    solid_page: u16,
+    sheer_page: u16,
+    line: u8,
     /// Block and sky light, 0 to 15.
     light: (u8, u8),
-    /// Not seen through walls.
-    discrete: bool,
-    away: f32,
+    /// Bit 0 = discrete (not seen through walls), bit 1 = obfuscated.
+    flags: u8,
+}
+
+impl NameRun {
+    const DISCRETE: u8 = 1;
+    const OBFUSCATED: u8 = 2;
+
+    #[inline]
+    fn discrete(&self) -> bool {
+        (self.flags & Self::DISCRETE) != 0
+    }
+
+    #[inline]
+    fn obfuscated(&self) -> bool {
+        (self.flags & Self::OBFUSCATED) != 0
+    }
+
+    #[inline]
+    fn solid_page_opt(&self) -> Option<u32> {
+        (self.solid_page != u16::MAX).then_some(u32::from(self.solid_page))
+    }
+
+    #[inline]
+    fn sheer_page_opt(&self) -> Option<u32> {
+        (self.sheer_page != u16::MAX).then_some(u32::from(self.sheer_page))
+    }
 }
 
 /// Resolved armour asset layers cached by `Arc<str>` pointer so `add_worn_with` avoids
@@ -2387,6 +2570,90 @@ impl CachedGlyphBuf {
     }
 }
 
+const PLAN_PART_BYTES: usize = std::mem::size_of::<PlayerPlanPart>();
+const _: () = assert!(PLAN_PART_BYTES == 16);
+const _: () = assert!(std::mem::size_of::<Affine>() == 48);
+
+/// One frame-in-flight slot of a persistent 16-byte `PlayerPlanPart` vertex buffer.
+struct PlanBufSlot {
+    buf: DynamicBuffer,
+    key: (u64, usize),
+    underused_frames: u32,
+}
+
+/// 2-slot persistent per-instance vertex buffer holding 16-byte `PlayerPlanPart` records for
+/// GPU-side `PLAN_SSBO` rendering (`ModelPlan*` pipelines). Re-uploaded only on plan rebuild.
+#[derive(Default)]
+struct CachedPlanBuf {
+    slots: [Option<PlanBufSlot>; MAX_FRAMES_IN_FLIGHT],
+}
+
+impl CachedPlanBuf {
+    fn invalidate(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.key = (0, 0);
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        slot_idx: usize,
+        parts: &[PlayerPlanPart],
+        plan_gen: u64,
+    ) -> Option<vk::Buffer> {
+        let count = parts.len();
+        if count == 0 {
+            return None;
+        }
+        let needed = (count as u64) * (PLAN_PART_BYTES as u64);
+        let slot = &mut self.slots[slot_idx];
+        let mut shrink = false;
+        if let Some(s) = slot.as_mut() {
+            if s.buf.capacity() > (64 << 10) && needed <= s.buf.capacity() / 4 {
+                s.underused_frames = s.underused_frames.saturating_add(1);
+                if s.underused_frames >= 240 {
+                    shrink = true;
+                }
+            } else {
+                s.underused_frames = 0;
+            }
+        }
+        let needs_alloc = shrink || slot.as_ref().is_none_or(|s| s.buf.capacity() < needed);
+        if needs_alloc {
+            let cap = needed.next_power_of_two().max(16 << 10);
+            let buf = DynamicBuffer::new(
+                Arc::clone(gpu),
+                cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )
+            .ok()?;
+            *slot = Some(PlanBufSlot {
+                buf,
+                key: (0, 0),
+                underused_frames: 0,
+            });
+        }
+        let s = slot.as_mut()?;
+        let key = (plan_gen, count);
+        if s.key != key {
+            let byte_len = count * PLAN_PART_BYTES;
+            let dst = s.buf.as_mut_slice(byte_len);
+            #[cfg(target_endian = "little")]
+            // SAFETY: `PlayerPlanPart` is `#[repr(C)]`, 16 bytes, no padding, native little-endian.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    parts.as_ptr().cast::<u8>(),
+                    dst.as_mut_ptr(),
+                    byte_len,
+                );
+            }
+            s.key = key;
+        }
+        Some(s.buf.raw())
+    }
+}
+
 #[inline]
 fn mix_u64(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27)
@@ -2426,13 +2693,14 @@ struct CachedBanner {
     patterns: (u32, u32),
 }
 
-/// One sign with pre-resolved light and precomputed front/back local text transforms.
-#[derive(Clone, Copy)]
+/// One sign with pre-resolved light, precomputed front/back local text transforms, and an
+/// atomic cached `(sign_rev_lo32, slot)` handle avoiding per-frame `FastMap` probes.
 struct CachedSign {
     pos: [i32; 3],
     hanging: bool,
     light: u32,
     transforms: [Affine; 2],
+    sign_slot: std::sync::atomic::AtomicU64,
 }
 
 /// One enchanting table with pre-resolved light.
@@ -2838,10 +3106,11 @@ impl ArmourTextureAlpha {
 
 #[derive(Clone, Copy)]
 struct CachedArmourPart {
+    piece: u8,
     layer_n: u8,
     limb: u8,
     /// Target model layer: `SOLID` (closed opaque base cube, even with glint),
-    /// `CUTOUT` (single-sided trim/overlay over a closed opaque base cube), or `ARMOUR`
+    /// `CUTOUT` (single-sided trim/overlay or sealed inner leggings), or `ARMOUR`
     /// (two-pass front-then-back).
     layer: u8,
     first_quad: u32,
@@ -2890,8 +3159,8 @@ struct CachedPlayerPose {
     local_stand: Affine,
     /// Entity-local transforms for `[head(1), body(2), right_leg(5), left_leg(6)]`.
     non_arm_limbs: [Affine; 4],
-    /// Same four non-arm limbs pre-scaled by `TOWARDS_CAMERA` for worn armour.
-    armour_non_arm_limbs: [Affine; 4],
+    /// Pre-`rotate_x` leg bases `[right_leg, left_leg]` for O(1) walking-only updates.
+    leg_base: Option<[Affine; 2]>,
     /// Pre-bob `[right_arm, left_arm]` Euler turns.
     arm_base_turn: [[f32; 3]; 2],
     /// Extra Y offset applied to arms (`3.2` when crouching, else `0.0`).
@@ -2927,6 +3196,7 @@ struct CachedHeldPart {
     batch: (u8, u32, u32),
     quads: u32,
     local: Affine,
+    light_flags: u32,
     colour: u32,
     texture: TextureId,
     glint: Glint,
@@ -2950,8 +3220,8 @@ struct CachedHeldHand {
 }
 
 /// Number of `Affine` limb slots per player in [`PersistentPlayerPlan::limbs`]:
-/// `0..6` player limbs, `6..12` `TOWARDS_CAMERA` armour limbs, `12..14` main/off-hand items.
-const PLAYER_PLAN_LIMBS: usize = 14;
+/// `0..6` player & armour limbs (armour sets `LIGHT_NEARER` in VS), `6..8` main/off-hand items.
+const PLAYER_PLAN_LIMBS: usize = 8;
 
 #[inline]
 fn affine_bits_eq(a: &Affine, b: &Affine) -> bool {
@@ -2996,6 +3266,45 @@ struct PlayerAppearanceKey {
     held_rev: [u64; 2],
 }
 
+/// Persistent settled nametag summary stored on [`PlayerCacheEntry`] so `sim_tick` frames
+/// skip `add_name_with_hint` and `named_arena` probes via one `Arc::ptr_eq` check.
+#[derive(Clone)]
+struct CachedPlayerName {
+    text: Arc<NameText>,
+    offset: i32,
+    named_rev: u64,
+    slot: u32,
+    newest: u64,
+    has_below: bool,
+    solid_len: [u16; 2],
+    sheer_len: [u16; 2],
+    solid_page: [u16; 2],
+    sheer_page: [u16; 2],
+}
+
+/// Cached shadow pieces for a stationary player or entity on unchanged terrain/distance.
+#[derive(Default)]
+struct CachedShadowPieces {
+    terrain_epoch: u64,
+    terrain_stamp: u64,
+    sky_darken: i32,
+    pos_bits: [u64; 3],
+    radius_bits: u32,
+    power_bits: u32,
+    ambient_bits: u32,
+    pieces: Vec<Piece>,
+}
+
+/// Visible player metadata indexed by compact 8-byte `(f32, u32)` distance sort keys.
+#[derive(Clone, Copy)]
+struct VisiblePlayer {
+    away: f64,
+    idx: u32,
+    partial: f32,
+    here: [f64; 3],
+    tick_slot: u32,
+}
+
 #[derive(Default)]
 struct PlayerCacheEntry {
     skin: Option<(Arc<SkinSource>, u64, Look)>,
@@ -3010,8 +3319,12 @@ struct PlayerCacheEntry {
     /// Cached `(plan_gen, slot)` into `PersistentPlayerPlan` (avoids second hash lookup/frame).
     plan_slot: (u64, u32),
     name_slot: Option<(u64, u32)>,
+    /// Persistent settled nametag metadata surviving across `sim_tick` snapshots.
+    cached_name: Option<CachedPlayerName>,
     /// Cached `(terrain_epoch, terrain_stamp, eye_block, (block_light, sky_light))`.
     light_cache: Option<LightProbeCache>,
+    /// Cached shadow pieces for stationary players (avoids 16 terrain probes/frame each).
+    shadow_cache: Option<CachedShadowPieces>,
 }
 
 /// One compiled part in [`PersistentPlayerPlan`], already in final sequential `FrameData`
@@ -3023,7 +3336,7 @@ struct PlayerPlanPart {
     limb_idx: u32,
     /// Index into `PersistentPlayerPlan::packed_lights` (`0..players.len()`).
     player_idx: u16,
-    /// Bit 0 = hurt.
+    /// Bit 0 = hurt, bit 1 = `LIGHT_NEARER` (armour/trims shifted into GPU bit 28).
     flags: u16,
     colour: u32,
     texture: u32,
@@ -3050,10 +3363,13 @@ struct PersistentPlayerPlan {
     player_stride: usize,
     /// `entity_id -> player_idx` (`0..players.len()`).
     player_slots: FastMap<i32, u32>,
-    /// Live limb transforms in SoA order by limb slot: `limbs[limb_slot * player_stride + player_idx]`
-    /// (`0..6` normal limbs, `6..12` `TOWARDS_CAMERA` armour limbs, `12..14` main/off-hand held items).
-    /// Sequential 48-byte stride within each batch run eliminates 672-byte AoS cache misses in `draw_world_models`.
+    /// Live limb transforms: `0..6*player_stride` in SoA order (`limb_slot * player_stride + player_idx`),
+    /// followed by densely packed held-item limbs (`held_limb_slots[player_idx][hand]`).
+    /// Sequential 48-byte stride within each batch run eliminates cache misses and trims ~20% WC upload.
     limbs: Vec<Affine>,
+    /// Per-player dense indices into `limbs[6*player_stride..]` for `[main, off]` held items
+    /// (`u32::MAX` when empty or not plan-eligible).
+    held_limb_slots: Vec<[u32; 2]>,
     /// Cached `(from_bits, pose_rev)` per player so static non-arm limbs skip recomputation.
     limb_stamps: Vec<([u32; 3], u64)>,
     /// Live raw `record_light` per player (updated in `gather_players`, packed once per player in `draw_world_models`).
@@ -3066,8 +3382,23 @@ struct PersistentPlayerPlan {
     packed_lights: Vec<u32>,
     /// Compiled parts in final sequential `FrameData` batch order.
     parts: Vec<PlayerPlanPart>,
-    /// Compiled sorted draw batches `(batch_key, run_start, run_len, meta)`.
-    runs: Vec<(BatchKey, u32, u32, BatchMeta)>,
+    /// Compiled sorted draw batches `(batch_key, run_start, run_len, meta, static_off, run_nearer)`.
+    /// `static_off != u32::MAX` for unglinted non-arm runs pre-packed into `static_packed`;
+    /// `run_nearer` is `0` (all !nearer), `0x1000_0000` (all nearer), or `1` (mixed).
+    runs: Vec<(BatchKey, u32, u32, BatchMeta, u32, u32)>,
+    /// Pre-packed 64-byte `MODEL_PART` records for static non-arm runs (copied via `memcpy`).
+    static_packed: Vec<[u8; PART_BYTES]>,
+    /// Set whenever any non-arm limb stamp or `packed_lights` changes.
+    non_arm_dirty: bool,
+    /// Consecutive clean frames without non-arm updates; `static_packed` is only populated once
+    /// stationary (`>= 1`) so walking scenes never double-write through `static_packed`.
+    clean_streak: u8,
+    /// True iff `static_packed` currently holds up-to-date records matching `limbs` and `packed_lights`.
+    static_valid: bool,
+    /// True when at least one run in `runs` qualifies for GPU-side `PLAN_SSBO` (`ModelPlan*`).
+    any_gpu_plan: bool,
+    /// Total parts across runs that cannot use `PLAN_SSBO` (need 64-byte `FrameData` fallback; 0 in `crowd`).
+    fallback_part_count: usize,
     used_glints: u8,
 }
 
@@ -3077,21 +3408,64 @@ impl PersistentPlayerPlan {
         self.active_this_frame = false;
         self.player_stride = 0;
         self.raw_lights_dirty = true;
+        self.non_arm_dirty = true;
+        self.clean_streak = 0;
+        self.static_valid = false;
+        self.any_gpu_plan = false;
+        self.fallback_part_count = 0;
         self.players.clear();
         self.player_slots.clear();
+        self.held_limb_slots.clear();
     }
 }
+
+/// Compact Pass-1 cull descriptor for one avatar in [`PlayerTickCache`] (pre-sorted nearest-first
+/// in-place on tick rebuild for 100% sequential L1 streaming without `Box<AvatarRecord>` chases).
+#[derive(Clone, Copy)]
+struct TickCull {
+    idx: u32,
+    avatar_slot: u32,
+    entity_id: i32,
+    away_sq: f32,
+    reach_base: f32,
+    half_w: f32,
+    height: f32,
+    pos_stationary: bool,
+    pos: [f64; 3],
+    block_pos: [i32; 3],
+    sec_key: [i32; 3],
+}
+
+const TA_ON_FIRE: u8 = 1 << 0;
+const TA_CROUCHING: u8 = 1 << 1;
+const TA_SPECTATOR: u8 = 1 << 2;
+const TA_LEFT_HANDED: u8 = 1 << 3;
+const TA_ARM_DEFAULT: u8 = 1 << 4;
+const TA_HAS_NAME: u8 = 1 << 5;
+const TA_NO_EXTRA: u8 = 1 << 6;
 
 /// Per-avatar metadata cached across sub-tick frames sharing one immutable `Arc<Vec<EntityRecord>>`.
 #[derive(Clone, Copy)]
 struct TickAvatar {
-    idx: u32,
+    entity_id: i32,
     cache_idx: u32,
-    reach_base: f64,
+    age: i32,
+    scale: f32,
+    height: f32,
+    eye_height: f32,
+    flags: u8,
+    /// Bit 0 = `right_arm == ArmPose::Item`, bit 1 = `left_arm == ArmPose::Item`.
+    arm_is_item: u8,
     pos_stationary: bool,
     angles_stationary: bool,
-    block_pos: [i32; 3],
-    sec_key: [i32; 3],
+    /// True when alive, not riding, and arms are `Empty | Item` (allows closed-form
+    /// zero-`Box<AvatarRecord>` standing/walking/turning updates on sub-tick frames).
+    can_direct_stand: bool,
+    body_rot: (f32, f32),
+    head_rot: (f32, f32),
+    x_rot_pair: (f32, f32),
+    walk_position: f32,
+    walk_speed: (f32, f32),
     eye_block_stationary: [i32; 3],
     can_fast_pose_base: bool,
     any_worn: bool,
@@ -3115,6 +3489,8 @@ struct TickAvatar {
     name_has_below: bool,
     name_solid_len: [u16; 2],
     name_sheer_len: [u16; 2],
+    name_solid_page: [u16; 2],
+    name_sheer_page: [u16; 2],
 }
 
 /// Sub-tick entity partition and per-avatar metadata cache keyed by `Weak<Vec<EntityRecord>>`.
@@ -3137,6 +3513,8 @@ struct PlayerTickCache {
     local_time: Option<LocalTime>,
     player_cache_rev: u64,
     nametag_own: bool,
+    cull: Vec<TickCull>,
+    prev_cull: Vec<(i32, u32)>,
     avatars: Vec<TickAvatar>,
 }
 
@@ -3144,8 +3522,128 @@ impl PlayerTickCache {
     fn invalidate(&mut self) {
         self.entities = std::sync::Weak::new();
         self.entities_len = 0;
+        self.cull.clear();
+        self.prev_cull.clear();
         self.avatars.clear();
     }
+}
+
+/// Compact descriptor for a settled scale-1 `CENTER` text display (e.g. `crowd` holograms)
+/// so sub-tick frames emit `DisplayTextRun` without dereferencing `Arc<DisplayState>` or
+/// `display_laid_arena` (and without touching `frame.entities[idx]` when stationary).
+#[derive(Clone, Copy)]
+struct TickTextDisplay {
+    entity_id: i32,
+    pos: [f64; 3],
+    reach_sq_base: f64,
+    half_w: f64,
+    height: f64,
+    eye_height: f32,
+    no_cull: bool,
+    on_fire: bool,
+    translation: [f32; 3],
+    has_tr: bool,
+    brightness: i32,
+    see_through: bool,
+    tx: f32,
+    ty: f32,
+    opacity: u8,
+    has_bg: bool,
+    newest: u64,
+    glyphs_ptr: usize,
+    glyphs_len: u32,
+    single_page: Option<u32>,
+    text_single_page: Option<u32>,
+}
+
+/// Per-non-avatar entity metadata cached across sub-tick frames sharing one `Arc<Vec<EntityRecord>>`.
+#[derive(Clone, Copy)]
+struct TickEntity {
+    idx: u32,
+    entity_id: i32,
+    pos_stationary: bool,
+    block_pos: [i32; 3],
+    sec_key: [i32; 3],
+    eye_block: [i32; 3],
+    display_slot: u32,
+    /// Index into `EntityTickCache::text_displays` when settled scale-1 `CENTER` text display (`u32::MAX` otherwise).
+    text_idx: u32,
+    display_settled: bool,
+    display_simple_center: bool,
+    light_cache: Option<LightProbeCache>,
+}
+
+/// Sub-tick non-avatar entity cache keyed by `Weak<Vec<EntityRecord>>` (mirrors `PlayerTickCache`).
+#[derive(Default)]
+struct EntityTickCache {
+    entities: std::sync::Weak<Vec<EntityRecord>>,
+    entities_len: usize,
+    camera_hidden: Option<i32>,
+    display_rev: u64,
+    text_background_bits: u32,
+    items: Vec<TickEntity>,
+    text_displays: Vec<TickTextDisplay>,
+    /// Previous `(entity_id, display_slot)` sequence for O(1) slot resolution on tick rebuilds.
+    prev_display_slots: Vec<(i32, u32)>,
+}
+
+impl EntityTickCache {
+    fn invalidate(&mut self) {
+        self.entities = std::sync::Weak::new();
+        self.entities_len = 0;
+        self.items.clear();
+        self.text_displays.clear();
+        self.prev_display_slots.clear();
+    }
+}
+
+/// Cached resolved parts and scatter layout for a dropped `Look::Item` entity.
+struct CachedDroppedItem {
+    slot: HeldSlotKey,
+    assets_rev: u64,
+    skins_rev: u64,
+    atlases: (Option<TextureId>, Option<TextureId>),
+    glint_item_ready: bool,
+    local_time: Option<Option<LocalTime>>,
+    lowest: [f32; 3],
+    highest: [f32; 3],
+    places: [[f32; 3]; 5],
+    place_count: u8,
+    block_animated: u128,
+    parts: Vec<CachedHeldPart>,
+}
+
+/// Cached resolved parts for a static `ItemFrame`'s displayed item (`ItemContext::Fixed`).
+struct CachedItemFrame {
+    slot: HeldSlotKey,
+    assets_rev: u64,
+    skins_rev: u64,
+    atlases: (Option<TextureId>, Option<TextureId>),
+    glint_item_ready: bool,
+    local_time: Option<Option<LocalTime>>,
+    block_animated: u128,
+    parts: Vec<CachedHeldPart>,
+}
+
+/// Cached resolved parts for a static `ArmorStand` (stand body + worn + head + held, local to `at`).
+struct CachedArmourStand {
+    small: bool,
+    seen: bool,
+    yaw_bits: u32,
+    pose_bits: [[u32; 3]; 6],
+    show_arms: bool,
+    no_base_plate: bool,
+    worn: [WornSlotKey; 4],
+    held: [HeldSlotKey; 2],
+    assets_rev: u64,
+    trims_rev: u64,
+    skins_rev: u64,
+    atlases: (Option<TextureId>, Option<TextureId>),
+    glint_active: bool,
+    glint_item_ready: bool,
+    local_time: Option<Option<LocalTime>>,
+    block_animated: u128,
+    parts: Vec<CachedHeldPart>,
 }
 
 /// One static or waving-banner part in [`PersistentBlockPlan`], in final `FrameData` batch order.
@@ -3157,12 +3655,13 @@ struct BlockPlanPart {
     light: u32,
     colour: u32,
     texture: u32,
-    nearer: bool,
 }
 
 #[derive(Clone, Copy)]
 struct BlockPlanBanner {
     pos: [i32; 3],
+    /// Precomputed `pos[0]*7 + pos[1]*9 + pos[2]*13` for O(1) 100-bucket banner phase LUT.
+    phase_place: i32,
     /// Precomputed `b.outer.translate(pivot)`.
     outer_pivot: Affine,
 }
@@ -3201,11 +3700,24 @@ struct PersistentBlockPlan {
     banner_xforms: Vec<Affine>,
     /// All compiled parts in final sequential `FrameData` batch order.
     parts: Vec<BlockPlanPart>,
-    /// `(batch_key, run_start, run_len, meta, static_packed_offset_or_u32_max)`.
+    /// Pre-packed lightmap RGB8 per `BlockPlanPart` (rebuilt only when `packed_lightmap_rev` changes).
+    packed_lights: Vec<u32>,
+    packed_lightmap_rev: u64,
+    /// `(batch_key, run_start, run_len, meta, static_off)`.
+    /// `static_off < u32::MAX - 1`: pure-static run (offset into `static_packed`);
+    /// `u32::MAX - 1`: pure-banner run; `u32::MAX`: mixed static+banner run.
     runs: Vec<(BatchKey, u32, u32, BatchMeta, u32)>,
-    /// Pre-packed 64-byte `MODEL_PART` records for all static runs (valid when `packed_stamp` matches).
+    /// Pre-packed 64-byte `MODEL_PART` records for all static runs (valid when `static_valid` holds).
     static_packed: Vec<[u8; PART_BYTES]>,
     packed_stamp: Option<([i32; 3], [u32; 3], u64)>,
+    static_valid: bool,
+    /// Per-block visibility bitmask across `!all_visible` sections (avoids rebuilding the plan
+    /// on yaw-spin frames where no block entity crossed a frustum edge).
+    vis_bits: Vec<u64>,
+    vis_bits_scratch: Vec<u64>,
+    /// Reusable rebuild scratch vectors (zero heap allocations when plan rebuilds).
+    temp_instances: Vec<Instance>,
+    temp_parts: Vec<BlockPlanPart>,
     used_glints: u8,
 }
 
@@ -3215,6 +3727,8 @@ impl PersistentBlockPlan {
         self.active_this_frame = false;
         self.sections.clear();
         self.packed_stamp = None;
+        self.static_valid = false;
+        self.vis_bits.clear();
     }
 }
 
@@ -3223,14 +3737,6 @@ fn add_world_translation(mut t: Affine, from: [f32; 3]) -> Affine {
     t.0[0][3] += from[0];
     t.0[1][3] += from[1];
     t.0[2][3] += from[2];
-    t
-}
-
-#[inline]
-fn scale_towards_camera(mut t: Affine) -> Affine {
-    for row in &mut t.0 {
-        *row = row.map(|c| c * TOWARDS_CAMERA);
-    }
     t
 }
 
@@ -3247,7 +3753,7 @@ fn compute_player_arms(
     let r_base = pose.arm_base_turn[0];
     let r_arm = if r_base == [0.0; 3] && r.right_arm != ArmPose::Spyglass {
         if let Some((local_r, _)) = local_cache {
-            world_stand.then_inner(local_r)
+            world_stand.then_y_stand(local_r)
         } else {
             world_stand
                 .translate([
@@ -3285,7 +3791,7 @@ fn compute_player_arms(
     let l_base = pose.arm_base_turn[1];
     let l_arm = if l_base == [0.0; 3] && r.left_arm != ArmPose::Spyglass {
         if let Some((_, local_l)) = local_cache {
-            world_stand.then_inner(local_l)
+            world_stand.then_y_stand(local_l)
         } else {
             world_stand
                 .translate([
@@ -3333,6 +3839,7 @@ pub(crate) struct BlockEntityRenderer {
     upload: Option<UploadTicket>,
     ready: bool,
     models: ModelSet,
+    mob_cache: mobs::MobLayerCache,
     textures: FastMap<String, TextureId>,
     /// Mob pictures kept CPU-side until a mob using them is gathered (tests/specials).
     pub(super) mob_textures_waiting: HashMap<String, SkyImage>,
@@ -3373,6 +3880,23 @@ pub(crate) struct BlockEntityRenderer {
     named_rev: u64,
     name_glyph_buf: CachedGlyphBuf,
     name_runs: Vec<NameRun>,
+    /// Shared per-frame 3×3 billboard basis and base Y offset for all nametags.
+    pub(super) name_basis: ([[f32; 3]; 3], f32),
+    /// Generation and active count for `Named::stable_rank` (zero-`FastMap` stable glyph-buffer
+    /// layout seeded from initial back-to-front order).
+    name_rank_gen: u32,
+    name_rank_count: usize,
+    /// Linear `(entity_id, line)` sequence matching `name_glyph_buf`'s layout order (0 `FastMap`
+    /// probes on steady frames).
+    name_stable_ids: Vec<(i32, u8)>,
+    /// Persistent initial-back-to-front layout rank `entity_id -> rank` for opaque+bg split
+    /// `TextDisplay` background quads so `NameTagBg` collapses to 1 instanced draw when order holds.
+    display_bg_rank: FastMap<i32, u32>,
+    /// Cached input `entity_id` order and rank-sorted permutation for `draw_display_texts`
+    /// (0 `FastMap` probes and 0 sorts on steady frames).
+    display_bg_in_ids: Vec<i32>,
+    display_bg_perm: Vec<u32>,
+    display_bg_scratch: Vec<usize>,
     /// Per-player appearance, worn armour, static limb pose, and name-slot cache (dense arena).
     player_cache_arena: Vec<PlayerCacheEntry>,
     player_cache_by_id: FastMap<i32, u32>,
@@ -3380,7 +3904,18 @@ pub(crate) struct BlockEntityRenderer {
     player_tick: PlayerTickCache,
     player_rev_gen: u64,
     player_plan: PersistentPlayerPlan,
+    player_plan_buf: CachedPlanBuf,
     block_plan: PersistentBlockPlan,
+    /// Scratch vectors reused by `rebuild_player_plan_or_emit` (zero per-rebuild allocations).
+    plan_temp_instances: Vec<Instance>,
+    plan_temp_meta: Vec<(u8, u16)>,
+    plan_temp_limbs: Vec<[Affine; PLAYER_PLAN_LIMBS]>,
+    /// Sub-tick non-avatar entity cache and static item-frame / armour-stand / shadow caches.
+    entity_tick: EntityTickCache,
+    cached_item_frames: FastMap<i32, CachedItemFrame>,
+    cached_dropped_items: FastMap<i32, CachedDroppedItem>,
+    cached_stands: FastMap<i32, CachedArmourStand>,
+    entity_shadows: FastMap<i32, CachedShadowPieces>,
     /// Maximum camera-to-player distance (plus margin) gathered into `player_plan` this frame.
     player_plan_max_dist: f32,
     /// Indices into `frame.entities` of non-avatar entities collected during `gather_players`,
@@ -3479,9 +4014,10 @@ pub(crate) struct BlockEntityRenderer {
     split_model_textures: bool,
     /// Scratch indirect draw commands (`VkDrawIndexedIndirectCommand`, 5 × u32) for `draw_models_in`.
     indirect_cmds: Vec<[u32; 5]>,
-    /// Visible players sorted nearest-first in `gather_players` so Early-Z rejects
-    /// occluded players behind nearer ones: `(away, entity_idx, partial, here, tick_slot)`.
-    player_order: Vec<(f64, usize, f32, [f64; 3], u32)>,
+    /// Visible players sorted nearest-first in `gather_players` via compact 8-byte keys
+    /// `(away_f32, visible_idx)` indexing `player_visible`.
+    player_order: Vec<(f32, u32)>,
+    player_visible: Vec<VisiblePlayer>,
     /// Where the parts of entities with an outline begin and end: from each mark's
     /// instance on, the outline's colour (`0xRRGGBB`), or none.
     outline_marks: Vec<(usize, Option<u32>)>,
@@ -3825,6 +4361,7 @@ impl BlockEntityRenderer {
         let opt = gpu.caps().optional;
         let indirect = opt.multi_draw_indirect && opt.draw_indirect_first_instance;
         let split_model_textures = gpu.caps().device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let mob_cache = mobs::MobLayerCache::new(&assets.models);
         Ok(BlockEntityRenderer {
             gpu: Arc::clone(gpu),
             pool,
@@ -3833,6 +4370,7 @@ impl BlockEntityRenderer {
             upload: None,
             ready: false,
             models: assets.models,
+            mob_cache,
             chests,
             shulkers,
             skulls,
@@ -3857,13 +4395,30 @@ impl BlockEntityRenderer {
             named_rev: 1,
             name_glyph_buf: CachedGlyphBuf::default(),
             name_runs: Vec::new(),
+            name_basis: ([[0.0; 3]; 3], 0.0),
+            name_rank_gen: 0,
+            name_rank_count: 0,
+            name_stable_ids: Vec::new(),
+            display_bg_rank: FastMap::default(),
+            display_bg_in_ids: Vec::new(),
+            display_bg_perm: Vec::new(),
+            display_bg_scratch: Vec::new(),
             player_cache_arena: Vec::new(),
             player_cache_by_id: FastMap::default(),
             player_cache_rev: 1,
             player_tick: PlayerTickCache::default(),
             player_rev_gen: 1,
             player_plan: PersistentPlayerPlan::default(),
+            player_plan_buf: CachedPlanBuf::default(),
             block_plan: PersistentBlockPlan::default(),
+            plan_temp_instances: Vec::new(),
+            plan_temp_meta: Vec::new(),
+            plan_temp_limbs: Vec::new(),
+            entity_tick: EntityTickCache::default(),
+            cached_item_frames: FastMap::default(),
+            cached_dropped_items: FastMap::default(),
+            cached_stands: FastMap::default(),
+            entity_shadows: FastMap::default(),
             player_plan_max_dist: 0.0,
             non_avatar_entities: Vec::new(),
             non_avatar_slice: (0, 0),
@@ -3933,6 +4488,7 @@ impl BlockEntityRenderer {
             split_model_textures,
             indirect_cmds: Vec::new(),
             player_order: Vec::new(),
+            player_visible: Vec::new(),
             outline_marks: Vec::new(),
             lit_quads: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             bolt_quads: Vec::new(),
@@ -4196,6 +4752,18 @@ impl BlockEntityRenderer {
         self.resources = assets.resources;
         self.villager_hats = assets.villager_hats.into_iter().collect();
         self.villager_clothes_cache.clear();
+        self.mob_cache.clear_textures();
+        self.entity_tick.invalidate();
+        self.cached_item_frames.clear();
+        self.cached_dropped_items.clear();
+        self.cached_stands.clear();
+        self.entity_shadows.clear();
+        self.name_rank_count = 0;
+        self.name_rank_gen = 0;
+        self.name_stable_ids.clear();
+        self.display_bg_rank.clear();
+        self.display_bg_in_ids.clear();
+        self.display_bg_perm.clear();
         self.chests = p.chests;
         self.shulkers = p.shulkers;
         self.skulls = p.skulls;
@@ -4250,8 +4818,21 @@ impl BlockEntityRenderer {
         self.player_cache_by_id.clear();
         self.player_cache_rev = self.player_cache_rev.wrapping_add(1);
         self.player_tick.invalidate();
+        self.entity_tick.invalidate();
         self.player_plan.invalidate();
+        self.player_plan_buf.invalidate();
         self.block_plan.invalidate();
+        self.name_rank_count = 0;
+        self.name_rank_gen = 0;
+        self.name_stable_ids.clear();
+        self.display_bg_rank.clear();
+        self.display_bg_in_ids.clear();
+        self.display_bg_perm.clear();
+        self.mob_cache.clear_textures();
+        self.cached_item_frames.clear();
+        self.cached_dropped_items.clear();
+        self.cached_stands.clear();
+        self.entity_shadows.clear();
         self.display_laid.clear();
         self.display_laid_arena.clear();
         self.display_rev = self.display_rev.wrapping_add(1);
@@ -4589,6 +5170,9 @@ impl BlockEntityRenderer {
             self.patterns.clear();
             self.banner_pictures = None;
             self.villager_clothes_cache.clear();
+            self.mob_cache.clear_textures();
+            self.cached_item_frames.clear();
+            self.cached_stands.clear();
         }
         self.instances.clear();
         self.player_plan.active_this_frame = false;
@@ -4605,6 +5189,10 @@ impl BlockEntityRenderer {
             self.display_laid.clear();
             self.display_laid_arena.clear();
             self.display_rev = self.display_rev.wrapping_add(1);
+            self.display_bg_rank.clear();
+            self.display_bg_in_ids.clear();
+            self.display_bg_perm.clear();
+            self.entity_tick.invalidate();
         }
         self.over_displays = None;
         self.water_mask = None;
@@ -4630,12 +5218,27 @@ impl BlockEntityRenderer {
             self.names.clear();
             self.named_arena.clear();
             self.named_rev = self.named_rev.wrapping_add(1);
+            self.name_rank_count = 0;
+            self.name_rank_gen = 0;
+            self.name_stable_ids.clear();
         }
         if self.player_cache_arena.len() >= KEPT_PLAYERS {
             self.player_cache_arena.clear();
             self.player_cache_by_id.clear();
             self.player_cache_rev = self.player_cache_rev.wrapping_add(1);
             self.player_tick.invalidate();
+        }
+        if self.cached_item_frames.len() >= 1024 {
+            self.cached_item_frames.clear();
+        }
+        if self.cached_dropped_items.len() >= 1024 {
+            self.cached_dropped_items.clear();
+        }
+        if self.cached_stands.len() >= 512 {
+            self.cached_stands.clear();
+        }
+        if self.entity_shadows.len() >= 1024 {
+            self.entity_shadows.clear();
         }
         self.non_avatar_slice = (0, 0);
         self.shadows.clear();
@@ -4875,12 +5478,14 @@ impl BlockEntityRenderer {
                     // The flag is posed once for its cloth and all that is on it.
                     self.pose_parts(kind, state, flag, wave);
                     let ground = record_colour(DYE_COLOURS[usize::from(dye)]);
+                    let mut pat_place = 0u32;
                     if let Some(base) = usable(base) {
                         if self.banner_base_opaque {
                             self.add_posed(kind, place, SOLID, base, ground);
                         } else {
                             self.add_posed(kind, place, SOLID, cloth, WHITE);
-                            self.add_posed(kind, place, PATTERN, base, ground);
+                            self.add_posed_place(kind, place, PATTERN, pat_place, base, ground);
+                            pat_place += 1;
                         }
                     } else {
                         self.add_posed(kind, place, SOLID, cloth, WHITE);
@@ -4889,7 +5494,8 @@ impl BlockEntityRenderer {
                     for n in 0..self.banner_layers.len() {
                         let (texture, colour) = self.banner_layers[n];
                         if textures.is_ready(texture) {
-                            self.add_posed(kind, place, PATTERN, texture, colour);
+                            self.add_posed_place(kind, place, PATTERN, pat_place, texture, colour);
+                            pat_place += 1;
                         }
                     }
                 }
@@ -5010,6 +5616,7 @@ impl BlockEntityRenderer {
                             place::sign_text(state, hanging, wall, true),
                             place::sign_text(state, hanging, wall, false),
                         ],
+                        sign_slot: std::sync::atomic::AtomicU64::new(0),
                     });
                 }
                 Kind::EnchantingTable => {
@@ -5077,17 +5684,43 @@ impl BlockEntityRenderer {
                             && !look.blended
                         {
                             let start = static_parts.len() as u32;
-                            self.push_cached_resting(
-                                kind,
-                                state,
-                                Model::Skull(Skull::Player),
-                                Pose::Skull(0.0),
-                                skin_layer(&look),
-                                light,
-                                WHITE,
-                                look.body,
-                                &mut static_parts,
-                            );
+                            let kept = if let Some(kept) = self.resting.get(&state) {
+                                kept
+                            } else {
+                                let outer = place::transform(kind, state);
+                                let mut kept = Vec::new();
+                                self.models.draw(
+                                    Model::Skull(Skull::Player),
+                                    Pose::Skull(0.0),
+                                    &mut kept,
+                                );
+                                for p in &mut kept {
+                                    p.transform = outer.then_inner(p.transform);
+                                }
+                                self.resting.entry(state).or_insert(kept)
+                            };
+                            let inner_opaque = (look.opaque_inners & (1u8 << 1)) != 0;
+                            let draw_hat = (look.visible_layers & avatar::part::HAT) != 0;
+                            let base_layer = skin_layer(&look);
+                            for p in kept {
+                                if p.over && !draw_hat {
+                                    continue;
+                                }
+                                let (part_layer, part_place) = if !p.over && inner_opaque {
+                                    (SOLID, 0)
+                                } else {
+                                    (base_layer, u32::from(p.over))
+                                };
+                                static_parts.push(CachedStaticPart {
+                                    batch: (part_layer, part_place, p.first_quad),
+                                    quads: p.quads,
+                                    transform: p.transform,
+                                    light,
+                                    colour: WHITE,
+                                    texture: look.body,
+                                    nearer: is_nearer(kind, part_layer),
+                                });
+                            }
                             static_blocks.push(CachedStaticBlock {
                                 pos,
                                 parts: (start, static_parts.len() as u32),
@@ -5338,13 +5971,19 @@ impl BlockEntityRenderer {
         };
 
         for s in &cached.signs {
-            let Some((away, origin)) = check_visible(s.pos) else {
-                continue;
+            let (away, origin) = if all_visible {
+                let dx = f64::from(s.pos[0]) + 0.5 - camera[0];
+                let dy = f64::from(s.pos[1]) + 0.5 - camera[1];
+                let dz = f64::from(s.pos[2]) + 0.5 - camera[2];
+                (dx * dx + dy * dy + dz * dz, origin_of(s.pos))
+            } else {
+                let Some(v) = check_visible(s.pos) else {
+                    continue;
+                };
+                v
             };
-            self.add_sign_with_transforms(
-                s.pos,
-                s.hanging,
-                s.transforms,
+            self.add_sign_cached(
+                s,
                 column,
                 frame,
                 Placed {
@@ -5438,6 +6077,9 @@ impl BlockEntityRenderer {
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
         };
         let axes = seen.camera.axes();
+        self.name_basis = nametag::basis(axes, self.nametag_style.scale);
+        let name_base_y = self.name_basis.1;
+        let name_scale = self.nametag_style.scale;
         let shadow_picture = self
             .shadow_picture
             .filter(|t| self.show_shadows && textures.is_ready(*t));
@@ -5447,8 +6089,6 @@ impl BlockEntityRenderer {
         // front-to-back for Early-Z rejection of occluded players behind nearer ones.
         // Partition non-avatar entities in the same scan so `gather_entities` skips all
         // avatar records without touching their cache lines again.
-        let mut order = std::mem::take(&mut self.player_order);
-        order.clear();
         let own_idx = frame.entities.len();
         let skins_under_cap = self.skins.is_under_cap();
         let skins_rev = self.skins.revision();
@@ -5467,6 +6107,8 @@ impl BlockEntityRenderer {
         };
         let mut order = std::mem::take(&mut self.player_order);
         order.clear();
+        let mut visible = std::mem::take(&mut self.player_visible);
+        visible.clear();
         let mut player_cache_arena = std::mem::take(&mut self.player_cache_arena);
         let mut player_cache_by_id = std::mem::take(&mut self.player_cache_by_id);
         let mut player_tick = std::mem::take(&mut self.player_tick);
@@ -5490,7 +6132,18 @@ impl BlockEntityRenderer {
             && player_tick.nametag_own == self.nametag_style.own;
         if !tick_hit {
             self.non_avatar_entities.clear();
+            // Save previous `(entity_id, cache_idx)` sequence so tick rebuilds resolve
+            // `cache_idx` in O(1) without 400 `FastMap` hash probes when entity order holds.
+            player_tick.prev_cull.clear();
+            if player_tick.player_cache_rev == self.player_cache_rev {
+                player_tick
+                    .prev_cull
+                    .extend(player_tick.avatars.iter().map(|a| (a.entity_id, a.cache_idx)));
+            }
+            player_tick.cull.clear();
             player_tick.avatars.clear();
+            let mut prev_cursor = 0usize;
+            let prev_len = player_tick.prev_cull.len();
             for (idx, e) in frame.entities.iter().enumerate() {
                 if camera_hidden == Some(e.id) {
                     continue;
@@ -5501,21 +6154,40 @@ impl BlockEntityRenderer {
                     }
                     continue;
                 };
-                let cache_idx = *player_cache_by_id.entry(e.id).or_insert_with(|| {
-                    let slot = player_cache_arena.len() as u32;
-                    player_cache_arena.push(PlayerCacheEntry::default());
-                    slot
-                });
-                let [width, height] = r.size.map(f64::from);
+                let cache_idx = if prev_cursor < prev_len
+                    && player_tick.prev_cull[prev_cursor].0 == e.id
+                {
+                    let ci = player_tick.prev_cull[prev_cursor].1;
+                    prev_cursor += 1;
+                    ci
+                } else {
+                    if prev_cursor < prev_len {
+                        prev_cursor += 1;
+                    }
+                    *player_cache_by_id.entry(e.id).or_insert_with(|| {
+                        let slot = player_cache_arena.len() as u32;
+                        player_cache_arena.push(PlayerCacheEntry::default());
+                        slot
+                    })
+                };
+                let [width, height] = r.size;
                 let reach_base = (width + height + width) / 3.0 * 640.0;
                 let pos_stationary = e.position == e.old_position;
-                let angles_stationary = r.body_rot.0 == r.body_rot.1
+                let rot_base_stationary = r.body_rot.0 == r.body_rot.1
                     && r.head_rot.0 == r.head_rot.1
                     && r.vehicle_body.is_none_or(|(o, n)| o == n)
-                    && r.old_rot.1 == e.x_rot
+                    && r.old_rot.1 == e.x_rot;
+                let angles_stationary = rot_base_stationary
                     && (e.vehicle.is_some()
                         || !r.alive
                         || (r.walk_speed.0 == 0.0 && r.walk_speed.1 == 0.0));
+                use ruthenium_sim::avatar::ArmPose;
+                let can_direct_stand = e.vehicle.is_none()
+                    && r.alive
+                    && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
+                    && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item);
+                let arm_is_item = u8::from(r.right_arm == ArmPose::Item)
+                    | (u8::from(r.left_arm == ArmPose::Item) << 1);
                 let block_pos = [
                     e.position[0].floor() as i32,
                     e.position[1].floor() as i32,
@@ -5538,35 +6210,282 @@ impl BlockEntityRenderer {
                     && r.swing.is_none()
                     && r.using.is_none();
                 let any_worn = !r.spectator && r.worn.iter().any(|s| !s.is_empty());
-                player_tick.avatars.push(TickAvatar {
+                let mut ta_flags = 0u8;
+                if r.on_fire {
+                    ta_flags |= TA_ON_FIRE;
+                }
+                if e.pose == ruthenium_sim::entity::pose::CROUCHING {
+                    ta_flags |= TA_CROUCHING;
+                }
+                if r.spectator {
+                    ta_flags |= TA_SPECTATOR;
+                }
+                if r.left_handed {
+                    ta_flags |= TA_LEFT_HANDED;
+                }
+                if r.right_arm != ruthenium_sim::avatar::ArmPose::Spyglass
+                    && r.left_arm != ruthenium_sim::avatar::ArmPose::Spyglass
+                {
+                    ta_flags |= TA_ARM_DEFAULT;
+                }
+                if e.name.is_some()
+                    && (e.id != frame.player.entity_id || self.nametag_style.own)
+                {
+                    ta_flags |= TA_HAS_NAME;
+                }
+                let avatar_slot = player_tick.avatars.len() as u32;
+                let dx0 = e.position[0] - camera[0];
+                let dy0 = e.position[1] - camera[1];
+                let dz0 = e.position[2] - camera[2];
+                let away_sq = (dx0 * dx0 + dy0 * dy0 + dz0 * dz0) as f32;
+                player_tick.cull.push(TickCull {
                     idx: idx as u32,
-                    cache_idx,
+                    avatar_slot,
+                    entity_id: e.id,
+                    away_sq,
                     reach_base,
+                    half_w: width * 0.5,
+                    height,
                     pos_stationary,
-                    angles_stationary,
+                    pos: e.position,
                     block_pos,
                     sec_key,
+                });
+                let (
+                    name_settled,
+                    name_rev,
+                    name_slot,
+                    name_newest,
+                    name_distance_sq,
+                    name_below_distance_sq,
+                    name_discrete,
+                    name_has_below,
+                    name_solid_len,
+                    name_sheer_len,
+                    name_solid_page,
+                    name_sheer_page,
+                ) = if (ta_flags & TA_HAS_NAME) != 0
+                    && let Some(name) = e.name.as_ref()
+                    && let Some(cn) = player_cache_arena[cache_idx as usize].cached_name.as_ref()
+                    && cn.named_rev == self.named_rev
+                    && cn.offset == name.offset
+                    && Arc::ptr_eq(&cn.text, &name.text)
+                    && self.pages.arrived(cn.newest)
+                {
+                    let d = f64::from(name.distance);
+                    let bd = f64::from(name.below_distance);
+                    (
+                        true,
+                        cn.named_rev,
+                        cn.slot,
+                        cn.newest,
+                        d * d,
+                        bd * bd,
+                        name.discrete,
+                        cn.has_below,
+                        cn.solid_len,
+                        cn.sheer_len,
+                        cn.solid_page,
+                        cn.sheer_page,
+                    )
+                } else {
+                    (
+                        false,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        0.0,
+                        false,
+                        false,
+                        [0; 2],
+                        [0; 2],
+                        [u16::MAX; 2],
+                        [u16::MAX; 2],
+                    )
+                };
+                // Pre-validate `meta_settled` & `pose_settled` right while `r` is hot in L1 on
+                // 20 Hz tick rebuilds so steady/walking mannequins skip the slow Pass 2 path
+                // completely on tick frames (eliminating 20 Hz P99 spikes).
+                let (
+                    meta_settled,
+                    pose_settled,
+                    pre_look,
+                    pre_can_fast_pose,
+                    pre_can_plan,
+                    pre_held_valid,
+                    pre_held_rev_key,
+                ) = {
+                    let entry = &player_cache_arena[cache_idx as usize];
+                    let skin_look = entry.skin.as_ref().and_then(|(cached_skin, rev, look)| {
+                        (skins_under_cap && *rev == skins_rev && Arc::ptr_eq(cached_skin, &r.skin))
+                            .then_some(*look)
+                    });
+                    if let Some(look) = skin_look
+                        && can_fast_pose_base
+                        && !r.invisible
+                        && !look.blended
+                        && e.outline.is_none()
+                        && self.models.player_overlays_direct(look.slim)
+                        && self.models.armour_matches_player(look.slim)
+                        && (!any_worn
+                            || entry.worn.as_ref().is_some_and(|w| {
+                                trims_under_cap
+                                    && w.slim == look.slim
+                                    && w.trims_rev == trims_rev
+                                    && w.assets_rev == held_assets_rev
+                                    && w.glint_active == glint_active
+                                    && !w.custom_head
+                                    && !w.has_wings
+                                    && w.slots[0].matches(&r.worn[0])
+                                    && w.slots[1].matches(&r.worn[1])
+                                    && w.slots[2].matches(&r.worn[2])
+                                    && w.slots[3].matches(&r.worn[3])
+                            }))
+                    {
+                        let mut held_rev_key = [0u64; 2];
+                        let mut held_valid = [false; 2];
+                        let mut all_held_ok = true;
+                        if !r.spectator {
+                            for off_hand in [false, true] {
+                                let h = usize::from(off_hand);
+                                let stack = &r.held[h];
+                                if stack.is_empty() {
+                                    continue;
+                                }
+                                let left = off_hand != r.left_handed;
+                                if let Some(ch) = entry.held[h].as_ref()
+                                    && ch.left == left
+                                    && ch.left_handed == r.left_handed
+                                    && ch.glint_active == glint_active
+                                    && ch.glint_item_ready == glint_item_ready
+                                    && ch.assets_rev == held_assets_rev
+                                    && ch.atlases == atlas_pair
+                                    && ch.local_time.is_none_or(|lt| lt == self.local_time)
+                                    && ch.slot.matches(stack)
+                                    && ch.plan_local.is_some()
+                                {
+                                    held_valid[h] = true;
+                                    held_rev_key[h] = entry.held_rev[h];
+                                } else {
+                                    all_held_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        let worn_rev_key = if any_worn { entry.worn_rev } else { 0 };
+                        let app_key = PlayerAppearanceKey {
+                            body: look.body,
+                            slim: look.slim,
+                            spectator: r.spectator,
+                            parts_mask: r.parts & look.visible_layers,
+                            opaque_inners: look.opaque_inners,
+                            hurt: r.hurt,
+                            worn_rev: worn_rev_key,
+                            held_rev: held_rev_key,
+                        };
+                        let no_extra = all_held_ok
+                            && !r.spectator
+                            && !r.hurt
+                            && e.vehicle.is_none()
+                            && look.cape.is_none()
+                            && entry.appearance_key == Some(app_key);
+                        if no_extra {
+                            let pose_ok = if angles_stationary
+                                && let Some(pose) = entry.pose.as_ref()
+                            {
+                                let (body, y_rot, x_rot, walk_pos, walk_speed) =
+                                    Figure::standing_angles(e, r, 0.0);
+                                let pk = PlayerPoseKey {
+                                    slim: look.slim,
+                                    crouching: e.pose == ruthenium_sim::entity::pose::CROUCHING,
+                                    passenger: false,
+                                    spectator: false,
+                                    left_handed: r.left_handed,
+                                    left_arm: r.left_arm as u8,
+                                    right_arm: r.right_arm as u8,
+                                    scale: r.scale.to_bits(),
+                                    body: body.to_bits(),
+                                    x_rot: x_rot.to_bits(),
+                                    y_rot: y_rot.to_bits(),
+                                    walk_pos: walk_pos.to_bits(),
+                                    walk_speed: walk_speed.to_bits(),
+                                };
+                                pose.key == pk
+                                    && pose.arm_base_turn[0][1] == 0.0
+                                    && pose.arm_base_turn[0][2] == 0.0
+                                    && pose.arm_base_turn[1][1] == 0.0
+                                    && pose.arm_base_turn[1][2] == 0.0
+                            } else {
+                                false
+                            };
+                            let arm_no_yz = pose_ok || can_direct_stand;
+                            if arm_no_yz {
+                                ta_flags |= TA_NO_EXTRA;
+                            }
+                            (
+                                arm_no_yz,
+                                pose_ok,
+                                Some(look),
+                                true,
+                                true,
+                                held_valid,
+                                held_rev_key,
+                            )
+                        } else {
+                            (false, false, None, false, false, [false; 2], [0; 2])
+                        }
+                    } else {
+                        (false, false, None, false, false, [false; 2], [0; 2])
+                    }
+                };
+                player_tick.avatars.push(TickAvatar {
+                    entity_id: e.id,
+                    cache_idx,
+                    age: r.age,
+                    scale: r.scale,
+                    height,
+                    eye_height: r.eye_height,
+                    flags: ta_flags,
+                    arm_is_item,
+                    pos_stationary,
+                    angles_stationary,
+                    can_direct_stand,
+                    body_rot: r.body_rot,
+                    head_rot: r.head_rot,
+                    x_rot_pair: (r.old_rot.1, e.x_rot),
+                    walk_position: r.walk_position,
+                    walk_speed: r.walk_speed,
                     eye_block_stationary,
                     can_fast_pose_base,
                     any_worn,
-                    meta_settled: false,
-                    pose_settled: false,
-                    look: None,
-                    can_fast_pose: false,
-                    can_plan: false,
-                    held_valid: [false; 2],
-                    held_rev_key: [0; 2],
-                    name_settled: false,
-                    name_rev: 0,
-                    name_slot: 0,
-                    name_newest: 0,
-                    name_distance_sq: 0.0,
-                    name_below_distance_sq: 0.0,
-                    name_discrete: false,
-                    name_has_below: false,
-                    name_solid_len: [0; 2],
-                    name_sheer_len: [0; 2],
+                    meta_settled,
+                    pose_settled,
+                    look: pre_look,
+                    can_fast_pose: pre_can_fast_pose,
+                    can_plan: pre_can_plan,
+                    held_valid: pre_held_valid,
+                    held_rev_key: pre_held_rev_key,
+                    name_settled,
+                    name_rev,
+                    name_slot,
+                    name_newest,
+                    name_distance_sq,
+                    name_below_distance_sq,
+                    name_discrete,
+                    name_has_below,
+                    name_solid_len,
+                    name_sheer_len,
+                    name_solid_page,
+                    name_sheer_page,
                 });
+            }
+            // Sort `cull` in-place nearest-first by precomputed `away_sq` so Pass 1 streams
+            // sequentially across L1 cache lines and sub-tick `order` skips sorting.
+            if player_tick.cull.len() > 1 {
+                player_tick
+                    .cull
+                    .sort_unstable_by(|a, b| a.away_sq.total_cmp(&b.away_sq));
             }
             if !frame.frozen {
                 player_tick.entities = Arc::downgrade(&frame.entities);
@@ -5598,31 +6517,32 @@ impl BlockEntityRenderer {
             f64::from(view.block[1]),
             f64::from(view.block[2]),
         ];
-        for (tick_slot, ta) in player_tick.avatars.iter().enumerate() {
-            let idx = ta.idx as usize;
-            let e = &frame.entities[idx];
-            let dx = e.position[0] - camera[0];
-            let dy = e.position[1] - camera[1];
-            let dz = e.position[2] - camera[2];
+        let frozen = frame.frozen;
+        // Pass 1: stream compact `player_tick.cull` sequentially in pre-sorted nearest-first order
+        // (zero `Box<AvatarRecord>` chases, zero indirect gathers).
+        for tc in &player_tick.cull {
+            let tick_slot = tc.avatar_slot;
+            let dx = tc.pos[0] - camera[0];
+            let dy = tc.pos[1] - camera[1];
+            let dz = tc.pos[2] - camera[2];
             let away = dx * dx + dy * dy + dz * dz;
-            let reach = ta.reach_base * scale;
+            let reach = f64::from(tc.reach_base) * scale;
             // (What is not a number is left out too.)
             if away >= reach * reach || away.is_nan() {
                 continue;
             }
-            let e_partial = if frame.frozen && frame.tick_entity_frozen(e.id) {
+            let e_partial = if frozen && frame.tick_entity_frozen(tc.entity_id) {
                 1.0
             } else {
                 partial
             };
-            let here = if ta.pos_stationary {
-                e.position
+            let here = if tc.pos_stationary {
+                tc.pos
             } else {
-                avatar::position(e, e_partial)
+                avatar::position(&frame.entities[tc.idx as usize], e_partial)
             };
-            let r = e.avatar.as_deref().expect("avatar checked");
-            let [width, height] = r.size.map(f64::from);
-            let half_w = width * 0.5;
+            let half_w = f64::from(tc.half_w);
+            let height = f64::from(tc.height);
             let min = [
                 (here[0] - half_w - 0.5 - vb[0]) as f32,
                 (here[1] - 0.5 - vb[1]) as f32,
@@ -5637,17 +6557,25 @@ impl BlockEntityRenderer {
                 continue;
             }
             let sec_shown = match last_shown_sec {
-                Some((k, v)) if k == ta.sec_key => v,
+                Some((k, v)) if k == tc.sec_key => v,
                 _ => {
-                    let v = shown(ta.block_pos);
-                    last_shown_sec = Some((ta.sec_key, v));
+                    let v = shown(tc.block_pos);
+                    last_shown_sec = Some((tc.sec_key, v));
                     v
                 }
             };
             if !sec_shown {
                 continue;
             }
-            order.push((away, idx, e_partial, here, tick_slot as u32));
+            let vis_idx = visible.len() as u32;
+            visible.push(VisiblePlayer {
+                away,
+                idx: tc.idx,
+                partial: e_partial,
+                here,
+                tick_slot,
+            });
+            order.push((away as f32, vis_idx));
         }
         if let Some(e) = &frame.own
             && !frame.camera_hides(e.id)
@@ -5689,20 +6617,83 @@ impl BlockEntityRenderer {
                         _ => shown(block_pos),
                     };
                     if sec_shown {
-                        order.push((away, own_idx, e_partial, here, u32::MAX));
+                        let vis_idx = visible.len() as u32;
+                        visible.push(VisiblePlayer {
+                            away,
+                            idx: own_idx as u32,
+                            partial: e_partial,
+                            here,
+                            tick_slot: u32::MAX,
+                        });
+                        order.push((away as f32, vis_idx));
                     }
                 }
             }
         }
-        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        if order.len() > 1 && !order.windows(2).all(|w| w[0].0 <= w[1].0) {
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
         let mut probes = terrain.probe_cache();
         let terrain_epoch = terrain.epoch();
         let terrain_stamp = terrain.stamp();
         let leg_sc = 0.005_f32.sin_cos();
-        // Memoize `(age_bits, bob_x, bob_z, sx, cx, sz, cz)` and stationary local arm
-        // transforms `(age_bits, slim, crouching) -> (local_r, local_l)` across players.
+        // Memoize `(age_bits, bob_x, bob_z, sx, cx, sz, cz)` and 4-slot local arm transforms
+        // `(local_r, local_l, local_r_z, local_l_z)` indexed by `(slim | (crouching << 1))`
+        // across players (zero slim/wide thrashing, fast `then_y_stand` for both standing & walking).
         let mut last_bob: Option<(u32, f32, f32, f32, f32, f32, f32)> = None;
-        let mut last_local_arms: Option<(u32, bool, bool, Affine, Affine)> = None;
+        type LocalArmEntry = (u32, Affine, Affine, Affine, Affine);
+        let mut last_local_arms: [Option<LocalArmEntry>; 4] = [None; 4];
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct StandingPoseCacheKey {
+            flags: u8, // bit 0: slim, bit 1: crouching, bits 2..=3: arm_is_item
+            scale: u32,
+            body: u32,
+            y_rot: u32,
+            x_rot: u32,
+            walk_pos: u32,
+            walk_speed: u32,
+        }
+        #[derive(Clone, Copy)]
+        struct StandingPoseCacheVal {
+            local_stand: Affine,
+            non_arm_limbs: [Affine; 4],
+            arm_x: [f32; 2],
+        }
+        let mut standing_pose_cache: [(Option<StandingPoseCacheKey>, StandingPoseCacheVal); 8] = [(
+            None,
+            StandingPoseCacheVal {
+                local_stand: Affine::IDENTITY,
+                non_arm_limbs: [Affine::IDENTITY; 4],
+                arm_x: [0.0; 2],
+            },
+        ); 8];
+        let mut standing_pose_cursor = 0usize;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct PosedArmCacheKey {
+            /// Unique linear+Y-offset fingerprint of a standing `local_stand` (`[m00, m02, m11, m13]`).
+            stand_sig: [u32; 4],
+            flags: u8, // bit 0: slim, bit 1: crouching
+            age_bits: u32,
+            r_arm_x: u32,
+            l_arm_x: u32,
+        }
+        #[derive(Clone, Copy)]
+        struct PosedArmCacheVal {
+            r_arm: Affine,
+            l_arm: Affine,
+            held_r: Affine,
+            held_l: Affine,
+        }
+        let mut posed_arm_cache: [(Option<PosedArmCacheKey>, PosedArmCacheVal); 8] = [(
+            None,
+            PosedArmCacheVal {
+                r_arm: Affine::IDENTITY,
+                l_arm: Affine::IDENTITY,
+                held_r: Affine::IDENTITY,
+                held_l: Affine::IDENTITY,
+            },
+        ); 8];
+        let mut posed_arm_cursor = 0usize;
         let plan_usable = self.player_plan.valid
             && !self.player_plan.players.is_empty()
             && self.player_plan.skins_rev == skins_rev
@@ -5718,8 +6709,455 @@ impl BlockEntityRenderer {
         if !plan_usable {
             self.instances.reserve(order.len() * 4);
         }
+        let mut max_plan_away_sq = 0.0f64;
+        let mut max_plan_scale = 0.0f32;
         let stride = self.player_plan.player_stride;
-        for &(away, idx, partial, here, tick_slot) in &order {
+        for &(_, vis_idx) in &order {
+            let VisiblePlayer {
+                away,
+                idx,
+                partial,
+                here,
+                tick_slot,
+            } = visible[vis_idx as usize];
+            // Ultra-fast settled sub-tick path: skips `frame.entities[idx]` and `Box<AvatarRecord>`
+            // heap dereferences completely across ALL standing, turning, and walking settled
+            // players (with or without held items) in `crowd`!
+            if tick_slot != u32::MAX && plan_ok {
+                let ta = &player_tick.avatars[tick_slot as usize];
+                let has_name = (ta.flags & TA_HAS_NAME) != 0;
+                if ta.meta_settled
+                    && (ta.pose_settled || ta.can_direct_stand)
+                    && ta.can_fast_pose
+                    && ta.can_plan
+                    && (ta.flags & (TA_NO_EXTRA | TA_ARM_DEFAULT | TA_SPECTATOR))
+                        == (TA_NO_EXTRA | TA_ARM_DEFAULT)
+                    && (!has_name
+                        || (ta.name_settled
+                            && ta.name_rev == self.named_rev
+                            && self.pages.arrived(ta.name_newest)))
+                {
+                    let entry = &mut player_cache_arena[ta.cache_idx as usize];
+                    let matched_slot = if entry.plan_slot.0 == self.player_plan.plan_gen {
+                        Some(entry.plan_slot.1)
+                    } else if let Some(&s) = self.player_plan.player_slots.get(&ta.entity_id) {
+                        entry.plan_slot = (self.player_plan.plan_gen, s);
+                        Some(s)
+                    } else {
+                        None
+                    }
+                    .filter(|&s| {
+                        self.player_plan
+                            .players
+                            .get(s as usize)
+                            .is_some_and(|&(pid, rev)| {
+                                pid == ta.entity_id && rev == entry.appearance_rev
+                            })
+                    });
+                    let look = ta.look.expect("settled");
+                    let crouching = (ta.flags & TA_CROUCHING) != 0;
+                    let direct_pose = if matched_slot.is_some() {
+                        if ta.pose_settled {
+                            entry.pose.as_ref().map(|p| {
+                                (
+                                    p.local_stand,
+                                    p.non_arm_limbs,
+                                    [p.arm_base_turn[0][0], p.arm_base_turn[1][0]],
+                                    true,
+                                )
+                            })
+                        } else {
+                            let body = ruthenium_javamath::mth::rot_lerp(
+                                partial,
+                                ta.body_rot.0,
+                                ta.body_rot.1,
+                            );
+                            let head_rot = ruthenium_javamath::mth::rot_lerp(
+                                partial,
+                                ta.head_rot.0,
+                                ta.head_rot.1,
+                            );
+                            let y_rot = ruthenium_javamath::mth::wrap_degrees(head_rot - body);
+                            let x_rot = ruthenium_javamath::mth::lerp(
+                                partial,
+                                ta.x_rot_pair.0,
+                                ta.x_rot_pair.1,
+                            );
+                            let walk_pos = ta.walk_position - ta.walk_speed.1 * (1.0 - partial);
+                            let walk_speed = ruthenium_javamath::mth::lerp(
+                                partial,
+                                ta.walk_speed.0,
+                                ta.walk_speed.1,
+                            )
+                            .min(1.0);
+                            let sp_key = StandingPoseCacheKey {
+                                flags: u8::from(look.slim)
+                                    | (u8::from(crouching) << 1)
+                                    | (ta.arm_is_item << 2),
+                                scale: ta.scale.to_bits(),
+                                body: body.to_bits(),
+                                y_rot: y_rot.to_bits(),
+                                x_rot: x_rot.to_bits(),
+                                walk_pos: walk_pos.to_bits(),
+                                walk_speed: walk_speed.to_bits(),
+                            };
+                            let mut hit = None;
+                            for &(k, v) in &standing_pose_cache {
+                                if k == Some(sp_key) {
+                                    hit = Some(v);
+                                    break;
+                                }
+                            }
+                            let val = match hit {
+                                Some(v) => Some(v),
+                                None => self
+                                    .models
+                                    .pose_standing_direct(
+                                        look.slim,
+                                        crouching,
+                                        ta.arm_is_item,
+                                        ta.scale,
+                                        body,
+                                        y_rot,
+                                        x_rot,
+                                        walk_pos,
+                                        walk_speed,
+                                        leg_sc,
+                                    )
+                                    .map(|(local_stand, non_arm_limbs, arm_x)| {
+                                        let v = StandingPoseCacheVal {
+                                            local_stand,
+                                            non_arm_limbs,
+                                            arm_x,
+                                        };
+                                        standing_pose_cache[standing_pose_cursor] =
+                                            (Some(sp_key), v);
+                                        standing_pose_cursor = (standing_pose_cursor + 1) & 7;
+                                        v
+                                    }),
+                            };
+                            val.map(|v| (v.local_stand, v.non_arm_limbs, v.arm_x, false))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(slot_u32) = matched_slot
+                        && let Some((local_stand, non_arm_limbs, [r_arm_x, l_arm_x], is_static_pose)) =
+                            direct_pose
+                    {
+                        let slot = slot_u32 as usize;
+                        self.outline_from(None);
+                        let eye_block = if ta.pos_stationary {
+                            ta.eye_block_stationary
+                        } else {
+                            [
+                                here[0].floor() as i32,
+                                (here[1] + f64::from(ta.eye_height)).floor() as i32,
+                                here[2].floor() as i32,
+                            ]
+                        };
+                        let light_pair = match entry.light_cache {
+                            Some((ep, st, blk, lv))
+                                if ep == terrain_epoch
+                                    && st == terrain_stamp
+                                    && blk == eye_block =>
+                            {
+                                lv
+                            }
+                            _ => {
+                                let lv = probes
+                                    .probe(eye_block)
+                                    .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                                entry.light_cache = Some((
+                                    terrain_epoch,
+                                    terrain_stamp,
+                                    eye_block,
+                                    lv,
+                                ));
+                                lv
+                            }
+                        };
+                        let levels = (
+                            if (ta.flags & TA_ON_FIRE) != 0 {
+                                15
+                            } else {
+                                light_pair.0
+                            },
+                            light_pair.1,
+                        );
+                        let light = record_light(levels.0, levels.1);
+                        let from = [
+                            (here[0] - camera[0]) as f32,
+                            (here[1] - camera[1]) as f32,
+                            (here[2] - camera[2]) as f32,
+                        ];
+                        plan_eligible_count += 1;
+                        plan_matched += 1;
+                        max_plan_away_sq = max_plan_away_sq.max(away);
+                        max_plan_scale = max_plan_scale.max(ta.scale);
+                        if self.player_plan.raw_lights[slot] != light {
+                            self.player_plan.raw_lights[slot] = light;
+                            self.player_plan.raw_lights_dirty = true;
+                        }
+                        if is_static_pose {
+                            let stamp = (from.map(f32::to_bits), entry.pose_rev);
+                            if self.player_plan.limb_stamps[slot] != stamp {
+                                self.player_plan.limb_stamps[slot] = stamp;
+                                self.player_plan.non_arm_dirty = true;
+                                self.player_plan.limbs[slot] =
+                                    add_world_translation(non_arm_limbs[0], from);
+                                self.player_plan.limbs[stride + slot] =
+                                    add_world_translation(non_arm_limbs[1], from);
+                                self.player_plan.limbs[4 * stride + slot] =
+                                    add_world_translation(non_arm_limbs[2], from);
+                                self.player_plan.limbs[5 * stride + slot] =
+                                    add_world_translation(non_arm_limbs[3], from);
+                            }
+                        } else {
+                            self.player_plan.limb_stamps[slot] = ([u32::MAX; 3], 0);
+                            self.player_plan.non_arm_dirty = true;
+                            self.player_plan.limbs[slot] =
+                                add_world_translation(non_arm_limbs[0], from);
+                            self.player_plan.limbs[stride + slot] =
+                                add_world_translation(non_arm_limbs[1], from);
+                            self.player_plan.limbs[4 * stride + slot] =
+                                add_world_translation(non_arm_limbs[2], from);
+                            self.player_plan.limbs[5 * stride + slot] =
+                                add_world_translation(non_arm_limbs[3], from);
+                        }
+                        let age = ta.age as f32 + partial;
+                        let age_bits = age.to_bits();
+                        let pa_key = PosedArmCacheKey {
+                            stand_sig: [
+                                local_stand.0[0][0].to_bits(),
+                                local_stand.0[0][2].to_bits(),
+                                local_stand.0[1][1].to_bits(),
+                                local_stand.0[1][3].to_bits(),
+                            ],
+                            flags: u8::from(look.slim) | (u8::from(crouching) << 1),
+                            age_bits,
+                            r_arm_x: r_arm_x.to_bits(),
+                            l_arm_x: l_arm_x.to_bits(),
+                        };
+                        let mut pa_hit = None;
+                        for &(k, v) in &posed_arm_cache {
+                            if k == Some(pa_key) {
+                                pa_hit = Some(v);
+                                break;
+                            }
+                        }
+                        let pa = match pa_hit {
+                            Some(v) => v,
+                            None => {
+                                let (bob_x, _, sx, cx, sz, cz) = match last_bob {
+                                    Some((b, bx, bz, sx, cx, sz, cz)) if b == age_bits => {
+                                        (bx, bz, sx, cx, sz, cz)
+                                    }
+                                    _ => {
+                                        let (bx, bz) = avatar::Limbs::arm_bob(age);
+                                        let (sx, cx) = bx.sin_cos();
+                                        let (sz, cz) = bz.sin_cos();
+                                        last_bob = Some((age_bits, bx, bz, sx, cx, sz, cz));
+                                        (bx, bz, sx, cx, sz, cz)
+                                    }
+                                };
+                                let arm_slot =
+                                    usize::from(look.slim) | (usize::from(crouching) << 1);
+                                let arm_add_y = if crouching { 3.2 } else { 0.0 };
+                                let (local_r, local_l, local_r_z, local_l_z) =
+                                    match last_local_arms[arm_slot] {
+                                        Some((ab, lr, ll, lrz, llz)) if ab == age_bits => {
+                                            (lr, ll, lrz, llz)
+                                        }
+                                        _ => {
+                                            let arm_rest = self.models.player_arm_rest(look.slim);
+                                            let lrz = Affine::IDENTITY
+                                                .translate([
+                                                    arm_rest[0][0] / 16.0,
+                                                    (arm_rest[0][1] + arm_add_y) / 16.0,
+                                                    arm_rest[0][2] / 16.0,
+                                                ])
+                                                .rotate_z_sc(sz, cz);
+                                            let lr = lrz.rotate_x_sc(sx, cx);
+                                            let llz = Affine::IDENTITY
+                                                .translate([
+                                                    arm_rest[1][0] / 16.0,
+                                                    (arm_rest[1][1] + arm_add_y) / 16.0,
+                                                    arm_rest[1][2] / 16.0,
+                                                ])
+                                                .rotate_z_sc(-sz, cz);
+                                            let ll = llz.rotate_x_sc(-sx, cx);
+                                            last_local_arms[arm_slot] =
+                                                Some((age_bits, lr, ll, lrz, llz));
+                                            (lr, ll, lrz, llz)
+                                        }
+                                    };
+                                let lr_world = if r_arm_x == 0.0 {
+                                    local_stand.then_y_stand(local_r)
+                                } else {
+                                    local_stand.then_y_stand(local_r_z.rotate_x(r_arm_x + bob_x))
+                                };
+                                let ll_world = if l_arm_x == 0.0 {
+                                    local_stand.then_y_stand(local_l)
+                                } else {
+                                    local_stand.then_y_stand(local_l_z.rotate_x(l_arm_x - bob_x))
+                                };
+                                let held_r =
+                                    held_arm_world(local_stand, lr_world, look.slim, false);
+                                let held_l =
+                                    held_arm_world(local_stand, ll_world, look.slim, true);
+                                let v = PosedArmCacheVal {
+                                    r_arm: lr_world,
+                                    l_arm: ll_world,
+                                    held_r,
+                                    held_l,
+                                };
+                                posed_arm_cache[posed_arm_cursor] = (Some(pa_key), v);
+                                posed_arm_cursor = (posed_arm_cursor + 1) & 7;
+                                v
+                            }
+                        };
+                        self.player_plan.limbs[2 * stride + slot] =
+                            add_world_translation(pa.r_arm, from);
+                        self.player_plan.limbs[3 * stride + slot] =
+                            add_world_translation(pa.l_arm, from);
+                        let held_slots = self.player_plan.held_limb_slots[slot];
+                        if held_slots[0] != u32::MAX || held_slots[1] != u32::MAX {
+                            let left_handed = (ta.flags & TA_LEFT_HANDED) != 0;
+                            for off_hand in [false, true] {
+                                let h = usize::from(off_hand);
+                                let hl = held_slots[h];
+                                if hl != u32::MAX
+                                    && let Some(ch) = entry.held[h].as_ref()
+                                    && let Some(local) = ch.plan_local
+                                {
+                                    let left = off_hand != left_handed;
+                                    let held_base = if left { pa.held_l } else { pa.held_r };
+                                    self.player_plan.limbs[hl as usize] =
+                                        add_world_translation(held_base.then_inner(local), from);
+                                    self.active_block_animated |= ch.block_animated;
+                                }
+                            }
+                        }
+                        self.stats.players += 1;
+                        if shadow_picture.is_some() && away < 256.0 {
+                            let radius = PLAYER_SHADOW * ta.scale;
+                            let power = shadow::power(away, SHADOW_STRENGTH);
+                            let ambient = frame.environment.ambient_light;
+                            let pos_bits = here.map(f64::to_bits);
+                            let radius_bits = radius.to_bits();
+                            let power_bits = power.to_bits();
+                            let ambient_bits = ambient.to_bits();
+                            let cached_hit = entry.shadow_cache.as_ref().is_some_and(|sc| {
+                                sc.terrain_epoch == terrain_epoch
+                                    && sc.terrain_stamp == terrain_stamp
+                                    && sc.sky_darken == seen.sky_darken
+                                    && sc.pos_bits == pos_bits
+                                    && sc.radius_bits == radius_bits
+                                    && sc.power_bits == power_bits
+                                    && sc.ambient_bits == ambient_bits
+                            });
+                            let pieces: &[Piece] = if cached_hit {
+                                &entry.shadow_cache.as_ref().expect("checked").pieces
+                            } else {
+                                let ground = |pos: [i32; 3]| {
+                                    let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
+                                    let bounds = table.shadow_ground(u32::from(below.block))?;
+                                    let over = probes.probe(pos)?;
+                                    let sky = i32::from(over.sky_light) - seen.sky_darken;
+                                    Some(Ground {
+                                        bounds,
+                                        light: sky.max(i32::from(over.block_light)),
+                                    })
+                                };
+                                self.pieces.clear();
+                                shadow::pieces(
+                                    here,
+                                    radius,
+                                    power,
+                                    ambient,
+                                    ground,
+                                    &mut self.pieces,
+                                );
+                                let sc = entry.shadow_cache.get_or_insert_with(Default::default);
+                                sc.terrain_epoch = terrain_epoch;
+                                sc.terrain_stamp = terrain_stamp;
+                                sc.sky_darken = seen.sky_darken;
+                                sc.pos_bits = pos_bits;
+                                sc.radius_bits = radius_bits;
+                                sc.power_bits = power_bits;
+                                sc.ambient_bits = ambient_bits;
+                                sc.pieces.clear();
+                                sc.pieces.extend_from_slice(&self.pieces);
+                                &sc.pieces
+                            };
+                            let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
+                            self.stats.overflowed += pieces.len().saturating_sub(room) as u64;
+                            let clamped_radius = radius.min(32.0);
+                            self.shadows.extend(pieces.iter().take(room).map(|&piece| {
+                                ShadowRun {
+                                    origin: from,
+                                    radius: clamped_radius,
+                                    piece,
+                                }
+                            }));
+                        }
+                        if has_name
+                            && away < ta.name_distance_sq
+                            && (!ta.name_discrete
+                                || away
+                                    < nametag::DISCRETE_DISTANCE * nametag::DISCRETE_DISTANCE)
+                        {
+                            let mut top = from;
+                            top[1] += ta.height;
+                            if crouching {
+                                top[1] += ta.scale * -2.0 / 16.0;
+                            }
+                            let below = ta.name_has_below && away < ta.name_below_distance_sq;
+                            let lift0 = if below { nametag::LINE } else { 0.0 };
+                            let flags = if ta.name_discrete {
+                                NameRun::DISCRETE
+                            } else {
+                                0
+                            };
+                            self.name_runs.push(NameRun {
+                                id: ta.entity_id,
+                                slot: ta.name_slot,
+                                origin: [
+                                    top[0],
+                                    top[1] + name_base_y + lift0 * name_scale,
+                                    top[2],
+                                ],
+                                away: away as f32,
+                                solid_len: ta.name_solid_len[0],
+                                sheer_len: ta.name_sheer_len[0],
+                                solid_page: ta.name_solid_page[0],
+                                sheer_page: ta.name_sheer_page[0],
+                                line: 0,
+                                light: levels,
+                                flags,
+                            });
+                            if below {
+                                self.name_runs.push(NameRun {
+                                    id: ta.entity_id,
+                                    slot: ta.name_slot,
+                                    origin: [top[0], top[1] + name_base_y, top[2]],
+                                    away: away as f32,
+                                    solid_len: ta.name_solid_len[1],
+                                    sheer_len: ta.name_sheer_len[1],
+                                    solid_page: ta.name_solid_page[1],
+                                    sheer_page: ta.name_sheer_page[1],
+                                    line: 1,
+                                    light: levels,
+                                    flags,
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            let idx = idx as usize;
             let e = if idx < own_idx {
                 &frame.entities[idx]
             } else {
@@ -5836,31 +7274,83 @@ impl BlockEntityRenderer {
                         walk_speed: walk_speed.to_bits(),
                     };
                     if entry.pose.as_ref().is_none_or(|p| p.key != pose_key) {
-                        let (local_stand, limbs) = Figure::build_standing_unbobbed(
-                            e, r, body, y_rot, x_rot, walk_pos, walk_speed,
-                        );
-                        let non_arm_limbs = self.models.pose_player_non_arm_limbs(
-                            look.slim,
-                            local_stand,
-                            leg_sc,
-                            |limb, m| limbs.place_limb(limb, m),
-                        );
-                        let armour_non_arm_limbs = non_arm_limbs.map(|mut t| {
-                            for row in &mut t.0 {
-                                *row = row.map(|c| c * TOWARDS_CAMERA);
+                        use ruthenium_sim::avatar::ArmPose;
+                        let walk_only_updated = if let Some(pose) = entry.pose.as_mut()
+                            && !pose_key.passenger
+                            && matches!(r.left_arm, ArmPose::Empty | ArmPose::Item)
+                            && matches!(r.right_arm, ArmPose::Empty | ArmPose::Item)
+                            && pose.key.slim == pose_key.slim
+                            && pose.key.crouching == pose_key.crouching
+                            && pose.key.passenger == pose_key.passenger
+                            && pose.key.spectator == pose_key.spectator
+                            && pose.key.left_handed == pose_key.left_handed
+                            && pose.key.left_arm == pose_key.left_arm
+                            && pose.key.right_arm == pose_key.right_arm
+                            && pose.key.scale == pose_key.scale
+                            && pose.key.body == pose_key.body
+                            && pose.key.x_rot == pose_key.x_rot
+                            && pose.key.y_rot == pose_key.y_rot
+                            && let Some(leg_base) = pose.leg_base
+                        {
+                            let stride = walk_pos * 0.6662;
+                            let c0 = ruthenium_javamath::mth::cos(f64::from(stride));
+                            let c1 = ruthenium_javamath::mth::cos(f64::from(
+                                stride + std::f32::consts::PI,
+                            ));
+                            let r_leg_x = c0 * 1.4 * walk_speed;
+                            let l_leg_x = c1 * 1.4 * walk_speed;
+                            let mut r_arm_x = c1 * 2.0 * walk_speed * 0.5;
+                            let mut l_arm_x = c0 * 2.0 * walk_speed * 0.5;
+                            if r.right_arm == ArmPose::Item {
+                                r_arm_x = r_arm_x * 0.5 - 0.314_159_27;
                             }
-                            t
-                        });
-                        self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
-                        entry.pose_rev = self.player_rev_gen;
-                        entry.pose = Some(CachedPlayerPose {
-                            key: pose_key,
-                            local_stand,
-                            non_arm_limbs,
-                            armour_non_arm_limbs,
-                            arm_base_turn: limbs.arm_base_turns(),
-                            arm_add_y: if crouching { 3.2 } else { 0.0 },
-                        });
+                            if r.left_arm == ArmPose::Item {
+                                l_arm_x = l_arm_x * 0.5 - 0.314_159_27;
+                            }
+                            if crouching {
+                                r_arm_x += 0.4;
+                                l_arm_x += 0.4;
+                            }
+                            pose.key.walk_pos = pose_key.walk_pos;
+                            pose.key.walk_speed = pose_key.walk_speed;
+                            pose.non_arm_limbs[2] = if r_leg_x != 0.0 {
+                                leg_base[0].rotate_x(r_leg_x)
+                            } else {
+                                leg_base[0]
+                            };
+                            pose.non_arm_limbs[3] = if l_leg_x != 0.0 {
+                                leg_base[1].rotate_x(l_leg_x)
+                            } else {
+                                leg_base[1]
+                            };
+                            pose.arm_base_turn = [[r_arm_x, 0.0, 0.0], [l_arm_x, 0.0, 0.0]];
+                            self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
+                            entry.pose_rev = self.player_rev_gen;
+                            true
+                        } else {
+                            false
+                        };
+                        if !walk_only_updated {
+                            let (local_stand, limbs) = Figure::build_standing_unbobbed(
+                                e, r, body, y_rot, x_rot, walk_pos, walk_speed,
+                            );
+                            let (non_arm_limbs, leg_base) = self.models.pose_player_non_arm_limbs(
+                                look.slim,
+                                local_stand,
+                                leg_sc,
+                                |limb, m| limbs.place_limb(limb, m),
+                            );
+                            self.player_rev_gen = self.player_rev_gen.wrapping_add(1);
+                            entry.pose_rev = self.player_rev_gen;
+                            entry.pose = Some(CachedPlayerPose {
+                                key: pose_key,
+                                local_stand,
+                                non_arm_limbs,
+                                leg_base,
+                                arm_base_turn: limbs.arm_base_turns(),
+                                arm_add_y: if crouching { 3.2 } else { 0.0 },
+                            });
+                        }
                     }
                     if let Some(ta) = ta_opt
                         && ta.angles_stationary
@@ -5983,7 +7473,23 @@ impl BlockEntityRenderer {
                             entry.appearance_rev = self.player_rev_gen;
                         }
                         if tick_slot != u32::MAX && all_held_resolved {
+                            let no_extra = !r.spectator
+                                && (!any_worn
+                                    || entry
+                                        .worn
+                                        .as_ref()
+                                        .is_some_and(|w| !w.custom_head && !w.has_wings))
+                                && (0..2).all(|h| r.held[h].is_empty() || held_rev_key[h] != 0)
+                                && cached_pose.arm_base_turn[0][1] == 0.0
+                                && cached_pose.arm_base_turn[0][2] == 0.0
+                                && cached_pose.arm_base_turn[1][1] == 0.0
+                                && cached_pose.arm_base_turn[1][2] == 0.0;
                             let ta = &mut player_tick.avatars[tick_slot as usize];
+                            if no_extra {
+                                ta.flags |= TA_NO_EXTRA;
+                            } else {
+                                ta.flags &= !TA_NO_EXTRA;
+                            }
                             ta.look = Some(look);
                             ta.can_fast_pose = true;
                             ta.can_plan = true;
@@ -5994,9 +7500,8 @@ impl BlockEntityRenderer {
                         (held_rev_key, held_valid)
                     };
                     plan_eligible_count += 1;
-                    self.player_plan_max_dist = self
-                        .player_plan_max_dist
-                        .max((away as f32).sqrt() + 4.0 * r.scale);
+                    max_plan_away_sq = max_plan_away_sq.max(away);
+                    max_plan_scale = max_plan_scale.max(r.scale);
                     let world_stand = add_world_translation(cached_pose.local_stand, from);
                     let arm_rest = self.models.player_arm_rest(look.slim);
                     let (r_arm, l_arm) = if !r.spectator {
@@ -6004,30 +7509,27 @@ impl BlockEntityRenderer {
                             || cached_pose.arm_base_turn[1] == [0.0; 3]
                         {
                             let (_, _, sx, cx, sz, cz) = bob;
-                            let pair = match last_local_arms {
-                                Some((ab, sl, cr, lr, ll))
-                                    if ab == age_bits && sl == look.slim && cr == crouching =>
-                                {
-                                    (lr, ll)
-                                }
+                            let arm_slot = usize::from(look.slim) | (usize::from(crouching) << 1);
+                            let pair = match last_local_arms[arm_slot] {
+                                Some((ab, lr, ll, _, _)) if ab == age_bits => (lr, ll),
                                 _ => {
-                                    let lr = Affine::IDENTITY
+                                    let lrz = Affine::IDENTITY
                                         .translate([
                                             arm_rest[0][0] / 16.0,
                                             (arm_rest[0][1] + cached_pose.arm_add_y) / 16.0,
                                             arm_rest[0][2] / 16.0,
                                         ])
-                                        .rotate_z_sc(sz, cz)
-                                        .rotate_x_sc(sx, cx);
-                                    let ll = Affine::IDENTITY
+                                        .rotate_z_sc(sz, cz);
+                                    let lr = lrz.rotate_x_sc(sx, cx);
+                                    let llz = Affine::IDENTITY
                                         .translate([
                                             arm_rest[1][0] / 16.0,
                                             (arm_rest[1][1] + cached_pose.arm_add_y) / 16.0,
                                             arm_rest[1][2] / 16.0,
                                         ])
-                                        .rotate_z_sc(-sz, cz)
-                                        .rotate_x_sc(-sx, cx);
-                                    last_local_arms = Some((age_bits, look.slim, crouching, lr, ll));
+                                        .rotate_z_sc(-sz, cz);
+                                    let ll = llz.rotate_x_sc(-sx, cx);
+                                    last_local_arms[arm_slot] = Some((age_bits, lr, ll, lrz, llz));
                                     (lr, ll)
                                 }
                             };
@@ -6071,6 +7573,7 @@ impl BlockEntityRenderer {
                         let stamp = (from_bits, entry.pose_rev);
                         if self.player_plan.limb_stamps[slot] != stamp {
                             self.player_plan.limb_stamps[slot] = stamp;
+                            self.player_plan.non_arm_dirty = true;
                             self.player_plan.limbs[slot] =
                                 add_world_translation(cached_pose.non_arm_limbs[0], from);
                             if !r.spectator {
@@ -6080,50 +7583,23 @@ impl BlockEntityRenderer {
                                     add_world_translation(cached_pose.non_arm_limbs[2], from);
                                 self.player_plan.limbs[5 * stride + slot] =
                                     add_world_translation(cached_pose.non_arm_limbs[3], from);
-                                if any_worn {
-                                    let from_near = from.map(|c| c * TOWARDS_CAMERA);
-                                    self.player_plan.limbs[6 * stride + slot] =
-                                        add_world_translation(
-                                            cached_pose.armour_non_arm_limbs[0],
-                                            from_near,
-                                        );
-                                    self.player_plan.limbs[7 * stride + slot] =
-                                        add_world_translation(
-                                            cached_pose.armour_non_arm_limbs[1],
-                                            from_near,
-                                        );
-                                    self.player_plan.limbs[10 * stride + slot] =
-                                        add_world_translation(
-                                            cached_pose.armour_non_arm_limbs[2],
-                                            from_near,
-                                        );
-                                    self.player_plan.limbs[11 * stride + slot] =
-                                        add_world_translation(
-                                            cached_pose.armour_non_arm_limbs[3],
-                                            from_near,
-                                        );
-                                }
                             }
                         }
                         if !r.spectator {
                             self.player_plan.limbs[2 * stride + slot] = r_arm;
                             self.player_plan.limbs[3 * stride + slot] = l_arm;
-                            if !r.worn[1].is_empty() {
-                                self.player_plan.limbs[8 * stride + slot] =
-                                    scale_towards_camera(r_arm);
-                                self.player_plan.limbs[9 * stride + slot] =
-                                    scale_towards_camera(l_arm);
-                            }
+                            let held_slots = self.player_plan.held_limb_slots[slot];
                             for off_hand in [false, true] {
                                 let h = usize::from(off_hand);
-                                if held_rev_key[h] != 0
+                                let hl = held_slots[h];
+                                if hl != u32::MAX
                                     && let Some(ch) = entry.held[h].as_ref()
                                     && let Some(local) = ch.plan_local
                                 {
                                     let left = off_hand != r.left_handed;
                                     let arm = if left { l_arm } else { r_arm };
                                     let world_arm = held_arm_world(world_stand, arm, look.slim, left);
-                                    self.player_plan.limbs[(12 + h) * stride + slot] =
+                                    self.player_plan.limbs[hl as usize] =
                                         world_arm.then_inner(local);
                                     self.active_block_animated |= ch.block_animated;
                                 }
@@ -6226,31 +7702,59 @@ impl BlockEntityRenderer {
             // The invisible cast none, whoever sees them. Shadows vanish at 16 blocks (256 sq).
             if shadow_picture.is_some() && !r.invisible && away < 256.0 {
                 let radius = PLAYER_SHADOW * r.scale;
-                let ground = |pos: [i32; 3]| {
-                    let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
-                    let bounds = table.shadow_ground(u32::from(below.block))?;
-                    let over = probes.probe(pos)?;
-                    let sky = i32::from(over.sky_light) - seen.sky_darken;
-                    Some(Ground {
-                        bounds,
-                        light: sky.max(i32::from(over.block_light)),
-                    })
+                let power = shadow::power(away, SHADOW_STRENGTH);
+                let ambient = frame.environment.ambient_light;
+                let pos_bits = here.map(f64::to_bits);
+                let radius_bits = radius.to_bits();
+                let power_bits = power.to_bits();
+                let ambient_bits = ambient.to_bits();
+                let cached_hit = entry.shadow_cache.as_ref().is_some_and(|sc| {
+                    sc.terrain_epoch == terrain_epoch
+                        && sc.terrain_stamp == terrain_stamp
+                        && sc.sky_darken == seen.sky_darken
+                        && sc.pos_bits == pos_bits
+                        && sc.radius_bits == radius_bits
+                        && sc.power_bits == power_bits
+                        && sc.ambient_bits == ambient_bits
+                });
+                let pieces: &[Piece] = if cached_hit {
+                    &entry.shadow_cache.as_ref().expect("checked").pieces
+                } else {
+                    let ground = |pos: [i32; 3]| {
+                        let below = probes.probe([pos[0], pos[1] - 1, pos[2]])?;
+                        let bounds = table.shadow_ground(u32::from(below.block))?;
+                        let over = probes.probe(pos)?;
+                        let sky = i32::from(over.sky_light) - seen.sky_darken;
+                        Some(Ground {
+                            bounds,
+                            light: sky.max(i32::from(over.block_light)),
+                        })
+                    };
+                    self.pieces.clear();
+                    shadow::pieces(here, radius, power, ambient, ground, &mut self.pieces);
+                    if ta_opt.as_ref().is_some_and(|ta| ta.pos_stationary) {
+                        let sc = entry.shadow_cache.get_or_insert_with(Default::default);
+                        sc.terrain_epoch = terrain_epoch;
+                        sc.terrain_stamp = terrain_stamp;
+                        sc.sky_darken = seen.sky_darken;
+                        sc.pos_bits = pos_bits;
+                        sc.radius_bits = radius_bits;
+                        sc.power_bits = power_bits;
+                        sc.ambient_bits = ambient_bits;
+                        sc.pieces.clear();
+                        sc.pieces.extend_from_slice(&self.pieces);
+                        &sc.pieces
+                    } else {
+                        &self.pieces
+                    }
                 };
-                self.pieces.clear();
-                shadow::pieces(
-                    here,
-                    radius,
-                    shadow::power(away, SHADOW_STRENGTH),
-                    frame.environment.ambient_light,
-                    ground,
-                    &mut self.pieces,
-                );
                 let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
-                self.stats.overflowed += self.pieces.len().saturating_sub(room) as u64;
+                self.stats.overflowed += pieces.len().saturating_sub(room) as u64;
+                let clamped_radius = radius.min(32.0);
                 self.shadows
-                    .extend(self.pieces.iter().take(room).map(|&piece| ShadowRun {
+                    .extend(pieces.iter().take(room).map(|&piece| ShadowRun {
                         origin: from,
-                        radius: radius.min(32.0),
+                        radius: clamped_radius,
                         piece,
                     }));
             }
@@ -6264,8 +7768,31 @@ impl BlockEntityRenderer {
                 if crouching {
                     top[1] += r.scale * -2.0 / 16.0;
                 }
-                let emitted_fast = if tick_slot != u32::MAX {
-                    let ta = &player_tick.avatars[tick_slot as usize];
+                let mut emitted_fast = false;
+                if tick_slot != u32::MAX {
+                    let ta = &mut player_tick.avatars[tick_slot as usize];
+                    if !ta.name_settled
+                        && let Some(cn) = entry.cached_name.as_ref()
+                        && cn.named_rev == self.named_rev
+                        && cn.offset == name.offset
+                        && Arc::ptr_eq(&cn.text, &name.text)
+                        && self.pages.arrived(cn.newest)
+                    {
+                        ta.name_settled = true;
+                        ta.name_rev = cn.named_rev;
+                        ta.name_slot = cn.slot;
+                        ta.name_newest = cn.newest;
+                        let d = f64::from(name.distance);
+                        ta.name_distance_sq = d * d;
+                        let bd = f64::from(name.below_distance);
+                        ta.name_below_distance_sq = bd * bd;
+                        ta.name_discrete = name.discrete;
+                        ta.name_has_below = cn.has_below;
+                        ta.name_solid_len = cn.solid_len;
+                        ta.name_sheer_len = cn.sheer_len;
+                        ta.name_solid_page = cn.solid_page;
+                        ta.name_sheer_page = cn.sheer_page;
+                    }
                     if ta.name_settled
                         && ta.name_rev == self.named_rev
                         && self.pages.arrived(ta.name_newest)
@@ -6276,48 +7803,43 @@ impl BlockEntityRenderer {
                         {
                             let below = ta.name_has_below && away < ta.name_below_distance_sq;
                             let lift0 = if below { nametag::LINE } else { 0.0 };
+                            let flags = if ta.name_discrete {
+                                NameRun::DISCRETE
+                            } else {
+                                0
+                            };
                             self.name_runs.push(NameRun {
                                 id: e.id,
                                 slot: ta.name_slot,
-                                line: 0,
+                                origin: [top[0], top[1] + name_base_y + lift0 * name_scale, top[2]],
+                                away: away as f32,
                                 solid_len: ta.name_solid_len[0],
                                 sheer_len: ta.name_sheer_len[0],
-                                transform: nametag::transform(
-                                    top,
-                                    lift0,
-                                    axes,
-                                    self.nametag_style.scale,
-                                ),
+                                solid_page: ta.name_solid_page[0],
+                                sheer_page: ta.name_sheer_page[0],
+                                line: 0,
                                 light: levels,
-                                discrete: ta.name_discrete,
-                                away: away as f32,
+                                flags,
                             });
                             if below {
                                 self.name_runs.push(NameRun {
                                     id: e.id,
                                     slot: ta.name_slot,
-                                    line: 1,
+                                    origin: [top[0], top[1] + name_base_y, top[2]],
+                                    away: away as f32,
                                     solid_len: ta.name_solid_len[1],
                                     sheer_len: ta.name_sheer_len[1],
-                                    transform: nametag::transform(
-                                        top,
-                                        0.0,
-                                        axes,
-                                        self.nametag_style.scale,
-                                    ),
+                                    solid_page: ta.name_solid_page[1],
+                                    sheer_page: ta.name_sheer_page[1],
+                                    line: 1,
                                     light: levels,
-                                    discrete: ta.name_discrete,
-                                    away: away as f32,
+                                    flags,
                                 });
                             }
                         }
-                        true
-                    } else {
-                        false
+                        emitted_fast = true;
                     }
-                } else {
-                    false
-                };
+                }
                 if !emitted_fast {
                     let slot = self.add_name_with_hint(
                         e.id,
@@ -6332,38 +7854,68 @@ impl BlockEntityRenderer {
                         if cached_name_slot != Some(slot) {
                             entry.name_slot = Some((self.named_rev, slot));
                         }
-                        if tick_slot != u32::MAX
-                            && let Some(named) = self.named_arena.get(slot as usize)
+                        if let Some(named) = self.named_arena.get(slot as usize)
                             && let Some(l0) = named.lines[0].as_ref()
                         {
                             let l1 = named.lines[1].as_ref();
                             let obf = l0.obfuscated || l1.is_some_and(|g| g.obfuscated);
                             let newest = l0.newest.max(l1.map_or(0, |g| g.newest));
                             if !obf && self.pages.arrived(newest) {
-                                let ta = &mut player_tick.avatars[tick_slot as usize];
-                                ta.name_settled = true;
-                                ta.name_rev = self.named_rev;
-                                ta.name_slot = slot;
-                                ta.name_newest = newest;
-                                let d = f64::from(name.distance);
-                                ta.name_distance_sq = d * d;
-                                let bd = f64::from(name.below_distance);
-                                ta.name_below_distance_sq = bd * bd;
-                                ta.name_discrete = name.discrete;
-                                ta.name_has_below = l1.is_some();
-                                ta.name_solid_len = [
+                                let solid_len = [
                                     l0.solid.len() as u16,
                                     l1.map_or(0, |g| g.solid.len() as u16),
                                 ];
-                                ta.name_sheer_len = [
+                                let sheer_len = [
                                     l0.sheer.len() as u16,
                                     l1.map_or(0, |g| g.sheer.len() as u16),
                                 ];
+                                let solid_page = [
+                                    l0.solid_page.map_or(u16::MAX, |p| p as u16),
+                                    l1.and_then(|g| g.solid_page)
+                                        .map_or(u16::MAX, |p| p as u16),
+                                ];
+                                let sheer_page = [
+                                    l0.sheer_page.map_or(u16::MAX, |p| p as u16),
+                                    l1.and_then(|g| g.sheer_page)
+                                        .map_or(u16::MAX, |p| p as u16),
+                                ];
+                                entry.cached_name = Some(CachedPlayerName {
+                                    text: Arc::clone(&name.text),
+                                    offset: name.offset,
+                                    named_rev: self.named_rev,
+                                    slot,
+                                    newest,
+                                    has_below: l1.is_some(),
+                                    solid_len,
+                                    sheer_len,
+                                    solid_page,
+                                    sheer_page,
+                                });
+                                if tick_slot != u32::MAX {
+                                    let ta = &mut player_tick.avatars[tick_slot as usize];
+                                    ta.name_settled = true;
+                                    ta.name_rev = self.named_rev;
+                                    ta.name_slot = slot;
+                                    ta.name_newest = newest;
+                                    let d = f64::from(name.distance);
+                                    ta.name_distance_sq = d * d;
+                                    let bd = f64::from(name.below_distance);
+                                    ta.name_below_distance_sq = bd * bd;
+                                    ta.name_discrete = name.discrete;
+                                    ta.name_has_below = l1.is_some();
+                                    ta.name_solid_len = solid_len;
+                                    ta.name_sheer_len = sheer_len;
+                                    ta.name_solid_page = solid_page;
+                                    ta.name_sheer_page = sheer_page;
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        if plan_eligible_count > 0 {
+            self.player_plan_max_dist = (max_plan_away_sq as f32).sqrt() + 4.0 * max_plan_scale;
         }
         if plan_ok
             && plan_eligible_count > 0
@@ -6374,6 +7926,7 @@ impl BlockEntityRenderer {
         } else if plan_eligible_count > 0 {
             self.rebuild_player_plan_or_emit(
                 &order,
+                &visible,
                 &player_cache_arena,
                 &player_cache_by_id,
                 &player_tick.avatars,
@@ -6393,6 +7946,7 @@ impl BlockEntityRenderer {
         self.player_cache_by_id = player_cache_by_id;
         self.player_tick = player_tick;
         self.player_order = order;
+        self.player_visible = visible;
         self.outline_from(None);
     }
 
@@ -6401,7 +7955,8 @@ impl BlockEntityRenderer {
     #[allow(clippy::too_many_arguments)]
     fn rebuild_player_plan_or_emit(
         &mut self,
-        order: &[(f64, usize, f32, [f64; 3], u32)],
+        order: &[(f32, u32)],
+        visible: &[VisiblePlayer],
         player_cache_arena: &[PlayerCacheEntry],
         player_cache_by_id: &FastMap<i32, u32>,
         tick_avatars: &[TickAvatar],
@@ -6419,22 +7974,16 @@ impl BlockEntityRenderer {
         let build_plan = plan_eligible_count >= 4;
         let armour_hurt_flag = self.hurt_armour;
         let mut last_bob: Option<(u32, f32, f32, f32, f32, f32, f32)> = None;
-        let mut temp_instances: Vec<Instance> = if build_plan {
-            Vec::with_capacity(plan_eligible_count * 22)
-        } else {
-            Vec::new()
-        };
-        let mut temp_meta: Vec<(u8, u16)> = if build_plan {
-            Vec::with_capacity(plan_eligible_count * 22)
-        } else {
-            Vec::new()
-        };
-        let mut temp_limbs: Vec<[Affine; PLAYER_PLAN_LIMBS]> = if build_plan {
-            Vec::with_capacity(plan_eligible_count)
-        } else {
-            Vec::new()
-        };
+        let mut temp_instances = std::mem::take(&mut self.plan_temp_instances);
+        let mut temp_meta = std::mem::take(&mut self.plan_temp_meta);
+        let mut temp_limbs = std::mem::take(&mut self.plan_temp_limbs);
+        temp_instances.clear();
+        temp_meta.clear();
+        temp_limbs.clear();
         if build_plan {
+            temp_instances.reserve(plan_eligible_count * 22);
+            temp_meta.reserve(plan_eligible_count * 22);
+            temp_limbs.reserve(plan_eligible_count);
             let plan = &mut self.player_plan;
             plan.players.clear();
             plan.player_slots.clear();
@@ -6448,7 +7997,15 @@ impl BlockEntityRenderer {
         } else {
             self.player_plan.invalidate();
         }
-        for &(_, idx, partial, here, tick_slot) in order {
+        for &(_, vis_idx) in order {
+            let VisiblePlayer {
+                idx,
+                partial,
+                here,
+                tick_slot,
+                ..
+            } = visible[vis_idx as usize];
+            let idx = idx as usize;
             let e = if idx < own_idx {
                 &frame.entities[idx]
             } else {
@@ -6534,15 +8091,6 @@ impl BlockEntityRenderer {
                 limbs[3] = l_arm;
                 limbs[4] = add_world_translation(cached_pose.non_arm_limbs[2], from);
                 limbs[5] = add_world_translation(cached_pose.non_arm_limbs[3], from);
-                if any_worn {
-                    let from_near = from.map(|c| c * TOWARDS_CAMERA);
-                    limbs[6] = add_world_translation(cached_pose.armour_non_arm_limbs[0], from_near);
-                    limbs[7] = add_world_translation(cached_pose.armour_non_arm_limbs[1], from_near);
-                    limbs[8] = scale_towards_camera(r_arm);
-                    limbs[9] = scale_towards_camera(l_arm);
-                    limbs[10] = add_world_translation(cached_pose.armour_non_arm_limbs[2], from_near);
-                    limbs[11] = add_world_translation(cached_pose.armour_non_arm_limbs[3], from_near);
-                }
                 for off_hand in [false, true] {
                     let h = usize::from(off_hand);
                     if app_key.held_rev[h] != 0
@@ -6552,7 +8100,7 @@ impl BlockEntityRenderer {
                         let left = off_hand != r.left_handed;
                         let arm = if left { l_arm } else { r_arm };
                         let world_arm = held_arm_world(world_stand, arm, app_key.slim, left);
-                        limbs[12 + h] = world_arm.then_inner(local);
+                        limbs[6 + h] = world_arm.then_inner(local);
                         self.active_block_animated |= ch.block_animated;
                     }
                 }
@@ -6616,14 +8164,14 @@ impl BlockEntityRenderer {
                             batch: (part.layer, a_place, part.first_quad),
                             quads: part.quads,
                             transform: Affine::IDENTITY,
-                            light,
+                            light: light | LIGHT_NEARER,
                             colour: part.colour,
                             texture: part.texture,
                             hurt: armour_hurt,
                             glint: part.glint,
                             source: 0,
                         });
-                        temp_meta.push((6 + (part.limb - 1), slot as u16));
+                        temp_meta.push((part.limb - 1, slot as u16));
                     }
                 }
                 if !r.spectator {
@@ -6636,14 +8184,14 @@ impl BlockEntityRenderer {
                                     batch: p.batch,
                                     quads: p.quads,
                                     transform: Affine::IDENTITY,
-                                    light,
+                                    light: light | p.light_flags,
                                     colour: p.colour,
                                     texture: p.texture,
                                     hurt: false,
                                     glint: p.glint,
                                     source: p.source,
                                 });
-                                temp_meta.push((12 + h as u8, slot as u16));
+                                temp_meta.push((6 + h as u8, slot as u16));
                             }
                         }
                     }
@@ -6693,8 +8241,8 @@ impl BlockEntityRenderer {
                         self.instances.push(Instance {
                             batch: (part.layer, a_place, part.first_quad),
                             quads: part.quads,
-                            transform: limbs[6 + usize::from(part.limb - 1)],
-                            light,
+                            transform: limbs[usize::from(part.limb - 1)],
+                            light: light | LIGHT_NEARER,
                             colour: part.colour,
                             texture: part.texture,
                             hurt: armour_hurt,
@@ -6712,8 +8260,8 @@ impl BlockEntityRenderer {
                                 self.instances.push(Instance {
                                     batch: p.batch,
                                     quads: p.quads,
-                                    transform: limbs[12 + h],
-                                    light,
+                                    transform: limbs[6 + h],
+                                    light: light | p.light_flags,
                                     colour: p.colour,
                                     texture: p.texture,
                                     hurt: false,
@@ -6745,12 +8293,33 @@ impl BlockEntityRenderer {
             ];
             let stride = self.player_plan.players.len();
             self.player_plan.player_stride = stride;
+            self.player_plan.held_limb_slots.clear();
+            self.player_plan
+                .held_limb_slots
+                .resize(stride, [u32::MAX; 2]);
+            let mut held_limb_count = 0usize;
+            for &(limb_slot, player_idx) in &temp_meta {
+                if limb_slot >= 6 {
+                    let h = usize::from(limb_slot - 6);
+                    let slot_ref = &mut self.player_plan.held_limb_slots[usize::from(player_idx)][h];
+                    if *slot_ref == u32::MAX {
+                        *slot_ref = (6 * stride + held_limb_count) as u32;
+                        held_limb_count += 1;
+                    }
+                }
+            }
             self.player_plan
                 .limbs
-                .resize(PLAYER_PLAN_LIMBS * stride, Affine::IDENTITY);
+                .resize(6 * stride + held_limb_count, Affine::IDENTITY);
             for (p_idx, p_limbs) in temp_limbs.iter().enumerate() {
-                for l in 0..PLAYER_PLAN_LIMBS {
+                for l in 0..6 {
                     self.player_plan.limbs[l * stride + p_idx] = p_limbs[l];
+                }
+                for h in 0..2 {
+                    let hl = self.player_plan.held_limb_slots[p_idx][h];
+                    if hl != u32::MAX {
+                        self.player_plan.limbs[hl as usize] = p_limbs[6 + h];
+                    }
                 }
             }
             let cursors = self.draw_order.next.as_mut_slice();
@@ -6760,10 +8329,21 @@ impl BlockEntityRenderer {
                 *c = (at + 1) as u32;
                 let inst = &temp_instances[n];
                 let (limb_slot, player_idx) = temp_meta[n];
+                let limb_idx = if limb_slot < 6 {
+                    (usize::from(limb_slot) * stride + usize::from(player_idx)) as u32
+                } else {
+                    self.player_plan.held_limb_slots[usize::from(player_idx)]
+                        [usize::from(limb_slot - 6)]
+                };
                 parts[at] = PlayerPlanPart {
-                    limb_idx: (usize::from(limb_slot) * stride + usize::from(player_idx)) as u32,
+                    limb_idx,
                     player_idx,
-                    flags: u16::from(inst.hurt),
+                    flags: u16::from(inst.hurt)
+                        | if (inst.light & LIGHT_NEARER) != 0 {
+                            2
+                        } else {
+                            0
+                        },
                     colour: inst.colour,
                     texture: inst.texture.index(),
                 };
@@ -6771,9 +8351,79 @@ impl BlockEntityRenderer {
             let plan = &mut self.player_plan;
             plan.plan_gen = plan.plan_gen.wrapping_add(1).max(1);
             plan.raw_lights_dirty = true;
-            plan.parts = parts;
+            plan.non_arm_dirty = true;
+            plan.clean_streak = 0;
+            plan.static_valid = false;
             plan.runs.clear();
-            plan.runs.extend_from_slice(&self.draw_order.runs);
+            plan.runs.reserve(self.draw_order.runs.len());
+            const NON_ARM_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5);
+            let stride_u32 = stride as u32;
+            let mut static_count = 0u32;
+            let players_fit_u16 = plan.players.len() <= u16::MAX as usize;
+            let mut any_gpu_plan = false;
+            let mut fallback_part_count = 0usize;
+            for &(batch, run_start, run_len, meta) in &self.draw_order.runs {
+                let s = run_start as usize;
+                let e = s + run_len as usize;
+                let glint_bucket = ((batch.0 >> 24) & 0xFF) as usize;
+                let mut all_non_arm = glint_bucket == 0 && stride_u32 > 0;
+                let mut any_nearer = false;
+                let mut all_nearer = true;
+                let mut any_hurt = false;
+                for p in &parts[s..e] {
+                    if all_non_arm {
+                        let limb_slot = p.limb_idx / stride_u32;
+                        if limb_slot >= 6 || (NON_ARM_MASK & (1u32 << limb_slot)) == 0 {
+                            all_non_arm = false;
+                        }
+                    }
+                    let nearer = (p.flags & 2) != 0;
+                    any_nearer |= nearer;
+                    all_nearer &= nearer;
+                    any_hurt |= (p.flags & 1) != 0;
+                }
+                let layer = batch_layer(batch);
+                let uniform_glint = (meta.glint_mask == 0 && glint_bucket == 0)
+                    || (glint_bucket != 0 && meta.glint_mask == (1u8 << (glint_bucket - 1)));
+                let has_glint = glint_bucket != 0;
+                let layer_ok = match layer {
+                    SOLID | CUTOUT | ARMOUR => true,
+                    CUTOUT_FACES | SKIN | SKIN_SORTED => !has_glint,
+                    _ => false,
+                };
+                let run_plan_ok = players_fit_u16
+                    && meta.special_bits == 0
+                    && !any_hurt
+                    && uniform_glint
+                    && layer_ok;
+                if run_plan_ok {
+                    any_gpu_plan = true;
+                } else {
+                    fallback_part_count += run_len as usize;
+                }
+                let run_nearer = if !any_nearer {
+                    0u32
+                } else if all_nearer {
+                    0x1000_0000u32
+                } else {
+                    1u32
+                } | if any_hurt { 2u32 } else { 0u32 }
+                    | if run_plan_ok { 4u32 } else { 0u32 };
+                let static_off = if all_non_arm {
+                    let off = static_count;
+                    static_count += run_len;
+                    off
+                } else {
+                    u32::MAX
+                };
+                plan.runs
+                    .push((batch, run_start, run_len, meta, static_off, run_nearer));
+            }
+            plan.any_gpu_plan = any_gpu_plan;
+            plan.fallback_part_count = fallback_part_count;
+            plan.static_packed
+                .resize(static_count as usize, [0u8; PART_BYTES]);
+            plan.parts = parts;
             plan.used_glints = used_glints;
             plan.skins_rev = skins_rev;
             plan.trims_rev = trims_rev;
@@ -6785,6 +8435,9 @@ impl BlockEntityRenderer {
             plan.valid = true;
             plan.active_this_frame = !plan.parts.is_empty();
         }
+        self.plan_temp_instances = temp_instances;
+        self.plan_temp_meta = temp_meta;
+        self.plan_temp_limbs = temp_limbs;
     }
 
     /// Fast-path [`Self::add_player_parts`] for standing/crouching direct-model players:
@@ -6943,27 +8596,11 @@ impl BlockEntityRenderer {
         let mut custom_head = false;
         if any_worn {
             let armour_hurt = r.hurt && self.hurt_armour;
-            let from_near = from.map(|c| c * TOWARDS_CAMERA);
-            let scale_near = |mut t: Affine| {
-                for row in &mut t.0 {
-                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                }
-                t
-            };
-            let armour_limbs = [
-                None,
-                Some(add_world_translation(pose.armour_non_arm_limbs[0], from_near)),
-                Some(add_world_translation(pose.armour_non_arm_limbs[1], from_near)),
-                world_limbs[3].map(scale_near),
-                world_limbs[4].map(scale_near),
-                Some(add_world_translation(pose.armour_non_arm_limbs[2], from_near)),
-                Some(add_world_translation(pose.armour_non_arm_limbs[3], from_near)),
-            ];
             if let Some(w) = worn_hit {
                 chest_may_have_wings = w.has_wings;
                 custom_head = w.custom_head;
                 for part in &w.parts {
-                    if let Some(transform) = armour_limbs[usize::from(part.limb)] {
+                    if let Some(transform) = world_limbs[usize::from(part.limb)] {
                         let a_place = if part.layer == SOLID {
                             0
                         } else {
@@ -6973,7 +8610,7 @@ impl BlockEntityRenderer {
                             batch: (part.layer, a_place, part.first_quad),
                             quads: part.quads,
                             transform,
-                            light,
+                            light: light | LIGHT_NEARER,
                             colour: part.colour,
                             texture: part.texture,
                             hurt: armour_hurt,
@@ -7001,7 +8638,7 @@ impl BlockEntityRenderer {
                             light,
                             armour_hurt,
                             glint_active,
-                            &armour_limbs,
+                            &world_limbs,
                             textures,
                             &mut parts,
                         );
@@ -7030,6 +8667,21 @@ impl BlockEntityRenderer {
                     let torso_occluded = body_top_opaque > 0
                         && body_bot_opaque < 12
                         && body_top_opaque >= body_bot_opaque;
+                    // When leggings (+ trims) are sealed at their open ends strictly inside
+                    // the wider opaque boots (`+1.0` > `+0.5`) or chestplate (`+1.0` > `+0.5`),
+                    // no exterior ray can reach their interior back faces -> promote from
+                    // 2-pass `ARMOUR` to single-pass `CUTOUT` (zero `ModelCutoutBacks`).
+                    if legs_occluded || torso_occluded {
+                        for p in &mut parts {
+                            if p.piece == 2
+                                && p.layer == ARMOUR
+                                && ((legs_occluded && (p.limb == 5 || p.limb == 6))
+                                    || (torso_occluded && p.limb == 2))
+                            {
+                                p.layer = CUTOUT;
+                            }
+                        }
+                    }
                     fresh_worn = Some(CachedWorn {
                         slim: look.slim,
                         trims_rev: self.trims.revision(),
@@ -7299,6 +8951,7 @@ impl BlockEntityRenderer {
                         (part.first_quad, part.quads, ARMOUR)
                     };
                 out_parts.push(CachedArmourPart {
+                    piece: place as u8,
                     layer_n: n as u8,
                     limb: part.cached_limb,
                     layer,
@@ -7314,7 +8967,7 @@ impl BlockEntityRenderer {
                         batch: (layer, a_place, first_quad),
                         quads,
                         transform,
-                        light,
+                        light: light | LIGHT_NEARER,
                         colour,
                         texture,
                         hurt,
@@ -7389,6 +9042,7 @@ impl BlockEntityRenderer {
             }
             let layer = inst.batch.0;
             if layer >= ITEM_SORTED
+                || (inst.light & !LIGHT_NEARER) != 0
                 || (inst.glint != Glint::None
                     && !matches!(layer, SOLID | CUTOUT | CUTOUT_FACES | ARMOUR | SKIN))
             {
@@ -7398,6 +9052,7 @@ impl BlockEntityRenderer {
                 batch: inst.batch,
                 quads: inst.quads,
                 local: inst.transform,
+                light_flags: inst.light,
                 colour: inst.colour,
                 texture: inst.texture,
                 glint: inst.glint,
@@ -7447,7 +9102,7 @@ impl BlockEntityRenderer {
                     batch: p.batch,
                     quads: p.quads,
                     transform: world_arm.then_inner(p.local),
-                    light,
+                    light: light | p.light_flags,
                     colour: p.colour,
                     texture: p.texture,
                     hurt: false,
@@ -7567,24 +9222,9 @@ impl BlockEntityRenderer {
         if !r.spectator {
             let armour_hurt = r.hurt && self.hurt_armour;
             let cached_armour = !r.hidden && self.models.armour_matches_player(look.slim);
-            let mut armour_limbs: Option<[Option<Affine>; 7]> = None;
             let mut chest_may_have_wings = false;
             for (place, stack) in r.worn.iter().enumerate() {
                 if !stack.is_empty() {
-                    let pre_scaled = if cached_armour {
-                        Some(&*armour_limbs.get_or_insert_with(|| {
-                            world_limbs.map(|opt| {
-                                opt.map(|mut t| {
-                                    for row in &mut t.0 {
-                                        *row = row.map(|c| c * TOWARDS_CAMERA);
-                                    }
-                                    t
-                                })
-                            })
-                        }))
-                    } else {
-                        None
-                    };
                     let has_wings = self.add_armour(
                         figure,
                         look.slim,
@@ -7592,7 +9232,7 @@ impl BlockEntityRenderer {
                         stack,
                         light,
                         armour_hurt,
-                        pre_scaled,
+                        cached_armour.then_some(&world_limbs),
                         textures,
                     );
                     if place == 1 {
@@ -8204,6 +9844,7 @@ impl BlockEntityRenderer {
         light: (u8, u8),
         axes: [[f32; 3]; 3],
     ) {
+        self.name_basis = nametag::basis(axes, self.nametag_style.scale);
         self.add_name_with_hint(id, None, name, top, away, light, axes);
     }
 
@@ -8216,7 +9857,7 @@ impl BlockEntityRenderer {
         top: [f32; 3],
         away: f64,
         light: (u8, u8),
-        axes: [[f32; 3]; 3],
+        _axes: [[f32; 3]; 3],
     ) -> Option<u32> {
         let nearer_than = |blocks: f64| away < blocks * blocks;
         if !nearer_than(f64::from(name.distance))
@@ -8259,6 +9900,7 @@ impl BlockEntityRenderer {
                     Some(line(&name.text.name)),
                     name.text.below.as_ref().map(line),
                 ],
+                stable_rank: [(0, 0); 2],
             };
             for glyphs in named.lines.iter_mut().flatten() {
                 lay_out_name(
@@ -8302,16 +9944,28 @@ impl BlockEntityRenderer {
             if !self.pages.arrived(glyphs.newest) {
                 continue;
             }
+            let flags = if name.discrete { NameRun::DISCRETE } else { 0 }
+                | if glyphs.obfuscated {
+                    NameRun::OBFUSCATED
+                } else {
+                    0
+                };
             self.name_runs.push(NameRun {
                 id,
                 slot,
-                line: line as u8,
+                origin: [
+                    top[0],
+                    top[1] + self.name_basis.1 + lift * self.nametag_style.scale,
+                    top[2],
+                ],
+                away: away as f32,
                 solid_len: glyphs.solid.len() as u16,
                 sheer_len: glyphs.sheer.len() as u16,
-                transform: nametag::transform(top, lift, axes, self.nametag_style.scale),
+                solid_page: glyphs.solid_page.map_or(u16::MAX, |p| p as u16),
+                sheer_page: glyphs.sheer_page.map_or(u16::MAX, |p| p as u16),
+                line: line as u8,
                 light,
-                discrete: name.discrete,
-                away: away as f32,
+                flags,
             });
         }
         Some(slot)
@@ -8386,6 +10040,36 @@ impl BlockEntityRenderer {
     }
 
     /// Adds the sides of a sign using precomputed local front/back transforms.
+    fn add_sign_cached(
+        &mut self,
+        cached: &CachedSign,
+        column: &ruthenium_sim::world::Column,
+        frame: &Frame,
+        place: Placed,
+        away: f64,
+    ) {
+        let rev32 = (self.sign_rev as u32) as u64;
+        let packed = cached.sign_slot.load(std::sync::atomic::Ordering::Relaxed);
+        let hint = (rev32 != 0 && (packed >> 32) == rev32).then_some(packed as u32);
+        let slot = self.add_sign_with_transforms_hint(
+            cached.pos,
+            cached.hanging,
+            cached.transforms,
+            hint,
+            column,
+            frame,
+            place,
+            away,
+        );
+        let new_rev32 = (self.sign_rev as u32) as u64;
+        if hint != Some(slot) && new_rev32 != 0 {
+            cached.sign_slot.store(
+                (new_rev32 << 32) | u64::from(slot),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_sign_with_transforms(
         &mut self,
@@ -8397,8 +10081,32 @@ impl BlockEntityRenderer {
         place: Placed,
         away: f64,
     ) {
+        let _ = self.add_sign_with_transforms_hint(
+            pos, hanging, transforms, None, column, frame, place, away,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_sign_with_transforms_hint(
+        &mut self,
+        pos: [i32; 3],
+        hanging: bool,
+        transforms: [Affine; 2],
+        hint: Option<u32>,
+        column: &ruthenium_sim::world::Column,
+        frame: &Frame,
+        place: Placed,
+        away: f64,
+    ) -> u32 {
         let stamp = (column.generation(), column.block_entities_rev());
-        let slot = if let Some(&slot) = self.signs.get(&pos)
+        let slot = if let Some(slot) = hint
+            && self
+                .sign_arena
+                .get(slot as usize)
+                .is_some_and(|s| s.stamp == stamp)
+        {
+            slot
+        } else if let Some(&slot) = self.signs.get(&pos)
             && self.sign_arena[slot as usize].stamp == stamp
         {
             slot
@@ -8484,14 +10192,26 @@ impl BlockEntityRenderer {
             if !self.pages.arrived(side.newest) {
                 continue;
             }
-            let near: f64 = (0..3)
-                .map(|i| (f64::from(pos[i]) + 0.5 - frame.player.position[i]).powi(2))
-                .sum();
+            let outlined = if side.text.glowing {
+                let dx = f64::from(pos[0]) + 0.5 - frame.player.position[0];
+                let dy = f64::from(pos[1]) + 0.5 - frame.player.position[1];
+                let dz = f64::from(pos[2]) + 0.5 - frame.player.position[2];
+                let near = dx * dx + dy * dy + dz * dz;
+                side.text.outlined(scope_sign_outline_visible(near, frame))
+            } else {
+                false
+            };
             self.runs.push(SignRun {
                 slot,
                 back: i == 1,
-                outline: record_colour(side.text.outline()),
-                outlined: side.text.outlined(scope_sign_outline_visible(near, frame)),
+                outline: if outlined {
+                    record_colour(side.text.outline())
+                } else {
+                    0
+                },
+                outlined,
+                obfuscated: side.obfuscated,
+                glyph_len: side.glyphs.len().min(u16::MAX as usize) as u16,
                 transform,
                 light: if side.text.glowing {
                     record_light(15, 15)
@@ -8501,6 +10221,7 @@ impl BlockEntityRenderer {
                 away,
             });
         }
+        slot
     }
 
     /// Reads the patterns of the banner at `pos` into [`Self::banner_layers`]
@@ -8579,20 +10300,21 @@ impl BlockEntityRenderer {
                 }
                 self.resting.entry(state).or_insert(kept)
             };
-            let nearer = is_nearer(kind, layer);
+            let light = if is_nearer(kind, layer) {
+                place.light | LIGHT_NEARER
+            } else {
+                place.light
+            };
             for p in kept.iter() {
                 let mut transform = p.transform;
                 for (row, origin) in transform.0.iter_mut().zip(place.origin) {
                     row[3] += origin;
-                    if nearer {
-                        *row = row.map(|c| c * TOWARDS_CAMERA);
-                    }
                 }
                 self.instances.push(Instance {
                     batch: (layer, u32::from(p.over), p.first_quad),
                     quads: p.quads,
                     transform,
-                    light: place.light,
+                    light,
                     colour,
                     texture,
                     hurt: false,
@@ -8640,21 +10362,39 @@ impl BlockEntityRenderer {
     /// Adds the parts last posed ([`Self::pose_parts`]) at `place`, drawn so: a banner's
     /// flag is drawn once for its cloth and once for each of its patterns.
     fn add_posed(&mut self, kind: Kind, place: Placed, layer: u8, texture: TextureId, colour: u32) {
+        self.add_posed_place(kind, place, layer, 0, texture, colour);
+    }
+
+    fn add_posed_place(
+        &mut self,
+        kind: Kind,
+        place: Placed,
+        layer: u8,
+        pat_place: u32,
+        texture: TextureId,
+        colour: u32,
+    ) {
         // (A head with a skin of its own is where it is.)
-        let nearer = is_nearer(kind, layer);
+        let light = if is_nearer(kind, layer) {
+            place.light | LIGHT_NEARER
+        } else {
+            place.light
+        };
         for p in &self.parts {
             let mut transform = p.transform;
             for (row, origin) in transform.0.iter_mut().zip(place.origin) {
                 row[3] += origin;
-                if nearer {
-                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                }
             }
+            let batch_place = if layer == PATTERN {
+                pat_place * 2 + u32::from(p.over)
+            } else {
+                u32::from(p.over)
+            };
             self.instances.push(Instance {
-                batch: (layer, u32::from(p.over), p.first_quad),
+                batch: (layer, batch_place, p.first_quad),
                 quads: p.quads,
                 transform,
-                light: place.light,
+                light,
                 colour,
                 texture,
                 hurt: false,
@@ -8947,15 +10687,10 @@ impl BlockEntityRenderer {
         gather_parts(&self.models, &mut self.parts);
         if !pre_transformed {
             for p in &mut self.parts {
-                // Worn things are drawn a little nearer than they are; compute once per part
-                // rather than once per texture/trim layer.
-                let mut t = transform.then_inner(p.transform);
-                for row in &mut t.0 {
-                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                }
-                p.transform = t;
+                p.transform = transform.then_inner(p.transform);
             }
         }
+        let armour_light = light | LIGHT_NEARER;
         let mut emit = |n: usize, texture: TextureId, colour: u32| {
             let glint = if glints && (trimmed || n == 0) {
                 Glint::Armour
@@ -8967,7 +10702,7 @@ impl BlockEntityRenderer {
                     batch: (ARMOUR, n as u32, p.first_quad),
                     quads: p.quads,
                     transform: p.transform,
-                    light,
+                    light: armour_light,
                     colour,
                     texture,
                     hurt,
@@ -9047,18 +10782,13 @@ impl BlockEntityRenderer {
             self.parts.clear();
             self.models
                 .draw(Model::Skull(skull), Pose::Skull(anim_pos), &mut self.parts);
+            let skull_light = if nearer { light | LIGHT_NEARER } else { light };
             for p in &self.parts {
-                let mut transform = at.then_inner(p.transform);
-                if nearer {
-                    for row in &mut transform.0 {
-                        *row = row.map(|c| c * TOWARDS_CAMERA);
-                    }
-                }
                 self.instances.push(Instance {
                     batch: (layer, u32::from(p.over), p.first_quad),
                     quads: p.quads,
-                    transform,
-                    light,
+                    transform: at.then_inner(p.transform),
+                    light: skull_light,
                     colour: WHITE,
                     texture,
                     hurt: false,
@@ -9185,15 +10915,11 @@ impl BlockEntityRenderer {
                 Glint::None
             };
             for p in &self.parts {
-                let mut transform = at.then_inner(p.transform);
-                for row in &mut transform.0 {
-                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                }
                 self.instances.push(Instance {
                     batch: (CUTOUT_FACES, 0, p.first_quad),
                     quads: p.quads,
-                    transform,
-                    light,
+                    transform: at.then_inner(p.transform),
+                    light: light | LIGHT_NEARER,
                     colour,
                     texture,
                     hurt: false,
@@ -9434,8 +11160,15 @@ impl BlockEntityRenderer {
                 let Some(texture) = atlas else {
                     continue;
                 };
+                let run_layer = if translucent {
+                    ITEM_SORTED
+                } else if run.opaque {
+                    SOLID
+                } else {
+                    CUTOUT
+                };
                 self.instances.push(Instance {
-                    batch: (if translucent { ITEM_SORTED } else { CUTOUT }, 0, run.first),
+                    batch: (run_layer, 0, run.first),
                     quads: run.count,
                     transform: placed,
                     light,
@@ -9743,20 +11476,28 @@ impl BlockEntityRenderer {
     ) {
         self.parts.clear();
         self.models.draw(model, pose, &mut self.parts);
+        let mut pat_place = 0u32;
         for &(layer, texture, colour, glint) in layers {
             let first = self.instances.len();
+            let this_pat = if layer == PATTERN {
+                let p = pat_place;
+                pat_place += 1;
+                p
+            } else {
+                0
+            };
+            let layer_light = if nearer { light | LIGHT_NEARER } else { light };
             for p in &self.parts {
-                let mut transform = placed.then_inner(p.transform);
-                if nearer {
-                    for row in &mut transform.0 {
-                        *row = row.map(|c| c * TOWARDS_CAMERA);
-                    }
-                }
+                let batch_place = if layer == PATTERN {
+                    this_pat * 2 + u32::from(p.over)
+                } else {
+                    u32::from(p.over)
+                };
                 self.instances.push(Instance {
-                    batch: (layer, u32::from(p.over), p.first_quad),
+                    batch: (layer, batch_place, p.first_quad),
                     quads: p.quads,
-                    transform,
-                    light,
+                    transform: placed.then_inner(p.transform),
+                    light: layer_light,
                     colour,
                     texture,
                     hurt: false,
@@ -9825,14 +11566,12 @@ impl BlockEntityRenderer {
                 }
             }
         }
-        self.parts.clear();
-        self.models.draw(model, Pose::Rest, &mut self.parts);
         let (base_layer, base_tex, base_col, base_glint) = drawn[0];
-        for p in &self.parts {
+        if let Some((first_quad, quads)) = self.models.merged_resting(model) {
             self.instances.push(Instance {
-                batch: (base_layer, 0, p.first_quad),
-                quads: p.quads,
-                transform: placed.then_inner(p.transform),
+                batch: (base_layer, 0, first_quad),
+                quads,
+                transform: placed,
                 light,
                 colour: base_col,
                 texture: base_tex,
@@ -9840,6 +11579,22 @@ impl BlockEntityRenderer {
                 glint: base_glint,
                 source: 0,
             });
+        } else {
+            self.parts.clear();
+            self.models.draw(model, Pose::Rest, &mut self.parts);
+            for p in &self.parts {
+                self.instances.push(Instance {
+                    batch: (base_layer, 0, p.first_quad),
+                    quads: p.quads,
+                    transform: placed.then_inner(p.transform),
+                    light,
+                    colour: base_col,
+                    texture: base_tex,
+                    hurt: false,
+                    glint: base_glint,
+                    source: 0,
+                });
+            }
         }
         if count > 1 {
             // Vanilla's `ShieldSpecialRenderer` draws banner ground/patterns only on
@@ -9848,14 +11603,19 @@ impl BlockEntityRenderer {
             self.models
                 .draw_by(Model::Shield, &mut plate_parts, |name, _| name == "plate");
             let pattern_parts = if plate_parts.is_empty() {
+                if self.parts.is_empty() {
+                    self.models.draw(model, Pose::Rest, &mut self.parts);
+                }
                 self.parts.as_slice()
             } else {
                 plate_parts.as_slice()
             };
-            for (layer, texture, colour, glint) in drawn.into_iter().take(count).skip(1) {
+            for (pat_idx, (layer, texture, colour, glint)) in
+                drawn.into_iter().take(count).skip(1).enumerate()
+            {
                 for p in pattern_parts {
                     self.instances.push(Instance {
-                        batch: (layer, 0, p.first_quad),
+                        batch: (layer, pat_idx as u32, p.first_quad),
                         quads: p.quads,
                         transform: placed.then_inner(p.transform),
                         light,
@@ -10237,6 +11997,11 @@ impl BlockEntityRenderer {
         self.skins.revision()
     }
 
+    /// Whether a glyph page texture has strictly binary (`{0, 255}`) alpha values.
+    pub fn page_binary_alpha(&self, tex: u32) -> bool {
+        self.pages.page_binary_alpha(tex)
+    }
+
     /// Gathers one hotbar stack at atlas pixel-grid origin `(x, y)` (in GUI units, at `scale`)
     /// and classifies whether it is safe to bake into the persistent off-screen hotbar atlas.
     pub fn gather_atlas_gui_item(
@@ -10597,11 +12362,17 @@ impl BlockEntityRenderer {
                             bound_indices = true;
                         }
                         pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                        for &(tex, start, count) in &slot.over_runs {
-                            d.push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        for (i, &(tex, start, count)) in slot.over_runs.iter().enumerate() {
+                            let push_bytes: &[u8] = if i == 0 {
+                                d.push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                                &d.push
+                            } else {
+                                pass.push_constants_at(4, &tex.to_ne_bytes());
+                                &[]
+                            };
                             pass.draw_indexed_instances(
                                 PipelineId::NameTagSheer.index(),
-                                &d.push,
+                                push_bytes,
                                 6,
                                 0,
                                 0,
@@ -10644,11 +12415,17 @@ impl BlockEntityRenderer {
                             bound_indices = true;
                         }
                         pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                        for (tex, cmd_offset, cmd_count) in groups {
-                            d.push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        for (i, (tex, cmd_offset, cmd_count)) in groups.into_iter().enumerate() {
+                            let push_bytes: &[u8] = if i == 0 {
+                                d.push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                                &d.push
+                            } else {
+                                pass.push_constants_at(4, &tex.to_ne_bytes());
+                                &[]
+                            };
                             pass.draw_indexed_indirect(
                                 PipelineId::NameTagSheer.index(),
-                                &d.push,
+                                push_bytes,
                                 cmd_buf,
                                 cmd_offset,
                                 cmd_count,
@@ -10704,7 +12481,20 @@ impl BlockEntityRenderer {
             return false;
         };
         let camera = self.block_plan.frame_camera;
-        let sections_match = self.block_plan.valid
+        let max_dist_sq = VIEW_DISTANCE * VIEW_DISTANCE;
+        let is_vis_block = |pos: [i32; 3]| -> bool {
+            let dx = f64::from(pos[0]) + 0.5 - camera[0];
+            let dy = f64::from(pos[1]) + 0.5 - camera[1];
+            let dz = f64::from(pos[2]) + 0.5 - camera[2];
+            if dx * dx + dy * dy + dz * dz >= max_dist_sq {
+                return false;
+            }
+            let bx = (pos[0] - view.block[0]) as f32;
+            let by = (pos[1] - view.block[1]) as f32;
+            let bz = (pos[2] - view.block[2]) as f32;
+            view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0])
+        };
+        let ptrs_match = self.block_plan.valid
             && self.block_plan.split_textures == self.split_model_textures
             && self.block_plan.sections.len() == self.block_plan.frame_sections.len()
             && self
@@ -10714,17 +12504,64 @@ impl BlockEntityRenderer {
                 .zip(self.block_plan.frame_sections.iter())
                 .all(|(&(o, ptr, av), &(fo, ref fc, fav))| {
                     o == fo && ptr == Arc::as_ptr(fc) as usize && av == fav
-                })
-            && (self.block_plan.all_sections_fully_visible
+                });
+        let mut vis_bits_computed = false;
+        let sections_match = if ptrs_match {
+            if self.block_plan.all_sections_fully_visible
                 || (self.block_plan.cached_view == Some(view)
-                    && self.block_plan.cached_camera == camera));
+                    && self.block_plan.cached_camera == camera)
+            {
+                true
+            } else {
+                // Yaw-spin fast path: verify whether the exact bitmask of visible blocks across
+                // `!all_visible` edge sections changed. When unchanged (~95% of spin frames),
+                // skip rebuilding the plan and preserve `static_packed` `memcpy`.
+                let bits = &mut self.block_plan.vis_bits_scratch;
+                bits.clear();
+                let mut word = 0u64;
+                let mut bit = 0u32;
+                for &(_, ref cached, all_visible) in &self.block_plan.frame_sections {
+                    if all_visible {
+                        continue;
+                    }
+                    for b in &cached.static_blocks {
+                        if is_vis_block(b.pos) {
+                            word |= 1u64 << bit;
+                        }
+                        bit += 1;
+                        if bit == 64 {
+                            bits.push(word);
+                            word = 0;
+                            bit = 0;
+                        }
+                    }
+                    for b in &cached.banners {
+                        if is_vis_block(b.pos) {
+                            word |= 1u64 << bit;
+                        }
+                        bit += 1;
+                        if bit == 64 {
+                            bits.push(word);
+                            word = 0;
+                            bit = 0;
+                        }
+                    }
+                }
+                if bit > 0 {
+                    bits.push(word);
+                }
+                vis_bits_computed = true;
+                *bits == self.block_plan.vis_bits
+            }
+        } else {
+            false
+        };
         if sections_match {
             self.stats.drawn += self.block_plan.drawn_blocks;
             self.block_plan.active_this_frame = !self.block_plan.parts.is_empty();
             return self.block_plan.active_this_frame;
         }
 
-        let max_dist_sq = VIEW_DISTANCE * VIEW_DISTANCE;
         let frame_sections = std::mem::take(&mut self.block_plan.frame_sections);
         let game_time = self.block_plan.frame_game_time;
         let partial = self.block_plan.frame_partial;
@@ -10733,10 +12570,21 @@ impl BlockEntityRenderer {
             view.offset[1] - view.block[1] as f32,
             view.offset[2] - view.block[2] as f32,
         ];
-        let mut temp_instances: Vec<Instance> = Vec::new();
-        let mut temp_parts: Vec<BlockPlanPart> = Vec::new();
-        let mut static_xforms: Vec<BlockPlanStaticXform> = Vec::new();
-        let mut banners: Vec<BlockPlanBanner> = Vec::new();
+        let mut temp_instances = std::mem::take(&mut self.block_plan.temp_instances);
+        temp_instances.clear();
+        let mut temp_parts = std::mem::take(&mut self.block_plan.temp_parts);
+        temp_parts.clear();
+        let mut static_xforms = std::mem::take(&mut self.block_plan.static_xforms);
+        static_xforms.clear();
+        let mut banners = std::mem::take(&mut self.block_plan.banners);
+        banners.clear();
+        let mut vis_bits = std::mem::take(&mut self.block_plan.vis_bits_scratch);
+        if !vis_bits_computed {
+            vis_bits.clear();
+        }
+        let mut vb_word = 0u64;
+        let mut vb_bit = 0u32;
+        let mut vb_read_idx = 0usize;
         let mut drawn_blocks = 0u32;
         let mut all_fully_visible = true;
         self.block_plan.sections.clear();
@@ -10747,23 +12595,29 @@ impl BlockEntityRenderer {
             self.block_plan
                 .sections
                 .push((sec_origin, Arc::as_ptr(cached) as usize, all_visible));
-            let is_vis = |pos: [i32; 3]| -> bool {
+            let mut next_vis = |pos: [i32; 3]| -> bool {
                 if all_visible {
                     return true;
                 }
-                let dx = f64::from(pos[0]) + 0.5 - camera[0];
-                let dy = f64::from(pos[1]) + 0.5 - camera[1];
-                let dz = f64::from(pos[2]) + 0.5 - camera[2];
-                if dx * dx + dy * dy + dz * dz >= max_dist_sq {
-                    return false;
+                if vis_bits_computed {
+                    let v = (vis_bits[vb_read_idx >> 6] >> (vb_read_idx & 63)) & 1 != 0;
+                    vb_read_idx += 1;
+                    return v;
                 }
-                let bx = (pos[0] - view.block[0]) as f32;
-                let by = (pos[1] - view.block[1]) as f32;
-                let bz = (pos[2] - view.block[2]) as f32;
-                view.sees([bx - 1.0, by - 1.0, bz - 1.0], [bx + 3.0, by + 3.0, bz + 3.0])
+                let v = is_vis_block(pos);
+                if v {
+                    vb_word |= 1u64 << vb_bit;
+                }
+                vb_bit += 1;
+                if vb_bit == 64 {
+                    vis_bits.push(vb_word);
+                    vb_word = 0;
+                    vb_bit = 0;
+                }
+                v
             };
             for b in &cached.static_blocks {
-                if !is_vis(b.pos) {
+                if !next_vis(b.pos) {
                     continue;
                 }
                 for p in &cached.static_parts[b.parts.0 as usize..b.parts.1 as usize] {
@@ -10783,19 +12637,23 @@ impl BlockEntityRenderer {
                         glint: Glint::None,
                         source: 0,
                     });
+                    let part_light = if p.nearer {
+                        p.light | LIGHT_NEARER
+                    } else {
+                        p.light
+                    };
                     temp_parts.push(BlockPlanPart {
                         banner_idx: u32::MAX,
                         xform_idx,
-                        light: p.light,
+                        light: part_light,
                         colour: p.colour,
                         texture: p.texture.index(),
-                        nearer: p.nearer,
                     });
                 }
                 drawn_blocks += 1;
             }
             for b in &cached.banners {
-                if !is_vis(b.pos) {
+                if !next_vis(b.pos) {
                     continue;
                 }
                 for p in &cached.static_parts[b.pole_parts.0 as usize..b.pole_parts.1 as usize] {
@@ -10821,50 +12679,57 @@ impl BlockEntityRenderer {
                         light: p.light,
                         colour: p.colour,
                         texture: p.texture.index(),
-                        nearer: false,
                     });
                 }
                 if let Some((first_quad, quads, pivot)) = self.models.direct_banner_flag(b.wall) {
                     let banner_idx = banners.len() as u32;
+                    let phase_place = b.pos[0]
+                        .wrapping_mul(7)
+                        .wrapping_add(b.pos[1].wrapping_mul(9))
+                        .wrapping_add(b.pos[2].wrapping_mul(13));
                     banners.push(BlockPlanBanner {
                         pos: b.pos,
+                        phase_place,
                         outer_pivot: b.outer.translate(pivot),
                     });
-                    let mut push_banner_part = |layer: u8, texture: TextureId, colour: u32| {
-                        temp_instances.push(Instance {
-                            batch: (layer, 0, first_quad),
-                            quads,
-                            transform: Affine::IDENTITY,
-                            light: b.light,
-                            colour,
-                            texture,
-                            hurt: false,
-                            glint: Glint::None,
-                            source: 0,
-                        });
-                        temp_parts.push(BlockPlanPart {
-                            banner_idx,
-                            xform_idx: 0,
-                            light: b.light,
-                            colour,
-                            texture: texture.index(),
-                            nearer: false,
-                        });
-                    };
+                    let mut push_banner_part =
+                        |layer: u8, place: u32, texture: TextureId, colour: u32| {
+                            temp_instances.push(Instance {
+                                batch: (layer, place, first_quad),
+                                quads,
+                                transform: Affine::IDENTITY,
+                                light: b.light,
+                                colour,
+                                texture,
+                                hurt: false,
+                                glint: Glint::None,
+                                source: 0,
+                            });
+                            temp_parts.push(BlockPlanPart {
+                                banner_idx,
+                                xform_idx: 0,
+                                light: b.light,
+                                colour,
+                                texture: texture.index(),
+                            });
+                        };
+                    let mut pat_place = 0u32;
                     if let Some(base) = b.base {
                         if self.banner_base_opaque {
-                            push_banner_part(SOLID, base, b.ground);
+                            push_banner_part(SOLID, 0, base, b.ground);
                         } else {
-                            push_banner_part(SOLID, b.cloth, WHITE);
-                            push_banner_part(PATTERN, base, b.ground);
+                            push_banner_part(SOLID, 0, b.cloth, WHITE);
+                            push_banner_part(PATTERN, pat_place, base, b.ground);
+                            pat_place += 1;
                         }
                     } else {
-                        push_banner_part(SOLID, b.cloth, WHITE);
+                        push_banner_part(SOLID, 0, b.cloth, WHITE);
                     }
                     for &(tex, col) in
                         &cached.banner_patterns[b.patterns.0 as usize..b.patterns.1 as usize]
                     {
-                        push_banner_part(PATTERN, tex, col);
+                        push_banner_part(PATTERN, pat_place, tex, col);
+                        pat_place += 1;
                     }
                 } else {
                     // Fallback for custom non-direct banner models: emit directly to `self.instances`.
@@ -10888,10 +12753,15 @@ impl BlockEntityRenderer {
                         }
                         p.transform = transform;
                     }
-                    let mut emit_flag = |layer: u8, texture: TextureId, colour: u32| {
+                    let mut emit_flag = |layer: u8, pat_place: u32, texture: TextureId, colour: u32| {
                         for p in &self.parts {
+                            let batch_place = if layer == PATTERN {
+                                pat_place * 2 + u32::from(p.over)
+                            } else {
+                                u32::from(p.over)
+                            };
                             self.instances.push(Instance {
-                                batch: (layer, u32::from(p.over), p.first_quad),
+                                batch: (layer, batch_place, p.first_quad),
                                 quads: p.quads,
                                 transform: p.transform,
                                 light: b.light,
@@ -10903,18 +12773,24 @@ impl BlockEntityRenderer {
                             });
                         }
                     };
-                    emit_flag(SOLID, b.cloth, WHITE);
+                    emit_flag(SOLID, 0, b.cloth, WHITE);
+                    let mut pat_place = 0u32;
                     if let Some(base) = b.base {
-                        emit_flag(PATTERN, base, b.ground);
+                        emit_flag(PATTERN, pat_place, base, b.ground);
+                        pat_place += 1;
                     }
                     for &(tex, col) in
                         &cached.banner_patterns[b.patterns.0 as usize..b.patterns.1 as usize]
                     {
-                        emit_flag(PATTERN, tex, col);
+                        emit_flag(PATTERN, pat_place, tex, col);
+                        pat_place += 1;
                     }
                 }
                 drawn_blocks += 1;
             }
+        }
+        if !vis_bits_computed && vb_bit > 0 {
+            vis_bits.push(vb_word);
         }
         self.block_plan.frame_sections = frame_sections;
         let used_glints = draw_order(
@@ -10923,17 +12799,17 @@ impl BlockEntityRenderer {
             self.split_model_textures,
         );
         let total = temp_instances.len();
-        let mut parts = vec![
+        let mut parts = std::mem::take(&mut self.block_plan.parts);
+        parts.resize(
+            total,
             BlockPlanPart {
                 banner_idx: u32::MAX,
                 xform_idx: 0,
                 light: 0,
                 colour: 0,
                 texture: 0,
-                nearer: false,
-            };
-            total
-        ];
+            },
+        );
         let cursors = self.draw_order.next.as_mut_slice();
         for (n, &batch_num) in self.draw_order.of.iter().enumerate() {
             let c = &mut cursors[batch_num as usize];
@@ -10941,29 +12817,46 @@ impl BlockEntityRenderer {
             *c = (at + 1) as u32;
             parts[at] = temp_parts[n];
         }
-        let mut runs = Vec::with_capacity(self.draw_order.runs.len());
+        let mut runs = std::mem::take(&mut self.block_plan.runs);
+        runs.clear();
+        runs.reserve(self.draw_order.runs.len());
         let mut static_count = 0u32;
         for &(batch, run_start, run_len, meta) in &self.draw_order.runs {
             let s = run_start as usize;
             let e = s + run_len as usize;
-            let all_static = parts[s..e].iter().all(|p| p.banner_idx == u32::MAX);
+            let mut all_static = true;
+            let mut all_banner = true;
+            for p in &parts[s..e] {
+                if p.banner_idx == u32::MAX {
+                    all_banner = false;
+                } else {
+                    all_static = false;
+                }
+            }
             let static_off = if all_static {
                 let off = static_count;
                 static_count += run_len;
                 off
+            } else if all_banner {
+                u32::MAX - 1
             } else {
                 u32::MAX
             };
             runs.push((batch, run_start, run_len, meta, static_off));
         }
         let plan = &mut self.block_plan;
+        plan.temp_instances = temp_instances;
+        plan.temp_parts = temp_parts;
+        plan.vis_bits_scratch = std::mem::replace(&mut plan.vis_bits, vis_bits);
         plan.static_xforms = static_xforms;
         plan.banners = banners;
         plan.banner_xforms.resize(plan.banners.len(), Affine::IDENTITY);
         plan.parts = parts;
+        plan.packed_lightmap_rev = 0;
         plan.runs = runs;
         plan.static_packed.resize(static_count as usize, [0u8; PART_BYTES]);
         plan.packed_stamp = None;
+        plan.static_valid = false;
         plan.used_glints = used_glints;
         plan.drawn_blocks = drawn_blocks;
         plan.split_textures = self.split_model_textures;
@@ -11027,22 +12920,54 @@ impl BlockEntityRenderer {
         };
         let inst_total = self.instances.len();
         let grand_total = player_total + block_total + inst_total;
+        if grand_total == 0 {
+            return;
+        }
+        // Skip per-vertex fog math (`2 × sqrt` + `fog_amount`) across all model vertices when
+        // every gathered part is strictly closer than both fog start distances. Computed up front
+        // so fog-free player plans can take the GPU-side `PLAN_SSBO` (`ModelPlan*`) fast path.
+        let model_fog = if fog.colour[3] > 0.0 {
+            let fog_start = fog.environmental[0].min(fog.render_distance[0]);
+            let mut max_dist = 0.0f32;
+            if player_total > 0 {
+                max_dist = max_dist.max(self.player_plan_max_dist);
+            }
+            if block_total > 0 {
+                max_dist = max_dist.max(VIEW_DISTANCE as f32 + 4.0);
+            }
+            if max_dist < fog_start {
+                for inst in &self.instances {
+                    let m = &inst.transform.0;
+                    let t_l1 = m[0][3].abs() + m[1][3].abs() + m[2][3].abs();
+                    let s_l1 = m[0][0].abs()
+                        + m[0][1].abs()
+                        + m[0][2].abs()
+                        + m[1][0].abs()
+                        + m[1][1].abs()
+                        + m[1][2].abs()
+                        + m[2][0].abs()
+                        + m[2][1].abs()
+                        + m[2][2].abs();
+                    max_dist = max_dist.max(t_l1 + s_l1 * 4.0);
+                    if max_dist >= fog_start {
+                        break;
+                    }
+                }
+            }
+            if max_dist < fog_start {
+                &Fog::NONE
+            } else {
+                fog
+            }
+        } else {
+            fog
+        };
         let Some((world, matrix)) =
             write_world_with_hurt(frame_data, view, [1.0; 2], lightmap, self.hurt_colour)
         else {
             self.stats.overflowed += grand_total as u64;
             return;
         };
-        let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
-            / u64::from(MODEL_PART.bytes());
-        let count = grand_total.min(room as usize);
-        self.stats.overflowed += (grand_total - count) as u64;
-        if count == 0 {
-            return;
-        }
-        let player_count = player_total.min(count);
-        let block_count = block_total.min(count - player_count);
-        let inst_count = inst_total.min(count - player_count - block_count);
 
         let mut glints = [0u32; GLINTS.len()];
         let used_mask = (if has_player_plan {
@@ -11072,18 +12997,14 @@ impl BlockEntityRenderer {
                 }
             }
         }
-        let slot_offset = frame_data.slot_offset();
-        let Some((first_part, bytes)) = frame_data.alloc(count as u32, PART_BYTES as u32) else {
-            self.stats.overflowed += count as u64;
-            return;
-        };
-        let first = first_part * MODEL_PART.words();
-        let parts_byte_offset = slot_offset + u64::from(first_part) * PART_BYTES as u64;
-        let records = bytes.as_chunks_mut::<PART_BYTES>().0;
         let lightmap_rgb = &self.lightmap_rgb;
-
-        // 1. Stream PersistentPlayerPlan directly in sequential batch order.
-        if player_count > 0 {
+        let mut plan_binding: Option<(vk::Buffer, u32, u32)> = None;
+        if cfg!(target_endian = "little")
+            && has_player_plan
+            && self.player_plan.any_gpu_plan
+            && !self.player_plan.limbs.is_empty()
+            && !self.player_plan.raw_lights.is_empty()
+        {
             let plan = &mut self.player_plan;
             if plan.raw_lights_dirty
                 || plan.packed_lightmap_rev != self.lightmap_rev
@@ -11095,17 +13016,200 @@ impl BlockEntityRenderer {
                     plan.packed_lights.push(pack_light_rgb(raw, lightmap_rgb));
                 }
                 plan.raw_lights_dirty = false;
+                plan.non_arm_dirty = true;
+                plan.packed_lightmap_rev = self.lightmap_rev;
+            }
+            let limbs_words = (plan.limbs.len() * 12) as u32;
+            let lights_words = plan.packed_lights.len() as u32;
+            let total_plan_words = limbs_words + lights_words;
+            let needed_plan_bytes = u64::from(total_plan_words) * 4;
+            if (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
+                >= needed_plan_bytes
+                && let Some(plan_vbuf) = self.player_plan_buf.ensure(
+                    &self.gpu,
+                    frame_data.slot(),
+                    &plan.parts,
+                    plan.plan_gen,
+                )
+                && let Some((limbs_base, plan_dst)) = frame_data.alloc(total_plan_words, 4)
+            {
+                let limbs_byte_len = plan.limbs.len() * 48;
+                let lights_byte_len = plan.packed_lights.len() * 4;
+                #[cfg(target_endian = "little")]
+                // SAFETY: `Affine` is 48 contiguous little-endian bytes (`[[f32; 4]; 3]`) and
+                // `u32` is 4 little-endian bytes; `plan_dst.len() == limbs_byte_len + lights_byte_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        plan.limbs.as_ptr().cast::<u8>(),
+                        plan_dst.as_mut_ptr(),
+                        limbs_byte_len,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        plan.packed_lights.as_ptr().cast::<u8>(),
+                        plan_dst.as_mut_ptr().add(limbs_byte_len),
+                        lights_byte_len,
+                    );
+                }
+                plan_binding = Some((plan_vbuf, limbs_base, limbs_base + limbs_words));
+            }
+        }
+
+        let fallback_player_total = if plan_binding.is_some() {
+            self.player_plan.fallback_part_count
+        } else {
+            player_total
+        };
+        let fd_part_total = fallback_player_total + block_total + inst_total;
+        let room = (frame_data.capacity() - frame_data.used()).saturating_sub(RESERVED)
+            / u64::from(MODEL_PART.bytes());
+        let fd_count = fd_part_total.min(room as usize);
+        self.stats.overflowed += (fd_part_total - fd_count) as u64;
+        let fallback_player_count = fallback_player_total.min(fd_count);
+        let player_count = if plan_binding.is_some() {
+            player_total
+        } else {
+            fallback_player_count
+        };
+        let block_base = fallback_player_count;
+        let block_count = block_total.min(fd_count - block_base);
+        let inst_base = block_base + block_count;
+        let inst_count = inst_total.min(fd_count - inst_base);
+        let total_drawn = if plan_binding.is_some() {
+            (player_total - fallback_player_total) + fallback_player_count + block_count + inst_count
+        } else {
+            player_count + block_count + inst_count
+        };
+        if total_drawn == 0 {
+            return;
+        }
+        let slot_offset = frame_data.slot_offset();
+        let (first, parts_byte_offset, mut records_slice): (u32, u64, &mut [[u8; PART_BYTES]]) =
+            if fd_count > 0 {
+                let Some((first_part, bytes)) =
+                    frame_data.alloc(fd_count as u32, PART_BYTES as u32)
+                else {
+                    self.stats.overflowed += fd_count as u64;
+                    return;
+                };
+                (
+                    first_part * MODEL_PART.words(),
+                    slot_offset + u64::from(first_part) * PART_BYTES as u64,
+                    bytes.as_chunks_mut::<PART_BYTES>().0,
+                )
+            } else {
+                (0, 0, &mut [])
+            };
+        let records = &mut records_slice;
+
+        // 1. Stream any PersistentPlayerPlan runs not using GPU-side `PLAN_SSBO` into 64-byte
+        //    `FrameData` records (0 parts in `crowd`/`lobby` when all runs qualify for `PLAN_SSBO`).
+        if fallback_player_count > 0 {
+            let plan = &mut self.player_plan;
+            if plan.raw_lights_dirty
+                || plan.packed_lightmap_rev != self.lightmap_rev
+                || plan.packed_lights.len() != plan.raw_lights.len()
+            {
+                plan.packed_lights.clear();
+                plan.packed_lights.reserve(plan.raw_lights.len());
+                for &raw in &plan.raw_lights {
+                    plan.packed_lights.push(pack_light_rgb(raw, lightmap_rgb));
+                }
+                plan.raw_lights_dirty = false;
+                plan.non_arm_dirty = true;
                 plan.packed_lightmap_rev = self.lightmap_rev;
             }
             let limbs = plan.limbs.as_slice();
             let packed_lights = plan.packed_lights.as_slice();
             let plan_parts = plan.parts.as_slice();
-            for &(batch, run_start, run_len, _meta) in &plan.runs {
-                let start = run_start as usize;
-                if start >= player_count {
+            let full_fallback = plan_binding.is_none();
+            let use_static = if !full_fallback {
+                false
+            } else if plan.non_arm_dirty {
+                // Walking players or camera motion changed non-arm limbs/lights this frame:
+                // stream directly into WC `FrameData` in one pass instead of double-writing
+                // through `static_packed`.
+                plan.non_arm_dirty = false;
+                plan.clean_streak = 0;
+                plan.static_valid = false;
+                false
+            } else if plan.static_valid {
+                true
+            } else if !plan.static_packed.is_empty() && plan.clean_streak >= 1 {
+                for &(_, run_start, run_len, _, static_off, run_nearer) in &plan.runs {
+                    if static_off == u32::MAX {
+                        continue;
+                    }
+                    let s = run_start as usize;
+                    let e = s + run_len as usize;
+                    let dst = &mut plan.static_packed
+                        [static_off as usize..static_off as usize + run_len as usize];
+                    let nearer_bit = run_nearer & 0x1000_0000;
+                    if (run_nearer & 3) == 0 {
+                        for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
+                            // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
+                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                            let light =
+                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                                    | nearer_bit;
+                            write_part_raw(record, t, light, p.colour, p.texture, 0);
+                        }
+                    } else if (run_nearer & 1) == 0 {
+                        for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
+                            // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
+                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                            let light =
+                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                                    | nearer_bit;
+                            write_part_raw(
+                                record,
+                                t,
+                                light,
+                                p.colour,
+                                p.texture,
+                                u32::from(p.flags & 1),
+                            );
+                        }
+                    } else {
+                        for (p, record) in plan_parts[s..e].iter().zip(dst.iter_mut()) {
+                            let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                            let light =
+                                unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                                    | (u32::from(p.flags & 2) << 27);
+                            write_part_raw(
+                                record,
+                                t,
+                                light,
+                                p.colour,
+                                p.texture,
+                                u32::from(p.flags & 1),
+                            );
+                        }
+                    }
+                }
+                plan.static_valid = true;
+                true
+            } else {
+                plan.clean_streak = plan.clean_streak.saturating_add(1);
+                false
+            };
+            let mut dst_cursor = 0usize;
+            for &(batch, run_start, run_len, _meta, static_off, run_nearer) in &plan.runs {
+                if !full_fallback && (run_nearer & 4) != 0 {
+                    continue;
+                }
+                if dst_cursor >= fallback_player_count {
                     break;
                 }
-                let end = (start + run_len as usize).min(player_count);
+                let start = run_start as usize;
+                let take = (run_len as usize).min(fallback_player_count - dst_cursor);
+                let end = start + take;
+                let dst_slice = &mut records[dst_cursor..dst_cursor + take];
+                dst_cursor += take;
+                if use_static && static_off != u32::MAX {
+                    let so = static_off as usize;
+                    dst_slice.copy_from_slice(&plan.static_packed[so..so + take]);
+                    continue;
+                }
                 let glint_bucket = ((batch.0 >> 24) & 0xFF) as usize;
                 let overlay_hi = if glint_bucket != 0 {
                     glints[glint_bucket - 1]
@@ -11113,26 +13217,73 @@ impl BlockEntityRenderer {
                     0
                 };
                 let overlay_base = overlay_hi << 8;
-                for (p, record) in plan_parts[start..end].iter().zip(&mut records[start..end]) {
-                    // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
-                    let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
-                    let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) };
-                    write_part_raw(
-                        record,
-                        t,
-                        light,
-                        p.colour,
-                        p.texture,
-                        u32::from(p.flags & 1) | overlay_base,
-                    );
+                let nearer_bit = run_nearer & 0x1000_0000;
+                if (run_nearer & 3) == 0 {
+                    for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
+                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
+                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                            | nearer_bit;
+                        write_part_raw(record, t, light, p.colour, p.texture, overlay_base);
+                    }
+                } else if (run_nearer & 1) == 0 {
+                    for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
+                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
+                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                            | nearer_bit;
+                        write_part_raw(
+                            record,
+                            t,
+                            light,
+                            p.colour,
+                            p.texture,
+                            u32::from(p.flags & 1) | overlay_base,
+                        );
+                    }
+                } else {
+                    for (p, record) in plan_parts[start..end].iter().zip(dst_slice.iter_mut()) {
+                        // SAFETY: `p.limb_idx < limbs.len()` and `p.player_idx < packed_lights.len()`.
+                        let t = &unsafe { limbs.get_unchecked(p.limb_idx as usize) }.0;
+                        let light = unsafe { *packed_lights.get_unchecked(p.player_idx as usize) }
+                            | (u32::from(p.flags & 2) << 27);
+                        write_part_raw(
+                            record,
+                            t,
+                            light,
+                            p.colour,
+                            p.texture,
+                            u32::from(p.flags & 1) | overlay_base,
+                        );
+                    }
                 }
             }
         }
 
         // 2. Stream PersistentBlockPlan: direct `memcpy` for pre-packed static runs +
-        //    live transform stream for waving banners.
+        //    live transform stream for waving banners (100-entry phase LUT + pre-packed lights).
         if block_count > 0 {
             let plan = &mut self.block_plan;
+            if plan.packed_lightmap_rev != self.lightmap_rev
+                || plan.packed_lights.len() != plan.parts.len()
+            {
+                plan.packed_lights.clear();
+                plan.packed_lights.reserve(plan.parts.len());
+                let mut last_raw = u32::MAX;
+                let mut last_packed = 0u32;
+                for p in &plan.parts {
+                    let pl = if p.light == last_raw {
+                        last_packed
+                    } else {
+                        let packed = pack_light_rgb(p.light, lightmap_rgb);
+                        last_raw = p.light;
+                        last_packed = packed;
+                        packed
+                    };
+                    plan.packed_lights.push(pl);
+                }
+                plan.packed_lightmap_rev = self.lightmap_rev;
+            }
             let origin_base = [
                 view.offset[0] - view.block[0] as f32,
                 view.offset[1] - view.block[1] as f32,
@@ -11143,62 +13294,72 @@ impl BlockEntityRenderer {
                 view.offset.map(f32::to_bits),
                 self.lightmap_rev,
             );
-            if plan.packed_stamp != Some(pack_stamp) {
-                let mut last_raw = u32::MAX;
-                let mut last_packed = 0u32;
+            let packed_lights = plan.packed_lights.as_slice();
+            let use_static = if plan.packed_stamp != Some(pack_stamp) {
+                // Camera or lightmap changed this frame: stream directly to WC `FrameData`
+                // without double-writing through `static_packed`.
+                plan.packed_stamp = Some(pack_stamp);
+                plan.static_valid = false;
+                false
+            } else if plan.static_valid {
+                true
+            } else if !plan.static_packed.is_empty() {
                 for &(_, run_start, run_len, _, static_off) in &plan.runs {
-                    if static_off == u32::MAX {
+                    if static_off >= u32::MAX - 1 {
                         continue;
                     }
                     let s = run_start as usize;
                     let e = s + run_len as usize;
                     let dst = &mut plan.static_packed
                         [static_off as usize..static_off as usize + run_len as usize];
-                    for (p, rec) in plan.parts[s..e].iter().zip(dst.iter_mut()) {
+                    for ((p, &packed_light), rec) in plan.parts[s..e]
+                        .iter()
+                        .zip(&packed_lights[s..e])
+                        .zip(dst.iter_mut())
+                    {
                         let sx = &plan.static_xforms[p.xform_idx as usize];
                         let mut t = sx.local.0;
-                        let ox = sx.pos[0] as f32 + origin_base[0];
-                        let oy = sx.pos[1] as f32 + origin_base[1];
-                        let oz = sx.pos[2] as f32 + origin_base[2];
-                        t[0][3] += ox;
-                        t[1][3] += oy;
-                        t[2][3] += oz;
-                        if p.nearer {
-                            for row in &mut t {
-                                *row = row.map(|c| c * TOWARDS_CAMERA);
-                            }
-                        }
-                        let packed_light = if p.light == last_raw {
-                            last_packed
-                        } else {
-                            let pl = pack_light_rgb(p.light, lightmap_rgb);
-                            last_raw = p.light;
-                            last_packed = pl;
-                            pl
-                        };
+                        t[0][3] += sx.pos[0] as f32 + origin_base[0];
+                        t[1][3] += sx.pos[1] as f32 + origin_base[1];
+                        t[2][3] += sx.pos[2] as f32 + origin_base[2];
                         write_part_raw(rec, &t, packed_light, p.colour, p.texture, 0);
                     }
                 }
-                plan.packed_stamp = Some(pack_stamp);
-            }
+                plan.static_valid = true;
+                true
+            } else {
+                false
+            };
             if !plan.banners.is_empty() {
                 let game_time = plan.frame_game_time;
                 let partial = plan.frame_partial;
+                let mut wave_sc: [Option<(f32, f32)>; 100] = [None; 100];
                 for (b, out_xf) in plan.banners.iter().zip(plan.banner_xforms.iter_mut()) {
-                    let phase = place::banner_phase(b.pos, game_time, partial);
-                    let wave =
-                        ruthenium_javamath::mth::cos(f64::from(std::f32::consts::TAU * phase));
-                    let angle = (-0.0125 + 0.01 * wave) * std::f32::consts::PI;
-                    let mut xf = b.outer_pivot.rotate_x(angle);
+                    let ticks = i64::from(b.phase_place)
+                        .wrapping_add(game_time)
+                        .rem_euclid(100) as usize;
+                    let (s, c) = match wave_sc[ticks] {
+                        Some(sc) => sc,
+                        None => {
+                            let phase = (ticks as f32 + partial) / 100.0;
+                            let wave = ruthenium_javamath::mth::cos(f64::from(
+                                std::f32::consts::TAU * phase,
+                            ));
+                            let angle = (-0.0125 + 0.01 * wave) * std::f32::consts::PI;
+                            let sc = angle.sin_cos();
+                            wave_sc[ticks] = Some(sc);
+                            sc
+                        }
+                    };
+                    let mut xf = b.outer_pivot.rotate_x_sc(s, c);
                     xf.0[0][3] += b.pos[0] as f32 + origin_base[0];
                     xf.0[1][3] += b.pos[1] as f32 + origin_base[1];
                     xf.0[2][3] += b.pos[2] as f32 + origin_base[2];
                     *out_xf = xf;
                 }
             }
-            let block_records = &mut records[player_count..player_count + block_count];
-            let mut last_raw = u32::MAX;
-            let mut last_packed = 0u32;
+            let block_records = &mut records[block_base..block_base + block_count];
+            let banner_xforms = plan.banner_xforms.as_slice();
             for &(_, run_start, run_len, _, static_off) in &plan.runs {
                 let s = run_start as usize;
                 if s >= block_count {
@@ -11206,53 +13367,57 @@ impl BlockEntityRenderer {
                 }
                 let e = (s + run_len as usize).min(block_count);
                 let take = e - s;
-                if static_off != u32::MAX {
-                    let so = static_off as usize;
-                    block_records[s..e].copy_from_slice(&plan.static_packed[so..so + take]);
+                if static_off < u32::MAX - 1 {
+                    if use_static {
+                        let so = static_off as usize;
+                        block_records[s..e].copy_from_slice(&plan.static_packed[so..so + take]);
+                    } else {
+                        for ((p, &packed_light), rec) in plan.parts[s..e]
+                            .iter()
+                            .zip(&packed_lights[s..e])
+                            .zip(&mut block_records[s..e])
+                        {
+                            let sx = &plan.static_xforms[p.xform_idx as usize];
+                            let mut t = sx.local.0;
+                            t[0][3] += sx.pos[0] as f32 + origin_base[0];
+                            t[1][3] += sx.pos[1] as f32 + origin_base[1];
+                            t[2][3] += sx.pos[2] as f32 + origin_base[2];
+                            write_part_raw(rec, &t, packed_light, p.colour, p.texture, 0);
+                        }
+                    }
+                } else if static_off == u32::MAX - 1 {
+                    for ((p, &packed_light), rec) in plan.parts[s..e]
+                        .iter()
+                        .zip(&packed_lights[s..e])
+                        .zip(&mut block_records[s..e])
+                    {
+                        // SAFETY: pure-banner run guarantees `p.banner_idx < banner_xforms.len()`.
+                        let t = &unsafe { banner_xforms.get_unchecked(p.banner_idx as usize) }.0;
+                        write_part_raw(rec, t, packed_light, p.colour, p.texture, 0);
+                    }
                 } else {
-                    for (p, rec) in plan.parts[s..e].iter().zip(&mut block_records[s..e]) {
-                        let t = if p.banner_idx != u32::MAX {
-                            &plan.banner_xforms[p.banner_idx as usize].0
+                    for ((p, &packed_light), rec) in plan.parts[s..e]
+                        .iter()
+                        .zip(&packed_lights[s..e])
+                        .zip(&mut block_records[s..e])
+                    {
+                        if p.banner_idx != u32::MAX {
+                            let t = &banner_xforms[p.banner_idx as usize].0;
+                            write_part_raw(rec, t, packed_light, p.colour, p.texture, 0);
                         } else {
-                            // Mixed static + banner in one run (unreachable for vanilla models,
-                            // handled safely if custom models alias quads).
                             let sx = &plan.static_xforms[p.xform_idx as usize];
                             let mut m = sx.local.0;
                             m[0][3] += sx.pos[0] as f32 + origin_base[0];
                             m[1][3] += sx.pos[1] as f32 + origin_base[1];
                             m[2][3] += sx.pos[2] as f32 + origin_base[2];
-                            if p.nearer {
-                                for row in &mut m {
-                                    *row = row.map(|c| c * TOWARDS_CAMERA);
-                                }
-                            }
-                            let packed_light = if p.light == last_raw {
-                                last_packed
-                            } else {
-                                let pl = pack_light_rgb(p.light, lightmap_rgb);
-                                last_raw = p.light;
-                                last_packed = pl;
-                                pl
-                            };
                             write_part_raw(rec, &m, packed_light, p.colour, p.texture, 0);
-                            continue;
-                        };
-                        let packed_light = if p.light == last_raw {
-                            last_packed
-                        } else {
-                            let pl = pack_light_rgb(p.light, lightmap_rgb);
-                            last_raw = p.light;
-                            last_packed = pl;
-                            pl
-                        };
-                        write_part_raw(rec, t, packed_light, p.colour, p.texture, 0);
+                        }
                     }
                 }
             }
         }
 
         // 3. Stream residual dynamic `self.instances` (held items, mobs, player skulls, etc.).
-        let inst_base = player_count + block_count;
         if inst_count > 0 {
             let total = self.instances.len();
             if self.drawn.capacity() < total {
@@ -11352,20 +13517,38 @@ impl BlockEntityRenderer {
             }
             (gt, mixed)
         };
-        let mut sources_used = 0u8;
+        let has_gpu_plan = plan_binding.is_some();
         if player_count > 0 {
-            sources_used += 1;
-            for &(batch, run_start, run_len, meta) in &self.player_plan.runs {
-                let start = run_start as usize;
-                if start >= player_count {
-                    break;
-                }
-                let take = (run_len as usize).min(player_count - start);
+            let mut fallback_cursor = 0usize;
+            for &(batch, run_start, run_len, meta, _, run_nearer) in &self.player_plan.runs {
+                let run_is_plan = has_gpu_plan && (run_nearer & 4) != 0;
+                let (start, take) = if run_is_plan {
+                    let s = run_start as usize;
+                    if s >= player_count {
+                        break;
+                    }
+                    (s, (run_len as usize).min(player_count - s))
+                } else {
+                    if fallback_cursor >= fallback_player_count {
+                        continue;
+                    }
+                    let t = (run_len as usize).min(fallback_player_count - fallback_cursor);
+                    let s = fallback_cursor;
+                    fallback_cursor += t;
+                    (s, t)
+                };
                 let (glint_tex, mixed_glint) = resolve_glint(meta);
+                let glint_bucket = ((batch.0 >> 24) & 0xFF) as usize;
+                let glint_record = if glint_bucket != 0 {
+                    glints[glint_bucket - 1]
+                } else {
+                    0
+                };
                 batch_runs.push(BatchRun {
                     start,
                     count: take,
                     layer: batch_layer(batch),
+                    place: batch_place(batch),
                     source: batch_source(batch),
                     first_quad: batch_first_quad(batch),
                     quads: meta.quads,
@@ -11374,11 +13557,12 @@ impl BlockEntityRenderer {
                     has_special: meta.special_bits != 0,
                     glint_tex,
                     mixed_glint,
+                    is_plan: run_is_plan,
+                    glint_record,
                 });
             }
         }
         if block_count > 0 {
-            sources_used += 1;
             for &(batch, run_start, run_len, meta, _) in &self.block_plan.runs {
                 let start = run_start as usize;
                 if start >= block_count {
@@ -11387,9 +13571,10 @@ impl BlockEntityRenderer {
                 let take = (run_len as usize).min(block_count - start);
                 let (glint_tex, mixed_glint) = resolve_glint(meta);
                 batch_runs.push(BatchRun {
-                    start: player_count + start,
+                    start: block_base + start,
                     count: take,
                     layer: batch_layer(batch),
+                    place: batch_place(batch),
                     source: batch_source(batch),
                     first_quad: batch_first_quad(batch),
                     quads: meta.quads,
@@ -11398,11 +13583,12 @@ impl BlockEntityRenderer {
                     has_special: meta.special_bits != 0,
                     glint_tex,
                     mixed_glint,
+                    is_plan: false,
+                    glint_record: 0,
                 });
             }
         }
         if inst_count > 0 {
-            sources_used += 1;
             for &(batch, run_start, run_len, meta) in &self.draw_order.runs {
                 let start = run_start as usize;
                 if start >= inst_count {
@@ -11426,6 +13612,7 @@ impl BlockEntityRenderer {
                     start: global_start,
                     count: take,
                     layer,
+                    place: batch_place(batch),
                     source: batch_source(batch),
                     first_quad: batch_first_quad(batch),
                     quads: meta.quads,
@@ -11434,52 +13621,14 @@ impl BlockEntityRenderer {
                     has_special: meta.special_bits != 0,
                     glint_tex,
                     mixed_glint,
+                    is_plan: false,
+                    glint_record: 0,
                 });
             }
         }
-        if sources_used > 1 && batch_runs.len() > 1 {
-            // Stable sort preserves intra-layer ordering (banner patterns, armour layer 0 before trims).
-            batch_runs.sort_by_key(|r| r.layer);
-        }
-        // Skip per-vertex fog math (`2 × sqrt` + `fog_amount`) across all model vertices when
-        // every gathered part is strictly closer than both fog start distances.
-        let model_fog = if fog.colour[3] > 0.0 {
-            let fog_start = fog.environmental[0].min(fog.render_distance[0]);
-            let mut max_dist = 0.0f32;
-            if player_count > 0 {
-                max_dist = max_dist.max(self.player_plan_max_dist);
-            }
-            if block_count > 0 {
-                max_dist = max_dist.max(VIEW_DISTANCE as f32 + 4.0);
-            }
-            if max_dist < fog_start {
-                for inst in &self.instances[..inst_count] {
-                    let m = &inst.transform.0;
-                    let t_l1 = m[0][3].abs() + m[1][3].abs() + m[2][3].abs();
-                    let s_l1 = m[0][0].abs()
-                        + m[0][1].abs()
-                        + m[0][2].abs()
-                        + m[1][0].abs()
-                        + m[1][1].abs()
-                        + m[1][2].abs()
-                        + m[2][0].abs()
-                        + m[2][1].abs()
-                        + m[2][2].abs();
-                    max_dist = max_dist.max(t_l1 + s_l1 * 4.0);
-                    if max_dist >= fog_start {
-                        break;
-                    }
-                }
-            }
-            if max_dist < fog_start {
-                &Fog::NONE
-            } else {
-                fog
-            }
-        } else {
-            fog
-        };
-        // SAFETY: caller's invariants; `count` records written at `parts_byte_offset`.
+        coalesce_batch_runs(&mut batch_runs, self.split_model_textures);
+        // SAFETY: caller's invariants; `fd_count` records written at `parts_byte_offset`,
+        // and any `plan_binding` points at resident `CachedPlanBuf` + `FrameData` limbs/lights.
         unsafe {
             self.submit_batch_runs(
                 pass,
@@ -11492,9 +13641,10 @@ impl BlockEntityRenderer {
                 vertices,
                 [world, matrix, first, lights],
                 parts_byte_offset,
-                count,
+                total_drawn,
                 &batch_runs,
                 wm_runs,
+                plan_binding,
             );
         }
         self.batch_runs = batch_runs;
@@ -11521,9 +13671,20 @@ impl BlockEntityRenderer {
                 && let Some((push, pieces)) =
                     self.write_shadows(frame_data, [world, matrix], fog, &view.view_projection)
             {
-                // SAFETY: the push constants are model.vert's and point at the shadows'
-                // records, written just above.
-                unsafe { pass.draw(PipelineId::Shadow.index(), &push, 6, pieces) };
+                // SAFETY: shared quad index buffer covers 1 quad (6 indices); push constants
+                // match shadow.vert and point at the shadows' records written just above.
+                unsafe {
+                    pass.bind_index_buffer(indices.0, indices.1);
+                    pass.draw_indexed_instances(
+                        PipelineId::Shadow.index(),
+                        &push,
+                        6,
+                        0,
+                        0,
+                        0,
+                        pieces,
+                    );
+                }
                 self.stats.draws += 1;
             }
             return;
@@ -11776,6 +13937,7 @@ impl BlockEntityRenderer {
                 start,
                 count: take,
                 layer,
+                place: batch_place(batch),
                 source: batch_source(batch),
                 first_quad: batch_first_quad(batch),
                 quads: meta.quads,
@@ -11784,8 +13946,11 @@ impl BlockEntityRenderer {
                 has_special: meta.special_bits != 0,
                 glint_tex,
                 mixed_glint,
+                is_plan: false,
+                glint_record: 0,
             });
         }
+        coalesce_batch_runs(&mut batch_runs, self.split_model_textures);
         // Skip per-vertex fog math (`2 × sqrt` + `fog_amount`) across all model vertices when
         // every gathered part is strictly closer than both fog start distances.
         let model_fog = if fog.colour[3] > 0.0 {
@@ -11832,6 +13997,7 @@ impl BlockEntityRenderer {
                 count,
                 &batch_runs,
                 wm_runs,
+                None,
             );
         }
         self.batch_runs = batch_runs;
@@ -11857,9 +14023,20 @@ impl BlockEntityRenderer {
         count: usize,
         batch_runs: &[BatchRun],
         wm_runs: Vec<(u32, u32, u32, u32)>,
+        plan_binding: Option<(vk::Buffer, u32, u32)>,
     ) {
         let [world, matrix, first, _] = general_words;
+        let fog_free = fog.colour[3] <= 0.0;
         let push = model_push(general_words, fog, &view.view_projection);
+        const PLAN_PUSH_BYTES: usize = MODEL_PUSH_BYTES + 8;
+        let mut plan_push = [0u8; PLAN_PUSH_BYTES];
+        if let Some((_, limbs_base, lights_base)) = plan_binding {
+            plan_push[0..MODEL_PUSH_BYTES].copy_from_slice(&push);
+            plan_push[MODEL_PUSH_BYTES..MODEL_PUSH_BYTES + 4]
+                .copy_from_slice(&limbs_base.to_ne_bytes());
+            plan_push[MODEL_PUSH_BYTES + 4..PLAN_PUSH_BYTES]
+                .copy_from_slice(&lights_base.to_ne_bytes());
+        }
         self.stats.parts = count as u32;
         // Shadows lie under what is seen through: they are drawn before the skins.
         let shadows = self.write_shadows(frame_data, [world, matrix], fog, &view.view_projection);
@@ -11872,19 +14049,9 @@ impl BlockEntityRenderer {
             vertices,
             runs: wm_runs,
         });
-        let mut last_words: Option<[u32; 4]> = None;
+        let mut last_push: Option<(bool, [u32; 4])> = None;
         let mut fast_push = push;
         let lights_lm = (lights & 0xFFFF) | ((lightmap.index() & 0xFFFF) << 16);
-        // Worn armour has its fronts drawn first and then its backs. A back is nearly
-        // always behind a front of its own piece: drawn after it, the depth test leaves
-        // it out before it costs a fragment, where in its place among a box's faces it
-        // is as often shaded first and covered afterwards. The picture is the same:
-        // nothing of the layer is blended, so only the nearest of its fragments stays
-        // whatever the order, and where two lie in one plane and look the same way (a
-        // trim on its armour) each pass keeps the order they came in. (Not so for all
-        // that is seen from both sides: where a front and a back of two parts lie in
-        // one plane, as a minecart's boards do, the later drawn shows, and vanilla's
-        // order is the parts'.)
         let armour = batch_runs.partition_point(|r| r.layer < ARMOUR)
             ..batch_runs.partition_point(|r| r.layer <= ARMOUR);
         let stretches = [
@@ -11893,15 +14060,11 @@ impl BlockEntityRenderer {
             (armour.clone(), Some(PipelineId::ModelCutoutBacks)),
             (armour.end..batch_runs.len(), None),
         ];
-        // SAFETY: the push constants are model.vert's and the records they point at were
-        // written just above; the vertices' copy can be read (`ready`), every draw reads
-        // a part's own quads, and no part has more than the shared indices reach; the
-        // textures are of the table and have arrived (`gather`).
         debug_assert_eq!(vertices.1 % VERTEX_BYTES as u64, 0);
         let model_base_vertex = (vertices.1 / VERTEX_BYTES as u64) as i32;
-        // SAFETY: `frame_data.buffer()` has `VERTEX_BUFFER` usage, holds `count` 64-byte
-        // `MODEL_PART` records starting at `parts_byte_offset`, and outlives this frame.
-        unsafe { pass.bind_instance_buffer(frame_data.buffer(), parts_byte_offset) };
+        let fd_inst_buf = (frame_data.buffer(), parts_byte_offset);
+        let plan_inst_buf = plan_binding.map(|(buf, _, _)| (buf, 0u64));
+        let mut bound_inst: Option<(vk::Buffer, u64)> = None;
         let indirect = self.indirect;
         let mut cmds = std::mem::take(&mut self.indirect_cmds);
         cmds.clear();
@@ -11910,14 +14073,17 @@ impl BlockEntityRenderer {
             pipeline: PipelineId,
             words: [u32; 4],
             vbuf: vk::Buffer,
+            is_plan: bool,
         }
         let mut active_group: Option<IndirectGroup> = None;
         let flush = |pass: &mut Pass<'_>,
                          frame_data: &mut FrameData,
                          group: &mut Option<IndirectGroup>,
                          cmds: &mut Vec<[u32; 5]>,
-                         last_words: &mut Option<[u32; 4]>,
+                         last_push: &mut Option<(bool, [u32; 4])>,
+                         bound_inst: &mut Option<(vk::Buffer, u64)>,
                          fast_push: &mut [u8; MODEL_PUSH_BYTES],
+                         plan_push: &mut [u8; PLAN_PUSH_BYTES],
                          draws: &mut u32| {
             let Some(g) = group.take() else {
                 return;
@@ -11925,20 +14091,37 @@ impl BlockEntityRenderer {
             if cmds.is_empty() {
                 return;
             }
-            // SAFETY: caller's invariants; vertex buffer holds all queued draws at offset 0.
+            let target_inst = if g.is_plan {
+                plan_inst_buf.expect("plan_binding present for is_plan group")
+            } else {
+                fd_inst_buf
+            };
+            // SAFETY: caller's invariants; vertex & instance buffers hold all queued draws.
             unsafe {
+                if *bound_inst != Some(target_inst) {
+                    pass.bind_instance_buffer(target_inst.0, target_inst.1);
+                    *bound_inst = Some(target_inst);
+                }
                 pass.bind_vertex_buffer(g.vbuf, 0);
-                let push_bytes: &[u8] = if *last_words == Some(g.words) {
-                    &[]
-                } else if g.words == general_words {
-                    *last_words = Some(g.words);
-                    &push
-                } else {
-                    for (i, w) in g.words.into_iter().enumerate() {
-                        fast_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+                let push_key = (g.is_plan, g.words);
+                let push_bytes: &[u8] = match *last_push {
+                    Some(prev) if prev == push_key => &[],
+                    _ => {
+                        *last_push = Some(push_key);
+                        if g.is_plan {
+                            for (i, w) in g.words.into_iter().enumerate() {
+                                plan_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+                            }
+                            &*plan_push
+                        } else if g.words == general_words {
+                            &push
+                        } else {
+                            for (i, w) in g.words.into_iter().enumerate() {
+                                fast_push[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+                            }
+                            &*fast_push
+                        }
                     }
-                    *last_words = Some(g.words);
-                    &*fast_push
                 };
                 if indirect
                     && cmds.len() >= 2
@@ -11986,17 +14169,27 @@ impl BlockEntityRenderer {
                             frame_data,
                             &mut active_group,
                             &mut cmds,
-                            &mut last_words,
+                            &mut last_push,
+                            &mut bound_inst,
                             &mut fast_push,
+                            &mut plan_push,
                             &mut self.stats.draws,
                         );
-                        pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
+                        pass.draw_indexed_instances(
+                            PipelineId::Shadow.index(),
+                            &shadow_push,
+                            6,
+                            0,
+                            0,
+                            0,
+                            pieces,
+                        );
                         self.stats.draws += 1;
-                        last_words = None;
+                        last_push = None;
                     }
                     let r = &batch_runs[run_idx];
                     let base_pipeline = side.unwrap_or(LAYERS[usize::from(r.layer)]);
-                    let (pipeline, draw_words) = if !r.has_special {
+                    let (mut pipeline, mut draw_words) = if !r.has_special {
                         match (base_pipeline, r.same_tex, r.glint_tex, r.mixed_glint) {
                             (PipelineId::ModelSolid, true, None, _) => (
                                 PipelineId::ModelSolidPlain,
@@ -12074,11 +14267,24 @@ impl BlockEntityRenderer {
                                 PipelineId::ModelTranslucentFrontPlain,
                                 [0, r.first_tex, first, lights_lm],
                             ),
+                            (PipelineId::ModelTranslucentFront, false, None, _) => (
+                                PipelineId::ModelTranslucentFrontMixedPlain,
+                                [0, 0, first, lights_lm],
+                            ),
                             _ => (base_pipeline, general_words),
                         }
                     } else {
                         (base_pipeline, general_words)
                     };
+                    if r.is_plan {
+                        pipeline = pipeline
+                            .plan()
+                            .expect("run_plan_ok verified plan() pipeline exists");
+                        // In `PLAN_SSBO`, push word 2 (`pc.parts`) carries the uniform `GLINT` record offset.
+                        draw_words[2] = r.glint_record;
+                    } else if fog_free {
+                        pipeline = pipeline.nofog().unwrap_or(pipeline);
+                    }
                     let (vbuf, base_vertex) = match r.source.checked_sub(1) {
                         None => (vertices.0, model_base_vertex),
                         Some(mesh) => match self.item_ranges.get(&mesh) {
@@ -12094,6 +14300,7 @@ impl BlockEntityRenderer {
                         pipeline,
                         words: draw_words,
                         vbuf,
+                        is_plan: r.is_plan,
                     };
                     if active_group != Some(group) {
                         flush(
@@ -12101,8 +14308,10 @@ impl BlockEntityRenderer {
                             frame_data,
                             &mut active_group,
                             &mut cmds,
-                            &mut last_words,
+                            &mut last_push,
+                            &mut bound_inst,
                             &mut fast_push,
+                            &mut plan_push,
                             &mut self.stats.draws,
                         );
                         active_group = Some(group);
@@ -12119,8 +14328,10 @@ impl BlockEntityRenderer {
                                 frame_data,
                                 &mut active_group,
                                 &mut cmds,
-                                &mut last_words,
+                                &mut last_push,
+                                &mut bound_inst,
                                 &mut fast_push,
+                                &mut plan_push,
                                 &mut self.stats.draws,
                             );
                             active_group = Some(group);
@@ -12141,14 +14352,24 @@ impl BlockEntityRenderer {
                     frame_data,
                     &mut active_group,
                     &mut cmds,
-                    &mut last_words,
+                    &mut last_push,
+                    &mut bound_inst,
                     &mut fast_push,
+                    &mut plan_push,
                     &mut self.stats.draws,
                 );
             }
             // (Nothing but what is solid was drawn.)
             if let Some((_, (shadow_push, pieces))) = shadows_at {
-                pass.draw(PipelineId::Shadow.index(), &shadow_push, 6, pieces);
+                pass.draw_indexed_instances(
+                    PipelineId::Shadow.index(),
+                    &shadow_push,
+                    6,
+                    0,
+                    0,
+                    0,
+                    pieces,
+                );
                 self.stats.draws += 1;
             }
         }
@@ -12376,33 +14597,63 @@ impl BlockEntityRenderer {
         let lightmap = lightmap.index();
         let lightmap_rgb = &self.lightmap_rgb;
         let slot_idx = frame_data.slot();
+        let textures = self.pages.textures();
+        let need_fog_check = fog.colour[3] > 0.0;
         let mut runs = std::mem::take(&mut self.display_run_indices);
         runs.clear();
+        runs.reserve(self.display_texts.len());
         let mut here_len = 0usize;
         let mut over_len = 0usize;
         let mut here_glyphs = 0usize;
         let mut over_glyphs = 0usize;
         let mut all_single_page = self.indirect;
+        let mut here_split_ok = self.indirect;
+        let mut last_ok_page: Option<u32> = None;
+        let mut max_t_sq = 0.0f32;
+        let mut max_c_sq = 0.0f32;
+        let mut max_run_glyphs = 0u32;
         for (i, r) in self.display_texts.iter().enumerate() {
             if r.glyphs_len == 0 {
                 continue;
             }
+            if need_fog_check {
+                let m = &r.transform.0;
+                let t_sq = m[0][3] * m[0][3] + m[1][3] * m[1][3] + m[2][3] * m[2][3];
+                let c0_sq = m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0];
+                let c1_sq = m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1];
+                max_t_sq = max_t_sq.max(t_sq);
+                max_c_sq = max_c_sq.max(c0_sq).max(c1_sq);
+                max_run_glyphs = max_run_glyphs.max(r.glyphs_len);
+            }
+            all_single_page &= r.single_page.is_some();
             if !r.see_through {
                 runs.push(i);
                 here_len += 1;
                 here_glyphs += r.glyphs_len as usize;
-                all_single_page &= r.single_page.is_some();
-            }
-        }
-        for (i, r) in self.display_texts.iter().enumerate() {
-            if r.glyphs_len == 0 {
-                continue;
-            }
-            if r.see_through {
-                runs.push(i);
+                if here_split_ok {
+                    if r.opacity != 255 {
+                        here_split_ok = false;
+                    } else if r.glyphs_len > u32::from(r.has_bg) {
+                        match r.text_single_page {
+                            Some(p) if last_ok_page == Some(p) => {}
+                            Some(p) if self.pages.page_binary_alpha(textures[p as usize]) => {
+                                last_ok_page = Some(p);
+                            }
+                            _ => here_split_ok = false,
+                        }
+                    }
+                }
+            } else {
                 over_len += 1;
                 over_glyphs += r.glyphs_len as usize;
-                all_single_page &= r.single_page.is_some();
+                here_split_ok &= r.single_page.is_some();
+            }
+        }
+        if over_len > 0 {
+            for (i, r) in self.display_texts.iter().enumerate() {
+                if r.glyphs_len > 0 && r.see_through {
+                    runs.push(i);
+                }
             }
         }
         let total_glyphs = here_glyphs + over_glyphs;
@@ -12416,12 +14667,359 @@ impl BlockEntityRenderer {
             self.display_run_indices = runs;
             return;
         }
+        let display_fog = if need_fog_check {
+            let fog_start = fog.environmental[0].min(fog.render_distance[0]);
+            let max_dist =
+                max_t_sq.sqrt() + (max_run_glyphs as f32 * 16.0 + 32.0) * 2.0 * max_c_sq.sqrt();
+            if max_dist < fog_start {
+                &Fog::NONE
+            } else {
+                fog
+            }
+        } else {
+            fog
+        };
+        let fog_free = !need_fog_check || std::ptr::eq(display_fog, &Fog::NONE);
         let sign_count = (here_len + over_len) as u32;
         let Some((signs, sign_bytes)) = frame_data.alloc(sign_count * SIGN.words(), 4) else {
             self.display_run_indices = runs;
             return;
         };
-        let textures = self.pages.textures();
+        let here_opaque_split = here_split_ok && here_len > 0;
+        if here_opaque_split {
+            // Two-pass opaque-text + untextured-bg split (100% pixel-exact):
+            //   Pass 1: all opaque binary-alpha text+shadow glyphs FRONT-TO-BACK in 1 instanced
+            //           draw/page (`NameTagOpaque[NoFog]`, maximum Early-Z rejection).
+            //   Pass 2: all background quads BACK-TO-FRONT in 1 `NameTagBg` draw (untextured,
+            //           no `discard`, early-Z rejected behind Pass 1 text).
+            let texts = &self.display_texts;
+            let in_matches = self.display_bg_in_ids.len() == here_len
+                && self.display_bg_perm.len() == here_len
+                && runs[..here_len]
+                    .iter()
+                    .zip(&self.display_bg_in_ids)
+                    .all(|(&idx, &id)| texts[idx].entity_id == id);
+            if in_matches {
+                if here_len > 1 {
+                    let scratch = &mut self.display_bg_scratch;
+                    scratch.clear();
+                    scratch.extend(
+                        self.display_bg_perm
+                            .iter()
+                            .map(|&pos| runs[pos as usize]),
+                    );
+                    runs[..here_len].copy_from_slice(scratch);
+                }
+            } else {
+                self.display_bg_in_ids.clear();
+                self.display_bg_in_ids
+                    .extend(runs[..here_len].iter().map(|&idx| texts[idx].entity_id));
+                let mut perm = std::mem::take(&mut self.display_bg_perm);
+                perm.clear();
+                perm.extend(0..here_len as u32);
+                let mut rank_valid = self.display_bg_rank.len() <= here_len + 32;
+                if rank_valid {
+                    for &id in &self.display_bg_in_ids {
+                        if !self.display_bg_rank.contains_key(&id) {
+                            rank_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !rank_valid {
+                    if here_len > 1 {
+                        perm.sort_unstable_by(|&a, &b| {
+                            let ra = &texts[runs[a as usize]];
+                            let rb = &texts[runs[b as usize]];
+                            rb.away
+                                .total_cmp(&ra.away)
+                                .then_with(|| ra.entity_id.cmp(&rb.entity_id))
+                        });
+                    }
+                    self.display_bg_rank.clear();
+                    self.display_bg_rank.reserve(here_len);
+                    for (rank, &pos) in perm.iter().enumerate() {
+                        self.display_bg_rank
+                            .insert(self.display_bg_in_ids[pos as usize], rank as u32);
+                    }
+                } else if here_len > 1 {
+                    let in_ids = &self.display_bg_in_ids;
+                    let ranks = &self.display_bg_rank;
+                    perm.sort_unstable_by_key(|&pos| ranks[&in_ids[pos as usize]]);
+                }
+                if here_len > 1 {
+                    let scratch = &mut self.display_bg_scratch;
+                    scratch.clear();
+                    scratch.extend(perm.iter().map(|&pos| runs[pos as usize]));
+                    runs[..here_len].copy_from_slice(scratch);
+                }
+                self.display_bg_perm = perm;
+            }
+            if over_len > 1 {
+                runs[here_len..].sort_unstable_by_key(|&i| texts[i].entity_id);
+            }
+            let mut bg_count = 0u32;
+            let mut prev_away = f32::INFINITY;
+            let mut prev_id = i32::MIN;
+            let mut bg_already_ordered = true;
+            let mut h1 = mix_u64(self.display_rev, (total_glyphs as u64) | (2u64 << 62));
+            let mut h2 = mix_u64(here_glyphs as u64, over_glyphs as u64);
+            for t in textures {
+                h1 = mix_u64(h1, u64::from(t));
+            }
+            for (&idx, record) in runs
+                .iter()
+                .zip(sign_bytes.as_chunks_mut::<SIGN_BYTES>().0.iter_mut())
+            {
+                let r = &self.display_texts[idx];
+                write_sign_record(
+                    record,
+                    &r.transform,
+                    pack_sign_light(record_light(r.light.0, r.light.1), lightmap_rgb),
+                    0,
+                );
+                if !r.see_through && r.has_bg {
+                    bg_count += 1;
+                    if bg_already_ordered {
+                        if r.away > prev_away || (r.away == prev_away && r.entity_id < prev_id) {
+                            bg_already_ordered = false;
+                        } else {
+                            prev_away = r.away;
+                            prev_id = r.entity_id;
+                        }
+                    }
+                }
+                let ptr = r.glyphs_ptr as u64;
+                let len = u64::from(r.glyphs_len);
+                h1 = mix_u64(
+                    h1,
+                    ptr ^ (u64::from(r.see_through) << 63) ^ (u64::from(r.has_bg) << 62),
+                );
+                h2 = mix_u64(h2, len ^ (u64::from(r.entity_id as u32) << 32));
+            }
+            let key = (h1 | 1, h2, total_glyphs as u32);
+            let Some(slot) = self.display_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs)
+            else {
+                self.display_run_indices = runs;
+                return;
+            };
+            let bg_start = (here_glyphs as u32).saturating_sub(bg_count);
+            if slot.key != key {
+                let glyph_bytes = slot.buf.as_mut_slice(total_glyphs * GLYPH_RECORD_BYTES);
+                let mut out = glyph_bytes
+                    .as_chunks_mut::<GLYPH_RECORD_BYTES>()
+                    .0
+                    .iter_mut();
+                slot.runs.clear();
+                slot.over_runs.clear();
+                slot.entity_spans.clear();
+                slot.over_entity_spans.clear();
+                slot.entity_spans.reserve(bg_count as usize);
+                slot.over_entity_spans.reserve(over_len);
+                let mut glyph_idx = 0u32;
+                // Pass 1 region: all opaque text + shadow glyphs FRONT-TO-BACK (nearest first)
+                // so Early-Z rejects occluded hologram text before texture fetch.
+                for (n, &idx) in runs[..here_len].iter().enumerate().rev() {
+                    let run = &self.display_texts[idx];
+                    let glyphs = &self.display_laid_arena[run.slot as usize].glyphs;
+                    let text_glyphs = &glyphs[usize::from(run.has_bg)..];
+                    if text_glyphs.is_empty() {
+                        continue;
+                    }
+                    let tex = textures[run.text_single_page.expect("checked single page") as usize];
+                    let count = text_glyphs.len() as u32;
+                    let n = n as u32;
+                    for (g, record) in text_glyphs.iter().zip(&mut out) {
+                        write_glyph(record, g, n);
+                    }
+                    push_glyph_tex_span(&mut slot.runs, tex, glyph_idx, count);
+                    glyph_idx += count;
+                }
+                debug_assert_eq!(glyph_idx, bg_start);
+                // Pass 2 region: all background quads (1 per hologram with `has_bg`).
+                for (n, &idx) in runs[..here_len].iter().enumerate() {
+                    let run = &self.display_texts[idx];
+                    if !run.has_bg {
+                        continue;
+                    }
+                    let bg_glyph = &self.display_laid_arena[run.slot as usize].glyphs[0];
+                    if let Some(record) = out.next() {
+                        write_glyph(record, bg_glyph, n as u32);
+                    }
+                    slot.entity_spans.push((0, glyph_idx, 1));
+                    glyph_idx += 1;
+                }
+                // Deferred see-through region (`over_displays`).
+                for (n, &idx) in runs[here_len..].iter().enumerate() {
+                    let run = &self.display_texts[idx];
+                    let glyphs = &self.display_laid_arena[run.slot as usize].glyphs;
+                    let tex = textures[run.single_page.expect("checked single page") as usize];
+                    let count = glyphs.len() as u32;
+                    let n = (here_len + n) as u32;
+                    for (g, record) in glyphs.iter().zip(&mut out) {
+                        write_glyph(record, g, n);
+                    }
+                    slot.over_entity_spans.push((tex, glyph_idx, count));
+                    glyph_idx += count;
+                }
+                slot.key = key;
+            }
+            let mut cmds = std::mem::take(&mut self.indirect_cmds);
+            let mut draw_order = std::mem::take(&mut self.glyph_draw_order);
+            let mut tex_runs = std::mem::take(&mut self.glyph_tex_runs);
+            let mut groups = std::mem::take(&mut self.glyph_groups);
+            let mut push =
+                model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
+            let mut full_pushed = false;
+            // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer holds
+            // cached 48-byte glyph records; any indirect commands are in `FrameData`.
+            unsafe {
+                pass.bind_index_buffer(indices.0, indices.1);
+                pass.bind_vertex_buffer(slot.buf.raw(), 0);
+                // Pass 1: opaque text + shadow glyphs (1 instanced draw per font page).
+                if !slot.runs.is_empty() {
+                    let text_pipe = if fog_free {
+                        PipelineId::NameTagOpaqueNoFog
+                    } else {
+                        PipelineId::NameTagOpaque
+                    };
+                    for &(tex, start, count) in &slot.runs {
+                        let p: &[u8] = if !full_pushed {
+                            push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                            full_pushed = true;
+                            &push
+                        } else {
+                            pass.push_constants_at(4, &tex.to_ne_bytes());
+                            &[]
+                        };
+                        pass.draw_indexed_instances(
+                            text_pipe.index(),
+                            p,
+                            6,
+                            0,
+                            0,
+                            start,
+                            count,
+                        );
+                        self.stats.draws += 1;
+                    }
+                }
+                // Pass 2: untextured background bars back-to-front (`NameTagBg[NoFog]`, no discard).
+                if bg_count > 0 {
+                    let bg_pipe = if fog_free {
+                        PipelineId::NameTagBgNoFog.index()
+                    } else {
+                        PipelineId::NameTagBg.index()
+                    };
+                    let bg_push: &[u8] = if !full_pushed { &push } else { &[] };
+                    if bg_already_ordered {
+                        pass.draw_indexed_instances(
+                            bg_pipe,
+                            bg_push,
+                            6,
+                            0,
+                            0,
+                            bg_start,
+                            bg_count,
+                        );
+                        self.stats.draws += 1;
+                    } else {
+                        draw_order.clear();
+                        let mut bg_i = 0usize;
+                        for &idx in &runs[..here_len] {
+                            let r = &self.display_texts[idx];
+                            if r.has_bg {
+                                draw_order.push((r.away, r.entity_id, bg_i));
+                                bg_i += 1;
+                            }
+                        }
+                        draw_order.sort_unstable_by(|a, b| {
+                            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                        });
+                        let spans = &slot.entity_spans;
+                        if Self::pack_indirect_glyph_groups(
+                            frame_data,
+                            draw_order.iter().map(|&(_, _, bi)| spans[bi]),
+                            &mut cmds,
+                            &mut tex_runs,
+                            &mut groups,
+                        ) && let Some(&(_, cmd_offset, cmd_count)) = groups.first()
+                        {
+                            if cmd_count == 1 {
+                                let cmd = cmds[0];
+                                pass.draw_indexed_instances(
+                                    bg_pipe,
+                                    bg_push,
+                                    cmd[0],
+                                    cmd[2],
+                                    cmd[3] as i32,
+                                    cmd[4],
+                                    cmd[1],
+                                );
+                            } else {
+                                pass.draw_indexed_indirect(
+                                    bg_pipe,
+                                    bg_push,
+                                    frame_data.buffer(),
+                                    cmd_offset,
+                                    cmd_count,
+                                );
+                            }
+                            self.stats.draws += 1;
+                        }
+                    }
+                }
+            }
+            if over_len > 0 {
+                draw_order.clear();
+                draw_order.extend(runs[here_len..].iter().enumerate().map(|(stable_i, &idx)| {
+                    let r = &self.display_texts[idx];
+                    (r.away, r.entity_id, stable_i)
+                }));
+                if draw_order.len() > 1 {
+                    draw_order.sort_unstable_by(|a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                }
+                let spans = &slot.over_entity_spans;
+                if Self::pack_indirect_glyph_groups(
+                    frame_data,
+                    draw_order.iter().map(|&(_, _, si)| spans[si]),
+                    &mut cmds,
+                    &mut tex_runs,
+                    &mut groups,
+                ) && !groups.is_empty()
+                {
+                    let push =
+                        model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
+                    let kind = if groups.len() == 1 {
+                        let (tex, cmd_offset, cmd_count) = groups[0];
+                        DeferredTextKind::IndirectSingle {
+                            cmd_buf: frame_data.buffer(),
+                            tex,
+                            cmd_offset,
+                            cmd_count,
+                        }
+                    } else {
+                        DeferredTextKind::Indirect {
+                            cmd_buf: frame_data.buffer(),
+                            groups: groups.clone(),
+                        }
+                    };
+                    self.over_displays = Some(DeferredTextDraw {
+                        slot_idx,
+                        push,
+                        kind,
+                    });
+                }
+            }
+            self.indirect_cmds = cmds;
+            self.glyph_draw_order = draw_order;
+            self.glyph_tex_runs = tex_runs;
+            self.glyph_groups = groups;
+            self.display_run_indices = runs;
+            return;
+        }
         if all_single_page {
             // Stable entity-id ordering keeps `display_glyph_buf` resident across frames even
             // when walking entities swap distance order; MDI commands enforce exact back-to-front
@@ -12526,17 +15124,23 @@ impl BlockEntityRenderer {
                     &mut groups,
                 ) {
                     let mut push =
-                        model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
+                        model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
                     // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer
                     // holds cached 48-byte glyph records; indirect commands are in `FrameData`.
                     unsafe {
                         pass.bind_index_buffer(indices.0, indices.1);
                         pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                        for &(tex, cmd_offset, cmd_count) in &groups {
-                            push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        for (i, &(tex, cmd_offset, cmd_count)) in groups.iter().enumerate() {
+                            let p: &[u8] = if i == 0 {
+                                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                                &push
+                            } else {
+                                pass.push_constants_at(4, &tex.to_ne_bytes());
+                                &[]
+                            };
                             pass.draw_indexed_indirect(
                                 PipelineId::NameTag.index(),
-                                &push,
+                                p,
                                 frame_data.buffer(),
                                 cmd_offset,
                                 cmd_count,
@@ -12566,7 +15170,8 @@ impl BlockEntityRenderer {
                     &mut groups,
                 ) && !groups.is_empty()
                 {
-                    let push = model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
+                    let push =
+                        model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
                     let kind = if groups.len() == 1 {
                         let (tex, cmd_offset, cmd_count) = groups[0];
                         DeferredTextKind::IndirectSingle {
@@ -12700,17 +15305,23 @@ impl BlockEntityRenderer {
             slot.key = key;
         }
         if !slot.runs.is_empty() {
-            let mut push = model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
+            let mut push = model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
             // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer holds
             // the frame's cached per-instance 48-byte glyph records.
             unsafe {
                 pass.bind_index_buffer(indices.0, indices.1);
                 pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                for &(tex, start, count) in &slot.runs {
-                    push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                for (i, &(tex, start, count)) in slot.runs.iter().enumerate() {
+                    let p: &[u8] = if i == 0 {
+                        push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        &push
+                    } else {
+                        pass.push_constants_at(4, &tex.to_ne_bytes());
+                        &[]
+                    };
                     pass.draw_indexed_instances(
                         PipelineId::NameTag.index(),
-                        &push,
+                        p,
                         6,
                         0,
                         0,
@@ -12722,7 +15333,7 @@ impl BlockEntityRenderer {
             }
         }
         if !slot.over_runs.is_empty() {
-            let push = model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
+            let push = model_push([lightmap, 0, 0, signs], display_fog, &view.view_projection);
             self.over_displays = Some(DeferredTextDraw {
                 slot_idx,
                 push,
@@ -12782,9 +15393,13 @@ impl BlockEntityRenderer {
         }
         // From back to front: what is nearer lies over what is farther. `gather_players`
         // emits runs nearest-first, so when no other entities interleaved and distances are
-        // strictly increasing, a linear reverse avoids an O(N log N) sort.
+        // non-decreasing (with matching tie-break), a linear reverse avoids an O(N log N) sort.
         if self.name_runs.len() > 1 {
-            if self.name_runs.windows(2).all(|w| w[0].away < w[1].away) {
+            if self
+                .name_runs
+                .windows(2)
+                .all(|w| w[0].away < w[1].away || (w[0].away == w[1].away && w[0].id >= w[1].id))
+            {
                 self.name_runs.reverse();
             } else {
                 self.name_runs.sort_unstable_by(|a, b| {
@@ -12793,12 +15408,17 @@ impl BlockEntityRenderer {
             }
         }
         // The nearest are drawn when not all can be: a name takes two records and its
-        // glyphs twice at most.
+        // glyphs twice at most. Fuse room budgeting with glyph/page accounting in 1 reverse pass.
         let room = (frame_data.capacity() - frame_data.used())
             .saturating_sub(RESERVED)
             .min(GLYPH_BYTES);
         let mut taken = 0;
         let mut kept = 0;
+        let (mut here, mut over) = (0u64, 0u64);
+        let mut seen_through = 0;
+        let mut max_glyphs = 0u16;
+        let mut any_obfuscated = false;
+        let mut all_single_page = self.indirect;
         for run in self.name_runs.iter().rev() {
             let (solid, sheer) = (u64::from(run.solid_len), u64::from(run.sheer_len));
             taken += 2 * u64::from(SIGN.bytes()) + (solid + sheer) * u64::from(GLYPH.bytes());
@@ -12806,31 +15426,53 @@ impl BlockEntityRenderer {
                 break;
             }
             kept += 1;
-        }
-        self.stats.overflowed += (self.name_runs.len() - kept) as u64;
-        self.name_runs.drain(..self.name_runs.len() - kept);
-        if kept == 0 {
-            return;
-        }
-        // In the first draw a name seen through walls is whole, another as it is; the
-        // second draws the first kind again, seen through.
-        let (mut here, mut over) = (0u64, 0u64);
-        let mut seen_through = 0;
-        for run in &self.name_runs {
-            let (solid, sheer) = (u64::from(run.solid_len), u64::from(run.sheer_len));
-            if run.discrete {
+            max_glyphs = max_glyphs.max(run.solid_len).max(run.sheer_len);
+            let discrete = run.discrete();
+            if discrete {
                 here += sheer;
             } else {
                 here += solid;
                 over += sheer;
                 seen_through += 1;
             }
+            if run.obfuscated() {
+                any_obfuscated = true;
+                all_single_page = false;
+            } else if all_single_page {
+                if discrete {
+                    all_single_page &= run.sheer_page_opt().is_some();
+                } else {
+                    all_single_page &=
+                        run.solid_page_opt().is_some() && run.sheer_page_opt().is_some();
+                }
+            }
+        }
+        let dropped = self.name_runs.len() - kept;
+        if dropped > 0 {
+            self.stats.overflowed += dropped as u64;
+            self.name_runs.drain(..dropped);
+        }
+        if kept == 0 {
+            return;
         }
         let total_glyphs = (here + over) as usize;
         if total_glyphs == 0 {
             self.stats.names = kept as u32;
             return;
         }
+        let name_fog = if fog.colour[3] > 0.0 {
+            let fog_start = fog.environmental[0].min(fog.render_distance[0]);
+            // `self.name_runs` is sorted back-to-front so index 0 is the farthest name.
+            let max_dist = self.name_runs[0].away.sqrt()
+                + (f32::from(max_glyphs) * 16.0 + 32.0) * 0.025 * self.nametag_style.scale;
+            if max_dist < fog_start {
+                &Fog::NONE
+            } else {
+                fog
+            }
+        } else {
+            fog
+        };
         let lightmap = lightmap.index();
         let slot_idx = frame_data.slot();
         let records = (kept + seen_through) as u32;
@@ -12838,86 +15480,124 @@ impl BlockEntityRenderer {
             return;
         };
         let textures = self.pages.textures();
-        let mut any_obfuscated = false;
-        let mut all_single_page = self.indirect;
-        for run in &self.name_runs {
-            let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
-                .as_ref()
-                .expect("name line present");
-            if g.obfuscated {
-                any_obfuscated = true;
-                all_single_page = false;
-                break;
-            }
-            if run.discrete {
-                all_single_page &= g.sheer_page.is_some();
-            } else {
-                all_single_page &= g.solid_page.is_some() && g.sheer_page.is_some();
-            }
-        }
         let lightmap_rgb = &self.lightmap_rgb;
+        let name_basis = self.name_basis.0;
         if all_single_page {
-            // Stable `(id, line)` order keeps `name_glyph_buf` resident across frames even when
-            // moving players swap distance order; MDI commands enforce exact back-to-front draw order.
+            // Stable layout order keeps `name_glyph_buf` resident across frames even when
+            // moving players swap distance order, while seeding the layout from initial
+            // back-to-front order collapses hundreds of MDI commands into ~1-10.
             let mut stable = std::mem::take(&mut self.glyph_stable);
             stable.clear();
             stable.extend(0..kept);
-            if kept > 1 {
-                let runs_ref = &self.name_runs;
-                stable.sort_unstable_by_key(|&i| (runs_ref[i].id, runs_ref[i].line));
-            }
-            let mut sign_records = bytes.as_chunks_mut::<SIGN_BYTES>().0.iter_mut();
             let mut stable_pos = std::mem::take(&mut self.glyph_stable_pos);
             let mut over_stable_pos = std::mem::take(&mut self.glyph_over_pos);
-            stable_pos.resize(kept, 0);
-            over_stable_pos.resize(kept, 0);
-            let mut over_n = 0usize;
-            for (si, &ri) in stable.iter().enumerate() {
-                stable_pos[ri] = si;
-                let run = &self.name_runs[ri];
-                let (block, sky) = run.light;
-                let light = if run.discrete {
-                    record_light(block, sky)
-                } else {
-                    record_light(block.max(nametag::EMISSION), sky.max(nametag::EMISSION))
-                };
-                if let Some(record) = sign_records.next() {
-                    write_sign_record(
-                        record,
-                        &run.transform,
-                        pack_sign_light(light, lightmap_rgb),
-                        0,
-                    );
-                }
-            }
-            for &ri in &stable {
-                let run = &self.name_runs[ri];
-                if !run.discrete {
-                    over_stable_pos[ri] = over_n;
-                    over_n += 1;
-                    if let Some(record) = sign_records.next() {
-                        write_sign_record(record, &run.transform, UNLIT, 0);
+            // Zero-`FastMap` steady-frame fast path: when back-to-front `name_runs` already
+            // matches `name_stable_ids`, `stable` is `0..kept`. Otherwise look up dense
+            // `Named::stable_rank` directly in `named_arena` (0 `FastMap` probes even when
+            // walking players swap distance order every frame).
+            let ids_exact = kept == self.name_stable_ids.len()
+                && self
+                    .name_runs
+                    .iter()
+                    .zip(&self.name_stable_ids)
+                    .all(|(r, &(id, line))| r.id == id && r.line == line);
+            if !ids_exact {
+                let rank_gen = self.name_rank_gen;
+                let mut rank_valid = rank_gen != 0 && self.name_rank_count <= kept + 32;
+                if rank_valid {
+                    stable_pos.clear();
+                    stable_pos.reserve(kept);
+                    for r in &self.name_runs {
+                        let (g, rank) =
+                            self.named_arena[r.slot as usize].stable_rank[usize::from(r.line)];
+                        if g != rank_gen {
+                            rank_valid = false;
+                            break;
+                        }
+                        stable_pos.push(rank as usize);
                     }
                 }
+                if !rank_valid {
+                    let next_gen = self.name_rank_gen.wrapping_add(1);
+                    let next_gen = if next_gen == 0 {
+                        for entry in &mut self.named_arena {
+                            entry.stable_rank = [(0, 0); 2];
+                        }
+                        1
+                    } else {
+                        next_gen
+                    };
+                    self.name_rank_gen = next_gen;
+                    self.name_rank_count = kept;
+                    self.name_stable_ids.clear();
+                    self.name_stable_ids.reserve(kept);
+                    for (rank, run) in self.name_runs.iter().enumerate() {
+                        self.named_arena[run.slot as usize].stable_rank[usize::from(run.line)] =
+                            (next_gen, rank as u32);
+                        self.name_stable_ids.push((run.id, run.line));
+                    }
+                } else if kept > 1 {
+                    stable.sort_unstable_by_key(|&i| stable_pos[i]);
+                }
             }
+            let all_sign_records = bytes.as_chunks_mut::<SIGN_BYTES>().0;
+            let (here_records, over_records) = all_sign_records.split_at_mut(kept);
+            stable_pos.resize(kept, 0);
+            over_stable_pos.resize(kept, 0);
+            let mut sign_template: [u32; 14] = [
+                name_basis[0][0].to_bits(),
+                name_basis[0][1].to_bits(),
+                name_basis[0][2].to_bits(),
+                0,
+                name_basis[1][0].to_bits(),
+                name_basis[1][1].to_bits(),
+                name_basis[1][2].to_bits(),
+                0,
+                name_basis[2][0].to_bits(),
+                name_basis[2][1].to_bits(),
+                name_basis[2][2].to_bits(),
+                0,
+                0,
+                0,
+            ];
             let mut h1 = mix_u64(self.named_rev, (total_glyphs as u64) | (1u64 << 62));
             let mut h2 = mix_u64(here, over);
             for t in textures {
                 h1 = mix_u64(h1, u64::from(t));
             }
-            for &ri in &stable {
+            let mut over_n = 0usize;
+            for (si, &ri) in stable.iter().enumerate() {
+                stable_pos[ri] = si;
                 let run = &self.name_runs[ri];
-                let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
-                    .as_ref()
-                    .expect("name line present");
+                let discrete = run.discrete();
                 let tag = u64::from(run.slot)
                     | (u64::from(run.line) << 32)
-                    | (u64::from(run.discrete) << 40);
+                    | (u64::from(discrete) << 40);
+                let lens = u64::from(run.solid_len) | (u64::from(run.sheer_len) << 16);
                 h1 = mix_u64(h1, tag);
-                h2 = mix_u64(
-                    h2,
-                    g.solid.as_ptr() as usize as u64 ^ g.sheer.as_ptr() as usize as u64,
+                h2 = mix_u64(h2, lens);
+                let (block, sky) = run.light;
+                let light = if discrete {
+                    record_light(block, sky)
+                } else {
+                    record_light(block.max(nametag::EMISSION), sky.max(nametag::EMISSION))
+                };
+                write_sign_record_template(
+                    &mut here_records[si],
+                    &mut sign_template,
+                    run.origin,
+                    pack_sign_light(light, lightmap_rgb),
                 );
+                if !discrete {
+                    over_stable_pos[ri] = over_n;
+                    write_sign_record_template(
+                        &mut over_records[over_n],
+                        &mut sign_template,
+                        run.origin,
+                        UNLIT,
+                    );
+                    over_n += 1;
+                }
             }
             let key = (h1 | 1, h2, total_glyphs as u32);
             let Some(slot) = self.name_glyph_buf.ensure(&self.gpu, slot_idx, total_glyphs) else {
@@ -12936,26 +15616,28 @@ impl BlockEntityRenderer {
                 slot.over_runs.clear();
                 slot.entity_spans.clear();
                 slot.over_entity_spans.clear();
-                slot.entity_spans.reserve(kept);
+                slot.entity_spans.resize(kept, (0, 0, 0));
                 slot.over_entity_spans.reserve(seen_through);
                 let mut here_idx = 0u32;
-                for (si, &ri) in stable.iter().enumerate() {
+                // Pack Region 1 (`here` opaque text) FRONT-TO-BACK (nearest first) so
+                // `NameTagOpaque[NoFog]` maximizes Early-Z rejection, while keeping
+                // `entity_spans[si]` indexed by `si` for back-to-front MDI when sneaking.
+                for (si, &ri) in stable.iter().enumerate().rev() {
                     let run = &self.name_runs[ri];
                     let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
                         .as_ref()
                         .expect("name line present");
-                    let (glyphs, p) = if run.discrete {
+                    let (glyphs, p) = if run.discrete() {
                         (&g.sheer, g.sheer_page.expect("checked single page"))
                     } else {
                         (&g.solid, g.solid_page.expect("checked single page"))
                     };
                     let tex = textures[p as usize];
                     let count = glyphs.len() as u32;
-                    let si = si as u32;
                     for (glyph, record) in glyphs.iter().zip(&mut out) {
-                        write_glyph(record, glyph, si);
+                        write_glyph(record, glyph, si as u32);
                     }
-                    slot.entity_spans.push((tex, here_idx, count));
+                    slot.entity_spans[si] = (tex, here_idx, count);
                     push_glyph_tex_span(&mut slot.runs, tex, here_idx, count);
                     here_idx += count;
                 }
@@ -12963,7 +15645,7 @@ impl BlockEntityRenderer {
                 let mut number = kept as u32;
                 for &ri in &stable {
                     let run = &self.name_runs[ri];
-                    if run.discrete {
+                    if run.discrete() {
                         continue;
                     }
                     let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
@@ -12975,6 +15657,7 @@ impl BlockEntityRenderer {
                         write_glyph(record, glyph, number);
                     }
                     slot.over_entity_spans.push((tex, over_idx, count));
+                    push_glyph_tex_span(&mut slot.over_runs, tex, over_idx, count);
                     over_idx += count;
                     number += 1;
                 }
@@ -12993,21 +15676,33 @@ impl BlockEntityRenderer {
                     // `Blend::Opaque` on binary-alpha pages.
                     // SAFETY: shared quad index buffer covers 1 quad (6 indices); slot buffer
                     // holds cached 48-byte glyph records.
+                    let name_fog_free =
+                        fog.colour[3] <= 0.0 || std::ptr::eq(name_fog, &Fog::NONE);
                     unsafe {
                         pass.bind_index_buffer(indices.0, indices.1);
                         pass.bind_vertex_buffer(slot.buf.raw(), 0);
                         let mut push =
-                            model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
-                        for &(tex, start, count) in &slot.runs {
+                            model_push([lightmap, 0, 0, signs], name_fog, &view.view_projection);
+                        for (i, &(tex, start, count)) in slot.runs.iter().enumerate() {
                             let pipeline = if self.pages.page_binary_alpha(tex) {
-                                PipelineId::NameTagOpaque
+                                if name_fog_free {
+                                    PipelineId::NameTagOpaqueNoFog
+                                } else {
+                                    PipelineId::NameTagOpaque
+                                }
                             } else {
                                 PipelineId::NameTag
                             };
-                            push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                            let p: &[u8] = if i == 0 {
+                                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                                &push
+                            } else {
+                                pass.push_constants_at(4, &tex.to_ne_bytes());
+                                &[]
+                            };
                             pass.draw_indexed_instances(
                                 pipeline.index(),
-                                &push,
+                                p,
                                 6,
                                 0,
                                 0,
@@ -13031,13 +15726,22 @@ impl BlockEntityRenderer {
                         unsafe {
                             pass.bind_index_buffer(indices.0, indices.1);
                             pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                            let mut push =
-                                model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
-                            for &(tex, cmd_offset, cmd_count) in &groups {
-                                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                            let mut push = model_push(
+                                [lightmap, 0, 0, signs],
+                                name_fog,
+                                &view.view_projection,
+                            );
+                            for (i, &(tex, cmd_offset, cmd_count)) in groups.iter().enumerate() {
+                                let p: &[u8] = if i == 0 {
+                                    push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                                    &push
+                                } else {
+                                    pass.push_constants_at(4, &tex.to_ne_bytes());
+                                    &[]
+                                };
                                 pass.draw_indexed_indirect(
                                     PipelineId::NameTag.index(),
-                                    &push,
+                                    p,
                                     frame_data.buffer(),
                                     cmd_offset,
                                     cmd_count,
@@ -13049,41 +15753,53 @@ impl BlockEntityRenderer {
                 }
             }
             if over > 0 {
-                let spans = &slot.over_entity_spans;
-                let runs_ref = &self.name_runs;
-                if Self::pack_indirect_glyph_groups(
-                    frame_data,
-                    (0..kept)
-                        .filter(|&ri| !runs_ref[ri].discrete)
-                        .map(|ri| spans[over_stable_pos[ri]]),
-                    &mut cmds,
-                    &mut tex_runs,
-                    &mut groups,
-                ) && !groups.is_empty()
-                {
-                    let clear = Fog {
-                        colour: [0.0; 4],
-                        ..*fog
-                    };
-                    let kind = if groups.len() == 1 {
-                        let (tex, cmd_offset, cmd_count) = groups[0];
-                        DeferredTextKind::IndirectSingle {
-                            cmd_buf: frame_data.buffer(),
-                            tex,
-                            cmd_offset,
-                            cmd_count,
-                        }
-                    } else {
-                        DeferredTextKind::Indirect {
-                            cmd_buf: frame_data.buffer(),
-                            groups: groups.clone(),
-                        }
-                    };
+                let clear = Fog {
+                    colour: [0.0; 4],
+                    ..*fog
+                };
+                if ids_exact && !slot.over_runs.is_empty() {
                     self.over = Some(DeferredTextDraw {
                         slot_idx,
                         push: model_push([lightmap, 0, 0, signs], &clear, &view.view_projection),
-                        kind,
+                        kind: DeferredTextKind::Flat,
                     });
+                } else {
+                    let spans = &slot.over_entity_spans;
+                    let runs_ref = &self.name_runs;
+                    if Self::pack_indirect_glyph_groups(
+                        frame_data,
+                        (0..kept)
+                            .filter(|&ri| !runs_ref[ri].discrete())
+                            .map(|ri| spans[over_stable_pos[ri]]),
+                        &mut cmds,
+                        &mut tex_runs,
+                        &mut groups,
+                    ) && !groups.is_empty()
+                    {
+                        let kind = if groups.len() == 1 {
+                            let (tex, cmd_offset, cmd_count) = groups[0];
+                            DeferredTextKind::IndirectSingle {
+                                cmd_buf: frame_data.buffer(),
+                                tex,
+                                cmd_offset,
+                                cmd_count,
+                            }
+                        } else {
+                            DeferredTextKind::Indirect {
+                                cmd_buf: frame_data.buffer(),
+                                groups: groups.clone(),
+                            }
+                        };
+                        self.over = Some(DeferredTextDraw {
+                            slot_idx,
+                            push: model_push(
+                                [lightmap, 0, 0, signs],
+                                &clear,
+                                &view.view_projection,
+                            ),
+                            kind,
+                        });
+                    }
                 }
             }
             self.indirect_cmds = cmds;
@@ -13097,23 +15813,20 @@ impl BlockEntityRenderer {
         let mut sign_records = bytes.as_chunks_mut::<SIGN_BYTES>().0.iter_mut();
         for run in &self.name_runs {
             let (block, sky) = run.light;
-            let light = if run.discrete {
+            let light = if run.discrete() {
                 record_light(block, sky)
             } else {
                 record_light(block.max(nametag::EMISSION), sky.max(nametag::EMISSION))
             };
             if let Some(record) = sign_records.next() {
-                write_sign_record(
-                    record,
-                    &run.transform,
-                    pack_sign_light(light, lightmap_rgb),
-                    0,
-                );
+                let xf = nametag::affine_from_basis(&name_basis, run.origin);
+                write_sign_record(record, &xf, pack_sign_light(light, lightmap_rgb), 0);
             }
         }
-        for run in self.name_runs.iter().filter(|r| !r.discrete) {
+        for run in self.name_runs.iter().filter(|r| !r.discrete()) {
             if let Some(record) = sign_records.next() {
-                write_sign_record(record, &run.transform, UNLIT, 0);
+                let xf = nametag::affine_from_basis(&name_basis, run.origin);
+                write_sign_record(record, &xf, UNLIT, 0);
             }
         }
         let mut h1 = mix_u64(self.named_rev, total_glyphs as u64);
@@ -13123,17 +15836,12 @@ impl BlockEntityRenderer {
         }
         if !any_obfuscated {
             for run in &self.name_runs {
-                let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
-                    .as_ref()
-                    .expect("name line present");
                 let tag = u64::from(run.slot)
                     | (u64::from(run.line) << 32)
-                    | (u64::from(run.discrete) << 40);
+                    | (u64::from(run.discrete()) << 40);
+                let lens = u64::from(run.solid_len) | (u64::from(run.sheer_len) << 16);
                 h1 = mix_u64(h1, tag);
-                h2 = mix_u64(
-                    h2,
-                    g.solid.as_ptr() as usize as u64 ^ g.sheer.as_ptr() as usize as u64,
-                );
+                h2 = mix_u64(h2, lens);
             }
         }
         let key = if any_obfuscated {
@@ -13154,7 +15862,7 @@ impl BlockEntityRenderer {
                 let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
                     .as_ref()
                     .expect("name line present");
-                let (glyphs, single) = if run.discrete {
+                let (glyphs, single) = if run.discrete() {
                     (&g.sheer, g.sheer_page)
                 } else {
                     (&g.solid, g.solid_page)
@@ -13179,7 +15887,7 @@ impl BlockEntityRenderer {
             }
             slot.over_runs.clear();
             let mut over_idx = here_idx;
-            let seen_through = self.name_runs.iter().filter(|r| !r.discrete);
+            let seen_through = self.name_runs.iter().filter(|r| !r.discrete());
             for (number, run) in (kept as u32..).zip(seen_through) {
                 let g = self.named_arena[run.slot as usize].lines[usize::from(run.line)]
                     .as_ref()
@@ -13211,12 +15919,18 @@ impl BlockEntityRenderer {
             unsafe {
                 pass.bind_index_buffer(indices.0, indices.1);
                 pass.bind_vertex_buffer(slot.buf.raw(), 0);
-                let mut push = model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
-                for &(tex, start, count) in &slot.runs {
-                    push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                let mut push = model_push([lightmap, 0, 0, signs], name_fog, &view.view_projection);
+                for (i, &(tex, start, count)) in slot.runs.iter().enumerate() {
+                    let p: &[u8] = if i == 0 {
+                        push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        &push
+                    } else {
+                        pass.push_constants_at(4, &tex.to_ne_bytes());
+                        &[]
+                    };
                     pass.draw_indexed_instances(
                         PipelineId::NameTag.index(),
-                        &push,
+                        p,
                         6,
                         0,
                         0,
@@ -13259,27 +15973,41 @@ impl BlockEntityRenderer {
         }
         let record = u64::from(GLYPH.bytes());
         let room = GLYPH_BYTES / record;
-        let total_all: u64 = self
-            .runs
-            .iter()
-            .map(|run| self.side(run).map_or(0, |s| s.glyphs.len()) as u64)
-            .sum();
+        let mut total_all = 0u64;
+        let mut max_away = 0.0f64;
+        for run in &self.runs {
+            total_all += u64::from(run.glyph_len);
+            if run.away > max_away {
+                max_away = run.away;
+            }
+        }
         let (kept, glyphs) = if total_all <= room {
             // All signs fit: sort in a camera-invariant order (`outlined` first, then arena
             // slot & side) so the persistent instanced glyph buffer hits 100% across frames.
-            self.runs
-                .sort_unstable_by_key(|r| (!r.outlined, r.slot, r.back));
+            if self.runs.len() > 1
+                && !self
+                    .runs
+                    .windows(2)
+                    .all(|w| (!w[0].outlined, w[0].slot, w[0].back) <= (!w[1].outlined, w[1].slot, w[1].back))
+            {
+                self.runs
+                    .sort_unstable_by_key(|r| (!r.outlined, r.slot, r.back));
+            }
             (self.runs.len(), total_all)
         } else {
             // Overflow: keep the nearest signs, then place outlined ones first.
             self.runs.sort_unstable_by(|a, b| a.away.total_cmp(&b.away));
             let (mut kept, mut glyphs) = (0, 0u64);
+            max_away = 0.0;
             for run in &self.runs {
-                let count = self.side(run).map_or(0, |s| s.glyphs.len()) as u64;
+                let count = u64::from(run.glyph_len);
                 if glyphs + count > room {
                     break;
                 }
                 glyphs += count;
+                if run.away > max_away {
+                    max_away = run.away;
+                }
                 kept += 1;
             }
             self.stats.overflowed += (self.runs.len() - kept) as u64;
@@ -13290,45 +16018,46 @@ impl BlockEntityRenderer {
         if glyphs == 0 {
             return;
         }
+        let sign_fog = if fog.colour[3] > 0.0 {
+            let fog_start = fog.environmental[0].min(fog.render_distance[0]);
+            if (max_away as f32).sqrt() + 2.0 < fog_start {
+                &Fog::NONE
+            } else {
+                fog
+            }
+        } else {
+            fog
+        };
         let lightmap = lightmap.index();
         let slot_idx = frame_data.slot();
-        let outlined: usize = self
-            .runs
-            .iter()
-            .take_while(|r| r.outlined)
-            .filter_map(|r| Some(self.side(r)?.glyphs.len()))
-            .sum();
         let Some((signs, bytes)) = frame_data.alloc(kept as u32 * SIGN.words(), 4) else {
             return;
         };
         let lightmap_rgb = &self.lightmap_rgb;
-        for (run, record) in self.runs.iter().zip(bytes.as_chunks_mut::<SIGN_BYTES>().0) {
-            write_sign(record, run, lightmap_rgb);
-        }
         let textures = self.pages.textures();
         let mut any_obfuscated = false;
+        let mut outlined = 0usize;
         let mut h1 = mix_u64(self.sign_rev, glyphs);
-        let mut h2 = mix_u64(kept as u64, outlined as u64);
+        let mut h2 = kept as u64;
         for t in textures {
             h1 = mix_u64(h1, u64::from(t));
         }
-        for run in &self.runs {
-            let Some(side) = self.side(run) else {
-                continue;
-            };
-            if side.obfuscated {
-                any_obfuscated = true;
-                break;
+        for (run, record) in self.runs.iter().zip(bytes.as_chunks_mut::<SIGN_BYTES>().0) {
+            write_sign(record, run, lightmap_rgb);
+            if run.outlined {
+                outlined += usize::from(run.glyph_len);
             }
-            let tag = u64::from(run.slot)
-                | (u64::from(run.back) << 32)
-                | (u64::from(run.outlined) << 33);
-            h1 = mix_u64(h1, tag);
-            h2 = mix_u64(
-                h2,
-                side.glyphs.as_ptr() as usize as u64 ^ (side.glyphs.len() as u64),
-            );
+            if run.obfuscated {
+                any_obfuscated = true;
+            } else if !any_obfuscated {
+                let tag = u64::from(run.slot)
+                    | (u64::from(run.back) << 32)
+                    | (u64::from(run.outlined) << 33);
+                h1 = mix_u64(h1, tag);
+                h2 = mix_u64(h2, u64::from(run.glyph_len));
+            }
         }
+        h2 = mix_u64(h2, outlined as u64);
         let key = if any_obfuscated {
             (0, 0, 0)
         } else {
@@ -13372,13 +16101,15 @@ impl BlockEntityRenderer {
         }
         self.stats.texts = kept as u32;
         self.stats.glyphs = glyphs as u32;
+        let sign_fog_free = fog.colour[3] <= 0.0 || std::ptr::eq(sign_fog, &Fog::NONE);
         // The text lies over the outlines: it is drawn nearer.
         // SAFETY: shared quad index buffer covers at least 8 quads (48 indices for outlines,
         // 6 indices for text); slot buffer holds the frame's cached per-instance 48-byte glyphs.
         unsafe {
             pass.bind_index_buffer(indices.0, indices.1);
             pass.bind_vertex_buffer(slot.buf.raw(), 0);
-            let mut push = model_push([lightmap, 0, 0, signs], fog, &view.view_projection);
+            let mut push = model_push([lightmap, 0, 0, signs], sign_fog, &view.view_projection);
+            let mut last_tex: Option<u32> = None;
             if outlined > 0 {
                 let outlined_u32 = outlined as u32;
                 for &(tex, start, count) in &slot.runs {
@@ -13386,15 +16117,28 @@ impl BlockEntityRenderer {
                         break;
                     }
                     let take = count.min(outlined_u32 - start);
-                    let pipeline = if self.pages.page_binary_alpha(tex) {
-                        PipelineId::SignOutlineOpaque
-                    } else {
-                        PipelineId::SignOutline
+                    let pipeline = match (self.pages.page_binary_alpha(tex), sign_fog_free) {
+                        (true, true) => PipelineId::SignOutlineOpaqueNoFog,
+                        (true, false) => PipelineId::SignOutlineOpaque,
+                        (false, true) => PipelineId::SignOutlineNoFog,
+                        (false, false) => PipelineId::SignOutline,
                     };
-                    push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                    let p: &[u8] = match last_tex {
+                        None => {
+                            push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                            last_tex = Some(tex);
+                            &push
+                        }
+                        Some(prev) if prev == tex => &[],
+                        Some(_) => {
+                            pass.push_constants_at(4, &tex.to_ne_bytes());
+                            last_tex = Some(tex);
+                            &[]
+                        }
+                    };
                     pass.draw_indexed_instances(
                         pipeline.index(),
-                        &push,
+                        p,
                         48,
                         0,
                         0,
@@ -13405,15 +16149,28 @@ impl BlockEntityRenderer {
                 }
             }
             for &(tex, start, count) in &slot.runs {
-                let pipeline = if self.pages.page_binary_alpha(tex) {
-                    PipelineId::SignTextOpaque
-                } else {
-                    PipelineId::SignText
+                let pipeline = match (self.pages.page_binary_alpha(tex), sign_fog_free) {
+                    (true, true) => PipelineId::SignTextOpaqueNoFog,
+                    (true, false) => PipelineId::SignTextOpaque,
+                    (false, true) => PipelineId::SignTextNoFog,
+                    (false, false) => PipelineId::SignText,
                 };
-                push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                let p: &[u8] = match last_tex {
+                    None => {
+                        push[4..8].copy_from_slice(&tex.to_ne_bytes());
+                        last_tex = Some(tex);
+                        &push
+                    }
+                    Some(prev) if prev == tex => &[],
+                    Some(_) => {
+                        pass.push_constants_at(4, &tex.to_ne_bytes());
+                        last_tex = Some(tex);
+                        &[]
+                    }
+                };
                 pass.draw_indexed_instances(
                     pipeline.index(),
-                    &push,
+                    p,
                     6,
                     0,
                     0,
@@ -13423,13 +16180,6 @@ impl BlockEntityRenderer {
                 self.stats.draws += 1;
             }
         }
-    }
-
-    fn side(&self, run: &SignRun) -> Option<&Side> {
-        self.sign_arena
-            .get(run.slot as usize)?
-            .sides[usize::from(run.back)]
-            .as_deref()
     }
 }
 
@@ -13620,21 +16370,76 @@ fn write_sign_record(bytes: &mut [u8; SIGN_BYTES], transform: &Affine, light: u3
     }
 }
 
+/// Writes a 56-byte `SIGN` record by patching `(origin, light)` into a pre-packed billboard
+/// basis template (`outline == 0`), avoiding repeated 3×3 basis packing across hundreds of names.
+#[inline]
+fn write_sign_record_template(
+    bytes: &mut [u8; SIGN_BYTES],
+    template: &mut [u32; 14],
+    origin: [f32; 3],
+    light: u32,
+) {
+    template[3] = origin[0].to_bits();
+    template[7] = origin[1].to_bits();
+    template[11] = origin[2].to_bits();
+    template[12] = light;
+    #[cfg(target_endian = "little")]
+    // SAFETY: `[u32; 14]` and `[u8; 56]` have identical size and native byte order.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            template.as_ptr().cast::<u8>(),
+            bytes.as_mut_ptr(),
+            SIGN_BYTES,
+        );
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; SIGN_BYTES];
+        for (dst, w) in buf.as_chunks_mut::<4>().0.iter_mut().zip(*template) {
+            *dst = w.to_ne_bytes();
+        }
+        *bytes = buf;
+    }
+}
+
 /// Bytes of the record of a shadow's piece.
 const SHADOW_BYTES: usize = SHADOW.bytes() as usize;
 
+#[inline]
 fn write_shadow(bytes: &mut [u8; SHADOW_BYTES], s: &ShadowRun) {
-    let mut put = |field: &str, values: &[f32]| {
-        let at = SHADOW.offset(field) as usize * 4;
-        for (i, v) in values.iter().enumerate() {
-            bytes[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
-        }
+    const _: () = {
+        assert!(SHADOW.offset("origin") == 0);
+        assert!(SHADOW.offset("radius") == 3);
+        assert!(SHADOW.offset("box") == 4);
+        assert!(SHADOW.offset("height") == 8);
+        assert!(SHADOW.offset("alpha") == 9);
+        assert!(SHADOW_BYTES == 40);
     };
-    put("origin", &s.origin);
-    put("radius", &[s.radius]);
-    put("box", &s.piece.edges);
-    put("height", &[s.piece.height]);
-    put("alpha", &[s.piece.alpha]);
+    let words: [u32; 10] = [
+        s.origin[0].to_bits(),
+        s.origin[1].to_bits(),
+        s.origin[2].to_bits(),
+        s.radius.to_bits(),
+        s.piece.edges[0].to_bits(),
+        s.piece.edges[1].to_bits(),
+        s.piece.edges[2].to_bits(),
+        s.piece.edges[3].to_bits(),
+        s.piece.height.to_bits(),
+        s.piece.alpha.to_bits(),
+    ];
+    #[cfg(target_endian = "little")]
+    // SAFETY: `[u32; 10]` and `[u8; 40]` have identical size and native byte order.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), SHADOW_BYTES);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut buf = [0u8; SHADOW_BYTES];
+        for (dst, w) in buf.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = w.to_ne_bytes();
+        }
+        *bytes = buf;
+    }
 }
 
 #[inline]
@@ -13814,31 +16619,47 @@ fn write_part_raw(
     texture: u32,
     overlay: u32,
 ) {
-    let words: [u32; 16] = [
-        t[0][0].to_bits(),
-        t[0][1].to_bits(),
-        t[0][2].to_bits(),
-        t[0][3].to_bits(),
-        t[1][0].to_bits(),
-        t[1][1].to_bits(),
-        t[1][2].to_bits(),
-        t[1][3].to_bits(),
-        t[2][0].to_bits(),
-        t[2][1].to_bits(),
-        t[2][2].to_bits(),
-        t[2][3].to_bits(),
-        light,
-        colour,
-        texture,
-        overlay,
-    ];
     #[cfg(target_endian = "little")]
-    // SAFETY: `[u32; 16]` and `[u8; 64]` have identical size (64 bytes) and native byte order.
-    unsafe {
-        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), PART_BYTES);
+    {
+        #[repr(C)]
+        struct RawModelPart {
+            m: [[f32; 4]; 3],
+            meta: [u32; 4],
+        }
+        const _: () = assert!(std::mem::size_of::<RawModelPart>() == PART_BYTES);
+        let raw = RawModelPart {
+            m: *t,
+            meta: [light, colour, texture, overlay],
+        };
+        // SAFETY: `RawModelPart` is `#[repr(C)]`, 64 bytes with no padding, native little-endian.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw as *const RawModelPart).cast::<u8>(),
+                bytes.as_mut_ptr(),
+                PART_BYTES,
+            );
+        }
     }
     #[cfg(not(target_endian = "little"))]
     {
+        let words: [u32; 16] = [
+            t[0][0].to_bits(),
+            t[0][1].to_bits(),
+            t[0][2].to_bits(),
+            t[0][3].to_bits(),
+            t[1][0].to_bits(),
+            t[1][1].to_bits(),
+            t[1][2].to_bits(),
+            t[1][3].to_bits(),
+            t[2][0].to_bits(),
+            t[2][1].to_bits(),
+            t[2][2].to_bits(),
+            t[2][3].to_bits(),
+            light,
+            colour,
+            texture,
+            overlay,
+        ];
         let mut buf = [0u8; PART_BYTES];
         for (dst, w) in buf.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *dst = w.to_ne_bytes();
@@ -14239,6 +17060,8 @@ mod tests {
             slot: 0,
             back: false,
             outlined: false,
+            obfuscated: false,
+            glyph_len: 0,
             outline: 0xFF01_0203,
             transform: Affine(std::array::from_fn(|r| {
                 std::array::from_fn(|c| (r * 4 + c) as f32)
@@ -14618,8 +17441,10 @@ mod tests {
             state: shown.clone(),
             background: 0x4000_0000,
             opacity: 255,
+            has_bg: false,
             size: [29.0, 9.0],
             single_page: None,
+            text_single_page: None,
             glyphs: Vec::new().into(),
             newest: 0,
             obfuscated,
@@ -15193,5 +18018,116 @@ mod tests {
             ),
             (1.0, 0.9, 0.0, 1.0)
         );
+    }
+
+    #[test]
+    fn player_plan_part_and_affine_match_plan_ssbo_gpu_layout() {
+        assert_eq!(std::mem::size_of::<PlayerPlanPart>(), 16);
+        assert_eq!(std::mem::size_of::<Affine>(), 48);
+        let p = PlayerPlanPart {
+            limb_idx: 0x1234_5678,
+            player_idx: 0x01AB,
+            flags: 0x0002, // bit 1 -> LIGHT_NEARER (0x1000_0000)
+            colour: 0xDEAD_BEEF,
+            texture: 0x0000_0042,
+        };
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `PlayerPlanPart` is `#[repr(C)]`, 16 bytes, no padding.
+            let words: [u32; 4] = unsafe { std::mem::transmute(p) };
+            assert_eq!(words[0], 0x1234_5678);
+            assert_eq!(words[1] & 0xFFFF, 0x01AB);
+            assert_eq!(words[1] >> 16, 0x0002);
+            assert_eq!(((words[1] >> 16) & 2) << 27, 0x1000_0000);
+            assert_eq!(words[2], 0xDEAD_BEEF);
+            assert_eq!(words[3], 0x0000_0042);
+
+            let a = Affine([
+                [1.0, 2.0, 3.0, 4.0],
+                [5.0, 6.0, 7.0, 8.0],
+                [9.0, 10.0, 11.0, 12.0],
+            ]);
+            // SAFETY: `Affine` wraps `[[f32; 4]; 3]` = 48 contiguous bytes.
+            let floats: [f32; 12] = unsafe { std::mem::transmute(a) };
+            assert_eq!(
+                floats,
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+            );
+        }
+    }
+
+    #[test]
+    fn crowd_player_plan_layers_resolve_to_plan_ssbo_pipelines_with_full_fog() {
+        // Full-fog PLAN_SSBO push layout: standard 112-byte `model_push` + 8 bytes (`limbs_base`, `lights_base`).
+        assert_eq!(MODEL_PUSH_BYTES, 112);
+        assert_eq!(MODEL_PUSH_BYTES + 8, 120);
+
+        // Every layer & glint combination allowed by `run_plan_ok` in `rebuild_player_plan_or_emit`
+        // (matching `crowd` mannequins: skins, outer layers, dyed/trimmed/glinted armour, held items, shields).
+        let cases = [
+            // SOLID (body opaque inners, opaque held items, shields)
+            (PipelineId::ModelSolid, true, false),
+            (PipelineId::ModelSolid, false, false),
+            (PipelineId::ModelSolid, true, true),
+            (PipelineId::ModelSolid, false, true),
+            // CUTOUT (cutout held items, sealed leggings)
+            (PipelineId::ModelCutout, true, false),
+            (PipelineId::ModelCutout, false, false),
+            (PipelineId::ModelCutout, true, true),
+            (PipelineId::ModelCutout, false, true),
+            // ARMOUR (2-pass: ModelCutout front + ModelCutoutBacks back, with/without glint)
+            (PipelineId::ModelCutoutBacks, true, false),
+            (PipelineId::ModelCutoutBacks, false, false),
+            (PipelineId::ModelCutoutBacks, true, true),
+            (PipelineId::ModelCutoutBacks, false, true),
+            // CUTOUT_FACES (backface-culled cutout)
+            (PipelineId::ModelCutoutFaces, true, false),
+            (PipelineId::ModelCutoutFaces, false, false),
+            // SKIN (translucent 2-sided)
+            (PipelineId::ModelTranslucent, true, false),
+            (PipelineId::ModelTranslucent, false, false),
+            // SKIN_SORTED (translucent front-only, uniform & mixed texture)
+            (PipelineId::ModelTranslucentFront, true, false),
+            (PipelineId::ModelTranslucentFront, false, false),
+        ];
+        for (base, same_tex, has_glint) in cases {
+            let specialised = match (base, same_tex, has_glint) {
+                (PipelineId::ModelSolid, true, false) => PipelineId::ModelSolidPlain,
+                (PipelineId::ModelSolid, false, false) => PipelineId::ModelSolidMixedPlain,
+                (PipelineId::ModelSolid, true, true) => PipelineId::ModelSolidGlint,
+                (PipelineId::ModelSolid, false, true) => PipelineId::ModelSolidMixedGlint,
+                (PipelineId::ModelCutout, true, false) => PipelineId::ModelCutoutPlain,
+                (PipelineId::ModelCutout, false, false) => PipelineId::ModelCutoutMixedPlain,
+                (PipelineId::ModelCutout, true, true) => PipelineId::ModelCutoutGlint,
+                (PipelineId::ModelCutout, false, true) => PipelineId::ModelCutoutMixedGlint,
+                (PipelineId::ModelCutoutBacks, true, false) => PipelineId::ModelCutoutBacksPlain,
+                (PipelineId::ModelCutoutBacks, false, false) => {
+                    PipelineId::ModelCutoutBacksMixedPlain
+                }
+                (PipelineId::ModelCutoutBacks, true, true) => PipelineId::ModelCutoutBacksGlint,
+                (PipelineId::ModelCutoutBacks, false, true) => {
+                    PipelineId::ModelCutoutBacksMixedGlint
+                }
+                (PipelineId::ModelCutoutFaces, true, false) => PipelineId::ModelCutoutFacesPlain,
+                (PipelineId::ModelCutoutFaces, false, false) => {
+                    PipelineId::ModelCutoutFacesMixedPlain
+                }
+                (PipelineId::ModelTranslucent, true, false) => {
+                    PipelineId::ModelTranslucentUniformPlain
+                }
+                (PipelineId::ModelTranslucent, false, false) => PipelineId::ModelTranslucentPlain,
+                (PipelineId::ModelTranslucentFront, true, false) => {
+                    PipelineId::ModelTranslucentFrontPlain
+                }
+                (PipelineId::ModelTranslucentFront, false, false) => {
+                    PipelineId::ModelTranslucentFrontMixedPlain
+                }
+                _ => unreachable!(),
+            };
+            assert!(
+                specialised.plan().is_some(),
+                "expected PLAN_SSBO pipeline for ({base:?}, same_tex={same_tex}, has_glint={has_glint}) -> {specialised:?}"
+            );
+        }
     }
 }

@@ -12,7 +12,7 @@ layout(push_constant) uniform Push {
     uint texture; // uniform NearestRepeat texture id
 } pc;
 
-layout(location = 0) out vec2 v_uv;
+layout(location = 0) noperspective out vec2 v_uv;
 
 void main() {
     if (pc.screen.x == 0.0 || pc.screen.y == 0.0) {
@@ -20,8 +20,9 @@ void main() {
         v_uv = vec2(0.0);
         return;
     }
-    vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
-    vec2 pixel = mix(pc.rect.xy, pc.rect.zw, corner);
-    v_uv = mix(pc.uv.xy, pc.uv.zw, corner);
-    gl_Position = vec4(pixel / pc.screen * 2.0 - 1.0, 0.0, 1.0);
+    vec2 corner = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    vec2 pixel = corner * pc.screen;
+    vec2 t = (pixel - pc.rect.xy) / (pc.rect.zw - pc.rect.xy);
+    v_uv = mix(pc.uv.xy, pc.uv.zw, t);
+    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
 }

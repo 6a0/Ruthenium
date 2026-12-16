@@ -389,6 +389,11 @@ impl WeatherRenderer {
         }
     }
 
+    /// Clears the current frame's weather without needing a terrain read lock.
+    pub fn clear_moment(&mut self) {
+        self.moment = None;
+    }
+
     /// Works out what falls around the camera this frame: nothing without rain.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(

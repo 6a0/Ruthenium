@@ -279,8 +279,8 @@ impl TerrainOcclusion {
 /// sections found hidden for sections to be left out, the share under which that counts
 /// as hiding too little, how many frames in a row have to say so for it to stop, and
 /// every how many frames boxes are drawn while it is stopped.
-const OCCLUSION_WORTH: f64 = 0.4;
-const OCCLUSION_LITTLE: f64 = 0.25;
+const OCCLUSION_WORTH: f64 = 0.12;
+const OCCLUSION_LITTLE: f64 = 0.06;
 const OCCLUSION_PATIENCE: u32 = 30;
 const OCCLUSION_TRY_EVERY: u64 = 8;
 /// Of the sections taken to be seen, one in this many has its box drawn in a frame that
@@ -371,6 +371,9 @@ struct Occluding {
     little: u32,
     /// How many frames have tested: whose turn it is among the sections taken to be seen.
     round: u32,
+    /// Monotonic counter incremented whenever any entry of `hidden` changes value, so
+    /// steady views can skip scanning all `visible_occlude` entries when unchanged.
+    hidden_version: u64,
     /// Development (the occlusion probe): the slot of a frame whose results are to be
     /// kept when they are read, and those kept.
     keep: Option<usize>,
@@ -399,12 +402,20 @@ impl Occluding {
         }
     }
 
+    /// Fast necessary pre-check for [`Self::turn`]: true for 1 in [`OCCLUSION_ROUND`] slots
+    /// so callers can skip [`rounds_apart`] for the other 15/16 seen sections.
+    #[inline]
+    fn base_turn(&self, slot: u32) -> bool {
+        (slot.wrapping_add(self.round) & (OCCLUSION_ROUND - 1)) == 0
+    }
+
     /// Whether a section taken to be seen, whose mesh is in `slot`, has its box drawn
     /// in the frame that tests now: once in `apart` rounds ([`rounds_apart`], a power
     /// of two).
+    #[inline]
     fn turn(&self, slot: u32, apart: u32) -> bool {
-        slot.wrapping_add(self.round)
-            .is_multiple_of(OCCLUSION_ROUND * apart)
+        debug_assert!(OCCLUSION_ROUND.is_power_of_two() && apart.is_power_of_two());
+        (slot.wrapping_add(self.round) & (OCCLUSION_ROUND * apart - 1)) == 0
     }
 
     /// Takes in a frame that tests: `hidden` of the `all` solid and cutout quads in
@@ -429,24 +440,34 @@ impl Occluding {
     /// drew: the sections it left out for them, and their quads.
     fn learn(&mut self, tested: &[Boxed]) -> (u32, u64) {
         let (mut left_out, mut quads) = (0u32, 0u64);
+        let mut changed = false;
+        let results = self.results.as_slice();
         for b in tested {
-            let Some(&seen) = self.results.get(b.section as usize) else {
+            let Some(&seen) = results.get(b.section as usize) else {
                 continue;
             };
             let slot = b.slot as usize;
-            if self.hidden.len() <= slot {
+            if slot >= self.hidden.len() {
                 self.hidden.resize(slot + 1, 0);
             }
             let mark = b.generation.wrapping_add(1);
+            let cell = &mut self.hidden[slot];
             if seen == 0 {
-                self.hidden[slot] = mark;
+                if *cell != mark {
+                    *cell = mark;
+                    changed = true;
+                }
                 if b.waited {
                     left_out += 1;
                     quads += u64::from(b.quads);
                 }
-            } else if self.hidden[slot] == mark {
-                self.hidden[slot] = 0;
+            } else if *cell == mark {
+                *cell = 0;
+                changed = true;
             }
+        }
+        if changed {
+            self.hidden_version = self.hidden_version.wrapping_add(1);
         }
         (left_out, quads)
     }
@@ -946,6 +967,37 @@ impl Workers {
         self.shared.1.notify_one();
     }
 
+    fn push_batch(&mut self, batch: &mut Vec<Work>) {
+        if batch.is_empty() {
+            return;
+        }
+        let n = batch.len();
+        let mut q = lock(&self.shared.0);
+        for work in batch.drain(..) {
+            match &work {
+                Work::Fill { .. } => q.fill.push_back(work),
+                Work::Sort { .. } => {
+                    self.sorts_out += 1;
+                    q.sort.push_back(work);
+                }
+                Work::Mesh { job, .. } if job.urgent => {
+                    self.jobs_out += 1;
+                    q.urgent.push_back(work);
+                }
+                Work::Mesh { .. } => {
+                    self.jobs_out += 1;
+                    q.normal.push_back(work);
+                }
+            }
+        }
+        drop(q);
+        if n > 1 {
+            self.shared.1.notify_all();
+        } else {
+            self.shared.1.notify_one();
+        }
+    }
+
     fn try_recv(&mut self) -> Option<Done> {
         let done = self.results.try_recv().ok()?;
         match &done {
@@ -1161,6 +1213,130 @@ struct VisibleTranslucent {
     plane: Option<sort::CoplanarKey>,
 }
 
+/// Hot per-section occlusion metadata stored in a compact L1-resident SoA array parallel
+/// to `WorldRenderer::visible` (20 bytes/entry vs 128 bytes for `Visible`) so steady-frame
+/// occlusion updates never touch cold geometry/facing metadata.
+#[derive(Clone, Copy)]
+struct OccludeMeta {
+    slot: u32,
+    generation: u32,
+    opaque_quads: u32,
+    /// Cached `rounds_apart` cadence (`0` = not yet computed, evaluated lazily when seen).
+    apart: u16,
+    near: bool,
+    first: bool,
+    boxed: bool,
+}
+
+/// Safety margin (in blocks) subtracted from [`fog_start_distance`] before comparing
+/// against a section's conservative maximum vertex distance so floating-point rounding
+/// differences between CPU and GPU distance evaluation can never drop non-zero fog.
+const NOFOG_MARGIN: f32 = 0.125;
+
+/// Conservative distance (in blocks) within which both environmental and render-distance
+/// fog evaluate to `0.0` in `terrain_vert.glsl`.
+///
+/// Mirrors `Fog::fog_line` in `atmosphere.rs`:
+/// - `fog.colour[3] <= 0.0` disables fog everywhere (`+∞`); `NaN` conservatively returns `-∞`.
+/// - A fog line `[start, end]` is disabled (`[0.0, 0.0]`) only when `start.is_nan()`,
+///   `start >= f32::MAX`, or `end == +∞`. When `end <= start`, `fog_line` emits a steep step
+///   at `start`, so `start` remains the active onset distance.
+#[inline]
+fn fog_start_distance(fog: &Fog) -> f32 {
+    if fog.colour[3].is_nan() {
+        return f32::NEG_INFINITY;
+    }
+    if fog.colour[3] <= 0.0 {
+        return f32::INFINITY;
+    }
+    let line_start = |[start, end]: [f32; 2]| -> f32 {
+        if start.is_nan()
+            || start >= f32::MAX
+            || (end.is_infinite() && end.is_sign_positive())
+        {
+            f32::INFINITY
+        } else {
+            start
+        }
+    };
+    line_start(fog.environmental).min(line_start(fog.render_distance))
+}
+
+/// Squared spherical distance threshold below which a settled (`visibility >= 1.0`)
+/// section is guaranteed to have zero fog at every vertex.
+#[inline]
+fn nofog_threshold_sq(can_nofog: bool, fog_start: f32) -> f32 {
+    if !can_nofog || fog_start.is_nan() || fog_start <= NOFOG_MARGIN {
+        0.0
+    } else if fog_start.is_infinite() {
+        f32::INFINITY
+    } else {
+        let d = fog_start - NOFOG_MARGIN;
+        d * d
+    }
+}
+
+/// Conservative upper bound on `dot(position, position)` in `terrain_vert.glsl` for any
+/// vertex inside `bounds` of a section at `origin` with camera fraction `offset`.
+///
+/// Since `cylindrical = max(length(p.xz), |p.y|) <= length(p) = spherical`, checking
+/// `section_max_dist_sq < nofog_dist_sq` guarantees zero fog for both environmental
+/// (spherical) and render-distance (cylindrical) fog across every vertex in the section,
+/// including models that protrude outside `[0, 16]`.
+#[inline]
+fn section_max_dist_sq(origin: [i32; 3], bounds: &[[f32; 3]; 2], offset: [f32; 3]) -> f32 {
+    let mx = (origin[0] as f32 + bounds[0][0] + offset[0])
+        .abs()
+        .max((origin[0] as f32 + bounds[1][0] + offset[0]).abs());
+    let my = (origin[1] as f32 + bounds[0][1] + offset[1])
+        .abs()
+        .max((origin[1] as f32 + bounds[1][1] + offset[1]).abs());
+    let mz = (origin[2] as f32 + bounds[0][2] + offset[2])
+        .abs()
+        .max((origin[2] as f32 + bounds[1][2] + offset[2]).abs());
+    mx * mx + my * my + mz * mz
+}
+
+/// Validates whether a cached draw/tested command list's per-section `NoFog` classification
+/// still matches `(can_nofog, nofog_dist_sq)`.
+///
+/// `bounds` stores `(cached_can_nofog, max_nofog_dist_sq, min_fog_dist_sq)`. For settled
+/// sections (`visibility >= 1.0`), the exact partition is invariant iff
+/// `cached_can_nofog == can_nofog` and `max_nofog_dist_sq < nofog_dist_sq <= min_fog_dist_sq`.
+#[inline]
+fn nofog_bounds_valid(bounds: (bool, f32, f32), can_nofog: bool, nofog_dist_sq: f32) -> bool {
+    let (cached_can, max_nofog, min_fog) = bounds;
+    cached_can == can_nofog
+        && (!can_nofog || (max_nofog < nofog_dist_sq && nofog_dist_sq <= min_fog))
+}
+
+/// Per-frame `NoFog` classification regime for RGSS solid/cutout draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum NoFogMode {
+    /// Non-RGSS shader or `fog_start <= NOFOG_MARGIN` (100% of Overworld `fog=true` frames):
+    /// zero sections use `NoFog`, zero distance math.
+    Never,
+    /// `Fog::NONE` or `fog.colour[3] <= 0.0` under RGSS: every settled section (`vis >= 1.0`)
+    /// uses `NoFog`, zero distance math.
+    AllSettled,
+    /// Finite `fog_start > NOFOG_MARGIN` under RGSS (e.g. Nether/End or custom fog):
+    /// classify settled sections inline via `section_max_dist_sq(...) < thresh_sq`.
+    WithinSq(f32),
+}
+
+impl NoFogMode {
+    #[inline]
+    fn from_threshold(can_nofog: bool, nofog_dist_sq: f32) -> Self {
+        if !can_nofog || nofog_dist_sq == 0.0 {
+            Self::Never
+        } else if nofog_dist_sq.is_infinite() {
+            Self::AllSettled
+        } else {
+            Self::WithinSq(nofog_dist_sq)
+        }
+    }
+}
+
 /// A section the frame draws.
 #[derive(Clone, Copy)]
 struct Visible {
@@ -1180,21 +1356,8 @@ struct Visible {
     cutout: [u32; 7],
     /// Its translucent draw metadata, if any.
     translucent: Option<VisibleTranslucent>,
-    /// Its mesh's slot and generation in the pool, and whether it is drawn before the
-    /// frame's boxes are: its own box was not hidden when last drawn, the camera is
-    /// at it, or the frame leaves nothing out.
-    slot: u32,
-    generation: u32,
-    /// Cached occlusion parameters for steady frames: whether camera is near this section,
-    /// its re-test cadence (`rounds_apart`), and its visible facing-culled quad count.
-    boxed_quads: u32,
     page: u16,
-    apart: u16,
     shown: u8,
-    near: bool,
-    first: bool,
-    /// Whether the frame draws its box, to learn whether it is hidden behind others.
-    boxed: bool,
 }
 
 /// What the terrain is doing, for the debug text and the logs.
@@ -1293,18 +1456,30 @@ struct VisibleCache {
     camera: [f64; 3],
     tested: u32,
     last_testing: Testing,
+    /// `Occluding::hidden_version` when `visible_occlude` and cached quad totals were last synced.
+    occlude_version: u64,
+    cached_all_quads: u64,
+    cached_hidden_quads: u64,
+    /// True once the view has stayed unchanged for at least two consecutive frames,
+    /// gating heavy cache `Vec` copies and discrete-GPU translucent AABB coalescing.
+    settled: bool,
     translucent_order_count: Option<usize>,
     /// True when `cached_sections` holds packed section records for `visible[..visible.len()]`.
     sections_cached: bool,
     /// `Some(testing)` when `cached_cmds` / `cached_calls` hold the opaque MDI commands for
-    /// the current `visible` list and `v.first` flags under `testing` (`hides`).
+    /// the current `visible` list and `first` flags under `testing` (`hides`).
     draws_cached: Option<bool>,
+    /// `(can_nofog, max_nofog_dist_sq, min_fog_dist_sq)` when `draws_cached` was populated.
+    draws_nofog_bounds: (bool, f32, f32),
     /// `Some(count)` when `cached_translucent_cmds` / `cached_translucent_calls` hold the
-    /// unoccluded translucent MDI commands for `visible[..count]`.
+    /// translucent MDI commands (relative to offset 0) for `visible[..count]`.
     translucent_draws_cached: Option<usize>,
     /// `Some((count, hides))` when `cached_tested_cmds` / `cached_rest_calls` /
-    /// `cached_tested_translucent_calls` hold the occluded rest + translucent MDI commands.
+    /// `cached_tested_translucent_calls` / `cached_hidden_boxes` hold the occluded rest,
+    /// translucent, and hidden `CULL_BOX` data.
     tested_cached: Option<(usize, bool)>,
+    /// `(can_nofog, max_nofog_dist_sq, min_fog_dist_sq)` when `tested_cached` was populated.
+    tested_nofog_bounds: (bool, f32, f32),
 }
 
 /// See the module docs.
@@ -1381,27 +1556,49 @@ pub(crate) struct WorldRenderer {
     /// terrain read lock.
     visible_block_entities: Vec<SectionKey>,
     visible: Vec<Visible>,
+    /// Compact L1-resident occlusion metadata parallel to `visible`.
+    visible_occlude: Vec<OccludeMeta>,
     visible_cache: Option<VisibleCache>,
     /// Steady-frame caches for section SSBO bytes and opaque/cutout/translucent MDI commands.
     cached_sections: Vec<u8>,
-    cached_cmds: [Vec<u8>; 2],
-    cached_calls: [Vec<(vk::Buffer, u32, u32)>; 2],
+    cached_cmds: [Vec<vk::DrawIndexedIndirectCommand>; 2],
+    cached_calls: [Vec<(vk::Buffer, u32, u32, bool)>; 2],
     cached_stats: [(u64, u32, u32); 2],
-    cached_translucent_cmds: Vec<u8>,
+    cached_translucent_cmds: Vec<vk::DrawIndexedIndirectCommand>,
     cached_translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
     cached_translucent_stats: (u32, u64, u32, u32),
-    cached_tested_cmds: Vec<u8>,
+    cached_tested_cmds: Vec<vk::DrawIndexedIndirectCommand>,
     cached_rest_calls: Vec<(u8, vk::Buffer, u32, u32)>,
     cached_tested_translucent_calls: Vec<(vk::Buffer, IndexRange, u32, u32)>,
     /// `(quads, draws, binds, translucent_sections, translucent_drawn)`.
     cached_tested_stats: (u64, u32, u32, u32, u64),
+    /// Steady-frame caches for `!first` hidden `CULL_BOX` records, `Boxed` records,
+    /// base `initial` visibility words, and `(section, vi)` indices of `first && !near` sections.
+    cached_hidden_boxes: Vec<[u32; 7]>,
+    cached_hidden_boxed: Vec<Boxed>,
+    cached_seen_sections: Vec<(u32, u32)>,
+    cached_initial_base: Vec<u32>,
+    /// Reusable L1 scratch for packed 28-byte `CULL_BOX` records and page-grouped `rest` binning.
+    cull_boxes: Vec<[u32; 7]>,
+    rest_solid_items: Vec<(u8, u16, u32, u32)>,
+    rest_cutout_items: Vec<(u8, u16, u32, u32)>,
+    rest_order: Vec<(u32, u32)>,
     /// Sorted permutation into `visible` (avoids copying [`Visible`] structs on moving frames),
     /// parallel animated sprite masks (cold: only scanned on steady-frame occlusion transitions),
-    /// and compact 16-byte sort keys.
+    /// and single-`u64` packed sort keys.
     visible_order: Vec<u32>,
     visible_animated_masks: Vec<u128>,
-    visible_keys: Vec<(u64, u32, u32)>,
+    visible_keys: Vec<u64>,
+    /// Reusable L1 scratch for `(band, page_rank)` bucket-sorting `visible_keys`.
+    visible_bucket_buf: Vec<u64>,
     translucent_keys: Vec<(std::cmp::Reverse<u32>, [i32; 3], u32)>,
+    /// `Some(count)` when `translucent_keys` was already gathered during `write_section`
+    /// for `visible_order[..count]`, letting `order_translucent` skip a 450-entry gather.
+    translucent_keys_ready: Option<usize>,
+    /// True if any translucent section gathered into `translucent_keys` has a coplanar plane.
+    translucent_has_coplanar: bool,
+    /// Reusable worker submission batch so multiple jobs acquire the queue mutex once.
+    work_batch: Vec<Work>,
     /// Scratch of [`Self::draw`]: the visible sections whose translucent quads are to
     /// be sorted again, with their distance.
     unsorted: Vec<(u32, SectionKey)>,
@@ -1419,8 +1616,8 @@ pub(crate) struct WorldRenderer {
     indirect: bool,
     /// Whether sections behind others are left out, and what is known of them; what
     /// [`Self::draw`] leaves of a frame that tests, and the calls of
-    /// [`Self::draw_rest`] (layer 0=solid_merged / 1=solid / 2=cutout, a vertex buffer,
-    /// its first command and how many).
+    /// [`Self::draw_rest`] (layer 0=solid, 1=cutout, 2=solid_nofog, 3=cutout_nofog;
+    /// a vertex buffer, its first command and how many).
     occlusion: TerrainOcclusion,
     occluding: Occluding,
     tested: Option<Tested>,
@@ -1438,9 +1635,14 @@ pub(crate) struct WorldRenderer {
     /// order of pages; a layer's draw commands; and the calls that read them (a vertex
     /// buffer, its first command and how many).
     page_order: Vec<u32>,
-    cutout_order: Vec<(u16, u32)>,
-    commands: Vec<u8>,
-    calls: Vec<(vk::Buffer, u32, u32)>,
+    page_ranks: Vec<u16>,
+    page_sort_scratch: Vec<(u32, u16)>,
+    cutout_order: Vec<u32>,
+    /// Compact cutout candidates `(group, page, instance)` gathered during the solid pass
+    /// (or `write_tested`) so `bin_cutout_items` never re-scans `visible[visible_order[..]]`.
+    cutout_items: Vec<(u8, u16, u32)>,
+    commands: Vec<vk::DrawIndexedIndirectCommand>,
+    calls: Vec<(vk::Buffer, u32, u32, bool)>,
     latencies: [LatencySeries; 3],
     options: MeshOptions,
     colour_maps: ColourMaps,
@@ -1478,6 +1680,180 @@ pub(crate) fn draw_command(
     out[12..16].copy_from_slice(&vertex_offset.to_ne_bytes());
     out[16..20].copy_from_slice(&instance.to_ne_bytes());
     out
+}
+
+const _: () = assert!(CULL_BOX.bytes() as usize == 28);
+
+/// Packs one 28-byte `CULL_BOX` record (`vec3 min`, `vec3 max`, `u32 section`) into 7 `u32`
+/// words without nested loops or per-field byte slicing.
+#[inline]
+fn pack_cull_box(origin: [i32; 3], bounds: &[[f32; 3]; 2], section: u32) -> [u32; 7] {
+    let ox = origin[0] as f32;
+    let oy = origin[1] as f32;
+    let oz = origin[2] as f32;
+    [
+        (ox + bounds[0][0]).to_bits(),
+        (oy + bounds[0][1]).to_bits(),
+        (oz + bounds[0][2]).to_bits(),
+        (ox + bounds[1][0]).to_bits(),
+        (oy + bounds[1][1]).to_bits(),
+        (oz + bounds[1][2]).to_bits(),
+        section,
+    ]
+}
+
+#[inline]
+fn cull_boxes_as_bytes(boxes: &[[u32; 7]]) -> &[u8] {
+    // SAFETY: `[u32; 7]` is 28 bytes with no padding, matching `CULL_BOX` layout.
+    unsafe { std::slice::from_raw_parts(boxes.as_ptr().cast::<u8>(), boxes.len() * 28) }
+}
+
+const _: () = assert!(
+    std::mem::size_of::<vk::DrawIndexedIndirectCommand>() == DRAW_COMMAND_BYTES as usize
+);
+
+#[inline]
+fn indirect_cmd(
+    index_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+) -> vk::DrawIndexedIndirectCommand {
+    vk::DrawIndexedIndirectCommand {
+        index_count,
+        instance_count: 1,
+        first_index,
+        vertex_offset,
+        first_instance,
+    }
+}
+
+#[inline]
+fn cmds_as_bytes(cmds: &[vk::DrawIndexedIndirectCommand]) -> &[u8] {
+    // SAFETY: `vk::DrawIndexedIndirectCommand` is `#[repr(C)]` of five `u32`/`i32` fields
+    // (20 bytes, no padding), matching Vulkan's `VkDrawIndexedIndirectCommand` layout.
+    unsafe {
+        std::slice::from_raw_parts(
+            cmds.as_ptr().cast::<u8>(),
+            cmds.len() * DRAW_COMMAND_BYTES as usize,
+        )
+    }
+}
+
+/// Copies `len` bytes from Write-Combining (uncached) memory `src` to `dst` using
+/// non-temporal streaming loads (`VMOVNTDQA` / `MOVNTDQA` on x86_64) to avoid 100× slower
+/// uncached partial WC reads during sparse tail-page evacuation on unified-memory iGPUs.
+///
+/// # Safety
+/// `src` and `dst` must be valid, non-overlapping pointers for `len` bytes.
+unsafe fn copy_wc_to_wc(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 + SSE4.1 detected; `src`/`dst` valid for `len` non-overlapping bytes.
+            unsafe {
+                copy_wc_to_wc_avx2(src, dst, len);
+            }
+            return;
+        }
+        if len >= 32 && std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: SSE4.1 detected; `src`/`dst` valid for `len` non-overlapping bytes.
+            unsafe {
+                copy_wc_to_wc_sse41(src, dst, len);
+            }
+            return;
+        }
+    }
+    // SAFETY: caller's contract.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_to_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 enabled; all pointer arithmetic stays strictly within `[0..len)`.
+    unsafe {
+        let misalign = (src as usize) & 31;
+        if misalign != 0 {
+            let head = (32 - misalign).min(len);
+            if head == 16 && ((src as usize) & 15) == 0 {
+                let v = _mm_stream_load_si128(src.cast::<__m128i>());
+                _mm_storeu_si128(dst.cast::<__m128i>(), v);
+            } else {
+                std::ptr::copy_nonoverlapping(src, dst, head);
+            }
+            src = src.add(head);
+            dst = dst.add(head);
+            len -= head;
+        }
+        while len >= 64 {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            let v1 = _mm256_stream_load_si256(src.add(32).cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            _mm256_storeu_si256(dst.add(32).cast::<__m256i>(), v1);
+            src = src.add(64);
+            dst = dst.add(64);
+            len -= 64;
+        }
+        if len >= 32 {
+            let v0 = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v0);
+            src = src.add(32);
+            dst = dst.add(32);
+            len -= 32;
+        }
+        if len >= 16 {
+            let v0 = _mm_stream_load_si128(src.cast::<__m128i>());
+            _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+            src = src.add(16);
+            dst = dst.add(16);
+            len -= 16;
+        }
+        if len > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn copy_wc_to_wc_sse41(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE4.1 enabled; all pointer arithmetic stays strictly within `[0..len)`.
+    unsafe {
+        let misalign = (src as usize) & 15;
+        if misalign != 0 {
+            let head = (16 - misalign).min(len);
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            src = src.add(head);
+            dst = dst.add(head);
+            len -= head;
+        }
+        while len >= 64 {
+            let v0 = _mm_stream_load_si128(src.cast::<__m128i>());
+            let v1 = _mm_stream_load_si128(src.add(16).cast::<__m128i>());
+            let v2 = _mm_stream_load_si128(src.add(32).cast::<__m128i>());
+            let v3 = _mm_stream_load_si128(src.add(48).cast::<__m128i>());
+            _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+            _mm_storeu_si128(dst.add(16).cast::<__m128i>(), v1);
+            _mm_storeu_si128(dst.add(32).cast::<__m128i>(), v2);
+            _mm_storeu_si128(dst.add(48).cast::<__m128i>(), v3);
+            src = src.add(64);
+            dst = dst.add(64);
+            len -= 64;
+        }
+        while len >= 16 {
+            let v0 = _mm_stream_load_si128(src.cast::<__m128i>());
+            _mm_storeu_si128(dst.cast::<__m128i>(), v0);
+            src = src.add(16);
+            dst = dst.add(16);
+            len -= 16;
+        }
+        if len > 0 {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
 }
 
 impl std::fmt::Debug for WorldRenderer {
@@ -1792,6 +2168,7 @@ impl WorldRenderer {
             block_entities_revision: u64::MAX,
             visible_block_entities: Vec::new(),
             visible: Vec::new(),
+            visible_occlude: Vec::new(),
             visible_cache: None,
             cached_sections: Vec::new(),
             cached_cmds: [Vec::new(), Vec::new()],
@@ -1804,10 +2181,22 @@ impl WorldRenderer {
             cached_rest_calls: Vec::new(),
             cached_tested_translucent_calls: Vec::new(),
             cached_tested_stats: (0, 0, 0, 0, 0),
+            cached_hidden_boxes: Vec::new(),
+            cached_hidden_boxed: Vec::new(),
+            cached_seen_sections: Vec::new(),
+            cached_initial_base: Vec::new(),
+            cull_boxes: Vec::new(),
+            rest_solid_items: Vec::new(),
+            rest_cutout_items: Vec::new(),
+            rest_order: Vec::new(),
             visible_order: Vec::new(),
             visible_animated_masks: Vec::new(),
             visible_keys: Vec::new(),
+            visible_bucket_buf: Vec::new(),
             translucent_keys: Vec::new(),
+            translucent_keys_ready: None,
+            translucent_has_coplanar: false,
+            work_batch: Vec::new(),
             unsorted: Vec::new(),
             drawn: None,
             translucent_order: Vec::new(),
@@ -1834,7 +2223,10 @@ impl WorldRenderer {
             translucent: true,
             face_culling: true,
             page_order: Vec::new(),
+            page_ranks: Vec::new(),
+            page_sort_scratch: Vec::new(),
             cutout_order: Vec::new(),
+            cutout_items: Vec::new(),
             commands: Vec::new(),
             calls: Vec::new(),
             latencies: [
@@ -1950,6 +2342,14 @@ impl WorldRenderer {
         self.indirect && self.occlusion != TerrainOcclusion::Off
     }
 
+    /// Whether the upcoming [`Self::draw`] for `frame_number` is expected to run
+    /// `CullWrite` (`Testing::Hide`), so callers can choose render-pass attachment load/store
+    /// or transient-depth strategies before starting the pass.
+    #[inline]
+    pub fn will_cull_write(&self, frame_number: u64) -> bool {
+        self.may_cull() && self.occluding.testing(self.occlusion, frame_number) == Testing::Hide
+    }
+
     /// The latencies of the meshes installed since the last reset.
     pub fn latencies(&self) -> WorldLatencies {
         WorldLatencies {
@@ -2036,6 +2436,8 @@ impl WorldRenderer {
         }
         self.drawn = None;
         self.drawn_view = None;
+        self.translucent_keys_ready = None;
+        self.translucent_has_coplanar = false;
         self.prev_view = None;
         self.tested = None;
         if self.visible_cache.take().is_some() {
@@ -2203,10 +2605,36 @@ impl WorldRenderer {
     /// from the workers, moves results towards their pages and hands out new jobs.
     /// `frame` is the frame being recorded, `camera` where the world is seen from and
     /// `view_distance` how many chunks far.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn update(
         &mut self,
         scene: &Scene,
+        camera: &CameraPose,
+        view_distance: i32,
+        textures: &mut TextureTable,
+        uploads: &mut UploadRing,
+        lightmap: LightmapInputs,
+        frame: u64,
+    ) {
+        self.update_with_frame(
+            scene,
+            None,
+            camera,
+            view_distance,
+            textures,
+            uploads,
+            lightmap,
+            frame,
+        );
+    }
+
+    /// Like [`Self::update`], accepting an already-fetched `frame_state` to avoid locking
+    /// `scene.frame()` when checking spectator mode for cave culling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_frame(
+        &mut self,
+        scene: &Scene,
+        frame_state: Option<&Frame>,
         camera: &CameraPose,
         view_distance: i32,
         textures: &mut TextureTable,
@@ -2449,6 +2877,7 @@ impl WorldRenderer {
         }
 
         let limit = self.workers.thread_count() * JOBS_PER_WORKER;
+        self.work_batch.clear();
         loop {
             let urgent_waiting = self.tracker.has_urgent();
             let job_cap = if urgent_waiting {
@@ -2461,15 +2890,14 @@ impl WorldRenderer {
             } else {
                 MAX_PENDING
             };
-            if self.workers.jobs_out() >= job_cap
-                || self.workers.jobs_out() + self.pending.len() >= pending_cap
-            {
+            let queued = self.workers.jobs_out() + self.work_batch.len();
+            if queued >= job_cap || queued + self.pending.len() >= pending_cap {
                 break;
             }
             let Some(job) = self.tracker.next_job(scene, section) else {
                 break;
             };
-            self.workers.push(Work::Mesh {
+            self.work_batch.push(Work::Mesh {
                 job: Box::new(job),
                 options: self.options,
                 biomes: self.biomes.clone(),
@@ -2477,6 +2905,7 @@ impl WorldRenderer {
                 session: self.session,
             });
         }
+        self.workers.push_batch(&mut self.work_batch);
 
         if let Some(v) = &self.visibility {
             // A spectator inside a solid block sees through everything.
@@ -2485,9 +2914,12 @@ impl WorldRenderer {
                     .with_terrain(|t| t.probe(block))
                     .is_some_and(|p| self.table.is_solid(p.block))
             };
-            let spectator = scene
-                .frame()
-                .is_some_and(|f| f.player.game_type == SPECTATOR);
+            let spectator = match frame_state {
+                Some(f) => f.player.game_type == SPECTATOR,
+                None => scene
+                    .frame()
+                    .is_some_and(|f| f.player.game_type == SPECTATOR),
+            };
             let camera = Camera {
                 position: camera.position,
                 smart: !(spectator && inside()),
@@ -2506,13 +2938,14 @@ impl WorldRenderer {
         }
     }
 
-    /// The translucent quads a new order is for, if their mesh is still the one drawn.
+    /// The translucent quads a new order is for, if their mesh is still the one drawn
+    /// (does not bump `tracker.revision`; callers maintain `VisibleCache` directly).
     fn sorting_mesh<'t>(
         tracker: &'t mut Tracker<MeshRange>,
         sorted: &Sorted,
     ) -> Option<&'t mut Translucent> {
         tracker
-            .mesh_mut(sorted.key)
+            .mesh_mut_quiet(sorted.key)
             .filter(|m| m.handle == sorted.mesh)
             .and_then(|m| m.translucent.as_deref_mut())
     }
@@ -2650,7 +3083,7 @@ impl WorldRenderer {
         let Some(tail) = self.pool.sparse_tail_page(1 << 20) else {
             return;
         };
-        let Some(key) = self.tracker.find_mesh_key(|m| {
+        let Some(key) = self.tracker.find_mesh_key_prefer_hidden(|m| {
             m.page == tail && m.translucent.as_ref().is_none_or(|t| !t.sorting)
         }) else {
             return;
@@ -2678,14 +3111,11 @@ impl WorldRenderer {
         }
         // SAFETY: both ranges are persistently mapped coherent pages; `new_range` is freshly
         // allocated and not yet referenced by any GPU command, and `old_range` is immutable.
+        // Uses streaming WC loads (`VMOVNTDQA`/`MOVNTDQA`) to avoid uncached WC read stalls.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                old_range.mapped,
-                new_range.mapped,
-                old_range.size as usize,
-            );
+            copy_wc_to_wc(old_range.mapped, new_range.mapped, old_range.size as usize);
         }
-        if let Some(mesh) = self.tracker.mesh_mut(key)
+        if let Some(mesh) = self.tracker.mesh_mut_quiet(key)
             && mesh.handle == old_handle
         {
             mesh.handle = new_handle;
@@ -2701,6 +3131,18 @@ impl WorldRenderer {
                 t.indices.first = ((new_range.offset + inline_off) / elem) as u32;
             }
             self.pool.retire(old_handle, Users::until_frame(frame));
+            // Only invalidate `VisibleCache` if the relocated section is currently in `visible`.
+            if self.visible_cache.is_some() {
+                let (old_slot, old_gen) = (old_handle.slot(), old_handle.generation());
+                if self
+                    .visible_occlude
+                    .iter()
+                    .any(|m| m.slot == old_slot && m.generation == old_gen)
+                {
+                    self.visible_cache = None;
+                    self.visibility_invalidations += 1;
+                }
+            }
             return;
         }
         self.pool.retire(new_handle, Users::NONE);
@@ -2952,18 +3394,36 @@ impl WorldRenderer {
                 continue;
             };
             let wide = t.indices.wide;
-            t.index_count = s.index_count;
-            t.indices = IndexRange {
+            let new_indices = IndexRange {
                 buffer: range.buffer,
                 first: (range.offset / if wide { 4 } else { 2 }) as u32,
                 wide,
             };
+            t.index_count = s.index_count;
+            t.indices = new_indices;
             t.sorted_at = s.sorted_at;
             t.sorted_from = s.sorted_from;
             t.sorting = false;
             let old = t.own.replace(handle);
             if let Some(old) = old {
                 self.sort_pool.retire(old, Users::until_frame(frame));
+            }
+            // Patch the matching `Visible::translucent` entry in place so translucent resorts
+            // keep opaque `VisibleCache` (sections/draws/frustum) intact.
+            if let Some(c) = &mut self.visible_cache {
+                let (slot, generation) = (s.mesh.slot(), s.mesh.generation());
+                if let Some(vi) = self
+                    .visible_occlude
+                    .iter()
+                    .position(|m| m.slot == slot && m.generation == generation)
+                {
+                    if let Some(vt) = &mut self.visible[vi].translucent {
+                        vt.index_count = s.index_count;
+                        vt.indices = new_indices;
+                    }
+                    c.translucent_draws_cached = None;
+                    c.tested_cached = None;
+                }
             }
             self.stats.sorts += 1;
         }
@@ -3031,21 +3491,53 @@ impl WorldRenderer {
             MAX_BATCH_RECTS,
             &mut self.animated,
             |rects, texels| {
-                let mut regions: Vec<(ImageRegion, &[u8])> = Vec::with_capacity(rects.len());
+                const STACK_CAP: usize = 64;
                 let mut rest = texels;
-                for r in rects {
-                    let (texels, after) = rest.split_at((r.width * r.height * 4) as usize);
-                    rest = after;
-                    let region = ImageRegion {
-                        mip: r.level,
-                        x: r.x,
-                        y: r.y,
-                        width: r.width,
-                        height: r.height,
-                    };
-                    regions.push((region, texels));
-                }
-                match textures.update(uploads, atlas, &regions) {
+                let result = if rects.len() <= STACK_CAP {
+                    let mut stack = [(
+                        ImageRegion {
+                            mip: 0,
+                            x: 0,
+                            y: 0,
+                            width: 0,
+                            height: 0,
+                        },
+                        &[][..],
+                    ); STACK_CAP];
+                    for (dst, r) in stack.iter_mut().zip(rects.iter()) {
+                        let (texels, after) = rest.split_at((r.width * r.height * 4) as usize);
+                        rest = after;
+                        *dst = (
+                            ImageRegion {
+                                mip: r.level,
+                                x: r.x,
+                                y: r.y,
+                                width: r.width,
+                                height: r.height,
+                            },
+                            texels,
+                        );
+                    }
+                    textures.update(uploads, atlas, &stack[..rects.len()])
+                } else {
+                    let mut regions: Vec<(ImageRegion, &[u8])> = Vec::with_capacity(rects.len());
+                    for r in rects {
+                        let (texels, after) = rest.split_at((r.width * r.height * 4) as usize);
+                        rest = after;
+                        regions.push((
+                            ImageRegion {
+                                mip: r.level,
+                                x: r.x,
+                                y: r.y,
+                                width: r.width,
+                                height: r.height,
+                            },
+                            texels,
+                        ));
+                    }
+                    textures.update(uploads, atlas, &regions)
+                };
+                match result {
                     Ok(()) => Upload::Done,
                     // No room: the next frame writes what they should show by then.
                     Err(e) if e.try_again() => Upload::NoRoom,
@@ -3089,7 +3581,7 @@ impl WorldRenderer {
         textures: &TextureTable,
     ) {
         profiling::scope!("block_entities_gather");
-        let rev = self.tracker.revision();
+        let rev = self.tracker.tracked_revision();
         if self.block_entities_revision != rev {
             self.block_entities_revision = rev;
             let tracker = &self.tracker;
@@ -3395,6 +3887,8 @@ impl WorldRenderer {
         self.unsorted.clear();
         self.drawn = None;
         self.drawn_view = None;
+        self.translucent_keys_ready = None;
+        self.translucent_has_coplanar = false;
         let prev_view = self.prev_view.replace(*view);
         self.tested = None;
         self.rest_calls.clear();
@@ -3424,39 +3918,95 @@ impl WorldRenderer {
                 && c.camera == camera
                 && c.view.same_cull(view)
         });
-        // The solid and cutout quads in view, and those of them in sections whose
-        // boxes were hidden.
+        // The solid and cutout quads in view, those of them in sections whose boxes
+        // were hidden, and the count of sections whose boxes this frame will draw.
         let (mut all_quads, mut hidden_quads) = (0u64, 0u64);
+        let mut boxes_count = 0u32;
+        let may_cull = self.may_cull();
         let tested = if steady {
             let cache = self.visible_cache.as_mut().expect("checked steady");
             let prev_testing = cache.last_testing;
             cache.last_testing = testing;
+            cache.settled = true;
             let cached_tested = cache.tested;
             let mut first_changed = false;
-            if testing != Testing::No {
+            if testing == Testing::Hide
+                && prev_testing == Testing::Hide
+                && self.occluding.hidden_version == cache.occlude_version
+                && cache.tested_cached == Some((self.visible.len(), true))
+            {
+                // Steady O(seen) fast path: `hidden` did not change for any section, so
+                // every `!first` section stays hidden+boxed and only `cached_seen_sections`
+                // (`first && !near`) need turn checks.
                 let occluding = &mut self.occluding;
-                for v in &mut self.visible {
-                    let hidden = !v.near && occluding.hidden_slot(v.slot, v.generation);
-                    let quads = u64::from(v.solid_quads + v.cutout_quads);
+                let mut seen_boxes = 0u32;
+                for &(_, vi) in &self.cached_seen_sections {
+                    let idx = vi as usize;
+                    let m = &mut self.visible_occlude[idx];
+                    let boxed = if occluding.base_turn(m.slot) {
+                        if m.apart == 0 {
+                            let v = &self.visible[idx];
+                            let eye = [
+                                view.eye[0] - v.origin[0] as f32,
+                                view.eye[1] - v.origin[1] as f32,
+                                view.eye[2] - v.origin[2] as f32,
+                            ];
+                            m.apart = rounds_apart(&v.bounds, eye) as u16;
+                        }
+                        occluding.turn(m.slot, u32::from(m.apart))
+                    } else {
+                        false
+                    };
+                    m.boxed = boxed;
+                    seen_boxes += u32::from(boxed);
+                }
+                boxes_count = self.cached_hidden_boxed.len() as u32 + seen_boxes;
+                occluding.judge(cache.cached_hidden_quads, cache.cached_all_quads);
+            } else if testing != Testing::No {
+                let occluding = &mut self.occluding;
+                for (m, v) in self.visible_occlude.iter_mut().zip(&self.visible) {
+                    let hidden = !m.near && occluding.hidden_slot(m.slot, m.generation);
+                    let quads = u64::from(m.opaque_quads);
                     all_quads += quads;
                     if hidden {
                         hidden_quads += quads;
                     }
                     let new_first = testing != Testing::Hide || !hidden;
-                    if v.first != new_first {
-                        v.first = new_first;
+                    if m.first != new_first {
+                        m.first = new_first;
                         first_changed = true;
                     }
-                    v.boxed = !v.near && (hidden || occluding.turn(v.slot, u32::from(v.apart)));
+                    let boxed = if m.near {
+                        false
+                    } else if hidden || testing == Testing::Look {
+                        true
+                    } else if occluding.base_turn(m.slot) {
+                        if m.apart == 0 {
+                            let eye = [
+                                view.eye[0] - v.origin[0] as f32,
+                                view.eye[1] - v.origin[1] as f32,
+                                view.eye[2] - v.origin[2] as f32,
+                            ];
+                            m.apart = rounds_apart(&v.bounds, eye) as u16;
+                        }
+                        occluding.turn(m.slot, u32::from(m.apart))
+                    } else {
+                        false
+                    };
+                    m.boxed = boxed;
+                    boxes_count += u32::from(boxed);
                 }
-                self.occluding.judge(hidden_quads, all_quads);
+                cache.occlude_version = occluding.hidden_version;
+                cache.cached_all_quads = all_quads;
+                cache.cached_hidden_quads = hidden_quads;
+                occluding.judge(hidden_quads, all_quads);
             } else if prev_testing != Testing::No {
-                for v in &mut self.visible {
-                    if !v.first {
-                        v.first = true;
+                for m in &mut self.visible_occlude {
+                    if !m.first {
+                        m.first = true;
                         first_changed = true;
                     }
-                    v.boxed = false;
+                    m.boxed = false;
                 }
             }
             if first_changed {
@@ -3467,9 +4017,32 @@ impl WorldRenderer {
                     c.tested_cached = None;
                 }
                 let mut mask = 0u128;
-                for (v, &anim) in self.visible.iter().zip(&self.visible_animated_masks) {
-                    if v.first {
-                        mask |= anim;
+                if self.visible_animated_masks.len() != self.visible.len() {
+                    // Lazily populate animated sprite masks on the first steady-view occlusion
+                    // transition so moving frames (`fly`) never pay per-section `u128` pushes.
+                    self.visible_animated_masks.clear();
+                    self.visible_animated_masks.reserve(self.visible.len());
+                    for (m, v) in self.visible_occlude.iter().zip(&self.visible) {
+                        let key = [
+                            v.origin[0].wrapping_add(view.block[0]) >> 4,
+                            v.origin[1].wrapping_add(view.block[1]) >> 4,
+                            v.origin[2].wrapping_add(view.block[2]) >> 4,
+                        ];
+                        let anim = self.tracker.mesh(key).map_or(0, |mesh| mesh.animated);
+                        self.visible_animated_masks.push(anim);
+                        if m.first {
+                            mask |= anim;
+                        }
+                    }
+                } else {
+                    for (m, &anim) in self
+                        .visible_occlude
+                        .iter()
+                        .zip(&self.visible_animated_masks)
+                    {
+                        if m.first {
+                            mask |= anim;
+                        }
                     }
                 }
                 self.visible_animated = mask;
@@ -3477,134 +4050,157 @@ impl WorldRenderer {
             cached_tested
         } else {
             self.visible.clear();
+            self.visible_occlude.clear();
             self.visible_order.clear();
             self.visible_animated_masks.clear();
+            self.visible_keys.clear();
             self.visible_cache = None;
             self.visibility_invalidations += 1;
             let mut visible_animated = 0u128;
             let mut any_fading = false;
             let now = Instant::now();
             let fade_ms = self.fade_ms;
+            // Precompute settled cutoff once so 95%+ of sections skip 128-bit `as_millis()` division.
+            let settled_cutoff = (fade_ms > 0)
+                .then(|| now.checked_sub(Duration::from_millis(u64::from(fade_ms))))
+                .flatten();
             let can_sort =
                 self.translucent && self.workers.sorts_out() + self.sorted.len() < MAX_SORTS;
+            let is_direct = self.draws == TerrainDraws::Direct;
+            let bands = self.bands;
+            let mut max_page = 0usize;
             let visible = &mut self.visible;
-            let visible_animated_masks = &mut self.visible_animated_masks;
+            let visible_occlude = &mut self.visible_occlude;
+            let visible_keys = &mut self.visible_keys;
             let unsorted = &mut self.unsorted;
             let occluding = &mut self.occluding;
-            let drawn_through = self.drawn_through;
-            let tested = self.tracker.for_each_shown_in_view(
-                |key, bounds| {
-                    let ox = ((key[0] << 4) - view.block[0]) as f32;
-                    let oy = ((key[1] << 4) - view.block[1]) as f32;
-                    let oz = ((key[2] << 4) - view.block[2]) as f32;
-                    view.sees(
-                        [ox + bounds[0][0], oy + bounds[0][1], oz + bounds[0][2]],
-                        [ox + bounds[1][0], oy + bounds[1][1], oz + bounds[1][2]],
+            let tested = self.tracker.for_each_shown_in_frustum(view, |key, mesh, since| {
+                let origin = [
+                    (key[0] << 4) - view.block[0],
+                    (key[1] << 4) - view.block[1],
+                    (key[2] << 4) - view.block[2],
+                ];
+                // From the camera to the section's middle, in blocks.
+                let dx = i64::from(origin[0] + 8);
+                let dy = i64::from(origin[1] + 8);
+                let dz = i64::from(origin[2] + 8);
+                let distance = (dx * dx + dy * dy + dz * dz).min(i64::from(u32::MAX)) as u32;
+                // The camera from the section's corner, in blocks.
+                let eye = [
+                    view.eye[0] - origin[0] as f32,
+                    view.eye[1] - origin[1] as f32,
+                    view.eye[2] - origin[2] as f32,
+                ];
+                let shown = if face_culling {
+                    facing::shown(&mesh.facings.planes, eye)
+                } else {
+                    0b11_1111
+                };
+                if can_sort
+                    && let Some(t) = &mesh.translucent
+                    && !t.sorting
+                    && sort::needs_sort_plane(
+                        camera,
+                        key,
+                        t.sorted_at,
+                        t.sorted_from,
+                        t.single_plane,
                     )
-                },
-                |key, mesh, since| {
-                    let origin = [
-                        (key[0] << 4) - view.block[0],
-                        (key[1] << 4) - view.block[1],
-                        (key[2] << 4) - view.block[2],
-                    ];
-                    // From the camera to the section's middle, in blocks.
-                    let dx = i64::from(origin[0] + 8);
-                    let dy = i64::from(origin[1] + 8);
-                    let dz = i64::from(origin[2] + 8);
-                    let distance = (dx * dx + dy * dy + dz * dz).min(i64::from(u32::MAX)) as u32;
-                    // The camera from the section's corner, in blocks.
-                    let eye = [
-                        view.eye[0] - origin[0] as f32,
-                        view.eye[1] - origin[1] as f32,
-                        view.eye[2] - origin[2] as f32,
-                    ];
-                    let shown = if face_culling {
-                        facing::shown(&mesh.facings.planes, eye)
-                    } else {
-                        0b11_1111
-                    };
-                    if can_sort
-                        && let Some(t) = &mesh.translucent
-                        && !t.sorting
-                        && sort::needs_sort_plane(
-                            camera,
-                            key,
-                            t.sorted_at,
-                            t.sorted_from,
-                            t.single_plane,
-                        )
-                    {
-                        unsorted.push((distance, key));
-                    }
-                    // A section the camera is in or at is seen; another is as its box was
-                    // when last drawn, and seen if it never was.
-                    let near = testing != Testing::No
-                        && eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
-                        && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
-                        && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
-                        && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
-                        && eye[2] >= mesh.bounds[0][2] - OCCLUSION_NEAR
-                        && eye[2] <= mesh.bounds[1][2] + OCCLUSION_NEAR;
-                    let hidden = testing != Testing::No && !near && occluding.hidden(mesh.handle);
-                    let quads = u64::from(mesh.solid_quads + mesh.cutout_quads);
-                    all_quads += quads;
-                    if hidden {
-                        hidden_quads += quads;
-                    }
-                    let first = testing != Testing::Hide || !hidden;
-                    if first {
-                        visible_animated |= mesh.animated;
-                    }
-                    let vis = visibility(now, since, fade_ms);
-                    if vis < 1.0 {
-                        any_fading = true;
-                    }
-                    let apart = if testing != Testing::No && !near {
-                        rounds_apart(&mesh.bounds, eye)
-                    } else {
-                        1
-                    };
-                    let boxed_quads = if testing != Testing::No && !near {
-                        facing::runs_with(&mesh.facings.solid, shown, drawn_through)
-                            .chain(facing::runs_with(&mesh.facings.cutout, shown, drawn_through))
-                            .map(|run| run.1)
-                            .sum()
-                    } else {
-                        0
-                    };
-                    visible_animated_masks.push(mesh.animated);
-                    visible.push(Visible {
-                        distance,
-                        origin,
-                        visibility: vis,
-                        bounds: mesh.bounds,
-                        buffer: mesh.buffer,
-                        first_vertex: mesh.first_vertex,
-                        solid_quads: mesh.solid_quads,
-                        cutout_quads: mesh.cutout_quads,
-                        solid: mesh.facings.solid,
-                        cutout: mesh.facings.cutout,
-                        translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
-                            index_count: t.index_count,
-                            indices: t.indices,
-                            merged: t.merged,
-                            plane: t.plane,
-                        }),
-                        slot: mesh.handle.slot(),
-                        generation: mesh.handle.generation(),
-                        boxed_quads,
-                        page: mesh.page as u16,
-                        apart: apart as u16,
-                        shown,
-                        near,
-                        first,
-                        boxed: testing != Testing::No
-                            && !near
-                            && (hidden || occluding.turn(mesh.handle.slot(), apart)),
-                    });
-                },
-            );
+                {
+                    unsorted.push((distance, key));
+                }
+                // A section the camera is in or at is seen; compute whenever culling is
+                // possible so `Testing::No -> Testing::Look` transitions stay exact.
+                let near = may_cull
+                    && eye[0] >= mesh.bounds[0][0] - OCCLUSION_NEAR
+                    && eye[0] <= mesh.bounds[1][0] + OCCLUSION_NEAR
+                    && eye[1] >= mesh.bounds[0][1] - OCCLUSION_NEAR
+                    && eye[1] <= mesh.bounds[1][1] + OCCLUSION_NEAR
+                    && eye[2] >= mesh.bounds[0][2] - OCCLUSION_NEAR
+                    && eye[2] <= mesh.bounds[1][2] + OCCLUSION_NEAR;
+                let hidden = testing != Testing::No && !near && occluding.hidden(mesh.handle);
+                let opaque_quads = mesh.solid_quads + mesh.cutout_quads;
+                let quads = u64::from(opaque_quads);
+                all_quads += quads;
+                if hidden {
+                    hidden_quads += quads;
+                }
+                let first = testing != Testing::Hide || !hidden;
+                if first {
+                    visible_animated |= mesh.animated;
+                }
+                let vis = if fade_ms == 0 || settled_cutoff.is_some_and(|c| since <= c) {
+                    1.0
+                } else {
+                    visibility(now, since, fade_ms)
+                };
+                if vis < 1.0 {
+                    any_fading = true;
+                }
+                let (apart, boxed) = if testing == Testing::No || near {
+                    (0u16, false)
+                } else if hidden || testing == Testing::Look {
+                    // Hidden sections and inactive `Testing::Look` probes are always boxed
+                    // regardless of `rounds_apart`, so auto-occlusion discovers the scene's
+                    // true hidden-quad fraction in one probe instead of starving during flight.
+                    (0u16, true)
+                } else if occluding.base_turn(mesh.handle.slot()) {
+                    let a = rounds_apart(&mesh.bounds, eye);
+                    (a as u16, occluding.turn(mesh.handle.slot(), a))
+                } else {
+                    (0u16, false)
+                };
+                boxes_count += u32::from(boxed);
+                let vi = visible.len() as u32;
+                let page = mesh.page as u16;
+                max_page = max_page.max(usize::from(page) + 1);
+                if is_direct {
+                    const DIST_MASK: u32 = (1u32 << 28) - 1;
+                    visible_keys.push(
+                        (u64::from(distance.min(DIST_MASK)) << 36)
+                            | ((u64::from(page) & 0xFFFF) << 20)
+                            | (u64::from(vi) & 0xF_FFFF),
+                    );
+                } else {
+                    const DIST_MASK: u32 = (1u32 << 24) - 1;
+                    let band = bands.band(i64::from(distance));
+                    visible_keys.push(
+                        ((band as u64) << 56)
+                            | ((u64::from(page) & 0xFFF) << 44)
+                            | (u64::from(distance.min(DIST_MASK)) << 20)
+                            | (u64::from(vi) & 0xF_FFFF),
+                    );
+                }
+                visible_occlude.push(OccludeMeta {
+                    slot: mesh.handle.slot(),
+                    generation: mesh.handle.generation(),
+                    opaque_quads,
+                    apart,
+                    near,
+                    first,
+                    boxed,
+                });
+                visible.push(Visible {
+                    distance,
+                    origin,
+                    visibility: vis,
+                    bounds: mesh.bounds,
+                    buffer: mesh.buffer,
+                    first_vertex: mesh.first_vertex,
+                    solid_quads: mesh.solid_quads,
+                    cutout_quads: mesh.cutout_quads,
+                    solid: mesh.facings.solid,
+                    cutout: mesh.facings.cutout,
+                    translucent: mesh.translucent.as_ref().map(|t| VisibleTranslucent {
+                        index_count: t.index_count,
+                        indices: t.indices,
+                        merged: t.merged,
+                        plane: t.plane,
+                    }),
+                    page,
+                    shown,
+                });
+            });
             self.visible_animated = visible_animated;
             self.has_drawn_terrain = true;
             // The sections in view whose translucent quads are in an order made for
@@ -3619,9 +4215,10 @@ impl WorldRenderer {
                         self.unsorted.truncate(free);
                     }
                     self.unsorted.sort_unstable();
+                    self.work_batch.clear();
                     for i in 0..self.unsorted.len() {
                         let key = self.unsorted[i].1;
-                        let Some(mesh) = self.tracker.mesh_mut(key) else {
+                        let Some(mesh) = self.tracker.mesh_mut_quiet(key) else {
                             continue;
                         };
                         let handle = mesh.handle;
@@ -3629,7 +4226,7 @@ impl WorldRenderer {
                             continue;
                         };
                         t.sorting = true;
-                        self.workers.push(Work::Sort {
+                        self.work_batch.push(Work::Sort {
                             session: self.session,
                             key,
                             mesh: handle,
@@ -3638,70 +4235,124 @@ impl WorldRenderer {
                             camera,
                         });
                     }
+                    self.workers.push_batch(&mut self.work_batch);
                 }
             }
             if testing != Testing::No {
                 self.occluding.judge(hidden_quads, all_quads);
             }
-            // Sort compact 16-byte keys into `visible_order` without copying `Visible` structs.
-            self.visible_keys.clear();
-            match self.draws {
-                // Nearest first: what is behind fails the depth test before it is shaded.
-                TerrainDraws::Direct => {
-                    self.visible_keys.extend(
-                        self.visible
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                (
-                                    (u64::from(v.distance) << 16) | u64::from(v.page),
-                                    v.first_vertex,
-                                    i as u32,
-                                )
-                            }),
-                    );
-                }
+            // Order `visible_order` without copying `Visible` structs.
+            if is_direct {
+                self.visible_keys.sort_unstable();
+                self.visible_order
+                    .extend(self.visible_keys.iter().map(|&k| (k & 0xF_FFFF) as u32));
+            } else if !self.visible_keys.is_empty() {
                 // Coarse distance bands first so foreground geometry populates Hi-Z even
                 // when flight churn mixes near and far sections in one page; within each
                 // band, page-grouped nearest-first for long MDI runs.
-                TerrainDraws::Paged | TerrainDraws::Indirect => {
-                    let bands = self.bands;
-                    let max_page = self
-                        .visible
-                        .iter()
-                        .map(|v| usize::from(v.page))
-                        .max()
-                        .map_or(0, |m| m + 1);
+                //
+                // Fast O(N) bucket scatter into `(band, page_rank)` buckets followed by
+                // tiny L1 in-bucket sorts (~8-16 elements/bucket) avoids scanning `visible`
+                // twice and eliminates 460-element global quicksort branch mispredictions.
+                const MAX_BUCKETS: usize = 128;
+                let band_count = bands.count();
+                let slots = band_count * max_page;
+                if slots <= MAX_BUCKETS && max_page <= 0xFFF {
+                    let mut nearest = [u32::MAX; MAX_BUCKETS];
+                    let mut slot_counts = [0u32; MAX_BUCKETS];
+                    for &key in &self.visible_keys {
+                        let band = (key >> 56) as usize;
+                        let page = ((key >> 44) & 0xFFF) as usize;
+                        let dist = ((key >> 20) & 0xFF_FFFF) as u32;
+                        let slot = band * max_page + page;
+                        nearest[slot] = nearest[slot].min(dist);
+                        slot_counts[slot] += 1;
+                    }
+                    let mut slot_to_bucket = [0u8; MAX_BUCKETS];
+                    let mut bucket_starts = [0usize; MAX_BUCKETS];
+                    let mut bucket_ends = [0usize; MAX_BUCKETS];
+                    let mut num_buckets = 0usize;
+                    let mut at = 0usize;
+                    for band in 0..band_count {
+                        let base = band * max_page;
+                        self.page_sort_scratch.clear();
+                        for (p, &d) in nearest[base..base + max_page].iter().enumerate() {
+                            if d != u32::MAX {
+                                self.page_sort_scratch.push((d, p as u16));
+                            }
+                        }
+                        self.page_sort_scratch.sort_unstable();
+                        for &(_, p) in &self.page_sort_scratch {
+                            let slot = base + usize::from(p);
+                            slot_to_bucket[slot] = num_buckets as u8;
+                            bucket_starts[num_buckets] = at;
+                            at += slot_counts[slot] as usize;
+                            bucket_ends[num_buckets] = at;
+                            num_buckets += 1;
+                        }
+                    }
+                    let n = self.visible_keys.len();
+                    self.visible_bucket_buf.resize(n, 0);
+                    let mut write_at = bucket_starts;
+                    for &key in &self.visible_keys {
+                        let band = (key >> 56) as usize;
+                        let page = ((key >> 44) & 0xFFF) as usize;
+                        let b = usize::from(slot_to_bucket[band * max_page + page]);
+                        let dst = write_at[b];
+                        write_at[b] = dst + 1;
+                        self.visible_bucket_buf[dst] = key & 0x0FFF_FFFF_FFFF;
+                    }
+                    for b in 0..num_buckets {
+                        let s = bucket_starts[b];
+                        let e = bucket_ends[b];
+                        if e - s > 1 {
+                            self.visible_bucket_buf[s..e].sort_unstable();
+                        }
+                    }
+                    self.visible_order
+                        .extend(self.visible_bucket_buf.iter().map(|&k| (k & 0xF_FFFF) as u32));
+                } else {
                     let nearest = &mut self.page_order;
                     nearest.clear();
-                    nearest.resize(bands.count() * max_page, u32::MAX);
-                    const DIST_MASK: u32 = (1u32 << 24) - 1;
-                    // Stash `(band << 56) | ((page & 0xFFF) << 25) | (distance & 0x1FF_FFFF)`
-                    // before filling per-(band, page) nearest distance into bits 37..61.
-                    self.visible_keys.extend(
-                        self.visible.iter().enumerate().map(|(i, v)| {
-                            let band = bands.band(i64::from(v.distance));
-                            let slot = band * max_page + usize::from(v.page);
-                            nearest[slot] = nearest[slot].min(v.distance);
-                            let packed = ((band as u64) << 61)
-                                | ((u64::from(v.page) & 0xFFF) << 25)
-                                | u64::from(v.distance.min(DIST_MASK));
-                            (packed, v.first_vertex, i as u32)
-                        }),
-                    );
-                    for key in &mut self.visible_keys {
-                        let band = (key.0 >> 61) as usize;
-                        let page = ((key.0 >> 25) & 0xFFF) as usize;
-                        let near = nearest[band * max_page + page].min(DIST_MASK);
-                        key.0 |= u64::from(near) << 37;
+                    nearest.resize(slots, u32::MAX);
+                    for &key in &self.visible_keys {
+                        let band = (key >> 56) as usize;
+                        let page = ((key >> 44) & 0xFFF) as usize;
+                        let dist = ((key >> 20) & 0xFF_FFFF) as u32;
+                        let slot = band * max_page + page;
+                        nearest[slot] = nearest[slot].min(dist);
                     }
+                    self.page_ranks.clear();
+                    self.page_ranks.resize(slots, 0);
+                    for band in 0..band_count {
+                        let base = band * max_page;
+                        self.page_sort_scratch.clear();
+                        for (p, &d) in nearest[base..base + max_page].iter().enumerate() {
+                            if d != u32::MAX {
+                                self.page_sort_scratch.push((d, p as u16));
+                            }
+                        }
+                        self.page_sort_scratch.sort_unstable();
+                        for (rank, &(_, p)) in self.page_sort_scratch.iter().enumerate() {
+                            self.page_ranks[base + usize::from(p)] = rank as u16;
+                        }
+                    }
+                    for key in &mut self.visible_keys {
+                        let band = (*key >> 56) as usize;
+                        let page = ((*key >> 44) & 0xFFF) as usize;
+                        let rank = u64::from(self.page_ranks[band * max_page + page]) & 0xFFF;
+                        *key = (*key & !(0xFFFu64 << 44)) | (rank << 44);
+                    }
+                    self.visible_keys.sort_unstable();
+                    self.visible_order
+                        .extend(self.visible_keys.iter().map(|&k| (k & 0xF_FFFF) as u32));
                 }
             }
-            self.visible_keys.sort_unstable();
-            self.visible_order
-                .extend(self.visible_keys.iter().map(|&(_, _, i)| i));
             let settled_view = prev_view.is_some_and(|pv| pv.same_cull(view));
-            if settled_view && !any_fading && unsorted_empty && (can_sort || !self.translucent) {
+            // Populate `VisibleCache` metadata immediately on Frame 1 (`settled = settled_view`)
+            // so `base`/`lobby` tick frames hit `steady == true` on Frame 2 without a second full
+            // frustum cull, while gating heavy cache `Vec` copies on `c.settled`.
+            if !any_fading && unsorted_empty && (can_sort || !self.translucent) {
                 self.visible_cache = Some(VisibleCache {
                     view: *view,
                     tracker_revision: self.tracker.revision(),
@@ -3712,11 +4363,17 @@ impl WorldRenderer {
                     camera,
                     tested,
                     last_testing: testing,
+                    occlude_version: self.occluding.hidden_version,
+                    cached_all_quads: all_quads,
+                    cached_hidden_quads: hidden_quads,
+                    settled: settled_view,
                     translucent_order_count: None,
                     sections_cached: false,
                     draws_cached: None,
+                    draws_nofog_bounds: (false, f32::NEG_INFINITY, f32::INFINITY),
                     translucent_draws_cached: None,
                     tested_cached: None,
+                    tested_nofog_bounds: (false, f32::NEG_INFINITY, f32::INFINITY),
                 });
             }
             tested
@@ -3761,17 +4418,18 @@ impl WorldRenderer {
         };
         let (lut_bytes, bytes) = all_bytes.split_at_mut(lut_bytes_len);
         if self.use_lightmap_lut {
-            for (dst, &w) in lut_bytes
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(&self.lightmap_rgb)
-            {
-                *dst = w.to_ne_bytes();
-            }
+            // SAFETY: `[u32; 256]` is 1024 contiguous native-endian bytes matching `lut_bytes`.
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    self.lightmap_rgb.as_ptr().cast::<u8>(),
+                    self.lightmap_rgb.len() * 4,
+                )
+            };
+            lut_bytes.copy_from_slice(src);
         }
         let first = alloc_first + lut_words;
         let full_count = count == self.visible.len();
+        let cache_settled = self.visible_cache.as_ref().is_some_and(|c| c.settled);
         let section_vis = |v: &Visible| -> f32 {
             if v.translucent.is_some_and(|t| t.merged) {
                 f32::from_bits(v.visibility.to_bits() | 0x8000_0000)
@@ -3779,6 +4437,11 @@ impl WorldRenderer {
                 v.visibility
             }
         };
+        let collect_translucent = self.translucent
+            && !self
+                .visible_cache
+                .as_ref()
+                .is_some_and(|c| c.translucent_order_count == Some(count));
         if full_count
             && self
                 .visible_cache
@@ -3787,26 +4450,52 @@ impl WorldRenderer {
             && self.cached_sections.len() == bytes.len()
         {
             bytes.copy_from_slice(&self.cached_sections);
-        } else if full_count && self.visible_cache.is_some() {
+        } else if full_count && cache_settled {
             self.cached_sections.resize(bytes.len(), 0);
-            for (&vi, record) in self.visible_order[..count]
+            if collect_translucent {
+                self.translucent_keys.clear();
+                self.translucent_has_coplanar = false;
+            }
+            for (instance, (&vi, record)) in self.visible_order[..count]
                 .iter()
                 .zip(self.cached_sections.as_chunks_mut::<SECTION_BYTES>().0)
+                .enumerate()
             {
                 let v = &self.visible[vi as usize];
                 write_section(record, v.origin, section_vis(v));
+                if collect_translucent && let Some(t) = v.translucent {
+                    self.translucent_has_coplanar |= t.plane.is_some();
+                    self.translucent_keys
+                        .push((std::cmp::Reverse(v.distance), v.origin, instance as u32));
+                }
+            }
+            if collect_translucent {
+                self.translucent_keys_ready = Some(count);
             }
             bytes.copy_from_slice(&self.cached_sections);
             if let Some(c) = &mut self.visible_cache {
                 c.sections_cached = true;
             }
         } else {
-            for (&vi, record) in self.visible_order[..count]
+            if collect_translucent {
+                self.translucent_keys.clear();
+                self.translucent_has_coplanar = false;
+            }
+            for (instance, (&vi, record)) in self.visible_order[..count]
                 .iter()
                 .zip(bytes.as_chunks_mut::<SECTION_BYTES>().0)
+                .enumerate()
             {
                 let v = &self.visible[vi as usize];
                 write_section(record, v.origin, section_vis(v));
+                if collect_translucent && let Some(t) = v.translucent {
+                    self.translucent_has_coplanar |= t.plane.is_some();
+                    self.translucent_keys
+                        .push((std::cmp::Reverse(v.distance), v.origin, instance as u32));
+                }
+            }
+            if collect_translucent {
+                self.translucent_keys_ready = Some(count);
             }
         }
         let push = terrain_push(
@@ -3819,6 +4508,22 @@ impl WorldRenderer {
             self.atlas_size,
         );
         let [solid, with_holes, _] = self.shader.pipelines();
+        let can_nofog = self.shader == TerrainShader::Rgss;
+        let fog_start = if can_nofog {
+            fog_start_distance(fog)
+        } else {
+            0.0
+        };
+        let nofog_dist_sq = nofog_threshold_sq(can_nofog, fog_start);
+        let nofog_mode = NoFogMode::from_threshold(can_nofog, nofog_dist_sq);
+        let (solid_nofog, cutout_nofog) = if !matches!(nofog_mode, NoFogMode::Never) {
+            (
+                PipelineId::TerrainRgssNoFog,
+                PipelineId::TerrainRgssCutoutNoFog,
+            )
+        } else {
+            (solid, with_holes)
+        };
         self.stats.visible = count as u32;
         self.drawn = Some((push, count));
         self.drawn_view = Some((view.view_projection, view.offset));
@@ -3826,8 +4531,25 @@ impl WorldRenderer {
         // commands of those that wait for what their boxes say and of every translucent
         // draw. Without room for those, or with no box to draw, the frame tests nothing.
         if let (true, Some(c)) = (testing != Testing::No, &cull) {
-            self.tested =
-                self.write_tested(frame_data, c, count, view, testing == Testing::Hide);
+            let boxes = if full_count {
+                boxes_count
+            } else {
+                self.visible_order[..count]
+                    .iter()
+                    .filter(|&&vi| self.visible_occlude[vi as usize].boxed)
+                    .count() as u32
+            };
+            self.tested = self.write_tested(
+                frame_data,
+                c,
+                count,
+                boxes,
+                view,
+                testing == Testing::Hide,
+                can_nofog,
+                nofog_dist_sq,
+                nofog_mode,
+            );
         }
         let testing = self.tested.is_some_and(|t| t.hides);
         self.stats.occluding = testing;
@@ -3840,39 +4562,52 @@ impl WorldRenderer {
         // data before the calls that read them.
         let use_cached_draws = indirect
             && full_count
-            && self
-                .visible_cache
-                .as_ref()
-                .is_some_and(|c| c.draws_cached == Some(testing));
+            && self.visible_cache.as_ref().is_some_and(|c| {
+                c.draws_cached == Some(testing)
+                    && nofog_bounds_valid(c.draws_nofog_bounds, can_nofog, nofog_dist_sq)
+            });
         let populate_cached_draws =
-            indirect && full_count && !use_cached_draws && self.visible_cache.is_some();
+            indirect && full_count && !use_cached_draws && cache_settled;
         unsafe {
             pass.bind_index_buffer(indices.buffer, indices.offset);
             let mut pushed = false;
             if use_cached_draws {
                 let buffer = frame_data.buffer();
-                for (slot_idx, pipeline) in [solid, with_holes].into_iter().enumerate() {
+                for (slot_idx, (pipeline, nofog_pipeline)) in [
+                    (solid, solid_nofog),
+                    (with_holes, cutout_nofog),
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     let cached_cmds = &self.cached_cmds[slot_idx];
                     if cached_cmds.is_empty() {
                         continue;
                     }
                     let (quads, draws, binds) = self.cached_stats[slot_idx];
-                    let commands = cached_cmds.len() as u32 / DRAW_COMMAND_BYTES;
+                    let commands = cached_cmds.len() as u32;
                     let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
                         self.stats.overflowed += u64::from(commands);
                         continue;
                     };
-                    bytes.copy_from_slice(cached_cmds);
+                    bytes.copy_from_slice(cmds_as_bytes(cached_cmds));
                     self.stats.quads += quads;
                     self.stats.draws += draws;
                     self.stats.binds += binds;
-                    for &(vertices, first_command, call_draws) in &self.cached_calls[slot_idx] {
-                        pass.bind_vertex_buffer(vertices, 0);
+                    let mut bound_buf = vk::Buffer::null();
+                    for &(vertices, first_command, call_draws, nofog) in
+                        &self.cached_calls[slot_idx]
+                    {
+                        if vertices != bound_buf {
+                            bound_buf = vertices;
+                            pass.bind_vertex_buffer(vertices, 0);
+                        }
+                        let call_pipeline = if nofog { nofog_pipeline } else { pipeline };
                         let mut done = 0;
                         while done < call_draws {
                             let n = (call_draws - done).min(MAX_INDIRECT_DRAWS);
                             pass.draw_indexed_indirect(
-                                pipeline.index(),
+                                call_pipeline.index(),
                                 if pushed { &[] } else { &push },
                                 buffer,
                                 offset
@@ -3888,29 +4623,31 @@ impl WorldRenderer {
                 }
                 return;
             }
-            for (slot_idx, (pipeline, layer)) in [(solid, 0u8), (with_holes, 1u8)]
-                .into_iter()
-                .enumerate()
+            let mut max_nofog_dist_sq = f32::NEG_INFINITY;
+            let mut min_fog_dist_sq = f32::INFINITY;
+            let cutout_groups = if matches!(nofog_mode, NoFogMode::Never) {
+                1usize
+            } else {
+                2usize
+            };
+            if indirect {
+                self.cutout_items.clear();
+            }
+            for (slot_idx, (pipeline, nofog_pipeline, layer)) in [
+                (solid, solid_nofog, 0u8),
+                (with_holes, cutout_nofog, 1u8),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                let mut bound = None;
+                let mut bound_page = None;
+                let mut bound_call = None;
                 let (mut layer_quads, mut layer_draws, mut layer_binds) = (0u64, 0u32, 0u32);
                 self.commands.clear();
                 self.calls.clear();
-                // For cutout (`layer == 1`), solid geometry has already populated the depth
-                // buffer, so grouping cutout draws strictly by `v.page` (ignoring distance
-                // bands) cuts vertex-buffer binds and MDI calls down to <= live page count
-                // while preserving front-to-back order within each page.
                 let use_cutout_order = layer == 1 && indirect;
                 if use_cutout_order {
-                    self.cutout_order.clear();
-                    for (instance, &vi) in self.visible_order[..count].iter().enumerate() {
-                        let v = &self.visible[vi as usize];
-                        if (testing && !v.first) || v.cutout_quads == 0 {
-                            continue;
-                        }
-                        self.cutout_order.push((v.page, instance as u32));
-                    }
-                    self.cutout_order.sort_unstable();
+                    self.bin_cutout_items(cutout_groups);
                 }
                 let iter_len = if use_cutout_order {
                     self.cutout_order.len()
@@ -3919,13 +4656,25 @@ impl WorldRenderer {
                 };
                 for idx in 0..iter_len {
                     let instance = if use_cutout_order {
-                        self.cutout_order[idx].1 as usize
+                        self.cutout_order[idx] as usize
                     } else {
                         idx
                     };
-                    let v = &self.visible[self.visible_order[instance] as usize];
-                    if testing && !v.first {
+                    let vi = self.visible_order[instance] as usize;
+                    if !use_cutout_order && testing && !self.visible_occlude[vi].first {
                         continue;
+                    }
+                    let v = &self.visible[vi];
+                    if layer == 0 && indirect && v.cutout_quads > 0 {
+                        let group = match nofog_mode {
+                            NoFogMode::Never => 0u8,
+                            NoFogMode::AllSettled => u8::from(v.visibility < 1.0),
+                            NoFogMode::WithinSq(thresh_sq) => {
+                                let dist_sq = section_max_dist_sq(v.origin, &v.bounds, view.offset);
+                                u8::from(!(v.visibility >= 1.0 && dist_sq < thresh_sq))
+                            }
+                        };
+                        self.cutout_items.push((group, v.page, instance as u32));
                     }
                     let (groups, layer_first) = if layer == 0 {
                         if v.solid_quads == 0 {
@@ -3933,24 +4682,45 @@ impl WorldRenderer {
                         }
                         (&v.solid, v.first_vertex)
                     } else {
-                        if v.cutout_quads == 0 {
+                        if !use_cutout_order && v.cutout_quads == 0 {
                             continue;
                         }
                         (&v.cutout, v.first_vertex + v.solid_quads * 4)
                     };
+                    let section_nofog = match nofog_mode {
+                        NoFogMode::Never => false,
+                        NoFogMode::AllSettled => v.visibility >= 1.0,
+                        NoFogMode::WithinSq(thresh_sq) => {
+                            let dist_sq = section_max_dist_sq(v.origin, &v.bounds, view.offset);
+                            let nf = v.visibility >= 1.0 && dist_sq < thresh_sq;
+                            if nf {
+                                max_nofog_dist_sq = max_nofog_dist_sq.max(dist_sq);
+                            } else {
+                                min_fog_dist_sq = min_fog_dist_sq.min(dist_sq);
+                            }
+                            nf
+                        }
+                    };
+                    let call_pipeline = if section_nofog {
+                        nofog_pipeline
+                    } else {
+                        pipeline
+                    };
                     for (start, quads) in facing::runs_with(groups, v.shown, self.drawn_through) {
                         let mut quads = quads;
                         let mut first_vertex = layer_first + start * 4;
-                        if bound != Some(v.page) {
-                            bound = Some(v.page);
+                        if bound_page != Some(v.page) {
+                            bound_page = Some(v.page);
                             self.stats.binds += 1;
                             layer_binds += 1;
-                            if indirect {
-                                let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                                self.calls.push((v.buffer, next, 0));
-                            } else {
+                            if !indirect {
                                 pass.bind_vertex_buffer(v.buffer, 0);
                             }
+                        }
+                        if indirect && bound_call != Some((v.page, section_nofog)) {
+                            bound_call = Some((v.page, section_nofog));
+                            let next = self.commands.len() as u32;
+                            self.calls.push((v.buffer, next, 0, section_nofog));
                         }
                         self.stats.quads += u64::from(quads);
                         layer_quads += u64::from(quads);
@@ -3958,7 +4728,7 @@ impl WorldRenderer {
                         while quads > 0 {
                             let n = quads.min(QUADS_PER_DRAW);
                             if indirect {
-                                self.commands.extend_from_slice(&draw_command(
+                                self.commands.push(indirect_cmd(
                                     n * 6,
                                     0,
                                     first_vertex as i32,
@@ -3969,7 +4739,7 @@ impl WorldRenderer {
                                 }
                             } else {
                                 pass.draw_indexed(
-                                    pipeline.index(),
+                                    call_pipeline.index(),
                                     if pushed { &[] } else { &push },
                                     n * 6,
                                     0,
@@ -3996,22 +4766,27 @@ impl WorldRenderer {
                 if !indirect || self.commands.is_empty() {
                     continue;
                 }
-                let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                let commands = self.commands.len() as u32;
                 let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
                     // No room for the layer's commands: it is not drawn this frame.
                     self.stats.overflowed += u64::from(commands);
                     self.stats.draws -= commands;
                     continue;
                 };
-                bytes.copy_from_slice(&self.commands);
+                bytes.copy_from_slice(cmds_as_bytes(&self.commands));
                 let buffer = frame_data.buffer();
-                for &(vertices, first_command, draws) in &self.calls {
-                    pass.bind_vertex_buffer(vertices, 0);
+                let mut bound_buf = vk::Buffer::null();
+                for &(vertices, first_command, draws, nofog) in &self.calls {
+                    if vertices != bound_buf {
+                        bound_buf = vertices;
+                        pass.bind_vertex_buffer(vertices, 0);
+                    }
+                    let call_pipeline = if nofog { nofog_pipeline } else { pipeline };
                     let mut done = 0;
                     while done < draws {
                         let n = (draws - done).min(MAX_INDIRECT_DRAWS);
                         pass.draw_indexed_indirect(
-                            pipeline.index(),
+                            call_pipeline.index(),
                             if pushed { &[] } else { &push },
                             buffer,
                             offset
@@ -4026,8 +4801,92 @@ impl WorldRenderer {
             }
             if populate_cached_draws && let Some(c) = &mut self.visible_cache {
                 c.draws_cached = Some(testing);
+                c.draws_nofog_bounds = match nofog_mode {
+                    NoFogMode::Never => (can_nofog, f32::NEG_INFINITY, 0.0),
+                    NoFogMode::AllSettled => (true, f32::MAX, f32::INFINITY),
+                    NoFogMode::WithinSq(_) => (true, max_nofog_dist_sq, min_fog_dist_sq),
+                };
             }
         }
+    }
+
+    /// Bins pre-gathered compact cutout items `(group, page, instance)` into `cutout_order`
+    /// in O(N) time without re-scanning `visible[visible_order[..]]` (64-bin fast path for
+    /// single-group page order, 128-bin path for mixed fog/nofog, falling back to in-place
+    /// unstable sort if `page >= 64`).
+    fn bin_cutout_items(&mut self, max_groups: usize) {
+        const MAX_BIN_PAGES: usize = 64;
+        self.cutout_order.clear();
+        let total = self.cutout_items.len();
+        if total == 0 {
+            return;
+        }
+        if max_groups <= 1 {
+            let mut counts = [0u32; MAX_BIN_PAGES];
+            let mut max_page = 0usize;
+            let mut overflow = false;
+            for &(_, page, _) in &self.cutout_items {
+                let p = usize::from(page);
+                if p < MAX_BIN_PAGES {
+                    counts[p] += 1;
+                    max_page = max_page.max(p + 1);
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow {
+                let mut offsets = [0usize; MAX_BIN_PAGES];
+                let mut at = 0usize;
+                for (off, &cnt) in offsets[..max_page].iter_mut().zip(&counts[..max_page]) {
+                    *off = at;
+                    at += cnt as usize;
+                }
+                self.cutout_order.resize(total, 0);
+                for &(_, page, instance) in &self.cutout_items {
+                    let p = usize::from(page);
+                    let dst = offsets[p];
+                    offsets[p] = dst + 1;
+                    self.cutout_order[dst] = instance;
+                }
+                return;
+            }
+        } else {
+            const MAX_BINS: usize = 2 * MAX_BIN_PAGES;
+            let mut counts = [0u32; MAX_BINS];
+            let mut max_bin = 0usize;
+            let mut overflow = false;
+            for &(group, page, _) in &self.cutout_items {
+                let p = usize::from(page);
+                if p < MAX_BIN_PAGES {
+                    let bin = usize::from(group) * MAX_BIN_PAGES + p;
+                    counts[bin] += 1;
+                    max_bin = max_bin.max(bin + 1);
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow {
+                let mut offsets = [0usize; MAX_BINS];
+                let mut at = 0usize;
+                for (off, &cnt) in offsets[..max_bin].iter_mut().zip(&counts[..max_bin]) {
+                    *off = at;
+                    at += cnt as usize;
+                }
+                self.cutout_order.resize(total, 0);
+                for &(group, page, instance) in &self.cutout_items {
+                    let bin = usize::from(group) * MAX_BIN_PAGES + usize::from(page);
+                    let dst = offsets[bin];
+                    offsets[bin] = dst + 1;
+                    self.cutout_order[dst] = instance;
+                }
+                return;
+            }
+        }
+        self.cutout_items.sort_unstable();
+        self.cutout_order
+            .extend(self.cutout_items.iter().map(|&(_, _, inst)| inst));
     }
 
     /// Takes in what the frame that last had `cull`'s slot found hidden.
@@ -4062,27 +4921,31 @@ impl WorldRenderer {
     /// cutout draws of the sections not drawn first and every translucent draw; and
     /// into the steps' results what each section's is before its box is drawn.
     /// `None`, with nothing written, if no box is drawn or there is no room.
+    #[allow(clippy::too_many_arguments)]
     fn write_tested(
         &mut self,
         frame_data: &mut FrameData,
         cull: &Cull<'_>,
         count: usize,
+        boxes: u32,
         view: &View,
         hides: bool,
+        can_nofog: bool,
+        nofog_dist_sq: f32,
+        nofog_mode: NoFogMode,
     ) -> Option<Tested> {
-        let boxes = self.visible_order[..count]
-            .iter()
-            .filter(|&&vi| self.visible[vi as usize].boxed)
-            .count() as u32;
         if boxes == 0 || count as u32 > cull.occlusion.capacity() {
             return None;
         }
-        let use_cached = self
-            .visible_cache
-            .as_ref()
-            .is_some_and(|c| c.tested_cached == Some((count, hides)));
+        let full_count = count == self.visible.len();
+        let cache_settled = self.visible_cache.as_ref().is_some_and(|c| c.settled);
+        let use_cached = full_count
+            && self.visible_cache.as_ref().is_some_and(|c| {
+                c.tested_cached == Some((count, hides))
+                    && nofog_bounds_valid(c.tested_nofog_bounds, can_nofog, nofog_dist_sq)
+            });
         let commands = if use_cached {
-            let cmds = self.cached_tested_cmds.len() as u32 / DRAW_COMMAND_BYTES;
+            let cmds = self.cached_tested_cmds.len() as u32;
             let bytes = u64::from(boxes) * u64::from(CULL_BOX.bytes())
                 + u64::from(cmds) * u64::from(DRAW_COMMAND_BYTES)
                 + 2 * u64::from(DRAW_COMMAND_BYTES);
@@ -4099,58 +4962,149 @@ impl WorldRenderer {
             }
             cmds
         } else {
+            let populate_cache = full_count && cache_settled;
             self.commands.clear();
+            self.rest_solid_items.clear();
+            self.rest_cutout_items.clear();
+            self.cull_boxes.clear();
+            self.cull_boxes.reserve(boxes as usize);
+            if populate_cache {
+                self.cached_seen_sections.clear();
+                self.cached_initial_base.clear();
+                self.cached_initial_base.reserve(count);
+            }
+            if self.occluding.tested.len() <= cull.slot {
+                self.occluding
+                    .tested
+                    .resize_with(cull.slot + 1, Default::default);
+            }
+            self.occluding.initial.clear();
+            self.occluding.initial.reserve(count);
             let mut quads = 0u64;
-            for layer in 0u8..2 {
-                let mut bound = None;
-                let use_cutout_order = layer == 1;
-                if use_cutout_order {
-                    self.cutout_order.clear();
-                    for (instance, &vi) in self.visible_order[..count].iter().enumerate() {
-                        let v = &self.visible[vi as usize];
-                        if v.first || v.cutout_quads == 0 {
+            let mut max_nofog_dist_sq = f32::NEG_INFINITY;
+            let mut min_fog_dist_sq = f32::INFINITY;
+            let rest_groups = if matches!(nofog_mode, NoFogMode::Never) {
+                1usize
+            } else {
+                2usize
+            };
+            // Fused pass 0: build `o.initial`, pack all `CULL_BOX`es (`[u32; 7]` into L1
+            // scratch), populate `tested.0`, and gather compact page-grouped occluded solid
+            // and cutout items in one `0..count` scan.
+            {
+                let tested = &mut self.occluding.tested[cull.slot];
+                tested.0.clear();
+                tested.0.reserve(boxes as usize);
+                tested.1 = count as u32;
+                let initial = &mut self.occluding.initial;
+                for (instance, &vi) in self.visible_order[..count].iter().enumerate() {
+                    let idx = vi as usize;
+                    let m = self.visible_occlude[idx];
+                    initial.push(u32::from(!m.boxed));
+                    if m.first {
+                        if populate_cache {
+                            self.cached_initial_base.push(1);
+                            if !m.near {
+                                self.cached_seen_sections.push((instance as u32, vi));
+                            }
+                        }
+                        if !m.boxed {
                             continue;
                         }
-                        self.cutout_order.push((v.page, instance as u32));
-                    }
-                    self.cutout_order.sort_unstable();
-                }
-                let iter_len = if use_cutout_order {
-                    self.cutout_order.len()
-                } else {
-                    count
-                };
-                for idx in 0..iter_len {
-                    let instance = if use_cutout_order {
-                        self.cutout_order[idx].1 as usize
-                    } else {
-                        idx
-                    };
-                    let v = &self.visible[self.visible_order[instance] as usize];
-                    if v.first {
+                        let v = &self.visible[idx];
+                        self.cull_boxes
+                            .push(pack_cull_box(v.origin, &v.bounds, instance as u32));
+                        tested.0.push(Boxed {
+                            section: instance as u32,
+                            slot: m.slot,
+                            generation: m.generation,
+                            quads: 0,
+                            waited: false,
+                        });
                         continue;
                     }
-                    let (groups, layer_first) = if layer == 0 {
-                        (&v.solid, v.first_vertex)
+                    if populate_cache {
+                        self.cached_initial_base.push(u32::from(!m.boxed));
+                    }
+                    let v = &self.visible[idx];
+                    let boxed_idx = if m.boxed {
+                        let b_idx = tested.0.len() as u32;
+                        self.cull_boxes
+                            .push(pack_cull_box(v.origin, &v.bounds, instance as u32));
+                        tested.0.push(Boxed {
+                            section: instance as u32,
+                            slot: m.slot,
+                            generation: m.generation,
+                            quads: 0,
+                            waited: true,
+                        });
+                        b_idx
                     } else {
-                        (&v.cutout, v.first_vertex + v.solid_quads * 4)
+                        u32::MAX
                     };
-                    for (start, run) in facing::runs_with(groups, v.shown, self.drawn_through) {
-                        if bound != Some(v.page) {
-                            bound = Some(v.page);
-                            let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-                            self.rest_calls.push((layer, v.buffer, next, 0));
+                    if v.solid_quads > 0 || v.cutout_quads > 0 {
+                        let group = match nofog_mode {
+                            NoFogMode::Never => 0u8,
+                            NoFogMode::AllSettled => u8::from(v.visibility < 1.0),
+                            NoFogMode::WithinSq(thresh_sq) => {
+                                let dist_sq = section_max_dist_sq(v.origin, &v.bounds, view.offset);
+                                let nf = v.visibility >= 1.0 && dist_sq < thresh_sq;
+                                if nf {
+                                    max_nofog_dist_sq = max_nofog_dist_sq.max(dist_sq);
+                                } else {
+                                    min_fog_dist_sq = min_fog_dist_sq.min(dist_sq);
+                                }
+                                u8::from(!nf)
+                            }
+                        };
+                        if v.solid_quads > 0 {
+                            self.rest_solid_items
+                                .push((group, v.page, instance as u32, boxed_idx));
                         }
-                        quads += u64::from(run);
-                        let (mut left, mut first_vertex) = (run, layer_first + start * 4);
-                        // More quads than 16-bit indices reach: in several draws.
+                        if v.cutout_quads > 0 {
+                            self.rest_cutout_items
+                                .push((group, v.page, instance as u32, boxed_idx));
+                        }
+                    }
+                }
+            }
+            // Pass 1 (occluded solid, page-grouped so `draw_rest` issues <= 1 MDI call per
+            // live page instead of `bands * pages`):
+            if !self.rest_solid_items.is_empty() {
+                bin_rest_items(&mut self.rest_solid_items, &mut self.rest_order, rest_groups);
+                let tested = &mut self.occluding.tested[cull.slot];
+                let mut bound = None;
+                for &(instance, boxed_idx) in &self.rest_order {
+                    let vi = self.visible_order[instance as usize] as usize;
+                    let v = &self.visible[vi];
+                    let section_nofog = match nofog_mode {
+                        NoFogMode::Never => false,
+                        NoFogMode::AllSettled => v.visibility >= 1.0,
+                        NoFogMode::WithinSq(thresh_sq) => {
+                            v.visibility >= 1.0
+                                && section_max_dist_sq(v.origin, &v.bounds, view.offset) < thresh_sq
+                        }
+                    };
+                    let rest_layer = if section_nofog { 2u8 } else { 0u8 };
+                    let mut solid_run_quads = 0u32;
+                    // Collapse occluded (`!first`) section facing runs to 1 contiguous draw per
+                    // `(section, layer)` via `u32::MAX` (`CullWrite` zeroes >99% of them, and
+                    // hardware backface culling keeps any 1-frame un-occlusion pixel-exact).
+                    for (start, run) in facing::runs_with(&v.solid, v.shown, u32::MAX) {
+                        if bound != Some((v.page, section_nofog)) {
+                            bound = Some((v.page, section_nofog));
+                            let next = self.commands.len() as u32;
+                            self.rest_calls.push((rest_layer, v.buffer, next, 0));
+                        }
+                        solid_run_quads += run;
+                        let (mut left, mut first_vertex) = (run, v.first_vertex + start * 4);
                         while left > 0 {
                             let n = left.min(QUADS_PER_DRAW);
-                            self.commands.extend_from_slice(&draw_command(
+                            self.commands.push(indirect_cmd(
                                 n * 6,
                                 0,
                                 first_vertex as i32,
-                                instance as u32,
+                                instance,
                             ));
                             if let Some(call) = self.rest_calls.last_mut() {
                                 call.3 += 1;
@@ -4159,31 +5113,133 @@ impl WorldRenderer {
                             first_vertex += n * 4;
                         }
                     }
+                    quads += u64::from(solid_run_quads);
+                    if boxed_idx != u32::MAX {
+                        tested.0[boxed_idx as usize].quads += solid_run_quads;
+                    }
                 }
             }
-            let rest = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
-            let translucent = if hides && self.translucent {
-                self.visible_order[..count]
-                    .iter()
-                    .filter(|&&vi| self.visible[vi as usize].translucent.is_some())
-                    .count() as u32
+            // Pass 2 (occluded cutout, page-grouped):
+            if !self.rest_cutout_items.is_empty() {
+                bin_rest_items(&mut self.rest_cutout_items, &mut self.rest_order, rest_groups);
+                let tested = &mut self.occluding.tested[cull.slot];
+                let mut bound = None;
+                for &(instance, boxed_idx) in &self.rest_order {
+                    let vi = self.visible_order[instance as usize] as usize;
+                    let v = &self.visible[vi];
+                    let section_nofog = match nofog_mode {
+                        NoFogMode::Never => false,
+                        NoFogMode::AllSettled => v.visibility >= 1.0,
+                        NoFogMode::WithinSq(thresh_sq) => {
+                            v.visibility >= 1.0
+                                && section_max_dist_sq(v.origin, &v.bounds, view.offset) < thresh_sq
+                        }
+                    };
+                    let rest_layer = if section_nofog { 3u8 } else { 1u8 };
+                    let layer_first = v.first_vertex + v.solid_quads * 4;
+                    let mut cutout_run_quads = 0u32;
+                    for (start, run) in facing::runs_with(&v.cutout, v.shown, u32::MAX) {
+                        if bound != Some((v.page, section_nofog)) {
+                            bound = Some((v.page, section_nofog));
+                            let next = self.commands.len() as u32;
+                            self.rest_calls.push((rest_layer, v.buffer, next, 0));
+                        }
+                        cutout_run_quads += run;
+                        let (mut left, mut first_vertex) = (run, layer_first + start * 4);
+                        while left > 0 {
+                            let n = left.min(QUADS_PER_DRAW);
+                            self.commands.push(indirect_cmd(
+                                n * 6,
+                                0,
+                                first_vertex as i32,
+                                instance,
+                            ));
+                            if let Some(call) = self.rest_calls.last_mut() {
+                                call.3 += 1;
+                            }
+                            left -= n;
+                            first_vertex += n * 4;
+                        }
+                    }
+                    quads += u64::from(cutout_run_quads);
+                    if boxed_idx != u32::MAX {
+                        tested.0[boxed_idx as usize].quads += cutout_run_quads;
+                    }
+                }
+            }
+            let rest = self.commands.len() as u32;
+            let use_cached_translucent = hides
+                && self.translucent
+                && full_count
+                && self
+                    .visible_cache
+                    .as_ref()
+                    .is_some_and(|c| c.translucent_draws_cached == Some(count));
+            let translucent_est = if use_cached_translucent {
+                self.cached_translucent_cmds.len() as u32
+            } else if hides && self.translucent {
+                if self.translucent_keys_ready == Some(count) {
+                    self.translucent_keys.len() as u32
+                } else {
+                    self.visible_order[..count]
+                        .iter()
+                        .filter(|&&vi| self.visible[vi as usize].translucent.is_some())
+                        .count() as u32
+                }
             } else {
                 0
             };
             // Room for all of it, and for where each part has to start.
             let bytes = u64::from(boxes) * u64::from(CULL_BOX.bytes())
-                + u64::from(rest + translucent) * u64::from(DRAW_COMMAND_BYTES)
+                + u64::from(rest + translucent_est) * u64::from(DRAW_COMMAND_BYTES)
                 + 2 * u64::from(DRAW_COMMAND_BYTES);
             if frame_data.used() + bytes > frame_data.capacity() {
                 self.rest_calls.clear();
+                let tested = &mut self.occluding.tested[cull.slot];
+                tested.0.clear();
+                tested.1 = 0;
                 return None;
             }
             let before_quads = self.stats.quads;
             let before_draws = self.stats.draws;
             let before_binds = self.stats.binds;
             let before_t_drawn = self.stats.translucent_drawn;
-            if translucent > 0 {
+            if use_cached_translucent {
+                self.translucent_calls.clear();
+                self.translucent_calls.extend(
+                    self.cached_translucent_calls
+                        .iter()
+                        .map(|&(buf, idx, first, n)| (buf, idx, first + rest, n)),
+                );
+                self.commands.extend_from_slice(&self.cached_translucent_cmds);
+                let (sections, t_quads, t_draws, t_binds) = self.cached_translucent_stats;
+                self.stats.translucent_sections = sections;
+                self.stats.translucent_drawn += t_quads;
+                self.stats.quads += t_quads;
+                self.stats.draws += t_draws;
+                self.stats.binds += t_binds;
+            } else if translucent_est > 0 {
                 self.translucent_commands(count);
+                if populate_cache {
+                    self.cached_translucent_cmds.clear();
+                    self.cached_translucent_cmds
+                        .extend_from_slice(&self.commands[rest as usize..]);
+                    self.cached_translucent_calls.clear();
+                    self.cached_translucent_calls.extend(
+                        self.translucent_calls
+                            .iter()
+                            .map(|&(buf, idx, first, n)| (buf, idx, first - rest, n)),
+                    );
+                    self.cached_translucent_stats = (
+                        self.stats.translucent_sections,
+                        self.stats.translucent_drawn - before_t_drawn,
+                        self.stats.draws - before_draws,
+                        self.stats.binds - before_binds,
+                    );
+                    if let Some(c) = &mut self.visible_cache {
+                        c.translucent_draws_cached = Some(count);
+                    }
+                }
             } else if hides {
                 self.translucent_calls.clear();
             }
@@ -4191,14 +5247,14 @@ impl WorldRenderer {
             let total_draws = rest + (self.stats.draws - before_draws);
             let total_binds = self.stats.binds - before_binds;
             let total_t_drawn = self.stats.translucent_drawn - before_t_drawn;
-            let t_sections = if translucent > 0 {
+            let t_sections = if translucent_est > 0 {
                 self.stats.translucent_sections
             } else {
                 0
             };
             self.stats.quads += quads;
             self.stats.draws += rest;
-            if let Some(c) = &mut self.visible_cache {
+            if populate_cache {
                 self.cached_tested_cmds.clear();
                 self.cached_tested_cmds.extend_from_slice(&self.commands);
                 self.cached_rest_calls.clear();
@@ -4210,52 +5266,87 @@ impl WorldRenderer {
                 }
                 self.cached_tested_stats =
                     (total_quads, total_draws, total_binds, t_sections, total_t_drawn);
-                c.tested_cached = Some((count, hides));
+                // Extract `!first` hidden `CULL_BOX`es and `Boxed` records directly from the
+                // already-built L1 buffers (zero re-packing or duplicate `facing::runs_with`).
+                self.cached_hidden_boxes.clear();
+                self.cached_hidden_boxed.clear();
+                for (&box_rec, &b) in self
+                    .cull_boxes
+                    .iter()
+                    .zip(&self.occluding.tested[cull.slot].0)
+                {
+                    if b.waited {
+                        self.cached_hidden_boxes.push(box_rec);
+                        self.cached_hidden_boxed.push(b);
+                    }
+                }
+                if let Some(c) = &mut self.visible_cache {
+                    c.tested_cached = Some((count, hides));
+                    c.tested_nofog_bounds = match nofog_mode {
+                        NoFogMode::Never => (can_nofog, f32::NEG_INFINITY, 0.0),
+                        NoFogMode::AllSettled => (true, f32::MAX, f32::INFINITY),
+                        NoFogMode::WithinSq(_) => (true, max_nofog_dist_sq, min_fog_dist_sq),
+                    };
+                }
             }
-            self.commands.len() as u32 / DRAW_COMMAND_BYTES
+            self.commands.len() as u32
         };
-        let (first_box, bytes) = frame_data.alloc(boxes * CULL_BOX.words(), 4)?;
+        let Some((first_box, bytes)) = frame_data.alloc(boxes * CULL_BOX.words(), 4) else {
+            if !use_cached {
+                let tested = &mut self.occluding.tested[cull.slot];
+                tested.0.clear();
+                tested.1 = 0;
+            }
+            self.rest_calls.clear();
+            return None;
+        };
         // What the results will be of, when they are read back, and what they are
         // until a box's fragment says otherwise: hidden for a section whose box is
         // drawn, seen for any other.
         let o = &mut self.occluding;
-        if o.tested.len() <= cull.slot {
-            o.tested.resize_with(cull.slot + 1, Default::default);
-        }
-        let tested = &mut o.tested[cull.slot];
-        tested.0.clear();
-        tested.1 = count as u32;
-        o.initial.clear();
-        let mut records = bytes
-            .as_chunks_mut::<{ CULL_BOX.bytes() as usize }>()
-            .0
-            .iter_mut();
-        for (section, &vi) in self.visible_order[..count].iter().enumerate() {
-            let v = &self.visible[vi as usize];
-            o.initial.push(u32::from(!v.boxed));
-            if !v.boxed {
-                continue;
+        if use_cached {
+            if o.tested.len() <= cull.slot {
+                o.tested.resize_with(cull.slot + 1, Default::default);
             }
-            let Some(record) = records.next() else {
-                break;
-            };
-            // Stage on the stack so write-combined `FrameData` gets one contiguous copy.
-            let mut buf = [0u8; CULL_BOX.bytes() as usize];
-            for (i, corner) in v.bounds.iter().enumerate() {
-                for (axis, c) in corner.iter().enumerate() {
-                    let at = v.origin[axis] as f32 + c;
-                    put(&mut buf, (i * 3 + axis) * 4, at.to_ne_bytes());
+            let tested = &mut o.tested[cull.slot];
+            tested.0.clear();
+            tested.1 = count as u32;
+            o.initial.clear();
+            o.initial.extend_from_slice(&self.cached_initial_base);
+            tested.0.extend_from_slice(&self.cached_hidden_boxed);
+            let hidden_slice = cull_boxes_as_bytes(&self.cached_hidden_boxes);
+            if !hidden_slice.is_empty() {
+                bytes[..hidden_slice.len()].copy_from_slice(hidden_slice);
+            }
+            let mut records = bytes[hidden_slice.len()..]
+                .as_chunks_mut::<{ CULL_BOX.bytes() as usize }>()
+                .0
+                .iter_mut();
+            for &(section, vi) in &self.cached_seen_sections {
+                let idx = vi as usize;
+                let m = self.visible_occlude[idx];
+                if !m.boxed {
+                    continue;
                 }
+                o.initial[section as usize] = 0;
+                let Some(record) = records.next() else {
+                    break;
+                };
+                let v = &self.visible[idx];
+                let packed = pack_cull_box(v.origin, &v.bounds, section);
+                record.copy_from_slice(cull_boxes_as_bytes(std::slice::from_ref(&packed)));
+                tested.0.push(Boxed {
+                    section,
+                    slot: m.slot,
+                    generation: m.generation,
+                    quads: 0,
+                    waited: false,
+                });
             }
-            put(&mut buf, 24, (section as u32).to_ne_bytes());
-            record.copy_from_slice(&buf);
-            tested.0.push(Boxed {
-                section: section as u32,
-                slot: v.slot,
-                generation: v.generation,
-                quads: v.boxed_quads,
-                waited: !v.first,
-            });
+        } else {
+            debug_assert_eq!(self.cull_boxes.len(), boxes as usize);
+            let box_bytes = cull_boxes_as_bytes(&self.cull_boxes);
+            bytes[..box_bytes.len()].copy_from_slice(box_bytes);
         }
         // SAFETY: the slot's last frame has finished and its results were read
         // (`take_results`, at this frame's start); `count` is within the capacity.
@@ -4264,9 +5355,9 @@ impl WorldRenderer {
         if commands > 0 {
             let (at, bytes) = frame_data.alloc_draw_commands(commands)?;
             if use_cached {
-                bytes.copy_from_slice(&self.cached_tested_cmds);
+                bytes.copy_from_slice(cmds_as_bytes(&self.cached_tested_cmds));
             } else {
-                bytes.copy_from_slice(&self.commands);
+                bytes.copy_from_slice(cmds_as_bytes(&self.commands));
             }
             offset = at;
         }
@@ -4354,16 +5445,33 @@ impl WorldRenderer {
             return;
         };
         let [solid, with_holes, _] = self.shader.pipelines();
+        let (solid_nofog, cutout_nofog) = if self.shader == TerrainShader::Rgss {
+            (
+                PipelineId::TerrainRgssNoFog,
+                PipelineId::TerrainRgssCutoutNoFog,
+            )
+        } else {
+            (solid, with_holes)
+        };
         let buffer = frame_data.buffer();
         let mut pushed = false;
+        let mut bound_buf = vk::Buffer::null();
         // SAFETY: as in `draw`; the commands were written into this frame's data by
         // `write_tested`, and their instance counts by the steps since.
         unsafe {
             pass.bind_index_buffer(indices.buffer, indices.offset);
             for &(layer, vertices, first_command, draws) in &self.rest_calls {
-                let pipeline = if layer == 0 { solid } else { with_holes };
-                pass.bind_vertex_buffer(vertices, 0);
-                self.stats.binds += 1;
+                let pipeline = match layer {
+                    0 => solid,
+                    1 => with_holes,
+                    2 => solid_nofog,
+                    _ => cutout_nofog,
+                };
+                if vertices != bound_buf {
+                    bound_buf = vertices;
+                    pass.bind_vertex_buffer(vertices, 0);
+                    self.stats.binds += 1;
+                }
                 let mut done = 0;
                 while done < draws {
                     let n = (draws - done).min(MAX_INDIRECT_DRAWS);
@@ -4384,12 +5492,104 @@ impl WorldRenderer {
     }
 }
 
+/// Bins pre-gathered occluded `(group, page, instance, boxed_idx)` items into `order`
+/// in O(N) time so `write_tested` emits page-grouped `rest` solid and cutout calls
+/// (`<= 1` MDI call per live page) while updating `Boxed::quads` in one pass.
+fn bin_rest_items(
+    items: &mut [(u8, u16, u32, u32)],
+    order: &mut Vec<(u32, u32)>,
+    max_groups: usize,
+) {
+    const MAX_BIN_PAGES: usize = 64;
+    order.clear();
+    let total = items.len();
+    if total == 0 {
+        return;
+    }
+    if max_groups <= 1 {
+        let mut counts = [0u32; MAX_BIN_PAGES];
+        let mut max_page = 0usize;
+        let mut overflow = false;
+        for &(_, page, _, _) in items.iter() {
+            let p = usize::from(page);
+            if p < MAX_BIN_PAGES {
+                counts[p] += 1;
+                max_page = max_page.max(p + 1);
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            let mut offsets = [0usize; MAX_BIN_PAGES];
+            let mut at = 0usize;
+            for (off, &cnt) in offsets[..max_page].iter_mut().zip(&counts[..max_page]) {
+                *off = at;
+                at += cnt as usize;
+            }
+            order.resize(total, (0, 0));
+            for &(_, page, instance, boxed_idx) in items.iter() {
+                let p = usize::from(page);
+                let dst = offsets[p];
+                offsets[p] = dst + 1;
+                order[dst] = (instance, boxed_idx);
+            }
+            return;
+        }
+    } else {
+        const MAX_BINS: usize = 2 * MAX_BIN_PAGES;
+        let mut counts = [0u32; MAX_BINS];
+        let mut max_bin = 0usize;
+        let mut overflow = false;
+        for &(group, page, _, _) in items.iter() {
+            let p = usize::from(page);
+            if p < MAX_BIN_PAGES {
+                let bin = usize::from(group) * MAX_BIN_PAGES + p;
+                counts[bin] += 1;
+                max_bin = max_bin.max(bin + 1);
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow {
+            let mut offsets = [0usize; MAX_BINS];
+            let mut at = 0usize;
+            for (off, &cnt) in offsets[..max_bin].iter_mut().zip(&counts[..max_bin]) {
+                *off = at;
+                at += cnt as usize;
+            }
+            order.resize(total, (0, 0));
+            for &(group, page, instance, boxed_idx) in items.iter() {
+                let bin = usize::from(group) * MAX_BIN_PAGES + usize::from(page);
+                let dst = offsets[bin];
+                offsets[bin] = dst + 1;
+                order[dst] = (instance, boxed_idx);
+            }
+            return;
+        }
+    }
+    items.sort_unstable();
+    order.extend(
+        items
+            .iter()
+            .map(|&(_, _, inst, boxed_idx)| (inst, boxed_idx)),
+    );
+}
+
+type CoplanarSortKey = (u64, u64, bool, std::cmp::Reverse<u32>, [i32; 3], u32);
+
 /// Reorders contiguous back-to-front runs of sections that lie on the exact same
 /// axis-aligned translucent plane (such as flat ocean water at sea level) by their
 /// `(vertex_buffer, index_buffer, wide)` bind tuple. Disjoint tiles on one plane never
 /// overlap on screen, so grouping them preserves pixel-exact blending while collapsing
 /// per-section buffer binds and indirect draw calls.
-fn coalesce_coplanar_translucent(visible: &[Visible], visible_order: &[u32], order: &mut [u32]) {
+fn coalesce_coplanar_translucent_with(
+    visible: &[Visible],
+    visible_order: &[u32],
+    order: &mut [u32],
+    scratch_keys: &mut Vec<CoplanarSortKey>,
+) {
     use vk::Handle as _;
     let mut start = 0;
     while start < order.len() {
@@ -4410,7 +5610,10 @@ fn coalesce_coplanar_translucent(visible: &[Visible], visible_order: &[u32], ord
             end += 1;
         }
         if end - start > 1 {
-            order[start..end].sort_unstable_by_key(|&i| {
+            // Pre-extract sort keys once per section instead of double-indirect random
+            // gathers inside every `sort_unstable_by_key` comparison.
+            scratch_keys.clear();
+            scratch_keys.extend(order[start..end].iter().map(|&i| {
                 let v = &visible[visible_order[i as usize] as usize];
                 let t = v.translucent.expect("translucent section");
                 (
@@ -4419,46 +5622,158 @@ fn coalesce_coplanar_translucent(visible: &[Visible], visible_order: &[u32], ord
                     t.indices.wide,
                     std::cmp::Reverse(v.distance),
                     v.origin,
+                    i,
                 )
-            });
+            }));
+            scratch_keys.sort_unstable();
+            for (dst, &key) in order[start..end].iter_mut().zip(scratch_keys.iter()) {
+                *dst = key.5;
+            }
         }
         start = end;
     }
 }
 
+#[cfg(test)]
+fn coalesce_coplanar_translucent(visible: &[Visible], visible_order: &[u32], order: &mut [u32]) {
+    let mut scratch = Vec::new();
+    coalesce_coplanar_translucent_with(visible, visible_order, order, &mut scratch);
+}
+
 /// Projects a section's 3D AABB (`v.origin + v.bounds`) into NDC `[min_x, max_x, min_y, max_y]`.
 /// Returns a full-screen barrier if any corner is behind or near the camera plane (`w <= 1e-3`).
+/// Pre-factors column products (18 muls vs 96), early-rejects on `min_w`, uses a 4-corner
+/// fast path for flat horizontal water (`bounds[0][1] == bounds[1][1]`), and vectorizes
+/// perspective divides 4-wide via SSE2 on `x86_64`.
 #[inline]
 fn screen_aabb(v: &Visible, vp: &[f32; 16], offset: [f32; 3]) -> [f32; 4] {
-    let min = [
-        v.origin[0] as f32 + v.bounds[0][0] + offset[0],
-        v.origin[1] as f32 + v.bounds[0][1] + offset[1],
-        v.origin[2] as f32 + v.bounds[0][2] + offset[2],
-    ];
-    let max = [
-        v.origin[0] as f32 + v.bounds[1][0] + offset[0],
-        v.origin[1] as f32 + v.bounds[1][1] + offset[1],
-        v.origin[2] as f32 + v.bounds[1][2] + offset[2],
-    ];
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-    for c in 0..8 {
-        let x = if c & 1 == 0 { min[0] } else { max[0] };
-        let y = if c & 2 == 0 { min[1] } else { max[1] };
-        let z = if c & 4 == 0 { min[2] } else { max[2] };
-        let w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
-        if w <= 1e-3 {
-            return [-1e9, 1e9, -1e9, 1e9];
-        }
-        let inv_w = 1.0 / w;
-        let ndc_x = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) * inv_w;
-        let ndc_y = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) * inv_w;
-        min_x = min_x.min(ndc_x);
-        max_x = max_x.max(ndc_x);
-        min_y = min_y.min(ndc_y);
-        max_y = max_y.max(ndc_y);
+    let ox = v.origin[0] as f32 + offset[0];
+    let oy = v.origin[1] as f32 + offset[1];
+    let oz = v.origin[2] as f32 + offset[2];
+    let min_x0 = ox + v.bounds[0][0];
+    let min_y0 = oy + v.bounds[0][1];
+    let min_z0 = oz + v.bounds[0][2];
+    let max_x0 = ox + v.bounds[1][0];
+    let max_y0 = oy + v.bounds[1][1];
+    let max_z0 = oz + v.bounds[1][2];
+
+    let wx0 = vp[3] * min_x0;
+    let wx1 = vp[3] * max_x0;
+    let wy0 = vp[7] * min_y0;
+    let wy1 = vp[7] * max_y0;
+    let wz0 = vp[11] * min_z0 + vp[15];
+    let wz1 = vp[11] * max_z0 + vp[15];
+    if wx0.min(wx1) + wy0.min(wy1) + wz0.min(wz1) <= 1e-3 {
+        return [-1e9, 1e9, -1e9, 1e9];
     }
+
+    let xx0 = vp[0] * min_x0;
+    let xx1 = vp[0] * max_x0;
+    let xy0 = vp[4] * min_y0;
+    let xy1 = vp[4] * max_y0;
+    let xz0 = vp[8] * min_z0 + vp[12];
+    let xz1 = vp[8] * max_z0 + vp[12];
+
+    let yx0 = vp[1] * min_x0;
+    let yx1 = vp[1] * max_x0;
+    let yy0 = vp[5] * min_y0;
+    let yy1 = vp[5] * max_y0;
+    let yz0 = vp[9] * min_z0 + vp[13];
+    let yz1 = vp[9] * max_z0 + vp[13];
+
+    let flat_y = v.bounds[0][1] == v.bounds[1][1];
     const EPS: f32 = 1e-3;
-    [min_x - EPS, max_x + EPS, min_y - EPS, max_y + EPS]
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is guaranteed on all x86_64 targets.
+        unsafe {
+            let one = _mm_set1_ps(1.0);
+            let x_xz = _mm_setr_ps(xx0 + xz0, xx1 + xz0, xx0 + xz1, xx1 + xz1);
+            let y_xz = _mm_setr_ps(yx0 + yz0, yx1 + yz0, yx0 + yz1, yx1 + yz1);
+            let w_xz = _mm_setr_ps(wx0 + wz0, wx1 + wz0, wx0 + wz1, wx1 + wz1);
+
+            let inv_w0 = _mm_div_ps(one, _mm_add_ps(w_xz, _mm_set1_ps(wy0)));
+            let nx0 = _mm_mul_ps(_mm_add_ps(x_xz, _mm_set1_ps(xy0)), inv_w0);
+            let ny0 = _mm_mul_ps(_mm_add_ps(y_xz, _mm_set1_ps(yy0)), inv_w0);
+            let (min_xv, max_xv, min_yv, max_yv) = if flat_y {
+                (nx0, nx0, ny0, ny0)
+            } else {
+                let inv_w1 = _mm_div_ps(one, _mm_add_ps(w_xz, _mm_set1_ps(wy1)));
+                let nx1 = _mm_mul_ps(_mm_add_ps(x_xz, _mm_set1_ps(xy1)), inv_w1);
+                let ny1 = _mm_mul_ps(_mm_add_ps(y_xz, _mm_set1_ps(yy1)), inv_w1);
+                (
+                    _mm_min_ps(nx0, nx1),
+                    _mm_max_ps(nx0, nx1),
+                    _mm_min_ps(ny0, ny1),
+                    _mm_max_ps(ny0, ny1),
+                )
+            };
+            let hmin = |v: __m128| -> f32 {
+                let shuf = _mm_movehl_ps(v, v);
+                let m = _mm_min_ps(v, shuf);
+                let shuf2 = _mm_shuffle_ps::<0x55>(m, m);
+                _mm_cvtss_f32(_mm_min_ss(m, shuf2))
+            };
+            let hmax = |v: __m128| -> f32 {
+                let shuf = _mm_movehl_ps(v, v);
+                let m = _mm_max_ps(v, shuf);
+                let shuf2 = _mm_shuffle_ps::<0x55>(m, m);
+                _mm_cvtss_f32(_mm_max_ss(m, shuf2))
+            };
+            [
+                hmin(min_xv) - EPS,
+                hmax(max_xv) + EPS,
+                hmin(min_yv) - EPS,
+                hmax(max_yv) + EPS,
+            ]
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        let mut project = |x: f32, y: f32, w: f32| {
+            let inv_w = 1.0 / w;
+            let nx = x * inv_w;
+            let ny = y * inv_w;
+            min_x = min_x.min(nx);
+            max_x = max_x.max(nx);
+            min_y = min_y.min(ny);
+            max_y = max_y.max(ny);
+        };
+        let x_terms = [(xx0, yx0, wx0), (xx1, yx1, wx1)];
+        let z_terms = [(xz0, yz0, wz0), (xz1, yz1, wz1)];
+        if flat_y {
+            for (xz, yz, wz) in z_terms {
+                let x_yz = xy0 + xz;
+                let y_yz = yy0 + yz;
+                let w_yz = wy0 + wz;
+                for (xx, yx, wx) in x_terms {
+                    project(xx + x_yz, yx + y_yz, wx + w_yz);
+                }
+            }
+        } else {
+            let y_terms = [(xy0, yy0, wy0), (xy1, yy1, wy1)];
+            for (xz, yz, wz) in z_terms {
+                for (xy, yy, wy) in y_terms {
+                    let x_yz = xy + xz;
+                    let y_yz = yy + yz;
+                    let w_yz = wy + wz;
+                    for (xx, yx, wx) in x_terms {
+                        project(xx + x_yz, yx + y_yz, wx + w_yz);
+                    }
+                }
+            }
+        }
+        [min_x - EPS, max_x + EPS, min_y - EPS, max_y + EPS]
+    }
 }
 
 #[inline]
@@ -4466,11 +5781,14 @@ fn aabb_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] <= b[1] && b[0] <= a[1] && a[2] <= b[3] && b[2] <= a[3]
 }
 
-/// Reusable scratch storage for [`coalesce_disjoint_translucent`].
+/// Reusable scratch storage for [`coalesce_disjoint_translucent`] and
+/// [`coalesce_coplanar_translucent_with`].
 #[derive(Default)]
 struct TranslucentCoalesceScratch {
+    coplanar_keys: Vec<CoplanarSortKey>,
     aabbs: Vec<[f32; 4]>,
-    keys: Vec<(u64, u64, bool)>,
+    /// Compact 16-byte bind key `(index_buffer_raw, vertex_page, wide)`.
+    keys: Vec<(u64, u16, bool)>,
     placed: Vec<bool>,
     out: Vec<u32>,
     blockers: Vec<[f32; 4]>,
@@ -4494,17 +5812,17 @@ fn coalesce_disjoint_translucent(
         return;
     }
     scratch.aabbs.clear();
-    scratch.aabbs.extend(
-        order
-            .iter()
-            .map(|&i| screen_aabb(&visible[visible_order[i as usize] as usize], vp, offset)),
-    );
     scratch.keys.clear();
-    scratch.keys.extend(order.iter().map(|&i| {
+    scratch.aabbs.reserve(n);
+    scratch.keys.reserve(n);
+    for &i in order.iter() {
         let v = &visible[visible_order[i as usize] as usize];
         let t = v.translucent.expect("translucent section");
-        (v.buffer.as_raw(), t.indices.buffer.as_raw(), t.indices.wide)
-    }));
+        scratch.aabbs.push(screen_aabb(v, vp, offset));
+        scratch
+            .keys
+            .push((t.indices.buffer.as_raw(), v.page, t.indices.wide));
+    }
     scratch.placed.clear();
     scratch.placed.resize(n, false);
     scratch.out.clear();
@@ -4517,22 +5835,39 @@ fn coalesce_disjoint_translucent(
         scratch.out.push(order[i]);
         let batch_key = scratch.keys[i];
         scratch.blockers.clear();
+        let mut union = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
         let limit = (i + 32).min(n);
         for j in (i + 1)..limit {
             if scratch.placed[j] {
                 continue;
             }
             let box_j = scratch.aabbs[j];
-            if scratch.keys[j] == batch_key
-                && !scratch.blockers.iter().any(|&b| aabb_overlaps(box_j, b))
-            {
-                scratch.placed[j] = true;
-                scratch.out.push(order[j]);
-            } else {
-                scratch.blockers.push(box_j);
-                if scratch.blockers.len() >= 24 {
-                    break;
+            if scratch.keys[j] == batch_key {
+                let blocked = !scratch.blockers.is_empty()
+                    && aabb_overlaps(box_j, union)
+                    && scratch.blockers.iter().any(|&b| aabb_overlaps(box_j, b));
+                if !blocked {
+                    scratch.placed[j] = true;
+                    scratch.out.push(order[j]);
+                    continue;
                 }
+            }
+            // A full-screen barrier blocks every subsequent candidate unconditionally.
+            if box_j[0] < -1e8 {
+                break;
+            }
+            union[0] = union[0].min(box_j[0]);
+            union[1] = union[1].max(box_j[1]);
+            union[2] = union[2].min(box_j[2]);
+            union[3] = union[3].max(box_j[3]);
+            scratch.blockers.push(box_j);
+            if scratch.blockers.len() >= 24 {
+                break;
             }
         }
     }
@@ -4572,28 +5907,41 @@ impl WorldRenderer {
         }
         let visible = &self.visible;
         let visible_order = &self.visible_order[..count];
-        self.translucent_keys.clear();
-        self.translucent_keys.extend(
-            visible_order
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &vi)| {
-                    let v = &visible[vi as usize];
-                    v.translucent
-                        .map(|_| (std::cmp::Reverse(v.distance), v.origin, i as u32))
-                }),
-        );
+        let has_coplanar = if self.translucent_keys_ready != Some(count) {
+            self.translucent_keys.clear();
+            let mut coplanar = false;
+            for (i, &vi) in visible_order.iter().enumerate() {
+                let v = &visible[vi as usize];
+                if let Some(t) = v.translucent {
+                    coplanar |= t.plane.is_some();
+                    self.translucent_keys
+                        .push((std::cmp::Reverse(v.distance), v.origin, i as u32));
+                }
+            }
+            self.translucent_has_coplanar = coplanar;
+            coplanar
+        } else {
+            self.translucent_has_coplanar
+        };
         // Farthest first. Two sections as far are told apart by where they are, not by
         // where their meshes happen to be in memory: the same picture every run.
         self.translucent_keys.sort_unstable();
         self.translucent_order.clear();
         self.translucent_order
             .extend(self.translucent_keys.iter().map(|&(_, _, i)| i));
-        coalesce_coplanar_translucent(visible, visible_order, &mut self.translucent_order);
+        if has_coplanar {
+            coalesce_coplanar_translucent_with(
+                visible,
+                visible_order,
+                &mut self.translucent_order,
+                &mut self.translucent_scratch.coplanar_keys,
+            );
+        }
         // On discrete GPUs, skip screen-AABB translucent coalescing while the camera moves
         // (zero per-frame CPU overhead in flight) and run it once when the view settles so
         // `VisibleCache` amortises the work; on integrated GPUs it pays back even while moving.
-        if (self.visible_cache.is_some() || !self.use_lightmap_lut)
+        let cache_settled = self.visible_cache.as_ref().is_some_and(|c| c.settled);
+        if (cache_settled || !self.use_lightmap_lut)
             && let Some((vp, offset)) = self.drawn_view
         {
             coalesce_disjoint_translucent(
@@ -4605,7 +5953,9 @@ impl WorldRenderer {
                 &mut self.translucent_scratch,
             );
         }
-        if let Some(c) = &mut self.visible_cache {
+        if let Some(c) = &mut self.visible_cache
+            && c.settled
+        {
             c.translucent_order_count = Some(count);
         }
         self.stats.translucent_sections = self.translucent_order.len() as u32;
@@ -4634,14 +5984,14 @@ impl WorldRenderer {
             if bound != Some(buffers) {
                 bound = Some(buffers);
                 self.stats.binds += 1;
-                let next = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                let next = self.commands.len() as u32;
                 self.translucent_calls.push((v.buffer, indices, next, 0));
             }
             let quads = u64::from(index_count / 6);
             self.stats.translucent_drawn += quads;
             self.stats.quads += quads;
             self.stats.draws += 1;
-            self.commands.extend_from_slice(&draw_command(
+            self.commands.push(indirect_cmd(
                 index_count,
                 indices.first,
                 first_vertex as i32,
@@ -4685,6 +6035,7 @@ impl WorldRenderer {
                 Some(t) => t.offset,
                 None if self.draws == TerrainDraws::Indirect => {
                     let full_count = count == self.visible.len();
+                    let cache_settled = self.visible_cache.as_ref().is_some_and(|c| c.settled);
                     let use_cached = full_count
                         && self
                             .visible_cache
@@ -4694,12 +6045,12 @@ impl WorldRenderer {
                         if self.cached_translucent_cmds.is_empty() {
                             return;
                         }
-                        let commands = self.cached_translucent_cmds.len() as u32 / DRAW_COMMAND_BYTES;
+                        let commands = self.cached_translucent_cmds.len() as u32;
                         let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
                             self.stats.overflowed += u64::from(commands);
                             return;
                         };
-                        bytes.copy_from_slice(&self.cached_translucent_cmds);
+                        bytes.copy_from_slice(cmds_as_bytes(&self.cached_translucent_cmds));
                         let (sections, quads, draws, binds) = self.cached_translucent_stats;
                         self.stats.translucent_sections = sections;
                         self.stats.translucent_drawn += quads;
@@ -4707,11 +6058,20 @@ impl WorldRenderer {
                         self.stats.draws += draws;
                         self.stats.binds += binds;
                         let buffer = frame_data.buffer();
+                        let mut bound_vb = vk::Buffer::null();
+                        let mut bound_ib: Option<(vk::Buffer, bool)> = None;
                         for &(vertices, indices, first_command, call_draws) in
                             &self.cached_translucent_calls
                         {
-                            pass.bind_vertex_buffer(vertices, 0);
-                            pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                            if vertices != bound_vb {
+                                bound_vb = vertices;
+                                pass.bind_vertex_buffer(vertices, 0);
+                            }
+                            let ib = (indices.buffer, indices.wide);
+                            if bound_ib != Some(ib) {
+                                bound_ib = Some(ib);
+                                pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                            }
                             let mut done = 0;
                             while done < call_draws {
                                 let n = (call_draws - done).min(MAX_INDIRECT_DRAWS);
@@ -4736,7 +6096,7 @@ impl WorldRenderer {
                     let before_binds = self.stats.binds;
                     self.commands.clear();
                     self.translucent_commands(count);
-                    if full_count && self.visible_cache.is_some() {
+                    if full_count && cache_settled {
                         self.cached_translucent_cmds.clear();
                         self.cached_translucent_cmds.extend_from_slice(&self.commands);
                         self.cached_translucent_calls.clear();
@@ -4755,13 +6115,13 @@ impl WorldRenderer {
                     if self.commands.is_empty() {
                         return;
                     }
-                    let commands = self.commands.len() as u32 / DRAW_COMMAND_BYTES;
+                    let commands = self.commands.len() as u32;
                     let Some((offset, bytes)) = frame_data.alloc_draw_commands(commands) else {
                         self.stats.overflowed += u64::from(commands);
                         self.stats.draws -= commands;
                         return;
                     };
-                    bytes.copy_from_slice(&self.commands);
+                    bytes.copy_from_slice(cmds_as_bytes(&self.commands));
                     offset
                 }
                 None => {
@@ -4770,7 +6130,8 @@ impl WorldRenderer {
                     }
                     let visible = &self.visible;
                     let visible_order = &self.visible_order[..count];
-                    let mut bound = None;
+                    let mut bound_vb = vk::Buffer::null();
+                    let mut bound_ib: Option<(vk::Buffer, bool)> = None;
                     for &i in &self.translucent_order {
                         let v = &visible[visible_order[i as usize] as usize];
                         let Some(t) = v.translucent else {
@@ -4779,12 +6140,20 @@ impl WorldRenderer {
                         let index_count = t.index_count;
                         let indices = t.indices;
                         let first_vertex = v.first_vertex + (v.solid_quads + v.cutout_quads) * 4;
-                        let buffers = (v.buffer, indices.buffer, indices.wide);
-                        if bound != Some(buffers) {
-                            bound = Some(buffers);
-                            self.stats.binds += 1;
+                        let mut rebound = false;
+                        if v.buffer != bound_vb {
+                            bound_vb = v.buffer;
                             pass.bind_vertex_buffer(v.buffer, 0);
+                            rebound = true;
+                        }
+                        let ib = (indices.buffer, indices.wide);
+                        if bound_ib != Some(ib) {
+                            bound_ib = Some(ib);
                             pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                            rebound = true;
+                        }
+                        if rebound {
+                            self.stats.binds += 1;
                         }
                         let quads = u64::from(index_count / 6);
                         self.stats.translucent_drawn += quads;
@@ -4805,9 +6174,18 @@ impl WorldRenderer {
                 }
             };
             let buffer = frame_data.buffer();
+            let mut bound_vb = vk::Buffer::null();
+            let mut bound_ib: Option<(vk::Buffer, bool)> = None;
             for &(vertices, indices, first_command, draws) in &self.translucent_calls {
-                pass.bind_vertex_buffer(vertices, 0);
-                pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                if vertices != bound_vb {
+                    bound_vb = vertices;
+                    pass.bind_vertex_buffer(vertices, 0);
+                }
+                let ib = (indices.buffer, indices.wide);
+                if bound_ib != Some(ib) {
+                    bound_ib = Some(ib);
+                    pass.bind_index_buffer_of(indices.buffer, 0, indices.wide);
+                }
                 let mut done = 0;
                 while done < draws {
                     let n = (draws - done).min(MAX_INDIRECT_DRAWS);
@@ -4849,25 +6227,25 @@ mod tests {
             o.testing(TerrainOcclusion::Auto, OCCLUSION_TRY_EVERY),
             Testing::Look
         );
-        o.judge(39, 100);
+        o.judge(11, 100);
         assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::No);
-        o.judge(40, 100);
+        o.judge(12, 100);
         assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
         // Between too little and enough it goes on as it is.
         for _ in 0..3 * OCCLUSION_PATIENCE {
-            o.judge(25, 100);
+            o.judge(6, 100);
         }
         assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
         // Too little stops it only after as many frames in a row.
         for _ in 0..OCCLUSION_PATIENCE - 1 {
-            o.judge(24, 100);
+            o.judge(5, 100);
         }
-        o.judge(25, 100);
+        o.judge(6, 100);
         for _ in 0..OCCLUSION_PATIENCE - 1 {
             o.judge(0, 0);
         }
         assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::Hide);
-        o.judge(24, 100);
+        o.judge(5, 100);
         assert_eq!(o.testing(TerrainOcclusion::Auto, 1), Testing::No);
         assert_eq!(o.testing(TerrainOcclusion::On, 1), Testing::Hide);
     }
@@ -5247,15 +6625,8 @@ mod tests {
                 merged: false,
                 plane,
             }),
-            slot: 0,
-            generation: 0,
-            boxed_quads: 0,
             page: buf as u16,
-            apart: 1,
             shown: 0,
-            near: false,
-            first: true,
-            boxed: false,
         };
         // Back-to-front order: [0: sea/B, 1: sea/A, 2: sea/B, 3: non-coplanar/A, 4: sea/B, 5: lake/A, 6: sea/A]
         let visible = vec![
@@ -5273,5 +6644,218 @@ mod tests {
         // Contiguous run 0..3 coalesces buffer 1 before buffer 2 (preserving 0 before 2 within buf 2).
         // Barriers at 3 (None) and 5 (different plane) stay at their exact positions.
         assert_eq!(order, vec![1, 0, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn copy_wc_to_wc_matches_exact_bytes_across_alignments_and_sizes() {
+        let mut src = vec![0u8; 70_000];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8;
+        }
+        let mut dst = vec![0xAAu8; 70_000];
+        for &src_off in &[0usize, 1, 7, 16, 17, 31, 32] {
+            for &dst_off in &[0usize, 3, 16, 32] {
+                for &len in &[0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 4096, 65549] {
+                    dst[dst_off..dst_off + len].fill(0x55);
+                    // SAFETY: disjoint vectors with in-bounds offsets and lengths.
+                    unsafe {
+                        copy_wc_to_wc(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+                    }
+                    assert_eq!(
+                        &dst[dst_off..dst_off + len],
+                        &src[src_off..src_off + len],
+                        "mismatch for src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn factored_screen_aabb_matches_naive_8_corner_projection() {
+        let view = View::new(
+            &CameraPose {
+                position: [12.3, 70.5, -8.7],
+                y_rot: 35.0,
+                x_rot: 22.0,
+                fov: 70.0,
+            },
+            16.0 / 9.0,
+        );
+        let naive = |v: &Visible, vp: &[f32; 16], offset: [f32; 3]| -> [f32; 4] {
+            let min = [
+                v.origin[0] as f32 + v.bounds[0][0] + offset[0],
+                v.origin[1] as f32 + v.bounds[0][1] + offset[1],
+                v.origin[2] as f32 + v.bounds[0][2] + offset[2],
+            ];
+            let max = [
+                v.origin[0] as f32 + v.bounds[1][0] + offset[0],
+                v.origin[1] as f32 + v.bounds[1][1] + offset[1],
+                v.origin[2] as f32 + v.bounds[1][2] + offset[2],
+            ];
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for c in 0..8 {
+                let x = if c & 1 == 0 { min[0] } else { max[0] };
+                let y = if c & 2 == 0 { min[1] } else { max[1] };
+                let z = if c & 4 == 0 { min[2] } else { max[2] };
+                let w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+                if w <= 1e-3 {
+                    return [-1e9, 1e9, -1e9, 1e9];
+                }
+                let inv_w = 1.0 / w;
+                let nx = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) * inv_w;
+                let ny = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) * inv_w;
+                min_x = min_x.min(nx);
+                max_x = max_x.max(nx);
+                min_y = min_y.min(ny);
+                max_y = max_y.max(ny);
+            }
+            const EPS: f32 = 1e-3;
+            [min_x - EPS, max_x + EPS, min_y - EPS, max_y + EPS]
+        };
+        let cases = [
+            // 3D box ahead
+            ([-16, -16, 32], [[0.0, 0.0, 0.0], [16.0, 16.0, 16.0]]),
+            // Flat water plane ahead
+            ([-32, -8, 48], [[0.0, 14.888, 0.0], [16.0, 14.888, 16.0]]),
+            // Straddling camera near plane (full-screen barrier)
+            ([-8, -8, -8], [[0.0, 0.0, 0.0], [16.0, 16.0, 16.0]]),
+        ];
+        for (origin, bounds) in cases {
+            let v = Visible {
+                distance: 100,
+                origin,
+                visibility: 1.0,
+                bounds,
+                buffer: vk::Buffer::null(),
+                first_vertex: 0,
+                solid_quads: 0,
+                cutout_quads: 0,
+                solid: [0; 7],
+                cutout: [0; 7],
+                translucent: None,
+                page: 0,
+                shown: 0,
+            };
+            let fast = screen_aabb(&v, &view.view_projection, view.offset);
+            let want = naive(&v, &view.view_projection, view.offset);
+            for (&f, &w) in fast.iter().zip(&want) {
+                assert!(
+                    (f - w).abs() <= 1e-5,
+                    "origin={origin:?} bounds={bounds:?} fast={fast:?} want={want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fog_start_distance_matches_fog_line_semantics() {
+        // Fog::NONE (start = f32::MAX) -> infinite unfogged range.
+        assert_eq!(fog_start_distance(&Fog::NONE), f32::INFINITY);
+
+        // Zero alpha disables fog even when start/end are tight.
+        let zero_alpha = Fog {
+            colour: [0.5, 0.6, 0.7, 0.0],
+            environmental: [0.0, 10.0],
+            render_distance: [0.0, 10.0],
+            sky_end: 10.0,
+        };
+        assert_eq!(fog_start_distance(&zero_alpha), f32::INFINITY);
+
+        // NaN alpha conservatively disables NoFog.
+        let nan_alpha = Fog {
+            colour: [0.5, 0.6, 0.7, f32::NAN],
+            ..Fog::NONE
+        };
+        assert_eq!(fog_start_distance(&nan_alpha), f32::NEG_INFINITY);
+        assert_eq!(nofog_threshold_sq(true, fog_start_distance(&nan_alpha)), 0.0);
+
+        // Steep step (`end <= start`) STILL enables fog immediately past `start`!
+        let steep = Fog {
+            colour: [0.5, 0.6, 0.7, 1.0],
+            environmental: [32.0, 32.0],
+            render_distance: [f32::MAX, f32::MAX],
+            sky_end: 32.0,
+        };
+        assert_eq!(fog_start_distance(&steep), 32.0);
+        assert_eq!(
+            nofog_threshold_sq(true, fog_start_distance(&steep)),
+            (32.0 - NOFOG_MARGIN).powi(2)
+        );
+
+        // `end == +inf` disables that line, leaving the other line's start.
+        let inf_env = Fog {
+            colour: [0.5, 0.6, 0.7, 1.0],
+            environmental: [10.0, f32::INFINITY],
+            render_distance: [160.0, 192.0],
+            sky_end: 192.0,
+        };
+        assert_eq!(fog_start_distance(&inf_env), 160.0);
+
+        // Minimum of both lines wins (e.g. underwater/rain environmental closer than render distance).
+        let underwater = Fog {
+            colour: [0.1, 0.2, 0.5, 1.0],
+            environmental: [-8.0, 96.0],
+            render_distance: [160.0, 192.0],
+            sky_end: 96.0,
+        };
+        assert_eq!(fog_start_distance(&underwater), -8.0);
+        assert_eq!(
+            nofog_threshold_sq(true, fog_start_distance(&underwater)),
+            0.0
+        );
+
+        // Non-RGSS shader disables NoFog even with Fog::NONE.
+        assert_eq!(nofog_threshold_sq(false, f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn section_max_dist_sq_bounds_all_eight_corners_including_protrusions() {
+        let origin = [32, -16, 48];
+        let bounds = [[-2.0, 0.0, -1.0], [18.0, 16.5, 17.0]];
+        let offset = [-0.75, 0.25, -0.5];
+        let bound_sq = section_max_dist_sq(origin, &bounds, offset);
+        let mut exact_max_sq = 0.0f32;
+        for c in 0..8 {
+            let x = origin[0] as f32 + bounds[c & 1][0] + offset[0];
+            let y = origin[1] as f32 + bounds[(c >> 1) & 1][1] + offset[1];
+            let z = origin[2] as f32 + bounds[(c >> 2) & 1][2] + offset[2];
+            exact_max_sq = exact_max_sq.max(x * x + y * y + z * z);
+        }
+        assert!((bound_sq - exact_max_sq).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn nofog_bounds_valid_tracks_shader_and_fog_threshold_crossings() {
+        // Mixed partition: NoFog up to 9000.0, fogged starting at 11000.0.
+        let mixed = (true, 9000.0, 11000.0);
+        assert!(nofog_bounds_valid(mixed, true, 10000.0));
+        assert!(nofog_bounds_valid(mixed, true, 11000.0));
+        assert!(!nofog_bounds_valid(mixed, true, 9000.0));
+        assert!(!nofog_bounds_valid(mixed, true, 11000.1));
+        assert!(!nofog_bounds_valid(mixed, false, 0.0));
+
+        // All fogged (e.g. underwater with min_fog = 2500.0).
+        let all_fog = (true, f32::NEG_INFINITY, 2500.0);
+        assert!(nofog_bounds_valid(all_fog, true, 0.0));
+        assert!(nofog_bounds_valid(all_fog, true, 2500.0));
+        assert!(!nofog_bounds_valid(all_fog, true, 2501.0));
+
+        // All NoFog (e.g. Fog::NONE with max_nofog = 10000.0).
+        let all_nofog = (true, 10000.0, f32::INFINITY);
+        assert!(nofog_bounds_valid(all_nofog, true, f32::INFINITY));
+        assert!(nofog_bounds_valid(all_nofog, true, 12000.0));
+        assert!(!nofog_bounds_valid(all_nofog, true, 10000.0));
+        assert!(!nofog_bounds_valid(all_nofog, true, 0.0));
+
+        // Non-RGSS shader cache ignores fog threshold until shader switches to RGSS.
+        let non_rgss = (false, f32::NEG_INFINITY, f32::INFINITY);
+        assert!(nofog_bounds_valid(non_rgss, false, 0.0));
+        assert!(!nofog_bounds_valid(non_rgss, true, f32::INFINITY));
     }
 }

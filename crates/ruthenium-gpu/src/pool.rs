@@ -947,12 +947,12 @@ impl RangePool {
             // Whatever failed for want of a page may fit now: let it try again first.
             self.grow_wanted = false;
         }
-        let now = self.release_after_time.map(|_| Instant::now());
+        let mut now = None;
         for page in self.pages.iter_mut().flatten() {
             if page.ranges.is_empty() {
                 page.idle_ticks = page.idle_ticks.saturating_add(1);
-                if let Some(t) = now {
-                    page.idle_since.get_or_insert(t);
+                if self.release_after_time.is_some() && page.idle_since.is_none() {
+                    page.idle_since = Some(*now.get_or_insert_with(Instant::now));
                 }
             } else {
                 page.idle_ticks = 0;
@@ -1046,18 +1046,19 @@ impl RangePool {
         if left <= self.config.high_watermark {
             return None;
         }
-        let now = self.release_after_time.map(|_| Instant::now());
+        let mut now = None;
         let index = self.pages.iter().rposition(|page| {
             page.as_ref().is_some_and(|page| {
                 if !page.ranges.is_empty() {
                     return false;
                 }
-                match (self.release_after_time, page.idle_since, now) {
-                    (Some(dur), Some(since), Some(now)) => {
-                        now.saturating_duration_since(since) >= dur
+                match (self.release_after_time, page.idle_since) {
+                    (Some(dur), Some(since)) => {
+                        let t = *now.get_or_insert_with(Instant::now);
+                        t.saturating_duration_since(since) >= dur
                     }
-                    (Some(_), None, _) => false,
-                    _ => page.idle_ticks >= self.config.release_after,
+                    (Some(_), None) => false,
+                    (None, _) => page.idle_ticks >= self.config.release_after,
                 }
             })
         })?;

@@ -1,8 +1,7 @@
 #version 460
-// Ruthenium: flat/fogged sky vertex stage (SkyFlat and SkyFlatBehind). Emits only the
-// colour and the two fog distances (two vectors instead of four), paired with
-// sky_flat.frag which has no discard or texture reads so early-Z/Hi-Z rejects every sky
-// pixel covered by opaque terrain.
+// Ruthenium: fogged sky vertex stage (SkyFlat and SkyFlatBehind: sky dome and dark disc).
+// Emits a single scalar fog parameter `v_t` (1 float instead of 4, -75% SF interpolation)
+// and reads only `a_position` (no `a_color`, no `pc.kind` branch).
 
 #include "push.glsl"
 
@@ -18,19 +17,14 @@ layout(push_constant) uniform Push {
     float fog_scale;
 } pc;
 
-#define SKY_FOGGED 0u
-
 layout(location = 0) in vec3 a_position;
-layout(location = 1) in vec4 a_color;
 
-// Single vec4 varying (4 floats instead of 6): for SKY_FOGGED, .x holds the pre-scaled
-// spherical fog parameter; for COLOURED, .rgba holds pre-multiplied vertex * push colour.
-layout(location = 0) out vec4 v_out;
+layout(location = 0) out float v_t;
 
 void main() {
     if (pc.enabled == 0u) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
-        v_out = vec4(0.0);
+        v_t = 0.0;
         return;
     }
     gl_Position = pc.transform * vec4(a_position, 1.0);
@@ -38,12 +32,7 @@ void main() {
     if (abs(gl_Position.w) < 1e-5) {
         gl_Position.w = -1e-5;
     }
-    if (pc.kind == SKY_FOGGED) {
-        float t = (pc.fog_end <= 0.0)
-            ? ((max(length(a_position.xz), abs(a_position.y)) <= pc.fog_end) ? 0.0 : 1.0)
-            : length(a_position) * pc.fog_scale;
-        v_out = vec4(t, 0.0, 0.0, 0.0);
-    } else {
-        v_out = a_color * pc.color;
-    }
+    v_t = (pc.fog_end <= 0.0)
+        ? ((max(length(a_position.xz), abs(a_position.y)) <= pc.fog_end) ? 0.0 : 1.0)
+        : length(a_position) * pc.fog_scale;
 }

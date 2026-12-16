@@ -254,7 +254,7 @@ impl Menu {
     /// The bindings changed: they are saved, and the world's input, the HUD's text and
     /// the rows showing them follow.
     fn keys_changed(&mut self) {
-        self.settings_changed = Some(Instant::now());
+        self.mark_settings_changed();
         let binds = self.settings.settings.keys.clone();
         self.game.set_binds(&binds);
         self.keys.bound = Arc::new(binds.bound_keys(&*self.keys.system));

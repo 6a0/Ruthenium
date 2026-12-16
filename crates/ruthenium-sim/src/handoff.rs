@@ -32,11 +32,11 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// Room for a game thread that falls 64 frames behind: starting values, to be set
+    /// Room for a game thread that falls 512 frames behind: starting values, to be set
     /// from measurements of chunk bursts.
     fn default() -> Limits {
         Limits {
-            frames: 64,
+            frames: 512,
             events: 4096,
         }
     }
@@ -99,6 +99,7 @@ struct State<F, C> {
     frames: usize,
     events: usize,
     wake_pending: bool,
+    room_waiters: usize,
     closing: bool,
     closing_reported: bool,
     dropped: bool,
@@ -126,6 +127,7 @@ impl<F, C> Handoff<F, C> {
                 frames: 0,
                 events: 0,
                 wake_pending: false,
+                room_waiters: 0,
                 closing: false,
                 closing_reported: false,
                 dropped: false,
@@ -179,10 +181,12 @@ impl<F, C> Handoff<F, C> {
                 || (s.frames > 0 && s.events + events > self.limits.events))
         {
             waited.get_or_insert_with(Instant::now);
+            s.room_waiters += 1;
             s = self
                 .room
                 .wait(s)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.room_waiters -= 1;
         }
         if let Some(since) = waited {
             let d = since.elapsed();
@@ -262,7 +266,9 @@ impl<F, C> Handoff<F, C> {
                 if matches!(q.item, Item::Frame(_)) {
                     s.frames -= 1;
                     s.events -= q.events;
-                    self.room.notify_one();
+                    if s.room_waiters > 0 {
+                        self.room.notify_one();
+                    }
                 }
                 let age = q.at.elapsed();
                 s.stats.oldest_age = s.stats.oldest_age.max(age);

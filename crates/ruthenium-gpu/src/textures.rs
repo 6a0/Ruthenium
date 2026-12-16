@@ -55,9 +55,7 @@ const TEXTURE_BINDING: u32 = 1;
 
 /// Stages that can sample the table.
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::VERTEX.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw()
-        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+    vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
 /// Descriptor writes made by one `vkUpdateDescriptorSets` call; longer lists go in several.
@@ -1145,6 +1143,9 @@ impl TextureTable {
     /// through the table's scratch. Nothing to do in a steady frame: writes are pending
     /// only when textures come or go.
     fn flush_writes(&mut self, slot: usize) {
+        if self.pending[slot].is_empty() {
+            return;
+        }
         let set = self.sets[slot];
         let missing = self.textures[0].as_ref().map(|m| m.image.view);
         for batch in self.pending[slot].chunks(WRITE_BATCH) {

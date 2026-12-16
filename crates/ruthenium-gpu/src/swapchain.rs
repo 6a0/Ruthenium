@@ -134,6 +134,21 @@ pub(crate) fn default_image_count(policy: PresentPolicy, frames_ahead: u64) -> u
     }
 }
 
+/// Computes the swapchain image usage flags: minimal (`COLOR_ATTACHMENT`) by default so
+/// Wayland/PRIME drivers can choose compressed/direct-scanout modifiers, adding
+/// `TRANSFER_SRC` only when screenshots or readbacks are requested and supported.
+pub(crate) fn swapchain_image_usage(
+    supported: vk::ImageUsageFlags,
+    screenshot_usage: bool,
+) -> vk::ImageUsageFlags {
+    let wanted = if screenshot_usage {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+    } else {
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+    };
+    (wanted & supported) | vk::ImageUsageFlags::COLOR_ATTACHMENT
+}
+
 impl Swapchain {
     /// Creates the window's swapchain number `generation` for its current pixel size,
     /// retiring `old` (which the caller destroys later). Returns `None` when the window
@@ -149,6 +164,7 @@ impl Swapchain {
         min_images: Option<u32>,
         present_mode_override: Option<vk::PresentModeKHR>,
         frames_ahead_hint: u64,
+        screenshot_usage: bool,
     ) -> Result<Option<Swapchain>, Error> {
         let sf = &gpu.instance.surface_fn;
         // SAFETY: plain queries on a live physical device and surface.
@@ -207,10 +223,10 @@ impl Swapchain {
         .into_iter()
         .find(|&a| caps.supported_composite_alpha.contains(a))
         .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
-        // Drop unused TRANSFER_DST (nothing ever blits/copies into swapchain images; keeping
-        // usage minimal helps Wayland drivers pick compressed/direct-scanout modifiers).
-        let usage = (vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
-            & caps.supported_usage_flags;
+        // Keep swapchain usage minimal (`COLOR_ATTACHMENT` only by default, adding
+        // `TRANSFER_SRC` only when screenshots/readbacks are requested) so Wayland/PRIME
+        // drivers can pick compressed/direct-scanout modifiers without transfer constraints.
+        let usage = swapchain_image_usage(caps.supported_usage_flags, screenshot_usage);
 
         // With swapchain_maintenance1, query modes compatible with `present_mode` so VSync
         // toggles can switch present modes at vkQueuePresentKHR without recreating the swapchain.
@@ -230,7 +246,7 @@ impl Swapchain {
             .image_color_space(format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(usage | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_usage(usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(composite)
@@ -437,5 +453,24 @@ mod tests {
         assert_eq!(default_image_count(PresentPolicy::VSync, 1), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 0), 3);
         assert_eq!(default_image_count(PresentPolicy::NoVSync, 1), 4);
+    }
+
+    #[test]
+    fn swapchain_usage_omits_transfer_src_unless_requested() {
+        let all = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        assert_eq!(
+            swapchain_image_usage(all, false),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        );
+        assert_eq!(
+            swapchain_image_usage(all, true),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
+        );
+        assert_eq!(
+            swapchain_image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT, true),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        );
     }
 }

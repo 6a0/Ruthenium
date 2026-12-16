@@ -404,6 +404,8 @@ pub struct RoutePlayer {
     rotation: (f32, f32),
     /// What is held now.
     held: Input,
+    /// Last `(keys, attack)` pushed to `session`, avoiding redundant mutex locks when unchanged.
+    last_sent_held: Option<(Keys, bool)>,
     waiting_for: String,
     /// When it last said what it waits for.
     said: Instant,
@@ -426,6 +428,7 @@ impl RoutePlayer {
             armed: 0,
             turn_frame: None,
             held: Input::NONE,
+            last_sent_held: None,
             waiting_for: String::from("the server"),
             said: now,
         }
@@ -500,8 +503,11 @@ impl RoutePlayer {
             Phase::Running => self.held,
             _ => Input::NONE,
         };
-        session.set_keys(held.keys);
-        session.set_attack(held.attack);
+        let next_held = (held.keys, held.attack);
+        if self.last_sent_held != Some(next_held) {
+            session.set_keys_and_attack(held.keys, held.attack);
+            self.last_sent_held = Some(next_held);
+        }
         if self.outcome().is_some() {
             return true;
         }
@@ -629,7 +635,10 @@ impl RoutePlayer {
                                 terrain().map(|t| t.mark),
                             );
                         }
-                    } else if self.turn_frame.is_some_and(|f| v.frames >= f) {
+                    } else if self
+                        .turn_frame
+                        .is_some_and(|f| session.processed_frames().max(v.frames) >= f)
+                    {
                         self.turn_frame = None;
                     }
                     if self.done == total {
@@ -643,7 +652,7 @@ impl RoutePlayer {
                             session.turn(input.turn.0, input.turn.1);
                             self.rotation = turned(self.rotation, input.turn);
                             // The frame about to be handed over.
-                            self.turn_frame = Some(self.sent + 1);
+                            self.turn_frame = Some(session.pushed_frames() + 1);
                         }
                         self.armed = self.done + 1;
                     }

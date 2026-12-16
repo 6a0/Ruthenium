@@ -203,6 +203,9 @@ pub struct Run {
     pub block_atlas: bool,
     /// Some of what they show is seen through.
     pub translucent: bool,
+    /// Every texel sampled by this run's quads is fully opaque (alpha == 255), so it can
+    /// draw on a single-sided `SOLID` pipeline without alpha-test `discard`.
+    pub opaque: bool,
     /// The tint that colours them, or -1.
     pub tint_index: i32,
     pub first: u32,
@@ -729,7 +732,7 @@ const LAYERS: [&str; 5] = ["layer0", "layer1", "layer2", "layer3", "layer4"];
 const NO_GRASS: u32 = 0xFF_00FF;
 
 /// A flat picture's quads, shared by every model that shows it.
-type FlatQuads = Option<Rc<Vec<BakedQuad>>>;
+type FlatQuads = Option<(Rc<Vec<BakedQuad>>, bool)>;
 
 struct Baker<'a> {
     files: &'a dyn ModelFiles,
@@ -926,13 +929,13 @@ impl<'a> Baker<'a> {
                     .min(self.limits.item_mesh_quads.saturating_sub(quads.len()));
                 let flat = match self.flat.get(&key) {
                     // (Baked for another mesh, which may have had more room left.)
-                    Some(Some(f)) if f.len() <= left => Some(f.clone()),
+                    Some(Some((f, opaque))) if f.len() <= left => Some((f.clone(), *opaque)),
                     Some(_) => None,
                     None => {
                         let f = flat_layer(atlas, sprite, layer as i32, left, &|| {
                             self.files.cancelled()
                         })
-                        .map(Rc::new);
+                        .map(|(q, opaque)| (Rc::new(q), opaque));
                         // A failure with less room than a whole mesh's says nothing of
                         // the next mesh, which may fit the layer.
                         if f.is_some() || left >= self.limits.item_mesh_quads {
@@ -941,7 +944,7 @@ impl<'a> Baker<'a> {
                         f
                     }
                 };
-                let Some(flat) = flat else {
+                let Some((flat, all_opaque)) = flat else {
                     self.warn(format!(
                         "model {id}: {sprite_id} has more edges than may be baked ({left})"
                     ));
@@ -952,6 +955,8 @@ impl<'a> Baker<'a> {
                 for (q, _) in &mut quads[before..] {
                     q.layer = if sprite.transparency.translucent {
                         Layer::Translucent
+                    } else if all_opaque {
+                        Layer::Solid
                     } else {
                         Layer::Cutout
                     };
@@ -1036,7 +1041,7 @@ impl<'a> Baker<'a> {
     /// A model's quads put in runs, with its placing from the models of `chain`.
     fn finish(&self, chain: &[Rc<RawModel>], quads: Vec<(BakedQuad, &Atlas)>) -> ItemMesh {
         let mut block_animated = 0u128;
-        let mut keyed: Vec<((bool, bool, i32), ItemQuad)> = quads
+        let mut keyed: Vec<((bool, bool, bool, i32), ItemQuad)> = quads
             .into_iter()
             .map(|(q, atlas)| {
                 let in_blocks = std::ptr::eq(atlas, self.blocks);
@@ -1045,7 +1050,12 @@ impl<'a> Baker<'a> {
                 }
                 let size = [atlas.width as f32, atlas.height as f32];
                 (
-                    (in_blocks, q.layer == Layer::Translucent, q.tint_index),
+                    (
+                        in_blocks,
+                        q.layer == Layer::Translucent,
+                        q.layer == Layer::Solid,
+                        q.tint_index,
+                    ),
                     ItemQuad {
                         positions: q.positions(),
                         uvs: q.uvs().map(|uv| [uv[0] / size[0], uv[1] / size[1]]),
@@ -1061,13 +1071,16 @@ impl<'a> Baker<'a> {
         };
         for (key, quad) in keyed {
             match mesh.runs.last_mut() {
-                Some(run) if (run.block_atlas, run.translucent, run.tint_index) == key => {
+                Some(run)
+                    if (run.block_atlas, run.translucent, run.opaque, run.tint_index) == key =>
+                {
                     run.count += 1;
                 }
                 _ => mesh.runs.push(Run {
                     block_atlas: key.0,
                     translucent: key.1,
-                    tint_index: key.2,
+                    opaque: key.2,
+                    tint_index: key.3,
                     first: mesh.quads.len() as u32,
                     count: 1,
                 }),
@@ -1865,14 +1878,14 @@ fn grass(map: Option<&Image>, temperature: f64, downfall: f64) -> u32 {
 /// The flat model the game makes of one of an item's pictures
 /// (`ItemModelGenerator.bakeExtrudedSprite`): the picture seen from the front and from
 /// behind, a sixteenth of a block apart, and a side for every edge of what it shows.
-/// `None` if it would have more than `max_quads` quads.
+/// Returns `(quads, all_opaque)`; `None` if it would have more than `max_quads` quads.
 fn flat_layer(
     atlas: &Atlas,
     sprite: &Sprite,
     layer: i32,
     max_quads: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<BakedQuad>> {
+) -> Option<(Vec<BakedQuad>, bool)> {
     if max_quads < 2 || cancelled() {
         return None;
     }
@@ -1913,20 +1926,6 @@ fn flat_layer(
     };
     const SOUTH: u8 = 3;
     const NORTH: u8 = 2;
-    let mut out = vec![
-        quad(
-            [0.0, 0.0, 7.5],
-            [16.0, 16.0, 8.5],
-            [0.0, 0.0, 16.0, 16.0],
-            SOUTH,
-        ),
-        quad(
-            [0.0, 0.0, 7.5],
-            [16.0, 16.0, 8.5],
-            [16.0, 0.0, 0.0, 16.0],
-            NORTH,
-        ),
-    ];
     let (width, height) = (sprite.width as i32, sprite.height as i32);
     // Which texels show something, in any of the picture's frames.
     let frames: Vec<(&Image, u32, u32)> = match sprite.animated.and_then(|i| atlas.animated.get(i))
@@ -1956,7 +1955,7 @@ fn flat_layer(
     // Up, down, left, right: where the texel beside lies, and the direction of the side.
     const SIDES: [(i32, i32, u8); 4] = [(0, -1, 1), (0, 1, 0), (-1, 0, 5), (1, 0, 4)];
     let mut sides = std::collections::BTreeSet::new();
-    for (image, ox, oy) in frames {
+    for &(image, ox, oy) in &frames {
         if cancelled() {
             return None;
         }
@@ -1986,6 +1985,113 @@ fn flat_layer(
             }
         }
     }
+    // For non-animated binary-alpha sprites, replace the full 16x16 front/back cutout
+    // quads with greedy-merged opaque rects so every fragment is 100% opaque (SOLID, no
+    // alpha-test `discard`, full Early-Z) with bit-identical texel coverage.
+    let mut greedy_rects: Option<Vec<(i32, i32, i32, i32)>> = None;
+    if sprite.animated.is_none()
+        && !sprite.transparency.translucent
+        && sprite.transparency.transparent
+        && width > 0
+        && height > 0
+        && width <= 128
+        && height <= 128
+        && let Some(&(image, ox, oy)) = frames.first()
+    {
+        let cells = (width * height) as usize;
+        let mut mask = vec![false; cells];
+        let mut binary = true;
+        'scan: for y in 0..height {
+            for x in 0..width {
+                let a = alpha(image.get(ox + x as u32, oy + y as u32));
+                if a == 255 {
+                    mask[(y * width + x) as usize] = true;
+                } else if a != 0 {
+                    binary = false;
+                    break 'scan;
+                }
+            }
+        }
+        if binary {
+            let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+            let mut used = vec![false; cells];
+            let mut too_many = false;
+            for y in 0..height {
+                for x in 0..width {
+                    let idx = (y * width + x) as usize;
+                    if !mask[idx] || used[idx] {
+                        continue;
+                    }
+                    let mut x1 = x + 1;
+                    while x1 < width {
+                        let i = (y * width + x1) as usize;
+                        if !mask[i] || used[i] {
+                            break;
+                        }
+                        x1 += 1;
+                    }
+                    let mut y1 = y + 1;
+                    'grow_y: while y1 < height {
+                        for gx in x..x1 {
+                            let i = (y1 * width + gx) as usize;
+                            if !mask[i] || used[i] {
+                                break 'grow_y;
+                            }
+                        }
+                        y1 += 1;
+                    }
+                    for gy in y..y1 {
+                        for gx in x..x1 {
+                            used[(gy * width + gx) as usize] = true;
+                        }
+                    }
+                    rects.push((x, y, x1, y1));
+                    if rects.len() > 32 {
+                        too_many = true;
+                        break;
+                    }
+                }
+                if too_many {
+                    break;
+                }
+            }
+            if !too_many && !rects.is_empty() && rects.len() * 2 + sides.len() <= max_quads {
+                greedy_rects = Some(rects);
+            }
+        }
+    }
+    let (mut out, all_opaque) = if let Some(rects) = greedy_rects {
+        let mut out = Vec::with_capacity(rects.len() * 2 + sides.len());
+        for (x0, y0, x1, y1) in rects {
+            let fx0 = x0 as f32 * x_scale;
+            let fx1 = x1 as f32 * x_scale;
+            let fy0 = 16.0 - y1 as f32 * y_scale;
+            let fy1 = 16.0 - y0 as f32 * y_scale;
+            let (u0, v0) = (x0 as f32 * x_scale, y0 as f32 * y_scale);
+            let (u1, v1) = (x1 as f32 * x_scale, y1 as f32 * y_scale);
+            out.push(quad([fx0, fy0, 7.5], [fx1, fy1, 8.5], [u0, v0, u1, v1], SOUTH));
+            out.push(quad([fx0, fy0, 7.5], [fx1, fy1, 8.5], [u1, v0, u0, v1], NORTH));
+        }
+        (out, true)
+    } else {
+        let mut out = Vec::with_capacity(2 + sides.len());
+        out.push(quad(
+            [0.0, 0.0, 7.5],
+            [16.0, 16.0, 8.5],
+            [0.0, 0.0, 16.0, 16.0],
+            SOUTH,
+        ));
+        out.push(quad(
+            [0.0, 0.0, 7.5],
+            [16.0, 16.0, 8.5],
+            [16.0, 0.0, 0.0, 16.0],
+            NORTH,
+        ));
+        (
+            out,
+            !sprite.transparency.transparent && !sprite.transparency.translucent,
+        )
+    };
     for (step, (side, x, y)) in sides.into_iter().enumerate() {
         if step & 255 == 0 && cancelled() {
             return None;
@@ -2024,7 +2130,7 @@ fn flat_layer(
         let uvs = [u0 * x_scale, v0 * y_scale, u1 * x_scale, v1 * y_scale];
         out.push(quad(from, to, uvs, SIDES[side].2));
     }
-    Some(out)
+    Some((out, all_opaque))
 }
 
 /// Bakes the four fake block-state item frame models (`BlockStateDefinitions`) when the
@@ -2385,6 +2491,7 @@ mod tests {
             [Run {
                 block_atlas: false,
                 translucent: false,
+                opaque: true,
                 tint_index: 0,
                 first: 0,
                 count: 6
@@ -2394,12 +2501,12 @@ mod tests {
         assert_eq!((front.direction, back.direction), (3, 2));
         assert!(front.positions.iter().all(|p| p[2] == 8.5 / 16.0));
         assert!(back.positions.iter().all(|p| p[2] == 7.5 / 16.0));
-        // Both show the whole picture: a quarter of the atlas's width, from its second
-        // quarter on.
+        // Binary-alpha non-animated sprites greedily merge opaque front/back rects tightly
+        // around the single opaque texel at (1, 2) of the 4x4 sprite (u: 5/16..6/16, v: 2/4..3/4).
         for quad in [front, back] {
             let us: Vec<f32> = quad.uvs.iter().map(|uv| uv[0]).collect();
-            assert!(us.iter().all(|u| *u == 0.25 || *u == 0.5), "{us:?}");
-            assert!(quad.uvs.iter().all(|uv| uv[1] == 0.0 || uv[1] == 1.0));
+            assert!(us.iter().all(|u| *u == 0.3125 || *u == 0.375), "{us:?}");
+            assert!(quad.uvs.iter().all(|uv| uv[1] == 0.5 || uv[1] == 0.75));
         }
         // The texel at (1, 2) of four spans x 4 to 8 and y 4 to 8 of sixteen, y from
         // the top; its sides face up, down, east and west, each a sixteenth deep.

@@ -239,7 +239,7 @@ mod tests {
             .filter_map(|p| p.terrain_stages())
             .map(|(_, vertex, fragment)| (vertex, fragment))
             .collect();
-        assert_eq!(stages.len(), 12);
+        assert_eq!(stages.len(), 14);
         stages
     }
 
@@ -280,13 +280,11 @@ mod tests {
             }
             assert_eq!(end, layout.stride, "{}", vertex.name);
         }
-        // `sky_flat.vert` reads position (location 0) and colour (location 1) from
-        // `SKY_FLAT_VERTEX`, skipping the unused UV bytes in the 24-byte stride.
+        // `sky_flat.vert` reads position only (location 0) from `SKY_VERTEX`'s 24-byte stride.
         let flat = interface(shaders::SKY_FLAT_VERT.words());
         let flat_inputs = Interface::located(&flat.inputs);
-        assert_eq!(flat_inputs.len(), 2);
-        assert_eq!(flat_inputs[0], (0, &seen(crate::sky::SKY_FLAT_VERTEX.attributes[0].format)));
-        assert_eq!(flat_inputs[1], (1, &seen(crate::sky::SKY_FLAT_VERTEX.attributes[1].format)));
+        assert_eq!(flat_inputs.len(), 1);
+        assert_eq!(flat_inputs[0], (0, &seen(crate::sky::SKY_VERTEX.attributes[0].format)));
     }
 
     #[test]
@@ -323,7 +321,7 @@ mod tests {
         assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         let flat_vert = interface(shaders::SKY_FLAT_VERT.words());
         let flat_outputs = Interface::located(&flat_vert.outputs);
-        assert_eq!(flat_outputs, vec![(0, &vec(4))]);
+        assert_eq!(flat_outputs, vec![(0, &Type::Float)]);
         let flat_frag = interface(shaders::SKY_FLAT_FRAG.words());
         assert_eq!(Interface::located(&flat_frag.inputs), flat_outputs);
         assert_eq!(Interface::located(&flat_frag.outputs), vec![(0, &vec(4))]);
@@ -354,9 +352,26 @@ mod tests {
             assert_eq!(Interface::located(&frag.inputs), outputs);
             assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
         }
+        for vertex in [
+            &shaders::SIGN_TEXT_NOFOG_VERT,
+            &shaders::SIGN_OUTLINE_NOFOG_VERT,
+        ] {
+            let vert = interface(vertex.words());
+            let outputs = Interface::located(&vert.outputs);
+            assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2))]);
+            let frag = interface(shaders::SIGN_TEXT_NOFOG_FRAG.words());
+            assert_eq!(Interface::located(&frag.inputs), outputs);
+            assert_eq!(Interface::located(&frag.outputs), vec![(0, &vec(4))]);
+        }
+        let bg_nofog_vert = interface(shaders::NAMETAG_BG_NOFOG_VERT.words());
+        let bg_nofog_outputs = Interface::located(&bg_nofog_vert.outputs);
+        assert_eq!(bg_nofog_outputs, vec![(0, &vec(4))]);
+        let bg_nofog_frag = interface(shaders::NAMETAG_BG_NOFOG_FRAG.words());
+        assert_eq!(Interface::located(&bg_nofog_frag.inputs), bg_nofog_outputs);
+        assert_eq!(Interface::located(&bg_nofog_frag.outputs), vec![(0, &vec(4))]);
         let shadow_vert = interface(shaders::SHADOW_VERT.words());
         let shadow_outputs = Interface::located(&shadow_vert.outputs);
-        assert_eq!(shadow_outputs, vec![(0, &vec(4)), (1, &vec(4))]);
+        assert_eq!(shadow_outputs, vec![(0, &Type::Float), (1, &vec(3))]);
         let shadow_frag = interface(shaders::SHADOW_FRAG.words());
         assert_eq!(Interface::located(&shadow_frag.inputs), shadow_outputs);
         assert_eq!(Interface::located(&shadow_frag.outputs), vec![(0, &vec(4))]);
@@ -380,6 +395,102 @@ mod tests {
             (
                 &shaders::MODEL_FACES_UNIFORM_VERT,
                 &shaders::MODEL_FACES_UNIFORM_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_SOLID_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_PATTERN_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAIN_BACK_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_PATTERN_MIXED_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_MIXED_PLAIN_BACK_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_VERT,
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_FACES_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_FACES_PLAIN_NOFOG_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_PLAIN_VERT,
+                &shaders::MODEL_SOLID_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_PLAIN_BACK_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_PLAIN_BACK_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_GLINT_VERT,
+                &shaders::MODEL_SOLID_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_GLINT_BACK_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_GLINT_VERT,
+                &shaders::MODEL_SOLID_MIXED_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_MIXED_GLINT_BACK_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+            ),
+            (
+                &shaders::MODEL_PLAN_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
             ),
         ] {
             let vert = interface(vertex.words());
@@ -482,10 +593,34 @@ mod tests {
             b::MODEL_PUSH_BYTES
         );
         assert_eq!(pushed(&shaders::MODEL_VERT), model_full);
+        let mut model_plan_full = model_full.clone();
+        model_plan_full.extend([
+            (Type::Uint, b::MODEL_PUSH_BYTES as u32),
+            (Type::Uint, b::MODEL_PUSH_BYTES as u32 + 4),
+        ]);
+        assert!(b::MODEL_PUSH_BYTES + 8 <= ruthenium_gpu::PUSH_CONSTANT_BYTES as usize);
+        for plan_vert in [
+            &shaders::MODEL_PLAN_PLAIN_VERT,
+            &shaders::MODEL_PLAN_PLAIN_BACK_VERT,
+            &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+            &shaders::MODEL_PLAN_MIXED_PLAIN_BACK_VERT,
+            &shaders::MODEL_PLAN_GLINT_VERT,
+            &shaders::MODEL_PLAN_GLINT_BACK_VERT,
+            &shaders::MODEL_PLAN_MIXED_GLINT_VERT,
+            &shaders::MODEL_PLAN_MIXED_GLINT_BACK_VERT,
+            &shaders::MODEL_PLAN_FACES_UNIFORM_VERT,
+            &shaders::MODEL_PLAN_FACES_PLAIN_VERT,
+        ] {
+            assert_eq!(pushed(plan_vert), model_plan_full, "{}", plan_vert.name);
+        }
         assert_eq!(pushed(&shaders::SIGN_TEXT_VERT), model_full);
+        assert_eq!(pushed(&shaders::SIGN_TEXT_NOFOG_VERT), model_full);
         assert_eq!(pushed(&shaders::SIGN_OUTLINE_VERT), model_full);
+        assert_eq!(pushed(&shaders::SIGN_OUTLINE_NOFOG_VERT), model_full);
+        assert_eq!(pushed(&shaders::NAMETAG_BG_NOFOG_VERT), model_full);
         assert_eq!(pushed(&shaders::SHADOW_VERT), model_full);
         assert_eq!(pushed(&shaders::SIGN_TEXT_FRAG), model_full);
+        assert_eq!(pushed(&shaders::SIGN_TEXT_NOFOG_FRAG), model_full);
         assert_eq!(pushed(&shaders::SHADOW_FRAG), model_full);
         for fragment in MODEL_FRAGMENTS {
             assert_eq!(pushed(fragment), model_frag, "{}", fragment.name);
@@ -504,7 +639,10 @@ mod tests {
         let mut vertex_stages = vec![
             &shaders::MODEL_VERT,
             &shaders::SIGN_TEXT_VERT,
+            &shaders::SIGN_TEXT_NOFOG_VERT,
             &shaders::SIGN_OUTLINE_VERT,
+            &shaders::SIGN_OUTLINE_NOFOG_VERT,
+            &shaders::NAMETAG_BG_NOFOG_VERT,
             &shaders::SHADOW_VERT,
         ];
         for sky_vert in [&shaders::SKY_VERT, &shaders::SKY_FLAT_VERT] {
@@ -514,6 +652,7 @@ mod tests {
         let mut fragment_stages = vec![
             &shaders::SKY_FRAG,
             &shaders::SIGN_TEXT_FRAG,
+            &shaders::SIGN_TEXT_NOFOG_FRAG,
             &shaders::SHADOW_FRAG,
         ];
         fragment_stages.extend(MODEL_FRAGMENTS);

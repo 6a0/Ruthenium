@@ -54,23 +54,29 @@ void main() {
         return;
     }
     // Indexed quad: 4 vertices per face drawn via the shared 6-index quad buffer.
-    // Free bits 25..31 encode greedy run length minus 1 (1..=128 cells): along X for
-    // DOWN/UP/NORTH/SOUTH (dir <= 3) and along Z for WEST/EAST (dir >= 4).
+    // Free bits 25..28 (4 bits) encode primary greedy span minus 1 (1..=16 cells):
+    //   - DOWN/UP (dir <= 1): span_x (bits 25..28, 1..=16) and span_z (bits 29..31, 1..=8)
+    //   - NORTH/SOUTH (dir 2..=3): span_x (bits 25..28, 1..=16)
+    //   - WEST/EAST (dir >= 4): span_z (bits 25..28, 1..=16)
     int quad_vertex = gl_VertexIndex;
     int x = int(a_face & 0x3FFu) - 512;
     int z = int((a_face >> 10) & 0x3FFu) - 512;
     int direction = int((a_face >> 20) & 7u);
     bool inside = (a_face & FACE_INSIDE) != 0u;
     bool top_colour = (a_face & FACE_TOP_COLOUR) != 0u;
-    float span = float(((a_face >> 25u) & 0x7Fu) + 1u);
+    float span0 = float(((a_face >> 25u) & 0xFu) + 1u);
     vec3 face_vertex = corner(direction * 4 + (inside ? 3 - quad_vertex : quad_vertex));
-    if (direction <= 3) {
-        face_vertex.x *= span;
+    if (direction <= 1) {
+        float span_z = float(((a_face >> 29u) & 0x7u) + 1u);
+        face_vertex.x *= span0;
+        face_vertex.z *= span_z;
+    } else if (direction <= 3) {
+        face_vertex.x *= span0;
     } else {
-        face_vertex.z *= span;
+        face_vertex.z *= span0;
     }
     vec3 pos = (face_vertex * CELL_SIZE) + (vec3(x, 0, z) * CELL_SIZE) + pc.offset;
     gl_Position = pc.view_projection * vec4(pos, 1.0);
-    v_distance = length(pos);
+    v_distance = length(pos) * pc.fog_scale;
     v_color = (top_colour ? FACE_COLORS[1] : FACE_COLORS[direction]) * pc.color;
 }

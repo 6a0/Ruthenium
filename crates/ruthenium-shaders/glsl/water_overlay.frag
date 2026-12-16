@@ -14,7 +14,7 @@ layout(push_constant) uniform Push {
     uint texture;
 } pc;
 
-layout(location = 0) in vec2 v_uv;
+layout(location = 0) noperspective in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 void main() {

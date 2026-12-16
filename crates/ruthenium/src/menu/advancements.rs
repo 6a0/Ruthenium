@@ -240,15 +240,21 @@ impl Menu {
         &mut self,
         renderer: &mut ruthenium_render::Renderer,
         pixel_size: (u32, u32),
+        now: std::time::Instant,
     ) {
+        let showing = self.advancement_showing();
         // A screen put away for another (`setScreen`) is removed.
-        if self.advancements.screen.is_some() && !self.advancement_showing() {
+        if self.advancements.screen.is_some() && !showing {
             self.advancement_removed();
+        }
+        if !showing && self.advancements.toasts.is_empty() {
+            return;
         }
         let gui = self.gui_scale_for(pixel_size);
         let size = [gui.width as i32, gui.height as i32];
-        let millis = self.started.elapsed().as_millis() as i64;
-        if self.advancement_showing() {
+        let millis = now.saturating_duration_since(self.started).as_millis() as i64;
+        if showing {
+            self.dialog_layers_active = true;
             let out = renderer.dialog_frame(|frame| {
                 let Some(mut f) = frame else {
                     return Vec::new();
@@ -264,6 +270,7 @@ impl Menu {
         let sounds = a.toasts.update_measured(millis, 1.0, &slots);
         a.sounds.extend(sounds);
         if !self.advancements.toasts.is_empty() && self.hud {
+            self.dialog_layers_active = true;
             let toasts = &mut self.advancements.toasts;
             renderer.dialog_frame(|frame| {
                 if let Some(f) = frame {

@@ -1,8 +1,73 @@
 //! The closed set of pipelines the renderer uses. All of them are built at start-up; adding
 //! one means adding an id here and its shaders in `ruthenium-shaders`.
 
-use ruthenium_gpu::{Blend, Depth, GraphicsDesc, vk};
+use ruthenium_gpu::{Blend, Depth, GraphicsDesc, VertexAttribute, VertexInput, vk};
 use ruthenium_shaders as shaders;
+
+/// Per-instance 104-byte vertex layout for `particle.vert` (binding 0,
+/// `VK_VERTEX_INPUT_RATE_INSTANCE`).
+pub const PARTICLE_VERTEX: VertexInput = VertexInput {
+    stride: 104,
+    attributes: &[
+        VertexAttribute {
+            offset: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 16,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 32,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 48,
+            format: vk::Format::R32G32B32A32_UINT,
+        },
+        VertexAttribute {
+            offset: 64,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 80,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        },
+        VertexAttribute {
+            offset: 96,
+            format: vk::Format::R32G32_SFLOAT,
+        },
+    ],
+    per_instance: true,
+    instance_stride: 0,
+    instance_attributes: &[],
+};
+
+/// Dual-binding vertex layout for `ModelPlan*` (`PLAN_SSBO`) pipelines: binding 0 carries
+/// the 24-byte mesh vertex (`a_position`, `a_uv`, `a_normal`), and binding 1 carries the
+/// 16-byte per-instance `PlayerPlanPart` (`uvec4 a_plan` at location 3).
+pub const MODEL_PLAN_VERTEX: VertexInput = VertexInput {
+    stride: crate::block_entity::renderer::MODEL_VERTEX.stride,
+    attributes: crate::block_entity::renderer::MODEL_VERTEX.attributes,
+    per_instance: false,
+    instance_stride: 16,
+    instance_attributes: &[VertexAttribute {
+        offset: 0,
+        format: vk::Format::R32G32B32A32_UINT,
+    }],
+};
+
+/// Position-only vertex layout for `sky_flat.vert` reading from `SKY_VERTEX`'s 24-byte stride.
+const SKY_FLAT_POS_VERTEX: VertexInput = VertexInput {
+    stride: crate::sky::SKY_VERTEX_BYTES as u32,
+    attributes: &[VertexAttribute {
+        offset: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+    }],
+    per_instance: false,
+    instance_stride: 0,
+    instance_attributes: &[],
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -11,8 +76,10 @@ pub enum PipelineId {
     Background,
     /// The menus' blurred backdrop (downsample and Gaussian passes).
     Blur,
-    /// GUI quads (ruthenium-ui's draw list).
+    /// GUI quads (ruthenium-ui's draw list), plus flat and uniform-texture fast paths.
     Gui,
+    GuiFlat,
+    GuiUniform,
     /// Rounded shapes and glass of the modern menus.
     Shape,
     /// Text of the modern menus (distance-field glyphs).
@@ -29,7 +96,9 @@ pub enum PipelineId {
     TerrainNearestCutout,
     TerrainNearestTranslucent,
     TerrainRgss,
+    TerrainRgssNoFog,
     TerrainRgssCutout,
+    TerrainRgssCutoutNoFog,
     TerrainRgssTranslucent,
     TerrainRgssReference,
     TerrainRgssReferenceCutout,
@@ -44,32 +113,68 @@ pub enum PipelineId {
     /// them who do) from the front.
     ModelSolid,
     ModelSolidPlain,
+    ModelSolidPlainNoFog,
     ModelSolidMixedPlain,
+    ModelSolidMixedPlainNoFog,
     ModelSolidGlint,
     ModelSolidMixedGlint,
     ModelCutout,
     ModelCutoutPlain,
+    ModelCutoutPlainNoFog,
     ModelCutoutMixedPlain,
+    ModelCutoutMixedPlainNoFog,
     ModelCutoutGlint,
     ModelCutoutMixedGlint,
     ModelCutoutFaces,
     ModelCutoutFacesPlain,
+    ModelCutoutFacesPlainNoFog,
     ModelCutoutFacesMixedPlain,
+    ModelCutoutFacesMixedPlainNoFog,
     ModelPattern,
     ModelPatternPlain,
+    ModelPatternPlainNoFog,
     ModelPatternMixedPlain,
+    ModelPatternMixedPlainNoFog,
     ModelTranslucent,
     ModelTranslucentPlain,
+    ModelTranslucentPlainNoFog,
     ModelTranslucentUniformPlain,
+    ModelTranslucentUniformPlainNoFog,
     ModelTranslucentFront,
     ModelTranslucentFrontPlain,
+    ModelTranslucentFrontPlainNoFog,
+    ModelTranslucentFrontMixedPlain,
+    ModelTranslucentFrontMixedPlainNoFog,
     /// The backs alone of models with holes: a second pass over worn armour, whose fronts
     /// `ModelCutout` drew first.
     ModelCutoutBacks,
     ModelCutoutBacksPlain,
+    ModelCutoutBacksPlainNoFog,
     ModelCutoutBacksMixedPlain,
+    ModelCutoutBacksMixedPlainNoFog,
     ModelCutoutBacksGlint,
     ModelCutoutBacksMixedGlint,
+    /// GPU-side `PersistentPlayerPlan` pipelines reading 16-byte `PlayerPlanPart` from
+    /// binding 1 and fetching shared 48-byte limb `Affine` + 4-byte `packed_light` records
+    /// from `FrameData` (with full fog support; `limbs_base`/`lights_base` at push bytes 112..120).
+    ModelPlanSolid,
+    ModelPlanSolidMixed,
+    ModelPlanSolidGlint,
+    ModelPlanSolidMixedGlint,
+    ModelPlanCutout,
+    ModelPlanCutoutMixed,
+    ModelPlanCutoutGlint,
+    ModelPlanCutoutMixedGlint,
+    ModelPlanCutoutFaces,
+    ModelPlanCutoutFacesMixed,
+    ModelPlanTranslucent,
+    ModelPlanTranslucentUniform,
+    ModelPlanTranslucentFront,
+    ModelPlanTranslucentFrontMixed,
+    ModelPlanCutoutBacks,
+    ModelPlanCutoutBacksMixed,
+    ModelPlanCutoutBacksGlint,
+    ModelPlanCutoutBacksMixedGlint,
     /// Repeating cutout translucent (wind charge, energy swirl), unshaded emissive eyes
     /// (`RenderPipelines.EYES`: spider, enderman, phantom, copper golem, creaking), and
     /// directionally shaded translucent emissive (`RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE`:
@@ -93,13 +198,20 @@ pub enum PipelineId {
     Lightning,
     /// The text on signs, and what surrounds it where it glows.
     SignText,
+    SignTextNoFog,
     SignTextOpaque,
+    SignTextOpaqueNoFog,
     SignOutline,
+    SignOutlineNoFog,
     SignOutlineOpaque,
-    /// The names over heads: where nothing is in front of them, and seen through
-    /// everything.
+    SignOutlineOpaqueNoFog,
+    /// The names over heads: where nothing is in front of them, their background bars,
+    /// and seen through everything.
     NameTag,
     NameTagOpaque,
+    NameTagOpaqueNoFog,
+    NameTagBg,
+    NameTagBgNoFog,
     NameTagSheer,
     /// The shadows under entities, blended over the ground they lie on.
     Shadow,
@@ -140,7 +252,9 @@ pub enum PipelineId {
     /// attachment (which they neither test nor write).
     WorldGui,
     WorldGuiFlat,
+    WorldGuiFlatOpaque,
     WorldGuiUniform,
+    WorldGuiUniformOpaque,
     WorldShape,
     WorldText,
     WorldOverlay,
@@ -148,6 +262,9 @@ pub enum PipelineId {
     /// crosshair, which turns what is behind it to its opposite, and the vignette, which
     /// darkens it.
     Crosshair,
+    CrosshairUniform,
+    CameraOverlayAlpha,
+    CameraOverlayAdd,
     Vignette,
     VignetteGray,
     /// Full-screen underwater overlay (`front`): uniform NearestRepeat texture, no discard.
@@ -180,20 +297,24 @@ impl PipelineId {
     /// Pipelines needed for the window background, menus, text, overlay, and glass
     /// backdrop before a world or graphics fixture is entered. World pipelines are built
     /// on demand once a world or world fixture starts.
-    pub const STARTUP_INDICES: [usize; 7] = [
+    pub const STARTUP_INDICES: [usize; 9] = [
         PipelineId::Background as usize,
         PipelineId::Blur as usize,
         PipelineId::Gui as usize,
+        PipelineId::GuiFlat as usize,
+        PipelineId::GuiUniform as usize,
         PipelineId::Shape as usize,
         PipelineId::Text as usize,
         PipelineId::Overlay as usize,
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 99] = [
+    pub const ALL: [PipelineId; 148] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
+        PipelineId::GuiFlat,
+        PipelineId::GuiUniform,
         PipelineId::Shape,
         PipelineId::Text,
         PipelineId::Overlay,
@@ -201,7 +322,9 @@ impl PipelineId {
         PipelineId::TerrainNearestCutout,
         PipelineId::TerrainNearestTranslucent,
         PipelineId::TerrainRgss,
+        PipelineId::TerrainRgssNoFog,
         PipelineId::TerrainRgssCutout,
+        PipelineId::TerrainRgssCutoutNoFog,
         PipelineId::TerrainRgssTranslucent,
         PipelineId::TerrainRgssReference,
         PipelineId::TerrainRgssReferenceCutout,
@@ -211,30 +334,63 @@ impl PipelineId {
         PipelineId::TerrainPlainTranslucent,
         PipelineId::ModelSolid,
         PipelineId::ModelSolidPlain,
+        PipelineId::ModelSolidPlainNoFog,
         PipelineId::ModelSolidMixedPlain,
+        PipelineId::ModelSolidMixedPlainNoFog,
         PipelineId::ModelSolidGlint,
         PipelineId::ModelSolidMixedGlint,
         PipelineId::ModelCutout,
         PipelineId::ModelCutoutPlain,
+        PipelineId::ModelCutoutPlainNoFog,
         PipelineId::ModelCutoutMixedPlain,
+        PipelineId::ModelCutoutMixedPlainNoFog,
         PipelineId::ModelCutoutGlint,
         PipelineId::ModelCutoutMixedGlint,
         PipelineId::ModelCutoutFaces,
         PipelineId::ModelCutoutFacesPlain,
+        PipelineId::ModelCutoutFacesPlainNoFog,
         PipelineId::ModelCutoutFacesMixedPlain,
+        PipelineId::ModelCutoutFacesMixedPlainNoFog,
         PipelineId::ModelPattern,
         PipelineId::ModelPatternPlain,
+        PipelineId::ModelPatternPlainNoFog,
         PipelineId::ModelPatternMixedPlain,
+        PipelineId::ModelPatternMixedPlainNoFog,
         PipelineId::ModelTranslucent,
         PipelineId::ModelTranslucentPlain,
+        PipelineId::ModelTranslucentPlainNoFog,
         PipelineId::ModelTranslucentUniformPlain,
+        PipelineId::ModelTranslucentUniformPlainNoFog,
         PipelineId::ModelTranslucentFront,
         PipelineId::ModelTranslucentFrontPlain,
+        PipelineId::ModelTranslucentFrontPlainNoFog,
+        PipelineId::ModelTranslucentFrontMixedPlain,
+        PipelineId::ModelTranslucentFrontMixedPlainNoFog,
         PipelineId::ModelCutoutBacks,
         PipelineId::ModelCutoutBacksPlain,
+        PipelineId::ModelCutoutBacksPlainNoFog,
         PipelineId::ModelCutoutBacksMixedPlain,
+        PipelineId::ModelCutoutBacksMixedPlainNoFog,
         PipelineId::ModelCutoutBacksGlint,
         PipelineId::ModelCutoutBacksMixedGlint,
+        PipelineId::ModelPlanSolid,
+        PipelineId::ModelPlanSolidMixed,
+        PipelineId::ModelPlanSolidGlint,
+        PipelineId::ModelPlanSolidMixedGlint,
+        PipelineId::ModelPlanCutout,
+        PipelineId::ModelPlanCutoutMixed,
+        PipelineId::ModelPlanCutoutGlint,
+        PipelineId::ModelPlanCutoutMixedGlint,
+        PipelineId::ModelPlanCutoutFaces,
+        PipelineId::ModelPlanCutoutFacesMixed,
+        PipelineId::ModelPlanTranslucent,
+        PipelineId::ModelPlanTranslucentUniform,
+        PipelineId::ModelPlanTranslucentFront,
+        PipelineId::ModelPlanTranslucentFrontMixed,
+        PipelineId::ModelPlanCutoutBacks,
+        PipelineId::ModelPlanCutoutBacksMixed,
+        PipelineId::ModelPlanCutoutBacksGlint,
+        PipelineId::ModelPlanCutoutBacksMixedGlint,
         PipelineId::ModelRepeatTranslucent,
         PipelineId::ModelEyes,
         PipelineId::ModelEmissive,
@@ -246,11 +402,18 @@ impl PipelineId {
         PipelineId::LitQuadTranslucent,
         PipelineId::Lightning,
         PipelineId::SignText,
+        PipelineId::SignTextNoFog,
         PipelineId::SignTextOpaque,
+        PipelineId::SignTextOpaqueNoFog,
         PipelineId::SignOutline,
+        PipelineId::SignOutlineNoFog,
         PipelineId::SignOutlineOpaque,
+        PipelineId::SignOutlineOpaqueNoFog,
         PipelineId::NameTag,
         PipelineId::NameTagOpaque,
+        PipelineId::NameTagOpaqueNoFog,
+        PipelineId::NameTagBg,
+        PipelineId::NameTagBgNoFog,
         PipelineId::NameTagSheer,
         PipelineId::Shadow,
         PipelineId::Crack,
@@ -271,11 +434,16 @@ impl PipelineId {
         PipelineId::Weather,
         PipelineId::WorldGui,
         PipelineId::WorldGuiFlat,
+        PipelineId::WorldGuiFlatOpaque,
         PipelineId::WorldGuiUniform,
+        PipelineId::WorldGuiUniformOpaque,
         PipelineId::WorldShape,
         PipelineId::WorldText,
         PipelineId::WorldOverlay,
         PipelineId::Crosshair,
+        PipelineId::CrosshairUniform,
+        PipelineId::CameraOverlayAlpha,
+        PipelineId::CameraOverlayAdd,
         PipelineId::Vignette,
         PipelineId::VignetteGray,
         PipelineId::WaterOverlay,
@@ -293,10 +461,12 @@ impl PipelineId {
     ];
 
     /// The pipeline that draws the same in a pass with a depth attachment, for the
-    /// four that have one.
+    /// ones that have one.
     pub fn over_world(self) -> PipelineId {
         match self {
             PipelineId::Gui => PipelineId::WorldGui,
+            PipelineId::GuiFlat => PipelineId::WorldGuiFlat,
+            PipelineId::GuiUniform => PipelineId::WorldGuiUniform,
             PipelineId::Shape => PipelineId::WorldShape,
             PipelineId::Text => PipelineId::WorldText,
             PipelineId::Overlay => PipelineId::WorldOverlay,
@@ -317,6 +487,95 @@ impl PipelineId {
                 | PipelineId::TerrainRgssReferenceTranslucent
                 | PipelineId::TerrainPlainTranslucent
         )
+    }
+
+    /// The no-fog (`vec2 v_uv`, zero fog branch/math) twin of a plain `Model*` pipeline,
+    /// when one exists.
+    pub const fn nofog(self) -> Option<PipelineId> {
+        match self {
+            PipelineId::ModelSolidPlain => Some(PipelineId::ModelSolidPlainNoFog),
+            PipelineId::ModelSolidMixedPlain => Some(PipelineId::ModelSolidMixedPlainNoFog),
+            PipelineId::ModelCutoutPlain => Some(PipelineId::ModelCutoutPlainNoFog),
+            PipelineId::ModelCutoutMixedPlain => Some(PipelineId::ModelCutoutMixedPlainNoFog),
+            PipelineId::ModelCutoutFacesPlain => Some(PipelineId::ModelCutoutFacesPlainNoFog),
+            PipelineId::ModelCutoutFacesMixedPlain => {
+                Some(PipelineId::ModelCutoutFacesMixedPlainNoFog)
+            }
+            PipelineId::ModelPatternPlain => Some(PipelineId::ModelPatternPlainNoFog),
+            PipelineId::ModelPatternMixedPlain => Some(PipelineId::ModelPatternMixedPlainNoFog),
+            PipelineId::ModelTranslucentPlain => Some(PipelineId::ModelTranslucentPlainNoFog),
+            PipelineId::ModelTranslucentUniformPlain => {
+                Some(PipelineId::ModelTranslucentUniformPlainNoFog)
+            }
+            PipelineId::ModelTranslucentFrontPlain => {
+                Some(PipelineId::ModelTranslucentFrontPlainNoFog)
+            }
+            PipelineId::ModelTranslucentFrontMixedPlain => {
+                Some(PipelineId::ModelTranslucentFrontMixedPlainNoFog)
+            }
+            PipelineId::ModelCutoutBacksPlain => Some(PipelineId::ModelCutoutBacksPlainNoFog),
+            PipelineId::ModelCutoutBacksMixedPlain => {
+                Some(PipelineId::ModelCutoutBacksMixedPlainNoFog)
+            }
+            _ => None,
+        }
+    }
+
+    /// The GPU-side `PersistentPlayerPlan` (`PLAN_SSBO`, 16-byte binding 1, full fog) twin
+    /// of a `Model*` pipeline, when one exists.
+    pub const fn plan(self) -> Option<PipelineId> {
+        match self {
+            PipelineId::ModelSolidPlain | PipelineId::ModelSolidPlainNoFog => {
+                Some(PipelineId::ModelPlanSolid)
+            }
+            PipelineId::ModelSolidMixedPlain | PipelineId::ModelSolidMixedPlainNoFog => {
+                Some(PipelineId::ModelPlanSolidMixed)
+            }
+            PipelineId::ModelSolidGlint => Some(PipelineId::ModelPlanSolidGlint),
+            PipelineId::ModelSolidMixedGlint => Some(PipelineId::ModelPlanSolidMixedGlint),
+            PipelineId::ModelCutoutPlain | PipelineId::ModelCutoutPlainNoFog => {
+                Some(PipelineId::ModelPlanCutout)
+            }
+            PipelineId::ModelCutoutMixedPlain | PipelineId::ModelCutoutMixedPlainNoFog => {
+                Some(PipelineId::ModelPlanCutoutMixed)
+            }
+            PipelineId::ModelCutoutGlint => Some(PipelineId::ModelPlanCutoutGlint),
+            PipelineId::ModelCutoutMixedGlint => Some(PipelineId::ModelPlanCutoutMixedGlint),
+            PipelineId::ModelCutoutFacesPlain | PipelineId::ModelCutoutFacesPlainNoFog => {
+                Some(PipelineId::ModelPlanCutoutFaces)
+            }
+            PipelineId::ModelCutoutFacesMixedPlain
+            | PipelineId::ModelCutoutFacesMixedPlainNoFog => {
+                Some(PipelineId::ModelPlanCutoutFacesMixed)
+            }
+            PipelineId::ModelTranslucentPlain | PipelineId::ModelTranslucentPlainNoFog => {
+                Some(PipelineId::ModelPlanTranslucent)
+            }
+            PipelineId::ModelTranslucentUniformPlain
+            | PipelineId::ModelTranslucentUniformPlainNoFog => {
+                Some(PipelineId::ModelPlanTranslucentUniform)
+            }
+            PipelineId::ModelTranslucentFrontPlain
+            | PipelineId::ModelTranslucentFrontPlainNoFog => {
+                Some(PipelineId::ModelPlanTranslucentFront)
+            }
+            PipelineId::ModelTranslucentFrontMixedPlain
+            | PipelineId::ModelTranslucentFrontMixedPlainNoFog => {
+                Some(PipelineId::ModelPlanTranslucentFrontMixed)
+            }
+            PipelineId::ModelCutoutBacksPlain | PipelineId::ModelCutoutBacksPlainNoFog => {
+                Some(PipelineId::ModelPlanCutoutBacks)
+            }
+            PipelineId::ModelCutoutBacksMixedPlain
+            | PipelineId::ModelCutoutBacksMixedPlainNoFog => {
+                Some(PipelineId::ModelPlanCutoutBacksMixed)
+            }
+            PipelineId::ModelCutoutBacksGlint => Some(PipelineId::ModelPlanCutoutBacksGlint),
+            PipelineId::ModelCutoutBacksMixedGlint => {
+                Some(PipelineId::ModelPlanCutoutBacksMixedGlint)
+            }
+            _ => None,
+        }
     }
 
     /// A terrain pipeline's name and its two stages; `None` for the others.
@@ -346,6 +605,11 @@ impl PipelineId {
                 &shaders::TERRAIN_NEAREST_TRANSLUCENT_FRAG,
             ),
             PipelineId::TerrainRgss => ("terrain_rgss", &FULL, &shaders::TERRAIN_RGSS_FRAG),
+            PipelineId::TerrainRgssNoFog => (
+                "terrain_rgss_nofog",
+                &PLAIN,
+                &shaders::TERRAIN_RGSS_NOFOG_FRAG,
+            ),
             PipelineId::TerrainRgssTranslucent => (
                 "terrain_rgss_translucent",
                 &FULL_MERGED,
@@ -365,6 +629,11 @@ impl PipelineId {
                 "terrain_rgss_cutout",
                 &FULL,
                 &shaders::TERRAIN_RGSS_CUTOUT_FRAG,
+            ),
+            PipelineId::TerrainRgssCutoutNoFog => (
+                "terrain_rgss_cutout_nofog",
+                &PLAIN,
+                &shaders::TERRAIN_RGSS_CUTOUT_NOFOG_FRAG,
             ),
             PipelineId::TerrainRgssReference => (
                 "terrain_rgss_reference",
@@ -413,7 +682,7 @@ impl PipelineId {
             fragment: shaders::SKY_FLAT_FRAG.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend: Blend::Opaque,
-            vertex_input: Some(crate::sky::SKY_FLAT_VERTEX),
+            vertex_input: Some(SKY_FLAT_POS_VERTEX),
             depth,
             cull_back: false,
             cull_front: false,
@@ -422,8 +691,8 @@ impl PipelineId {
         // Nothing of the sky is culled: its pieces are seen from inside.
         let sky = |name, blend, depth| GraphicsDesc {
             name,
-            vertex: shaders::SKY_VERT.words(),
-            fragment: shaders::SKY_FRAG.words(),
+            vertex: shaders::SKY_TEX_VERT.words(),
+            fragment: shaders::SKY_TEX_FRAG.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend,
             vertex_input: Some(crate::sky::SKY_VERTEX),
@@ -474,6 +743,15 @@ impl PipelineId {
             vertex_input: Some(crate::block_entity::renderer::MODEL_VERTEX),
             ..model_with(name, &shaders::MODEL_VERT, fragment, blend, depth, cull_back)
         };
+        let model_plan = |name,
+                          vertex: &shaders::Spirv,
+                          fragment: &shaders::Spirv,
+                          blend,
+                          depth,
+                          cull_back| GraphicsDesc {
+            vertex_input: Some(MODEL_PLAN_VERTEX),
+            ..model_with(name, vertex, fragment, blend, depth, cull_back)
+        };
         let sign = |name, vertex: &shaders::Spirv, depth| GraphicsDesc {
             name,
             vertex: vertex.words(),
@@ -493,7 +771,7 @@ impl PipelineId {
             fragment: shaders::PARTICLE_FRAG.words(),
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             blend,
-            vertex_input: None,
+            vertex_input: Some(PARTICLE_VERTEX),
             depth: Depth::TestAndWrite,
             cull_back: false,
             cull_front: false,
@@ -548,10 +826,26 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelSolidPlainNoFog => model_with(
+                "model_solid_plain_nofog",
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_SOLID_PLAIN_NOFOG_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
             PipelineId::ModelSolidMixedPlain => model_with(
                 "model_solid_mixed_plain",
                 &shaders::MODEL_MIXED_PLAIN_VERT,
                 &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelSolidMixedPlainNoFog => model_with(
+                "model_solid_mixed_plain_nofog",
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_NOFOG_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 true,
@@ -587,10 +881,26 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 true,
             ),
+            PipelineId::ModelCutoutPlainNoFog => model_with(
+                "model_cutout_plain_nofog",
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
             PipelineId::ModelCutoutMixedPlain => model_with(
                 "model_cutout_mixed_plain",
                 &shaders::MODEL_MIXED_PLAIN_VERT,
                 &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelCutoutMixedPlainNoFog => model_with(
+                "model_cutout_mixed_plain_nofog",
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 true,
@@ -626,10 +936,26 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 false,
             ),
+            PipelineId::ModelCutoutFacesPlainNoFog => model_with(
+                "model_cutout_faces_plain_nofog",
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_VERT,
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
             PipelineId::ModelCutoutFacesMixedPlain => model_with(
                 "model_cutout_faces_mixed_plain",
                 &shaders::MODEL_FACES_PLAIN_VERT,
                 &shaders::MODEL_FACES_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelCutoutFacesMixedPlainNoFog => model_with(
+                "model_cutout_faces_mixed_plain_nofog",
+                &shaders::MODEL_FACES_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_FACES_PLAIN_NOFOG_FRAG,
                 Blend::Opaque,
                 Depth::TestAndWrite,
                 false,
@@ -644,7 +970,15 @@ impl PipelineId {
             PipelineId::ModelPatternPlain => model_with(
                 "model_pattern_plain",
                 &shaders::MODEL_PLAIN_VERT,
-                &shaders::MODEL_SOLID_PLAIN_FRAG,
+                &shaders::MODEL_PATTERN_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::Test,
+                true,
+            ),
+            PipelineId::ModelPatternPlainNoFog => model_with(
+                "model_pattern_plain_nofog",
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_PATTERN_PLAIN_NOFOG_FRAG,
                 Blend::Alpha,
                 Depth::Test,
                 true,
@@ -652,7 +986,15 @@ impl PipelineId {
             PipelineId::ModelPatternMixedPlain => model_with(
                 "model_pattern_mixed_plain",
                 &shaders::MODEL_MIXED_PLAIN_VERT,
-                &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
+                &shaders::MODEL_PATTERN_MIXED_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::Test,
+                true,
+            ),
+            PipelineId::ModelPatternMixedPlainNoFog => model_with(
+                "model_pattern_mixed_plain_nofog",
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_PATTERN_MIXED_PLAIN_NOFOG_FRAG,
                 Blend::Alpha,
                 Depth::Test,
                 true,
@@ -672,10 +1014,26 @@ impl PipelineId {
                 Depth::TestAndWrite,
                 false,
             ),
+            PipelineId::ModelTranslucentPlainNoFog => model_with(
+                "model_translucent_plain_nofog",
+                &shaders::MODEL_FACES_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_FACES_PLAIN_NOFOG_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
             PipelineId::ModelTranslucentUniformPlain => model_with(
                 "model_translucent_uniform_plain",
                 &shaders::MODEL_FACES_UNIFORM_VERT,
                 &shaders::MODEL_FACES_UNIFORM_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelTranslucentUniformPlainNoFog => model_with(
+                "model_translucent_uniform_plain_nofog",
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_VERT,
+                &shaders::MODEL_FACES_UNIFORM_NOFOG_FRAG,
                 Blend::Alpha,
                 Depth::TestAndWrite,
                 false,
@@ -691,6 +1049,30 @@ impl PipelineId {
                 "model_translucent_front_plain",
                 &shaders::MODEL_PLAIN_VERT,
                 &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelTranslucentFrontPlainNoFog => model_with(
+                "model_translucent_front_plain_nofog",
+                &shaders::MODEL_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelTranslucentFrontMixedPlain => model_with(
+                "model_translucent_front_mixed_plain",
+                &shaders::MODEL_MIXED_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelTranslucentFrontMixedPlainNoFog => model_with(
+                "model_translucent_front_mixed_plain_nofog",
+                &shaders::MODEL_MIXED_PLAIN_NOFOG_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
                 Blend::Alpha,
                 Depth::TestAndWrite,
                 true,
@@ -716,12 +1098,34 @@ impl PipelineId {
                     false,
                 )
             },
+            PipelineId::ModelCutoutBacksPlainNoFog => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_plain_nofog",
+                    &shaders::MODEL_PLAIN_BACK_NOFOG_VERT,
+                    &shaders::MODEL_CUTOUT_PLAIN_NOFOG_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
             PipelineId::ModelCutoutBacksMixedPlain => GraphicsDesc {
                 cull_front: true,
                 ..model_with(
                     "model_cutout_backs_mixed_plain",
                     &shaders::MODEL_MIXED_PLAIN_BACK_VERT,
                     &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelCutoutBacksMixedPlainNoFog => GraphicsDesc {
+                cull_front: true,
+                ..model_with(
+                    "model_cutout_backs_mixed_plain_nofog",
+                    &shaders::MODEL_MIXED_PLAIN_BACK_NOFOG_VERT,
+                    &shaders::MODEL_CUTOUT_MIXED_PLAIN_NOFOG_FRAG,
                     Blend::Opaque,
                     Depth::TestAndWrite,
                     false,
@@ -743,6 +1147,162 @@ impl PipelineId {
                 ..model_with(
                     "model_cutout_backs_mixed_glint",
                     &shaders::MODEL_MIXED_GLINT_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelPlanSolid => model_plan(
+                "model_plan_solid",
+                &shaders::MODEL_PLAN_PLAIN_VERT,
+                &shaders::MODEL_SOLID_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanSolidMixed => model_plan(
+                "model_plan_solid_mixed",
+                &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+                &shaders::MODEL_SOLID_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanSolidGlint => model_plan(
+                "model_plan_solid_glint",
+                &shaders::MODEL_PLAN_GLINT_VERT,
+                &shaders::MODEL_SOLID_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanSolidMixedGlint => model_plan(
+                "model_plan_solid_mixed_glint",
+                &shaders::MODEL_PLAN_MIXED_GLINT_VERT,
+                &shaders::MODEL_SOLID_MIXED_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutout => model_plan(
+                "model_plan_cutout",
+                &shaders::MODEL_PLAN_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutoutMixed => model_plan(
+                "model_plan_cutout_mixed",
+                &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutoutGlint => model_plan(
+                "model_plan_cutout_glint",
+                &shaders::MODEL_PLAN_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutoutMixedGlint => model_plan(
+                "model_plan_cutout_mixed_glint",
+                &shaders::MODEL_PLAN_MIXED_GLINT_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutoutFaces => model_plan(
+                "model_plan_cutout_faces",
+                &shaders::MODEL_PLAN_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelPlanCutoutFacesMixed => model_plan(
+                "model_plan_cutout_faces_mixed",
+                &shaders::MODEL_PLAN_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
+                Blend::Opaque,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelPlanTranslucent => model_plan(
+                "model_plan_translucent",
+                &shaders::MODEL_PLAN_FACES_PLAIN_VERT,
+                &shaders::MODEL_FACES_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelPlanTranslucentUniform => model_plan(
+                "model_plan_translucent_uniform",
+                &shaders::MODEL_PLAN_FACES_UNIFORM_VERT,
+                &shaders::MODEL_FACES_UNIFORM_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                false,
+            ),
+            PipelineId::ModelPlanTranslucentFront => model_plan(
+                "model_plan_translucent_front",
+                &shaders::MODEL_PLAN_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanTranslucentFrontMixed => model_plan(
+                "model_plan_translucent_front_mixed",
+                &shaders::MODEL_PLAN_MIXED_PLAIN_VERT,
+                &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                Blend::Alpha,
+                Depth::TestAndWrite,
+                true,
+            ),
+            PipelineId::ModelPlanCutoutBacks => GraphicsDesc {
+                cull_front: true,
+                ..model_plan(
+                    "model_plan_cutout_backs",
+                    &shaders::MODEL_PLAN_PLAIN_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_PLAIN_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelPlanCutoutBacksMixed => GraphicsDesc {
+                cull_front: true,
+                ..model_plan(
+                    "model_plan_cutout_backs_mixed",
+                    &shaders::MODEL_PLAN_MIXED_PLAIN_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_MIXED_PLAIN_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelPlanCutoutBacksGlint => GraphicsDesc {
+                cull_front: true,
+                ..model_plan(
+                    "model_plan_cutout_backs_glint",
+                    &shaders::MODEL_PLAN_GLINT_BACK_VERT,
+                    &shaders::MODEL_CUTOUT_GLINT_FRAG,
+                    Blend::Opaque,
+                    Depth::TestAndWrite,
+                    false,
+                )
+            },
+            PipelineId::ModelPlanCutoutBacksMixedGlint => GraphicsDesc {
+                cull_front: true,
+                ..model_plan(
+                    "model_plan_cutout_backs_mixed_glint",
+                    &shaders::MODEL_PLAN_MIXED_GLINT_BACK_VERT,
                     &shaders::MODEL_CUTOUT_MIXED_GLINT_FRAG,
                     Blend::Opaque,
                     Depth::TestAndWrite,
@@ -851,20 +1411,54 @@ impl PipelineId {
                 vertex_spec0: None,
             },
             PipelineId::SignText => sign("sign_text", &shaders::SIGN_TEXT_VERT, Depth::Decal),
+            PipelineId::SignTextNoFog => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                ..sign(
+                    "sign_text_nofog",
+                    &shaders::SIGN_TEXT_NOFOG_VERT,
+                    Depth::Decal,
+                )
+            },
             PipelineId::SignTextOpaque => GraphicsDesc {
                 blend: Blend::Opaque,
                 ..sign("sign_text_opaque", &shaders::SIGN_TEXT_VERT, Depth::Decal)
+            },
+            PipelineId::SignTextOpaqueNoFog => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                blend: Blend::Opaque,
+                ..sign(
+                    "sign_text_opaque_nofog",
+                    &shaders::SIGN_TEXT_NOFOG_VERT,
+                    Depth::Decal,
+                )
             },
             PipelineId::SignOutline => sign(
                 "sign_outline",
                 &shaders::SIGN_OUTLINE_VERT,
                 Depth::TestAndWrite,
             ),
+            PipelineId::SignOutlineNoFog => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                ..sign(
+                    "sign_outline_nofog",
+                    &shaders::SIGN_OUTLINE_NOFOG_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
             PipelineId::SignOutlineOpaque => GraphicsDesc {
                 blend: Blend::Opaque,
                 ..sign(
                     "sign_outline_opaque",
                     &shaders::SIGN_OUTLINE_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
+            PipelineId::SignOutlineOpaqueNoFog => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                blend: Blend::Opaque,
+                ..sign(
+                    "sign_outline_opaque_nofog",
+                    &shaders::SIGN_OUTLINE_NOFOG_VERT,
                     Depth::TestAndWrite,
                 )
             },
@@ -877,9 +1471,34 @@ impl PipelineId {
                     Depth::TestAndWrite,
                 )
             },
+            PipelineId::NameTagOpaqueNoFog => GraphicsDesc {
+                fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
+                blend: Blend::Opaque,
+                ..sign(
+                    "name_tag_opaque_nofog",
+                    &shaders::SIGN_TEXT_NOFOG_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
+            PipelineId::NameTagBg => GraphicsDesc {
+                fragment: shaders::NAMETAG_BG_FRAG.words(),
+                ..sign("name_tag_bg", &shaders::SIGN_TEXT_VERT, Depth::TestAndWrite)
+            },
+            PipelineId::NameTagBgNoFog => GraphicsDesc {
+                fragment: shaders::NAMETAG_BG_NOFOG_FRAG.words(),
+                ..sign(
+                    "name_tag_bg_nofog",
+                    &shaders::NAMETAG_BG_NOFOG_VERT,
+                    Depth::TestAndWrite,
+                )
+            },
             PipelineId::NameTagSheer => GraphicsDesc {
                 fragment: shaders::SIGN_TEXT_NOFOG_FRAG.words(),
-                ..sign("name_tag_sheer", &shaders::SIGN_TEXT_VERT, Depth::Ignore)
+                ..sign(
+                    "name_tag_sheer",
+                    &shaders::SIGN_TEXT_NOFOG_VERT,
+                    Depth::Ignore,
+                )
             },
             // Seen from above only, as the game's.
             PipelineId::Shadow => GraphicsDesc {
@@ -990,7 +1609,9 @@ impl PipelineId {
             PipelineId::TerrainNearest
             | PipelineId::TerrainNearestCutout
             | PipelineId::TerrainRgss
+            | PipelineId::TerrainRgssNoFog
             | PipelineId::TerrainRgssCutout
+            | PipelineId::TerrainRgssCutoutNoFog
             | PipelineId::TerrainRgssReference
             | PipelineId::TerrainRgssReferenceCutout
             | PipelineId::TerrainPlain
@@ -1000,15 +1621,15 @@ impl PipelineId {
             | PipelineId::TerrainRgssReferenceTranslucent
             | PipelineId::TerrainPlainTranslucent => unreachable!("a terrain pipeline"),
             PipelineId::WorldGui => over_world("gui_world", PipelineId::Gui),
-            PipelineId::WorldGuiFlat => GraphicsDesc {
-                vertex: shaders::GUI_FLAT_VERT.words(),
-                fragment: shaders::GUI_FLAT_FRAG.words(),
-                ..over_world("gui_world_flat", PipelineId::Gui)
+            PipelineId::WorldGuiFlat => over_world("gui_world_flat", PipelineId::GuiFlat),
+            PipelineId::WorldGuiFlatOpaque => GraphicsDesc {
+                blend: Blend::Opaque,
+                ..over_world("gui_world_flat_opaque", PipelineId::GuiFlat)
             },
-            PipelineId::WorldGuiUniform => GraphicsDesc {
-                vertex: shaders::GUI_UNIFORM_VERT.words(),
-                fragment: shaders::GUI_UNIFORM_FRAG.words(),
-                ..over_world("gui_world_uniform", PipelineId::Gui)
+            PipelineId::WorldGuiUniform => over_world("gui_world_uniform", PipelineId::GuiUniform),
+            PipelineId::WorldGuiUniformOpaque => GraphicsDesc {
+                blend: Blend::Opaque,
+                ..over_world("gui_world_uniform_opaque", PipelineId::GuiUniform)
             },
             PipelineId::WorldShape => over_world("shape_world", PipelineId::Shape),
             PipelineId::WorldText => over_world("text_world", PipelineId::Text),
@@ -1016,6 +1637,22 @@ impl PipelineId {
             PipelineId::Crosshair => GraphicsDesc {
                 blend: Blend::Invert,
                 ..over_world("crosshair", PipelineId::Gui)
+            },
+            PipelineId::CrosshairUniform => GraphicsDesc {
+                blend: Blend::Invert,
+                ..over_world("crosshair_uniform", PipelineId::GuiUniform)
+            },
+            PipelineId::CameraOverlayAlpha => GraphicsDesc {
+                vertex: shaders::GUI_OVERLAY_VERT.words(),
+                fragment: shaders::GUI_OVERLAY_FRAG.words(),
+                blend: Blend::Alpha,
+                ..over_world("camera_overlay_alpha", PipelineId::Gui)
+            },
+            PipelineId::CameraOverlayAdd => GraphicsDesc {
+                vertex: shaders::GUI_OVERLAY_VERT.words(),
+                fragment: shaders::GUI_OVERLAY_FRAG.words(),
+                blend: Blend::Add,
+                ..over_world("camera_overlay_add", PipelineId::Gui)
             },
             PipelineId::Vignette => GraphicsDesc {
                 vertex: shaders::VIGNETTE_VERT.words(),
@@ -1079,6 +1716,18 @@ impl PipelineId {
                 "gui",
                 shaders::GUI_VERT.words(),
                 shaders::GUI_FRAG.words(),
+                Blend::Alpha,
+            ),
+            PipelineId::GuiFlat => GraphicsDesc::flat(
+                "gui_flat",
+                shaders::GUI_FLAT_VERT.words(),
+                shaders::GUI_FLAT_FRAG.words(),
+                Blend::Alpha,
+            ),
+            PipelineId::GuiUniform => GraphicsDesc::flat(
+                "gui_uniform",
+                shaders::GUI_UNIFORM_VERT.words(),
+                shaders::GUI_UNIFORM_FRAG.words(),
                 Blend::Alpha,
             ),
             PipelineId::Overlay => GraphicsDesc::flat(

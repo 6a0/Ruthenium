@@ -32,8 +32,8 @@ layout(location = 1) out vec2 v_uv;
 // vertices have one alpha, nearly always opaque, so it rides on the fade (which is
 // then exactly what it would be alone) instead of taking a vector of its own.
 layout(location = 0) out vec4 v_color_fade;
-// xy: the atlas's coordinates (or continuous tile texels when TERRAIN_MERGED). z and w:
-// how far from the camera in a straight line, and sideways or in height, whichever is more.
+// xy: the atlas's coordinates (or continuous tile coordinates when TERRAIN_MERGED). z and w:
+// unclamped linear fog values (environmental, render-distance) hoisted from terrain_frag.
 layout(location = 1) out vec4 v_uv_fog;
 
 // Within this many blocks of the camera a section is all there whatever its fade; over
@@ -117,7 +117,7 @@ void main() {
     vec2 uv;
     if (merged) {
         v_sprite = (a_uv.x & 0x7FFu) | ((a_uv.y & 0x7FFu) << 11u);
-        uv = vec2(a_uv.x >> 11u, a_uv.y >> 11u) * 16.0;
+        uv = vec2(a_uv.x >> 11u, a_uv.y >> 11u);
     } else {
         v_sprite = 0xFFFFFFFFu;
         uv = vec2(a_uv) * (pc.atlas_texel * 0.125);
@@ -136,7 +136,9 @@ void main() {
     float fade = (vis >= 1.0)
         ? 1.0
         : mix(1.0, vis, clamp((spherical - FADE_FREE) * (1.0 / FADE_FREE), 0.0, 1.0));
+    float env_fog = spherical * pc.fog_environmental.x + pc.fog_environmental.y;
+    float rd_fog = cylindrical * pc.fog_render_distance.x + pc.fog_render_distance.y;
     v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
-    v_uv_fog = vec4(uv, spherical, cylindrical);
+    v_uv_fog = vec4(uv, env_fog, rd_fog);
 #endif
 }

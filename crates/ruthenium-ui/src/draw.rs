@@ -120,6 +120,29 @@ pub struct Sprites {
     texture: u32,
     map: HashMap<Id, SpriteInfo>,
     missing: SpriteInfo,
+    /// Per-sprite binary-alpha flag (`alpha in {0, 255}` across every texel), computed once
+    /// at atlas load for Wave 2 `WorldGuiUniformOpaque` routing.
+    binary: HashMap<Id, bool>,
+    missing_binary: bool,
+}
+
+fn sprite_is_binary_alpha(atlas: &Atlas, s: &ruthenium_assets::atlas::Sprite) -> bool {
+    let Some(level) = atlas.levels.first() else {
+        return false;
+    };
+    let (x0, y0) = (s.x + s.padding, s.y + s.padding);
+    if x0 + s.width > level.width || y0 + s.height > level.height {
+        return false;
+    }
+    for y in 0..s.height {
+        for x in 0..s.width {
+            let a = ruthenium_assets::image::alpha(level.get(x0 + x, y0 + y));
+            if a != 0 && a != 255 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl Sprites {
@@ -130,22 +153,43 @@ impl Sprites {
             height: s.height,
             scaling: s.gui.unwrap_or_default(),
         };
-        let map: HashMap<Id, SpriteInfo> = atlas
-            .sprites
-            .iter()
-            .map(|(id, s)| (id.clone(), info(s)))
-            .collect();
-        let missing = map[&missing_id()];
+        let mut map = HashMap::with_capacity(atlas.sprites.len());
+        let mut binary = HashMap::with_capacity(atlas.sprites.len());
+        for (id, s) in &atlas.sprites {
+            map.insert(id.clone(), info(s));
+            binary.insert(id.clone(), sprite_is_binary_alpha(atlas, s));
+        }
+        let missing_key = missing_id();
+        let missing = map[&missing_key];
+        let missing_binary = binary.get(&missing_key).copied().unwrap_or(false);
         Sprites {
             texture,
             map,
             missing,
+            binary,
+            missing_binary,
         }
     }
 
     /// A sprite, or the missing sprite as vanilla substitutes it.
     pub fn get(&self, id: &Id) -> &SpriteInfo {
         self.map.get(id).unwrap_or(&self.missing)
+    }
+
+    /// Whether every texel of sprite `id` has alpha `0` or `255` (no partial translucency).
+    pub fn is_binary_alpha(&self, id: &Id) -> bool {
+        self.binary.get(id).copied().unwrap_or(self.missing_binary)
+    }
+
+    /// Atlas UV rectangles of all sprites containing any partially-transparent texel
+    /// (`0 < alpha < 255`). A GUI atlas quad whose UV does not overlap any of these rects
+    /// is guaranteed binary-alpha.
+    pub fn non_binary_uvs(&self) -> Vec<[f32; 4]> {
+        self.map
+            .iter()
+            .filter(|(id, _)| !self.binary.get(*id).copied().unwrap_or(false))
+            .map(|(_, info)| info.uv)
+            .collect()
     }
 
     pub fn texture(&self) -> u32 {
@@ -604,6 +648,8 @@ pub(crate) mod tests {
                 scaling: GuiScaling::Stretch,
                 ..info
             },
+            binary: HashMap::new(),
+            missing_binary: false,
         }
     }
 

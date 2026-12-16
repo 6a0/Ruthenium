@@ -43,12 +43,10 @@ use crate::routes::{self, Checked, Route};
 use crate::scenes;
 use crate::server::{self, Server};
 
-const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--fullscreen] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
+const USAGE: &str = "usage: cargo xtask bench dedicated --accept-eula [--client vanilla,headless,ruthenium] [--mods <label>=<folder>] [--lunar <launcher>=<profile id>] [--player <name>] [--variant <label>[=<client options>]]... [--baseline <folder>] [--backend vulkan,opengl] [--scene idle,spin,walk,fly,dig,blocks,crowd,lobby,base] [--reps N] [--headless-reps N] [--warmup S] [--duration S] [--gpu <name>] [--java <java>] [--server-jar <server.jar>] [--bin <ruthenium>] [--data-dir <folder>] [--expect <scene>=<positions>[,<footprint>]]... [--results <folder>] [--compare <folder>] [--timeout S] [--width W] [--height H] [--any-drawable] [--fullscreen] [--screenshot] [--bare-picture] [--hand-picture] [--hud-picture] [--at <x,y,z[,yaw,pitch]>] [--setup <console command>]... [--tick <command>]... [--player-list] [--chat <text>] [--clouds <fast|fancy>[@<game time>]] [--weather-time <game time>] [--time <ticks of the day>] [--keep-worlds]";
 /// The view and simulation distance of the server and the render distance of the
 /// clients, as in the integrated-server scenes.
 const VIEW_DISTANCE: i32 = 12;
-/// Both clients join under this name, so the server holds the same player for both.
-const PLAYER: &str = game::USERNAME;
 /// The scoreboard team whose collision rule keeps mobs from pushing the player off
 /// its route.
 const TEAM: &str = "bench";
@@ -66,6 +64,11 @@ struct Options {
     headless: bool,
     /// Run Ruthenium in its window, once for each of these: a label and client options.
     windowed: bool,
+    /// The vanilla client runs with these mods too; its records are then
+    /// `<label>_<backend>-<scene>-<rep>.json`.
+    mods: Option<bench::ModSet>,
+    /// Lunar Client in place of the vanilla client, started by its own launcher.
+    lunar: Option<bench::Lunar>,
     variants: Vec<(String, Vec<String>)>,
     /// Recorded vanilla runs of the same routes to print the windowed runs next to.
     baseline: Option<PathBuf>,
@@ -132,6 +135,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         vanilla: true,
         headless: true,
         windowed: false,
+        mods: None,
+        lunar: None,
         variants: Vec::new(),
         baseline: None,
         backends: vec!["vulkan".into()],
@@ -234,6 +239,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                             options.split_whitespace().map(str::to_owned).collect(),
                         ));
                     }
+                    "--lunar" => o.lunar = Some(bench::Lunar::parse(value)?),
+                    "--player" => game::set_player(value.clone()),
+                    "--mods" => o.mods = Some(bench::ModSet::parse(value)?),
                     "--baseline" => o.baseline = Some(PathBuf::from(value)),
                     "--backend" => o.backends = list(value),
                     "--scene" => o.scenes = list(value),
@@ -450,16 +458,17 @@ fn place_player(
     built: Option<&[[i32; 3]]>,
     setup: &[String],
 ) -> Result<(), String> {
+    let player = game::player();
     let [x, y, z] = route.position;
     // With their decimal points: a whole number sideways means the block's middle.
     let teleport = format!(
-        "tp {PLAYER} {x:?} {y:?} {z:?} {} {}",
+        "tp {player} {x:?} {y:?} {z:?} {} {}",
         route.yaw, route.pitch
     );
-    server.command(&format!("team join {TEAM} {PLAYER}"), "Added")?;
+    server.command(&format!("team join {TEAM} {player}"), "Added")?;
     // (A built scene's floor is not there yet: its player waits in the air too.)
     if route.flying || built.is_some() {
-        server.command(&format!("gamemode spectator {PLAYER}"), "Spectator")?;
+        server.command(&format!("gamemode spectator {player}"), "Spectator")?;
     }
     server.command(&teleport, "Teleported")?;
     if let Some(probes) = built {
@@ -499,9 +508,9 @@ fn place_player(
     if route.survival {
         // (Nothing is answered if a setup command has done it already, as one must that
         // wants the player hurt.)
-        server.command(&format!("gamemode survival {PLAYER}"), "")?;
+        server.command(&format!("gamemode survival {player}"), "")?;
     } else {
-        server.command(&format!("gamemode creative {PLAYER}"), "Creative")?;
+        server.command(&format!("gamemode creative {player}"), "Creative")?;
     }
     Ok(())
 }
@@ -591,7 +600,7 @@ impl Trial {
                 server::tail(&self.server.log, 15)
             ));
         }
-        if !self.placed && self.server.players()?.iter().any(|p| p == PLAYER) {
+        if !self.placed && self.server.players()?.iter().any(|p| p == game::player()) {
             place_player(
                 &mut self.server,
                 &self.route,
@@ -621,7 +630,7 @@ impl Trial {
             "jvmArgs": server::JVM_ARGS,
             "viewDistance": VIEW_DISTANCE,
             "simulationDistance": VIEW_DISTANCE,
-            "player": PLAYER,
+            "player": game::player(),
             "worldCopy": self.world,
             "joinedAt": logged_in_at(&std::fs::read_to_string(&self.server.log).unwrap_or_default()),
             "controller": self.server.commands,
@@ -641,9 +650,10 @@ impl Trial {
 /// Where the server says the player was when it logged in, from the server's log
 /// (`<name>[<address>] logged in with entity id <n> at (<x>, <y>, <z>)`).
 fn logged_in_at(log: &str) -> Option<[f64; 3]> {
+    let player = game::player();
     let line = log
         .lines()
-        .find(|l| l.contains(&format!("{PLAYER}[")) && l.contains("logged in with entity id"))?;
+        .find(|l| l.contains(&format!("{player}[")) && l.contains("logged in with entity id"))?;
     let (_, at) = line.rsplit_once(" at (")?;
     let mut parts = at.trim_end().trim_end_matches(')').split(", ");
     let mut next = || parts.next()?.parse::<f64>().ok();
@@ -675,7 +685,8 @@ impl Harness<'_> {
                 "{label}: the player joined at {x} {y} {z}, not at the spawn {expected:?}"
             )),
             _ => Err(format!(
-                "{label}: the server's log has no login of {PLAYER}"
+                "{label}: the server's log has no login of {}",
+                game::player()
             )),
         }
     }
@@ -689,14 +700,18 @@ impl Harness<'_> {
         scene: &str,
         rep: u32,
     ) -> Result<(Checked, (u64, u64)), String> {
-        let label = format!("{backend}-{scene}-{rep}");
+        let label = match (&client.lunar, &client.mods) {
+            (Some(_), _) => format!("lunar_{backend}-{scene}-{rep}"),
+            (None, Some(m)) => format!("{}_{backend}-{scene}-{rep}", m.label),
+            (None, None) => format!("{backend}-{scene}-{rep}"),
+        };
         let mut trial = self.start_trial(&label, scene)?;
         let out = self.results.join(format!("{label}.json"));
         let dedicated = Some((trial.server.address(), trial.route_file.clone()));
         // Quick play adds every server it joins to the client's list; each trial's
         // server is gone afterwards.
         for list in ["servers.dat", "servers.dat_old"] {
-            let _ = std::fs::remove_file(bench::bench_dir(self.root).join("game").join(list));
+            let _ = std::fs::remove_file(bench::game_dir(self.root, client).join(list));
         }
         let mut watch = || trial.watch();
         let mut v = bench::launch(
@@ -716,13 +731,24 @@ impl Harness<'_> {
         let route = trial.route.clone();
         v["server"] = trial.finish(self)?;
         v["route"] = route.json();
+        if let Some(m) = &client.mods {
+            let names = m.jars.iter().filter_map(|p| p.file_name());
+            v["mods"] = json!({
+                "label": m.label,
+                "jars": names.map(|n| n.to_string_lossy()).collect::<Vec<_>>(),
+            });
+        }
         v["settings"] = bench::options(backend, client.render_distance, client.fullscreen)
             .into_iter()
             .map(|(k, v)| (k.to_owned(), Value::String(v)))
             .collect::<serde_json::Map<_, _>>()
             .into();
         std::fs::write(&out, v.to_string()).map_err(|e| format!("{}: {e}", out.display()))?;
-        self.check_spawn(&label, &v["server"])?;
+        // (The template's player file is the usual name's. Another player joins wherever the
+        // server puts a new one; the controller moves it to the route's start all the same.)
+        if game::player() == game::USERNAME {
+            self.check_spawn(&label, &v["server"])?;
+        }
         let checked = routes::check(&route, &v["routeRun"]).map_err(|e| format!("{label}: {e}"))?;
         let s = bench::summarize(&v);
         println!(
@@ -825,7 +851,7 @@ impl Harness<'_> {
             };
         }
         let child = command
-            .env("RUTHENIUM_OFFLINE_NAME", PLAYER)
+            .env("RUTHENIUM_OFFLINE_NAME", game::player())
             .current_dir(self.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -1001,7 +1027,7 @@ impl Harness<'_> {
             }
         }
         let child = command
-            .env("RUTHENIUM_OFFLINE_NAME", PLAYER)
+            .env("RUTHENIUM_OFFLINE_NAME", game::player())
             .current_dir(self.root)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
@@ -1237,6 +1263,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         render_distance: VIEW_DISTANCE as u32,
         gpu: o.gpu,
         fullscreen: o.fullscreen,
+        mods: o.mods.clone(),
+        lunar: o.lunar.clone(),
     };
     let server_jar = server::find_jar(root, o.server_jar.as_deref())?;
     let (game, jar) = if o.vanilla {

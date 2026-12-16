@@ -25,7 +25,9 @@ layout(location = 3) in float v_cylindrical;
 layout(location = 0) out vec4 o_color;
 
 void main() {
-    vec4 color = sample_texture_uniform(pc.texture_index, SAMPLER_NEAREST_REPEAT, v_uv) * v_color;
+    vec4 color = textureLod(
+        sampler2D(u_textures[pc.texture_index], u_samplers[SAMPLER_NEAREST_REPEAT]),
+        v_uv, 0.0) * v_color;
     if (color.a < 0.1) {
         discard;
     }

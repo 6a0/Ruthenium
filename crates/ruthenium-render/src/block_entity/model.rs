@@ -535,6 +535,9 @@ pub struct ModelSet {
     direct_player_parts: [Vec<DirectPlayerPart>; 2],
     /// `[wide, slim]`: rest positions of `[right_arm, left_arm]` in sixteenths of a block.
     player_arm_rest: [[[f32; 3]; 2]; 2],
+    /// `[wide, slim]`: rest positions of `[head(1), body(2), right_leg(5), left_leg(6)]` in
+    /// sixteenths of a block when all four have identity rest scale and zero rest rotation.
+    player_non_arm_rest: [Option<[[f32; 3]; 4]>; 2],
     /// `[wide, slim][piece 0..4]`: precomputed flat list of drawn armour parts when `armour_matches_player`.
     direct_armour_parts: [[Vec<DirectArmourPart>; 4]; 2],
     /// `[standing, wall]`: precomputed `(first_quad, quads, pivot_blocks)` for the single
@@ -542,8 +545,9 @@ pub struct ModelSet {
     /// direct root child with identity rest scale and zero Y/Z rotation.
     direct_banner_flag: [Option<(u32, u32, [f32; 3])>; 2],
     /// Pre-baked single-draw merged resting meshes `(first_quad, quads)` for multi-part
-    /// rigid block entities: `[Chest, ChestLeft, ChestRight, Shulker, StandingBanner, WallBanner]`.
-    merged_resting: [Option<(u32, u32)>; 6],
+    /// rigid block entities and held items: `[Chest, ChestLeft, ChestRight, Shulker,
+    /// StandingBanner, WallBanner, Shield, Trident]`.
+    merged_resting: [Option<(u32, u32)>; 8],
 }
 
 impl ModelSet {
@@ -569,12 +573,13 @@ impl ModelSet {
             player_overlays_direct: [false; 2],
             direct_player_parts: [Vec::new(), Vec::new()],
             player_arm_rest: [[[0.0; 3]; 2]; 2],
+            player_non_arm_rest: [None, None],
             direct_armour_parts: [
                 [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
                 [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             ],
             direct_banner_flag: [None, None],
-            merged_resting: [None; 6],
+            merged_resting: [None; 8],
         };
         for model in Model::ALL {
             let made = model.made();
@@ -611,13 +616,15 @@ impl ModelSet {
     /// their resting pose (`Chest` 3->1, `Shulker` 2->1, `StandingBanner` 2->1) so static
     /// block-entity scenes cut instance counts and draw calls by 50–65%.
     fn bake_merged_resting(&mut self) {
-        const RESTING: [(Model, Pose); 6] = [
+        const RESTING: [(Model, Pose); 8] = [
             (Model::Chest, Pose::Rest),
             (Model::ChestLeft, Pose::Rest),
             (Model::ChestRight, Pose::Rest),
             (Model::Shulker, Pose::Shulker(0.0)),
             (Model::StandingBanner, Pose::Rest),
             (Model::WallBanner, Pose::Rest),
+            (Model::Shield, Pose::Rest),
+            (Model::Trident, Pose::Rest),
         ];
         let mut draws = Vec::new();
         for (slot, (model, pose)) in RESTING.into_iter().enumerate() {
@@ -663,7 +670,7 @@ impl ModelSet {
         }
     }
 
-    /// Pre-baked single-draw `(first_quad, quads)` for a rigid resting block entity model.
+    /// Pre-baked single-draw `(first_quad, quads)` for a rigid resting block entity or item model.
     #[inline]
     pub fn merged_resting(&self, model: Model) -> Option<(u32, u32)> {
         let slot = match model {
@@ -673,6 +680,8 @@ impl ModelSet {
             Model::Shulker => 3,
             Model::StandingBanner => 4,
             Model::WallBanner => 5,
+            Model::Shield => 6,
+            Model::Trident => 7,
             _ => return None,
         };
         self.merged_resting[slot]
@@ -767,6 +776,18 @@ impl ModelSet {
                     player_limbs[3].expect("right_arm checked").0,
                     player_limbs[4].expect("left_arm checked").0,
                 ];
+                let non_arm_ok = [1usize, 2, 5, 6].into_iter().all(|l| {
+                    player_limbs[l]
+                        .is_some_and(|(_, rot, sc)| rot == [0.0; 3] && sc == [1.0; 3])
+                });
+                if non_arm_ok {
+                    self.player_non_arm_rest[v] = Some([
+                        player_limbs[1].expect("head checked").0,
+                        player_limbs[2].expect("body checked").0,
+                        player_limbs[5].expect("right_leg checked").0,
+                        player_limbs[6].expect("left_leg checked").0,
+                    ]);
+                }
             }
             let mut armour_ok = true;
             for piece in 0..4u8 {
@@ -925,26 +946,131 @@ impl ModelSet {
         self.player_arm_rest[usize::from(slim)]
     }
 
+    /// Closed-form standing/walking/turning player pose computation without constructing
+    /// `Anim`/`Limbs` or traversing `self.models[Player]`: returns
+    /// `(local_stand, [head, body, right_leg, left_leg], [r_arm_x, l_arm_x])`.
+    /// Matches `Figure::build_standing_unbobbed` + `pose_player_non_arm_limbs` bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn pose_standing_direct(
+        &self,
+        slim: bool,
+        crouching: bool,
+        arm_is_item: u8,
+        scale: f32,
+        body: f32,
+        y_rot: f32,
+        x_rot: f32,
+        walk_pos: f32,
+        walk_speed: f32,
+        (leg_s, leg_c): (f32, f32),
+    ) -> Option<(Affine, [Affine; 4], [f32; 2])> {
+        let rest = self.player_non_arm_rest[usize::from(slim)]?;
+        const DEGREE: f32 = std::f32::consts::PI / 180.0;
+        let k = scale * 0.9375;
+        let (s, c) = ((180.0 - body) * DEGREE).sin_cos();
+        let y0 = if crouching { scale * -2.0 / 16.0 } else { 0.0 } + k * 1.501;
+        let local_stand = Affine([
+            [-k * c, 0.0, k * s, 0.0],
+            [0.0, -k, 0.0, y0],
+            [k * s, 0.0, k * c, 0.0],
+        ]);
+        let stride = walk_pos * 0.6662;
+        let c0 = ruthenium_javamath::mth::cos(f64::from(stride));
+        let c1 = ruthenium_javamath::mth::cos(f64::from(stride + std::f32::consts::PI));
+        let r_leg_x = c0 * 1.4 * walk_speed;
+        let l_leg_x = c1 * 1.4 * walk_speed;
+        let mut r_arm_x = c1 * 2.0 * walk_speed * 0.5;
+        let mut l_arm_x = c0 * 2.0 * walk_speed * 0.5;
+        if (arm_is_item & 1) != 0 {
+            r_arm_x = r_arm_x * 0.5 - 0.314_159_27;
+        }
+        if (arm_is_item & 2) != 0 {
+            l_arm_x = l_arm_x * 0.5 - 0.314_159_27;
+        }
+        if crouching {
+            r_arm_x += 0.4;
+            l_arm_x += 0.4;
+        }
+        let head_pos = [
+            rest[0][0],
+            rest[0][1] + if crouching { 4.2 } else { 0.0 },
+            rest[0][2],
+        ];
+        let mut head = if head_pos != [0.0; 3] {
+            local_stand.translate(head_pos.map(|v| v / 16.0))
+        } else {
+            local_stand
+        };
+        if y_rot != 0.0 {
+            head = head.rotate_y(y_rot * DEGREE);
+        }
+        if x_rot != 0.0 {
+            head = head.rotate_x(x_rot * DEGREE);
+        }
+        let body_pos = [
+            rest[1][0],
+            rest[1][1] + if crouching { 3.2 } else { 0.0 },
+            rest[1][2],
+        ];
+        let mut torso = if body_pos != [0.0; 3] {
+            local_stand.translate(body_pos.map(|v| v / 16.0))
+        } else {
+            local_stand
+        };
+        if crouching {
+            torso = torso.rotate_x(0.5);
+        }
+        let leg_add_z = if crouching { 4.0 } else { 0.0 };
+        let rleg_pos = [rest[2][0], rest[2][1], rest[2][2] + leg_add_z];
+        let mut rleg = if rleg_pos != [0.0; 3] {
+            local_stand.translate(rleg_pos.map(|v| v / 16.0))
+        } else {
+            local_stand
+        }
+        .rotate_z_sc(leg_s, leg_c)
+        .rotate_y_sc(leg_s, leg_c);
+        if r_leg_x != 0.0 {
+            rleg = rleg.rotate_x(r_leg_x);
+        }
+        let lleg_pos = [rest[3][0], rest[3][1], rest[3][2] + leg_add_z];
+        let mut lleg = if lleg_pos != [0.0; 3] {
+            local_stand.translate(lleg_pos.map(|v| v / 16.0))
+        } else {
+            local_stand
+        }
+        .rotate_z_sc(-leg_s, leg_c)
+        .rotate_y_sc(-leg_s, leg_c);
+        if l_leg_x != 0.0 {
+            lleg = lleg.rotate_x(l_leg_x);
+        }
+        Some((local_stand, [head, torso, rleg, lleg], [r_arm_x, l_arm_x]))
+    }
+
     #[inline]
     pub fn direct_armour_parts(&self, slim: bool, piece: usize) -> &[DirectArmourPart] {
         &self.direct_armour_parts[usize::from(slim)][piece]
     }
 
     /// Computes `[head(1), body(2), right_leg(5), left_leg(6)]` in entity-local space
-    /// relative to `local_stand` for a direct humanoid player model.
+    /// relative to `local_stand` for a direct humanoid player model, plus pre-`rotate_x`
+    /// leg bases `[right_leg, left_leg]` when both legs have unit scale & identity `then`
+    /// (enabling O(1) walking leg updates without re-traversing the player model).
     pub fn pose_player_non_arm_limbs(
         &self,
         slim: bool,
         local_stand: Affine,
         (leg_s, leg_c): (f32, f32),
         mut place_limb: impl FnMut(u8, &mut Moved),
-    ) -> [Affine; 4] {
+    ) -> ([Affine; 4], Option<[Affine; 2]>) {
         let model = if slim {
             Model::PlayerSlim
         } else {
             Model::Player
         };
         let mut out = [Affine::IDENTITY; 4];
+        let mut leg_bases = [Affine::IDENTITY; 2];
+        let mut leg_base_mask = 0u8;
         for part in &self.models[model.index()] {
             if part.over {
                 continue;
@@ -981,6 +1107,10 @@ impl ModelSet {
                 } else if ry != 0.0 {
                     t = t.rotate_y(ry);
                 }
+                if slot >= 2 {
+                    leg_bases[slot - 2] = t;
+                    leg_base_mask |= 1 << (slot - 2);
+                }
                 if rx != 0.0 {
                     t = t.rotate_x(rx);
                 }
@@ -989,7 +1119,7 @@ impl ModelSet {
                 out[slot] = moved.on(local_stand);
             }
         }
-        out
+        (out, (leg_base_mask == 0b11).then_some(leg_bases))
     }
 
     /// Whether a layer with `name` (`minecraft:zombie#main`) is present in this set.

@@ -15,12 +15,15 @@
 //! one draw mixes them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ruthenium_assets::model::ParticleSprite;
 use ruthenium_assets::particle::{ParticleSprites, PieceSheet};
 use ruthenium_data::v26_3::registries::Block;
-use ruthenium_gpu::{FrameData, Pass, TextureDesc, TextureId, TextureTable, UploadRing};
-use ruthenium_shaders::interface::PARTICLE;
+use ruthenium_gpu::{
+    DynamicBuffer, FrameData, Gpu, MAX_FRAMES_IN_FLIGHT, Pass, TextureDesc, TextureId,
+    TextureTable, UploadRing, vk,
+};
 use ruthenium_sim::particle::{Facing, ParticleRecord, ParticleSnapshot, Sprite};
 use ruthenium_sim::scene::{Frame, Scene};
 
@@ -29,8 +32,8 @@ use crate::pipelines::PipelineId;
 use crate::terrain::table::{BlockTable, Tint};
 use crate::terrain::tint::{BiomeColour, BiomeTints, TintScratch};
 
-/// Bytes of a PARTICLE record.
-const RECORD_BYTES: usize = PARTICLE.words() as usize * 4;
+/// Bytes of a per-instance particle vertex (`PARTICLE_VERTEX` stride in `pipelines.rs`).
+const RECORD_BYTES: usize = 104;
 
 /// Biome colours kept for the blocks whose pieces fly: more than a fight breaks.
 const MAX_TINTS: usize = 4096;
@@ -64,7 +67,76 @@ pub(crate) struct ParticleCamera {
 type OpaqueBucket = (u32, bool, Vec<(f32, [u8; RECORD_BYTES])>);
 
 #[derive(Debug)]
+struct ParticleBufSlot {
+    buf: DynamicBuffer,
+    /// Snapshot identity (`ParticleRenderer::built`) currently resident in `buf`.
+    built: Option<(usize, u64, u64)>,
+    opaque_count: u32,
+    translucent_count: u32,
+    underused_frames: u16,
+}
+
+/// 2-slot persistent per-instance particle vertex buffer keyed by `FrameData::slot()`.
+/// Eliminates per-frame `FrameData` copies by uploading `opaque` + `translucent` instances
+/// once per tick snapshot per frame-in-flight slot.
+#[derive(Debug, Default)]
+struct CachedParticleBuf {
+    slots: [Option<ParticleBufSlot>; MAX_FRAMES_IN_FLIGHT],
+}
+
+impl CachedParticleBuf {
+    fn invalidate(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.built = None;
+            slot.opaque_count = 0;
+            slot.translucent_count = 0;
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        slot_idx: usize,
+        needed_bytes: u64,
+        allow_shrink: bool,
+    ) -> Option<&mut ParticleBufSlot> {
+        let slot = &mut self.slots[slot_idx];
+        let mut shrink = false;
+        if allow_shrink && let Some(s) = slot.as_mut() {
+            if s.buf.capacity() > (64 << 10) && needed_bytes <= s.buf.capacity() / 4 {
+                s.underused_frames = s.underused_frames.saturating_add(1);
+                if s.underused_frames >= 240 {
+                    shrink = true;
+                }
+            } else {
+                s.underused_frames = 0;
+            }
+        }
+        let needs_alloc = shrink || slot.as_ref().is_none_or(|s| s.buf.capacity() < needed_bytes);
+        if needs_alloc {
+            let cap = needed_bytes.next_power_of_two().max(16 << 10);
+            let buf = DynamicBuffer::new(
+                Arc::clone(gpu),
+                cap,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )
+            .ok()?;
+            *slot = Some(ParticleBufSlot {
+                buf,
+                built: None,
+                opaque_count: 0,
+                translucent_count: 0,
+                underused_frames: 0,
+            });
+        }
+        slot.as_mut()
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ParticleRenderer {
+    /// Device handle used to allocate per-slot persistent particle vertex buffers.
+    gpu: Option<Arc<Gpu>>,
     /// The particle atlas.
     sheet: TextureId,
     /// By particle type: its pictures in the atlas.
@@ -86,6 +158,8 @@ pub(crate) struct ParticleRenderer {
     /// Contiguous `(texture_id, first_record, count)` runs in `translucent` preserving exact
     /// snapshot draw order.
     translucent_runs: Vec<(u32, u32, u32)>,
+    /// Persistent 2-slot vertex buffers holding `[opaque, translucent]` per-instance data.
+    gpu_buf: CachedParticleBuf,
     /// Scratch buckets `(texture_id, solid, records)` used when grouping opaque records during
     /// `prepare`. Each entry stores `(dist_sq, record_bytes)` so dense solid buckets can
     /// sort front-to-back for Early-Z culling.
@@ -117,9 +191,14 @@ pub(crate) fn sheet_texture(
 }
 
 impl ParticleRenderer {
-    /// Takes the sprites and their sheet's texture ([`sheet_texture`]).
-    pub(crate) fn new(sheet: TextureId, sprites: ParticleSprites) -> ParticleRenderer {
+    /// Takes the device handle, the sprites, and their sheet's texture ([`sheet_texture`]).
+    pub(crate) fn new(
+        gpu: &Arc<Gpu>,
+        sheet: TextureId,
+        sprites: ParticleSprites,
+    ) -> ParticleRenderer {
         ParticleRenderer {
+            gpu: Some(Arc::clone(gpu)),
             sheet,
             sets: sprites.sets,
             items: sprites.items,
@@ -130,6 +209,7 @@ impl ParticleRenderer {
             opaque_runs: Vec::new(),
             translucent: Vec::new(),
             translucent_runs: Vec::new(),
+            gpu_buf: CachedParticleBuf::default(),
             opaque_buckets: Vec::new(),
             max_opaque_dist: 0.0,
             max_translucent_dist: 0.0,
@@ -169,6 +249,11 @@ impl ParticleRenderer {
         self.stats
     }
 
+    /// Whether there are any opaque or translucent particles prepared to draw this frame.
+    pub fn has_any(&self) -> bool {
+        self.on && (!self.opaque.is_empty() || !self.translucent.is_empty())
+    }
+
     /// Bitmask of animated block-atlas sprite indices referenced by current particles.
     pub fn active_block_animated(&self) -> u128 {
         self.active_block_animated
@@ -183,6 +268,7 @@ impl ParticleRenderer {
         self.opaque_runs.clear();
         self.translucent.clear();
         self.translucent_runs.clear();
+        self.gpu_buf.invalidate();
         self.active_block_animated = 0;
     }
 
@@ -484,21 +570,40 @@ impl ParticleRenderer {
         if list.is_empty() || !self.on || !textures.is_ready(self.sheet) {
             return;
         }
-        // As many as the frame's data still has room for: the rest is left out.
-        let wanted = list.len() / RECORD_BYTES;
-        let room = frame_data.capacity().saturating_sub(frame_data.used()) as usize / RECORD_BYTES;
-        let count = wanted.min(room.saturating_sub(1));
-        self.stats.left_out += (wanted - count) as u32;
-        if count == 0 {
-            return;
-        }
-        let Some((first, bytes)) = frame_data.alloc(count as u32 * PARTICLE.words(), 4) else {
-            self.stats.left_out += count as u32;
+        let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
-        bytes.copy_from_slice(&list[..count * RECORD_BYTES]);
-        self.stats.drawn += count as u32;
-        let count_u32 = count as u32;
+        let opaque_len = self.opaque.len();
+        let total_bytes = opaque_len + self.translucent.len();
+        // Only allow idle buffer shrinking on the first particle draw of this frame so a
+        // buffer bound in the opaque pass is never destroyed before the translucent pass.
+        let allow_shrink = !translucent || opaque_len == 0;
+        let Some(slot) = self
+            .gpu_buf
+            .ensure(gpu, frame_data.slot(), total_bytes as u64, allow_shrink)
+        else {
+            self.stats.left_out += (list.len() / RECORD_BYTES) as u32;
+            return;
+        };
+        if slot.built != self.built || self.built.is_none() {
+            let dst = slot.buf.as_mut_slice(total_bytes);
+            dst[..opaque_len].copy_from_slice(&self.opaque);
+            dst[opaque_len..].copy_from_slice(&self.translucent);
+            slot.built = self.built;
+            slot.opaque_count = (opaque_len / RECORD_BYTES) as u32;
+            slot.translucent_count = (self.translucent.len() / RECORD_BYTES) as u32;
+        }
+        let buf_raw = slot.buf.raw();
+        let opaque_count = slot.opaque_count;
+        let count_u32 = if translucent {
+            slot.translucent_count
+        } else {
+            opaque_count
+        };
+        if count_u32 == 0 {
+            return;
+        }
+        self.stats.drawn += count_u32;
         let max_dist = if translucent {
             self.max_translucent_dist
         } else {
@@ -511,9 +616,13 @@ impl ParticleRenderer {
         } else {
             fog
         };
-        let mut push = particle_push(records, first, draw_fog, camera, self.origin, 0);
-        // SAFETY: shared quad index buffer has >= 6 u16 indices (`0,1,2,2,3,0`).
-        unsafe { pass.bind_index_buffer(indices.0, indices.1) };
+        let mut push = particle_push(records, 0, draw_fog, camera, self.origin, 0);
+        // SAFETY: `buf_raw` holds `[opaque, translucent]` 104-byte per-instance records for
+        // this frame-in-flight slot, and the shared quad index buffer has >= 6 u16 indices.
+        unsafe {
+            pass.bind_vertex_buffer(buf_raw, 0);
+            pass.bind_index_buffer(indices.0, indices.1);
+        }
         if translucent {
             let pipeline = PipelineId::ParticleTranslucent.index();
             for &(tex, run_start, run_count) in &self.translucent_runs {
@@ -521,13 +630,19 @@ impl ParticleRenderer {
                     break;
                 }
                 let draw_count = run_count.min(count_u32 - run_start);
-                let run_first = first + run_start * PARTICLE.words();
-                push[8..12].copy_from_slice(&run_first.to_ne_bytes());
                 push[92..96].copy_from_slice(&tex.to_ne_bytes());
-                // SAFETY: the records were written just above; every record in this run uses
-                // `tex`, which arrived before being added to `runs`.
+                // SAFETY: `buf_raw` holds all opaque + translucent instances; every instance in
+                // this run uses `tex`, which arrived before being added to `runs`.
                 unsafe {
-                    pass.draw_indexed_instances(pipeline, &push, 6, 0, 0, 0, draw_count);
+                    pass.draw_indexed_instances(
+                        pipeline,
+                        &push,
+                        6,
+                        0,
+                        0,
+                        opaque_count + run_start,
+                        draw_count,
+                    );
                 };
             }
         } else {
@@ -536,18 +651,16 @@ impl ParticleRenderer {
                     break;
                 }
                 let draw_count = run_count.min(count_u32 - run_start);
-                let run_first = first + run_start * PARTICLE.words();
-                push[8..12].copy_from_slice(&run_first.to_ne_bytes());
                 push[92..96].copy_from_slice(&tex.to_ne_bytes());
                 let pipeline = if solid {
                     PipelineId::ParticleSolid.index()
                 } else {
                     PipelineId::ParticleOpaque.index()
                 };
-                // SAFETY: the records were written just above; every record in this run uses
+                // SAFETY: `buf_raw` holds all opaque instances; every instance in this run uses
                 // `tex`, which arrived before being added to `runs`.
                 unsafe {
-                    pass.draw_indexed_instances(pipeline, &push, 6, 0, 0, 0, draw_count);
+                    pass.draw_indexed_instances(pipeline, &push, 6, 0, 0, run_start, draw_count);
                 };
             }
         }
@@ -579,7 +692,7 @@ fn piece_uv([u0, v0, u1, v1]: [f32; 4], [uo, vo]: [f32; 2]) -> [f32; 4] {
     ]
 }
 
-/// Writes one PARTICLE record.
+/// Writes one 104-byte per-instance particle vertex (`PARTICLE_VERTEX`).
 fn write_record(out: &mut [u8; RECORD_BYTES], r: &ParticleRecord, look: &Look, origin: [i32; 3]) {
     let from_origin = |p: [f64; 3]| [0, 1, 2].map(|i| (p[i] - f64::from(origin[i])) as f32);
     let (old, position) = (from_origin(r.old), from_origin(r.position));
@@ -592,39 +705,46 @@ fn write_record(out: &mut [u8; RECORD_BYTES], r: &ParticleRecord, look: &Look, o
         (packed & 0xFF00_FF00) | (packed >> 16 & 0xFF) | (packed & 0xFF) << 16
     };
     let (facing, turn, turn_end) = match r.facing {
-        Facing::Camera { roll } => (0, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
-        Facing::Upright { roll } => (1, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
-        Facing::Fixed { rotation } => (2, rotation[0], rotation[1]),
+        Facing::Camera { roll } => (0u32, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
+        Facing::Upright { roll } => (1u32, [roll[0], 0.0, 0.0, 0.0], [roll[1], 0.0, 0.0, 0.0]),
+        Facing::Fixed { rotation } => (2u32, rotation[0], rotation[1]),
     };
+    let pack_light = |l: u32| (l & 0xFF) | (((l >> 16) & 0xFF) << 8);
+    let packed_lights = pack_light(r.light) | (pack_light(r.light_end) << 16);
     let words = [
+        // loc 0 (offset 0): old_size = [old.x, old.y, old.z, size]
         old[0].to_bits(),
         old[1].to_bits(),
         old[2].to_bits(),
         r.size.to_bits(),
+        // loc 1 (offset 16): pos_size_end = [pos.x, pos.y, pos.z, size_end]
         position[0].to_bits(),
         position[1].to_bits(),
         position[2].to_bits(),
-        age.to_bits(),
+        r.size_end.to_bits(),
+        // loc 2 (offset 32): uv = [u0, v0, u1, v1]
         look.uv[0].to_bits(),
         look.uv[1].to_bits(),
         look.uv[2].to_bits(),
         look.uv[3].to_bits(),
+        // loc 3 (offset 48): col_light_facing = [colour, colour_end, packed_lights, facing & 3]
         colour(look.colour),
-        r.light,
-        lifetime.to_bits(),
-        look.texture.index(),
-        r.size_end.to_bits(),
         colour(look.colour_end),
-        r.light_end,
-        facing,
+        packed_lights,
+        facing & 3,
+        // loc 4 (offset 64): turn
         turn[0].to_bits(),
         turn[1].to_bits(),
         turn[2].to_bits(),
         turn[3].to_bits(),
+        // loc 5 (offset 80): turn_end
         turn_end[0].to_bits(),
         turn_end[1].to_bits(),
         turn_end[2].to_bits(),
         turn_end[3].to_bits(),
+        // loc 6 (offset 96): grow = [age, lifetime]
+        age.to_bits(),
+        lifetime.to_bits(),
     ];
     let (out, _) = out.as_chunks_mut::<4>();
     for (w, o) in words.iter().zip(out) {
@@ -696,9 +816,8 @@ mod tests {
         }
     }
 
-    fn word(bytes: &[u8], field: &str) -> u32 {
-        let at = PARTICLE.offset(field) as usize * 4;
-        u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+    fn word_at(bytes: &[u8], byte_offset: usize) -> u32 {
+        u32::from_ne_bytes(bytes[byte_offset..byte_offset + 4].try_into().unwrap())
     }
 
     #[test]
@@ -713,33 +832,43 @@ mod tests {
         };
         let mut out = [0u8; RECORD_BYTES];
         write_record(&mut out, &record(), &look, [10, 64, -4]);
-        assert_eq!(RECORD_BYTES, 112);
-        assert_eq!(f32::from_bits(word(&out, "size_end")), 0.25);
-        assert_eq!(word(&out, "colour_end"), 0xFFFF_0000);
-        assert_eq!(word(&out, "light_end"), 200 | 16 << 16);
-        assert_eq!(word(&out, "facing"), 2);
-        assert_eq!(f32::from_bits(word(&out[4..], "turn")), 0.5);
-        assert_eq!(f32::from_bits(word(&out[12..], "turn")), 0.75);
-        assert_eq!(f32::from_bits(word(&out, "turn_end")), 1.0);
-        assert_eq!(f32::from_bits(word(&out, "old")), 0.25);
-        assert_eq!(f32::from_bits(word(&out, "size")), 0.15);
-        assert_eq!(f32::from_bits(word(&out, "position")), 0.5);
-        assert_eq!(f32::from_bits(word(&out[8..], "position")), 1.0);
-        assert_eq!(f32::from_bits(word(&out, "age")), 3.0);
-        assert_eq!(f32::from_bits(word(&out, "lifetime")), 12.0);
-        assert_eq!(f32::from_bits(word(&out, "uv")), 0.25);
+        assert_eq!(RECORD_BYTES, 104);
+        assert_eq!(RECORD_BYTES as u32, crate::pipelines::PARTICLE_VERTEX.stride);
+        // loc 0 (0..16): old_size
+        assert_eq!(f32::from_bits(word_at(&out, 0)), 0.25);
+        assert_eq!(f32::from_bits(word_at(&out, 12)), 0.15);
+        // loc 1 (16..32): pos_size_end
+        assert_eq!(f32::from_bits(word_at(&out, 16)), 0.5);
+        assert_eq!(f32::from_bits(word_at(&out, 24)), 1.0);
+        assert_eq!(f32::from_bits(word_at(&out, 28)), 0.25);
+        // loc 2 (32..48): uv
+        assert_eq!(f32::from_bits(word_at(&out, 32)), 0.25);
+        assert_eq!(f32::from_bits(word_at(&out, 44)), 1.0);
+        // loc 3 (48..64): col_light_facing
         // Red in the low byte: 255, 153, 0, and half alpha rounded down.
-        assert_eq!(word(&out, "colour"), 0x7F00_99FF);
-        // Block light in the low half, sky light in the high one, in sixteenths.
-        assert_eq!(word(&out, "light"), 112 | 240 << 16);
-        assert_eq!(word(&out, "texture"), TextureId::MISSING.index());
+        assert_eq!(word_at(&out, 48), 0x7F00_99FF);
+        assert_eq!(word_at(&out, 52), 0xFFFF_0000);
+        // packed_lights: (block=112) | (sky=240 << 8) | (block_end=200 << 16) | (sky_end=16 << 24)
+        assert_eq!(
+            word_at(&out, 56),
+            112 | (240 << 8) | (200 << 16) | (16 << 24)
+        );
+        assert_eq!(word_at(&out, 60), 2);
+        // loc 4 (64..80): turn
+        assert_eq!(f32::from_bits(word_at(&out, 68)), 0.5);
+        assert_eq!(f32::from_bits(word_at(&out, 76)), 0.75);
+        // loc 5 (80..96): turn_end
+        assert_eq!(f32::from_bits(word_at(&out, 80)), 1.0);
+        // loc 6 (96..104): grow = [age, lifetime]
+        assert_eq!(f32::from_bits(word_at(&out, 96)), 3.0);
+        assert_eq!(f32::from_bits(word_at(&out, 100)), 12.0);
         // One that does not grow has no lifetime.
         let still = ParticleRecord {
             grow: None,
             ..record()
         };
         write_record(&mut out, &still, &look, [0; 3]);
-        assert_eq!(f32::from_bits(word(&out, "lifetime")), 0.0);
+        assert_eq!(f32::from_bits(word_at(&out, 100)), 0.0);
     }
 
     #[test]
@@ -791,6 +920,7 @@ mod tests {
             item_atlas: None,
         };
         let mut renderer = ParticleRenderer {
+            gpu: None,
             sheet: TextureId::MISSING,
             sets: Vec::new(),
             items: Vec::new(),
@@ -801,6 +931,7 @@ mod tests {
             opaque_runs: Vec::new(),
             translucent: Vec::new(),
             translucent_runs: Vec::new(),
+            gpu_buf: CachedParticleBuf::default(),
             opaque_buckets: Vec::new(),
             max_opaque_dist: 0.0,
             max_translucent_dist: 0.0,

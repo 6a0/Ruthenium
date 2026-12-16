@@ -17,10 +17,16 @@ layout(push_constant) uniform Push {
 } pc;
 
 layout(location = 0) flat in vec4 v_color;
+#ifdef MODEL_NOFOG
+layout(location = 1) in vec2 v_uv;
+#define MODEL_UV v_uv
+#else
 layout(location = 1) in vec3 v_uv_fog;
+#define MODEL_UV v_uv_fog.xy
+#endif
 #if defined(HAS_GLINT) && defined(MIXED_TEX)
-layout(location = 2) in vec3 v_glint;
-layout(location = 3) flat in uint v_picture;
+layout(location = 2) in vec2 v_glint_uv;
+layout(location = 3) flat in uvec2 v_picture_glint;
 #elif defined(HAS_GLINT)
 layout(location = 2) in vec3 v_glint;
 #elif defined(PER_FACE) && defined(MIXED_TEX)
@@ -35,19 +41,27 @@ layout(location = 0) out vec4 o_color;
 void main() {
 #if defined(PER_FACE) && defined(MIXED_TEX)
     vec4 color = textureLod(
-        sampler2D(u_textures[nonuniformEXT(uint(v_shades_picture.z))], u_samplers[SAMPLER_NEAREST_CLAMP]),
-        v_uv_fog.xy, 0.0);
+        sampler2D(u_textures[nonuniformEXT(floatBitsToUint(v_shades_picture.z))], u_samplers[SAMPLER_NEAREST_CLAMP]),
+        MODEL_UV, 0.0);
+#elif defined(HAS_GLINT) && defined(MIXED_TEX)
+    vec4 color = textureLod(
+        sampler2D(u_textures[nonuniformEXT(v_picture_glint.x)], u_samplers[SAMPLER_NEAREST_CLAMP]),
+        MODEL_UV, 0.0);
 #elif defined(MIXED_TEX)
     vec4 color = textureLod(
         sampler2D(u_textures[nonuniformEXT(v_picture)], u_samplers[SAMPLER_NEAREST_CLAMP]),
-        v_uv_fog.xy, 0.0);
+        MODEL_UV, 0.0);
 #else
     vec4 color = textureLod(
         sampler2D(u_textures[pc.texture], u_samplers[SAMPLER_NEAREST_CLAMP]),
-        v_uv_fog.xy, 0.0);
+        MODEL_UV, 0.0);
 #endif
 #ifdef ALPHA_CUTOUT
     if (color.a < ALPHA_CUTOUT) {
+        discard;
+    }
+#elif defined(DISCARD_ZERO)
+    if (color.a == 0.0) {
         discard;
     }
 #endif
@@ -61,17 +75,25 @@ void main() {
     color *= v_color;
 #endif
 #ifdef HAS_GLINT
+#ifdef MIXED_TEX
+    float glint_strength = uintBitsToFloat(v_picture_glint.y);
+    vec2 glint_uv = v_glint_uv;
+#else
     float glint_strength = v_glint.z;
+    vec2 glint_uv = v_glint.xy;
+#endif
     if (glint_strength > 0.0) {
         vec3 glint = glint_strength * textureLod(
             sampler2D(u_textures[pc.glint_texture], u_samplers[SAMPLER_LINEAR_REPEAT]),
-            v_glint.xy, 0.0).rgb;
+            glint_uv, 0.0).rgb;
         color.rgb += glint * glint;
         color.a = max(color.a, glint_strength);
     }
 #endif
-    if (pc.fog_color.a > 0.0 && v_uv_fog.z > 0.0) {
-        color.rgb = mix(color.rgb, pc.fog_color.rgb, v_uv_fog.z);
-    }
+#ifndef MODEL_NOFOG
+    // `model_fast_vert` always emits `v_uv_fog.z == 0.0` when `pc.fog_color.a <= 0.0`, so
+    // unconditional `mix` is bit-identical and eliminates 2 branches + 4 blocks per shader.
+    color.rgb = mix(color.rgb, pc.fog_color.rgb, v_uv_fog.z);
+#endif
     o_color = color;
 }

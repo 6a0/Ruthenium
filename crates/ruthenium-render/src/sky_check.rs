@@ -495,10 +495,10 @@ impl SkyCheck {
         }
         let case = Case::of(frame);
         let (fog, fog_end) = SKY_FOGS[case.sky_fog];
-        let flat = if case.behind {
-            PipelineId::SkyFlatBehind
+        let (flat, blend) = if case.behind {
+            (PipelineId::SkyFlatBehind, PipelineId::SkyBlendBehind)
         } else {
-            PipelineId::SkyFlat
+            (PipelineId::SkyFlat, PipelineId::SkyBlend)
         };
         // Every draw's push constants: the sky's fogged squares, the coloured one, the
         // ground, then the cloud faces.
@@ -551,7 +551,8 @@ impl SkyCheck {
         unsafe {
             pass.bind_vertex_buffer(sky.buffer, sky.offset);
             for (i, push) in sky_draws.iter().enumerate() {
-                pass.draw_vertices(flat.index(), push, i as u32 * 6, 6);
+                let pipe = if i < SKY_SQUARES.len() { flat } else { blend };
+                pass.draw_vertices(pipe.index(), push, i as u32 * 6, 6);
             }
             pass.bind_vertex_buffer(cloud_faces.buffer, cloud_faces.offset);
             pass.bind_index_buffer(indices.buffer, indices.offset);

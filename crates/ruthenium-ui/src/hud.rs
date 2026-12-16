@@ -380,12 +380,75 @@ pub struct HudSprites {
     game_mode_switcher: [SpriteInfo; 2],
     /// The spectator menu's items ([`spectator::SPRITES`]'s order).
     spectator: [SpriteInfo; 5],
+    /// True when `hud/experience_bar_progress` is opaque (`alpha == 255`) at every
+    /// non-transparent texel of `hud/experience_bar_background` (pack-safe overdraw skip).
+    exp_progress_covers_bg: bool,
+    /// Per boss-bar colour: true when `boss_bar/{c}_progress` is opaque at every
+    /// non-transparent texel of `boss_bar/{c}_background`.
+    boss_progress_covers_bg: [bool; 7],
+    /// Atlas UV rectangles of sprites with any partial translucency (`0 < alpha < 255`),
+    /// populated from `Sprites::from_atlas` for Wave 2 opaque HUD routing.
+    non_binary_uvs: Vec<[f32; 4]>,
+    has_binary_info: bool,
+}
+
+/// Checks whether `fg_path` completely covers every visible texel (`alpha > 0`) of
+/// `bg_path` with fully-opaque pixels (`alpha == 255`), with both sprites `Stretch` and
+/// sized `want_w x want_h`.
+fn sprite_progress_covers_bg(
+    atlas: &ruthenium_assets::atlas::Atlas,
+    bg_path: &str,
+    fg_path: &str,
+    want_w: u32,
+    want_h: u32,
+) -> bool {
+    let Some(level) = atlas.levels.first() else {
+        return false;
+    };
+    let (Some(bg_id), Some(fg_id)) = (Id::minecraft(bg_path), Id::minecraft(fg_path)) else {
+        return false;
+    };
+    let (Some(bg), Some(fg)) = (atlas.sprite(&bg_id), atlas.sprite(&fg_id)) else {
+        return false;
+    };
+    if bg.gui.unwrap_or_default() != ruthenium_assets::meta::GuiScaling::Stretch
+        || fg.gui.unwrap_or_default() != ruthenium_assets::meta::GuiScaling::Stretch
+        || bg.width != want_w
+        || bg.height != want_h
+        || fg.width != want_w
+        || fg.height != want_h
+    {
+        return false;
+    }
+    let (bx0, by0) = (bg.x + bg.padding, bg.y + bg.padding);
+    let (fx0, fy0) = (fg.x + fg.padding, fg.y + fg.padding);
+    if bx0 + want_w > level.width
+        || by0 + want_h > level.height
+        || fx0 + want_w > level.width
+        || fy0 + want_h > level.height
+    {
+        return false;
+    }
+    for y in 0..want_h {
+        for x in 0..want_w {
+            let bg_a = ruthenium_assets::image::alpha(level.get(bx0 + x, by0 + y));
+            if bg_a > 0 {
+                let fg_a = ruthenium_assets::image::alpha(level.get(fx0 + x, fy0 + y));
+                if fg_a != 255 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 impl HudSprites {
     pub fn new(sprites: &Sprites) -> HudSprites {
         let mut hud = HudSprites::with(sprites.texture(), |id| *sprites.get(id));
         hud.container.set_tooltip_styles(sprites);
+        hud.non_binary_uvs = sprites.non_binary_uvs();
+        hud.has_binary_info = true;
         hud
     }
 
@@ -445,7 +508,49 @@ impl HudSprites {
             advancement: self::advancements::AdvancementSprites::with(&s),
             game_mode_switcher: self::game_mode_switcher::SPRITES.map(s),
             spectator: self::spectator::SPRITES.map(s),
+            exp_progress_covers_bg: false,
+            boss_progress_covers_bg: [false; 7],
+            non_binary_uvs: Vec::new(),
+            has_binary_info: false,
         }
+    }
+
+    /// Inspects the GUI atlas once on load to detect opaque progress-bar coverage
+    /// (`experience_bar_progress`, `boss_bar/*_progress`) for pixel-exact overdraw skipping.
+    pub fn set_atlas_coverage(&mut self, atlas: &ruthenium_assets::atlas::Atlas) {
+        self.exp_progress_covers_bg = sprite_progress_covers_bg(
+            atlas,
+            "hud/experience_bar_background",
+            "hud/experience_bar_progress",
+            182,
+            5,
+        );
+        self.boss_progress_covers_bg = std::array::from_fn(|i| {
+            let c = BOSS_COLOURS[i];
+            sprite_progress_covers_bg(
+                atlas,
+                &format!("boss_bar/{c}_background"),
+                &format!("boss_bar/{c}_progress"),
+                182,
+                5,
+            )
+        });
+    }
+
+    /// Whether a quad sampling `uv` from this GUI atlas is guaranteed binary-alpha
+    /// (`alpha in {0, 255}`), enabling `Blend::Opaque` when drawn with opaque tint.
+    pub fn is_atlas_uv_binary_alpha(&self, uv: [f32; 4]) -> bool {
+        if !self.has_binary_info {
+            return false;
+        }
+        let u0 = uv[0].min(uv[2]);
+        let u1 = uv[0].max(uv[2]);
+        let v0 = uv[1].min(uv[3]);
+        let v1 = uv[1].max(uv[3]);
+        !self
+            .non_binary_uvs
+            .iter()
+            .any(|r| u0 < r[2] && u1 > r[0] && v0 < r[3] && v1 > r[1])
     }
 
     /// The food icon's outline as the atlas has it ([`SaturationRim::from_atlas`]).
@@ -484,6 +589,20 @@ pub struct HudHealth {
     last_health_time: i64,
     /// The HUD's tick the blinking ends at.
     blink_time: i64,
+}
+
+impl HudHealth {
+    /// True when the health bar has no pending sub-tick `millis` decay timer (so
+    /// `HudLayout` does not depend on wall-clock `millis` within the current tick).
+    pub fn is_settled(&self, health: f32) -> bool {
+        let current = health.ceil() as i32;
+        self.display_health == current && self.last_health == current
+    }
+
+    /// True while the damage/heal heart-blink timer is still running at HUD tick `ticks`.
+    pub fn is_blinking(&self, ticks: i32) -> bool {
+        self.blink_time > i64::from(ticks)
+    }
 }
 
 /// An item of the hotbar: which of the record's slots, and where its 16 by 16 units are.
@@ -600,6 +719,8 @@ pub struct ChatShown {
     pub edit: EditShown,
 }
 
+type ChatScratchEntry = (usize, f32, Arc<TextLine>, (bool, bool));
+
 /// One frame's HUD.
 #[derive(Debug, Default)]
 pub struct HudLayout {
@@ -620,6 +741,9 @@ pub struct HudLayout {
     /// How large the game's parts that modules can move were laid out.
     pub parts_shown: PartsShown,
     sorted: Vec<HudEffect>,
+    /// Reusable scratch buffers for `sidebar()` and `chat()` (zero per-frame heap allocs).
+    sidebar_scratch: Vec<(Arc<TextLine>, Arc<TextLine>)>,
+    chat_scratch: Vec<ChatScratchEntry>,
 }
 
 /// `Mth.clamp` for floats.
@@ -1211,8 +1335,27 @@ impl HudLayout {
         if h.experience_needed() > 0 {
             self.parts_shown.vanilla.experience = Some([left as f32, top as f32, 182.0, 5.0]);
             let progress = (h.experience_progress * 183.0) as i32;
-            self.over
-                .blit(&s.experience_background, t, left, top, 182, 5, WHITE);
+            let bg_from = if s.exp_progress_covers_bg {
+                progress.clamp(0, 182)
+            } else {
+                0
+            };
+            if bg_from == 0 {
+                self.over
+                    .blit(&s.experience_background, t, left, top, 182, 5, WHITE);
+            } else if bg_from < 182 {
+                self.over.blit_part(
+                    &s.experience_background,
+                    t,
+                    [182, 5],
+                    [bg_from, 0],
+                    left + bg_from,
+                    top,
+                    182 - bg_from,
+                    5,
+                    WHITE,
+                );
+            }
             if progress > 0 {
                 self.over.blit_part(
                     &s.experience_progress,
@@ -2284,6 +2427,61 @@ mod tests {
         assert_eq!(
             lay(&spectator).layout.parts_shown.vanilla.rects().count(),
             0
+        );
+    }
+
+    #[test]
+    fn experience_bar_clips_covered_background_when_progress_is_opaque() {
+        let names = Names(RefCell::new(Vec::new()));
+        let mut sprites = names.sprites();
+        sprites.exp_progress_covers_bg = true;
+        let mut layout = HudLayout::new();
+        let mut health = HudHealth::default();
+        let mut memory = HudMemory::default();
+        // Half-filled XP bar: background starts at progress = floor(0.5 * 183) = 91.
+        let hud = HudRecord {
+            experience_progress: 0.5,
+            ..survivor()
+        };
+        let view = HudView {
+            hud: &hud,
+            partial: 0.0,
+            width: 427,
+            height: 240,
+            millis: 5000,
+            now: Instant::now(),
+            options: HudOptions::default(),
+            chat: None,
+            extras: None,
+        };
+        layout.build(&sprites, &font(), &(), &view, &mut health, &mut memory);
+        let exp: Vec<_> = names
+            .drawn(&layout.over)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("hud/experience_bar_"))
+            .collect();
+        assert_eq!(
+            exp,
+            [
+                ("hud/experience_bar_background".into(), [122 + 91, 211, 91, 5]),
+                ("hud/experience_bar_progress".into(), [122, 211, 91, 5]),
+            ]
+        );
+        // Full XP bar: covered background is omitted completely.
+        let full = HudRecord {
+            experience_progress: 1.0,
+            ..survivor()
+        };
+        let view_full = HudView { hud: &full, ..view };
+        layout.build(&sprites, &font(), &(), &view_full, &mut health, &mut memory);
+        let exp_full: Vec<_> = names
+            .drawn(&layout.over)
+            .into_iter()
+            .filter(|(n, _)| n.starts_with("hud/experience_bar_"))
+            .collect();
+        assert_eq!(
+            exp_full,
+            [("hud/experience_bar_progress".into(), [122, 211, 183, 5])]
         );
     }
 }

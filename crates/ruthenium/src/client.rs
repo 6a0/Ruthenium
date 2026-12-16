@@ -1190,6 +1190,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         engine.music_start_with(menu.settings().sound.music_frequency);
     }
     let mut applied: Settings = menu.settings().clone();
+    let mut applied_settings_rev = menu.settings_revision();
+    let mut last_keys_ptr: usize = 0;
     let mut platform = Platform::init(env!("CARGO_PKG_VERSION"))?;
     menu.set_key_names(Box::new(ruthenium_platform::key_name));
     let window = platform.create_window("Ruthenium", opts.window_size.0, opts.window_size.1)?;
@@ -1475,6 +1477,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
     let mut gpu_times = FrameTimes::new(1 << 13);
     // The run after warm-up, for the summary at exit.
     let mut telemetry = Telemetry::new(opts.frame_log.is_some(), opts.route.is_some());
+    telemetry.set_frame_parts(opts.frame_parts);
     telemetry.set_slow_frame_threshold(opts.slow_frame_ms);
     // A route's capture: whether its ticks are being played, what the terrain and the
     // uploads had done when it began and when it ended, and its frames that were held
@@ -1549,7 +1552,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let ahead = opts
             .frames_ahead
             .unwrap_or_else(|| frames_ahead(renderer.frames().policy()));
-        renderer.frames().wait_for_gpu(ahead)?;
+        renderer.frames_mut().wait_for_gpu(ahead)?;
 
         // 2. Input.
         let t_input = Instant::now();
@@ -1722,23 +1725,29 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 }
             }
         }
-        let mut actions: Vec<Action> = clicks
-            .drain(..)
-            .filter_map(|(down, x, y, shift)| {
-                menu.mouse_button(
-                    down,
-                    x,
-                    y,
-                    shift,
-                    window.pixel_size(),
-                    window.size(),
-                    &mut renderer,
-                    &window,
-                )
-            })
-            .collect();
-        for (code, down, repeat, shift, shortcut) in keys.drain(..) {
-            actions.extend(menu.key(code, down, repeat, shift, shortcut, &window));
+        let mut actions: Vec<Action> = if clicks.is_empty() {
+            Vec::new()
+        } else {
+            clicks
+                .drain(..)
+                .filter_map(|(down, x, y, shift)| {
+                    menu.mouse_button(
+                        down,
+                        x,
+                        y,
+                        shift,
+                        window.pixel_size(),
+                        window.size(),
+                        &mut renderer,
+                        &window,
+                    )
+                })
+                .collect()
+        };
+        if !keys.is_empty() {
+            for (code, down, repeat, shift, shortcut) in keys.drain(..) {
+                actions.extend(menu.key(code, down, repeat, shift, shortcut, &window));
+            }
         }
         for _ in 0..menu.take_clicks() {
             crate::sound::click(&audio.handle(), started.elapsed().as_nanos() as i64);
@@ -1755,7 +1764,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         // Outside a session nothing else ticks the music and the sounds
         // (`Minecraft.tick`): the menus' music.
-        if menu.session_stats().is_none() && sound_ticked.elapsed() >= Duration::from_millis(50) {
+        if !menu.in_session() && sound_ticked.elapsed() >= Duration::from_millis(50) {
             sound_ticked = Instant::now();
             let sound = audio.handle();
             if let Some(mut engine) = sound.lock() {
@@ -1797,7 +1806,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         // The game's frame runs every time round, drawn or not, as vanilla's `runTick`.
         let t_game = Instant::now();
-        menu.game_frame(&|| Some(terrain_state(&renderer)));
+        menu.game_frame_at(&|| Some(terrain_state(&renderer)), t_game);
         let mut type_chat = false;
         if let Some(route) = menu.route() {
             if route.outcome().is_some() {
@@ -1861,7 +1870,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         for key in debug_pressed.drain(..) {
             menu.debug_key(key, tooltip_keys.shift(), &mut renderer);
         }
-        if let Some(step) = tooltip_keys.crash_tick(Instant::now()) {
+        if let Some(step) = tooltip_keys.crash_tick(t_game) {
             menu.debug_crash(step);
         }
         menu.debug_frame();
@@ -1884,48 +1893,52 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 }
             }
         }
-        let wanted = menu.settings();
-        if *wanted != applied {
-            if wanted.vsync != applied.vsync {
-                let p = policy(wanted.vsync);
-                renderer.frames_mut().set_policy(p);
-                let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(p));
-                renderer.frames_mut().set_frames_ahead_hint(ahead);
-            }
-            if wanted.max_fps != applied.max_fps {
-                period = cap(wanted).map(|f| Duration::from_secs_f64(1.0 / f));
-            }
-            if wanted.fullscreen != applied.fullscreen {
-                window.set_fullscreen(wanted.fullscreen);
-                fullscreen_pending = Some((wanted.fullscreen, Instant::now()));
-            }
-            if wanted.frame_stats != applied.frame_stats {
-                renderer.overlay_mut().set_visible(wanted.frame_stats);
-            }
-            if wanted.game != applied.game {
-                apply_game_options(&mut renderer, &wanted.game);
-            }
-            if wanted.sound != applied.sound {
-                let sound = audio.handle();
-                sound.set_volumes(wanted.sound.volumes());
-                crate::sound::music_options_changed(&sound, &wanted.sound, &applied.sound);
-                // Outside a world, the slider moved plays its category's sound.
-                let moved = SoundSource::ALL
-                    .into_iter()
-                    .find(|s| wanted.sound.volumes[s.index()] != applied.sound.volumes[s.index()]);
-                if let Some(s) = moved
-                    && menu.session_stats().is_none()
-                {
-                    let volume = wanted.sound.volumes[s.index()] as f32;
-                    sound_preview.slider_moved(
-                        &sound,
-                        s,
-                        volume,
-                        started.elapsed().as_nanos() as i64,
-                    );
+        let settings_rev = menu.settings_revision();
+        if settings_rev != applied_settings_rev {
+            applied_settings_rev = settings_rev;
+            let wanted = menu.settings();
+            if *wanted != applied {
+                if wanted.vsync != applied.vsync {
+                    let p = policy(wanted.vsync);
+                    renderer.frames_mut().set_policy(p);
+                    let ahead = opts.frames_ahead.unwrap_or_else(|| frames_ahead(p));
+                    renderer.frames_mut().set_frames_ahead_hint(ahead);
                 }
+                if wanted.max_fps != applied.max_fps {
+                    period = cap(wanted).map(|f| Duration::from_secs_f64(1.0 / f));
+                }
+                if wanted.fullscreen != applied.fullscreen {
+                    window.set_fullscreen(wanted.fullscreen);
+                    fullscreen_pending = Some((wanted.fullscreen, Instant::now()));
+                }
+                if wanted.frame_stats != applied.frame_stats {
+                    renderer.overlay_mut().set_visible(wanted.frame_stats);
+                }
+                if wanted.game != applied.game {
+                    apply_game_options(&mut renderer, &wanted.game);
+                }
+                if wanted.sound != applied.sound {
+                    let sound = audio.handle();
+                    sound.set_volumes(wanted.sound.volumes());
+                    crate::sound::music_options_changed(&sound, &wanted.sound, &applied.sound);
+                    // Outside a world, the slider moved plays its category's sound.
+                    let moved = SoundSource::ALL.into_iter().find(|s| {
+                        wanted.sound.volumes[s.index()] != applied.sound.volumes[s.index()]
+                    });
+                    if let Some(s) = moved
+                        && !menu.in_session()
+                    {
+                        let volume = wanted.sound.volumes[s.index()] as f32;
+                        sound_preview.slider_moved(
+                            &sound,
+                            s,
+                            volume,
+                            started.elapsed().as_nanos() as i64,
+                        );
+                    }
+                }
+                applied = wanted.clone();
             }
-            applied = wanted.clone();
         }
         if std::mem::take(&mut toggle_vsync) {
             let next = match renderer.frames().policy() {
@@ -2039,12 +2052,17 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         let t_gui = Instant::now();
         // The world as the game thread last published it, seen from where the mouse
         // has turned to: taken before the menus borrow themselves for the frame.
-        let world = menu.world_view();
+        let world = menu.world_view_at(t_gui);
         if let Some(w) = &world {
             audio.set_listener(&crate::sound::listener(&w.camera));
         }
-        let hud = menu.hud_params();
-        renderer.set_key_bindings(menu.bound_keys());
+        let hud = menu.hud_params_at(t_gui);
+        let bound_keys = menu.bound_keys();
+        let keys_ptr = std::sync::Arc::as_ptr(&bound_keys) as usize;
+        if keys_ptr != last_keys_ptr {
+            last_keys_ptr = keys_ptr;
+            renderer.set_key_bindings(bound_keys);
+        }
         // What a dialog's or book's screen copied (the frame before), to the window's clipboard.
         if let Some(text) = menu.dialog_take_clipboard() {
             window.set_clipboard_text(&text);
@@ -2061,11 +2079,15 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         } else {
             let text_ready = menu.text_ready();
             if text_ready && text_shown.is_none() {
-                text_shown = Some(Instant::now());
+                text_shown = Some(t_gui);
             }
-            let gui = menu.frame(&mut renderer, window.pixel_size(), window.size(), |rgba| {
-                window.set_icon(rgba, crate::menu::ICON_SIZE)
-            });
+            let gui = menu.frame_at(
+                &mut renderer,
+                window.pixel_size(),
+                window.size(),
+                t_gui,
+                |rgba| window.set_icon(rgba, crate::menu::ICON_SIZE),
+            );
             if opts.screenshot.is_some()
                 && opts.route.is_none()
                 && input.is_none()
@@ -2199,6 +2221,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         profiling::finish_frame!();
 
         let presented = report.presented == Presented::Yes;
+        let overlay_visible = renderer.overlay_mut().visible();
+        let need_live_stats = opts.stats || overlay_visible || menu.wants_fps();
         let mut interval_ns = 0;
         if presented {
             if first_frame.is_none() {
@@ -2211,7 +2235,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             }
             if let Some(prev) = last_present {
                 interval_ns = (now - prev).as_nanos() as u64;
-                interval.push(interval_ns);
+                if need_live_stats {
+                    interval.push(interval_ns);
+                }
                 renderer.overlay_mut().push_frame(interval_ns as f32 / 1e6);
             }
             last_present = Some(now);
@@ -2253,45 +2279,51 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             sim_ticks,
         };
         debug_assert_eq!(sample.frame, report.frame);
-        cpu.push(sample.cpu_ns);
+        if need_live_stats {
+            cpu.push(sample.cpu_ns);
+        }
         telemetry.frame_with_events(&sample, events, measuring);
         if let Some(gap) = event_gap {
             telemetry.event_gap(gap, measuring);
         }
         if let Some(g) = report.gpu_time {
-            gpu_times.push(g.nanos);
+            if need_live_stats {
+                gpu_times.push(g.nanos);
+            }
             telemetry.gpu_time(g, measuring);
         }
 
         if now - last_report >= Duration::from_secs(1) {
-            let (f, c, g) = (interval.summary(), cpu.summary(), gpu_times.summary());
-            let mode = renderer.frames().present_mode();
-            if opts.stats {
-                print_line(&f, &c, &g, mode);
+            if need_live_stats {
+                let (f, c, g) = (interval.summary(), cpu.summary(), gpu_times.summary());
+                let mode = renderer.frames().present_mode();
+                if opts.stats {
+                    print_line(&f, &c, &g, mode);
+                }
+                if f.samples > 0 {
+                    menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
+                }
+                if overlay_visible && f.samples > 0 {
+                    use std::fmt::Write as _;
+                    mode_name.clear();
+                    let _ = write!(mode_name, "{:?}", mode.unwrap_or_default());
+                    renderer.overlay_mut().set_stats(&OverlayStats {
+                        fps: f.fps(),
+                        low_1: f.low_1_percent_fps(),
+                        low_01: f.low_01_percent_fps(),
+                        frame_ms: f.p50_ms,
+                        cpu_ms: c.p50_ms,
+                        gpu_ms: g.p50_ms,
+                        p999_over_median: f.p999_ms / f.p50_ms,
+                        max_ms: f.max_ms,
+                        present: &mode_name,
+                        gpu: &gpu_name,
+                    });
+                }
+                interval.clear();
+                cpu.clear();
+                gpu_times.clear();
             }
-            if f.samples > 0 {
-                menu.set_fps(f.fps() as f32, f.low_1_percent_fps() as f32);
-            }
-            if renderer.overlay_mut().visible() && f.samples > 0 {
-                use std::fmt::Write as _;
-                mode_name.clear();
-                let _ = write!(mode_name, "{:?}", mode.unwrap_or_default());
-                renderer.overlay_mut().set_stats(&OverlayStats {
-                    fps: f.fps(),
-                    low_1: f.low_1_percent_fps(),
-                    low_01: f.low_01_percent_fps(),
-                    frame_ms: f.p50_ms,
-                    cpu_ms: c.p50_ms,
-                    gpu_ms: g.p50_ms,
-                    p999_over_median: f.p999_ms / f.p50_ms,
-                    max_ms: f.max_ms,
-                    present: &mode_name,
-                    gpu: &gpu_name,
-                });
-            }
-            interval.clear();
-            cpu.clear();
-            gpu_times.clear();
             last_report = now;
         }
         if occluded {

@@ -83,6 +83,7 @@ impl Menu {
     /// data is handed over; saved only if a setting changes.
     pub fn set_language_for_run(&mut self, code: &str) {
         self.settings.settings.language = code.to_owned();
+        self.settings.bump_revision();
     }
 
     /// Development: opens the Language screen over the Settings screen (`--screen
@@ -157,7 +158,7 @@ impl Menu {
     /// Puts `code` in use as the game's language.
     pub(super) fn choose_language(&mut self, code: &str) {
         self.settings.settings.language = code.to_owned();
-        self.settings_changed = Some(Instant::now());
+        self.mark_settings_changed();
         let information = self.settings.settings.client_information();
         if let Some(j) = &mut self.joiner {
             j.set_language(code);

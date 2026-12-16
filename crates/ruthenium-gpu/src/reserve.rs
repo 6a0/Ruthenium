@@ -337,6 +337,9 @@ impl Reservations {
     /// Counts the slices whose writer has finished, and takes back those that nobody
     /// uses any more: let go by the owner and by the writer, with every copy done.
     pub(crate) fn reclaim(&mut self, completed: &Completed) {
+        if self.counters.outstanding == 0 {
+            return;
+        }
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if !slot.live {
                 continue;

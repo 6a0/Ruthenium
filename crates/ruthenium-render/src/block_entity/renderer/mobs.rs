@@ -1290,28 +1290,75 @@ pub fn mob_texture_paths() -> Vec<String> {
     out
 }
 
-/// Finds the specification for an entity type registry id, if it is a mob.
-pub(super) fn spec_of(entity_type: i32) -> Option<&'static MobSpec> {
-    static BY_ID: std::sync::OnceLock<[Option<&'static MobSpec>; 256]> =
-        std::sync::OnceLock::new();
+/// Pre-resolved `ModelSet` layer indices and lazily cached default `TextureId`s for every
+/// [`MOB_SPECS`] entry, eliminating per-mob `FastMap<String>` hash lookups on every frame.
+pub(super) struct MobLayerCache {
+    layers: Vec<(Option<usize>, Option<usize>)>,
+    textures: Vec<(Option<TextureId>, Option<TextureId>)>,
+    sheep_undercoat_layer: Option<usize>,
+    sheep_wool_layer: Option<usize>,
+    sheep_wool_baby_layer: Option<usize>,
+    sheep_undercoat_tex: Option<TextureId>,
+    sheep_wool_tex: Option<TextureId>,
+    sheep_wool_baby_tex: Option<TextureId>,
+}
+
+impl MobLayerCache {
+    pub(super) fn new(models: &ModelSet) -> Self {
+        let layers = MOB_SPECS
+            .iter()
+            .map(|s| {
+                (
+                    models.layer_index(s.adult_layer),
+                    s.baby_layer.and_then(|b| models.layer_index(b)),
+                )
+            })
+            .collect();
+        let textures = vec![(None, None); MOB_SPECS.len()];
+        Self {
+            layers,
+            textures,
+            sheep_undercoat_layer: models.layer_index("minecraft:sheep#wool_undercoat"),
+            sheep_wool_layer: models.layer_index("minecraft:sheep#wool"),
+            sheep_wool_baby_layer: models.layer_index("minecraft:sheep_baby#wool"),
+            sheep_undercoat_tex: None,
+            sheep_wool_tex: None,
+            sheep_wool_baby_tex: None,
+        }
+    }
+
+    pub(super) fn clear_textures(&mut self) {
+        self.textures.fill((None, None));
+        self.sheep_undercoat_tex = None;
+        self.sheep_wool_tex = None;
+        self.sheep_wool_baby_tex = None;
+    }
+}
+
+/// Finds the dense [`MOB_SPECS`] index for an entity type registry id, if it is a mob.
+pub(super) fn spec_index_of(entity_type: i32) -> Option<usize> {
+    static BY_ID: std::sync::OnceLock<[Option<u16>; 256]> = std::sync::OnceLock::new();
     let table = BY_ID.get_or_init(|| {
         let mut arr = [None; 256];
         for (id, slot) in arr.iter_mut().enumerate() {
             if let Some(et) = EntityType::from_id(id as u32) {
-                *slot = spec_by_key(et.name());
+                let name = et.name();
+                *slot = MOB_SPECS
+                    .iter()
+                    .position(|s| s.key == name)
+                    .map(|i| i as u16);
             }
         }
         arr
     });
     let id = u32::try_from(entity_type).ok()? as usize;
-    if let Some(&spec) = table.get(id) {
-        return spec;
+    if let Some(&idx) = table.get(id) {
+        return idx.map(usize::from);
     }
-    EntityType::from_id(id as u32).and_then(|et| spec_by_key(et.name()))
-}
-
-pub(super) fn spec_by_key(key: &str) -> Option<&'static MobSpec> {
-    MOB_SPECS.iter().find(|s| s.key == key)
+    EntityType::from_id(id as u32).and_then(|et| {
+        let name = et.name();
+        MOB_SPECS.iter().position(|s| s.key == name)
+    })
 }
 
 /// Horse coat texture by `Variant` ordinal (`0..7`).
@@ -1399,6 +1446,142 @@ fn shulker_attach_transform(at: Affine, attach_face: u8) -> Affine {
     rotated.translate([0.0, -0.5, 0.0])
 }
 
+/// Precomputed per-mob humanoid limb angles (hoisted out of `pose_part` so trig runs once
+/// per humanoid mob instead of ~14× across every model part).
+#[derive(Clone, Copy)]
+pub(super) struct HumanoidPose {
+    r_arm: [f32; 3],
+    l_arm: [f32; 3],
+    r_leg_x: f32,
+    l_leg_x: f32,
+    body_y: f32,
+    ear_swing: f32,
+}
+
+impl HumanoidPose {
+    fn compute(
+        s: &AnimState<'_>,
+        zombie_arms: bool,
+        skeleton_bow: bool,
+        piglin_ears: bool,
+        enderman: bool,
+    ) -> Self {
+        let (mut r_arm_x, mut l_arm_x, mut r_leg_x, mut l_leg_x) = if s.walk_speed != 0.0 {
+            let c0 = s.walk_cos0;
+            let c1 = s.walk_cos1;
+            (
+                c1 * 2.0 * s.walk_speed * 0.5,
+                c0 * 2.0 * s.walk_speed * 0.5,
+                c0 * 1.4 * s.walk_speed,
+                c1 * 1.4 * s.walk_speed,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        let mut r_arm_z = 0.0;
+        let mut l_arm_z = 0.0;
+        let mut r_arm_y = 0.0;
+        let mut l_arm_y = 0.0;
+        let mut body_y = 0.0;
+
+        if zombie_arms {
+            let f = mth::sin(f64::from(s.swing * PI));
+            let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
+            let base = -PI / if s.aggressive { 1.5 } else { 2.25 };
+            r_arm_z = 0.0;
+            l_arm_z = 0.0;
+            r_arm_y = -(0.1 - f * 0.6);
+            l_arm_y = 0.1 - f * 0.6;
+            r_arm_x = base + f * 1.2 - g * 0.4;
+            l_arm_x = base + f * 1.2 - g * 0.4;
+            let bob_z = mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05;
+            let bob_x = mth::sin(f64::from(s.age * 0.067)) * 0.05;
+            r_arm_z += bob_z;
+            l_arm_z -= bob_z;
+            r_arm_x += bob_x;
+            l_arm_x -= bob_x;
+        } else if skeleton_bow && s.aggressive {
+            if s.holding_bow {
+                if s.left_handed {
+                    l_arm_y = 0.1 + s.head_yaw;
+                    r_arm_y = -0.5 + s.head_yaw;
+                } else {
+                    r_arm_y = -0.1 + s.head_yaw;
+                    l_arm_y = 0.5 + s.head_yaw;
+                }
+                r_arm_x = -FRAC_PI_2 + s.head_pitch;
+                l_arm_x = -FRAC_PI_2 + s.head_pitch;
+            } else {
+                let f = mth::sin(f64::from(s.swing * PI));
+                let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
+                r_arm_y = -(0.1 - f * 0.6);
+                l_arm_y = 0.1 - f * 0.6;
+                r_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
+                l_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
+            }
+        } else if s.holding_crossbow {
+            r_arm_y = -0.3 + s.head_yaw;
+            l_arm_y = 0.6 + s.head_yaw;
+            r_arm_x = -FRAC_PI_2 + s.head_pitch + 0.1;
+            l_arm_x = -1.5 + s.head_pitch;
+        } else if s.swing > 0.0 {
+            body_y = mth::sin(f64::from(s.swing.sqrt() * PI * 2.0)) * 0.2;
+            let left = s.swing_off_hand ^ s.left_handed;
+            if left {
+                body_y = -body_y;
+            }
+            let f = 1.0 - s.swing;
+            let f = 1.0 - f * f * f;
+            let g = mth::sin(f64::from(f * PI));
+            let s_sin = mth::sin(f64::from(s.swing * PI));
+            let h = s_sin * -(s.head_pitch - 0.7) * 0.75;
+            if left {
+                l_arm_x -= g * 1.2 + h;
+                l_arm_y += body_y * 2.0;
+                l_arm_z += s_sin * -0.4;
+            } else {
+                r_arm_x -= g * 1.2 + h;
+                r_arm_y += body_y * 2.0;
+                r_arm_z += s_sin * -0.4;
+            }
+        }
+
+        if !zombie_arms {
+            let bob_z = mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05;
+            let bob_x = mth::sin(f64::from(s.age * 0.067)) * 0.05;
+            r_arm_z += bob_z;
+            l_arm_z -= bob_z;
+            r_arm_x += bob_x;
+            l_arm_x -= bob_x;
+        }
+        if enderman {
+            r_arm_x = (r_arm_x * 0.5).clamp(-0.4, 0.4);
+            l_arm_x = (l_arm_x * 0.5).clamp(-0.4, 0.4);
+            r_leg_x = (r_leg_x * 0.5).clamp(-0.4, 0.4);
+            l_leg_x = (l_leg_x * 0.5).clamp(-0.4, 0.4);
+            if matches!(s.extra, MobExtra::Enderman { carry, .. } if *carry != 0) {
+                r_arm_x = -0.5;
+                l_arm_x = -0.5;
+                r_arm_z = 0.05;
+                l_arm_z = -0.05;
+            }
+        }
+        let ear_swing = if piglin_ears {
+            mth::cos(f64::from(s.age * 0.1 + s.walk_pos * 0.5)) * (0.08 + s.walk_speed * 0.4)
+        } else {
+            0.0
+        };
+        Self {
+            r_arm: [r_arm_x, r_arm_y, r_arm_z],
+            l_arm: [l_arm_x, l_arm_y, l_arm_z],
+            r_leg_x,
+            l_leg_x,
+            body_y,
+            ear_swing,
+        }
+    }
+}
+
 /// Per-frame animation parameters passed to the family pose evaluator.
 #[derive(Clone, Copy)]
 pub(super) struct AnimState<'a> {
@@ -1407,6 +1590,10 @@ pub(super) struct AnimState<'a> {
     pub(super) body_rot: f32,   // degrees
     pub(super) walk_pos: f32,
     pub(super) walk_speed: f32,
+    /// Precomputed `mth::cos(walk_pos * 0.6662)` and `mth::cos(walk_pos * 0.6662 + PI)`
+    /// (zero when `walk_speed == 0.0`), hoisted once per mob instead of per model part.
+    pub(super) walk_cos0: f32,
+    pub(super) walk_cos1: f32,
     pub(super) age: f32,
     pub(super) swing: f32,
     pub(super) swing_off_hand: bool,
@@ -1423,6 +1610,7 @@ pub(super) struct AnimState<'a> {
     pub(super) extra: &'a MobExtra,
     pub(super) axolotl_pose: Option<AdultAxolotlPose>,
     pub(super) dragon_pose: Option<DragonPose>,
+    pub(super) humanoid_pose: Option<HumanoidPose>,
 }
 
 /// Poses one part of a mob model for its animation family; returns `false` to hide the part.
@@ -1441,105 +1629,9 @@ pub(super) fn pose_part(
             enderman,
             ..
         } => {
-            let mut r_arm_x =
-                mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 2.0 * s.walk_speed * 0.5;
-            let mut l_arm_x = mth::cos(f64::from(s.walk_pos * 0.6662)) * 2.0 * s.walk_speed * 0.5;
-            let mut r_leg_x = mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed;
-            let mut l_leg_x = mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed;
-            let mut r_arm_z = 0.0;
-            let mut l_arm_z = 0.0;
-            let mut r_arm_y = 0.0;
-            let mut l_arm_y = 0.0;
-            let mut body_y = 0.0;
-
-            if zombie_arms {
-                // `AnimationUtils.animateZombieArms`.
-                let f = mth::sin(f64::from(s.swing * PI));
-                let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
-                let base = -PI / if s.aggressive { 1.5 } else { 2.25 };
-                r_arm_z = 0.0;
-                l_arm_z = 0.0;
-                r_arm_y = -(0.1 - f * 0.6);
-                l_arm_y = 0.1 - f * 0.6;
-                r_arm_x = base + f * 1.2 - g * 0.4;
-                l_arm_x = base + f * 1.2 - g * 0.4;
-                let bob_z = mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05;
-                let bob_x = mth::sin(f64::from(s.age * 0.067)) * 0.05;
-                r_arm_z += bob_z;
-                l_arm_z -= bob_z;
-                r_arm_x += bob_x;
-                l_arm_x -= bob_x;
-            } else if skeleton_bow && s.aggressive {
-                if s.holding_bow {
-                    // `ArmPose.BOW_AND_ARROW`.
-                    if s.left_handed {
-                        l_arm_y = 0.1 + s.head_yaw;
-                        r_arm_y = -0.5 + s.head_yaw;
-                    } else {
-                        r_arm_y = -0.1 + s.head_yaw;
-                        l_arm_y = 0.5 + s.head_yaw;
-                    }
-                    r_arm_x = -FRAC_PI_2 + s.head_pitch;
-                    l_arm_x = -FRAC_PI_2 + s.head_pitch;
-                } else {
-                    let f = mth::sin(f64::from(s.swing * PI));
-                    let g = mth::sin(f64::from((1.0 - (1.0 - s.swing).powi(2)) * PI));
-                    r_arm_y = -(0.1 - f * 0.6);
-                    l_arm_y = 0.1 - f * 0.6;
-                    r_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
-                    l_arm_x = -FRAC_PI_2 - (f * 1.2 - g * 0.4);
-                }
-            } else if s.holding_crossbow {
-                r_arm_y = -0.3 + s.head_yaw;
-                l_arm_y = 0.6 + s.head_yaw;
-                r_arm_x = -FRAC_PI_2 + s.head_pitch + 0.1;
-                l_arm_x = -1.5 + s.head_pitch;
-            } else if s.swing > 0.0 {
-                // Standard humanoid melee swing.
-                body_y = mth::sin(f64::from(s.swing.sqrt() * PI * 2.0)) * 0.2;
-                let left = s.swing_off_hand ^ s.left_handed;
-                if left {
-                    body_y = -body_y;
-                }
-                let f = 1.0 - s.swing;
-                let f = 1.0 - f * f * f;
-                let g = mth::sin(f64::from(f * PI));
-                let h = mth::sin(f64::from(s.swing * PI)) * -(s.head_pitch - 0.7) * 0.75;
-                if left {
-                    l_arm_x -= g * 1.2 + h;
-                    l_arm_y += body_y * 2.0;
-                    l_arm_z += mth::sin(f64::from(s.swing * PI)) * -0.4;
-                } else {
-                    r_arm_x -= g * 1.2 + h;
-                    r_arm_y += body_y * 2.0;
-                    r_arm_z += mth::sin(f64::from(s.swing * PI)) * -0.4;
-                }
-            }
-
-            if !zombie_arms {
-                // `HumanoidModel.setupAnim`'s `AnimationUtils.bobModelPart` (`animateZombieArms`
-                // bobs its own).
-                let bob_z = mth::cos(f64::from(s.age * 0.09)) * 0.05 + 0.05;
-                let bob_x = mth::sin(f64::from(s.age * 0.067)) * 0.05;
-                r_arm_z += bob_z;
-                l_arm_z -= bob_z;
-                r_arm_x += bob_x;
-                l_arm_x -= bob_x;
-            }
-            if enderman {
-                // `EndermanModel.setupAnim`, after the humanoid's.
-                r_arm_x = (r_arm_x * 0.5).clamp(-0.4, 0.4);
-                l_arm_x = (l_arm_x * 0.5).clamp(-0.4, 0.4);
-                r_leg_x = (r_leg_x * 0.5).clamp(-0.4, 0.4);
-                l_leg_x = (l_leg_x * 0.5).clamp(-0.4, 0.4);
-                if matches!(s.extra, MobExtra::Enderman { carry, .. } if *carry != 0) {
-                    r_arm_x = -0.5;
-                    l_arm_x = -0.5;
-                    r_arm_z = 0.05;
-                    l_arm_z = -0.05;
-                }
-            }
-
+            let hp = s.humanoid_pose.unwrap_or_else(|| {
+                HumanoidPose::compute(s, zombie_arms, skeleton_bow, piglin_ears, enderman)
+            });
             let creepy = matches!(s.extra, MobExtra::Enderman { creepy: true, .. });
             match name {
                 "head" => {
@@ -1552,28 +1644,16 @@ pub(super) fn pose_part(
                 "hat" if creepy => {
                     m.position[1] += 5.0;
                 }
-                "body" => m.rotation[1] = body_y,
-                "right_arm" => {
-                    m.rotation[0] = r_arm_x;
-                    m.rotation[1] = r_arm_y;
-                    m.rotation[2] = r_arm_z;
-                }
-                "left_arm" => {
-                    m.rotation[0] = l_arm_x;
-                    m.rotation[1] = l_arm_y;
-                    m.rotation[2] = l_arm_z;
-                }
-                "right_leg" => m.rotation = [r_leg_x, 0.005, 0.005],
-                "left_leg" => m.rotation = [l_leg_x, -0.005, -0.005],
+                "body" => m.rotation[1] = hp.body_y,
+                "right_arm" => m.rotation = hp.r_arm,
+                "left_arm" => m.rotation = hp.l_arm,
+                "right_leg" => m.rotation = [hp.r_leg_x, 0.005, 0.005],
+                "left_leg" => m.rotation = [hp.l_leg_x, -0.005, -0.005],
                 "left_ear" if piglin_ears => {
-                    m.rotation[2] = -FRAC_PI_6
-                        - mth::cos(f64::from(s.age * 0.1 + s.walk_pos * 0.5))
-                            * (0.08 + s.walk_speed * 0.4);
+                    m.rotation[2] = -FRAC_PI_6 - hp.ear_swing;
                 }
                 "right_ear" if piglin_ears => {
-                    m.rotation[2] = FRAC_PI_6
-                        + mth::cos(f64::from(s.age * 0.1 + s.walk_pos * 0.5))
-                            * (0.08 + s.walk_speed * 0.4);
+                    m.rotation[2] = FRAC_PI_6 + hp.ear_swing;
                 }
                 _ => {}
             }
@@ -1586,12 +1666,10 @@ pub(super) fn pose_part(
                     m.rotation[1] = s.head_yaw;
                 }
                 "right_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed * 0.5;
                 }
                 "left_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed * 0.5;
                 }
                 _ => {}
             }
@@ -1614,12 +1692,10 @@ pub(super) fn pose_part(
                     }
                 }
                 "right_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed * 0.5;
                 }
                 "left_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed * 0.5;
                 }
                 _ => {}
             }
@@ -1636,12 +1712,10 @@ pub(super) fn pose_part(
                     m.rotation[1] = s.head_yaw;
                 }
                 "right_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed * 0.5;
                 }
                 "left_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed * 0.5;
+                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed * 0.5;
                 }
                 "right_arm" => {
                     if casting {
@@ -1663,8 +1737,7 @@ pub(super) fn pose_part(
                         m.rotation[1] = 0.6 + s.head_yaw;
                         m.rotation[0] = -1.5 + s.head_pitch;
                     } else {
-                        m.rotation[0] =
-                            mth::cos(f64::from(s.walk_pos * 0.6662)) * 2.0 * s.walk_speed * 0.5;
+                        m.rotation[0] = s.walk_cos0 * 2.0 * s.walk_speed * 0.5;
                     }
                 }
                 _ => {}
@@ -1687,18 +1760,10 @@ pub(super) fn pose_part(
                     m.rotation[1] = s.head_yaw;
                 }
                 "right_hind_leg" | "left_front_leg" => {
-                    m.rotation[0] = if s.walk_speed == 0.0 {
-                        0.0
-                    } else {
-                        mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed
-                    };
+                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed;
                 }
                 "left_hind_leg" | "right_front_leg" => {
-                    m.rotation[0] = if s.walk_speed == 0.0 {
-                        0.0
-                    } else {
-                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed
-                    };
+                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed;
                 }
                 _ => {}
             }
@@ -1715,8 +1780,8 @@ pub(super) fn pose_part(
                 );
             }
             let yaw = s.head_yaw.clamp(-20.0 * DEGREES, 20.0 * DEGREES);
-            let front = mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 0.8 * s.walk_speed;
-            let hind = mth::cos(f64::from(s.walk_pos * 0.6662)) * 0.5 * s.walk_speed;
+            let front = s.walk_cos1 * 0.8 * s.walk_speed;
+            let hind = s.walk_cos0 * 0.5 * s.walk_speed;
             match name {
                 "head_parts" => {
                     m.rotation[0] += s.head_pitch;
@@ -1745,8 +1810,8 @@ pub(super) fn pose_part(
                 _ => (false, false, false),
             };
             let age_scale = if s.baby { 0.5 } else { 1.0 };
-            let a = mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed;
-            let b = mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed;
+            let a = s.walk_cos0 * 1.4 * s.walk_speed;
+            let b = s.walk_cos1 * 1.4 * s.walk_speed;
             match name {
                 "head" => {
                     m.rotation[0] = s.head_pitch;
@@ -1790,8 +1855,8 @@ pub(super) fn pose_part(
         }
         AnimFamily::Feline => {
             let sitting = matches!(s.extra, MobExtra::Cat { sitting: true, .. });
-            let a = mth::cos(f64::from(s.walk_pos * 0.6662)) * s.walk_speed;
-            let b = mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * s.walk_speed;
+            let a = s.walk_cos0 * s.walk_speed;
+            let b = s.walk_cos1 * s.walk_speed;
             match name {
                 "head" => {
                     m.rotation[0] = s.head_pitch;
@@ -2066,11 +2131,10 @@ pub(super) fn pose_part(
                     m.rotation[1] = s.head_yaw;
                 }
                 "right_leg" => {
-                    m.rotation[0] = mth::cos(f64::from(s.walk_pos * 0.6662)) * 1.4 * s.walk_speed;
+                    m.rotation[0] = s.walk_cos0 * 1.4 * s.walk_speed;
                 }
                 "left_leg" => {
-                    m.rotation[0] =
-                        mth::cos(f64::from(s.walk_pos * 0.6662 + PI)) * 1.4 * s.walk_speed;
+                    m.rotation[0] = s.walk_cos1 * 1.4 * s.walk_speed;
                 }
                 "right_wing" => m.rotation[2] = (mth::sin(f64::from(s.age * 0.3)) + 1.0) * 0.15,
                 "left_wing" => m.rotation[2] = -(mth::sin(f64::from(s.age * 0.3)) + 1.0) * 0.15,
@@ -2322,100 +2386,140 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
         blocks: Option<(&BlockTable, [f32; 2])>,
     ) -> Option<(f32, f32)> {
-        let spec = spec_of(e.entity_type)?;
+        let spec_idx = spec_index_of(e.entity_type)?;
+        let spec = &MOB_SPECS[spec_idx];
         let age = e.age as f32 + partial;
         let away_f = away as f32;
 
         // Model layer (pufferfish selects by puff state; ageable mobs swap to baby layer).
-        let layer_name = match &mob.extra {
-            MobExtra::Pufferfish { puff } => match puff {
-                0 => "minecraft:pufferfish_small#main",
-                1 => "minecraft:pufferfish_medium#main",
-                _ => "minecraft:pufferfish_big#main",
-            },
-            _ if e.baby => spec.baby_layer.unwrap_or(spec.adult_layer),
-            _ => spec.adult_layer,
+        let (layer_name, layer_idx) = match &mob.extra {
+            MobExtra::Pufferfish { puff } => {
+                let name = match puff {
+                    0 => "minecraft:pufferfish_small#main",
+                    1 => "minecraft:pufferfish_medium#main",
+                    _ => "minecraft:pufferfish_big#main",
+                };
+                (name, self.models.layer_index(name)?)
+            }
+            _ if e.baby => {
+                let (adult_i, baby_i) = self.mob_cache.layers[spec_idx];
+                (
+                    spec.baby_layer.unwrap_or(spec.adult_layer),
+                    baby_i.or(adult_i)?,
+                )
+            }
+            _ => (spec.adult_layer, self.mob_cache.layers[spec_idx].0?),
         };
-        let layer_idx = self.models.layer_index(layer_name)?;
 
-        // Base texture path (with mob-specific state variants).
-        let tex_path: std::borrow::Cow<'static, str> = match (spec.key, &mob.extra) {
-            ("minecraft:horse", MobExtra::Horse { coat, .. }) => {
-                std::borrow::Cow::Borrowed(horse_coat_texture(*coat, e.baby))
+        // Base texture (fast-path cached TextureId for default adult/baby textures).
+        let base_tex = {
+            let mut custom_path: Option<std::borrow::Cow<'static, str>> = None;
+            match (spec.key, &mob.extra) {
+                ("minecraft:horse", MobExtra::Horse { coat, .. }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(horse_coat_texture(*coat, e.baby)));
+                }
+                ("minecraft:llama" | "minecraft:trader_llama", MobExtra::Chested { variant, .. }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(llama_texture(*variant, e.baby)));
+                }
+                ("minecraft:ghast", MobExtra::Ghast { charging: true }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed("ghast/ghast_shooting"));
+                }
+                ("minecraft:vex", MobExtra::Vex { charging: true }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed("illager/vex_charging"));
+                }
+                ("minecraft:strider", MobExtra::Strider { cold: true }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(if e.baby {
+                        "strider/strider_cold_baby"
+                    } else {
+                        "strider/strider_cold"
+                    }));
+                }
+                ("minecraft:wither", MobExtra::Wither { invuln, .. })
+                    if *invuln > 0 && (*invuln > 80 || (*invuln / 5) % 2 != 1) =>
+                {
+                    custom_path = Some(std::borrow::Cow::Borrowed("wither/wither_invulnerable"));
+                }
+                ("minecraft:mooshroom", MobExtra::Mooshroom { brown: true }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(if e.baby {
+                        "cow/mooshroom_brown_baby"
+                    } else {
+                        "cow/mooshroom_brown"
+                    }));
+                }
+                ("minecraft:wolf", MobExtra::Wolf { angry, tame, .. }) => {
+                    if *angry || *tame {
+                        custom_path = Some(std::borrow::Cow::Borrowed(match (*angry, *tame, e.baby) {
+                            (true, _, false) => "wolf/wolf_angry",
+                            (true, _, true) => "wolf/wolf_angry_baby",
+                            (false, true, false) => "wolf/wolf_tame",
+                            (false, true, true) => "wolf/wolf_tame_baby",
+                            _ => unreachable!(),
+                        }));
+                    }
+                }
+                (
+                    "minecraft:bee",
+                    MobExtra::Bee {
+                        angry, has_nectar, ..
+                    },
+                ) if *angry || *has_nectar => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(
+                        match (*angry, *has_nectar, e.baby) {
+                            (true, true, false) => "bee/bee_angry_nectar",
+                            (true, true, true) => "bee/bee_angry_nectar_baby",
+                            (true, false, false) => "bee/bee_angry",
+                            (true, false, true) => "bee/bee_angry_baby",
+                            (false, true, false) => "bee/bee_nectar",
+                            (false, true, true) => "bee/bee_nectar_baby",
+                            _ => unreachable!(),
+                        },
+                    ));
+                }
+                (
+                    "minecraft:shulker",
+                    MobExtra::Shulker {
+                        colour: Some(c), ..
+                    },
+                ) => {
+                    custom_path = Some(std::borrow::Cow::Owned(format!(
+                        "shulker/shulker_{}",
+                        DYES[usize::from(*c).min(15)]
+                    )));
+                }
+                ("minecraft:copper_golem", MobExtra::CopperGolem { weather, .. }) => {
+                    custom_path = Some(std::borrow::Cow::Borrowed(copper_golem_body_texture(
+                        *weather,
+                    )));
+                }
+                _ => {}
             }
-            ("minecraft:llama" | "minecraft:trader_llama", MobExtra::Chested { variant, .. }) => {
-                std::borrow::Cow::Borrowed(llama_texture(*variant, e.baby))
-            }
-            ("minecraft:ghast", MobExtra::Ghast { charging: true }) => {
-                std::borrow::Cow::Borrowed("ghast/ghast_shooting")
-            }
-            ("minecraft:vex", MobExtra::Vex { charging: true }) => {
-                std::borrow::Cow::Borrowed("illager/vex_charging")
-            }
-            ("minecraft:strider", MobExtra::Strider { cold: true }) => std::borrow::Cow::Borrowed(
-                if e.baby {
-                    "strider/strider_cold_baby"
-                } else {
-                    "strider/strider_cold"
-                },
-            ),
-            ("minecraft:wither", MobExtra::Wither { invuln, .. })
-                if *invuln > 0 && (*invuln > 80 || (*invuln / 5) % 2 != 1) =>
-            {
-                std::borrow::Cow::Borrowed("wither/wither_invulnerable")
-            }
-            ("minecraft:mooshroom", MobExtra::Mooshroom { brown: true }) => {
-                std::borrow::Cow::Borrowed(if e.baby {
-                    "cow/mooshroom_brown_baby"
-                } else {
-                    "cow/mooshroom_brown"
-                })
-            }
-            ("minecraft:wolf", MobExtra::Wolf { angry, tame, .. }) => {
-                std::borrow::Cow::Borrowed(match (*angry, *tame, e.baby) {
-                    (true, _, false) => "wolf/wolf_angry",
-                    (true, _, true) => "wolf/wolf_angry_baby",
-                    (false, true, false) => "wolf/wolf_tame",
-                    (false, true, true) => "wolf/wolf_tame_baby",
-                    (false, false, false) => "wolf/wolf",
-                    (false, false, true) => "wolf/wolf_baby",
-                })
-            }
-            (
-                "minecraft:bee",
-                MobExtra::Bee {
-                    angry, has_nectar, ..
-                },
-            ) => std::borrow::Cow::Borrowed(match (*angry, *has_nectar, e.baby) {
-                (true, true, false) => "bee/bee_angry_nectar",
-                (true, true, true) => "bee/bee_angry_nectar_baby",
-                (true, false, false) => "bee/bee_angry",
-                (true, false, true) => "bee/bee_angry_baby",
-                (false, true, false) => "bee/bee_nectar",
-                (false, true, true) => "bee/bee_nectar_baby",
-                (false, false, false) => "bee/bee",
-                (false, false, true) => "bee/bee_baby",
-            }),
-            (
-                "minecraft:shulker",
-                MobExtra::Shulker {
-                    colour: Some(c), ..
-                },
-            ) => std::borrow::Cow::Owned(format!(
-                "shulker/shulker_{}",
-                DYES[usize::from(*c).min(15)]
-            )),
-            ("minecraft:copper_golem", MobExtra::CopperGolem { weather, .. }) => {
-                std::borrow::Cow::Borrowed(copper_golem_body_texture(*weather))
-            }
-            _ => std::borrow::Cow::Borrowed(if e.baby {
-                spec.baby_texture.unwrap_or(spec.adult_texture)
+            if let Some(path) = custom_path {
+                self.mob_texture(&path, textures)?
             } else {
-                spec.adult_texture
-            }),
+                let use_baby = e.baby && spec.baby_texture.is_some();
+                let cached = if use_baby {
+                    self.mob_cache.textures[spec_idx].1
+                } else {
+                    self.mob_cache.textures[spec_idx].0
+                };
+                if let Some(id) = cached {
+                    id
+                } else {
+                    let path = if use_baby {
+                        spec.baby_texture.expect("checked")
+                    } else {
+                        spec.adult_texture
+                    };
+                    let id = self.mob_texture(path, textures)?;
+                    if use_baby {
+                        self.mob_cache.textures[spec_idx].1 = Some(id);
+                    } else {
+                        self.mob_cache.textures[spec_idx].0 = Some(id);
+                    }
+                    id
+                }
+            }
         };
-
-        let base_tex = self.mob_texture(&tex_path, textures)?;
 
         // Head & body yaw (`LivingEntityRenderer.extractRenderState`).
         let head_rot = mth::rot_lerp(partial, mob.head_rot.0, mob.head_rot.1);
@@ -2614,12 +2718,22 @@ impl BlockEntityRenderer {
         } else {
             None
         };
-        let anim = AnimState {
+        let (walk_cos0, walk_cos1) = if walk_speed != 0.0 {
+            (
+                mth::cos(f64::from(walk_pos * 0.6662)),
+                mth::cos(f64::from(walk_pos * 0.6662 + PI)),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let mut anim = AnimState {
             head_yaw: rel_head_yaw * DEGREES,
             head_pitch: head_pitch * DEGREES,
             body_rot,
             walk_pos,
             walk_speed,
+            walk_cos0,
+            walk_cos1,
             age,
             swing,
             swing_off_hand: mob.swing_off_hand,
@@ -2636,7 +2750,24 @@ impl BlockEntityRenderer {
             extra: &mob.extra,
             axolotl_pose,
             dragon_pose,
+            humanoid_pose: None,
         };
+        if let AnimFamily::Humanoid {
+            zombie_arms,
+            skeleton_bow,
+            piglin_ears,
+            enderman,
+            ..
+        } = spec.family
+        {
+            anim.humanoid_pose = Some(HumanoidPose::compute(
+                &anim,
+                zombie_arms,
+                skeleton_bow,
+                piglin_ears,
+                enderman,
+            ));
+        }
 
         // Base mob body. One the viewer does not see is not drawn, but its layers are: what it
         // wears and holds, its eyes, and so on (`LivingEntityRenderer.submit`). Those that
@@ -2663,28 +2794,50 @@ impl BlockEntityRenderer {
         match spec.key {
             "minecraft:spider" | "minecraft:cave_spider" => {
                 if let Some(t) = self.mob_texture("spider/spider_eyes", textures) {
-                    self.add_layer(
-                        layer_name,
-                        at,
-                        (EYES, t, WHITE, Glint::None),
-                        fullbright_light | UNSHADED,
-                        false,
-                        away_f,
-                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                    );
+                    if base_posed {
+                        self.emit_mob_parts(
+                            at,
+                            (EYES, t, WHITE, Glint::None),
+                            0,
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                        );
+                    } else {
+                        self.add_layer_idx(
+                            layer_idx,
+                            at,
+                            (EYES, t, WHITE, Glint::None),
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
                 }
             }
             "minecraft:enderman" => {
                 if let Some(t) = self.mob_texture("enderman/enderman_eyes", textures) {
-                    self.add_layer(
-                        layer_name,
-                        at,
-                        (EYES, t, WHITE, Glint::None),
-                        fullbright_light | UNSHADED,
-                        false,
-                        away_f,
-                        |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                    );
+                    if base_posed {
+                        self.emit_mob_parts(
+                            at,
+                            (EYES, t, WHITE, Glint::None),
+                            0,
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                        );
+                    } else {
+                        self.add_layer_idx(
+                            layer_idx,
+                            at,
+                            (EYES, t, WHITE, Glint::None),
+                            fullbright_light | UNSHADED,
+                            false,
+                            away_f,
+                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                        );
+                    }
                 }
                 // `CarriedBlockLayer`.
                 if let MobExtra::Enderman { carry, .. } = mob.extra
@@ -2806,27 +2959,21 @@ impl BlockEntityRenderer {
                     };
                     if !e.baby
                         && (colour != 0 || jeb)
-                        && let Some(t) = self.mob_texture("sheep/sheep_wool_undercoat", textures)
+                        && let Some(li) = self.mob_cache.sheep_undercoat_layer
                     {
-                        self.add_layer(
-                            "minecraft:sheep#wool_undercoat",
-                            at,
-                            (CUTOUT_FACES, t, tint, Glint::None),
-                            light,
-                            mob.hurt,
-                            away_f,
-                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                        );
-                    }
-                    if !sheared {
-                        let (wl, wt) = if e.baby {
-                            ("minecraft:sheep_baby#wool", "sheep/sheep_wool_baby")
-                        } else {
-                            ("minecraft:sheep#wool", "sheep/sheep_wool")
+                        let tex = match self.mob_cache.sheep_undercoat_tex {
+                            Some(t) => Some(t),
+                            None => {
+                                let t = self.mob_texture("sheep/sheep_wool_undercoat", textures);
+                                if t.is_some() {
+                                    self.mob_cache.sheep_undercoat_tex = t;
+                                }
+                                t
+                            }
                         };
-                        if let Some(t) = self.mob_texture(wt, textures) {
-                            self.add_layer(
-                                wl,
+                        if let Some(t) = tex {
+                            self.add_layer_idx(
+                                li,
                                 at,
                                 (CUTOUT_FACES, t, tint, Glint::None),
                                 light,
@@ -2834,6 +2981,49 @@ impl BlockEntityRenderer {
                                 away_f,
                                 |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
                             );
+                        }
+                    }
+                    if !sheared {
+                        let li = if e.baby {
+                            self.mob_cache.sheep_wool_baby_layer
+                        } else {
+                            self.mob_cache.sheep_wool_layer
+                        };
+                        if let Some(li) = li {
+                            let tex = if e.baby {
+                                match self.mob_cache.sheep_wool_baby_tex {
+                                    Some(t) => Some(t),
+                                    None => {
+                                        let t = self.mob_texture("sheep/sheep_wool_baby", textures);
+                                        if t.is_some() {
+                                            self.mob_cache.sheep_wool_baby_tex = t;
+                                        }
+                                        t
+                                    }
+                                }
+                            } else {
+                                match self.mob_cache.sheep_wool_tex {
+                                    Some(t) => Some(t),
+                                    None => {
+                                        let t = self.mob_texture("sheep/sheep_wool", textures);
+                                        if t.is_some() {
+                                            self.mob_cache.sheep_wool_tex = t;
+                                        }
+                                        t
+                                    }
+                                }
+                            };
+                            if let Some(t) = tex {
+                                self.add_layer_idx(
+                                    li,
+                                    at,
+                                    (CUTOUT_FACES, t, tint, Glint::None),
+                                    light,
+                                    mob.hurt,
+                                    away_f,
+                                    |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                                );
+                            }
                         }
                     }
                 }
@@ -3123,15 +3313,26 @@ impl BlockEntityRenderer {
                         _ => 0,
                     };
                     if let Some(t) = self.mob_texture(copper_golem_eye_texture(weather), textures) {
-                        self.add_layer(
-                            layer_name,
-                            at,
-                            (EYES, t, WHITE, Glint::None),
-                            fullbright_light | UNSHADED,
-                            false,
-                            away_f,
-                            |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
-                        );
+                        if base_posed {
+                            self.emit_mob_parts(
+                                at,
+                                (EYES, t, WHITE, Glint::None),
+                                0,
+                                fullbright_light | UNSHADED,
+                                false,
+                                away_f,
+                            );
+                        } else {
+                            self.add_layer_idx(
+                                layer_idx,
+                                at,
+                                (EYES, t, WHITE, Glint::None),
+                                fullbright_light | UNSHADED,
+                                false,
+                                away_f,
+                                |anims, part, m| pose_part(anims, spec.family, &anim, part, m),
+                            );
+                        }
                     }
                 }
             }
@@ -3799,15 +4000,11 @@ impl BlockEntityRenderer {
                     Glint::None
                 };
                 for p in &self.parts {
-                    let mut t = transform.then_inner(p.transform);
-                    for row in &mut t.0 {
-                        *row = row.map(|c| c * TOWARDS_CAMERA);
-                    }
                     self.instances.push(Instance {
                         batch: (CUTOUT_FACES, 0, p.first_quad),
                         quads: p.quads,
-                        transform: t,
-                        light,
+                        transform: transform.then_inner(p.transform),
+                        light: light | LIGHT_NEARER,
                         colour,
                         texture,
                         hurt,
@@ -3915,6 +4112,8 @@ mod tests {
             body_rot: 15.0,
             walk_pos: 5.0,
             walk_speed: 0.8,
+            walk_cos0: mth::cos(5.0 * 0.6662),
+            walk_cos1: mth::cos(f64::from(5.0 * 0.6662 + PI)),
             age: 42.5,
             swing: 0.4,
             swing_off_hand: false,
@@ -3931,6 +4130,7 @@ mod tests {
             extra: &extra,
             axolotl_pose: None,
             dragon_pose: None,
+            humanoid_pose: None,
         };
         let parts = [
             "",
@@ -4190,6 +4390,8 @@ mod tests {
             age: 100.0,
             walk_pos: 0.0,
             walk_speed: 0.0,
+            walk_cos0: 0.0,
+            walk_cos1: 0.0,
             body_rot: 0.0,
             head_yaw: 0.0,
             head_pitch: 0.0,
@@ -4208,6 +4410,7 @@ mod tests {
             extra: &MobExtra::None,
             axolotl_pose: None,
             dragon_pose: None,
+            humanoid_pose: None,
         };
         let family = MOB_SPECS
             .iter()

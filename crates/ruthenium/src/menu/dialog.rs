@@ -885,10 +885,16 @@ impl Menu {
         pixel_size: (u32, u32),
     ) {
         if !self.dialog_showing() && !self.book_showing() {
-            self.dialogs.queued.clear();
-            renderer.clear_dialog_layers();
+            if !self.dialogs.queued.is_empty() {
+                self.dialogs.queued.clear();
+            }
+            if self.dialog_layers_active {
+                renderer.clear_dialog_layers();
+                self.dialog_layers_active = false;
+            }
             return;
         }
+        self.dialog_layers_active = true;
         if !self.dialog_showing() && self.book_showing() {
             let gui = ruthenium_ui::GuiScale::new(
                 pixel_size.0,

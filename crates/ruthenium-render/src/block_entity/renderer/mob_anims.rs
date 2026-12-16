@@ -1806,6 +1806,16 @@ mod tests {
             body_rot: 0.0,
             walk_pos,
             walk_speed,
+            walk_cos0: if walk_speed != 0.0 {
+                mth::cos(f64::from(walk_pos * 0.6662))
+            } else {
+                0.0
+            },
+            walk_cos1: if walk_speed != 0.0 {
+                mth::cos(f64::from(walk_pos * 0.6662 + PI))
+            } else {
+                0.0
+            },
             age,
             swing: 0.0,
             swing_off_hand: false,
@@ -1822,6 +1832,7 @@ mod tests {
             extra,
             axolotl_pose: None,
             dragon_pose: None,
+            humanoid_pose: None,
         }
     }
 

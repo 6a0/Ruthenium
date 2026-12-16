@@ -588,6 +588,21 @@ impl Pass<'_> {
     /// targets, synchronises the written indirect draw commands, and resumes the
     /// colour+depth pass with its existing contents intact.
     ///
+    /// Keeps the resumed pass's depth attachment stored; see [`Self::run_cull_write_final`]
+    /// to discard depth when nothing reads it after the pass ends.
+    ///
+    /// # Safety
+    /// As [`Self::run_cull_write_final`].
+    pub unsafe fn run_cull_write(&mut self, pipeline: usize, push: &[u8], vertices: u32) {
+        // SAFETY: forwarded to caller.
+        unsafe { self.run_cull_write_final(pipeline, push, vertices, true) }
+    }
+
+    /// Like [`Self::run_cull_write`], choosing whether the resumed pass stores its depth
+    /// attachment (`keep_depth_after`). Setting `keep_depth_after = false` lets the resumed
+    /// pass use `AttachmentStoreOp::DONT_CARE` on depth, saving a full-screen depth writeback
+    /// when nothing reads depth after the pass ends.
+    ///
     /// # Safety
     /// The pass is being recorded, `pipeline` is a `Depth::NoAttachments` pipeline whose
     /// push constants match `push`, and all buffers it accesses remain valid for this frame.
@@ -595,7 +610,13 @@ impl Pass<'_> {
     /// # Panics
     /// If the pass has no depth attachment, does not keep its depths, or `pipeline` is
     /// not a `Depth::NoAttachments` pipeline.
-    pub unsafe fn run_cull_write(&mut self, pipeline: usize, push: &[u8], vertices: u32) {
+    pub unsafe fn run_cull_write_final(
+        &mut self,
+        pipeline: usize,
+        push: &[u8],
+        vertices: u32,
+        keep_depth_after: bool,
+    ) {
         let (_, depth_view) = self.depth_image.expect("a pass with a depth attachment");
         assert!(self.keep_depth, "the pass keeps its depths");
         assert!(
@@ -619,7 +640,11 @@ impl Pass<'_> {
             .image_view(depth_view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
             .load_op(vk::AttachmentLoadOp::LOAD)
-            .store_op(vk::AttachmentStoreOp::STORE);
+            .store_op(if keep_depth_after {
+                vk::AttachmentStoreOp::STORE
+            } else {
+                vk::AttachmentStoreOp::DONT_CARE
+            });
         let area = vk::Rect2D {
             offset: vk::Offset2D::default(),
             extent: self.extent,
@@ -639,22 +664,6 @@ impl Pass<'_> {
         let cull_rendering = vk::RenderingInfo::default()
             .render_area(one)
             .layer_count(1);
-        let one_viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: 1.0,
-            height: 1.0,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.extent.width as f32,
-            height: self.extent.height as f32,
-            min_depth: self.depth_range.0,
-            max_depth: self.depth_range.1,
-        };
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
         // 1. Box fragments' SSBO writes -> CullWrite vertex shader SSBO reads.
@@ -672,7 +681,9 @@ impl Pass<'_> {
         let raw_pipeline = self.pipelines.get(pipeline);
         // SAFETY: inside the pass this value began; ends it, runs the attachment-less
         // rasterizer-discard draw between tight SSBO barriers, and resumes the pass on
-        // the same attachments in the layouts it left them in.
+        // the same attachments in the layouts it left them in. Dynamic viewport, scissor,
+        // vertex, instance, and index buffer bindings persist on the command buffer across
+        // dynamic rendering passes and are untouched by `CullWrite`.
         unsafe {
             gpu.cmd_end_rendering(cmd);
             gpu.cmd_pipeline_barrier2(
@@ -680,8 +691,6 @@ impl Pass<'_> {
                 &vk::DependencyInfo::default().memory_barriers(&boxes_to_write),
             );
             gpu.cmd_begin_rendering(cmd, &cull_rendering);
-            gpu.device.cmd_set_viewport(cmd, 0, &[one_viewport]);
-            gpu.device.cmd_set_scissor(cmd, 0, &[one]);
             gpu.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, raw_pipeline);
             if !push.is_empty() {
@@ -700,13 +709,11 @@ impl Pass<'_> {
                 &vk::DependencyInfo::default().memory_barriers(&write_to_draw),
             );
             gpu.cmd_begin_rendering(cmd, &resume_rendering);
-            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
-            gpu.device.cmd_set_scissor(cmd, 0, &[self.scissor]);
         }
+        self.keep_depth = keep_depth_after;
+        // The `NoAttachments` `CullWrite` pipeline is not valid for subsequent draws in
+        // the resumed colour+depth pass, so force the next draw to bind its own pipeline.
         self.bound = None;
-        self.bound_vertex = None;
-        self.bound_instance = None;
-        self.bound_index = None;
     }
 
     /// Lets what the draws so far wrote into buffers settle, so that the draws after
@@ -795,11 +802,13 @@ impl Pass<'_> {
                 height: (y1 - y0) as u32,
             },
         };
-        self.scissor = scissor;
-        // SAFETY: inside the pass this value began; dynamic scissor state is enabled on
-        // every pipeline, and `scissor` has non-negative offset and lies within `extent`.
-        unsafe {
-            self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[scissor]);
+        if self.scissor != scissor {
+            self.scissor = scissor;
+            // SAFETY: inside the pass this value began; dynamic scissor state is enabled on
+            // every pipeline, and `scissor` has non-negative offset and lies within `extent`.
+            unsafe {
+                self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[scissor]);
+            }
         }
         x1 > x0 && y1 > y0
     }
@@ -810,10 +819,47 @@ impl Pass<'_> {
             offset: vk::Offset2D::default(),
             extent: self.extent,
         };
-        self.scissor = area;
-        // SAFETY: inside the pass this value began; `area` is the pass's whole target.
+        if self.scissor != area {
+            self.scissor = area;
+            // SAFETY: inside the pass this value began; `area` is the pass's whole target.
+            unsafe {
+                self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[area]);
+            }
+        }
+    }
+
+    /// Updates push constants starting at byte `offset` without changing the bound pipeline.
+    /// Useful for partial per-draw updates (e.g. changing only a texture or base-instance word).
+    ///
+    /// # Panics
+    /// If `offset` or `data.len()` is not a multiple of 4, or `offset + data.len()` exceeds
+    /// [`PUSH_CONSTANT_BYTES`].
+    pub fn push_constants_at(&mut self, offset: u32, data: &[u8]) {
+        assert!(offset.is_multiple_of(4), "push constant offset {offset}");
+        assert!(
+            data.len().is_multiple_of(4),
+            "{} bytes of push constants",
+            data.len()
+        );
+        let end = offset as usize + data.len();
+        assert!(
+            end <= PUSH_CONSTANT_BYTES as usize,
+            "push constants {offset}..{end} exceed limit {PUSH_CONSTANT_BYTES}"
+        );
+        if data.is_empty() {
+            return;
+        }
+        // SAFETY: inside the pass this value began; `self.layout` declares a single
+        // push-constant range `[0, PUSH_CONSTANT_BYTES)` covering `PUSH_CONSTANT_STAGES`,
+        // and `offset`/`data` are 4-byte aligned within that range.
         unsafe {
-            self.gpu.device.cmd_set_scissor(self.ctx.cmd, 0, &[area]);
+            self.gpu.device.cmd_push_constants(
+                self.ctx.cmd,
+                self.layout,
+                PUSH_CONSTANT_STAGES,
+                offset,
+                data,
+            );
         }
     }
 
@@ -923,18 +969,19 @@ impl Pass<'_> {
     ///
     /// # Safety
     /// Inside the pass; `push` is what the pipeline's shaders expect.
+    #[inline]
     unsafe fn bind(&mut self, pipeline: usize, push: &[u8]) {
-        assert_eq!(
-            self.pipelines.has_depth(pipeline),
-            self.depth,
-            "pipeline {pipeline} and the pass disagree about a depth attachment"
-        );
-        let raw = self.pipelines.get(pipeline);
         let d = &self.gpu.device;
         let cmd = self.ctx.cmd;
         // SAFETY: the caller's.
         unsafe {
             if self.bound != Some(pipeline) {
+                assert_eq!(
+                    self.pipelines.has_depth(pipeline),
+                    self.depth,
+                    "pipeline {pipeline} and the pass disagree about a depth attachment"
+                );
+                let raw = self.pipelines.get(pipeline);
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, raw);
                 self.bound = Some(pipeline);
             }

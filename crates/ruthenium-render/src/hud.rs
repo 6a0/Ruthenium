@@ -19,7 +19,7 @@ use ruthenium_sim::session::ContainerView;
 use ruthenium_ui::hud::dialog::DialogLayers;
 use ruthenium_ui::hud::{
     ChatInput, ChatShown, ContainerDraw, HudExtras, HudHealth, HudItem, HudLayout, HudMemory,
-    HudOptions, HudSprites, HudView,
+    HudOptions, HudParts, HudSprites, HudText, HudView,
 };
 use ruthenium_ui::{GuiScale, NO_TEXTURE, Quad, Sprites};
 
@@ -53,6 +53,15 @@ pub(crate) struct EyeLight {
     pub level: i32,
     /// The dimension's ambient light.
     pub ambient: f32,
+}
+
+impl Default for EyeLight {
+    fn default() -> Self {
+        Self {
+            level: 15,
+            ambient: 0.0,
+        }
+    }
 }
 
 impl EyeLight {
@@ -131,61 +140,133 @@ fn vignette_tile_maxima(image: &SkyImage) -> [u8; VIGNETTE_GRID * VIGNETTE_GRID]
 
 /// Emits coalesced axis-aligned quads covering exactly the active vignette tiles
 /// (`tile_max * darkness > VIGNETTE_DISCARD_PRODUCT`), merging adjacent active runs
-/// horizontally and identical row run patterns vertically. Skips all zero-effect interior
-/// tiles without needing a per-fragment `discard`.
+/// horizontally and identical row run patterns vertically. Interior strip boundaries are
+/// snapped conservatively to even physical pixels (2×2 pixel-quad aligned) with exact
+/// linear UVs (`px / px_size`) so adjacent strips share clean quad boundaries without
+/// wasted helper invocations.
 fn build_vignette_quads(
     tiles: &[u8; VIGNETTE_GRID * VIGNETTE_GRID],
     width: f32,
     height: f32,
+    scale: u32,
     colour: u32,
     texture: u32,
     out: &mut Vec<Quad>,
 ) {
     out.clear();
     let darkness = colour & 0xFF;
-    if darkness == 0 {
+    if darkness == 0 || width <= 0.0 || height <= 0.0 {
         return;
     }
+    let scale_f = scale.max(1) as f32;
+    let px_w = width * scale_f;
+    let px_h = height * scale_f;
     let inv = 1.0 / VIGNETTE_GRID as f32;
-    let quad = |x0: usize, y0: usize, x1: usize, y1: usize| {
-        let (u0, v0, u1, v1) = (
-            x0 as f32 * inv,
-            y0 as f32 * inv,
-            x1 as f32 * inv,
-            y1 as f32 * inv,
-        );
-        Quad {
-            rect: [width * u0, height * v0, width * u1, height * v1],
-            uv: [u0, v0, u1, v1],
-            color: colour,
-            texture,
-            slant: [0.0; 2],
-        }
+    let snap_2px = px_w >= (VIGNETTE_GRID as f32) * 4.0 && px_h >= (VIGNETTE_GRID as f32) * 4.0;
+    let floor_even = |v: f32| ((v.floor().max(0.0) as u32) & !1) as f32;
+    let ceil_even = |v: f32, max_v: f32| {
+        (((v.ceil().max(0.0) as u32).saturating_add(1)) & !1).min(max_v as u32) as f32
     };
-    let mut prev_runs: Vec<(usize, usize)> = Vec::new();
-    let mut cur_runs: Vec<(usize, usize)> = Vec::new();
+    let round_even = |v: f32, max_v: f32| {
+        (((v * 0.5).round().max(0.0) as u32) * 2).min(max_v as u32) as f32
+    };
+    let is_active = |gx: usize, gy: usize| {
+        u32::from(tiles[gy * VIGNETTE_GRID + gx]) * darkness > VIGNETTE_DISCARD_PRODUCT
+    };
+    let mut y_px = [0.0f32; VIGNETTE_GRID + 1];
+    y_px[0] = 0.0;
+    y_px[VIGNETTE_GRID] = px_h;
+    for (gy, slot) in y_px.iter_mut().enumerate().take(VIGNETTE_GRID).skip(1) {
+        let exact = gy as f32 * px_h * inv;
+        if !snap_2px {
+            *slot = exact;
+            continue;
+        }
+        let mut opens_down = false;
+        let mut closes_down = false;
+        for gx in 0..VIGNETTE_GRID {
+            let above = is_active(gx, gy - 1);
+            let below = is_active(gx, gy);
+            if !above && below {
+                opens_down = true;
+            } else if above && !below {
+                closes_down = true;
+            }
+        }
+        *slot = match (opens_down, closes_down) {
+            (true, false) => floor_even(exact),
+            (false, true) => ceil_even(exact, px_h),
+            (false, false) => round_even(exact, px_h),
+            (true, true) => exact,
+        };
+    }
+    let inv_scale = 1.0 / scale_f;
+    let inv_px_w = 1.0 / px_w;
+    let inv_px_h = 1.0 / px_h;
+    let quad_px = |px0: f32, py0: f32, px1: f32, py1: f32| Quad {
+        rect: [
+            px0 * inv_scale,
+            py0 * inv_scale,
+            px1 * inv_scale,
+            py1 * inv_scale,
+        ],
+        uv: [
+            px0 * inv_px_w,
+            py0 * inv_px_h,
+            px1 * inv_px_w,
+            py1 * inv_px_h,
+        ],
+        color: colour,
+        texture,
+        slant: [0.0; 2],
+    };
+    let snap_x_run = |x0: usize, x1: usize| -> (f32, f32) {
+        let px0 = if x0 == 0 {
+            0.0
+        } else if snap_2px {
+            floor_even(x0 as f32 * px_w * inv)
+        } else {
+            x0 as f32 * px_w * inv
+        };
+        let px1 = if x1 == VIGNETTE_GRID {
+            px_w
+        } else if snap_2px {
+            ceil_even(x1 as f32 * px_w * inv, px_w)
+        } else {
+            x1 as f32 * px_w * inv
+        };
+        (px0, px1)
+    };
+    let mut prev_runs: Vec<(f32, f32)> = Vec::new();
+    let mut cur_runs: Vec<(f32, f32)> = Vec::new();
     let mut band_y0 = 0usize;
     for gy in 0..VIGNETTE_GRID {
-        let row = gy * VIGNETTE_GRID;
         cur_runs.clear();
         let mut gx = 0;
         while gx < VIGNETTE_GRID {
-            if u32::from(tiles[row + gx]) * darkness <= VIGNETTE_DISCARD_PRODUCT {
+            if !is_active(gx, gy) {
                 gx += 1;
                 continue;
             }
             let start = gx;
             gx += 1;
-            while gx < VIGNETTE_GRID
-                && u32::from(tiles[row + gx]) * darkness > VIGNETTE_DISCARD_PRODUCT
-            {
+            while gx < VIGNETTE_GRID && is_active(gx, gy) {
                 gx += 1;
             }
-            cur_runs.push((start, gx));
+            let (px0, px1) = snap_x_run(start, gx);
+            if let Some(last) = cur_runs.last_mut()
+                && px0 <= last.1
+            {
+                last.1 = last.1.max(px1);
+            } else {
+                cur_runs.push((px0, px1));
+            }
         }
         if gy > 0 && cur_runs != prev_runs {
-            for &(x0, x1) in &prev_runs {
-                out.push(quad(x0, band_y0, x1, gy));
+            let py0 = y_px[band_y0];
+            let py1 = y_px[gy];
+            for &(px0, px1) in &prev_runs {
+                out.push(quad_px(px0, py0, px1, py1));
             }
             band_y0 = gy;
             std::mem::swap(&mut prev_runs, &mut cur_runs);
@@ -193,8 +274,10 @@ fn build_vignette_quads(
             std::mem::swap(&mut prev_runs, &mut cur_runs);
         }
     }
-    for &(x0, x1) in &prev_runs {
-        out.push(quad(x0, band_y0, x1, VIGNETTE_GRID));
+    let py0 = y_px[band_y0];
+    let py1 = y_px[VIGNETTE_GRID];
+    for &(px0, px1) in &prev_runs {
+        out.push(quad_px(px0, py0, px1, py1));
     }
 }
 
@@ -208,6 +291,13 @@ struct Vignette {
 }
 
 impl Vignette {
+    /// Whether [`Self::update`] will actually consume `light` for `(epoch, ticks)`:
+    /// `elapsed > 0` only when a new tick of the same level has arrived.
+    fn needs_light(&self, epoch: u64, ticks: u64) -> bool {
+        self.at
+            .is_some_and(|(level, last)| level == epoch && ticks > last)
+    }
+
     /// Takes the vignette on to tick `ticks` of level `epoch`, in light `light`: a
     /// hundredth of the way to the darkness there with every tick.
     fn update(&mut self, epoch: u64, ticks: u64, light: EyeLight) {
@@ -569,17 +659,188 @@ mod tests {
         assert_eq!(tiles[4 * VIGNETTE_GRID + 4], 128);
         assert_eq!(tiles[5 * VIGNETTE_GRID + 5], 0);
         let mut quads = Vec::new();
-        build_vignette_quads(&tiles, 640.0, 360.0, 0xFFFF_FFFF, 7, &mut quads);
-        // Empty interior spans 26x26 cells (>65% of area), emitted as 4 border quads.
+        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
+        // Empty interior spans 54x54 cells (>65% of area), emitted as 4 border quads.
         assert_eq!(quads.len(), 4);
         let covered_area: f32 = quads
             .iter()
             .map(|q| (q.rect[2] - q.rect[0]) * (q.rect[3] - q.rect[1]))
             .sum();
         assert!(covered_area < 640.0 * 360.0 * 0.40);
+        // Every quad edge in physical pixels (scale=3 -> 1920x1080) is even-pixel aligned
+        // and matches its linear UV `px / px_size`.
+        for q in &quads {
+            for (c, span) in [
+                (q.rect[0] * 3.0, 1920.0),
+                (q.rect[2] * 3.0, 1920.0),
+                (q.rect[1] * 3.0, 1080.0),
+                (q.rect[3] * 3.0, 1080.0),
+            ] {
+                let rounded = c.round();
+                assert!((c - rounded).abs() < 1e-3, "non-integer pixel edge {c}");
+                assert_eq!(rounded as u32 % 2, 0, "odd pixel edge {rounded}");
+                assert!((0.0..=span).contains(&rounded));
+            }
+            assert!((q.uv[0] - q.rect[0] / 640.0).abs() < 1e-6);
+            assert!((q.uv[1] - q.rect[1] / 360.0).abs() < 1e-6);
+            assert!((q.uv[2] - q.rect[2] / 640.0).abs() < 1e-6);
+            assert!((q.uv[3] - q.rect[3] / 360.0).abs() < 1e-6);
+        }
+        // Full coverage at 0..width / 0..height when all tiles are active.
+        let full = [255u8; VIGNETTE_GRID * VIGNETTE_GRID];
+        build_vignette_quads(&full, 640.0, 360.0, 3, 0xFFFF_FFFF, 7, &mut quads);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].rect, [0.0, 0.0, 640.0, 360.0]);
+        assert_eq!(quads[0].uv, [0.0, 0.0, 1.0, 1.0]);
         // Zero darkness emits nothing.
-        build_vignette_quads(&tiles, 640.0, 360.0, 0xFF00_0000, 7, &mut quads);
+        build_vignette_quads(&tiles, 640.0, 360.0, 3, 0xFF00_0000, 7, &mut quads);
         assert!(quads.is_empty());
+    }
+
+    #[test]
+    fn vignette_needs_light_only_when_tick_advances_in_same_epoch() {
+        let mut v = Vignette {
+            darkness: 1.0,
+            at: None,
+        };
+        // First frame of a level discards light (elapsed == 0).
+        assert!(!v.needs_light(1, 100));
+        v.update(1, 100, DAY);
+        // Sub-tick frames of the same tick discard light.
+        assert!(!v.needs_light(1, 100));
+        // Next tick consumes light.
+        assert!(v.needs_light(1, 101));
+        v.update(1, 101, DAY);
+        assert!(!v.needs_light(1, 101));
+        // Epoch change resets elapsed to 0, discarding light.
+        assert!(!v.needs_light(2, 200));
+    }
+
+    #[test]
+    fn packed_quads_coalesces_non_overlapping_runs_and_merges_adjacent_chat_fills() {
+        let flat = |x0: f32, y0: f32, x1: f32, y1: f32, color: u32| Quad {
+            rect: [x0, y0, x1, y1],
+            uv: [0.0; 4],
+            color,
+            texture: NO_TEXTURE,
+            slant: [0.0; 2],
+        };
+        let tex = |x0: f32, y0: f32, x1: f32, y1: f32, texture: u32| Quad {
+            rect: [x0, y0, x1, y1],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: 0xFFFF_FFFF,
+            texture,
+            slant: [0.0; 2],
+        };
+        // Lobby-like layout: gui atlas at bottom/top, bossbar text at top, sidebar bg+text on
+        // right, 5 stacked chat bg lines + chat text at bottom-left, plus a zero-alpha flat quad.
+        let mut quads = vec![
+            tex(200.0, 300.0, 290.0, 310.0, 10), // hearts (gui atlas)
+            tex(220.0, 12.0, 400.0, 17.0, 10),   // bossbar (gui atlas)
+            tex(260.0, 3.0, 360.0, 11.0, 20),    // bossbar text (font page)
+            flat(500.0, 100.0, 600.0, 110.0, 0x6600_0000), // sidebar title bg
+            flat(500.0, 110.0, 600.0, 200.0, 0x4C00_0000), // sidebar body bg
+            tex(504.0, 101.0, 580.0, 109.0, 20), // sidebar title text
+            tex(504.0, 112.0, 590.0, 120.0, 20), // sidebar row text
+        ];
+        // 5 vertically-adjacent chat background fills with identical colour (bottom-left).
+        for row in 0..5 {
+            let y0 = 200.0 + row as f32 * 9.0;
+            quads.push(flat(0.0, y0, 332.0, y0 + 9.0, 0x7F00_0000));
+        }
+        // Zero-alpha flat quad should be dropped.
+        quads.push(flat(0.0, 245.0, 332.0, 254.0, 0x0000_0000));
+        // Chat text over the chat backgrounds.
+        quads.push(tex(4.0, 201.0, 200.0, 209.0, 20));
+        quads.push(tex(4.0, 210.0, 200.0, 218.0, 20));
+
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |t, _| t == 10 || t == 20);
+
+        // Coalesces to 3 runs: flat bg (3: 2 sidebar + 1 merged chat), font (5), gui_atlas (2),
+        // with flat bg strictly preceding font text (and zero-alpha quad dropped).
+        assert_eq!(packed.runs.len(), 3, "runs: {:?}", packed.runs);
+        let flat_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture.is_none() && !r.opaque)
+            .expect("flat bg run");
+        let font_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture == Some(20) && r.opaque)
+            .expect("font run");
+        let atlas_pos = packed
+            .runs
+            .iter()
+            .position(|r| r.texture == Some(10) && r.opaque)
+            .expect("atlas run");
+        assert!(flat_pos < font_pos, "chat/sidebar bg must precede text");
+        assert_eq!(packed.runs[flat_pos].count, 3);
+        assert_eq!(packed.runs[font_pos].count, 5);
+        assert_eq!(packed.runs[atlas_pos].count, 2);
+        assert_eq!(packed.count, 10);
+    }
+
+    #[test]
+    fn packed_quads_preserves_exact_order_for_all_overlapping_quad_pairs() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut quads = Vec::new();
+        for idx in 0..80u32 {
+            let kind = next() % 5;
+            let x0 = (next() % 120) as f32;
+            let y0 = (next() % 120) as f32;
+            let w = 8.0 + (next() % 40) as f32;
+            let h = 8.0 + (next() % 40) as f32;
+            let (texture, color, slant) = match kind {
+                // Distinct colours so flat merging doesn't combine tagged quads in this order test.
+                0 => (NO_TEXTURE, 0x8000_0000 | (idx + 1), [0.0; 2]),
+                1 => (NO_TEXTURE, 0xFF00_0000 | (idx + 1), [0.0; 2]),
+                2 => (10, 0xFF00_0000 | (idx + 1), [0.0; 2]),
+                3 => (20, 0xFF00_0000 | (idx + 1), [2.0, -1.0]),
+                _ => (20, 0x8000_0000 | (idx + 1), [0.0; 2]),
+            };
+            quads.push(Quad {
+                rect: [x0, y0, x0 + w, y0 + h],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color,
+                texture,
+                slant,
+            });
+        }
+        let mut packed = PackedQuads::default();
+        packed.pack(&quads, |t, _| t == 10 || t == 20);
+        assert_eq!(packed.count as usize, quads.len());
+
+        // Recover emitted quad order via unique low-24-bit colour IDs (stored at byte offset 32).
+        let stride = gui::QUAD_BYTES as usize;
+        let mut pos_of = vec![usize::MAX; quads.len()];
+        for emit_pos in 0..packed.count as usize {
+            let off = emit_pos * stride;
+            let argb = u32::from_ne_bytes(packed.bytes[off + 32..off + 36].try_into().unwrap());
+            let id = (argb & 0x00FF_FFFF) as usize - 1;
+            assert_eq!(pos_of[id], usize::MAX, "duplicate quad {id}");
+            pos_of[id] = emit_pos;
+        }
+        for i in 0..quads.len() {
+            let ai = quad_aabb(&quads[i]);
+            for j in (i + 1)..quads.len() {
+                if aabb_overlaps(ai, quad_aabb(&quads[j])) {
+                    assert!(
+                        pos_of[i] < pos_of[j],
+                        "overlapping quads {i} and {j} inverted: {} vs {}",
+                        pos_of[i],
+                        pos_of[j]
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -692,6 +953,316 @@ impl HotbarAtlas {
     }
 }
 
+/// Pre-split contiguous draw run inside [`PackedQuads`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedQuadRun {
+    /// `None`: untextured/shape (`WorldGuiFlat` / `WorldGuiFlatOpaque`);
+    /// `Some(tex)`: uniform texture (`WorldGuiUniform` / `WorldGuiUniformOpaque`).
+    texture: Option<u32>,
+    /// True when `Blend::Opaque` is pixel-identical to `Blend::Alpha` for every quad in the run.
+    opaque: bool,
+    start: u32,
+    count: u32,
+}
+
+#[inline]
+fn flat_quad_opaque(q: &Quad) -> bool {
+    (q.color >> 24) == 0xFF && (!q.is_shape() || q.shape_alpha() == 0xFFFF_FFFF)
+}
+
+/// Conservative screen-space AABB `[min_x, min_y, max_x, max_y]` of a GUI quad (accounting
+/// for arbitrary shape corners and italic `slant`).
+#[inline]
+fn quad_aabb(q: &Quad) -> [f32; 4] {
+    if q.is_shape() {
+        let c = q.corners();
+        let mut min_x = c[0][0];
+        let mut max_x = c[0][0];
+        let mut min_y = c[0][1];
+        let mut max_y = c[0][1];
+        for p in &c[1..] {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        return [min_x, min_y, max_x, max_y];
+    }
+    let [x0, y0, x1, y1] = q.rect;
+    let s_lo = q.slant[0].min(q.slant[1]).min(0.0);
+    let s_hi = q.slant[0].max(q.slant[1]).max(0.0);
+    [x0.min(x1) + s_lo, y0.min(y1), x0.max(x1) + s_hi, y0.max(y1)]
+}
+
+#[inline]
+fn aabb_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+#[inline]
+fn aabb_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Merges two consecutive, axis-aligned, non-shape, identical-colour flat quads sharing an
+/// exact horizontal or vertical edge (e.g. stacked chat backgrounds or tag bars), preserving
+/// exact Vulkan top-left rasterization while eliminating interior 2×2 seam helper lanes.
+#[inline]
+fn try_merge_flat(prev: &mut Quad, next: &Quad) -> bool {
+    if prev.is_shape()
+        || next.is_shape()
+        || prev.texture != NO_TEXTURE
+        || next.texture != NO_TEXTURE
+        || prev.color != next.color
+        || prev.slant != [0.0; 2]
+        || next.slant != [0.0; 2]
+    {
+        return false;
+    }
+    if prev.rect[0] == next.rect[0]
+        && prev.rect[2] == next.rect[2]
+        && prev.rect[1] <= prev.rect[3]
+        && next.rect[1] <= next.rect[3]
+    {
+        if prev.rect[3] == next.rect[1] {
+            prev.rect[3] = next.rect[3];
+            return true;
+        }
+        if next.rect[3] == prev.rect[1] {
+            prev.rect[1] = next.rect[1];
+            return true;
+        }
+    }
+    if prev.rect[1] == next.rect[1]
+        && prev.rect[3] == next.rect[3]
+        && prev.rect[0] <= prev.rect[2]
+        && next.rect[0] <= next.rect[2]
+    {
+        if prev.rect[2] == next.rect[0] {
+            prev.rect[2] = next.rect[2];
+            return true;
+        }
+        if next.rect[2] == prev.rect[0] {
+            prev.rect[0] = next.rect[0];
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-serialized `gui::write_quads` byte stream and pre-split `WorldGuiFlat`/`WorldGuiUniform`
+/// (and their `Opaque` fast-path variants) runs for HUD quad lists, built once per tick / layout
+/// change and copied directly in `draw`.
+#[derive(Debug, Default)]
+struct PackedQuads {
+    bytes: Vec<u8>,
+    runs: Vec<PackedQuadRun>,
+    count: u32,
+}
+
+impl PackedQuads {
+    fn pack(&mut self, quads: &[Quad], is_binary_alpha_tex: impl Fn(u32, [f32; 4]) -> bool) {
+        self.pack_inner(quads, true, is_binary_alpha_tex);
+    }
+
+    /// Packs quads without splitting opaque vs translucent pipelines (for `Blend::Invert`
+    /// crosshair draws where all textured quads use `CrosshairUniform`).
+    fn pack_uniform_blend(&mut self, quads: &[Quad]) {
+        self.pack_inner(quads, false, |_, _| false);
+    }
+
+    fn pack_inner(
+        &mut self,
+        quads: &[Quad],
+        split_opaque: bool,
+        is_binary_alpha_tex: impl Fn(u32, [f32; 4]) -> bool,
+    ) {
+        self.runs.clear();
+        self.count = 0;
+        if quads.is_empty() {
+            self.bytes.clear();
+            return;
+        }
+        // Dependency-preserving non-overlapping run coalescing: groups quads sharing the same
+        // `(texture, opaque)` pipeline key while strictly preserving relative draw order for
+        // every pair of quads whose screen-space AABBs overlap. Also drops invisible alpha=0
+        // flat fills and merges contiguous identical-colour flat fills (e.g. chat backgrounds).
+        struct QuadBucket {
+            texture: Option<u32>,
+            opaque: bool,
+            bounds: [f32; 4],
+            quads: Vec<Quad>,
+            aabbs: Vec<[f32; 4]>,
+        }
+        let mut buckets: Vec<QuadBucket> = Vec::new();
+        for q in quads {
+            let is_flat = q.texture == NO_TEXTURE || q.is_shape();
+            if is_flat && !q.is_shape() && (q.color >> 24) == 0 {
+                continue;
+            }
+            let (texture, opaque) = if is_flat {
+                (None, split_opaque && flat_quad_opaque(q))
+            } else {
+                let opaque = split_opaque
+                    && (q.color >> 24) == 0xFF
+                    && is_binary_alpha_tex(q.texture, q.uv);
+                (Some(q.texture), opaque)
+            };
+            let aabb = quad_aabb(q);
+            let barrier = buckets.iter().rposition(|b| {
+                aabb_overlaps(b.bounds, aabb) && b.aabbs.iter().any(|&qa| aabb_overlaps(qa, aabb))
+            });
+            let start = barrier.map_or(0, |b| b + 1);
+            if let Some(pos) = buckets[start..]
+                .iter()
+                .position(|b| b.texture == texture && b.opaque == opaque)
+            {
+                let b = &mut buckets[start + pos];
+                b.bounds = aabb_union(b.bounds, aabb);
+                if texture.is_none()
+                    && let Some(prev) = b.quads.last_mut()
+                    && try_merge_flat(prev, q)
+                {
+                    if let Some(prev_aabb) = b.aabbs.last_mut() {
+                        *prev_aabb = quad_aabb(prev);
+                    }
+                } else {
+                    b.quads.push(*q);
+                    b.aabbs.push(aabb);
+                }
+            } else {
+                buckets.insert(
+                    start,
+                    QuadBucket {
+                        texture,
+                        opaque,
+                        bounds: aabb,
+                        quads: vec![*q],
+                        aabbs: vec![aabb],
+                    },
+                );
+            }
+        }
+        let total_quads: usize = buckets.iter().map(|b| b.quads.len()).sum();
+        self.count = total_quads as u32;
+        self.bytes.resize(total_quads * gui::QUAD_BYTES as usize, 0);
+        if total_quads == 0 {
+            return;
+        }
+        let stride = gui::QUAD_BYTES as usize;
+        let mut cursor = 0usize;
+        for b in buckets {
+            if b.quads.is_empty() {
+                continue;
+            }
+            let len = b.quads.len();
+            gui::write_quads(&b.quads, &mut self.bytes[cursor * stride..(cursor + len) * stride]);
+            self.runs.push(PackedQuadRun {
+                texture: b.texture,
+                opaque: b.opaque,
+                start: cursor as u32,
+                count: len as u32,
+            });
+            cursor += len;
+        }
+    }
+}
+
+/// Identity key for reusing [`HudLayout`], `over` quads, `hotbar_atlas_quads`, and
+/// pre-packed quad buffers across sub-tick frames (including camera turns) when no
+/// sub-tick HUD animation is active.
+#[derive(Debug, Clone, PartialEq)]
+struct HudCacheKey {
+    epoch: u64,
+    hud_revision: u64,
+    /// `Some(frame.ticks)` only when a tick-driven HUD animation (heart blink/shake, food
+    /// shake, air wobble, effect pulse, selected-item highlight, visible chat fade, or tab
+    /// list) is active; `None` lets the cache stay hot across quiet ticks too.
+    ticks: Option<u64>,
+    size: [u32; 2],
+    gui_scale: u32,
+    force_unicode: bool,
+    options: HudOptions,
+    parts: HudParts,
+    effects_hide_vanilla: bool,
+    keys_ptr: usize,
+    lang_ptr: usize,
+    nick_rev: u64,
+    skins_rev: u64,
+    lightmap_max: u32,
+    glint_visible: bool,
+    block_atlas_ready: bool,
+    hotbar_atlas_tex: Option<u32>,
+}
+
+/// Returns `true` iff every non-`under` HUD text line has no `§k` obfuscated glyphs and
+/// every visible glyph quad was emitted (i.e. all referenced glyph font pages were ready).
+fn all_hud_glyphs_cacheable(
+    layout: &HudLayout,
+    font: &ruthenium_assets::Font,
+    alt_font: &ruthenium_assets::Font,
+    emitted_glyphs: u32,
+) -> bool {
+    // Matches `block_entity::renderer::SEEN`.
+    const SEEN: u32 = 26;
+    let mut expected = 0u32;
+    for t in layout.texts() {
+        if t.under {
+            continue;
+        }
+        let f = if t.alt { alt_font } else { font };
+        let mut count_char = |c: char, style: ruthenium_protocol::text::Style| -> bool {
+            if style.obfuscated {
+                return false;
+            }
+            let color = style
+                .color
+                .map_or(t.color, |rgb| t.color & 0xFF00_0000 | rgb);
+            let shadow_alpha = match style.shadow {
+                Some(own) if color >> 24 == 0xFF => own >> 24,
+                Some(own) => {
+                    let part = (color >> 24) as f32 / 255.0 * ((own >> 24) as f32 / 255.0);
+                    (part * 255.0).floor() as u32
+                }
+                None if t.shadow => color >> 24,
+                None => 0,
+            };
+            let copies = u32::from(shadow_alpha >= SEEN) + u32::from((color >> 24) >= SEEN);
+            if copies > 0 {
+                if f.glyph(c).picture.is_some() {
+                    expected += copies * (1 + u32::from(style.bold));
+                }
+                expected +=
+                    copies * (u32::from(style.strikethrough) + u32::from(style.underlined));
+            }
+            true
+        };
+        match &t.line {
+            Some(line) => {
+                for &(c, style) in &line.chars {
+                    if !count_char(c, style) {
+                        return false;
+                    }
+                }
+            }
+            None => {
+                let style = ruthenium_protocol::text::Style::default();
+                for c in t.text.chars() {
+                    if !count_char(c, style) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    expected == emitted_glyphs
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub(crate) struct Hud {
@@ -708,9 +1279,10 @@ pub(crate) struct Hud {
     vignette_tiles: [u8; VIGNETTE_GRID * VIGNETTE_GRID],
     vignette: Vignette,
     /// Coalesced quads covering only the active vignette border cells, cached across frames
-    /// while `(colour, width, height, texture)` is unchanged.
+    /// while `(colour, width, height, scale, texture)` is unchanged.
     vignette_quads: Vec<Quad>,
-    vignette_key: Option<(u32, u32, u32, u32)>,
+    vignette_packed: Vec<u8>,
+    vignette_key: Option<(u32, u32, u32, u32, u32)>,
     vignette_active: bool,
     /// The camera overlays over it: the scope, what is worn, frost, a portal, Nausea.
     camera_overlays: crate::camera_overlays::CameraOverlays,
@@ -723,6 +1295,14 @@ pub(crate) struct Hud {
     /// them are glyphs'.
     over: Vec<Quad>,
     glyphs: u32,
+    /// Pre-serialized quad bytes & run tables for `layout.crosshair`, `layout.under`, `over`,
+    /// and `hotbar_atlas_quads`, plus the sub-tick cache key.
+    crosshair_packed: PackedQuads,
+    under_packed: PackedQuads,
+    over_packed: PackedQuads,
+    hotbar_atlas_packed: PackedQuads,
+    hud_cache_key: Option<HudCacheKey>,
+    nick_rev: u64,
     /// The GUI scale the frame is laid out for; 0 while there is nothing to draw.
     scale: u32,
     stats: HudStats,
@@ -748,6 +1328,11 @@ pub(crate) struct Hud {
     /// ([`crate::Renderer::dialog_frame`]), and its layers' quads and items.
     dialog: DialogLayers,
     dialog_drawn: Vec<DialogPiece>,
+    /// Reusable scratch buffer for clipping dialog/toast `over` quads.
+    dialog_over_scratch: Vec<Quad>,
+    /// Exact snapshot of the last gathered stationary dialog/toast layers, avoiding redundant
+    /// `gather_gui_items`, `gui_over`, and quad packing across frames while a toast sits still.
+    dialog_cache: Option<DialogCacheKey>,
     /// The dialog was gathered without a world this frame (during the configuration):
     /// it is drawn alone, over the menus' background, without its items.
     dialog_alone: bool,
@@ -797,10 +1382,35 @@ pub struct MenuItem {
 #[derive(Debug, Default)]
 struct DialogPiece {
     under: Vec<Quad>,
+    under_packed: PackedQuads,
     items: GuiItems,
     has_items: bool,
     over: Vec<Quad>,
+    over_packed: PackedQuads,
     glyphs: u32,
+}
+
+/// Exact input snapshot of one [`DialogLayer`] used to reuse [`DialogPiece`] across stationary
+/// toast and dialog frames without re-shaping text, re-gathering item meshes, or re-packing quads.
+#[derive(Debug, Clone, PartialEq)]
+struct DialogLayerSnapshot {
+    clip: Option<[i32; 4]>,
+    under: Vec<Quad>,
+    over: Vec<Quad>,
+    items: Vec<HudItem>,
+    texts: Vec<HudText>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DialogCacheKey {
+    scale_bits: u32,
+    skins_rev: u64,
+    lightmap_max: u32,
+    glint_visible: bool,
+    block_atlas_ready: bool,
+    atlas_tex: Option<u32>,
+    stacks: Vec<Stack>,
+    layers: Vec<DialogLayerSnapshot>,
 }
 
 fn clipped(quads: &[Quad], clip: Option<[i32; 4]>, out: &mut Vec<Quad>) {
@@ -980,6 +1590,7 @@ impl Hud {
                 at: None,
             },
             vignette_quads: Vec::new(),
+            vignette_packed: Vec::new(),
             vignette_key: None,
             vignette_active: false,
             camera_overlays: crate::camera_overlays::CameraOverlays::new(),
@@ -989,6 +1600,12 @@ impl Hud {
             keys_seen: None,
             over: Vec::new(),
             glyphs: 0,
+            crosshair_packed: PackedQuads::default(),
+            under_packed: PackedQuads::default(),
+            over_packed: PackedQuads::default(),
+            hotbar_atlas_packed: PackedQuads::default(),
+            hud_cache_key: None,
+            nick_rev: 0,
             scale: 0,
             stats: HudStats::default(),
             items: GuiItems::default(),
@@ -1003,6 +1620,8 @@ impl Hud {
             screen: None,
             dialog: DialogLayers::default(),
             dialog_drawn: Vec::new(),
+            dialog_over_scratch: Vec::new(),
+            dialog_cache: None,
             dialog_alone: false,
             extras: HudExtras::new(),
             space_next: SpaceLayer::default(),
@@ -1020,6 +1639,12 @@ impl Hud {
         }
     }
 
+    /// Whether `Self::gather` needs a fresh `EyeLight::at_eyes` terrain probe for
+    /// `(epoch, ticks)`: false on sub-tick frames where `Vignette::update` discards `light`.
+    pub fn vignette_needs_light(&self, epoch: u64, ticks: u64) -> bool {
+        self.vignette.needs_light(epoch, ticks)
+    }
+
     /// F3 + F4's game mode switcher for this frame (`None`: it is not open).
     pub fn game_mode_switcher_set(
         &mut self,
@@ -1027,6 +1652,7 @@ impl Hud {
     ) {
         if self.game_mode_switcher.as_ref() != view {
             self.game_mode_switcher = view.cloned();
+            self.hud_cache_key = None;
         }
     }
 
@@ -1107,6 +1733,8 @@ impl Hud {
     /// The game's language changed: the text it keeps laid out is laid out again.
     pub fn forget_text(&mut self) {
         self.keys_seen = None;
+        self.hud_cache_key = None;
+        self.dialog_cache = None;
     }
 
     /// Whether container screens draw the mount and the smithing table's armour stand
@@ -1233,6 +1861,7 @@ impl Hud {
         models: &mut BlockEntityRenderer,
         textures: &TextureTable,
     ) {
+        self.dialog_cache = None;
         self.dialog_alone =
             self.dialog.shown && self.atlas.as_ref().is_some_and(|a| textures.is_ready(a.0));
         if !self.dialog_alone {
@@ -1245,10 +1874,15 @@ impl Hud {
             piece.under.clear();
             clipped(layer.layout.under.quads(), layer.clip, &mut piece.under);
             piece.has_items = false;
-            let mut over = Vec::new();
-            piece.glyphs = models.gui_over(&layer.layout, textures, &mut over);
             piece.over.clear();
-            clipped(&over, layer.clip, &mut piece.over);
+            if layer.clip.is_some() {
+                self.dialog_over_scratch.clear();
+                piece.glyphs =
+                    models.gui_over(&layer.layout, textures, &mut self.dialog_over_scratch);
+                clipped(&self.dialog_over_scratch, layer.clip, &mut piece.over);
+            } else {
+                piece.glyphs = models.gui_over(&layer.layout, textures, &mut piece.over);
+            }
         }
     }
 
@@ -1366,21 +2000,59 @@ impl Hud {
     }
 
     /// The dialog's layers made ready to draw: their items gathered, their texts made
-    /// quads, all of it clipped to each layer's scissor.
+    /// quads, all of it clipped to each layer's scissor. Reuses the prior gathered pieces
+    /// across frames while stationary toasts or dialogs are unchanged.
+    #[allow(clippy::too_many_arguments)]
     fn gather_dialog(
         &mut self,
         models: &mut BlockEntityRenderer,
         scale: f32,
+        lightmap_max: u32,
         block_atlas: TextureId,
         textures: &TextureTable,
     ) {
-        let n = if self.dialog.shown {
-            self.dialog.layers().len()
-        } else {
-            0
-        };
+        if !self.dialog.shown {
+            self.dialog_drawn.clear();
+            self.dialog_cache = None;
+            return;
+        }
+        let scale_bits = scale.to_bits();
+        let skins_rev = models.skins_revision();
+        let glint_visible = models.glint_visible();
+        let block_atlas_ready = textures.is_ready(block_atlas);
+        let atlas_tex = self.atlas.as_ref().map(|(t, _)| t.index());
+        let layers = self.dialog.layers();
+        if let Some(cached) = &self.dialog_cache
+            && cached.scale_bits == scale_bits
+            && cached.skins_rev == skins_rev
+            && cached.lightmap_max == lightmap_max
+            && cached.glint_visible == glint_visible
+            && cached.block_atlas_ready == block_atlas_ready
+            && cached.atlas_tex == atlas_tex
+            && cached.stacks == self.dialog.stacks
+            && cached.layers.len() == layers.len()
+            && cached.layers.iter().zip(layers).all(|(c, l)| {
+                c.clip == l.clip
+                    && l.layout.faces.is_empty()
+                    && c.under == l.layout.under.quads()
+                    && c.over == l.layout.over.quads()
+                    && c.items == l.layout.items
+                    && c.texts == l.layout.texts()
+            })
+        {
+            return;
+        }
+        self.dialog_cache = None;
+        let n = layers.len();
         self.dialog_drawn.resize_with(n, DialogPiece::default);
-        for (i, layer) in self.dialog.layers().iter().enumerate() {
+        let atlas_info = self.atlas.as_ref().map(|(t, s)| (t.index(), s));
+        let mut all_cacheable = !self.dialog.stacks.iter().any(|s| {
+            matches!(
+                s.c.name,
+                "minecraft:compass" | "minecraft:recovery_compass" | "minecraft:clock"
+            )
+        });
+        for (i, layer) in layers.iter().enumerate() {
             let piece = &mut self.dialog_drawn[i];
             piece.under.clear();
             clipped(layer.layout.under.quads(), layer.clip, &mut piece.under);
@@ -1395,11 +2067,59 @@ impl Hud {
                     textures,
                 );
                 piece.items = models.take_gui_items();
+                if piece.items.is_empty() {
+                    all_cacheable = false;
+                }
+            } else {
+                piece.items = GuiItems::default();
             }
-            let mut over = Vec::new();
-            piece.glyphs = models.gui_over(&layer.layout, textures, &mut over);
             piece.over.clear();
-            clipped(&over, layer.clip, &mut piece.over);
+            if layer.clip.is_some() {
+                self.dialog_over_scratch.clear();
+                piece.glyphs =
+                    models.gui_over(&layer.layout, textures, &mut self.dialog_over_scratch);
+                clipped(&self.dialog_over_scratch, layer.clip, &mut piece.over);
+            } else {
+                piece.glyphs = models.gui_over(&layer.layout, textures, &mut piece.over);
+            }
+            let is_binary_alpha = |tex: u32, uv: [f32; 4]| {
+                models.page_binary_alpha(tex)
+                    || atlas_info
+                        .is_some_and(|(at, s)| tex == at && s.is_atlas_uv_binary_alpha(uv))
+            };
+            piece.under_packed.pack(&piece.under, is_binary_alpha);
+            piece.over_packed.pack(&piece.over, is_binary_alpha);
+            if !layer.layout.faces.is_empty()
+                || !all_hud_glyphs_cacheable(
+                    &layer.layout,
+                    models.font(),
+                    models.alt_font(),
+                    piece.glyphs,
+                )
+            {
+                all_cacheable = false;
+            }
+        }
+        if all_cacheable {
+            self.dialog_cache = Some(DialogCacheKey {
+                scale_bits,
+                skins_rev,
+                lightmap_max,
+                glint_visible,
+                block_atlas_ready,
+                atlas_tex,
+                stacks: self.dialog.stacks.clone(),
+                layers: layers
+                    .iter()
+                    .map(|l| DialogLayerSnapshot {
+                        clip: l.clip,
+                        under: l.layout.under.quads().to_vec(),
+                        over: l.layout.over.quads().to_vec(),
+                        items: l.layout.items.clone(),
+                        texts: l.layout.texts().to_vec(),
+                    })
+                    .collect(),
+            });
         }
     }
 
@@ -1524,7 +2244,10 @@ impl Hud {
         }
         let mut sprites = HudSprites::new(&Sprites::from_atlas(&atlas, id.index()));
         sprites.saturation_set_rim(ruthenium_ui::hud::SaturationRim::from_atlas(&atlas));
+        sprites.set_atlas_coverage(&atlas);
         self.atlas = Some((id, sprites));
+        self.hud_cache_key = None;
+        self.dialog_cache = None;
     }
 
     pub fn stats(&self) -> HudStats {
@@ -1542,6 +2265,11 @@ impl Hud {
     /// Nick Hider's swap of the player's own name in every text the HUD and its screens
     /// lay out, or none.
     pub fn nick_set(&mut self, nick: Option<&ruthenium_protocol::text::nick::NickSwap>) {
+        if self.memory.nick() != nick {
+            self.nick_rev = self.nick_rev.wrapping_add(1);
+            self.hud_cache_key = None;
+            self.dialog_cache = None;
+        }
         self.memory.nick_set(nick);
         if let Some(s) = &mut self.screen {
             s.memory.nick_set(nick);
@@ -1582,7 +2310,6 @@ impl Hud {
     /// No HUD this frame, unless [`Self::gather`] says otherwise.
     pub fn begin(&mut self) {
         self.menu_drawn.clear();
-        self.hotbar_atlas_quads.clear();
         self.scale = 0;
         self.vignette_active = false;
         self.camera_overlays.drawn.clear();
@@ -1748,6 +2475,48 @@ impl Hud {
         );
     }
 
+    /// Updates `vignette_quads`, `vignette_packed`, and `vignette_active` for the current
+    /// frame's vignette darkness and GUI size.
+    fn update_vignette_quads(
+        &mut self,
+        scale: GuiScale,
+        enabled: bool,
+        textures: &TextureTable,
+    ) {
+        let vignette_colour = self.vignette.colour();
+        if let Some(texture) = self.vignette_picture.filter(|t| {
+            enabled && vignette_colour & 0x00FF_FFFF != 0 && textures.is_ready(*t)
+        }) {
+            let key = (
+                vignette_colour,
+                scale.width,
+                scale.height,
+                scale.scale,
+                texture.index(),
+            );
+            if self.vignette_key != Some(key) {
+                build_vignette_quads(
+                    &self.vignette_tiles,
+                    scale.width as f32,
+                    scale.height as f32,
+                    scale.scale,
+                    vignette_colour,
+                    texture.index(),
+                    &mut self.vignette_quads,
+                );
+                self.vignette_packed
+                    .resize(self.vignette_quads.len() * gui::QUAD_BYTES as usize, 0);
+                if !self.vignette_quads.is_empty() {
+                    gui::write_quads(&self.vignette_quads, &mut self.vignette_packed);
+                }
+                self.vignette_key = Some(key);
+            }
+            self.vignette_active = !self.vignette_quads.is_empty();
+        } else {
+            self.vignette_active = false;
+        }
+    }
+
     /// Lays out the frame's HUD for a target of `size` pixels and hands its items and
     /// its text to `models`, whose font the text is in; text that names a key binding
     /// shows its key in `keys`.
@@ -1780,12 +2549,101 @@ impl Hud {
             self.space.glyphs.clear();
             self.space.top_glyphs.clear();
         }
-        let Some((_, sprites)) = self.atlas.as_ref().filter(|a| textures.is_ready(a.0)) else {
+        if !self.atlas.as_ref().is_some_and(|a| textures.is_ready(a.0)) {
             self.extras.clear();
             self.space.clear();
+            self.hud_cache_key = None;
+            self.dialog_cache = None;
             return;
-        };
+        }
         let scale = GuiScale::new(size[0], size[1], params.gui_scale, params.force_unicode);
+        let skins_rev = models.skins_revision();
+        let glint_visible = models.glint_visible();
+        let block_atlas_ready = textures.is_ready(block_atlas);
+        let hotbar_atlas_tex = self
+            .hotbar_atlas
+            .as_ref()
+            .filter(|a| a.scale == scale.scale)
+            .map(|a| a.target.index());
+        let can_cache_inputs = chat.is_none()
+            && container.is_none()
+            && !self.extras.has_draws()
+            && self.menu.is_empty()
+            && self.game_mode_switcher.is_none()
+            && !frame.hud.spectator
+            && frame.player.first_person.using.is_none()
+            && frame.hud.pop.iter().all(|&p| p == 0)
+            && frame.hud.cooldowns.iter().all(|c| c.of == 0.0 && c.left == 0.0)
+            && frame.hud.texts.overlay.is_none()
+            && frame.hud.texts.title.is_none()
+            && (!frame.hud.survival || params.options.saturation.is_none())
+            && params.options.hit_marker.is_none()
+            && (!frame.hud.survival || self.health.is_settled(frame.hud.health))
+            && frame.hud.texts.bosses.iter().all(|b| {
+                let settled_at = params.now + std::time::Duration::from_millis(100);
+                b.progress(params.now) == b.progress(settled_at)
+            });
+        let hud_tick_dependent = (frame.hud.survival
+            && (self.health.is_blinking(frame.hud.ticks)
+                || frame.hud.health.ceil() as i32 + frame.hud.absorption.ceil() as i32 <= 4
+                || !frame.hud.effects.is_empty()
+                || frame.hud.saturation <= 0.0
+                || frame.hud.eye_in_water
+                || frame.hud.air < frame.hud.max_air))
+            || frame.hud.texts.selected.is_some()
+            || frame.hud.texts.players.is_some()
+            || frame.hud.texts.chat.iter().take(20).any(|m| {
+                let age = frame.hud.ticks.wrapping_sub(m.added);
+                (170..=210).contains(&age)
+            });
+        let candidate_key = HudCacheKey {
+            epoch: frame.epoch,
+            hud_revision: frame.hud_revision,
+            ticks: hud_tick_dependent.then_some(frame.ticks),
+            size,
+            gui_scale: params.gui_scale,
+            force_unicode: params.force_unicode,
+            options: params.options,
+            parts: self.extras.parts,
+            effects_hide_vanilla: self.extras.effects_hide_vanilla,
+            keys_ptr: Arc::as_ptr(keys) as usize,
+            lang_ptr: std::ptr::from_ref(models.lang()) as usize,
+            nick_rev: self.nick_rev,
+            skins_rev,
+            lightmap_max,
+            glint_visible,
+            block_atlas_ready,
+            hotbar_atlas_tex,
+        };
+        if can_cache_inputs && self.hud_cache_key.as_ref() == Some(&candidate_key) {
+            self.extras.clear();
+            if !self.live_hud_items.is_empty() {
+                models.gather_gui_items(
+                    &self.live_hud_items,
+                    &frame.hud.slots,
+                    scale.scale as f32,
+                    None,
+                    block_atlas,
+                    textures,
+                );
+                self.items = models.take_gui_items();
+            } else {
+                self.items = GuiItems::default();
+            }
+            self.dialog_alone = false;
+            self.gather_dialog(
+                models,
+                scale.scale as f32,
+                lightmap_max,
+                block_atlas,
+                textures,
+            );
+            self.update_vignette_quads(scale, params.vignette, textures);
+            self.scale = scale.scale;
+            return;
+        }
+        self.hud_cache_key = None;
+        let (_, sprites) = self.atlas.as_ref().expect("checked ready above");
         let view = HudView {
             hud: &frame.hud,
             partial,
@@ -1830,8 +2688,7 @@ impl Hud {
         });
         self.hotbar_atlas_quads.clear();
         self.live_hud_items.clear();
-        let skins_rev = models.skins_revision();
-        let glint_visible = models.glint_visible();
+        let mut any_hotbar_pending = false;
         if let Some(atlas) = self.hotbar_atlas.as_mut().filter(|a| a.scale == scale.scale) {
             if atlas.lightmap_max != lightmap_max
                 || atlas.skins_rev != skins_rev
@@ -1889,6 +2746,7 @@ impl Hud {
                             }
                             AtlasItemResult::Pending => {
                                 atlas.slots[slot_idx] = HotbarSlotState::Empty;
+                                any_hotbar_pending = true;
                                 false
                             }
                         }
@@ -1964,6 +2822,29 @@ impl Hud {
         }
         self.over.clear();
         self.glyphs = models.gui_over(&self.layout, textures, &mut self.over);
+        let (atlas_tex, sprites) = self.atlas.as_ref().expect("checked ready above");
+        let atlas_tex_idx = atlas_tex.index();
+        let is_binary_alpha = |tex: u32, uv: [f32; 4]| {
+            hotbar_atlas_tex == Some(tex)
+                || models.page_binary_alpha(tex)
+                || (tex == atlas_tex_idx && sprites.is_atlas_uv_binary_alpha(uv))
+        };
+        self.crosshair_packed
+            .pack_uniform_blend(self.layout.crosshair.quads());
+        self.under_packed
+            .pack(self.layout.under.quads(), is_binary_alpha);
+        self.over_packed.pack(&self.over, is_binary_alpha);
+        self.hotbar_atlas_packed
+            .pack(&self.hotbar_atlas_quads, is_binary_alpha);
+        if can_cache_inputs
+            && !any_hotbar_pending
+            && (hotbar_atlas_tex.is_some() || self.layout.items.is_empty())
+            && self.layout.faces.is_empty()
+            && (!frame.hud.survival || self.health.is_settled(frame.hud.health))
+            && all_hud_glyphs_cacheable(&self.layout, models.font(), models.alt_font(), self.glyphs)
+        {
+            self.hud_cache_key = Some(candidate_key);
+        }
         if let Some((view, (mx, my))) = container {
             let background =
                 self.container_texture(ruthenium_ui::hud::view_background(view), textures);
@@ -2142,27 +3023,14 @@ impl Hud {
             s.shown = true;
         }
         self.dialog_alone = false;
-        self.gather_dialog(models, scale.scale as f32, block_atlas, textures);
-        let vignette_colour = self.vignette.colour();
-        if let Some(texture) = self.vignette_picture.filter(|t| {
-            params.vignette && vignette_colour & 0x00FF_FFFF != 0 && textures.is_ready(*t)
-        }) {
-            let key = (vignette_colour, scale.width, scale.height, texture.index());
-            if self.vignette_key != Some(key) {
-                build_vignette_quads(
-                    &self.vignette_tiles,
-                    scale.width as f32,
-                    scale.height as f32,
-                    vignette_colour,
-                    texture.index(),
-                    &mut self.vignette_quads,
-                );
-                self.vignette_key = Some(key);
-            }
-            self.vignette_active = !self.vignette_quads.is_empty();
-        } else {
-            self.vignette_active = false;
-        }
+        self.gather_dialog(
+            models,
+            scale.scale as f32,
+            lightmap_max,
+            block_atlas,
+            textures,
+        );
+        self.update_vignette_quads(scale, params.vignette, textures);
         self.scale = scale.scale;
     }
 
@@ -2172,9 +3040,9 @@ impl Hud {
         if !self.vignette_active || !self.vignette_grayscale || self.vignette_quads.is_empty() {
             return None;
         }
-        let (colour, w, h, tex) = self.vignette_key?;
+        let (colour, w, h, s, tex) = self.vignette_key?;
         let darkness = (colour & 0xFF) as f32 / 255.0;
-        let s = self.scale as f32;
+        let s = s as f32;
         Some((tex, darkness, [w as f32 * s, h as f32 * s]))
     }
 
@@ -2201,6 +3069,7 @@ impl Hud {
             return;
         }
         let scale = self.scale as f32;
+        let atlas_info = self.atlas.as_ref().map(|(t, s)| (t.index(), s));
         let mut drawn = 0;
         let mut quads = |pass: &mut Pass<'_>,
                          frame_data: &mut FrameData,
@@ -2215,8 +3084,73 @@ impl Hud {
             gui::write_quads(quads, bytes);
             if pipeline == PipelineId::WorldGui {
                 // Split into contiguous flat (untextured/shape) and uniform-texture runs
-                // so HUD quads avoid gui.frag's nonuniformEXT waterfall loop and extra
-                // varyings while preserving exact draw order.
+                // (and opaque variants where Blend::Opaque is pixel-identical) so HUD quads
+                // avoid gui.frag's nonuniformEXT waterfall and skip blending RMW on Intel.
+                let is_tex_opaque = |q: &Quad| {
+                    (q.color >> 24) == 0xFF
+                        && atlas_info.is_some_and(|(at, s)| {
+                            q.texture == at && s.is_atlas_uv_binary_alpha(q.uv)
+                        })
+                };
+                let mut i = 0;
+                while i < quads.len() {
+                    let is_flat = quads[i].texture == NO_TEXTURE || quads[i].is_shape();
+                    if is_flat {
+                        let opaque = flat_quad_opaque(&quads[i]);
+                        let start = i;
+                        i += 1;
+                        while i < quads.len()
+                            && (quads[i].texture == NO_TEXTURE || quads[i].is_shape())
+                            && flat_quad_opaque(&quads[i]) == opaque
+                        {
+                            i += 1;
+                        }
+                        let mut push = [0u8; 16];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
+                        let pipe = if opaque {
+                            PipelineId::WorldGuiFlatOpaque
+                        } else {
+                            PipelineId::WorldGuiFlat
+                        };
+                        // SAFETY: as below; every quad in this run is untextured or a shape.
+                        unsafe {
+                            pass.draw(pipe.index(), &push, 6, (i - start) as u32);
+                        };
+                    } else {
+                        let tex = quads[i].texture;
+                        let opaque = is_tex_opaque(&quads[i]);
+                        let start = i;
+                        i += 1;
+                        while i < quads.len()
+                            && quads[i].texture == tex
+                            && !quads[i].is_shape()
+                            && is_tex_opaque(&quads[i]) == opaque
+                        {
+                            i += 1;
+                        }
+                        let mut push = [0u8; 20];
+                        push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                        push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                        push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                        push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
+                        push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                        let pipe = if opaque {
+                            PipelineId::WorldGuiUniformOpaque
+                        } else {
+                            PipelineId::WorldGuiUniform
+                        };
+                        // SAFETY: as below; every quad in this run shares `tex` with NearestClamp.
+                        unsafe {
+                            pass.draw(pipe.index(), &push, 6, (i - start) as u32);
+                        };
+                    }
+                }
+            } else if pipeline == PipelineId::Crosshair {
+                // Route textured crosshair sprites through `CrosshairUniform` (no nonuniformEXT
+                // waterfall) while falling back to `Crosshair` for untextured custom crosshairs.
                 let mut i = 0;
                 while i < quads.len() {
                     let is_flat = quads[i].texture == NO_TEXTURE || quads[i].is_shape();
@@ -2233,14 +3167,9 @@ impl Hud {
                         push[4..8].copy_from_slice(&size[1].to_ne_bytes());
                         push[8..12].copy_from_slice(&scale.to_ne_bytes());
                         push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
-                        // SAFETY: as below; every quad in this run is untextured or a shape.
+                        // SAFETY: `Crosshair` push constants match `gui.vert`.
                         unsafe {
-                            pass.draw(
-                                PipelineId::WorldGuiFlat.index(),
-                                &push,
-                                6,
-                                (i - start) as u32,
-                            )
+                            pass.draw(PipelineId::Crosshair.index(), &push, 6, (i - start) as u32);
                         };
                     } else {
                         let tex = quads[i].texture;
@@ -2255,14 +3184,15 @@ impl Hud {
                         push[8..12].copy_from_slice(&scale.to_ne_bytes());
                         push[12..16].copy_from_slice(&(first + start as u32).to_ne_bytes());
                         push[16..20].copy_from_slice(&tex.to_ne_bytes());
-                        // SAFETY: as below; every quad in this run shares `tex` with NearestClamp.
+                        // SAFETY: `CrosshairUniform` push constants match `gui_uniform.vert/frag`
+                        // and `tex` has arrived.
                         unsafe {
                             pass.draw(
-                                PipelineId::WorldGuiUniform.index(),
+                                PipelineId::CrosshairUniform.index(),
                                 &push,
                                 6,
                                 (i - start) as u32,
-                            )
+                            );
                         };
                     }
                 }
@@ -2280,6 +3210,55 @@ impl Hud {
             }
             drawn += quads.len() as u32;
         };
+        let draw_packed =
+            |pass: &mut Pass<'_>, frame_data: &mut FrameData, packed: &PackedQuads| -> u32 {
+                if packed.count == 0 {
+                    return 0;
+                }
+                let Some((first, bytes)) = frame_data.alloc(packed.count, gui::QUAD_BYTES) else {
+                    return 0;
+                };
+                bytes.copy_from_slice(&packed.bytes);
+                for run in &packed.runs {
+                    match run.texture {
+                        None => {
+                            let mut push = [0u8; 16];
+                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                            let pipe = if run.opaque {
+                                PipelineId::WorldGuiFlatOpaque
+                            } else {
+                                PipelineId::WorldGuiFlat
+                            };
+                            // SAFETY: every quad in this run is untextured or a shape.
+                            unsafe {
+                                pass.draw(pipe.index(), &push, 6, run.count);
+                            };
+                        }
+                        Some(tex) => {
+                            let mut push = [0u8; 20];
+                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                            push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                            let pipe = if run.opaque {
+                                PipelineId::WorldGuiUniformOpaque
+                            } else {
+                                PipelineId::WorldGuiUniform
+                            };
+                            // SAFETY: every quad in this run shares `tex` with NearestClamp.
+                            unsafe {
+                                pass.draw(pipe.index(), &push, 6, run.count);
+                            };
+                        }
+                    }
+                }
+                packed.count
+            };
+        let mut packed_drawn = 0u32;
         let mut screen_glyphs = 0;
         if part != HudPart::Screen {
             // Under everything else of the HUD: its picture is smooth, and darkens what is
@@ -2289,7 +3268,7 @@ impl Hud {
                 let first_q = self.vignette_quads[0];
                 let darkness = (first_q.color & 0xFF) as f32 / 255.0;
                 if let Some((first, bytes)) = frame_data.alloc(count, gui::QUAD_BYTES) {
-                    gui::write_quads(&self.vignette_quads, bytes);
+                    bytes.copy_from_slice(&self.vignette_packed);
                     let mut push = [0u8; 24];
                     push[0..4].copy_from_slice(&size[0].to_ne_bytes());
                     push[4..8].copy_from_slice(&size[1].to_ne_bytes());
@@ -2313,51 +3292,110 @@ impl Hud {
                     break;
                 };
                 gui::write_quad_with(*quad, *sampler, bytes);
-                let mut push = [0u8; 16];
-                push[0..4].copy_from_slice(&size[0].to_ne_bytes());
-                push[4..8].copy_from_slice(&size[1].to_ne_bytes());
-                push[8..12].copy_from_slice(&scale.to_ne_bytes());
-                push[12..16].copy_from_slice(&first.to_ne_bytes());
-                // SAFETY: as the quads below; its picture has arrived (or it has none).
-                unsafe { pass.draw(pipeline.index(), &push, 6, 1) };
+                if quad.texture == NO_TEXTURE && *pipeline == PipelineId::WorldGui {
+                    let mut push = [0u8; 16];
+                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                    push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                    push[12..16].copy_from_slice(&first.to_ne_bytes());
+                    let pipe = if flat_quad_opaque(quad) {
+                        PipelineId::WorldGuiFlatOpaque
+                    } else {
+                        PipelineId::WorldGuiFlat
+                    };
+                    // SAFETY: flat GUI push constants match and the quad is untextured.
+                    unsafe { pass.draw(pipe.index(), &push, 6, 1) };
+                } else if quad.texture != NO_TEXTURE
+                    && matches!(pipeline, PipelineId::WorldGui | PipelineId::NauseaOverlay)
+                {
+                    let mut push = [0u8; 24];
+                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                    push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                    push[12..16].copy_from_slice(&first.to_ne_bytes());
+                    push[16..20].copy_from_slice(&quad.texture.to_ne_bytes());
+                    push[20..24].copy_from_slice(&sampler.index().to_ne_bytes());
+                    let pipe = if *pipeline == PipelineId::NauseaOverlay {
+                        PipelineId::CameraOverlayAdd
+                    } else {
+                        PipelineId::CameraOverlayAlpha
+                    };
+                    // SAFETY: `gui_overlay.vert/frag` 24-byte push constants match and the
+                    // overlay texture has arrived.
+                    unsafe { pass.draw(pipe.index(), &push, 6, 1) };
+                } else {
+                    let mut push = [0u8; 16];
+                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                    push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                    push[12..16].copy_from_slice(&first.to_ne_bytes());
+                    // SAFETY: as the quads below; its picture has arrived (or it has none).
+                    unsafe { pass.draw(pipeline.index(), &push, 6, 1) };
+                }
             }
-            quads(
-                pass,
-                frame_data,
-                PipelineId::Crosshair,
-                self.layout.crosshair.quads(),
-            );
+            if self.crosshair_packed.count > 0
+                && let Some((first, bytes)) =
+                    frame_data.alloc(self.crosshair_packed.count, gui::QUAD_BYTES)
+            {
+                bytes.copy_from_slice(&self.crosshair_packed.bytes);
+                for run in &self.crosshair_packed.runs {
+                    match run.texture {
+                        None => {
+                            let mut push = [0u8; 16];
+                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                            // SAFETY: `Crosshair` push constants match `gui.vert`.
+                            unsafe {
+                                pass.draw(PipelineId::Crosshair.index(), &push, 6, run.count);
+                            };
+                        }
+                        Some(tex) => {
+                            let mut push = [0u8; 20];
+                            push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                            push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                            push[8..12].copy_from_slice(&scale.to_ne_bytes());
+                            push[12..16].copy_from_slice(&(first + run.start).to_ne_bytes());
+                            push[16..20].copy_from_slice(&tex.to_ne_bytes());
+                            // SAFETY: `CrosshairUniform` push constants match `gui_uniform.vert/frag`
+                            // and `tex` has arrived.
+                            unsafe {
+                                pass.draw(
+                                    PipelineId::CrosshairUniform.index(),
+                                    &push,
+                                    6,
+                                    run.count,
+                                );
+                            };
+                        }
+                    }
+                }
+                packed_drawn += self.crosshair_packed.count;
+            }
             // The space look's slabs, under the rest of the HUD.
             // SAFETY: as the quads'; they sample no texture (they are flat).
-            unsafe {
-                crate::draw_shapes(
-                    pass,
-                    frame_data,
-                    size,
-                    &self.space.shapes,
-                    None,
-                    [1.0; 2],
-                    PipelineId::WorldShape.index(),
-                );
+            if !self.space.shapes.is_empty() {
+                unsafe {
+                    crate::draw_shapes(
+                        pass,
+                        frame_data,
+                        size,
+                        &self.space.shapes,
+                        None,
+                        [1.0; 2],
+                        PipelineId::WorldShape.index(),
+                    );
+                }
             }
-            quads(
-                pass,
-                frame_data,
-                PipelineId::WorldGui,
-                self.layout.under.quads(),
-            );
-            if !self.hotbar_atlas_quads.is_empty()
+            packed_drawn += draw_packed(pass, frame_data, &self.under_packed);
+            if self.hotbar_atlas_packed.count > 0
                 && self
                     .hotbar_atlas
                     .as_ref()
                     .is_some_and(|a| a.baked && !a.dirty)
             {
-                quads(
-                    pass,
-                    frame_data,
-                    PipelineId::WorldGui,
-                    &self.hotbar_atlas_quads,
-                );
+                packed_drawn += draw_packed(pass, frame_data, &self.hotbar_atlas_packed);
             }
             if let Some((lightmap, indices)) =
                 shared.filter(|_| !self.items.is_empty())
@@ -2370,25 +3408,46 @@ impl Hud {
                 // SAFETY: the caller's.
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
-            quads(pass, frame_data, PipelineId::WorldGui, &self.over);
+            packed_drawn += draw_packed(pass, frame_data, &self.over_packed);
             // The space look's words over all of the HUD, and its top layer over them.
             // SAFETY: as the quads'; their atlas has arrived (see `gather`), the slabs
             // sample no texture.
-            unsafe {
-                let atlas = self.space.atlas.map_or(0, TextureId::index);
-                let text = PipelineId::WorldText.index();
-                crate::draw_glyphs(pass, frame_data, size, &self.space.glyphs, atlas, text);
-                if !self.space.top_shapes.is_empty() || !self.space.top_glyphs.is_empty() {
-                    crate::draw_shapes(
-                        pass,
-                        frame_data,
-                        size,
-                        &self.space.top_shapes,
-                        None,
-                        [1.0; 2],
-                        PipelineId::WorldShape.index(),
-                    );
-                    crate::draw_glyphs(pass, frame_data, size, &self.space.top_glyphs, atlas, text);
+            if !self.space.glyphs.is_empty()
+                || !self.space.top_shapes.is_empty()
+                || !self.space.top_glyphs.is_empty()
+            {
+                unsafe {
+                    let atlas = self.space.atlas.map_or(0, TextureId::index);
+                    let text = PipelineId::WorldText.index();
+                    if !self.space.glyphs.is_empty() {
+                        crate::draw_glyphs(
+                            pass,
+                            frame_data,
+                            size,
+                            &self.space.glyphs,
+                            atlas,
+                            text,
+                        );
+                    }
+                    if !self.space.top_shapes.is_empty() || !self.space.top_glyphs.is_empty() {
+                        crate::draw_shapes(
+                            pass,
+                            frame_data,
+                            size,
+                            &self.space.top_shapes,
+                            None,
+                            [1.0; 2],
+                            PipelineId::WorldShape.index(),
+                        );
+                        crate::draw_glyphs(
+                            pass,
+                            frame_data,
+                            size,
+                            &self.space.top_glyphs,
+                            atlas,
+                            text,
+                        );
+                    }
                 }
             }
             // A container screen over all of the HUD, its items over its own quads.
@@ -2470,7 +3529,7 @@ impl Hud {
             // A dialog's screen over all of that, layer by layer.
             let mut dialog_items_drawn = false;
             for piece in &mut self.dialog_drawn {
-                quads(pass, frame_data, PipelineId::WorldGui, &piece.under);
+                packed_drawn += draw_packed(pass, frame_data, &piece.under_packed);
                 if piece.has_items
                     && let Some((lightmap, indices)) = shared
                 {
@@ -2483,8 +3542,9 @@ impl Hud {
                     models.put_gui_items(std::mem::take(&mut piece.items));
                     // SAFETY: the caller's.
                     unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
+                    piece.items = models.take_gui_items();
                 }
-                quads(pass, frame_data, PipelineId::WorldGui, &piece.over);
+                packed_drawn += draw_packed(pass, frame_data, &piece.over_packed);
                 screen_glyphs += piece.glyphs;
             }
         }
@@ -2494,7 +3554,7 @@ impl Hud {
             self.glyphs
         };
         let stats = HudStats {
-            quads: drawn.saturating_sub(hud_glyphs + screen_glyphs),
+            quads: (drawn + packed_drawn).saturating_sub(hud_glyphs + screen_glyphs),
             items: self.layout.items.len() as u32,
             glyphs: hud_glyphs + screen_glyphs,
         };

@@ -131,14 +131,19 @@ impl HudExtras {
         self.effects_hide_vanilla = false;
     }
 
+    /// Whether this frame's extras contain any custom drawables (quads, texts, space slabs,
+    /// space texts, or extra items), excluding static vanilla interface configuration
+    /// (`parts` and `effects_hide_vanilla`).
+    pub fn has_draws(&self) -> bool {
+        !self.quads.quads().is_empty()
+            || self.used != 0
+            || !self.slabs.is_empty()
+            || self.space_used != 0
+            || !self.items.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.quads.quads().is_empty()
-            && self.used == 0
-            && self.slabs.is_empty()
-            && self.space_used == 0
-            && self.items.is_empty()
-            && !self.effects_hide_vanilla
-            && !self.parts.any()
+        !self.has_draws() && !self.effects_hide_vanilla && !self.parts.any()
     }
 
     /// A solid rectangle between two corners, in either order.
@@ -390,5 +395,24 @@ mod tests {
             (7, [0.0, 0.0, 1.0, 1.0], [3.0, 2.0, 11.0, 10.0])
         );
         assert_eq!(e.sprite_of(&q), None);
+    }
+
+    #[test]
+    fn has_draws_is_false_when_only_vanilla_interface_parts_are_set() {
+        let mut e = HudExtras::new();
+        assert!(e.is_empty());
+        assert!(!e.has_draws());
+        // Populating vanilla interface parts (as `Menu::sync_hud_mods` does every frame)
+        // makes `is_empty()` false, while `has_draws()` stays false so HUD layout caching hits.
+        e.parts.bosses = Some(crate::hud::BossPart { place: None });
+        e.parts.off.title = true;
+        e.effects_hide_vanilla = true;
+        assert!(!e.is_empty());
+        assert!(!e.has_draws());
+        // Any custom drawable flips `has_draws()` to true.
+        e.fill(0.0, 0.0, 4.0, 4.0, 0xFFFF_FFFF);
+        assert!(e.has_draws());
+        e.clear();
+        assert!(!e.has_draws());
     }
 }

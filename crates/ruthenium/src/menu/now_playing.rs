@@ -321,9 +321,14 @@ impl NowPlaying {
 impl super::Menu {
     /// The Now Playing toast's frame: what the music says, and what to draw (the song's
     /// name, how far in, the notes' colour), if anything.
-    pub(super) fn now_playing_frame(&mut self) -> Option<(String, f32, u32, f32)> {
+    pub(super) fn now_playing_frame(
+        &mut self,
+        now_instant: std::time::Instant,
+    ) -> Option<(String, f32, u32, f32)> {
         let joiner = self.joiner.as_mut()?;
-        let now = self.started.elapsed().as_millis() as i64;
+        let now = now_instant
+            .saturating_duration_since(self.started)
+            .as_millis() as i64;
         let paused = matches!(self.screen, super::Screen::Paused);
         let need_poll = paused
             || self
@@ -337,7 +342,7 @@ impl super::Menu {
             self.now_playing.polled_toasts = engine.music().toasts();
             self.now_playing.polled_at = Some(now);
         }
-        let song = self.now_playing.polled_song.clone();
+        let song = self.now_playing.polled_song.take();
         let toasts = self.now_playing.polled_toasts;
         let s = &self.settings.settings.sound;
         let heard = Heard {
@@ -352,14 +357,16 @@ impl super::Menu {
             Some(1.0)
         } else {
             self.now_playing.sliding(now, heard)
-        }?;
-        let key = song?;
+        };
+        self.now_playing.polled_song = song;
+        let portion = portion?;
+        let key = self.now_playing.polled_song.as_deref()?;
         // (`Component.translatable`: the key itself where the language has none; the
         // language once the game's data has loaded, without waiting for it.)
         let title = joiner
             .data_if_ready()
-            .and_then(|_| joiner.server_lang().get(&key).cloned())
-            .unwrap_or(key);
+            .and_then(|_| joiner.server_lang().get(key).cloned())
+            .unwrap_or_else(|| key.to_owned());
         // Top left, as vanilla's, but under the title's account chip.
         let top = match (&self.screen, &self.title) {
             (super::Screen::Title, Some(t)) => {

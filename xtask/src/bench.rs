@@ -67,6 +67,185 @@ pub(crate) struct Options {
     /// Vanilla fills its display (borderless), so that a compositor can hand its frames
     /// to the display as they are.
     pub fullscreen: bool,
+    /// Other people's mods the Java client runs with, under this label.
+    pub mods: Option<ModSet>,
+    /// Lunar Client instead of the game as Mojang ships it.
+    pub lunar: Option<Lunar>,
+}
+
+/// Lunar Client, which only its own launcher can start: the launcher's link names a
+/// profile and the server to join, and the bench mod reads the run's properties from a
+/// file that the profile's JVM arguments name (`-Druthenium.bench.config=<game
+/// folder>/bench.properties`). The profile's game folder is `cache/bench/game-lunar`.
+#[derive(Debug, Clone)]
+pub(crate) struct Lunar {
+    pub launcher: PathBuf,
+    pub profile: String,
+}
+
+impl Lunar {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let (launcher, profile) = value
+            .rsplit_once('=')
+            .ok_or("--lunar takes <launcher>=<profile id>")?;
+        Ok(Self {
+            launcher: launcher.into(),
+            profile: profile.into(),
+        })
+    }
+
+    /// Asks the launcher for the game and waits for its process.
+    fn start(&self, game_dir: &Path, jar: &Path, launch: &game::Launch) -> Result<u32, String> {
+        let text = |e: std::io::Error| e.to_string();
+        // Where Lunar's launcher looks for a profile's mods, next to its own.
+        let mods = game_dir.join("mods/fabric-26.3");
+        std::fs::create_dir_all(&mods).map_err(text)?;
+        std::fs::copy(jar, mods.join("ruthenium-bench.jar")).map_err(text)?;
+        let config = game_dir.join("bench.properties");
+        let properties: String = launch
+            .jvm_args
+            .iter()
+            .filter_map(|a| a.strip_prefix("-D"))
+            .map(|a| format!("{a}\n"))
+            .collect();
+        std::fs::write(&config, properties).map_err(text)?;
+        let marker = format!("-Druthenium.bench.config={}", config.display());
+        if let Some(pid) = process_with(&marker) {
+            return Err(format!("Lunar Client is already running (process {pid})"));
+        }
+        let address = launch.game_args.last().ok_or("no server to join")?;
+        let (host, port) = address.rsplit_once(':').ok_or("the address has no port")?;
+        let log = std::fs::File::create(game_dir.join("launcher.log")).map_err(text)?;
+        let mut command = Command::new(&self.launcher);
+        command.arg(format!(
+            "lunarclient://launch?profile={}&serverAddress={host}&serverPort={port}",
+            self.profile
+        ));
+        for (key, value) in &launch.env {
+            match value {
+                Some(v) => command.env(key, v),
+                None => command.env_remove(key),
+            };
+        }
+        // A launcher that is already open takes the link over and this one exits.
+        let mut launcher = command
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(text)?)
+            .stderr(log)
+            .spawn()
+            .map_err(|e| format!("running {}: {e}", self.launcher.display()))?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(120) {
+            let _ = launcher.try_wait();
+            if let Some(pid) = process_with(&marker) {
+                return Ok(pid);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Err("Lunar's launcher did not start the game within two minutes".into())
+    }
+}
+
+/// The process that has `arg` among its arguments.
+fn process_with(arg: &str) -> Option<u32> {
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        let line = std::fs::read(e.path().join("cmdline")).ok()?;
+        line.split(|b| *b == 0)
+            .any(|a| a == arg.as_bytes())
+            .then_some(pid)
+    })
+}
+
+/// A started client: our child, or Lunar's launcher's.
+enum Started {
+    Ours(std::process::Child),
+    Theirs(u32),
+}
+
+impl Started {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Ours(child) => child.id(),
+            Self::Theirs(pid) => *pid,
+        }
+    }
+
+    /// How it ended, once it has.
+    fn ended(&mut self) -> Result<Option<String>, String> {
+        match self {
+            Self::Ours(child) => Ok(child
+                .try_wait()
+                .map_err(|e| e.to_string())?
+                .map(|s| s.to_string())),
+            // (An ended process its parent has not collected has no command line.)
+            Self::Theirs(pid) => Ok(std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map_or(true, |line| line.is_empty())
+                .then(|| "ended".to_owned())),
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            Self::Ours(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Self::Theirs(pid) => {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+        }
+    }
+}
+
+/// A folder of mod jars to measure the Java client with (Sodium, for one).
+#[derive(Debug, Clone)]
+pub(crate) struct ModSet {
+    pub label: String,
+    pub jars: Vec<PathBuf>,
+}
+
+impl ModSet {
+    /// `<label>=<folder>`: every jar in the folder.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let (label, dir) = value
+            .split_once('=')
+            .ok_or("--mods takes <label>=<folder of jars>")?;
+        // The label starts result file names and names a game folder.
+        if label.is_empty()
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            return Err(format!(
+                "--mods: {label:?} is not a label of lowercase letters and digits"
+            ));
+        }
+        let mut jars: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{dir}: {e}"))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jar"))
+            .collect();
+        jars.sort();
+        if jars.is_empty() {
+            return Err(format!("--mods: no jars in {dir}"));
+        }
+        Ok(Self {
+            label: label.to_owned(),
+            jars,
+        })
+    }
+}
+
+/// The Java client's game folder: Lunar and every mod set have their own, so that no
+/// mod's config reaches another set's runs.
+pub(crate) fn game_dir(root: &Path, o: &Options) -> PathBuf {
+    bench_dir(root).join(match (&o.lunar, &o.mods) {
+        (Some(_), _) => "game-lunar".into(),
+        (None, Some(m)) => format!("game-{}", m.label),
+        (None, None) => "game".into(),
+    })
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -92,6 +271,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         render_distance: 12,
         gpu: Gpu::Auto,
         fullscreen: false,
+        mods: None,
+        lunar: None,
     };
     let list = |v: &str| v.split(',').map(str::to_owned).collect::<Vec<_>>();
     let mut it = args.iter();
@@ -288,7 +469,7 @@ pub(crate) fn launch(
     o: &Options,
     run: &mut Run<'_>,
 ) -> Result<Value, String> {
-    let game_dir = bench_dir(root).join("game");
+    let game_dir = game_dir(root, o);
     game::write_options(
         &game_dir,
         &options(run.backend, o.render_distance, o.fullscreen),
@@ -332,25 +513,30 @@ pub(crate) fn launch(
     }
     let launch = game::Launch {
         game_dir: game_dir.clone(),
-        mods: vec![jar.to_owned()],
+        mods: std::iter::once(jar.to_owned())
+            .chain(o.mods.iter().flat_map(|m| m.jars.iter().cloned()))
+            .collect(),
         jvm_args,
         game_args,
         env: o.gpu.env()?,
         width: o.width,
         height: o.height,
     };
-    let mut child = game.spawn(root, &launch)?;
+    let mut child = match &o.lunar {
+        Some(lunar) => Started::Theirs(lunar.start(&game_dir, jar, &launch)?),
+        None => Started::Ours(game.spawn(root, &launch)?),
+    };
     let pid = child.id();
     let limit = Duration::from_secs_f64(o.warmup + o.duration)
         + Duration::from_secs(if run.scene == "setup" { 1800 } else { 300 });
     let start = Instant::now();
     let mut samples = Vec::new();
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.ended()? {
             break status;
         }
         if start.elapsed() > limit {
-            let _ = child.kill();
+            child.stop();
             return Err(format!(
                 "{} timed out; see {}",
                 run.scene,
@@ -360,8 +546,7 @@ pub(crate) fn launch(
         if let Some(watch) = run.watch.as_mut()
             && let Err(e) = watch()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
             return Err(e);
         }
         let (rss, g) = (rss_kib(pid), o.gpu.sample(pid));

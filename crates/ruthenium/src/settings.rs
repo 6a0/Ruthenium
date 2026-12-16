@@ -2704,6 +2704,8 @@ pub struct SettingsFile {
     unset: Vec<usize>,
     /// Whether the file set Command Suggestions.
     has_auto_suggestions: bool,
+    /// Monotonic counter bumped whenever `settings` is mutated in-memory.
+    revision: u64,
 }
 
 /// How one setting is taken from vanilla's options: `None` where the file doesn't give
@@ -3019,7 +3021,18 @@ impl SettingsFile {
             has_chat_drafts: true,
             unset: Vec::new(),
             has_auto_suggestions: true,
+            revision: 0,
         }
+    }
+
+    /// Current settings revision, bumped whenever settings change.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Marks the settings as modified so observers can avoid deep equality checks.
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Reads `path`; a missing file gives the defaults, a broken one too (with a warning).
@@ -3059,6 +3072,7 @@ impl SettingsFile {
             has_chat_drafts,
             unset: unset_imports(text.as_deref().ok()),
             has_auto_suggestions,
+            revision: 0,
         }
     }
 
@@ -3209,6 +3223,7 @@ impl SettingsFile {
         if self.settings == self.saved {
             return;
         }
+        self.bump_revision();
         let Some(path) = &self.path else {
             self.saved = self.settings.clone();
             return;

@@ -37,6 +37,37 @@ impl Affine {
         ])
     }
 
+    /// First `other`, then `self`, specialized for a standing/Y-rotated transform whose
+    /// `self.0` has `a[0][1] == 0, a[1][0] == 0, a[1][2] == 0, a[2][1] == 0` (cuts 36->20
+    /// muls and 27->11 adds on player arm transforms).
+    #[inline]
+    pub fn then_y_stand(self, other: Affine) -> Affine {
+        let (a, b) = (self.0, other.0);
+        let (a00, a02, a03) = (a[0][0], a[0][2], a[0][3]);
+        let (a11, a13) = (a[1][1], a[1][3]);
+        let (a20, a22, a23) = (a[2][0], a[2][2], a[2][3]);
+        Affine([
+            [
+                a00 * b[0][0] + a02 * b[2][0],
+                a00 * b[0][1] + a02 * b[2][1],
+                a00 * b[0][2] + a02 * b[2][2],
+                a00 * b[0][3] + a02 * b[2][3] + a03,
+            ],
+            [
+                a11 * b[1][0],
+                a11 * b[1][1],
+                a11 * b[1][2],
+                a11 * b[1][3] + a13,
+            ],
+            [
+                a20 * b[0][0] + a22 * b[2][0],
+                a20 * b[0][1] + a22 * b[2][1],
+                a20 * b[0][2] + a22 * b[2][2],
+                a20 * b[0][3] + a22 * b[2][3] + a23,
+            ],
+        ])
+    }
+
     #[inline]
     pub fn translate(mut self, [x, y, z]: [f32; 3]) -> Affine {
         for r in &mut self.0 {

@@ -115,15 +115,24 @@ impl Menu {
 
     /// The frame's part: whether the renderer draws the chunk borders, and the switcher
     /// with the pointer's pick.
-    pub(super) fn game_mode_switcher_frame(&mut self, renderer: &mut Renderer) {
-        let frame = self.session.as_ref().and_then(|s| s.scene().frame());
-        let reduced = frame.as_ref().is_none_or(|f| f.hud.reduced_debug_info);
+    pub(super) fn game_mode_switcher_frame(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: Option<&ruthenium_sim::scene::Frame>,
+    ) {
+        let reduced = frame.is_none_or(|f| f.hud.reduced_debug_info);
         let overlay = self.settings.settings.frame_stats;
         renderer.set_chunk_borders(self.chunk_borders.shown(overlay, reduced));
         renderer.set_debug_crosshair(self.debug_crosshair());
+        if !matches!(self.screen, Screen::GameModeSwitcher(_)) {
+            if self.game_mode_switcher_shown {
+                renderer.set_game_mode_switcher(None);
+                self.game_mode_switcher_shown = false;
+            }
+            return;
+        }
         let pointer = self.gui_pointer();
         let Screen::GameModeSwitcher(s) = &mut self.screen else {
-            renderer.set_game_mode_switcher(None);
             return;
         };
         if let Some(p) = pointer {
@@ -136,6 +145,7 @@ impl Menu {
         }
         let icons = self.game_mode_switcher_icons.clone().unwrap_or_default();
         renderer.set_game_mode_switcher(Some(GameModeSwitcherView { selected, icons }));
+        self.game_mode_switcher_shown = true;
     }
 
     /// The items the switcher's slots show (`renderStack`), once the game's data is

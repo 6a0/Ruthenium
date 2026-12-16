@@ -2,7 +2,7 @@
 // Ruthenium: a single triangle covering the whole viewport, with no vertex buffer.
 // Vertex 0 = (0,0), 1 = (2,0), 2 = (0,2) in UV space; the visible part is 0..1.
 
-layout(location = 0) out vec2 v_uv;
+layout(location = 0) noperspective out vec2 v_uv;
 
 void main() {
     vec2 uv = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);

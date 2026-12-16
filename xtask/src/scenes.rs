@@ -32,9 +32,6 @@
 /// The scenes this module builds, in the order reports list them.
 pub const NAMES: &[&str] = &["blocks", "crowd", "lobby", "base"];
 
-/// The player the clients join as (the selector of what a scene gives it).
-const PLAYER: &str = crate::game::USERNAME;
-
 #[derive(Debug, Clone)]
 pub struct Scene {
     pub name: &'static str,
@@ -803,7 +800,8 @@ fn lobby(spawn: [i32; 3]) -> Scene {
         (8, "red_bed"),
     ] {
         b.raw(format!(
-            "item replace entity {PLAYER} hotbar.{slot} with minecraft:{item}"
+            "item replace entity {} hotbar.{slot} with minecraft:{item}",
+            crate::game::player()
         ));
     }
     let origin = b.origin;
@@ -1096,10 +1094,11 @@ fn base(spawn: [i32; 3]) -> Scene {
         ("hotbar.8", "oak_log 48"),
     ] {
         b.raw(format!(
-            "item replace entity {PLAYER} {slot} with minecraft:{item}"
+            "item replace entity {} {slot} with minecraft:{item}",
+            crate::game::player()
         ));
     }
-    b.raw(format!("xp set {PLAYER} 30 levels"));
+    b.raw(format!("xp set {} 30 levels", crate::game::player()));
     let origin = b.origin;
     Scene {
         name: "base",

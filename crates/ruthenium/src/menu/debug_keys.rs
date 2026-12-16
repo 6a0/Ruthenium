@@ -161,7 +161,7 @@ impl Menu {
             DebugKey::ShowHitboxes => {
                 let on = !self.settings.settings.debug_hitboxes;
                 self.settings.settings.debug_hitboxes = on;
-                self.settings_changed = Some(Instant::now());
+                self.mark_settings_changed();
                 self.debug_say(on_off("debug.show_hitboxes", on));
             }
             DebugKey::ClearChat => self.debug_session(DebugAction::ClearChat),
@@ -174,7 +174,7 @@ impl Menu {
             DebugKey::FocusPause => {
                 let on = !self.settings.settings.pause_on_lost_focus;
                 self.settings.settings.pause_on_lost_focus = on;
-                self.settings_changed = Some(Instant::now());
+                self.mark_settings_changed();
                 self.debug_say(on_off("debug.pause_focus", on));
             }
             DebugKey::DumpDynamicTextures => self.debug_dump_textures(),

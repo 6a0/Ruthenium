@@ -30,9 +30,10 @@ layout(location = 4) flat MODEL_VARYING vec4 v_shades_pictures;
 // picture.
 void model_plain(vec4 color, vec2 uv, vec3 position, uint picture) {
     v_color = color;
-    v_uv_fog = vec4(uv, length(position), max(length(position.xz), abs(position.y)));
+    float xz2 = dot(position.xz, position.xz);
+    v_uv_fog = vec4(uv, sqrt(xz2 + position.y * position.y), max(sqrt(xz2), abs(position.y)));
     v_glint_uv = vec2(0.0);
     v_added_glint = vec4(0.0);
-    v_shades_pictures = vec4(1.0, 1.0, float(picture), 0.0);
+    v_shades_pictures = vec4(1.0, 1.0, uintBitsToFloat(picture), uintBitsToFloat(0u));
 }
 #endif

@@ -20,6 +20,18 @@ use crate::launch_pins::{JVM_ARGS, PLATFORM_LIBRARIES, PlatformLibrary};
 
 pub const USERNAME: &str = "Ruthenium";
 
+static PLAYER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The name the clients of this run join under: [`USERNAME`], unless another launcher
+/// signs the player in (`bench dedicated --player`).
+pub fn player() -> &'static str {
+    PLAYER.get().map_or(USERNAME, String::as_str)
+}
+
+pub fn set_player(name: String) {
+    let _ = PLAYER.set(name);
+}
+
 #[derive(Debug)]
 pub struct Game {
     pub java: PathBuf,

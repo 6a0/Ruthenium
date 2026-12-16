@@ -1095,6 +1095,21 @@ impl Joiner {
         self.language.generation
     }
 
+    /// Pointer identity of the language map returned by [`Self::server_lang`], without
+    /// cloning the `Arc`.
+    pub fn server_lang_ptr(&mut self) -> usize {
+        if let Some(l) = self.language.in_use() {
+            return Arc::as_ptr(&l.lang) as usize;
+        }
+        if self.language.english.is_none() {
+            self.language.english = Some(Arc::clone(&self.data().lang));
+        }
+        self.language
+            .english
+            .as_ref()
+            .map_or(0, |a| Arc::as_ptr(a) as usize)
+    }
+
     /// The language in use: the packs' in use (a server's over the player's over
     /// vanilla's), else vanilla's own; until one is read, English from the game's jar.
     /// Server messages, the HUD and the menus read it.

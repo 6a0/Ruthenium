@@ -21,12 +21,11 @@ layout(push_constant) uniform Push {
     uint first;
 } pc;
 
-layout(location = 0) out vec2 v_uv;
-layout(location = 1) out vec4 v_color;
-layout(location = 2) out float v_range;
+layout(location = 0) noperspective out vec2 v_uv;
+layout(location = 1) flat out vec4 v_color;
+layout(location = 2) flat out vec2 v_range_opacity;
 layout(location = 3) flat out vec4 v_clip;
 layout(location = 4) flat out vec4 v_fade; // top, bottom, left, right
-layout(location = 5) flat out float v_opacity;
 
 void main() {
     // The warm-up draws every pipeline with zeroed push constants: draw nothing then.
@@ -34,10 +33,9 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         v_uv = vec2(0.0);
         v_color = vec4(0.0);
-        v_range = 1.0;
+        v_range_opacity = vec2(1.0, 0.0);
         v_clip = vec4(0.0);
         v_fade = vec4(0.0);
-        v_opacity = 0.0;
         return;
     }
     Glyph g = frame_data[pc.first + gl_InstanceIndex];
@@ -47,10 +45,9 @@ void main() {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         v_uv = vec2(0.0);
         v_color = vec4(0.0);
-        v_range = 1.0;
+        v_range_opacity = vec2(1.0, 0.0);
         v_clip = vec4(0.0);
         v_fade = vec4(0.0);
-        v_opacity = 0.0;
         return;
     }
     vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
@@ -62,9 +59,8 @@ void main() {
         v_uv = mix(g.uv.xy, g.uv.zw, (pixel - g.rect.xy) / span);
     }
     v_color = g.color;
-    v_range = g.params.x;
+    v_range_opacity = vec2(g.params.x, g.params.w);
     v_clip = g.clip;
     v_fade = vec4(g.params.yz, g.sides.xy);
-    v_opacity = g.params.w;
     gl_Position = vec4(pixel / pc.screen * 2.0 - 1.0, 0.0, 1.0);
 }

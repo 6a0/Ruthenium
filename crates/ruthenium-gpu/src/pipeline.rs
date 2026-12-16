@@ -26,9 +26,7 @@ pub const PUSH_CONSTANT_BYTES: u32 = 128;
 
 /// Stages that may read push constants. `vkCmdPushConstants` must use exactly these.
 pub const PUSH_CONSTANT_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::VERTEX.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw()
-        | vk::ShaderStageFlags::COMPUTE.as_raw(),
+    vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
 );
 
 /// `VkPipelineCacheHeaderVersionOne`: 16 bytes of ids, then the cache UUID.

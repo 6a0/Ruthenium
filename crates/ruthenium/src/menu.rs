@@ -58,6 +58,8 @@ use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason}
 
 pub use mods::HubView;
 
+type HudOptionsKey = (u64, u64, bool, bool, usize);
+
 mod advancements;
 mod book;
 mod chat;
@@ -617,6 +619,22 @@ pub struct Menu {
     session_sync: Option<SessionSyncKey>,
     /// What the debug keys keep between frames.
     debug: debug_keys::DebugKeys,
+    /// Lock-free cached scene frame keyed by `(session_ptr, Scene::frame_sequence())`,
+    /// avoiding locking `Scene`'s mutex on frames where no new frame was published.
+    frame_cache: Option<(usize, u64, std::sync::Arc<ruthenium_sim::scene::Frame>)>,
+    /// Lock-free cached player view keyed by `(session_ptr, Session::view_sequence())`.
+    view_cache: Option<(usize, u64, std::sync::Arc<ruthenium_sim::session::PlayerView>)>,
+    /// Cached `HudOptions` keyed by `(profile_rev, settings_rev, crosshair, debug_crosshair, server_ptr)`.
+    hud_options_cache: Option<(HudOptionsKey, ruthenium_ui::hud::HudOptions)>,
+    /// Pointer of the language map last uploaded to the renderer.
+    lang_uploaded_ptr: usize,
+    /// Whether non-empty overlays were last sent to renderer (avoids redundant clears).
+    chat_input_shown: bool,
+    game_mode_switcher_shown: bool,
+    container_screen_shown: bool,
+    dialog_layers_active: bool,
+    /// Last `reduce_motion` value applied while in `Screen::Game`.
+    applied_reduce_motion: Option<bool>,
 }
 
 impl std::fmt::Debug for Menu {
@@ -886,6 +904,15 @@ impl Menu {
             mods: mods::Mods::new(),
             session_sync: None,
             debug: debug_keys::DebugKeys::default(),
+            frame_cache: None,
+            view_cache: None,
+            hud_options_cache: None,
+            lang_uploaded_ptr: 0,
+            chat_input_shown: false,
+            game_mode_switcher_shown: false,
+            container_screen_shown: false,
+            dialog_layers_active: false,
+            applied_reduce_motion: None,
         };
         menu.mods_keys_changed();
         menu
@@ -1163,7 +1190,7 @@ impl Menu {
     pub fn tooltip_toggle_advanced(&mut self, undo: bool) {
         let on = !self.settings.settings.advanced_tooltips;
         self.settings.settings.advanced_tooltips = on;
-        self.settings_changed = Some(Instant::now());
+        self.mark_settings_changed();
         if let Some(s) = &self.session {
             s.tooltip_announce(on);
         }
@@ -1201,9 +1228,17 @@ impl Menu {
         self.item_components_off = !on;
     }
 
-    /// The HUD's options for this frame (crosshair, chat, and Ruthenium's HUD/tooltip
-    /// modules).
-    pub(super) fn hud_options(&self) -> ruthenium_ui::hud::HudOptions {
+    fn hud_options_key(&self) -> HudOptionsKey {
+        (
+            self.mods.profile.revision(),
+            self.settings.revision(),
+            self.crosshair,
+            self.debug_crosshair(),
+            std::sync::Arc::as_ptr(&self.mods.server) as usize,
+        )
+    }
+
+    fn compute_hud_options(&self) -> ruthenium_ui::hud::HudOptions {
         let game = &self.settings.settings.game;
         ruthenium_ui::hud::HudOptions {
             // Not with the debug screen's 3D crosshair (`Hud.extractCrosshair`).
@@ -1217,21 +1252,77 @@ impl Menu {
         }
     }
 
+    /// The HUD's options for this frame (crosshair, chat, and Ruthenium's HUD/tooltip
+    /// modules).
+    pub(super) fn hud_options(&self) -> ruthenium_ui::hud::HudOptions {
+        let key = self.hud_options_key();
+        if let Some((cached_key, opts)) = self.hud_options_cache
+            && cached_key == key
+        {
+            return opts;
+        }
+        self.compute_hud_options()
+    }
+
+    /// Returns the latest `Arc<Frame>` for the active session, using a lock-free atomic
+    /// sequence check to avoid locking `Scene` when no new frame has been published.
+    fn cached_scene_frame(&mut self) -> Option<std::sync::Arc<ruthenium_sim::scene::Frame>> {
+        let s = self.session.as_ref()?;
+        let ptr = std::ptr::from_ref(s) as usize;
+        let seq = s.scene().frame_sequence();
+        if seq == 0 {
+            self.frame_cache = None;
+            return None;
+        }
+        if let Some((cached_ptr, cached_seq, frame)) = &self.frame_cache
+            && *cached_ptr == ptr
+            && *cached_seq == seq
+        {
+            return Some(std::sync::Arc::clone(frame));
+        }
+        let frame = s.scene().frame()?;
+        let actual_seq = frame.sequence;
+        self.frame_cache = Some((ptr, actual_seq, std::sync::Arc::clone(&frame)));
+        Some(frame)
+    }
+
+    /// Returns the latest `Arc<PlayerView>` for the active session without locking
+    /// `Session::view` when `Session::view_sequence()` is unchanged.
+    fn cached_player_view(&mut self) -> Option<std::sync::Arc<ruthenium_sim::session::PlayerView>> {
+        let s = self.session.as_ref()?;
+        let ptr = std::ptr::from_ref(s) as usize;
+        let seq = s.view_sequence();
+        if seq == 0 {
+            self.view_cache = None;
+            return None;
+        }
+        if let Some((cached_ptr, cached_seq, view)) = &self.view_cache
+            && *cached_ptr == ptr
+            && *cached_seq == seq
+        {
+            return Some(std::sync::Arc::clone(view));
+        }
+        let view = s.view_arc()?;
+        self.view_cache = Some((ptr, seq, std::sync::Arc::clone(&view)));
+        Some(view)
+    }
+
     /// How this frame's HUD is to be drawn: over the world, and under a screen that is
-    /// open over it, unless it is switched off.
-    pub fn hud_params(&self) -> Option<ruthenium_render::HudParams> {
+    /// open over it, unless it is switched off. Reuses the caller-captured `now` timestamp.
+    pub fn hud_params_at(&self, now: Instant) -> Option<ruthenium_render::HudParams> {
         let game = &self.settings.settings.game;
         (self.hud && self.session.is_some()).then(|| ruthenium_render::HudParams {
             gui_scale: game.gui_scale,
             force_unicode: self.settings.settings.force_unicode_font,
             vignette: game.vignette,
             options: self.hud_options(),
-            millis: self.started.elapsed().as_millis() as i64,
-            now: Instant::now(),
+            millis: now.saturating_duration_since(self.started).as_millis() as i64,
+            now,
         })
     }
 
     /// The world to draw this frame, if the session is in one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn world_view(&self) -> Option<crate::ingame::WorldView> {
         // (Not with the assets of a server whose session is over.)
         if self.packs.stale {
@@ -1242,6 +1333,21 @@ impl Menu {
         // The Zoom module narrows what the camera sees, not the option it starts from.
         view.camera.fov /= self.zoom_divisor();
         // The Render Distance option, as the server is told it.
+        view.view_distance = self.settings.settings.game.render_distance as i32;
+        view.covered = self.level_loading_shows();
+        Some(view)
+    }
+
+    /// Same as [`Self::world_view`], reusing the lock-free scene-frame cache and `now`.
+    pub fn world_view_at(&mut self, now: Instant) -> Option<crate::ingame::WorldView> {
+        if self.packs.stale {
+            return None;
+        }
+        let frame = self.cached_scene_frame()?;
+        let s = self.session.as_ref()?;
+        let fov = self.fov_degrees();
+        let mut view = crate::ingame::world_view_with_frame(s, frame, now, fov);
+        view.camera.fov /= self.zoom_divisor();
         view.view_distance = self.settings.settings.game.render_distance as i32;
         view.covered = self.level_loading_shows();
         Some(view)
@@ -1260,7 +1366,11 @@ impl Menu {
         if let Some(j) = &mut self.joiner
             && let Some(lang) = j.lang_if_ready()
         {
-            renderer.set_language(lang);
+            let ptr = std::sync::Arc::as_ptr(&lang) as usize;
+            if ptr != self.lang_uploaded_ptr {
+                self.lang_uploaded_ptr = ptr;
+                renderer.set_language(lang);
+            }
         }
         // The camera overlays' pictures the HUD wants, from the packs in use.
         if let Some(j) = &self.joiner {
@@ -1709,27 +1819,47 @@ impl Menu {
     /// is hidden): the mouse's turn, then the session's frame (`runTick`: packets, the
     /// frame's input, ticks, the turn). A route takes its step first; `terrain` tells
     /// it what is drawn when it has to know.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn game_frame(&mut self, terrain: &dyn Fn() -> Option<crate::route::Terrain>) {
+        self.game_frame_at(terrain, Instant::now());
+    }
+
+    /// Same as [`Self::game_frame`], reusing a caller-captured `now` timestamp.
+    pub fn game_frame_at(
+        &mut self,
+        terrain: &dyn Fn() -> Option<crate::route::Terrain>,
+        now: Instant,
+    ) {
         let in_world = matches!(self.screen, Screen::Game);
-        self.zoom_frame(in_world);
+        self.zoom_frame(in_world, now);
+        let latest_frame = self.cached_scene_frame();
         if in_world {
-            self.game
-                .frame(&self.settings.settings.mouse, self.session.as_ref());
+            self.game.frame_with_scene(
+                &self.settings.settings.mouse,
+                self.session.as_ref(),
+                latest_frame.as_deref(),
+                now,
+            );
         }
         self.container_game_frame();
+        let cached_view = if self.route.is_some() {
+            self.cached_player_view()
+        } else {
+            None
+        };
         if let Some(s) = &self.session {
             if let Some(r) = &mut self.route {
                 if r.running() && !in_world {
                     r.fail("a screen opened over the world while the route played".into());
                 }
-                r.step(s, s.view().as_ref(), terrain);
+                r.step(s, cached_view.as_deref(), terrain);
             }
             let portal_screen = self.closing_portal_screen();
             let bed_screen_keys = self.bed_screen_keys();
-            let lang = self.joiner.as_mut().map(|j| j.server_lang());
-            let lang_ptr = lang
-                .as_ref()
-                .map_or(0, |l| std::sync::Arc::as_ptr(l) as usize);
+            let lang_ptr = self
+                .joiner
+                .as_mut()
+                .map_or(0, crate::join::Joiner::server_lang_ptr);
             let set = &self.settings.settings;
             let sync_key = SessionSyncKey {
                 session_number: self.packs.session_number,
@@ -1755,6 +1885,11 @@ impl Menu {
                     .session_sync
                     .as_ref()
                     .is_none_or(|prev| prev.lang_ptr != lang_ptr || prev.session_ptr != sync_key.session_ptr);
+                let language = if lang_changed {
+                    self.joiner.as_mut().map(crate::join::Joiner::server_lang)
+                } else {
+                    None
+                };
                 s.sync_frame_options(ruthenium_sim::session::FrameOptions {
                     screen_open: !in_world,
                     portal_screen,
@@ -1768,14 +1903,17 @@ impl Menu {
                     only_show_secure_chat: set.only_show_secure_chat,
                     chat_options: (set.chat_visibility, set.chat_delay),
                     tooltip_options: (set.advanced_tooltips, self.tooltip_details),
-                    language: if lang_changed { lang } else { None },
+                    language,
                 });
                 self.session_sync = Some(sync_key);
             }
-            if let Some(f) = s.scene().frame() {
+            if let Some(f) = latest_frame.as_ref() {
                 self.perspective = f.camera_type;
             }
-            s.frame();
+            let _ = s.frame_throttled(std::time::Duration::from_millis(1));
+        } else {
+            self.frame_cache = None;
+            self.view_cache = None;
         }
     }
 
@@ -2103,9 +2241,25 @@ impl Menu {
         std::mem::take(&mut self.page_turns)
     }
 
+    /// Whether a session is currently active (lock-free).
+    pub fn in_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// The settings as they are now (the client applies them).
     pub fn settings(&self) -> &Settings {
         &self.settings.settings
+    }
+
+    /// Current settings revision, bumped whenever settings change.
+    pub fn settings_revision(&self) -> u64 {
+        self.settings.revision()
+    }
+
+    /// Marks settings as modified and schedules a debounced save.
+    pub(super) fn mark_settings_changed(&mut self) {
+        self.settings.bump_revision();
+        self.settings_changed = Some(Instant::now());
     }
 
     /// Changes a setting from outside the settings screen, which shows it if it has it.
@@ -2113,7 +2267,7 @@ impl Menu {
         let before = self.settings.settings.clone();
         self.settings.settings.set(row, value);
         if self.settings.settings != before {
-            self.settings_changed = Some(Instant::now());
+            self.mark_settings_changed();
         }
         if let Some(s) = &mut self.settings_screen {
             let rows = rows_of(&GAME);
@@ -2163,7 +2317,7 @@ impl Menu {
                 let rows = rows_of(&GAME);
                 if let Some(&row) = rows.get(setting) {
                     self.settings.settings.set(row, value);
-                    self.settings_changed = Some(Instant::now());
+                    self.mark_settings_changed();
                     let s = &self.settings.settings;
                     self.game.set_toggles(s.toggle_sneak, s.toggle_sprint);
                     self.game.options_set_toggles(s.toggle_attack, s.toggle_use);
@@ -2232,6 +2386,17 @@ impl Menu {
     /// Reduced motion for every screen alive.
     fn apply_motion(&mut self) {
         let still = self.settings.settings.reduce_motion;
+        if matches!(self.screen, Screen::Game)
+            && self.applied_reduce_motion == Some(still)
+            && self.pause.is_none()
+            && self.settings_screen.is_none()
+            && self.servers.is_none()
+            && self.accounts_screen.is_none()
+            && self.bed_button.is_none()
+        {
+            return;
+        }
+        self.applied_reduce_motion = Some(still);
         self.title_states.set_reduce_motion(still);
         if let Some(s) = &mut self.servers {
             s.screen.states.set_reduce_motion(still);
@@ -2258,6 +2423,9 @@ impl Menu {
 
     /// Whether a text field has focus (the client turns text input on for it).
     pub fn wants_text_input(&self) -> bool {
+        if matches!(self.screen, Screen::Game) {
+            return false;
+        }
         let options = matches!(self.screen, Screen::Settings)
             && self
                 .settings_screen
@@ -2834,7 +3002,7 @@ impl Menu {
                     FormKind::Direct => {
                         let ip = value(0);
                         self.settings.settings.last_server = ip.clone();
-                        self.settings_changed = Some(Instant::now());
+                        self.mark_settings_changed();
                         if let Some(s) = &mut self.servers {
                             let e = s.direct(&ip);
                             let (name, ip) = (e.name.clone(), e.ip.clone());
@@ -2883,7 +3051,7 @@ impl Menu {
                 let kind = *kind;
                 if kind == FormKind::Direct {
                     self.settings.settings.last_server = form.field(0).value().to_owned();
-                    self.settings_changed = Some(Instant::now());
+                    self.mark_settings_changed();
                 }
                 if kind == FormKind::SignIn {
                     self.accounts.cancel_sign_in();
@@ -3891,45 +4059,54 @@ impl Menu {
         }
     }
 
-    /// This frame's GUI.
+    /// This frame's GUI, reusing a caller-captured `now` timestamp.
     /// `icon` receives the window icon (`ICON_SIZE` square RGBA) the frame it is ready.
-    pub fn frame(
+    pub fn frame_at(
         &mut self,
         renderer: &mut Renderer,
         pixel_size: (u32, u32),
         window_size: (u32, u32),
+        now: Instant,
         icon: impl FnOnce(&[u8]),
     ) -> GuiFrame<'_> {
         if let Some(rgba) = self.advance(renderer) {
             icon(&rgba);
         }
-        let now = Instant::now();
         let dt = self
             .last_frame
-            .map_or(0.0, |t| (now - t).as_secs_f32().min(MAX_STEP));
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(MAX_STEP));
         self.last_frame = Some(now);
         let language_pending = self.language_frame();
         let scale = self.layout(pixel_size);
         self.poll_session();
         self.check_pack_prompt();
-        let now_playing = self.now_playing_frame();
-        // The chat screen, as the HUD draws it.
-        let shown = renderer.chat_shown();
-        self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
-        if let (Screen::Chat(chat), Some(shown)) = (&mut self.screen, shown) {
-            chat.shown(shown);
+        let now_playing = self.now_playing_frame(now);
+        // The chat screen, as the HUD draws it: skip cloning/querying when chat is closed.
+        if matches!(self.screen, Screen::Chat(_)) {
+            let shown = renderer.chat_shown();
+            self.chat_suggest_frame(shown.as_ref().and_then(|s| s.suggest_list));
+            if let (Screen::Chat(chat), Some(shown)) = (&mut self.screen, shown) {
+                chat.shown(shown);
+            }
+            self.chat_click_frame();
+            if let Screen::Chat(chat) = &self.screen {
+                renderer.set_chat_input(Some(chat.input(now)));
+            }
+            self.chat_input_shown = true;
+        } else if self.chat_input_shown {
+            renderer.set_chat_input(None);
+            self.chat_input_shown = false;
         }
-        self.chat_click_frame();
-        let chat = match &self.screen {
-            Screen::Chat(chat) => Some(chat.input(now)),
-            _ => None,
-        };
-        renderer.set_chat_input(chat);
         self.container_frame(renderer, pixel_size, window_size);
-        self.game_mode_switcher_frame(renderer);
+        let scene_frame = self.cached_scene_frame();
+        self.game_mode_switcher_frame(renderer, scene_frame.as_deref());
         self.dialog_frame(renderer, pixel_size);
-        self.advancement_frame(renderer, pixel_size);
-        self.mods_frame(renderer, pixel_size, window_size);
+        self.advancement_frame(renderer, pixel_size, now);
+        self.mods_frame(renderer, pixel_size, window_size, scene_frame, now);
+        let hud_key = self.hud_options_key();
+        if self.hud_options_cache.is_none_or(|(k, _)| k != hud_key) {
+            self.hud_options_cache = Some((hud_key, self.compute_hud_options()));
+        }
         self.name_keys_once_lang_loads();
         self.sync_world(renderer);
         if self.debug_pauses_on_focus_loss() {
@@ -4016,8 +4193,10 @@ impl Menu {
         if (atlas.is_none() && !matches!(self.atlas, Atlas::Failed)) || language_pending {
             return GuiFrame::default();
         }
-        self.appear.step(1.0, dt, APPEAR_TAU, APPEAR_TAU);
-        let time = self.started.elapsed().as_secs_f64();
+        if self.appear.value < 1.0 {
+            self.appear.step(1.0, dt, APPEAR_TAU, APPEAR_TAU);
+        }
+        let time = now.saturating_duration_since(self.started).as_secs_f64();
         if self.session.is_none() {
             self.transition.end();
         }
@@ -4025,8 +4204,10 @@ impl Menu {
             self.screen,
             Screen::Settings | Screen::Hub | Screen::Language
         );
-        self.transition
-            .step(self.game_menu_open() || self.death_veiled(), options, dt);
+        if self.transition.shows() || self.game_menu_open() || self.death_veiled() {
+            self.transition
+                .step(self.game_menu_open() || self.death_veiled(), options, dt);
+        }
         if let Some(ShownMenu::Coming(share)) = self.shown_menu {
             self.transition = MenuTransition::at(share);
         }

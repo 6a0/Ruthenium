@@ -505,8 +505,13 @@ impl Menu {
     /// use; on leaving it (or joining another), the one the player chose. In between the
     /// player's own choice stands.
     pub(super) fn profile_for_server(&mut self) {
-        let address = (self.session.is_some() && !self.leaving && !self.server_address.is_empty())
-            .then(|| self.server_address.clone());
+        let has_addr = self.session.is_some() && !self.leaving && !self.server_address.is_empty();
+        if self.mods.server_for.as_ref().is_some_and(|known| {
+            known.as_deref() == has_addr.then_some(self.server_address.as_str())
+        }) {
+            return;
+        }
+        let address = has_addr.then(|| self.server_address.clone());
         self.profile_at(address);
     }
 

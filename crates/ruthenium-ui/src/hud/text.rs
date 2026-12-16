@@ -12,7 +12,69 @@
 //! pointing hand over the chat's text that can be clicked.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+/// Fast non-cryptographic FxHash-style hasher for internal HUD lookup caches (`lines`, `healths`).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.mix(u64::from_ne_bytes(*c));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.mix(i as u64);
+        self.mix((i >> 64) as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use ruthenium_assets::Font;
 use ruthenium_javamath::mth;
@@ -235,9 +297,9 @@ impl ListHealth {
 /// player list's hearts.
 #[derive(Debug, Default)]
 pub struct HudMemory {
-    lines: HashMap<(usize, Wrap), Kept>,
+    lines: FastMap<(usize, Wrap), Kept>,
     frame: u64,
-    healths: HashMap<u128, ListHealth>,
+    healths: FastMap<u128, ListHealth>,
     /// The chat screen's edit box: where its text is shown from (a byte offset), and the
     /// text and caret it was last moved for.
     edit: (usize, String, usize),
@@ -573,10 +635,6 @@ impl ChatGeometry {
     }
 }
 
-/// A line of the chat as it shows: its message, how much of it still shows, the line,
-/// and whether it is its message's first and its last.
-type ChatEntry<'a> = (&'a ChatMessage, f32, Arc<TextLine>, (bool, bool));
-
 /// What the Chat module changes of the chat's lines.
 struct ChatDecor {
     stamps: ChatStamps,
@@ -896,15 +954,45 @@ impl HudLayout {
             let progress = bar.progress(v.now);
             // `Mth.lerpDiscrete`.
             let full = mth::floor_f32(progress * 181.0) + i32::from(progress > 0.0);
+            let bg_covers = s.boss_progress_covers_bg.get(color).copied().unwrap_or(false);
+            let bg_from = if bg_covers { full.clamp(0, 182) } else { 0 };
             for (filled, width) in [(0, 182), (1, full)] {
                 if width <= 0 {
                     continue;
                 }
                 let overlay = notches.checked_sub(1).and_then(|n| s.boss_notches.get(n));
-                let sprites = [s.boss_bars.get(color), overlay];
-                for sprite in sprites.into_iter().flatten() {
+                if let Some(bar_sprites) = s.boss_bars.get(color) {
+                    if filled == 0 && bg_from > 0 {
+                        if bg_from < 182 {
+                            self.over.blit_part(
+                                &bar_sprites[0],
+                                s.texture,
+                                [182, 5],
+                                [bg_from, 0],
+                                x + bg_from,
+                                y,
+                                182 - bg_from,
+                                5,
+                                WHITE,
+                            );
+                        }
+                    } else {
+                        self.over.blit_part(
+                            &bar_sprites[filled],
+                            s.texture,
+                            [182, 5],
+                            [0, 0],
+                            x,
+                            y,
+                            width,
+                            5,
+                            WHITE,
+                        );
+                    }
+                }
+                if let Some(ov) = overlay {
                     self.over.blit_part(
-                        &sprite[filled],
+                        &ov[filled],
                         s.texture,
                         [182, 5],
                         [0, 0],
@@ -952,8 +1040,9 @@ impl HudLayout {
         let mark = self.part_mark();
         let title = w.line(&bar.title);
         let spacer = text_width(w.font, ": ");
-        let lines = bar.lines.iter();
-        let lines: Vec<_> = lines.map(|(n, s)| (w.line(n), w.line(s))).collect();
+        let mut lines = std::mem::take(&mut self.sidebar_scratch);
+        lines.clear();
+        lines.extend(bar.lines.iter().map(|(n, s)| (w.line(n), w.line(s))));
         let widest = if titled { title.width } else { 0 };
         let width = (0..).zip(&lines).fold(widest, |width, (i, (name, score))| {
             let score = if score.width > 0 && shows(i) {
@@ -997,6 +1086,8 @@ impl HudLayout {
                 self.plain(score, right - score.width, y, WHITE, shadow);
             }
         }
+        lines.clear();
+        self.sidebar_scratch = lines;
         let top = if titled {
             header - LINE - 1
         } else {
@@ -1241,8 +1332,9 @@ impl HudLayout {
         let mark = self.part_mark();
         // The lines that show, the newest first: the first of them is the lowest; and
         // whether each is its message's first and last.
-        let mut shown: Vec<ChatEntry<'_>> = Vec::new();
-        'messages: for message in v.hud.texts.chat.iter() {
+        let mut shown = std::mem::take(&mut self.chat_scratch);
+        shown.clear();
+        'messages: for (msg_idx, message) in v.hud.texts.chat.iter().enumerate() {
             let alpha = chat_alpha(v.hud.ticks.wrapping_sub(message.added));
             // (The ones before it are older.)
             if alpha <= 1e-5 {
@@ -1259,13 +1351,13 @@ impl HudLayout {
                 if shown.len() == page.min(CHAT_KEPT) {
                     break 'messages;
                 }
-                shown.push((message, alpha, line.clone(), (k == 0, k + 1 == lines.len())));
+                shown.push((msg_idx, alpha, line.clone(), (k == 0, k + 1 == lines.len())));
             }
         }
         // The highest first: the ground of all of them, and then what they say.
         let (entry, text) = (chat.entry, chat.to_text);
         let background = decor.background.unwrap_or(o.background as f32);
-        for (i, (_, alpha, ..)) in shown.iter().enumerate().rev() {
+        for (i, &(_, alpha, ..)) in shown.iter().enumerate().rev() {
             let y = chat.bottom - i as i32 * entry;
             let ground = black(alpha * background);
             self.chat_fill(&chat, -4, y - entry, chat.max_width + 8, y, ground);
@@ -1288,16 +1380,18 @@ impl HudLayout {
         let strength = o.text_opacity();
         // Batch chat tag bars ahead of the text loop so all untextured chat fills emit
         // in one `WorldGuiFlat` run instead of alternating flat/uniform per chat line.
-        for (i, (message, alpha, ..)) in shown.iter().enumerate().rev() {
+        for (i, &(msg_idx, alpha, ..)) in shown.iter().enumerate().rev() {
+            let message = &v.hud.texts.chat[msg_idx];
             if let Some(tag) = &message.tag {
                 let y = chat.bottom - i as i32 * entry;
                 let colour = black(alpha * strength) | tag.colour;
                 self.chat_fill(&chat, -4, y - entry, -2, y, colour);
             }
         }
-        for (i, (message, alpha, line, ends)) in shown.iter().enumerate().rev() {
+        for (i, (msg_idx, alpha, line, ends)) in shown.iter().enumerate().rev() {
+            let message = &v.hud.texts.chat[*msg_idx];
             let y = chat.bottom - i as i32 * entry;
-            let color = white(alpha * strength);
+            let color = white(*alpha * strength);
             self.chat_entry(&chat, &decor, message, line, *ends, y - text, color);
         }
         if let Some(line) = &pending {
@@ -1306,6 +1400,8 @@ impl HudLayout {
         let from = chat.part_box(page as i32);
         self.parts_shown.chat = Some([from[2], from[3]]);
         self.parts_shown.chat_lines = !shown.is_empty();
+        shown.clear();
+        self.chat_scratch = shown;
         if let Some(place) = parts.chat.and_then(|c| c.place) {
             let screen = [v.width as f32, v.height as f32];
             self.part_move(mark, from, &place, screen, parts.px);

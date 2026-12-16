@@ -504,6 +504,8 @@ pub struct Telemetry {
     intervals: Option<Vec<u64>>,
     /// Lightweight fixed-capacity capture of the slowest measured frames.
     slow: SlowFrameCapture,
+    /// Whether per-part world histograms (`WORLD_PARTS..PHASE_COUNT`) are recorded.
+    frame_parts: bool,
 }
 
 impl Telemetry {
@@ -523,7 +525,15 @@ impl Telemetry {
             log: log.then(|| Vec::with_capacity(LOG_FRAMES)),
             unlogged: 0,
             slow: SlowFrameCapture::new(),
+            frame_parts: true,
         }
+    }
+
+    /// Enables or disables recording the 20 fine-grained world-part histograms
+    /// (`WORLD_PARTS..PHASE_COUNT`). When disabled, those histograms stay untouched on
+    /// the hot path (saving ~240 KiB of cache footprint per frame).
+    pub fn set_frame_parts(&mut self, on: bool) {
+        self.frame_parts = on;
     }
 
     /// Sets an explicit slow-frame capture threshold (`None`: capture the top
@@ -562,7 +572,15 @@ impl Telemetry {
             }
         }
         self.cpu.push(s.cpu_ns);
-        for (series, &v) in self.phases.iter_mut().zip(&s.phases) {
+        let phase_limit = if self.frame_parts {
+            PHASE_COUNT
+        } else {
+            WORLD_PARTS
+        };
+        for (series, &v) in self.phases[..phase_limit]
+            .iter_mut()
+            .zip(&s.phases[..phase_limit])
+        {
             series.push(v);
         }
         self.slow.record(s, events);

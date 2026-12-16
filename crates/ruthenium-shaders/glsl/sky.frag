@@ -48,7 +48,8 @@ void main() {
     }
     vec4 own = v_color;
     if (kind == SKY_TEXTURED) {
-        own *= sample_texture_uniform(pc.texture, pc.sampler_id, v_uv_fog.xy);
+        own *= textureLod(
+            sampler2D(u_textures[pc.texture], u_samplers[pc.sampler_id]), v_uv_fog.xy, 0.0);
     }
     o_color = own * color;
 }

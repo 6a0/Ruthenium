@@ -504,6 +504,157 @@ struct FrameInput {
     debug_actions: Vec<debug_keys::DebugAction>,
 }
 
+/// The persistent held-input state carried across frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HeldInput {
+    keys: Keys,
+    bed_screen_keys: Option<Keys>,
+    use_down: bool,
+    attack_down: bool,
+    control_down: bool,
+    screen_open: bool,
+    player_list: bool,
+    spectator_outlines: bool,
+    save_down: bool,
+    load_down: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HudTickFingerprint {
+    loaded: bool,
+    bed_screen: bool,
+    death_screen: bool,
+    survival: bool,
+    spectator: bool,
+    creative: bool,
+    camera_type: crate::perspective::CameraType,
+    health: f32,
+    max_health: f32,
+    absorption: f32,
+    damage_cooldown: i32,
+    armor: i32,
+    food: i32,
+    saturation: f32,
+    air: i32,
+    eye_in_water: bool,
+    ticks_frozen: i32,
+    experience_level: i32,
+    experience_progress: f32,
+    selected_slot: i32,
+    attack_strength: f32,
+    position: [f64; 3],
+    using: bool,
+    scoping: bool,
+    dead: bool,
+    death_time: i32,
+    destroying: bool,
+    destroy_progress: f32,
+    effects_nonempty: bool,
+    cooldowns_nonempty: bool,
+    portal_active: bool,
+    item_activation_active: bool,
+    riding: bool,
+    hits: crate::hits::HitLog,
+    abilities: (bool, bool, bool, bool),
+}
+
+impl HudTickFingerprint {
+    fn is_animating(&self, hud_ticks: i32) -> bool {
+        let hit_fading = self
+            .hits
+            .last
+            .is_some_and(|l| (0..=40).contains(&hud_ticks.wrapping_sub(l.tick)));
+        (self.survival
+            && (self.health <= 4.0
+                || self.saturation <= 0.0
+                || self.air < crate::hud::MAX_AIR
+                || self.eye_in_water
+                || self.damage_cooldown > 0))
+            || self.ticks_frozen > 0
+            || self.effects_nonempty
+            || self.cooldowns_nonempty
+            || self.portal_active
+            || self.item_activation_active
+            || self.riding
+            || self.using
+            || self.death_screen
+            || self.dead
+            || self.spectator
+            || hit_fading
+    }
+}
+
+impl FrameInput {
+    fn held(&self) -> HeldInput {
+        HeldInput {
+            keys: self.keys,
+            bed_screen_keys: self.bed_screen_keys,
+            use_down: self.use_down,
+            attack_down: self.attack_down,
+            control_down: self.control_down,
+            screen_open: self.screen_open,
+            player_list: self.player_list,
+            spectator_outlines: self.spectator_outlines,
+            save_down: self.creative.save_down,
+            load_down: self.creative.load_down,
+        }
+    }
+
+    /// True if this frame carries any discrete event, click, scroll, or option update
+    /// other than pure camera yaw/pitch turns.
+    fn has_non_turn_transient_input(&self) -> bool {
+        self.hotbar_clicks != [0; 9]
+            || self.use_clicks != 0
+            || self.swap_clicks != 0
+            || self.attack_clicks != 0
+            || self.drop_clicks != 0
+            || self.pick_clicks != 0
+            || self.spectator_hotbar_clicks != 0
+            || self.portal_screen.is_some()
+            || self.spectator_effect_toggles != 0
+            || self.paused
+            || !self.scrolls.is_empty()
+            || !self.scroll_ys.is_empty()
+            || self.fov_effects.is_some()
+            || self.fov_causes.is_some()
+            || self.weather_goal.is_some()
+            || self.weather_strikes.is_some()
+            || self.tooltip_options.is_some()
+            || self.tooltip_announce.is_some()
+            || self.game_mode_switch.is_some()
+            || !self.debug_feedback.is_empty()
+            || self.particles.is_some()
+            || self.information.is_some()
+            || self.sprint_window.is_some()
+            || self.auto_jump.is_some()
+            || self.chat_keep.is_some()
+            || self.secure_only_show.is_some()
+            || self.chat_options.is_some()
+            || self.chat_accept_next
+            || self.nick_default_skin.is_some()
+            || self.precise_ping.is_some()
+            || self.hud_hidden.is_some()
+            || self.precise_ping_clock.is_some()
+            || self.hit_sounds.is_some()
+            || self.inventory_clicks != 0
+            || self.language.is_some()
+            || !self.screen_inputs.is_empty()
+            || self.pointer.is_some()
+            || self.drag
+            || self.creative.language.is_some()
+            || self.creative.operator_tab.is_some()
+            || self.ambient_weather_radius.is_some()
+            || self.perspective_clicks != 0
+            || self.perspective.is_some()
+            || !self.debug_actions.is_empty()
+    }
+
+    /// True if this frame carries any discrete event, click, turn, scroll, or option update.
+    fn has_transient_input(&self) -> bool {
+        !self.turns.is_empty() || self.has_non_turn_transient_input()
+    }
+}
+
 /// The local player as of the last tick, for the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerView {
@@ -544,20 +695,45 @@ pub struct PlayerView {
     pub loaded: bool,
 }
 
+#[derive(Debug, Default)]
+struct InputSlot {
+    input: FrameInput,
+    /// The last pushed frame's timestamp and held state, for idle-frame gating.
+    last_sent: Option<(Instant, HeldInput)>,
+}
+
+impl std::ops::Deref for InputSlot {
+    type Target = FrameInput;
+    fn deref(&self) -> &FrameInput {
+        &self.input
+    }
+}
+
+impl std::ops::DerefMut for InputSlot {
+    fn deref_mut(&mut self) -> &mut FrameInput {
+        &mut self.input
+    }
+}
+
 /// A session on the game thread. Dropping it disconnects.
 pub struct Session {
     /// The frames' input and the controls, numbered, on their way to the game thread.
     handoff: Arc<Handoff<FrameInput, Command>>,
     events: Receiver<SessionEvent>,
-    /// The input of the frame under way, sent with [`Session::frame`].
-    input: Mutex<FrameInput>,
-    view: Arc<Mutex<Option<PlayerView>>>,
+    /// The input of the frame under way, sent with [`Session::frame`], plus idle-gate state.
+    input: Mutex<InputSlot>,
+    view: Arc<Mutex<Option<Arc<PlayerView>>>>,
+    view_sequence: Arc<std::sync::atomic::AtomicU64>,
     container_view: Arc<Mutex<Option<Arc<ContainerView>>>>,
     /// What the game thread publishes for drawing.
     scene: Scene,
     /// The turns handed over, each with its frame's number, until a published frame
     /// has them in its rotation.
     turns: Mutex<VecDeque<(u64, f64, f64)>>,
+    has_pending_turns: std::sync::atomic::AtomicBool,
+    has_input_turns: std::sync::atomic::AtomicBool,
+    pushed_frames: std::sync::atomic::AtomicU64,
+    processed_frames: Arc<std::sync::atomic::AtomicU64>,
     thread: Option<JoinHandle<()>>,
     /// The server packs the game thread hands on with a transfer in play.
     kept: packs::KeptPacks,
@@ -661,6 +837,8 @@ impl Session {
         }
         let view = Arc::new(Mutex::new(None));
         let game_view = view.clone();
+        let view_sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let game_view_sequence = view_sequence.clone();
         let container_view = Arc::new(Mutex::new(None));
         let game_container_view = container_view.clone();
         let game_handoff = handoff.clone();
@@ -674,6 +852,8 @@ impl Session {
         let game_advancements = advancements.clone();
         let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let game_ticks = ticks.clone();
+        let processed_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let game_frames = processed_frames.clone();
         let blocks = physics.as_ref().map(|p| p.blocks.clone());
         let thread = std::thread::Builder::new()
             .name("game".into())
@@ -683,6 +863,7 @@ impl Session {
                 game.local_name = identity.0;
                 game.local_uuid = identity.1;
                 game.view = game_view;
+                game.view_sequence = game_view_sequence;
                 game.container_view = game_container_view;
                 game.sounds = sound;
                 game.profile_keys = profile_keys;
@@ -694,6 +875,7 @@ impl Session {
                 game.suggest.shared = game_suggest;
                 game.advancements_shared = game_advancements;
                 game.ticks_counter = game_ticks;
+                game.frames_counter = game_frames;
                 game.run(&game_handoff);
             })?;
         Ok(Session {
@@ -701,9 +883,14 @@ impl Session {
             events,
             input: Mutex::default(),
             view,
+            view_sequence,
             container_view,
             scene,
             turns: Mutex::default(),
+            has_pending_turns: std::sync::atomic::AtomicBool::new(false),
+            has_input_turns: std::sync::atomic::AtomicBool::new(false),
+            pushed_frames: std::sync::atomic::AtomicU64::new(0),
+            processed_frames,
             thread: Some(thread),
             kept,
             dialogs,
@@ -829,47 +1016,101 @@ impl Session {
     /// [`Limits::frames`] wait: past that this call waits for room
     /// ([`Session::handoff_stats`] counts it).
     pub fn frame(&self) -> u64 {
-        let mut input = lock(&self.input);
-        let (keys, bed_screen_keys, use_down, attack_down, screen_open, player_list) = (
-            input.keys,
-            input.bed_screen_keys,
-            input.use_down,
-            input.attack_down,
-            input.screen_open,
-            input.player_list,
-        );
-        let spectator_outlines = input.spectator_outlines;
-        let control_down = input.control_down;
-        let held = (input.creative.save_down, input.creative.load_down);
-        let frame = std::mem::take(&mut *input);
-        input.control_down = control_down;
-        input.keys = keys;
-        input.bed_screen_keys = bed_screen_keys;
-        input.use_down = use_down;
-        input.attack_down = attack_down;
-        input.screen_open = screen_open;
-        input.player_list = player_list;
-        input.spectator_outlines = spectator_outlines;
-        (input.creative.save_down, input.creative.load_down) = held;
-        drop(input);
+        self.push_frame_inner(None)
+            .expect("unthrottled frame always pushes")
+    }
+
+    /// Hands a frame over when input changed, turns are pending, or `min_idle` has elapsed
+    /// since the last pushed frame. Returns `None` when a redundant idle frame was skipped
+    /// (avoiding waking the game thread at multi-kHz render rates).
+    pub fn frame_throttled(&self, min_idle: Duration) -> Option<u64> {
+        self.push_frame_inner(Some(min_idle))
+    }
+
+    fn push_frame_inner(&self, min_idle: Option<Duration>) -> Option<u64> {
+        let mut slot = lock(&self.input);
+        let held = slot.input.held();
+        if let Some(min_idle) = min_idle
+            && !slot.input.has_transient_input()
+            && !self
+                .has_pending_turns
+                .load(std::sync::atomic::Ordering::Acquire)
+            && let Some((at, prev_held)) = slot.last_sent
+            && prev_held == held
+            && at.elapsed() < min_idle
+        {
+            return None;
+        }
+        let frame = std::mem::take(&mut slot.input);
+        slot.input.control_down = held.control_down;
+        slot.input.keys = held.keys;
+        slot.input.bed_screen_keys = held.bed_screen_keys;
+        slot.input.use_down = held.use_down;
+        slot.input.attack_down = held.attack_down;
+        slot.input.screen_open = held.screen_open;
+        slot.input.player_list = held.player_list;
+        slot.input.spectator_outlines = held.spectator_outlines;
+        (slot.input.creative.save_down, slot.input.creative.load_down) =
+            (held.save_down, held.load_down);
+        slot.last_sent = Some((Instant::now(), held));
+        self.has_input_turns
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(slot);
         let events = frame.scrolls.len() + frame.turns.len();
-        let turns = frame.turns.clone();
+        let turns = if frame.turns.is_empty() {
+            Vec::new()
+        } else {
+            frame.turns.clone()
+        };
+        self.pushed_frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sequence = self.handoff.push_frame(frame, events);
-        let mut log = lock(&self.turns);
-        // Without a published frame nothing reads the log.
-        match self.scene.frame() {
-            Some(f) => {
-                while log.front().is_some_and(|t| t.0 <= f.input_sequence) {
+        if !turns.is_empty()
+            || self
+                .has_pending_turns
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let mut log = lock(&self.turns);
+            if !log.is_empty() {
+                // Without a published frame nothing reads the log.
+                match self.scene.frame() {
+                    Some(f) => {
+                        while log.front().is_some_and(|t| t.0 <= f.input_sequence) {
+                            log.pop_front();
+                        }
+                    }
+                    None => log.clear(),
+                }
+            }
+            if !turns.is_empty() {
+                log.extend(turns.into_iter().map(|(xo, yo)| (sequence, xo, yo)));
+                while log.len() > MAX_PENDING_TURNS {
                     log.pop_front();
                 }
             }
-            None => log.clear(),
+            self.has_pending_turns
+                .store(!log.is_empty(), std::sync::atomic::Ordering::Release);
         }
-        log.extend(turns.into_iter().map(|(xo, yo)| (sequence, xo, yo)));
-        while log.len() > MAX_PENDING_TURNS {
-            log.pop_front();
-        }
-        sequence
+        Some(sequence)
+    }
+
+    /// Number of frames pushed to the game thread so far (lock-free).
+    pub fn pushed_frames(&self) -> u64 {
+        self.pushed_frames
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of frames processed by the game thread so far (lock-free).
+    pub fn processed_frames(&self) -> u64 {
+        self.processed_frames
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Monotonic sequence number of the latest published [`PlayerView`] (`0` before any
+    /// publication), allowing readers to skip locking `view` when unchanged.
+    pub fn view_sequence(&self) -> u64 {
+        self.view_sequence
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// What the game thread publishes for drawing: the terrain, the frames and the
@@ -884,8 +1125,17 @@ impl Session {
     /// and everything else come from the frame alone.
     pub fn camera(&self) -> Option<Camera> {
         let frame = self.scene.frame()?;
+        Some(self.camera_with_frame(frame))
+    }
+
+    /// Same as [`Self::camera`], reusing an already-fetched `Arc<Frame>` to avoid
+    /// locking [`Scene`] again.
+    pub fn camera_with_frame(&self, frame: Arc<Frame>) -> Camera {
         let (mut y_rot, mut x_rot) = (frame.player.y_rot, frame.player.x_rot);
         let mut turns_ahead = 0;
+        if self
+            .has_pending_turns
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             let log = lock(&self.turns);
             for &(_, xo, yo) in log.iter().filter(|t| t.0 > frame.input_sequence) {
@@ -893,16 +1143,21 @@ impl Session {
                 turns_ahead += 1;
             }
         }
-        for &(xo, yo) in &lock(&self.input).turns {
-            (y_rot, x_rot) = crate::player::turned(y_rot, x_rot, xo, yo);
-            turns_ahead += 1;
+        if self
+            .has_input_turns
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            for &(xo, yo) in &lock(&self.input).turns {
+                (y_rot, x_rot) = crate::player::turned(y_rot, x_rot, xo, yo);
+                turns_ahead += 1;
+            }
         }
-        Some(Camera {
+        Camera {
             frame,
             y_rot,
             x_rot,
             turns_ahead,
-        })
+        }
     }
 
     /// Frames handed over that the game thread has not taken yet.
@@ -919,6 +1174,13 @@ impl Session {
     /// The movement keys held from now on (`Keys::default()` while a screen is open).
     pub fn set_keys(&self, keys: Keys) {
         lock(&self.input).keys = keys;
+    }
+
+    /// Updates both held movement keys and held attack state under a single input lock.
+    pub fn set_keys_and_attack(&self, keys: Keys, down: bool) {
+        let mut input = lock(&self.input);
+        input.keys = keys;
+        input.attack_down = down;
     }
 
     /// Whether the main thread shows the bed screen (from [`SessionEvent::InBed`] until it
@@ -938,6 +1200,8 @@ impl Session {
     /// [`crate::input::turn_amount`]), applied after the frame's ticks.
     pub fn turn(&self, xo: f64, yo: f64) {
         lock(&self.input).turns.push((xo, yo));
+        self.has_input_turns
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// A press of the hotbar key for `slot` (0 to 8), read by the next tick.
@@ -1242,6 +1506,14 @@ impl Session {
 
     /// The local player as of the last tick (`None` outside a level).
     pub fn view(&self) -> Option<PlayerView> {
+        let mut v = lock(&self.view).as_deref().cloned()?;
+        v.frames = self.processed_frames();
+        Some(v)
+    }
+
+    /// Shared handle to the latest [`PlayerView`] without cloning its heap fields.
+    /// Pair with [`Session::processed_frames`] when checking frame progress.
+    pub fn view_arc(&self) -> Option<Arc<PlayerView>> {
         lock(&self.view).clone()
     }
 
@@ -1389,6 +1661,7 @@ struct Game {
     clock: TickClock,
     /// The frames and the ticks run so far (see [`PlayerView`]).
     frames: u64,
+    frames_counter: Arc<std::sync::atomic::AtomicU64>,
     ticks: u64,
     ticks_counter: Arc<std::sync::atomic::AtomicU64>,
     started: Instant,
@@ -1405,7 +1678,9 @@ struct Game {
     /// `ClientAdvancements`, and where it is published for the screen.
     advancements: crate::advancements::ClientAdvancements,
     advancements_shared: advancements::SharedAdvancements,
-    view: Arc<Mutex<Option<PlayerView>>>,
+    view: Arc<Mutex<Option<Arc<PlayerView>>>>,
+    view_sequence: Arc<std::sync::atomic::AtomicU64>,
+    view_published: bool,
     /// The container screen, its menus' packets, and what is drawn of it.
     containers: containers::Containers,
     container_view: Arc<Mutex<Option<Arc<ContainerView>>>>,
@@ -1415,8 +1690,20 @@ struct Game {
     /// rebuilding 400–800 `EntityRecord`s at render frame rate (500–3000 Hz).
     entities_snapshot: Arc<Vec<EntityRecord>>,
     entities_dropped_snapshot: u32,
+    entities_has_outlines_snapshot: bool,
     entities_snapshot_key: (u64, bool, bool, bool),
     entities_dirty: bool,
+    published_for_world: bool,
+    publish_dirty: bool,
+    hud_revision: u64,
+    hud_dirty: bool,
+    last_hud_target_alive: bool,
+    last_hud_tps: crate::tps::TpsReading,
+    last_hud_precise_ping: Option<crate::precise_ping::PingReading>,
+    last_hud_spectator_menu: bool,
+    last_publish_had_turns: bool,
+    last_publish_at: Option<Instant>,
+    last_held: HeldInput,
     /// The number of the last frame input taken in, and when it was handed over.
     input_sequence: u64,
     input_at: Option<Instant>,
@@ -1776,6 +2063,7 @@ impl Game {
             transformers: crate::use_on::Transformers::default(),
             clock: TickClock::new(0),
             frames: 0,
+            frames_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ticks: 0,
             ticks_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started: Instant::now(),
@@ -1787,13 +2075,27 @@ impl Game {
             advancements: Default::default(),
             advancements_shared: Default::default(),
             view: Arc::default(),
+            view_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            view_published: false,
             containers: containers::Containers::default(),
             container_view: Arc::default(),
             publisher,
             entities_snapshot: Arc::new(Vec::new()),
             entities_dropped_snapshot: 0,
+            entities_has_outlines_snapshot: false,
             entities_snapshot_key: (u64::MAX, false, false, false),
             entities_dirty: true,
+            published_for_world: false,
+            publish_dirty: true,
+            hud_revision: 0,
+            hud_dirty: true,
+            last_hud_target_alive: false,
+            last_hud_tps: crate::tps::TpsReading::default(),
+            last_hud_precise_ping: None,
+            last_hud_spectator_menu: false,
+            last_publish_had_turns: false,
+            last_publish_at: None,
+            last_held: HeldInput::default(),
             input_sequence: 0,
             input_at: None,
             motion_blocking: None,
@@ -1900,6 +2202,8 @@ impl Game {
                     self.frame(input)
                 }
                 Item::Control(c) => {
+                    self.publish_dirty = true;
+                    self.hud_dirty = true;
                     self.control(c);
                     true
                 }
@@ -2087,6 +2391,14 @@ impl Game {
         // Every frame taken counts, also those a login holds up or a transfer has no
         // level for: tools match the count against the frames they handed over.
         self.frames += 1;
+        self.frames_counter
+            .store(self.frames, std::sync::atomic::Ordering::Release);
+        let held = input.held();
+        let non_turn_input_active =
+            input.has_non_turn_transient_input() || held != self.last_held;
+        let input_active = !input.turns.is_empty() || non_turn_input_active;
+        self.last_held = held;
+        let mut pack_changed = false;
         let ticks = match self.busy_until {
             // Still creating the level: nothing happens.
             Some(until) if self.millis() < until => return true,
@@ -2099,7 +2411,7 @@ impl Game {
             }
             None => {
                 self.connection.check(PacketChecker::frame);
-                self.pack_frame_start();
+                pack_changed |= self.pack_frame_start();
                 self.clock.advance(self.millis(), self.ms_per_tick())
             }
         };
@@ -2141,11 +2453,12 @@ impl Game {
             return true;
         }
         // `runAllTasks`.
-        self.pack_tasks();
+        pack_changed |= self.pack_tasks();
         self.take_input(&input);
         if ticks > 0 || had_events {
             self.entities_dirty = true;
         }
+        let pre_tick_hud = (ticks > 0 && !self.hud_dirty).then(|| self.hud_tick_fingerprint());
         for i in 0..u64::from(ticks) {
             let (n, level) = (self.ticks + i, self.world.is_some());
             self.connection.check(|c| c.begin_tick(n, level));
@@ -2162,6 +2475,14 @@ impl Game {
             self.ticks += u64::from(ticks);
             self.ticks_counter
                 .store(self.ticks, std::sync::atomic::Ordering::Relaxed);
+            if !self.hud_dirty {
+                let post_tick_hud = self.hud_tick_fingerprint();
+                let changed = pre_tick_hud != Some(post_tick_hud)
+                    || post_tick_hud.is_none_or(|fp| fp.is_animating(self.hud.ticks()));
+                if changed {
+                    self.hud_dirty = true;
+                }
+            }
         }
         // `handleAccumulatedMovement`, without a player nothing turns.
         if let Some(w) = &mut self.world {
@@ -2175,10 +2496,49 @@ impl Game {
         if self.container_screen_open() {
             self.container_frame(input.drag);
         }
-        self.spectator_frame(Instant::now());
-        self.publish();
-        self.update_view(ticks == 0 && !had_events && input.turns.is_empty());
-        self.dialog_frame();
+        let world_moving = self
+            .world
+            .as_ref()
+            .is_some_and(|w| w.player.position != w.player.old_position);
+        let spectator = self
+            .world
+            .as_ref()
+            .is_some_and(|w| w.player.game_type() == play::SPECTATOR);
+        let can_skip_publish = ticks == 0
+            && !had_events
+            && !input_active
+            && !pack_changed
+            && self.world.is_some()
+            && self.published_for_world
+            && !self.publish_dirty
+            && !self.last_publish_had_turns
+            && self.manual_ms.is_none()
+            && !self.container_screen_open()
+            && !self.precise_ping
+            && !spectator
+            && (!world_moving
+                || self
+                    .last_publish_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(8)));
+        if !can_skip_publish {
+            if non_turn_input_active
+                || pack_changed
+                || !self.published_for_world
+                || self.publish_dirty
+                || self.container_screen_open()
+                || spectator
+            {
+                self.hud_dirty = true;
+            }
+            self.spectator_frame(Instant::now());
+            self.publish();
+            self.published_for_world = self.world.is_some();
+            self.publish_dirty = false;
+            self.last_publish_had_turns = !input.turns.is_empty();
+            self.last_publish_at = Some(Instant::now());
+            self.update_view(ticks == 0 && !had_events && !input_active);
+            self.dialog_frame();
+        }
         true
     }
 
@@ -2420,12 +2780,29 @@ impl Game {
         });
         let (uuid, hud_hidden) = (self.uuid, self.hud_hidden);
         let spectator_menu = self.spectator.record(w.player.spectator);
+        let hud_changed = self.hud_dirty
+            || self.hud_revision == 0
+            || target_alive != self.last_hud_target_alive
+            || tps != self.last_hud_tps
+            || precise_ping != self.last_hud_precise_ping
+            || spectator_menu.is_some()
+            || self.last_hud_spectator_menu;
+        if hud_changed {
+            self.hud_revision = self.hud_revision.wrapping_add(1);
+            self.hud_dirty = false;
+            self.last_hud_target_alive = target_alive;
+            self.last_hud_tps = tps;
+            self.last_hud_precise_ping = precise_ping;
+            self.last_hud_spectator_menu = spectator_menu.is_some();
+        }
+        let hud_revision = self.hud_revision;
         self.publisher.publish_frame(
             || Frame::new(now, w.environment.clone(), w.dimension_name.clone()),
             |f| {
                 f.input_sequence = input_sequence;
                 f.input_at = input_at;
                 f.published = now;
+                f.hud_revision = hud_revision;
                 f.ticks = w.ticks;
                 f.tick_start = tick_start;
                 f.ms_per_tick = ms_per_tick;
@@ -2605,6 +2982,7 @@ impl Game {
                     let list = Arc::make_mut(&mut self.entities_snapshot);
                     list.clear();
                     let mut dropped = 0u32;
+                    let mut has_outlines = false;
                     for e in w.entities.iter() {
                         // (One the client took out itself, ahead of the server: TNT that
                         // has gone off.)
@@ -2615,6 +2993,8 @@ impl Game {
                             dropped += 1;
                             continue;
                         }
+                        let outline = e.outline_colour(&self.teams, highlight_players);
+                        has_outlines |= outline.is_some();
                         list.push(EntityRecord {
                             id: e.id,
                             uuid: e.uuid,
@@ -2646,10 +3026,11 @@ impl Game {
                                 &self.name,
                                 hud_hidden,
                             ),
-                            outline: e.outline_colour(&self.teams, highlight_players),
+                            outline,
                         });
                     }
                     self.entities_dropped_snapshot = dropped;
+                    self.entities_has_outlines_snapshot = has_outlines;
                     self.entities_snapshot_key = ent_key;
                     self.entities_dirty = false;
                 }
@@ -2664,6 +3045,8 @@ impl Game {
                     let name = (!hud_hidden).then_some(name);
                     perspective::own_record(&w.player, uuid, avatar, name, outline)
                 });
+                f.has_outlines = self.entities_has_outlines_snapshot
+                    || f.own.as_ref().is_some_and(|e| e.outline.is_some());
             },
         );
     }
@@ -2877,54 +3260,107 @@ impl Game {
     }
 
     /// Publishes the player's state for the screen.
-    fn update_view(&self, idle_frame: bool) {
-        if idle_frame && self.world.is_some() {
-            let mut guard = lock(&self.view);
-            if let Some(v) = guard.as_mut() {
-                v.frames = self.frames;
-                return;
-            }
+    fn update_view(&mut self, idle_frame: bool) {
+        if idle_frame && self.world.is_some() && self.view_published {
+            return;
         }
-        let view = self.world.as_ref().map(|w| PlayerView {
-            dimension: w.dimension.clone(),
-            position: w.player.position,
-            y_rot: w.player.y_rot,
-            x_rot: w.player.x_rot,
-            on_ground: w.player.on_ground,
-            sprinting: w.player.sprinting,
-            pose: w.player.pose,
-            flying: w.player.abilities.flying,
-            game_type: w.player.game_type(),
-            effects: w
-                .player
-                .effects
-                .iter()
-                .map(|e| (e.id, e.amplifier, e.duration))
-                .collect(),
-            health: w.player.health,
-            food: w.player.food,
-            selected_slot: w.player.inventory.selected,
-            main_hand: w.player.hand(Hand::Main).describe(),
-            off_hand: w.player.hand(Hand::Off).describe(),
-            using: w.player.is_using_item().then(|| {
-                (
-                    w.player.used_hand().name(),
-                    w.player.use_item().c.name.to_owned(),
-                    w.player.use_remaining(),
-                )
-            }),
-            attack_strength: w.player.attack_strength_scale(0.0),
-            breaking: w
-                .game_mode
-                .is_destroying
-                .then_some((w.game_mode.destroy_pos, w.game_mode.destroy_progress)),
-            chunks: w.level.chunk_count(),
-            frames: self.frames,
-            ticks: self.ticks,
-            entities: w.entities.len(),
-            loaded: w.loaded,
+        let view = self.world.as_ref().map(|w| {
+            Arc::new(PlayerView {
+                dimension: w.dimension.clone(),
+                position: w.player.position,
+                y_rot: w.player.y_rot,
+                x_rot: w.player.x_rot,
+                on_ground: w.player.on_ground,
+                sprinting: w.player.sprinting,
+                pose: w.player.pose,
+                flying: w.player.abilities.flying,
+                game_type: w.player.game_type(),
+                effects: w
+                    .player
+                    .effects
+                    .iter()
+                    .map(|e| (e.id, e.amplifier, e.duration))
+                    .collect(),
+                health: w.player.health,
+                food: w.player.food,
+                selected_slot: w.player.inventory.selected,
+                main_hand: w.player.hand(Hand::Main).describe(),
+                off_hand: w.player.hand(Hand::Off).describe(),
+                using: w.player.is_using_item().then(|| {
+                    (
+                        w.player.used_hand().name(),
+                        w.player.use_item().c.name.to_owned(),
+                        w.player.use_remaining(),
+                    )
+                }),
+                attack_strength: w.player.attack_strength_scale(0.0),
+                breaking: w
+                    .game_mode
+                    .is_destroying
+                    .then_some((w.game_mode.destroy_pos, w.game_mode.destroy_progress)),
+                chunks: w.level.chunk_count(),
+                frames: self.frames,
+                ticks: self.ticks,
+                entities: w.entities.len(),
+                loaded: w.loaded,
+            })
         });
+        self.view_published = view.is_some();
         *lock(&self.view) = view;
+        self.view_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Snapshot of lightweight scalar HUD state used to detect whether a simulation tick
+    /// actually mutated or animated any HUD-visible state.
+    fn hud_tick_fingerprint(&self) -> Option<HudTickFingerprint> {
+        let w = self.world.as_ref()?;
+        let p = &w.player;
+        let mode = p.game_type();
+        Some(HudTickFingerprint {
+            loaded: w.loaded,
+            bed_screen: self.bed_screen,
+            death_screen: self.death_screen.is_some(),
+            survival: mode == play::SURVIVAL || mode == play::ADVENTURE,
+            spectator: mode == play::SPECTATOR,
+            creative: p.creative,
+            camera_type: self.camera_state.perspective,
+            health: p.health,
+            max_health: p.attributes.max_health.value() as f32,
+            absorption: p.data.absorption,
+            damage_cooldown: p.damage_cooldown,
+            armor: p.attributes.armor.value().floor() as i32,
+            food: p.food,
+            saturation: p.saturation,
+            air: p.data.air_supply,
+            eye_in_water: p.is_eye_in_water(),
+            ticks_frozen: p.data.ticks_frozen,
+            experience_level: p.experience_level,
+            experience_progress: p.experience_progress,
+            selected_slot: p.inventory.selected,
+            attack_strength: p.attack_strength_scale(0.0),
+            position: p.position,
+            using: p.is_using_item(),
+            scoping: p.is_scoping(),
+            dead: p.is_dead_or_dying(),
+            death_time: p.death_time,
+            destroying: w.game_mode.is_destroying,
+            destroy_progress: w.game_mode.destroy_progress,
+            effects_nonempty: p.effects.iter().next().is_some(),
+            cooldowns_nonempty: p.cooldowns.iter().next().is_some(),
+            portal_active: p.portal.effect_intensity != 0.0
+                || p.portal.o_effect_intensity != 0.0
+                || p.spinning.speed != 0.0,
+            item_activation_active: w.item_activation.record().is_some(),
+            riding: p.riding.is_some(),
+            hits: self.hud.hits,
+            abilities: (
+                p.abilities.invulnerable,
+                p.abilities.flying,
+                p.abilities.may_fly,
+                p.abilities.instabuild,
+            ),
+        })
     }
 
     /// A sound at `position`: an attack's, the player's own, answers one of the attacks
@@ -2958,7 +3394,9 @@ impl Game {
         if own > REACH * REACH || others_nearer {
             return;
         }
-        if self.hud.hits.attack_sound(self.hud.ticks(), taken) && self.hit_sounds.hits {
+        let hit = self.hud.hits.attack_sound(self.hud.ticks(), taken);
+        self.hud_dirty = true;
+        if hit && self.hit_sounds.hits {
             self.sounds.hits_hit(&w.player);
         }
     }
@@ -3355,12 +3793,18 @@ impl Game {
             w.forget_kept_chunks();
         }
         // `gui.tick`, before anything of the level ticks.
-        if self.hud.tick(&w.player) {
+        let (selected_changed, hud_tick_changed) = self.hud.tick_with_changed(&w.player);
+        if selected_changed {
             self.hud_text.select(self.hud.selected());
         }
-        self.hud_text.tick(self.hud.ticks());
+        let hud_text_changed = self.hud_text.tick_with_changed(self.hud.ticks());
         // (`Gui.tick` ticks the chat's listener: Chat Delay lets a message through.)
-        self.hud_text.tick_delayed(self.hud.ticks(), unix_millis());
+        let delayed_changed = self
+            .hud_text
+            .tick_delayed_changed(self.hud.ticks(), unix_millis());
+        if hud_tick_changed || hud_text_changed || delayed_changed {
+            self.hud_dirty = true;
+        }
         if let Some(offset) = self.hud_text.acknowledge_due() {
             self.connection.send(play::chat_ack(offset));
         }
@@ -3867,6 +4311,7 @@ impl Game {
                                 p.allowed.len()
                             );
                             self.server_policy = Arc::new(p);
+                            self.hud_dirty = true;
                         }
                         Err(e) => eprintln!("[session] ignored a {channel} message: {e}"),
                     }
@@ -3983,6 +4428,10 @@ impl Game {
                 self.dialog_reconfigure();
                 self.drop_screen(false);
                 self.world = None;
+                self.published_for_world = false;
+                self.view_published = false;
+                self.publish_dirty = true;
+                self.hud_dirty = true;
                 self.publisher.end_level();
                 self.death_screen = None;
                 self.players = PlayerInfos::default();
@@ -4050,6 +4499,10 @@ impl Game {
                 self.reduced_debug_info = login.reduced_debug_info;
                 self.online_mode = login.online_mode;
                 self.world = Some(world);
+                self.published_for_world = false;
+                self.view_published = false;
+                self.publish_dirty = true;
+                self.hud_dirty = true;
                 self.tps.reset();
                 // A new chat session for every login, once its key pair is had.
                 self.chat_session = None;
@@ -4131,6 +4584,7 @@ impl Game {
                 if dimension_changed {
                     self.music_level_changed(true);
                 }
+                self.hud_dirty = true;
                 self.report(SessionEvent::Respawned);
             }
             play::Clientbound::PostEffects(ids) => {
@@ -4156,6 +4610,7 @@ impl Game {
                     "[session] the camera follows {} ({:?})",
                     camera_id, self.camera_state.spectated
                 );
+                self.hud_dirty = true;
             }
             play::Clientbound::PlayerPosition(t) => {
                 let w = self.world.as_mut().ok_or("a teleport before the login")?;
@@ -4178,6 +4633,7 @@ impl Game {
                 for p in out {
                     self.connection.send(p);
                 }
+                self.hud_dirty = true;
             }
             // `handleRotatePlayer`: turned by the server (`/rotate`), the player says where
             // it looks at once (`ClientPacketListener.java:836`).
@@ -4196,10 +4652,15 @@ impl Game {
             play::Clientbound::GameEvent { event, param } => {
                 if let Some(w) = &mut self.world {
                     match event {
-                        GAME_EVENT_CHANGE_GAME_MODE => w
-                            .player
-                            .set_game_type_noting_previous((param + 0.5).floor() as i32),
-                        GAME_EVENT_IMMEDIATE_RESPAWN => w.player.show_death_screen = param == 0.0,
+                        GAME_EVENT_CHANGE_GAME_MODE => {
+                            w.player
+                                .set_game_type_noting_previous((param + 0.5).floor() as i32);
+                            self.hud_dirty = true;
+                        }
+                        GAME_EVENT_IMMEDIATE_RESPAWN => {
+                            w.player.show_death_screen = param == 0.0;
+                            self.hud_dirty = true;
+                        }
                         GAME_EVENT_LEVEL_CHUNKS_LOAD_START => {
                             if let Some(l) = &mut w.load {
                                 l.loading_packets_received();
@@ -4329,6 +4790,7 @@ impl Game {
                 self.dialog_tags(&tags);
                 // `handleUpdateTags`: the creative tag search is made again.
                 self.creative.state.forget_trees();
+                self.hud_dirty = true;
             }
             play::Clientbound::UpdateAttributes {
                 entity_id,
@@ -4337,8 +4799,12 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     if entity_id == w.player.entity_id {
                         w.player.apply_attributes(&attributes);
+                        self.hud_dirty = true;
                     } else {
                         w.entities.update_attributes(entity_id, &attributes);
+                        if w.player.riding.as_ref().is_some_and(|r| r.vehicle == entity_id) {
+                            self.hud_dirty = true;
+                        }
                     }
                 }
             }
@@ -4396,6 +4862,7 @@ impl Game {
                     && (0..9).contains(&slot)
                 {
                     w.player.inventory.selected = slot;
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::PongResponse { time } => {
@@ -4418,6 +4885,7 @@ impl Game {
                     // ServerTickRateManager.java:70-95): the time packets before it
                     // measure another rate.
                     self.tps.reset();
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::TickingStep { tick_steps } => {
@@ -4431,7 +4899,10 @@ impl Game {
             play::Clientbound::TagQuery {
                 transaction_id,
                 tag,
-            } => self.debug_tag_query(transaction_id, tag),
+            } => {
+                self.debug_tag_query(transaction_id, tag);
+                self.hud_dirty = true;
+            }
             play::Clientbound::AddEntity(add) => {
                 if let Some(w) = &mut self.world
                     && let Some(physics) = &self.physics
@@ -4449,6 +4920,13 @@ impl Game {
                 self.particle_entities_removed(&ids);
                 self.event_entities_removed(&ids);
                 if let Some(w) = &mut self.world {
+                    if w.player
+                        .riding
+                        .as_ref()
+                        .is_some_and(|r| ids.contains(&r.vehicle))
+                    {
+                        self.hud_dirty = true;
+                    }
                     for id in ids {
                         w.entities.remove(id);
                     }
@@ -4514,10 +4992,14 @@ impl Game {
                                 others: None,
                             });
                         }
+                        self.hud_dirty = true;
                     } else {
                         w.entities
                             .set_data(entity_id, &values, &physics.entity_types);
                         w.entities.set_look_data(entity_id, &values, &physics.items);
+                        if w.player.riding.as_ref().is_some_and(|r| r.vehicle == entity_id) {
+                            self.hud_dirty = true;
+                        }
                     }
                 }
             }
@@ -4528,8 +5010,12 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     // Getting on something says how to get off.
                     let mounted = w.player.riding.as_ref().map(|r| r.vehicle) == Some(vehicle);
+                    let player_in_passengers = passengers.contains(&w.player.entity_id);
+                    if mounted || player_in_passengers {
+                        self.hud_dirty = true;
+                    }
                     if !mounted
-                        && passengers.contains(&w.player.entity_id)
+                        && player_in_passengers
                         && let Some(on) = w.entities.get(vehicle)
                     {
                         let key = if on.info.key == "minecraft:cushion" {
@@ -4561,20 +5047,25 @@ impl Game {
                 method,
                 parameters,
                 players,
-            } => self
-                .teams
-                .apply(&name, method, parameters.as_ref(), &players),
+            } => {
+                self.teams
+                    .apply(&name, method, parameters.as_ref(), &players);
+                self.hud_dirty = true;
+            }
             play::Clientbound::SetObjective {
                 name,
                 method,
                 display_name,
                 hearts,
                 number_format,
-            } => self
-                .scoreboard
-                .set_objective(&name, method, display_name, hearts, number_format),
+            } => {
+                self.scoreboard
+                    .set_objective(&name, method, display_name, hearts, number_format);
+                self.hud_dirty = true;
+            }
             play::Clientbound::SetDisplayObjective { slot, objective } => {
                 self.scoreboard.set_display(slot, &objective);
+                self.hud_dirty = true;
             }
             play::Clientbound::SetScore {
                 owner,
@@ -4582,11 +5073,14 @@ impl Game {
                 score,
                 display,
                 number_format,
-            } => self
-                .scoreboard
-                .set_score(&owner, &objective, score, display, number_format),
+            } => {
+                self.scoreboard
+                    .set_score(&owner, &objective, score, display, number_format);
+                self.hud_dirty = true;
+            }
             play::Clientbound::ResetScore { owner, objective } => {
                 self.scoreboard.reset_score(&owner, objective.as_deref());
+                self.hud_dirty = true;
             }
             play::Clientbound::PlayerInfoUpdate { actions, entries } => {
                 if let Some(w) = &mut self.world
@@ -4615,10 +5109,12 @@ impl Game {
                     w.player.spectator = info.game_mode == play::SPECTATOR;
                     w.player.creative = info.game_mode == play::CREATIVE;
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::PlayerInfoRemove { ids } => {
                 self.players.remove(&ids);
                 self.secure_chat.secure_remove(&ids);
+                self.hud_dirty = true;
             }
             play::Clientbound::PlayerCombatKill { player_id, message } => {
                 // `handlePlayerCombatKill`: the local player's death opens the death
@@ -4627,6 +5123,7 @@ impl Game {
                     return Ok(());
                 };
                 if player_id == w.player.entity_id {
+                    self.hud_dirty = true;
                     if w.player.show_death_screen {
                         self.open_death_screen(Some(message));
                     } else {
@@ -4651,6 +5148,7 @@ impl Game {
                     w.player.hurt_to(health);
                     w.player.food = food;
                     w.player.saturation = saturation;
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::SetExperience {
@@ -4663,6 +5161,7 @@ impl Game {
                     w.player.experience_progress = progress;
                     w.player.experience_level = level;
                     w.player.total_experience = total;
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::ContainerSetContent {
@@ -4703,6 +5202,7 @@ impl Game {
                         self.hud.slots_replaced();
                     }
                 }
+                self.hud_dirty = true;
                 self.work_outbox();
             }
             play::Clientbound::ContainerSetSlot {
@@ -4759,6 +5259,7 @@ impl Game {
                 if creative_heard {
                     self.creative_set_slot();
                 }
+                self.hud_dirty = true;
                 self.work_outbox();
             }
             play::Clientbound::SetPlayerInventory { slot, item } => {
@@ -4781,6 +5282,7 @@ impl Game {
                         _ => {}
                     }
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::SetCursorItem { item } => {
                 if crate::menu::log_enabled() {
@@ -4793,12 +5295,16 @@ impl Game {
                 {
                     w.player.menus.container_mut().carried = physics.items.stack(&item);
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::OpenScreen {
                 container_id,
                 menu_type,
                 title,
-            } => self.open_screen(container_id, menu_type, title),
+            } => {
+                self.open_screen(container_id, menu_type, title);
+                self.hud_dirty = true;
+            }
             play::Clientbound::OpenBook { hand } => {
                 let hand = if hand == 0 {
                     crate::inventory::Hand::Main
@@ -4812,10 +5318,12 @@ impl Game {
                         pages: pages.into(),
                     });
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::ContainerClose { container_id } => {
                 eprintln!("[menu] the server closed container {container_id}");
                 self.server_close_screen();
+                self.hud_dirty = true;
             }
             play::Clientbound::ContainerSetData {
                 container_id,
@@ -4833,12 +5341,16 @@ impl Game {
                         .container_mut()
                         .set_data(i32::from(id), i32::from(value));
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::MountScreenOpen {
                 container_id,
                 inventory_columns,
                 entity_id,
-            } => self.mount_screen_open(container_id, inventory_columns, entity_id),
+            } => {
+                self.mount_screen_open(container_id, inventory_columns, entity_id);
+                self.hud_dirty = true;
+            }
             play::Clientbound::MapItemData(p) => {
                 // `handleMapItemData` (the level is there from the login on).
                 let w = self.world.as_mut().ok_or("map data before the login")?;
@@ -4867,14 +5379,17 @@ impl Game {
                 villager_xp,
                 show_progress,
                 can_restock,
-            } => self.merchant_offers(
-                container_id,
-                &offers,
-                villager_level,
-                villager_xp,
-                show_progress,
-                can_restock,
-            ),
+            } => {
+                self.merchant_offers(
+                    container_id,
+                    &offers,
+                    villager_level,
+                    villager_xp,
+                    show_progress,
+                    can_restock,
+                );
+                self.hud_dirty = true;
+            }
             play::Clientbound::Cooldown { group, duration } => {
                 if let Some(w) = &mut self.world {
                     if duration == 0 {
@@ -4882,6 +5397,7 @@ impl Game {
                     } else {
                         w.player.cooldowns.add(&group, duration);
                     }
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::LevelParticles(packet) => self.particle_packet(&packet),
@@ -4893,6 +5409,9 @@ impl Game {
                 self.event_entity_event(entity_id, event);
                 if event == crate::sound::ENTITY_EVENT_DEATH {
                     let died = self.hud.hits.died(entity_id, self.hud.ticks());
+                    if died.is_some() {
+                        self.hud_dirty = true;
+                    }
                     if self.hit_sounds.kill(died)
                         && let Some(w) = &self.world
                     {
@@ -4910,6 +5429,7 @@ impl Game {
                 if let Some(w) = &mut self.world
                     && entity_id == w.player.entity_id
                 {
+                    self.hud_dirty = true;
                     match event {
                         // `handleEntityEvent`: the item that saved the player is shown
                         // (`displayItemActivation(findTotem(player))`).
@@ -4965,6 +5485,7 @@ impl Game {
             } => {
                 if let Some(w) = &mut self.world {
                     w.player.abilities.apply(flags, flying_speed, walking_speed);
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::UpdateMobEffect {
@@ -4985,6 +5506,7 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     if entity_id == w.player.entity_id {
                         w.player.update_effect(effect);
+                        self.hud_dirty = true;
                     } else if w.entities.get(entity_id).is_some() {
                         w.entity_effects
                             .entry(entity_id)
@@ -4997,6 +5519,7 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     if entity_id == w.player.entity_id {
                         w.player.remove_effect(effect);
+                        self.hud_dirty = true;
                     } else if let Some(e) = w.entity_effects.get_mut(&entity_id) {
                         e.remove(effect);
                         if e.is_empty() {
@@ -5062,6 +5585,9 @@ impl Game {
                     if self.hit_sounds.hit(&before, &self.hud.hits, on_player) {
                         self.sounds.hits_hit(&w.player);
                     }
+                    if self.hud.hits != before || entity_id == w.player.entity_id {
+                        self.hud_dirty = true;
+                    }
                     if entity_id == w.player.entity_id {
                         w.player.handle_damage_event();
                         self.sounds.hurt(&w.player, &effects);
@@ -5074,6 +5600,7 @@ impl Game {
                 if let Some(w) = &mut self.world {
                     if entity_id == w.player.entity_id {
                         w.player.first_person.hurt(Some(yaw));
+                        self.hud_dirty = true;
                     } else {
                         w.entities.hurt(entity_id);
                     }
@@ -5095,6 +5622,7 @@ impl Game {
                     if entity_id == w.player.entity_id {
                         let hand = if off_hand { Hand::Off } else { Hand::Main };
                         w.player.swing(hand, (animation, duration));
+                        self.hud_dirty = true;
                     } else {
                         let swing = Swing {
                             off_hand,
@@ -5123,6 +5651,7 @@ impl Game {
             | play::Clientbound::SetBorderWarningDistance { .. }) => {
                 if let Some(w) = &mut self.world {
                     w.level.border.handle(&p);
+                    self.hud_dirty = true;
                 }
             }
             play::Clientbound::SystemChat { content, overlay } => {
@@ -5131,6 +5660,7 @@ impl Game {
                 } else {
                     self.hud_text.system_message(self.hud.ticks(), content);
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::PlayerChat(chat) => {
                 let time = unix_millis();
@@ -5157,6 +5687,7 @@ impl Game {
                 if let Some(offset) = told {
                     self.connection.send(play::chat_ack(offset));
                 }
+                self.hud_dirty = true;
             }
             play::Clientbound::Commands(tree) => {
                 self.suggest.set_tree(&tree);
@@ -5193,26 +5724,43 @@ impl Game {
                 let ticks = self.hud.ticks();
                 self.hud_text
                     .disguised(ticks, unix_millis(), &message, &kind, &self.chat_types)?;
+                self.hud_dirty = true;
             }
             play::Clientbound::DeleteChat { signature } => {
                 self.hud_text.delete_chat(self.hud.ticks(), &signature)?;
+                self.hud_dirty = true;
             }
-            play::Clientbound::SetActionBarText { text } => self.hud_text.set_overlay(text, false),
-            play::Clientbound::SetTitleText { text } => self.hud_text.set_title(text),
-            play::Clientbound::SetSubtitleText { text } => self.hud_text.set_subtitle(text),
+            play::Clientbound::SetActionBarText { text } => {
+                self.hud_text.set_overlay(text, false);
+                self.hud_dirty = true;
+            }
+            play::Clientbound::SetTitleText { text } => {
+                self.hud_text.set_title(text);
+                self.hud_dirty = true;
+            }
+            play::Clientbound::SetSubtitleText { text } => {
+                self.hud_text.set_subtitle(text);
+                self.hud_dirty = true;
+            }
             play::Clientbound::SetTitlesAnimation {
                 fade_in,
                 stay,
                 fade_out,
-            } => self.hud_text.set_title_times([fade_in, stay, fade_out]),
+            } => {
+                self.hud_text.set_title_times([fade_in, stay, fade_out]);
+                self.hud_dirty = true;
+            }
             play::Clientbound::ClearTitles { reset_times } => {
                 self.hud_text.clear_titles(reset_times);
+                self.hud_dirty = true;
             }
             play::Clientbound::BossEvent { id, event } => {
                 self.hud_text.boss_event(id, event, Instant::now());
+                self.hud_dirty = true;
             }
             play::Clientbound::TabList { header, footer } => {
                 self.hud_text.set_tab_list(header, footer);
+                self.hud_dirty = true;
             }
             play::Clientbound::LevelEvent {
                 event,
@@ -5232,6 +5780,9 @@ impl Game {
                 // A jukebox starts or stops a song.
                 if !global && self.world.is_some() {
                     self.record_event(event, pos, data);
+                    if event == 1010 {
+                        self.hud_dirty = true;
+                    }
                 }
             }
             play::Clientbound::Sound {
@@ -9781,5 +10332,227 @@ mod tests {
         let v = r.game.advancements_shared.get();
         assert!(v.nodes.is_empty() && v.progress.is_empty());
         assert_eq!(v.resets, resets + 1);
+    }
+
+    #[test]
+    fn hud_revision_holds_across_mouse_turns_and_bumps_on_hud_changes() {
+        let mut r = start(None);
+        let f0 = r.scene.frame().expect("initial frame published");
+        assert!(f0.hud_revision >= 1);
+
+        // Pure mouse turns between ticks publish a new Frame sequence, but keep
+        // `hud_revision` unchanged so renderer HUD caching stays hot.
+        r.frame_with(
+            10,
+            FrameInput {
+                turns: vec![(15.0, -5.0)],
+                ..FrameInput::default()
+            },
+        );
+        let f1 = r.scene.frame().unwrap();
+        assert!(f1.sequence > f0.sequence);
+        assert_eq!(f1.hud_revision, f0.hud_revision);
+
+        r.frame_with(
+            10,
+            FrameInput {
+                turns: vec![(20.0, 2.5)],
+                ..FrameInput::default()
+            },
+        );
+        let f2 = r.scene.frame().unwrap();
+        assert!(f2.sequence > f1.sequence);
+        assert_eq!(f2.hud_revision, f0.hud_revision);
+
+        // Scrolling the hotbar bumps `hud_revision`.
+        r.frame_with(
+            10,
+            FrameInput {
+                scrolls: vec![1],
+                scroll_ys: vec![1],
+                ..FrameInput::default()
+            },
+        );
+        let f3 = r.scene.frame().unwrap();
+        assert!(f3.hud_revision > f2.hud_revision);
+
+        // Advancing a sim tick after a hotbar scroll bumps `hud_revision` (highlight/selected).
+        r.frame(50);
+        let f4 = r.scene.frame().unwrap();
+        assert!(f4.ticks > f3.ticks);
+        assert!(f4.hud_revision > f3.hud_revision);
+
+        // A server HUD packet (health update) bumps `hud_revision` even without a tick.
+        r.packet(play::Clientbound::SetHealth {
+            health: 12.0,
+            food: 18,
+            saturation: 3.0,
+        });
+        r.frame(5);
+        let f5 = r.scene.frame().unwrap();
+        assert_eq!(f5.ticks, f4.ticks);
+        assert!(f5.hud_revision > f4.hud_revision);
+
+        // Mouse turn after a HUD change (without crossing a tick boundary) holds the
+        // new revision steady.
+        r.frame_with(
+            5,
+            FrameInput {
+                turns: vec![(-10.0, 0.0)],
+                ..FrameInput::default()
+            },
+        );
+        let f6 = r.scene.frame().unwrap();
+        assert_eq!(f6.ticks, f5.ticks);
+        assert!(f6.sequence > f5.sequence);
+        assert_eq!(f6.hud_revision, f5.hud_revision);
+    }
+
+    #[test]
+    fn non_hud_server_packets_do_not_bump_hud_revision_while_hud_packets_do() {
+        use ruthenium_data::v26_3::registries::{ParticleType, SoundEvent};
+        use ruthenium_protocol::item::ItemStack;
+        use ruthenium_protocol::particle::{LevelParticles, Particle, Randomization};
+
+        let mut r = start(None);
+        let f0 = r.scene.frame().expect("initial frame published");
+        let base_rev = f0.hud_revision;
+        assert!(base_rev >= 1);
+
+        // Non-HUD packets arriving between ticks (entity move, head rot, particle,
+        // ambient sound, block update) publish new frames without bumping `hud_revision`.
+        r.packet(play::Clientbound::MoveEntity {
+            entity_id: 999,
+            delta: Some(play::VecDelta::Linear([16, 0, 0])),
+            rotation: Some((32, 0)),
+            on_ground: true,
+        });
+        r.frame(5);
+        let f_move = r.scene.frame().unwrap();
+        assert_eq!(f_move.ticks, f0.ticks);
+        assert!(f_move.sequence > f0.sequence);
+        assert_eq!(f_move.hud_revision, base_rev);
+
+        r.packet(play::Clientbound::RotateHead {
+            entity_id: 999,
+            y_head_rot: 64,
+        });
+        r.packet(play::Clientbound::LevelParticles(Box::new(LevelParticles {
+            particle: Particle::simple(ParticleType::TotemOfUndying),
+            override_limiter: false,
+            always_show: false,
+            position: [8.5, 3.0, 8.5],
+            dist: [0.0; 3],
+            max_speed: [0.0; 3],
+            count: 4,
+            randomization: Randomization::Default,
+        })));
+        r.packet(play::Clientbound::Sound {
+            event: play::SoundEventRef::Registry(SoundEvent::EntityCowAmbient as i32),
+            source: 6,
+            position: [0, 0, 0],
+            volume: 1.0,
+            pitch: 1.0,
+            seed: 0,
+        });
+        r.packet(play::Clientbound::BlockUpdate {
+            pos: [8, 0, 8],
+            state: 1,
+        });
+        r.frame(5);
+        let f_non_hud = r.scene.frame().unwrap();
+        assert_eq!(f_non_hud.ticks, f0.ticks);
+        assert!(f_non_hud.sequence > f_move.sequence);
+        assert_eq!(f_non_hud.hud_revision, base_rev);
+
+        // HUD-affecting packets arriving between ticks MUST bump `hud_revision`.
+        r.packet(play::Clientbound::SetHealth {
+            health: 16.0,
+            food: 19,
+            saturation: 4.0,
+        });
+        r.frame(5);
+        let f_health = r.scene.frame().unwrap();
+        assert_eq!(f_health.ticks, f0.ticks);
+        assert!(f_health.hud_revision > f_non_hud.hud_revision);
+
+        r.packet(play::Clientbound::SystemChat {
+            content: Tag::String("hello".into()),
+            overlay: false,
+        });
+        r.frame(5);
+        let f_chat = r.scene.frame().unwrap();
+        assert_eq!(f_chat.ticks, f0.ticks);
+        assert!(f_chat.hud_revision > f_health.hud_revision);
+
+        r.packet(play::Clientbound::BossEvent {
+            id: 42,
+            event: play::BossEvent::Add {
+                name: Tag::String("Boss".into()),
+                progress: 0.75,
+                color: 0,
+                overlay: 0,
+                flags: 0,
+            },
+        });
+        r.frame(5);
+        let f_boss = r.scene.frame().unwrap();
+        assert_eq!(f_boss.ticks, f0.ticks);
+        assert!(f_boss.hud_revision > f_chat.hud_revision);
+
+        r.packet(play::Clientbound::ContainerSetSlot {
+            container_id: 0,
+            state_id: 1,
+            slot: 36,
+            item: ItemStack::default(),
+        });
+        r.frame(5);
+        let f_slot = r.scene.frame().unwrap();
+        assert_eq!(f_slot.ticks, f0.ticks);
+        assert!(f_slot.hud_revision > f_boss.hud_revision);
+    }
+
+    #[test]
+    fn steady_survival_ticks_do_not_bump_hud_revision() {
+        let mut r = start(None);
+        // Set full survival stats (full health, full food, positive saturation, full air,
+        // no active chat/titles/effects/cooldowns).
+        r.packet(play::Clientbound::GameEvent {
+            event: GAME_EVENT_CHANGE_GAME_MODE,
+            param: 0.0,
+        });
+        r.packet(play::Clientbound::SetHealth {
+            health: 20.0,
+            food: 20,
+            saturation: 5.0,
+        });
+        // Run past initial world load so `loaded` settles.
+        for _ in 0..5 {
+            r.frame(50);
+        }
+        let settled = r.scene.frame().unwrap();
+        let rev = settled.hud_revision;
+        let ticks = settled.ticks;
+
+        // Subsequent steady ticks with no HUD changes keep `hud_revision` constant.
+        r.frame(50);
+        r.frame(50);
+        let after = r.scene.frame().unwrap();
+        assert!(after.ticks > ticks);
+        assert_eq!(after.hud_revision, rev);
+
+        // Low health (<= 4) animates heart jitter each tick and DOES bump `hud_revision`.
+        r.packet(play::Clientbound::SetHealth {
+            health: 4.0,
+            food: 20,
+            saturation: 5.0,
+        });
+        r.frame(5);
+        let hurt = r.scene.frame().unwrap();
+        assert!(hurt.hud_revision > rev);
+        r.frame(50);
+        let jitter = r.scene.frame().unwrap();
+        assert!(jitter.ticks > after.ticks);
+        assert!(jitter.hud_revision > hurt.hud_revision);
     }
 }

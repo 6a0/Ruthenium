@@ -13,12 +13,11 @@ layout(push_constant) uniform Push {
     uint first;
 } pc;
 
-layout(location = 0) in vec2 v_uv;
-layout(location = 1) in vec4 v_color;
-layout(location = 2) in float v_range;
+layout(location = 0) noperspective in vec2 v_uv;
+layout(location = 1) flat in vec4 v_color;
+layout(location = 2) flat in vec2 v_range_opacity;
 layout(location = 3) flat in vec4 v_clip;
 layout(location = 4) flat in vec4 v_fade;
-layout(location = 5) flat in float v_opacity;
 layout(location = 0) out vec4 o_color;
 
 float median(vec3 c) {
@@ -29,8 +28,8 @@ void main() {
     vec3 field = textureLod(
         sampler2D(u_textures[pc.atlas], u_samplers[SAMPLER_LINEAR_CLAMP]),
         v_uv, 0.0).rgb;
-    float distance = (median(field) - 0.5) * max(v_range, 1.0);
-    float coverage = clamp(distance + 0.5, 0.0, 1.0) * clip_coverage(v_clip, v_fade) * v_opacity;
+    float distance = (median(field) - 0.5) * max(v_range_opacity.x, 1.0);
+    float coverage = clamp(distance + 0.5, 0.0, 1.0) * clip_coverage(v_clip, v_fade) * v_range_opacity.y;
     if (coverage <= 0.0) {
         discard;
     }

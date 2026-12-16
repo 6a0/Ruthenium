@@ -16,7 +16,7 @@ layout(push_constant) uniform Push {
     float darkness;   // vignette darkness in [0, 1]
 } pc;
 
-layout(location = 0) out vec4 v_uv; // xy: water UV, zw: vignette UV
+layout(location = 0) noperspective out vec4 v_uv; // xy: water UV, zw: vignette UV
 
 void main() {
     if (pc.screen.x == 0.0 || pc.screen.y == 0.0) {
@@ -24,7 +24,7 @@ void main() {
         v_uv = vec4(0.0);
         return;
     }
-    vec2 corner = vec2((0x32 >> gl_VertexIndex) & 1, (0x2C >> gl_VertexIndex) & 1);
+    vec2 corner = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
     vec2 pixel = corner * pc.screen;
     vec2 t = (pixel - pc.rect.xy) / (pc.rect.zw - pc.rect.xy);
     vec2 water_uv = mix(pc.uv.xy, pc.uv.zw, t);

@@ -595,29 +595,36 @@ impl Game {
     }
 
     /// The frame's start: download results that came meanwhile, and a reload that
-    /// waited for another.
-    pub(super) fn pack_frame_start(&mut self) {
+    /// waited for another. Returns true if any pack state changed.
+    pub(super) fn pack_frame_start(&mut self) -> bool {
+        let mut changed = false;
         let late = self.packs.from.as_ref().map(KeptPacks::take_answers);
         for ok in late.into_iter().flatten() {
             eprintln!("[server packs] the reload's answer came after the transfer");
             self.resources_reloaded(ok);
+            changed = true;
         }
-        self.take_download_results();
+        changed |= self.take_download_results();
         self.packs.manager.frame_start();
         self.apply_pack_effects();
+        changed
     }
 
-    /// `runAllTasks`, after the frame's packets.
-    pub(super) fn pack_tasks(&mut self) {
-        self.take_download_results();
+    /// `runAllTasks`, after the frame's packets. Returns true if any download finished.
+    pub(super) fn pack_tasks(&mut self) -> bool {
+        let changed = self.take_download_results();
         self.packs.manager.run_tasks();
         self.apply_pack_effects();
+        changed
     }
 
-    fn take_download_results(&mut self) {
+    fn take_download_results(&mut self) -> bool {
+        let mut any = false;
         while let Ok((batch, result)) = self.packs.downloads.results.try_recv() {
             self.packs.manager.downloaded(batch, result);
+            any = true;
         }
+        any
     }
 
     /// The client's reload ended.

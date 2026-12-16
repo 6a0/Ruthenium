@@ -120,8 +120,10 @@ void main() {
         // Lensing: near the rim the backdrop is pulled from further inside the shape.
         vec2 offset = -n * s.params.w * rim * rim;
         vec2 uv = (p + offset) / pc.screen;
-        vec3 frost = sample_texture_uniform(pc.blurred, SAMPLER_LINEAR_CLAMP, uv).rgb;
-        vec3 sharp = sample_texture_uniform(pc.scene, SAMPLER_LINEAR_CLAMP, uv).rgb;
+        vec3 frost = textureLod(
+            sampler2D(u_textures[pc.blurred], u_samplers[SAMPLER_LINEAR_CLAMP]), uv, 0.0).rgb;
+        vec3 sharp = textureLod(
+            sampler2D(u_textures[pc.scene], u_samplers[SAMPLER_LINEAR_CLAMP]), uv, 0.0).rgb;
         // Mostly frosted, a little of the sharp scene at the rim where the glass is thin.
         c = graded(mix(frost, sharp, 0.35 * rim), pc.grade);
         // Glass lifts what is behind it slightly, then the tint.
@@ -141,7 +143,8 @@ void main() {
         // Flat interior: rim, offset, facet and edge are identically zero, so only the
         // frosted backdrop is needed (no SDF gradient or full-resolution scene fetch).
         vec2 uv = p / pc.screen;
-        vec3 frost = sample_texture_uniform(pc.blurred, SAMPLER_LINEAR_CLAMP, uv).rgb;
+        vec3 frost = textureLod(
+            sampler2D(u_textures[pc.blurred], u_samplers[SAMPLER_LINEAR_CLAMP]), uv, 0.0).rgb;
         c = graded(frost, pc.grade);
         c = c * 1.03 + 0.012;
         c = mix(c, s.fill.rgb, s.fill.a);

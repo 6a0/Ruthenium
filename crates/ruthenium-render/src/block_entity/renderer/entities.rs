@@ -818,13 +818,25 @@ impl BlockEntityRenderer {
             items: self.item_atlas.filter(|t| textures.is_ready(*t)),
             blocks: Some(block_atlas).filter(|t| textures.is_ready(*t)),
         };
+        let atlases_key = (atlases.blocks, atlases.items);
+        let glint_active = self.gui_glint_options.strength > 0.0
+            && self.glint_pictures[0].is_some_and(|t| textures.is_ready(t));
+        let glint_item_ready = self.gui_glint_options.strength > 0.0
+            && self.glint_pictures[1].is_some_and(|t| textures.is_ready(t));
         let facing = towards(seen.camera.axes());
-        // Precompute camera-only CENTER billboard orientation once for all display entities.
+        // Precompute camera-only CENTER billboard orientation & text-display scaled basis once.
         let center_billboard =
             display_orientation(3, (0.0, 0.0), (seen.camera.y_rot, seen.camera.x_rot));
+        let mut center_text_basis = [[0.0f32; 3]; 3];
+        for r in 0..3 {
+            center_text_basis[r][0] = center_billboard.0[r][0] * 0.025;
+            center_text_basis[r][1] = center_billboard.0[r][1] * -0.025;
+            center_text_basis[r][2] = center_billboard.0[r][2] * 0.025;
+        }
         // `Entity.getViewScale`.
         let view_scale = seen.view_scale();
         let axes = seen.camera.axes();
+        self.name_basis = super::nametag::basis(axes, self.nametag_style.scale);
         // Item Physics: the game's clock its tumbles go by (they stand while the game is
         // frozen), and the mark of the tumbles of the items still there.
         let clock = (!frame.frozen).then(|| frame.ticks as f64 + f64::from(seen.partial));
@@ -879,34 +891,341 @@ impl BlockEntityRenderer {
         } else {
             Vec::new()
         };
-        let total = if use_partition {
-            non_avatars.len() + flying.len()
+        let camera_hidden = if frame.camera_type.is_first_person() {
+            frame.camera_entity
         } else {
-            frame.entities.len() + flying.len()
+            None
         };
-        for iter_idx in 0..total {
-            let e = if use_partition {
-                if iter_idx < non_avatars.len() {
-                    &frame.entities[non_avatars[iter_idx] as usize]
-                } else {
-                    &flying[iter_idx - non_avatars.len()]
+        let text_bg_bits = self.text_background.to_bits();
+        let mut entity_tick = std::mem::take(&mut self.entity_tick);
+        let tick_hit = !frame.frozen
+            && std::sync::Weak::as_ptr(&entity_tick.entities) == Arc::as_ptr(&frame.entities)
+            && entity_tick.entities_len == frame.entities.len()
+            && entity_tick.camera_hidden == camera_hidden
+            && entity_tick.display_rev == self.display_rev
+            && entity_tick.text_background_bits == text_bg_bits;
+        const ID_ROT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+        if !tick_hit {
+            entity_tick.prev_display_slots.clear();
+            if entity_tick.display_rev == self.display_rev {
+                entity_tick.prev_display_slots.extend(
+                    entity_tick
+                        .items
+                        .iter()
+                        .filter(|te| te.display_slot != u32::MAX)
+                        .map(|te| (te.entity_id, te.display_slot)),
+                );
+            }
+            let mut prev_cursor = 0usize;
+            let prev_len = entity_tick.prev_display_slots.len();
+            let prev_slots = &entity_tick.prev_display_slots;
+            let default_bg =
+                (((self.text_background.clamp(0.0, 1.0) * 255.0) as u32) << 24) as i32;
+            entity_tick.items.clear();
+            entity_tick.text_displays.clear();
+            let mut push_entity = |idx: usize,
+                                   e: &EntityRecord,
+                                   items: &mut Vec<TickEntity>,
+                                   text_displays: &mut Vec<TickTextDisplay>| {
+                if e.avatar.is_some() || frame.camera_hides(e.id) {
+                    return;
                 }
-            } else if iter_idx < frame.entities.len() {
-                &frame.entities[iter_idx]
-            } else {
-                &flying[iter_idx - frame.entities.len()]
+                if e.look.is_none() && e.mob.is_none() && e.name.is_none() {
+                    return;
+                }
+                let pos_stationary = e.position == e.old_position;
+                let block_pos = e.position.map(|c| c.floor() as i32);
+                let sec_key = [block_pos[0] >> 4, block_pos[1] >> 4, block_pos[2] >> 4];
+                let eye_block = [
+                    block_pos[0],
+                    (e.position[1] + f64::from(e.eye_height)).floor() as i32,
+                    block_pos[2],
+                ];
+                let (display_slot, display_simple_center, display_settled, text_idx) =
+                    if let Some(Look::Display(shared)) = e.look.as_ref() {
+                        let d: &DisplayState = shared;
+                        let is_text = matches!(d.sub, DisplaySub::Text { .. });
+                        let slot = if is_text {
+                            if prev_cursor < prev_len && prev_slots[prev_cursor].0 == e.id {
+                                let s = prev_slots[prev_cursor].1;
+                                prev_cursor += 1;
+                                if (s as usize) < self.display_laid_arena.len() {
+                                    s
+                                } else {
+                                    self.display_laid.get(&e.id).copied().unwrap_or(u32::MAX)
+                                }
+                            } else {
+                                if prev_cursor < prev_len {
+                                    prev_cursor += 1;
+                                }
+                                self.display_laid.get(&e.id).copied().unwrap_or(u32::MAX)
+                            }
+                        } else {
+                            u32::MAX
+                        };
+                        let interp_done = d.interp_duration <= 0
+                            || i64::from(e.age) - d.interp_start_tick >= i64::from(d.interp_duration);
+                        let simple_center = d.has_state
+                            && d.billboard == 3
+                            && (interp_done || d.prev_xform == d.cur_xform)
+                            && d.cur_xform.left_rot == ID_ROT
+                            && d.cur_xform.right_rot == ID_ROT
+                            && d.cur_xform.scale == [1.0; 3];
+                        let (settled, tidx) = if simple_center
+                            && interp_done
+                            && slot != u32::MAX
+                            && e.name.is_none()
+                            && e.outline.is_none()
+                            && d.cur_shadow_radius <= 0.0
+                            && let DisplaySub::Text {
+                                background,
+                                opacity,
+                                flags,
+                                ..
+                            } = &d.sub
+                        {
+                            let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
+                                default_bg
+                            } else {
+                                *background
+                            };
+                            let op = *opacity as u8;
+                            let laid = &self.display_laid_arena[slot as usize];
+                            if laid.shows(shared, bg, op) && !laid.obfuscated {
+                                let r_base = f64::from(d.view_range) * 64.0;
+                                let no_cull = d.width == 0.0 || d.height == 0.0;
+                                let tr = d.cur_xform.translation;
+                                let tidx = text_displays.len() as u32;
+                                text_displays.push(TickTextDisplay {
+                                    entity_id: e.id,
+                                    pos: e.position,
+                                    reach_sq_base: r_base * r_base,
+                                    half_w: f64::from(d.width) * 0.5,
+                                    height: f64::from(d.height),
+                                    eye_height: e.eye_height,
+                                    no_cull,
+                                    on_fire: e.flags & shared::ON_FIRE != 0,
+                                    translation: tr,
+                                    has_tr: tr != [0.0; 3],
+                                    brightness: d.brightness,
+                                    see_through: *flags & text_display::SEE_THROUGH != 0,
+                                    tx: 1.0 - laid.size[0] * 0.5,
+                                    ty: -laid.size[1],
+                                    opacity: laid.opacity,
+                                    has_bg: laid.has_bg,
+                                    newest: laid.newest,
+                                    glyphs_ptr: laid.glyphs.as_ptr() as usize,
+                                    glyphs_len: laid.glyphs.len() as u32,
+                                    single_page: laid.single_page,
+                                    text_single_page: laid.text_single_page,
+                                });
+                                (true, tidx)
+                            } else {
+                                (false, u32::MAX)
+                            }
+                        } else {
+                            (false, u32::MAX)
+                        };
+                        (slot, simple_center, settled, tidx)
+                    } else {
+                        (u32::MAX, false, false, u32::MAX)
+                    };
+                items.push(TickEntity {
+                    idx: idx as u32,
+                    entity_id: e.id,
+                    pos_stationary,
+                    block_pos,
+                    sec_key,
+                    eye_block,
+                    display_slot,
+                    text_idx,
+                    display_settled,
+                    display_simple_center,
+                    light_cache: None,
+                });
             };
-            // Avatars are the players' pass's; skip them before camera/outline checks.
-            if e.avatar.is_some() {
-                continue;
+            if use_partition {
+                entity_tick.items.reserve(non_avatars.len());
+                for &idx in &non_avatars {
+                    let idx = idx as usize;
+                    push_entity(
+                        idx,
+                        &frame.entities[idx],
+                        &mut entity_tick.items,
+                        &mut entity_tick.text_displays,
+                    );
+                }
+            } else {
+                for (idx, e) in frame.entities.iter().enumerate() {
+                    push_entity(
+                        idx,
+                        e,
+                        &mut entity_tick.items,
+                        &mut entity_tick.text_displays,
+                    );
+                }
             }
-            if frame.camera_hides(e.id) {
-                continue;
+            if !frame.frozen {
+                entity_tick.entities = Arc::downgrade(&frame.entities);
+                entity_tick.entities_len = frame.entities.len();
+                entity_tick.camera_hidden = camera_hidden;
+                entity_tick.display_rev = self.display_rev;
+                entity_tick.text_background_bits = text_bg_bits;
+            } else {
+                entity_tick.entities = std::sync::Weak::new();
+                entity_tick.entities_len = 0;
             }
+        }
+        let cached_len = entity_tick.items.len();
+        let total = cached_len + flying.len();
+        let vb = [
+            f64::from(view.block[0]),
+            f64::from(view.block[1]),
+            f64::from(view.block[2]),
+        ];
+        let frozen = frame.frozen;
+        let view_scale_sq = view_scale * view_scale;
+        for iter_idx in 0..total {
+            // Ultra-fast settled scale-1 CENTER `TextDisplay` path (400 holograms in `crowd`):
+            // zero `Arc<DisplayState>` derefs, zero `display_laid_arena` chases, and zero
+            // `frame.entities[idx]` touches when stationary.
+            if iter_idx < cached_len {
+                let te = &entity_tick.items[iter_idx];
+                if te.text_idx != u32::MAX && te.display_settled {
+                    let td = entity_tick.text_displays[te.text_idx as usize];
+                    let dx = td.pos[0] - camera[0];
+                    let dy = td.pos[1] - camera[1];
+                    let dz = td.pos[2] - camera[2];
+                    let away = dx * dx + dy * dy + dz * dz;
+                    if away.is_nan() || away >= td.reach_sq_base * view_scale_sq {
+                        continue;
+                    }
+                    let here = if te.pos_stationary {
+                        td.pos
+                    } else {
+                        let partial = if frozen && frame.tick_entity_frozen(td.entity_id) {
+                            1.0
+                        } else {
+                            seen.partial
+                        };
+                        avatar::position(&frame.entities[te.idx as usize], partial)
+                    };
+                    if !td.no_cull {
+                        let min = [
+                            (here[0] - td.half_w - 0.5 - vb[0]) as f32,
+                            (here[1] - 0.5 - vb[1]) as f32,
+                            (here[2] - td.half_w - 0.5 - vb[2]) as f32,
+                        ];
+                        let max = [
+                            (here[0] + td.half_w + 0.5 - vb[0]) as f32,
+                            (here[1] + td.height + 0.5 - vb[1]) as f32,
+                            (here[2] + td.half_w + 0.5 - vb[2]) as f32,
+                        ];
+                        if !view.sees(min, max) {
+                            continue;
+                        }
+                    }
+                    let sec_shown = match last_shown_sec {
+                        Some((k, v)) if k == te.sec_key => v,
+                        _ => {
+                            let v = shown(te.block_pos);
+                            last_shown_sec = Some((te.sec_key, v));
+                            v
+                        }
+                    };
+                    if !sec_shown {
+                        continue;
+                    }
+                    self.outline_from(None);
+                    let light_pair = if td.brightness != -1 {
+                        (
+                            ((td.brightness >> 4) & 15) as u8,
+                            ((td.brightness >> 20) & 15) as u8,
+                        )
+                    } else {
+                        let eye_block = if te.pos_stationary {
+                            te.eye_block
+                        } else {
+                            [
+                                here[0].floor() as i32,
+                                (here[1] + f64::from(td.eye_height)).floor() as i32,
+                                here[2].floor() as i32,
+                            ]
+                        };
+                        let te_mut = &mut entity_tick.items[iter_idx];
+                        let probed = match te_mut.light_cache {
+                            Some((ep, st, blk, lv))
+                                if ep == terrain_epoch
+                                    && st == terrain_stamp
+                                    && blk == eye_block =>
+                            {
+                                lv
+                            }
+                            _ => {
+                                let lv = probes
+                                    .probe(eye_block)
+                                    .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                                te_mut.light_cache =
+                                    Some((terrain_epoch, terrain_stamp, eye_block, lv));
+                                lv
+                            }
+                        };
+                        (if td.on_fire { 15 } else { probed.0 }, probed.1)
+                    };
+                    if self.pages.arrived(td.newest) && td.glyphs_len > 0 {
+                        let from = [
+                            (here[0] - camera[0]) as f32,
+                            (here[1] - camera[1]) as f32,
+                            (here[2] - camera[2]) as f32,
+                        ];
+                        let mut m = [[0.0f32; 4]; 3];
+                        for r in 0..3 {
+                            let b = center_text_basis[r];
+                            m[r][0] = b[0];
+                            m[r][1] = b[1];
+                            m[r][2] = b[2];
+                            let mut w3 = from[r];
+                            if td.has_tr {
+                                let cb = center_billboard.0[r];
+                                w3 += cb[0] * td.translation[0]
+                                    + cb[1] * td.translation[1]
+                                    + cb[2] * td.translation[2];
+                            }
+                            m[r][3] = w3 + b[0] * td.tx + b[1] * td.ty;
+                        }
+                        self.display_texts.push(DisplayTextRun {
+                            transform: Affine(m),
+                            light: light_pair,
+                            see_through: td.see_through,
+                            opacity: td.opacity,
+                            has_bg: td.has_bg,
+                            away: away as f32,
+                            entity_id: td.entity_id,
+                            slot: entity_tick.items[iter_idx].display_slot,
+                            glyphs_ptr: td.glyphs_ptr,
+                            glyphs_len: td.glyphs_len,
+                            single_page: td.single_page,
+                            text_single_page: td.text_single_page,
+                        });
+                    }
+                    self.stats.entities += 1;
+                    continue;
+                }
+            }
+            let (e, te_idx) = if iter_idx < cached_len {
+                let idx = entity_tick.items[iter_idx].idx as usize;
+                (&frame.entities[idx], Some(iter_idx))
+            } else {
+                let e = &flying[iter_idx - cached_len];
+                if e.avatar.is_some() || frame.camera_hides(e.id) {
+                    continue;
+                }
+                if e.look.is_none() && e.mob.is_none() && e.name.is_none() {
+                    continue;
+                }
+                (e, None)
+            };
             let look = e.look.as_ref();
-            if look.is_none() && e.mob.is_none() && e.name.is_none() {
-                continue;
-            }
             self.outline_from(e.outline);
             // An item out of sight keeps its tumble for when it is seen again.
             if self.item_physics
@@ -917,16 +1236,24 @@ impl BlockEntityRenderer {
             }
             // What is not a player, nor carries one, stands still while the game is frozen
             // (`isEntityFrozen`, LevelExtractor.java:267).
-            let partial = if frame.tick_entity_frozen(e.id) {
+            let partial = if frozen && frame.tick_entity_frozen(e.id) {
                 1.0
             } else {
                 seen.partial
             };
-            let away: f64 = (0..3).map(|i| (e.position[i] - camera[i]).powi(2)).sum();
+            let dx = e.position[0] - camera[0];
+            let dy = e.position[1] - camera[1];
+            let dz = e.position[2] - camera[2];
+            let away = dx * dx + dy * dy + dz * dz;
             if away.is_nan() || !in_reach(e, look, away, view_scale) {
                 continue;
             }
-            let here = avatar::position(e, partial);
+            let pos_stationary = te_idx.is_some_and(|i| entity_tick.items[i].pos_stationary);
+            let here = if pos_stationary {
+                e.position
+            } else {
+                avatar::position(e, partial)
+            };
             let no_cull = matches!(
                 look,
                 Some(Look::EndCrystal { beam: Some(_), .. } | Look::FishingHook { .. })
@@ -1017,11 +1344,6 @@ impl BlockEntityRenderer {
                         )
                     }
                 };
-                let corner = |by: f64, high: f64| -> [f32; 3] {
-                    std::array::from_fn(|i| {
-                        (low[i] + size[i] * high + by - f64::from(view.block[i])) as f32
-                    })
-                };
                 // (`getBoundingBoxForCulling`: a trident's box is larger; `shouldRender`: a
                 // box of no size is taken as two blocks about its entity.)
                 let grow = if matches!(look, Some(Look::Trident { .. })) || grow_empty {
@@ -1029,12 +1351,27 @@ impl BlockEntityRenderer {
                 } else {
                     0.5
                 };
-                if !view.sees(corner(-grow, 0.0), corner(grow, 1.0)) {
+                let min = [
+                    (low[0] - grow - vb[0]) as f32,
+                    (low[1] - grow - vb[1]) as f32,
+                    (low[2] - grow - vb[2]) as f32,
+                ];
+                let max = [
+                    (low[0] + size[0] + grow - vb[0]) as f32,
+                    (low[1] + size[1] + grow - vb[1]) as f32,
+                    (low[2] + size[2] + grow - vb[2]) as f32,
+                ];
+                if !view.sees(min, max) {
                     continue;
                 }
             }
-            let block_pos = e.position.map(|c| c.floor() as i32);
-            let sec_key = [block_pos[0] >> 4, block_pos[1] >> 4, block_pos[2] >> 4];
+            let (block_pos, sec_key) = if let Some(ti) = te_idx {
+                let te = &entity_tick.items[ti];
+                (te.block_pos, te.sec_key)
+            } else {
+                let bp = e.position.map(|c| c.floor() as i32);
+                (bp, [bp[0] >> 4, bp[1] >> 4, bp[2] >> 4])
+            };
             let sec_shown = match last_shown_sec {
                 Some((k, v)) if k == sec_key => v,
                 _ => {
@@ -1055,10 +1392,38 @@ impl BlockEntityRenderer {
                 && (e.name.is_some()
                     || !matches!(look, Some(Look::Display(d)) if d.brightness != -1));
             let (block, sky) = if need_probe {
-                let eyes = [here[0], here[1] + f64::from(e.eye_height), here[2]];
-                probes
-                    .probe(eyes.map(|c| c.floor() as i32))
-                    .map_or((0, 15), |p| (p.block_light, p.sky_light))
+                let eye_block = if pos_stationary
+                    && let Some(ti) = te_idx
+                {
+                    entity_tick.items[ti].eye_block
+                } else {
+                    [
+                        here[0].floor() as i32,
+                        (here[1] + f64::from(e.eye_height)).floor() as i32,
+                        here[2].floor() as i32,
+                    ]
+                };
+                if let Some(ti) = te_idx {
+                    let te = &mut entity_tick.items[ti];
+                    match te.light_cache {
+                        Some((ep, st, blk, lv))
+                            if ep == terrain_epoch && st == terrain_stamp && blk == eye_block =>
+                        {
+                            lv
+                        }
+                        _ => {
+                            let lv = probes
+                                .probe(eye_block)
+                                .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                            te.light_cache = Some((terrain_epoch, terrain_stamp, eye_block, lv));
+                            lv
+                        }
+                    }
+                } else {
+                    probes
+                        .probe(eye_block)
+                        .map_or((0, 15), |p| (p.block_light, p.sky_light))
+                }
             } else {
                 (0, 15)
             };
@@ -1075,7 +1440,11 @@ impl BlockEntityRenderer {
                 _ => block,
             };
             let light = record_light(block, sky);
-            let from: [f32; 3] = std::array::from_fn(|i| (here[i] - camera[i]) as f32);
+            let from = [
+                (here[0] - camera[0]) as f32,
+                (here[1] - camera[1]) as f32,
+                (here[2] - camera[2]) as f32,
+            ];
             let base = Affine::IDENTITY.translate(from);
             let age = e.age as f32 + partial;
             let usable = |r: &Self, path: &str| r.mob_texture(path, textures);
@@ -1098,6 +1467,10 @@ impl BlockEntityRenderer {
                 );
                 if let Some((radius, strength)) = shadow {
                     self.add_shadow(
+                        e.id,
+                        pos_stationary,
+                        terrain_epoch,
+                        terrain_stamp,
                         here,
                         from,
                         radius,
@@ -1118,40 +1491,159 @@ impl BlockEntityRenderer {
             let mut shadow = None;
             match look {
                 Look::Item { stack, bob } => {
-                    let Some((lowest, highest)) = self.ground_bounds(stack) else {
-                        continue;
-                    };
-                    let (amount, depth) = (rendered_amount(stack.count), highest[2] - lowest[2]);
-                    let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
-                    let mut places = [[0.0; 3]; 5];
-                    let mut count = 0;
-                    scatter(amount, seed, depth, |at| {
-                        places[count] = at;
-                        count += 1;
-                    });
-                    let places = &places[..count];
-                    let lying = if self.item_physics {
-                        let shape = if depth > FLAT {
-                            tumble::Shape::Thick
+                    let assets_rev = self.held_assets_rev;
+                    let skins_rev = self.skins.revision();
+                    let cache_hit = te_idx.is_some()
+                        && self.cached_dropped_items.get(&e.id).is_some_and(|c| {
+                            c.assets_rev == assets_rev
+                                && c.skins_rev == skins_rev
+                                && c.atlases == atlases_key
+                                && c.glint_item_ready == glint_item_ready
+                                && c.local_time.is_none_or(|lt| lt == self.local_time)
+                                && c.slot.matches(stack)
+                        });
+                    if cache_hit {
+                        let c = &self.cached_dropped_items[&e.id];
+                        let (lowest, highest) = (c.lowest, c.highest);
+                        let depth = highest[2] - lowest[2];
+                        let places = c.places;
+                        let count = usize::from(c.place_count);
+                        let places_slice = &places[..count];
+                        let lying = if self.item_physics {
+                            let shape = if depth > FLAT {
+                                tumble::Shape::Thick
+                            } else {
+                                tumble::Shape::Flat
+                            };
+                            let turn = self.item_physics_turn(e, *bob, shape, clock);
+                            let outline = self.ground_outline(shape);
+                            item_tumbled(base, turn, (lowest, highest), outline, places_slice)
                         } else {
-                            tumble::Shape::Flat
+                            item_lying(base, age, *bob, lowest[1])
                         };
-                        let turn = self.item_physics_turn(e, *bob, shape, clock);
-                        let outline = self.ground_outline(shape);
-                        item_tumbled(base, turn, (lowest, highest), outline, places)
+                        let c = &self.cached_dropped_items[&e.id];
+                        self.active_block_animated |= c.block_animated;
+                        for at in places_slice {
+                            Self::emit_cached_parts_into(
+                                &mut self.instances,
+                                &mut self.sorted,
+                                &c.parts,
+                                lying.translate(*at),
+                                light,
+                            );
+                        }
                     } else {
-                        item_lying(base, age, *bob, lowest[1])
-                    };
-                    for at in places {
+                        let Some((lowest, highest)) = self.ground_bounds(stack) else {
+                            continue;
+                        };
+                        let (amount, depth) =
+                            (rendered_amount(stack.count), highest[2] - lowest[2]);
+                        let seed = stack.item.wrapping_add(stack.c.damage.unwrap_or(0));
+                        let mut places = [[0.0; 3]; 5];
+                        let mut count = 0;
+                        scatter(amount, seed, depth, |at| {
+                            places[count] = at;
+                            count += 1;
+                        });
+                        let places_slice = &places[..count];
+                        let lying = if self.item_physics {
+                            let shape = if depth > FLAT {
+                                tumble::Shape::Thick
+                            } else {
+                                tumble::Shape::Flat
+                            };
+                            let turn = self.item_physics_turn(e, *bob, shape, clock);
+                            let outline = self.ground_outline(shape);
+                            item_tumbled(base, turn, (lowest, highest), outline, places_slice)
+                        } else {
+                            item_lying(base, age, *bob, lowest[1])
+                        };
+                        let uses_time = stack.c.item_model.as_deref().is_some_and(|id| {
+                            self.items.as_ref().is_some_and(|i| i.uses_local_time(id))
+                        });
+                        let start_inst = self.instances.len();
+                        let start_sorted = self.sorted.len();
+                        let start_items_wanted = self.items_wanted.len();
+                        let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
+                        let prev_anim = self.active_block_animated;
+                        self.active_block_animated = 0;
                         let _ = self.add_stack_at(
                             stack,
-                            lying.translate(*at),
+                            Affine::IDENTITY,
                             UNHELD,
                             true,
-                            light,
+                            0,
                             atlases,
                             textures,
                         );
+                        let block_animated = self.active_block_animated;
+                        self.active_block_animated |= prev_anim;
+                        let settled = self.items_wanted.len() == start_items_wanted
+                            && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
+                        self.sorted.truncate(start_sorted);
+                        let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
+                        let mut has_scroll = false;
+                        let mut plain_light = true;
+                        for inst in self.instances.drain(start_inst..) {
+                            if inst.glint.scroll_bits().is_some() {
+                                has_scroll = true;
+                            }
+                            if inst.light & 0xFFFF != 0 || inst.hurt {
+                                plain_light = false;
+                            }
+                            parts.push(CachedHeldPart {
+                                batch: inst.batch,
+                                quads: inst.quads,
+                                local: inst.transform,
+                                light_flags: inst.light,
+                                colour: inst.colour,
+                                texture: inst.texture,
+                                glint: inst.glint,
+                                source: inst.source,
+                            });
+                        }
+                        if !plain_light {
+                            for at in places_slice {
+                                let _ = self.add_stack_at(
+                                    stack,
+                                    lying.translate(*at),
+                                    UNHELD,
+                                    true,
+                                    light,
+                                    atlases,
+                                    textures,
+                                );
+                            }
+                        } else {
+                            for at in places_slice {
+                                Self::emit_cached_parts_into(
+                                    &mut self.instances,
+                                    &mut self.sorted,
+                                    &parts,
+                                    lying.translate(*at),
+                                    light,
+                                );
+                            }
+                            if te_idx.is_some() && settled && !has_scroll && !parts.is_empty() {
+                                self.cached_dropped_items.insert(
+                                    e.id,
+                                    CachedDroppedItem {
+                                        slot: HeldSlotKey::from_stack(stack),
+                                        assets_rev,
+                                        skins_rev,
+                                        atlases: atlases_key,
+                                        glint_item_ready,
+                                        local_time: uses_time.then_some(self.local_time),
+                                        lowest,
+                                        highest,
+                                        places,
+                                        place_count: count as u8,
+                                        block_animated,
+                                        parts,
+                                    },
+                                );
+                            }
+                        }
                     }
                     shadow = Some(SMALL_SHADOW);
                 }
@@ -1273,8 +1765,21 @@ impl BlockEntityRenderer {
                     let (y, _) = turned(e, partial);
                     let since_hit = frame.game_time.saturating_sub(s.last_hit) as f32 + partial;
                     let at = stand_at(base, y, since_hit);
-                    let seen = e.flags & shared::INVISIBLE == 0;
-                    self.add_armour_stand(s, at, y, seen, partial, light, atlases, textures);
+                    let seen_stand = e.flags & shared::INVISIBLE == 0;
+                    self.add_armour_stand_cached(
+                        e.id,
+                        s,
+                        at,
+                        y,
+                        seen_stand,
+                        partial,
+                        light,
+                        atlases,
+                        atlases_key,
+                        glint_active,
+                        glint_item_ready,
+                        textures,
+                    );
                 }
                 Look::Boat(b) => {
                     self.add_boat(e, b, base, partial, light, textures);
@@ -1517,15 +2022,110 @@ impl BlockEntityRenderer {
                             .translate([0.0, 0.0, z_off])
                             .rotate_z(f32::from(*rotation) * 45.0 * DEGREES)
                             .scale([0.5; 3]);
-                        let _ = self.add_stack_in_context(
-                            item,
-                            item_at,
-                            UNHELD,
-                            ItemContext::Fixed,
-                            item_light,
-                            atlases,
-                            textures,
-                        );
+                        let assets_rev = self.held_assets_rev;
+                        let skins_rev = self.skins.revision();
+                        let hit = self.cached_item_frames.get(&e.id).is_some_and(|c| {
+                            c.assets_rev == assets_rev
+                                && c.skins_rev == skins_rev
+                                && c.atlases == atlases_key
+                                && c.glint_item_ready == glint_item_ready
+                                && c.local_time.is_none_or(|lt| lt == self.local_time)
+                                && c.slot.matches(item)
+                        });
+                        if hit {
+                            let c = &self.cached_item_frames[&e.id];
+                            self.active_block_animated |= c.block_animated;
+                            Self::emit_cached_parts_into(
+                                &mut self.instances,
+                                &mut self.sorted,
+                                &c.parts,
+                                item_at,
+                                item_light,
+                            );
+                        } else {
+                            let uses_time = item
+                                .c
+                                .item_model
+                                .as_deref()
+                                .is_some_and(|id| {
+                                    self.items.as_ref().is_some_and(|i| i.uses_local_time(id))
+                                });
+                            let start_inst = self.instances.len();
+                            let start_sorted = self.sorted.len();
+                            let start_items_wanted = self.items_wanted.len();
+                            let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
+                            let prev_anim = self.active_block_animated;
+                            self.active_block_animated = 0;
+                            let _ = self.add_stack_in_context(
+                                item,
+                                Affine::IDENTITY,
+                                UNHELD,
+                                ItemContext::Fixed,
+                                0,
+                                atlases,
+                                textures,
+                            );
+                            let block_animated = self.active_block_animated;
+                            self.active_block_animated |= prev_anim;
+                            let settled = self.items_wanted.len() == start_items_wanted
+                                && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
+                            self.sorted.truncate(start_sorted);
+                            let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
+                            let mut has_scroll = false;
+                            let mut plain_light = true;
+                            for inst in self.instances.drain(start_inst..) {
+                                if inst.glint.scroll_bits().is_some() {
+                                    has_scroll = true;
+                                }
+                                if inst.light & 0xFFFF != 0 || inst.hurt {
+                                    plain_light = false;
+                                }
+                                parts.push(CachedHeldPart {
+                                    batch: inst.batch,
+                                    quads: inst.quads,
+                                    local: inst.transform,
+                                    light_flags: inst.light,
+                                    colour: inst.colour,
+                                    texture: inst.texture,
+                                    glint: inst.glint,
+                                    source: inst.source,
+                                });
+                            }
+                            if !plain_light {
+                                let _ = self.add_stack_in_context(
+                                    item,
+                                    item_at,
+                                    UNHELD,
+                                    ItemContext::Fixed,
+                                    item_light,
+                                    atlases,
+                                    textures,
+                                );
+                            } else {
+                                Self::emit_cached_parts_into(
+                                    &mut self.instances,
+                                    &mut self.sorted,
+                                    &parts,
+                                    item_at,
+                                    item_light,
+                                );
+                                if settled && !has_scroll && !parts.is_empty() {
+                                    self.cached_item_frames.insert(
+                                        e.id,
+                                        CachedItemFrame {
+                                            slot: HeldSlotKey::from_stack(item),
+                                            assets_rev,
+                                            skins_rev,
+                                            atlases: atlases_key,
+                                            glint_item_ready,
+                                            local_time: uses_time.then_some(self.local_time),
+                                            block_animated,
+                                            parts,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 Look::Painting {
@@ -1709,190 +2309,352 @@ impl BlockEntityRenderer {
                     if !d.has_state {
                         continue;
                     }
-                    let prog = d.progress(e.age, partial);
-                    let orient = if d.billboard == 3 {
-                        center_billboard
-                    } else {
-                        display_orientation(
-                            d.billboard,
-                            turned(e, partial),
-                            (seen.camera.y_rot, seen.camera.x_rot),
-                        )
-                    };
-                    let slerped;
-                    let xf = if prog >= 1.0 || d.prev_xform == d.cur_xform {
-                        &d.cur_xform
-                    } else {
-                        slerped = d.prev_xform.slerp(&d.cur_xform, prog);
-                        &slerped
-                    };
-                    const ID_ROT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-                    let mut at = add_world_translation(orient, from);
-                    if xf.left_rot == ID_ROT && xf.right_rot == ID_ROT {
-                        if xf.translation != [0.0; 3] {
-                            at = at.translate(xf.translation);
+                    // Fast path for settled scale-1 CENTER text displays (e.g. `crowd` holograms):
+                    // skips `display_laid` hash probes, `d.progress`, `prev_xform == cur_xform`,
+                    // `bg`/`op` calculation, `laid.shows`, and `Affine` matrix scaling.
+                    if let Some(ti) = te_idx
+                        && let DisplaySub::Text { flags, .. } = &d.sub
+                        && {
+                            let te = &entity_tick.items[ti];
+                            te.display_settled
+                                && te.display_simple_center
+                                && te.display_slot != u32::MAX
                         }
-                        if xf.scale != [1.0; 3] {
-                            at = at.scale(xf.scale);
-                        }
-                    } else {
-                        at = at.then_inner(Affine(xf.matrix()));
-                    }
-                    let mut light_pair = if d.brightness != -1 {
-                        (
-                            ((d.brightness >> 4) & 15) as u8,
-                            ((d.brightness >> 20) & 15) as u8,
-                        )
-                    } else {
-                        (block, sky)
-                    };
-                    let sr = if prog >= 1.0 {
-                        d.cur_shadow_radius
-                    } else {
-                        mth::lerp(prog, d.prev_shadow_radius, d.cur_shadow_radius)
-                    };
-                    if sr > 0.0 {
-                        let ss = if prog >= 1.0 {
-                            d.cur_shadow_strength
+                    {
+                        let te = &entity_tick.items[ti];
+                        let slot = te.display_slot;
+                        let mut light_pair = if d.brightness != -1 {
+                            (
+                                ((d.brightness >> 4) & 15) as u8,
+                                ((d.brightness >> 20) & 15) as u8,
+                            )
                         } else {
-                            mth::lerp(prog, d.prev_shadow_strength, d.cur_shadow_strength)
+                            (block, sky)
                         };
-                        shadow = Some((sr, ss));
-                    }
-                    match &d.sub {
-                        DisplaySub::Block { state } => {
-                            // Its block model and what it shows beside it (a chest's model,
-                            // which its block model, a particle picture, has no faces for),
-                            // in the display's light or the block's own where that is more.
-                            let light = record_light(light_pair.0, light_pair.1);
-                            self.add_block_at(
-                                *state, at, light, table, atlases, atlas_size, textures,
+                        if d.cur_shadow_radius > 0.0 {
+                            shadow = Some((d.cur_shadow_radius, d.cur_shadow_strength));
+                        }
+                        let laid = &mut self.display_laid_arena[slot as usize];
+                        if defer_display_probe {
+                            let eye_block = if pos_stationary {
+                                te.eye_block
+                            } else {
+                                [
+                                    here[0].floor() as i32,
+                                    (here[1] + f64::from(e.eye_height)).floor() as i32,
+                                    here[2].floor() as i32,
+                                ]
+                            };
+                            let probed = match laid.light_cache {
+                                Some((ep, st, blk, lv))
+                                    if ep == terrain_epoch
+                                        && st == terrain_stamp
+                                        && blk == eye_block =>
+                                {
+                                    lv
+                                }
+                                _ => {
+                                    let lv = probes
+                                        .probe(eye_block)
+                                        .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                                    laid.light_cache =
+                                        Some((terrain_epoch, terrain_stamp, eye_block, lv));
+                                    lv
+                                }
+                            };
+                            light_pair = (
+                                if e.flags & shared::ON_FIRE != 0 {
+                                    15
+                                } else {
+                                    probed.0
+                                },
+                                probed.1,
                             );
                         }
-                        DisplaySub::Item { stack, display } => {
-                            if !stack.is_empty() {
-                                let disp_light = record_light(light_pair.0, light_pair.1);
-                                let _ = self.add_stack_in_context(
-                                    stack,
-                                    at.rotate_y(std::f32::consts::PI),
-                                    UNHELD,
-                                    ItemContext::from_id(*display),
-                                    disp_light,
-                                    atlases,
-                                    textures,
+                        if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
+                            let tx = 1.0 - laid.size[0] * 0.5;
+                            let ty = -laid.size[1];
+                            let tr = d.cur_xform.translation;
+                            let has_tr = tr != [0.0; 3];
+                            let mut m = [[0.0f32; 4]; 3];
+                            for r in 0..3 {
+                                let b = center_text_basis[r];
+                                m[r][0] = b[0];
+                                m[r][1] = b[1];
+                                m[r][2] = b[2];
+                                let mut w3 = from[r];
+                                if has_tr {
+                                    let cb = center_billboard.0[r];
+                                    w3 += cb[0] * tr[0] + cb[1] * tr[1] + cb[2] * tr[2];
+                                }
+                                m[r][3] = w3 + b[0] * tx + b[1] * ty;
+                            }
+                            self.display_texts.push(DisplayTextRun {
+                                transform: Affine(m),
+                                light: light_pair,
+                                see_through: *flags & text_display::SEE_THROUGH != 0,
+                                opacity: laid.opacity,
+                                has_bg: laid.has_bg,
+                                away: away as f32,
+                                entity_id: e.id,
+                                slot,
+                                glyphs_ptr: laid.glyphs.as_ptr() as usize,
+                                glyphs_len: laid.glyphs.len() as u32,
+                                single_page: laid.single_page,
+                                text_single_page: laid.text_single_page,
+                            });
+                        }
+                    } else {
+                        let prog = d.progress(e.age, partial);
+                        let orient = if d.billboard == 3 {
+                            center_billboard
+                        } else {
+                            display_orientation(
+                                d.billboard,
+                                turned(e, partial),
+                                (seen.camera.y_rot, seen.camera.x_rot),
+                            )
+                        };
+                        let slerped;
+                        let xf = if prog >= 1.0 || d.prev_xform == d.cur_xform {
+                            &d.cur_xform
+                        } else {
+                            slerped = d.prev_xform.slerp(&d.cur_xform, prog);
+                            &slerped
+                        };
+                        let mut at = add_world_translation(orient, from);
+                        if xf.left_rot == ID_ROT && xf.right_rot == ID_ROT {
+                            if xf.translation != [0.0; 3] {
+                                at = at.translate(xf.translation);
+                            }
+                            if xf.scale != [1.0; 3] {
+                                at = at.scale(xf.scale);
+                            }
+                        } else {
+                            at = at.then_inner(Affine(xf.matrix()));
+                        }
+                        let mut light_pair = if d.brightness != -1 {
+                            (
+                                ((d.brightness >> 4) & 15) as u8,
+                                ((d.brightness >> 20) & 15) as u8,
+                            )
+                        } else {
+                            (block, sky)
+                        };
+                        let sr = if prog >= 1.0 {
+                            d.cur_shadow_radius
+                        } else {
+                            mth::lerp(prog, d.prev_shadow_radius, d.cur_shadow_radius)
+                        };
+                        if sr > 0.0 {
+                            let ss = if prog >= 1.0 {
+                                d.cur_shadow_strength
+                            } else {
+                                mth::lerp(prog, d.prev_shadow_strength, d.cur_shadow_strength)
+                            };
+                            shadow = Some((sr, ss));
+                        }
+                        match &d.sub {
+                            DisplaySub::Block { state } => {
+                                // Its block model and what it shows beside it (a chest's model,
+                                // which its block model, a particle picture, has no faces for),
+                                // in the display's light or the block's own where that is more.
+                                let light = record_light(light_pair.0, light_pair.1);
+                                self.add_block_at(
+                                    *state, at, light, table, atlases, atlas_size, textures,
                                 );
                             }
-                        }
-                        DisplaySub::Text {
-                            text,
-                            line_width,
-                            background,
-                            prev_background,
-                            opacity,
-                            prev_opacity,
-                            flags,
-                        } => {
-                            // (`(int)(backgroundAlpha * 255.0F) << 24`.)
-                            let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
-                                let alpha = (self.text_background.clamp(0.0, 1.0) * 255.0) as u32;
-                                (alpha << 24) as i32
-                            } else if prog >= 1.0 {
-                                *background
-                            } else {
-                                argb_lerp(prog, *prev_background, *background)
-                            };
-                            let op = if prog >= 1.0 {
-                                *opacity as u8
-                            } else {
-                                (i32::from(*prev_opacity)
-                                    + (prog
-                                        * (i32::from(*opacity) - i32::from(*prev_opacity)) as f32)
-                                        .floor() as i32) as i8 as u8
-                            };
-                            // Its lines are laid out when its state, its ground or its
-                            // opacity is another than it was last drawn with, and every
-                            // frame while some of its characters change.
-                            let slot = if let Some(&slot) = self.display_laid.get(&e.id) {
-                                if !self.display_laid_arena[slot as usize].shows(shared, bg, op) {
+                            DisplaySub::Item { stack, display } => {
+                                if !stack.is_empty() {
+                                    let disp_light = record_light(light_pair.0, light_pair.1);
+                                    let _ = self.add_stack_in_context(
+                                        stack,
+                                        at.rotate_y(std::f32::consts::PI),
+                                        UNHELD,
+                                        ItemContext::from_id(*display),
+                                        disp_light,
+                                        atlases,
+                                        textures,
+                                    );
+                                }
+                            }
+                            DisplaySub::Text {
+                                text,
+                                line_width,
+                                background,
+                                prev_background,
+                                opacity,
+                                prev_opacity,
+                                flags,
+                            } => {
+                                // (`(int)(backgroundAlpha * 255.0F) << 24`.)
+                                let bg = if *flags & text_display::DEFAULT_BACKGROUND != 0 {
+                                    let alpha =
+                                        (self.text_background.clamp(0.0, 1.0) * 255.0) as u32;
+                                    (alpha << 24) as i32
+                                } else if prog >= 1.0 {
+                                    *background
+                                } else {
+                                    argb_lerp(prog, *prev_background, *background)
+                                };
+                                let op = if prog >= 1.0 {
+                                    *opacity as u8
+                                } else {
+                                    (i32::from(*prev_opacity)
+                                        + (prog
+                                            * (i32::from(*opacity) - i32::from(*prev_opacity))
+                                                as f32)
+                                            .floor() as i32) as i8
+                                        as u8
+                                };
+                                // Its lines are laid out when its state, its ground or its
+                                // opacity is another than it was last drawn with, and every
+                                // frame while some of its characters change.
+                                let hinted_slot = te_idx
+                                    .map(|ti| entity_tick.items[ti].display_slot)
+                                    .filter(|&s| s != u32::MAX);
+                                let slot = if let Some(slot) =
+                                    hinted_slot.or_else(|| self.display_laid.get(&e.id).copied())
+                                {
+                                    if !self.display_laid_arena[slot as usize].shows(shared, bg, op)
+                                    {
+                                        let laid = self.lay_out_display_text(
+                                            shared,
+                                            (text, *line_width, *flags),
+                                            bg,
+                                            op,
+                                        );
+                                        self.display_rev = self.display_rev.wrapping_add(1);
+                                        self.display_laid_arena[slot as usize] = laid;
+                                    }
+                                    slot
+                                } else {
                                     let laid = self.lay_out_display_text(
                                         shared,
                                         (text, *line_width, *flags),
                                         bg,
                                         op,
                                     );
+                                    let slot = self.display_laid_arena.len() as u32;
+                                    self.display_laid_arena.push(laid);
+                                    self.display_laid.insert(e.id, slot);
                                     self.display_rev = self.display_rev.wrapping_add(1);
-                                    self.display_laid_arena[slot as usize] = laid;
-                                }
-                                slot
-                            } else {
-                                let laid = self.lay_out_display_text(
-                                    shared,
-                                    (text, *line_width, *flags),
-                                    bg,
-                                    op,
-                                );
-                                let slot = self.display_laid_arena.len() as u32;
-                                self.display_laid_arena.push(laid);
-                                self.display_laid.insert(e.id, slot);
-                                self.display_rev = self.display_rev.wrapping_add(1);
-                                slot
-                            };
-                            let laid = &mut self.display_laid_arena[slot as usize];
-                            if defer_display_probe {
-                                let eye_block = [
-                                    here[0].floor() as i32,
-                                    (here[1] + f64::from(e.eye_height)).floor() as i32,
-                                    here[2].floor() as i32,
-                                ];
-                                let probed = match laid.light_cache {
-                                    Some((ep, st, blk, lv))
-                                        if ep == terrain_epoch
-                                            && st == terrain_stamp
-                                            && blk == eye_block =>
-                                    {
-                                        lv
-                                    }
-                                    _ => {
-                                        let lv = probes
-                                            .probe(eye_block)
-                                            .map_or((0, 15), |p| (p.block_light, p.sky_light));
-                                        laid.light_cache =
-                                            Some((terrain_epoch, terrain_stamp, eye_block, lv));
-                                        lv
-                                    }
+                                    slot
                                 };
-                                light_pair = (
-                                    if e.flags & shared::ON_FIRE != 0 {
-                                        15
-                                    } else {
-                                        probed.0
-                                    },
-                                    probed.1,
-                                );
-                            }
-                            if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
-                                // `rotate_y(PI) * scale(-0.025)` = `scale(0.025, -0.025, 0.025)`,
-                                // followed by `translate([1.0 - size[0] / 2.0, -size[1], 0.0])`.
-                                let tx = 1.0 - laid.size[0] * 0.5;
-                                let ty = -laid.size[1];
-                                let mut m = at.0;
-                                for row in &mut m {
-                                    row[0] *= 0.025;
-                                    row[1] *= -0.025;
-                                    row[2] *= 0.025;
-                                    row[3] += row[0] * tx + row[1] * ty;
+                                let laid = &mut self.display_laid_arena[slot as usize];
+                                if let Some(ti) = te_idx {
+                                    let te = &mut entity_tick.items[ti];
+                                    te.display_slot = slot;
+                                    let interp_done = d.interp_duration <= 0
+                                        || i64::from(e.age) - d.interp_start_tick
+                                            >= i64::from(d.interp_duration);
+                                    if interp_done && !laid.obfuscated {
+                                        te.display_settled = true;
+                                        if te.display_simple_center
+                                            && te.text_idx == u32::MAX
+                                            && e.name.is_none()
+                                            && e.outline.is_none()
+                                            && d.cur_shadow_radius <= 0.0
+                                        {
+                                            let r_base = f64::from(d.view_range) * 64.0;
+                                            let tr = d.cur_xform.translation;
+                                            let tidx = entity_tick.text_displays.len() as u32;
+                                            entity_tick.text_displays.push(TickTextDisplay {
+                                                entity_id: e.id,
+                                                pos: e.position,
+                                                reach_sq_base: r_base * r_base,
+                                                half_w: f64::from(d.width) * 0.5,
+                                                height: f64::from(d.height),
+                                                eye_height: e.eye_height,
+                                                no_cull: d.width == 0.0 || d.height == 0.0,
+                                                on_fire: e.flags & shared::ON_FIRE != 0,
+                                                translation: tr,
+                                                has_tr: tr != [0.0; 3],
+                                                brightness: d.brightness,
+                                                see_through: *flags & text_display::SEE_THROUGH != 0,
+                                                tx: 1.0 - laid.size[0] * 0.5,
+                                                ty: -laid.size[1],
+                                                opacity: laid.opacity,
+                                                has_bg: laid.has_bg,
+                                                newest: laid.newest,
+                                                glyphs_ptr: laid.glyphs.as_ptr() as usize,
+                                                glyphs_len: laid.glyphs.len() as u32,
+                                                single_page: laid.single_page,
+                                                text_single_page: laid.text_single_page,
+                                            });
+                                            te.text_idx = tidx;
+                                        }
+                                    }
                                 }
-                                self.display_texts.push(DisplayTextRun {
-                                    transform: Affine(m),
-                                    light: light_pair,
-                                    see_through: *flags & text_display::SEE_THROUGH != 0,
-                                    away: away as f32,
-                                    entity_id: e.id,
-                                    slot,
-                                    glyphs_ptr: laid.glyphs.as_ptr() as usize,
-                                    glyphs_len: laid.glyphs.len() as u32,
-                                    single_page: laid.single_page,
-                                });
+                                if defer_display_probe {
+                                    let eye_block = if pos_stationary
+                                        && let Some(ti) = te_idx
+                                    {
+                                        entity_tick.items[ti].eye_block
+                                    } else {
+                                        [
+                                            here[0].floor() as i32,
+                                            (here[1] + f64::from(e.eye_height)).floor() as i32,
+                                            here[2].floor() as i32,
+                                        ]
+                                    };
+                                    let probed = match laid.light_cache {
+                                        Some((ep, st, blk, lv))
+                                            if ep == terrain_epoch
+                                                && st == terrain_stamp
+                                                && blk == eye_block =>
+                                        {
+                                            lv
+                                        }
+                                        _ => {
+                                            let lv = probes
+                                                .probe(eye_block)
+                                                .map_or((0, 15), |p| (p.block_light, p.sky_light));
+                                            laid.light_cache = Some((
+                                                terrain_epoch,
+                                                terrain_stamp,
+                                                eye_block,
+                                                lv,
+                                            ));
+                                            lv
+                                        }
+                                    };
+                                    light_pair = (
+                                        if e.flags & shared::ON_FIRE != 0 {
+                                            15
+                                        } else {
+                                            probed.0
+                                        },
+                                        probed.1,
+                                    );
+                                }
+                                if self.pages.arrived(laid.newest) && !laid.glyphs.is_empty() {
+                                    // `rotate_y(PI) * scale(-0.025)` = `scale(0.025, -0.025, 0.025)`,
+                                    // followed by `translate([1.0 - size[0] / 2.0, -size[1], 0.0])`.
+                                    let tx = 1.0 - laid.size[0] * 0.5;
+                                    let ty = -laid.size[1];
+                                    let mut m = at.0;
+                                    for row in &mut m {
+                                        row[0] *= 0.025;
+                                        row[1] *= -0.025;
+                                        row[2] *= 0.025;
+                                        row[3] += row[0] * tx + row[1] * ty;
+                                    }
+                                    self.display_texts.push(DisplayTextRun {
+                                        transform: Affine(m),
+                                        light: light_pair,
+                                        see_through: *flags & text_display::SEE_THROUGH != 0,
+                                        opacity: laid.opacity,
+                                        has_bg: laid.has_bg,
+                                        away: away as f32,
+                                        entity_id: e.id,
+                                        slot,
+                                        glyphs_ptr: laid.glyphs.as_ptr() as usize,
+                                        glyphs_len: laid.glyphs.len() as u32,
+                                        single_page: laid.single_page,
+                                        text_single_page: laid.text_single_page,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1903,6 +2665,10 @@ impl BlockEntityRenderer {
                 && e.flags & shared::INVISIBLE == 0
             {
                 self.add_shadow(
+                    e.id,
+                    pos_stationary,
+                    terrain_epoch,
+                    terrain_stamp,
                     here,
                     from,
                     radius,
@@ -1915,6 +2681,10 @@ impl BlockEntityRenderer {
                 );
             }
         }
+        if !frame.frozen {
+            entity_tick.display_rev = self.display_rev;
+        }
+        self.entity_tick = entity_tick;
         if use_partition {
             self.non_avatar_entities = non_avatars;
         }
@@ -2007,13 +2777,21 @@ impl BlockEntityRenderer {
         }
         // What changes every frame does not wait for its pictures.
         let (glyphs, newest) = sign::records(&quads, &mut self.pages, &self.font, obfuscated);
+        let has_bg = bg_alpha > 0;
         let single_page = single_glyph_page(&glyphs);
+        let text_single_page = if has_bg {
+            single_glyph_page(glyphs.get(1..).unwrap_or(&[]))
+        } else {
+            single_page
+        };
         LaidDisplayText {
             state: state.clone(),
             background,
             opacity,
+            has_bg,
             size: [width, height],
             single_page,
+            text_single_page,
             glyphs: glyphs.into(),
             newest,
             obfuscated,
@@ -2025,6 +2803,180 @@ impl BlockEntityRenderer {
     /// the item's own x, y and z): its tumble brought to `clock` (none while the game is
     /// frozen) by how it moved in its last tick, begun when it is first seen. `yaw` is
     /// its own (`bobOffs`, random for each item), which one first seen lying keeps.
+    /// Emits cached local-space parts at `parent` with `light`, preserving translucent sorting.
+    #[inline]
+    fn emit_cached_parts_into(
+        instances: &mut Vec<Instance>,
+        sorted: &mut Vec<(f32, std::ops::Range<usize>)>,
+        parts: &[CachedHeldPart],
+        parent: Affine,
+        light: u32,
+    ) {
+        let mut i = 0;
+        while i < parts.len() {
+            let layer = parts[i].batch.0;
+            let first = instances.len();
+            while i < parts.len() && parts[i].batch.0 == layer {
+                let p = &parts[i];
+                instances.push(Instance {
+                    batch: p.batch,
+                    quads: p.quads,
+                    transform: parent.then_inner(p.local),
+                    light: light | p.light_flags,
+                    colour: p.colour,
+                    texture: p.texture,
+                    hurt: false,
+                    glint: p.glint,
+                    source: p.source,
+                });
+                i += 1;
+            }
+            if matches!(
+                layer,
+                SKIN_SORTED | SKIN_INVISIBLE | ITEM_SORTED | REPEAT_TRANSLUCENT
+            ) && let Some(inst) = instances.get(first)
+            {
+                let away = inst.transform.0.iter().map(|row| row[3] * row[3]).sum();
+                sorted.push((away, first..instances.len()));
+            }
+        }
+    }
+
+    /// Cached front-end for [`Self::add_armour_stand`]: caches resolved stand body + worn +
+    /// head + held parts local to `at` across frames when pose and equipment are unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn add_armour_stand_cached(
+        &mut self,
+        entity_id: i32,
+        s: &Stand,
+        at: Affine,
+        y: f32,
+        seen: bool,
+        partial: f32,
+        light: u32,
+        atlases: Atlases,
+        atlases_key: (Option<TextureId>, Option<TextureId>),
+        glint_active: bool,
+        glint_item_ready: bool,
+        textures: &TextureTable,
+    ) {
+        let has_wings = !s.worn[1].is_empty()
+            && s.worn[1]
+                .c
+                .equippable
+                .is_some_and(|eq| eq.slot == EquipmentSlot::Chest)
+            && s.worn[1].c.equipment_asset.as_deref().is_some_and(|asset| {
+                self.equipment
+                    .get(asset)
+                    .is_some_and(|w| !w.wings.is_empty())
+            });
+        if has_wings {
+            self.add_armour_stand(s, at, y, seen, partial, light, atlases, textures);
+            return;
+        }
+        let yaw_bits = y.to_bits();
+        let pose_bits = s.poses.map(|p| p.map(f32::to_bits));
+        let assets_rev = self.held_assets_rev;
+        let trims_rev = self.trims.revision();
+        let skins_rev = self.skins.revision();
+        let hit = self.cached_stands.get(&entity_id).is_some_and(|c| {
+            c.small == s.small
+                && c.seen == seen
+                && c.yaw_bits == yaw_bits
+                && c.pose_bits == pose_bits
+                && c.show_arms == s.arms
+                && c.no_base_plate == !s.plate
+                && c.assets_rev == assets_rev
+                && c.trims_rev == trims_rev
+                && c.skins_rev == skins_rev
+                && c.atlases == atlases_key
+                && c.glint_active == glint_active
+                && c.glint_item_ready == glint_item_ready
+                && c.local_time.is_none_or(|lt| lt == self.local_time)
+                && (0..4).all(|i| c.worn[i].matches(&s.worn[i]))
+                && (0..2).all(|i| c.held[i].matches(&s.held[i]))
+        });
+        if hit {
+            let c = &self.cached_stands[&entity_id];
+            self.active_block_animated |= c.block_animated;
+            Self::emit_cached_parts_into(
+                &mut self.instances,
+                &mut self.sorted,
+                &c.parts,
+                at,
+                light,
+            );
+            return;
+        }
+        let uses_time = [&s.worn[0], &s.held[0], &s.held[1]].iter().any(|st| {
+            st.c.item_model
+                .as_deref()
+                .is_some_and(|id| self.items.as_ref().is_some_and(|i| i.uses_local_time(id)))
+        });
+        let start_inst = self.instances.len();
+        let start_sorted = self.sorted.len();
+        let start_items_wanted = self.items_wanted.len();
+        let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
+        let prev_anim = self.active_block_animated;
+        self.active_block_animated = 0;
+        self.add_armour_stand(s, Affine::IDENTITY, y, seen, partial, 0, atlases, textures);
+        let block_animated = self.active_block_animated;
+        self.active_block_animated |= prev_anim;
+        let settled = self.items_wanted.len() == start_items_wanted
+            && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
+        self.sorted.truncate(start_sorted);
+        let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
+        let mut has_scroll = false;
+        let mut plain_light = true;
+        for inst in self.instances.drain(start_inst..) {
+            if inst.glint.scroll_bits().is_some() {
+                has_scroll = true;
+            }
+            if inst.light & 0xFFFF != 0 || inst.hurt {
+                plain_light = false;
+            }
+            parts.push(CachedHeldPart {
+                batch: inst.batch,
+                quads: inst.quads,
+                local: inst.transform,
+                light_flags: inst.light,
+                colour: inst.colour,
+                texture: inst.texture,
+                glint: inst.glint,
+                source: inst.source,
+            });
+        }
+        if !plain_light {
+            self.add_armour_stand(s, at, y, seen, partial, light, atlases, textures);
+            return;
+        }
+        Self::emit_cached_parts_into(&mut self.instances, &mut self.sorted, &parts, at, light);
+        if settled && !has_scroll && !parts.is_empty() {
+            self.cached_stands.insert(
+                entity_id,
+                CachedArmourStand {
+                    small: s.small,
+                    seen,
+                    yaw_bits,
+                    pose_bits,
+                    show_arms: s.arms,
+                    no_base_plate: !s.plate,
+                    worn: std::array::from_fn(|i| WornSlotKey::from_stack(&s.worn[i])),
+                    held: std::array::from_fn(|i| HeldSlotKey::from_stack(&s.held[i])),
+                    assets_rev,
+                    trims_rev,
+                    skins_rev,
+                    atlases: atlases_key,
+                    glint_active,
+                    glint_item_ready,
+                    local_time: uses_time.then_some(self.local_time),
+                    block_animated,
+                    parts,
+                },
+            );
+        }
+    }
+
     /// Gathers an armour stand placed at `at` (from [`stand_at`]) with what it wears
     /// and holds (`ArmorStandRenderer` with its layers); `y`: its yaw (`yRot`), which
     /// its base plate is turned back by; `seen`: the stand itself is drawn (one that is
@@ -2233,7 +3185,7 @@ impl BlockEntityRenderer {
             return None;
         }
         let mut block_animated = 0u128;
-        let mut quads: Vec<(bool, i32, ItemQuad)> = parts
+        let mut quads: Vec<(bool, bool, i32, ItemQuad)> = parts
             .iter()
             .flat_map(|p| p.all())
             .map(|q| {
@@ -2245,22 +3197,31 @@ impl BlockEntityRenderer {
                     uvs: q.uvs().map(|[u, v]| [u / atlas_size[0], v / atlas_size[1]]),
                     direction: q.direction,
                 };
-                (q.layer == Layer::Translucent, q.tint_index, quad)
+                (
+                    q.layer == Layer::Translucent,
+                    q.layer == Layer::Solid,
+                    q.tint_index,
+                    quad,
+                )
             })
             .collect();
-        quads.sort_by_key(|(translucent, tint, _)| (*translucent, *tint));
+        quads.sort_by_key(|(translucent, opaque, tint, _)| (*translucent, *opaque, *tint));
         let mut mesh = ItemMesh {
             block_animated,
             ..ItemMesh::default()
         };
-        for (translucent, tint_index, quad) in quads {
+        for (translucent, opaque, tint_index, quad) in quads {
             match mesh.runs.last_mut() {
-                Some(run) if (run.translucent, run.tint_index) == (translucent, tint_index) => {
+                Some(run)
+                    if (run.translucent, run.opaque, run.tint_index)
+                        == (translucent, opaque, tint_index) =>
+                {
                     run.count += 1;
                 }
                 _ => mesh.runs.push(Run {
                     block_atlas: true,
                     translucent,
+                    opaque,
                     tint_index,
                     first: mesh.quads.len() as u32,
                     count: 1,
@@ -2404,6 +3365,10 @@ impl BlockEntityRenderer {
     #[allow(clippy::too_many_arguments)]
     fn add_shadow(
         &mut self,
+        entity_id: i32,
+        stationary: bool,
+        terrain_epoch: u64,
+        terrain_stamp: u64,
         here: [f64; 3],
         from: [f32; 3],
         radius: f32,
@@ -2415,6 +3380,32 @@ impl BlockEntityRenderer {
         seen: &PlayerView<'_>,
     ) {
         if !self.show_shadows || self.shadow_picture.is_none() || away >= 256.0 {
+            return;
+        }
+        let power = shadow::power(away, strength);
+        let pos_bits = here.map(f64::to_bits);
+        let radius_bits = radius.to_bits();
+        let power_bits = power.to_bits();
+        let ambient_bits = frame.environment.ambient_light.to_bits();
+        if stationary
+            && let Some(sc) = self.entity_shadows.get(&entity_id)
+            && sc.terrain_epoch == terrain_epoch
+            && sc.terrain_stamp == terrain_stamp
+            && sc.sky_darken == seen.sky_darken
+            && sc.pos_bits == pos_bits
+            && sc.radius_bits == radius_bits
+            && sc.power_bits == power_bits
+            && sc.ambient_bits == ambient_bits
+        {
+            let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
+            self.stats.overflowed += sc.pieces.len().saturating_sub(room) as u64;
+            let clamped = radius.min(32.0);
+            self.shadows
+                .extend(sc.pieces.iter().take(room).map(|&piece| ShadowRun {
+                    origin: from,
+                    radius: clamped,
+                    piece,
+                }));
             return;
         }
         let ground = |pos: [i32; 3]| {
@@ -2431,11 +3422,23 @@ impl BlockEntityRenderer {
         shadow::pieces(
             here,
             radius,
-            shadow::power(away, strength),
+            power,
             frame.environment.ambient_light,
             ground,
             &mut self.pieces,
         );
+        if stationary {
+            let sc = self.entity_shadows.entry(entity_id).or_default();
+            sc.terrain_epoch = terrain_epoch;
+            sc.terrain_stamp = terrain_stamp;
+            sc.sky_darken = seen.sky_darken;
+            sc.pos_bits = pos_bits;
+            sc.radius_bits = radius_bits;
+            sc.power_bits = power_bits;
+            sc.ambient_bits = ambient_bits;
+            sc.pieces.clear();
+            sc.pieces.extend_from_slice(&self.pieces);
+        }
         let room = MAX_SHADOW_PIECES.saturating_sub(self.shadows.len());
         self.stats.overflowed += self.pieces.len().saturating_sub(room) as u64;
         self.shadows

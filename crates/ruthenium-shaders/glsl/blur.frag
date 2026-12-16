@@ -13,7 +13,7 @@
 #include "textures.glsl"
 #include "grade.glsl"
 
-layout(location = 0) in vec2 v_uv;
+layout(location = 0) noperspective in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
 layout(push_constant) uniform Push {
@@ -27,7 +27,7 @@ layout(push_constant) uniform Push {
 } pc;
 
 vec4 tap(vec2 uv) {
-    return sample_texture_uniform(pc.src, SAMPLER_LINEAR_CLAMP, uv);
+    return textureLod(sampler2D(u_textures[pc.src], u_samplers[SAMPLER_LINEAR_CLAMP]), uv, 0.0);
 }
 
 // Taps of the disk: evenly over its area, each a golden angle on from the last.
@@ -40,9 +40,9 @@ void main() {
         o_color = 0.25 * (tap(v_uv + vec2(-o.x, -o.y)) + tap(v_uv + vec2(o.x, -o.y))
                         + tap(v_uv + vec2(-o.x, o.y)) + tap(v_uv + vec2(o.x, o.y)));
     } else if (pc.mode == 2u) {
-        o_color = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
+        o_color = textureLod(sampler2D(u_textures[pc.src], u_samplers[SAMPLER_NEAREST_CLAMP]), v_uv, 0.0);
     } else if (pc.mode == 3u) {
-        vec4 c = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
+        vec4 c = textureLod(sampler2D(u_textures[pc.src], u_samplers[SAMPLER_NEAREST_CLAMP]), v_uv, 0.0);
         if (pc.dir.x > 0.0) {
             for (int i = 0; i < DISK; i++) {
                 float r = sqrt((float(i) + 0.5) / float(DISK)) * pc.dir.x;
@@ -53,8 +53,8 @@ void main() {
         }
         o_color = vec4(graded(c.rgb, pc.grade), c.a);
     } else if (pc.mode == 4u) {
-        vec4 sharp = sample_texture_uniform(pc.src, SAMPLER_NEAREST_CLAMP, v_uv);
-        vec4 soft = sample_texture_uniform(pc.second, SAMPLER_LINEAR_CLAMP, v_uv);
+        vec4 sharp = textureLod(sampler2D(u_textures[pc.src], u_samplers[SAMPLER_NEAREST_CLAMP]), v_uv, 0.0);
+        vec4 soft = textureLod(sampler2D(u_textures[pc.second], u_samplers[SAMPLER_LINEAR_CLAMP]), v_uv, 0.0);
         o_color = mix(sharp, soft, pc.amount) * pc.dir.x;
     } else if (pc.mode == 5u) {
         // Exact 17-tap self-convolution of the 9-tap Gaussian (two rounds in one pass).

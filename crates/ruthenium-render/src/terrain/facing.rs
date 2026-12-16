@@ -21,6 +21,7 @@ use super::mesher::STEPS;
 /// no one direction, north, west, down. Opposite directions are apart, and each
 /// direction is next to those a camera above and to the south-east sees with it, so
 /// that what is drawn of a section usually comes in one to three runs ([`runs`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const SLOTS: [Option<usize>; 7] = [Some(1), Some(5), Some(3), None, Some(2), Some(4), Some(0)];
 
 /// A camera within this many blocks of a group's plane draws the group: what the GPU
@@ -208,57 +209,167 @@ pub fn shown(planes: &[f32; 6], eye: [f32; 3]) -> u8 {
 pub const DRAWN_THROUGH: u32 = 64;
 pub const DRAWN_THROUGH_IGPU: u32 = 16;
 
+/// Maps a 6-bit `shown` direction bitmask (`0=-Y, 1=+Y, 2=-Z, 3=+Z, 4=-X, 5=+X`) to a
+/// 7-bit [`SLOTS`] visibility mask (`0=+Y, 1=+X, 2=+Z, 3=unassigned, 4=-Z, 5=-X, 6=-Y`).
+const SHOWN_TO_SLOT_MASK: [u8; 64] = {
+    let mut lut = [0u8; 64];
+    let mut shown = 0usize;
+    while shown < 64 {
+        let mut mask = 1u8 << 3;
+        if shown & (1 << 1) != 0 {
+            mask |= 1 << 0;
+        }
+        if shown & (1 << 5) != 0 {
+            mask |= 1 << 1;
+        }
+        if shown & (1 << 3) != 0 {
+            mask |= 1 << 2;
+        }
+        if shown & (1 << 2) != 0 {
+            mask |= 1 << 4;
+        }
+        if shown & (1 << 4) != 0 {
+            mask |= 1 << 5;
+        }
+        if shown & (1 << 0) != 0 {
+            mask |= 1 << 6;
+        }
+        lut[shown] = mask;
+        shown += 1;
+    }
+    lut
+};
+
+/// Stack-allocated runs of quads to draw for one layer (at most 4 disjoint runs out of
+/// 7 slots: slots 0, 2, 4, 6).
+#[derive(Clone, Copy, Debug)]
+pub struct Runs {
+    items: [(u32, u32); 4],
+    idx: u8,
+    len: u8,
+}
+
+impl Iterator for Runs {
+    type Item = (u32, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, u32)> {
+        if self.idx < self.len {
+            let item = self.items[usize::from(self.idx)];
+            self.idx += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = usize::from(self.len - self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for Runs {}
+
 /// The runs of quads to draw of a layer grouped as `counts`, given the directions
 /// `shown` lets through: (first quad, quads). Groups next to each other are one run, and
 /// so are two drawn groups with no more than [`DRAWN_THROUGH`] hidden quads between them.
 #[cfg(test)]
-pub fn runs(counts: &[u32; 7], shown: u8) -> impl Iterator<Item = (u32, u32)> + '_ {
+pub fn runs(counts: &[u32; 7], shown: u8) -> Runs {
     runs_with(counts, shown, DRAWN_THROUGH)
 }
 
 /// Like [`runs`], with an explicit `drawn_through` threshold (see [`DRAWN_THROUGH_IGPU`]).
-pub fn runs_with(
-    counts: &[u32; 7],
-    shown: u8,
-    drawn_through: u32,
-) -> impl Iterator<Item = (u32, u32)> + '_ {
-    let drawn =
-        move |slot: usize| counts[slot] > 0 && SLOTS[slot].is_none_or(|d| shown & (1 << d) != 0);
-    let mut slot = 0;
+#[inline]
+pub fn runs_with(counts: &[u32; 7], shown: u8, drawn_through: u32) -> Runs {
+    let slot_mask = SHOWN_TO_SLOT_MASK[(shown & 0x3F) as usize];
+    let mut items = [(0u32, 0u32); 4];
+    if slot_mask == 0x7F {
+        let total = counts[0]
+            + counts[1]
+            + counts[2]
+            + counts[3]
+            + counts[4]
+            + counts[5]
+            + counts[6];
+        let len = if total > 0 {
+            items[0] = (0, total);
+            1
+        } else {
+            0
+        };
+        return Runs { items, idx: 0, len };
+    }
+    // Single-span fast path for occluded `rest` sections (`drawn_through == u32::MAX`):
+    // emit one contiguous span from the first visible non-empty slot to the last.
+    if drawn_through == u32::MAX {
+        let mut first = 0u32;
+        let mut start = u32::MAX;
+        let mut end = 0u32;
+        let mut s = 0usize;
+        while s < 7 {
+            let n = counts[s];
+            if n > 0 && (slot_mask & (1u8 << s)) != 0 {
+                if start == u32::MAX {
+                    start = first;
+                }
+                end = first + n;
+            }
+            first += n;
+            s += 1;
+        }
+        let len = if start != u32::MAX {
+            items[0] = (start, end - start);
+            1
+        } else {
+            0
+        };
+        return Runs { items, idx: 0, len };
+    }
+    let mut len = 0u8;
+    let mut slot = 0usize;
     let mut first = 0u32;
-    std::iter::from_fn(move || {
-        // Skip what is not drawn.
-        while slot < 7 && !drawn(slot) {
+    while slot < 7 {
+        // Skip leading hidden or empty slots.
+        while slot < 7 && (counts[slot] == 0 || (slot_mask & (1u8 << slot)) == 0) {
             first += counts[slot];
             slot += 1;
         }
         if slot == 7 {
-            return None;
+            break;
         }
         let start = first;
         let mut end = first;
         while slot < 7 {
-            if drawn(slot) {
-                first += counts[slot];
+            let n = counts[slot];
+            if n > 0 && (slot_mask & (1u8 << slot)) != 0 {
+                first += n;
                 end = first;
                 slot += 1;
                 continue;
             }
             // Hidden quads up to the next drawn group: drawn through if few.
             let mut next = slot;
-            let mut hidden = 0;
-            while next < 7 && !drawn(next) {
+            let mut hidden = 0u32;
+            while next < 7 && (counts[next] == 0 || (slot_mask & (1u8 << next)) == 0) {
                 hidden += counts[next];
                 next += 1;
             }
-            if hidden > drawn_through {
+            if hidden > drawn_through || next == 7 {
+                // Skip past trailing hidden slots when `next == 7` or break for a new run.
+                if next == 7 {
+                    slot = 7;
+                }
                 break;
             }
             first += hidden;
             slot = next;
         }
-        Some((start, end - start))
-    })
+        items[usize::from(len)] = (start, end - start);
+        len += 1;
+    }
+    Runs { items, idx: 0, len }
 }
 
 #[cfg(test)]

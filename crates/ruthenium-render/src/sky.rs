@@ -46,25 +46,6 @@ pub const SKY_VERTEX: VertexInput = VertexInput {
     instance_attributes: &[],
 };
 
-/// The layout `sky_flat.vert` reads: position and colour from the same 24-byte vertex
-/// stride, skipping the unused UV bytes.
-pub const SKY_FLAT_VERTEX: VertexInput = VertexInput {
-    stride: SKY_VERTEX_BYTES as u32,
-    attributes: &[
-        VertexAttribute {
-            offset: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
-        },
-        VertexAttribute {
-            offset: 20,
-            format: vk::Format::R8G8B8A8_UNORM,
-        },
-    ],
-    per_instance: false,
-    instance_stride: 0,
-    instance_attributes: &[],
-};
-
 /// `sky.frag`'s kinds of draw.
 pub(crate) const FOGGED: u32 = 0;
 pub(crate) const COLOURED: u32 = 1;
@@ -74,6 +55,10 @@ const TEXTURED: u32 = 2;
 /// is (`SkyRenderer.buildSkyDisc`).
 const DOME_RADIUS: f32 = 512.0;
 const DOME_HEIGHT: f32 = 16.0;
+/// Pre-built clamped dome radii used in `SkyOrder::Late` (`behind = true`) when opaque
+/// fog (`fog.a >= 1.0`) reaches `t = 1.0` well inside `DOME_RADIUS`, skipping the outer
+/// horizon skirt whose fragments would write `fog.rgb == clear_colour`.
+const DOME_CLAMP_RADII: [f32; 7] = [64.0, 128.0, 160.0, 192.0, 256.0, 320.0, 384.0];
 /// How far the dark half below the horizon is raised.
 const DARK_RAISE: f32 = 12.0;
 /// The distance of the sun, the moon and the stars, and half the widths of the first
@@ -290,17 +275,21 @@ fn quad(out: &mut Vec<u8>, corners: [([f32; 3], [f32; 2]); 4], colour: [u8; 4]) 
 }
 
 /// The dome over the camera (`up`) or the disc under it: a middle and eight corners
-/// on a circle, all at one height. The lower one goes round the other way, to face
-/// the camera as well.
-fn dome(out: &mut Vec<u8>, up: bool) {
+/// on a circle of `radius`, all at one height. The lower one goes round the other way, to
+/// face the camera as well.
+fn dome_with_radius(out: &mut Vec<u8>, up: bool, radius: f32) {
     let y = if up { DOME_HEIGHT } else { -DOME_HEIGHT };
-    let side = if up { DOME_RADIUS } else { -DOME_RADIUS };
+    let side = if up { radius } else { -radius };
     let mut corners = vec![([0.0, y, 0.0], WHITE)];
     for degrees in (-180..=180).step_by(45) {
         let a = f64::from(degrees as f32 * 0.017_453_292);
-        corners.push(([side * mth::cos(a), y, DOME_RADIUS * mth::sin(a)], WHITE));
+        corners.push(([side * mth::cos(a), y, radius * mth::sin(a)], WHITE));
     }
     fan(out, &corners);
+}
+
+fn dome(out: &mut Vec<u8>, up: bool) {
+    dome_with_radius(out, up, DOME_RADIUS);
 }
 
 /// The glow of a sunrise: a cone from an opaque middle 100 blocks out to a transparent
@@ -440,6 +429,7 @@ struct Pieces {
     moon: Piece,
     stars: Piece,
     end: Piece,
+    dome_clamps: [Piece; DOME_CLAMP_RADII.len()],
 }
 
 /// Every mesh of the sky, packed, and where each is.
@@ -457,8 +447,43 @@ fn meshes() -> (Vec<u8>, Pieces) {
             }
         }),
         end: piece(&mut out, end_box),
+        dome_clamps: DOME_CLAMP_RADII.map(|r| piece(&mut out, |o| dome_with_radius(o, true, r))),
     };
     (out, pieces)
+}
+
+/// How `pieces.dome` can be clamped in `SkyOrder::Late` when opaque fog (`fog.a >= 1.0`)
+/// saturates to `clear_colour` before `DOME_RADIUS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DomeClamp {
+    /// Every fragment of the dome saturates to `fog.rgb == clear_colour`: skip drawing.
+    Skip,
+    /// Draw a smaller pre-built dome scaled in XZ so `length(a_position) * fog_scale`
+    /// reproduces the full dome's affine `t(r)` gradient bit-identically up to `t >= 1.0`.
+    Clamped(Piece, Matrix),
+    /// Draw the full 512-block dome unchanged.
+    Full,
+}
+
+fn clamped_dome(pieces: &Pieces, fog: [f32; 4], fog_end: f32, behind: bool) -> DomeClamp {
+    if !behind || fog[3] < 1.0 || !fog_end.is_finite() {
+        return DomeClamp::Full;
+    }
+    if fog_end <= DOME_HEIGHT {
+        return DomeClamp::Skip;
+    }
+    // Smallest pre-built dome whose rim length strictly exceeds `fog_end` (with a 0.25-block
+    // FP safety margin so `clamp(t_rim, 0, 1) == 1.0` strictly at the clipped rim).
+    let l_full = DOME_RADIUS.hypot(DOME_HEIGHT);
+    for (idx, &rk) in DOME_CLAMP_RADII.iter().enumerate() {
+        let lk = rk.hypot(DOME_HEIGHT);
+        if lk >= fog_end + 0.25 {
+            let r_screen = DOME_RADIUS * (lk - DOME_HEIGHT) / (l_full - DOME_HEIGHT);
+            let xz_scale = r_screen / rk;
+            return DomeClamp::Clamped(pieces.dome_clamps[idx], scaled([xz_scale, 1.0, xz_scale]));
+        }
+    }
+    DomeClamp::Full
 }
 
 /// One draw of the sky, before it is recorded.
@@ -617,6 +642,7 @@ pub(crate) struct SkyRenderer {
     end_sky: Option<TextureId>,
     end_flash: Option<TextureId>,
     draws: Vec<Draw>,
+    last_plan: Option<(Sky, Pictures)>,
 }
 
 /// Bytes of the sky's push constants: `mat4 transform` followed by `enabled`, `kind`,
@@ -768,6 +794,7 @@ impl SkyRenderer {
             end_sky,
             end_flash,
             draws: Vec::new(),
+            last_plan: None,
         })
     }
 
@@ -787,6 +814,7 @@ impl SkyRenderer {
             end_sky: self.end_sky,
             end_flash: self.end_flash,
         } = pictures;
+        self.last_plan = None;
     }
 
     /// Stages the meshes, until that has worked once: before the frame's
@@ -842,7 +870,10 @@ impl SkyRenderer {
             end_sky: usable(self.end_sky),
             end_flash: usable(self.end_flash),
         };
-        plan(sky, &self.pieces, &pictures, &mut self.draws);
+        if self.last_plan != Some((*sky, pictures)) {
+            plan(sky, &self.pieces, &pictures, &mut self.draws);
+            self.last_plan = Some((*sky, pictures));
+        }
         if self.draws.is_empty() {
             return;
         }
@@ -903,8 +934,24 @@ impl SkyRenderer {
         unsafe {
             pass.bind_vertex_buffer(range.buffer, range.offset);
             for d in &self.draws {
-                let transform = after(&view.view_projection, &d.model);
-                if (d.piece == self.pieces.sun || d.piece == self.pieces.moon)
+                let mut piece = d.piece;
+                let mut model = d.model;
+                if piece == self.pieces.dome {
+                    match clamped_dome(&self.pieces, fog, fog_end, behind) {
+                        DomeClamp::Skip => continue,
+                        DomeClamp::Clamped(p, m) => {
+                            piece = p;
+                            model = if model == IDENTITY {
+                                m
+                            } else {
+                                after(&model, &m)
+                            };
+                        }
+                        DomeClamp::Full => {}
+                    }
+                }
+                let transform = after(&view.view_projection, &model);
+                if (piece == self.pieces.sun || piece == self.pieces.moon)
                     && !quad_visible(&transform)
                 {
                     continue;
@@ -912,8 +959,8 @@ impl SkyRenderer {
                 pass.draw_vertices(
                     pipelines[d.blend].index(),
                     &sky_push_of(&transform, d, fog, fog_end),
-                    d.piece.first,
-                    d.piece.count,
+                    piece.first,
+                    piece.count,
                 );
             }
         }
@@ -1039,6 +1086,10 @@ mod tests {
         for (piece, count) in counts {
             assert_eq!((piece.first, piece.count), (next, count));
             next += count;
+        }
+        for piece in pieces.dome_clamps {
+            assert_eq!((piece.first, piece.count), (next, 8 * 3));
+            next += 8 * 3;
         }
         assert_eq!(next as usize * SKY_VERTEX_BYTES, bytes.len());
         // The dome: its middle 16 blocks up, its rim 512 out, eight slices that meet
@@ -1405,5 +1456,56 @@ mod tests {
         );
         assert_eq!(float(112), 192.0);
         assert_eq!(float(116), 1.0 / 192.0);
+    }
+
+    #[test]
+    fn clamped_dome_matches_full_dome_fog_gradient_exactly() {
+        let (bytes, pieces) = meshes();
+        let opaque_fog = [0.7, 0.8, 1.0, 1.0];
+        // Not behind or translucent fog: never clamped.
+        assert_eq!(
+            clamped_dome(&pieces, opaque_fog, 192.0, false),
+            DomeClamp::Full
+        );
+        assert_eq!(
+            clamped_dome(&pieces, [0.7, 0.8, 1.0, 0.5], 192.0, true),
+            DomeClamp::Full
+        );
+        // Fog saturates even at the zenith: dome skipped completely.
+        assert_eq!(
+            clamped_dome(&pieces, opaque_fog, 16.0, true),
+            DomeClamp::Skip
+        );
+        assert_eq!(
+            clamped_dome(&pieces, opaque_fog, 0.0, true),
+            DomeClamp::Skip
+        );
+        // Typical view distances: clamped dome reproduces full dome's affine t(r) exactly.
+        let l_full = DOME_RADIUS.hypot(DOME_HEIGHT);
+        for fog_end in [128.0_f32, 192.0, 256.0, 384.0] {
+            let DomeClamp::Clamped(piece, model) = clamped_dome(&pieces, opaque_fog, fog_end, true)
+            else {
+                panic!("expected clamped dome for fog_end={fog_end}");
+            };
+            let v = vertices(&bytes, piece);
+            let rim_pos = v[1].0;
+            let rim_len = rim_pos[0]
+                .hypot(rim_pos[2])
+                .hypot(rim_pos[1]);
+            assert!(rim_len / fog_end >= 1.0, "rim must saturate fog");
+            let screen_rim = apply(&model, rim_pos);
+            let r_screen = screen_rim[0].hypot(screen_rim[2]);
+            assert!(r_screen < DOME_RADIUS);
+            for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+                let r = r_screen * frac;
+                let t_clamped = (DOME_HEIGHT + frac * (rim_len - DOME_HEIGHT)) / fog_end;
+                let t_full =
+                    (DOME_HEIGHT + (r / DOME_RADIUS) * (l_full - DOME_HEIGHT)) / fog_end;
+                assert!(
+                    (t_clamped - t_full).abs() < 1e-6,
+                    "fog_end={fog_end} r={r}: clamped={t_clamped} vs full={t_full}"
+                );
+            }
+        }
     }
 }

@@ -142,27 +142,39 @@ fn with_shadows(text: &[TextQuad]) -> Vec<TextQuad> {
     shadows.chain(glyphs).collect()
 }
 
+/// Shared 3×3 camera-facing billboard basis and base Y offset for all nametags in a frame
+/// (avoids recomputing 9 multiplies + `raise` 400× per frame in `gather_players`).
+#[inline]
+pub(crate) fn basis([forward, right, up]: [[f32; 3]; 3], scale: f32) -> ([[f32; 3]; 3], f32) {
+    let unit = SCALE * scale;
+    let base_y = ABOVE + 9.0 * SCALE * (scale - 1.0);
+    let rows = std::array::from_fn(|i| [right[i] * unit, -up[i] * unit, -forward[i] * unit]);
+    (rows, base_y)
+}
+
+/// Builds a nametag's `Affine` from a precomputed frame `basis` and per-tag world `origin`.
+#[inline]
+pub(crate) fn affine_from_basis(basis: &[[f32; 3]; 3], origin: [f32; 3]) -> Affine {
+    Affine([
+        [basis[0][0], basis[0][1], basis[0][2], origin[0]],
+        [basis[1][0], basis[1][1], basis[1][2], origin[1]],
+        [basis[2][0], basis[2][1], basis[2][2], origin[2]],
+    ])
+}
+
 /// From a name's own space (y runs down) to blocks from the camera: over `top`, the top
 /// of its entity, `lift` blocks higher, facing a camera that looks along `forward` and
 /// has `right` and `up` as its other axes; `scale` times the game's size, the foot of
 /// its line where the game's is (a larger name grows upwards, away from the head).
+#[cfg(test)]
 pub(crate) fn transform(
     top: [f32; 3],
     lift: f32,
-    [forward, right, up]: [[f32; 3]; 3],
+    axes: [[f32; 3]; 3],
     scale: f32,
 ) -> Affine {
-    let unit = SCALE * scale;
-    let raise = 9.0 * SCALE * (scale - 1.0);
-    Affine(std::array::from_fn(|i| {
-        let at = top[i]
-            + if i == 1 {
-                ABOVE + lift * scale + raise
-            } else {
-                0.0
-            };
-        [right[i] * unit, -up[i] * unit, -forward[i] * unit, at]
-    }))
+    let (rows, base_y) = basis(axes, scale);
+    affine_from_basis(&rows, [top[0], top[1] + base_y + lift * scale, top[2]])
 }
 
 #[cfg(test)]
