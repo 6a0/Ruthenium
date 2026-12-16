@@ -43,6 +43,12 @@ const float FADE_FREE = 16.0;
 #ifdef TERRAIN_MERGED
 // Packed even sprite origin in atlas texels: low 11 bits = sx/2, bits 11..22 = sy/2.
 layout(location = 2) flat out uint v_sprite;
+#ifndef TERRAIN_PLAIN
+// A merged quad is up to 16 blocks long: the fog at its corners says little of the fog in
+// its middle, so the place is passed on (x and y in v_uv_fog's z and w, z here) and the
+// fog is worked out for each fragment.
+layout(location = 3) out float v_position_z;
+#endif
 #endif
 
 // Specialized per GPU at pipeline creation: 1 on discrete GPUs (L1 FrameWords LUT),
@@ -65,6 +71,9 @@ void main() {
 #endif
 #ifdef TERRAIN_MERGED
         v_sprite = 0u;
+#ifndef TERRAIN_PLAIN
+        v_position_z = 0.0;
+#endif
 #endif
         return;
     }
@@ -136,9 +145,15 @@ void main() {
     float fade = (vis >= 1.0)
         ? 1.0
         : mix(1.0, vis, clamp((spherical - FADE_FREE) * (1.0 / FADE_FREE), 0.0, 1.0));
+#ifdef TERRAIN_MERGED
+    v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
+    v_uv_fog = vec4(uv, position.xy);
+    v_position_z = position.z;
+#else
     float env_fog = spherical * pc.fog_environmental.x + pc.fog_environmental.y;
     float rd_fog = cylindrical * pc.fog_render_distance.x + pc.fog_render_distance.y;
     v_color_fade = vec4(lit.rgb, fade + 2.0 * (255.0 - round(lit.a * 255.0)));
     v_uv_fog = vec4(uv, env_fog, rd_fog);
+#endif
 #endif
 }

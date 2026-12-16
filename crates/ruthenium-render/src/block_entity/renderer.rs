@@ -286,7 +286,9 @@ impl Default for GlintOptions {
 const KEPT_TRIMS: usize = super::trims::KEPT_TRIMS;
 /// Bytes of the one page the items' models are copied into as they are first held.
 const ITEM_PAGE: u64 = 1 << 20;
-const ITEM_BUDGET: u64 = 4 << 20;
+/// The items' models at most: all of vanilla's are about 9.4 MiB. Pages are added only as
+/// items are first shown.
+const ITEM_BUDGET: u64 = 16 << 20;
 /// The picture of a trident's own model, below `textures/entity`.
 const TRIDENT: &str = "trident/trident";
 /// Model layers and textures for the remaining special item renderers.
@@ -2729,6 +2731,10 @@ struct CachedSection {
     terrain_stamp: u64,
     christmas: bool,
     incomplete: bool,
+    /// The section's block entities it was made from. They come with the section's mesh,
+    /// frames after the column they are of: one made from the new column and the old
+    /// mesh's list lacks what was just placed.
+    list: Box<SectionEntities>,
     /// `Some(skins_rev)` if any owned player skull was baked into `static_blocks`.
     skins_rev: Option<u64>,
     static_parts: Vec<CachedStaticPart>,
@@ -2738,6 +2744,17 @@ struct CachedSection {
     signs: Vec<CachedSign>,
     enchants: Vec<CachedEnchant>,
     player_skulls: Vec<CachedPlayerSkull>,
+}
+
+impl CachedSection {
+    /// Whether it was made from this column and this list of its block entities.
+    fn made_from(
+        &self,
+        column: &Arc<ruthenium_sim::world::Column>,
+        list: &SectionEntities,
+    ) -> bool {
+        std::ptr::eq(self.column.as_ptr(), Arc::as_ptr(column)) && *self.list == *list
+    }
 }
 
 /// Per-entity cached player appearance, worn armour layers, static non-arm limbs, and
@@ -3210,6 +3227,8 @@ struct CachedHeldHand {
     glint_active: bool,
     glint_item_ready: bool,
     assets_rev: u64,
+    /// `Some(skins_rev)` only when the item is a head with a profile.
+    skins_rev: Option<u64>,
     atlases: (Option<TextureId>, Option<TextureId>),
     /// `Some(local_time)` only when the item definition references `local_time`.
     local_time: Option<Option<LocalTime>>,
@@ -3634,6 +3653,8 @@ struct CachedArmourStand {
     show_arms: bool,
     no_base_plate: bool,
     worn: [WornSlotKey; 4],
+    /// What is on its head in full: a head's profile and an item's model show there.
+    head: HeldSlotKey,
     held: [HeldSlotKey; 2],
     assets_rev: u64,
     trims_rev: u64,
@@ -3844,6 +3865,9 @@ pub(crate) struct BlockEntityRenderer {
     /// Mob pictures kept CPU-side until a mob using them is gathered (tests/specials).
     pub(super) mob_textures_waiting: HashMap<String, SkyImage>,
     pub(super) mob_textures_wanted: std::cell::RefCell<Vec<String>>,
+    /// Counts what was gathered without something still on its way
+    /// ([`Self::note_unsettled`]).
+    pub(super) unsettled: std::cell::Cell<u64>,
     pub(super) mob_textures_missing: std::collections::HashSet<String>,
     pub(super) resources: Option<Arc<ruthenium_assets::Resources>>,
     villager_hats: HashMap<String, VillagerHat>,
@@ -4518,6 +4542,7 @@ impl BlockEntityRenderer {
             textures: ids,
             mob_textures_waiting,
             mob_textures_wanted: std::cell::RefCell::new(Vec::new()),
+            unsettled: std::cell::Cell::new(0),
             mob_textures_missing: std::collections::HashSet::new(),
             resources: assets.resources,
             villager_hats: assets.villager_hats.into_iter().collect(),
@@ -5068,7 +5093,15 @@ impl BlockEntityRenderer {
             // page share one vertex-buffer bind at offset 0 via `vertex_offset`.
             let placed = match self.item_ranges.get(&mesh) {
                 Some(ItemRange::Placed(handle)) => Some(*handle),
-                _ => self.item_pool.alloc(bytes.len() as u64 + 16, 8).ok(),
+                _ => match self.item_pool.alloc(bytes.len() as u64 + 16, 8) {
+                    Ok(handle) => Some(handle),
+                    // A page is on its way: a later frame tries again.
+                    Err(ruthenium_gpu::PoolError::Growing) => {
+                        self.items_wanted.push(mesh);
+                        continue;
+                    }
+                    Err(_) => None,
+                },
             };
             let Some(handle) = placed else {
                 self.item_ranges.insert(mesh, ItemRange::Failed);
@@ -5532,7 +5565,6 @@ impl BlockEntityRenderer {
         textures: &TextureTable,
     ) -> Arc<CachedSection> {
         let epoch = terrain.epoch();
-        let col_ptr = Arc::as_ptr(column);
         let stamp = terrain.stamp();
         let christmas = self.christmas;
         let skins_under_cap = self.skins.is_under_cap();
@@ -5540,7 +5572,7 @@ impl BlockEntityRenderer {
         if let Some(c) = self.section_cache.get(&key)
             && !c.incomplete
             && c.epoch == epoch
-            && std::ptr::eq(c.column.as_ptr(), col_ptr)
+            && c.made_from(column, list)
             && (!c.cross_chunk || c.terrain_stamp == stamp)
             && c.christmas == christmas
             && c.skins_rev
@@ -5822,6 +5854,7 @@ impl BlockEntityRenderer {
             terrain_stamp: stamp,
             christmas,
             incomplete,
+            list: list.into(),
             skins_rev: has_baked_player_skull.then_some(skins_rev),
             static_parts,
             static_blocks,
@@ -6360,6 +6393,7 @@ impl BlockEntityRenderer {
                                     && ch.glint_active == glint_active
                                     && ch.glint_item_ready == glint_item_ready
                                     && ch.assets_rev == held_assets_rev
+                                    && ch.skins_rev.is_none_or(|rev| rev == skins_rev)
                                     && ch.atlases == atlas_pair
                                     && ch.local_time.is_none_or(|lt| lt == self.local_time)
                                     && ch.slot.matches(stack)
@@ -7188,9 +7222,9 @@ impl BlockEntityRenderer {
                 let Some((look, settled)) = self.skins.look_cacheable(&r.skin, textures) else {
                     continue;
                 };
-                if settled {
-                    entry.skin = Some((Arc::clone(&r.skin), skins_rev, look));
-                }
+                // (Not the last one's while this one is on its way: the plan of players
+                // would go by its cape and layers.)
+                entry.skin = settled.then(|| (Arc::clone(&r.skin), skins_rev, look));
                 look
             };
             let cached_name_slot = entry
@@ -7419,6 +7453,7 @@ impl BlockEntityRenderer {
                                         && ch.glint_active == glint_active
                                         && ch.glint_item_ready == glint_item_ready
                                         && ch.assets_rev == held_assets_rev
+                                        && ch.skins_rev.is_none_or(|rev| rev == skins_rev)
                                         && ch.atlases == atlas_pair
                                         && ch
                                             .local_time
@@ -9024,6 +9059,7 @@ impl BlockEntityRenderer {
         let start_inst = self.instances.len();
         let start_sorted = self.sorted.len();
         let start_items_wanted = self.items_wanted.len();
+        let start_unsettled = self.unsettled.get();
         let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
         let prev_anim = self.active_block_animated;
         self.active_block_animated = 0;
@@ -9031,6 +9067,7 @@ impl BlockEntityRenderer {
         let block_animated = self.active_block_animated;
         self.active_block_animated |= prev_anim;
         let settled = self.items_wanted.len() == start_items_wanted
+            && self.unsettled.get() == start_unsettled
             && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
         self.sorted.truncate(start_sorted);
         let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
@@ -9080,6 +9117,7 @@ impl BlockEntityRenderer {
             glint_active,
             glint_item_ready,
             assets_rev,
+            skins_rev: stack.c.profile.is_some().then(|| self.skins.revision()),
             atlases: (atlases.blocks, atlases.items),
             local_time: uses_time.then_some(self.local_time),
             block_animated,
@@ -10645,9 +10683,12 @@ impl BlockEntityRenderer {
             } else {
                 None
             };
+            let mut on_its_way = false;
             if let Some(texture) = fast_tex {
                 if textures.is_ready(texture) {
                     push_drawn((texture, WHITE));
+                } else {
+                    on_its_way = true;
                 }
             } else {
                 if !self.trim_keys.contains_key(&at) {
@@ -10672,7 +10713,12 @@ impl BlockEntityRenderer {
                 {
                     entry.3 = Some(texture);
                     push_drawn((texture, WHITE));
+                } else {
+                    on_its_way = entry.2.is_some();
                 }
+            }
+            if on_its_way {
+                self.unsettled.set(self.unsettled.get().wrapping_add(1));
             }
         }
         if stack_len == 0 && overflow_drawn.is_none() {
@@ -10761,7 +10807,7 @@ impl BlockEntityRenderer {
                 && let Some(profile) = &stack.c.profile
             {
                 let source = Arc::new(SkinSource::Profile((**profile).clone()));
-                let Some(look) = self.skins.look(&source, textures) else {
+                let Some(look) = self.item_head_look(&source, textures) else {
                     return;
                 };
                 (skin_layer(&look), look.body, false)
@@ -10916,7 +10962,7 @@ impl BlockEntityRenderer {
             };
             for p in &self.parts {
                 self.instances.push(Instance {
-                    batch: (CUTOUT_FACES, 0, p.first_quad),
+                    batch: (CUTOUT_FACES, n as u32, p.first_quad),
                     quads: p.quads,
                     transform: at.then_inner(p.transform),
                     light: light | LIGHT_NEARER,
@@ -11135,10 +11181,15 @@ impl BlockEntityRenderer {
         }
         match self.item_ranges.get(&mesh) {
             Some(ItemRange::Ready { .. }) => {}
-            Some(_) => return,
+            Some(ItemRange::Failed) => return,
+            Some(_) => {
+                self.note_unsettled();
+                return;
+            }
             None => {
                 self.item_ranges.insert(mesh, ItemRange::Wanted);
                 self.items_wanted.push(mesh);
+                self.note_unsettled();
                 return;
             }
         }
@@ -11272,7 +11323,7 @@ impl BlockEntityRenderer {
             Special::PlayerHead => {
                 let (layer, t) = if let Some(profile) = &c.profile {
                     let source = Arc::new(SkinSource::Profile((**profile).clone()));
-                    let Some(look) = self.skins.look(&source, textures) else {
+                    let Some(look) = self.item_head_look(&source, textures) else {
                         return;
                     };
                     (skin_layer(&look), look.body)
@@ -11509,6 +11560,20 @@ impl BlockEntityRenderer {
         }
     }
 
+    /// The look of a head that is an item; one whose skin is still on its way is noted
+    /// ([`Self::note_unsettled`]), so that its default is not kept for good.
+    fn item_head_look(
+        &mut self,
+        source: &Arc<SkinSource>,
+        textures: &TextureTable,
+    ) -> Option<super::skins::Look> {
+        let look = self.skins.look_cacheable(source, textures);
+        if !look.as_ref().is_some_and(|(_, settled)| *settled) {
+            self.note_unsettled();
+        }
+        look.map(|(look, _)| look)
+    }
+
     /// Adds a shield or a trident where `placed` puts it, from the game's own model of
     /// it (`ShieldSpecialRenderer`, `TridentSpecialRenderer`).
     fn add_shield_or_trident(
@@ -11599,21 +11664,14 @@ impl BlockEntityRenderer {
         if count > 1 {
             // Vanilla's `ShieldSpecialRenderer` draws banner ground/patterns only on
             // `model.plate()`, never on `handle` (whose UV has alpha = 0 in pattern textures).
-            let mut plate_parts = Vec::new();
+            // (Leaving out all but the plate would leave out the root that carries it.)
+            self.parts.clear();
             self.models
-                .draw_by(Model::Shield, &mut plate_parts, |name, _| name == "plate");
-            let pattern_parts = if plate_parts.is_empty() {
-                if self.parts.is_empty() {
-                    self.models.draw(model, Pose::Rest, &mut self.parts);
-                }
-                self.parts.as_slice()
-            } else {
-                plate_parts.as_slice()
-            };
+                .draw_by(Model::Shield, &mut self.parts, |name, _| name != "handle");
             for (pat_idx, (layer, texture, colour, glint)) in
                 drawn.into_iter().take(count).skip(1).enumerate()
             {
-                for p in pattern_parts {
+                for p in &self.parts {
                     self.instances.push(Instance {
                         batch: (layer, pat_idx as u32, p.first_quad),
                         quads: p.quads,
@@ -11984,6 +12042,13 @@ impl BlockEntityRenderer {
         true
     }
 
+    /// Changes whenever something is gathered without a model, texture or skin that is
+    /// still on its way: what was gathered meanwhile is not to be kept for later frames.
+    #[inline]
+    pub fn unsettled(&self) -> u64 {
+        self.unsettled.get()
+    }
+
     /// Whether glint rendering is currently visible (strength > 0).
     #[inline]
     pub fn glint_visible(&self) -> bool {
@@ -12049,10 +12114,14 @@ impl BlockEntityRenderer {
         let mut gathered = std::mem::take(&mut self.instances);
         let anim_before = self.active_block_animated;
         self.active_block_animated = 0;
+        let unsettled_before = self.unsettled.get();
         let side_lit = self.add_held_at(stack, at, how, light, atlases, textures);
         let touched_animated = self.active_block_animated != 0;
         self.active_block_animated |= anim_before;
-        let result = if let Some(side_lit) = side_lit
+        let result = if self.unsettled.get() != unsettled_before {
+            // (A shield without its patterns yet, a head without its skin.)
+            AtlasItemResult::Pending
+        } else if let Some(side_lit) = side_lit
             && !self.instances.is_empty()
         {
             let static_opaque = !touched_animated
@@ -17320,6 +17389,79 @@ mod tests {
         order(&mut sorted, &mut instances);
         let places: Vec<u32> = instances.iter().map(|i| i.batch.1).collect();
         assert_eq!(places, [2, 3, 0, 1, 4, 5]);
+    }
+
+    /// A picture over a mob's own on the same faces (an undyed layer over a glinting one)
+    /// is drawn after it only by its place: else whatever the draws are grouped by decides.
+    #[test]
+    fn an_overlay_is_drawn_after_what_it_lies_on_by_its_place() {
+        let part = |place: u32, glint: Glint| Instance {
+            batch: (CUTOUT_FACES, place, 12),
+            quads: 6,
+            transform: Affine::IDENTITY,
+            light: 0,
+            colour: WHITE,
+            texture: TextureId::MISSING,
+            hurt: false,
+            glint,
+            source: 0,
+        };
+        let overlay_last = |place: u32| {
+            let instances = [part(0, Glint::Armour), part(place, Glint::None)];
+            let mut work = DrawOrder::default();
+            draw_order(&instances, &mut work, true);
+            let at = |n: usize| work.next[work.of[n] as usize];
+            at(0) < at(1)
+        };
+        assert!(overlay_last(1));
+        assert!(!overlay_last(0));
+    }
+
+    /// Two heads of one item with other data are two items on an armour stand's head.
+    #[test]
+    fn a_stands_head_is_told_apart_by_all_its_data() {
+        let head = |count: i32| Stack {
+            item: 5,
+            count,
+            ..Stack::default()
+        };
+        let key = HeldSlotKey::from_stack(&head(1));
+        assert!(key.matches(&head(1)));
+        assert!(!key.matches(&head(2)));
+        let mut other = head(1);
+        Arc::make_mut(&mut other.patch).removed.push(3);
+        assert!(!key.matches(&other));
+        assert!(WornSlotKey::from_stack(&head(1)).matches(&other));
+    }
+
+    /// What is kept of a section's block entities is not taken for those of a new list:
+    /// the list comes with the section's mesh, frames after the column.
+    #[test]
+    fn a_sections_block_entities_are_made_again_for_another_list() {
+        let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
+        world.publish();
+        let column = world.level.column(0, 0).unwrap().clone();
+        let made = |list: &SectionEntities| CachedSection {
+            epoch: 1,
+            column: Arc::downgrade(&column),
+            cross_chunk: false,
+            terrain_stamp: 0,
+            christmas: false,
+            incomplete: false,
+            list: list.into(),
+            skins_rev: None,
+            static_parts: Vec::new(),
+            static_blocks: Vec::new(),
+            banners: Vec::new(),
+            banner_patterns: Vec::new(),
+            signs: Vec::new(),
+            enchants: Vec::new(),
+            player_skulls: Vec::new(),
+        };
+        let (before, after) = ([([1, 2, 3], 7)], [([1, 2, 3], 7), ([4, 2, 3], 7)]);
+        assert!(made(&before).made_from(&column, &before));
+        assert!(!made(&before).made_from(&column, &after));
+        assert!(!made(&before).made_from(&Arc::new((*column).clone()), &before));
     }
 
     #[test]

@@ -695,6 +695,8 @@ impl Atmosphere {
             self.epoch = frame.epoch;
             self.probe.reset();
             self.tick = None;
+            // (Nothing eases by the time since another level's last frame.)
+            self.last_frame = None;
             self.rain_fog = 0.0;
             self.flicker = 0.0;
         }
@@ -843,7 +845,8 @@ impl Atmosphere {
             });
             let target = rain_fog_target(rain, sky_light, precipitation);
             let ticks = elapsed * 1000.0 / frame.ms_per_tick.max(1.0);
-            self.rain_fog += (target - self.rain_fog) * ticks * 0.2;
+            // (At most all the way: after a long gap between frames the step would overshoot.)
+            self.rain_fog += (target - self.rain_fog) * (ticks * 0.2).min(1.0);
         }
         let sun_angle = float(read(Attribute::SunAngle));
         let sky_colour = rgb(read(Attribute::SkyColor));
@@ -1358,6 +1361,53 @@ mod tests {
             look(Medium::Water, 0.0, set).0.fog.environmental[1]
         };
         assert_eq!((reach(1.0), reach(0.0)), (96.0, 24.0));
+    }
+
+    /// However long no world was drawn (the menus, a proxy's configuration), the rain
+    /// draws the fog in no further than it goes, and another level starts without any.
+    #[test]
+    fn the_rains_fog_does_not_overshoot_after_a_gap() {
+        let mut world = crate::terrain::testing::World::new(&[(0, 0)]);
+        world.publish();
+        let mut frame = Frame::new(
+            Instant::now(),
+            Arc::new(Environment {
+                skybox: "minecraft:overworld".into(),
+                has_skylight: true,
+                ..Environment::default()
+            }),
+            Arc::from("minecraft:overworld"),
+        );
+        frame.rain = 1.0;
+        frame.player.position = [8.5, 4.0, 8.5];
+        let camera = CameraPose {
+            position: [8.5, 5.62, 8.5],
+            y_rot: 64.0,
+            x_rot: 0.0,
+            fov: 70.0,
+        };
+        let mut air = Atmosphere::new();
+        let start = Instant::now();
+        let mut step = |frame: &Frame, seconds: u64| {
+            let at = start + std::time::Duration::from_secs(seconds);
+            let options = AtmosphereOptions::default();
+            air.update(
+                frame,
+                1.0,
+                &camera,
+                Medium::Air,
+                &world.scene,
+                12,
+                at,
+                &options,
+            );
+            air.rain_fog
+        };
+        step(&frame, 0);
+        let fog = step(&frame, 60);
+        assert!(fog > 0.0 && fog <= 1.0, "{fog}");
+        frame.epoch += 1;
+        assert_eq!(step(&frame, 120), 0.0);
     }
 
     #[test]

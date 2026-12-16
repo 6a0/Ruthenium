@@ -300,7 +300,17 @@ mod tests {
             } else if vertex.name == shaders::TERRAIN_PLAIN_MERGED_VERT.name {
                 assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(2)), (2, &Type::Uint)]);
             } else if vertex.name == shaders::TERRAIN_MERGED_VERT.name {
-                assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4)), (2, &Type::Uint)]);
+                // (A merged quad's fog is worked out for each fragment, from its place: the
+                // place's z is a vector more, for water and the like alone.)
+                assert_eq!(
+                    outputs,
+                    vec![
+                        (0, &vec(4)),
+                        (1, &vec(4)),
+                        (2, &Type::Uint),
+                        (3, &Type::Float)
+                    ]
+                );
             } else {
                 assert_eq!(outputs, vec![(0, &vec(4)), (1, &vec(4))]);
             }

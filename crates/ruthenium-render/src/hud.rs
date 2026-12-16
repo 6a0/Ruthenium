@@ -348,6 +348,18 @@ pub struct HudStats {
 mod tests {
     use super::*;
 
+    /// Nothing laid out is left naming the menus' glyph texture, which may be gone by the
+    /// next frame that looks.
+    #[test]
+    fn a_cleared_space_layer_names_no_texture() {
+        let mut layer = SpaceLayer {
+            atlas: Some(TextureId::MISSING),
+            ..SpaceLayer::default()
+        };
+        layer.clear();
+        assert!(layer.atlas.is_none());
+    }
+
     const DAY: EyeLight = EyeLight {
         level: 15,
         ambient: 0.0,
@@ -874,6 +886,8 @@ impl SpaceLayer {
         self.glyphs.clear();
         self.top_shapes.clear();
         self.top_glyphs.clear();
+        // (The menus may destroy the texture once nothing is laid out from it.)
+        self.atlas = None;
     }
 }
 
@@ -2052,6 +2066,7 @@ impl Hud {
                 "minecraft:compass" | "minecraft:recovery_compass" | "minecraft:clock"
             )
         });
+        let unsettled = models.unsettled();
         for (i, layer) in layers.iter().enumerate() {
             let piece = &mut self.dialog_drawn[i];
             piece.under.clear();
@@ -2067,7 +2082,7 @@ impl Hud {
                     textures,
                 );
                 piece.items = models.take_gui_items();
-                if piece.items.is_empty() {
+                if piece.items.is_empty() || models.unsettled() != unsettled {
                     all_cacheable = false;
                 }
             } else {

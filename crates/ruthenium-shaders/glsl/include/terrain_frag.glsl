@@ -34,6 +34,9 @@ layout(location = 1) in vec4 v_uv_fog;
 #endif
 #ifdef TERRAIN_MERGED
 layout(location = 2) flat in uint v_sprite;
+#ifndef TERRAIN_PLAIN
+layout(location = 3) in float v_position_z;
+#endif
 #endif
 layout(location = 0) out vec4 o_color;
 
@@ -274,7 +277,19 @@ void main() {
     // The stronger of the place's fog and the fog at the edge of the view (affine fog
     // lines hoisted into terrain_vert), combined with section fade-in
     // (`mix(mix(fog, rgb, fade), fog, f) == mix(fog, rgb, fade * (1 - f))`).
+#ifdef TERRAIN_MERGED
+    // (As terrain_vert has them for what is not merged.)
+    vec3 position = vec3(v_uv_fog.zw, v_position_z);
+    float xz2 = dot(position.xz, position.xz);
+    float spherical = sqrt(xz2 + position.y * position.y);
+    float cylindrical = max(sqrt(xz2), abs(position.y));
+    float amount = clamp(
+        max(spherical * pc.fog_environmental.x + pc.fog_environmental.y,
+            cylindrical * pc.fog_render_distance.x + pc.fog_render_distance.y),
+        0.0, 1.0);
+#else
     float amount = clamp(max(v_uv_fog.z, v_uv_fog.w), 0.0, 1.0);
+#endif
     float keep = fade * (1.0 - amount * fog.a);
     vec4 color = vec4(
         mix(fog.rgb, texel.rgb * v_color_fade.rgb, keep),

@@ -141,8 +141,9 @@ impl View {
 
     /// The same, with what is seen moved by `bob` first, in the view's own space (x to the
     /// right, y up, ahead at negative z; three rows of four): how the view sways with
-    /// the player's steps and tilts when it is hurt. What the view sees ([`Self::sees`])
-    /// is judged without it, as vanilla's own frustum is.
+    /// the player's steps and tilts when it is hurt, and how nausea warps it. What the
+    /// view sees ([`Self::sees`]) is judged with it. (Vanilla's frustum leaves it out, but
+    /// is first moved back until the blocks around the camera fit, which hides that.)
     pub fn moved(pose: &CameraPose, aspect: f32, bob: &[[f32; 4]; 3]) -> View {
         let block = pose.position.map(|c| c.floor() as i32);
         let offset = std::array::from_fn(|i| -(pose.position[i] - f64::from(block[i])) as f32);
@@ -173,20 +174,17 @@ impl View {
         let linear: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| moved[r][c]));
         let centre = solve(linear, std::array::from_fn(|r| -moved[r][3])).unwrap_or([0.0; 3]);
         let eye = std::array::from_fn(|i| centre[i] - offset[i]);
-        let side = |sign: f32, axis: [f32; 3], scale: f32| {
-            [
-                forward[0] + sign * scale * axis[0],
-                forward[1] + sign * scale * axis[1],
-                forward[2] + sign * scale * axis[2],
-                0.0,
-            ]
-        };
+        // What is on the target: across and down it no further from its middle than the
+        // distance ahead, which is at least the near plane's.
+        let side = |r: usize, sign: f32| std::array::from_fn(|c| rows[3][c] + sign * rows[r][c]);
+        let mut near = rows[3];
+        near[3] -= NEAR_PLANE;
         let planes = [
-            side(1.0, right, gx),
-            side(-1.0, right, gx),
-            side(1.0, up, g),
-            side(-1.0, up, g),
-            [forward[0], forward[1], forward[2], -NEAR_PLANE],
+            side(0, 1.0),
+            side(0, -1.0),
+            side(1, -1.0),
+            side(1, 1.0),
+            near,
         ];
         View {
             block,
@@ -922,8 +920,38 @@ mod tests {
         );
         let right = rolled.project([-1.0, 0.0, 5.0]).unwrap();
         assert!(close(right[0], 0.0) && right[1] < 0.0);
-        // The frustum stays where it was.
-        assert_eq!(sunk.planes, plain.planes);
+    }
+
+    /// Whatever a tilted or warped view has on its target is seen by its frustum.
+    #[test]
+    fn the_frustum_moves_with_the_view() {
+        let p = pose(30.0, 10.0);
+        let (s, c) = 14.0_f32.to_radians().sin_cos();
+        let tilted = [[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        // Nausea at its worst: narrower across, wider down, and the other way round.
+        let warped =
+            |x: f32, y: f32| [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        for bob in [tilted, warped(0.6, 1.3), warped(1.3, 0.6)] {
+            let v = View::moved(&p, 1.5, &bob);
+            let (mut on, mut off) = (0, 0);
+            for i in 0..40_i32.pow(3) {
+                let at = [i % 40, i / 40 % 40, i / 1600].map(|k| (k - 20) as f32 + 0.5);
+                let around: [f32; 3] = std::array::from_fn(|a| at[a] - v.offset[a]);
+                let seen = v.sees(around.map(|k| k - 0.01), around.map(|k| k + 0.01));
+                match v.project(at) {
+                    Some([x, y, ..]) if x.abs() <= 1.0 && y.abs() <= 1.0 => {
+                        assert!(seen, "{at:?} is at {x}, {y}");
+                        on += 1;
+                    }
+                    Some([x, y, ..]) if x.abs() > 1.1 || y.abs() > 1.1 => {
+                        assert!(!seen, "{at:?} is at {x}, {y}");
+                        off += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(on > 500 && off > 500, "{on} {off}");
+        }
     }
 
     #[test]

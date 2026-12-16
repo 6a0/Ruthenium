@@ -80,6 +80,18 @@ const SORT_POOL_BUDGET: u64 = 16 << 20;
 /// shown in the statistics, and meshes are only left out at twice it.
 pub const POOL_ENVELOPE: u64 = 108 << 20;
 const POOL_BUDGET: u64 = 2 * POOL_ENVELOPE;
+/// How much more room than when it was refused there has to be before a mesh is tried again.
+const STARVED_ROOM: u64 = 1 << 20;
+
+/// Bytes of meshes out of the visibility graph's reach to let go of. They are kept for when
+/// the camera reaches them again, until the pool can have no further page and has less than
+/// one free (what is being let go of already counts as free).
+fn evict_bytes(pool: &PoolStats) -> u64 {
+    if pool.reserved_bytes + PAGE_BYTES <= POOL_BUDGET {
+        return 0;
+    }
+    PAGE_BYTES.saturating_sub(pool.free_bytes + pool.retiring_bytes)
+}
 /// The second staging buffer, which workers write meshes into (2 MiB covers observed
 /// ~1.8 MiB peaks while saving 2 MiB of host-visible staging on discrete GPUs).
 const WORKER_STAGING_BYTES: u64 = 2 << 20;
@@ -1657,6 +1669,9 @@ pub(crate) struct WorldRenderer {
     /// Entity hurt overlay tint written into the frame's WORLD record (packed ABGR).
     hurt_colour: u32,
     warned_dropped: bool,
+    /// The sections whose last mesh found no room, and the pool's free bytes then.
+    starved: Vec<SectionKey>,
+    starved_free: u64,
     warned_envelope: bool,
 }
 
@@ -2249,6 +2264,8 @@ impl WorldRenderer {
             visibility_invalidations: 0,
             hurt_colour: VANILLA_HURT_COLOUR,
             warned_dropped: false,
+            starved: Vec::new(),
+            starved_free: 0,
             warned_envelope: false,
         })
     }
@@ -2448,6 +2465,7 @@ impl WorldRenderer {
         self.has_drawn_terrain = false;
         self.initial_load_done = false;
         self.block_entities.clear();
+        self.starved.clear();
         self.block_entities_revision = u64::MAX;
         for p in self.pending.drain(..) {
             match p.stage {
@@ -2675,22 +2693,29 @@ impl WorldRenderer {
             self.evacuate_sparse_tail(frame);
         }
         let reserved = self.pool.reserved_bytes();
-        if reserved > POOL_ENVELOPE {
-            let excess = reserved - POOL_ENVELOPE;
+        let short = evict_bytes(&self.pool.stats());
+        if short > 0 {
             self.removed.clear();
             self.tracker
-                .evict_hidden(section, excess, MeshRange::bytes, &mut self.removed);
+                .evict_hidden(section, short, MeshRange::bytes, &mut self.removed);
             for m in self.removed.drain(..) {
                 retire(&mut self.pool, &mut self.sort_pool, &m, Users::until_frame(frame));
             }
-            if !self.warned_envelope {
-                self.warned_envelope = true;
-                eprintln!(
-                    "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
-                    reserved >> 20,
-                    POOL_ENVELOPE >> 20
-                );
+        }
+        if !self.starved.is_empty()
+            && self.pool.stats().free_bytes >= self.starved_free + STARVED_ROOM
+        {
+            for key in self.starved.drain(..) {
+                self.tracker.retry(key);
             }
+        }
+        if reserved > POOL_ENVELOPE && !self.warned_envelope {
+            self.warned_envelope = true;
+            eprintln!(
+                "[render] the terrain's buffers hold {} MiB, more than the {} MiB planned for them",
+                reserved >> 20,
+                POOL_ENVELOPE >> 20
+            );
         }
         if !self.indices_ready
             && self.indices_upload.is_none()
@@ -3057,6 +3082,14 @@ impl WorldRenderer {
             .max(since.elapsed().as_secs_f32() * 1e3);
     }
 
+    /// The terrain's memory is used up: the section goes without this mesh until there is
+    /// more room than now.
+    fn starve(&mut self, p: usize) {
+        self.starved.push(self.pending[p].stamp.section);
+        self.starved_free = self.pool.stats().free_bytes;
+        self.drop_for_memory(p, "the terrain's memory budget is used up");
+    }
+
     fn drop_for_memory(&mut self, p: usize, why: &str) {
         self.stats.dropped += 1;
         if !std::mem::replace(&mut self.warned_dropped, true) {
@@ -3171,7 +3204,7 @@ impl WorldRenderer {
                     Ok(h) => h,
                     Err(PoolError::Growing) => return true,
                     Err(PoolError::Full | PoolError::TooLarge) => {
-                        self.drop_for_memory(p, "the terrain's memory budget is used up");
+                        self.starve(p);
                         return false;
                     }
                 };
@@ -3202,7 +3235,7 @@ impl WorldRenderer {
                     Ok(h) => h,
                     Err(PoolError::Growing) => return true,
                     Err(PoolError::Full | PoolError::TooLarge) => {
-                        self.drop_for_memory(p, "the terrain's memory budget is used up");
+                        self.starve(p);
                         return false;
                     }
                 };
@@ -3263,7 +3296,7 @@ impl WorldRenderer {
                 Err(PoolError::Growing) => return true,
                 Err(PoolError::Full | PoolError::TooLarge) => {
                     uploads.release(r);
-                    self.drop_for_memory(p, "the terrain's memory budget is used up");
+                    self.starve(p);
                     return false;
                 }
             };
@@ -3404,6 +3437,14 @@ impl WorldRenderer {
             t.sorted_at = s.sorted_at;
             t.sorted_from = s.sorted_from;
             t.sorting = false;
+            // The camera moved on while it was being sorted.
+            let stale = sort::needs_sort_plane(
+                self.camera,
+                s.key,
+                s.sorted_at,
+                s.sorted_from,
+                t.single_plane,
+            );
             let old = t.own.replace(handle);
             if let Some(old) = old {
                 self.sort_pool.retire(old, Users::until_frame(frame));
@@ -3424,6 +3465,10 @@ impl WorldRenderer {
                     c.translucent_draws_cached = None;
                     c.tested_cached = None;
                 }
+            }
+            // Only a frame that looks at every section again asks for another order.
+            if stale && self.visible_cache.take().is_some() {
+                self.visibility_invalidations += 1;
             }
             self.stats.sorts += 1;
         }
@@ -6857,5 +6902,28 @@ mod tests {
         let non_rgss = (false, f32::NEG_INFINITY, f32::INFINITY);
         assert!(nofog_bounds_valid(non_rgss, false, 0.0));
         assert!(!nofog_bounds_valid(non_rgss, true, f32::INFINITY));
+    }
+
+    /// Meshes out of reach are kept for the camera's return while the pool may still grow,
+    /// and then only as many go as make room for a page's worth.
+    #[test]
+    fn hidden_meshes_go_only_when_there_is_no_more_room() {
+        let pool = |pages: u64, free: u64, retiring: u64| PoolStats {
+            reserved_bytes: pages * PAGE_BYTES,
+            free_bytes: free,
+            retiring_bytes: retiring,
+            ..PoolStats::default()
+        };
+        // Past what is planned for, with pages to come.
+        let planned = POOL_ENVELOPE / PAGE_BYTES + 1;
+        assert_eq!(evict_bytes(&pool(planned, 0, 0)), 0);
+        let most = POOL_BUDGET / PAGE_BYTES;
+        assert_eq!(evict_bytes(&pool(most - 1, 0, 0)), 0);
+        assert_eq!(evict_bytes(&pool(most, 0, 0)), PAGE_BYTES);
+        assert_eq!(
+            evict_bytes(&pool(most, 1 << 20, 2 << 20)),
+            PAGE_BYTES - (3 << 20)
+        );
+        assert_eq!(evict_bytes(&pool(most, PAGE_BYTES, 0)), 0);
     }
 }

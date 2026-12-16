@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use ruthenium_protocol::chunk::{BiomePlane, BlockPlane, Section, Sections, global_bits};
 use ruthenium_protocol::nbt;
@@ -318,6 +319,11 @@ pub struct Level {
     pub flat: bool,
 }
 
+/// How many levels there have been: each starts its stamps (2^40 of them) after the one
+/// before. Whoever keeps what it read of a column by the column's stamps (the renderer's
+/// signs, heads and banners) is never given another level's with the same ones.
+static LEVELS: AtomicU64 = AtomicU64::new(0);
+
 impl Level {
     pub fn new(min_y: i32, height: i32) -> Level {
         Level {
@@ -326,7 +332,7 @@ impl Level {
             fast_lava: false,
             has_skylight: true,
             chunks: HashMap::new(),
-            stamp: 0,
+            stamp: LEVELS.fetch_add(1, Ordering::Relaxed) << 40,
             motion_blocking: None,
             changes: None,
             light: LightEngine::new(min_y >> 4, height >> 4, true),
@@ -1759,6 +1765,22 @@ mod tests {
     use super::*;
     use ruthenium_data::v26_3::Block;
     use ruthenium_protocol::wire;
+
+    /// A chunk at the same place in another level (a rejoin, another server, another
+    /// dimension) is never taken for the one before.
+    #[test]
+    fn levels_never_share_a_columns_stamps() {
+        let data = chunk_data(4, |i| if i == 0 { 1 } else { 0 });
+        let load = || {
+            let mut level = small_level();
+            level.load_chunk(0, 0, &data, 6).unwrap();
+            let c = level.column(0, 0).unwrap();
+            (c.generation(), c.block_entities_rev())
+        };
+        let (first, second) = (load(), load());
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+    }
 
     #[test]
     fn decodes_single_and_paletted_sections() {

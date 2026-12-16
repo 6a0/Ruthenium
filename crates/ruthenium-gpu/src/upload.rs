@@ -897,6 +897,38 @@ impl UploadRing {
             && self.tiles.is_empty()
     }
 
+    /// Gives the ring a larger buffer: for a burst that has to fit at once and is more than
+    /// it holds. Nothing may be staged or on its way ([`Self::idle`]).
+    ///
+    /// # Panics
+    /// If the ring is not idle.
+    pub fn grow(&mut self, capacity: u64) -> Result<(), Error> {
+        assert!(
+            self.idle(),
+            "copies from the ring's buffer are still to be made"
+        );
+        let capacity = capacity.max(1).next_multiple_of(64 << 10);
+        let buffer = Buffer::new(
+            &self.gpu,
+            capacity,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            MemoryUse::Upload,
+        )?;
+        assert!(
+            !buffer.memory.mapped.is_null(),
+            "upload memory is host-visible"
+        );
+        self.raw = buffer.raw;
+        self.mapped = buffer.memory.mapped;
+        self.ring = Ring::new(capacity);
+        if let Some(old) = self.buffer.replace(buffer) {
+            // SAFETY: the ring was idle: every copy from the old buffer has finished on the
+            // GPU, and none is waiting to be recorded.
+            unsafe { old.destroy(&self.gpu) };
+        }
+        Ok(())
+    }
+
     /// Where the uploads staged so far end, for [`Self::rollback`].
     pub fn mark(&self) -> UploadMark {
         UploadMark {

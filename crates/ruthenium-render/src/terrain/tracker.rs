@@ -1308,6 +1308,18 @@ impl<M> Tracker<M> {
         false
     }
 
+    /// There may be room now for the mesh of a section whose last result found none
+    /// ([`Self::keep`]): it is meshed again, if it is still there and not about to be.
+    pub fn retry(&mut self, key: SectionKey) {
+        if self
+            .sections
+            .get(&key)
+            .is_some_and(|e| e.dirty == 0 && !e.meshing)
+        {
+            self.mark(key, dirty::BLOCKS);
+        }
+    }
+
     /// A job came to nothing (its result was stale, or could not be stored): the
     /// section is meshed again.
     pub fn give_up(&mut self, key: SectionKey) {
@@ -1390,7 +1402,7 @@ impl<M> Tracker<M> {
 
     /// A job's result that could not be put in place (there was no room for it): the
     /// section keeps the mesh it has, and is not meshed again for this state of the
-    /// level, where it would only fail again.
+    /// level, where it would only fail again, until there is room ([`Self::retry`]).
     pub fn keep(&mut self, stamp: Stamp) {
         self.settle(stamp);
     }
@@ -1578,6 +1590,15 @@ mod tests {
         t.keep(stamp);
         // The section draws what it drew, and is not meshed again for the same level.
         assert_eq!(drawn(&t), Some([0, 0, 0]));
+        assert!(t.next_job(&world.scene, CAMERA).is_none());
+        // Once there may be room it is, for the level as it is.
+        t.retry([0, 0, 0]);
+        let job = t.next_job(&world.scene, CAMERA).unwrap();
+        assert_eq!(job.neighbourhood.section(), [0, 0, 0]);
+        t.keep(job.neighbourhood.stamp().clone());
+        assert!(t.next_job(&world.scene, CAMERA).is_none());
+        // (One that is not there is not made up.)
+        t.retry([50, 0, 50]);
         assert!(t.next_job(&world.scene, CAMERA).is_none());
         // The next mesh that is placed hands the old one back, to let go of its ranges.
         let stamp = changed(&mut world, &mut t, x + 2);

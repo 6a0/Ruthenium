@@ -55,8 +55,7 @@ pub(crate) fn axis_aligned(pov: PointOfView) -> bool {
 /// Detects when a section's translucent quads all lie on a single non-overlapping plane
 /// (either a single `SIDE_FRONT` quad, or any number of coplanar axis-aligned fluid faces
 /// sharing the same `side` tag and plane coordinate). Returns that shared `side` tag so
-/// [`needs_sort_plane`] can skip redundant resorts while the camera stays on the same
-/// side of the plane.
+/// [`needs_sort_plane`] can skip redundant resorts.
 pub(crate) fn single_plane_side(centres: &[[f32; 3]], sides: &[u8]) -> Option<u8> {
     let &first = sides.first()?;
     if first == SIDE_BOTH {
@@ -119,35 +118,10 @@ pub(crate) fn coplanar_key(
     })
 }
 
-/// Which winding zone (`1`: front only, `0`: both, `-1`: back only) `block` lies in
-/// relative to an axis-aligned double-sided fluid plane `side >= 2` in `section`.
-#[inline]
-fn plane_zone(block: [i32; 3], section: SectionKey, side: u8) -> i8 {
-    if side == SIDE_FRONT {
-        return 1;
-    }
-    let tag = side - 2;
-    let slot = tag >> 4;
-    let b = i32::from(tag & 15);
-    let (axis, sign) = match slot {
-        0 => (1, 1),  // UP (+Y)
-        1 => (2, -1), // NORTH (-Z)
-        2 => (2, 1),  // SOUTH (+Z)
-        3 => (0, -1), // WEST (-X)
-        _ => (0, 1),  // EAST (+X)
-    };
-    let delta = (block[axis] - ((section[axis] << 4) + b)) * sign;
-    if delta > 1 {
-        1
-    } else if delta < -1 {
-        -1
-    } else {
-        0
-    }
-}
-
-/// Like [`needs_sort`], but skips sorting single-plane sections (such as flat ocean water)
-/// whenever the camera remains in the same winding zone relative to the plane.
+/// Like [`needs_sort`], but never sorts single-plane sections (such as flat ocean water):
+/// their quads don't overlap, and both windings of them are drawn from the start
+/// ([`Sorter::indices`]). Were only the one facing the camera drawn, the surface would be
+/// missing from when the camera crosses it until its turn to be sorted again comes.
 pub(crate) fn needs_sort_plane(
     camera: [f64; 3],
     section: SectionKey,
@@ -155,9 +129,8 @@ pub(crate) fn needs_sort_plane(
     sorted_from: PointOfView,
     single_plane: Option<u8>,
 ) -> bool {
-    if let Some(side) = single_plane {
-        return plane_zone(camera.map(mth::floor), section, side)
-            != plane_zone(sorted_at, section, side);
+    if single_plane.is_some() {
+        return false;
     }
     needs_sort(camera, section, sorted_at, sorted_from)
 }
@@ -231,7 +204,8 @@ impl Sorter {
     /// quad's first diagonal: 16 bits each for up to [`NARROW_QUADS`] quads, else 32.
     /// Axis-aligned double-sided fluid faces (`sides`) emit only the camera-facing
     /// winding when the camera is more than 1 block clear of the face's plane, and both
-    /// windings over the same 4 vertices within 1 block (or for sloped fluid tops).
+    /// windings over the same 4 vertices within 1 block (or for sloped fluid tops, or when
+    /// all the quads lie in one plane: they are not sorted again).
     /// Returns the number of indices written.
     pub fn indices(
         &mut self,
@@ -249,12 +223,13 @@ impl Sorter {
         ];
         out.clear();
         out.reserve(index_bytes(centres.len()));
+        let one_plane = single_plane_side(centres, sides).is_some_and(|s| s > SIDE_BOTH);
         let mut count = 0u32;
         for &quad in self.order(centres, eye) {
             let side = sides[quad as usize];
             let (front, back) = if side == SIDE_FRONT {
                 (true, false)
-            } else if side == SIDE_BOTH {
+            } else if side == SIDE_BOTH || one_plane {
                 (true, true)
             } else {
                 let tag = side - 2;
@@ -395,10 +370,11 @@ mod tests {
             .collect();
         assert_eq!(words, [4, 5, 6, 6, 7, 4, 0, 1, 2, 2, 3, 0]);
         assert_eq!(bytes.len(), index_bytes(2));
-        // Double-sided flat top at y = 5: front only when eye.y >= 7, back only when
-        // eye.y < 4, and both windings within 1 block.
-        let flat_top = [side_of(1, 5)];
-        let one = [[0.5, 5.8, 0.5]];
+        // Double-sided flat top at y = 5 over another at y = 0: front only when
+        // eye.y >= 7, back only when eye.y < 4, and both windings within 1 block.
+        let tops = [side_of(1, 5), side_of(1, 0)];
+        let two = [[0.5, 5.8, 0.5], [0.5, 0.8, 0.5]];
+        let below = [4, 5, 6, 6, 7, 4];
         let read_u16s = |b: &[u8]| -> Vec<u16> {
             b.as_chunks::<2>()
                 .0
@@ -406,12 +382,23 @@ mod tests {
                 .map(|c| u16::from_le_bytes(*c))
                 .collect()
         };
-        assert_eq!(s.indices(&one, &flat_top, [0.5, 8.0, 0.5], &mut bytes), 6);
-        assert_eq!(read_u16s(&bytes), [0, 1, 2, 2, 3, 0]);
-        assert_eq!(s.indices(&one, &flat_top, [0.5, 3.5, 0.5], &mut bytes), 6);
-        assert_eq!(read_u16s(&bytes), [0, 3, 2, 2, 1, 0]);
-        assert_eq!(s.indices(&one, &flat_top, [0.5, 5.5, 0.5], &mut bytes), 12);
-        assert_eq!(read_u16s(&bytes), [0, 1, 2, 2, 3, 0, 0, 3, 2, 2, 1, 0]);
+        let (front, back) = ([0, 1, 2, 2, 3, 0], [0, 3, 2, 2, 1, 0]);
+        assert_eq!(s.indices(&two, &tops, [0.5, 8.0, 0.5], &mut bytes), 12);
+        assert_eq!(read_u16s(&bytes), [below, front].concat());
+        assert_eq!(s.indices(&two, &tops, [0.5, 3.5, 0.5], &mut bytes), 12);
+        assert_eq!(read_u16s(&bytes), [below, back].concat());
+        assert_eq!(s.indices(&two, &tops, [0.5, 5.5, 0.5], &mut bytes), 18);
+        assert_eq!(read_u16s(&bytes), [below, front, back].concat());
+        // All in one plane they are not sorted again when the camera crosses it: both
+        // windings from wherever the camera is.
+        for y in [100.0, 8.0, 5.5, 3.5, -100.0] {
+            let eye = [0.5, y, 0.5];
+            assert_eq!(s.indices(&two[..1], &tops[..1], eye, &mut bytes), 12);
+            assert_eq!(read_u16s(&bytes), [front, back].concat());
+        }
+        let crossed = |plane| needs_sort_plane([0.5, 3.5, 0.5], [0; 3], [0, 8, 0], [0; 3], plane);
+        assert!(!crossed(single_plane_side(&two[..1], &tops[..1])));
+        assert!(crossed(single_plane_side(&two, &tops)));
         // More quads than 16 bits can name the corners of: 32-bit indices.
         let many = vec![[0.0_f32; 3]; NARROW_QUADS + 1];
         let many_sides = vec![SIDE_FRONT; NARROW_QUADS + 1];

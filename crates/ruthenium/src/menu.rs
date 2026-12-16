@@ -626,8 +626,6 @@ pub struct Menu {
     view_cache: Option<(usize, u64, std::sync::Arc<ruthenium_sim::session::PlayerView>)>,
     /// Cached `HudOptions` keyed by `(profile_rev, settings_rev, crosshair, debug_crosshair, server_ptr)`.
     hud_options_cache: Option<(HudOptionsKey, ruthenium_ui::hud::HudOptions)>,
-    /// Pointer of the language map last uploaded to the renderer.
-    lang_uploaded_ptr: usize,
     /// Whether non-empty overlays were last sent to renderer (avoids redundant clears).
     chat_input_shown: bool,
     game_mode_switcher_shown: bool,
@@ -907,7 +905,6 @@ impl Menu {
             frame_cache: None,
             view_cache: None,
             hud_options_cache: None,
-            lang_uploaded_ptr: 0,
             chat_input_shown: false,
             game_mode_switcher_shown: false,
             container_screen_shown: false,
@@ -1366,11 +1363,9 @@ impl Menu {
         if let Some(j) = &mut self.joiner
             && let Some(lang) = j.lang_if_ready()
         {
-            let ptr = std::sync::Arc::as_ptr(&lang) as usize;
-            if ptr != self.lang_uploaded_ptr {
-                self.lang_uploaded_ptr = ptr;
-                renderer.set_language(lang);
-            }
+            // (Every frame: the world's assets bring English of their own whenever they
+            // are put in place. One already in use is let be at once.)
+            renderer.set_language(lang);
         }
         // The camera overlays' pictures the HUD wants, from the packs in use.
         if let Some(j) = &self.joiner {
@@ -1542,11 +1537,20 @@ impl Menu {
     fn start_transfer(&mut self, t: Transfer) {
         eprintln!("[ruthenium] {}", self.transfer_line(&t));
         // As the end of a session (`Minecraft.disconnect`).
+        self.advancement_session_over();
         self.bed = false;
         self.death = None;
         self.pause = None;
         let (name, address) = (self.server_name.clone(), self.server_address.clone());
         self.begin_session(&name, &address, Some(t));
+    }
+
+    /// The server takes the player out of the world to configure the client again (a
+    /// proxy moving them to another server): the screens of the world left are over.
+    fn reconfiguring(&mut self) {
+        self.death = None;
+        self.bed = false;
+        self.connecting_form(NetStage::Joining);
     }
 
     /// The log's line for a transfer: the server left (the address the session was
@@ -1881,10 +1885,11 @@ impl Menu {
                 lang_ptr,
             };
             if self.session_sync.as_ref() != Some(&sync_key) {
-                let lang_changed = self
-                    .session_sync
-                    .as_ref()
-                    .is_none_or(|prev| prev.lang_ptr != lang_ptr || prev.session_ptr != sync_key.session_ptr);
+                // (A new session is at the same address as the last.)
+                let lang_changed = self.session_sync.as_ref().is_none_or(|prev| {
+                    (prev.lang_ptr, prev.session_ptr, prev.session_number)
+                        != (lang_ptr, sync_key.session_ptr, sync_key.session_number)
+                });
                 let language = if lang_changed {
                     self.joiner.as_mut().map(crate::join::Joiner::server_lang)
                 } else {
@@ -2091,9 +2096,7 @@ impl Menu {
                 SessionEvent::OpenBookEdit { hand, pages, owner } if !self.leaving => {
                     self.book_open_edit(hand, pages, owner);
                 }
-                SessionEvent::Reconfiguring if !self.leaving => {
-                    self.connecting_form(NetStage::Joining);
-                }
+                SessionEvent::Reconfiguring if !self.leaving => self.reconfiguring(),
                 // (The session's Closed follows: the next session replaces it.)
                 SessionEvent::Transfer(t) if !self.leaving => {
                     self.start_transfer(t);
@@ -5794,6 +5797,25 @@ mod tests {
         // A respawn into another dimension, alive: the level loading form.
         m.respawned();
         assert!(matches!(m.screen, Screen::Form(FormKind::Playing, ..)));
+    }
+
+    /// A proxy moves a dead player to another server: the death screen stays behind.
+    #[test]
+    fn a_proxy_switch_leaves_the_death_screen_behind() {
+        let mut m = Menu::new(None, Accounts::disabled(), SettingsFile::transient());
+        m.layout((1600, 900));
+        m.death = Some(DeathForm {
+            title: "You Died!",
+            lines: vec!["Score: 0".into()],
+            hardcore: false,
+            ready: true,
+            respawn_pressed: false,
+            quit_ready: false,
+        });
+        m.death_form();
+        m.reconfiguring();
+        assert!(m.death.is_none() && !m.death_veiled());
+        assert!(matches!(m.screen, Screen::Form(..)));
     }
 
     #[test]

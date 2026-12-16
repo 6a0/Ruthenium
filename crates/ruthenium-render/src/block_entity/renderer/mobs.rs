@@ -2274,9 +2274,10 @@ fn mob_shadow(spec: &MobSpec, mob: &MobRecord, baby: bool) -> Option<(f32, f32)>
 impl BlockEntityRenderer {
     /// Queues a lazy entity/equipment/pattern texture for GPU upload if it has not yet
     /// been loaded and is not known missing.
-    pub(super) fn queue_lazy_texture(&self, path: &str) {
+    /// Returns whether it is on its way (one known missing never comes).
+    pub(super) fn queue_lazy_texture(&self, path: &str) -> bool {
         if self.textures.contains_key(path) {
-            return;
+            return true;
         }
         if self.mob_textures_waiting.contains_key(path)
             || (self.resources.is_some() && !self.mob_textures_missing.contains(path))
@@ -2285,17 +2286,32 @@ impl BlockEntityRenderer {
             if !wanted.iter().any(|p| p == path) {
                 wanted.push(path.to_owned());
             }
+            return true;
         }
+        false
     }
 
     /// Looks up a lazy entity/mob/equipment/pattern texture, queueing a GPU upload on
     /// first sight so unused textures consume zero `TextureTable` slots and VRAM.
     pub(super) fn mob_texture(&self, path: &str, textures: &TextureTable) -> Option<TextureId> {
         if let Some(&id) = self.textures.get(path) {
-            return textures.is_ready(id).then_some(id);
+            let ready = textures.is_ready(id);
+            if !ready {
+                self.note_unsettled();
+            }
+            return ready.then_some(id);
         }
-        self.queue_lazy_texture(path);
+        if self.queue_lazy_texture(path) {
+            self.note_unsettled();
+        }
         None
+    }
+
+    /// Notes that something was left out of what is gathered, or drawn as its default,
+    /// because it has not arrived yet: whoever keeps what was gathered for later frames
+    /// compares [`Self::unsettled`] from before and after, and keeps only what is whole.
+    pub(super) fn note_unsettled(&self) {
+        self.unsettled.set(self.unsettled.get().wrapping_add(1));
     }
 
     /// Emits all parts of a named `model_layers.bin` layer with per-part pose callback.
@@ -2332,6 +2348,29 @@ impl BlockEntityRenderer {
         self.models
             .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
         self.emit_mob_parts(at, style, 0, light, hurt, away);
+    }
+
+    /// [`Self::add_layer`] of a picture over the mob's own on the same faces: drawn after
+    /// it, whichever of their textures has the lower number (vanilla's `order(1)`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_overlay(
+        &mut self,
+        place: u32,
+        layer_name: &str,
+        at: Affine,
+        style: (u8, TextureId, u32, Glint),
+        light: u32,
+        hurt: bool,
+        away: f32,
+        moves: impl FnMut(&Animations, &str, &mut Moved) -> bool,
+    ) {
+        let Some(idx) = self.models.layer_index(layer_name) else {
+            return;
+        };
+        self.parts.clear();
+        self.models
+            .draw_layer_index_animated(idx, &mut self.parts, moves);
+        self.emit_mob_parts(at, style, place, light, hurt, away);
     }
 
     /// Emits the already-posed `self.parts` transformed by `at`.
@@ -3088,7 +3127,8 @@ impl BlockEntityRenderer {
                 if let Some(path) = crack
                     && let Some(t) = self.mob_texture(path, textures)
                 {
-                    self.add_layer(
+                    self.add_overlay(
+                        1,
                         layer_name,
                         at,
                         (CUTOUT_FACES, t, WHITE, Glint::None),
@@ -3139,7 +3179,8 @@ impl BlockEntityRenderer {
                     };
                     if let Some(t) = self.mob_texture(ct, textures) {
                         let tint = record_colour(DYE_COLOURS[usize::from(collar).min(15)]);
-                        self.add_layer(
+                        self.add_overlay(
+                            1,
                             layer_name,
                             at,
                             (CUTOUT_FACES, t, tint, Glint::None),
@@ -3175,7 +3216,8 @@ impl BlockEntityRenderer {
                     };
                     if let Some(t) = self.mob_texture(ct, textures) {
                         let tint = record_colour(DYE_COLOURS[usize::from(collar).min(15)]);
-                        self.add_layer(
+                        self.add_overlay(
+                            1,
                             cl,
                             at,
                             (CUTOUT_FACES, t, tint, Glint::None),
@@ -3193,7 +3235,8 @@ impl BlockEntityRenderer {
                     && let Some(mt) = horse_marking_texture(markings, e.baby)
                     && let Some(t) = self.mob_texture(mt, textures)
                 {
-                    self.add_layer(
+                    self.add_overlay(
+                        1,
                         layer_name,
                         at,
                         (CUTOUT_FACES, t, WHITE, Glint::None),
@@ -3667,12 +3710,13 @@ impl BlockEntityRenderer {
                 })
                 .collect()
         };
-        for (path, colour) in layers {
+        for (n, (path, colour)) in layers.into_iter().enumerate() {
             let Some(rgb) = colour else { continue };
             let Some(tex) = self.mob_texture(&path, textures) else {
                 continue;
             };
-            self.add_layer(
+            self.add_overlay(
+                n as u32,
                 layer_name,
                 at,
                 (CUTOUT_FACES, tex, record_colour(rgb), Glint::None),
@@ -3800,12 +3844,13 @@ impl BlockEntityRenderer {
                 // emit overlays first while `self.parts` is still valid (`place = 1` sorts
                 // after `place = 0` in `draw_order` regardless of emission order!).
                 if parts_have_layer && need_overlays {
-                    for ov in [entry.prof_tex, entry.level_tex].into_iter().flatten() {
+                    for (place, ov) in [(1, entry.prof_tex), (2, entry.level_tex)] {
+                        let Some(ov) = ov else { continue };
                         if textures.is_ready(ov) {
                             self.emit_mob_parts(
                                 at,
                                 (CUTOUT_FACES, ov, WHITE, Glint::None),
-                                1,
+                                place,
                                 light,
                                 hurt,
                                 away,
@@ -3841,12 +3886,13 @@ impl BlockEntityRenderer {
                 self.models
                     .draw_layer_index_animated(layer_idx, &mut self.parts, moves);
             }
-            for ov in [entry.prof_tex, entry.level_tex].into_iter().flatten() {
+            for (place, ov) in [(1, entry.prof_tex), (2, entry.level_tex)] {
+                let Some(ov) = ov else { continue };
                 if textures.is_ready(ov) {
                     self.emit_mob_parts(
                         at,
                         (CUTOUT_FACES, ov, WHITE, Glint::None),
-                        1,
+                        place,
                         light,
                         hurt,
                         away,
@@ -4001,7 +4047,7 @@ impl BlockEntityRenderer {
                 };
                 for p in &self.parts {
                     self.instances.push(Instance {
-                        batch: (CUTOUT_FACES, 0, p.first_quad),
+                        batch: (CUTOUT_FACES, n as u32, p.first_quad),
                         quads: p.quads,
                         transform: transform.then_inner(p.transform),
                         light: light | LIGHT_NEARER,

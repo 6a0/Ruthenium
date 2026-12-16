@@ -1564,6 +1564,7 @@ impl BlockEntityRenderer {
                         let start_inst = self.instances.len();
                         let start_sorted = self.sorted.len();
                         let start_items_wanted = self.items_wanted.len();
+                        let start_unsettled = self.unsettled.get();
                         let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
                         let prev_anim = self.active_block_animated;
                         self.active_block_animated = 0;
@@ -1579,6 +1580,7 @@ impl BlockEntityRenderer {
                         let block_animated = self.active_block_animated;
                         self.active_block_animated |= prev_anim;
                         let settled = self.items_wanted.len() == start_items_wanted
+                            && self.unsettled.get() == start_unsettled
                             && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
                         self.sorted.truncate(start_sorted);
                         let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
@@ -2053,6 +2055,7 @@ impl BlockEntityRenderer {
                             let start_inst = self.instances.len();
                             let start_sorted = self.sorted.len();
                             let start_items_wanted = self.items_wanted.len();
+                            let start_unsettled = self.unsettled.get();
                             let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
                             let prev_anim = self.active_block_animated;
                             self.active_block_animated = 0;
@@ -2068,6 +2071,7 @@ impl BlockEntityRenderer {
                             let block_animated = self.active_block_animated;
                             self.active_block_animated |= prev_anim;
                             let settled = self.items_wanted.len() == start_items_wanted
+                                && self.unsettled.get() == start_unsettled
                                 && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
                             self.sorted.truncate(start_sorted);
                             let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
@@ -2894,6 +2898,7 @@ impl BlockEntityRenderer {
                 && c.glint_item_ready == glint_item_ready
                 && c.local_time.is_none_or(|lt| lt == self.local_time)
                 && (0..4).all(|i| c.worn[i].matches(&s.worn[i]))
+                && c.head.matches(&s.worn[0])
                 && (0..2).all(|i| c.held[i].matches(&s.held[i]))
         });
         if hit {
@@ -2916,6 +2921,7 @@ impl BlockEntityRenderer {
         let start_inst = self.instances.len();
         let start_sorted = self.sorted.len();
         let start_items_wanted = self.items_wanted.len();
+        let start_unsettled = self.unsettled.get();
         let start_mobs_wanted = self.mob_textures_wanted.borrow().len();
         let prev_anim = self.active_block_animated;
         self.active_block_animated = 0;
@@ -2923,6 +2929,7 @@ impl BlockEntityRenderer {
         let block_animated = self.active_block_animated;
         self.active_block_animated |= prev_anim;
         let settled = self.items_wanted.len() == start_items_wanted
+            && self.unsettled.get() == start_unsettled
             && self.mob_textures_wanted.borrow().len() == start_mobs_wanted;
         self.sorted.truncate(start_sorted);
         let mut parts = Vec::with_capacity(self.instances.len() - start_inst);
@@ -2962,6 +2969,7 @@ impl BlockEntityRenderer {
                     show_arms: s.arms,
                     no_base_plate: !s.plate,
                     worn: std::array::from_fn(|i| WornSlotKey::from_stack(&s.worn[i])),
+                    head: HeldSlotKey::from_stack(&s.worn[0]),
                     held: std::array::from_fn(|i| HeldSlotKey::from_stack(&s.held[i])),
                     assets_rev,
                     trims_rev,

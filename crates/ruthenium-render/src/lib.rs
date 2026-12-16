@@ -888,6 +888,9 @@ pub(crate) unsafe fn draw_glyphs(
 /// atlases stream in 2 MiB tiles).
 const UPLOAD_RING_BYTES_DISCRETE: u64 = 8 << 20;
 const UPLOAD_RING_BYTES_INTEGRATED: u64 = 8 << 20;
+/// The most the ring grows to for a resource pack whose pictures don't fit in it at once
+/// (chests, shulker boxes and heads of 64 times 64 texels a block side are 15 MiB alone).
+const UPLOAD_RING_BYTES_MOST: u64 = 256 << 20;
 /// Bytes one frame may upload: less on integrated GPUs, which share memory bandwidth
 /// with the CPU. One larger upload still goes, alone in its frame.
 const UPLOAD_BUDGET_DISCRETE: u64 = 4 << 20;
@@ -1462,7 +1465,8 @@ impl Renderer {
     /// one, say), the textures made are destroyed, their uploads taken back, and the
     /// assets come back with the error, to try again in a later frame; the world is drawn
     /// with what it had meanwhile; but a ring that was idle when the burst began makes no
-    /// more room later, and that refusal is final. Any other failure puts nothing in
+    /// more room later: it is made larger at once, and only past
+    /// [`UPLOAD_RING_BYTES_MOST`] is that refusal final. Any other failure puts nothing in
     /// place either, so a first load that fails leaves no texture behind.
     pub fn install_world(
         &mut self,
@@ -1489,9 +1493,20 @@ impl Renderer {
                 if idle
                     && matches!(
                         error,
-                        ruthenium_gpu::Error::Upload(ruthenium_gpu::UploadError::Full)
+                        ruthenium_gpu::Error::Upload(
+                            ruthenium_gpu::UploadError::Full | ruthenium_gpu::UploadError::TooLarge
+                        )
                     )
                 {
+                    // A pack of large pictures: the burst has to fit whole, so the ring
+                    // grows until it does, within reason.
+                    let larger = self.uploads.capacity() * 2;
+                    if larger <= UPLOAD_RING_BYTES_MOST
+                        && self.uploads.idle()
+                        && self.uploads.grow(larger).is_ok()
+                    {
+                        return self.install_world(assets, workers);
+                    }
                     let error = ruthenium_gpu::Error::Unsupported(format!(
                         "the world's textures are more than the upload ring holds at once ({} MiB)",
                         self.uploads.capacity() >> 20
@@ -1744,6 +1759,12 @@ impl Renderer {
                     b.set_gui_glint_options(self.gui_glint_options);
                     b.item_physics_set(self.item_physics);
                     b.item_physics_tumble_set(self.item_physics_tumble);
+                    b.set_overlay_tweaks(self.overlay_tweaks);
+                    b.set_hurt_colour_abgr(self.hurt_colour_abgr);
+                    b.set_hurt_armour(self.hurt_armour);
+                    b.nametag_set_style(self.nametag_style);
+                    b.nametag_set_text_background(self.text_background);
+                    b.nick_set(self.nick.as_ref());
                 }
             }
             // (The block entities' models come from the game's exports, not a pack.)
@@ -1769,8 +1790,8 @@ impl Renderer {
         if let Some(old) = old
             && let Some(depth) = old.destroy(&mut self.textures)
         {
-            self.retired_depths
-                .push((self.last_frame.saturating_sub(1), depth));
+            // (Between frames: the last one recorded may have drawn with it.)
+            self.retired_depths.push((self.last_frame, depth));
         }
         match &mut self.marks {
             Some(marks) => marks.replace_pictures(&mut self.textures, fresh.cracks),

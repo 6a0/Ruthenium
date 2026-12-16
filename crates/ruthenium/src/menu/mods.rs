@@ -2577,10 +2577,10 @@ impl Menu {
                 );
                 self.mods.sync_cache.interface_parts = parts;
                 self.mods.sync_cache.parts_key = Some(parts_key);
-                renderer.hud_extras(|_, extras| {
-                    extras.parts = parts;
-                });
             }
+            // (Every frame: what is laid out for a frame is drawn in that frame alone.)
+            let parts = self.mods.sync_cache.interface_parts;
+            renderer.hud_extras(|_, extras| extras.parts = parts);
             return;
         }
         // All the time on this server, while the session lasts.
