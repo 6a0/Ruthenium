@@ -13887,6 +13887,7 @@ impl BlockEntityRenderer {
         let lightmap_rgb = &self.lightmap_rgb;
         let instances = self.instances.as_slice();
         let drawn = &self.drawn[..count];
+        #[cfg(target_arch = "x86_64")]
         const PREFETCH_AHEAD: usize = 8;
         let mut last_raw_light = u32::MAX;
         let mut last_packed_light = 0u32;
