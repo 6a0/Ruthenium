@@ -1038,7 +1038,13 @@ impl Watch {
                 return;
             };
             for e in entries.flatten().take(MAX_WALK) {
-                let Ok(m) = e.metadata() else { continue };
+                let Ok(mut m) = e.metadata() else { continue };
+                // On Windows an entry's metadata is the listing's copy, and NTFS brings a
+                // folder's time there up to date late: ask the folder itself, or it seems
+                // to change when nothing did.
+                if cfg!(windows) && m.is_dir() {
+                    m = std::fs::symlink_metadata(e.path()).unwrap_or(m);
+                }
                 let name = format!("{prefix}{}", e.file_name().to_string_lossy());
                 if m.is_dir() && prefix.is_empty() {
                     children.push(e.path());
