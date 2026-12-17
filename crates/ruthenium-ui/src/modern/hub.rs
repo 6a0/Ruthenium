@@ -666,6 +666,7 @@ fn reset_row(armed: bool) -> SettingSpec {
             enabled: true,
         },
         value: 0,
+        tooltip: None,
     }
 }
 
@@ -1709,6 +1710,7 @@ impl HubScreen {
             detail: detail.into(),
             control,
             value: 0,
+            tooltip: None,
         };
         let servers = if profile.servers.is_empty() {
             "None"
@@ -2290,6 +2292,7 @@ impl HubScreen {
                 detail: module.about.clone(),
                 control: ControlSpec::Switch,
                 value: usize::from(module.enabled),
+                tooltip: None,
             }];
             rows.extend(module.settings.iter().cloned());
             if !module.settings.is_empty() {
@@ -4051,6 +4054,7 @@ mod tests {
                         detail: String::new(),
                         control: ControlSpec::Switch,
                         value: 0,
+                        tooltip: None,
                     }],
                 });
             }
@@ -4070,6 +4074,7 @@ mod tests {
                         enabled: true,
                     },
                     value: 0,
+                    tooltip: None,
                 }],
             }],
             footer: vec!["A faint line. ".repeat(30)],
@@ -4500,6 +4505,7 @@ mod tests {
             detail: String::new(),
             control: ControlSpec::Slider((50..=200).step_by(10).map(|v| format!("{v}%")).collect()),
             value: 5,
+            tooltip: None,
         };
         let mut hub = HubScreen::new(UiScale::new(1600, 900), &fonts, spec);
         hub.open_module(Some(0), &fonts);
@@ -4753,6 +4759,7 @@ mod tests {
             detail: String::new(),
             control: ControlSpec::Colour,
             value: 0xFFFF_FFFF,
+            tooltip: None,
         });
         (HubScreen::new(UiScale::new(1600, 900), &fonts, spec), fonts)
     }
@@ -4927,6 +4934,7 @@ mod tests {
                         detail: String::new(),
                         control: ControlSpec::Switch,
                         value: 0,
+                        tooltip: None,
                     })
                     .collect(),
             })

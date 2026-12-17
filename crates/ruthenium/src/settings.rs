@@ -19,7 +19,7 @@ use ruthenium_sim::keybinds::{self, Action, Category, Key, KeyBinds};
 use ruthenium_ui::hud::{AttackIndicator, ChatOptions};
 use ruthenium_ui::lang::tr_with;
 use ruthenium_ui::modern::colour_picker::RECENT;
-use ruthenium_ui::modern::{ControlSpec, SectionSpec, SettingSpec};
+use ruthenium_ui::modern::{ControlSpec, Impact, SectionSpec, SettingSpec, SettingTooltip};
 
 use crate::vanilla_options::VanillaOptions;
 
@@ -27,6 +27,130 @@ use crate::vanilla_options::VanillaOptions;
 /// (`Options.framerateLimit`, 10..260 where 260 means unlimited).
 pub const FPS_STEP: u32 = 10;
 pub const FPS_MAX: u32 = 250;
+
+/// Resolved graphics quality tier, either chosen explicitly or detected from the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityTier {
+    Low,
+    Balanced,
+    High,
+}
+
+impl QualityTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityTier::Low => "Low",
+            QualityTier::Balanced => "Balanced",
+            QualityTier::High => "High",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            QualityTier::Low => "low",
+            QualityTier::Balanced => "balanced",
+            QualityTier::High => "high",
+        }
+    }
+
+    /// Picks a default quality tier from the Vulkan device's capabilities and total
+    /// device-local memory (in bytes).
+    pub fn detect(caps: &ruthenium_gpu::DeviceCaps, device_local_bytes: u64) -> QualityTier {
+        use ruthenium_gpu::vk::PhysicalDeviceType;
+        const GIB: u64 = 1 << 30;
+        match caps.device_type {
+            PhysicalDeviceType::CPU | PhysicalDeviceType::VIRTUAL_GPU => QualityTier::Low,
+            PhysicalDeviceType::DISCRETE_GPU => {
+                if device_local_bytes >= 3 * GIB {
+                    QualityTier::High
+                } else {
+                    QualityTier::Balanced
+                }
+            }
+            _ => {
+                let lower = caps.name.to_ascii_lowercase();
+                let weak_name = [
+                    "uhd",
+                    "hd graphics",
+                    "gt0.5",
+                    "gt1",
+                    "mali",
+                    "panvk",
+                    "v3d",
+                    "broadcom",
+                    "llvmpipe",
+                    "lavapipe",
+                    "swiftshader",
+                    "vega 3",
+                    "vega 6",
+                    "adreno 5",
+                    "adreno 6",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle));
+                if weak_name || (device_local_bytes > 0 && device_local_bytes < 2 * GIB) {
+                    QualityTier::Low
+                } else if caps.vendor_id == 0x106B
+                    && (lower.contains("pro") || lower.contains("max") || lower.contains("ultra"))
+                {
+                    QualityTier::High
+                } else {
+                    QualityTier::Balanced
+                }
+            }
+        }
+    }
+}
+
+/// The Quality Preset setting in Video Settings: `Auto` detects a tier from the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityPreset {
+    #[default]
+    Auto,
+    Low,
+    Balanced,
+    High,
+}
+
+impl QualityPreset {
+    pub const ALL: [QualityPreset; 4] = [
+        QualityPreset::Auto,
+        QualityPreset::Low,
+        QualityPreset::Balanced,
+        QualityPreset::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "Auto",
+            QualityPreset::Low => "Low",
+            QualityPreset::Balanced => "Balanced",
+            QualityPreset::High => "High",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "auto",
+            QualityPreset::Low => "low",
+            QualityPreset::Balanced => "balanced",
+            QualityPreset::High => "high",
+        }
+    }
+
+    pub fn parse_key(s: &str) -> Option<QualityPreset> {
+        Self::ALL.into_iter().find(|p| p.key() == s)
+    }
+
+    pub fn explicit(self) -> Option<QualityTier> {
+        match self {
+            QualityPreset::Auto => None,
+            QualityPreset::Low => Some(QualityTier::Low),
+            QualityPreset::Balanced => Some(QualityTier::Balanced),
+            QualityPreset::High => Some(QualityTier::High),
+        }
+    }
+}
 
 /// How large the out-of-game menus are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +269,54 @@ pub struct GameOptions {
     pub menu_background_blur: u32,
 }
 
+impl GameOptions {
+    /// Applies a quality tier's recommended visual settings while leaving unrelated
+    /// preferences (FOV, brightness, accessibility, GUI scale) untouched.
+    pub fn apply_tier(&mut self, tier: QualityTier) {
+        match tier {
+            QualityTier::Low => {
+                self.render_distance = 8;
+                self.entity_distance = 0.75;
+                self.clouds = CloudMode::Fast;
+                self.cloud_distance = 32;
+                self.particles = ParticleStatus::Decreased;
+                self.biome_blend = 0;
+                self.smooth_lighting = false;
+                self.entity_shadows = false;
+                self.vignette = false;
+                self.weather_radius = 5;
+                self.menu_background_blur = 0;
+            }
+            QualityTier::Balanced => {
+                self.render_distance = RENDER_DISTANCE;
+                self.entity_distance = 1.0;
+                self.clouds = CloudMode::Fancy;
+                self.cloud_distance = 64;
+                self.particles = ParticleStatus::All;
+                self.biome_blend = 2;
+                self.smooth_lighting = true;
+                self.entity_shadows = true;
+                self.vignette = true;
+                self.weather_radius = weather::MAX_RADIUS;
+                self.menu_background_blur = MENU_BLUR_DEFAULT;
+            }
+            QualityTier::High => {
+                self.render_distance = 16;
+                self.entity_distance = 1.5;
+                self.clouds = CloudMode::Fancy;
+                self.cloud_distance = CLOUD_DISTANCE_MAX;
+                self.particles = ParticleStatus::All;
+                self.biome_blend = 3;
+                self.smooth_lighting = true;
+                self.entity_shadows = true;
+                self.vignette = true;
+                self.weather_radius = weather::MAX_RADIUS;
+                self.menu_background_blur = MENU_BLUR_DEFAULT;
+            }
+        }
+    }
+}
+
 impl Default for GameOptions {
     fn default() -> GameOptions {
         GameOptions {
@@ -247,6 +419,8 @@ pub struct Settings {
     pub max_fps: Option<u32>,
     /// Borderless fullscreen on the window's display.
     pub fullscreen: bool,
+    /// Graphics quality preset (`Auto` picks a tier from the GPU).
+    pub quality_tier: QualityPreset,
     /// The frame-stats overlay (F3).
     pub frame_stats: bool,
     pub menu_size: MenuSize,
@@ -615,6 +789,7 @@ impl Default for Settings {
             vrr_auto_cap: true,
             max_fps: None,
             fullscreen: false,
+            quality_tier: QualityPreset::Auto,
             frame_stats: false,
             menu_size: MenuSize::Default,
             reduce_motion: false,
@@ -669,6 +844,7 @@ pub enum Row {
     VrrAutoCap,
     MaxFps,
     Fullscreen,
+    QualityTier,
     AttackIndicator,
     ViewBobbing,
     EntityShadows,
@@ -863,6 +1039,7 @@ pub const GAME: [Group; 9] = [
             Row::MenuSize,
             Row::FrameStats,
             Row::Group("World"),
+            Row::QualityTier,
             Row::RenderDistance,
             Row::EntityDistance,
             Row::Brightness,
@@ -1087,6 +1264,7 @@ fn row_keys(row: Row) -> (Option<&'static str>, Option<&'static str>) {
         Row::JapaneseGlyphVariants => "options.japaneseGlyphVariants",
         Row::FrameStats
         | Row::VrrAutoCap
+        | Row::QualityTier
         | Row::ReduceMotion
         | Row::MenuSize
         | Row::ChatDelay
@@ -1196,6 +1374,89 @@ fn section_title(name: &str) -> String {
     }
 }
 
+/// Performance-impact hover tooltip for Video Settings rows.
+fn row_tooltip(row: Row) -> Option<SettingTooltip> {
+    let (impact, text) = match row {
+        Row::QualityTier => (
+            Impact::High,
+            "Switches multiple visual settings and renderer quality options at once. Auto picks a tier for your GPU.",
+        ),
+        Row::RenderDistance => (
+            Impact::High,
+            "Draws quadratically more terrain chunks and increases RAM, VRAM, and chunk-meshing work.",
+        ),
+        Row::EntityDistance => (
+            Impact::Moderate,
+            "Controls how far away mobs, players, and block entities are drawn in busy areas.",
+        ),
+        Row::Clouds => (
+            Impact::Low,
+            "Off, flat 2D, or 3D volumetric clouds. Fancy adds modest sky overdraw on integrated GPUs.",
+        ),
+        Row::CloudDistance => (
+            Impact::Low,
+            "How far the cloud layer extends across the sky; minor extra sky draw cost.",
+        ),
+        Row::Particles => (
+            Impact::Moderate,
+            "Limits particle counts during combat, rain, and explosions to avoid frame spikes.",
+        ),
+        Row::BiomeBlend => (
+            Impact::Moderate,
+            "Smooths grass, leaf, and water tints across biome borders; increases chunk-meshing time.",
+        ),
+        Row::SmoothLighting => (
+            Impact::Low,
+            "Per-corner ambient occlusion on blocks; small chunk-meshing cost, no per-frame GPU cost.",
+        ),
+        Row::EntityShadows => (
+            Impact::Low,
+            "Soft shadow quads beneath nearby entities; minor fillrate cost in large crowds.",
+        ),
+        Row::WeatherRadius => (
+            Impact::Moderate,
+            "Rain and snow column count around the camera; noticeable fillrate cost during storms.",
+        ),
+        Row::ChunkFade => (
+            Impact::Low,
+            "Smoothly fades newly loaded chunks in over time; negligible GPU cost.",
+        ),
+        Row::Vignette => (
+            Impact::Moderate,
+            "Full-screen darkening around the edges; turning it off saves fillrate on weak integrated GPUs.",
+        ),
+        Row::MenuBackgroundBlur => (
+            Impact::Moderate,
+            "Quarter-resolution blur behind game dialogs while menus are open.",
+        ),
+        Row::Vsync => (
+            Impact::Low,
+            "Syncs frames to display refresh to prevent tearing; adds latency on fixed-refresh screens.",
+        ),
+        Row::VrrAutoCap => (
+            Impact::Low,
+            "Caps frame rate just below refresh on VRR displays to stay tear-free with minimal latency.",
+        ),
+        Row::MaxFps => (
+            Impact::Low,
+            "Caps maximum frame rate to reduce GPU load, heat, and fan noise.",
+        ),
+        Row::Fov => (
+            Impact::Low,
+            "Wider field of view shows slightly more terrain and entities per frame.",
+        ),
+        Row::Brightness => (
+            Impact::Low,
+            "Adjusts lightmap gamma in dark areas; no performance cost.",
+        ),
+        _ => return None,
+    };
+    Some(SettingTooltip {
+        impact,
+        text: text.to_owned(),
+    })
+}
+
 impl Settings {
     /// Reads `text` (a `client.toml`); anything missing or unusable takes its default.
     pub fn parse(text: &str) -> Result<Settings, String> {
@@ -1233,6 +1494,10 @@ impl Settings {
                 .map(|n| (n / FPS_STEP * FPS_STEP).clamp(FPS_STEP, FPS_MAX)),
             _ => d.max_fps,
         };
+        let quality_tier = get(display, "quality_tier")
+            .and_then(toml::Value::as_str)
+            .and_then(QualityPreset::parse_key)
+            .unwrap_or(d.quality_tier);
         let menu_size = get(interface, "menu_size")
             .and_then(toml::Value::as_str)
             .and_then(|s| MenuSize::ALL.into_iter().find(|m| m.key() == s))
@@ -1373,6 +1638,7 @@ impl Settings {
             vrr_auto_cap: flag(display, "vrr_auto_cap", d.vrr_auto_cap),
             max_fps,
             fullscreen: flag(display, "fullscreen", d.fullscreen),
+            quality_tier,
             frame_stats: flag(display, "frame_stats", d.frame_stats),
             menu_size,
             reduce_motion: flag(interface, "reduce_motion", d.reduce_motion),
@@ -1583,6 +1849,7 @@ impl Settings {
             detail,
             control,
             value: 0,
+            tooltip: None,
         })
     }
 
@@ -1665,6 +1932,16 @@ impl Settings {
                 "Fullscreen",
                 "Fills the screen; F11 switches it too",
                 Switch,
+            ),
+            Row::QualityTier => (
+                "Quality Preset",
+                "Auto detects your GPU; Low, Balanced or High applies a preset",
+                Choice(
+                    QualityPreset::ALL
+                        .iter()
+                        .map(|p| p.label().to_owned())
+                        .collect(),
+                ),
             ),
             Row::AttackIndicator => (
                 "Attack Indicator",
@@ -2075,6 +2352,7 @@ impl Settings {
             detail: detail_key.map_or_else(|| detail.to_owned(), |k| own(k, detail)),
             control,
             value: self.get(row),
+            tooltip: row_tooltip(row),
         }
     }
 
@@ -2096,6 +2374,10 @@ impl Settings {
                 .max_fps
                 .map_or(FPS_STEPS - 1, |f| (f / FPS_STEP) as usize - 1),
             Row::Fullscreen => self.fullscreen.into(),
+            Row::QualityTier => QualityPreset::ALL
+                .iter()
+                .position(|&p| p == self.quality_tier)
+                .unwrap_or(0),
             Row::AttackIndicator => INDICATORS
                 .iter()
                 .position(|p| p.0 == g.attack_indicator)
@@ -2217,6 +2499,14 @@ impl Settings {
                 self.max_fps = (value + 1 < FPS_STEPS).then(|| (value as u32 + 1) * FPS_STEP);
             }
             Row::Fullscreen => self.fullscreen = value != 0,
+            Row::QualityTier => {
+                if let Some(&preset) = QualityPreset::ALL.get(value) {
+                    self.quality_tier = preset;
+                    if let Some(tier) = preset.explicit() {
+                        self.game.apply_tier(tier);
+                    }
+                }
+            }
             Row::AttackIndicator => {
                 if let Some(p) = INDICATORS.get(value) {
                     g.attack_indicator = p.0;
@@ -2347,6 +2637,8 @@ impl Settings {
              # {FPS_STEP} to {FPS_MAX} in steps of {FPS_STEP}, or \"unlimited\".\n\
              max_fps = {max_fps}\n\
              fullscreen = {}\n\
+             # \"auto\", \"low\", \"balanced\" or \"high\".\n\
+             quality_tier = \"{}\"\n\
              frame_stats = {}\n\
              \n\
              [interface]\n\
@@ -2432,6 +2724,7 @@ impl Settings {
             self.vsync,
             self.vrr_auto_cap,
             self.fullscreen,
+            self.quality_tier.key(),
             self.frame_stats,
             self.menu_size.key(),
             self.reduce_motion,
@@ -2720,6 +3013,8 @@ pub struct SettingsFile {
     unset: Vec<usize>,
     /// Whether the file set Command Suggestions.
     has_auto_suggestions: bool,
+    /// True when no saved `client.toml` existed yet at load time (first launch).
+    is_new: bool,
     /// Monotonic counter bumped whenever `settings` is mutated in-memory.
     revision: u64,
 }
@@ -3037,8 +3332,14 @@ impl SettingsFile {
             has_chat_drafts: true,
             unset: Vec::new(),
             has_auto_suggestions: true,
+            is_new: false,
             revision: 0,
         }
+    }
+
+    /// True when loaded from a path that did not yet exist on disk.
+    pub fn is_new(&self) -> bool {
+        self.is_new
     }
 
     /// Current settings revision, bumped whenever settings change.
@@ -3071,6 +3372,7 @@ impl SettingsFile {
             }
         };
         let text = std::fs::read_to_string(&path);
+        let is_new = matches!(&text, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
         let has_mouse = text.as_ref().is_ok_and(|t| Settings::has_mouse(t));
         let has_keys = text.as_ref().is_ok_and(|t| Settings::has_keys(t));
         let has_sound = text.as_ref().is_ok_and(|t| Settings::has_sound(t));
@@ -3088,6 +3390,7 @@ impl SettingsFile {
             has_chat_drafts,
             unset: unset_imports(text.as_deref().ok()),
             has_auto_suggestions,
+            is_new,
             revision: 0,
         }
     }
@@ -3285,6 +3588,7 @@ mod tests {
             vrr_auto_cap: false,
             max_fps: Some(140),
             fullscreen: true,
+            quality_tier: QualityPreset::High,
             frame_stats: true,
             menu_size: MenuSize::Larger,
             reduce_motion: true,
@@ -3453,11 +3757,16 @@ vsync = true
                 rows.push(r);
             }
         }
-        // Every row keeps what it is set to, and each is a row of its own.
+        // Every row keeps what it is set to, and each is a row of its own
+        // (except QualityTier, which is a preset that intentionally updates visual rows).
         for (i, &row) in rows.iter().enumerate() {
             let others: Vec<usize> = rows.iter().map(|&r| s.get(r)).collect();
             let new = usize::from(others[i] == 0);
             s.set(row, new);
+            if row == Row::QualityTier {
+                assert_eq!(s.get(row), new);
+                continue;
+            }
             for (j, &other) in rows.iter().enumerate() {
                 let want = if i == j { new } else { others[j] };
                 assert_eq!(s.get(other), want, "{row:?} {other:?}");
@@ -4348,5 +4657,111 @@ vsync = true
         for (k, english) in ruthenium_ui::lang::labels() {
             assert_eq!(en.lang.get(k).map(String::as_str), Some(english), "{k}");
         }
+    }
+
+    #[test]
+    fn quality_tier_detects_gpu_classes() {
+        use ruthenium_gpu::vk::PhysicalDeviceType;
+        use ruthenium_gpu::DeviceCaps;
+        const GIB: u64 = 1 << 30;
+
+        let rtx = DeviceCaps {
+            name: "NVIDIA GeForce RTX 4060".into(),
+            device_type: PhysicalDeviceType::DISCRETE_GPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(QualityTier::detect(&rtx, 8 * GIB), QualityTier::High);
+
+        let low_vram_dgpu = DeviceCaps {
+            name: "NVIDIA GeForce GTX 1050".into(),
+            device_type: PhysicalDeviceType::DISCRETE_GPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(
+            QualityTier::detect(&low_vram_dgpu, 2 * GIB),
+            QualityTier::Balanced
+        );
+
+        let intel_uhd = DeviceCaps {
+            name: "Intel(R) UHD Graphics 730 (ADL-S GT0.5)".into(),
+            device_type: PhysicalDeviceType::INTEGRATED_GPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(QualityTier::detect(&intel_uhd, 16 * GIB), QualityTier::Low);
+
+        let iris_xe = DeviceCaps {
+            name: "Intel(R) Iris(R) Xe Graphics".into(),
+            device_type: PhysicalDeviceType::INTEGRATED_GPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(
+            QualityTier::detect(&iris_xe, 8 * GIB),
+            QualityTier::Balanced
+        );
+
+        let apple_max = DeviceCaps {
+            name: "Apple M3 Max".into(),
+            vendor_id: 0x106B,
+            device_type: PhysicalDeviceType::INTEGRATED_GPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(QualityTier::detect(&apple_max, 36 * GIB), QualityTier::High);
+
+        let software = DeviceCaps {
+            name: "llvmpipe (LLVM 19.1.7, 256 bits)".into(),
+            device_type: PhysicalDeviceType::CPU,
+            ..DeviceCaps::default()
+        };
+        assert_eq!(QualityTier::detect(&software, 16 * GIB), QualityTier::Low);
+    }
+
+    #[test]
+    fn quality_preset_applies_and_round_trips_toml() {
+        let mut s = Settings::default();
+        assert_eq!(s.quality_tier, QualityPreset::Auto);
+        // Selecting Low applies Low game options.
+        s.set(Row::QualityTier, 1);
+        assert_eq!(s.quality_tier, QualityPreset::Low);
+        assert_eq!(s.game.render_distance, 8);
+        assert_eq!(s.game.clouds, CloudMode::Fast);
+        assert!(!s.game.vignette);
+        assert!(!s.game.smooth_lighting);
+        assert_eq!(s.game.biome_blend, 0);
+        assert_eq!(s.game.menu_background_blur, 0);
+
+        let parsed = Settings::parse(&s.to_toml()).expect("parse quality_tier");
+        assert_eq!(parsed.quality_tier, QualityPreset::Low);
+        assert_eq!(parsed.game.render_distance, 8);
+
+        // Selecting High raises render distance and restores Fancy visuals.
+        s.set(Row::QualityTier, 3);
+        assert_eq!(s.quality_tier, QualityPreset::High);
+        assert_eq!(s.game.render_distance, 16);
+        assert_eq!(s.game.clouds, CloudMode::Fancy);
+        assert!(s.game.vignette);
+        assert!(s.game.smooth_lighting);
+    }
+
+    #[test]
+    fn video_quality_settings_have_impact_tooltips() {
+        let s = Settings::default();
+        let sections = s.sections_named(&GAME, &KeyNaming::PLAIN);
+        let video = &sections[0];
+        let find = |label: &str| {
+            video
+                .settings
+                .iter()
+                .find(|r| r.label == label)
+                .and_then(|r| r.tooltip.as_ref())
+        };
+        assert_eq!(find("Render Distance").map(|t| t.impact), Some(Impact::High));
+        assert_eq!(find("Quality Preset").map(|t| t.impact), Some(Impact::High));
+        assert_eq!(
+            find("Show Vignette").map(|t| t.impact),
+            Some(Impact::Moderate)
+        );
+        assert_eq!(find("Biome Blend").map(|t| t.impact), Some(Impact::Moderate));
+        assert_eq!(find("Clouds").map(|t| t.impact), Some(Impact::Low));
+        assert_eq!(find("Smooth Lighting").map(|t| t.impact), Some(Impact::Low));
     }
 }

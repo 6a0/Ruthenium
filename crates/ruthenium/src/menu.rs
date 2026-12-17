@@ -53,7 +53,7 @@ use crate::ingame::InGame;
 use crate::join::Joiner;
 use crate::route::RoutePlayer;
 use crate::servers::{Selected, Servers, valid_address};
-use crate::settings::{GAME, Row, Settings, SettingsFile, rows_of};
+use crate::settings::{GAME, QualityPreset, QualityTier, Row, Settings, SettingsFile, rows_of};
 use chat::{ChatHistory, ChatMethod, ChatOutcome, ChatScreen, Drafts, ExitReason};
 
 pub use mods::HubView;
@@ -492,6 +492,8 @@ pub struct Menu {
     servers_path: Option<PathBuf>,
     /// The settings, and the file they're kept in.
     settings: SettingsFile,
+    /// Quality tier detected for the active GPU (used when `QualityPreset::Auto` is picked).
+    detected_quality_tier: Option<QualityTier>,
     /// When a setting last changed, while that change isn't saved.
     settings_changed: Option<Instant>,
     /// Buttons pressed since the client last asked (each one clicks).
@@ -838,6 +840,7 @@ impl Menu {
             servers: None,
             servers_path,
             settings,
+            detected_quality_tier: None,
             settings_changed: None,
             clicks: 0,
             page_turns: 0,
@@ -2249,6 +2252,23 @@ impl Menu {
         self.session.is_some()
     }
 
+    /// Records the GPU's detected quality tier and optionally applies its game-option
+    /// preset (first-run `Auto` setup or `--quality-tier auto`).
+    pub fn set_detected_quality_tier(&mut self, tier: QualityTier, apply_to_game: bool) {
+        self.detected_quality_tier = Some(tier);
+        if apply_to_game {
+            self.settings.settings.game.apply_tier(tier);
+            self.settings.bump_revision();
+        }
+    }
+
+    /// Applies explicit CLI game-option overrides on top of the current settings (used after
+    /// first-run Auto tier application so CLI flags always win).
+    pub fn update_game_options(&mut self, f: impl FnOnce(&mut crate::settings::GameOptions)) {
+        f(&mut self.settings.settings.game);
+        self.settings.bump_revision();
+    }
+
     /// The settings as they are now (the client applies them).
     pub fn settings(&self) -> &Settings {
         &self.settings.settings
@@ -2320,17 +2340,32 @@ impl Menu {
                 let rows = rows_of(&GAME);
                 if let Some(&row) = rows.get(setting) {
                     self.settings.settings.set(row, value);
+                    if row == Row::QualityTier
+                        && self.settings.settings.quality_tier == QualityPreset::Auto
+                        && let Some(tier) = self.detected_quality_tier
+                    {
+                        self.settings.settings.game.apply_tier(tier);
+                    }
                     self.mark_settings_changed();
                     let s = &self.settings.settings;
                     self.game.set_toggles(s.toggle_sneak, s.toggle_sprint);
                     self.game.options_set_toggles(s.toggle_attack, s.toggle_use);
                     // The same option in another section follows (vanilla shows the
-                    // chat's look on Chat Settings and on Accessibility Settings).
-                    let now = s.get(row);
+                    // chat's look on Chat Settings and on Accessibility Settings); a
+                    // Quality Preset updates every row it controls across pages.
                     if let Some(screen) = &mut self.settings_screen {
-                        for (i, _) in rows.iter().enumerate().filter(|(_, r)| **r == row) {
-                            if i != setting {
-                                screen.set_value(i, now);
+                        if row == Row::QualityTier {
+                            for (i, &r) in rows.iter().enumerate() {
+                                if i != setting {
+                                    screen.set_value(i, s.get(r));
+                                }
+                            }
+                        } else {
+                            let now = s.get(row);
+                            for (i, _) in rows.iter().enumerate().filter(|(_, r)| **r == row) {
+                                if i != setting {
+                                    screen.set_value(i, now);
+                                }
                             }
                         }
                     }

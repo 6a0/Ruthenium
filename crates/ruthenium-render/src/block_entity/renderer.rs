@@ -4036,6 +4036,8 @@ pub(crate) struct BlockEntityRenderer {
     /// Split opaque/cutout model batches by texture on integrated GPUs where
     /// `nonuniformEXT` waterfalls cost far more than extra draw calls.
     split_model_textures: bool,
+    /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
+    cull_model_backs: bool,
     /// Scratch indirect draw commands (`VkDrawIndexedIndirectCommand`, 5 × u32) for `draw_models_in`.
     indirect_cmds: Vec<[u32; 5]>,
     /// Visible players sorted nearest-first in `gather_players` via compact 8-byte keys
@@ -4510,6 +4512,7 @@ impl BlockEntityRenderer {
             glyph_groups: Vec::new(),
             indirect,
             split_model_textures,
+            cull_model_backs: false,
             indirect_cmds: Vec::new(),
             player_order: Vec::new(),
             player_visible: Vec::new(),
@@ -4625,6 +4628,11 @@ impl BlockEntityRenderer {
     /// The items' atlas, which the pieces of items that particles are made of are in.
     pub(crate) fn particle_item_atlas(&self) -> Option<TextureId> {
         self.item_atlas
+    }
+
+    /// Whether to skip second-pass back-faces on worn armour (Low quality tier).
+    pub fn set_cull_model_backs(&mut self, cull: bool) {
+        self.cull_model_backs = cull;
     }
 
     /// Whether entities cast shadows (the game's Entity Shadows option).
@@ -14123,10 +14131,15 @@ impl BlockEntityRenderer {
         let lights_lm = (lights & 0xFFFF) | ((lightmap.index() & 0xFFFF) << 16);
         let armour = batch_runs.partition_point(|r| r.layer < ARMOUR)
             ..batch_runs.partition_point(|r| r.layer <= ARMOUR);
+        let armour_backs = if self.cull_model_backs {
+            armour.start..armour.start
+        } else {
+            armour.clone()
+        };
         let stretches = [
             (0..armour.start, None),
             (armour.clone(), Some(PipelineId::ModelCutout)),
-            (armour.clone(), Some(PipelineId::ModelCutoutBacks)),
+            (armour_backs, Some(PipelineId::ModelCutoutBacks)),
             (armour.end..batch_runs.len(), None),
         ];
         debug_assert_eq!(vertices.1 % VERTEX_BYTES as u64, 0);

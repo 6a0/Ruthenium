@@ -53,6 +53,9 @@ With no command, opens the game window. Options:
   --present-timing <on|off>
                          use VK_EXT_present_timing when supported (default on)
   --anti-lag <on|off>    use VK_AMD_anti_lag when supported (default on)
+  --quality-tier <auto|low|balanced|high>
+                         graphics quality tier for this run (default: saved preset,
+                         auto detects from GPU)
   --gpu <name>           prefer a GPU whose name contains <name> (or RUTHENIUM_GPU)
   --validation | --no-validation
                          Vulkan validation layer (default: on in debug builds if

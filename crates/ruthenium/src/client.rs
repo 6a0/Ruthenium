@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::menu::Menu;
 use crate::route::{Expected, Route, RoutePlayer, Terrain};
-use crate::settings::{Settings, SettingsFile};
+use crate::settings::{GameOptions, QualityPreset, QualityTier, Settings, SettingsFile};
 use crate::telemetry::{FrameEvents, FrameSample, Marks, RunInfo, Startup, Telemetry};
 use ruthenium_sim::keybinds::{Action as Binding, Key};
 
@@ -81,6 +81,8 @@ pub struct Options {
     pub present_timing: bool,
     /// Enable `VK_AMD_anti_lag` when supported (`--anti-lag on|off`).
     pub anti_lag: bool,
+    /// Graphics quality preset override for this run (`--quality-tier auto|low|balanced|high`).
+    pub quality_tier: Option<QualityPreset>,
     /// Fullscreen on or off for this run, over the saved setting.
     pub fullscreen: Option<bool>,
     /// A frame limiter for this run, over the saved setting (until it changes).
@@ -339,6 +341,7 @@ impl Options {
             vrr_cap: VrrCapMode::Auto,
             present_timing: true,
             anti_lag: true,
+            quality_tier: None,
             fullscreen: None,
             fps_cap: None,
             gpu: std::env::var("RUTHENIUM_GPU").ok(),
@@ -654,6 +657,12 @@ impl Options {
                     "off" => o.anti_lag = false,
                     v => return Err(format!("--anti-lag: not on or off: {v}")),
                 },
+                "--quality-tier" => {
+                    let v = value("auto, low, balanced or high")?;
+                    o.quality_tier = Some(QualityPreset::parse_key(&v).ok_or_else(|| {
+                        format!("--quality-tier: not auto, low, balanced or high: {v}")
+                    })?);
+                }
                 "--acquire-wait" => {
                     let v = value("milliseconds, or pace")?;
                     o.acquire_wait = if v == "pace" {
@@ -1014,6 +1023,61 @@ pub fn run(opts: &Options, started: Instant) -> ExitCode {
     }
 }
 
+/// Applies explicit command-line visual overrides on top of `game`.
+fn apply_cli_game_overrides(game: &mut GameOptions, opts: &Options) {
+    game.vignette = opts.vignette.unwrap_or(game.vignette);
+    game.entity_shadows = opts.entity_shadows.unwrap_or(game.entity_shadows);
+    game.view_bobbing = opts.view_bobbing.unwrap_or(game.view_bobbing);
+    if let Some(on) = opts.fov_effects {
+        game.fov_effects = if on { 100 } else { 0 };
+    }
+    game.glint_speed = opts.gui_glint_speed.unwrap_or(game.glint_speed);
+    game.clouds = opts.clouds.unwrap_or(game.clouds);
+    game.biome_blend = opts.biome_blend.map_or(game.biome_blend, u32::from);
+    game.smooth_lighting = opts.smooth_lighting.unwrap_or(game.smooth_lighting);
+    if let Some(ms) = opts.chunk_fade_ms {
+        game.chunk_fade = f64::from(ms) / 1000.0;
+    }
+    game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
+}
+
+/// Resolves the active graphics quality tier. Benchmarks and screenshots without an
+/// explicit `--quality-tier` stay on `Balanced` so matched-Fancy runs are never silently
+/// downgraded on weak GPUs.
+fn resolve_quality_tier(
+    preset: QualityPreset,
+    cli: Option<QualityPreset>,
+    detected: QualityTier,
+    kept: bool,
+) -> QualityTier {
+    if let Some(p) = cli {
+        return p.explicit().unwrap_or(detected);
+    }
+    if let Some(t) = preset.explicit() {
+        return t;
+    }
+    if kept {
+        detected
+    } else {
+        QualityTier::Balanced
+    }
+}
+
+/// Applies renderer-level quality-tier knobs (shader filter and worn-armour back culling),
+/// respecting an explicit `--terrain-shader` override.
+fn apply_quality_tier_renderer(
+    renderer: &mut Renderer,
+    tier: QualityTier,
+    terrain_shader_override: Option<ruthenium_render::TerrainShader>,
+) {
+    let default_shader = match tier {
+        QualityTier::Low => ruthenium_render::TerrainShader::Nearest,
+        QualityTier::Balanced | QualityTier::High => ruthenium_render::TerrainShader::Rgss,
+    };
+    renderer.set_terrain_shader(terrain_shader_override.unwrap_or(default_shader));
+    renderer.set_cull_model_backs(tier == QualityTier::Low);
+}
+
 /// The game's options the renderer keeps (the menu hands over the others every frame).
 fn apply_game_options(renderer: &mut Renderer, game: &crate::settings::GameOptions) {
     renderer.set_entity_shadows(game.entity_shadows);
@@ -1158,8 +1222,15 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         }
         _ => SettingsFile::transient(),
     };
+    let is_new_settings = settings.is_new();
     // Command-line options override the saved settings for this run (and are saved
     // with them if a setting changes).
+    if let Some(preset) = opts.quality_tier {
+        settings.settings.quality_tier = preset;
+        if let Some(tier) = preset.explicit() {
+            settings.settings.game.apply_tier(tier);
+        }
+    }
     if let Some(v) = opts.vsync {
         settings.settings.vsync = v;
     }
@@ -1173,21 +1244,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         settings.settings.chat.background_everywhere = true;
         settings.settings.chat.background = f64::from(percent) / 100.0;
     }
-    let game = &mut settings.settings.game;
-    game.vignette = opts.vignette.unwrap_or(game.vignette);
-    game.entity_shadows = opts.entity_shadows.unwrap_or(game.entity_shadows);
-    game.view_bobbing = opts.view_bobbing.unwrap_or(game.view_bobbing);
-    if let Some(on) = opts.fov_effects {
-        game.fov_effects = if on { 100 } else { 0 };
-    }
-    game.glint_speed = opts.gui_glint_speed.unwrap_or(game.glint_speed);
-    game.clouds = opts.clouds.unwrap_or(game.clouds);
-    game.biome_blend = opts.biome_blend.map_or(game.biome_blend, u32::from);
-    game.smooth_lighting = opts.smooth_lighting.unwrap_or(game.smooth_lighting);
-    if let Some(ms) = opts.chunk_fade_ms {
-        game.chunk_fade = f64::from(ms) / 1000.0;
-    }
-    game.cloud_distance = opts.cloud_distance.unwrap_or(game.cloud_distance);
+    apply_cli_game_overrides(&mut settings.settings.game, opts);
     let mut menu = Menu::new_with_cache(
         servers_file,
         accounts,
@@ -1362,6 +1419,40 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
         policy(applied.vsync),
         cache_dir.as_deref(),
     )?;
+    let device_local_bytes: u64 = renderer
+        .gpu()
+        .memory_report()
+        .heaps
+        .iter()
+        .filter(|h| h.device_local)
+        .map(|h| h.size)
+        .sum();
+    let detected_quality_tier = QualityTier::detect(renderer.gpu().caps(), device_local_bytes);
+    let mut cli_quality_tier = opts.quality_tier;
+    let apply_detected_to_game = opts.quality_tier == Some(QualityPreset::Auto)
+        || (kept
+            && is_new_settings
+            && opts.quality_tier.is_none()
+            && applied.quality_tier == QualityPreset::Auto);
+    menu.set_detected_quality_tier(detected_quality_tier, apply_detected_to_game);
+    if apply_detected_to_game {
+        menu.update_game_options(|g| apply_cli_game_overrides(g, opts));
+        applied = menu.settings().clone();
+        applied_settings_rev = menu.settings_revision();
+    }
+    let mut active_quality_tier = resolve_quality_tier(
+        applied.quality_tier,
+        cli_quality_tier,
+        detected_quality_tier,
+        kept,
+    );
+    eprintln!(
+        "[ruthenium] quality tier: {} (preset {}, detected {})",
+        active_quality_tier.label(),
+        applied.quality_tier.label(),
+        detected_quality_tier.label(),
+    );
+    apply_quality_tier_renderer(&mut renderer, active_quality_tier, opts.terrain_shader);
     startup.renderer_ms = started.elapsed().as_secs_f64() * 1e3;
     {
         let layouts = renderer.vertex_layout_checks();
@@ -2095,6 +2186,20 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                 if wanted.frame_stats != applied.frame_stats {
                     renderer.overlay_mut().set_visible(wanted.frame_stats);
                 }
+                if wanted.quality_tier != applied.quality_tier {
+                    cli_quality_tier = None;
+                    active_quality_tier = resolve_quality_tier(
+                        wanted.quality_tier,
+                        cli_quality_tier,
+                        detected_quality_tier,
+                        kept,
+                    );
+                    apply_quality_tier_renderer(
+                        &mut renderer,
+                        active_quality_tier,
+                        opts.terrain_shader,
+                    );
+                }
                 if wanted.game != applied.game {
                     apply_game_options(&mut renderer, &wanted.game);
                 }
@@ -2696,6 +2801,7 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             vrr_cap_active: vrr_capped,
             present_timing_active: renderer.frames().present_timing_active(),
             anti_lag_active: renderer.frames().anti_lag_available(),
+            quality_tier: active_quality_tier.key(),
             display_timing: renderer.frames().display_timing(),
             swapchain: renderer.frames().swapchain_info(),
             window_points: window.size(),
@@ -3222,5 +3328,51 @@ mod tests {
             Some(240.0),
         );
         assert_eq!((p, capped), (None, false));
+    }
+
+    #[test]
+    fn quality_tier_resolution_respects_bench_parity_and_cli() {
+        // Normal gameplay (kept = true) uses detected tier under Auto.
+        assert_eq!(
+            resolve_quality_tier(QualityPreset::Auto, None, QualityTier::Low, true),
+            QualityTier::Low
+        );
+        assert_eq!(
+            resolve_quality_tier(QualityPreset::Auto, None, QualityTier::High, true),
+            QualityTier::High
+        );
+        // Benchmarks/screenshots (kept = false) stay on Balanced under Auto unless overridden.
+        assert_eq!(
+            resolve_quality_tier(QualityPreset::Auto, None, QualityTier::Low, false),
+            QualityTier::Balanced
+        );
+        // Explicit --quality-tier auto uses detected tier even in bench mode.
+        assert_eq!(
+            resolve_quality_tier(
+                QualityPreset::Auto,
+                Some(QualityPreset::Auto),
+                QualityTier::Low,
+                false
+            ),
+            QualityTier::Low
+        );
+        // Explicit preset or CLI overrides detected tier.
+        assert_eq!(
+            resolve_quality_tier(QualityPreset::High, None, QualityTier::Low, true),
+            QualityTier::High
+        );
+        assert_eq!(
+            resolve_quality_tier(
+                QualityPreset::High,
+                Some(QualityPreset::Low),
+                QualityTier::High,
+                true
+            ),
+            QualityTier::Low
+        );
+        // CLI parsing.
+        let opts = Options::parse(&["--quality-tier".into(), "low".into()]).unwrap();
+        assert_eq!(opts.quality_tier, Some(QualityPreset::Low));
+        assert!(Options::parse(&["--quality-tier".into(), "ultra".into()]).is_err());
     }
 }

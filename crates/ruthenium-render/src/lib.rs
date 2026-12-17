@@ -1096,6 +1096,7 @@ pub struct Renderer {
     show_gui_entities: bool,
     /// Whether entities cast shadows.
     entity_shadows: bool,
+    cull_model_backs: bool,
     /// Whether enchanting tables' books are drawn (`--table-book`).
     enchant_book_shown: bool,
     /// The Item Physics module: dropped items tumble and come to rest on a side; and how
@@ -1358,6 +1359,7 @@ impl Renderer {
             show_entities: true,
             show_gui_entities: true,
             entity_shadows: true,
+            cull_model_backs: false,
             enchant_book_shown: true,
             item_physics: false,
             item_physics_tumble: 1.0,
@@ -1634,6 +1636,7 @@ impl Renderer {
         };
         if let Some(b) = &mut self.block_entities {
             b.set_shadows(self.entity_shadows);
+            b.set_cull_model_backs(self.cull_model_backs);
             b.enchant_set_book_shown(self.enchant_book_shown);
             b.set_gui_glint_options(self.gui_glint_options);
             b.item_physics_set(self.item_physics);
@@ -1755,6 +1758,7 @@ impl Renderer {
                         .ok();
                 if let Some(b) = &mut self.block_entities {
                     b.set_shadows(self.entity_shadows);
+                    b.set_cull_model_backs(self.cull_model_backs);
                     b.enchant_set_book_shown(self.enchant_book_shown);
                     b.set_gui_glint_options(self.gui_glint_options);
                     b.item_physics_set(self.item_physics);
@@ -2131,6 +2135,14 @@ impl Renderer {
         self.entity_shadows = on;
         if let Some(b) = &mut self.block_entities {
             b.set_shadows(on);
+        }
+    }
+
+    /// Low quality tier: skip second-pass back-faces on worn armour (`ModelCutoutBacks`).
+    pub fn set_cull_model_backs(&mut self, cull: bool) {
+        self.cull_model_backs = cull;
+        if let Some(b) = &mut self.block_entities {
+            b.set_cull_model_backs(cull);
         }
     }
 

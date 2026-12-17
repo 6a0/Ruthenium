@@ -47,12 +47,14 @@ pub fn grid_setting_specs(grid: bool, grid_size: usize) -> [SettingSpec; 2] {
             detail: "Drags snap to its lines (G)".into(),
             control: ControlSpec::Switch,
             value: usize::from(grid),
+            tooltip: None,
         },
         SettingSpec {
             label: "Grid Size".into(),
             detail: "In GUI pixels".into(),
             control: ControlSpec::Choice(GRID_SIZES.iter().map(u32::to_string).collect()),
             value: grid_size.min(GRID_SIZES.len() - 1),
+            tooltip: None,
         },
     ]
 }
@@ -843,6 +845,7 @@ impl HudPanel {
             detail: module.about.clone(),
             control: ControlSpec::Switch,
             value: usize::from(module.enabled),
+            tooltip: None,
         }];
         rows.extend(module.settings.iter().cloned());
         let section = SectionSpec {
@@ -2078,6 +2081,7 @@ mod tests {
             detail: "A line about it".into(),
             control,
             value,
+            tooltip: None,
         }
     }
 

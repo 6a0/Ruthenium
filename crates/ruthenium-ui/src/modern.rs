@@ -45,8 +45,8 @@ pub use pause::PauseScreen;
 pub use search::{Query, Rank, SearchField, Searched};
 pub use servers::{Ping, RowView, ServerListScreen};
 pub use settings::{
-    ControlSpec, EditKey, RowWhen, SectionSpec, SettingSpec, SettingsEvent, SettingsScreen,
-    step_for,
+    ControlSpec, EditKey, Impact, RowWhen, SectionSpec, SettingSpec, SettingTooltip, SettingsEvent,
+    SettingsScreen, step_for,
 };
 pub use symbol::{Symbol, SymbolSheet};
 pub use transition::{MenuLook, MenuTransition};

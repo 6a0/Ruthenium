@@ -67,6 +67,40 @@ pub enum ControlSpec {
     Pictures(Vec<(String, Vec<[i32; 2]>)>),
 }
 
+/// Performance impact of a video/quality setting, shown in a hover tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Impact {
+    Low,
+    Moderate,
+    High,
+}
+
+impl Impact {
+    pub fn label(self) -> &'static str {
+        match self {
+            Impact::Low => "Low impact",
+            Impact::Moderate => "Moderate impact",
+            Impact::High => "High impact",
+        }
+    }
+
+    fn colors(self) -> ([f32; 4], [f32; 4]) {
+        match self {
+            Impact::Low => ([0.38, 0.90, 0.60, 1.0], [0.16, 0.58, 0.36, 0.28]),
+            Impact::Moderate => ([1.00, 0.80, 0.32, 1.0], [0.88, 0.60, 0.14, 0.28]),
+            Impact::High => ([1.00, 0.46, 0.48, 1.0], [0.88, 0.22, 0.28, 0.30]),
+        }
+    }
+}
+
+/// Hover tooltip shown when the pointer rests on a setting row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingTooltip {
+    pub impact: Impact,
+    /// Short explanation of what the setting affects and why it costs performance.
+    pub text: String,
+}
+
 /// One setting as the screen starts with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingSpec {
@@ -76,6 +110,8 @@ pub struct SettingSpec {
     pub control: ControlSpec,
     /// The switch's state (0 or 1), the slider's step, the choice's index or the colour.
     pub value: usize,
+    /// Optional performance-impact hover tooltip (shown on quality settings).
+    pub tooltip: Option<SettingTooltip>,
 }
 
 /// When a row shows: while row `on` (counted as [`SettingsEvent::Changed`] counts
@@ -246,6 +282,20 @@ const TYPE_RATE: f32 = 340.0;
 const INK_OUT: f32 = 0.11;
 const OPEN_LINES: usize = 1;
 const OPEN_LINE: f32 = 15.5;
+/// Hover impact tooltip sizing and timing (UI units, seconds).
+const TIP_MAX_W: f32 = 280.0;
+const TIP_PAD: f32 = 12.0;
+const TIP_BADGE_H: f32 = 22.0;
+const TIP_BADGE_PAD: f32 = 9.0;
+const TIP_DOT: f32 = 6.0;
+const TIP_LINE: f32 = 16.5;
+const TIP_GAP: f32 = 8.0;
+const TIP_RADIUS: f32 = 12.0;
+const TIP_DELAY: f32 = 0.08;
+const TIP_FADE: f32 = 0.10;
+const TIP_TINT: [f32; 4] = [0.06, 0.07, 0.14, 0.86];
+const TIP_RING: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
+const TIP_BODY: [f32; 4] = [0.93, 0.94, 0.98, 0.90];
 
 /// The logo's crimson and orange: a grid's switches, filled tracks and caret.
 pub(super) const CRIMSON: [f32; 4] = [0.812, 0.157, 0.275, 1.0];
@@ -373,6 +423,33 @@ impl Control {
 }
 
 #[derive(Debug, Clone)]
+struct RowTooltip {
+    impact: Impact,
+    badge: Text,
+    lines: Vec<Text>,
+}
+
+impl RowTooltip {
+    fn new(spec: &SettingTooltip, fonts: &Fonts, s: &UiScale) -> Self {
+        let badge = Text::new(fonts, spec.impact.label(), s, 11.5, Weight::EXTRABOLD, 0.03);
+        let style = TextStyle {
+            size: 13.0 * s.px,
+            weight: Weight::REGULAR,
+            tracking: 0.0,
+        };
+        let lines = super::form::wrap_to(fonts, &spec.text, style, TIP_MAX_W * s.px)
+            .into_iter()
+            .map(|line| Text::new(fonts, &line, s, 13.0, Weight::REGULAR, 0.0))
+            .collect();
+        Self {
+            impact: spec.impact,
+            badge,
+            lines,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct Row {
     label: Text,
     detail: Text,
@@ -409,6 +486,8 @@ struct Row {
     tag: Option<Text>,
     /// A choice's pictures, one a segment ([`ControlSpec::Pictures`]); none for words.
     pictures: Vec<Vec<[i32; 2]>>,
+    /// Optional shaped hover tooltip showing performance impact.
+    tooltip: Option<RowTooltip>,
 }
 
 /// Draws a choice's pictures in its tiles `segs`, the chosen one's (`value`) brighter:
@@ -753,6 +832,10 @@ pub struct SettingsScreen {
     editing: Option<ValueEdit>,
     /// The row the pointer is over.
     hovered: Option<usize>,
+    /// Row whose hover tooltip is currently showing or fading out, its dwell timer, and opacity.
+    tip_row: Option<usize>,
+    tip_wait: f32,
+    tip_alpha: f32,
     /// A click anywhere on a switch's row flips it (else only on the switch).
     switch_on_row: bool,
     /// What a page without rows says, if not [`NOTHING`].
@@ -906,6 +989,9 @@ impl SettingsScreen {
             typed_values: false,
             editing: None,
             hovered: None,
+            tip_row: None,
+            tip_wait: 0.0,
+            tip_alpha: 0.0,
             switch_on_row: true,
             nothing_words: None,
             tags: Vec::new(),
@@ -1116,6 +1202,10 @@ impl SettingsScreen {
                     wait: 0.0,
                     tag,
                     pictures: pictures_of(&spec.control),
+                    tooltip: spec
+                        .tooltip
+                        .as_ref()
+                        .map(|t| RowTooltip::new(t, fonts, s)),
                 });
                 self.wrap_detail(i, &spec.detail, fonts);
             }
@@ -1476,6 +1566,10 @@ impl SettingsScreen {
         r.value = spec.value.min(control.steps() - 1);
         r.control = control;
         r.pictures = pictures_of(&spec.control);
+        r.tooltip = spec
+            .tooltip
+            .as_ref()
+            .map(|t| RowTooltip::new(t, fonts, &s));
         // (A grid's line about it is the spec's now: a key's "Also used by".)
         if grid {
             if let Some(k) = self.flat_section(i) {
@@ -2392,6 +2486,8 @@ impl SettingsScreen {
         self.dragging = None;
         self.reset_down = false;
         self.hovered = None;
+        self.tip_wait = 0.0;
+        self.tip_alpha = 0.0;
     }
 
     /// Advances scrolling and the controls' motion by `dt` seconds.
@@ -2422,6 +2518,7 @@ impl SettingsScreen {
         if self.grid {
             self.open_rows(dt);
         }
+        self.step_tooltip(dt);
         for r in &mut self.rows {
             // (A colour does not slide from one to the next.)
             if matches!(r.control, Control::Colour) {
@@ -2439,6 +2536,43 @@ impl SettingsScreen {
             }
         }
         self.states.update(dt);
+    }
+
+    /// Steps the hover tooltip's dwell timer and fade opacity.
+    fn step_tooltip(&mut self, dt: f32) {
+        let active = self.hovered.filter(|&i| {
+            self.dragging.is_none()
+                && self.editing.is_none()
+                && self.capturing.is_none()
+                && self.rows.get(i).is_some_and(|r| {
+                    r.page == self.page && !r.hidden && r.tooltip.is_some()
+                })
+        });
+        match active {
+            Some(i) => {
+                if self.tip_row != Some(i) {
+                    self.tip_row = Some(i);
+                    self.tip_wait = 0.0;
+                }
+                self.tip_wait += dt;
+                if self.still {
+                    self.tip_alpha = 1.0;
+                } else if self.tip_wait >= TIP_DELAY {
+                    self.tip_alpha = (self.tip_alpha + dt / TIP_FADE).min(1.0);
+                }
+            }
+            None => {
+                self.tip_wait = 0.0;
+                if self.still {
+                    self.tip_alpha = 0.0;
+                } else {
+                    self.tip_alpha = (self.tip_alpha - dt / TIP_FADE).max(0.0);
+                }
+                if self.tip_alpha == 0.0 {
+                    self.tip_row = None;
+                }
+            }
+        }
     }
 
     /// In a grid, opens the row the pointer rests on, or that has the focus (or awaits a
@@ -2565,20 +2699,121 @@ impl SettingsScreen {
         }
         shapes.set_clip(Clip::NONE);
         text.set_clip(Clip::NONE);
-        if self.frame.is_some() {
+        if self.frame.is_none() {
+            let n = self.rows.len();
+            draw_button(
+                shapes,
+                text,
+                atlas,
+                s,
+                self.done.rect,
+                &self.done_label,
+                self.states.look(n),
+                self.states.enabled(n),
+            );
+        }
+        self.draw_tooltip(shapes, text, atlas);
+    }
+
+    /// Floating glass tooltip showing performance impact when hovering over a quality setting.
+    fn draw_tooltip(
+        &self,
+        shapes: &mut ShapeList,
+        text: &mut TextList,
+        atlas: Option<&GlyphAtlas>,
+    ) {
+        let alpha = smooth(self.tip_alpha);
+        if alpha <= 0.0 {
             return;
         }
-        let n = self.rows.len();
-        draw_button(
-            shapes,
-            text,
-            atlas,
-            s,
-            self.done.rect,
-            &self.done_label,
-            self.states.look(n),
-            self.states.enabled(n),
-        );
+        let (Some(i), Some(atlas)) = (self.tip_row, atlas) else {
+            return;
+        };
+        let Some(row) = self.rows.get(i) else {
+            return;
+        };
+        if row.page != self.page || row.hidden {
+            return;
+        }
+        let Some(tip) = &row.tooltip else {
+            return;
+        };
+        let r = self.row_rect(i);
+        if r.y + r.h < self.area.y || r.y > self.area.y + self.area.h {
+            return;
+        }
+        let s = &self.scale;
+        let badge_w =
+            TIP_BADGE_PAD + TIP_DOT + 6.0 + tip.badge.width(s) + TIP_BADGE_PAD;
+        let text_w = tip
+            .lines
+            .iter()
+            .map(|l| l.width(s))
+            .fold(0.0f32, f32::max);
+        let w = badge_w.max(text_w) + 2.0 * TIP_PAD;
+        let body_h = if tip.lines.is_empty() {
+            0.0
+        } else {
+            TIP_GAP + tip.lines.len() as f32 * TIP_LINE - 3.0
+        };
+        let h = TIP_PAD + TIP_BADGE_H + body_h + TIP_PAD;
+        let anchor_x = self
+            .pointer
+            .map_or(r.x + 12.0, |(px, _)| px - 24.0)
+            .clamp(r.x, (r.x + r.w - w).max(r.x));
+        let x = anchor_x.clamp(8.0, (s.width - 8.0 - w).max(8.0));
+        let below = r.y + r.h + 8.0;
+        let y = if below + h <= s.height - 8.0 {
+            below
+        } else {
+            (r.y - 8.0 - h).max(8.0)
+        };
+        let box_rect = Rect { x, y, w, h };
+        let mut tint = TIP_TINT;
+        tint[3] *= alpha;
+        shapes.glass_rect(s, box_rect, TIP_RADIUS, tint, 0.72 * alpha);
+        let mut ring = TIP_RING;
+        ring[3] *= alpha;
+        shapes.ring(s, box_rect, TIP_RADIUS, 1.0, ring);
+
+        let (mut fg, mut bg) = tip.impact.colors();
+        fg[3] *= alpha;
+        bg[3] *= alpha;
+        let pill = Rect {
+            x: x + TIP_PAD,
+            y: y + TIP_PAD,
+            w: badge_w,
+            h: TIP_BADGE_H,
+        };
+        shapes.rounded(s, pill, 0.5 * pill.h, bg);
+        let dot = Rect {
+            x: pill.x + TIP_BADGE_PAD,
+            y: pill.y + 0.5 * (pill.h - TIP_DOT),
+            w: TIP_DOT,
+            h: TIP_DOT,
+        };
+        shapes.rounded(s, dot, 0.5 * TIP_DOT, fg);
+        let badge_box = Rect {
+            x: dot.x + TIP_DOT + 6.0,
+            y: pill.y,
+            w: pill.w - (dot.x + TIP_DOT + 6.0 - pill.x),
+            h: pill.h,
+        };
+        tip.badge.left_in(text, atlas, s, badge_box, fg);
+
+        let mut body = TIP_BODY;
+        body[3] *= alpha;
+        let first_base = pill.y + pill.h + TIP_GAP + 11.0;
+        for (k, line) in tip.lines.iter().enumerate() {
+            line.draw_at(
+                text,
+                atlas,
+                s,
+                x + TIP_PAD,
+                first_base + k as f32 * TIP_LINE,
+                body,
+            );
+        }
     }
 
     /// A grid's page: its title, the headings and the rows' slabs.
@@ -3309,6 +3544,7 @@ mod tests {
             detail: "What it does".into(),
             control,
             value,
+            tooltip: None,
         };
         let steps = |n: usize| (0..n).map(|i| format!("{i}")).collect::<Vec<_>>();
         vec![
@@ -3354,6 +3590,7 @@ mod tests {
                 ("Bar".into(), second.clone()),
             ]),
             value,
+            tooltip: None,
         };
         let sections = vec![SectionSpec {
             title: String::new(),
@@ -3691,12 +3928,14 @@ mod tests {
                 reset,
             },
             value: 0,
+            tooltip: None,
         };
         let heading = |label: &str| SettingSpec {
             label: label.into(),
             detail: String::new(),
             control: ControlSpec::Heading,
             value: 0,
+            tooltip: None,
         };
         let settings = vec![
             SettingSpec {
@@ -3707,6 +3946,7 @@ mod tests {
                     enabled: false,
                 },
                 value: 0,
+                tooltip: None,
             },
             heading("Movement"),
             key("Jump", "Space", false, false),
@@ -3802,6 +4042,7 @@ mod tests {
                     enabled: true,
                 },
                 value: 0,
+                tooltip: None,
             },
             &fonts,
         );
@@ -4069,6 +4310,7 @@ mod tests {
                 detail: String::new(),
                 control: ControlSpec::Colour,
                 value: translucent,
+                tooltip: None,
             }],
         }];
         let frame = Rect {
@@ -4126,24 +4368,28 @@ mod tests {
                     detail: String::new(),
                     control: ControlSpec::Switch,
                     value: 0,
+                    tooltip: None,
                 },
                 SettingSpec {
                     label: "AA".into(),
                     detail: "With detail".into(),
                     control: ControlSpec::Switch,
                     value: 0,
+                    tooltip: None,
                 },
                 SettingSpec {
                     label: "AA".into(),
                     detail: String::new(),
                     control: ControlSpec::Slider(steps.clone()),
                     value: 2,
+                    tooltip: None,
                 },
                 SettingSpec {
                     label: "AA".into(),
                     detail: "Slider detail".into(),
                     control: ControlSpec::Slider(steps),
                     value: 2,
+                    tooltip: None,
                 },
             ],
         }];
@@ -4228,5 +4474,70 @@ mod tests {
         assert!(
             (label_top_in_row(&sc_narrow, 3) - glyph_top_for_baseline(nr3.y + 30.0)).abs() < 1e-3
         );
+    }
+
+    #[test]
+    fn hover_tooltip_shows_impact_badge_and_hides_on_leave() {
+        let fonts = Fonts::new(&WEIGHTS);
+        let mut atlas = GlyphAtlas::new(512);
+        let scale = UiScale::new(1280, 720);
+        let sections = vec![SectionSpec {
+            title: "Video".into(),
+            settings: vec![
+                SettingSpec {
+                    label: "Render Distance".into(),
+                    detail: "How far around you the world is drawn".into(),
+                    control: ControlSpec::Slider(vec!["8".into(), "12".into(), "16".into()]),
+                    value: 1,
+                    tooltip: Some(SettingTooltip {
+                        impact: Impact::High,
+                        text: "Draws exponentially more terrain chunks and uses more VRAM.".into(),
+                    }),
+                },
+                SettingSpec {
+                    label: "Plain Row".into(),
+                    detail: String::new(),
+                    control: ControlSpec::Switch,
+                    value: 0,
+                    tooltip: None,
+                },
+            ],
+        }];
+        let mut sc = SettingsScreen::new(scale, &fonts, "Video Settings", sections);
+        let tip = sc.rows[0].tooltip.as_ref().expect("tooltip built");
+        let keys: Vec<_> = tip
+            .badge
+            .line
+            .glyphs
+            .iter()
+            .chain(tip.lines.iter().flat_map(|l| l.line.glyphs.iter()))
+            .map(|g| g.key())
+            .collect();
+        assert!(atlas.add_many(&fonts, &keys));
+        let r0 = sc.row_rect(0);
+        let r1 = sc.row_rect(1);
+
+        let count_draw = |sc: &SettingsScreen| {
+            let (mut shapes, mut text) = (ShapeList::new(), TextList::new());
+            sc.draw(&mut shapes, &mut text, Some(&atlas));
+            (shapes.shapes().len(), text.quads().len())
+        };
+        let (base_shapes, base_glyphs) = count_draw(&sc);
+
+        // Hover over row 0: tooltip waits for TIP_DELAY, then fades in and emits card + badge + text.
+        sc.pointer(Some((r0.x + 20.0, r0.y + 0.5 * r0.h)));
+        sc.update(0.02);
+        assert_eq!(sc.tip_alpha, 0.0);
+        sc.update(0.20);
+        assert!(sc.tip_alpha > 0.9, "alpha={}", sc.tip_alpha);
+        let (tip_shapes, tip_glyphs) = count_draw(&sc);
+        assert!(tip_shapes > base_shapes, "expected tooltip shapes");
+        assert!(tip_glyphs > base_glyphs, "expected tooltip glyphs");
+
+        // Moving to a row without a tooltip fades it back out.
+        sc.pointer(Some((r1.x + 20.0, r1.y + 0.5 * r1.h)));
+        sc.update(0.20);
+        assert_eq!(sc.tip_alpha, 0.0);
+        assert_eq!(sc.tip_row, None);
     }
 }

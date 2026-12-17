@@ -625,6 +625,7 @@ fn setting_spec(def: &ruthenium_mods::SettingDef, value: usize, text: &str) -> S
         detail: def.detail.into(),
         control,
         value,
+        tooltip: None,
     }
 }
 
@@ -685,6 +686,7 @@ fn crowd(spec: &mut HubSpec) {
                     detail: String::new(),
                     control: ControlSpec::Switch,
                     value: 0,
+                    tooltip: None,
                 })
                 .collect(),
         });
@@ -1203,6 +1205,7 @@ impl Menu {
                 enabled: !self.mods.hub_from_title,
             },
             value: 0,
+            tooltip: None,
         }];
         hud_settings.extend(ruthenium_ui::modern::hud_panel::grid_setting_specs(
             grid_options.grid,
@@ -1213,6 +1216,7 @@ impl Menu {
             detail: "Modules on dark glass in Ruthenium's font; each can opt out".into(),
             control: ControlSpec::Switch,
             value: usize::from(self.settings.settings.mods_space),
+            tooltip: None,
         });
         HubSpec {
             categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),

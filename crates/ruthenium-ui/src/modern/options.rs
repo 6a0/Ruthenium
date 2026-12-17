@@ -926,6 +926,7 @@ mod tests {
             detail: detail.into(),
             control,
             value,
+            tooltip: None,
         }
     }
 
