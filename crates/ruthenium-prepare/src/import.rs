@@ -27,7 +27,7 @@ use crate::job::{Monitor, Stage};
 use crate::step;
 use crate::version::{AssetIndex, GameVersion};
 
-const MARKER: &str = "import.ok";
+pub(crate) const MARKER: &str = "import.ok";
 
 /// A completed import.
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ pub struct Imported {
 }
 
 impl Imported {
-    fn at(version: &GameVersion, cache: &Path) -> Imported {
+    pub(crate) fn at(version: &GameVersion, cache: &Path) -> Imported {
         // Absolute, because tools run with a different working directory.
         let cache = std::path::absolute(cache).unwrap_or_else(|_| cache.to_owned());
         let dir = cache.join("versions").join(version.id);
@@ -242,7 +242,7 @@ fn place_index(
 }
 
 /// `objects/<first two hex digits>/<sha1>`.
-fn object_path(assets: &Path, hash: &str) -> PathBuf {
+pub(crate) fn object_path(assets: &Path, hash: &str) -> PathBuf {
     assets.join("objects").join(&hash[..2]).join(hash)
 }
 

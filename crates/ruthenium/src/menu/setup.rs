@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use ruthenium_auth::AuthError;
 use ruthenium_prepare::discover::{Candidate, Launcher, Rejection};
+use ruthenium_prepare::download::DownloadError;
 use ruthenium_prepare::job::{Error, Job, Progress, Request, Stage};
 use ruthenium_ui::modern::{SetupButton, SetupView};
 
@@ -34,8 +35,50 @@ enum State {
     Paused,
     NotFound(Vec<Candidate>),
     NoJava,
-    Failed(String),
+    /// The download couldn't reach Mojang's servers.
+    Offline,
+    /// Why it failed, and whether the game files were already in place.
+    Failed {
+        why: String,
+        files_fine: bool,
+    },
     Done(Instant),
+}
+
+/// Bytes a second while downloading, smoothed.
+#[derive(Debug, Default)]
+struct Speed {
+    /// The last count taken, and when.
+    sample: Option<(Instant, usize)>,
+    per_second: f32,
+    /// Seconds measured so far.
+    measured: f32,
+}
+
+impl Speed {
+    fn see(&mut self, now: Instant, done: usize) {
+        let Some((at, before)) = self.sample else {
+            self.sample = Some((now, done));
+            return;
+        };
+        let dt = (now - at).as_secs_f32();
+        if dt < 0.5 {
+            return;
+        }
+        let rate = done.saturating_sub(before) as f32 / dt;
+        self.per_second = if self.measured == 0.0 {
+            rate
+        } else {
+            self.per_second + (rate - self.per_second) * 0.3
+        };
+        self.measured += dt;
+        self.sample = Some((now, done));
+    }
+
+    /// Seconds left for `remaining` bytes, once there is enough to go by.
+    fn left(&self, remaining: usize) -> Option<f32> {
+        (self.measured >= 2.0 && self.per_second > 0.0).then(|| remaining as f32 / self.per_second)
+    }
 }
 
 /// What the client must do for a button.
@@ -69,6 +112,7 @@ pub struct Setup {
     progress: Progress,
     /// The fill shown last, kept when the work stops.
     fill: f32,
+    speed: Speed,
 }
 
 impl Setup {
@@ -81,6 +125,7 @@ impl Setup {
             stage: (Stage::Searching, Instant::now()),
             progress: Progress::default(),
             fill: if sign_in { SIGN_IN } else { SEARCHING },
+            speed: Speed::default(),
         };
         if !sign_in {
             setup.run();
@@ -111,12 +156,16 @@ impl Setup {
         self.progress = Progress::default();
         self.stage = (Stage::Searching, Instant::now());
         self.fill = self.fill.max(SEARCHING);
+        self.speed = Speed::default();
         self.state = match Job::start(self.request.clone()) {
             Ok(job) => {
                 self.job = Some(job);
                 State::Working { stopping: false }
             }
-            Err(e) => State::Failed(format!("no thread for the preparation: {e}")),
+            Err(e) => State::Failed {
+                why: format!("no thread for the preparation: {e}"),
+                files_fine: true,
+            },
         };
     }
 
@@ -130,6 +179,9 @@ impl Setup {
                     self.stage = (progress.stage, now);
                 }
                 self.progress = progress;
+                if progress.stage == Stage::Downloading && progress.total > 0 {
+                    self.speed.see(now, progress.done);
+                }
                 self.fill = self.fill.max(working_fill(progress, now - self.stage.1));
             }
             Some(result) => {
@@ -142,9 +194,16 @@ impl Setup {
                         eprintln!("[ruthenium] setup: {e}");
                         State::NoJava
                     }
+                    Err(Error::Download(DownloadError::Network(e))) => {
+                        eprintln!("[ruthenium] setup: the download stopped: {e}");
+                        State::Offline
+                    }
                     Err(e) => {
                         eprintln!("[ruthenium] setup: {e}");
-                        State::Failed(e.to_string())
+                        State::Failed {
+                            files_fine: !matches!(e, Error::Download(_)),
+                            why: e.to_string(),
+                        }
                     }
                 };
             }
@@ -186,7 +245,10 @@ impl Setup {
                 SetupButton::Cancel | SetupButton::Back => Some(Ask::CancelSignIn),
                 SetupButton::GetMinecraft => Some(Ask::GetMinecraft),
                 SetupButton::Quit => Some(Ask::Quit),
-                SetupButton::Continue | SetupButton::ChooseFolder => None,
+                SetupButton::Continue
+                | SetupButton::ChooseFolder
+                | SetupButton::DownloadInstead
+                | SetupButton::UseLauncherFiles => None,
             };
         }
         match button {
@@ -201,7 +263,12 @@ impl Setup {
                 self.run();
                 None
             }
-            SetupButton::ChooseFolder => Some(Ask::ChooseFolder),
+            SetupButton::ChooseFolder | SetupButton::UseLauncherFiles => Some(Ask::ChooseFolder),
+            SetupButton::DownloadInstead => {
+                self.request.from = None;
+                self.run();
+                None
+            }
             SetupButton::Quit => Some(Ask::Quit),
             // (Only while signing in.)
             _ => None,
@@ -247,6 +314,15 @@ impl Setup {
                         view.heading = format!("Looking for Minecraft {id}");
                         view.lines = vec!["In your launchers' folders".into()];
                     }
+                    Stage::Downloading => {
+                        view.heading = "Downloading the game files".into();
+                        let p = self.progress;
+                        view.lines = vec![if p.total > 0 {
+                            download_line(p.done, p.total, self.speed.left(p.total - p.done))
+                        } else {
+                            "From Mojang".into()
+                        }];
+                    }
                     Stage::GameFiles => {
                         view.heading = "Getting the game files".into();
                         view.lines = vec![match self.progress.from {
@@ -277,13 +353,37 @@ impl Setup {
             }
             State::NotFound(candidates) => {
                 view.heading = "Where is your launcher?".into();
-                view.lines = vec![format!(
-                    "Play Minecraft {id} once in your launcher, or choose its folder."
-                )];
                 view.list = launcher_rows(candidates, id);
+                // (With downloads, only a folder chosen without the files comes here.)
+                let (line, second) = if self.request.download.is_some() {
+                    (
+                        "Choose its folder, or download the files instead.".to_owned(),
+                        SetupButton::DownloadInstead,
+                    )
+                } else {
+                    (
+                        format!("Play Minecraft {id} once in your launcher, or choose its folder."),
+                        SetupButton::TryAgain,
+                    )
+                };
+                view.lines = vec![line];
+                view.buttons = vec![SetupButton::ChooseFolder, second, SetupButton::Quit];
+                view.primary = true;
+            }
+            State::Offline => {
+                view.heading = "The download stopped".into();
+                view.lines = vec!["Ruthenium can't reach Mojang's servers.".into()];
+                let p = self.progress;
+                if p.stage == Stage::Downloading && p.done > 0 && p.total > 0 {
+                    view.lines.push(format!(
+                        "{} of {} MB is here and kept.",
+                        megabytes(p.done),
+                        megabytes(p.total)
+                    ));
+                }
                 view.buttons = vec![
-                    SetupButton::ChooseFolder,
                     SetupButton::TryAgain,
+                    SetupButton::UseLauncherFiles,
                     SetupButton::Quit,
                 ];
                 view.primary = true;
@@ -297,9 +397,13 @@ impl Setup {
                 view.buttons = vec![SetupButton::TryAgain, SetupButton::Quit];
                 view.primary = true;
             }
-            State::Failed(why) => {
+            State::Failed { why, files_fine } => {
                 view.heading = "Couldn't prepare the game".into();
-                view.lines = vec!["The game files are fine. Trying again usually works.".into()];
+                view.lines = vec![if *files_fine {
+                    "The game files are fine. Trying again usually works.".into()
+                } else {
+                    "Trying again usually works.".into()
+                }];
                 view.buttons = vec![SetupButton::TryAgain, SetupButton::Quit];
                 view.primary = true;
                 view.footnote = Some(short(why, 90));
@@ -386,11 +490,41 @@ fn working_fill(p: Progress, in_stage: std::time::Duration) -> f32 {
     let waited = 1.0 - (-in_stage.as_secs_f32() / UNCOUNTED).exp();
     match p.stage {
         Stage::Searching => SEARCHING,
+        Stage::Downloading if p.total > 0 => between(GAME_FILES, p.done as f32 / p.total as f32),
+        Stage::Downloading => GAME_FILES.0,
         Stage::GameFiles if p.total > 0 => between(GAME_FILES, p.done as f32 / p.total as f32),
         Stage::GameFiles => GAME_FILES.0,
         Stage::Reports => between(REPORTS, waited),
         Stage::Exports => between(EXPORTS, waited),
     }
+}
+
+/// Whole megabytes (decimal, as file managers count them).
+fn megabytes(bytes: usize) -> u64 {
+    (bytes as f64 / 1e6).round() as u64
+}
+
+/// "212 of 598 MB, about 15 seconds left": the time is in steps that don't flicker.
+fn download_line(done: usize, total: usize, left: Option<f32>) -> String {
+    let count = format!("{} of {} MB", megabytes(done), megabytes(total));
+    let Some(s) = left else {
+        return count;
+    };
+    let when = if s < 5.0 {
+        "almost done".to_owned()
+    } else if s < 55.0 {
+        let s = if s <= 10.0 {
+            s.ceil()
+        } else {
+            (s / 5.0).round() * 5.0
+        };
+        format!("about {s} seconds left")
+    } else if s < 90.0 {
+        "about a minute left".to_owned()
+    } else {
+        format!("about {} minutes left", (s / 60.0).round())
+    };
+    format!("{count}, {when}")
 }
 
 /// One row per launcher: its name, and what was found where it keeps its files (the best
@@ -483,6 +617,35 @@ mod tests {
         assert_eq!(rows[0], ("Minecraft Launcher".into(), "No 26.3".into()));
         assert_eq!(rows[1], ("Prism Launcher".into(), "Play 26.3 once".into()));
         assert_eq!(rows[2].1, "Not found");
+    }
+
+    #[test]
+    fn the_download_says_how_much_and_how_long_in_steady_words() {
+        assert_eq!(
+            download_line(212_400_000, 598_000_000, None),
+            "212 of 598 MB"
+        );
+        let at = |s| download_line(0, 598_000_000, Some(s));
+        assert!(at(3.0).ends_with("almost done"));
+        assert!(at(7.2).ends_with("about 8 seconds left"));
+        assert!(at(16.0).ends_with("about 15 seconds left"));
+        assert!(at(70.0).ends_with("about a minute left"));
+        assert!(at(400.0).ends_with("about 7 minutes left"));
+    }
+
+    #[test]
+    fn the_speed_is_known_only_after_a_while_and_follows_the_bytes() {
+        let t0 = Instant::now();
+        let mut speed = Speed::default();
+        for i in 0..=10u32 {
+            speed.see(t0 + Duration::from_millis(500) * i, i as usize * 5_000_000);
+            if i < 4 {
+                assert_eq!(speed.left(100_000_000), None, "{i}");
+            }
+        }
+        // 10 MB a second.
+        let left = speed.left(100_000_000).unwrap();
+        assert!((left - 10.0).abs() < 0.01, "{left}");
     }
 
     #[test]

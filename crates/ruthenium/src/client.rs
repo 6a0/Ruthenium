@@ -1273,6 +1273,9 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
             from: opts.game_from.clone(),
             java: None,
             exporters: None,
+            // Signing in comes first in the setup; builds for offline servers don't.
+            download: (!cfg!(feature = "dev-offline"))
+                .then(ruthenium_prepare::download::Source::mojang),
         };
         if ruthenium_prepare::job::prepared(&request).is_none() {
             menu.start_setup(request);

@@ -14,7 +14,7 @@ Ruthenium is an open-source client for **Minecraft: Java Edition** (currently ta
 
 ## How Ruthenium treats Mojang's content and accounts
 
-- **No Mojang files are shipped or downloaded.** Ruthenium uses the copy of the game that the player has already installed through a launcher (official, Prism, MultiMC, Modrinth App, ATLauncher, GDLauncher) and checks it by hash. This repository contains no Minecraft textures, sounds, models, shaders, language files or decompiled code. CI enforces this with `cargo xtask check-content`.
+- **No Mojang files are shipped.** Ruthenium uses the copy of the game that the player has already installed through a launcher (official, Prism, MultiMC, Modrinth App, ATLauncher, GDLauncher) and checks it by hash. A player without one gets the same files from Mojang's own servers, as launchers do, only after signing in with an account that owns the game, and checked against the same hashes. This repository contains no Minecraft textures, sounds, models, shaders, language files or decompiled code. CI enforces this with `cargo xtask check-content`.
 - **A genuine Minecraft account is required.** Players sign in with Microsoft through Ruthenium's own registered Azure application. Release builds have no offline or cracked mode.
 - **Accounts stay on the player's device.** Tokens are kept in the operating system's credential store. There is no Ruthenium account and no Ruthenium server. See [PRIVACY.md](PRIVACY.md).
 - **Mojang's server blocklist is respected,** as it is in vanilla.

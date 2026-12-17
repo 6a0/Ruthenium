@@ -4891,6 +4891,7 @@ mod tests {
             from: None,
             java: None,
             exporters: None,
+            download: None,
         });
     }
 

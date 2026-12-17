@@ -1,0 +1,321 @@
+//! The download against a small local server standing in for Mojang's.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::version::{AssetIndex, JavaRequirement, Library, Pinned};
+
+/// What the server has: a path's bytes, and how many requests for it fail first (500), or
+/// whether it always sends something else.
+#[derive(Default)]
+struct Files {
+    bytes: HashMap<String, Vec<u8>>,
+    fail_first: HashMap<String, u32>,
+    corrupt: Vec<String>,
+    asked: Vec<String>,
+}
+
+struct Server {
+    base: String,
+    files: Arc<Mutex<Files>>,
+}
+
+impl Server {
+    fn start() -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let files = Arc::new(Mutex::new(Files::default()));
+        let shared = files.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let files = shared.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split(' ').nth(1).unwrap_or("").to_owned();
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    let (status, body) = {
+                        let mut f = files.lock().unwrap();
+                        f.asked.push(path.clone());
+                        let fails = f.fail_first.get(&path).copied().unwrap_or(0);
+                        if fails > 0 {
+                            f.fail_first.insert(path.clone(), fails - 1);
+                            ("500 Internal Server Error", Vec::new())
+                        } else if f.corrupt.contains(&path) {
+                            let mut b = f.bytes[&path].clone();
+                            b[0] ^= 1;
+                            ("200 OK", b)
+                        } else {
+                            match f.bytes.get(&path) {
+                                Some(b) => ("200 OK", b.clone()),
+                                None => ("404 Not Found", Vec::new()),
+                            }
+                        }
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        Server { base, files }
+    }
+
+    fn put(&self, path: &str, bytes: Vec<u8>) {
+        self.files.lock().unwrap().bytes.insert(path.into(), bytes);
+    }
+
+    fn source(&self) -> Source {
+        Source {
+            manifest: format!("{}/manifest.json", self.base),
+            libraries: format!("{}/maven", self.base),
+            resources: format!("{}/resources", self.base),
+            retry_wait: Duration::from_millis(1),
+        }
+    }
+
+    fn asked(&self, path: &str) -> usize {
+        let f = self.files.lock().unwrap();
+        f.asked.iter().filter(|p| *p == path).count()
+    }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    hex(&Sha1::digest(bytes))
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+const CLIENT: &[u8] = b"the client jar";
+const LIB: &[u8] = b"a library";
+const OLDER: &[u8] = b"an older library";
+const SOUND: &[u8] = b"a sound";
+const LANG: &[u8] = b"{\"a\": \"b\"}";
+
+/// A version made up for the test, served by `server` the way Mojang serves one.
+fn serve_version(server: &Server) -> &'static GameVersion {
+    let index = format!(
+        r#"{{"objects": {{
+            "minecraft/sounds/a.ogg": {{"hash": "{}", "size": {}}},
+            "minecraft/sounds/same.ogg": {{"hash": "{}", "size": {}}},
+            "minecraft/lang/de_de.json": {{"hash": "{}", "size": {}}}
+        }}}}"#,
+        sha1_hex(SOUND),
+        SOUND.len(),
+        sha1_hex(SOUND),
+        SOUND.len(),
+        sha1_hex(LANG),
+        LANG.len()
+    );
+    let entries = asset_index::parse(index.as_bytes()).unwrap();
+    let version = Box::leak(Box::new(GameVersion {
+        id: "9.9",
+        client_jar: Pinned {
+            sha1: leak(sha1_hex(CLIENT)),
+            size: CLIENT.len() as u64,
+        },
+        asset_index: AssetIndex {
+            id: "99",
+            pinned_sha256: leak(asset_index::pinned_digest(&entries)),
+        },
+        java: JavaRequirement {
+            component: "java-runtime-test",
+            major: 25,
+        },
+        libraries: Box::leak(Box::new([
+            Library {
+                name: "org.example:lib:1.0",
+                path: "org/example/lib/1.0/lib-1.0.jar",
+                sha1: leak(sha1_hex(LIB)),
+                size: LIB.len() as u64,
+            },
+            // Not in the details any more (they name a newer one): fetched by its path.
+            Library {
+                name: "org.example:older:1.0",
+                path: "org/example/older/1.0/older-1.0.jar",
+                sha1: leak(sha1_hex(OLDER)),
+                size: OLDER.len() as u64,
+            },
+        ])),
+    }));
+    let b = &server.base;
+    let details = format!(
+        r#"{{"id": "9.9",
+            "assetIndex": {{"id": "99", "sha1": "{}", "url": "{b}/index.json"}},
+            "downloads": {{"client": {{"sha1": "{}", "size": {}, "url": "{b}/client.jar"}}}},
+            "libraries": [{{"name": "org.example:lib:1.0", "downloads": {{"artifact": {{
+                "path": "org/example/lib/1.0/lib-1.0.jar", "sha1": "{}", "size": {},
+                "url": "{b}/libraries/lib-1.0.jar"}}}}}},
+                {{"name": "org.example:older:1.1", "downloads": {{"artifact": {{
+                "path": "org/example/older/1.1/older-1.1.jar", "sha1": "{}", "size": 3,
+                "url": "{b}/libraries/older-1.1.jar"}}}}}}]}}"#,
+        sha1_hex(index.as_bytes()),
+        version.client_jar.sha1,
+        CLIENT.len(),
+        sha1_hex(LIB),
+        LIB.len(),
+        sha1_hex(b"new")
+    );
+    let manifest = format!(
+        r#"{{"versions": [{{"id": "9.8", "url": "{b}/nothing.json", "sha1": "00"}},
+            {{"id": "9.9", "url": "{b}/9.9.json", "sha1": "{}"}}]}}"#,
+        sha1_hex(details.as_bytes())
+    );
+    server.put("/manifest.json", manifest.into_bytes());
+    server.put("/9.9.json", details.into_bytes());
+    server.put("/index.json", index.into_bytes());
+    server.put("/client.jar", CLIENT.to_vec());
+    server.put("/libraries/lib-1.0.jar", LIB.to_vec());
+    server.put("/maven/org/example/older/1.0/older-1.0.jar", OLDER.to_vec());
+    for b in [SOUND, LANG] {
+        let h = sha1_hex(b);
+        server.put(&format!("/resources/{}/{h}", &h[..2]), b.to_vec());
+    }
+    version
+}
+
+fn object(cache: &Path, bytes: &[u8]) -> PathBuf {
+    let h = sha1_hex(bytes);
+    cache.join("assets/objects").join(&h[..2]).join(h)
+}
+
+#[test]
+fn the_files_land_where_an_import_puts_them_and_a_second_run_downloads_nothing() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    let monitor = Monitor::default();
+    let (imported, stats) = download(version, &cache, &server.source(), &monitor).unwrap();
+    // The jar, the libraries, and two objects (one file is named twice in the index).
+    assert_eq!((stats.downloaded, stats.present), (5, 0));
+    let total = (CLIENT.len() + LIB.len() + OLDER.len() + SOUND.len() + LANG.len()) as u64;
+    assert_eq!(stats.bytes, total);
+    let p = monitor.progress();
+    assert_eq!(
+        (p.stage, p.done, p.total),
+        (Stage::Downloading, total as usize, total as usize)
+    );
+    assert_eq!(std::fs::read(&imported.client_jar).unwrap(), CLIENT);
+    assert_eq!(
+        std::fs::read(imported.libraries.join("org/example/lib/1.0/lib-1.0.jar")).unwrap(),
+        LIB
+    );
+    assert_eq!(
+        std::fs::read(
+            imported
+                .libraries
+                .join("org/example/older/1.0/older-1.0.jar")
+        )
+        .unwrap(),
+        OLDER
+    );
+    assert_eq!(server.asked("/libraries/older-1.1.jar"), 0);
+    assert_eq!(std::fs::read(object(&cache, SOUND)).unwrap(), SOUND);
+    assert!(imported.asset_index().is_file());
+    assert!(
+        import::open(version, &cache).is_some(),
+        "the import marker is written"
+    );
+
+    let (_, again) = download(version, &cache, &server.source(), &Monitor::default()).unwrap();
+    assert_eq!((again.downloaded, again.present), (0, 5));
+    assert_eq!(server.asked("/client.jar"), 1);
+}
+
+#[test]
+fn a_file_that_fails_a_few_times_is_tried_again() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .fail_first
+        .insert("/client.jar".into(), TRIES - 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    download(version, &cache, &server.source(), &Monitor::default()).unwrap();
+    assert_eq!(server.asked("/client.jar"), TRIES as usize);
+}
+
+#[test]
+fn a_file_that_keeps_coming_down_wrong_is_not_kept_and_the_rest_is() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .corrupt
+        .push("/client.jar".into());
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    let monitor = Monitor::default();
+    let err = download(version, &cache, &server.source(), &monitor).unwrap_err();
+    assert!(matches!(err, DownloadError::Mismatch { .. }), "{err}");
+    let imported = Imported::at(version, &cache);
+    assert!(!imported.client_jar.exists());
+    assert!(!imported.dir.join("client.jar.partial").exists());
+    assert!(import::open(version, &cache).is_none());
+    // What it took back of the failed tries: never more than the good files.
+    assert!(monitor.progress().done <= (LIB.len() + OLDER.len() + SOUND.len() + LANG.len()));
+}
+
+#[test]
+fn no_server_is_a_network_error_and_a_details_change_is_a_metadata_one() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("game");
+    // Nothing listens on this port any more.
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/manifest.json", l.local_addr().unwrap())
+    };
+    let source = Source {
+        manifest: closed,
+        ..server.source()
+    };
+    let err = download(version, &cache, &source, &Monitor::default()).unwrap_err();
+    assert!(matches!(err, DownloadError::Network(_)), "{err}");
+
+    // Mojang's details naming another jar than the pinned one: nothing is downloaded.
+    let mut other = *version;
+    other.client_jar.sha1 = "0000000000000000000000000000000000000000";
+    let err = download(&other, &cache, &server.source(), &Monitor::default()).unwrap_err();
+    assert!(matches!(err, DownloadError::Metadata(_)), "{err}");
+    assert_eq!(server.asked("/client.jar"), 0);
+}
+
+#[test]
+fn a_stopped_download_says_so() {
+    let server = Server::start();
+    let version = serve_version(&server);
+    let tmp = tempfile::tempdir().unwrap();
+    let monitor = Monitor::default();
+    monitor.cancel();
+    let err = download(
+        version,
+        &tmp.path().join("game"),
+        &server.source(),
+        &monitor,
+    )
+    .unwrap_err();
+    assert!(matches!(err, DownloadError::Cancelled), "{err}");
+}

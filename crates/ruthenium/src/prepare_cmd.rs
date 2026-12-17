@@ -122,6 +122,8 @@ pub fn prepare(args: &[String]) -> ExitCode {
         from: opts.from.clone(),
         java: opts.java.clone(),
         exporters: opts.exporters.clone(),
+        // (Downloads only follow a sign-in, which the client's setup does.)
+        download: None,
     };
     let mut since = Instant::now();
     let result = job::run(&request, &Monitor::default(), &mut |event| {
@@ -139,6 +141,12 @@ pub fn prepare(args: &[String]) -> ExitCode {
             Event::Imported(_, Some(s)) => println!(
                 "Import: {} asset objects; {} files linked, {} copied, {} already present ({took:.1?})",
                 s.objects, s.linked, s.copied, s.present
+            ),
+            Event::Downloaded(_, s) => println!(
+                "Download: {} files ({} MB), {} already present ({took:.1?})",
+                s.downloaded,
+                s.bytes / 1_000_000,
+                s.present
             ),
             Event::Java(java) => println!("Java: {} ({})", java.description, java.path.display()),
             Event::Reports(true) => println!("Data generator: done ({took:.1?})"),

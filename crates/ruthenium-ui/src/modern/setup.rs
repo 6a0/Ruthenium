@@ -26,6 +26,8 @@ pub enum SetupButton {
     Back,
     UseAnotherAccount,
     GetMinecraft,
+    DownloadInstead,
+    UseLauncherFiles,
 }
 
 impl SetupButton {
@@ -44,6 +46,8 @@ impl SetupButton {
             SetupButton::Back => "Back",
             SetupButton::UseAnotherAccount => "Use Another Account",
             SetupButton::GetMinecraft => "Get Minecraft",
+            SetupButton::DownloadInstead => "Download Instead",
+            SetupButton::UseLauncherFiles => "Use a Launcher's Files",
         }
     }
 }
@@ -85,6 +89,8 @@ const BLOCK_GAP: f32 = 26.0;
 const BUTTON_H: f32 = 44.0;
 const BUTTON_W: f32 = 214.0;
 const BUTTON_GAP: f32 = 12.0;
+/// The least room either side of a label: a longer label widens every button.
+const BUTTON_PAD: f32 = 24.0;
 /// Kept clear at the window's top and bottom.
 const MARGIN: f32 = 20.0;
 /// The smallest logo a low window shrinks it to.
@@ -347,8 +353,13 @@ impl SetupScreen {
             };
             y += list_h;
         }
+        let button_w = self
+            .labels
+            .iter()
+            .map(|l| l.width(&scale) + 2.0 * BUTTON_PAD)
+            .fold(BUTTON_W, f32::max);
         let n = v.buttons.len() as f32;
-        let row_w = n * BUTTON_W + (n - 1.0).max(0.0) * BUTTON_GAP;
+        let row_w = n * button_w + (n - 1.0).max(0.0) * BUTTON_GAP;
         // A window too narrow for a row of them stacks them.
         let stacked = row_w > scale.width - 2.0 * MARGIN;
         if n > 0.0 {
@@ -359,16 +370,16 @@ impl SetupScreen {
                 let i = i as f32;
                 if stacked {
                     Rect {
-                        x: cx - 0.5 * BUTTON_W,
+                        x: cx - 0.5 * button_w,
                         y: y + i * (BUTTON_H + BUTTON_GAP),
-                        w: BUTTON_W,
+                        w: button_w,
                         h: BUTTON_H,
                     }
                 } else {
                     Rect {
-                        x: cx - 0.5 * row_w + i * (BUTTON_W + BUTTON_GAP),
+                        x: cx - 0.5 * row_w + i * (button_w + BUTTON_GAP),
                         y,
-                        w: BUTTON_W,
+                        w: button_w,
                         h: BUTTON_H,
                     }
                 }

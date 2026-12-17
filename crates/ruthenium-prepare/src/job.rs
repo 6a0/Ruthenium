@@ -1,4 +1,5 @@
-//! The whole preparation as one job: find the game files, import them, run the Java steps.
+//! The whole preparation as one job: find the game files and import them (or download
+//! them, if allowed and no launcher has them), then run the Java steps.
 //!
 //! [`run`] does it on the calling thread, telling the caller what it finds (the
 //! `ruthenium prepare` command). [`Job`] runs it on a thread of its own for the client,
@@ -14,6 +15,7 @@ use std::thread::JoinHandle;
 
 use crate::datagen::{self, StepError};
 use crate::discover::{self, Candidate, Env, Install, Launcher};
+use crate::download::{self, DownloadError, DownloadStats, Source};
 use crate::exporters::{self, Bundle};
 use crate::import::{self, ImportError, ImportStats, Imported};
 use crate::java::{self, Java, NoJava};
@@ -25,6 +27,8 @@ pub enum Stage {
     /// Looking through the launchers' folders.
     #[default]
     Searching,
+    /// Downloading the game files from Mojang; counted in bytes.
+    Downloading,
     /// Importing the game files; counted.
     GameFiles,
     /// Mojang's data generator.
@@ -81,6 +85,20 @@ impl Monitor {
             .from = Some(launcher);
     }
 
+    /// Counts `n` more done (bytes, while downloading).
+    pub(crate) fn add(&self, n: usize) {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .done += n;
+    }
+
+    /// Takes back `n` counted for a try that failed.
+    pub(crate) fn take_back(&self, n: usize) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.done = progress.done.saturating_sub(n);
+    }
+
     pub(crate) fn advance(&self) {
         self.progress
             .lock()
@@ -103,6 +121,10 @@ pub struct Request {
     pub java: Option<PathBuf>,
     /// Use this exporter bundle instead of the build's own.
     pub exporters: Option<PathBuf>,
+    /// Where to download the game files from when no launcher has them (and no folder
+    /// was given). Only for a player known to own the game: the client asks for it once
+    /// signed in. None: never download.
+    pub download: Option<Source>,
 }
 
 /// What [`run`] tells its caller as it goes.
@@ -112,6 +134,8 @@ pub enum Event<'a> {
     Using(&'a Install),
     /// The game files are in place; no statistics when they already were.
     Imported(&'a Imported, Option<ImportStats>),
+    /// The game files were downloaded.
+    Downloaded(&'a Imported, DownloadStats),
     Java(&'a Java),
     /// The reports are in place, and whether the generator had to run.
     Reports(bool),
@@ -124,6 +148,7 @@ pub enum Error {
     /// No verified install; every folder searched, with the reason it was not used.
     NotFound(Vec<Candidate>),
     Import(ImportError),
+    Download(DownloadError),
     NoJava(NoJava),
     Reports(StepError),
     /// This build carries no exporter bundle and found none (a development build).
@@ -142,6 +167,7 @@ impl fmt::Display for Error {
         match self {
             Error::NotFound(_) => f.write_str("no verified Minecraft install found"),
             Error::Import(e) => write!(f, "Import failed: {e}"),
+            Error::Download(e) => write!(f, "Download failed: {e}"),
             Error::NoJava(e) => write!(f, "{e}"),
             Error::Reports(e) => write!(f, "Data generator failed: {e}"),
             Error::NoExporters => write!(f, "no {} found", exporters::BUNDLE_NAME),
@@ -160,6 +186,15 @@ impl From<ImportError> for Error {
         match e {
             ImportError::Cancelled => Error::Cancelled,
             e => Error::Import(e),
+        }
+    }
+}
+
+impl From<DownloadError> for Error {
+    fn from(e: DownloadError) -> Self {
+        match e {
+            DownloadError::Cancelled => Error::Cancelled,
+            e => Error::Download(e),
         }
     }
 }
@@ -227,7 +262,15 @@ pub fn run(
             tell(Event::Imported(&imported, Some(stats)));
             imported
         }
-        (None, None) => return Err(Error::NotFound(found)),
+        (None, None) => match request.download.as_ref().filter(|_| request.from.is_none()) {
+            Some(source) => {
+                let (imported, stats) =
+                    download::download(version, &request.cache, source, monitor)?;
+                tell(Event::Downloaded(&imported, stats));
+                imported
+            }
+            None => return Err(Error::NotFound(found)),
+        },
     };
 
     let (need_reports, need_exports) = out_of_date(&imported);

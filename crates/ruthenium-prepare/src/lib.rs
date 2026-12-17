@@ -1,14 +1,15 @@
 //! Game-file import and preparation.
 //!
-//! Ruthenium ships no Mojang files and downloads none. This crate finds a
-//! 26.3 install the player already has (official launcher, Prism, MultiMC,
-//! Modrinth App, ATLauncher, GDLauncher), verifies it against pinned hashes,
-//! imports it into Ruthenium's cache, and builds per-version data from it on
-//! the player's machine.
+//! Ruthenium ships no Mojang files. This crate finds a 26.3 install the
+//! player already has (official launcher, Prism, MultiMC, Modrinth App,
+//! ATLauncher, GDLauncher), verifies it against pinned hashes, imports it into
+//! Ruthenium's cache, and builds per-version data from it on the player's
+//! machine. A player with no such install, once signed in with an account that
+//! owns the game, gets the same files from Mojang's servers instead.
 //!
 //! 1. [`discover`]: search launcher folders; accept only pinned files.
 //! 2. [`import`]: hard-link or copy the jar, libraries and assets into the
-//!    cache, checking every hash.
+//!    cache, checking every hash; or [`download`] them, checked the same way.
 //! 3. [`java`] + [`datagen`] + [`exporters`]: run Mojang's data generator and
 //!    Ruthenium's own exporters against the imported jar. Steps are keyed by
 //!    their inputs ([`step`]), so they run once.
@@ -20,6 +21,7 @@
 pub mod asset_index;
 pub mod datagen;
 pub mod discover;
+pub mod download;
 pub mod exporters;
 mod hash;
 pub mod import;

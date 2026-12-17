@@ -495,6 +495,7 @@ esac
                 from: Some(root),
                 java: Some(java.clone()),
                 exporters: Some(bundle),
+                download: None,
             };
             Setup {
                 _dirs: [root_guard, cache_guard],
