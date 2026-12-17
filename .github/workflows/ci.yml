@@ -200,7 +200,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo xtask bundle
-      - run: cargo xtask fixtures --bin target/bundle/Ruthenium.app/Contents/MacOS/ruthenium
+      # The first launch compiles every pipeline, about 12 s on this runner's GPU; the
+      # default 6 s would end the run before a frame is checked.
+      - run: cargo xtask fixtures --seconds 25 --bin target/bundle/Ruthenium.app/Contents/MacOS/ruthenium
       - uses: actions/upload-artifact@v4
         if: always()
         with:
