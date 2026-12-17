@@ -18,6 +18,14 @@ pub enum SetupButton {
     TryAgain,
     ChooseFolder,
     Quit,
+    SignIn,
+    UseCode,
+    OpenAgain,
+    OpenPage,
+    CopyCode,
+    Back,
+    UseAnotherAccount,
+    GetMinecraft,
 }
 
 impl SetupButton {
@@ -28,6 +36,14 @@ impl SetupButton {
             SetupButton::TryAgain => "Try Again",
             SetupButton::ChooseFolder => "Choose Folder...",
             SetupButton::Quit => "Quit",
+            SetupButton::SignIn => "Sign In",
+            SetupButton::UseCode => "Use a Code",
+            SetupButton::OpenAgain => "Open Again",
+            SetupButton::OpenPage => "Open Page",
+            SetupButton::CopyCode => "Copy Code",
+            SetupButton::Back => "Back",
+            SetupButton::UseAnotherAccount => "Use Another Account",
+            SetupButton::GetMinecraft => "Get Minecraft",
         }
     }
 }
@@ -38,6 +54,8 @@ pub struct SetupView {
     pub heading: String,
     /// Under the heading, one per line.
     pub lines: Vec<String>,
+    /// A code to read off the screen (a sign-in code), large, under the lines.
+    pub code: Option<String>,
     /// A card of rows: a name on the left, a note on the right.
     pub list: Vec<(String, String)>,
     pub buttons: Vec<SetupButton>,
@@ -57,6 +75,9 @@ const ROW_H: f32 = 37.0;
 const ROW_PAD: f32 = 17.0;
 const LIST_W: f32 = 440.0;
 const FOOT_SIZE: f32 = 13.5;
+/// A code shown large: its size and the height it takes.
+const CODE_SIZE: f32 = 44.0;
+const CODE_H: f32 = 72.0;
 /// From the logo to the heading, the heading to the lines, the lines to what follows.
 const LOGO_GAP: f32 = 36.0;
 const HEADING_GAP: f32 = 16.0;
@@ -109,6 +130,8 @@ pub struct SetupScreen {
     heading: Text,
     heading_y: f32,
     lines: Vec<(Text, f32)>,
+    /// The code and its baseline.
+    code: Option<(Text, f32)>,
     list: Rect,
     rows: Vec<Row>,
     buttons: Vec<Rect>,
@@ -138,6 +161,7 @@ impl SetupScreen {
             heading: Text::new(fonts, "", &scale, HEADING_SIZE, Weight::EXTRABOLD, 0.0),
             heading_y: 0.0,
             lines: Vec::new(),
+            code: None,
             list: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -210,7 +234,9 @@ impl SetupScreen {
         self.scale = scale;
         self.title_logo = title_logo;
         let v = &self.view;
-        let text = |s: &str, size, weight| Text::new(fonts, s, &scale, size, weight, 0.0);
+        let text_spaced =
+            |s: &str, size, weight, spacing| Text::new(fonts, s, &scale, size, weight, spacing);
+        let text = |s: &str, size, weight| text_spaced(s, size, weight, 0.0);
         self.heading = text(&v.heading, HEADING_SIZE, Weight::EXTRABOLD);
         let lines: Vec<Text> = v
             .lines
@@ -240,6 +266,10 @@ impl SetupScreen {
                 )
             })
             .collect();
+        let code = v
+            .code
+            .as_deref()
+            .map(|c| text_spaced(c, CODE_SIZE, Weight::EXTRABOLD, 0.14));
         let foot = v
             .footnote
             .as_deref()
@@ -258,6 +288,7 @@ impl SetupScreen {
             } else {
                 HEADING_GAP + lines.len() as f32 * LINE_H
             }
+            + if code.is_some() { CODE_H } else { 0.0 }
             + if list_h > 0.0 {
                 BLOCK_GAP + list_h
             } else {
@@ -301,6 +332,11 @@ impl SetupScreen {
                 (t, at)
             })
             .collect();
+        self.code = code.map(|t| {
+            let at = y + 8.0 + 0.5 * (CODE_H - 8.0) + 0.36 * CODE_SIZE;
+            y += CODE_H;
+            (t, at)
+        });
         if list_h > 0.0 {
             y += BLOCK_GAP;
             self.list = Rect {
@@ -348,6 +384,7 @@ impl SetupScreen {
         self.footnote = foot.map(|t| (t, y + 18.0 + 0.72 * FOOT_SIZE));
         let widest = std::iter::once(self.heading.width(&scale))
             .chain(self.lines.iter().map(|(t, _)| t.width(&scale)))
+            .chain(self.code.iter().map(|(t, _)| t.width(&scale)))
             .chain(self.footnote.iter().map(|(t, _)| t.width(&scale)))
             .chain(self.buttons.iter().map(|b| 2.0 * (b.x + b.w - cx).abs()))
             .chain((!self.rows.is_empty()).then_some(LIST_W))
@@ -466,6 +503,10 @@ impl SetupScreen {
             for (t, y) in &self.lines {
                 let (x, y) = centred(t, *y);
                 t.draw_at(text, atlas, s, x, y, SOFT);
+            }
+            if let Some((t, y)) = &self.code {
+                let (x, y) = centred(t, *y);
+                t.draw_at(text, atlas, s, x, y, WHITE);
             }
             let l = self.list;
             for (i, row) in self.rows.iter().enumerate() {
@@ -608,6 +649,7 @@ mod tests {
         SetupView {
             heading: "Preparing Minecraft 26.3".into(),
             lines: (0..lines).map(|i| format!("Line {i}")).collect(),
+            code: None,
             list: (0..rows)
                 .map(|i| (format!("Row {i}"), "Not found".into()))
                 .collect(),
@@ -664,6 +706,22 @@ mod tests {
                 assert!(last.y + last.h <= scale.height - MARGIN + 0.01, "{w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn a_code_goes_between_the_lines_and_the_buttons() {
+        let fonts = Fonts::new(&super::super::WEIGHTS);
+        let scale = UiScale::new(1600, 900);
+        let mut screen = SetupScreen::new(scale, &fonts, title_logo(&scale));
+        screen.show(&fonts, &view(2, 0, 3));
+        let without = screen.buttons[0].y;
+        let mut v = view(2, 0, 3);
+        v.code = Some("KXTR4829".into());
+        screen.show(&fonts, &v);
+        let (code, at) = screen.code.as_ref().unwrap();
+        assert!(*at > screen.lines[1].1 && *at < screen.buttons[0].y);
+        assert_eq!(screen.buttons[0].y, without + CODE_H);
+        assert!(screen.words.w >= code.width(&scale));
     }
 
     #[test]

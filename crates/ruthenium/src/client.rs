@@ -130,7 +130,8 @@ pub struct Options {
     pub hud_profile: Option<std::path::PathBuf>,
     /// Development: start on this menu screen (`servers`, `add`, `direct`, `delete`,
     /// `accounts`, `sign-in`, `code`, `sign-in-failed`, `sign-out`, `settings`, `language`,
-    /// `language-page`).
+    /// `language-page`; during the first-run setup, its sign-in at `setup-sign-in`,
+    /// `setup-code`, `setup-sign-in-failed` or `setup-no-game`).
     pub screen: Option<String>,
     /// Development: the game's language for this run (`--language de_de`), as if chosen.
     pub language: Option<String>,
@@ -2361,6 +2362,8 @@ fn run_inner(opts: &Options, started: Instant) -> Result<ExitCode, Box<dyn std::
                     None => crate::menu::sample_conduct(),
                 };
                 menu.open_conduct_named(&text, window.pixel_size());
+            } else if let Some(stage) = name.strip_prefix("setup-") {
+                menu.preview_setup_sign_in(stage);
             } else if matches!(
                 name.as_str(),
                 "accounts" | "sign-in" | "code" | "sign-in-failed" | "sign-out"

@@ -1,15 +1,19 @@
-//! The first-run setup in the menus: the preparation runs as a [`Job`] while the setup
+//! The first-run setup in the menus: signing in first when there is no account (so the
+//! game is known to be owned), then the preparation runs as a [`Job`] while the setup
 //! screen shows how far it is, and what to do when it can't go on.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
+use ruthenium_auth::AuthError;
 use ruthenium_prepare::discover::{Candidate, Launcher, Rejection};
 use ruthenium_prepare::job::{Error, Job, Progress, Request, Stage};
 use ruthenium_ui::modern::{SetupButton, SetupView};
 
-/// Where each stage takes the logo's fill: from, to. Sign-in will come before the files
-/// (up to the first stage's start).
+use crate::account::{Stage as SignInStage, failure_lines};
+
+/// Where each stage takes the logo's fill: from, to. Signing in comes before the files.
+const SIGN_IN: f32 = 0.06;
 const SEARCHING: f32 = 0.14;
 const GAME_FILES: (f32, f32) = (0.14, 0.62);
 const REPORTS: (f32, f32) = (0.62, 0.84);
@@ -21,6 +25,8 @@ const HOLD: f32 = 0.35;
 
 #[derive(Debug)]
 enum State {
+    /// Signing in before anything else: how far (none: not started).
+    SignIn(Option<SignInStage>),
     Working {
         /// Cancel was pressed; the job is stopping.
         stopping: bool,
@@ -37,7 +43,20 @@ enum State {
 pub enum Ask {
     ChooseFolder,
     Quit,
+    /// Start signing in, in the browser or with a code.
+    SignIn {
+        device: bool,
+    },
+    CancelSignIn,
+    /// Open the sign-in page (or the page to enter the code on) again.
+    OpenPage,
+    CopyCode,
+    /// Open where the game is sold.
+    GetMinecraft,
 }
+
+/// Where Minecraft: Java Edition is sold.
+pub const STORE: &str = "https://www.minecraft.net/store/minecraft-java-bedrock-edition-pc";
 
 /// See the module docs.
 #[derive(Debug)]
@@ -53,18 +72,37 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Starts preparing what `request` asks for.
-    pub fn start(request: Request) -> Setup {
+    /// Prepares what `request` asks for, after signing in if `sign_in`.
+    pub fn start(request: Request, sign_in: bool) -> Setup {
         let mut setup = Setup {
             request,
             job: None,
-            state: State::Paused,
+            state: State::SignIn(None),
             stage: (Stage::Searching, Instant::now()),
             progress: Progress::default(),
-            fill: SEARCHING,
+            fill: if sign_in { SIGN_IN } else { SEARCHING },
         };
-        setup.run();
+        if !sign_in {
+            setup.run();
+        }
         setup
+    }
+
+    /// Follows the sign-in on the accounts thread: `stage` is the sign-in in progress, if
+    /// any, and `signed_in` whether an account is. Once one is, the game files come next.
+    pub fn follow_sign_in(&mut self, stage: Option<&SignInStage>, signed_in: bool) {
+        let State::SignIn(shown) = &mut self.state else {
+            return;
+        };
+        match stage {
+            Some(s) => {
+                if shown.as_ref() != Some(s) {
+                    *shown = Some(s.clone());
+                }
+            }
+            None if signed_in => self.run(),
+            None => *shown = None,
+        }
     }
 
     fn run(&mut self) {
@@ -72,6 +110,7 @@ impl Setup {
         self.job = None;
         self.progress = Progress::default();
         self.stage = (Stage::Searching, Instant::now());
+        self.fill = self.fill.max(SEARCHING);
         self.state = match Job::start(self.request.clone()) {
             Ok(job) => {
                 self.job = Some(job);
@@ -127,6 +166,29 @@ impl Setup {
 
     /// Carries out a button: the client does what is returned.
     pub fn press(&mut self, button: SetupButton) -> Option<Ask> {
+        if let State::SignIn(shown) = &self.state {
+            let device = matches!(
+                shown,
+                Some(
+                    SignInStage::Starting { device: true }
+                        | SignInStage::Device(_)
+                        | SignInStage::Failed { device: true, .. }
+                )
+            );
+            return match button {
+                SetupButton::SignIn | SetupButton::UseAnotherAccount => {
+                    Some(Ask::SignIn { device: false })
+                }
+                SetupButton::UseCode => Some(Ask::SignIn { device: true }),
+                SetupButton::TryAgain => Some(Ask::SignIn { device }),
+                SetupButton::OpenAgain | SetupButton::OpenPage => Some(Ask::OpenPage),
+                SetupButton::CopyCode => Some(Ask::CopyCode),
+                SetupButton::Cancel | SetupButton::Back => Some(Ask::CancelSignIn),
+                SetupButton::GetMinecraft => Some(Ask::GetMinecraft),
+                SetupButton::Quit => Some(Ask::Quit),
+                SetupButton::Continue | SetupButton::ChooseFolder => None,
+            };
+        }
         match button {
             SetupButton::Cancel => {
                 if let (Some(job), State::Working { stopping }) = (&self.job, &mut self.state) {
@@ -141,13 +203,17 @@ impl Setup {
             }
             SetupButton::ChooseFolder => Some(Ask::ChooseFolder),
             SetupButton::Quit => Some(Ask::Quit),
+            // (Only while signing in.)
+            _ => None,
         }
     }
 
-    /// Escape: stops the work, as Cancel does.
-    pub fn escape(&mut self) {
-        if matches!(self.state, State::Working { stopping: false }) {
-            self.press(SetupButton::Cancel);
+    /// Escape: stops the work, as Cancel does, or goes back from signing in.
+    pub fn escape(&mut self) -> Option<Ask> {
+        match self.state {
+            State::SignIn(Some(_)) => Some(Ask::CancelSignIn),
+            State::Working { stopping: false } => self.press(SetupButton::Cancel),
+            _ => None,
         }
     }
 
@@ -170,6 +236,7 @@ impl Setup {
         let id = self.request.version.id;
         let mut view = SetupView::default();
         match &self.state {
+            State::SignIn(stage) => sign_in_view(stage.as_ref(), &mut view),
             State::Working { stopping } => {
                 view.working = !stopping;
                 if !stopping {
@@ -239,6 +306,77 @@ impl Setup {
             }
         }
         view
+    }
+}
+
+/// What the screen says while signing in.
+fn sign_in_view(stage: Option<&SignInStage>, view: &mut SetupView) {
+    let lines = |l: &[&str]| l.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+    match stage {
+        None => {
+            view.heading = "Sign in with Microsoft".into();
+            view.lines = lines(&[
+                "Ruthenium checks that you own Minecraft: Java Edition,",
+                "then gets the game files.",
+            ]);
+            view.buttons = vec![SetupButton::SignIn, SetupButton::UseCode];
+            view.primary = true;
+        }
+        Some(SignInStage::Starting { device: false } | SignInStage::Browser { .. }) => {
+            view.heading = "Sign in with Microsoft".into();
+            view.lines = lines(&[
+                "Continue in the browser window that opened.",
+                "Ruthenium never sees your password.",
+            ]);
+            view.buttons = vec![
+                SetupButton::OpenAgain,
+                SetupButton::UseCode,
+                SetupButton::Cancel,
+            ];
+        }
+        Some(SignInStage::Starting { device: true }) => {
+            view.heading = "Sign in with a code".into();
+            view.lines = lines(&["Getting a code from Microsoft..."]);
+            view.buttons = vec![SetupButton::Cancel];
+        }
+        Some(SignInStage::Device(c)) => {
+            view.heading = "Sign in with a code".into();
+            view.lines = vec![
+                format!(
+                    "On any device, go to {}",
+                    super::short_url(&c.verification_uri)
+                ),
+                "and enter this code:".into(),
+            ];
+            view.code = Some(c.user_code.clone());
+            view.buttons = vec![
+                SetupButton::OpenPage,
+                SetupButton::CopyCode,
+                SetupButton::Cancel,
+            ];
+        }
+        Some(SignInStage::Failed {
+            error: AuthError::NoProfile,
+            ..
+        }) => {
+            view.heading = "This account doesn't own Minecraft".into();
+            view.lines = lines(&[
+                "It has no Minecraft: Java Edition. If you bought it",
+                "on another account, sign in with that one.",
+            ]);
+            view.buttons = vec![
+                SetupButton::UseAnotherAccount,
+                SetupButton::GetMinecraft,
+                SetupButton::Quit,
+            ];
+            view.primary = true;
+        }
+        Some(SignInStage::Failed { error, .. }) => {
+            view.heading = "Couldn't sign in".into();
+            view.lines = failure_lines(error);
+            view.buttons = vec![SetupButton::TryAgain, SetupButton::Back];
+            view.primary = true;
+        }
     }
 }
 

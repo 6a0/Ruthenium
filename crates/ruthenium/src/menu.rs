@@ -34,8 +34,8 @@ use ruthenium_ui::modern::servers::IconHit;
 use ruthenium_ui::modern::{
     AccountView, AccountsScreen, Action, BedScreen, ButtonStates, Centre, Ease, EditKey, Field,
     FormButton, FormScreen, FormSpec, Key, MenuTransition, OptionsSpec, OptionsWindow, PauseScreen,
-    Presence, SettingsEvent, SetupScreen, ShapeList, Symbol, SymbolSheet, TitleScreen, UiScale,
-    WEIGHTS,
+    Presence, SettingsEvent, SetupButton, SetupScreen, ShapeList, Symbol, SymbolSheet, TitleScreen,
+    UiScale, WEIGHTS,
 };
 use ruthenium_ui::scale::GuiScale;
 use ruthenium_ui::text::{
@@ -1415,8 +1415,10 @@ impl Menu {
 
     /// Lets the menus join servers.
     /// Shows the first-run setup, preparing what `request` asks for, before the title.
+    /// Signing in comes first when there is no account (not in builds for offline servers).
     pub fn start_setup(&mut self, request: ruthenium_prepare::job::Request) {
-        self.setup = Some(setup::Setup::start(request));
+        let sign_in = self.accounts.list().is_empty() && !cfg!(feature = "dev-offline");
+        self.setup = Some(setup::Setup::start(request, sign_in));
         self.screen = Screen::Setup;
     }
 
@@ -1443,12 +1445,31 @@ impl Menu {
     }
 
     /// A setup button: carries it out, or says what the client must do.
-    fn setup_press(&mut self, i: usize) -> Option<Action> {
+    fn setup_press(&mut self, i: usize, clipboard: &dyn Clipboard) -> Option<Action> {
         let button = self.setup_screen.as_ref()?.button(i)?;
-        match self.setup.as_mut()?.press(button)? {
-            setup::Ask::ChooseFolder => Some(Action::ChooseFolder),
-            setup::Ask::Quit => Some(Action::Quit),
+        self.setup_button(button, clipboard)
+    }
+
+    fn setup_button(&mut self, button: SetupButton, clipboard: &dyn Clipboard) -> Option<Action> {
+        let ask = self.setup.as_mut()?.press(button)?;
+        self.setup_ask(ask, clipboard)
+    }
+
+    fn setup_ask(&mut self, ask: setup::Ask, clipboard: &dyn Clipboard) -> Option<Action> {
+        match ask {
+            setup::Ask::ChooseFolder => return Some(Action::ChooseFolder),
+            setup::Ask::Quit => return Some(Action::Quit),
+            setup::Ask::SignIn { device } => self.accounts.sign_in(device),
+            setup::Ask::CancelSignIn => self.accounts.cancel_sign_in(),
+            setup::Ask::OpenPage => self.accounts.open_page_again(),
+            setup::Ask::CopyCode => {
+                if let Some(Stage::Device(c)) = self.accounts.stage() {
+                    clipboard.set(&c.user_code);
+                }
+            }
+            setup::Ask::GetMinecraft => self.accounts.open(setup::STORE),
         }
+        None
     }
 
     pub fn set_joiner(&mut self, mut joiner: Joiner) {
@@ -2594,6 +2615,12 @@ impl Menu {
     /// the sign-in's stage and gives way to the Accounts list when it ends.
     fn sync_accounts(&mut self) {
         self.accounts.poll();
+        if let Some(setup) = &mut self.setup {
+            setup.follow_sign_in(
+                self.accounts.stage().or(self.preview_stage.as_ref()),
+                matches!(self.accounts.status(), AccountStatus::SignedIn { .. }),
+            );
+        }
         if self.accounts_seen == Some(self.accounts.revision()) {
             return;
         }
@@ -3405,10 +3432,8 @@ impl Menu {
             }
             Screen::Setup => {
                 if escape {
-                    if let Some(s) = &mut self.setup {
-                        s.escape();
-                    }
-                    return None;
+                    let ask = self.setup.as_mut()?.escape()?;
+                    return self.setup_ask(ask, clipboard);
                 }
                 let key = match scancode {
                     SCANCODE_DOWN | SCANCODE_RIGHT => Some(Key::Next),
@@ -3419,7 +3444,7 @@ impl Menu {
                     _ => nav,
                 }?;
                 let i = self.setup_screen.as_mut()?.states.key(key, down)?;
-                return self.setup_press(i);
+                return self.setup_press(i, clipboard);
             }
             Screen::Accounts => {
                 let screen = self.accounts_screen.as_mut()?;
@@ -3862,7 +3887,7 @@ impl Menu {
                 }
                 let i = screen.states.mouse_up(hit)?;
                 self.clicks += 1;
-                return self.setup_press(i);
+                return self.setup_press(i, clipboard);
             }
             Screen::Accounts => {
                 let screen = self.accounts_screen.as_mut()?;
@@ -4683,30 +4708,51 @@ impl Menu {
         let scale = self.layout(pixel_size);
         self.open_accounts(scale);
         self.preview_stage = match name {
-            "sign-in" => Some(Stage::Browser {
-                url: "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize".into(),
-            }),
-            "code" => Some(Stage::Device(ruthenium_auth::DeviceCode {
-                user_code: "R7KX4QPM".into(),
-                verification_uri: "https://www.microsoft.com/link".into(),
-                message: String::new(),
-                expires_in: 900,
-            })),
-            "sign-in-failed" => Some(Stage::Failed {
-                error: ruthenium_auth::AuthError::NotApproved,
-                device: false,
-            }),
             "sign-out" => {
                 self.open_form(FormKind::SignOut(0), scale);
                 None
             }
-            _ => None,
+            _ => preview_stage_named(name),
         };
         if self.preview_stage.is_some() {
             self.open_sign_in();
         }
     }
 
+    /// Development: shows the setup's sign-in at the sample stage `name` (`sign-in`,
+    /// `code`, `sign-in-failed`, `no-game`), for screenshots.
+    pub fn preview_setup_sign_in(&mut self, name: &str) {
+        self.preview_stage = preview_stage_named(name);
+        self.accounts_seen = None;
+        self.sync_accounts();
+    }
+}
+
+/// Development: a sign-in stage to show without signing in.
+fn preview_stage_named(name: &str) -> Option<Stage> {
+    match name {
+        "sign-in" => Some(Stage::Browser {
+            url: "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize".into(),
+        }),
+        "code" => Some(Stage::Device(ruthenium_auth::DeviceCode {
+            user_code: "R7KX4QPM".into(),
+            verification_uri: "https://www.microsoft.com/link".into(),
+            message: String::new(),
+            expires_in: 900,
+        })),
+        "sign-in-failed" => Some(Stage::Failed {
+            error: ruthenium_auth::AuthError::NotApproved,
+            device: false,
+        }),
+        "no-game" => Some(Stage::Failed {
+            error: ruthenium_auth::AuthError::NoProfile,
+            device: false,
+        }),
+        _ => None,
+    }
+}
+
+impl Menu {
     /// Development: opens the Settings screen (for screenshots), with setting `focus`
     /// focused.
     pub fn open_settings_named(&mut self, pixel_size: (u32, u32), focus: Option<usize>) {
@@ -4764,6 +4810,8 @@ mod tests {
     use super::*;
     use crate::account::tests::{accounts_held_in, accounts_in};
     use crate::servers::java_hash;
+    use ruthenium_auth::AuthError;
+    use std::path::Path;
 
     #[derive(Default)]
     struct FakeClipboard(RefCell<Option<String>>);
@@ -4827,6 +4875,123 @@ mod tests {
             Screen::Form(k, f, _) => Some((*k, f.spec.message.clone())),
             _ => None,
         }
+    }
+
+    fn setup_heading(m: &Menu) -> String {
+        m.setup.as_ref().unwrap().view().heading
+    }
+
+    fn start_setup_in(m: &mut Menu, dir: &Path) {
+        m.layout((1600, 900));
+        m.start_setup(ruthenium_prepare::job::Request {
+            version: ruthenium_prepare::supported_version(),
+            cache: dir.join("game"),
+            // Nowhere to look: no launcher is found.
+            env: Default::default(),
+            from: None,
+            java: None,
+            exporters: None,
+        });
+    }
+
+    #[test]
+    fn the_setup_signs_in_first_and_then_looks_for_the_game_files() {
+        let (_tmp, dir) = temp("setup-sign-in");
+        let (accounts, pages, answer) = accounts_held_in(&dir, &[], Some(Ok("Notch")));
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, accounts, SettingsFile::transient());
+        start_setup_in(&mut m, &dir);
+        assert_eq!(setup_heading(&m), "Sign in with Microsoft");
+        assert_eq!(m.setup_button(SetupButton::SignIn, &clip), None);
+        until(&mut m, |m| {
+            matches!(m.accounts.stage(), Some(Stage::Browser { .. }))
+        });
+        let view = m.setup.as_ref().unwrap().view();
+        assert_eq!(view.buttons[0], SetupButton::OpenAgain);
+        assert_eq!(pages.lock().unwrap().len(), 1);
+        // Escape goes back, and nothing signs in.
+        press(&mut m, SCANCODE_ESCAPE, false, false, &clip);
+        until(&mut m, |m| m.accounts.stage().is_none());
+        assert_eq!(
+            m.setup.as_ref().unwrap().view().buttons[0],
+            SetupButton::SignIn
+        );
+        // Again, and this time the player signs in: the files come next, and none are
+        // anywhere here.
+        m.setup_button(SetupButton::SignIn, &clip);
+        until(&mut m, |m| {
+            matches!(m.accounts.stage(), Some(Stage::Browser { .. }))
+        });
+        answer.store(true, std::sync::atomic::Ordering::Relaxed);
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while setup_heading(&m) != "Where is your launcher?" {
+            assert!(Instant::now() < end, "{}", setup_heading(&m));
+            m.sync_accounts();
+            m.setup.as_mut().unwrap().poll(Instant::now());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            matches!(m.accounts.status(), AccountStatus::SignedIn { name, .. } if name == "Notch")
+        );
+    }
+
+    #[test]
+    fn an_account_without_the_game_is_told_so_and_can_sign_in_with_another() {
+        let (_tmp, dir) = temp("setup-no-game");
+        let (accounts, pages) = accounts_in(&dir, &[], Some(Err(AuthError::NoProfile)));
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, accounts, SettingsFile::transient());
+        start_setup_in(&mut m, &dir);
+        m.setup_button(SetupButton::SignIn, &clip);
+        until(&mut m, |m| {
+            matches!(m.accounts.stage(), Some(Stage::Failed { .. }))
+        });
+        assert_eq!(setup_heading(&m), "This account doesn't own Minecraft");
+        let view = m.setup.as_ref().unwrap().view();
+        assert_eq!(
+            view.buttons,
+            [
+                SetupButton::UseAnotherAccount,
+                SetupButton::GetMinecraft,
+                SetupButton::Quit
+            ]
+        );
+        m.setup_button(SetupButton::GetMinecraft, &clip);
+        assert_eq!(
+            pages.lock().unwrap().last().map(String::as_str),
+            Some(setup::STORE)
+        );
+        assert_eq!(m.setup_button(SetupButton::Quit, &clip), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_code_sign_in_shows_the_code_and_copies_it() {
+        let (_tmp, dir) = temp("setup-code");
+        let (accounts, _pages, _answer) = accounts_held_in(&dir, &[], Some(Ok("Notch")));
+        let clip = FakeClipboard::default();
+        let mut m = Menu::new(None, accounts, SettingsFile::transient());
+        start_setup_in(&mut m, &dir);
+        m.setup_button(SetupButton::UseCode, &clip);
+        until(&mut m, |m| {
+            matches!(m.accounts.stage(), Some(Stage::Device(_)))
+        });
+        let view = m.setup.as_ref().unwrap().view();
+        let Some(Stage::Device(c)) = m.accounts.stage() else {
+            unreachable!()
+        };
+        assert_eq!(view.code.as_deref(), Some(c.user_code.as_str()));
+        assert_eq!(view.buttons[1], SetupButton::CopyCode);
+        m.setup_button(SetupButton::CopyCode, &clip);
+        assert_eq!(clip.get(), view.code);
+    }
+
+    #[test]
+    fn an_account_already_there_skips_signing_in() {
+        let (_tmp, dir) = temp("setup-signed-in");
+        let (accounts, _) = accounts_in(&dir, &["Alex"], None);
+        let mut m = Menu::new(None, accounts, SettingsFile::transient());
+        start_setup_in(&mut m, &dir);
+        assert_ne!(setup_heading(&m), "Sign in with Microsoft");
     }
 
     /// Text is shaped again once a fallback font arrives (Unifont, read at start-up).

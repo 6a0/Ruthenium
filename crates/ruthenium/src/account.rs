@@ -582,6 +582,11 @@ impl Accounts {
         }
     }
 
+    /// Opens `url` in the browser (as the sign-in's pages are).
+    pub fn open(&self, url: &str) {
+        (self.open_page)(url)
+    }
+
     /// Switches to account `id`, which then signs in again.
     pub fn use_account(&mut self, id: &str) {
         let Some(i) = self.list.iter().position(|a| a.id == id) else {
