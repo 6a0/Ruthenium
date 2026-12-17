@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -67,6 +67,9 @@ jobs:
       - run: cargo xtask codegen --deps cache/compile-deps --check
       # Fails if the bundle holds any class outside dev/ruthenium/.
       - run: cargo xtask exporters --deps cache/compile-deps
+      # The bundle in the executable, as release builds carry it.
+      - run: cargo clippy -p ruthenium-prepare --all-targets --features bundled-exporters
+      - run: cargo test -p ruthenium-prepare --features bundled-exporters
       # The development mods (benchmark driver, golden-trace recorder) still
       # compile against the game and the pinned Fabric jars.
       - run: cargo xtask build-mod bench
@@ -195,10 +198,15 @@ jobs:
     name: macOS bundle with MoltenVK
     runs-on: macos-15
     continue-on-error: true
+    needs: exporters
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java
       - run: cargo xtask bundle
       # The first launch compiles every pipeline, about 12 s on this runner's GPU; the
       # default 6 s would end the run before a frame is checked.
@@ -213,6 +221,7 @@ jobs:
     # ...and never reaches a release build: its marker string must be absent.
     name: No dev-offline in release builds
     runs-on: ubuntu-24.04
+    needs: exporters
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -225,10 +234,21 @@ jobs:
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
             libegl1-mesa-dev libdrm-dev libgbm-dev libdecor-0-dev libdbus-1-dev libibus-1.0-dev \
             libasound2-dev
-      - run: cargo build --release -p ruthenium --features ruthenium/sdl-static
+      - uses: actions/download-artifact@v4
+        with:
+          name: ruthenium-exporters
+          path: target/java
+      - run: cargo build --release -p ruthenium --features ruthenium/sdl-static,ruthenium/bundled-exporters
       - name: Check the binary for the dev-offline marker
         run: |
           if grep -q -a RUTHENIUM-DEV-OFFLINE-BUILD target/release/ruthenium; then
             echo "::error::the release binary contains the dev-offline login"
+            exit 1
+          fi
+      # The jar is stored uncompressed, so its entries' names can be read in the binary.
+      - name: Check the binary for the exporter bundle
+        run: |
+          if ! grep -q -a dev/ruthenium/exporters/Main.class target/release/ruthenium; then
+            echo "::error::the release binary has no exporter bundle"
             exit 1
           fi

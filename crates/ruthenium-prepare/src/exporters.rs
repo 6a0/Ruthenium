@@ -2,25 +2,26 @@
 //! and reading what they write.
 //!
 //! The exporter bundle (`ruthenium-exporters.jar`, built by `cargo xtask
-//! exporters`) holds only original `dev/ruthenium/` classes and ships next to
-//! the Ruthenium executable. Its output goes to `<cache>/versions/<id>/exports`.
+//! exporters`) holds only original `dev/ruthenium/` classes and ships inside the
+//! Ruthenium executable. Its output goes to `<cache>/versions/<id>/exports`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::datagen::{StepError, run_logged};
-use crate::hash::sha256_file;
 use crate::import::Imported;
 use crate::java::Java;
 use crate::step;
 
 mod animations;
+mod bundle;
 mod creative;
 mod tooltip;
 pub use animations::{
     AnimChannelData, AnimInterp, AnimTarget, AnimationDef, Animations, KeyframeData,
     read_animations,
 };
+pub use bundle::{BUNDLE_NAME, Bundle};
 pub use creative::{
     CreativeEntryData, CreativeTabData, CreativeTabsData, PaintingData, read_creative_tabs,
 };
@@ -28,7 +29,6 @@ pub use tooltip::{
     TooltipAttributeData, TooltipData, TooltipEffectData, TooltipPotionData, read_tooltip_data,
 };
 
-pub const BUNDLE_NAME: &str = "ruthenium-exporters.jar";
 const MAIN_CLASS: &str = "dev.ruthenium.exporters.Main";
 pub const ENTITY_DIMENSIONS: &str = "entity_dimensions.bin";
 pub const BLOCK_PHYSICS: &str = "block_physics.bin";
@@ -41,58 +41,44 @@ pub const BLOCK_SOUNDS: &str = "block_sounds.bin";
 pub const CREATIVE_TABS: &str = "creative_tabs.bin";
 pub const TOOLTIP: &str = "tooltip.bin";
 
-/// The exporter bundle: `explicit`, then `RUTHENIUM_EXPORTERS`, then next to
-/// the executable, then `../java/` from it (`target/java/` in a dev build).
-pub fn find_bundle(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return Some(p.to_owned());
-    }
-    if let Some(p) = std::env::var_os("RUTHENIUM_EXPORTERS").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    [
-        dir.join(BUNDLE_NAME),
-        dir.parent()?.join("java").join(BUNDLE_NAME),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-}
-
 pub fn exports_dir(imported: &Imported) -> PathBuf {
     imported.dir.join("exports")
 }
 
-fn key(imported: &Imported, bundle: &Path) -> Result<String, StepError> {
-    let bundle_hash = sha256_file(bundle)?;
+fn key(imported: &Imported, bundle: &Bundle) -> Result<String, StepError> {
+    let bundle_hash = bundle.sha256()?;
     Ok(step::key(&["exporters-v1", &imported.key(), &bundle_hash]))
 }
 
 /// Whether the exports for this import and bundle already exist.
-pub fn is_current(imported: &Imported, bundle: &Path) -> bool {
+pub fn is_current(imported: &Imported, bundle: &Bundle) -> bool {
     key(imported, bundle).is_ok_and(|k| step::is_current(&exports_dir(imported), &k))
 }
 
 /// Runs the exporters unless their output for these inputs already exists.
-pub fn run(java: &Java, imported: &Imported, bundle: &Path) -> Result<(PathBuf, bool), StepError> {
+pub fn run(
+    java: &Java,
+    imported: &Imported,
+    bundle: &Bundle,
+) -> Result<(PathBuf, bool), StepError> {
     let out = exports_dir(imported);
-    let bundle = std::path::absolute(bundle)?;
-    let key = key(imported, &bundle)?;
+    let key = key(imported, bundle)?;
     let ran = step::run(&out, &key, |tmp| {
-        let mut class_path = imported.class_path();
-        class_path.push(bundle.clone());
-        let class_path = std::env::join_paths(class_path)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        run_logged(
-            Command::new(&java.path)
-                .arg("-cp")
-                .arg(class_path)
-                .arg(MAIN_CLASS)
-                .arg(tmp),
-            imported,
-            "exporters",
-        )?;
+        bundle.with_file(&imported.dir.join("work"), |jar| {
+            let mut class_path = imported.class_path();
+            class_path.push(jar.to_owned());
+            let class_path = std::env::join_paths(class_path)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            run_logged(
+                Command::new(&java.path)
+                    .arg("-cp")
+                    .arg(class_path)
+                    .arg(MAIN_CLASS)
+                    .arg(tmp),
+                imported,
+                "exporters",
+            )
+        })?;
         for file in [
             ENTITY_DIMENSIONS,
             BLOCK_PHYSICS,

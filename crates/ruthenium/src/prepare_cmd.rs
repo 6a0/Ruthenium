@@ -151,10 +151,10 @@ pub fn prepare(args: &[String]) -> ExitCode {
         },
     };
 
-    let bundle = exporters::find_bundle(opts.exporters.as_deref());
+    let bundle = exporters::Bundle::find(opts.exporters.as_deref());
     let need_datagen = !datagen::is_current(&imported);
     let need_exports = bundle
-        .as_deref()
+        .as_ref()
         .is_some_and(|b| !exporters::is_current(&imported, b));
 
     // Only start a JVM when a step is out of date.
@@ -203,7 +203,7 @@ pub fn prepare(args: &[String]) -> ExitCode {
                 eprintln!("Exporters failed: {e}");
                 return ExitCode::FAILURE;
             }
-            println!("Exporters: done ({:.1?})", start.elapsed());
+            println!("Exporters: done ({bundle}, {:.1?})", start.elapsed());
         }
         None => println!("Exporters: up to date"),
     }

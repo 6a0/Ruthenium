@@ -18,6 +18,9 @@ sdl-static = ["ruthenium-platform/sdl-static"]
 # Development only (PLAN D3): join offline-mode servers on this machine or the local
 # network as an offline player, without an account. Never in release builds; CI checks.
 dev-offline = ["ruthenium-net/dev-offline"]
+# Release builds: carry the exporter bundle (`cargo xtask exporters`, built first) in the
+# executable, so the one file can prepare the game.
+bundled-exporters = ["ruthenium-prepare/bundled-exporters"]
 
 [dependencies]
 profiling = "1.0.18"

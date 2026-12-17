@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Put the exporter bundle (`cargo xtask exporters`, built first) into the executable. For
+# release builds, which are one file; other builds find the bundle in target/java.
+bundled-exporters = []
+
 [dependencies]
 serde_json = "1.0.154"
 sha1 = "0.11.0"
