@@ -3493,6 +3493,11 @@ impl Renderer {
                     &mut self.retired_depths,
                     self.last_frame,
                 );
+                hud.prepare_space_cache(
+                    self.pipelines.format(),
+                    [s.extent.width, s.extent.height],
+                    &mut self.textures,
+                );
             }
         }
         // A dialog during the configuration: its glyphs' pages go up without a world.
@@ -3829,6 +3834,12 @@ impl Renderer {
                     &mut self.frame_data,
                     models,
                     world.shared(),
+                );
+                hud.bake_space_cache(
+                    &mut encoder,
+                    &self.pipelines,
+                    &self.textures,
+                    &mut self.frame_data,
                 );
             }
         }

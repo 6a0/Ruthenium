@@ -225,6 +225,35 @@ impl<'f> Encoder<'f> {
         )
     }
 
+    /// [`Self::texture_pass`] keeping the texture's existing `SHADER_READ_ONLY_OPTIMAL`
+    /// contents (`LOAD`), for scissored incremental updates of a cached off-screen layer.
+    ///
+    /// # Panics
+    /// As [`Self::texture_pass`]. The caller must only invoke this after the texture has
+    /// already been rendered at least once (so its layout is `SHADER_READ_ONLY_OPTIMAL`).
+    pub fn texture_pass_loaded<'e>(
+        &'e mut self,
+        pipelines: &'e Pipelines,
+        textures: &TextureTable,
+        id: TextureId,
+    ) -> Pass<'e> {
+        let (image, view, desc) = textures.target(id);
+        assert_eq!(pipelines.format(), desc.format, "pipelines for {id:?}");
+        let extent = vk::Extent2D {
+            width: desc.width,
+            height: desc.height,
+        };
+        self.pass_loaded(
+            pipelines,
+            image,
+            view,
+            extent,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            End::Sampled(image),
+        )
+    }
+
     /// [`Self::texture_pass`] cleared to `clear` first, with `depth` as its depth
     /// attachment (see [`Self::window_pass_with_depth`]).
     ///
@@ -467,6 +496,81 @@ impl<'f> Encoder<'f> {
             colour: view,
             depth_image: depth.map(DepthTarget::image),
             keep_depth,
+            extent,
+            depth_range: (0.0, 1.0),
+            scissor: area,
+            end: Some(end),
+        }
+    }
+
+    fn pass_loaded<'e>(
+        &'e mut self,
+        pipelines: &'e Pipelines,
+        image: vk::Image,
+        view: vk::ImageView,
+        extent: vk::Extent2D,
+        after: vk::PipelineStageFlags2,
+        end: End<'e>,
+    ) -> Pass<'e> {
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(after)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(
+                vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            )
+            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .image(image)
+            .subresource_range(COLOR_RANGE);
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent,
+        };
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&attachments);
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let gpu = &*self.gpu;
+        let cmd = self.ctx.cmd;
+        // SAFETY: the frame is recording, no pass is open, and `image` is in
+        // `SHADER_READ_ONLY_OPTIMAL` from an earlier finished texture pass.
+        unsafe {
+            gpu.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&barrier)),
+            );
+            gpu.cmd_begin_rendering(cmd, &rendering);
+            gpu.device.cmd_set_viewport(cmd, 0, &[viewport]);
+            gpu.device.cmd_set_scissor(cmd, 0, &[area]);
+        }
+        Pass {
+            gpu: &self.gpu,
+            ctx: self.ctx,
+            layout: self.layout,
+            pipelines,
+            bound: None,
+            bound_vertex: None,
+            bound_instance: None,
+            bound_index: None,
+            depth: false,
+            colour: view,
+            depth_image: None,
+            keep_depth: false,
             extent,
             depth_range: (0.0, 1.0),
             scissor: area,
@@ -811,6 +915,47 @@ impl Pass<'_> {
             }
         }
         x1 > x0 && y1 > y0
+    }
+
+    /// Clears pixel rectangle `[x0, y0, x1, y1]` of colour attachment 0 to `clear`.
+    /// Clamped to the pass's extent; a no-op if the clamped rectangle is empty.
+    pub fn clear_color_rect(&mut self, rect: [i32; 4], clear: [f32; 4]) {
+        let max_w = i32::try_from(self.extent.width).unwrap_or(i32::MAX);
+        let max_h = i32::try_from(self.extent.height).unwrap_or(i32::MAX);
+        let x0 = rect[0].clamp(0, max_w);
+        let y0 = rect[1].clamp(0, max_h);
+        let x1 = rect[2].clamp(x0, max_w);
+        let y1 = rect[3].clamp(y0, max_h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let attachment = vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment: 0,
+            clear_value: vk::ClearValue {
+                color: vk::ClearColorValue { float32: clear },
+            },
+        };
+        let clear_rect = vk::ClearRect {
+            rect: vk::Rect2D {
+                offset: vk::Offset2D { x: x0, y: y0 },
+                extent: vk::Extent2D {
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                },
+            },
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        // SAFETY: inside an active dynamic rendering pass with colour attachment 0 and
+        // `clear_rect` clamped inside `self.extent`.
+        unsafe {
+            self.gpu.device.cmd_clear_attachments(
+                self.ctx.cmd,
+                &[attachment],
+                &[clear_rect],
+            );
+        }
     }
 
     /// Restores the scissor to the whole target, as the pass's start set it.

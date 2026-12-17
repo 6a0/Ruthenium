@@ -360,6 +360,23 @@ mod tests {
         assert!(layer.atlas.is_none());
     }
 
+    #[test]
+    fn disjoint_rect_merger_unions_transitively_and_sorts() {
+        let mut rects = vec![
+            [100, 100, 140, 120],
+            [10, 10, 30, 30],
+            [25, 25, 50, 50],
+            [45, 10, 60, 30],
+        ];
+        merge_disjoint_rects(&mut rects);
+        assert_eq!(rects, vec![[10, 10, 60, 50], [100, 100, 140, 120]]);
+        assert_eq!(
+            pad_clamp_rect([0.2, 0.2, 10.1, 10.1], 100, 100),
+            Some([0, 0, 12, 12])
+        );
+        assert_eq!(pad_clamp_rect([100.0, 100.0, 120.0, 120.0], 50, 50), None);
+    }
+
     const DAY: EyeLight = EyeLight {
         level: 15,
         ambient: 0.0,
@@ -891,6 +908,143 @@ impl SpaceLayer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SpaceCacheDirty {
+    #[default]
+    Clean,
+    Partial,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpaceCluster {
+    rect: [i32; 4],
+    hash: u64,
+    dirty: bool,
+}
+
+/// Persistent off-screen texture caching the Space Style HUD modules (non-overlapping slabs
+/// with rims and all MSDF glyphs with shadows) partitioned into disjoint pixel clusters. Steady
+/// frames composite only the occupied cluster rectangles in a single `WorldGuiUniformPremul`
+/// draw call; moving/updating modules (e.g. coordinates or FPS) incrementally clear and
+/// re-render only their own scissored cluster.
+#[derive(Debug)]
+struct SpaceLayerCache {
+    target: TextureId,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    clusters: Vec<SpaceCluster>,
+    cached_shapes: Vec<ruthenium_ui::modern::Shape>,
+    cached_glyphs: Vec<ruthenium_ui::text::GlyphQuad>,
+    shape_clusters: Vec<usize>,
+    glyph_clusters: Vec<usize>,
+    atlas_index: u32,
+    /// Pre-serialized `gui::write_quads` pixel-space quads (one per cluster, `scale = 1.0`).
+    blit_quads: Vec<Quad>,
+    blit_bytes: Vec<u8>,
+    /// Reusable scratch buffers for partial scissored bakes and overlap tests.
+    scratch_shapes: Vec<ruthenium_ui::modern::Shape>,
+    scratch_glyphs: Vec<ruthenium_ui::text::GlyphQuad>,
+    scratch_rects: Vec<[i32; 4]>,
+    scratch_hashes: Vec<u64>,
+    dirty: SpaceCacheDirty,
+    baked: bool,
+}
+
+/// Rounds a float pixel rect `[x0, y0, x1, y1]` outward by 1 px for anti-aliased edge
+/// safety and clamps to `[0..w, 0..h]`. Returns `None` if empty.
+fn pad_clamp_rect(rect: [f32; 4], w: i32, h: i32) -> Option<[i32; 4]> {
+    let x0 = (rect[0].floor() as i32 - 1).clamp(0, w);
+    let y0 = (rect[1].floor() as i32 - 1).clamp(0, h);
+    let x1 = (rect[2].ceil() as i32 + 1).clamp(x0, w);
+    let y1 = (rect[3].ceil() as i32 + 1).clamp(y0, h);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+/// Merges overlapping integer pixel rects in-place until all remaining rects are pairwise
+/// disjoint, sorted deterministically by `(y0, x0)`.
+fn merge_disjoint_rects(rects: &mut Vec<[i32; 4]>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                if a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1] {
+                    rects[i] = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ];
+                    rects.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    rects.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+}
+
+fn fnv1a_u32(mut h: u64, v: u32) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn hash_shape(mut h: u64, s: &ruthenium_ui::modern::Shape) -> u64 {
+    h = fnv1a_u32(h, 0x5348_4150);
+    for v in s.rect {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    for v in s.fill {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    h = fnv1a_u32(h, s.radius.to_bits());
+    h = fnv1a_u32(h, s.ring.to_bits());
+    h = fnv1a_u32(h, u32::from(s.glass));
+    h = fnv1a_u32(h, s.highlight.to_bits());
+    h = fnv1a_u32(h, s.refraction.to_bits());
+    h = fnv1a_u32(h, s.bevel.to_bits());
+    for v in s.clip.rect {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    h = fnv1a_u32(h, s.clip.opacity.to_bits());
+    h
+}
+
+fn hash_glyph(mut h: u64, g: &ruthenium_ui::text::GlyphQuad) -> u64 {
+    h = fnv1a_u32(h, 0x474C_5950);
+    for v in g.rect {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    for v in g.uv {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    for v in g.color {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    h = fnv1a_u32(h, g.range.to_bits());
+    for v in g.clip.rect {
+        h = fnv1a_u32(h, v.to_bits());
+    }
+    h = fnv1a_u32(h, g.clip.opacity.to_bits());
+    h
+}
+
+fn rects_overlap_f32(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
 /// Maximum number of persistent hotbar slots cached in [`HotbarAtlas`] (9 hotbar + off-hand).
 const HOTBAR_ATLAS_SLOTS: usize = 10;
 /// Size of one cached hotbar item cell in GUI units (16×16 item box + 2 GUI units of
@@ -1358,6 +1512,16 @@ pub(crate) struct Hud {
     /// [`Self::gather`] takes them.
     space_next: SpaceLayer,
     space: SpaceLayer,
+    /// Persistent off-screen cache for Space Style HUD slabs and glyphs, plus live slabs
+    /// that sit under overlapping vanilla HUD/item quads.
+    space_cache: Option<SpaceLayerCache>,
+    space_live_shapes: Vec<ruthenium_ui::modern::Shape>,
+    /// Reusable boolean flags marking live vs cached shapes during `update_space_cache`.
+    space_shape_live: Vec<bool>,
+    /// Pixel AABBs of `extras.items()` gathered this frame, kept for overlap separation.
+    extra_item_boxes: Vec<[f32; 4]>,
+    /// Scratch pixel AABBs of HUD quads/items sitting between `space.shapes` and `space.glyphs`.
+    hud_middle_boxes: Vec<[f32; 4]>,
     /// The items a menu shows over the world ([`crate::Renderer::set_menu_items`]), and
     /// this frame's, gathered by the rectangles they are cut to.
     menu: Vec<MenuItem>,
@@ -1640,6 +1804,11 @@ impl Hud {
             extras: HudExtras::new(),
             space_next: SpaceLayer::default(),
             space: SpaceLayer::default(),
+            space_cache: None,
+            space_live_shapes: Vec::new(),
+            space_shape_live: Vec::new(),
+            extra_item_boxes: Vec::new(),
+            hud_middle_boxes: Vec::new(),
             menu: Vec::new(),
             menu_drawn: Vec::new(),
             gui_book_shown: true,
@@ -2304,6 +2473,7 @@ impl Hud {
             .map(|(id, _)| id)
             .into_iter()
             .chain(self.vignette_picture)
+            .chain(self.space_cache.map(|c| c.target))
             .chain(self.containers.into_iter().map(|(_, id)| id))
             .chain(self.map_textures.into_iter().map(|(_, id, _)| id));
         for id in ids {
@@ -2440,6 +2610,372 @@ impl Hud {
         pass.finish();
         atlas.dirty = false;
         atlas.baked = true;
+    }
+
+    /// Ensures the off-screen Space Style HUD cache target exists at the swapchain's size
+    /// and format whenever Space Style shapes or glyphs are queued for this frame. Must be
+    /// called before `TextureTable::begin_frame`.
+    pub fn prepare_space_cache(
+        &mut self,
+        format: vk::Format,
+        size: [u32; 2],
+        textures: &mut TextureTable,
+    ) {
+        let want = !self.space_next.shapes.is_empty() || !self.space_next.glyphs.is_empty();
+        if !want || size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        if self
+            .space_cache
+            .as_ref()
+            .is_some_and(|c| c.width == size[0] && c.height == size[1] && c.format == format)
+        {
+            return;
+        }
+        if let Some(old) = self.space_cache.take() {
+            textures.destroy(old.target);
+        }
+        let extent = vk::Extent2D {
+            width: size[0],
+            height: size[1],
+        };
+        let Ok(target) = textures.create_target(format, extent) else {
+            return;
+        };
+        self.space_cache = Some(SpaceLayerCache {
+            target,
+            format,
+            width: size[0],
+            height: size[1],
+            clusters: Vec::new(),
+            cached_shapes: Vec::new(),
+            cached_glyphs: Vec::new(),
+            shape_clusters: Vec::new(),
+            glyph_clusters: Vec::new(),
+            atlas_index: 0,
+            blit_quads: Vec::new(),
+            blit_bytes: Vec::new(),
+            scratch_shapes: Vec::new(),
+            scratch_glyphs: Vec::new(),
+            scratch_rects: Vec::new(),
+            scratch_hashes: Vec::new(),
+            dirty: SpaceCacheDirty::Clean,
+            baked: false,
+        });
+    }
+
+    /// Splits this frame's Space Style slabs/glyphs into live overlapping slabs (drawn under
+    /// vanilla HUD/items) vs disjoint cached clusters, computing per-cluster hashes so steady
+    /// frames skip baking entirely and updating modules only re-bake their own cluster.
+    fn update_space_cache(&mut self, size: [u32; 2], scale_f: f32) {
+        self.space_live_shapes.clear();
+        let has_space = !self.space.shapes.is_empty() || !self.space.glyphs.is_empty();
+        let Some(cache) = self
+            .space_cache
+            .as_mut()
+            .filter(|c| c.width == size[0] && c.height == size[1])
+        else {
+            self.space_live_shapes
+                .extend_from_slice(&self.space.shapes);
+            return;
+        };
+        if !has_space {
+            cache.cached_shapes.clear();
+            cache.cached_glyphs.clear();
+            cache.shape_clusters.clear();
+            cache.glyph_clusters.clear();
+            cache.clusters.clear();
+            cache.blit_quads.clear();
+            cache.blit_bytes.clear();
+            cache.dirty = SpaceCacheDirty::Clean;
+            return;
+        }
+        // Collect pixel AABBs of HUD quads and 3D items drawn between `space.shapes` and
+        // `space.glyphs` so any slab sitting underneath them stays in `space_live_shapes`.
+        self.hud_middle_boxes.clear();
+        for q in self
+            .layout
+            .under
+            .quads()
+            .iter()
+            .chain(self.hotbar_atlas_quads.iter())
+            .chain(self.over.iter())
+        {
+            if (q.color >> 24) == 0 {
+                continue;
+            }
+            let r = quad_aabb(q);
+            self.hud_middle_boxes
+                .push([r[0] * scale_f, r[1] * scale_f, r[2] * scale_f, r[3] * scale_f]);
+        }
+        for item in &self.layout.items {
+            let x0 = item.x as f32 * scale_f;
+            let y0 = item.y as f32 * scale_f;
+            self.hud_middle_boxes
+                .push([x0, y0, x0 + 16.0 * scale_f, y0 + 16.0 * scale_f]);
+        }
+        self.hud_middle_boxes
+            .extend_from_slice(&self.extra_item_boxes);
+
+        let n_shapes = self.space.shapes.len();
+        self.space_shape_live.clear();
+        self.space_shape_live.resize(n_shapes, false);
+        for (i, s) in self.space.shapes.iter().enumerate() {
+            if self
+                .hud_middle_boxes
+                .iter()
+                .any(|&b| rects_overlap_f32(s.rect, b))
+            {
+                self.space_shape_live[i] = true;
+            }
+        }
+        // Transitively mark any shape overlapping a live shape so painter's order holds.
+        let mut propagated = true;
+        while propagated {
+            propagated = false;
+            for i in 0..n_shapes {
+                if self.space_shape_live[i] {
+                    continue;
+                }
+                let r = self.space.shapes[i].rect;
+                if (0..n_shapes)
+                    .any(|j| self.space_shape_live[j] && rects_overlap_f32(r, self.space.shapes[j].rect))
+                {
+                    self.space_shape_live[i] = true;
+                    propagated = true;
+                }
+            }
+        }
+
+        cache.cached_shapes.clear();
+        for (i, s) in self.space.shapes.iter().enumerate() {
+            if self.space_shape_live[i] {
+                self.space_live_shapes.push(*s);
+            } else {
+                cache.cached_shapes.push(*s);
+            }
+        }
+        cache.cached_glyphs.clear();
+        cache.cached_glyphs.extend_from_slice(&self.space.glyphs);
+        cache.atlas_index = self.space.atlas.map_or(0, TextureId::index);
+
+        let w = size[0] as i32;
+        let h = size[1] as i32;
+        cache.scratch_rects.clear();
+        for s in &cache.cached_shapes {
+            if let Some(r) = pad_clamp_rect(s.rect, w, h) {
+                cache.scratch_rects.push(r);
+            }
+        }
+        for g in &cache.cached_glyphs {
+            if let Some(r) = pad_clamp_rect(g.rect, w, h) {
+                cache.scratch_rects.push(r);
+            }
+        }
+        merge_disjoint_rects(&mut cache.scratch_rects);
+        if cache.scratch_rects.is_empty() {
+            cache.clusters.clear();
+            cache.blit_quads.clear();
+            cache.blit_bytes.clear();
+            cache.dirty = SpaceCacheDirty::Clean;
+            return;
+        }
+
+        let n_clusters = cache.scratch_rects.len();
+        cache.scratch_hashes.clear();
+        cache.scratch_hashes.resize(n_clusters, 0xcbf2_9ce4_8422_2325u64);
+        let find_cluster = |rects: &[[i32; 4]], r: [i32; 4]| -> Option<usize> {
+            rects
+                .iter()
+                .position(|c| r[0] >= c[0] && r[1] >= c[1] && r[2] <= c[2] && r[3] <= c[3])
+        };
+        cache.shape_clusters.clear();
+        for s in &cache.cached_shapes {
+            let idx = pad_clamp_rect(s.rect, w, h)
+                .and_then(|r| find_cluster(&cache.scratch_rects, r))
+                .unwrap_or(usize::MAX);
+            cache.shape_clusters.push(idx);
+            if idx < n_clusters {
+                cache.scratch_hashes[idx] = hash_shape(cache.scratch_hashes[idx], s);
+            }
+        }
+        cache.glyph_clusters.clear();
+        let atlas_idx = cache.atlas_index;
+        for g in &cache.cached_glyphs {
+            let idx = pad_clamp_rect(g.rect, w, h)
+                .and_then(|r| find_cluster(&cache.scratch_rects, r))
+                .unwrap_or(usize::MAX);
+            cache.glyph_clusters.push(idx);
+            if idx < n_clusters {
+                let mut hval = fnv1a_u32(cache.scratch_hashes[idx], atlas_idx);
+                hval = hash_glyph(hval, g);
+                cache.scratch_hashes[idx] = hval;
+            }
+        }
+
+        let same_geometry = cache.baked
+            && cache.clusters.len() == n_clusters
+            && cache
+                .clusters
+                .iter()
+                .zip(cache.scratch_rects.iter())
+                .all(|(old, &r)| old.rect == r);
+        if same_geometry {
+            let mut any_dirty = false;
+            for (c, &new_hash) in cache.clusters.iter_mut().zip(cache.scratch_hashes.iter()) {
+                c.dirty = c.hash != new_hash;
+                c.hash = new_hash;
+                any_dirty |= c.dirty;
+            }
+            cache.dirty = if any_dirty {
+                SpaceCacheDirty::Partial
+            } else {
+                SpaceCacheDirty::Clean
+            };
+        } else {
+            cache.clusters.clear();
+            let inv_w = 1.0 / size[0] as f32;
+            let inv_h = 1.0 / size[1] as f32;
+            let tex = cache.target.index();
+            cache.blit_quads.clear();
+            for (&rect, &hash) in cache.scratch_rects.iter().zip(cache.scratch_hashes.iter()) {
+                cache.clusters.push(SpaceCluster {
+                    rect,
+                    hash,
+                    dirty: true,
+                });
+                cache.blit_quads.push(Quad {
+                    rect: [
+                        rect[0] as f32,
+                        rect[1] as f32,
+                        rect[2] as f32,
+                        rect[3] as f32,
+                    ],
+                    uv: [
+                        rect[0] as f32 * inv_w,
+                        rect[1] as f32 * inv_h,
+                        rect[2] as f32 * inv_w,
+                        rect[3] as f32 * inv_h,
+                    ],
+                    color: 0xFFFF_FFFF,
+                    texture: tex,
+                    slant: [0.0; 2],
+                });
+            }
+            cache
+                .blit_bytes
+                .resize(cache.blit_quads.len() * gui::QUAD_BYTES as usize, 0);
+            gui::write_quads(&cache.blit_quads, &mut cache.blit_bytes);
+            cache.dirty = SpaceCacheDirty::Full;
+        }
+    }
+
+    /// Re-bakes dirty Space Style HUD clusters into `space_cache.target` before the window
+    /// pass. Completely skipped on steady frames (`SpaceCacheDirty::Clean`).
+    pub fn bake_space_cache(
+        &mut self,
+        encoder: &mut Encoder<'_>,
+        pipelines: &Pipelines,
+        textures: &TextureTable,
+        frame_data: &mut FrameData,
+    ) {
+        let Some(cache) = self.space_cache.as_mut() else {
+            return;
+        };
+        if cache.dirty == SpaceCacheDirty::Clean || pipelines.format() != cache.format {
+            return;
+        }
+        let target_size = [cache.width as f32, cache.height as f32];
+        let shape_pipe = PipelineId::Shape.index();
+        let text_pipe = PipelineId::Text.index();
+        match cache.dirty {
+            SpaceCacheDirty::Clean => return,
+            SpaceCacheDirty::Full => {
+                let mut pass =
+                    encoder.texture_pass_cleared(pipelines, textures, cache.target, [0.0; 4]);
+                // SAFETY: off-screen `Depth::None` pass matches `Shape` and `Text`
+                // pipelines; shapes are flat and `atlas_index` was verified ready in `gather`.
+                unsafe {
+                    if !cache.cached_shapes.is_empty() {
+                        crate::draw_shapes(
+                            &mut pass,
+                            frame_data,
+                            target_size,
+                            &cache.cached_shapes,
+                            None,
+                            [1.0; 2],
+                            shape_pipe,
+                        );
+                    }
+                    if !cache.cached_glyphs.is_empty() {
+                        crate::draw_glyphs(
+                            &mut pass,
+                            frame_data,
+                            target_size,
+                            &cache.cached_glyphs,
+                            cache.atlas_index,
+                            text_pipe,
+                        );
+                    }
+                }
+                pass.finish();
+                cache.baked = true;
+            }
+            SpaceCacheDirty::Partial => {
+                let mut pass = encoder.texture_pass_loaded(pipelines, textures, cache.target);
+                for (ci, cluster) in cache.clusters.iter().enumerate() {
+                    if !cluster.dirty {
+                        continue;
+                    }
+                    pass.clear_color_rect(cluster.rect, [0.0; 4]);
+                    if !pass.set_scissor(cluster.rect) {
+                        continue;
+                    }
+                    cache.scratch_shapes.clear();
+                    for (si, &sc) in cache.shape_clusters.iter().enumerate() {
+                        if sc == ci {
+                            cache.scratch_shapes.push(cache.cached_shapes[si]);
+                        }
+                    }
+                    cache.scratch_glyphs.clear();
+                    for (gi, &gc) in cache.glyph_clusters.iter().enumerate() {
+                        if gc == ci {
+                            cache.scratch_glyphs.push(cache.cached_glyphs[gi]);
+                        }
+                    }
+                    // SAFETY: as `Full`, restricted to the cleared scissored cluster.
+                    unsafe {
+                        if !cache.scratch_shapes.is_empty() {
+                            crate::draw_shapes(
+                                &mut pass,
+                                frame_data,
+                                target_size,
+                                &cache.scratch_shapes,
+                                None,
+                                [1.0; 2],
+                                shape_pipe,
+                            );
+                        }
+                        if !cache.scratch_glyphs.is_empty() {
+                            crate::draw_glyphs(
+                                &mut pass,
+                                frame_data,
+                                target_size,
+                                &cache.scratch_glyphs,
+                                cache.atlas_index,
+                                text_pipe,
+                            );
+                        }
+                    }
+                }
+                pass.reset_scissor();
+                pass.finish();
+            }
+        }
+        for c in &mut cache.clusters {
+            c.dirty = false;
+        }
+        cache.dirty = SpaceCacheDirty::Clean;
     }
 
     /// The camera overlays' files wanted since the last call
@@ -2654,6 +3190,7 @@ impl Hud {
                 textures,
             );
             self.update_vignette_quads(scale, params.vignette, textures);
+            self.update_space_cache(size, scale.scale as f32);
             self.scale = scale.scale;
             return;
         }
@@ -2815,10 +3352,18 @@ impl Hud {
             );
         }
         // The modules' items with the hotbar's, in the same layer.
+        self.extra_item_boxes.clear();
         if !self.extras.items().is_empty() {
+            let sf = scale.scale as f32;
+            for item in self.extras.items() {
+                let x0 = item.x * sf;
+                let y0 = item.y * sf;
+                let side = 16.0 * item.scale * sf;
+                self.extra_item_boxes.push([x0, y0, x0 + side, y0 + side]);
+            }
             models.gather_extra_items(
                 self.extras.items(),
-                scale.scale as f32,
+                sf,
                 block_atlas,
                 textures,
             );
@@ -3046,6 +3591,7 @@ impl Hud {
             textures,
         );
         self.update_vignette_quads(scale, params.vignette, textures);
+        self.update_space_cache(size, scale.scale as f32);
         self.scale = scale.scale;
     }
 
@@ -3388,15 +3934,15 @@ impl Hud {
                 }
                 packed_drawn += self.crosshair_packed.count;
             }
-            // The space look's slabs, under the rest of the HUD.
+            // The space look's slabs that sit under overlapping vanilla HUD/item quads.
             // SAFETY: as the quads'; they sample no texture (they are flat).
-            if !self.space.shapes.is_empty() {
+            if !self.space_live_shapes.is_empty() {
                 unsafe {
                     crate::draw_shapes(
                         pass,
                         frame_data,
                         size,
-                        &self.space.shapes,
+                        &self.space_live_shapes,
                         None,
                         [1.0; 2],
                         PipelineId::WorldShape.index(),
@@ -3424,45 +3970,68 @@ impl Hud {
                 unsafe { models.draw_gui_items(pass, frame_data, size, lightmap, indices) };
             }
             packed_drawn += draw_packed(pass, frame_data, &self.over_packed);
-            // The space look's words over all of the HUD, and its top layer over them.
-            // SAFETY: as the quads'; their atlas has arrived (see `gather`), the slabs
-            // sample no texture.
-            if !self.space.glyphs.is_empty()
-                || !self.space.top_shapes.is_empty()
-                || !self.space.top_glyphs.is_empty()
+            // The space look's cached slabs + words over all of the HUD (single premultiplied
+            // blit over occupied cluster boxes), and its top layer (HUD editor) over them.
+            if let Some(cache) = self
+                .space_cache
+                .as_ref()
+                .filter(|c| c.baked && !c.blit_quads.is_empty())
             {
+                let count = cache.blit_quads.len() as u32;
+                if let Some((first, bytes)) = frame_data.alloc(count, gui::QUAD_BYTES) {
+                    bytes.copy_from_slice(&cache.blit_bytes);
+                    let mut push = [0u8; 20];
+                    push[0..4].copy_from_slice(&size[0].to_ne_bytes());
+                    push[4..8].copy_from_slice(&size[1].to_ne_bytes());
+                    push[8..12].copy_from_slice(&1.0f32.to_ne_bytes());
+                    push[12..16].copy_from_slice(&first.to_ne_bytes());
+                    push[16..20].copy_from_slice(&cache.target.index().to_ne_bytes());
+                    // SAFETY: `cache.target` was baked earlier this frame (or a prior one)
+                    // and transitioned to `SHADER_READ_ONLY_OPTIMAL`.
+                    unsafe {
+                        pass.draw(
+                            PipelineId::WorldGuiUniformPremul.index(),
+                            &push,
+                            6,
+                            count,
+                        );
+                    }
+                }
+            } else if !self.space.glyphs.is_empty() {
+                let atlas = self.space.atlas.map_or(0, TextureId::index);
+                // SAFETY: `atlas` has arrived (checked in `gather`).
                 unsafe {
-                    let atlas = self.space.atlas.map_or(0, TextureId::index);
-                    let text = PipelineId::WorldText.index();
-                    if !self.space.glyphs.is_empty() {
-                        crate::draw_glyphs(
-                            pass,
-                            frame_data,
-                            size,
-                            &self.space.glyphs,
-                            atlas,
-                            text,
-                        );
-                    }
-                    if !self.space.top_shapes.is_empty() || !self.space.top_glyphs.is_empty() {
-                        crate::draw_shapes(
-                            pass,
-                            frame_data,
-                            size,
-                            &self.space.top_shapes,
-                            None,
-                            [1.0; 2],
-                            PipelineId::WorldShape.index(),
-                        );
-                        crate::draw_glyphs(
-                            pass,
-                            frame_data,
-                            size,
-                            &self.space.top_glyphs,
-                            atlas,
-                            text,
-                        );
-                    }
+                    crate::draw_glyphs(
+                        pass,
+                        frame_data,
+                        size,
+                        &self.space.glyphs,
+                        atlas,
+                        PipelineId::WorldText.index(),
+                    );
+                }
+            }
+            if !self.space.top_shapes.is_empty() || !self.space.top_glyphs.is_empty() {
+                let atlas = self.space.atlas.map_or(0, TextureId::index);
+                // SAFETY: as above; top shapes sample no texture.
+                unsafe {
+                    crate::draw_shapes(
+                        pass,
+                        frame_data,
+                        size,
+                        &self.space.top_shapes,
+                        None,
+                        [1.0; 2],
+                        PipelineId::WorldShape.index(),
+                    );
+                    crate::draw_glyphs(
+                        pass,
+                        frame_data,
+                        size,
+                        &self.space.top_glyphs,
+                        atlas,
+                        PipelineId::WorldText.index(),
+                    );
                 }
             }
             // A container screen over all of the HUD, its items over its own quads.

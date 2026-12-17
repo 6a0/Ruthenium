@@ -255,6 +255,7 @@ pub enum PipelineId {
     WorldGuiFlatOpaque,
     WorldGuiUniform,
     WorldGuiUniformOpaque,
+    WorldGuiUniformPremul,
     WorldShape,
     WorldText,
     WorldOverlay,
@@ -309,7 +310,7 @@ impl PipelineId {
         PipelineId::Layer as usize,
     ];
 
-    pub const ALL: [PipelineId; 148] = [
+    pub const ALL: [PipelineId; 149] = [
         PipelineId::Background,
         PipelineId::Blur,
         PipelineId::Gui,
@@ -437,6 +438,7 @@ impl PipelineId {
         PipelineId::WorldGuiFlatOpaque,
         PipelineId::WorldGuiUniform,
         PipelineId::WorldGuiUniformOpaque,
+        PipelineId::WorldGuiUniformPremul,
         PipelineId::WorldShape,
         PipelineId::WorldText,
         PipelineId::WorldOverlay,
@@ -1630,6 +1632,10 @@ impl PipelineId {
             PipelineId::WorldGuiUniformOpaque => GraphicsDesc {
                 blend: Blend::Opaque,
                 ..over_world("gui_world_uniform_opaque", PipelineId::GuiUniform)
+            },
+            PipelineId::WorldGuiUniformPremul => GraphicsDesc {
+                blend: Blend::Premultiplied,
+                ..over_world("gui_world_uniform_premul", PipelineId::GuiUniform)
             },
             PipelineId::WorldShape => over_world("shape_world", PipelineId::Shape),
             PipelineId::WorldText => over_world("text_world", PipelineId::Text),
