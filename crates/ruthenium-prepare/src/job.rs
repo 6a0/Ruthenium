@@ -1,0 +1,299 @@
+//! The whole preparation as one job: find the game files, import them, run the Java steps.
+//!
+//! [`run`] does it on the calling thread, telling the caller what it finds (the
+//! `ruthenium prepare` command). [`Job`] runs it on a thread of its own for the client,
+//! which reads the progress each frame and can stop it. What a stopped or failed job had
+//! finished is kept, so the next one carries on from there.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+
+use crate::datagen::{self, StepError};
+use crate::discover::{self, Candidate, Env, Install};
+use crate::exporters::{self, Bundle};
+use crate::import::{self, ImportError, ImportStats, Imported};
+use crate::java::{self, Java, NoJava};
+use crate::version::GameVersion;
+
+/// What a job is busy with, in order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Looking through the launchers' folders.
+    #[default]
+    Searching,
+    /// Importing the game files; counted.
+    GameFiles,
+    /// Mojang's data generator.
+    Reports,
+    /// Ruthenium's exporters.
+    Exports,
+}
+
+/// How far a job is. `total` is 0 for a stage that cannot be counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Shared between a job and whoever watches it.
+#[derive(Debug, Default)]
+pub struct Monitor {
+    cancelled: AtomicBool,
+    progress: Mutex<Progress>,
+}
+
+impl Monitor {
+    /// Asks the job to stop. It does so between two files, or by ending its Java process.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn progress(&self) -> Progress {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin(&self, stage: Stage, total: usize) {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = Progress {
+            stage,
+            done: 0,
+            total,
+        };
+    }
+
+    pub(crate) fn advance(&self) {
+        self.progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .done += 1;
+    }
+}
+
+/// What to prepare, and from where.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub version: &'static GameVersion,
+    /// Where the import goes (`<data folder>/game`).
+    pub cache: PathBuf,
+    /// Where the launchers' usual folders are.
+    pub env: Env,
+    /// Look in this folder instead.
+    pub from: Option<PathBuf>,
+    /// Use this Java instead of looking for one.
+    pub java: Option<PathBuf>,
+    /// Use this exporter bundle instead of the build's own.
+    pub exporters: Option<PathBuf>,
+}
+
+/// What [`run`] tells its caller as it goes.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// The install the files (or the Java runtime) come from.
+    Using(&'a Install),
+    /// The game files are in place; no statistics when they already were.
+    Imported(&'a Imported, Option<ImportStats>),
+    Java(&'a Java),
+    /// The reports are in place, and whether the generator had to run.
+    Reports(bool),
+    /// The exports are in place, and whether the exporters had to run.
+    Exports(&'a Bundle, bool),
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// No verified install; every folder searched, with the reason it was not used.
+    NotFound(Vec<Candidate>),
+    Import(ImportError),
+    NoJava(NoJava),
+    Reports(StepError),
+    /// This build carries no exporter bundle and found none (a development build).
+    NoExporters,
+    Exports(StepError),
+    /// The exporters ran, but what they wrote cannot be read.
+    Unreadable(String),
+    /// The job was asked to stop.
+    Cancelled,
+    /// The job's thread panicked.
+    Panicked,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotFound(_) => f.write_str("no verified Minecraft install found"),
+            Error::Import(e) => write!(f, "Import failed: {e}"),
+            Error::NoJava(e) => write!(f, "{e}"),
+            Error::Reports(e) => write!(f, "Data generator failed: {e}"),
+            Error::NoExporters => write!(f, "no {} found", exporters::BUNDLE_NAME),
+            Error::Exports(e) => write!(f, "Exporters failed: {e}"),
+            Error::Unreadable(e) => write!(f, "Exports are unreadable: {e}"),
+            Error::Cancelled => f.write_str("cancelled"),
+            Error::Panicked => f.write_str("the preparation stopped unexpectedly"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<ImportError> for Error {
+    fn from(e: ImportError) -> Self {
+        match e {
+            ImportError::Cancelled => Error::Cancelled,
+            e => Error::Import(e),
+        }
+    }
+}
+
+fn step_error(wrap: fn(StepError) -> Error) -> impl Fn(StepError) -> Error {
+    move |e| match e {
+        StepError::Cancelled => Error::Cancelled,
+        e => wrap(e),
+    }
+}
+
+/// The finished preparation, if there is nothing left to do for this build.
+pub fn prepared(request: &Request) -> Option<Imported> {
+    let imported = import::open(request.version, &request.cache)?;
+    let bundle = Bundle::find(request.exporters.as_deref())?;
+    (datagen::is_current(&imported) && exporters::is_current(&imported, &bundle))
+        .then_some(imported)
+}
+
+/// Brings the preparation up to date, doing only what is missing. Launchers are searched
+/// only for files or a Java runtime that are needed, and Java starts only for a step that
+/// is out of date.
+pub fn run(
+    request: &Request,
+    monitor: &Monitor,
+    tell: &mut dyn FnMut(Event<'_>),
+) -> Result<Imported, Error> {
+    let go_on = || match monitor.is_cancelled() {
+        true => Err(Error::Cancelled),
+        false => Ok(()),
+    };
+    let version = request.version;
+    let bundle = Bundle::find(request.exporters.as_deref());
+    let out_of_date = |imported: &Imported| {
+        (
+            !datagen::is_current(imported),
+            bundle
+                .as_ref()
+                .is_some_and(|b| !exporters::is_current(imported, b)),
+        )
+    };
+
+    monitor.begin(Stage::Searching, 0);
+    let opened = import::open(version, &request.cache);
+    let found = match opened.as_ref().map(out_of_date) {
+        Some((false, false)) => Vec::new(),
+        _ => match &request.from {
+            Some(folder) => discover::search_folder(folder, version),
+            None => discover::search(&discover::default_roots(&request.env), version),
+        },
+    };
+    go_on()?;
+    let install = discover::first_install(&found);
+    if let Some(install) = install {
+        tell(Event::Using(install));
+    }
+
+    let imported = match (opened, install) {
+        (Some(imported), _) => {
+            tell(Event::Imported(&imported, None));
+            imported
+        }
+        (None, Some(install)) => {
+            let (imported, stats) = import::import(install, version, &request.cache, monitor)?;
+            tell(Event::Imported(&imported, Some(stats)));
+            imported
+        }
+        (None, None) => return Err(Error::NotFound(found)),
+    };
+
+    let (need_reports, need_exports) = out_of_date(&imported);
+    let java = if need_reports || need_exports {
+        go_on()?;
+        let java = java::find_java(install, &version.java, request.java.as_deref())
+            .map_err(Error::NoJava)?;
+        tell(Event::Java(&java));
+        Some(java)
+    } else {
+        None
+    };
+
+    if let Some(java) = java.as_ref().filter(|_| need_reports) {
+        go_on()?;
+        monitor.begin(Stage::Reports, 0);
+        datagen::run_reports(java, &imported, monitor).map_err(step_error(Error::Reports))?;
+    }
+    tell(Event::Reports(need_reports));
+
+    let bundle = bundle.ok_or(Error::NoExporters)?;
+    if let Some(java) = java.as_ref().filter(|_| need_exports) {
+        go_on()?;
+        monitor.begin(Stage::Exports, 0);
+        exporters::run(java, &imported, &bundle, monitor).map_err(step_error(Error::Exports))?;
+    }
+    std::fs::read(exporters::exports_dir(&imported).join(exporters::ENTITY_DIMENSIONS))
+        .map_err(|e| e.to_string())
+        .and_then(|b| exporters::read_entity_types(&b))
+        .map_err(Error::Unreadable)?;
+    tell(Event::Exports(&bundle, need_exports));
+    Ok(imported)
+}
+
+/// A preparation on a thread of its own. Dropping it stops it and waits for that, so no
+/// Java process outlives the client.
+#[derive(Debug)]
+pub struct Job {
+    monitor: Arc<Monitor>,
+    thread: Option<JoinHandle<Result<Imported, Error>>>,
+}
+
+impl Job {
+    pub fn start(request: Request) -> io::Result<Job> {
+        let monitor = Arc::new(Monitor::default());
+        let shared = monitor.clone();
+        let thread = std::thread::Builder::new()
+            .name("prepare".into())
+            .spawn(move || run(&request, &shared, &mut |_| {}))?;
+        Ok(Job {
+            monitor,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.monitor.progress()
+    }
+
+    /// Asks the job to stop; [`Job::poll`] then reports [`Error::Cancelled`], or the
+    /// result when it was just done.
+    pub fn cancel(&self) {
+        self.monitor.cancel();
+    }
+
+    /// The result, once, when the job has ended. Never waits.
+    pub fn poll(&mut self) -> Option<Result<Imported, Error>> {
+        let thread = self.thread.take_if(|t| t.is_finished())?;
+        Some(thread.join().unwrap_or(Err(Error::Panicked)))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.monitor.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

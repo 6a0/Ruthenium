@@ -130,9 +130,22 @@ fn find_java_exes(root: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// A command for `java`, without the console window Windows would open for it.
+pub(crate) fn command(java: &Path) -> Command {
+    #[cfg_attr(not(windows), expect(unused_mut))]
+    let mut command = Command::new(java);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Starts `java` once and reads its version.
 fn probe(java: &Path) -> Result<(u32, String), String> {
-    let out = Command::new(java)
+    let out = command(java)
         .args(["-XshowSettings:properties", "-version"])
         .output()
         .map_err(|e| e.to_string())?;

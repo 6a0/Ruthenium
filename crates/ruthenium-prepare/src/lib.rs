@@ -12,6 +12,8 @@
 //! 3. [`java`] + [`datagen`] + [`exporters`]: run Mojang's data generator and
 //!    Ruthenium's own exporters against the imported jar. Steps are keyed by
 //!    their inputs ([`step`]), so they run once.
+//!
+//! [`job`] does all of it in order, with progress and a way to stop it.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +24,7 @@ pub mod exporters;
 mod hash;
 pub mod import;
 pub mod java;
+pub mod job;
 mod pins;
 pub mod step;
 pub mod version;

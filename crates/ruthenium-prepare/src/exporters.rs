@@ -6,11 +6,11 @@
 //! Ruthenium executable. Its output goes to `<cache>/versions/<id>/exports`.
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::datagen::{StepError, run_logged};
 use crate::import::Imported;
-use crate::java::Java;
+use crate::java::{self, Java};
+use crate::job::Monitor;
 use crate::step;
 
 mod animations;
@@ -60,6 +60,7 @@ pub fn run(
     java: &Java,
     imported: &Imported,
     bundle: &Bundle,
+    monitor: &Monitor,
 ) -> Result<(PathBuf, bool), StepError> {
     let out = exports_dir(imported);
     let key = key(imported, bundle)?;
@@ -70,13 +71,14 @@ pub fn run(
             let class_path = std::env::join_paths(class_path)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             run_logged(
-                Command::new(&java.path)
+                java::command(&java.path)
                     .arg("-cp")
                     .arg(class_path)
                     .arg(MAIN_CLASS)
                     .arg(tmp),
                 imported,
                 "exporters",
+                monitor,
             )
         })?;
         for file in [

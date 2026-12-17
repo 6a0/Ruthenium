@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::asset_index;
 use crate::discover::Install;
 use crate::hash::sha1_file;
+use crate::job::{Monitor, Stage};
 use crate::step;
 use crate::version::{AssetIndex, GameVersion};
 
@@ -129,6 +130,8 @@ pub enum ImportError {
         total: usize,
         examples: Vec<String>,
     },
+    /// The job was asked to stop.
+    Cancelled,
 }
 
 impl fmt::Display for ImportError {
@@ -156,6 +159,7 @@ impl fmt::Display for ImportError {
                 "{missing} of {total} asset files are missing (e.g. {}); play the version once in your launcher so it finishes downloading",
                 examples.join(", ")
             ),
+            ImportError::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -243,11 +247,12 @@ fn object_path(assets: &Path, hash: &str) -> PathBuf {
 }
 
 /// Imports `install` into `cache`. Safe to re-run: files already present
-/// with the right hash are kept.
+/// with the right hash are kept, so one that was cancelled carries on.
 pub fn import(
     install: &Install,
     version: &GameVersion,
     cache: &Path,
+    monitor: &Monitor,
 ) -> Result<(Imported, ImportStats), ImportError> {
     let imported = Imported::at(version, cache);
     let mut stats = ImportStats::default();
@@ -257,26 +262,37 @@ pub fn import(
         Placed::Present => stats.present += 1,
     };
     let _ = std::fs::remove_file(imported.dir.join(MARKER));
-
-    count(place(
-        &install.client_jar,
-        &imported.client_jar,
-        version.client_jar.sha1,
-    )?);
-    for lib in version.libraries {
-        let rel = lib.rel_path();
-        count(place(
-            &install.libraries.join(&rel),
-            &imported.libraries.join(&rel),
-            lib.sha1,
-        )?);
-    }
+    monitor.begin(Stage::GameFiles, 0);
+    // The index first: it says how many files there are to count.
     let (placed, objects) = place_index(
         &install.asset_index(version),
         &imported.asset_index(),
         &version.asset_index,
     )?;
     count(placed);
+    monitor.begin(
+        Stage::GameFiles,
+        1 + version.libraries.len() + objects.len(),
+    );
+
+    count(place(
+        &install.client_jar,
+        &imported.client_jar,
+        version.client_jar.sha1,
+    )?);
+    monitor.advance();
+    for lib in version.libraries {
+        if monitor.is_cancelled() {
+            return Err(ImportError::Cancelled);
+        }
+        let rel = lib.rel_path();
+        count(place(
+            &install.libraries.join(&rel),
+            &imported.libraries.join(&rel),
+            lib.sha1,
+        )?);
+        monitor.advance();
+    }
 
     let next = AtomicUsize::new(0);
     let placed: Mutex<[usize; 3]> = Mutex::new([0; 3]);
@@ -288,13 +304,19 @@ pub fn import(
             s.spawn(|| {
                 let mut local = [0usize; 3];
                 while let Some((hash, _)) = objects.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if monitor.is_cancelled() {
+                        break;
+                    }
                     let src = object_path(&install.assets, hash);
                     if !src.is_file() {
                         missing.lock().unwrap().push(hash.clone());
                         continue;
                     }
                     match place(&src, &object_path(&imported.assets, hash), hash) {
-                        Ok(p) => local[p as usize] += 1,
+                        Ok(p) => {
+                            local[p as usize] += 1;
+                            monitor.advance();
+                        }
                         Err(e) => {
                             failure.lock().unwrap().get_or_insert(e);
                             next.store(usize::MAX / 2, Ordering::Relaxed);
@@ -310,6 +332,9 @@ pub fn import(
     });
     if let Some(e) = failure.into_inner().unwrap() {
         return Err(e);
+    }
+    if monitor.is_cancelled() {
+        return Err(ImportError::Cancelled);
     }
     let mut missing = missing.into_inner().unwrap();
     if !missing.is_empty() {
